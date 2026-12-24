@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <libproc.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
@@ -39,6 +40,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -372,6 +374,97 @@ static pid_t my_waitpid(pid_t pid, int *status, int options)
 }
 INTERPOSE(my_waitpid, waitpid)
 
+/*
+ * The clock of a program begins with the second in the file LOG.same, if there is one, and goes on
+ * from there: programs of two runs see the same time. See Recorder in run.py.
+ */
+static int64_t shift;
+
+static void same_clock(void)
+{
+	char name[PATH_MAX + 8], text[32] = "";
+	int saved = errno, fd;
+
+	snprintf(name, sizeof(name), "%s.same", logfile);
+	fd = open(name, O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		if (read(fd, text, sizeof(text) - 1) > 0)
+			shift = strtoll(text, NULL, 10) * 1000000000 - (int64_t)clock_gettime_nsec_np(CLOCK_REALTIME);
+		close(fd);
+	}
+	errno = saved;
+}
+
+static void add(struct timespec *t, int64_t ns)
+{
+	int64_t all = t->tv_sec * 1000000000LL + t->tv_nsec + ns;
+
+	t->tv_sec = all / 1000000000;
+	t->tv_nsec = all % 1000000000;
+}
+
+static int my_clock_gettime(clockid_t clock, struct timespec *t)
+{
+	int ret = clock_gettime(clock, t);
+
+	if (!ret && shift && clock == CLOCK_REALTIME)
+		add(t, shift);
+	return ret;
+}
+INTERPOSE(my_clock_gettime, clock_gettime)
+
+static int my_gettimeofday(struct timeval *tv, void *zone)
+{
+	int ret = gettimeofday(tv, zone);
+	struct timespec t;
+
+	if (!ret && shift && tv) {
+		t.tv_sec = tv->tv_sec;
+		t.tv_nsec = tv->tv_usec * 1000;
+		add(&t, shift);
+		tv->tv_sec = t.tv_sec;
+		tv->tv_usec = t.tv_nsec / 1000;
+	}
+	return ret;
+}
+INTERPOSE(my_gettimeofday, gettimeofday)
+
+static time_t my_time(time_t *t)
+{
+	struct timespec now;
+
+	if (!shift)
+		return time(t);
+	my_clock_gettime(CLOCK_REALTIME, &now);
+	if (t)
+		*t = now.tv_sec;
+	return now.tv_sec;
+}
+INTERPOSE(my_time, time)
+
+/* Its limit is a time of that clock. */
+static int my_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *limit)
+{
+	struct timespec t = *limit;
+
+	if (shift)
+		add(&t, -shift);
+	return pthread_cond_timedwait(cond, mutex, &t);
+}
+INTERPOSE(my_pthread_cond_timedwait, pthread_cond_timedwait)
+
+/* Then there is one processor, too: which thread finds a delta first decides about the bytes of a pack. */
+static int my_sysctl(int *name, u_int n, void *old, size_t *len, void *new, size_t newlen)
+{
+	int ret = sysctl(name, n, old, len, new, newlen);
+
+	if (!ret && shift && n == 2 && name[0] == CTL_HW && (name[1] == HW_AVAILCPU || name[1] == HW_NCPU) &&
+	    old && len && *len == sizeof(int))
+		*(int *)old = 1;
+	return ret;
+}
+INTERPOSE(my_sysctl, sysctl)
+
 /* Waits for the next second if the file exists, see Recorder in run.py. */
 static void next_second(const char *suffix)
 {
@@ -452,6 +545,7 @@ __attribute__((constructor)) static void start(int argc, char *const *argv, char
 			break;
 	}
 	next_second(".tick");
+	same_clock();
 	record('A', 0, 0, up, n * sizeof(*up));
 	if (!getcwd(cwd, sizeof(cwd)))
 		strcpy(cwd, "?");

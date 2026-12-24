@@ -75,6 +75,11 @@ class Run:
             walk([p for p in self.processes if p.test == test], test, "")
         return found
 
+    def outcome(self, test):
+        """The results of a test, or of all for what comes after them."""
+        results = [m for line in self.tap if (m := re.match(r"((?:not )?ok) (\d+)(?:.*(# skip|# TODO))?", line))]
+        return [m.group(1, 3) for m in results if m[2] == test or not test.isdigit()]
+
     def value(self, test, path):
         """The state of a path after a test."""
         value = "-"
@@ -104,11 +109,19 @@ def compare_states(a, b):
                 state.pop(path, None)
         for path in sorted({*changed, *removed, *changed_b, *removed_b}):
             x, y = left.get(path, "-"), right.get(path, "-")
-            normal = split(x)[0], split(y)[0]
+            normal, raw = zip(split(x), split(y))
+            if x[:7] == y[:7] == "object " and not all(raw):
+                # The name is the hash of the normal form, which only one side may have needed.
+                x, y = (" ".join(["object", *v.split()[2:]]) for v in normal)
+                normal = x, y
             kind, values = (None, ()) if x == y else ("layout", (x, y)) if normal[0] == normal[1] else ("state", normal)
             if kind and different.get(path) != values:
                 yield kind, test, path, x, y
             different[path] = values
+    for command in sorted({*a.result.get("left", ()), *b.result.get("left", ())}):
+        x, y = ("still running" if command in r.result.get("left", ()) else "-" for r in (a, b))
+        if x != y:
+            yield "left", "end", command, x, y
     if len(a.states) != len(b.states):
         yield "state", "end", "", f"{len(a.states)} tests", f"{len(b.states)} tests"
 
@@ -117,7 +130,7 @@ TEMPORARY = re.compile(r"(?<=/\.tmp-)\d+(?=-pack)|(?<=^--keep=fetch-pack )\d+(?=
                        r"|(?<=/bitmap-ref-tips_)\w{6}$|(?<=^--keep-pack=\.tmp-)\d+(?=-pack)")
 RANDOM = re.compile(r"(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6}(?=/)|(?<=sharedindex\.)[0-9a-f]{40,64}\b"
                     r"|(?<=/ref_migration\.)\w{6}\b|(?<=/\.git_signing_key_tmp)\w{6}\b|(?<=/\.git_signing_buffer_tmp)\w{6}\b"
-                    r"|(?<=/\.git_vtag_tmp)\w{6}\b")
+                    r"|(?<=/\.git_vtag_tmp)\w{6}\b|(?<=/tmp_objdir-incoming-)\w{6}\b")
 
 
 def name(process):
@@ -239,7 +252,7 @@ def compare_processes(a, b, where, test=0, runs=()):
         if p.observed and q.observed:
             if p.cwd != q.cwd:
                 yield "directory", p.test, here, p.cwd, q.cwd
-            variables = ["\n".join(SESSION.sub("<session>", v) for v in x.variables) for x in (p, q)]
+            variables = ["\n".join(RANDOM.sub("<>", SESSION.sub("<session>", v)) for v in x.variables) for x in (p, q)]
             if variables[0] != variables[1]:
                 yield "variables", p.test, here, *variables
             # How much of it a program reads before it ends depends on its buffers.
@@ -393,6 +406,7 @@ def shapes(compared, store):
 PAIRS = "", "-2", "-3"
 WITH_TEXT = "state", "stdin", "stdout", "stderr", "order", "variables"
 CLOCK = "-tick", "-tock", "-tick2", "-tock2"  # see Recorder in run.py
+SAME = "-same", "-same2"
 
 
 def differences(out):
@@ -400,15 +414,18 @@ def differences(out):
     the worst of its classes. The class is one of differences.tsv or
       nondeterministic  another run of upstream differs there in the same way
       clock             likewise, but only a run in which the clock was forced
+      timing            it is in all pairs, but gone or explained in those in which both sides have the same clock
+                        and one processor, and there the test has the same result
       proven            only the marks of racy entries of an index, which depend on the clock: both programs
                         gave both results in their runs, and the same ones when the clock was forced
       not repeated      another pair does not have the difference, or it is one in marks of racy entries
                         without that proof; the cause is not known
       unclear           another run of upstream differs there in another way
-    or empty, if it was in all pairs or in one with the same forced clock."""
+    or empty, if it was in all pairs or in one with the same forced clock.
+    What differs only in these is judged by them alone."""
     store = snapshot.Store(out.parents[1] / "contents")
     runs = {d.name: Run(d, store) for d in out.iterdir() if (d / "result.json").exists()}
-    pairs = [(n, runs["upstream" + n], runs["ori" + n]) for n in (*PAIRS, *CLOCK) if "upstream" + n in runs and "ori" + n in runs]
+    pairs = [(n, runs["upstream" + n], runs["ori" + n]) for n in (*PAIRS, *CLOCK, *SAME) if "upstream" + n in runs and "ori" + n in runs]
     upstream_runs = [r for n, r in runs.items() if n.startswith("upstream")]
 
     def compared(a, b):
@@ -417,7 +434,7 @@ def differences(out):
     keys = {n: {key for key, *_ in these} for n, these in all_pairs.items()}
     all_shapes = {n: {shape(d, store) for d in these} for n, these in all_pairs.items()}
     rules = [r for r in examined() if fnmatch.fnmatch(out.name, r[0])]
-    found, done = {}, {}
+    judged = {False: ({}, {}), True: ({}, {})}  # by whether the pair is one of SAME
 
     def fresh(number, test, path, lines):
         """The entries whose marks begin to differ with this test in a pair of runs, and those that
@@ -442,12 +459,14 @@ def differences(out):
 
     for number, upstream, _ in pairs:
         these = all_pairs[number]
+        found, done = judged[number in SAME]
+        group = SAME if number in SAME else (*PAIRS, *CLOCK)
         forced = set(map(str, upstream.result.get("forced", ())))
 
         def others(names):
             lists = [compared(upstream, runs[n]) for n in names if n in runs and runs[n] is not upstream] if these else []
             return [{key: v for key, _, v in found} for found in lists], set().union(*(shapes(found, store) for found in lists))
-        (itself, varying), (clock, varying_clock) = (others(["upstream" + n for n in names]) for names in (PAIRS, CLOCK))
+        (itself, varying), (clock, varying_clock) = (others(["upstream" + n for n in names]) for names in ((SAME, ()) if number in SAME else (PAIRS, CLOCK)))
         balanced = shapes(these, store)
         for key, a, b in these:
             kind, test, where = key
@@ -468,7 +487,7 @@ def differences(out):
                 return any(explained(rest[0], without(lines, v, store), rest[1]) if has_text else v == b for v in values) \
                     or only and only[0] in balanced & shapes
             if not rule:
-                repeated = all(key in keys[n] or only and only in all_shapes[n] for n in keys)
+                repeated = all(key in keys[n] or only and only in all_shapes[n] for n in keys if n in group)
                 if kind == "state" and racy(*rest):
                     entries, carried = fresh(number, test, where, lines)
                     if not entries and carried:
@@ -497,11 +516,27 @@ def differences(out):
                     rule = "not repeated"
             if key not in found or CLASSES.index(rule) > CLASSES.index(found[key][-1]):
                 found[key] = kind, test, where, a, b, rule
-    return list(found.values())
+    (found, _), (same, _) = judged[False], judged[True]
+    twins = [run for n, run in runs.items() if n.endswith(SAME)]
+
+    def gone(key, a, b):
+        """Whether a difference is not there in the pairs of SAME. Something that only one side has could be there
+        under another name."""
+        left = [k for k, d in same.items() if d[-1] in UNEXPLAINED and (k == key or k[:2] == key[:2] and "-" in d[3:5] and "-" in (a, b))]
+        return not left and all(run.outcome(key[1]) == runs[side].outcome(key[1]) for run in twins for side in ("upstream", "ori"))
+    if len(twins) > 1:
+        for key, (*difference, a, b, rule) in list(found.items()):
+            marks = key[0] == "state" and racy(text(a, store).splitlines(), text(b, store).splitlines())
+            if rule in ("", "unclear") and not marks:
+                if gone(key, a, b):
+                    found[key] = *difference, a, b, "timing"
+                elif key in same:  # what is left, without the times
+                    found[key] = *difference, *same[key][3:5], rule
+    return list({**same, **found}.values())
 
 
 UNEXPLAINED = "", "unclear", "not repeated"
-CLASSES = *EXAMINED, "nondeterministic", "clock", "not repeated", "unclear", ""
+CLASSES = *EXAMINED, "nondeterministic", "clock", "timing", "not repeated", "unclear", ""
 
 
 def is_open(found):
@@ -520,12 +555,17 @@ NORMALISED = {
     "git-submodule": "The process of upstream's script git-submodule is left out, its children count as those of "
                      "the command that started it.",
     "side-band": "The protocol over a pipe: how much of the output of another program is sent in one packet depends on "
-                 "its writes and on the time. Successive packets of the same side band are put together.",
+                 "its writes and on the time. Successive packets of the same side band are put together, and those of a "
+                 "pack that git send-pack writes for git remote-http.",
+    "httpd": "In the logs of Apache: the date, its process ids and the port of the client; the size of the answers of "
+             "git receive-pack, which depends on the number of packets, see side-band, and of those to PROPFIND, which "
+             "have inode numbers and times; the temporary names of git http-push, which have the hash of the token "
+             "that Apache makes for the lock.",
     "scripts": "Shell scripts of upstream are programs in ori. They need no git to find git-sh-setup, and their own "
                "output is only known in ori; that of the programs they start is compared.",
     "temporary-name": "In arguments: the process id in the name of the temporary packs of git repack and in the reason "
                       "for the .keep file of git index-pack, and the random part of the name bitmap-ref-tips_XXXXXX. "
-                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX and git-blob-XXXXXX, and "
+                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX, git-blob-XXXXXX and tmp_objdir-incoming-XXXXXX, and "
                       "the hash in the name of shared indexes, which contain stat data.",
     "program-path": "A program in the directory of git's own ones is the same with or without the path: upstream's scripts "
                     "find it with $PATH, ori has no such scripts.",
@@ -533,7 +573,7 @@ NORMALISED = {
                     "its server write at the same time.",
     "trace2-format": "The conversions in the field fmt of the events of messages: ori has %s for all of them.",
     "trace2-process": "Events of trace2: the names of sessions and processes contain times and process ids; they are "
-                      "numbered. The lines of processes and threads that run at the same time come in any order; they "
+                      "numbered, in an order that depends on their events only. The lines of processes and threads that run at the same time come in any order; they "
                       "are shown one after the other.",
     "tar": "Tar files in the trash directory are shown as the list of their members with everything in the headers.",
     "stdin": "Of what a program reads from its standard input only the part is compared that both have read; "
@@ -554,8 +594,14 @@ TRACE = [
     (re.compile(r'"file":"[^"]*","line":\d+'), '"file":"<place>"'),
     (re.compile(r'(?<="fmt":")(?:[^"\\]|\\.)*'), lambda m: re.sub(r"%[-+ 0#]*[\d*]*(?:\.[\d*]*)?(?:hh?|ll?|[jzt])?[a-zA-Z]", "%s", m[0])),
     (re.compile(r'"pid":\d+'), '"pid":"<pid>"'),
+    (re.compile(r'(?<="--keep=)((?:fetch|receive)-pack )\d+(?= on )'), r"\1<pid>"),
     (re.compile(r'"(t_abs|t_rel|t_total|t_min|t_max|ns_total|ns_min|ns_max)":[\d.]+'), r'"\1":"<time>"'),
 ]
+HTTPD = re.compile(r"(?m)(?<=^127\.0\.0\.1 - )(\S+ )\[\d\d/[A-Z][a-z]{2}/\d{4}:\d\d:\d\d:\d\d \+0000\](?= \")"
+                   r"|((?:POST \S+/git-receive-pack HTTP/1\.1\" 200|\"PROPFIND \S+ HTTP/1\.1\" 207) )\d+$"
+                   r"|((?:PUT|MOVE) /\S+/objects/[0-9a-f]{2}/[0-9a-f]{38}_)[0-9a-f]{40}(?= )"
+                   r"|^\[[A-Z][a-z]{2} [A-Z][a-z]{2} \d\d \d\d:\d\d:\d\d\.\d{6} \d{4}\](?= \[\w+:\w+\])"
+                   r"|(?<=:(?:warn|info)\] )\[pid \d+\]|(?<=:notice\] )\[pid \d+\]|(?<=:error\] )\[pid \d+\]|(?<=\[client 127\.0\.0\.1:)\d+(?=\])")
 IS_TRACE = re.compile(r'^\d\d:\d\d:\d\d\.\d{6} [^\s|]+:\d+[ |]|^\{"event":', re.M)
 
 
@@ -565,13 +611,28 @@ SESSION = re.compile(r"\d{8}T\d{6}\.\d{6}Z-[^-/\"]*-P[0-9a-f]{8}")
 
 
 def by_process(value):
-    """Numbers instead of the names of the sessions in events, and the lines of each together."""
-    numbers, groups = {}, {}
+    """Numbers instead of the names of the sessions in events, and the lines of each together: those of a
+    process, then its children, sorted by their events."""
+    groups, below, numbers = {}, {}, {}
     for line in value.splitlines(keepends=True):
-        line = SESSION.sub(lambda m: f"<{numbers.setdefault(m[0], len(numbers))}>", line)
         m = re.match(r'\{"event":"[^"]*","sid":"([^"]*)","thread":"([^"]*)"', line)
-        groups.setdefault(m and m.groups(), []).append(line)
-    return "".join(line for lines in groups.values() for line in lines)
+        groups.setdefault(tuple(m[1].split("/")) if m else (), {}).setdefault(m and m[2], []).append(line)
+    for session in list(groups):
+        for n in range(len(session)):  # the parent may write to another file
+            if session[:n + 1] not in below.setdefault(session[:n], []):
+                below[session[:n]].append(session[:n + 1])
+
+    @functools.cache
+    def events(session):
+        own = "".join(line for lines in groups.get(session, {}).values() for line in lines)
+        return SESSION.sub("<>", own), tuple(sorted(map(events, below.get(session, ())))), own
+
+    def shown(session):
+        yield events(session)[2]
+        for child in sorted(below.get(session, ()), key=lambda s: events(s)[:2]):
+            numbers.setdefault(child[-1], len(numbers))
+            yield from shown(child)
+    return SESSION.sub(lambda m: f"<{numbers.setdefault(m[0], len(numbers))}>", "".join(shown(())))
 
 
 def decoded(data):
@@ -609,7 +670,11 @@ def packets(data):
     out, position = [], 0
     while position < len(data):
         if not re.fullmatch(rb"[0-9a-f]{4}", header := data[position:position + 4]):
-            return None
+            if not out or out[-1][1] != "# 0000":
+                return None
+            # What git send-pack --helper-status writes for git remote-http
+            out.append((None, "= " + readable(data[position:])))
+            break
         size = int(header, 16)
         if size < 4:
             out.append((None, f"# {header.decode()}"))
@@ -618,12 +683,14 @@ def packets(data):
         else:
             line = data[position + 4:position + size]
             band = line[:1] if len(line) > 1 and line[0] in (1, 2) else b""
+            if line[:4] == b"PACK" or out and out[-1][0] == b"PACK":
+                band, line = b"PACK", b" " + line
             if band and out and out[-1][0] == band:
                 out[-1] = band, out[-1][1] + line[1:]
             else:
                 out.append((band, line))
         position += max(size, 4)
-    return "\n".join(shown if band is None else "= " + readable(shown).replace("\n", "\n+ ")
+    return "\n".join(shown if band is None else "= " + readable(shown[1:] if band == b"PACK" else shown).replace("\n", "\n+ ")
                      for band, shown in out)
 
 
@@ -639,6 +706,7 @@ def readable(value, is_file=False):
         except (tarfile.TarError, EOFError):
             pass
     value = RANDOM.sub("<>", value.decode(errors="surrogateescape"))
+    value = HTTPD.sub(r"\g<1>\g<2>\g<3><>", value)
     value = PACKETS.sub(lambda m: "".join(sorted(m[0].splitlines(keepends=True), key=lambda line: PACKET.match(line)[1])), value)
     if IS_TRACE.search(value):
         for pattern, replacement in TRACE:
@@ -698,7 +766,7 @@ def summary(base, lane):
     for name, found in programs.one_sided(build).items():
         print(f"# only {name} has: {' '.join(found) or 'nothing'}")
     print("# script\ttests\tprocesses\tstatus of ori\tdifferences")
-    store, unexplained = snapshot.Store(base / "contents"), []
+    store, unexplained, servers = snapshot.Store(base / "contents"), [], set()
     for out in sorted((base / lane).iterdir()):
         if not (out / "done").exists():
             continue
@@ -709,12 +777,18 @@ def summary(base, lane):
             total += 1
             todo += process.children
         problem = ori.result["failure"] or upstream.result["failure"] or upstream.result["timeout"] and "timeout of upstream"
+        for side in "upstream", "ori":
+            servers.update((out.name, side, command) for run in out.glob(f"{side}*/result.json")
+                           for command in json.loads(run.read_text()).get("left", ()))
         if forks := failed_forks(out):
             problem = f"no process could be started in {' '.join(forks)}"
         found = differences(out)
         print(out.name, len(ori.states), total, "timeout" if ori.result["timeout"] else ori.result["exit"],
               count(found) + (f" NOT RECORDED: {problem}" if problem else ""), sep="\t")
-        unexplained += [(out.name, *d) for d in found if d[-1] in (*UNEXPLAINED, "clock", *EXAMINED[2:])]
+        unexplained += [(out.name, *d) for d in found if d[-1] in (*UNEXPLAINED, "clock", "timing", *EXAMINED[2:])]
+    print("# script\tprogram that a run of this side left running, also if both did")
+    for name, side, command in sorted(servers):
+        print(name, side, command[:300].replace(str(WORK), "<work>"), sep="\t")
     print("# script\ttest\tclass\tkind\twhere\tupstream -> ori")
     for name, kind, test, where, a, b, rule in unexplained:
         shown = fields(a, b, store) if kind in WITH_TEXT else f"{a} -> {b}"

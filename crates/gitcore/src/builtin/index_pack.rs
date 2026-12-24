@@ -907,9 +907,14 @@ fn parse_pack_objects<'a>(
     let algo = r.hash_algo();
     let big_file_threshold = checks.lock().unwrap().big_file_threshold;
     let nr_objects = input.parse_pack_header();
-    // This is signed in upstream, so that it runs out of memory.
+    // This is signed in upstream.
+    match nr_objects as i32 {
+        -1 => die!(raw "size_t overflow: {} + {}", usize::MAX, 1),
+        ..0 => die!(raw "data too large to fit into virtual memory space"),
+        _ => {}
+    }
     let mut objects: Vec<ObjectEntry> = Vec::new();
-    let reserve = || nr_objects as i32 >= 0 && objects.try_reserve_exact(nr_objects as usize + 1).is_ok();
+    let reserve = || objects.try_reserve_exact(nr_objects as usize + 1).is_ok();
     if !may_run_out_of_memory(reserve) {
         die!("Out of memory, calloc failed");
     }
