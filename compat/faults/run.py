@@ -4,6 +4,7 @@
 usage: run.py --all PREFIX --results DIR [--share K/N] [--hash ALGORITHM] [--every N] [--seconds N] [--jobs N] [scenarios...]
        run.py [--ori DIR] [--upstream DIR] [--jobs N] [--every N] [--faults LIST] [--formats LIST] [--hash ALGORITHM] [--fsync] [-v] [scenarios...]
        run.py --only FILE [--only FILE...] [--ori DIR] [--upstream DIR] [--jobs N] [--faults LIST] [--hash ALGORITHM] [--results DIR] [-v]
+       run.py --listing [--all PREFIX --results DIR [--share K/N]] [--ori DIR] [--upstream DIR] [--jobs N] [--hash ALGORITHM] [-v] [commands...]
        run.py --controls
        run.py --parallel [--seconds N]
        run.py --children [--jobs N] [-v] [cases...]
@@ -47,6 +48,15 @@ its number with ori, the sequence "usual", "other", or the list of its steps at 
 has the results of a run, or is a directory with them, it is the faults that were not compared
 there. How many of all faults were selected is printed; a line that names none is "not compared".
 
+--listing is about commands that list the references while something fails or changes. Only here,
+opendir, readdir (getdents64 on Linux), open and read are steps, too, for what is below refs/ and
+reftable/, for packed-refs, and for the references beside HEAD. "errors": each of these fails once, with EIO
+and with EACCES. "changes": the command is held before an opendir, readdir or open, the same one
+by its name for both programs, while upstream's git changes something (CHANGES), and then goes on.
+A change between an open and its read cannot be seen, since references are replaced, not written.
+The order of the steps, exit status, output, messages, references, files left, and for commands that
+write what follows must be equal. listing.tsv has the parts, which are not among those of --all.
+
 --contents only lets writes to files below .git fail, other than objects and the index, and
 compares messages, the entries of the index and the content of the files in .git as well.
 
@@ -88,7 +98,7 @@ so that a new installation cannot change a run. A directory with results of
 other programs, another harness or other options is refused; with the same ones,
 the parts that are complete are skipped.
 """
-import argparse, collections, concurrent.futures as cf, copy, difflib, hashlib, json, os, pty, re, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+import argparse, collections, concurrent.futures as cf, copy, difflib, hashlib, json, os, pty, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -380,6 +390,9 @@ REMERGE_PLACE = accepting(r"/tmp_objdir-remerge-diff-X/\w\w(?:/tmp_obj_X)?$")
 REMERGE_BUG = accepting(r"^BUG: crates/gitcore/src/log_tree\.rs:\d+: no tree after the merge\n?", re.M)
 REMERGE_END = accepting(r"(?:^|\n)error: (?:unable to create temporary file: [^\n]+|insufficient permission for adding an object to repository "
                         r"database \.git/objects/tmp_objdir-remerge-diff-X)\nBUG: [^\n]+\n?$")
+# The message of `git gc` when repack or prune fails (docs/known-differences.md): upstream names the command from
+# arguments that it has cleared. Only this line.
+GC_NAME = accepting(r"^error: failed to run (?:repack|prune)$", re.M)
 # Of upstream; programs of ori.
 SCRIPTS = ("git-submodule", "git-merge-octopus", "git-merge-resolve", "git-merge-one-file")
 RANDOM = [(accepting(p), r) for p, r in (
@@ -405,19 +418,23 @@ FIELDS = "status", "wrong", "left", "after"
 
 
 def numbered(steps):
-    """Each step with the count of the same ones before, that of a write since the last other step of the file."""
+    """Each step with the count of the same ones before, that of a write or read since the last other step of the file."""
     count, others, found = collections.Counter(), collections.Counter(), []
     for step in steps:
-        epoch = others[step[1]] if step[0] == "write" else 0
-        others.update(step[1:] if step[0] != "write" else ())
+        epoch = others[step[1]] if step[0] in ("write", "read") else 0
+        others.update(step[1:] if step[0] not in ("write", "read") else ())
         count[step, epoch] += 1
         found.append((*step, epoch, count[step, epoch]))
     return found
 
 
 def documented(title, key, result, reference, problems, system=sys.platform):
-    """Whether the two results differ in the end of --remerge-diff and in nothing else. The results are the exit
-    status, violations, what is left, what follows, the messages and the content of files."""
+    """Whether the two results differ in the end of --remerge-diff, or in the name of a command that git gc could not
+    run, and in nothing else. The results are the exit status, violations, what is left, what follows, the messages and
+    the content of files."""
+    if title.split("/")[0] in ("gc", "listing gc"):
+        (named, names), others = GC_NAME.subn("error: failed to run (null)", result[4]), reference[4].count("failed to run (null)")
+        return names == others == 1 and named == reference[4] and result[:4] == reference[:4] and result[5:] == reference[5:] and len(problems) == 1
     messages, expected = (re.sub(r"(/tmp_objdir-remerge-diff-)\w{6}", r"\1X", x[4]) for x in (result, reference))
     text, bugs = REMERGE_BUG.subn("", messages)
     return (system in REMERGE and title.split("/")[0] == "remerge-diff" and key[0] in ("create", "mkdir") and bool(REMERGE_PLACE.search(key[1]))
@@ -473,6 +490,30 @@ START, TRIES, RECORDINGS = 0.02, 10, 9
 def at_index(steps):
     """The steps at the lock of an index, which depend on the second."""
     return [step for step in steps if step[0] != "write" and any(path.endswith("index.lock") for path in step[1:])]
+
+
+# Of --listing. The packed value of "older" is not its loose one.
+READS = {"opendir", "readdir", "open", "read"}
+LIST = OTHER + """
+git branch alpha main~1; git branch older main; git pack-refs --all; git update-ref refs/heads/older main~1; git branch zeta side
+git branch topic/one main~1; git branch topic/two side; git update-ref refs/heads/main main~1; git update-ref refs/heads/main side; git tag v2 side
+git update-ref ORIG_HEAD main~1; git update-ref AUTO_MERGE main^{tree}; git update-ref BISECT_HEAD side
+"""
+# name: command, further repositories, whether it writes
+LISTING = {
+    "for-each-ref": ("for-each-ref", (), False),
+    "root-refs": ("for-each-ref --include-root-refs", (), False),
+    "show-ref": ("show-ref", (), False),
+    "pack-refs": ("pack-refs --all --prune", (), True),
+    "gc": ("gc -q", (), True),
+    "fetch": ("fetch -q --prune", ("other.git",), True),
+}
+# What another process does. {last} and {next} are the references that upstream opened last before the step, and opens next.
+CHANGES = {
+    "update-last": "update-ref {last} refs/tags/v1^{{commit}}", "update-next": "update-ref {next} refs/tags/v1^{{commit}}",
+    "delete-last": "update-ref -d {last}", "delete-next": "update-ref -d {next}",
+    "create": "branch topic/new main", "pack-refs": "pack-refs --all --prune",
+}
 
 
 class Limit(Exception):
@@ -596,6 +637,7 @@ class Harness:
         self.limits, self.uncompared = dict(LIMITS), 0
         # Runs at the same time that look for other sequences; they mostly wait.
         self.lookers = max(args.jobs, 4)
+        self.reading = False
         if args.results:
             self.open_results(Path(args.results))
 
@@ -605,7 +647,7 @@ class Harness:
 
     def open_results(self, directory):
         build = {
-            "harness": {f: hashlib.sha256((HERE / f).read_bytes()).hexdigest() for f in ("run.py", OBSERVER, "control.c", "../patterns.py")},
+            "harness": {f: hashlib.sha256((HERE / f).read_bytes()).hexdigest() for f in ("run.py", OBSERVER, "control.c", "list.c", "listing.tsv", "../patterns.py")},
             "options": {k: v for k, v in vars(self.args).items() if k not in ("results", "ori", "upstream", "all", "jobs", "verbose") and not (k == "hash" and self.args.all)},
         }
         for impl in (self.upstream, self.ori):
@@ -663,9 +705,11 @@ class Harness:
         faults = ",".join(f for f in FAULTS if f != "KILL")
         names = [n for n in self.args.scenarios or SCENARIOS if n in SCENARIOS]
         cases = [n for n in self.args.scenarios or CHILDREN if n in CHILDREN]
-        parts = [("controls", "sha1", self.controls)]
+        parts = [("controls", "sha1", self.listing_controls if self.args.listing else self.controls)]
         every, only = self.args.every, self.args.hash
-        for algorithm in ("sha1", "sha256"):
+        if self.args.listing:
+            parts += [(part, algorithm, run) for algorithm in ("sha1", "sha256") for part, run in self.listing_parts()]
+        for algorithm in () if self.args.listing else ("sha1", "sha256"):
             for name in names:
                 for formats in self.args.formats.split(","):
                     parts.append((f"KILL {name} {formats}", algorithm, lambda n=name, f=formats: self.scenario(n, f, ["KILL"], 1)))
@@ -695,8 +739,10 @@ class Harness:
         count = collections.Counter(r["kind"] for r in records)
         done = {r["part"] for r in records if r["kind"] == "part"}
         missing = [n for n, (part, algorithm, _) in selected if f"{algorithm} {part}" not in done]
+        if self.args.listing:
+            print(f"{count['listing']} changes while listing")
         print(f"{len(selected) - len(missing)} of the {len(selected)} parts to do; {len(done)} of {len(parts)} parts are in {self.args.results}: {count['fault']} faults, {count['signal']} signals to waiting commands, "
-              f"{count['parallel']} runs of parallel writers; {sum(uncompared.values())} not compared {uncompared or ''}; {sum(findings.values())} findings {findings or ''}")
+              f"{count['parallel']} runs of parallel writers; {sum(uncompared.values())} not compared {uncompared or ''}; {sum('known' in r for r in records)} known differences; {sum(findings.values())} findings {findings or ''}")
         print(f"ori: {self.ori.digests['git']}")
         return bool(findings or missing or uncompared)
 
@@ -748,13 +794,18 @@ class Harness:
                 file.write_text(text.replace(str(base), str(top / "repo")))
         return top / "repo"
 
-    def run(self, repo, impl, command, stdin, target=0, action=0, sticky=0, phase=None, hold=0):
+    def run(self, repo, impl, command, stdin, target=0, action=0, sticky=0, phase=None, hold=0, change=None):
         """Exit status, messages and the steps [(operation, path, path)]."""
         top = repo.parent
         state, log = top / "state", top / "log"
         state.write_bytes(struct.pack("IIiII", 0, target, action, sticky, hold))
         log.write_bytes(b"")
         env = impl.env(top, {"FAULT_STATE": state, "FAULT_LOG": log, "FAULT_ROOT": repo, **self.editor})
+        if self.reading:
+            env["FAULT_READS"] = "1"
+        held = top / "held"
+        if change:
+            env["FAULT_HELD"] = held
         program = impl.dir / "git" if command[0] == "git" else command[0]
         if MACOS:
             env |= {"FAULT_LIBRARY": self.library, "DYLD_INSERT_LIBRARIES": self.library}
@@ -764,7 +815,27 @@ class Harness:
         self.begin(phase, hold, target)
         p = subprocess.Popen(command, cwd=repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              executable=str(program), start_new_session=True)
-        out, err = finish(p, stdin.encode(), self.limits["command"], impl.name, " ".join(command))
+        failed = []
+        if change:
+            def other():
+                while p.poll() is None and not held.exists():
+                    time.sleep(0.002)
+                if held.exists():
+                    try:
+                        change()
+                    except Limit as limit:
+                        failed.append(limit)
+                    (top / "held.go").touch()
+
+            thread = threading.Thread(target=other)
+            thread.start()
+        try:
+            out, err = finish(p, stdin.encode(), self.limits["command"], impl.name, " ".join(command))
+        finally:
+            if change:
+                thread.join()
+        if failed:
+            raise failed[0]
         steps = []
         for line in log.read_text().splitlines():
             number, _, op, *paths = line.split("\t")
@@ -803,7 +874,8 @@ class Harness:
 
     def contents(self, repo, text):
         """The index, the messages and the files of the repository, without its objects."""
-        found = {"messages": re.sub(r"\b[0-9a-f]{7,64}\b", "OID", stable(text, MESSAGES)), "index": self.git(repo, "ls-files", "--stage").stdout}
+        # What lists references shows their values.
+        found = {"messages": stable(text, MESSAGES) if self.reading else re.sub(r"\b[0-9a-f]{7,64}\b", "OID", stable(text, MESSAGES)), "index": self.git(repo, "ls-files", "--stage").stdout}
         for file in repo.rglob("*"):
             name = str(file.relative_to(repo))
             if file.is_file() and not re.search(r"\.git/(.*/)?(objects|reftable|refs|logs)/|index|\.git/config$|\.bak$", name) and not CRASH.search(name):
@@ -883,8 +955,8 @@ class Harness:
                 shutil.rmtree(repo.parent, ignore_errors=True)
 
         findings, uncompared = 0, self.uncompared
-        # The number of writes does not matter.
-        visible = lambda steps: [step for step in steps if step[0] != "write"]
+        # The number of writes and reads does not matter.
+        visible = lambda steps: [step for step in steps if step[0] not in ("write", "read")]
         order = {impl: visible(steps) for impl, steps in traces.items()}
         recorded = {impl: [traces[impl]] for impl in impls}
         # Whether a refreshed index is written depends on the second in which its files changed:
@@ -926,7 +998,7 @@ class Harness:
 
         # Each sequence with the step that has to wait for the next second, 0 for the usual one.
         sequences, looked = [{impl: (0, traces[impl]) for impl in impls}], 0
-        if len(impls) == 2 and not slow and not differs and (self.args.only or every <= len(traces[impls[1]])) and at_index(traces[impls[1]]):
+        if len(impls) == 2 and not slow and not differs and not self.reading and (self.args.only or every <= len(traces[impls[1]])) and at_index(traces[impls[1]]):
             try:
                 others, failures, looked = self.other_sequences(title, base, command, stdin, impls, expected, traces)
                 sequences += others
@@ -966,7 +1038,9 @@ class Harness:
                         ops = FAULTS[fault][2]
                         if number < first or self.args.contents and (key[0] != "write" or "/objects/" in key[1] or "index" in key[1]):
                             continue
-                        if (ops is None or key[0] in ops or emptied) and key in selected:
+                        if self.reading and key[0] not in READS:
+                            continue
+                        if (self.reading or ops is None or key[0] in ops or emptied) and key in selected:
                             work.append((impl, number, (which, key), fault))
 
         total = None
@@ -995,7 +1069,7 @@ class Harness:
                     shutil.rmtree(repo.parent)
                     repo = self.copy(base)
                 wrong = self.judge(repo, repos, old, new[impl], extra[impl], status)
-                left, content = self.leftovers(repo), {**(self.contents(repo, text) if self.args.contents else {}), **self.reports(repo)}
+                left, content = self.leftovers(repo), {**(self.contents(repo, text) if self.args.contents or self.reading else {}), **self.reports(repo)}
                 return (status, wrong, left, self.follow(repo, repos), text, content), None, tries
             except Limit as limit:
                 return None, limit.reason(impl.name), tries
@@ -1095,6 +1169,143 @@ class Harness:
         shutil.rmtree(base)
         return findings
 
+    def listing(self, name, formats, change=None):
+        """A command of LISTING with errors, or with one of CHANGES."""
+        command, others, writes = LISTING[name]
+        self.editor, self.reading = {}, True
+        title = f"listing {name}{f' {change}' if change else ''}/{formats}"
+        try:
+            impls = [self.upstream, self.ori]
+            return self.guarded("start", title, lambda: self.listed(title, self.prepare(f"listing-{name}-{formats}", LIST, formats, others), ["git", *command.split()], [".", *others], impls, change, writes))
+        finally:
+            self.reading = False
+
+    def listed(self, title, base, command, repos, impls, change, writes):
+        if not change:
+            return self.examine(title, base, command, "", repos, impls, ["EIO", "EACCES"], 1)
+        repo, old, traces, findings = self.copy(base), {}, {}, 0
+        for r in repos:
+            old[r] = self.refs(repo / r), "".join(line.split()[0] + "\n" for line in self.git(repo / r, "rev-list", "--objects", "--all", "HEAD").stdout.splitlines())
+        shutil.rmtree(repo.parent)
+        for impl in impls:
+            repo = self.copy(base)
+            status, text, steps = self.run(repo, impl, command, "", phase=START)
+            shutil.rmtree(repo.parent)
+            if status:
+                print(f"{title}: {impl.name} fails without a change: {status} {text}")
+                self.record("start", title=title, finding=[f"{impl.name}: status {status}"], messages=text)
+                return 1
+            traces[impl] = steps
+        visible = {impl: [step for step in steps if step[0] not in ("write", "read")] for impl, steps in traces.items()}
+        if visible[impls[0]] != visible[impls[1]]:
+            findings += 1
+            print(f"{title}: the steps differ")
+            self.record("order", title=title, finding=["the steps differ"], **{i.name: visible[i] for i in impls})
+        places = {impl: {key: number for number, key in enumerate(numbered(steps), 1) if key[0] in READS - {"read"}} for impl, steps in traces.items()}
+        # What is changed depends on the step of upstream alone, so that it is the same for both.
+        names = [(number, step[1].partition(".git/")[2]) for number, step in enumerate(traces[impls[0]], 1) if step[0] == "open" and step[1].startswith(".git/refs/")]
+        alone = [key for key in places[impls[1]] if key not in places[impls[0]]]
+
+        def one(impl, key, words):
+            number = places[impl][key]
+            for tries in range(TRIES):
+                repo, changes = self.copy(base), []
+                try:
+                    status, text, steps = self.run(repo, impl, command, "", hold=number, change=lambda: changes.append(self.git(repo, *words)))
+                    if numbered(steps)[number - 1:number] != [key]:
+                        continue
+                    made = changes[0]
+                    result = {"status": status, "messages": stable(text, MESSAGES), "change": [made.returncode, (made.stdout + made.stderr).replace(str(repo), ".")],
+                              "refs": {r: self.refs(repo / r) for r in repos}, "left": self.leftovers(repo)}
+                    if writes:
+                        result["wrong"] = self.judge(repo, repos, old, {r: self.refs(repo / r) for r in repos}, set(), 1)
+                        result["after"] = self.follow(repo, repos)
+                    return result
+                finally:
+                    shutil.rmtree(repo.parent, ignore_errors=True)
+            return {"reason": "not reached again", "side": impl.name, "tries": [f"not {' '.join(map(str, key[:2]))}"] * TRIES}
+
+        def compare(item):
+            key, at = item
+            last = next((n for number, n in reversed(names) if number < at), names[-1][1] if names else "refs/heads/main")
+            following = next((n for number, n in names if number >= at), names[0][1] if names else "refs/heads/main")
+            words = CHANGES[change].format(last=last, next=following).split()
+            attempts, missed, equal = {i.name: [] for i in impls}, [], None
+            try:
+                # What gc does can depend on the time.
+                while not missed and not equal and len(attempts[impls[0].name]) < 5:
+                    for impl in impls:
+                        attempts[impl.name].append(one(impl, key, words))
+                    missed = [x for made in attempts.values() for x in made if "reason" in x]
+                    equal = next(((a, b) for a in attempts[impls[0].name] for b in attempts[impls[1].name] if a == b), None)
+            except Limit as limit:
+                missed = [limit.reason()]
+            return key, words, attempts, missed, equal
+
+        shared = [(key, at) for key, at in places[impls[0]].items() if key in places[impls[1]]]
+        alone += [key for key in places[impls[0]] if key not in places[impls[1]]]
+        with cf.ThreadPoolExecutor(self.args.jobs) as pool:
+            for key, words, attempts, missed, equal in pool.map(compare, shared):
+                what = {"step": places[impls[1]][key], "operation": key, "change": " ".join(words)}
+                several = {"attempts": attempts} if len(attempts[impls[0].name]) > 1 else {}
+                if missed:
+                    print(f"{title}: {' '.join(map(str, key[:2]))}, {' '.join(words)}:")
+                    self.not_compared("listing", title, missed, **what, **several)
+                    continue
+                a, b = equal or (attempts[impls[0].name][-1], attempts[impls[1].name][-1])
+                # A wrong state of any run stays a finding, unless upstream has it, too.
+                wrong = {w for x in attempts[impls[1].name] for w in x.get("wrong", ())} - {w for x in attempts[impls[0].name] for w in x.get("wrong", ())}
+                problems = [f"{k}: {b[k]!r:.500}, upstream {a[k]!r:.500}" for k in a if a[k] != b[k]] + [f"WRONG {w}" for w in sorted(wrong)]
+                self.record("listing", title=title, finding=problems, **what, upstream=a, ori=b, **several)
+                if problems:
+                    findings += 1
+                    print(f"{title}: {' '.join(map(str, key[:2]))} {key[-1]}, {' '.join(words)}:")
+                    for problem in problems:
+                        print(f"    {problem}")
+        print(f"{title}: {len(traces[impls[1]])} steps, {len(shared)} changes, {f'{len(alone)} steps without a counterpart, ' if alone else ''}{findings} findings", flush=True)
+        shutil.rmtree(base)
+        return findings
+
+    def listing_parts(self):
+        """[(part, function)] of one algorithm; the reftables have another mechanism and are at the end."""
+        names = [n for n in self.args.scenarios or LISTING if n in LISTING]
+        return [(f"listing {name} {change or 'errors'} {formats}", lambda n=name, f=formats, c=change: self.listing(n, f, c))
+                for formats in ("files", "reftable") for name in names if formats == "files" or name == "for-each-ref" for change in (None, *CHANGES)]
+
+    def listing_controls(self):
+        """The part finds a program that reads the references after the loop, and one that says nothing about what it cannot read."""
+        failed, kept, results, uncompared = 0, [], self.record, self.uncompared
+        self.record = lambda kind, **what: kept.append((kind, what))
+        self.editor, self.reading, programs = {}, True, {}
+        for name, define in (("inside", "INSIDE"), ("first", "FIRST"), ("skip", "SKIP")):
+            made = copy.copy(self.upstream)
+            made.name, made.dir = "ori", self.tmp / f"bin-list-{name}"
+            made.dir.mkdir()
+            subprocess.run(["cc", "-O1", "-Wall", f"-D{define}", "-o", made.dir / "git", HERE / "list.c"], check=True)
+            programs[name] = made
+        reference = copy.copy(programs["inside"])
+        reference.name = "upstream"
+        # program, change: whether the order of the steps is a finding, and whether a case is
+        for name, change, order, case in (("inside", None, False, False), ("inside", "update-last", False, False), ("inside", "delete-next", False, False), ("inside", "pack-refs", False, False),
+                                          ("first", None, True, False), ("first", "update-last", True, True), ("skip", None, False, True), ("skip", "delete-next", False, True)):
+            kept.clear()
+            title = f"control listing {name} {change or 'errors'}"
+            base = self.prepare("control-listing", LIST, "files", ())
+            found = self.listed(title, base, ["git"], ["."], [reference, programs[name]], change, False)
+            orders = any(kind == "order" and what["finding"] for kind, what in kept)
+            cases = [what for kind, what in kept if kind in ("fault", "listing")]
+            right = (orders, any(what["finding"] for what in cases)) == (order, case) and bool(found) == (order or case) and len(cases) > 5 and self.uncompared == uncompared
+            print(f"control {title.removeprefix('control ')}: {'as expected' if right else f'FAILED: {found} findings, order {orders}, {cases}'}", flush=True)
+            failed |= not right
+        # What is written down before a run is what runs.
+        written = [line.split("\t") for line in (HERE / "listing.tsv").read_text().splitlines() if not line.startswith("#")]
+        scenarios, self.args.scenarios = self.args.scenarios, []
+        right = written == [[algorithm, part] for algorithm in ("sha1", "sha256") for part, _ in self.listing_parts()]
+        self.args.scenarios = scenarios
+        print(f"control the parts of listing.tsv: {'as expected' if right else 'FAILED: they are others'}")
+        self.record, self.reading = results, False
+        return int(failed or not right)
+
     def other_sequences(self, title, base, command, stdin, impls, expected, traces):
         """[{implementation: (step that waits, steps)}] with other steps at an index.lock, because another second begins during the
         run: before each step at that lock once; the number of findings: runs that end with another status; and that of the runs."""
@@ -1189,7 +1400,7 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
         return failed + self.observed() + self.documented_only() + self.unexpected() + self.limited() + (0 if MACOS else self.stale_controls())
 
     def documented_only(self):
-        """The documented end of --remerge-diff is accepted, and nothing that differs from it in one point."""
+        """The documented end of --remerge-diff and message of gc are accepted, and nothing that differs from it in one point."""
         title, key = "remerge-diff/files", ("create", ".git/objects/tmp_objdir-remerge-diff-X/5e/tmp_obj_X", "", 0, 1)
         first, left = "commit 1\n+two\nerror: unable to create temporary file: Input/output error\n", ["tmp_objdir-remerge-diff-X"]
         bug = "BUG: crates/gitcore/src/log_tree.rs:875: no tree after the merge\n"
@@ -1202,9 +1413,18 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
                       (0, -signal.SIGSEGV), (0, 128), (0, 0), (0, "timeout"), (1, ["main lost"]), (2, []), (2, [*left, "index.lock"]), (3, "status=1"),
                       (4, first), (4, bug), (4, first + bug + "more\n"), (4, bug + first), (4, first.replace("+two", "+2") + bug), (4, first + "BUG: crates/gitcore/src/log_tree.rs:1: other\n"), (5, {"HEAD": b"x"}))),
                   *(change(good, 3, change(upstream, at, value)) for at, value in ((0, -signal.SIGABRT), (0, 128), (2, []), (3, "status=1"), (4, "")))]
-        wrong = [case for case in others if documented(*case)]
-        failed = not documented(*good) or bool(wrong)
-        print(f"control documented: {'as expected' if not failed else ('not accepted' if not documented(*good) else wrong)}")
+        said = "fatal: bad object HEAD\nerror: failed to run "
+        ours, theirs = (128, [], left, "status=0", said + "repack\n", {}), (128, [], left, "status=0", said + "(null)\n", {})
+        gc = "listing gc/files", ("read", ".git/HEAD", "", 14, 1), ours, theirs, ["messages"]
+        goods = [good, gc, change(gc, 0, "gc/reftable"), change(gc, 2, change(ours, 4, said + "prune\n"))]
+        others += [change(gc, 0, "fetch/files"), change(gc, 4, ["messages", "WRONG main lost"]), change(change(gc, 2, theirs), 3, ours),
+                   *(change(gc, 2, change(ours, at, value)) for at, value in (
+                       (0, 1), (1, ["main lost"]), (2, []), (3, "status=1"), (4, said + "pack-refs\n"), (4, said + "\n"), (4, said + "repack more\n"),
+                       (4, said + "repack\nmore\n"), (4, said.replace("HEAD", "main") + "repack\n"), (4, said + "repack\nerror: failed to run prune\n"), (5, {"HEAD": b"x"}))),
+                   change(gc, 3, change(theirs, 4, said + "repack 2\n")), change(gc, 3, change(theirs, 4, "fatal: bad object HEAD\n"))]
+        wrong, refused = [case for case in others if documented(*case)], [case for case in goods if not documented(*case)]
+        failed = bool(wrong or refused)
+        print(f"control documented: {'as expected' if not failed else f'not accepted {refused}, accepted {wrong}'}")
         return failed
 
     def unexpected(self):
@@ -1859,6 +2079,7 @@ def main():
     ap.add_argument("--fsync", action="store_true", help="with core.fsync=all")
     ap.add_argument("--contents", action="store_true", help="only let writes to other files than objects and the index fail, and compare what all files contain")
     ap.add_argument("--share", metavar="K/N")
+    ap.add_argument("--listing", action="store_true")
     ap.add_argument("--controls", action="store_true")
     ap.add_argument("--children", action="store_true")
     ap.add_argument("--parallel", action="store_true")
@@ -1885,7 +2106,7 @@ def main():
         ap.error("--all needs --results")
     if args.share and not (args.all and re.fullmatch(r"([1-9]\d*)/([1-9]\d*)", args.share) and int(args.share.split("/")[0]) <= int(args.share.split("/")[1])):
         ap.error("--share needs --all and K/N")
-    if unknown := [n for n in args.scenarios if n not in SCENARIOS and n not in CHILDREN]:
+    if unknown := [n for n in args.scenarios if (n not in LISTING if args.listing else n not in SCENARIOS and n not in CHILDREN)]:
         ap.error(f"no such scenario: {' '.join(unknown)}")
     args.ori = args.all or args.ori
     args.hash = args.hash or (None if args.all else "sha1")
@@ -1898,6 +2119,10 @@ def main():
     try:
         if args.all:
             return harness.all()
+        if args.controls and args.listing:
+            return bool(harness.listing_controls() or harness.uncompared)
+        if args.listing:
+            return bool(sum(run() for _, run in harness.listing_parts()) or harness.uncompared)
         if args.controls:
             return bool(harness.controls() or harness.uncompared)
         if args.children:

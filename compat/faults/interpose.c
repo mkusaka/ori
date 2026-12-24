@@ -6,9 +6,13 @@
  * FAULT_ROOT   only paths below this directory count, and of these only the ones
  *              in a directory whose name ends with ".git"
  * FAULT_STATE  a file of 20 bytes, shared by all processes: struct state
+ * FAULT_READS  if set, reads of references are steps, too
+ * FAULT_HELD   a file that a step that is held creates; it goes on when there is one
+ *              with ".go" at the end of the name. Without it, it waits for the next second.
  * FAULT_LOG    gets a line "NUMBER PID OPERATION PATH [PATH]" for each step
  */
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
@@ -33,7 +37,8 @@ struct state {
 };
 
 static struct state *state;
-static const char *root;
+static const char *root, *held;
+static int reads;
 static int log_fd = -1;
 
 __attribute__((constructor)) static void load(void)
@@ -42,6 +47,8 @@ __attribute__((constructor)) static void load(void)
 	int fd;
 
 	root = getenv("FAULT_ROOT");
+	held = getenv("FAULT_HELD");
+	reads = getenv("FAULT_READS") != NULL;
 	if (!path || !log || !root || (fd = open(path, O_RDWR)) < 0)
 		return;
 	state = mmap(NULL, sizeof(*state), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -80,6 +87,38 @@ static int counts(const char *path)
 	return strstr(path + len, ".git/") != NULL;
 }
 
+/* For the reads: references, packed-refs, tables, and what has the name of a reference beside HEAD, with the directories of these. */
+static int listed(const char *path)
+{
+	size_t len = strlen(root), n;
+	const char *name;
+
+	if (!reads || strncmp(path, root, len) || path[len] != '/' || !(name = strstr(path + len, ".git")))
+		return 0;
+	name += 4;
+	if (!*name || !strcmp(name, "/"))
+		return 1;
+	if (*name++ != '/')
+		return 0;
+	n = strcspn(name, "/");
+	return (n == 4 && !strncmp(name, "refs", n)) || (n == 8 && !strncmp(name, "reftable", n)) || !strcmp(name, "packed-refs") ||
+		name[strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_")] == 0;
+}
+
+/* Until run.py has let another process change something. */
+static void hold_for(const char *held)
+{
+	char go[PATH_MAX];
+	int fd = open(held, O_WRONLY | O_CREAT, 0600);
+
+	snprintf(go, sizeof(go), "%s.go", held);
+	if (fd >= 0)
+		close(fd);
+	/* Ends at the latest with the limit of the command. */
+	while (access(go, F_OK))
+		usleep(2000);
+}
+
 /* Into the next second, for what a program does depending on the second. */
 static void hold(void)
 {
@@ -104,14 +143,16 @@ static int step(const char *op, const char *path, const char *other)
 	unsigned n;
 	int len, saved = errno;
 
-	if (!counts(path) && !(other && counts(other))) {
+	if (!counts(path) && !(other && counts(other)) && !listed(path)) {
 		errno = saved;
 		return 0;
 	}
 	n = atomic_fetch_add(&state->next, 1) + 1;
 	len = snprintf(line, sizeof(line), "%u\t%d\t%s\t%s\t%s\n", n, getpid(), op, path, other ? other : "");
 	write(log_fd, line, len);
-	if (n == state->hold)
+	if (n == state->hold && held)
+		hold_for(held);
+	else if (n == state->hold)
 		hold();
 	errno = saved;
 	if (!state->target || (state->sticky ? n < state->target : n != state->target))
@@ -157,6 +198,33 @@ static int step_fd(const char *op, int fd)
 	return step(op, path, NULL);
 }
 
+/* A read of what is listed. */
+static int read_at(const char *op, int dirfd, const char *path)
+{
+	char full[2 * PATH_MAX];
+	int saved = errno;
+
+	if (!reads || !state || absolute(dirfd, path, full) || !listed(full)) {
+		errno = saved;
+		return 0;
+	}
+	errno = saved;
+	return step(op, full, NULL);
+}
+
+static int read_fd(const char *op, int fd)
+{
+	char path[PATH_MAX];
+	int saved = errno;
+
+	if (!reads || !state || fcntl(fd, F_GETPATH, path) < 0 || !listed(path)) {
+		errno = saved;
+		return 0;
+	}
+	errno = saved;
+	return step(op, path, NULL);
+}
+
 #define INTERPOSE(function) \
 	__attribute__((used, section("__DATA,__interpose"))) static const struct { \
 		const void *ours, *theirs; \
@@ -171,6 +239,8 @@ static int my_openat(int dirfd, const char *path, int flags, ...)
 	mode = flags & O_CREAT ? va_arg(ap, int) : 0;
 	va_end(ap);
 	if (flags & (O_CREAT | O_TRUNC) && step_at(flags & O_EXCL ? "create" : flags & O_TRUNC ? "truncate" : "append", dirfd, path))
+		return -1;
+	if (!(flags & (O_CREAT | O_TRUNC)) && (flags & O_ACCMODE) == O_RDONLY && read_at(flags & O_DIRECTORY ? "opendir" : "open", dirfd, path))
 		return -1;
 	return openat(dirfd, path, flags, mode);
 }
@@ -191,6 +261,8 @@ INTERPOSE(open)
 /* The C library opens the files of stdio in a way that cannot be seen. */
 static FILE *my_fopen(const char *path, const char *mode)
 {
+	if (*mode == 'r' && read_at("open", AT_FDCWD, path))
+		return NULL;
 	return *mode != 'r' && step_at(*mode == 'w' ? "truncate" : "append", AT_FDCWD, path) ? NULL : fopen(path, mode);
 }
 INTERPOSE(fopen)
@@ -236,6 +308,27 @@ FD(ssize_t, pwrite, "write", (int fd, const void *b, size_t n, off_t o), fd, (fd
 FD(ssize_t, writev, "write", (int fd, const struct iovec *v, int n), fd, (fd, v, n))
 FD(int, ftruncate, "ftruncate", (int fd, off_t o), fd, (fd, o))
 FD(int, fsync, "fsync", (int fd), fd, (fd))
+
+static DIR *my_opendir(const char *path)
+{
+	return read_at("opendir", AT_FDCWD, path) ? NULL : opendir(path);
+}
+INTERPOSE(opendir)
+static struct dirent *my_readdir(DIR *dir)
+{
+	return read_fd("readdir", dirfd(dir)) ? NULL : readdir(dir);
+}
+INTERPOSE(readdir)
+#define READ(function, decl, call) \
+	static ssize_t my_##function decl \
+	{ \
+		return read_fd("read", fd) ? -1 : function call; \
+	} \
+	INTERPOSE(function)
+extern ssize_t read_nocancel(int, void *, size_t) __asm("_read$NOCANCEL");
+READ(read, (int fd, void *b, size_t n), (fd, b, n))
+READ(read_nocancel, (int fd, void *b, size_t n), (fd, b, n))
+READ(pread, (int fd, void *b, size_t n, off_t o), (fd, b, n, o))
 
 /* Of what was written to; the descriptor is gone also after an error. */
 extern int close_nocancel(int) __asm("_close$NOCANCEL");

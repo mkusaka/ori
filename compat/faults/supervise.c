@@ -62,7 +62,7 @@ struct state {
 };
 
 /* Which arguments have what is changed. */
-enum kind { OPEN, OPENAT, OPENAT2, FD, CLOSE, PATH, AT, TWO, TWO_AT };
+enum kind { OPEN, OPENAT, OPENAT2, FD, CLOSE, PATH, AT, TWO, TWO_AT, READ };
 static const struct call {
 	int nr;
 	enum kind kind;
@@ -93,6 +93,9 @@ static const struct call {
 	{ SYS_fchmodat, AT, "chmod", 0 },
 	{ SYS_fchmodat2, AT, "chmod", 0 },
 	{ SYS_close, CLOSE, "close", 0 },
+	{ SYS_read, READ, "read", 0 },
+	{ SYS_pread64, READ, "read", 0 },
+	{ SYS_getdents64, READ, "readdir", 0 },
 #ifdef SYS_open
 	{ SYS_open, OPEN, NULL, 0 },
 	{ SYS_creat, PATH, "truncate", 0 },
@@ -108,7 +111,8 @@ static const struct call {
 #define CALLS (sizeof(calls) / sizeof(*calls))
 
 static struct state state;
-static const char *root;
+static const char *root, *held;
+static int reads;
 static int log_fd, listener;
 
 static void die(const char *what)
@@ -130,7 +134,9 @@ static int install(void)
 	ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
 	LOAD(offsetof(struct seccomp_data, nr));
 	for (unsigned i = 0; i < CALLS; i++) {
-		if (calls[i].kind == OPEN || calls[i].kind == OPENAT) {
+		if (calls[i].kind == READ && !reads)
+			continue;
+		if (!reads && (calls[i].kind == OPEN || calls[i].kind == OPENAT)) {
 			int flags = calls[i].kind == OPEN ? 1 : 2;
 			ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, calls[i].nr, 0, 4));
 			/* The lower half: both architectures are little endian. */
@@ -258,6 +264,24 @@ static int counts(const char *path)
 	return strstr(path + len, ".git/") != NULL;
 }
 
+/* For the reads: references, packed-refs, tables, and what has the name of a reference beside HEAD, with the directories of these. */
+static int listed(const char *path)
+{
+	size_t len = strlen(root), n;
+	const char *name;
+
+	if (!reads || strncmp(path, root, len) || path[len] != '/' || !(name = strstr(path + len, ".git")))
+		return 0;
+	name += 4;
+	if (!*name || !strcmp(name, "/"))
+		return 1;
+	if (*name++ != '/')
+		return 0;
+	n = strcspn(name, "/");
+	return (n == 4 && !strncmp(name, "refs", n)) || (n == 8 && !strncmp(name, "reftable", n)) || !strcmp(name, "packed-refs") ||
+		name[strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_")] == 0;
+}
+
 /* Whether what is behind a descriptor can have been written through it. */
 static int writable(pid_t pid, int fd)
 {
@@ -291,6 +315,8 @@ static int discard(uint64_t id, int fd)
 
 static const char *opened(uint64_t flags)
 {
+	if (!(flags & (O_CREAT | O_TRUNC)))
+		return flags & O_DIRECTORY ? "opendir" : "open";
 	return flags & O_EXCL ? "create" : flags & O_TRUNC ? "truncate" : "append";
 }
 
@@ -321,13 +347,14 @@ static int examine(const struct seccomp_notif *request, const char **op, char *o
 		int n = memory(pid, arg[2], &how, sizeof(how));
 		if (n != sizeof(how))
 			return n == -2 ? -2 : -1;
-		if (!(how.flags & (O_CREAT | O_TRUNC)))
+		if (!reads && !(how.flags & (O_CREAT | O_TRUNC)))
 			return 0;
 		*op = opened(how.flags);
 		bad = absolute(pid, (int)arg[0], arg[1], one);
 		break;
 	}
 	case FD:
+	case READ:
 		bad = place(pid, (int)arg[0], one);
 		break;
 	case CLOSE:
@@ -353,6 +380,8 @@ static int examine(const struct seccomp_notif *request, const char **op, char *o
 	}
 	if (bad)
 		return bad;
+	if (!strcmp(*op, "open") || !strcmp(*op, "opendir") || call->kind == READ)
+		return listed(one);
 	return counts(one) || (*two && counts(two));
 }
 
@@ -381,6 +410,20 @@ static void write_line(const char *line, int len)
 {
 	if (write(log_fd, line, len) != len)
 		_exit(1);
+}
+
+/* Until run.py has let another process change something. */
+static void hold_for(const char *held)
+{
+	char go[PATH_MAX];
+	int fd = open(held, O_WRONLY | O_CREAT, 0600);
+
+	snprintf(go, sizeof(go), "%s.go", held);
+	if (fd >= 0)
+		close(fd);
+	/* Ends at the latest with the limit of the command. */
+	while (access(go, F_OK))
+		usleep(2000);
 }
 
 /* Into the next second, for what a program does depending on the second. */
@@ -430,7 +473,9 @@ static void answer(const struct seccomp_notif *request, struct seccomp_notif_res
 	pid = process(request->pid, state.action, &effective);
 	state.next++;
 	write_line(line, snprintf(line, sizeof(line), "%u\t%d\t%s\t%s\t%s\n", state.next, pid, op, one, two));
-	if (state.next == state.hold)
+	if (state.next == state.hold && held)
+		hold_for(held);
+	else if (state.next == state.hold)
 		hold();
 	if (!state.target || (state.sticky ? state.next < state.target : state.next != state.target))
 		return;
@@ -498,6 +543,8 @@ int main(int argc, char **argv)
 	pid_t child;
 
 	root = getenv("FAULT_ROOT");
+	held = getenv("FAULT_HELD");
+	reads = getenv("FAULT_READS") != NULL;
 	if (argc < 1 || !path || !log || !root)
 		return 129;
 	fd = open(path, O_RDONLY | O_CLOEXEC);
