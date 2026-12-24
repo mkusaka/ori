@@ -449,7 +449,7 @@ fn run_dir_diff(
         if wt_modified.contains(name) {
             warning!("both files modified: '{}' and '{}'.", b(&ours), b(&theirs));
             warning!("working tree file has been left.");
-            warning!("");
+            warning!("{}", "");
             err = true;
         } else if unlink(&ours) != 0 || !copy_file(repo, &ours, &theirs, st.st_mode.into()) {
             warning_errno!("could not copy '{}' to '{}'", b(&theirs), b(&ours));
