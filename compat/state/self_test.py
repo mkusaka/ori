@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Controls of the comparison: every kind of difference must be found, and what
 is normalised must not be. Uses upstream only."""
-import argparse, base64, errno, fnmatch, hashlib, io, json, os, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
+import argparse, base64, errno, fnmatch, hashlib, io, json, os, re, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
 from pathlib import Path
 
-import compare, processes, programs, run, snapshot
+import compare, packs, processes, programs, run, snapshot
 
 WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
 GIT = WORK / "upstream-install/bin/git"
@@ -422,6 +422,123 @@ def observer(directory):
     check("finds other input and other variables", kinds == [[], ["stdin", "stdout"], ["variables"]], str(kinds))
 
 
+def bitmaps(directory):
+    """No bit of a bitmap, a reverse index or a multi-pack-index can change, with a correct trailer, without a difference in
+    the normal form; the order of the objects in packs can."""
+    env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), **QUIET}
+    for who in "AUTHOR", "COMMITTER":
+        env |= {f"GIT_{who}_NAME": "A", f"GIT_{who}_EMAIL": "a@b", f"GIT_{who}_DATE": "1112354055 +0200"}
+
+    def sh(script, cwd):
+        subprocess.run(["sh", "-ec", script], cwd=cwd, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def sealed(data, rawsz):
+        return bytes(data) + snapshot.algorithm(rawsz)(bytes(data)).digest()
+    for name, rawsz in ("sha1", 20), ("sha256", 32):
+        trash = Path(directory, name)
+        trash.mkdir()
+        sh(f"""git init -q --object-format={name}; git config pack.writeBitmapLookupTable true; git config bitmapPseudoMerge.all.pattern refs/
+            git config bitmapPseudoMerge.all.threshold now; git config bitmapPseudoMerge.all.stableThreshold never
+            for i in $(seq 120); do mkdir -p d$((i % 4)); echo $i >d$((i % 4))/f; git add .; git commit -q -m $i; git branch b$i; done
+            git tag -am t t; git repack -q -d; echo x >x; git add x; git commit -q -m x; git repack -q -d
+            git multi-pack-index write --bitmap; cp .git/objects/pack/multi-pack-index .""", trash)
+        s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "store"), int(time.time()) + 3600, GIT)
+        s.take()
+
+        def normal(data):
+            if data[:4] == b"BITM":
+                return packs.parse_bitmap(data, s.owners, s.objects, s.names)
+            if data[:4] == b"RIDX":
+                return packs.parse_reverse(data, s.owners, rawsz)
+            return packs.layer_text(packs.Layer(data, None, None, s.indexes, s.packs), s.names)
+        directory_of_packs = trash / ".git/objects/pack"
+        files = [next(directory_of_packs.glob("*.bitmap")), max(directory_of_packs.glob("pack-*.rev"), key=lambda path: path.stat().st_size), directory_of_packs / "multi-pack-index"]
+        for path in files:
+            data, missed, first = path.read_bytes(), [], normal(path.read_bytes())
+            check(f"reads {path.suffix or path.name}, {name}", not re.search("WRONG|known", first) and (path.suffix != ".bitmap" or "pseudo-merge of" in first), first[:500])
+            # The first four bytes are looked at before.
+            for bit in range(32, 8 * (len(data) - rawsz), 11 if path.suffix == ".bitmap" else 37):
+                changed = bytearray(data[:-rawsz])
+                changed[bit // 8] ^= 1 << bit % 8
+                try:
+                    if normal(sealed(changed, rawsz)) == first:
+                        missed.append(bit)
+                except (packs.Corrupt, ValueError, IndexError, KeyError, struct.error):
+                    pass
+            check(f"finds every bit of {path.suffix or path.name}, {name}", not missed, str(missed[:20]))
+        # One object fewer in the bitmap of one commit, through the whole comparison and with the rules of t5326
+        path, before = files[0], dict(s.state)
+        data = path.read_bytes()
+        r = packs.Bits(data, 12 + rawsz)
+        for _ in range(4):
+            r.ewah(exact=True)
+        changed = bytearray(data[:-rawsz])
+        changed[r.position + 6 + 8 + 8 + 7] ^= 1  # its first literal word
+        path.chmod(0o644)
+        path.write_bytes(sealed(changed, rawsz))
+        path.chmod(0o444)
+        s.take()
+        shown = next(p for p in before if p.endswith(".bitmap"))
+        sides = [argparse.Namespace(result={}, states=[("1", 0, {shown: line}, [], {})]) for line in (before[shown], s.state[shown])]
+        found = list(compare.compare_states(*sides))
+        known = [r for r in compare.read_rules(compare.DIFFERENCES.read_text()) if r[0] == "t5326-*"]
+        text = s.store.get(s.state[shown].split()[1]).decode(errors="replace")
+        check(f"finds one object that is missing in the bitmap of a commit, {name}", [f[0] for f in found] == ["state"] and "WRONG without" in text
+              and not any(compare.by_rules(compare.about(known, f[0], f[2]), *(compare.text(v, s.store).splitlines() for v in f[3:]))[1] for f in found), str(found))
+        # Another order of the same objects is a difference in the layout only.
+        sh("rm .git/objects/pack/multi-pack-index*; touch -t 200001010000 $(ls .git/objects/pack/*.pack | head -1); git multi-pack-index write --bitmap", trash)
+        one = s.take() and s.state[shown]
+        sh("rm .git/objects/pack/multi-pack-index*; touch $(ls .git/objects/pack/*.pack | head -1); touch -t 200001010000 $(ls .git/objects/pack/*.pack | tail -1);"
+           "git multi-pack-index write --bitmap", trash)
+        two = s.take() and s.state[shown]
+        one, two = compare.split(one), compare.split(two)
+        check(f"takes another order in a bitmap as a difference in the layout only, {name}", one[0] == two[0] and one[1] != two[1], f"{one} {two}")
+        # A pack that does not have what its index says
+        path = min(directory_of_packs.glob("*.pack"), key=lambda path: path.stat().st_size)
+        data = bytearray(path.read_bytes()[:-rawsz])
+        data[-1] ^= 1
+        path.chmod(0o644)
+        path.write_bytes(sealed(data, rawsz))
+        s.take()
+        check(f"finds a damaged pack, {name}", b"WRONG" in {s.store.get(line.split()[1]) for p, line in s.state.items() if p.endswith(".pack")})
+
+
+def formats(directory):
+    """No bit of a reftable, a commit-graph with changed paths, or an index with an untracked cache can change without a difference."""
+    env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), **QUIET}
+    for who in "AUTHOR", "COMMITTER":
+        env |= {f"GIT_{who}_NAME": "A", f"GIT_{who}_EMAIL": "a@b", f"GIT_{who}_DATE": "1112354055 +0200"}
+    for name, rawsz in ("sha1", 20), ("sha256", 32):
+        trash = Path(directory, name)
+        trash.mkdir()
+        subprocess.run(["sh", "-ec", f"""git init -q --object-format={name} --ref-format=reftable
+            for i in $(seq 40); do mkdir -p d$((i % 4)); echo $i >d$((i % 4))/f; git add .; git commit -q -m $i; done
+            git rev-list HEAD >l; for i in $(seq 25); do n=0; while read o; do n=$((n + 1)); echo "create refs/heads/x$i-$n $o"; done <l; done >u
+            git update-ref --stdin <u; rm l u; git pack-refs --all; git commit-graph write --reachable --changed-paths
+            git config core.untrackedCache true; echo d >d1/.gitignore; echo z >d1/new
+            git update-index --index-version 4 --force-untracked-cache; git status; sleep 1; git status"""],
+                       cwd=trash, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "store"), int(time.time()) + 3600, GIT)
+        s.take()
+        table = max((trash / ".git/reftable").glob("*.ref"), key=lambda path: path.stat().st_size)
+        for path, read in ((table, lambda data: snapshot.parse_reftable(data, s.now)),
+                           (trash / ".git/objects/info/commit-graph", lambda data: snapshot.parse_graph(data, s.names, s.now)),
+                           (trash / ".git/index", lambda data: snapshot.parse_index(data, [trash], {}))):
+            data = path.read_bytes()
+            first, missed, body = read(data), [], data if path == table else data[:-rawsz]
+            check(f"reads {path.name if path != table else 'reftable'}, {name}", "WRONG" not in first and
+                  ("block o" in first and "block i" in first if path == table else "BDAT" in first or "untracked dir" in first), first[:500])
+            for bit in range(32, 8 * len(body), 8 * len(body) // 1000 | 1):
+                changed = bytearray(body)
+                changed[bit // 8] ^= 1 << bit % 8
+                try:
+                    if read(bytes(changed) if path == table else bytes(changed) + snapshot.algorithm(rawsz)(changed).digest()) == first:
+                        missed.append(bit)
+                except (packs.Corrupt, ValueError, IndexError, KeyError, struct.error, zlib.error):
+                    pass
+            check(f"finds every bit of {path.name if path != table else 'reftable'}, {name}", not missed, str(missed[:20]))
+
+
 def reftables(directory):
     trash = Path(directory) / "r"
     env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), "GIT_CONFIG_NOSYSTEM": "1",
@@ -744,7 +861,7 @@ def rules(_):
     checked = lambda *sizes: [entry(oid, path, "file", size) for (oid, path, _), size in zip(marked, sizes)]
     bug = ["START", "init handshake complete", "IN: clean a 57 [OK] -- OUT: 57 . [OK]", "STOP"]
     delay = "test-tool rot13-filter --log=bug.log clean smudge delay"
-    packed = [f"{H} commit 200 130 12", f"{G} blob   7 16 142", "non delta: 2 objects", "x.pack: ok"]
+    packed = [f"{H} commit 200 130 12", f"{G} blob   7 16 142", "non delta: 2 objects", "x.pack: ok", f"objects/pack/pack-{H}.pack: ok"]
     deepest = "tree /deep/deeper1/deepest "
     parts = ("region_enter", "", 1, "index", '"label":"do_write_index","msg":"/t/sparse-index/.git/index.lock"'), ("region_enter", "", 2, "cache_tree", '"label":"write"'), \
         ("region_leave", '"t_rel":"<time>",', 2, "cache_tree", '"label":"write"'), ("data", '"t_abs":"<time>","t_rel":"<time>",', 2, "index", '"key":"write/version","value":"3"'), \
@@ -774,15 +891,15 @@ def rules(_):
         *((t, *rest) for t in ("t5326-x", "t5327-x") for rest in [
             ("layout", ".git/objects/pack/multi-pack-index-{}.bitmap", ["1"], ["2"], [("t5310-x",), ("where", ".git/objects/pack/pack-{}.bitmap")]),
             ("layout", "partial-clone.git/objects/pack/pack-{}.pack", ["1"], ["2"], [("where", ".git/objects/pack/pack-{}.pack")]),
-            ("state", "partial-clone.git/have", packed, [packed[3], f"{G} blob   7 21 90 1 {H}", packed[0], "non delta: 1 object", "chain length = 1: 1 object"],
-             [([packed[0], *packed[2:]],), ([packed[0], packed[1].replace("blob", "tree"), *packed[2:]],), ([packed[0], packed[1].replace(" 7 ", " 8 "), *packed[2:]],),
-              ([*packed, "error: x"],), ([*packed[:3], "x.pack: bad"],), ("where", "have")]),
+            ("state", "partial-clone.git/have", packed, [packed[3], f"{G} blob   5 21 90 1 {H}", packed[0], f"objects/pack/pack-{G}.pack: ok", "non delta: 1 object", "chain length = 1: 1 object"],
+             [([packed[0], *packed[2:]],), ([packed[0], packed[1].replace("blob", "tree"), *packed[2:]],), ([*packed[:4], f"objects/pack/pack-{G}.pack: bad"],),
+              ([*packed, "error: x"],), ([*packed[:3], "x.pack: bad", packed[4]],), ("where", "have")]),
             ("stdout", "git clone --no-local --bare . clone.git > sh -c git-upload-pack x", ["1"], ["2"], [("where", "git fetch . > sh -c git-upload-pack x")]),
             ("stdin", "git clone --no-local --bare . clone.git > git index-pack --stdin x", ["1"], ["2"], [("where", "git fetch . > git index-pack --stdin x")]),
             ("started", f"git verify-pack -v objects/pack/pack-{H}.pack", ["-"], ["started"], [("where", "git verify-pack -v x")])]),
         ("t5326-x", "state", "actual", ["a", "b"], ["b", "a"], [(["a"],), (["b", "a", "a"],), (["b", "c"],), ("where", "expect")]),
         ("t5326-x", "stdout", "git rev-list --objects --use-bitmap-index second", ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("where", "git rev-list --objects second")]),
-        ("t5326-x", "state", f".git/objects/pack/pack-{H}.bitmap.bak", ["-"], ["x"], [("where", f".git/objects/pack/pack-{H}.bitmap"), ("t5310-x",)]),
+        ("t5326-x", "layout", ".git/objects/pack/pack-{12}.bitmap.bak", ["1"], ["2"], [("where", ".git/objects/pack/pack-{12}.bitmap"), ("t5310-x",)]),
         # Two rules for lines of one file
         ("t0021-x", "state", ".git/index", [*checked(46, 0), written(57)], [*checked(0, 100), written(0)],
          [([*checked(0, 100), written(5)],), ([*checked(5, 100), written(0)],), ([checked(0)[0], written(0)],), ([*checked(0, 100), written(0), "x"],)]),
@@ -967,7 +1084,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, reftables, observer, runs, forks, servers:
+        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, bitmaps, formats, reftables, observer, runs, forks, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)

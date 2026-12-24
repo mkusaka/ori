@@ -548,13 +548,14 @@ def bodies(lines):
 
 
 def listed(lines):
-    """The output of git verify-pack -v without order, deltas, places and packed sizes: objects with type and size."""
+    """The output of git verify-pack -v without what depends on order and deltas: objects with their types. The size is that
+    of the delta, if there is one."""
     out = []
     for line in lines:
-        if m := re.match(r"([0-9a-f]{40,64} (?:commit|tree|blob|tag) +\d+) \d+ \d+(?: \d+ [0-9a-f]{40,64})?$", line):
+        if m := re.match(r"([0-9a-f]{40,64} (?:commit|tree|blob|tag)) +\d+ \d+ \d+(?: \d+ [0-9a-f]{40,64})?$", line):
             out.append(m[1])
         elif not re.fullmatch(r"(non delta|chain length = \d+): \d+ objects?", line):
-            out.append(line)
+            out.append(re.sub(r"(?<=/pack-)[0-9a-f]{40,64}(?=\.pack: )", "<>", line))
     return sorted(out)
 
 
