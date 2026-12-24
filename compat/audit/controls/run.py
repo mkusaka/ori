@@ -58,6 +58,11 @@ def diff(args, scratch):
             where = ", ".join(dict.fromkeys("".join(m) for m in re.findall(r"^  (status|stdout|stderr|file .*|sizes in .*|stdout and stderr in one pipe|a process left behind|status of a command):$|^  (process|trace) [-+] |^  (files that change while the runner reads)", text, re.M)))
             yield found == expected, f"diff: {mistake or 'no mistake'}{' with --processes' if trace and not mistake else ''}", (
                 f"found in {where or 'the known difference'}" if found else text if found is None else GAPS.get(mistake, "nothing found"))
+    # The shell would report the same error with both programs.
+    done = subprocess.run([sys.executable, str(COMPAT / "diff/run.py"), "--upstream", args.upstream, "--ori", program(scratch / "unreadable", git, None),
+                           "--jobs", "1", "--dir", HERE / "cases", "unreadable"], capture_output=True, text=True, env={**os.environ, "ORI_WORK": str(WORK)})
+    yield done.returncode != 0 and "the shell cannot read this case: unreadable: " in done.stderr, "diff: a case that the shell cannot read", (
+        f"exit {done.returncode}: {(done.stderr or done.stdout).strip().splitlines()[-1]}")
 
 
 def report(args, scratch):

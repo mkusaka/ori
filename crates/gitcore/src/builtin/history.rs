@@ -89,7 +89,7 @@ fn fill_commit_message(
     let Some(stream) = fopen_write(&path, libc::O_TRUNC) else {
         return error_errno!("could not open '{}'", b(&path));
     };
-    let stream = stream.shared();
+    let stream = Rc::new(RefCell::new(stream));
     s.fp = DiffFile::Stream(stream.clone());
 
     out.extend_from_slice(default_message);

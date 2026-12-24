@@ -66,9 +66,17 @@ printf 0000 | ~/writes git receive-pack .
 ~/writes git receive-pack nosuch
 ~/writes git receive-pack --nosuch
 # files that all of them read
-mkdir sub; echo '[attr]x y' >sub/.gitattributes; git add .; git commit -q -m attr; ~/writes git archive main; ~/writes git archive --worktree-attributes main
+mkdir sub; echo '[attr]x y' >sub/.gitattributes; touch -t 200504071513 sub/.gitattributes; git add .; git commit -q -m attr; ~/writes git archive main; ~/writes git archive --worktree-attributes main
 perl -0777 -pi -e '$h = int(length(`git rev-parse HEAD`) / 2); substr($_, -$h) = "ABCD\0\0\0\0" . "\0" x $h' .git/index; ~/writes git gc; ~/writes git archive main; ~/writes git update-index --refresh
 printf '0016argument --nosuch\n0000' | ~/writes git upload-archive--writer .
 # its standard error has a buffer for a line, unlike that of the program that the server runs
 ~/writes git archive --nosuch
 printf '0010argument -v\n0012argument main\n0000' | ~/writes git upload-archive--writer .
+# reports go past that buffer, after what it has
+rm -f .git/objects/$(git rev-parse HEAD:f | sed 's,..,&/,'); ~/writes git archive -v main
+git config filter.x.smudge false; echo 'f filter=x' >.git/info/attributes; ~/writes git archive -v main
+git config filter.x.smudge false; git config filter.x.required true; echo 'f filter=x' >.git/info/attributes; ~/writes git archive -v main
+git config filter.x.smudge 'echo smudge >&2; cat'; echo '* filter=x' >.git/info/attributes; ~/writes git archive -v main
+git config tar.x.command 'cat; echo x >&2; exit 3'; ~/writes git archive -v --format=x main
+b=$(git rev-parse HEAD:f); for n in 1000 1022 1023 1024 1025 4094 4095 4096 5000; do printf "100644 blob $b\t$(printf "%0${n}d" 0)\n"; done | git mktree >../long; ~/writes git archive -v --mtime=@1234567890 $(cat ../long)
+b=$(git rev-parse HEAD:f); { printf "100644 blob $b\t$(printf %05000d 0)\n"; printf "100644 blob $(echo $b | tr 0-9 1-90)\tz\n"; } | git mktree --missing >../long; ~/writes git archive -v --mtime=@1234567890 $(cat ../long)

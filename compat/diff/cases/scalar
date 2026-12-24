@@ -100,8 +100,8 @@ scalar delete one; r=$?; sh ./end; exit $r
 scalar register one; echo "=$?"; scalar delete one; echo "=$?"; scalar list; echo "=$?"; ls; r=$?; sh ./end; exit $r
 scalar register one; echo "=$?"; scalar delete one/src; echo "=$?"; ls one; r=$?; sh ./end; exit $r
 scalar delete flat; echo "=$?"; ls; r=$?; sh ./end; exit $r
-cd one && scalar delete .; r=$?; sh ./end; exit $r
-cd one/src && scalar delete ..; cd ../..; r=$?; sh ./end; exit $r
+(cd one && scalar delete .); r=$?; sh ./end; exit $r
+(cd one/src && scalar delete ..); r=$?; sh ./end; exit $r
 cd two && scalar delete ../one; echo "=$?"; cd ..; ls; r=$?; sh ./end; exit $r
 scalar reconfigure; r=$?; sh ./end; exit $r
 scalar reconfigure one; r=$?; sh ./end; exit $r

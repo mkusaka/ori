@@ -1438,7 +1438,7 @@ impl RefStore {
         }
         .map_err(|_| RefTransactionError::Generic)
         .and_then(|()| transaction.prepare(&mut err));
-        let exists = create_only && prepared == Err(RefTransactionError::CreateExists);
+        let exists = create_only && prepared.is_err_and(|e| e.same_code(RefTransactionError::CreateExists));
         if prepared.is_err() && !exists {
             return error!("{}", b(&err));
         }

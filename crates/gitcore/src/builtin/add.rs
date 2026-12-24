@@ -28,6 +28,7 @@ use crate::submodule::{die_in_unpopulated_submodule, die_path_inside_submodule};
 use crate::usage::{b, errno};
 use crate::wrapper::{lstat, s_isreg, stat, unlink, xfopen_write};
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 const USAGE: &[&str] = &["git add [<options>] [--] <pathspec>..."];
 
@@ -214,7 +215,7 @@ fn edit_patch(repo: &'static Repository, args: Vec<Vec<u8>>, prefix: Option<&'st
     rev.diffopt.output_format = DIFF_FORMAT_PATCH;
     rev.diffopt.use_color = GitColorbool::Never;
     rev.diffopt.flags.ignore_dirty_submodules = true;
-    rev.diffopt.file = DiffFile::Stream(xfopen_write(&file, false).shared());
+    rev.diffopt.file = DiffFile::Stream(Rc::new(RefCell::new(xfopen_write(&file, false))));
     rev.diffopt.close_file = true;
     run_diff_files(&mut rev, 0);
 

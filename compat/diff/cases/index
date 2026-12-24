@@ -200,9 +200,9 @@ printf '"bad\n' | git update-index --stdin; sh ../dump
 printf 'modified\0c d\0' | git update-index -z --verbose --stdin; sh ../dump
 printf 'one\n../a\n' | (cd dir && git update-index --chmod=+x --verbose --stdin); sh ../dump
 printf '../../x\n' | (cd dir && git update-index --stdin); sh ../dump
-cd dir && git update-index --add untracked ../untracked; sh ../dump
-cd dir && git update-index ../../x; sh ../dump
-cd .git && git update-index --refresh; sh ../dump
+cd dir && git update-index --add untracked ../untracked; cd ..; sh ../dump
+cd dir && git update-index ../../x; cd ..; sh ../dump
+cd .git && git update-index --refresh; cd ..; sh ../dump
 git update-index --show-index-version; sh ../dump
 git update-index --index-version 4; sh ../dump
 git update-index --index-version 4 --verbose && git update-index --index-version 2 --verbose && git update-index --show-index-version; sh ../dump

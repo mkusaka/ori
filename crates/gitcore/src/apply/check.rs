@@ -387,9 +387,14 @@ impl ApplyState {
         }
 
         // Preimage the patch was prepared for
-        let odb = the_repository().objects();
+        // As upstream this goes on if a blob cannot be written, which was
+        // reported; the merge then dies because it cannot read it.
+        let write_blob = |buf: &[u8]| {
+            let oid = the_repository().objects().write_object(buf, ObjectType::Blob);
+            oid.unwrap_or_else(|| hash_object_file(the_repository().hash_algo(), buf, ObjectType::Blob))
+        };
         let (pre_oid, buf) = if patch.is_new != 0 {
-            (odb.write_object(b"", ObjectType::Blob)?, Vec::new())
+            (write_blob(b""), Vec::new())
         } else {
             let pre = repo_get_oid(the_repository(), &patch.old_oid_prefix)
                 .and_then(|oid| Some((oid, read_blob_object(&oid, patch.old_mode)?)));
@@ -410,7 +415,7 @@ impl ApplyState {
             return None;
         }
         // post_oid is theirs
-        let post_oid = odb.write_object(&tmp_image.buf, ObjectType::Blob)?;
+        let post_oid = write_blob(&tmp_image.buf);
 
         // our_oid is ours
         let ours = if patch.is_new != 0 { self.load_current(patch) } else { self.load_preimage(done, patch, st, ce) };
@@ -419,7 +424,7 @@ impl ApplyState {
             error!("cannot read the current contents of '{}'", b(or_null(name)));
             return None;
         };
-        let our_oid = odb.write_object(&ours.buf, ObjectType::Blob)?;
+        let our_oid = write_blob(&ours.buf);
 
         // in-core three-way merge between post and our using pre as base
         let new_name = patch.new_name.clone()?;

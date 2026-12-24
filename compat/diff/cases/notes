@@ -13,8 +13,7 @@ git notes add -F ../lines c1; git notes add -F ../nonl c2; git notes add -F ../n
 git notes add --no-stripspace -F ../lines c1; git notes add --stripspace -C "$(cat ../nul)" c2; git notes add -C c5:f5 -F ../lines -m x c3
 git notes add -C "$(cat ../nul)" c1; git notes add -C c5 c2; echo "=$?"; git notes add -C nothere c2; echo "=$?"; git notes add -C 1234567890123456789012345678901234567890 c2
 git notes add -F ../lines -m x -C c5:f1 c1; git notes add --separator=--- -m a -m b c2; git notes add --separator -m a -m b c3
-git notes add --no-separator -m a -m b c1; git notes add --separator='x
-' -m a -m b c2; git notes add --separator= -m a -m b c3
+x=$(printf 'x\n.'); git notes add --no-separator -m a -m b c1; git notes add --separator="${x%.}" -m a -m b c2; git notes add --separator= -m a -m b c3
 git notes add --no-message; echo "=$?"; git notes add --no-file; echo "=$?"; git notes add -m; echo "=$?"; git notes add --allow-empty --no-edit -m x c1
 # append
 git notes append -m more c5; git notes append -m new c1; git notes append -m '' c2; echo "=$?"; git notes append -m '' c5; git notes append --allow-empty -m '' c3

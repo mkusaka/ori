@@ -343,11 +343,9 @@ impl Credential {
 
     fn write_item(&self, fp: &mut Stream, key: &str, value: &[u8]) {
         if value.contains(&b'\n') {
-            fp.flush_before_exit();
             die!("credential value for {} contains newline", key);
         }
         if self.protect_protocol && value.contains(&b'\r') {
-            fp.flush_before_exit();
             die!(
                 "credential value for {} contains carriage return\nIf this is intended, set `credential.protectProtocol=false`",
                 key

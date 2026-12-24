@@ -50,6 +50,7 @@ use crate::version::GIT_VERSION;
 use crate::wrapper::{fopen_write, mkdir};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::rc::Rc;
 
 const MAIL_DEFAULT_WRAP: i32 = 72;
 const COVER_FROM_AUTO_MAX_SUBJECT_LEN: usize = 100;
@@ -316,7 +317,7 @@ impl Output {
             error_errno!("cannot open patch file {}", b(&filename));
             return false;
         };
-        rev.diffopt.file = DiffFile::Stream(file.shared());
+        rev.diffopt.file = DiffFile::Stream(Rc::new(RefCell::new(file)));
         true
     }
 

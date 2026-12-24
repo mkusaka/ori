@@ -1098,7 +1098,7 @@ impl State {
         let (mut sb, hook_args, clean_message_contents) = self.initial_message(r, s);
 
         let Some(stream) = fopen_for_writing(&editmsg) else { die_errno!("could not open '{}'", b(&editmsg)) };
-        let stream = stream.shared();
+        let stream = Rc::new(RefCell::new(stream));
         let fp = DiffFile::Stream(stream.clone());
         s.fp = fp.clone();
 

@@ -2,7 +2,8 @@
  "printf \"git bisect start '--no-checkout'\\ngit bisect bad tree\\n\" >../log; git bisect replay ../log; echo $?": {
   "differs": [
    "stdout",
-   "stderr"
+   "stderr",
+   "status of a command"
   ],
   "upstream status": 0,
   "status": 0,

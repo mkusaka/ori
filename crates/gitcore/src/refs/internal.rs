@@ -48,8 +48,8 @@ pub enum RefTransactionError {
     ExpectedSymref,
     /// Cannot be created due to a case-insensitive file system.
     CaseConflict,
-    /// An error of the reftables. Upstream returns the number as it is and may
-    /// take it for one of the others, which would hide it in a batch of updates.
+    /// An error of the reftables that belongs to no single update. Upstream returns
+    /// the number as it is, although some of them are also those of the others.
     Reftable(crate::reftable::Error),
 }
 
@@ -67,6 +67,13 @@ impl RefTransactionError {
             RefTransactionError::CaseConflict => -8,
             RefTransactionError::Reftable(e) => e.code(),
         }
+    }
+
+    /// Whether upstream, which compares numbers, takes this for `other`. An I/O
+    /// error of the reftables is also a name conflict, and a corrupt file a
+    /// reference that exists.
+    pub const fn same_code(self, other: RefTransactionError) -> bool {
+        self.code() == other.code()
     }
 
     /// Whether it is not related to the input of the user.

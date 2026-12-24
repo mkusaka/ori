@@ -44,5 +44,5 @@ warn=$(printf 'tree %s\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nm\0
 echo $bad | git pack-objects -q --stdout >../bad.pack
 echo $warn | git pack-objects -q --stdout >../warn.pack
 echo $bad >../bad; echo $warn >../warn
-git init -q --bare ../bare.git; git -C ../bare.git config maintenance.auto false
+git init -q --bare ../bare.git; git -C ../bare.git config maintenance.auto false; git -C ../bare.git config pack.threads 1
 head -c 300 ../all.pack >../short.pack

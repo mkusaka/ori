@@ -636,7 +636,7 @@ fn prepare_ref_renames<'a>(old_name: &'a [u8], new_name: &'a [u8], show_progress
     }
     if let Err(result) = rename.transaction.prepare(&mut rename.err) {
         error!("renaming remote references failed: {}", b(&rename.err));
-        if result == RefTransactionError::NameConflict {
+        if result.same_code(RefTransactionError::NameConflict) {
             // Upstream does not translate this one, although it is marked by N_().
             advise!(
                 raw "The remote you are trying to rename has conflicting references in the\n\

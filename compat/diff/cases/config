@@ -68,7 +68,7 @@ git config get --regexp '('
 git config get --default=5k --type=int no.such
 git config get --default=x --type=int no.such
 git config get --default=x --all no.such
-git config get --default=:(optional)/none --type=path no.such
+git config get --default=':(optional)/none' --type=path no.such
 git config get no.such
 git config get nodot
 git config get 'a.b c'

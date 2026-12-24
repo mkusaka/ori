@@ -36,6 +36,11 @@ exec 3>&1
 	echo "-> $?"
 	find . -name '*tmp_*' -type f | sort
 	find . -name '*tmp_*' -type f -exec rm -f {} +
-} | sed 's/\(tmp_[a-z]*_\)[A-Za-z0-9]\{6\}/\1X/' >&2
+} | sed 's/\(tmp_[a-z]*_\)[A-Za-z0-9]\{6\}/\1X/; s/\(ref_migration\.\)[A-Za-z0-9]*/\1X/' >&2
+X
+# The other format of references or objects
+cat >../home/other <<'X'
+#!/bin/sh
+case $(git rev-parse --show-$1-format) in files) echo reftable;; reftable) echo files;; sha1) echo sha256;; sha256) echo sha1;; esac
 X
 chmod +x ../home/*

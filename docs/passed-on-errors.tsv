@@ -1,0 +1,704 @@
+# Where an error of a lower layer is passed on, and what the caller can tell about it: compared by reading, in v2.98.0 of C and in ori.
+# Why: C often passes on the raw number of a lower layer, or replaces it by a constant, and a caller further up compares numbers, tests errno or gives the number to exit().
+# An error type in Rust that carries something else than C does then shows in a message, a status or a branch. docs/exit-statuses.tsv compares the statuses of whole commands.
+# Four parts follow. The names, the numbers of places with "?" and the counterparts in C were collected by a script from names, the results are from reading. "-": no case reaches the place by a damaged file.
+# Cases are files in compat/diff/cases, with the heading of the group of lines in it. They reach the module; not every function has a line of its own.
+# Not compared line by line: the messages about formats in ref_filter.rs (ParseResult), which only depend on arguments. Windows is not ported.
+#
+# 1. Functions that return a Result (tests, Display and search functions with a comparison left out)
+# Rust (below crates/gitcore/src)	C	what the caller gets	places with "?"	result	cases
+alias.rs split_cmdline	alias.c split_cmdline	the message	1	same	config
+apply/check.rs check_patch	apply.c check_patch	the number of C	0	same	apply_3way, damaged_errors: Objects that cannot be written
+apply/check.rs check_patch_list	apply.c check_patch_list	the number of C	0	same	apply_3way, damaged_errors: Objects that cannot be written
+apply/check.rs load_patch_target	apply.c load_patch_target	only that it failed	0	same	apply_3way, damaged_errors: Objects that cannot be written
+apply/header.rs parse_git_diff_header	apply.c parse_git_diff_header	the number of C	1	same	apply
+apply/parse.rs find_header	apply.c find_header	the number of C	1	same	apply
+apply/parse.rs parse_binary	apply.c parse_binary	the number of C	2	same	apply
+apply/parse.rs parse_binary_hunk	apply.c parse_binary_hunk	the number of C	0	same	apply
+apply/parse.rs parse_chunk	apply.c parse_chunk	the number of C	3	same	apply
+apply/write.rs try_create_file	apply.c try_create_file	the kind (CreateError)	1	same	damaged_errors: Worktrees and files
+archive/archive_zip.rs write_stream	archive.c (another name or part of its caller)	the number of C	0	same	archive
+builtin/am.rs hg_date	builtin/am.c (another name or part of its caller)	the message	0	same	am, damaged_errors: State of interrupted commands
+builtin/am.rs write_index_as_tree	cache-tree.c write_index_as_tree	the kind (WriteTreeError)	0	same	am, damaged_errors: State of interrupted commands
+builtin/fast_import.rs parse_data	builtin/fast-import.c parse_data	the length that is missing	0	same	fast_import
+builtin/history.rs find_head_tree_change	builtin/history.c find_head_tree_change	the number of C	0	same	history
+builtin/pull.rs parse_config_rebase	builtin/pull.c parse_config_rebase	that the message was printed	0	same	pull
+builtin/receive_pack.rs push_to_deploy	builtin/receive-pack.c push_to_deploy	the message	3	same	receive_pack
+builtin/receive_pack.rs unpack_with_sideband	builtin/receive-pack.c unpack_with_sideband	the message	0	same	receive_pack
+builtin/receive_pack.rs update	builtin/receive-pack.c update	the message	1	same	receive_pack
+builtin/receive_pack.rs update_worktree	builtin/receive-pack.c update_worktree	the message	0	same	receive_pack
+builtin/remote.rs parse_mirror_opt	builtin/remote.c parse_mirror_opt	the number of C	0	same	remote
+builtin/repack.rs find_objects_to_drop	builtin/repack.c (another name or part of its caller)	the number of C	0	same	repack
+builtin/stash.rs do_create_stash	builtin/stash.c do_create_stash	the kind (NotCreated)	8	same	stash, damaged_errors: Objects that cannot be written
+builtin/stash.rs stash_patch	builtin/stash.c stash_patch	the kind (NotCreated)	0	same	stash, damaged_errors: Objects that cannot be written
+builtin/stash.rs stash_patch_1	builtin/stash.c stash_patch	the kind (NotCreated)	2	same	stash, damaged_errors: Objects that cannot be written
+builtin/stash.rs stash_staged	builtin/stash.c stash_staged	the kind (NotCreated)	1	same	stash, damaged_errors: Objects that cannot be written
+builtin/submodule.rs rev_parse	(another name or part of its caller)	the number of C	0	same	submodule
+builtin/submodule_helper.rs get_default_remote_submodule	builtin/submodule--helper.c get_default_remote_submodule	the number of C	1	same	submodule
+builtin/submodule_helper/update.rs determine_submodule_update_strategy	builtin/submodule--helper.c determine_submodule_update_strategy	the number of C	0	same	submodule
+builtin/submodule_helper/update.rs ensure_core_worktree	builtin/submodule--helper.c ensure_core_worktree	the number of C	0	same	submodule
+builtin/submodule_helper/update.rs remote_submodule_branch	builtin/submodule--helper.c remote_submodule_branch	the number of C	0	same	submodule
+builtin/submodule_helper/update.rs update	(another name or part of its caller)	the number of C	5	same	submodule
+builtin/submodule_helper/update.rs update_submodule	builtin/submodule--helper.c update_submodule	the number of C	1	same	submodule
+builtin/tag.rs build_tag_object	builtin/tag.c build_tag_object	the number of C	1	same	tag, damaged_errors: Objects that cannot be written
+builtin/tag.rs do_sign	builtin/tag.c do_sign	only that it failed	3	same	tag, damaged_errors: Objects that cannot be written
+builtin/update_index.rs check_mtime_dir	builtin/update-index.c (another name or part of its caller)	the message	0	same	index
+cache_tree.rs subtree_pos	cache-tree.c cache_tree_subtree_pos	a position, no error	0	same	damaged_errors: Objects that cannot be written
+cache_tree.rs write_as_tree	cache-tree.c (another name or part of its caller)	the kind (WriteTreeError)	0	same	damaged_errors: Objects that cannot be written
+cache_tree.rs write_as_tree_internal	cache-tree.c (another name or part of its caller)	the kind (WriteTreeError)	0	same	damaged_errors: Objects that cannot be written
+combine_diff.rs read_working_tree_file	combine-diff.c (another name or part of its caller)	only that it failed	0	same	damaged_errors: Worktrees and files
+commit.rs pos	commit.c commit_graft_pos	a position, no error	0	same	-
+config.rs config_get_string_multi	config.c repo_config_get_string_multi	the number of C	0	same	config, damaged_errors: Worktrees and files
+config.rs do_parse_config_key	config.c do_parse_config_key	the number of C	0	same	config, damaged_errors: Worktrees and files
+config.rs get_string	config.c git_configset_get_string, repo_config_get_string	the number of C	0	same	config, damaged_errors: Worktrees and files
+config.rs get_string_multi	config.c git_configset_get_string_multi, repo_config_get_string_multi	the number of C	0	same	config, damaged_errors: Worktrees and files
+config.rs git_config_parse_key	config.c git_config_parse_key	the number of C	0	same	config, damaged_errors: Worktrees and files
+copy.rs copy_fd	copy.c copy_fd	the kind (CopyError)	0	same	damaged: Directories that cannot be written
+credential.rs from_url_1	credential.c credential_from_url_1	what was read so far	0	same	credential_helpers
+credential.rs from_url_gently	credential.c credential_from_url_gently	what was read so far	0	same	credential_helpers
+csum_file.rs try_flush	csum-file.c (another name or part of its caller)	the kind (WriteError)	0	same	limits; damaged: Directories that cannot be written
+csum_file.rs try_write	csum-file.c (another name or part of its caller)	the kind (WriteError)	2	same	limits; damaged: Directories that cannot be written
+csum_file.rs write_out	csum-file.c (another name or part of its caller)	the kind (WriteError)	0	same	limits; damaged: Directories that cannot be written
+daemon.rs get	daemon.c (another name or part of its caller)	the message	0	same	not by a file: arguments
+diff/config.rs parse_ws_error_highlight	diff.c parse_ws_error_highlight	a position, no error	0	same	-
+diff_lib.rs check_removed	diff-lib.c check_removed	the number of C	0	same	damaged_errors: Worktrees and files
+dir_iterator.rs next_directory_entry	dir-iterator.c next_directory_entry	only that it failed	0	same	clone
+entry.rs streaming_write_entry	entry.c streaming_write_entry	only that it failed	0	same	checkout, damaged_errors: Worktrees and files
+fsck.rs fsck_commit	fsck.c fsck_commit	the number of C	7	same	fsck, damaged
+fsck.rs fsck_tag	fsck.c fsck_tag	the number of C	5	same	fsck, damaged
+fsck.rs object_name_line	fsck.c (another name or part of its caller)	the number of C	0	known difference (known-differences.md)	fsck, damaged
+gpg_interface.rs write_signature	gpg-interface.c (another name or part of its caller)	the number of C	0	same	tag
+grep.rs patmatch	grep.c patmatch	the number of C	0	same	grep
+grep/pcre2.rs new	grep.c (another name or part of its caller)	the message	1	same	grep
+hash_lookup.rs bsearch_hash	hash-lookup.c bsearch_hash	a position, no error	0	same	-
+line_log.rs search_line_log_data	line-log.c search_line_log_data	a position, no error	0	same	not by a file: arguments
+list_objects_filter_options.rs gently_parse	list-objects-filter-options.c (another name or part of its caller)	the message	1	same	clone, rev_list
+list_objects_filter_options.rs has_reserved_character	list-objects-filter-options.c has_reserved_character	the message	0	same	clone, rev_list
+list_objects_filter_options.rs parse	compat/regex/regcomp.c parse	the message	0	same	clone, rev_list
+list_objects_filter_options.rs parse_choice	builtin/clean.c parse_choice	the message	0	same	clone, rev_list
+list_objects_filter_options.rs parse_combine_filter	list-objects-filter-options.c parse_combine_filter	the message	1	same	clone, rev_list
+list_objects_filter_options.rs parse_combine_subfilter	list-objects-filter-options.c parse_combine_subfilter	the message	2	same	clone, rev_list
+mailinfo.rs decode_header_1	mailinfo.c decode_header	only that it failed	2	same	am
+midx.rs bsearch_one	midx.c (another name or part of its caller)	a position, no error	0	same	damaged: The multi-pack-index
+object_file.rs read_loose_object	object-file.c read_loose_object	only that it failed	0	same	damaged: Loose objects, Directories that cannot be written
+object_file.rs read_pack_header	object-file.c read_pack_header	the kind (PackHeaderError)	0	same	damaged: Loose objects, Directories that cannot be written
+object_file.rs unpack_loose_header	object-file.c unpack_loose_header	the kind (LooseHeaderError)	1	same	damaged: Loose objects, Directories that cannot be written
+object_file.rs write_pack	object-file.c odb_transaction_files_write_pack	the message	0	same	damaged: Loose objects, Directories that cannot be written
+object_name.rs finish	builtin/merge.c finish	the kind (GetOidError)	1	same	damaged: Loose objects
+object_name.rs get_nth_ancestor	object-name.c get_nth_ancestor	the kind (GetOidError)	3	same	damaged: Loose objects
+object_name.rs get_oid_1	object-name.c get_oid_1	the kind (GetOidError)	1	same	damaged: Loose objects
+object_name.rs get_oid_with_context	object-name.c get_oid_with_context	the kind (GetOidError)	0	same	damaged: Loose objects
+object_name.rs get_oid_with_context_1	object-name.c get_oid_with_context_1	the kind (GetOidError)	1	same	damaged: Loose objects
+object_name.rs get_parent	object-name.c get_parent	the kind (GetOidError)	2	same	damaged: Loose objects
+object_name.rs get_short_oid	object-name.c get_short_oid	the kind (GetOidError)	1	same	damaged: Loose objects
+object_name.rs repo_get_oid_with_flags	object-name.c repo_get_oid_with_flags	the kind (GetOidError)	0	same	damaged: Loose objects
+odb.rs compute_alternate_path	odb.c compute_alternate_path	the message	0	same	damaged: Loose objects, The pack, Alternates
+odb.rs do_read_object_info	odb.c (another name or part of its caller)	the kind (ReadError)	0	same	damaged: Loose objects, The pack, Alternates
+odb.rs read_object_info	odb.c odb_read_object_info	the kind (ReadError)	0	same	damaged: Loose objects, The pack, Alternates
+odb.rs read_object_info_convert	odb.c (another name or part of its caller)	the kind (ReadError)	2	same	damaged: Loose objects, The pack, Alternates
+odb/source.rs read_object_info	odb.c odb_read_object_info	the kind (ReadError)	0	same	damaged: Loose objects, The pack, Alternates
+odb/source_files.rs read_object_info	odb/source-files.c odb_source_files_read_object_info	the kind (ReadError)	0	same	damaged: Loose objects, The pack, Alternates
+odb/source_inmemory.rs read_object_info	odb/source-inmemory.c odb_source_inmemory_read_object_info	the kind (ReadError)	1	same	damaged: Loose objects, The pack, Alternates
+odb/source_loose.rs do_read_object_info	odb/source-loose.c (another name or part of its caller)	the kind (ReadError)	2	same	damaged: Loose objects, The pack, Alternates
+odb/source_loose.rs end	odb/source-loose.c (another name or part of its caller)	the number of C	0	same	damaged: Loose objects, The pack, Alternates
+odb/source_loose.rs read_object_info	odb/source-loose.c odb_source_loose_read_object_info	the kind (ReadError)	0	same	damaged: Loose objects, The pack, Alternates
+odb/source_loose.rs read_object_info_from_path	odb/source-loose.c read_object_info_from_path	the kind (ReadError)	0	same	damaged: Loose objects, The pack, Alternates
+odb/source_packed.rs read_object_info	odb/source-packed.c odb_source_packed_read_object_info	the kind (ReadError)	0	same	damaged: Loose objects, The pack, Alternates
+odb/transaction.rs write_pack	odb/transaction.c odb_transaction_write_pack	the message	0	same	damaged: Loose objects, The pack, Alternates
+pack_objects.rs locate_object_entry_hash	pack-objects.c locate_object_entry_hash	a position, no error	0	same	damaged: The index of a pack, The pack, Reverse indexes
+pack_revindex.rs load_pack_revindex_from_disk	pack-revindex.c load_pack_revindex_from_disk	the number of C	1	same	damaged: The index of a pack, The pack, Reverse indexes
+pack_revindex.rs load_revindex_from_disk	pack-revindex.c load_revindex_from_disk	the number of C	0	same	damaged: The index of a pack, The pack, Reverse indexes
+packfile.rs bsearch	packfile.c (another name or part of its caller)	a position, no error	0	same	damaged: The index of a pack, The pack, Reverse indexes
+parse_options.rs get_arg	parse-options.c get_arg	the kind (ParseOptResult)	0	same	not by a file: arguments
+parse_options_cb.rs commit_name	parse-options-cb.c (another name or part of its caller)	the number of C	1	same	not by a file: arguments
+path.rs safe_create_leading_directories	path.c safe_create_leading_directories	the kind (ScldError)	0	same	file_places
+pkt_line.rs do_packet_write	pkt-line.c do_packet_write	the message	0	same	servers, transfer
+pkt_line.rs write_packetized_from_fd_no_flush	pkt-line.c write_packetized_from_fd_no_flush	the kind (CopyError)	0	same	servers, transfer
+pretty.rs parse_options	parse-options.c parse_options	only that it failed	1	same	-
+read_cache.rs add_index_entry_with_check	read-cache.c add_index_entry_with_check	only that it failed	0	same	index, damaged_errors: Worktrees and files
+read_cache.rs name_pos	read-cache.c index_name_pos	a position, no error	0	same	index, damaged_errors: Worktrees and files
+read_cache.rs name_pos_sparse	read-cache.c index_name_pos_sparse	a position, no error	0	same	index, damaged_errors: Worktrees and files
+read_cache.rs name_stage_pos	read-cache.c index_name_stage_pos	a position, no error	0	same	index, damaged_errors: Worktrees and files
+read_cache.rs refresh_cache_ent	read-cache.c refresh_cache_ent	the number of C	0	same	index, damaged_errors: Worktrees and files
+read_cache/disk.rs create_from_disk	read-cache.c create_from_disk	that the message was printed	4	same	index, damaged_errors: Worktrees and files
+read_cache/disk.rs load_cache_entries_threaded	read-cache.c load_cache_entries_threaded	that the message was printed	2	same	index, damaged_errors: Worktrees and files
+read_cache/disk.rs load_cache_entry_block	read-cache.c load_cache_entry_block	that the message was printed	1	same	index, damaged_errors: Worktrees and files
+ref_filter.rs bad_arg	ref-filter.c err_bad_arg	the message (always of input of the user)	0	same	for_each_ref, message_texts
+ref_filter.rs commit	ref-filter.c (another name or part of its caller)	the message (always of input of the user)	1	same	for_each_ref, message_texts
+ref_filter.rs format	ref-filter.c verify_ref_format, can_do_iterative_format	the message	2	same	for_each_ref, message_texts
+ref_filter.rs get_object	ref-filter.c get_object	the message (always of input of the user)	1	same	for_each_ref, message_texts
+ref_filter.rs get_or_parse_object	ref-filter.c get_or_parse_object	the message (always of input of the user)	0	same	for_each_ref, message_texts
+ref_filter.rs grab_commit_values	ref-filter.c grab_commit_values	the message (always of input of the user)	1	same	for_each_ref, message_texts
+ref_filter.rs grab_signature	ref-filter.c grab_signature	the message (always of input of the user)	1	same	for_each_ref, message_texts
+ref_filter.rs grab_tag_values	ref-filter.c grab_tag_values	the message (always of input of the user)	1	same	for_each_ref, message_texts
+ref_filter.rs grab_values	ref-filter.c grab_values	the message (always of input of the user)	4	same	for_each_ref, message_texts
+ref_filter.rs handle	daemon.c handle	the message (always of input of the user)	0	same	for_each_ref, message_texts
+ref_filter.rs no_arg	ref-filter.c err_no_arg	the message (always of input of the user)	0	same	for_each_ref, message_texts
+ref_filter.rs parse_align_atom	ref-filter.c (another name or part of its caller)	the message (always of input of the user)	2	same	for_each_ref, message_texts
+ref_filter.rs parse_atom_arg	ref-filter.c (another name or part of its caller)	the message (always of input of the user)	2	same	for_each_ref, message_texts
+ref_filter.rs parse_contents_atom	ref-filter.c (another name or part of its caller)	the message (always of input of the user)	3	same	for_each_ref, message_texts
+ref_filter.rs parse_describe_atom	ref-filter.c (another name or part of its caller)	the message (always of input of the user)	1	same	for_each_ref, message_texts
+ref_filter.rs parse_describe_option	ref-filter.c (another name or part of its caller)	the message (always of input of the user)	0	same	for_each_ref, message_texts
+ref_filter.rs parse_oid_atom	ref-filter.c (another name or part of its caller)	the message (always of input of the user)	0	same	for_each_ref, message_texts
+ref_filter.rs parse_person_email_atom	ref-filter.c (another name or part of its caller)	the message (always of input of the user)	1	same	for_each_ref, message_texts
+ref_filter.rs parse_ref_filter_atom	ref-filter.c parse_ref_filter_atom	the message (always of input of the user)	1	same	for_each_ref, message_texts
+ref_filter.rs parse_refname_atom	ref-filter.c (another name or part of its caller)	the message (always of input of the user)	0	same	for_each_ref, message_texts
+ref_filter.rs parse_remote_ref_atom	ref-filter.c (another name or part of its caller)	the message (always of input of the user)	1	same	for_each_ref, message_texts
+ref_filter.rs parse_trailers_atom	ref-filter.c (another name or part of its caller)	the message (always of input of the user)	1	same	for_each_ref, message_texts
+ref_filter.rs populate_value	ref-filter.c populate_value	the message (always of input of the user)	2	same	for_each_ref, message_texts
+ref_filter.rs values	ref-filter.c (another name or part of its caller)	the message (always of input of the user)	1	same	for_each_ref, message_texts
+refs.rs abort	refs.c ref_transaction_abort	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs check_old_target	refs.c ref_update_check_old_target	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs commit	refs.c ref_transaction_commit	the ref_transaction_error, or the code of the reftables in it	2	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs create	refs.c ref_transaction_create	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs delete	refs.c ref_transaction_delete	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs do_abort	refs.c (another name or part of its caller)	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs optimize_required	refs.c refs_optimize_required	the number of C	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs prepare	refs.c ref_transaction_prepare	the ref_transaction_error, or the code of the reftables in it	2	same; the callers compare numbers, see "comparison" below	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs read_raw_ref	refs.c refs_read_raw_ref	the number of C	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs read_special_head	refs.c refs_read_special_head	the number of C	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs reject_duplicates	refs.c ref_update_reject_duplicates	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs resolve_ref_unsafe	refs.c refs_resolve_ref_unsafe	a position, no error	0	same; for an error of the reftables C leaves failure_errno unset, which refs_resolve_ref_unsafe() then reads only without RESOLVE_REF_READING	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs update	refs.c (another name or part of its caller)	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs update_reflog	refs.c ref_transaction_update_reflog	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs verify	refs.c ref_transaction_verify	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs verify_refname_available	refs.c refs_verify_refname_available	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.rs verify_refnames_available	refs.c refs_verify_refnames_available	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/debug.rs optimize_required	refs/debug.c debug_optimize_required	the number of C	0	same	-
+refs/debug.rs read_raw_ref	refs/debug.c debug_read_raw_ref	the number of C	0	same	-
+refs/debug.rs transaction_abort	refs/debug.c debug_transaction_abort	the ref_transaction_error, or the code of the reftables in it	0	same	-
+refs/debug.rs transaction_finish	refs/debug.c debug_transaction_finish	the ref_transaction_error, or the code of the reftables in it	0	same	-
+refs/debug.rs transaction_prepare	refs/debug.c debug_transaction_prepare	the ref_transaction_error, or the code of the reftables in it	0	same	-
+refs/files_backend.rs check_old_oid	refs/files-backend.c check_old_oid	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs create_symref_lock	refs/files-backend.c create_symref_lock	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs do_finish	refs/files-backend.c (another name or part of its caller)	the ref_transaction_error, or the code of the reftables in it	2	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs do_finish_initial	refs/files-backend.c (another name or part of its caller)	the ref_transaction_error, or the code of the reftables in it	3	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs do_prepare	refs/files-backend.c (another name or part of its caller)	the ref_transaction_error, or the code of the reftables in it	4	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs lock_raw_ref	refs/files-backend.c lock_raw_ref	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs lock_ref_for_update	refs/files-backend.c lock_ref_for_update	the ref_transaction_error, or the code of the reftables in it	7	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs log_ref_setup	refs/files-backend.c log_ref_setup	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs log_ref_write	refs/files-backend.c files_log_ref_write	the ref_transaction_error, or the code of the reftables in it	1	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs optimize_required	refs/files-backend.c files_optimize_required	the number of C	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs parse_and_write_reflog	refs/files-backend.c parse_and_write_reflog	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs parse_loose_ref_contents	refs/files-backend.c parse_loose_ref_contents	the number of C	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs read_raw_ref	refs/files-backend.c files_read_raw_ref	the number of C	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs read_ref_internal	refs/files-backend.c read_ref_internal	the number of C	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs split_head_update	refs/files-backend.c split_head_update	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs split_symref_update	refs/files-backend.c split_symref_update	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs transaction_abort	refs/files-backend.c files_transaction_abort	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs transaction_finish	refs/files-backend.c files_transaction_finish	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs transaction_prepare	refs/files-backend.c files_transaction_prepare	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs write_ref_to_lockfile	refs/files-backend.c write_ref_to_lockfile	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/internal.rs optimize_required	refs.c refs_optimize_required	the number of C	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/internal.rs read_raw_ref	refs.c refs_read_raw_ref	the number of C	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/internal.rs transaction_abort	refs.c ref_transaction_abort	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/internal.rs transaction_finish	refs/files-backend.c files_transaction_finish	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/internal.rs transaction_prepare	refs.c ref_transaction_prepare	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/packed_backend.rs find_location	refs/packed-backend.c (another name or part of its caller)	a position, no error	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/packed_backend.rs find_reference_location	refs/packed-backend.c find_reference_location	a position, no error	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/packed_backend.rs merge_updates	refs/packed-backend.c (another name or part of its caller)	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/packed_backend.rs optimize_required	refs/packed-backend.c packed_optimize_required	the number of C	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/packed_backend.rs packed_refs_lock	refs/packed-backend.c packed_refs_lock	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/packed_backend.rs read_raw_ref	refs/packed-backend.c packed_read_raw_ref	the number of C	1	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/packed_backend.rs transaction_abort	refs/packed-backend.c packed_transaction_abort	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/packed_backend.rs transaction_finish	refs/packed-backend.c packed_transaction_finish	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/packed_backend.rs transaction_prepare	refs/packed-backend.c packed_transaction_prepare	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/packed_backend.rs write_with_updates	refs/packed-backend.c write_with_updates	the ref_transaction_error, or the code of the reftables in it	0	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/reftable_backend.rs add	refs/reftable-backend.c (another name or part of its caller)	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs backend_for	refs/reftable-backend.c backend_for	the REFTABLE_*_ERROR	4	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs backend_for_worktree	refs/reftable-backend.c backend_for_worktree	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs copy_or_rename	refs/reftable-backend.c (another name or part of its caller)	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs current_backend	refs/reftable-backend.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs do_prepare	refs/reftable-backend.c (another name or part of its caller)	both codes	4	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs do_reflog_expire	refs/reftable-backend.c (another name or part of its caller)	the REFTABLE_*_ERROR	3	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs expire_locked	refs/reftable-backend.c (another name or part of its caller)	the REFTABLE_*_ERROR	6	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs log_iterator	refs/reftable-backend.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs log_records	refs/reftable-backend.c (another name or part of its caller)	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs main_backend	refs/reftable-backend.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs new	refs/reftable-backend.c (another name or part of its caller)	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs next	refs/reftable-backend.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs optimize_required	refs/reftable-backend.c reftable_be_optimize_required	the number of C	2	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs prepare_single_update	refs/reftable-backend.c prepare_single_update	the ref_transaction_error, or the code of the reftables in it	5	corrected (1882972): C gives REF_TRANSACTION_ERROR_GENERIC for every error of the library in prepare_single_update()	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs queue_update	refs/reftable-backend.c (another name or part of its caller)	the ref_transaction_error, or the code of the reftables in it	1	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs read_next	refs/reftable-backend.c (another name or part of its caller)	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs read_raw_ref	refs/reftable-backend.c reftable_be_read_raw_ref	the number of C	2	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs read_ref	refs/reftable-backend.c reftable_backend_read_ref	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs reload	refs/reftable-backend.c reftable_backend_on_reload	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs table_for	refs/reftable-backend.c (another name or part of its caller)	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs transaction_abort	refs/reftable-backend.c reftable_be_transaction_abort	the ref_transaction_error, or the code of the reftables in it	0	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs transaction_finish	refs/reftable-backend.c reftable_be_transaction_finish	the ref_transaction_error, or the code of the reftables in it	1	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs transaction_prepare	refs/reftable-backend.c reftable_be_transaction_prepare	the ref_transaction_error, or the code of the reftables in it	0	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs write_copy_table	refs/reftable-backend.c write_copy_table	the REFTABLE_*_ERROR	5	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs write_transaction_table	refs/reftable-backend.c write_transaction_table	the REFTABLE_*_ERROR	4	same	damaged, damaged_errors: Reftables
+reftable/basics.rs binsearch	reftable/basics.c binsearch	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/basics.rs get_be	reftable/basics.c (another name or part of its caller)	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/basics.rs get_be16	reftable/basics.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/basics.rs get_be24	reftable/basics.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/basics.rs get_be32	reftable/basics.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/basics.rs get_be64	reftable/basics.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/basics.rs parse_names	reftable/basics.c parse_names	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/basics.rs try_zeroed	reftable/basics.c (another name or part of its caller)	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/block.rs add	reftable/block.c block_writer_add	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/block.rs finish	reftable/block.c block_writer_finish	the REFTABLE_*_ERROR	3	same	damaged, damaged_errors: Reftables
+reftable/block.rs first_key	reftable/block.c reftable_block_first_key	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/block.rs init	reftable/block.c block_writer_init, reftable_block_init, block_iter_init	the REFTABLE_*_ERROR	1	same, apart from a block that is too small for its header, where C writes beyond the end (known-differences.md)	damaged, damaged_errors: Reftables
+reftable/block.rs init_1	reftable/block.c (another name or part of its caller)	the REFTABLE_*_ERROR	11	same	damaged, damaged_errors: Reftables
+reftable/block.rs next	reftable/block.c block_iter_next	the REFTABLE_*_ERROR	3	same	damaged, damaged_errors: Reftables
+reftable/block.rs read_block	reftable/block.c read_block	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/block.rs register_restart	reftable/block.c block_writer_register_restart	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/block.rs restart_needle_less	reftable/block.c restart_needle_less	the REFTABLE_*_ERROR	5	same	damaged, damaged_errors: Reftables
+reftable/block.rs restart_offset	reftable/block.c block_restart_offset	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/block.rs seek	reftable/block.c (another name or part of its caller)	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/block.rs seek_key	reftable/block.c block_iter_seek_key	the REFTABLE_*_ERROR	4	same	damaged, damaged_errors: Reftables
+reftable/blocksource.rs from_file	reftable/blocksource.c reftable_block_source_from_file	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/blocksource.rs read_data	reftable/blocksource.c block_source_read_data, reftable_buf_read_data, file_read_data	the REFTABLE_*_ERROR	3	same	damaged, damaged_errors: Reftables
+reftable/iter.rs new	reftable/iter.c indexed_table_ref_iter_new	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/iter.rs next	reftable/table.c table_iter_next, reftable_table_iterator_next	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/iter.rs next_block	reftable/iter.c indexed_table_ref_iter_next_block	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/iter.rs next_log	reftable/iter.c reftable_iterator_next_log	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/iter.rs next_ref	reftable/iter.c reftable_iterator_next_ref	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/iter.rs seek	reftable/merged.c merged_iter_seek	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/iter.rs seek_log	reftable/iter.c reftable_iterator_seek_log	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/iter.rs seek_log_at	reftable/iter.c reftable_iterator_seek_log_at	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/iter.rs seek_ref	reftable/iter.c reftable_iterator_seek_ref	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/merged.rs advance_subiter	reftable/merged.c merged_iter_advance_subiter	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/merged.rs init_iter	reftable/merged.c merged_table_init_iter	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/merged.rs init_log_iterator	reftable/merged.c reftable_merged_table_init_log_iterator	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/merged.rs init_ref_iterator	reftable/merged.c reftable_merged_table_init_ref_iterator	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/merged.rs new	reftable/merged.c reftable_merged_table_new	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/merged.rs next	reftable/merged.c (another name or part of its caller)	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/merged.rs next_entry	reftable/merged.c merged_iter_next_entry	the REFTABLE_*_ERROR	5	same	damaged, damaged_errors: Reftables
+reftable/merged.rs seek	reftable/merged.c merged_iter_seek	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/pq.rs pq_less	reftable/pq.c pq_less	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/pq.rs remove	reftable/pq.c merged_iter_pqueue_remove	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/record.rs bytes	reftable/record.c (another name or part of its caller)	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/record.rs compare	reftable/record.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/record.rs decode	reftable/record.c (another name or part of its caller)	the REFTABLE_*_ERROR	5	same	damaged, damaged_errors: Reftables
+reftable/record.rs decode_key	reftable/record.c reftable_decode_key	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/record.rs decode_keylen	reftable/record.c reftable_decode_keylen	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/record.rs decode_obj_offsets	reftable/record.c (another name or part of its caller)	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/record.rs encode	reftable/record.c (another name or part of its caller)	the REFTABLE_*_ERROR	5	same	damaged, damaged_errors: Reftables
+reftable/record.rs encode_key	reftable/record.c reftable_encode_key	the REFTABLE_*_ERROR	3	same	damaged, damaged_errors: Reftables
+reftable/record.rs encode_obj_offsets	reftable/record.c (another name or part of its caller)	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/record.rs get_var_int	reftable/record.c get_var_int	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/record.rs hash	reftable/record.c (another name or part of its caller)	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/record.rs new	reftable/record.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/record.rs put_var_int	reftable/record.c put_var_int	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/record.rs string	reftable/record.c decode_string, encode_string	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/record.rs var_int	reftable/record.c get_var_int, put_var_int	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/stack.rs add	reftable/stack.c stack_try_add, reftable_stack_add, reftable_addition_add	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/stack.rs add	reftable/stack.c stack_try_add, reftable_stack_add, reftable_addition_add	the REFTABLE_*_ERROR	6	same	damaged, damaged_errors: Reftables
+reftable/stack.rs auto_compact	reftable/stack.c reftable_stack_auto_compact	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/stack.rs clean	reftable/stack.c reftable_stack_clean	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/stack.rs clean_locked	reftable/stack.c reftable_stack_clean_locked	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/stack.rs commit	reftable/stack.c reftable_addition_commit	the REFTABLE_*_ERROR	5	same	damaged, damaged_errors: Reftables
+reftable/stack.rs compact_all	reftable/stack.c reftable_stack_compact_all	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/stack.rs compact_locked	reftable/stack.c stack_compact_locked	the REFTABLE_*_ERROR	5	same	damaged, damaged_errors: Reftables
+reftable/stack.rs compact_range	reftable/stack.c stack_compact_range	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/stack.rs compact_range_1	reftable/stack.c (another name or part of its caller)	the REFTABLE_*_ERROR	12	same	damaged, damaged_errors: Reftables
+reftable/stack.rs flush	reftable/stack.c fd_writer_flush	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/stack.rs init_log_iterator	reftable/stack.c reftable_stack_init_log_iterator	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/stack.rs init_ref_iterator	reftable/stack.c reftable_stack_init_ref_iterator	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/stack.rs new	reftable/stack.c reftable_stack_addition_new	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/stack.rs new_addition	reftable/stack.c (another name or part of its caller)	the REFTABLE_*_ERROR	4	same	damaged, damaged_errors: Reftables
+reftable/stack.rs new_table_file	reftable/stack.c (another name or part of its caller)	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/stack.rs read_lines	reftable/stack.c read_lines	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/stack.rs read_log	reftable/stack.c reftable_stack_read_log	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/stack.rs read_ref	reftable/stack.c reftable_stack_read_ref	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/stack.rs reload	reftable/stack.c reftable_stack_reload	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/stack.rs reload_maybe_reuse	reftable/stack.c reftable_stack_reload_maybe_reuse	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/stack.rs reload_once	reftable/stack.c reftable_stack_reload_once	the REFTABLE_*_ERROR	3	same	damaged, damaged_errors: Reftables
+reftable/stack.rs reload_retrying	reftable/stack.c (another name or part of its caller)	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/stack.rs uptodate	reftable/stack.c stack_uptodate	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/stack.rs write	reftable/stack.c fd_writer_write	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/stack.rs write_compact	reftable/stack.c stack_write_compact	the REFTABLE_*_ERROR	10	same	damaged, damaged_errors: Reftables
+reftable/system.rs acquire	reftable/system.c flock_acquire	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/system.rs check	reftable/system.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/system.rs chmod	reftable/system.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/system.rs close	reftable/system.c tmpfile_close, flock_close	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/system.rs commit	reftable/system.c flock_commit	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/system.rs compress	reftable/system.c (another name or part of its caller)	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/system.rs from_pattern	reftable/system.c tmpfile_from_pattern	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/system.rs fsync	reftable/system.c reftable_fsync	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/system.rs inflate	reftable/system.c (another name or part of its caller)	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/system.rs mmap_file	reftable/system.c (another name or part of its caller)	the REFTABLE_*_ERROR	3	same	damaged, damaged_errors: Reftables
+reftable/system.rs new	reftable/system.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/system.rs read_all	reftable/system.c (another name or part of its caller)	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/system.rs release	reftable/system.c flock_release	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/system.rs rename	reftable/system.c tmpfile_rename	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/system.rs write_data	reftable/system.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/table.rs init_block	reftable/table.c table_init_block	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/table.rs init_iter	reftable/table.c table_init_iter	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/table.rs init_log_iterator	reftable/table.c reftable_table_init_log_iterator	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/table.rs init_ref_iterator	reftable/table.c reftable_table_init_ref_iterator	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/table.rs new	reftable/table.c reftable_table_new	the REFTABLE_*_ERROR	4	same	damaged, damaged_errors: Reftables
+reftable/table.rs next	reftable/table.c table_iter_next, reftable_table_iterator_next	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/table.rs next_block	reftable/table.c table_iter_next_block	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/table.rs next_block_off	reftable/table.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/table.rs next_in_block	reftable/table.c table_iter_next_in_block	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/table.rs offsets_for	reftable/table.c table_offsets_for	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/table.rs parse_footer	reftable/table.c parse_footer	the REFTABLE_*_ERROR	10	same	damaged, damaged_errors: Reftables
+reftable/table.rs refs_for	reftable/table.c reftable_table_refs_for	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/table.rs refs_for_indexed	reftable/table.c reftable_table_refs_for_indexed	the REFTABLE_*_ERROR	4	same	damaged, damaged_errors: Reftables
+reftable/table.rs refs_for_unindexed	reftable/table.c reftable_table_refs_for_unindexed	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/table.rs seek	reftable/table.c table_iter_seek	the REFTABLE_*_ERROR	3	same	damaged, damaged_errors: Reftables
+reftable/table.rs seek_indexed	reftable/table.c table_iter_seek_indexed	the REFTABLE_*_ERROR	4	same	damaged, damaged_errors: Reftables
+reftable/table.rs seek_linear	reftable/table.c table_iter_seek_linear	the REFTABLE_*_ERROR	3	same	damaged, damaged_errors: Reftables
+reftable/table.rs seek_start	reftable/table.c table_iter_seek_start	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/table.rs seek_to	reftable/table.c table_iter_seek_to	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/writer.rs add_log	reftable/writer.c reftable_writer_add_log	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/writer.rs add_log_verbatim	reftable/writer.c reftable_writer_add_log_verbatim	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/writer.rs add_logs	reftable/writer.c reftable_writer_add_logs	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/writer.rs add_record	reftable/writer.c writer_add_record	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/writer.rs add_ref	reftable/writer.c reftable_writer_add_ref	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/writer.rs add_refs	reftable/writer.c reftable_writer_add_refs	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/writer.rs block_add	reftable/writer.c (another name or part of its caller)	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/writer.rs close	reftable/writer.c reftable_writer_close	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/writer.rs close_1	reftable/writer.c (another name or part of its caller)	the REFTABLE_*_ERROR	4	same	damaged, damaged_errors: Reftables
+reftable/writer.rs dump_object_index	reftable/writer.c writer_dump_object_index	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/writer.rs finish_public_section	reftable/writer.c writer_finish_public_section	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/writer.rs finish_section	reftable/writer.c writer_finish_section	the REFTABLE_*_ERROR	4	same	damaged, damaged_errors: Reftables
+reftable/writer.rs flush	reftable/writer.c (another name or part of its caller)	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/writer.rs flush_block	reftable/writer.c writer_flush_block	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/writer.rs flush_nonempty_block	reftable/writer.c writer_flush_nonempty_block	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
+reftable/writer.rs new	reftable/writer.c reftable_writer_new	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/writer.rs padded_write	reftable/writer.c padded_write	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/writer.rs reinit_block_writer	reftable/writer.c writer_reinit_block_writer	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
+reftable/writer.rs set_limits	reftable/writer.c reftable_writer_set_limits	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/writer.rs write	reftable/writer.c padded_write	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+reftable/writer.rs write_object_record	reftable/writer.c write_object_record	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
+regex.rs new	(another name or part of its caller)	the message	0	same	grep
+regex.rs try_exec_buf	(another name or part of its caller)	the number of C	0	same	grep
+remote/ref_list.rs match_explicit	remote.c match_explicit	the number of C	2	same	not by a file: the other side
+remote/ref_list.rs match_explicit_lhs	remote.c match_explicit_lhs	the number of C	0	same	not by a file: the other side
+repack_midx.rs add_objects	repack-midx.c (another name or part of its caller)	the number of C	1	known difference (known-differences.md)	damaged: The multi-pack-index
+repack_midx.rs include_packs	repack-midx.c midx_compaction_step_include_packs	the number of C	1	known difference (known-differences.md)	damaged: The multi-pack-index
+repack_midx.rs repack_make_midx_compaction_plan	repack-midx.c repack_make_midx_compaction_plan	the number of C	5	same	damaged: The multi-pack-index
+rerere.rs handle_cache	rerere.c handle_cache	the kind (Unparsable)	0	same	rerere
+rerere.rs handle_conflict	rerere.c handle_conflict	the kind (Unparsable)	1	same	rerere
+rerere.rs handle_file	rerere.c handle_file	only that it failed	0	same	rerere
+rerere.rs handle_path	rerere.c handle_path	the kind (Unparsable)	1	same	rerere
+sequencer.rs sequencer_get_update_refs_state	sequencer.c sequencer_get_update_refs_state	the refused updates	0	same	rebase, damaged_errors: State of interrupted commands
+sequencer/commit.rs parse_head	sequencer.c parse_head	only that it failed	0	same	rebase, damaged_errors: State of interrupted commands
+sequencer/commit.rs read_author_script	sequencer.c read_author_script	only that it failed	1	same	rebase, damaged_errors: State of interrupted commands
+sequencer/commit.rs try_to_commit	sequencer.c try_to_commit	the number of C	1	same	rebase, damaged_errors: State of interrupted commands
+sequencer/pick.rs mainline_parent	sequencer.c (another name or part of its caller)	only that it failed	0	same	rebase, damaged_errors: State of interrupted commands
+sequencer/pick.rs pick_commit	sequencer.c do_pick_commit	only that it failed	2	same	rebase, damaged_errors: State of interrupted commands
+sequencer/run.rs reread_todo_if_changed	sequencer.c reread_todo_if_changed	only that it failed	0	same	rebase, damaged_errors: State of interrupted commands
+sequencer/run.rs run_command_of_todo	sequencer.c (another name or part of its caller)	the number of C	0	same	rebase, damaged_errors: State of interrupted commands
+sequencer/run.rs skip_fixup	sequencer.c (another name or part of its caller)	the number of C	0	same	rebase, damaged_errors: State of interrupted commands
+setup.rs apply_repository_format	setup.c apply_repository_format	the message	1	same	file_places, damaged_errors: Files instead of tables
+setup.rs read_gitfile_gently	setup.c read_gitfile_gently	the kind (GitfileError)	1	same	file_places, damaged_errors: Files instead of tables
+setup.rs read_gitfile_raw	setup.c read_gitfile_raw	the kind (GitfileError)	0	same	file_places, damaged_errors: Files instead of tables
+setup.rs resolve_gitdir_gently	setup.c resolve_gitdir_gently	the kind (GitfileError)	0	same	file_places, damaged_errors: Files instead of tables
+setup.rs verify	setup.c (another name or part of its caller)	the message	0	same	file_places, damaged_errors: Files instead of tables
+simple_ipc.rs connect_to_server	(another name or part of its caller)	the kind (IpcActiveState)	0	same	not by a file: a socket
+simple_ipc.rs create_listener_socket	compat/simple-ipc/ipc-unix-socket.c create_listener_socket	the number of C	1	same	not by a file: a socket
+simple_ipc.rs init_async	(another name or part of its caller)	the number of C	1	same	not by a file: a socket
+simple_ipc.rs ipc_client_try_connect	(another name or part of its caller)	the kind (IpcActiveState)	0	same	not by a file: a socket
+simple_ipc.rs setup_listener_socket	compat/simple-ipc/ipc-unix-socket.c setup_listener_socket	the number of C	0	same	not by a file: a socket
+string_list.rs find_insert_index	string-list.c string_list_find_insert_index	a position, no error	0	same	-
+sub_process.rs handshake_capabilities	sub-process.c handshake_capabilities	the number of C	0	same	servers
+sub_process.rs handshake_version	sub-process.c handshake_version	the number of C	4	same	servers
+sub_process.rs subprocess_handshake	sub-process.c subprocess_handshake	the number of C	1	same	servers
+submodule.rs fetch_task_create	submodule.c fetch_task_create	the kind (NoTask)	3	same	submodule
+submodule.rs is_submodule_populated_gently	submodule.c is_submodule_populated_gently	the kind (GitfileError)	0	same	submodule
+tree_verify.rs read_tree_object	tree-verify.c read_tree_object	only that it failed	0	same	fsck
+tree_walk.rs advance	tree-walk.c (another name or part of its caller)	the message	0	same	trees, fsck
+tree_walk.rs decode	tree-walk.c (another name or part of its caller)	the message	3	same	trees, fsck
+tree_walk.rs get_tree_entry_follow_symlinks	tree-walk.c get_tree_entry_follow_symlinks	the kind (GetOidError)	3	same	trees, fsck
+tree_walk.rs init	tree-walk.c (another name or part of its caller)	the message	1	same	trees, fsck
+unix_stream_server.rs unix_ss_create	unix-stream-server.c unix_ss_create	the number of C	0	same	not by a file: a socket
+unpack_trees.rs unpack_entries	unpack-trees.c (another name or part of its caller)	the kind (ReturnFailed)	0	same	checkout, damaged_errors: Worktrees and files
+unpack_trees.rs unpack_trees_1	unpack-trees.c unpack_trees	the kind (ReturnFailed)	1	same	checkout, damaged_errors: Worktrees and files
+urlmatch.rs append_normalized_escapes	urlmatch.c append_normalized_escapes	the message	1	same	config
+urlmatch.rs url_normalize	urlmatch.c url_normalize	the message	0	same	config
+urlmatch.rs url_normalize_1	urlmatch.c url_normalize_1	the message	5	same	config
+urlmatch.rs url_normalize_pattern	urlmatch.c url_normalize_pattern	the message	0	same	config
+urlmatch.rs url_parse	urlmatch.c url_parse	the message	1	same	config
+walker.rs process_all	walker.c (another name or part of its caller)	only that it failed	0	same	remote_helpers
+worktree.rs should_prune_worktree	worktree.c should_prune_worktree	the message	0	same	worktree, damaged_errors: Worktrees and files
+worktree.rs validate	worktree.c (another name or part of its caller)	the message	1	same	worktree, damaged_errors: Worktrees and files
+wrapper.rs do_xmallocz	wrapper.c do_xmallocz	that the message was printed	3	same	damaged_errors: Worktrees and files
+wrapper.rs memory_limit_check	wrapper.c memory_limit_check	that the message was printed	0	same	damaged_errors: Worktrees and files
+xdiff/xdiffi.rs compact_group	xdiff/xdiffi.c (another name or part of its caller)	-1 (no memory)	1	same	not by a file: memory only
+xdiff/xdiffi.rs prepare_script	xdiff/xdiffi.c (another name or part of its caller)	-1 (no memory)	2	same	not by a file: memory only
+xdiff/xdiffi.rs xdl_call_hunk_func	xdiff/xdiffi.c xdl_call_hunk_func	-1 (no memory)	0	same	not by a file: memory only
+xdiff/xdiffi.rs xdl_change_compact	xdiff/xdiffi.c xdl_change_compact	-1 (no memory)	1	same	not by a file: memory only
+xdiff/xdiffi.rs xdl_compact_and_build_script	xdiff/xdiffi.c (another name or part of its caller)	-1 (no memory)	2	same	not by a file: memory only
+xdiff/xdiffi.rs xdl_diff	xdiff/xdiffi.c xdl_diff	-1 (no memory)	1	same	not by a file: memory only
+xdiff/xdiffi.rs xdl_diff_hunks	xdiff/xdiffi.c (another name or part of its caller)	-1 (no memory)	1	same	not by a file: memory only
+xdiff/xdiffi.rs xdl_do_diff	xdiff/xdiffi.c xdl_do_diff	-1 (no memory)	2	same	not by a file: memory only
+xdiff/xemit.rs xdl_emit_diff	xdiff/xemit.c xdl_emit_diff	-1 (no memory)	6	same	not by a file: memory only
+xdiff/xemit.rs xdl_emit_record	xdiff/xemit.c xdl_emit_record	-1 (no memory)	0	same	not by a file: memory only
+xdiff/xhistogram.rs find_lcs	xdiff/xhistogram.c find_lcs	-1 (no memory)	1	same	not by a file: memory only
+xdiff/xhistogram.rs histogram_diff	xdiff/xhistogram.c histogram_diff	-1 (no memory)	2	same	not by a file: memory only
+xdiff/xhistogram.rs scan_a	xdiff/xhistogram.c (another name or part of its caller)	-1 (no memory)	0	same	not by a file: memory only
+xdiff/xhistogram.rs xdl_do_histogram_diff	xdiff/xhistogram.c xdl_do_histogram_diff	-1 (no memory)	0	same	not by a file: memory only
+xdiff/xmerge.rs xdl_do_merge	xdiff/xmerge.c xdl_do_merge	-1 (no memory)	1	same	not by a file: memory only
+xdiff/xmerge.rs xdl_merge	xdiff/xmerge.c xdl_merge	-1 (no memory)	4	same	not by a file: memory only
+xdiff/xmerge.rs xdl_refine_conflicts	xdiff/xmerge.c xdl_refine_conflicts	-1 (no memory)	2	same	not by a file: memory only
+xdiff/xpatience.rs patience_diff	xdiff/xpatience.c patience_diff	-1 (no memory)	0	same	not by a file: memory only
+xdiff/xpatience.rs walk_common_sequence	xdiff/xpatience.c walk_common_sequence	-1 (no memory)	1	same	not by a file: memory only
+xdiff/xpatience.rs xdl_do_patience_diff	xdiff/xpatience.c xdl_do_patience_diff	-1 (no memory)	0	same	not by a file: memory only
+xdiff/xutils.rs xdl_emit_diffrec	xdiff/xutils.c xdl_emit_diffrec	-1 (no memory)	0	same	not by a file: memory only
+xdiff/xutils.rs xdl_emit_hunk_hdr	xdiff/xutils.c xdl_emit_hunk_hdr	-1 (no memory)	0	same	not by a file: memory only
+xdiff/xutils.rs xdl_fall_back_diff	xdiff/xutils.c xdl_fall_back_diff	-1 (no memory)	1	same	not by a file: memory only
+xdiff/xutils.rs xdl_format_hunk_hdr	xdiff/xutils.c xdl_format_hunk_hdr	-1 (no memory)	0	same	not by a file: memory only
+xdiff_interface.rs prepare_input	xdiff-interface.c (another name or part of its caller)	-1 (no memory)	0	same	not by a file: memory only
+xdiff_interface.rs xdi_diff	xdiff-interface.c xdi_diff	-1 (no memory)	1	same	not by a file: memory only
+xdiff_interface.rs xdi_diff_hunks	xdiff-interface.c (another name or part of its caller)	-1 (no memory)	1	same	not by a file: memory only
+xdiff_interface.rs xdi_diff_outf	xdiff-interface.c xdi_diff_outf	-1 (no memory)	0	same	not by a file: memory only
+#
+# 2. Where an error of a lower layer is replaced by another one ("map_err")
+# Rust	replaced by	result	cases
+apply/parse.rs find_header	|_| -128	same	apply
+apply/parse.rs parse_chunk	|_| -1	same	apply
+builtin/stash.rs stash_staged	|_| NotCreated::Error	same	stash, damaged_errors: Objects that cannot be written
+builtin/stash.rs do_create_stash	|why| explain(why, tr!("Cannot save the current worktree state"))	same	stash, damaged_errors: Objects that cannot be written
+builtin/stash.rs do_create_stash	|why| explain(why, tr!("Cannot save the current staged state"))	same	stash, damaged_errors: Objects that cannot be written
+builtin/tag.rs build_tag_object	|()| error!("unable to sign the tag")	same	tag, damaged_errors: Objects that cannot be written
+list_objects_filter_options.rs parse	|err| String::from_utf8(err).unwrap()	same	clone, rev_list
+midx.rs bsearch_one	|pos| pos + self.num_objects_in_base	same	damaged: The multi-pack-index
+odb.rs read_object_info_convert	|_| ReadError::Error	same	damaged: Loose objects, The pack, Alternates
+packfile.rs parse_ofs_delta	|_| BadOfsDelta::OutOfBound	same	damaged: The index of a pack, The pack, Reverse indexes
+ref_filter.rs parse_trailers_atom	|invalid_arg| match invalid_arg {...}	same	for_each_ref, message_texts
+refs.rs update_symref_extended	|_| RefTransactionError::Generic	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs read_ref_internal	|_| missing	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files_backend.rs do_finish_initial	|_| RefTransactionError::Generic	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/packed_backend.rs read_raw_ref	|_| libc::ENOENT	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/reftable_backend.rs backend_for_worktree	|e| *e	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs queue_update	|_| RefTransactionError::Generic	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs prepare_single_update	|_| RefTransactionError::Generic	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs do_prepare	failure	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs do_prepare	|e| (e, Error::from_code(e.code()))	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs transaction_finish	|e| {...}	same	damaged, damaged_errors: Reftables
+refs/reftable_backend.rs optimize_required	Error::code	same	damaged, damaged_errors: Reftables
+reftable/basics.rs try_zeroed	|_| Error::OutOfMemory	same	damaged, damaged_errors: Reftables
+reftable/block.rs restart_needle_less	|_| Error::Format	same	damaged, damaged_errors: Reftables
+reftable/block.rs next	|_| Error::General	same	damaged, damaged_errors: Reftables
+reftable/blocksource.rs read_data	|_| Error::Io	same	damaged, damaged_errors: Reftables
+reftable/record.rs bytes	|_| Error::Format	same	damaged, damaged_errors: Reftables
+reftable/record.rs string	|_| Error::Format	same	damaged, damaged_errors: Reftables
+reftable/record.rs decode_key	|_| Error::General	same	damaged, damaged_errors: Reftables
+reftable/record.rs decode	|_| Error::Format	same	damaged, damaged_errors: Reftables
+reftable/stack.rs clean_locked	|_| Error::Io	same	damaged, damaged_errors: Reftables
+reftable/system.rs read_all	|_| Error::OutOfMemory	same	damaged, damaged_errors: Reftables
+reftable/system.rs mmap_file	|_| Error::Io	same	damaged, damaged_errors: Reftables
+reftable/system.rs compress	|_| Error::Zlib	same	damaged, damaged_errors: Reftables
+reftable/system.rs inflate	|_| Error::Zlib	same	damaged, damaged_errors: Reftables
+reftable/writer.rs close_1	|_| Error::Io	same	damaged, damaged_errors: Reftables
+sequencer/commit.rs try_to_commit	|()| -1	same	rebase, damaged_errors: State of interrupted commands
+sequencer/pick.rs pick_commit	|_| {...}	same	rebase, damaged_errors: State of interrupted commands
+setup.rs read_gitfile	|e| read_gitfile_error_die(e, path)	same	file_places, damaged_errors: Files instead of tables
+worktree.rs validate	|err| xstrfmt!(_("'{}' is not a .git file, error code {}"), b(&wt_path), err as i32 + 1)	same	worktree, damaged_errors: Worktrees and files
+wrapper.rs do_xmallocz	|_| report!(raw "Out of memory, malloc failed (tried to allocate {} bytes)", size)	same	damaged_errors: Worktrees and files
+wrapper.rs xmallocz_gently	|err| err.error()	same	damaged_errors: Worktrees and files
+#
+# 3. Comparisons with a code that a lower layer may have passed on, and failures that C ignores
+# C	what C does	Rust	result	cases
+builtin/remote.c mv	compares with REF_TRANSACTION_ERROR_NAME_CONFLICT (-2), which REFTABLE_IO_ERROR is too	builtin/remote.rs prepare_ref_renames	corrected (fedee47): gives the advice about conflicts for an I/O error of the reftables	damaged_errors: Reftables
+refs.c refs_update_symref_extended	compares with REF_TRANSACTION_ERROR_CREATE_EXISTS (-3), which REFTABLE_FORMAT_ERROR is too	refs.rs update_symref_extended	corrected (fedee47): takes a corrupt file for a reference that exists	read only, not reached: only "git fetch" asks for it, which has prepared a transaction before and ended with 253 for the same error (damaged_errors: Reftables)
+refs/reftable-backend.c prepare_single_update	replaces every error of the library by REF_TRANSACTION_ERROR_GENERIC	refs/reftable_backend.rs prepare_single_update	corrected (1882972)	damaged_errors: Reftables
+apply.c try_threeway	ignores odb_write_object() (three places) and dies in the merge	apply/check.rs try_threeway	corrected (c063b16)	damaged_errors: Objects that cannot be written
+builtin/mktree.c write_tree	ignores odb_write_object() and prints the name	builtin/mktree.rs write_tree	same	damaged_errors: Objects that cannot be written
+#
+# 4. Where C tests errno
+# Left out: compat/mingw.c, compat/win32, compat/winansi.c and the replacement of poll(), which are not in use on macOS and Linux
+# C	errors	result	cases
+abspath.c strbuf_realpath_1	ENOENT	same	file_places
+add-interactive.c run_update	ENOENT and ENOTDIR (is_missing_file_error())	same	-
+apply.c load_current	ENOENT	same	apply
+apply.c check_preimage	ENOENT	same	apply
+apply.c check_to_create	ENOENT and ENOTDIR (is_missing_file_error())	same	apply
+apply.c create_one_file	ENOENT, EEXIST, EACCES	same	apply
+apply.c write_out_one_reject	EEXIST	same	apply
+bisect.c read_bisect_terms	ENOENT	same	bisect, damaged_errors: State of interrupted commands
+blame.c append_merge_parents	ENOENT	same	blame, damaged_errors: State of interrupted commands
+builtin/add.c add_resolved_files	ENOENT	same	-
+builtin/am.c read_state_file	ENOENT	same	am, damaged_errors: State of interrupted commands
+builtin/am.c am_setup	EEXIST	same	am, damaged_errors: State of interrupted commands
+builtin/clone.c read_alternates	ENOENT	same	clone
+builtin/clone.c mkdir_if_missing	EEXIST	same	clone
+builtin/clone.c copy_or_link_directory	ENOTDIR, ENOENT	same	clone
+builtin/clone.c dissociate_from_references	ENOENT	same	clone
+builtin/commit-graph.c cmd_commit_graph_verify	ENOENT	same	-
+builtin/config.c show_editor	EEXIST	same	-
+builtin/credential-cache--daemon.c serve_cache_loop	EINTR	same	-
+builtin/credential-store.c parse_credential_file	ENOENT, EACCES	same	-
+builtin/fast-import.c read_marks	ENOENT	same	fast_import
+builtin/gc.c lock_repo_for_gc	EPERM	same	gc, damaged_errors: Worktrees and files
+builtin/gc.c report_last_gc_error	ENOENT	same	gc, damaged_errors: Worktrees and files
+builtin/gc.c systemd_timer_delete_timer_file	ENOENT and ENOTDIR (is_missing_file_error())	same	gc, damaged_errors: Worktrees and files
+builtin/gc.c systemd_timer_delete_service_template	ENOENT and ENOTDIR (is_missing_file_error())	same	gc, damaged_errors: Worktrees and files
+builtin/gc.c systemd_timer_delete_stale_timer_templates	ENOENT and ENOTDIR (is_missing_file_error())	same	gc, damaged_errors: Worktrees and files
+builtin/gc.c update_background_schedule	EEXIST	same	gc, damaged_errors: Worktrees and files
+builtin/get-tar-commit-id.c cmd_get_tar_commit_id	ERANGE	same	-
+builtin/index-pack.c write_special_file	EEXIST	same	-
+builtin/log.c cmd_format_patch	EEXIST	same	-
+builtin/ls-files.c show_files	ENOENT, ENOTDIR	same	-
+builtin/mailsplit.c populate_maildir_list	ENOENT	same	-
+builtin/mv.c cmd_mv	ENOENT, ENOTDIR	same	mv, damaged_errors: Worktrees and files
+builtin/pack-objects.c read_object_list_from_stdin	EINTR	same	-
+builtin/pack-objects.c add_loose_object	ENOENT	same	-
+builtin/prune.c remove_temporary_files	ENOENT	same	-
+builtin/receive-pack.c copy_to_sideband	EINTR	same	receive_pack
+builtin/receive-pack.c feed_receive_hook_cb	EPIPE	same	receive_pack
+builtin/refs.c cmd_refs_exists	ENOENT, EISDIR	same	refs
+builtin/rm.c check_local_mod	ENOENT and ENOTDIR (is_missing_file_error())	same	rm, damaged_errors: Worktrees and files
+builtin/show-ref.c cmd_show_ref__exists	ENOENT, EISDIR	same	damaged_errors: Reftables, Files instead of tables
+builtin/update-index.c process_lstat_error	ENOENT and ENOTDIR (is_missing_file_error())	same	index
+builtin/upload-archive.c process_input	EAGAIN, EINTR	same	-
+builtin/upload-archive.c cmd_upload_archive	EINTR	same	-
+builtin/worktree.c delete_git_dir	ENOTDIR	same	worktree
+builtin/worktree.c add_worktree	EEXIST	same	worktree
+compat/fsmonitor/fsm-listen-linux.c add_watch	ENOENT, ENOTDIR, EEXIST, ENOSPC	same	-
+compat/fsmonitor/fsm-listen-linux.c remove_watch	EINVAL	same	-
+compat/fsmonitor/fsm-listen-linux.c register_inotify	ENOENT, ENOTDIR	same	-
+compat/fsmonitor/fsm-listen-linux.c handle_events	EAGAIN, EINTR	same	-
+compat/fsmonitor/fsm-listen-linux.c fsm_listen__loop	EINTR	same	-
+compat/open.c git_open_with_retry	EINTR	same	-
+compat/open.c git_open_cloexec	EINVAL	same	-
+compat/simple-ipc/ipc-unix-socket.c ipc_get_active_state	ENOENT, ENOTDIR	same	-
+compat/simple-ipc/ipc-unix-socket.c connect_to_server	ENOENT, ETIMEDOUT, ECONNREFUSED	same	-
+compat/simple-ipc/ipc-unix-socket.c worker_thread__wait_for_io_start	EINTR	same	-
+compat/simple-ipc/ipc-unix-socket.c accept_thread__wait_for_connection	EINTR	same	-
+compat/terminal.c getchar_with_timeout	EINTR	same	-
+config.c die_bad_number	ERANGE	same	config, damaged_errors: Worktrees and files
+config.c repo_config_set_multivar_in_file_gently	ENOENT, ENODEV	same	config, damaged_errors: Worktrees and files
+connected.c check_connected	EPIPE, EINVAL	same	-
+convert.c filter_buffer_or_fd	EPIPE	same	-
+credential.c credential_read	ERANGE	same	credential_helpers
+csum-file.c flush	ENOSPC	same	limits; damaged: Directories that cannot be written
+daemon.c set_keep_alive	ENOTSOCK	same	not by a file: arguments
+daemon.c service_loop	EINTR, EAGAIN, ECONNABORTED	same	not by a file: arguments
+diagnose.c add_directory_to_archiver	ENOENT	same	-
+diff-lib.c check_removed	ENOENT and ENOTDIR (is_missing_file_error())	same	damaged_errors: Worktrees and files
+diff.c prepare_temp_file	ENOENT	same	damaged_errors: Worktrees and files
+dir-iterator.c push_level	ENOENT	same	clone
+dir-iterator.c prepare_next_entry_data	ENOENT	same	clone
+dir-iterator.c dir_iterator_advance	ENOENT	same	clone
+dir.c remove_dir_recurse	ENOENT, EACCES	same	clean, status
+dir.c remove_path	ENOENT and ENOTDIR (is_missing_file_error())	same	clean, status
+entry.c create_directories	EEXIST	same	checkout, damaged_errors: Worktrees and files
+git.c execv_dashed_external	ENOENT	same	statuses
+git.c run_argv	ENOENT	same	statuses
+git.c cmd_main	ENOENT	same	statuses
+grep.c grep_source_load_file	ENOENT	same	grep
+hook.c find_hook	EACCES	same	hook, damaged_errors: Worktrees and files (hooks)
+http.c new_direct_http_pack_request	ENOENT, EEXIST	same	-
+http.c new_http_object_request	ENOENT	same	-
+lockfile.c lock_file_timeout	EEXIST	same	damaged_errors: Worktrees and files
+lockfile.c unable_to_lock_message	EPERM, ESRCH	same	damaged_errors: Worktrees and files
+loose.c loose_object_map_read	ENOENT	same	damaged: Loose objects
+mailmap.c read_mailmap_file	ENOENT	same	damaged_errors: Worktrees and files
+midx-write.c link_midx_to_chain	ENOENT	same	damaged: The multi-pack-index
+midx-write.c clear_midx_files	ENOENT	same	damaged: The multi-pack-index
+notes-merge.c write_buf_to_worktree	EPIPE	same	-
+object-file.c check_collision	ENOENT	same	damaged: Loose objects, Directories that cannot be written
+object-file.c odb_transaction_files_fsync	ENOSYS	same	damaged: Loose objects, Directories that cannot be written
+object-file.c for_each_file_in_obj_subdir	ENOENT	same	damaged: Loose objects, Directories that cannot be written
+object-name.c diagnose_invalid_oid_path	ENOENT and ENOTDIR (is_missing_file_error())	same	damaged: Loose objects
+object-name.c diagnose_invalid_index_path	ENOENT and ENOTDIR (is_missing_file_error())	same	damaged: Loose objects
+odb/source-files.c odb_source_files_create_on_disk	ENOENT	same	damaged: Loose objects, The pack, Alternates
+odb/source-loose.c read_object_info_from_path	ENOENT	same	damaged: Loose objects, The pack, Alternates
+odb/source-loose.c odb_source_loose_count_objects	ENOENT	same	damaged: Loose objects, The pack, Alternates
+odb/source-loose.c create_tmpfile	ENOENT, EEXIST	same	damaged: Loose objects, The pack, Alternates
+odb/source-loose.c start_loose_object_common	EACCES	same	damaged: Loose objects, The pack, Alternates
+odb/source-loose.c odb_source_loose_write_object_stream	EEXIST	same	damaged: Loose objects, The pack, Alternates
+pack-bitmap.c open_midx_bitmap	ENOENT	same	damaged: The index of a pack, The pack, Reverse indexes
+pack-bitmap.c open_pack_bitmap	ENOENT	same	damaged: The index of a pack, The pack, Reverse indexes
+pack-write.c write_rev_file_order	ENOENT	same	damaged: The index of a pack, The pack, Reverse indexes
+packfile.c for_each_file_in_pack_subdir	ENOENT	same	damaged: The index of a pack, The pack, Reverse indexes
+parallel-checkout.c write_pc_item	EEXIST, EISDIR	same	-
+parallel-checkout.c gather_results_from_workers	EINTR	same	-
+parse-options.c do_get_value	ERANGE	same	not by a file: arguments
+parse.c git_parse_signed	ERANGE	same	-
+parse.c git_parse_unsigned	ERANGE	same	-
+parse.c git_parse_double	ERANGE	same	-
+path.c safe_create_dir	EEXIST	same	file_places
+path.c safe_create_dir_in_gitdir	EEXIST	same	file_places
+path.c safe_create_leading_directories	EEXIST, ENOENT	same	file_places
+read-cache.c refresh_cache_ent	ENOENT	same	index, damaged_errors: Worktrees and files
+read-cache.c refresh_index	EINVAL, ENOENT	same	index, damaged_errors: Worktrees and files
+read-cache.c do_read_index	ENOENT	same	index, damaged_errors: Worktrees and files
+ref-filter.c grab_date	ERANGE	same	for_each_ref, message_texts
+refs.c refs_resolve_ref_unsafe	ENOENT, EISDIR, ENOTDIR	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs.c transaction_hook_feed_stdin	EPIPE	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files-backend.c lock_raw_ref	ENOENT, EISDIR, EINVAL	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files-backend.c raceproof_create_file	EISDIR, ENOENT	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files-backend.c rename_tmp_log_callback	ENOTDIR	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files-backend.c rename_tmp_log	EISDIR	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files-backend.c files_copy_or_rename_ref	EISDIR	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files-backend.c log_ref_setup	ENOENT, EISDIR	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files-backend.c files_fsck_refs_content	ENOENT	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files-backend.c files_fsck_refs_dir	ENOENT	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/files-backend.c files_fsck_root_ref	ENOENT	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/packed-backend.c load_contents	ENOENT	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/packed-backend.c packed_refs_size	ENOENT	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/packed-backend.c is_packed_transaction_needed	ENOENT	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+refs/packed-backend.c packed_fsck	ENOENT, ELOOP	same	damaged: References in files; damaged_errors: Files instead of tables, Reftables
+reftable/blocksource.c reftable_block_source_from_file	ENOENT	same	damaged, damaged_errors: Reftables
+reftable/stack.c reftable_write_data	EAGAIN, EINTR	same	damaged, damaged_errors: Reftables
+reftable/stack.c fd_read_lines	EAGAIN, EINTR	same	damaged, damaged_errors: Reftables
+reftable/stack.c read_lines	ENOENT	same	damaged, damaged_errors: Reftables
+reftable/stack.c reftable_stack_reload_maybe_reuse	ENOENT	same	damaged, damaged_errors: Reftables
+reftable/stack.c stack_uptodate	ENOENT	same	damaged, damaged_errors: Reftables
+reftable/system.c flock_acquire	EEXIST	same	damaged, damaged_errors: Reftables
+repack-midx.c remove_redundant_bitmaps	ENOENT	same	damaged: The multi-pack-index
+repack.c generated_pack_install	ENOENT	same	-
+rerere.c rerere_forget_one_path	ENOENT	same	rerere
+run-command.c cleanup_children	EINTR	same	damaged_errors: Worktrees and files (hooks), statuses
+run-command.c sane_execvp	EACCES, ENOTDIR	same	damaged_errors: Worktrees and files (hooks), statuses
+run-command.c wait_or_whine	EINTR	same	damaged_errors: Worktrees and files (hooks), statuses
+run-command.c start_command	ENOEXEC, ENOENT	same	damaged_errors: Worktrees and files (hooks), statuses
+run-command.c pump_io_round	EINTR, EAGAIN, ENOSPC	same	damaged_errors: Worktrees and files (hooks), statuses
+run-command.c pp_buffer_io	EINTR, EAGAIN	same	damaged_errors: Worktrees and files (hooks), statuses
+run-command.c start_bg_command	EINTR	same	damaged_errors: Worktrees and files (hooks), statuses
+scalar.c cmd_reconfigure	ENOENT	same	scalar
+sequencer.c read_oneliner	ENOENT, ENOTDIR	same	rebase, damaged_errors: State of interrupted commands
+sequencer.c read_author_script	ENOENT	same	rebase, damaged_errors: State of interrupted commands
+sequencer.c pipe_from_strbuf	EPIPE	same	rebase, damaged_errors: State of interrupted commands
+sequencer.c sequencer_get_last_command	ENOENT, ENOTDIR	same	rebase, damaged_errors: State of interrupted commands
+sequencer.c have_finished_the_last_pick	ENOENT	same	rebase, damaged_errors: State of interrupted commands
+sequencer.c read_trailers	ENOENT	same	rebase, damaged_errors: State of interrupted commands
+sequencer.c rollback_is_safe	ENOENT	same	rebase, damaged_errors: State of interrupted commands
+sequencer.c sequencer_rollback	ENOENT	same	rebase, damaged_errors: State of interrupted commands
+sequencer.c safe_append	ENOENT	same	rebase, damaged_errors: State of interrupted commands
+sequencer.c write_update_refs_state	ENOENT	same	rebase, damaged_errors: State of interrupted commands
+sequencer.c commit_staged_changes	ENOENT	same	rebase, damaged_errors: State of interrupted commands
+setup.c check_filename	ENOENT and ENOTDIR (is_missing_file_error())	same	file_places, damaged_errors: Files instead of tables
+setup.c read_gitfile_raw	ENOENT, ENOTDIR	same	file_places, damaged_errors: Files instead of tables
+setup.c copy_templates_1	ENOENT	same	file_places, damaged_errors: Files instead of tables
+sh-i18n--envsubst.c cmd_main	EBADF	same	-
+shell.c run_shell	ENOENT	same	-
+strbuf.c strbuf_readlink	ERANGE	same	names
+strbuf.c strbuf_getcwd	EACCES, ERANGE	same	names
+strbuf.c strbuf_getwholeline	ENOMEM	same	names
+symlinks.c lstat_cache_matchlen	ENOENT	same	-
+tempfile.c repo_create_tempfile_mode	EINVAL	same	-
+tmp-objdir.c migrate_one	EEXIST	same	-
+trace2/tr2_dst.c tr2_dst_try_unix_domain_socket	EPROTOTYPE	same	-
+transport-helper.c get_helper	ENOENT	same	-
+transport.c pre_push_hook_feed_stdin	EPIPE	same	-
+unpack-trees.c verify_uptodate_1	ENOENT	same	checkout, damaged_errors: Worktrees and files
+unpack-trees.c verify_absent_1	ENOENT	same	checkout, damaged_errors: Worktrees and files
+upload-pack.c create_pack_file	EINTR	same	-
+utf8.c reencode_string_iconv	E2BIG	same	-
+wrapper.c xopen	EINTR	same	damaged_errors: Worktrees and files
+wrapper.c xread	EINTR	same	damaged_errors: Worktrees and files
+wrapper.c xwrite	EINTR	same	damaged_errors: Worktrees and files
+wrapper.c xpread	EAGAIN, EINTR	same	damaged_errors: Worktrees and files
+wrapper.c xwritev	EINTR	same	damaged_errors: Worktrees and files
+wrapper.c xfopen	EINTR	same	damaged_errors: Worktrees and files
+wrapper.c fopen_for_writing	EPERM	same	damaged_errors: Worktrees and files
+wrapper.c warn_on_fopen_errors	ENOENT, ENOTDIR	same	damaged_errors: Worktrees and files
+wrapper.c git_mkdstemps_mode	EEXIST	same	damaged_errors: Worktrees and files
+wrapper.c fsync_loop	EINTR	same	damaged_errors: Worktrees and files
+wrapper.c warn_if_unremovable	ENOENT	same	damaged_errors: Worktrees and files
+wrapper.c unlink_or_msg	ENOENT	same	damaged_errors: Worktrees and files
+wrapper.c access_error_is_ok	ENOENT and ENOTDIR (is_missing_file_error())	same	damaged_errors: Worktrees and files
+wrapper.c is_missing_file	ENOENT	same	damaged_errors: Worktrees and files
+wrapper.c is_empty_or_missing_file	ENOENT	same	damaged_errors: Worktrees and files
+wrapper.c mmap_os_err	ENOMEM	same	damaged_errors: Worktrees and files
+wt-status.c read_rebase_todolist	ENOENT	same	damaged_errors: State of interrupted commands

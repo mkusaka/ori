@@ -2,7 +2,7 @@
 
 use crate::abspath::is_directory;
 use crate::copy::copy_file;
-use crate::cstdlib::{c_str, strtol};
+use crate::cstdlib::{c_str, strtol_checked};
 use crate::dir::{match_pathspec, read_dir};
 use crate::hash::{HashCtx, ObjectId};
 use crate::hex::{get_oid_hex, parse_oid_hex};
@@ -146,8 +146,8 @@ fn is_rr_file(name: &[u8], filename: &[u8]) -> Option<i32> {
         return Some(0);
     }
     let suffix = suffix.strip_prefix(b".")?;
-    let (variant, used) = strtol(suffix);
-    i32::try_from(variant).ok().filter(|&variant| used == suffix.len() && (0..i32::MAX).contains(&variant))
+    let (variant, used) = strtol_checked(suffix)?;
+    Some(variant as i32).filter(|variant| used == suffix.len() && (0..i32::MAX).contains(variant))
 }
 
 /// `rerere_cache_release()`
@@ -207,9 +207,9 @@ impl RerereCache {
             let (variant, path) = match rest.strip_prefix(b".") {
                 None => (Some(0), rest),
                 Some(rest) => {
-                    let (variant, used) = strtol(rest);
+                    let (variant, used) = strtol_checked(rest).unwrap_or_else(|| die!("corrupt MERGE_RR"));
                     // Also keep out of the way of i32::MAX + 1.
-                    (i32::try_from(variant).ok().filter(|&variant| variant < i32::MAX), &rest[used..])
+                    (Some(variant as i32).filter(|&variant| variant < i32::MAX), &rest[used..])
                 }
             };
             let (Some(variant), Some(path)) = (variant, path.strip_prefix(b"\t")) else { die!("corrupt MERGE_RR") };
