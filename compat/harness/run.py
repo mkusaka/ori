@@ -14,6 +14,9 @@ import re, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "compat"))
+sys.dont_write_bytecode = True
+from exhaustion import Recorder
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 UP = WORK / "upstream"
 LANES = json.loads((Path(__file__).parent / "lanes.json").read_text())
@@ -124,7 +127,7 @@ def run_one(script, impl_dir, lane, out, tmp, ports, timeout, verbose, trace=Fal
     subprocess.run(["chmod", "-R", "u+rwx", str(root)], stderr=subprocess.DEVNULL)
     shutil.rmtree(root, ignore_errors=True)
     return {"script": script, "exit": rc, "timeout": timed_out, "plan": plan,
-            "skip_all": skip_all, "bail": bail, "seconds": round(time.time() - start, 2),
+            "skip_all": skip_all, "bail": bail, "started": round(start, 1), "seconds": round(time.time() - start, 2),
             "tests": tests, **({"unported": unported} if unported else {}), **({"subject": parse_subject(text)} if trace else {})}
 
 
@@ -147,6 +150,12 @@ def main():
                     help="record which tests start the implementation (for upstream)")
     ap.add_argument("tests", nargs="*", help="globs such as 't00*'; default: all")
     a = ap.parse_args()
+    scripts = sorted(p.name for p in (UP / "t").glob("t[0-9]*.sh"))
+    if a.tests:
+        scripts = [s for s in scripts if any(fnmatch.fnmatch(s, g.rstrip("*") + "*") for g in a.tests)]
+    if not scripts:
+        # before anything is removed: a run of nothing must not look like one without failures
+        sys.exit(f"no test scripts to run in {UP / 't'}; is ORI_WORK right?")
     out = WORK / "runs" / (a.label or a.impl) / a.lane
     old_meta, records = {}, {}
     if a.update:
@@ -163,9 +172,6 @@ def main():
     impl = Path(a.ori_dir) if a.impl == "ori" else None
     if a.trace_subject:
         impl = make_tracer(UP, out / "tracer")
-    scripts = sorted(p.name for p in (UP / "t").glob("t[0-9]*.sh"))
-    if a.tests:
-        scripts = [s for s in scripts if any(fnmatch.fnmatch(s, g.rstrip("*") + "*") for g in a.tests)]
     binary = (impl or UP) / "git"
     meta = {"impl": a.impl, "lane": a.lane, "os": platform.system(), "release": platform.release(),
             "machine": platform.machine(), "scripts": len(scripts), "started": time.strftime("%FT%T%z"),
@@ -192,7 +198,7 @@ def main():
         scripts.sort(key=lambda s: -t.get(s, 0))
     totals = {}
     timing = {s: r["seconds"] for s, r in records.items()}
-    with open(out / "results.jsonl.new", "w") as fh, cf.ThreadPoolExecutor(a.jobs) as ex:
+    with Recorder(out / "processes"), open(out / "results.jsonl.new", "w") as fh, cf.ThreadPoolExecutor(a.jobs) as ex:
         futs = [ex.submit(run_one, s, impl, a.lane, out, tmp, ports, a.timeout, a.verbose, a.trace_subject) for s in scripts]
         for i, f in enumerate(cf.as_completed(futs), 1):
             r = f.result()

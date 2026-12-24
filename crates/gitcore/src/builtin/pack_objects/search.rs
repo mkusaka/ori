@@ -566,7 +566,7 @@ impl Packer {
     fn ll_find_deltas(&mut self, list: &[usize], window: usize, progress: Option<Progress>) -> u32 {
         let (depth, threads) = (self.opt.depth, self.opt.threads.max(1) as usize);
         if threads > 1 && self.opt.progress > i32::from(self.opt.pack_to_stdout) {
-            eprintf!("Delta compression using up to {} threads\n", threads);
+            eprintf!("{}\n", tr!("Delta compression using up to {} threads", threads));
         }
         let hashes: Vec<u32> = list.iter().map(|&e| self.to_pack.objects[e].hash).collect();
         let same_path = |i: usize| hashes[i] != 0 && hashes[i] == hashes[i - 1];
@@ -606,10 +606,16 @@ impl Packer {
         let progress_nr = (last.start + last.nr) as u64;
         let (window, depth, threads) = (self.opt.window as usize, self.opt.depth, self.opt.threads.max(1) as usize);
         if threads > 1 && self.opt.progress > i32::from(self.opt.pack_to_stdout) {
-            eprintf!("Path-based delta compression using up to {} threads\n", threads);
+            let line = trn!(
+                threads as u64,
+                "Path-based delta compression using up to {} thread",
+                "Path-based delta compression using up to {} threads",
+                threads
+            );
+            eprintf!("{}\n", line);
         }
         let progress =
-            (self.opt.progress != 0).then(|| start_progress(self.r, "Compressing objects by path", progress_nr));
+            (self.opt.progress != 0).then(|| start_progress(self.r, tr!("Compressing objects by path"), progress_nr));
 
         let segments = partition(regions.len(), threads, 0, &|_| false);
         let (_, progress) = self.search(progress, segments, |search| {
@@ -659,7 +665,7 @@ impl Packer {
             return;
         }
         let progress =
-            (self.opt.progress != 0).then(|| start_progress(self.r, "Compressing objects", nr_deltas as u64));
+            (self.opt.progress != 0).then(|| start_progress(self.r, tr!("Compressing objects"), nr_deltas as u64));
         type_size_sort(&self.to_pack, self.islands.as_ref(), &mut delta_list);
         if self.ll_find_deltas(&delta_list, self.opt.window as usize + 1, progress) as usize != nr_deltas {
             die!("inconsistency with delta count");

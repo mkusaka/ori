@@ -30,15 +30,16 @@ known:~/each pack.git/objects/pack/*.rev 'git -C pack.git cat-file --batch-all-o
 chmod 0 pack.git/objects/pack/*.rev; git -C pack.git cat-file --batch-all-objects "--batch-check=%(objectsize:disk)"; chmod 0 pack.git/objects/pack/*.bitmap; git -C pack.git rev-list --use-bitmap-index --count --all; chmod -R u+rwX .
 rm -f cruft.git/objects/pack/*.mtimes; git -C cruft.git repack -q --cruft -d; git -C cruft.git fsck
 # The multi-pack-index
-~/each midx.git/objects/pack/multi-pack-index 'git -C midx.git rev-list --objects --all | wc -l' -- '\377' 0 4 5 6 7 8 11 12 16 20 24 30 36 48 -1
+~/each midx.git/objects/pack/multi-pack-index 'git -C midx.git rev-list --objects --all | wc -l' -- '\377' 0 4 5 6 7 9 11 12 16 20 24 30 36 48 -1
 ~/each midx.git/objects/pack/multi-pack-index 'git -C midx.git multi-pack-index verify' -- '\377' 0 4 5 6 11 12 20 30 100 200 -1 -33 -100
 ~/each midx.git/objects/pack/multi-pack-index 'git -C midx.git multi-pack-index verify' -- cut 0 11 12 31 32 64 100 500 -1 -100
 ~/each midx.git/objects/pack/multi-pack-index 'git -C midx.git cat-file --batch-all-objects --batch-check | tail -1' -- cut 0 11 32 100 500 -1 -100
 ~/each midx.git/objects/pack/multi-pack-index 'git -C midx.git multi-pack-index write' -- '\377' 0 4 6 11 20 -1
-for c in expire 'repack --batch-size=0' 'repack --batch-size=1k' verify 'write --bitmap'; do perl -0777 -i -pe 'substr($_, unpack("Q>", substr($_, index($_, "OOFF") + 4, 8)), 4) = "\0\0\0\x63"' midx.git/objects/pack/multi-pack-index; git -C midx.git multi-pack-index $c; echo $?; done; ls midx.git/objects/pack | wc -l
+for c in expire 'repack --batch-size=0' 'repack --batch-size=1k' verify 'write --bitmap'; do perl -0777 -i -pe 'substr($_, unpack("Q>", substr($_, index($_, "OOFF") + 4, 8)), 4) = "\0\0\0\x63"' midx.git/objects/pack/multi-pack-index; { git -C midx.git multi-pack-index $c; echo $?; } 2>&1 | cat; done; ls midx.git/objects/pack | wc -l
 for i in midx.git/objects/pack/*.pack; do rm $i; git -C midx.git multi-pack-index verify; git -C midx.git fsck; break; done
 chmod 0 midx.git/objects/pack/multi-pack-index; git -C midx.git log -1; git -C midx.git multi-pack-index verify; git -C midx.git multi-pack-index write; chmod -R u+rwX .
-~/each midx.git/objects/pack/multi-pack-index-*.bitmap 'git -C midx.git rev-list --use-bitmap-index --count --objects --all' -- '\377' 0 5 11 12
+~/each midx.git/objects/pack/multi-pack-index-*.bitmap 'git -C midx.git rev-list --use-bitmap-index --count --objects --all' -- '\377' 0 5 12
+~/each midx.git/objects/pack/multi-pack-index-*.bitmap 'git -C midx.git rev-list --use-bitmap-index --count --objects --all' -- '\001' 11
 known:~/each midx.git/objects/pack/multi-pack-index-*.bitmap 'git -C midx.git rev-list --use-bitmap-index --count --objects --all' -- '\377' 7
 chmod 0 midx.git/objects/pack/multi-pack-index-*.bitmap; git -C midx.git rev-list --use-bitmap-index --count --all; chmod -R u+rwX .
 cd chain.git/objects/pack/multi-pack-index.d; echo junk >>multi-pack-index-chain; git log -1; git multi-pack-index verify; git multi-pack-index write --incremental
@@ -64,7 +65,8 @@ o=$(~/up rev-parse HEAD:numbers | sed 's,^..,.git/objects/&/,'); chmod 0 $o; git
 o=$(~/up rev-parse HEAD:numbers | sed 's,^..,.git/objects/&/,'); rm -f $o; mkdir $o; git cat-file blob HEAD:numbers; git cat-file -e HEAD:numbers; git fsck; git hash-object -w numbers; git repack -ad
 o=$(~/up rev-parse HEAD:numbers | sed 's,^..,.git/objects/&/,'); chmod u+w $o; perl -MCompress::Zlib -e 'print compress("blob 99999999999999999999\0x")' >$o; git cat-file -s HEAD:numbers
 o=$(~/up rev-parse HEAD:numbers | sed 's,^..,.git/objects/&/,'); chmod u+w $o; perl -MCompress::Zlib -e 'print compress("blob 18446744073709551616\0x")' >$o; git cat-file -s HEAD:numbers
-o=$(~/up rev-parse HEAD:numbers | sed 's,^..,.git/objects/&/,'); chmod u+w $o; for h in 'blob 01' 'blob ' 'blob' 'bl ob 1' 'blob 1x' 'junk 1' ' 1' 'blob 5' 'blob 0'; do perl -MCompress::Zlib -e 'print compress("$ARGV[0]\0x")' "$h" >$o; echo "== $h"; git cat-file -t HEAD:numbers; git cat-file -s HEAD:numbers; git cat-file blob HEAD:numbers; git fsck; done
+o=$(~/up rev-parse HEAD:numbers | sed 's,^..,.git/objects/&/,'); chmod u+w $o; for h in 'blob 01' 'blob ' 'blob' 'bl ob 1' 'blob 1x' 'junk 1' ' 1' 'blob 0'; do perl -MCompress::Zlib -e 'print compress("$ARGV[0]\0x")' "$h" >$o; echo "== $h"; git cat-file -t HEAD:numbers; git cat-file -s HEAD:numbers; git cat-file blob HEAD:numbers; git fsck; done
+o=$(~/up rev-parse HEAD:numbers | sed 's,^..,.git/objects/&/,'); chmod u+w $o; for h in 'blob 5'; do perl -MCompress::Zlib -e 'print compress("$ARGV[0]\0x")' "$h" >$o; echo "== $h"; git cat-file -t HEAD:numbers; git cat-file -s HEAD:numbers; git cat-file blob HEAD:numbers; git fsck 2>&1 | sed 's/ [0-9a-f]*: hash-path/ X: hash-path/'; done
 # Alternates
 printf '%s\n' nope ../../pack.git/objects '#x' '"a\' >.git/objects/info/alternates; git count-objects -v; git fsck
 chmod 0 .git/objects/info; git count-objects -v; git log --oneline -1; chmod -R u+rwX .

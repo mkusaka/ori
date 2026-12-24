@@ -141,7 +141,10 @@ fn reset_index(ref_: Option<&[u8]>, oid: &ObjectId, reset_type: ResetType, quiet
 
 fn print_new_head_line(commit: CommitRef) {
     let mut buf = Vec::new();
-    printf!("HEAD is now at {}", repo_find_unique_abbrev(the_repository(), &commit.object.oid, DEFAULT_ABBREV.get()));
+    printf!(
+        _("HEAD is now at {}"),
+        repo_find_unique_abbrev(the_repository(), &commit.object.oid, DEFAULT_ABBREV.get())
+    );
     pp_commit_easy(CmitFmt::Oneline, commit, &mut buf);
     if !buf.is_empty() {
         printf!(" {}", b(&buf));
@@ -290,7 +293,7 @@ fn reset_mixed(pathspec: &Pathspec, oid: &ObjectId, intent_to_add: bool, quiet: 
     }
     let t_begin = getnanotime();
     let flags = if quiet { REFRESH_QUIET } else { REFRESH_IN_PORCELAIN };
-    r.index().refresh(flags, None, None, Some(b"Unstaged changes after reset:"));
+    r.index().refresh(flags, None, None, Some(&tr!("Unstaged changes after reset:").0));
     let t_delta_in_ms = (getnanotime() - t_begin) / 1_000_000;
     if !quiet && advice_enabled(Advice::ResetNoRefreshWarning) && t_delta_in_ms > REFRESH_INDEX_DELAY_WARNING_IN_MS {
         advise!(

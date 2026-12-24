@@ -1,0 +1,61 @@
+# Conversions other than "%s", untranslated and translated.
+sh ../e blame -L 5,6 a
+sh ../e -c pack.indexVersion=9 repack -q -a -d
+sh ../e -c pack.indexVersion=9 fast-import </dev/null
+printf 'blob\ndata 9\nabc' | sh ../e fast-import 2>&1 | sed 's/crash_[0-9]*/crash_X/'; rm .git/fast_import_crash_*
+printf 'blob\ndata 9\nabc' | sh ../e -c core.bigFileThreshold=1 fast-import 2>&1 | sed 's/crash_[0-9]*/crash_X/'; rm .git/fast_import_crash_*
+printf 'blob\ndata <<E\nabc\n' | sh ../e fast-import 2>&1 | sed 's/crash_[0-9]*/crash_X/'; rm .git/fast_import_crash_*
+printf 'commit x\ncommitter A <a@example.com> 1 +0000\ndata 0\nM 9 x y\n' | sh ../e fast-import 2>&1 | sed 's/crash_[0-9]*/crash_X/'; rm .git/fast_import_crash_*
+sh ../e index-pack nothing.pack
+echo junk >x.pack; sh ../e index-pack x.pack
+git pack-objects -q --all x </dev/null; for p in x-*.pack; do head -c 100 $p >y.pack; rm $p; done; sh ../e index-pack y.pack
+git pack-objects -q --all --stdout </dev/null | head -c 60 | sh ../e unpack-objects
+printf '\001\002' >.git/index; sh ../e status
+printf 'DIRC\000\000\000\011\000\000\000\000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' >.git/index; sh ../e status
+printf 'x\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-9\n+8\n' | sh ../e apply
+printf 'diff --git a/a b/a\n--- a/a\n+++ b/c\n@@ -1 +1 @@\n-3\n+8\n' | sh ../e apply
+printf 'diff --git a/a b/a\nnew mode x\n' | sh ../e apply
+printf -- '--- a/a\n+++ b/a\n@@ -1 +1 @@\n-3\n+8  \n' | sh ../e apply --whitespace=error
+printf -- '--- a/a\n+++ b/a\n@@ -1 +1 @@\n-3\n+8  \n' | sh ../e apply --whitespace=fix
+sh ../e apply --reject --3way </dev/null
+sh ../e diff --max-depth=x; sh ../e diff -O nothing; sh ../e diff --stat=x; sh ../e diff -Gx -Sy
+sh ../e log --date=nothing; sh ../e log --max-count=x; sh ../e log nothing; sh ../e log a..b..c; sh ../e log -L9,10:a
+sh ../e checkout HEAD HEAD^ a; sh ../e checkout --ours; sh ../e checkout --ours HEAD^; sh ../e checkout -b x..y
+sh ../e rebase --continue; sh ../e rebase nothing; sh ../e rebase --onto nothing HEAD
+mkdir .git/rebase-merge; for f in head-name onto orig-head; do git rev-parse HEAD >.git/rebase-merge/$f; done; touch .git/rebase-merge/interactive; echo "nothing HEAD" >.git/rebase-merge/git-rebase-todo; sh ../e rebase --continue
+git tag HEAD main; sh ../e rev-parse HEAD; sh ../e log -1 --oneline heads/main
+git tag main other; sh ../e rev-parse main; sh ../e branch --set-upstream-to=nothing; sh ../e branch --set-upstream-to=HEAD~1
+sh ../e branch -m nothing new; sh ../e branch -d nothing; sh ../e branch -c nothing x y; git checkout -q --detach; sh ../e branch -m x; sh ../e branch -c x; sh ../e branch -c x y z
+printf 'update refs/heads/x\n' | sh ../e update-ref --stdin
+printf 'update refs/heads/x zz\n' | sh ../e update-ref --stdin
+printf 'update refs/heads/x HEAD zz\n' | sh ../e update-ref --stdin
+printf 'update refs/heads/x HEAD HEAD x\n' | sh ../e update-ref --stdin
+printf 'update\n' | sh ../e update-ref --stdin; printf 'update \n' | sh ../e update-ref --stdin; printf 'create \n' | sh ../e update-ref --stdin
+printf 'create refs/heads/x\n' | sh ../e update-ref --stdin; printf 'symref-update refs/heads/x\n' | sh ../e update-ref --stdin
+printf 'verify refs/heads/x HEAD y\n' | sh ../e update-ref --stdin; printf 'delete refs/heads/x HEAD y\n' | sh ../e update-ref --stdin
+printf 'start x\n' | sh ../e update-ref --stdin; printf 'nothing\n' | sh ../e update-ref --stdin
+printf 'update refs/heads/x\0HEAD' | sh ../e update-ref -z --stdin; printf 'update refs/heads/x\0HEAD\0' | sh ../e update-ref -z --stdin
+printf '[core]\n\tx = "\n' >.git/config; sh ../e status
+printf '[include]\n\tpath = config\n' >>.git/config; sh ../e status
+sh ../e -c core.abbrev=x log; sh ../e -c core.abbrev=99999999999999 log; sh ../e -c color.remote=x status; sh ../e -c core.compression=99 status; sh ../e -c core.bare status
+git init -q --bare ../up.git; printf '#!/bin/sh\necho "error: x" >&2\nexit 1\n' >../up.git/hooks/pre-receive; chmod +x ../up.git/hooks/pre-receive; sh ../e push ../up.git other
+git init -q ../n; cd ../n; sh ../e -c color.remote fetch -q ../repo main
+git config extensions.objectFormat x; git config core.repositoryFormatVersion 1; sh ../e status
+git config core.repositoryFormatVersion 99; sh ../e status
+sh ../e gc --prune=nothing; sh ../e -c gc.pruneExpire=nothing gc; sh ../e -c gc.worktreePruneExpire=nothing gc -q
+sh ../e -c notes.mergeStrategy=x notes merge other; sh ../e notes show; sh ../e notes add -m x; sh ../e notes add -m y
+sh ../e hash-object nothing; sh ../e hash-object -w nothing; sh ../e hash-object -t nothing a; sh ../e hash-object --stdin-paths --stdin
+sh ../e cat-file -p nothing; sh ../e cat-file blob HEAD; sh ../e cat-file -t 1234; sh ../e cat-file --batch-check=%x </dev/null
+sh ../e merge-recursive 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 -- x y
+sh ../e show-branch --more=x; sh ../e show-branch $(seq 40 | sed 's/.*/HEAD/'); sh ../e show-branch --reflog=99
+sh ../e shortlog -wx HEAD; sh ../e clean; sh ../e -c clean.requireForce=x clean -n
+sh ../e remote add other; sh ../e remote add x y; sh ../e remote add x y; sh ../e remote rename a b; sh ../e remote remove a; sh ../e fetch nothing; sh ../e push nothing
+echo x >.git/shallow; sh ../e log
+echo junk >.git/packed-refs; sh ../e branch; sh ../e pack-refs
+o=$(git rev-parse HEAD); chmod u+w .git/objects/$(echo $o | sed 's/../&\//'); echo junk >.git/objects/$(echo $o | sed 's/../&\//'); sh ../e log; sh ../e fsck; sh ../e cat-file -p $o
+o=$(git hash-object -w a); rm .git/objects/$(echo $o | sed 's/../&\//'); sh ../e checkout-index -f a; sh ../e diff --cached; sh ../e fsck; sh ../e repack -a -d -q; rm -f .git/objects/pack/tmp_pack_*
+GIT_TRACE2=$PWD/a/x sh ../e version; GIT_TRACE2_DEBUG=1 GIT_TRACE2=$PWD/a/x sh ../e version
+sh ../e commit -F nothing; sh ../e commit -m x -F a; sh ../e commit; sh ../e tag -a; sh ../e tag x y z; sh ../e tag a..b
+sh ../e mv a b c; sh ../e mv a a; sh ../e rm nothing; sh ../e add nothing; echo x >.gitignore; echo x >x; sh ../e add x; echo y >a; git add a; echo z >a; sh ../e rm a
+git gc -q; git multi-pack-index write; printf 'MIDX\001\001\011' >x; dd if=x of=.git/objects/pack/multi-pack-index conv=notrunc 2>/dev/null; sh ../e multi-pack-index verify; sh ../e log -1 --format=%s
+git commit-graph write --reachable; for at in 4 5 6 7 20 40; do cp .git/objects/info/commit-graph x; chmod u+w x; printf '\177' | dd of=x bs=1 seek=$at conv=notrunc 2>/dev/null; mv x .git/objects/info/commit-graph; sh ../e commit-graph verify; git commit-graph write --reachable; done

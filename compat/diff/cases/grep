@@ -57,12 +57,14 @@ git grep --no-exclude-standard world; echo "=$?"; git grep --no-index world; ech
 git grep --recurse-submodules world; echo "=$?"; git -c submodule.recurse=true grep world HEAD
 rm file && git grep mmap
 rm file && ln -s src/hello.c file && git grep mmap
-chmod 0 file && git grep mmap; chmod 644 file
+# A thread reports the error while others write what they found, so not in one pipe.
+chmod 0 file && git grep mmap 2>err; echo "=$?"; cat err; rm err; chmod 644 file
 chmod 0 file && git grep --threads=1 mmap; chmod 644 file
 # damaged and missing objects
-rm -f $(cat ../oid.blob) && git grep --cached mmap
+rm -f $(cat ../oid.blob) && git grep --cached mmap 2>err; echo "=$?"; cat err; rm err
 rm -f $(cat ../oid.blob) && git grep --threads=1 mmap HEAD
-rm -f $(cat ../oid.blob) && git grep --cached -a mmap
+rm -f $(cat ../oid.blob) && git grep --cached -a mmap 2>err; echo "=$?"; cat err; rm err
+rm -f $(cat ../oid.blob) && git grep --threads=1 --cached -a mmap
 rm -f $(cat ../oid.sub) && git grep --threads=1 mmap HEAD
 rm -f $(cat ../oid.root) && git grep mmap HEAD
 # opening in a pager

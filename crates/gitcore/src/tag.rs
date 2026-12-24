@@ -10,6 +10,7 @@ use crate::object::{Object, ObjectType};
 use crate::packfile::is_promisor_object;
 use crate::parse::strtoumax;
 use crate::repository::{Repository, leak};
+use crate::strbuf::until_nul;
 use crate::tree::lookup_tree;
 use crate::usage::b;
 use crate::wrapper::write_in_full;
@@ -91,6 +92,7 @@ impl TagRef {
         let Some((ty, rest)) = rest.strip_prefix(b"type ").and_then(split_line).filter(|(ty, _)| ty.len() < 20) else {
             return -1;
         };
+        let ty = until_nul(ty);
         let tagged = match ty {
             b"blob" => lookup_blob(r, &oid).map(|o| o.obj()),
             b"tree" => lookup_tree(r, &oid).map(|o| o.obj()),
@@ -103,7 +105,7 @@ impl TagRef {
             return error!("bad tag pointer to {} in {}", oid, self.object.oid);
         }
         let Some((name, rest)) = rest.strip_prefix(b"tag ").and_then(split_line) else { return -1 };
-        self.set_tag(Some(name));
+        self.set_tag(Some(until_nul(name)));
         self.set_date(if rest.len() > 7 && rest.starts_with(b"tagger ") { parse_tag_date(rest) } else { 0 });
         self.object.set_parsed(true);
         0

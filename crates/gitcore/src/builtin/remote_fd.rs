@@ -11,7 +11,7 @@ const USAGE: &str = "git remote-fd <remote> <url>";
 const MAXCOMMAND: usize = 4096 - 2;
 
 /// Reads a command for a remote helper without the white space at its end.
-pub(super) fn read_command(error: &str) -> Option<Vec<u8>> {
+pub(super) fn read_command(fail: fn() -> !) -> Option<Vec<u8>> {
     let mut input = stdin();
     let mut line = Vec::new();
     while line.len() < MAXCOMMAND && line.last() != Some(&b'\n') {
@@ -20,7 +20,7 @@ pub(super) fn read_command(error: &str) -> Option<Vec<u8>> {
     }
     if line.is_empty() || input.error() {
         if input.error() {
-            die!("{}", error);
+            fail();
         }
         return None;
     }
@@ -38,7 +38,7 @@ pub(super) fn reply(text: &str) {
 }
 
 fn command_loop(input_fd: i32, output_fd: i32) {
-    while let Some(line) = read_command("Input error") {
+    while let Some(line) = read_command(|| die!(raw "Input error")) {
         if line == b"capabilities" {
             reply("*connect\n\n");
         } else if line.starts_with(b"connect ") {

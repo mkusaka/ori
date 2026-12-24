@@ -4,6 +4,9 @@
 
 mod support;
 
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -113,7 +116,7 @@ fn respond(request: &Request, root: &Path, count: usize) -> Vec<u8> {
             let refs = std::fs::read(root.join(file)).unwrap_or_default();
             response("200 OK", &["Set-Cookie: seen=1; Path=/; Expires=Fri, 31 Dec 2055 23:59:59 GMT"], &refs)
         }
-        _ => match std::fs::read(root.join(file)) {
+        _ => match object(root, file) {
             Err(_) => response("404 Not Found", &[TEXT], b"no such r\xe9po\n"),
             Ok(data) => {
                 let start =
@@ -129,6 +132,16 @@ fn respond(request: &Request, root: &Path, count: usize) -> Vec<u8> {
             }
         },
     }
+}
+
+/// With a file "pause", the answer to a request for an object takes as many milliseconds as it says.
+/// A client with one request at a time then never finds two of them done in one turn.
+fn object(root: &Path, file: &str) -> std::io::Result<Vec<u8>> {
+    if file.contains("objects/") {
+        let pause = std::fs::read_to_string(root.join("pause")).ok().and_then(|text| text.parse().ok());
+        std::thread::sleep(std::time::Duration::from_millis(pause.unwrap_or(0)));
+    }
+    std::fs::read(root.join(file))
 }
 
 fn start(name: &str) -> Option<Test> {
@@ -173,9 +186,13 @@ fn http_tool() -> PathBuf {
 }
 
 /// How often upstream alone is run if a walk of ours with one request at a time is
-/// not like that of upstream: in blocks, until one has a run like ours, up to all of them.
+/// not like that of upstream: in blocks, until each run of ours is like one, up to all of them.
 const BLOCK: usize = 20;
 const BLOCKS: usize = 15;
+/// How often ours is run then: a walker can be wrong in some runs only.
+const OURS: usize = 5;
+/// In milliseconds, see object().
+const PAUSE: &str = "10";
 
 const ONE_REQUEST: (&str, &str) = ("GIT_HTTP_MAX_REQUESTS", "1");
 
@@ -190,6 +207,38 @@ fn difference(theirs: &str, ours: &str) -> String {
     format!("=== upstream, first run\n{}\n=== ours\n{}", sides[0].join("\n"), sides[1].join("\n"))
 }
 
+/// The outcomes of upstream, and how often each came.
+type Seen = Vec<(Outcome, usize)>;
+
+/// What a run says, asks for and leaves, without the order. Of an unfinished file only the name.
+fn items(outcome: &Outcome) -> HashMap<&str, usize> {
+    let files = outcome.files.lines().map(|l| l.find(".temp ").map_or(l, |i| &l[..i + 5]));
+    let mut count = HashMap::new();
+    for item in outcome.err.lines().chain(outcome.requests.split_inclusive("\n\n")).chain(files) {
+        *count.entry(item).or_default() += 1;
+    }
+    count
+}
+
+/// What is in no run of upstream, or more or less often than in any of them.
+fn outside<'a>(ours: &Outcome, theirs: impl Iterator<Item = &'a Outcome> + Clone) -> Vec<String> {
+    let mut found = Vec::new();
+    if !theirs.clone().any(|o| (o.code, &o.out) == (ours.code, &ours.out)) {
+        found.push(format!("code {:?} and output {:?}", ours.code, ours.out));
+    }
+    let theirs: Vec<_> = theirs.map(items).collect();
+    let ours = items(ours);
+    let all: BTreeSet<&str> = theirs.iter().chain([&ours]).flat_map(|items| items.keys().copied()).collect();
+    for item in all {
+        let count = |items: &HashMap<&str, usize>| items.get(item).copied().unwrap_or(0);
+        let (min, max) = (theirs.iter().map(count).min().unwrap_or(0), theirs.iter().map(count).max().unwrap_or(0));
+        if !(min..=max).contains(&count(&ours)) {
+            found.push(format!("{} times, upstream {min} to {max}: {item}", count(&ours)));
+        }
+    }
+    found
+}
+
 trait Compare {
     fn compare(&self, case: &Case<'_>) -> Outcome;
     fn compare_fetch(&self, args: &[&str], env: &[(&str, &str)], input: &str) -> Outcome;
@@ -198,17 +247,10 @@ trait Compare {
         args: &[&str],
         env: &[(&str, &str)],
         input: &str,
-        ours: Outcome,
+        ours: &dyn Fn() -> Outcome,
         blocks: usize,
     ) -> Result<Outcome, String>;
-    fn run_upstream(
-        &self,
-        args: &[&str],
-        env: &[(&str, &str)],
-        input: &str,
-        runs: usize,
-        seen: &mut Vec<(Outcome, usize)>,
-    );
+    fn run_upstream(&self, args: &[&str], env: &[(&str, &str)], input: &str, runs: usize, seen: &mut Seen);
     fn fetch(&self, program: &Path, args: &[&str], env: &[(&str, &str)], input: &str) -> Outcome;
     fn ours(&self, args: &[&str]) -> Outcome;
 }
@@ -234,52 +276,63 @@ impl Compare for Test {
     /// compares what they say, ask for and leave behind.
     #[track_caller]
     fn compare_fetch(&self, args: &[&str], env: &[(&str, &str)], input: &str) -> Outcome {
-        let ours = self.fetch(Path::new(HTTP_FETCH), args, env, input);
+        let ours = || self.fetch(Path::new(HTTP_FETCH), args, env, input);
         let blocks = if env.contains(&ONE_REQUEST) { BLOCKS } else { 0 };
-        self.judge(args, env, input, ours, blocks).unwrap_or_else(|message| panic!("{message}"))
+        self.judge(args, env, input, &ours, blocks).unwrap_or_else(|message| panic!("{message}"))
     }
 
-    /// Whether upstream does exactly what `ours` did. With one request at a time that
+    /// Whether upstream does exactly what `ours` does. With one request at a time that
     /// includes the order. While the walker waits for an object, it goes on with those
     /// that it will need later. How many of them come before it says or does something
     /// else is a matter of time, and differs between runs of upstream, too: see
-    /// docs/harness-audit.md. So if there is a difference, one of further runs of
-    /// upstream alone has to be exactly like ours.
+    /// docs/harness-audit.md. If there is a difference, upstream alone runs again. Then
+    /// most runs of ours have to be exactly like one of those, and all without exception
+    /// have to stay within what upstream does, see outside().
     fn judge(
         &self,
         args: &[&str],
         env: &[(&str, &str)],
         input: &str,
-        ours: Outcome,
+        ours: &dyn Fn() -> Outcome,
         blocks: usize,
     ) -> Result<Outcome, String> {
-        let mut seen = Vec::new();
+        let mut runs: Vec<Outcome> = (0..if blocks > 0 { OURS } else { 1 }).map(|_| ours()).collect();
+        let mut seen = Seen::new();
         self.run_upstream(args, env, input, 1, &mut seen);
-        if seen[0].0 == ours {
-            return Ok(ours);
-        }
-        for block in 1..=blocks {
+        let is_among = |run: &Outcome, seen: &Seen| seen.iter().any(|(theirs, _)| theirs == run);
+        let mut block = 0;
+        while block < blocks && !runs.iter().all(|run| is_among(run, &seen)) {
             self.run_upstream(args, env, input, BLOCK, &mut seen);
-            if let Some((_, count)) = seen.iter().find(|(theirs, _)| *theirs == ours) {
-                let (runs, counts) = (1 + block * BLOCK, seen.iter().map(|s| s.1).collect::<Vec<_>>());
-                println!("upstream varies: {args:?}: {counts:?} of {runs} runs, {count} like ours");
-                println!("{}", difference(&seen[0].0.to_string(), &ours.to_string()));
-                return Ok(ours);
+            block += 1;
+        }
+        let Some(odd) = runs.iter().position(|run| !is_among(run, &seen)) else {
+            if block > 0 {
+                let counts: Vec<_> = seen.iter().map(|s| s.1).collect();
+                println!("upstream varies: {args:?}: {counts:?} of {} runs", 1 + block * BLOCK);
+                for run in runs.iter().filter(|run| **run != seen[0].0) {
+                    println!("{}", difference(&seen[0].0.to_string(), &run.to_string()));
+                }
+            }
+            return Ok(runs.swap_remove(0));
+        };
+        let theirs = || seen.iter().map(|(theirs, _)| theirs);
+        let mut wrong: Vec<String> = runs.iter().flat_map(|run| outside(run, theirs())).collect();
+        if blocks > 0 && wrong.is_empty() {
+            runs.extend((0..BLOCK).map(|_| ours()));
+            wrong.extend(runs.iter().flat_map(|run| outside(run, theirs())));
+            let known = runs.iter().filter(|run| is_among(run, &seen)).count();
+            println!("ours varies: {args:?}: {known} of {} runs are like one of upstream", runs.len());
+            if wrong.is_empty() && known > runs.len() / 2 {
+                return Ok(runs.swap_remove(0));
             }
         }
         let theirs: String = seen.iter().map(|(o, count)| format!("=== upstream, {count} times\n{o}\n")).collect();
-        Err(format!("{args:?} {env:?}: no run of upstream is like ours\n{theirs}=== ours\n{ours}"))
+        let wrong = wrong.join("\n");
+        Err(format!("{args:?} {env:?}: not like upstream\n{wrong}\n{theirs}=== ours\n{}", runs[odd]))
     }
 
     /// Counts the different outcomes of upstream alone.
-    fn run_upstream(
-        &self,
-        args: &[&str],
-        env: &[(&str, &str)],
-        input: &str,
-        runs: usize,
-        seen: &mut Vec<(Outcome, usize)>,
-    ) {
+    fn run_upstream(&self, args: &[&str], env: &[(&str, &str)], input: &str, runs: usize, seen: &mut Seen) {
         for _ in 0..runs {
             let outcome = self.fetch(&self.upstream.join("git-http-fetch"), args, env, input);
             match seen.iter_mut().find(|(o, _)| *o == outcome) {
@@ -300,6 +353,8 @@ impl Compare for Test {
         };
         std::fs::remove_dir_all(self.root.join("repo/.git")).unwrap();
         self.git("repo", &["init", "-q", "."]);
+        let pause = std::env::var("PAUSE").unwrap_or_else(|_| PAUSE.to_owned());
+        std::fs::write(self.root.join("served/pause"), if one { &pause } else { "0" }).unwrap();
         self.server.take_log();
         let mut cmd = self.command(program);
         cmd.env("GIT_COMMITTER_NAME", "A").env("GIT_COMMITTER_EMAIL", "a@example.com");
@@ -326,7 +381,17 @@ impl Compare for Test {
                 // An object that is being fetched when the program ends: upstream, too, sometimes
                 // has got its data by then.
                 let len = if !one && name.ends_with(".temp") && !name.contains("/pack/") { 0 } else { data.len() };
-                files.push(format!("{name} {len} {}\n", if refs { text(&data) } else { String::new() }));
+                let more = match name {
+                    _ if refs => text(&data),
+                    // What is finished has the same content, too.
+                    _ if name.contains("/objects/") && !name.ends_with(".temp") => {
+                        let mut hasher = DefaultHasher::new();
+                        data.hash(&mut hasher);
+                        format!("{:x}", hasher.finish())
+                    }
+                    _ => String::new(),
+                };
+                files.push(format!("{name} {len} {more}\n"));
             }
         }
         files.sort();
@@ -769,14 +834,24 @@ fn failed_walks_are_told_apart() {
         let args = [&["walk", how, &merge, url][..], &objects.lines().collect::<Vec<_>>()].concat();
         test.fetch(&http_tool(), &args, &[ONE_REQUEST], "")
     };
-    let judge = |ours, blocks| test.judge(&["-v", &merge, url], &[ONE_REQUEST], "", ours, blocks);
-    let usual = judge(walk("as-ours"), BLOCKS).unwrap_or_else(|message| panic!("{message}"));
+    let judge = |how, blocks| test.judge(&["-v", &merge, url], &[ONE_REQUEST], "", &|| walk(how), blocks);
+    // The same in one of four runs.
+    let sometimes = |how: &str| {
+        let count = Cell::new(0);
+        let ours = || {
+            count.set(count.get() + 1);
+            walk(if count.get() % 4 == 0 { how } else { "as-ours" })
+        };
+        test.judge(&["-v", &merge, url], &[ONE_REQUEST], "", &ours, 1)
+    };
+    let usual = judge("as-ours", BLOCKS).unwrap_or_else(|message| panic!("{message}"));
     for how in ["stop-at-once", "fetch-all"] {
         let outcome = walk(how);
         let count = |outcome: &Outcome| outcome.requests.matches("GET ").count();
         assert_eq!(how == "fetch-all", count(&outcome) > count(&usual), "{outcome}");
         assert_eq!((outcome.code, &outcome.out), (usual.code, &usual.out));
-        assert!(judge(outcome, 1).is_err(), "{how} was not noticed");
+        assert!(judge(how, 1).is_err(), "{how} was not noticed");
+        assert!(sometimes(how).is_err(), "{how} in one of four runs was not noticed");
     }
 }
 
@@ -793,9 +868,19 @@ fn failed_walks_of_upstream() {
     let runs = std::env::var("RUNS").map_or(200, |n| n.parse().unwrap());
     let mut seen = Vec::new();
     test.run_upstream(&["-v", &merge, "http://127.0.0.1:$PORT/repo"], &[ONE_REQUEST], "", runs, &mut seen);
-    for (outcome, count) in seen {
+    // Each outcome compared with those of all other runs.
+    let mut strays = 0;
+    for (i, (outcome, count)) in seen.iter().enumerate() {
         println!("=== {count} of {runs} runs\n{outcome}");
+        if *count == 1 {
+            let others = seen.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, (other, _))| other);
+            let wrong = outside(outcome, others);
+            strays += usize::from(!wrong.is_empty());
+            wrong.iter().for_each(|what| println!("OUTSIDE {what}"));
+        }
     }
+    let once = seen.iter().filter(|s| s.1 == 1).count();
+    println!("SUM {} outcomes of {runs} runs, {once} came once, {strays} of them outside the others", seen.len());
 }
 
 #[test]

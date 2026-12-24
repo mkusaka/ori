@@ -11,6 +11,7 @@ use crate::diff::COLOR_DIFF_SLOTS;
 use crate::environment::git_default_config;
 use crate::exec_cmd::{execv_git_cmd, system_path};
 use crate::fsck::list_config_fsck_msg_ids;
+use crate::gettext::translated;
 use crate::git::{GIT_MORE_INFO_STRING, GIT_USAGE_STRING, is_builtin};
 use crate::grep::color_grep_slots;
 use crate::help::{
@@ -142,7 +143,6 @@ fn execlp(path: &[u8], argv: &[&[u8]]) {
     let args: Vec<_> = argv.iter().map(|a| cstr(a)).collect();
     let mut ptrs: Vec<_> = args.iter().map(|a| a.as_ptr()).collect();
     ptrs.push(std::ptr::null());
-    stdio::flush_stdout();
     // SAFETY: NUL-terminated strings in a null-terminated array.
     unsafe { libc::execvp(path.as_ptr(), ptrs.as_ptr()) };
 }
@@ -348,13 +348,13 @@ fn check_git_cmd(cmd: &[u8], exclude_guides: bool) -> Vec<u8> {
         // "git cmd --help" from "git help cmd". In the latter case, or if cmd
         // is an alias for a shell command, just print the alias definition.
         if !exclude_guides || alias.starts_with(b"!") {
-            printf!("'{}' is aliased to '{}'\n", b(cmd), b(&alias));
+            printf!("{}\n", tr!("'{}' is aliased to '{}'", b(cmd), b(&alias)));
             stdio::exit(0);
         }
         // Otherwise, we pretend that the command was "git word0 --help". We
         // use split_cmdline() to get the first word of the alias, to ensure
         // that we use the same rules as when the alias is actually used.
-        eprintf!("'{}' is aliased to '{}'\n", b(cmd), b(&alias));
+        eprintf!("{}\n", tr!("'{}' is aliased to '{}'", b(cmd), b(&alias)));
         return match split_cmdline(&alias) {
             Ok(argv) => argv.into_iter().next().unwrap_or_default(),
             Err(e) => die!("bad alias.{} string: {}", b(cmd), e),
@@ -366,7 +366,7 @@ fn check_git_cmd(cmd: &[u8], exclude_guides: bool) -> Vec<u8> {
 fn opt_mode_usage(args: &[Vec<u8>], opt_mode: &str, format: i32, options: &[Opt<'_>]) {
     if !args.is_empty() {
         usage_msg_opt(
-            format_args!("the '{opt_mode}' option doesn't take any non-option arguments"),
+            tr!("the '{opt_mode}' option doesn't take any non-option arguments"),
             &BUILTIN_HELP_USAGE,
             options,
         );
@@ -377,11 +377,7 @@ fn opt_mode_usage(args: &[Vec<u8>], opt_mode: &str, format: i32, options: &[Opt<
         HELP_FORMAT_INFO => "--info",
         _ => "--web",
     };
-    usage_msg_opt(
-        format_args!("options '{opt_mode}' and '{opt_fmt}' cannot be used together"),
-        &BUILTIN_HELP_USAGE,
-        options,
-    );
+    usage_msg_opt(tr!("options '{opt_mode}' and '{opt_fmt}' cannot be used together"), &BUILTIN_HELP_USAGE, options);
 }
 
 pub fn cmd_help(mut args: Vec<Vec<u8>>, prefix: Option<&[u8]>, _repo: Option<&'static Repository>) -> i32 {
@@ -424,7 +420,7 @@ pub fn cmd_help(mut args: Vec<Vec<u8>>, prefix: Option<&[u8]>, _repo: Option<&'s
 
     if cmd_mode.get() != HelpAction::All && (show_external_commands.get().is_some() || show_aliases.get().is_some()) {
         usage_msg_opt(
-            format_args!("the '--no-[external-commands|aliases]' options can only be used with '--all'"),
+            tr!("the '--no-[external-commands|aliases]' options can only be used with '--all'"),
             &BUILTIN_HELP_USAGE,
             &options,
         );
@@ -453,15 +449,15 @@ pub fn cmd_help(mut args: Vec<Vec<u8>>, prefix: Option<&[u8]>, _repo: Option<&'s
                 );
                 return 0;
             }
-            printf!("usage: {}\n\n", GIT_USAGE_STRING);
+            printf!(_("usage: {}{}"), translated(GIT_USAGE_STRING), "\n\n");
             let (main_cmds, other_cmds) = load_command_list(b"git-");
             list_commands(&main_cmds, &other_cmds);
-            printf!("{}\n", GIT_MORE_INFO_STRING);
+            printf!("{}\n", translated(GIT_MORE_INFO_STRING));
         }
         HelpAction::Guides => {
             check("--guides");
             list_guides_help();
-            printf!("{}\n", GIT_MORE_INFO_STRING);
+            printf!("{}\n", translated(GIT_MORE_INFO_STRING));
             return 0;
         }
         HelpAction::ConfigForCompletion => {
@@ -497,15 +493,15 @@ pub fn cmd_help(mut args: Vec<Vec<u8>>, prefix: Option<&[u8]>, _repo: Option<&'s
             check("--config");
             setup_pager(the_repository());
             list_config_help(ShowConfigType::Human);
-            printf!("\n{}\n", "'git help config' for more information");
+            printf!("\n{}\n", tr!("'git help config' for more information"));
             return 0;
         }
     }
 
     let Some(cmd) = args.first() else {
-        printf!("usage: {}\n\n", GIT_USAGE_STRING);
+        printf!(_("usage: {}{}"), translated(GIT_USAGE_STRING), "\n\n");
         list_common_cmds_help();
-        printf!("\n{}\n", GIT_MORE_INFO_STRING);
+        printf!("\n{}\n", translated(GIT_MORE_INFO_STRING));
         return 0;
     };
 

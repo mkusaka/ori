@@ -2,7 +2,7 @@
 //! in the "---" and "+++" lines of traditional patches.
 
 use super::{ApplyState, Patch};
-use crate::cstdlib::{at, c_str, strtoumax};
+use crate::cstdlib::{at, c_str, strtoul_octal, strtoumax};
 use crate::ctype::{isdigit, isspace};
 use crate::date::tz_to_minutes;
 use crate::dir::count_slashes;
@@ -295,28 +295,47 @@ impl ApplyState {
 /// As a result, gitdiff_{old|new}name() will check
 /// their names against any previous information, just
 /// to make sure..
+enum Side {
+    Old,
+    New,
+}
+
 fn gitdiff_verify_name(
     state: &GitdiffData<'_>,
     line: &[u8],
     isnull: bool,
     name: &mut Option<Vec<u8>>,
-    side: &str,
+    side: Side,
 ) -> i32 {
     let find = || find_name(state.root, line, state.p_value, TERM_TAB);
-    let at_line = || match state.patch_input_file {
-        Some(file) => xstrfmt!("at {}:{}", b(file), state.linenr),
-        None => xstrfmt!("on line {}", state.linenr),
-    };
+    let (file, linenr) = (state.patch_input_file, state.linenr);
     match name {
         None if !isnull => *name = find(),
         Some(name) if isnull => {
-            return error!("git apply: bad git-diff - expected /dev/null, got {} {}", b(name), b(&at_line()));
+            return match file {
+                Some(file) => {
+                    error!("git apply: bad git-diff - expected /dev/null, got {} at {}:{linenr}", b(name), b(file))
+                }
+                None => error!("git apply: bad git-diff - expected /dev/null, got {} on line {linenr}", b(name)),
+            };
         }
         Some(_) if find() != *name => {
-            return error!("git apply: bad git-diff - inconsistent {side} filename {}", b(&at_line()));
+            return match (side, file) {
+                (Side::New, Some(file)) => {
+                    error!("git apply: bad git-diff - inconsistent new filename at {}:{linenr}", b(file))
+                }
+                (Side::Old, Some(file)) => {
+                    error!("git apply: bad git-diff - inconsistent old filename at {}:{linenr}", b(file))
+                }
+                (Side::New, None) => error!("git apply: bad git-diff - inconsistent new filename on line {linenr}"),
+                (Side::Old, None) => error!("git apply: bad git-diff - inconsistent old filename on line {linenr}"),
+            };
         }
         None if !is_dev_null(line) => {
-            return error!("git apply: bad git-diff - expected /dev/null {}", b(&at_line()));
+            return match file {
+                Some(file) => error!("git apply: bad git-diff - expected /dev/null at {}:{linenr}", b(file)),
+                None => error!("git apply: bad git-diff - expected /dev/null on line {linenr}"),
+            };
         }
         _ => {}
     }
@@ -324,25 +343,11 @@ fn gitdiff_verify_name(
 }
 
 fn gitdiff_oldname(state: &GitdiffData<'_>, line: &[u8], patch: &mut Patch<'_>) -> i32 {
-    gitdiff_verify_name(state, line, patch.is_new != 0, &mut patch.old_name, "old")
+    gitdiff_verify_name(state, line, patch.is_new != 0, &mut patch.old_name, Side::Old)
 }
 
 fn gitdiff_newname(state: &GitdiffData<'_>, line: &[u8], patch: &mut Patch<'_>) -> i32 {
-    gitdiff_verify_name(state, line, patch.is_delete != 0, &mut patch.new_name, "new")
-}
-
-/// `strtoul(s, &end, 8)`
-fn strtoul_octal(s: &[u8]) -> (u64, usize) {
-    let mut pos = s.iter().take_while(|c| matches!(**c, b' ' | b'\t'..=b'\r')).count();
-    let negative = at(s, pos) == b'-';
-    pos += usize::from(negative || at(s, pos) == b'+');
-    let digits = s[pos..].iter().take_while(|c| (b'0'..=b'7').contains(*c));
-    let (value, len) =
-        digits.fold((0u64, 0), |(v, n), c| (v.saturating_mul(8).saturating_add(u64::from(c - b'0')), n + 1));
-    if len == 0 {
-        return (0, 0);
-    }
-    (if negative { value.wrapping_neg() } else { value }, pos + len)
+    gitdiff_verify_name(state, line, patch.is_delete != 0, &mut patch.new_name, Side::New)
 }
 
 fn parse_mode_line(state: &GitdiffData<'_>, line: &[u8], mode: &mut u32) -> i32 {
@@ -617,32 +622,57 @@ pub fn parse_git_diff_header(
         *linenr += 1;
     }
 
-    let fail = |msg: &str, linenr: i32| {
-        match patch_input_file {
-            Some(file) => error!("{msg} at {}:{linenr}", b(file)),
-            None => error!("{msg} (line {linenr})"),
-        };
-        Err(-128)
-    };
+    let file = patch_input_file.map(|file| b(file));
     if patch.old_name.is_none() && patch.new_name.is_none() {
         if patch.def_name.is_none() {
-            let s = if p_value == 1 { "" } else { "s" };
-            let msg = format!(
-                "git diff header lacks filename information when removing {p_value} leading pathname component{s}"
-            );
-            return fail(&msg, *linenr);
+            let msg = match file {
+                Some(file) => report!(
+                    Q_(
+                        p_value as u64,
+                        "git diff header lacks filename information when removing {} leading pathname component at {}:{}",
+                        "git diff header lacks filename information when removing {} leading pathname components at {}:{}"
+                    ),
+                    p_value,
+                    file,
+                    linenr
+                ),
+                None => report!(
+                    Q_(
+                        p_value as u64,
+                        "git diff header lacks filename information when removing {} leading pathname component (line {})",
+                        "git diff header lacks filename information when removing {} leading pathname components (line {})"
+                    ),
+                    p_value,
+                    linenr
+                ),
+            };
+            msg.error();
+            return Err(-128);
         }
         patch.old_name.clone_from(&patch.def_name);
         patch.new_name.clone_from(&patch.def_name);
     }
     if patch.new_name.is_none() && patch.is_delete == 0 || patch.old_name.is_none() && patch.is_new == 0 {
-        return fail("git diff header lacks filename information", *linenr);
+        match file {
+            Some(file) => error!("git diff header lacks filename information at {file}:{linenr}"),
+            None => error!("git diff header lacks filename information (line {linenr})"),
+        };
+        return Err(-128);
     }
+    let linenr = patch.extension_linenr;
     if patch.is_new > 0 && patch.old_name.is_some() {
-        return fail("git diff header has \"---\" before \"new file mode\"", patch.extension_linenr);
+        match file {
+            Some(file) => error!("git diff header has \"---\" before \"new file mode\" at {file}:{linenr}"),
+            None => error!("git diff header has \"---\" before \"new file mode\" (line {linenr})"),
+        };
+        return Err(-128);
     }
     if patch.is_delete > 0 && patch.new_name.is_some() {
-        return fail("git diff header has \"+++\" before \"deleted file mode\"", patch.extension_linenr);
+        match file {
+            Some(file) => error!("git diff header has \"+++\" before \"deleted file mode\" at {file}:{linenr}"),
+            None => error!("git diff header has \"+++\" before \"deleted file mode\" (line {linenr})"),
+        };
+        return Err(-128);
     }
     patch.is_toplevel_relative = true;
     Ok(offset)

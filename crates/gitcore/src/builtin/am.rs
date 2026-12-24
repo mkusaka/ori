@@ -51,8 +51,8 @@ use crate::tree_walk::TreeDesc;
 use crate::unpack_trees::{UnpackReset, UnpackTreesOptions, oneway_merge, twoway_merge, unpack_trees};
 use crate::usage::{b, errno};
 use crate::wrapper::{
-    fopen_for_writing, fopen_read, getenv, is_empty_or_missing_file, lstat, mkdir, s_isdir, s_isreg, unlink,
-    write_file_buf, write_in_full, xfopen_read, xfopen_write,
+    fopen_read, fopen_write, getenv, is_empty_or_missing_file, lstat, mkdir, s_isdir, s_isreg, unlink, write_file_buf,
+    write_in_full, xfopen_read, xfopen_write,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -457,7 +457,7 @@ impl AmState {
                 Some(file)
             };
             let mail = self.path(xstrfmt!("{:0w$}", i + 1, w = self.prec));
-            let Some(mut out) = fopen_for_writing(&mail) else {
+            let Some(mut out) = fopen_write(&mail, libc::O_TRUNC) else {
                 error_errno!("could not open '{}' for writing", b(&mail));
                 return false;
             };
@@ -465,6 +465,7 @@ impl AmState {
                 Some(mut file) => convert(&mut out, &mut file),
                 None => convert(&mut out, &mut stdin()),
             };
+            out.close();
             if !ok {
                 error!("could not parse patch '{}'", b(path));
                 return false;
@@ -529,7 +530,7 @@ impl AmState {
     /// Setup a new am session for applying patches
     fn setup(&mut self, patch_format: Option<PatchFormat>, paths: &[Vec<u8>], keep_cr: Option<bool>) {
         let Some(patch_format) = patch_format.or_else(|| detect_patch_format(paths)) else {
-            eprintf!("Patch format detection failed.\n");
+            eprintf!("{}\n", tr!("Patch format detection failed."));
             stdio::exit(128);
         };
 
@@ -646,14 +647,14 @@ impl AmState {
             advise_if_enabled!(Advice::MergeConflict, "{}", b(msg));
         } else {
             let cmdline = if self.interactive.get() { "git am -i" } else { "git am" };
-            let mut sb = xstrfmt!("When you have resolved this problem, run \"{} --continue\".\n", cmdline);
-            addf!(sb, "If you prefer to skip this patch, run \"{} --skip\" instead.\n", cmdline);
+            let mut sb = xstrfmt!(_("When you have resolved this problem, run \"{} --continue\".\n"), cmdline);
+            addf!(sb, _("If you prefer to skip this patch, run \"{} --skip\" instead.\n"), cmdline);
 
             if advice_enabled(Advice::AmWorkDir) && self.patch_is_empty() && !self.index_has_changes() {
-                addf!(sb, "To record the empty patch as an empty commit, run \"{} --allow-empty\".\n", cmdline);
+                addf!(sb, _("To record the empty patch as an empty commit, run \"{} --allow-empty\".\n"), cmdline);
             }
 
-            addf!(sb, "To restore the original branch and stop patching, run \"{} --abort\".", cmdline);
+            addf!(sb, _("To restore the original branch and stop patching, run \"{} --abort\"."), cmdline);
             advise_if_enabled!(Advice::MergeConflict, "{}", b(&sb));
         }
         stdio::exit(128);
@@ -885,7 +886,7 @@ impl AmState {
             return error!("Repository lacks necessary blobs to fall back on 3-way merge.");
         };
 
-        say!(self, "Using index info to reconstruct a base tree...");
+        say!(self, _("Using index info to reconstruct a base tree..."));
 
         if !self.quiet.get() {
             // List paths that needed 3-way fallback, so that the user can
@@ -906,7 +907,7 @@ impl AmState {
             return error!("could not write tree");
         };
 
-        say!(self, "Falling back to patching base and 3-way merge...");
+        say!(self, _("Falling back to patching base and 3-way merge..."));
 
         index.discard();
         self.r.read_index();
@@ -960,7 +961,7 @@ impl AmState {
 
         let parent = repo_get_oid_commit(self.r, b"HEAD");
         if parent.is_none() && !self.quiet.get() {
-            eprintf!("applying to an empty history\n");
+            eprintf!("{}\n", tr!("applying to an empty history"));
         }
         let parents = list_from(parent.as_ref().and_then(|oid| lookup_commit(self.r, oid)));
 
@@ -1013,12 +1014,12 @@ impl AmState {
     /// Returns true if the user chooses to skip it.
     fn do_interactive(&mut self) -> bool {
         loop {
-            puts("Commit Body is:");
+            puts(tr!("Commit Body is:"));
             puts("--------------------------");
             printf!("{}", b(c_str(self.msg())));
             puts("--------------------------");
 
-            printf!("Apply? [y]es/[n]o/[e]dit/[v]iew patch/[a]ccept all: ");
+            printf!(_("Apply? [y]es/[n]o/[e]dit/[v]iew patch/[a]ccept all: "));
             let Some(reply) = read_reply() else { die!("unable to read from stdin; aborting") };
 
             match reply {
@@ -1081,15 +1082,15 @@ impl AmState {
         if self.patch_is_empty() {
             match self.empty_type.get() {
                 EmptyAction::Drop => {
-                    say!(self, "Skipping: {}", b(self.subject()));
+                    say!(self, _("Skipping: {}"), b(self.subject()));
                     return;
                 }
                 EmptyAction::Keep => {
                     to_keep = true;
-                    say!(self, "Creating an empty commit: {}", b(self.subject()));
+                    say!(self, _("Creating an empty commit: {}"), b(self.subject()));
                 }
                 EmptyAction::Stop => {
-                    puts("Patch is empty.");
+                    puts(tr!("Patch is empty."));
                     self.die_user_resolve();
                 }
             }
@@ -1102,7 +1103,7 @@ impl AmState {
             return self.do_commit();
         }
 
-        say!(self, "Applying: {}", b(self.subject()));
+        say!(self, _("Applying: {}"), b(self.subject()));
 
         let mut apply_status = self.run_apply(None);
 
@@ -1112,13 +1113,13 @@ impl AmState {
             // Applying the patch to an earlier tree and merging
             // the result may have produced the same tree as ours.
             if apply_status == 0 && !self.index_has_changes() {
-                say!(self, "No changes -- Patch already applied.");
+                say!(self, _("No changes -- Patch already applied."));
                 return;
             }
         }
 
         if apply_status != 0 {
-            puts(xstrfmt!("Patch failed at {} {}", b(&self.msgnum()), b(self.subject())));
+            puts(xstrfmt!(_("Patch failed at {} {}"), b(&self.msgnum()), b(self.subject())));
 
             if advice_enabled(Advice::AmWorkDir) {
                 advise!("Use 'git am --show-current-patch=diff' to see the failed patch");
@@ -1178,27 +1179,23 @@ impl AmState {
     fn resolve(&mut self, allow_empty: bool) {
         self.validate_resume_state();
 
-        say!(self, "Applying: {}", b(self.subject()));
+        say!(self, _("Applying: {}"), b(self.subject()));
 
         if !self.index_has_changes() {
             if allow_empty && self.patch_is_empty() {
-                puts("No changes - recorded it as an empty commit.");
+                puts(tr!("No changes - recorded it as an empty commit."));
             } else {
-                puts(
-                    "No changes - did you forget to use 'git add'?\n\
+                puts(tr!("No changes - did you forget to use 'git add'?\n\
                      If there is nothing left to stage, chances are that something else\n\
-                     already introduced the same changes; you might want to skip this patch.",
-                );
+                     already introduced the same changes; you might want to skip this patch."));
                 self.die_user_resolve();
             }
         }
 
         if self.r.index().is_unmerged() {
-            puts(
-                "You still have unmerged paths in your index.\n\
+            puts(tr!("You still have unmerged paths in your index.\n\
                  You should 'git add' each file with resolved conflicts to mark them as such.\n\
-                 You might run `git rm` on a file to accept \"deleted by them\" for it.",
-            );
+                 You might run `git rm` on a file to accept \"deleted by them\" for it."));
             self.die_user_resolve();
         }
 
@@ -1505,7 +1502,7 @@ fn hg_patch_to_mail(out: &mut Stream, input: &mut Stream) -> bool {
             match hg_date(date) {
                 Ok(date) => out.printf(format_args!("Date: {}\n", b(&date))),
                 Err(message) => {
-                    error!("{}", message);
+                    error!(_(message));
                     return false;
                 }
             }
@@ -1711,8 +1708,9 @@ pub fn cmd_am(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opti
 
     if arguments.binary.get().is_some() {
         eprintf!(
-            "The -b/--binary option has been a no-op for long time, and\n\
-             it will be removed. Please do not use it anymore.\n"
+            "{}\n",
+            tr!("The -b/--binary option has been a no-op for long time, and\n\
+             it will be removed. Please do not use it anymore.")
         );
     }
 

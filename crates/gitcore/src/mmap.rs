@@ -47,7 +47,8 @@ impl Mmap {
         }
         // SAFETY: creates a new mapping, which affects no existing memory.
         let data = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, fd, offset) };
-        (data != libc::MAP_FAILED).then_some(Mmap { data: data.cast(), len })
+        // Only then: dropping one that failed would change errno.
+        (data != libc::MAP_FAILED).then(|| Mmap { data: data.cast(), len })
     }
 
     /// `xmmap()`: dies on failure.
@@ -75,5 +76,23 @@ impl Drop for Mmap {
             // SAFETY: unmaps exactly what was mapped; no slice outlives `self`.
             unsafe { libc::munmap(self.data.cast_mut().cast(), self.len) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn keeps_errno() {
+        let dir = std::fs::File::open("/").unwrap();
+        // SAFETY: a new mapping, which is not even made.
+        let raw =
+            unsafe { libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ, libc::MAP_PRIVATE, dir.as_raw_fd(), 0) };
+        assert_eq!(raw, libc::MAP_FAILED);
+        let expected = errno();
+        assert!(Mmap::map(dir.as_raw_fd(), 0, 4096).is_none());
+        assert_eq!(errno(), expected);
     }
 }

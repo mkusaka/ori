@@ -176,16 +176,16 @@ impl Repository {
         match reason {
             FsmonitorReason::Ok => Vec::new(),
             FsmonitorReason::Bare => {
-                xstrfmt!("bare repository '{}' is incompatible with fsmonitor", b(&xgetcwd()))
+                xstrfmt!(_("bare repository '{}' is incompatible with fsmonitor"), b(&xgetcwd()))
             }
             FsmonitorReason::Error => {
-                xstrfmt!("repository '{}' is incompatible with fsmonitor due to errors", worktree)
+                xstrfmt!(_("repository '{}' is incompatible with fsmonitor due to errors"), worktree)
             }
             FsmonitorReason::Remote => {
-                xstrfmt!("remote repository '{}' is incompatible with fsmonitor", worktree)
+                xstrfmt!(_("remote repository '{}' is incompatible with fsmonitor"), worktree)
             }
             FsmonitorReason::NoSockets => xstrfmt!(
-                "socket directory '{}' is incompatible with fsmonitor due to lack of Unix sockets support",
+                _("socket directory '{}' is incompatible with fsmonitor due to lack of Unix sockets support"),
                 b(dirname(fsmonitor_ipc::get_path(self)))
             ),
         }

@@ -9,6 +9,7 @@ use crate::dir::{
 };
 use crate::entry::{Checkout, checkout_entry};
 use crate::environment::git_default_config;
+use crate::gettext::Translated;
 use crate::lockfile::{LOCK_DIE_ON_ERROR, LockFile};
 use crate::object::s_isgitlink;
 use crate::parse_options::*;
@@ -138,7 +139,7 @@ struct Move {
 /// What to do with a source after checking it.
 enum Check {
     Ok,
-    Bad(&'static str),
+    Bad(Translated),
     /// Only matches paths outside of the sparse-checkout.
     Remove,
 }
@@ -171,10 +172,10 @@ impl Mv {
         if let Some(st) = lstat(&src) {
             self.st_mode = st.st_mode;
             if dst.strip_prefix(&src[..]).is_some_and(|rest| matches!(rest, [] | [b'/', ..])) {
-                return Check::Bad("can not move directory into itself");
+                return Check::Bad(tr!("can not move directory into itself"));
             }
             if s_isdir(self.st_mode) && lstat(&dst).is_some() {
-                return Check::Bad("destination already exists");
+                return Check::Bad(tr!("destination already exists"));
             }
         } else {
             let Ok(pos) = index.name_pos(&src) else {
@@ -183,10 +184,10 @@ impl Mv {
                     return self.check_entry(i, &index, &src, &dst);
                 }
                 // only error if existence is expected.
-                return if self.moves[i].mode & SPARSE != 0 { Check::Ok } else { Check::Bad("bad source") };
+                return if self.moves[i].mode & SPARSE != 0 { Check::Ok } else { Check::Bad(tr!("bad source")) };
             };
             if !index.ce(pos).skip_worktree() {
-                return Check::Bad("bad source");
+                return Check::Bad(tr!("bad source"));
             }
             if !self.ignore_sparse {
                 self.only_match_skip_worktree.push(src);
@@ -194,7 +195,7 @@ impl Mv {
             }
             // Check if dst exists in index
             if index.name_pos(&dst).is_ok() && !self.force {
-                return Check::Bad("destination exists");
+                return Check::Bad(tr!("destination exists"));
             }
             self.moves[i].mode |= SPARSE;
             return Check::Ok;
@@ -211,7 +212,7 @@ impl Mv {
             }
             let range = index_range_of_same_dir(index, src);
             if range.is_empty() {
-                return Check::Bad("source directory is empty");
+                return Check::Bad(tr!("source directory is empty"));
             }
             self.moved_dirs.insert(self.key(src));
             self.moves[i].mode |= WORKING_DIRECTORY;
@@ -228,20 +229,20 @@ impl Mv {
             }
             return Check::Ok;
         }
-        let Some(ce) = index.file_exists(src, false) else { return Check::Bad("not under version control") };
+        let Some(ce) = index.file_exists(src, false) else { return Check::Bad(tr!("not under version control")) };
         if ce.stage() != 0 {
-            return Check::Bad("conflicted");
+            return Check::Bad(tr!("conflicted"));
         }
         if let Some(st) = lstat(dst) {
             self.st_mode = st.st_mode;
             if !self.repo.ignore_case() || !src.eq_ignore_ascii_case(dst) {
                 if !self.force {
-                    return Check::Bad("destination exists");
+                    return Check::Bad(tr!("destination exists"));
                 }
                 // only files can overwrite each other:
                 // check both source and destination
                 if !s_isreg(st.st_mode) && !s_islnk(st.st_mode) {
-                    return Check::Bad("Cannot overwrite");
+                    return Check::Bad(tr!("Cannot overwrite"));
                 }
                 if self.verbose {
                     warning!("overwriting '{}'", b(dst));
@@ -250,13 +251,13 @@ impl Mv {
             }
         }
         if self.src_for_dst.contains(dst) {
-            return Check::Bad("multiple sources for the same target");
+            return Check::Bad(tr!("multiple sources for the same target"));
         }
         if dst.last().is_some_and(|&c| is_dir_sep(c)) {
-            return Check::Bad("destination directory does not exist");
+            return Check::Bad(tr!("destination directory does not exist"));
         }
         if has_symlink_leading_path(dst) {
-            return Check::Bad("destination is beyond a symbolic link");
+            return Check::Bad(tr!("destination is beyond a symbolic link"));
         }
 
         // If we are going to move SRC to DST on disk, DST's leading
@@ -265,12 +266,12 @@ impl Mv {
             && let Some(slash) = dst.iter().rposition(|&c| c == b'/')
         {
             match lstat(&dst[..slash]) {
-                Some(st) if !s_isdir(st.st_mode) => return Check::Bad("destination is not a directory"),
+                Some(st) if !s_isdir(st.st_mode) => return Check::Bad(tr!("destination is not a directory")),
                 Some(_) => {}
                 // other errors fall through to rename(),
                 // which reports them
                 None if matches!(errno(), libc::ENOENT | libc::ENOTDIR) => {
-                    return Check::Bad("destination directory does not exist");
+                    return Check::Bad(tr!("destination directory does not exist"));
                 }
                 None => {}
             }
@@ -278,7 +279,7 @@ impl Mv {
 
         if self.ignore_sparse && self.dst_mode & (SKIP_WORKTREE_DIR | SPARSE) != 0 && index.entry_exists(dst) {
             if !self.force {
-                return Check::Bad("destination exists in the index");
+                return Check::Bad(tr!("destination exists in the index"));
             }
             if self.verbose {
                 warning!("overwriting '{}'", b(dst));
@@ -426,7 +427,7 @@ pub fn cmd_mv(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opti
     let mut i = 0;
     while let Some(Move { src, dst, .. }) = mv.moves.get(i) {
         if show_only {
-            printf!("Checking rename of '{}' to '{}'\n", b(src), b(dst));
+            printf!(_("Checking rename of '{}' to '{}'\n"), b(src), b(dst));
         }
         match mv.check(i) {
             Check::Ok => {
@@ -457,7 +458,7 @@ pub fn cmd_mv(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: Opti
     for m in &mv.moves {
         let Move { src, dst, mode, submodule_gitfile } = m;
         if show_only || mv.verbose {
-            printf!("Renaming {} to {}\n", b(src), b(dst));
+            printf!(_("Renaming {} to {}\n"), b(src), b(dst));
         }
         if show_only {
             continue;

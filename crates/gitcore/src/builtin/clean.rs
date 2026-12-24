@@ -9,6 +9,7 @@ use crate::cstdlib::{atoi, c_str};
 use crate::diff::want_color;
 use crate::dir::*;
 use crate::environment::git_default_config;
+use crate::gettext::translated;
 use crate::pager::term_columns;
 use crate::parse_options::*;
 use crate::parse_options_cb::{opt_dry_run, opt_force, opt_quiet};
@@ -50,9 +51,9 @@ const COLOR_SLOTS: [&str; 6] = ["reset", "plain", "prompt", "header", "help", "e
 
 fn msg_remove(dry_run: bool, name: &[u8]) {
     if dry_run {
-        printf!("Would remove {}\n", b(name));
+        printf!(_("Would remove {}\n"), b(name));
     } else {
-        printf!("Removing {}\n", b(name));
+        printf!(_("Removing {}\n"), b(name));
     }
 }
 
@@ -79,9 +80,9 @@ impl RemoveDirs<'_> {
             if !quiet {
                 let quoted = quote_path(path, prefix, 0);
                 if dry_run {
-                    printf!("Would skip repository {}\n", b(&quoted));
+                    printf!(_("Would skip repository {}\n"), b(&quoted));
                 } else {
-                    printf!("Skipping repository {}\n", b(&quoted));
+                    printf!(_("Skipping repository {}\n"), b(&quoted));
                 }
             }
             return (true, false);
@@ -138,9 +139,9 @@ impl RemoveDirs<'_> {
             // path too.
             if original_cwd().is_some_and(|cwd| realpath(path) == realpath(&cwd)) {
                 if dry_run {
-                    printf!("Would refuse to remove current working directory\n");
+                    printf!(_("Would refuse to remove current working directory\n"));
                 } else {
-                    printf!("Refusing to remove current working directory\n");
+                    printf!(_("Refusing to remove current working directory\n"));
                 }
                 dir_gone = false;
             } else if !dry_run && rmdir(path) != 0 {
@@ -267,19 +268,19 @@ impl Clean {
         printf!(
             "{}",
             if singleton {
-                "Prompt help:\n\
+                tr!("Prompt help:\n\
                  1          - select a numbered item\n\
                  foo        - select item based on unique prefix\n           \
-                 - (empty) select nothing\n"
+                 - (empty) select nothing\n")
             } else {
-                "Prompt help:\n\
+                tr!("Prompt help:\n\
                  1          - select a single item\n\
                  3-5        - select a range of items\n\
                  2-3,6-9    - select multiple ranges\n\
                  foo        - select item based on unique prefix\n\
                  -...       - unselect specified items\n\
                  *          - choose all items\n           \
-                 - (empty) finish selecting\n"
+                 - (empty) finish selecting\n")
             }
         );
         self.print_color(ColorClean::Reset);
@@ -355,7 +356,7 @@ impl Clean {
 
             if top <= 0 || bottom <= 0 || top > nr || bottom > top || is_single && bottom != top {
                 self.print_color(ColorClean::Error);
-                printf!("Huh ({})?\n", b(string));
+                printf!(_("Huh ({})?\n"), b(string));
                 self.print_color(ColorClean::Reset);
                 continue;
             }
@@ -373,11 +374,17 @@ impl Clean {
         let mut chosen = vec![false; stuff.nr()];
         loop {
             if let Some(header) = opts.header {
-                printf!("{}{}{}\n", self.color(ColorClean::Header), header, self.color(ColorClean::Reset));
+                printf!("{}{}{}\n", self.color(ColorClean::Header), translated(header), self.color(ColorClean::Reset));
             }
             self.print_highlight_menu_stuff(stuff, &chosen);
             let prompt = if opts.singleton { "> " } else { ">> " };
-            printf!("{}{}{}{}", self.color(ColorClean::Prompt), opts.prompt, prompt, self.color(ColorClean::Reset));
+            printf!(
+                "{}{}{}{}",
+                self.color(ColorClean::Prompt),
+                translated(opts.prompt),
+                prompt,
+                self.color(ColorClean::Reset)
+            );
 
             if !git_read_line_interactively(&mut choice) {
                 return Vec::new();
@@ -409,7 +416,7 @@ impl Clean {
             }
 
             self.print_color(ColorClean::Prompt);
-            printf!("Input ignore patterns>> ");
+            printf!(_("Input ignore patterns>> "));
             self.print_color(ColorClean::Reset);
             if !git_read_line_interactively(&mut confirm) {
                 printf!("\n");
@@ -435,7 +442,7 @@ impl Clean {
             if !changed {
                 self.print_color(ColorClean::Error);
                 let shown = split_in_place_head(&confirm, &ignore_list);
-                printf!("WARNING: Cannot find items matched by: {}\n", b(shown));
+                printf!("{}\n", tr!("WARNING: Cannot find items matched by: {}", b(shown)));
                 self.print_color(ColorClean::Reset);
             }
         }
@@ -453,7 +460,7 @@ impl Clean {
         del_list.retain(|item| {
             // Ctrl-D should stop removing files
             if !eof {
-                printf!("Remove {} [y/N]? ", b(&quote_path(item, None, 0)));
+                printf!(_("Remove {} [y/N]? "), b(&quote_path(item, None, 0)));
                 if !git_read_line_interactively(&mut confirm) {
                     printf!("\n");
                     eof = true;
@@ -466,13 +473,14 @@ impl Clean {
     fn help_cmd(&self) {
         self.print_color(ColorClean::Help);
         printf!(
-            "clean               - start cleaning\n\
+            "{}\n",
+            tr!("clean               - start cleaning\n\
              filter by pattern   - exclude items from deletion\n\
              select by numbers   - select items to be deleted by numbers\n\
              ask each            - confirm each deletion (like \"rm -i\")\n\
              quit                - stop cleaning\n\
              help                - this screen\n\
-             ?                   - help for prompt selection\n"
+             ?                   - help for prompt selection")
         );
         self.print_color(ColorClean::Reset);
     }
@@ -489,8 +497,9 @@ impl Clean {
         let menu_opts = MenuOpts { header: Some("*** Commands ***"), prompt: "What now", singleton: true };
         while !del_list.is_empty() {
             self.print_color(ColorClean::Header);
-            let items = if del_list.len() == 1 { "item" } else { "items" };
-            printf!("Would remove the following {}:\n", items);
+            let header =
+                trn!(del_list.len() as u64, "Would remove the following item:", "Would remove the following items:");
+            printf!("{}\n", header);
             self.print_color(ColorClean::Reset);
 
             self.pretty_print_dels(del_list);
@@ -504,13 +513,13 @@ impl Clean {
                 Some(b'h') => self.help_cmd(),
                 _ => {
                     del_list.clear();
-                    printf!("Bye.\n");
+                    printf!(_("Bye.\n"));
                     return;
                 }
             }
             if del_list.is_empty() {
                 self.print_color(ColorClean::Error);
-                printf!("No more files to clean, exiting.\n");
+                printf!("{}\n", tr!("No more files to clean, exiting."));
                 self.print_color(ColorClean::Reset);
             }
         }

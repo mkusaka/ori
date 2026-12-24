@@ -97,9 +97,9 @@ fn fill_commit_message(
     commented_addf(
         out,
         &comment,
-        format_args!(
-            "Please enter the commit message for the {} changes. Lines starting\n\
-            with '{}' will be ignored, and an empty message aborts the commit.\n",
+        fmt!(
+            _("Please enter the commit message for the {} changes. Lines starting\n\
+            with '{}' will be ignored, and an empty message aborts the commit.\n"),
             action,
             b(&comment)
         ),
@@ -112,13 +112,13 @@ fn fill_commit_message(
     s.collect_changes_trees(old_tree, new_tree);
     s.print();
     s.fp = DiffFile::Stdout;
-    if !Rc::into_inner(stream).is_some_and(|stream| stream.into_inner().close()) {
+    if !stream.borrow_mut().close_shared() {
         die_errno!("could not write to '{}'", b(&path));
     }
 
     out.clear();
     if launch_editor(&path, Some(out), &[]) != 0 {
-        eprintf!("Aborting commit as launching the editor failed.\n");
+        eprintf!(_("Aborting commit as launching the editor failed.\n"));
         return -1;
     }
     stripspace(out, Some(&comment));
@@ -126,7 +126,7 @@ fn fill_commit_message(
     cleanup_message(out, CommitMsgCleanupMode::All, false);
 
     if out.is_empty() {
-        eprintf!("Aborting commit due to empty commit message.\n");
+        eprintf!(_("Aborting commit due to empty commit message.\n"));
         return -1;
     }
     0

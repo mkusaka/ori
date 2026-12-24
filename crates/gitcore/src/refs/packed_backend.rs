@@ -132,18 +132,18 @@ fn memchr(buf: &[u8], c: u8) -> Option<usize> {
     buf.iter().position(|&x| x == c)
 }
 
-fn abbreviated(line: &[u8]) -> Vec<u8> {
-    if line.len() < 80 { until_nul(line).to_vec() } else { [until_nul(&line[..75]), b"..."].concat() }
-}
-
-fn die_unterminated_line(path: &[u8], line: &[u8]) -> ! {
-    die!("unterminated line in {}: {}", b(path), b(&abbreviated(line)))
+fn die_unterminated_line(path: &[u8], p: &[u8]) -> ! {
+    if p.len() < 80 {
+        die!(raw "unterminated line in {}: {}", b(path), b(until_nul(p)))
+    }
+    die!(raw "unterminated line in {}: {}...", b(path), b(until_nul(&p[..75])))
 }
 
 fn die_invalid_line(path: &[u8], p: &[u8]) -> ! {
     match next_eol(p) {
         None => die_unterminated_line(path, p),
-        Some(eol) => die!("unexpected line in {}: {}", b(path), b(&abbreviated(&p[..eol]))),
+        Some(eol) if eol < 80 => die!(raw "unexpected line in {}: {}", b(path), b(until_nul(&p[..eol]))),
+        _ => die!(raw "unexpected line in {}: {}...", b(path), b(until_nul(&p[..75]))),
     }
 }
 

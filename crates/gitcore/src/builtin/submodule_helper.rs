@@ -20,6 +20,7 @@ use crate::dir::{
     report_path_error, starts_with_dot_dot_slash, starts_with_dot_slash,
 };
 use crate::environment::{BranchTrack, git_default_config};
+use crate::gettext::translated;
 use crate::hash::ObjectId;
 use crate::list_objects_filter_options::{
     ListObjectsFilterChoice, ListObjectsFilterOptions, opt_parse_list_objects_filter,
@@ -49,7 +50,7 @@ use crate::strbuf;
 use crate::submodule::*;
 use crate::submodule_config::*;
 use crate::url::{is_casefolding_rfc3986_unreserved, is_rfc3986_unreserved};
-use crate::usage::{b, die_message_fmt};
+use crate::usage::b;
 use crate::wrapper::{fstat, mkdir, open, s_islnk, s_isreg, stat, unlink, unlink_or_warn, xgetcwd};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -61,11 +62,6 @@ const OPT_FORCE: u32 = 1 << 3;
 
 type Args = Vec<Vec<u8>>;
 type Prefix = Option<&'static [u8]>;
-
-macro_rules! die_message {
-    ($($a:tt)*) => { die_message_fmt(format_args!($($a)*)) };
-}
-use die_message;
 
 /// `die(NULL)` if the path is not valid; the reason has been reported.
 fn validate_submodule_path_or_die(path: &[u8]) {
@@ -246,7 +242,7 @@ fn runcommand_in_submodule(list_item: &CeRef, info: &ForeachCb) {
     }
 
     if !info.quiet {
-        printf!("Entering '{}'\n", b(&displaypath));
+        printf!(_("Entering '{}'\n"), b(&displaypath));
     }
     if !info.argv.is_empty() && run_command(&mut cp) != 0 {
         die!("run_command returned non-zero status for {}\n.", b(&displaypath));
@@ -370,7 +366,7 @@ fn init_submodule(path: &[u8], prefix: Prefix, super_prefix: Option<&[u8]>, quie
             die!("Failed to register url for submodule path '{}'", b(&displaypath));
         }
         if !quiet {
-            eprintf!("Submodule '{}' ({}) registered for path '{}'\n", b(&sub.name), b(&url), b(&displaypath));
+            eprintf!(_("Submodule '{}' ({}) registered for path '{}'\n"), b(&sub.name), b(&url), b(&displaypath));
         }
     }
 
@@ -378,7 +374,7 @@ fn init_submodule(path: &[u8], prefix: Prefix, super_prefix: Option<&[u8]>, quie
     let key = xstrfmt!("submodule.{}.update", b(&sub.name));
     if config_string(repo, &key).is_none() && sub.update_strategy != SubmoduleUpdateStrategy::Unspecified {
         let upd = if let SubmoduleUpdateStrategy::Command(_) = sub.update_strategy {
-            eprintf!("warning: command update mode suggested for submodule '{}'\n", b(&sub.name));
+            eprintf!(_("warning: command update mode suggested for submodule '{}'\n"), b(&sub.name));
             "none"
         } else {
             sub.update_strategy.type_name()
@@ -579,9 +575,9 @@ fn print_submodule_summary(
     let (path, src, dst) = (b(displaypath), b(src_abbrev), b(dst_abbrev));
     if p.status == b'T' {
         if s_isgitlink(p.mod_dst) {
-            printf!("* {} {}(blob)->{}(submodule)", path, src, dst);
+            printf!(_("* {} {}(blob)->{}(submodule)"), path, src, dst);
         } else {
-            printf!("* {} {}(submodule)->{}(blob)", path, src, dst);
+            printf!(_("* {} {}(submodule)->{}(blob)"), path, src, dst);
         }
     } else {
         printf!("* {} {}...{}", path, src, dst);
@@ -594,7 +590,7 @@ fn print_submodule_summary(
     }
 
     if let Some(errmsg) = errmsg {
-        printf!("{}", b(errmsg));
+        printf!(_("{}"), b(errmsg));
     } else if total_commits > 0 {
         let mut cp_log = git_in_submodule(&p.sm_path);
         cp_log.arg("log");
@@ -868,7 +864,7 @@ fn sync_submodule(path: &[u8], info: &CbInfo) {
 
     let displaypath = info.displaypath(path);
     if !info.has(OPT_QUIET) {
-        printf!("Synchronizing submodule url for '{}'\n", b(&displaypath));
+        printf!(_("Synchronizing submodule url for '{}'\n"), b(&displaypath));
     }
     if !set_config(&xstrfmt!("submodule.{}.url", b(&sub.name)), &super_config_url) {
         die!("failed to register url for submodule path '{}'", b(&displaypath));
@@ -951,16 +947,16 @@ fn deinit_submodule(path: &[u8], info: &CbInfo) {
         let removed = remove_dir_recursively(path, 0) == 0;
         if !quiet {
             if removed {
-                printf!("Cleared directory '{}'\n", displaypath);
+                printf!(_("Cleared directory '{}'\n"), displaypath);
             } else {
-                printf!("Could not remove submodule work tree '{}'\n", displaypath);
+                printf!(_("Could not remove submodule work tree '{}'\n"), displaypath);
             }
         }
         submodule_unset_core_worktree(&sub);
     }
 
     if mkdir(path, 0o777) != 0 {
-        printf!("could not create empty submodule directory {}", displaypath);
+        printf!(_("could not create empty submodule directory {}"), displaypath);
     }
 
     let mut cp_config = ChildProcess { git_cmd: true, ..Default::default() };
@@ -975,7 +971,7 @@ fn deinit_submodule(path: &[u8], info: &CbInfo) {
         repo_config_rename_section_in_file(the_repository(), None, &sub_key, None);
         if !quiet {
             let url = sub.url.as_deref().unwrap_or(b"(null)");
-            printf!("Submodule '{}' ({}) unregistered for path '{}'\n", b(&sub.name), b(url), displaypath);
+            printf!(_("Submodule '{}' ({}) unregistered for path '{}'\n"), b(&sub.name), b(url), displaypath);
         }
     }
 }
@@ -1096,7 +1092,7 @@ fn add_possible_reference_from_superproject(
     match error_mode {
         SubmoduleAlternateErrorMode::Die => {
             if advice_enabled(Advice::SubmoduleAlternateErrorStrategyDie) {
-                advise!("{}", ALTERNATE_ERROR_ADVICE);
+                advise!("{}", translated(ALTERNATE_ERROR_ADVICE));
             }
             die!("submodule '{}' cannot add alternate: {}", b(submodule_name), b(&err));
         }
@@ -1444,7 +1440,7 @@ fn module_create_branch(mut args: Args, prefix: Prefix, _repo: &'static Reposito
         dry_run: dry_run.get(),
     };
     if !o.quiet && !o.dry_run {
-        printf!("creating branch '{}'\n", b(name));
+        printf!("{}\n", tr!("creating branch '{}'", b(name)));
     }
     create_branches_recursively(repo, name, start_oid, Some(start_name), &o);
     0

@@ -13,7 +13,8 @@ the programs of a pair:
 
 The servers are upload-pack, receive-pack, upload-archive, http-backend and daemon,
 with everything that they start. LAYOUT.used counts how often each side was
-started in its role, so that a layout that tests nothing is noticed.
+started in its role, so that a layout that tests nothing is noticed. A wrapper that is
+started by itself fails at once; every run checks this, and all wrappers, first.
 
 The parts:
 
@@ -26,14 +27,14 @@ The parts:
             with protocol versions 0 and 1 by default, for client and server
   gpg       the scripts that need GnuPG, gpgsm or ssh-keygen, with ori alone, in a short directory
 
-Upstream's suite is compared test by test with upstream itself, run in the same way
-(kept in .work/wire/upstream-SHA256). All raw results are in OUT, by default
+Upstream's suite is compared test by test with upstream itself: the recorded run
+in .work/runs/upstream, or one in the same way, kept in .work/wire/upstream-SHA256. All raw results are in OUT, by default
 .work/wire/COMMIT-SHA256. What is complete there is not run again, so that an interrupted
 run can go on; other programs get another directory. OUT/meta.json has the
 commit and the hashes of the binaries, OUT/report.txt what differs. The
 status is 1 if something differs, is missing or a program panicked.
 """
-import argparse, hashlib, json, os, re, shutil, subprocess, sys, time
+import argparse, hashlib, json, os, re, shutil, signal, subprocess, sys, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -42,6 +43,8 @@ WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 sys.dont_write_bytecode = True
 LANES = list(json.loads((ROOT / "compat/harness/lanes.json").read_text()))
 SERVERS = ["upload-pack", "receive-pack", "upload-archive", "http-backend", "daemon"]
+# Wrappers for servers that start each other.
+MAX_DEPTH = 20
 PARTS = ["cases", "areas", "suite", "versions", "gpg"]
 
 AREAS = ["clone", "fetch", "ls_remote", "names", "pull", "push", "receive_pack", "remote", "remote_helpers", "transfer", "upload_pack"]
@@ -87,19 +90,36 @@ def script(path, text):
     path.chmod(0o755)
 
 
+def guard(name, used):
+    """Shell code for a wrapper: ends it if it was started by itself, with the same arguments in the
+    same directory, or by too many others. A server may well start another one, for example in a hook."""
+    return f"""set_passed() {{
+	c=$1; shift; k="$c $PWD $*|" n=$((${{WIRE_DEPTH-0}} + 1))
+	case "$n:${{WIRE_PASSED-|}}" in
+	*"|$k"*|{MAX_DEPTH}:*)
+		echo "loop $c" >>"{used}"
+		echo "compat/wire: the wrapper {name} for $c was started by itself (depth $n); its server side must not lead back to it" >&2
+		exit 125 ;;
+	esac
+	export WIRE_PASSED="${{WIRE_PASSED-|}}$k" WIRE_DEPTH=$n
+	echo "server $c" >>"{used}"
+}}
+"""
+
+
 def dispatcher(server, other, used):
     """A program `git` that starts `server` for the servers, else `other`."""
-    return f"""c= skip=
+    return guard("git", used) + f"""c= skip=
 for a; do
 	if test -n "$skip"; then skip=; continue; fi
 	case $a in
-	-C|-c|--git-dir|--work-tree|--namespace|--exec-path) skip=1 ;;
+	-C|-c|--git-dir|--work-tree|--namespace|--shallow-file|--attr-source|--config-env) skip=1 ;;
 	-*) ;;
 	*) c=$a; break ;;
 	esac
 done
 case $c in
-{"|".join(SERVERS)}) echo "server $c" >>"{used}"; {server} "$@" ;;
+{"|".join(SERVERS)}) set_passed "$c" "$@"; {server} "$@" ;;
 esac
 echo "client $c" >>"{used}"
 {other} "$@"
@@ -114,10 +134,13 @@ def make_layout(name, top, ori, up):
         (d / sub).mkdir(parents=True)
     used, real = top / f"{name}.used", d / "ori"
     used.touch()
-    subprocess.run(["cp", "-Rpc" if sys.platform == "darwin" else "-Rp", str(ori), str(real)], check=True)
+    # The wrappers go to the exec path of the client, so the servers need a copy without them: a program that is
+    # not a builtin (daemon, http-backend) is started from the exec path, and would be the wrapper again.
+    for copy in real, d / "ori-server":
+        subprocess.run(["cp", "-Rpc" if sys.platform == "darwin" else "-Rp", str(ori), str(copy)], check=True)
     upstream = f'exec "{up}/bin-wrappers/git"'
     # The client's environment must not reach the servers of the other side.
-    own = f'unset GIT_EXEC_PATH; exec "{real}/bin/git"'
+    own = f'unset GIT_EXEC_PATH; exec "{d}/ori-server/bin/git"'
     ori_client = name in ("client", "both")
     ori_server = name in ("server", "both")
     core = real / "libexec/git-core"
@@ -138,15 +161,45 @@ def make_layout(name, top, ori, up):
     script(d / "bin/git", text)
     script(exec_dir / "git", text)
     for c in SERVERS:
-        one = f'echo "server {c}" >>"{used}"; {server} {c} "$@"\n'
+        one = guard(f"git-{c}", used) + f'set_passed {c} "$@"; {server} {c} "$@"\n'
         script(exec_dir / f"git-{c}", one)
         script(d / f"bin/git-{c}", one)
     # For the cases, which prepare what is served in the role of the server.
-    script(d / "bin/srv-git", f'echo "server $1" >>"{used}"; {server} "$@"\n')
+    script(d / "bin/srv-git", guard("srv-git", used) + f'set_passed "$@"; {server} "$@"\n')
     for version in 0, 1:
         shutil.copytree(d / "bin", d / f"bin-v{version}")
         script(d / f"bin-v{version}/git", f"export GIT_TEST_PROTOCOL_VERSION=${{GIT_TEST_PROTOCOL_VERSION-{version}}}\n" + text)
     return d
+
+
+def check_wrappers(d, used):
+    """Starts every server through every wrapper of a layout: none may lead back to a wrapper. And as
+    a control, a wrapper that does must be stopped by the guard."""
+    exec_dir = d / ("ori/libexec/git-core" if d.name in ("client", "both") else "exec")
+    def start(*command):
+        # In a process group of its own, which ends as a whole.
+        p = subprocess.Popen([*map(str, command)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            p.wait(60)
+            return p.returncode, p.stdout.read().decode(errors="replace")
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            return "timeout", ""
+    for c in SERVERS:
+        before = used.read_text().count(f"server {c}\n")
+        ways = [[d / "bin/git", c], [d / "bin/srv-git", c], [d / f"bin/git-{c}"], [exec_dir / "git", c], [exec_dir / f"git-{c}"]]
+        for way in ways:
+            status, output = start(*way, "-h")
+            if status in ("timeout", 125) or "compat/wire:" in output:
+                sys.exit(f"layout {d.name}: {way}: {status}: {output}")
+        if used.read_text().count(f"server {c}\n") != before + len(ways):
+            sys.exit(f"layout {d.name}: {c} passes more than one wrapper")
+    control, log = d / "control", d / "control.used"
+    log.touch()
+    script(control, guard("control", log) + f'set_passed daemon "$@"; "{control}" "$@"\n')
+    status, output = start(control, "--inetd")
+    if status != 125 or "was started by itself (depth 2)" not in output or log.read_text() != "server daemon\nloop daemon\n":
+        sys.exit(f"the guard of the wrappers does not work: {status}: {output}")
 
 
 def load(path):
@@ -180,6 +233,7 @@ class Run:
                 version = subprocess.run([self.layouts[name] / "bin/git", "version"], capture_output=True, text=True).stdout
                 if not version.startswith("git version 2.98.0"):
                     sys.exit(f"layout {name}: {version!r}")
+                check_wrappers(self.layouts[name], self.out / "layouts" / f"{name}.used")
 
     def say(self, text):
         print(text, flush=True)
@@ -207,11 +261,13 @@ class Run:
                 done.touch()
         if not done.exists():
             return self.problem(f"{title} {layout}: not complete, see {out}.log")
-        records = [json.loads(line) for line in open(out / "results.jsonl")]
+        lines = {(name, line) for name in names for line in (directory / name).read_text().splitlines()}
+        records = [r for r in map(json.loads, open(out / "results.jsonl")) if (r["case"], r["line"]) in lines]
+        waiting = sum(r["result"] == "both wait" for r in records)
         differ = [r for r in records if r["result"] == "unexpected"]
         varies = [r for r in differ if re.search(r"itself in [1-9]", " ".join(r["report"]))]
         known = sum(r["result"] == "known" for r in records)
-        self.say(f"{title} {layout}: {len(records)} cases, {known} known, {len(differ)} differ, of them {len(varies)} where upstream alone varies")
+        self.say(f"{title} {layout}: {len(records)} cases, {known} known, {waiting} where both wait without end, {len(differ)} differ, of them {len(varies)} where upstream alone varies")
         for r in differ:
             self.problem(f"  {'varies ' if r in varies else 'DIFFERS'} {r['case']} {r['variant']}: {r['line']}\n" + "\n".join(r["report"]))
 
@@ -229,12 +285,23 @@ class Run:
     def suite(self, title, layouts, lane, directory, tests, ports, tmp=None):
         """`directory`: bin or bin-v0 or bin-v1 of the layouts."""
         reference = self.reference / title
-        self.harness(reference, lane, self.layouts and self.layouts["upstream"] / directory, tests, ports, tmp=tmp)
+        recorded = WORK / "runs/upstream" / lane
+        try:
+            same = json.loads((recorded / "meta.json").read_text())["binary_sha256"] == self.binaries["upstream"]
+        except OSError:
+            same = False
+        if title == "suite" and same:
+            reference = recorded.parent
+        else:
+            self.harness(reference, lane, self.layouts and self.layouts["upstream"] / directory, tests, ports, tmp=tmp)
         theirs = load(reference / lane)
         for layout in layouts:
             out = self.out / title / layout
             self.harness(out, lane, self.layouts and self.layouts[layout] / directory, tests, ports, tmp=tmp)
-            self.compare(f"{title} {layout} {lane}", load(out / lane), theirs, out / lane)
+            ours = load(out / lane)
+            # The reference may have all scripts.
+            self.compare(f"{title} {layout} {lane}", ours,
+                         theirs and {n: r for n, r in theirs.items() if any(n.startswith(t) for t in tests)}, out / lane)
 
     def compare(self, title, ours, theirs, out):
         if not ours or not theirs:
@@ -290,13 +357,16 @@ class Run:
                 shutil.rmtree(f"/tmp/w{os.getpid()}", ignore_errors=True)
         for name in "client", "server", "both":
             used = self.out / "layouts" / f"{name}.used"
-            counts = {}
+            counts, loops = {}, 0
             for line in open(used, errors="replace") if used.exists() else ():
                 word = line.split()
+                loops += word[:1] == ["loop"]
                 if len(word) == 2 and (word[0] == "client" or word[1] in SERVERS):
                     key = word[0] if word[0] == "client" else word[1]
                     counts[key] = counts.get(key, 0) + 1
             self.say(f"started in layout {name}: {json.dumps(counts, sort_keys=True)}")
+            if loops:
+                self.problem(f"  {loops} times a wrapper was started by itself")
         head = [json.dumps(self.meta, indent=1), ""]
         (self.out / "report.txt").write_text("\n".join(head + self.lines) + "\n")
         print(f"{self.problems} problems; {self.out}/report.txt")

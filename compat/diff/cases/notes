@@ -4,7 +4,7 @@ git notes show c1; echo "=$?"; git notes show a b; echo "=$?"; git notes show no
 git notes get-ref; git notes --ref x get-ref; git notes --ref notes/x get-ref; git notes --ref refs/notes/x get-ref; git notes --ref refs/heads/x get-ref; GIT_NOTES_REF=refs/heads/main git notes get-ref; git -c core.notesRef=refs/notes/z get-ref; git -c core.notesRef=refs/notes/z notes get-ref; git notes get-ref x; echo "=$?"
 git -c core.notesRef=refs/heads/main notes list; echo "=$?"; GIT_NOTES_REF=main git notes add -m x; echo "=$?"; git -c core.notesRef notes list; echo "=$?"; GIT_NOTES_REF=refs/heads/main git notes show; echo "=$?"
 git notes nothere; echo "=$?"; git notes -h; echo "=$?"; git notes add -h; git notes append -h; git notes edit -h; git notes copy -h; git notes merge -h; git notes prune -h; git notes remove -h; git notes list -h; git notes show -h; git notes get-ref -h
-git notes --ref nothere list; echo "=$?"; git notes --ref many list | tail -5; git notes --ref oddmany list | head -3; git notes --ref oddfew list; GIT_NOTES_REF=refs/notes/a^ git notes list; echo "=$?"
+git notes --ref nothere list; echo "=$?"; git notes --ref many list | tail -5; git notes --ref oddmany list >../l; head -3 ../l; git notes --ref oddfew list; GIT_NOTES_REF=refs/notes/a^ git notes list; echo "=$?"
 git notes --ref blob list; echo "=$?"
 # add
 git notes add -m one c1; git notes add -m two -m three c2; echo "=$?"; git notes add -m again c1; echo "=$?"; git notes add -f -m again c1; git notes add -f -m '' c1

@@ -500,7 +500,7 @@ impl OdbSourcePacked {
         if opts.flags & ODB_FSCK_PROGRESS != 0 {
             let opened = self.get_packs().into_iter().filter(|p| p.open_pack_index());
             let total = opened.map(|p| u64::from(p.num_objects.get())).sum();
-            progress = Some(start_progress(self.base.odb.repo, "Checking objects", total));
+            progress = Some(start_progress(self.base.odb.repo, tr!("Checking objects"), total));
         }
         let (mut ret, mut count) = (0, 0u32);
         for p in self.get_packs() {
@@ -621,7 +621,7 @@ impl OdbSource for OdbSourcePacked {
             }
         }
         if let (Some(p), Some(errmsg)) = (bad_pack, errmsg) {
-            addf!(*errmsg, "packed object {} (stored in {}) is corrupt", oid, b(&p.pack_name));
+            addf!(*errmsg, _("packed object {} (stored in {}) is corrupt"), oid, b(&p.pack_name));
         }
         Err(ReadError::Error)
     }

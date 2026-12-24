@@ -10,6 +10,8 @@ use crate::thread_utils::online_cpus;
 use crate::trace::performance_enter;
 use crate::trace2;
 use std::cell::Cell;
+use std::cmp::Ordering;
+use std::ops::Range;
 use std::thread::{Builder, scope};
 
 /// `struct dir_entry`
@@ -66,41 +68,74 @@ fn lookup_lazy_params(nr: usize) -> usize {
     nr_cpus.min(nr / LAZY_THREAD_COST)
 }
 
-/// Hashes the names in a range of the index, each directory only once. As the
-/// index is sorted, a stack of the directories that lead to the current entry is
-/// enough to tell which ones are new.
-fn lazy_dir_thread_proc<'a>(names: EntryNames<'a>, range: std::ops::Range<usize>) -> LazyEntries<'a> {
-    let mut out = LazyEntries { entries: Vec::with_capacity(range.len()), ..LazyEntries::default() };
-    let mut stack: Vec<u32> = Vec::new();
-    for k in range {
-        let name = names.get(k);
-        while let Some(&dir) = stack.last() {
-            let dir = out.dirs[dir as usize].name;
-            if name.get(dir.len()) == Some(&b'/') && name.starts_with(dir) {
-                break;
-            }
-            stack.pop();
-        }
-        loop {
-            let parent = stack.last().copied();
-            // Hashes go on from the one of the parent directory.
-            let (seed, start, skip) = match parent {
-                Some(dir) => {
-                    let dir = &out.dirs[dir as usize];
-                    (dir.hash, dir.name.len(), dir.name.len() + 1)
+impl<'a> LazyEntries<'a> {
+    /// `handle_range_dir()`: the entries from `start` that are in the same
+    /// directory, whose name has `len` bytes. Returns their number.
+    fn handle_range_dir(
+        &mut self,
+        names: EntryNames<'a>,
+        range: Range<usize>,
+        parent: Option<u32>,
+        len: usize,
+    ) -> usize {
+        let prefix = &names.get(range.start)[..len + 1];
+        // Hashes go on from the one of the parent directory.
+        let (seed, start) = self.seed(parent);
+        self.dirs.push(LazyDir { parent, hash: memihash_cont(seed, &prefix[start..len]), name: &prefix[..len] });
+        let dir = self.dirs.len() as u32 - 1;
+
+        // Scan forward in the index array for index entries having the same
+        // path prefix (that are also in this directory).
+        let compare = |k: usize| {
+            let name = names.get(k);
+            name[..name.len().min(prefix.len())].cmp(prefix)
+        };
+        let end = if range.len() < 2 {
+            range.end
+        } else if compare(range.start + 1).is_gt() {
+            range.start + 1
+        } else if compare(range.end - 1).is_eq() {
+            range.end
+        } else {
+            let (mut begin, mut end) = (range.start, range.end);
+            while begin < end {
+                let mid = begin + (end - begin) / 2;
+                match compare(mid) {
+                    Ordering::Equal => begin = mid + 1, // mid has same prefix; look in second part
+                    Ordering::Greater => end = mid,     // mid is past group; look in first part
+                    Ordering::Less => die!(raw "cache entry out of order"),
                 }
-                None => (FNV32_BASE, 0, 0),
-            };
-            let Some(slash) = name[skip..].iter().position(|&c| c == b'/') else {
-                out.entries.push((parent, memihash_cont(seed, &name[start..])));
-                break;
-            };
-            let len = skip + slash;
-            stack.push(out.dirs.len() as u32);
-            out.dirs.push(LazyDir { parent, hash: memihash_cont(seed, &name[start..len]), name: &name[..len] });
-        }
+            }
+            begin
+        };
+
+        // Recurse and process what we can of this subset.
+        self.handle_range(names, range.start..end, Some(dir), len + 1)
     }
-    out
+
+    /// `handle_range_1()`, for entries with the prefix of `len` bytes of the first
+    /// one. Returns the number of entries before one that does not have it.
+    fn handle_range(&mut self, names: EntryNames<'a>, range: Range<usize>, dir: Option<u32>, len: usize) -> usize {
+        let prefix = &names.get(range.start)[..len];
+        let (seed, start) = self.seed(dir);
+        let mut k = range.start;
+        while k < range.end {
+            let name = names.get(k);
+            let Some(rest) = name.strip_prefix(prefix) else { break };
+            if let Some(slash) = rest.iter().position(|&c| c == b'/') {
+                k += self.handle_range_dir(names, k..range.end, dir, len + slash);
+            } else {
+                self.entries.push((dir, memihash_cont(seed, &name[start..])));
+                k += 1;
+            }
+        }
+        k - range.start
+    }
+
+    /// The hash of a directory and the length of its name.
+    fn seed(&self, dir: Option<u32>) -> (u32, usize) {
+        dir.map_or((FNV32_BASE, 0), |dir| (self.dirs[dir as usize].hash, self.dirs[dir as usize].name.len()))
+    }
 }
 
 impl NameHash {
@@ -190,7 +225,12 @@ impl NameHash {
                 .map(|start| {
                     let range = start..cache.len().min(start + nr_each);
                     Builder::new()
-                        .spawn_scoped(s, move || lazy_dir_thread_proc(names, range))
+                        .spawn_scoped(s, move || {
+                            let mut part = LazyEntries::default();
+                            part.entries.reserve_exact(range.len());
+                            part.handle_range(names, range, None, 0);
+                            part
+                        })
                         .unwrap_or_else(|e| die!("unable to create lazy_dir thread: {}", crate::usage::io_strerror(&e)))
                 })
                 .collect();

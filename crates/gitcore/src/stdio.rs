@@ -10,7 +10,6 @@ use crate::usage::{errno, push_decoded, set_errno};
 use crate::wrapper::{fstat, write_in_full, xread, xwrite};
 use crate::{trace2, usage};
 use std::fmt;
-use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -19,95 +18,95 @@ const BSD: bool = cfg!(target_vendor = "apple");
 /// `BUFSIZ`, for descriptors whose status is unknown.
 const BUFSZ: usize = if BSD { 1024 } else { 8192 };
 
-/// What is not written yet.
+/// The part of a stream that [`flush_all`] needs. It is only locked within this
+/// module, so that it is free when the process exits, whoever uses the stream.
 #[derive(Debug)]
-enum Pending {
-    Own(Vec<u8>),
-    /// Also known to [`exit`]
-    Shared(Arc<Mutex<Vec<u8>>>),
-}
-
-enum PendingGuard<'a> {
-    Own(&'a mut Vec<u8>),
-    Shared(MutexGuard<'a, Vec<u8>>),
+struct Pending {
+    fd: i32,
+    wbuf: Vec<u8>,
+    failed: bool,
 }
 
 impl Pending {
-    fn get(&mut self) -> PendingGuard<'_> {
-        match self {
-            Pending::Own(buf) => PendingGuard::Own(buf),
-            Pending::Shared(buf) => PendingGuard::Shared(buf.lock().unwrap_or_else(|e| e.into_inner())),
+    const fn new(fd: i32) -> Pending {
+        Pending { fd, wbuf: Vec::new(), failed: false }
+    }
+
+    fn flush(&mut self) -> bool {
+        let mut done = 0;
+        while done < self.wbuf.len() {
+            let n = xwrite(self.fd, &self.wbuf[done..]);
+            if n <= 0 {
+                self.failed = true;
+                // BSD keeps what is left for the next try.
+                self.wbuf.drain(..if BSD { done } else { self.wbuf.len() });
+                return false;
+            }
+            done += n as usize;
         }
+        self.wbuf.clear();
+        true
     }
 }
 
-impl Deref for PendingGuard<'_> {
-    type Target = Vec<u8>;
-    fn deref(&self) -> &Vec<u8> {
-        match self {
-            PendingGuard::Own(buf) => buf,
-            PendingGuard::Shared(buf) => buf,
-        }
+#[derive(Debug)]
+enum Handle {
+    Static(&'static Mutex<Pending>),
+    Open(Arc<Mutex<Pending>>),
+}
+
+impl Handle {
+    fn lock(&self) -> MutexGuard<'_, Pending> {
+        let pending = match self {
+            Handle::Static(pending) => pending,
+            Handle::Open(pending) => &**pending,
+        };
+        pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
-impl DerefMut for PendingGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Vec<u8> {
-        match self {
-            PendingGuard::Own(buf) => buf,
-            PendingGuard::Shared(buf) => buf,
-        }
-    }
-}
+static IN: Mutex<Pending> = Mutex::new(Pending::new(0));
+static OUT: Mutex<Pending> = Mutex::new(Pending::new(1));
 
-/// The streams with a descriptor of their own that were written to.
-static OPEN: Mutex<Vec<(i32, Weak<Mutex<Vec<u8>>>)>> = Mutex::new(Vec::new());
+/// The streams that own a descriptor, in the order of the C library. BSD has a
+/// table in which a new stream takes the first free place; GNU has a list.
+static OPEN: Mutex<Vec<Weak<Mutex<Pending>>>> = Mutex::new(Vec::new());
 
 /// The subset of C's `FILE` that Git uses. Closes its descriptor on drop.
 #[derive(Debug)]
 pub struct Stream {
     fd: i32,
+    pending: Handle,
     rbuf: Vec<u8>,
     rpos: usize,
-    wbuf: Pending,
     /// The size of the buffers, 0 before the first use.
     size: usize,
     line_buffered: bool,
     eof: bool,
-    failed: bool,
     owned: bool,
-    /// Whether [`exit`] writes what is in the buffer.
-    kept: bool,
     unbuffered: bool,
 }
 
 impl Stream {
     /// `fdopen()`: takes ownership of `fd`.
-    pub const fn from_fd(fd: i32) -> Stream {
-        let mut stream = Stream::standard(fd);
-        (stream.owned, stream.kept) = (true, true);
-        stream
-    }
-
-    /// [`Self::from_fd`] for a file that is removed at exit
-    pub const fn from_temporary(fd: i32) -> Stream {
-        let mut stream = Stream::standard(fd);
+    pub fn from_fd(fd: i32) -> Stream {
+        let pending = Arc::new(Mutex::new(Pending::new(fd)));
+        register(&mut OPEN.lock().unwrap_or_else(|e| e.into_inner()), &pending, BSD);
+        let mut stream = Stream::standard(fd, Handle::Open(pending));
         stream.owned = true;
         stream
     }
 
-    const fn standard(fd: i32) -> Stream {
+    const fn standard(fd: i32, pending: Handle) -> Stream {
         Stream {
             fd,
+            pending,
             rbuf: Vec::new(),
             rpos: 0,
-            wbuf: Pending::Own(Vec::new()),
             size: 0,
             line_buffered: false,
             eof: false,
-            failed: false,
             owned: false,
-            kept: false,
             unbuffered: false,
         }
     }
@@ -130,7 +129,7 @@ impl Stream {
     }
 
     pub fn error(&self) -> bool {
-        self.failed
+        self.pending.lock().failed
     }
 
     pub fn eof(&self) -> bool {
@@ -159,16 +158,6 @@ impl Stream {
         set_errno(saved);
     }
 
-    fn register(&mut self) {
-        if self.kept && matches!(self.wbuf, Pending::Own(_)) {
-            let buf = Arc::default();
-            let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-            open.retain(|(_, buf)| buf.strong_count() != 0);
-            open.push((self.fd, Arc::downgrade(&buf)));
-            self.wbuf = Pending::Shared(buf);
-        }
-    }
-
     fn fill(&mut self) -> bool {
         if self.rpos < self.rbuf.len() {
             return true;
@@ -183,7 +172,7 @@ impl Stream {
         self.rbuf.truncate(n.max(0) as usize);
         match n {
             0 => self.eof = true,
-            n if n < 0 => self.failed = true,
+            n if n < 0 => self.pending.lock().failed = true,
             _ => return true,
         }
         false
@@ -224,13 +213,18 @@ impl Stream {
 
     /// `fread()`: short only at end of file or on error.
     pub fn read(&mut self, buf: &mut [u8]) -> usize {
+        self.allocate();
+        let size = if self.unbuffered { 1 } else { self.size };
         let mut done = 0;
         while done < buf.len() {
-            // A request that is not smaller than the buffer goes past it.
-            if self.rpos == self.rbuf.len() && !self.eof && self.size != 0 && buf.len() - done >= self.size {
-                match xread(self.fd, &mut buf[done..]) {
+            // A request that is not smaller than the buffer goes past it. GNU keeps
+            // to whole blocks, and here it tries again after the end of the file.
+            let wanted = buf.len() - done;
+            if self.rpos == self.rbuf.len() && wanted >= size && !(BSD && self.eof) {
+                let len = if BSD || size < 128 { wanted } else { wanted - wanted % size };
+                match xread(self.fd, &mut buf[done..done + len]) {
                     0 => self.eof = true,
-                    n if n < 0 => self.failed = true,
+                    n if n < 0 => self.pending.lock().failed = true,
                     n => {
                         done += n as usize;
                         continue;
@@ -260,13 +254,12 @@ impl Stream {
     fn put(&mut self, data: &[u8]) -> bool {
         // Usually it just fits.
         if !self.line_buffered {
-            let mut buf = self.wbuf.get();
-            if !buf.is_empty() && data.len() <= self.size - buf.len() {
-                buf.extend_from_slice(data);
+            let wbuf = &mut self.pending.lock().wbuf;
+            if !wbuf.is_empty() && data.len() <= self.size - wbuf.len() {
+                wbuf.extend_from_slice(data);
                 return true;
             }
         }
-        self.register();
         if BSD { self.write_bsd(data) } else { self.write_gnu(data) }
     }
 
@@ -280,30 +273,28 @@ impl Stream {
     }
 
     fn put_bsd(&mut self, mut data: &[u8]) -> bool {
+        let mut pending = self.pending.lock();
         while !data.is_empty() {
-            let mut buf = self.wbuf.get();
-            let space = self.size - buf.len();
-            if !buf.is_empty() && data.len() > space {
+            let space = self.size - pending.wbuf.len();
+            if !pending.wbuf.is_empty() && data.len() > space {
                 // Fill the buffer and flush it.
                 let (head, rest) = data.split_at(space);
-                buf.extend_from_slice(head);
-                drop(buf);
-                if !self.flush() {
+                pending.wbuf.extend_from_slice(head);
+                if !pending.flush() {
                     return false;
                 }
                 data = rest;
             } else if data.len() >= self.size {
                 // Whole blocks go out directly.
                 let blocks = if self.line_buffered { 1 } else { data.len() / self.size };
-                drop(buf);
                 let n = xwrite(self.fd, &data[..blocks * self.size]);
                 if n <= 0 {
-                    self.failed = true;
+                    pending.failed = true;
                     return false;
                 }
                 data = &data[n as usize..];
             } else {
-                buf.extend_from_slice(data);
+                pending.wbuf.extend_from_slice(data);
                 break;
             }
         }
@@ -313,7 +304,9 @@ impl Stream {
     /// `_IO_new_file_xsputn()`
     fn write_gnu(&mut self, data: &[u8]) -> bool {
         // There is no space before the first write.
-        let mut count = self.size - self.wbuf.get().len();
+        let mut count = self.size - self.pending.lock().wbuf.len();
+        self.allocate();
+        let mut pending = self.pending.lock();
         let mut must_flush = false;
         if self.line_buffered
             && count >= data.len()
@@ -323,27 +316,26 @@ impl Stream {
             must_flush = true;
         }
         let (head, rest) = data.split_at(count.min(data.len()));
-        self.wbuf.get().extend_from_slice(head);
+        pending.wbuf.extend_from_slice(head);
         if rest.is_empty() && !must_flush {
             return true;
         }
-        self.allocate();
-        if !self.flush() {
+        if !pending.flush() {
             return false;
         }
         // Try to maintain alignment: write a whole number of blocks.
         let (blocks, rest) = rest.split_at(rest.len() / self.size * self.size);
         if !blocks.is_empty() && !write_in_full(self.fd, blocks) {
-            self.failed = true;
+            pending.failed = true;
             return false;
         }
         if !self.line_buffered {
-            self.wbuf.get().extend_from_slice(rest);
+            pending.wbuf.extend_from_slice(rest);
             return true;
         }
         rest.split_inclusive(|&c| c == b'\n').all(|line| {
-            self.wbuf.get().extend_from_slice(line);
-            !line.ends_with(b"\n") || self.flush()
+            pending.wbuf.extend_from_slice(line);
+            !line.ends_with(b"\n") || pending.flush()
         })
     }
 
@@ -364,37 +356,27 @@ impl Stream {
 
     /// `fflush()`: false on an error, which also sets the error flag.
     pub fn flush(&mut self) -> bool {
-        let mut buf = self.wbuf.get();
-        let mut done = 0;
-        while done < buf.len() {
-            let n = xwrite(self.fd, &buf[done..]);
-            if n <= 0 {
-                self.failed = true;
-                // BSD keeps what is left for the next try.
-                let gone = if BSD { done } else { buf.len() };
-                buf.drain(..gone);
-                return false;
-            }
-            done += n as usize;
-        }
-        buf.clear();
-        true
+        self.pending.lock().flush()
     }
 
     /// `fclose()`: false if flushing or closing fails. An earlier error only
     /// shows in [`Self::error`].
     pub fn close(mut self) -> bool {
-        self.shut()
+        self.close_shared()
     }
 
-    /// [`Self::close`] of a stream that others still refer to; they must not use it anymore.
-    pub fn shut(&mut self) -> bool {
-        let flushed = self.flush();
+    /// `fclose()` of a stream that others still refer to. What could not be
+    /// written is lost, instead of being tried again when it is dropped.
+    pub fn close_shared(&mut self) -> bool {
+        let mut pending = self.pending.lock();
+        let flushed = pending.flush();
         let saved = errno();
-        // What could not be written is lost.
-        (self.owned, self.wbuf) = (false, Pending::Own(Vec::new()));
+        pending.wbuf.clear();
+        pending.fd = -1;
+        drop(pending);
+        self.owned = false;
         // SAFETY: the stream owned this descriptor and forgets it here.
-        let closed = unsafe { libc::close(self.fd) } == 0;
+        let closed = unsafe { libc::close(std::mem::replace(&mut self.fd, -1)) } == 0;
         if closed {
             set_errno(saved);
         }
@@ -418,15 +400,13 @@ impl fmt::Write for Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         if self.owned {
-            self.flush();
-            // SAFETY: the stream owns this descriptor.
-            unsafe { libc::close(self.fd) };
+            self.close_shared();
         }
     }
 }
 
-static STDIN: Mutex<Stream> = Mutex::new(Stream::standard(0));
-static STDOUT: Mutex<Stream> = Mutex::new(Stream::standard(1));
+static STDIN: Mutex<Stream> = Mutex::new(Stream::standard(0, Handle::Static(&IN)));
+static STDOUT: Mutex<Stream> = Mutex::new(Stream::standard(1, Handle::Static(&OUT)));
 
 pub fn stdin() -> MutexGuard<'static, Stream> {
     STDIN.lock().unwrap_or_else(|e| e.into_inner())
@@ -439,7 +419,7 @@ pub fn stdout() -> MutexGuard<'static, Stream> {
 /// Standard error for functions that write to a stream; every line is written
 /// at once.
 pub fn stderr() -> Stream {
-    let mut stream = Stream::standard(2);
+    let mut stream = Stream::standard(2, Handle::Open(Arc::new(Mutex::new(Pending::new(2)))));
     stream.line_buffered = true;
     stream
 }
@@ -463,33 +443,61 @@ pub fn eprint_fmt(args: fmt::Arguments<'_>) {
 /// `printf()` to the buffered standard output.
 #[macro_export]
 macro_rules! printf {
-    ($($a:tt)*) => { $crate::stdio::stdout().printf(format_args!($($a)*)) };
+    ($($a:tt)*) => { $crate::stdio::stdout().printf($crate::fmt!($($a)*)) };
 }
 /// `fprintf(stderr, ...)`.
 #[macro_export]
 macro_rules! eprintf {
-    ($($a:tt)*) => { $crate::stdio::eprint_fmt(format_args!($($a)*)) };
+    ($($a:tt)*) => { $crate::stdio::eprint_fmt($crate::fmt!($($a)*)) };
 }
 
 static ATEXIT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 
+fn register(open: &mut Vec<Weak<Mutex<Pending>>>, pending: &Arc<Mutex<Pending>>, bsd: bool) {
+    let pending = Arc::downgrade(pending);
+    match open.iter().position(|other| other.strong_count() == 0) {
+        Some(free) if bsd => open[free] = pending,
+        _ => {
+            open.retain(|other| other.strong_count() != 0);
+            open.push(pending);
+        }
+    }
+}
+
+fn open_streams() -> Vec<Arc<Mutex<Pending>>> {
+    OPEN.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect()
+}
+
+/// `fflush(NULL)`
+pub fn flush_all() {
+    // A lock can only be held by another thread that is writing.
+    let flush = |pending: &Mutex<Pending>| _ = pending.try_lock().map(|mut pending| pending.flush());
+    let open = open_streams();
+    if BSD {
+        flush(&OUT);
+        open.iter().for_each(|pending| flush(pending));
+    } else {
+        // From the newest to the oldest
+        open.iter().rev().for_each(|pending| flush(pending));
+        flush(&OUT);
+    }
+}
+
+/// For the exit handler that closes the descriptor of a stream: another file may get its number.
+pub fn abandon(fd: i32) {
+    for pending in open_streams() {
+        if let Ok(mut pending) = pending.try_lock()
+            && pending.fd == fd
+        {
+            pending.fd = -1;
+            pending.wbuf.clear();
+        }
+    }
+}
+
 /// Registers a handler to run at exit, in reverse order of registration.
 pub fn atexit(f: fn()) {
     ATEXIT.lock().unwrap_or_else(|e| e.into_inner()).push(f);
-}
-
-/// Writes out what is buffered. A stream that is locked is in the middle of a write.
-fn flush_all() {
-    if let Ok(mut out) = STDOUT.try_lock() {
-        out.flush();
-    }
-    for (fd, buf) in OPEN.try_lock().map(|mut open| std::mem::take(&mut *open)).unwrap_or_default() {
-        if let Some(buf) = buf.upgrade()
-            && let Ok(buf) = buf.try_lock()
-        {
-            let _ = write_in_full(fd, &buf);
-        }
-    }
 }
 
 /// `abort()`. The one of macOS writes out what is buffered.
@@ -529,7 +537,7 @@ mod tests {
     /// The size of the file after each step; `None` flushes.
     fn sizes(put: fn(&mut Stream, &[u8]) -> bool, line_buffered: bool, steps: &[Option<&[u8]>]) -> Vec<i64> {
         let temp = mks_tempfile_tsm(b"stdio-XXXXXX", 0, 0o600).unwrap();
-        let mut stream = Stream::standard(temp.fd());
+        let mut stream = Stream::standard(temp.fd(), Handle::Open(Arc::new(Mutex::new(Pending::new(temp.fd())))));
         (stream.size, stream.line_buffered) = (16, line_buffered);
         let step = |data: &Option<&[u8]>| -> i64 {
             assert!(if let Some(data) = data { put(&mut stream, data) } else { stream.flush() });
@@ -573,7 +581,7 @@ mod tests {
 
         let mut stream = Stream::from_fd(open(b"/dev/null", libc::O_RDONLY, 0));
         stream.size = 16;
-        stream.write(&[b'x'; 16]);
+        stream.write(&[b'x'; 32]);
         // The earlier error does not show here.
         assert!(stream.error() && stream.close());
 
@@ -588,8 +596,74 @@ mod tests {
         let mut stream = Stream::from_fd(open(b"/dev/null", libc::O_WRONLY, 0));
         assert!(!stream.is_line_buffered());
         assert_eq!(stream.size as i64, i64::from(fstat(stream.fd).unwrap().st_blksize));
-        let mut stream = Stream::standard(-1);
+        let mut stream = Stream::standard(-1, Handle::Static(&IN));
         stream.allocate();
         assert_eq!(stream.size, BUFSZ);
+    }
+
+    #[test]
+    fn all_streams() {
+        let temp = mks_tempfile_tsm(b"stdio-XXXXXX", 0, 0o600).unwrap();
+        let size = || fstat(temp.fd()).unwrap().st_size;
+        // SAFETY: dup has no memory effects.
+        let mut stream = Stream::from_fd(unsafe { libc::dup(temp.fd()) });
+        stream.write(b"12345");
+        let busy = &mut stream;
+        flush_all();
+        assert_eq!(size(), 5);
+        busy.write(b"6");
+        assert!(busy.close_shared());
+        assert_eq!(size(), 6);
+
+        // SAFETY: as above
+        let mut stream = Stream::from_fd(unsafe { libc::dup(temp.fd()) });
+        stream.write(b"7");
+        abandon(stream.fd());
+        assert!(stream.close());
+        assert_eq!(size(), 6);
+    }
+
+    // The order in which programs in C write on macOS; that of GNU is from its source.
+    #[test]
+    fn order_at_exit() {
+        for (bsd, order) in [(true, [0, 3, 2, 1, 4, 5]), (false, [0, 2, 4, 3, 1, 5])] {
+            let new = |name| Arc::new(Mutex::new(Pending::new(name)));
+            let mut open = Vec::new();
+            let mut streams: Vec<_> = (0..5).map(new).collect();
+            streams.iter().for_each(|stream| register(&mut open, stream, bsd));
+            for closed in [1, 3] {
+                streams[closed] = new(-1);
+            }
+            for name in [3, 1, 5] {
+                let stream = new(name);
+                register(&mut open, &stream, bsd);
+                streams.push(stream);
+            }
+            assert_eq!(open.iter().map(|p| p.upgrade().unwrap().lock().unwrap().fd).collect::<Vec<_>>(), order);
+        }
+    }
+
+    #[test]
+    fn close_shared_only_tries_once() {
+        // Nothing can be written to it.
+        let mut stream = Stream::from_fd(open(b"/dev/null", libc::O_RDONLY, 0));
+        stream.write(b"lost");
+        assert!(!stream.close_shared());
+        assert!(stream.pending.lock().wbuf.is_empty() && stream.fd == -1 && stream.flush());
+    }
+
+    #[test]
+    fn close_after_a_failed_flush() {
+        let mut fds = [0; 2];
+        // SAFETY: there is space for two descriptors; the first is closed only here.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            libc::close(fds[0]);
+        }
+        let mut stream = Stream::from_fd(fds[1]);
+        stream.write(b"nobody reads this\n");
+        assert!(!stream.flush() && errno() == libc::EPIPE && stream.error());
+        assert_eq!(stream.close(), !BSD);
     }
 }

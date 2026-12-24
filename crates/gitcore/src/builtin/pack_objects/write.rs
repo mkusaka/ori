@@ -744,7 +744,7 @@ impl Packer {
         let mut bytes_written = 0;
 
         if self.opt.progress > i32::from(self.opt.pack_to_stdout) {
-            self.progress.replace(Some(start_progress(r, "Writing objects", u64::from(self.nr_result))));
+            self.progress.replace(Some(start_progress(r, tr!("Writing objects"), u64::from(self.nr_result))));
         }
         let write_order = self.compute_write_order();
 

@@ -1146,7 +1146,6 @@ impl Push {
         // Run extra sanity checks if delete is not forced
         if !force {
             let name = b(&remote_ref.name);
-            let missing = "which does not exist locally, perhaps you need to fetch?";
             // Remote HEAD must resolve to a known object
             if symref.is_some() {
                 error!("Remote HEAD symrefs too deep");
@@ -1158,7 +1157,7 @@ impl Push {
             }
             let objects = the_repository().objects();
             if !objects.has_object(&head_oid, HAS_OBJECT) {
-                error!("Remote HEAD resolves to object {}\n{}", head_oid, missing);
+                error!(raw "Remote HEAD resolves to object {}\nwhich does not exist locally, perhaps you need to fetch?", head_oid);
                 return false;
             }
 
@@ -1169,7 +1168,7 @@ impl Push {
                 return false;
             }
             if !objects.has_object(&old_oid, HAS_OBJECT) {
-                error!("Remote branch {} resolves to object {}\n{}", name, old_oid, missing);
+                error!(raw "Remote branch {} resolves to object {}\nwhich does not exist locally, perhaps you need to fetch?", name, old_oid);
                 return false;
             }
 

@@ -146,8 +146,8 @@ pub fn cmd_main(argv: Vec<Vec<u8>>) -> i32 {
         cd_to_homedir();
         if access(COMMAND_DIR.as_bytes(), libc::R_OK | libc::X_OK) == -1 {
             die!(
-                "Interactive git shell is not enabled.\n\
-                 hint: ~/{COMMAND_DIR} should exist and have read and execute access."
+                raw "Interactive git shell is not enabled.\n\
+                 hint: ~/git-shell-commands should exist and have read and execute access."
             );
         }
         run_shell();

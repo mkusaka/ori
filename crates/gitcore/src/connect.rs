@@ -7,6 +7,7 @@ use crate::config::{config_error_nonbool, repo_config};
 use crate::cstdlib::{c_str, strtol};
 use crate::ctype::isspace;
 use crate::environment::{LOCAL_REPO_ENV, git_default_config};
+use crate::gettext::Translated;
 use crate::hash::HashAlgo;
 use crate::hex::{get_oid_hex, parse_oid_hex};
 use crate::oid_array::OidArray;
@@ -353,7 +354,7 @@ fn process_ref_v2(
     true
 }
 
-pub fn check_stateless_delimiter(stateless_rpc: bool, reader: &mut PacketReader<'_>, error: &str) {
+pub fn check_stateless_delimiter(stateless_rpc: bool, reader: &mut PacketReader<'_>, error: Translated) {
     // When not in stateless mode, no delimiter is expected.
     if stateless_rpc && reader.read() != PacketReadStatus::ResponseEnd {
         die!("{}", error);
@@ -411,7 +412,7 @@ pub fn get_remote_bundle_uri(
     }
     // Might die(), but obscure enough that that's OK, e.g. in serve.c we'll call
     // BUG() on its equivalent (the PACKET_READ_RESPONSE_END check).
-    check_stateless_delimiter(stateless_rpc, reader, "expected response end packet after ref listing");
+    check_stateless_delimiter(stateless_rpc, reader, tr!("expected response end packet after ref listing"));
     err
 }
 
@@ -461,7 +462,7 @@ pub fn get_remote_refs(
     if reader.status != PacketReadStatus::Flush {
         die!("expected flush after ref listing");
     }
-    check_stateless_delimiter(stateless_rpc, reader, "expected response end packet after ref listing");
+    check_stateless_delimiter(stateless_rpc, reader, tr!("expected response end packet after ref listing"));
     list
 }
 
@@ -638,7 +639,7 @@ fn git_tcp_connect_sock(host: &[u8], flags: u32) -> i32 {
     hints.ai_protocol = libc::IPPROTO_TCP;
 
     if verbose {
-        eprintf!("Looking up {} ... ", b(&host));
+        eprintf!(_("Looking up {} ... "), b(&host));
     }
     let mut first: *mut libc::addrinfo = std::ptr::null_mut();
     // SAFETY: the strings are NUL-terminated and outlive the call.
@@ -650,7 +651,7 @@ fn git_tcp_connect_sock(host: &[u8], flags: u32) -> i32 {
     }
     if verbose {
         // TRANSLATORS: this is the end of "Looking up %s ... "
-        eprintf!("done.\nConnecting to {} (port {}) ... ", b(&host), b(&port));
+        eprintf!(_("done.\nConnecting to {} (port {}) ... "), b(&host), b(&port));
     }
 
     let mut error_message = Vec::new();
@@ -683,7 +684,7 @@ fn git_tcp_connect_sock(host: &[u8], flags: u32) -> i32 {
     enable_keepalive(sockfd);
     if verbose {
         // TRANSLATORS: this is the end of "Connecting to %s (port %s) ... "
-        eprintf!("done.\n");
+        eprintf!("{}\n", tr!("done."));
     }
     sockfd
 }
@@ -901,14 +902,16 @@ fn push_ssh_options(
         child.env.push(xstrfmt!("{}=version={}", GIT_PROTOCOL_ENVIRONMENT, version as i32));
     }
     let simple = variant == SshVariant::Simple;
-    for (flag, option) in [(CONNECT_IPV4, "-4"), (CONNECT_IPV6, "-6")] {
-        if flags & flag != 0 {
-            if simple {
-                die!("ssh variant 'simple' does not support {}", option);
-            }
-            args.push(option.into());
-            break;
+    if flags & CONNECT_IPV4 != 0 {
+        if simple {
+            die!("ssh variant 'simple' does not support -4");
         }
+        args.push(b"-4".to_vec());
+    } else if flags & CONNECT_IPV6 != 0 {
+        if simple {
+            die!("ssh variant 'simple' does not support -6");
+        }
+        args.push(b"-6".to_vec());
     }
     if variant == SshVariant::TortoisePlink {
         args.push(b"-batch".to_vec());

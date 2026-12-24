@@ -15,6 +15,7 @@ use crate::config::{
 use crate::connected::{CheckConnectedOptions, check_connected};
 use crate::cstdlib::atoi;
 use crate::environment::{DEFAULT_ABBREV, git_default_config};
+use crate::gettext::{Translated, gettext_width};
 use crate::hash::{HashAlgo, ObjectId};
 use crate::list_objects_filter_options::{
     ListObjectsFilterChoice, ListObjectsFilterOptions, opt_parse_list_objects_filter, partial_clone_register,
@@ -44,7 +45,7 @@ use crate::run_command::{
     ChildProcess, ParallelTasks, RunProcessParallelOpts, run_auto_maintenance, run_command, run_processes_parallel,
 };
 use crate::shallow::is_repository_shallow;
-use crate::stdio::{Stream, atexit, exit, stderr, stdin};
+use crate::stdio::{Stream, exit, stderr, stdin};
 use crate::string_list::StringList;
 use crate::submodule::{FetchSubmodulesOpts, SubmoduleRecurseMode, check_for_new_submodule_commits, fetch_submodules};
 use crate::submodule_config::{
@@ -60,7 +61,6 @@ use crate::wrapper::{fopen_for_writing, fopen_write, getenv};
 use crate::{sigchain, strbuf, trace2};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const FORCED_UPDATES_DELAY_WARNING_IN_MS: u64 = 10 * 1000;
 
@@ -338,8 +338,8 @@ fn find_and_replace(haystack: &mut Vec<u8>, needle: &[u8], placeholder: &[u8]) -
 /// An update of a ref to be shown.
 struct RefUpdate<'a> {
     code: char,
-    summary: &'a str,
-    detail: Option<&'a str>,
+    summary: &'a [u8],
+    detail: Option<&'a [u8]>,
     remote: &'a [u8],
     local: &'a [u8],
     old_oid: ObjectId,
@@ -391,13 +391,14 @@ impl DisplayState {
         }
         let mut buf = Vec::new();
         if !self.shown_url {
-            addf!(buf, "From {}\n", b(self.short_url()));
+            addf!(buf, _("From {}\n"), b(self.short_url()));
             self.shown_url = true;
         }
-        addf!(buf, " {} {:<summary_width$} ", code, summary);
+        let width = (summary_width + summary.len()).saturating_sub(gettext_width(summary) as usize);
+        addf!(buf, " {} {:<width$} ", code, b(summary));
         self.add_remote_to_local(&mut buf, prettify_refname(remote), prettify_refname(local));
         if let Some(detail) = detail {
-            addf!(buf, "  ({})", detail);
+            addf!(buf, "  ({})", b(detail));
         }
         eprintf!("{}\n", b(&buf));
     }
@@ -438,9 +439,9 @@ struct UpdateInfo {
     failed: bool,
     success_code: char,
     fail_code: char,
-    summary: String,
-    success_detail: Option<&'static str>,
-    fail_detail: Option<&'static str>,
+    summary: Vec<u8>,
+    success_detail: Option<Translated>,
+    fail_detail: Option<Translated>,
     local: Vec<u8>,
     remote: Vec<u8>,
     old_oid: ObjectId,
@@ -452,7 +453,7 @@ impl UpdateInfo {
         let update = RefUpdate {
             code: if self.failed { self.fail_code } else { self.success_code },
             summary: &self.summary,
-            detail: if self.failed { self.fail_detail } else { self.success_detail },
+            detail: if self.failed { &self.fail_detail } else { &self.success_detail }.as_ref().map(AsRef::as_ref),
             remote: &self.remote,
             local: &self.local,
             old_oid: self.old_oid,
@@ -464,27 +465,14 @@ impl UpdateInfo {
 
 /// `struct fetch_head`; does nothing without a file.
 struct FetchHead {
+    fp: Option<Stream>,
     buf: Vec<u8>,
     atomic: bool,
 }
 
-/// The open FETCH_HEAD. What was written must also reach it if we die.
-static FETCH_HEAD: Mutex<Option<Stream>> = Mutex::new(None);
-
-fn fetch_head_stream() -> MutexGuard<'static, Option<Stream>> {
-    FETCH_HEAD.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn close_fetch_head() {
-    if let Some(fp) = fetch_head_stream().take() {
-        fp.close();
-    }
-}
-
 impl FetchHead {
     fn append(&mut self, oid: &ObjectId, status: FetchHeadStatus, note: &[u8], url: &[u8]) {
-        let mut stream = fetch_head_stream();
-        let Some(fp) = stream.as_mut() else { return };
+        let Some(fp) = &mut self.fp else { return };
         let merge_status_marker = match status {
             FetchHeadStatus::NotForMerge => "not-for-merge",
             FetchHeadStatus::Merge => "",
@@ -511,7 +499,7 @@ impl FetchHead {
     }
 
     fn commit(&mut self) {
-        if let Some(fp) = fetch_head_stream().as_mut().filter(|_| self.atomic) {
+        if let Some(fp) = self.fp.as_mut().filter(|_| self.atomic) {
             fp.write(&self.buf);
         }
     }
@@ -801,14 +789,14 @@ impl Run<'_> {
             die!("object {} not found", new_oid);
         }
 
-        let add = |this: &mut Self, code, summary: String, success_detail, fail_detail, failed| {
+        let add = |this: &mut Self, code, summary: Translated, success_detail, fail_detail, failed| {
             this.updates.push(UpdateInfo {
                 failed,
                 success_code: code,
                 fail_code: if code == '=' { '=' } else { '!' },
-                summary,
+                summary: summary.0,
                 success_detail,
-                fail_detail: Some(fail_detail).filter(|detail: &&str| !detail.is_empty()),
+                fail_detail,
                 local: ref_.name.clone(),
                 remote: remote_ref.name.clone(),
                 old_oid,
@@ -816,12 +804,12 @@ impl Run<'_> {
             });
             failed
         };
-        let reject = |this: &mut Self, detail: &'static str| add(this, '!', "[rejected]".into(), None, detail, true);
-        const FAILED: &str = "unable to update local ref";
+        let reject = |this: &mut Self, detail| add(this, '!', tr!("[rejected]"), None, Some(detail), true);
+        let failure = || Some(tr!("unable to update local ref"));
 
         if old_oid == new_oid {
             if fetch.verbosity.get() > 0 {
-                add(self, '=', "[up to date]".into(), None, "", false);
+                add(self, '=', tr!("[up to date]"), None, None, false);
             }
             return false;
         }
@@ -829,16 +817,16 @@ impl Run<'_> {
         if !fetch.update_head_ok.get() && !old_oid.is_null() && branch_checked_out(&ref_.name).is_some() {
             // If this is the head, and it's not okay to update the head, and the
             // old value of the head isn't empty...
-            return reject(self, "can't fetch into checked-out branch");
+            return reject(self, tr!("can't fetch into checked-out branch"));
         }
 
         let force = fetch.force.get() || ref_.force.get();
         if !old_oid.is_null() && ref_.name.starts_with(b"refs/tags/") {
             if !force {
-                return reject(self, "would clobber existing tag");
+                return reject(self, tr!("would clobber existing tag"));
             }
             let failed = self.update_ref("updating tag", ref_, false);
-            return add(self, 't', "[tag update]".into(), None, FAILED, failed);
+            return add(self, 't', tr!("[tag update]"), None, failure(), failed);
         }
 
         let current = lookup_commit_reference_gently(repo, &old_oid, true);
@@ -847,14 +835,14 @@ impl Run<'_> {
             // Nicely describe the new ref we're fetching. Base this on the
             // remote's ref name, as it's more likely to follow a standard layout.
             let (msg, what) = if remote_ref.name.starts_with(b"refs/tags/") {
-                ("storing tag", "[new tag]")
+                ("storing tag", tr!("[new tag]"))
             } else if remote_ref.name.starts_with(b"refs/heads/") {
-                ("storing head", "[new branch]")
+                ("storing head", tr!("[new branch]"))
             } else {
-                ("storing ref", "[new ref]")
+                ("storing ref", tr!("[new ref]"))
             };
             let failed = self.update_ref(msg, ref_, false);
-            return add(self, '*', what.into(), None, FAILED, failed);
+            return add(self, '*', what, None, failure(), failed);
         };
 
         let fast_forward = if fetch.config.show_forced_updates.get() {
@@ -866,19 +854,19 @@ impl Run<'_> {
             true
         };
         if !fast_forward && !force {
-            return reject(self, "non-fast-forward");
+            return reject(self, tr!("non-fast-forward"));
         }
 
         let abbrev = |oid| repo_find_unique_abbrev(repo, oid, DEFAULT_ABBREV.get());
-        let range = |dots| format!("{}{}{}", abbrev(&current.object.oid), dots, abbrev(&new_oid));
+        let range = |dots| Translated(xstrfmt!("{}{}{}", abbrev(&current.object.oid), dots, abbrev(&new_oid)));
         if fast_forward {
             let summary = range("..");
             let failed = self.update_ref("fast-forward", ref_, true);
-            add(self, ' ', summary, None, FAILED, failed)
+            add(self, ' ', summary, None, failure(), failed)
         } else {
             let summary = range("...");
             let failed = self.update_ref("forced-update", ref_, true);
-            add(self, '+', summary, Some("forced update"), FAILED, failed)
+            add(self, '+', summary, Some(tr!("forced update")), failure(), failed)
         }
     }
 
@@ -918,7 +906,7 @@ impl Run<'_> {
                 // which we already have. We're not interested in this property
                 // though in case FETCH_HEAD is not to be updated, so we can skip
                 // the classification in that case.
-                if fetch_head_stream().is_some() {
+                if self.fetch_head.fp.is_some() {
                     // References in "refs/tags/" are often going to point to
                     // annotated tags, which are not part of the commit-graph. We
                     // thus only try to look up refs in the graph which are not in
@@ -1055,12 +1043,13 @@ impl Run<'_> {
 
         if self.fetch.verbosity.get() >= 0 {
             let summary_width = transport_summary_width(&stale_refs);
+            let (deleted, none) = (tr!("[deleted]"), tr!("(none)"));
             for ref_ in &stale_refs {
                 let update = RefUpdate {
                     code: '-',
-                    summary: "[deleted]",
+                    summary: &deleted.0,
                     detail: None,
-                    remote: b"(none)",
+                    remote: &none.0,
                     local: &ref_.name,
                     old_oid: ref_.new_oid.get(),
                     new_oid: ref_.old_oid.get(),
@@ -1205,8 +1194,7 @@ impl Run<'_> {
                 error_errno!("cannot open '{}'", b(&filename));
                 return (-1, summary_width);
             }
-            *fetch_head_stream() = fp;
-            atexit(close_fetch_head);
+            self.fetch_head.fp = fp;
         }
         self.display = Some(DisplayState::new(&ref_map, &transport.url, fetch.config.display_format.get(), verbosity));
 
@@ -1501,7 +1489,6 @@ impl Fetch {
             set_option(t, TRANS_OPT_FROM_PROMISOR, b"1");
         }
 
-        const IGNORING: &str = "because the protocol does not support it";
         // What to call the setting in case it is ignored.
         let mut name = b"--negotiation-restrict".to_vec();
         if self.negotiation_restrict.borrow().is_empty() && !remote.negotiation_restrict.borrow().is_empty() {
@@ -1515,7 +1502,7 @@ impl Fetch {
                     options.negotiation_restrict_tips = Some(negotiation_tips(&restrict, "--negotiation-restrict"));
                 }
                 None => {
-                    warning!("ignoring {} {}", b(&name), IGNORING);
+                    warning!("ignoring {} because the protocol does not support it", b(&name));
                 }
             }
         }
@@ -1531,7 +1518,7 @@ impl Fetch {
                     options.negotiation_include_tips = Some(negotiation_tips(&include, "--negotiation-include"));
                 }
                 None => {
-                    warning!("ignoring {} {}", b(&name), IGNORING);
+                    warning!("ignoring {} because the protocol does not support it", b(&name));
                 }
             }
         }
@@ -1543,7 +1530,7 @@ impl Fetch {
             fetch: self,
             display: None,
             transaction: None,
-            fetch_head: FetchHead { atomic: self.atomic.get(), buf: Vec::new() },
+            fetch_head: FetchHead { fp: None, buf: Vec::new(), atomic: self.atomic.get() },
             updates: Vec::new(),
             rejected_refs: HashSet::new(),
             err: Vec::new(),
@@ -1556,7 +1543,7 @@ impl Fetch {
             run.commit(transport.remote.name);
         }
 
-        let Run { mut display, transaction, updates, rejected_refs, mut err, .. } = run;
+        let Run { mut display, transaction, updates, rejected_refs, mut err, fetch_head, .. } = run;
         if let Some(display) = &mut display {
             for mut update in updates {
                 update.failed |= rejected_refs.contains(&update.local);
@@ -1575,7 +1562,9 @@ impl Fetch {
                 error!("{}", b(&err));
             }
         }
-        close_fetch_head();
+        if let Some(fp) = fetch_head.fp {
+            fp.close();
+        }
         retcode
     }
 
@@ -1652,7 +1641,7 @@ impl Fetch {
                 cmd.args.extend_from_slice(&argv);
                 cmd.args.push(name.to_vec());
                 if self.announces_remotes() {
-                    printf!("Fetching {}\n", b(name));
+                    printf!(_("Fetching {}\n"), b(name));
                 }
                 if run_command(&mut cmd) != 0 {
                     error!("could not fetch {}", b(name));
@@ -1797,7 +1786,7 @@ impl<'a> ParallelTasks for ParallelFetch<'a> {
         cp.args.push(remote.to_vec());
         cp.git_cmd = true;
         if self.announce {
-            printf!("Fetching {}\n", b(remote));
+            printf!(_("Fetching {}\n"), b(remote));
         }
         Some(remote)
     }
@@ -1810,7 +1799,7 @@ impl<'a> ParallelTasks for ParallelFetch<'a> {
     fn task_finished(&mut self, result: i32, out: Option<&mut Vec<u8>>, remote: &mut &'a [u8]) -> i32 {
         if result != 0 {
             if let Some(out) = out {
-                addf!(*out, "could not fetch '{}' (exit code: {})\n", b(remote), result);
+                addf!(*out, _("could not fetch '{}' (exit code: {})\n"), b(remote), result);
             }
             self.result = -1;
         }

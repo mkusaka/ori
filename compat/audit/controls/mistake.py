@@ -1,19 +1,42 @@
 #!/usr/bin/env python3
 """Runs Git, then makes one mistake: mistake.py NAME GIT ARGUMENTS... (started by run.py here)."""
-import hashlib, os, struct, subprocess, sys
+import hashlib, os, struct, subprocess, sys, time
 from pathlib import Path
 
 name, git, *args = sys.argv[1:]
 if args[0] == "rev-parse" and name != "stdout before stderr":
     os.execv(git, [git, *args])
-done = subprocess.run([git, *args], capture_output=True)
+env = dict(os.environ)
+
+
+def configure(key, value):
+    env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=key, GIT_CONFIG_VALUE_0=value)
+
+
+# These leave the output and the files as they are. The environment is not part of what is compared.
+if name == "processes: another argument" and args[0] == "gc":
+    configure("gc.pruneExpire", "3.weeks.ago")
+elif name == "processes: missing" and args[0] == "gc":
+    configure("gc.worktreePruneExpire", "never")
+elif name == "processes: another order" and args[0] == "commit":
+    configure("hook.a.event", "pre-commit")
+elif name == "processes: another order with a limit for files" and args[0] == "hook":
+    configure("hook.a.event", "pre-commit")
+elif name == "processes: no fsync" and args[0] == "update-ref":
+    env["GIT_TEST_FSYNC"] = "0"
+# Without close_fds: what Git leaves in the background shall have the pipe on which compat/diff waits for it.
+done = subprocess.run([git, *args], capture_output=True, env=env, close_fds=False)
+if name == "a process left behind" and args[0] == "commit" and os.fork() == 0:
+    os.setsid()
+    os.closerange(0, 3)
+    time.sleep(90)
+    os._exit(0)
 out, err, status = done.stdout, done.stderr, done.returncode
 dot = Path(".git")
 
 
-def edit_index(change, checksum=True):
+def edit_index(change, checksum=True, path=dot / "index"):
     """`change` gets the content without the checksum and the position of the first entry."""
-    path = dot / "index"
     data = bytearray(path.read_bytes()[:-20])
     if not change(data):
         return
@@ -39,7 +62,12 @@ def extension(signature, change):
     return edit
 
 
+# Which name comes first is a matter of chance; the times tell the older one.
+shared = sorted(dot.glob("sharedindex.*"), key=lambda path: path.stat().st_mtime_ns)
 writes, main = args[:1] in (["add"], ["commit"]), args[:1] == ["commit"]
+if name == "hidden exit status" and args[0] == "add":
+    # In the control this is followed by other commands.
+    status = 3
 if name == "exit status" and args[0] == "log":
     status = 1
 elif name == "signal" and args[0] == "log":
@@ -72,6 +100,10 @@ elif name == "index: no cache tree" and main:
     edit_index(extension(b"TREE", lambda _: None))
 elif name == "index: split" and args[0] == "update-index":
     edit_index(extension(b"link", lambda data: data[:20]))
+elif name == "index: owner in the older of two shared indexes" and len(shared) == 2:
+    edit_index(put(12 + 28, b"\0\0\0\x63"), path=shared[0])
+elif name == "index: owner in the newer of two shared indexes" and len(shared) == 2:
+    edit_index(put(12 + 28, b"\0\0\0\x63"), path=shared[1])
 elif name == "index: untracked cache" and "status" in args:
     edit_index(extension(b"UNTR", lambda data: data.replace(b"Location", b"location")))
 elif name == "index: times" and writes:
@@ -121,6 +153,9 @@ elif name == "temporary file" and args[0] == "log":
     (dot / "tmp").unlink()
 elif name == "stdout before stderr" and args[0] == "rev-parse":
     pass  # as below; upstream writes stdout when it ends
+elif args[0] == "update-ref" and (name == "processes: trace cut in a line" or name == "processes: trace without content"):
+    path = next(p for p in Path(env["GIT_TRACE2_EVENT"]).iterdir() if b'"update-ref"' in p.read_bytes())
+    path.write_bytes(b"" if name == "processes: trace without content" else path.read_bytes()[:-5])
 
 os.write(1, out)
 os.write(2, err)

@@ -17,6 +17,7 @@ use crate::ctype::isspace;
 use crate::date::{parse_date_format, show_date};
 use crate::diff::want_color;
 use crate::environment::{DEFAULT_ABBREV, MINIMUM_ABBREV};
+use crate::gettext::Translated;
 use crate::gpg_interface::{SignatureCheck, TrustLevel, parse_signed_buffer};
 use crate::hash::ObjectId;
 use crate::hex::hex2chr;
@@ -60,7 +61,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 pub const FILTER_REFS_TAGS: u32 = 0x0002;
 pub const FILTER_REFS_BRANCHES: u32 = 0x0004;
@@ -368,11 +369,11 @@ fn upto_colon(name: &[u8]) -> &[u8] {
 }
 
 fn no_arg<T>(name: &[u8]) -> ParseResult<T> {
-    Err(xstrfmt!("%({}) does not take arguments", b(upto_colon(name))))
+    Err(xstrfmt!(_("%({}) does not take arguments"), b(upto_colon(name))))
 }
 
 fn bad_arg<T>(name: &[u8], arg: &[u8]) -> ParseResult<T> {
-    Err(xstrfmt!("unrecognized %({}) argument: {}", b(upto_colon(name)), b(arg)))
+    Err(xstrfmt!(_("unrecognized %({}) argument: {}"), b(upto_colon(name)), b(arg)))
 }
 
 /// Parse option of name "candidate" in the option string "to_parse" of
@@ -416,12 +417,12 @@ fn parse_refname_atom(arg: Option<&[u8]>, name: &[u8]) -> ParseResult<RefnameAto
     if let Some(arg) = arg.strip_prefix(b"lstrip=").or_else(|| arg.strip_prefix(b"strip=")) {
         return strtol_i(arg)
             .map(RefnameAtom::Lstrip)
-            .ok_or_else(|| xstrfmt!("Integer value expected refname:lstrip={}", b(arg)));
+            .ok_or_else(|| xstrfmt!(_("Integer value expected refname:lstrip={}"), b(arg)));
     }
     if let Some(arg) = arg.strip_prefix(b"rstrip=") {
         return strtol_i(arg)
             .map(RefnameAtom::Rstrip)
-            .ok_or_else(|| xstrfmt!("Integer value expected refname:rstrip={}", b(arg)));
+            .ok_or_else(|| xstrfmt!(_("Integer value expected refname:rstrip={}"), b(arg)));
     }
     bad_arg(name, arg)
 }
@@ -470,8 +471,8 @@ fn parse_trailers_atom(arg: Option<&[u8]>) -> ParseResult<ContentsOption> {
     if let Some(arg) = arg {
         let argbuf = [arg, b")"].concat();
         trailers.parse_options(&mut &argbuf[..]).map_err(|invalid_arg| match invalid_arg {
-            None => b"expected %(trailers:key=<value>)".to_vec(),
-            Some(arg) => xstrfmt!("unknown %(trailers) argument: {}", b(&arg)),
+            None => tr!("expected %(trailers:key=<value>)").0,
+            Some(arg) => xstrfmt!(_("unknown %(trailers) argument: {}"), b(&arg)),
         })?;
     }
     Ok(ContentsOption::Trailers(trailers))
@@ -491,7 +492,7 @@ fn parse_contents_atom(arg: Option<&[u8]>) -> ParseResult<ContentsOption> {
             } else if let Some(arg) = arg.strip_prefix(b"lines=") {
                 let lines = strtoul_ui(arg);
                 ContentsOption::Lines(
-                    lines.ok_or_else(|| xstrfmt!("positive value expected contents:lines={}", b(arg)))?,
+                    lines.ok_or_else(|| xstrfmt!(_("positive value expected contents:lines={}"), b(arg)))?,
                 )
             } else {
                 return bad_arg(b"contents", arg);
@@ -509,16 +510,16 @@ fn parse_describe_option(args: &mut Vec<Vec<u8>>, arg: &mut &[u8]) -> ParseResul
     let whole = *arg;
     if let Some(value) = match_atom_arg_value(arg, "abbrev") {
         let Some(value) = value.filter(|value| !value.is_empty()) else {
-            return Err(b"argument expected for describe:abbrev".to_vec());
+            return Err(tr!("argument expected for {}", "describe:abbrev").0);
         };
         // Upstream shows everything after the "=".
         let shown = &whole[b"abbrev=".len()..];
         let (abbrev, used) = strtol(shown);
         if abbrev < 0 {
-            return Err(xstrfmt!("positive value expected describe:abbrev={}", b(shown)));
+            return Err(xstrfmt!(_("positive value expected {}={}"), "describe:abbrev", b(shown)));
         }
         if used != value.len() {
-            return Err(xstrfmt!("cannot fully parse describe:abbrev={}", b(shown)));
+            return Err(xstrfmt!(_("cannot fully parse {}={}"), "describe:abbrev", b(shown)));
         }
         args.push([b"--abbrev=", value].concat());
         return Ok(true);
@@ -527,7 +528,7 @@ fn parse_describe_option(args: &mut Vec<Vec<u8>>, arg: &mut &[u8]) -> ParseResul
     for name in ["match", "exclude"] {
         if let Some(value) = match_atom_arg_value(arg, name) {
             let Some(value) = value.filter(|value| !value.is_empty()) else {
-                return Err(xstrfmt!("value expected describe:{}=", name));
+                return Err(xstrfmt!(_("value expected {}="), format_args!("describe:{}", name)));
             };
             args.push([b"--", name.as_bytes(), b"=", value].concat());
             return Ok(true);
@@ -555,7 +556,7 @@ fn parse_oid_atom(arg: Option<&[u8]>, name: &[u8]) -> ParseResult<OidOption> {
         Some(arg) => {
             let Some(length) = arg.strip_prefix(b"short=") else { return bad_arg(name, arg) };
             match strtoul_ui(length) {
-                None | Some(0) => Err(xstrfmt!("positive value expected '{}' in %({})", b(length), b(name))),
+                None | Some(0) => Err(xstrfmt!(_("positive value expected '{}' in %({})"), b(length), b(name))),
                 Some(length) => Ok(OidOption::Length(length.max(MINIMUM_ABBREV.get() as u32))),
             }
         }
@@ -588,30 +589,30 @@ fn parse_align_position(s: &[u8]) -> Option<Align> {
 }
 
 fn parse_align_atom(arg: Option<&[u8]>) -> ParseResult<AtomArg> {
-    let Some(arg) = arg else { return Err(b"expected format: %(align:<width>,<position>)".to_vec()) };
+    let Some(arg) = arg else { return Err(tr!("expected format: %(align:<width>,<position>)").0) };
     let mut position = Align::Left;
     let mut width = u32::MAX;
     for s in arg.split(|&c| c == b',') {
         if let Some(s) = s.strip_prefix(b"position=") {
-            position = parse_align_position(s).ok_or_else(|| xstrfmt!("unrecognized position:{}", b(s)))?;
+            position = parse_align_position(s).ok_or_else(|| xstrfmt!(_("unrecognized position:{}"), b(s)))?;
         } else if let Some(s) = s.strip_prefix(b"width=") {
-            width = strtoul_ui(s).ok_or_else(|| xstrfmt!("unrecognized width:{}", b(s)))?;
+            width = strtoul_ui(s).ok_or_else(|| xstrfmt!(_("unrecognized width:{}"), b(s)))?;
         } else if let Some(value) = strtoul_ui(s) {
             width = value;
         } else if let Some(value) = parse_align_position(s) {
             position = value;
         } else {
-            return Err(xstrfmt!("unrecognized %({}) argument: {}", "align", b(s)));
+            return Err(xstrfmt!(_("unrecognized %({}) argument: {}"), "align", b(s)));
         }
     }
     if width == u32::MAX {
-        return Err(b"positive width expected with the %(align) atom".to_vec());
+        return Err(tr!("positive width expected with the %(align) atom").0);
     }
     Ok(AtomArg::Align(position, width))
 }
 
-fn parse_base_atom(name: &str, arg: Option<&[u8]>) -> ParseResult<AtomArg> {
-    let Some(arg) = arg else { return Err(xstrfmt!("expected format: %({}:<committish>)", name)) };
+fn parse_base_atom(arg: Option<&[u8]>, expected: impl FnOnce() -> Translated) -> ParseResult<AtomArg> {
+    let Some(arg) = arg else { return Err(expected().0) };
     let Some(commit) = lookup_commit_reference_by_name(arg) else { die!("failed to find '{}'", b(arg)) };
     Ok(AtomArg::Base(arg.to_vec(), commit))
 }
@@ -746,9 +747,9 @@ fn parse_atom_arg(
             Ok(AtomArg::Head(head.ok().map(|head| head.name)))
         }
         AtomType::Color => {
-            let Some(value) = arg else { return Err(b"expected format: %(color:<color>)".to_vec()) };
+            let Some(value) = arg else { return Err(tr!("expected format: %(color:<color>)").0) };
             let Some(color) = color_parse(value) else {
-                return Err(xstrfmt!("unrecognized color: %(color:{})", b(value)));
+                return Err(xstrfmt!(_("unrecognized color: %(color:{})"), b(value)));
             };
             // We check this after we've parsed the color, which lets us complain
             // about syntactically bogus color names even if they won't be used.
@@ -771,8 +772,8 @@ fn parse_atom_arg(
             None => Ok(AtomArg::None),
             Some(_) => no_arg(b"rest"),
         },
-        AtomType::AheadBehind => parse_base_atom("ahead-behind", arg),
-        AtomType::IsBase => parse_base_atom("is-base", arg),
+        AtomType::AheadBehind => parse_base_atom(arg, || tr!("expected format: %(ahead-behind:<committish>)")),
+        AtomType::IsBase => parse_base_atom(arg, || tr!("expected format: %(is-base:<committish>)")),
         _ => Ok(AtomArg::None),
     }
 }
@@ -782,7 +783,7 @@ fn parse_atom_arg(
 fn parse_ref_filter_atom(use_color: GitColorbool, atom: &[u8]) -> ParseResult<usize> {
     let sp = atom.strip_prefix(b"*").unwrap_or(atom);
     if sp.is_empty() {
-        return Err(xstrfmt!("malformed field name: {}", b(atom)));
+        return Err(xstrfmt!(_("malformed field name: {}"), b(atom)));
     }
 
     // Do we have the atom already used elsewhere?
@@ -797,10 +798,10 @@ fn parse_ref_filter_atom(use_color: GitColorbool, atom: &[u8]) -> ParseResult<us
     // table.
     let base = upto_colon(sp);
     let Some(&(_, atom_type, source, cmp_type)) = VALID_ATOMS.iter().find(|(name, ..)| name.as_bytes() == base) else {
-        return Err(xstrfmt!("unknown field name: {}", b(atom)));
+        return Err(xstrfmt!(_("unknown field name: {}"), b(atom)));
     };
     if source != InfoSource::None && !have_git_dir() {
-        return Err(xstrfmt!("not a git repository, but the field '{}' requires access to object data", b(atom)));
+        return Err(xstrfmt!(_("not a git repository, but the field '{}' requires access to object data"), b(atom)));
     }
 
     // Treat empty sub-arguments list as NULL (i.e.,
@@ -1005,10 +1006,10 @@ impl RefFormatting {
                 let Some(data) = self.if_then_else() else { return without("then", "if") };
                 let mut data = data.borrow_mut();
                 if data.then_atom_seen {
-                    return Err(b"format: %(then) atom used more than once".to_vec());
+                    return Err(tr!("format: %(then) atom used more than once").0);
                 }
                 if data.else_atom_seen {
-                    return Err(b"format: %(then) atom used after %(else)".to_vec());
+                    return Err(tr!("format: %(then) atom used after %(else)").0);
                 }
                 data.then_atom_seen = true;
                 // If the 'equals' or 'notequals' attribute is used then
@@ -1030,14 +1031,14 @@ impl RefFormatting {
                     .replace_with(|data| IfThenElse { else_atom_seen: true, str: data.str.clone(), ..*data })
                     .else_atom_seen
                 {
-                    return Err(b"format: %(else) atom used more than once".to_vec());
+                    return Err(tr!("format: %(else) atom used more than once").0);
                 }
                 self.push(AtEnd::If(data));
             }
             Handler::End => {
                 match std::mem::replace(&mut self.top().at_end, AtEnd::None) {
                     AtEnd::None => {
-                        return Err(b"format: %(end) atom used without corresponding atom".to_vec());
+                        return Err(tr!("format: %(end) atom used without corresponding atom").0);
                     }
                     AtEnd::Align(position, width) => {
                         let mut s = Vec::new();
@@ -1146,7 +1147,7 @@ impl ExpandData<'_> {
         let content = self.content().to_vec();
         match the_repository().parse_object_buffer(&self.oid, self.info.type_, content) {
             Some(object) => Ok(*self.object.get_or_init(|| object)),
-            None => Err(xstrfmt!("parse_object_buffer failed on {} for {}", self.oid, b(self.refname))),
+            None => Err(xstrfmt!(_("parse_object_buffer failed on {} for {}"), self.oid, b(self.refname))),
         }
     }
 
@@ -1577,19 +1578,33 @@ fn show_ref(atom: &RefnameAtom, refname: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Whether [`setup_ref_filter_porcelain_msg`] was called.
+static PORCELAIN_MSGS: AtomicBool = AtomicBool::new(false);
+
+/// Translates what is shown for the user. The output of other commands is for
+/// scripts.
+pub fn setup_ref_filter_porcelain_msg() {
+    PORCELAIN_MSGS.store(true, Relaxed);
+}
+
 fn fill_remote_ref_details(atom: &RemoteRefAtom, refname: &[u8], branch: Option<BranchRef>) -> Vec<u8> {
     let stat = || branch.and_then(|branch| stat_tracking_info(branch, atom.push, AheadBehindFlags::Full).1);
     match atom.option {
         RemoteRefOption::Ref => show_ref(&atom.refname, refname),
         RemoteRefOption::Track => {
+            let translate = PORCELAIN_MSGS.load(Relaxed);
             let s = match stat().map(|stat| (stat.ours, stat.theirs)) {
-                None => "gone".to_owned(),
                 Some((0, 0)) => return Vec::new(),
-                Some((0, theirs)) => format!("behind {theirs}"),
-                Some((ours, 0)) => format!("ahead {ours}"),
-                Some((ours, theirs)) => format!("ahead {ours}, behind {theirs}"),
+                None if translate => tr!("gone").0,
+                Some((0, theirs)) if translate => tr!("behind {}", theirs).0,
+                Some((ours, 0)) if translate => tr!("ahead {}", ours).0,
+                Some((ours, theirs)) if translate => tr!("ahead {}, behind {}", ours, theirs).0,
+                None => b"gone".to_vec(),
+                Some((0, theirs)) => xstrfmt!("behind {}", theirs),
+                Some((ours, 0)) => xstrfmt!("ahead {}", ours),
+                Some((ours, theirs)) => xstrfmt!("ahead {}, behind {}", ours, theirs),
             };
-            if atom.nobracket { s.into_bytes() } else { format!("[{s}]").into_bytes() }
+            if atom.nobracket { s } else { [b"[", &s[..], b"]"].concat() }
         }
         RemoteRefOption::TrackShort => match stat().map(|stat| (stat.ours, stat.theirs)) {
             None => b"".to_vec(),
@@ -1612,19 +1627,19 @@ pub fn get_head_description() -> Vec<u8> {
     let detached_from = state.detached_from.as_deref();
     if state.rebase_in_progress || state.rebase_interactive_in_progress {
         match &state.branch {
-            Some(branch) => xstrfmt!("(no branch, rebasing {})", b(branch)),
-            None => xstrfmt!("(no branch, rebasing detached HEAD {})", b(detached_from.unwrap_or(b"(null)"))),
+            Some(branch) => xstrfmt!(_("(no branch, rebasing {})"), b(branch)),
+            None => xstrfmt!(_("(no branch, rebasing detached HEAD {})"), b(detached_from.unwrap_or(b"(null)"))),
         }
     } else if state.bisect_in_progress {
-        xstrfmt!("(no branch, bisect started on {})", b(state.bisecting_from.as_deref().unwrap_or(b"(null)")))
+        xstrfmt!(_("(no branch, bisect started on {})"), b(state.bisecting_from.as_deref().unwrap_or(b"(null)")))
     } else if let Some(detached_from) = detached_from {
         if state.detached_at {
-            xstrfmt!("(HEAD detached at {})", b(detached_from))
+            xstrfmt!(_("(HEAD detached at {})"), b(detached_from))
         } else {
-            xstrfmt!("(HEAD detached from {})", b(detached_from))
+            xstrfmt!(_("(HEAD detached from {})"), b(detached_from))
         }
     } else {
-        b"(no branch)".to_vec()
+        tr!("(no branch)").0
     }
 }
 
@@ -1665,7 +1680,7 @@ impl RefArrayItem {
         let has_content = want & WANT_CONTENT != 0;
         let mut info = ObjectInfo::new(if has_content { want | WANT_SIZE | WANT_TYPE } else { want });
         if the_repository().objects().read_object_info(&oid, Some(&mut info), OBJECT_INFO_LOOKUP_REPLACE).is_err() {
-            return Err(xstrfmt!("missing object {} for {}", oid, b(&self.refname)));
+            return Err(xstrfmt!(_("missing object {} for {}"), oid, b(&self.refname)));
         }
         if info.wants(WANT_DISK_SIZE) && info.disk_size < 0 {
             BUG!("Object size is less than zero.");
@@ -1796,7 +1811,7 @@ impl RefArrayItem {
             self.fill_special(atom, v, &mut ahead_behind_atoms, &mut is_base_atoms);
         }
         if atoms.iter().zip(&val).any(|(atom, v)| v.s.is_none() && atom.source == InfoSource::None) {
-            return Err(xstrfmt!("missing object {} for {}", self.objectname, b(&self.refname)));
+            return Err(xstrfmt!(_("missing object {} for {}"), self.objectname, b(&self.refname)));
         }
 
         let (want, want_deref) = STATE.with(|state| {
@@ -2399,7 +2414,7 @@ impl RefArrayItem {
             state.append(GIT_COLOR_RESET);
         }
         if state.stack.len() > 1 {
-            return Err(b"format: %(end) atom missing".to_vec());
+            return Err(tr!("format: %(end) atom missing").0);
         }
         final_buf.extend_from_slice(&state.top().output);
         Ok(())

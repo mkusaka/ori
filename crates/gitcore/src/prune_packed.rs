@@ -12,7 +12,7 @@ pub const PRUNE_PACKED_VERBOSE: u32 = 2;
 
 pub fn prune_packed_objects(r: &'static Repository, opts: u32) {
     let mut progress =
-        (opts & PRUNE_PACKED_VERBOSE != 0).then(|| start_delayed_progress(r, "Removing duplicate objects", 256));
+        (opts & PRUNE_PACKED_VERBOSE != 0).then(|| start_delayed_progress(r, tr!("Removing duplicate objects"), 256));
     let dry_run = opts & PRUNE_PACKED_DRY_RUN != 0;
     for_each_loose_file_in_source(
         r.objects().source(),

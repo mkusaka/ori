@@ -291,13 +291,13 @@ pub fn apply_mailmap_to_header(buf: &mut Vec<u8>, header: &[&[u8]], mailmap: &Ma
 
 fn ident_env_hint(whose: WantIdent) {
     match whose {
-        WantIdent::Author => eprintf!("Author identity unknown\n"),
-        WantIdent::Committer => eprintf!("Committer identity unknown\n"),
+        WantIdent::Author => eprintf!(_("Author identity unknown\n")),
+        WantIdent::Committer => eprintf!(_("Committer identity unknown\n")),
         WantIdent::Blank => {}
     }
-    eprintf!(
+    eprintf!(_(
         "\n*** Please tell me who you are.\n\nRun\n\n  git config --global user.email \"you@example.com\"\n  git config --global user.name \"Your Name\"\n\nto set your account's default identity.\nOmit --global to set the identity only in this repository.\n\n"
-    );
+    ));
 }
 
 pub fn fmt_ident(

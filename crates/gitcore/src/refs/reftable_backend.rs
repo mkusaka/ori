@@ -446,7 +446,7 @@ impl ReftableRefStore {
 
         if flags & REF_LOG_USE_PROVIDED_OIDS != 0 {
             if flags & REF_HAVE_OLD == 0 || flags & REF_HAVE_NEW == 0 || flags & REF_LOG_ONLY == 0 {
-                addf!(*err, "trying to write reflog for '{name}' with incomplete values");
+                addf!(*err, _("trying to write reflog for '{name}' with incomplete values"));
                 return Err(RefTransactionError::Generic);
             }
             let old_oid = transaction.updates[idx].old_oid;
@@ -458,7 +458,7 @@ impl ReftableRefStore {
         if flags & (REF_LOG_ONLY | REF_UPDATE_VIA_HEAD) == 0 && head_referent == Some(rewritten_ref) {
             // First make sure that HEAD is not already in the transaction.
             if transaction.refnames.has_string(b"HEAD") {
-                addf!(*err, "multiple updates for 'HEAD' (including one via its referent '{name}') are not allowed");
+                addf!(*err, _("multiple updates for 'HEAD' (including one via its referent '{name}') are not allowed"));
                 return Err(RefTransactionError::NameConflict);
             }
             let u = &transaction.updates[idx];
@@ -480,7 +480,7 @@ impl ReftableRefStore {
         if !exists.map_err(RefTransactionError::Reftable)? {
             if transaction.updates[idx].expects_existing_old_ref() {
                 let original = b(transaction.original_update_refname(idx));
-                addf!(*err, "cannot lock ref '{original}': unable to resolve reference '{name}'");
+                addf!(*err, _("cannot lock ref '{original}': unable to resolve reference '{name}'"));
                 return Err(RefTransactionError::NonexistentRef);
             }
             // The reference does not exist, and we either have no old object ID
@@ -503,7 +503,7 @@ impl ReftableRefStore {
             current_oid = resolved.as_ref().map_or(current_oid, |r| r.oid);
             if flags & REF_NO_DEREF != 0 {
                 if flags & REF_HAVE_OLD != 0 && resolved.is_err() {
-                    addf!(*err, "cannot lock ref '{name}': error reading reference");
+                    addf!(*err, _("cannot lock ref '{name}': error reading reference"));
                     return Err(RefTransactionError::Generic);
                 }
             } else {
@@ -512,7 +512,7 @@ impl ReftableRefStore {
                     let referent = b(referent);
                     addf!(
                         *err,
-                        "multiple updates for '{referent}' (including one via symref '{name}') are not allowed"
+                        _("multiple updates for '{referent}' (including one via symref '{name}') are not allowed")
                     );
                     return Err(RefTransactionError::NameConflict);
                 }
@@ -550,7 +550,7 @@ impl ReftableRefStore {
                 let old_target = b(old_target);
                 addf!(
                     *err,
-                    "cannot lock ref '{original}': expected symref with target '{old_target}': but is a regular ref"
+                    _("cannot lock ref '{original}': expected symref with target '{old_target}': but is a regular ref")
                 );
                 return Err(RefTransactionError::ExpectedSymref);
             }
@@ -563,17 +563,17 @@ impl ReftableRefStore {
                 // points to). Otherwise it means we'll clobber the symref, even
                 // though the caller asked for this to be a creation event.
                 if u.flags & REF_NO_DEREF != 0 && !referent.is_empty() && old_oid.is_null() {
-                    addf!(*err, "cannot lock ref '{original}': dangling symref already exists");
+                    addf!(*err, _("cannot lock ref '{original}': dangling symref already exists"));
                     return Err(RefTransactionError::CreateExists);
                 }
             } else if old_oid.is_null() {
-                addf!(*err, "cannot lock ref '{original}': reference already exists");
+                addf!(*err, _("cannot lock ref '{original}': reference already exists"));
                 return Err(RefTransactionError::CreateExists);
             } else if current_oid.is_null() {
-                addf!(*err, "cannot lock ref '{original}': reference is missing but expected {old_oid}");
+                addf!(*err, _("cannot lock ref '{original}': reference is missing but expected {old_oid}"));
                 return Err(RefTransactionError::NonexistentRef);
             } else {
-                addf!(*err, "cannot lock ref '{original}': is at {current_oid} but expected {old_oid}");
+                addf!(*err, _("cannot lock ref '{original}': is at {current_oid} but expected {old_oid}"));
                 return Err(RefTransactionError::IncorrectOldValue);
             }
         }
@@ -1309,7 +1309,7 @@ impl RefStorageBe for ReftableRefStore {
         if let Err((e, error)) = self.do_prepare(refs, transaction, &mut tx_data, err) {
             transaction.state = RefTransactionState::Closed;
             if err.is_empty() {
-                addf!(*err, "reftable: transaction prepare: {error}");
+                addf!(*err, _("reftable: transaction prepare: {error}"));
             }
             return Err(e);
         }
@@ -1329,7 +1329,7 @@ impl RefStorageBe for ReftableRefStore {
         transaction.state = RefTransactionState::Closed;
         code_of(ret);
         ret.map_err(|e| {
-            addf!(*err, "reftable: transaction failure: {e}");
+            addf!(*err, _("reftable: transaction failure: {e}"));
             RefTransactionError::Generic
         })
     }

@@ -49,7 +49,15 @@ pub fn cmd_merge_recursive(
             let Some(oid) = repo_get_oid(repo, arg) else { die!("could not parse object '{}'", b(arg)) };
             bases.push(oid);
         } else {
-            warning!("cannot handle more than {} bases. Ignoring {}.", MAX_BASES, b(arg));
+            warning!(
+                Q_(
+                    MAX_BASES as u64,
+                    "cannot handle more than {} base. Ignoring {}.",
+                    "cannot handle more than {} bases. Ignoring {}."
+                ),
+                MAX_BASES,
+                b(arg)
+            );
         }
     }
     // "--" "<head>" "<remote>"
@@ -65,7 +73,7 @@ pub fn cmd_merge_recursive(
     o.branch2 = better_branch_name(repo, branch2);
 
     if o.verbosity >= 3 {
-        printf!("Merging {} with {}\n", b(&o.branch1), b(&o.branch2));
+        printf!(_("Merging {} with {}\n"), b(&o.branch1), b(&o.branch2));
     }
 
     match merge_ort_generic(&mut o, &h1, &h2, &bases) {

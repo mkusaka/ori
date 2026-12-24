@@ -162,7 +162,9 @@ git config http.getanyfile maybe; ../cgi GET /.git/HEAD GIT_HTTP_EXPORT_ALL=1
 ../ar --format=tar HEAD >../rq; ../cgi POST /.git/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request GIT_HTTP_EXPORT_ALL= REMOTE_USER=me CONTENT_LENGTH=$(($(wc -c <../rq))) <../rq | cksum
 ../ar --format=tar HEAD | gzip -n | ../cgi POST /.git/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request GIT_HTTP_EXPORT_ALL= REMOTE_USER=me HTTP_CONTENT_ENCODING=gzip | cksum
 ../ar --format=tar HEAD | gzip -n >../rq; ../cgi POST /.git/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request GIT_HTTP_EXPORT_ALL= REMOTE_USER=me HTTP_CONTENT_ENCODING=x-gzip CONTENT_LENGTH=$(($(wc -c <../rq))) <../rq | cksum
-../ar HEAD | gzip -n | head -c 20 | ../cgi POST /pub/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request HTTP_CONTENT_ENCODING=gzip 2>&1 | grep -v 'hung up'
+# Only the status and the message: http-backend ends its child when the request breaks off. Of 2800 runs of upstream,
+# 14 had an ACK of the child, 4 of them after the message.
+../ar HEAD | gzip -n | head -c 20 | ../cgi POST /pub/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request HTTP_CONTENT_ENCODING=gzip 2>&1 | grep -v 'hung up' | tail -n 2
 ../ar HEAD | ../cgi POST /pub/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request HTTP_CONTENT_ENCODING=gzip 2>&1 | grep -v 'hung up'
 ../ar HEAD | ../cgi POST /pub/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request CONTENT_LENGTH=x
 ../ar HEAD | ../cgi POST /pub/git-upload-archive CONTENT_TYPE=application/x-git-upload-archive-request CONTENT_LENGTH=

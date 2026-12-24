@@ -118,7 +118,7 @@ git am corruptctx p/0002*; echo x >>file; git update-index file; git am --skip
 git am corruptctx p/0002*; echo x >>file; git update-index file; git am --abort
 git am corruptctx p/0002*; echo x >>other; git am --abort
 git am corruptctx p/0002*; git am p/0001*
-git am corruptctx p/0002*; git am <p/0001*
+git am corruptctx p/0002*; cat p/0001* | git am
 git am corruptctx p/0002*; git am -i --skip </dev/null
 git am -s corruptctx p/0002*; git am --skip
 git am -q corruptctx p/0002*; git am --skip

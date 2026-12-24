@@ -7,6 +7,7 @@ from pathlib import Path
 import compare, processes, programs, snapshot
 
 WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
+GIT = WORK / "upstream-install/bin/git"
 failures = 0
 
 
@@ -28,7 +29,7 @@ class Repository:
                 echo c >>a && git commit -qam two && git branch side && git tag -am tag v1 && git gc -q &&
                 echo d >>a && git commit -qam three && git update-index --untracked-cache && git status >/dev/null &&
                 git worktree add -q ../trash/w side 2>/dev/null; git repack -dq --write-midx""")
-        self.snapshots = snapshot.Snapshots(self.trash, snapshot.Store(self.top / "store"), int(time.time()) + 3600)
+        self.snapshots = snapshot.Snapshots(self.trash, snapshot.Store(self.top / "store"), int(time.time()) + 3600, GIT)
         self.snapshots.take()
 
     def sh(self, script):
@@ -36,7 +37,7 @@ class Repository:
 
     def changes(self, script):
         self.sh(script)
-        changed, removed = self.snapshots.take()
+        changed, removed, _ = self.snapshots.take()
         return changed, removed
 
 
@@ -96,7 +97,7 @@ def states(directory):
     repo.changes("touch a")
     check("a difference between index and file is found when the index is written",
           "stat file-ctime-mtime " in state_text(repo, ".git/index", "sleep 1; touch a; git update-index --assume-unchanged d/b"))
-    now = snapshot.Snapshots(repo.trash, snapshot.Store(repo.top / "store"), int(time.time()) - 5)
+    now = snapshot.Snapshots(repo.trash, snapshot.Store(repo.top / "store"), int(time.time()) - 5, GIT)
     now.take()
     one = subprocess.run(["sh", "-c", "GIT_COMMITTER_DATE= git reset -q HEAD~1 && sleep 2"], cwd=repo.trash, env=repo.env)
     text = now.store.get(now.take()[0][".git/logs/HEAD"].split()[1]).decode()
@@ -106,6 +107,170 @@ def states(directory):
 def state_text(repo, path, script):
     repo.changes(script)
     return repo.snapshots.store.get(repo.snapshots.state[path].split()[1]).decode()
+
+
+def object_names(directory):
+    """Two repositories whose commits have the times of different seconds."""
+    def shown(message, blob="b", now=True, script="", before="0"):
+        trash = Path(directory) / "o"
+        shutil.rmtree(trash, ignore_errors=True)
+        trash.mkdir()
+        env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), "GIT_CONFIG_NOSYSTEM": "1",
+               **{f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER") for key, value in (("NAME", "A"), ("EMAIL", "a@b"))},
+               **({} if now else {"GIT_AUTHOR_DATE": "1112354055 +0200", "GIT_COMMITTER_DATE": "1112354055 +0200"})}
+        s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "w/store"), int(time.time()) - 1, GIT)
+        subprocess.run(["sh", "-c", f"""sleep {before}; git init -q -b main . && echo {blob} >a && git add a && git commit -qm one &&
+            git tag -am tag v1 && git commit -q --allow-empty -m '{message}' && git rev-parse HEAD >id && git rev-parse --short v1 >>id &&
+            git add id && git commit -qm three && git update-index --add --cacheinfo 160000,$(git rev-parse HEAD~1),link &&
+            git commit -qm link; {script}"""], cwd=trash, env=env, check=True)
+        out = Path(tempfile.mkdtemp(dir=Path(directory) / "w")) / "run"
+        out.mkdir()
+        (out / "states.jsonl").write_text(json.dumps(["1", 0, *s.take()]) + "\n")
+        (out / "result.json").write_text("{}")
+        (out / "tap").write_text("")
+        (out / "log.z").write_bytes(zlib.compress(b""))
+        run = compare.Run(out, s.store)
+        return {k: compare.text(v.split(" | ")[0], s.store) for k, v in run.states[0][2].items() if "/pack-" not in k or "idx" in k}
+    first = shown("two")
+    for name, same, other in [("loose", {}, {}), ("packed", *[{"script": "git gc -q; git commit-graph write; git multi-pack-index write"}] * 2)]:
+        one = first if not same else shown("two", **same)
+        two, message, blob = shown("two", before="1.1", **same), shown("TWO", **other), shown("two", blob="c", **other)
+        check(f"ignores the time in {name} objects and in the names of all that depend on it", one == two,
+              str([(k, one.get(k), two.get(k)) for k in {*one, *two} if one.get(k) != two.get(k)])[:900])
+        check(f"finds another message in {name} objects", one != message and one[".git/refs/heads/main" if not same else ".git/packed-refs"]
+              != message[".git/refs/heads/main" if not same else ".git/packed-refs"])
+        check(f"finds another file in {name} objects", one != blob)
+    check("keeps the names of objects with fixed times", shown("two", now=False)["id"].split()[-2:] == subprocess.run(
+        [GIT, "-C", Path(directory) / "o", "rev-parse", "HEAD~2", "v1"], capture_output=True, text=True).stdout.replace("\n", " ").split()[:1]
+        + [subprocess.run([GIT, "-C", Path(directory) / "o", "rev-parse", "--short", "v1"], capture_output=True, text=True).stdout.strip()])
+
+
+def messages(directory):
+    """What is replaced in commits and tags, and what is not."""
+    s = snapshot.Snapshots(directory, snapshot.Store(Path(directory) / "store"), int(time.time()) - 9, GIT)
+    s.take()
+    now = int(time.time())
+    commit = "tree 1\nauthor A <a@b> {} +0000\ncommitter A <a@b> {} +0000\n{}\nmessage\n{}"
+    armour = "-----BEGIN {0} SIGNATURE-----\n{1}-----END {0} SIGNATURE-----\n"
+    header = "gpgsig " + armour.replace("\n{1}", "\n {1} ")
+
+    def shown(*parts, text=commit):
+        return s.message(text.format(*parts).encode())
+    plain = shown(now, now, "", "")
+    check("replaces the time of the run", plain == shown(now - 1, now, "", "") and plain.count(b"<now>") == 2, str(plain))
+    check("replaces no time before or after it", len({plain, *(shown(now + n, now, "", "") for n in (3600, -3600))}) == 3)
+    signed = [shown(now, now, header.format(kind, body), "") for kind, body in
+              (("PGP", "\n a\n"), ("PGP", "\n b\n"), ("PGP", "\n"), ("SSH", "\n a\n"))]
+    check("replaces a signature, but not its kind or an empty one", signed[0] == signed[1] and len({plain, *signed}) == 4, str(signed))
+    check("replaces no signature in the message of a commit", shown(now, now, "", armour.format("PGP", "a\n")) !=
+          shown(now, now, "", armour.format("PGP", "b\n")))
+    tag = "object 1\ntype commit\ntag v\ntagger A <a@b> {} +0000\n\nmessage\n{}{}"
+    a, b, c, d = (shown(now, armour.format("PGP", body), after, text=tag) for body, after in (("a\n", ""), ("b\n", ""), ("a\n", "x"), ("b\n", "x")))
+    check("replaces the signature at the end of a tag, but not text before the end", a == b != c != d, str((a, b, c, d)))
+
+
+def layouts(directory):
+    """Damage in files that a parser could overlook."""
+    trash = Path(directory) / "r"
+    env = {"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), "GIT_CONFIG_NOSYSTEM": "1"}
+    for who in "AUTHOR", "COMMITTER":
+        env |= {f"GIT_{who}_NAME": "A", f"GIT_{who}_EMAIL": "a@b", f"GIT_{who}_DATE": "1112354055 +0200"}
+    commit = "git init -q r; cd r; git commit -q --allow-empty -m one; "
+    table = "git init -q --ref-format=reftable r; cd r; git commit -q --allow-empty -m one; " \
+            "for i in $(seq 900); do echo create refs/heads/f$i HEAD; done | git update-ref --stdin; git pack-refs"
+
+    def flip(at):
+        def change(data):
+            data[at] ^= 1
+        return change
+
+    def store(data):
+        data[:] = zlib.compress(zlib.decompress(data), 0)
+    for name, script, file, change in [
+        ("the checksum of a reftable", table, ".git/reftable/*.ref", flip(-1)),
+        ("a position in the footer of a reftable", table, ".git/reftable/*.ref", flip(-20)),
+        ("a loose object that is not compressed", commit, ".git/objects/??/*", store),
+        ("the checksum of .mtimes", commit + "echo x | git hash-object -w --stdin >/dev/null; git repack -q --cruft -d -a",
+         ".git/objects/pack/*.mtimes", flip(-1)),
+        ("a time in a commit-graph", commit + "git commit-graph write --reachable", ".git/objects/info/commit-graph", flip(-21)),
+        ("the checksum of a multi-pack-index", commit + "git repack -dq --write-midx", ".git/objects/pack/multi-pack-index", flip(-1)),
+    ]:
+        shutil.rmtree(trash, ignore_errors=True)
+        subprocess.run(["sh", "-c", script], cwd=directory, env=env, check=True, stderr=subprocess.DEVNULL)
+        s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "store"), int(time.time()) + 3600, GIT)
+        s.take()
+        path = next(trash.glob(file))
+        mode, data = path.stat().st_mode, bytearray(path.read_bytes())
+        path.chmod(0o644)
+        change(data)
+        path.write_bytes(data)
+        path.chmod(mode)
+        changed, *_ = s.take()
+        check(f"finds {name}", changed)
+
+
+PROGRAM = r"""
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(int argc, char **argv)
+{
+	const char *how = argv[1];
+	char data[4];
+	int status;
+	if (!strcmp(how, "write")) write(1, "out\n", 4);
+	if (!strcmp(how, "printf")) printf("out\n");
+	if (!strcmp(how, "dprintf")) dprintf(1, "%s\n", "out");
+	if (!strcmp(how, "perror")) { errno = 0; perror("out"); }
+	if (!strcmp(how, "pwrite")) pwrite(1, "out\n", 4, 0);
+	if (!strcmp(how, "dup")) write(dup(1), "out\n", 4);
+	if (!strcmp(how, "fcntl")) write(fcntl(1, F_DUPFD_CLOEXEC, 9), "out\n", 4);
+	if (!strcmp(how, "files")) { while (open("/dev/null", 0) >= 0); write(1, "out\n", 4); }
+	if (!strcmp(how, "read")) write(1, data, read(0, data, 4));
+	if (!strcmp(how, "getchar")) { putchar(getchar()); puts("ut"); }
+	if (!strcmp(how, "fork")) { if (!fork()) { write(1, "out\n", 4); _exit(3); } waitpid(-1, &status, 0); }
+	exit(5);
+}
+"""
+
+
+def observer(directory):
+    top = Path(directory)
+    (top / "s/bin").mkdir(parents=True)
+    (top / "s/libexec/git-core").mkdir(parents=True)
+    (top / "s/share").mkdir()
+    (top / "x.c").write_text(PROGRAM)
+    subprocess.run(["cc", "-w", "-Wl,-headerpad,0x1000", "-o", top / "s/bin/x", top / "x.c"], check=True)
+    programs.observed(top / "s", top / "p")
+    programs.observed(top / "s", top / "q", {"x"})
+    check("leaves programs out", (top / "p/bin/x").exists() and not (top / "q/bin/x").exists())
+    sides = {side: {"programs": dict.fromkeys(f"libexec/git-core/git-{name}" for name in names)}
+             for side, names in (("upstream", "a gui p4 svn"), ("ori", "a pickaxe")) for names in [names.split()]}
+    check("finds programs of one side only", programs.one_sided({**sides, "left out": ["git-gui", "git-svn"]}) ==
+          {"upstream": ["libexec/git-core/git-p4"], "ori": ["libexec/git-core/git-pickaxe"]})
+    log = top / "log"
+
+    def observe(how, given=b"out\n", **more):
+        log.write_bytes(b"")
+        with open(top / "output", "wb") as out:
+            subprocess.run(["/bin/sh", "-c", 'ulimit -S -n 100; exec "$0" "$@"', top / "p/bin/x", how], input=given, stdout=out, stderr=out,
+                           env={"ORI_OBSERVE": str(log), "PATH": "/bin", **more})
+        return processes.read(log.read_bytes(), [])
+    for how in "write", "printf", "dprintf", "perror", "pwrite", "dup", "fcntl", "files", "read", "getchar":
+        p, = observe(how)
+        data = (top / "output").read_bytes()
+        check(f"sees what a program writes with {how}", data[:3] == b"out" and data == p.streams[2 if how == "perror" else 1][0]
+              and (p.status, p.lost, p.children) == (5, 0, []), f"{data} {p}")
+    p, = observe("fork")
+    check("sees a process without a program of its own", p.streams[1][1] == 0 and [(c.argv, c.status, c.streams[1][0]) for c in p.children]
+          == [(["(fork)"], 3, b"out\n")], str(p))
+    kinds = [[kind for kind, *_ in compare.compare_processes(observe("read"), other, "")] for other in
+             (observe("read"), observe("read", b"oot\n"), observe("read", GIT_X="1"))]
+    check("finds other input and other variables", kinds == [[], ["stdin", "stdout"], ["variables"]], str(kinds))
 
 
 def reftables(directory):
@@ -123,7 +288,7 @@ def reftables(directory):
            "for i in $(seq 200); do echo create refs/heads/f$i HEAD; done | git update-ref --create-reflog --stdin;"
            "git pack-refs; git symbolic-ref refs/x refs/heads/f1")
         sh(extra or ":")
-        s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "store"), int(time.time()) + 3600)
+        s = snapshot.Snapshots(trash, snapshot.Store(Path(directory) / "store"), int(time.time()) + 3600, GIT)
         s.take()
         results.append({k: v for k, v in s.state.items() if "/reftable/" in k})
         text = "\n".join(s.store.get(v.split()[1]).decode() for k, v in s.state.items() if k.endswith(".ref"))
@@ -301,28 +466,41 @@ def classes(directory):
         for name, value in values.items():
             run = out / name.replace("_", "-")
             run.mkdir(parents=True)
-            (run / "result.json").write_text('{"forced": [1]}' if name.endswith("ck") else "{}")
+            (run / "result.json").write_text('{"forced": [1]}' if "ck" in name else "{}")
             tests = [v if isinstance(v, dict) else {"file": v} for v in (value if isinstance(value, list) else [value])]
-            (run / "states.jsonl").write_text("".join(json.dumps([str(i), 0, v, []]) + "\n" for i, v in enumerate(tests, 1)))
+            (run / "states.jsonl").write_text("".join(json.dumps([str(i), 0, v, [], {}]) + "\n" for i, v in enumerate(tests, 1)))
             (run / "log.z").write_bytes(zlib.compress(b""))
             (run / "tap").write_text("")
         return [d[-1] for d in compare.differences(out)]
+    rule = ["*", "state", "file", r".* t\tstat .*", "proven", ""]
+    entry = "1 0 {}\tstat {} size {} valid 0"
+    mark, other = ([entry.format("a", "file", n) for n in (0, 5)], [entry.format("t", "file-ctime-mtime", n) for n in (0, 57)])
+    examined, compare.examined = compare.examined, lambda: [rule]
+    for wanted, runs in [
+        ([""], dict(upstream=mark[0], ori=mark[1])),
+        ([""], dict(upstream=f"{mark[0]}\n{other[0]}", ori=f"{mark[1]}\n{other[1]}")),
+        (["proven"], dict(upstream=other[0], ori=other[1])),
+        (["", "proven"], dict(upstream=[mark[0], f"{mark[0]}\n{other[0]}"], ori=[mark[1], f"{mark[1]}\n{other[1]}"])),
+        (["proven", ""], dict(upstream=[other[0], f"{mark[0]}\n{other[0]}"], ori=[other[1], f"{mark[1]}\n{other[1]}"])),
+    ]:
+        found = classified(**runs)
+        check(f"finds marks beside what a rule explains: {runs}", found == wanted, str(found))
+    compare.examined = examined
     a, b, c = "x 1", "x 2", "y 1 z"
     x, y, z = ({f"objects/{c * 2}/{c * 38}": "commit 10"} for c in "123")
-    other = {f"objects/44/{'4' * 38}": "commit 11"}
     index = [f"1 0 a\tstat file size {n} valid 0" for n in (0, 5)]
     for wanted, runs in [
-        # Objects that are new in each run
-        (["nondeterministic"] * 3, dict(upstream=x, ori=y, upstream_2=z, ori_2=y)),
+        # Another object, also where upstream has one that varies
+        (["nondeterministic", "", "nondeterministic"], dict(upstream=x, ori=y, upstream_2=z, ori_2=y)),
         (["", ""], dict(upstream=x, ori=y, upstream_2=x, ori_2=y)),
-        (["nondeterministic", "", "nondeterministic"], dict(upstream=x, ori=other, upstream_2=z, ori_2=other)),
-        (["nondeterministic", "", "nondeterministic", "not repeated"], dict(upstream=x, ori={**y, **z}, upstream_2=z, ori_2={**y, **x, **other})),
         (["not repeated"], dict(upstream=index[0], ori=index[1], upstream_2=index[0], ori_2=index[0])),
         (["not repeated"], dict(upstream=index[0], ori=index[1], upstream_2=index[1], ori_2=index[0], upstream_tick=index[0])),
         (["proven"], dict(upstream=index[0], ori=index[1], upstream_tick=index[0], ori_tick=index[0], upstream_tock=index[1], ori_tock=index[1])),
         ([""], dict(upstream=index[0], ori=index[1], upstream_2=index[1], ori_2=index[1], upstream_tick=index[0], ori_tick=index[1])),
         (["not repeated"], dict(upstream=index[0], ori=index[1], upstream_tick=index[1], ori_tick=index[1])),
         ([""], dict(upstream=a, ori=a, upstream_2=a, ori_2=a, upstream_tick=a, ori_tick=b)),
+        # A mark counts where it begins, not when something else in the index changes later.
+        (["not repeated"], dict(upstream=[index[0], index[0] + "\nx"], ori=[index[1], index[1] + "\nx"], upstream_2=index[0], ori_2=index[0])),
         (["nondeterministic", "unclear"], dict(upstream=["x 1", "x 1 a"], ori=["x 2", "x 2 b"], upstream_2=["x 3", "x 3 a"], ori_2=["x 4", "x 4 b"])),
         ([""], dict(upstream=index[0], ori=index[1], upstream_2=index[0], ori_2=index[1])),
         ([], dict(upstream=a, ori=a)),
@@ -339,9 +517,18 @@ def classes(directory):
         check(f"gives {runs} the class {wanted}", found == wanted, str(found))
 
 
+def forks(directory):
+    for name, tap, log in ("a", b"ok 1", b""), ("b", b"sh: fork: Resource temporarily unavailable", b""), ("c", b"", b"x: Resource temporarily unavailable"):
+        run = Path(directory, name)
+        run.mkdir()
+        (run / "tap").write_bytes(tap)
+        (run / "log.z").write_bytes(zlib.compress(log))
+    check("finds runs without processes", compare.failed_forks(Path(directory)) == ["b", "c"])
+
+
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, classes, states, reftables, runs:
+        for test in texts, classes, states, object_names, messages, layouts, reftables, observer, runs, forks:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)

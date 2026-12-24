@@ -7,7 +7,7 @@ use crate::color::{
     GIT_COLOR_BOLD_GREEN, GIT_COLOR_BOLD_RED, GIT_COLOR_BOLD_YELLOW, GIT_COLOR_RESET, GIT_COLOR_YELLOW, GitColorbool,
     color_parse, git_config_colorbool, is_terminal_dumb, want_color_fd,
 };
-use crate::config::{KeyValueInfo, config_error_nonbool, git_config_bool, repo_config};
+use crate::config::{KeyValueInfo, config_error_nonbool, git_config_bool, git_die_config_linenr, repo_config};
 use crate::cstdlib::c_str;
 use crate::ctype::{isalnum, iscntrl, isspace};
 use crate::parse::git_parse_maybe_bool;
@@ -54,8 +54,10 @@ const CONFIG_KEYS: [&str; 7] = [
     "color.remote.success",
     "color.remote.error",
 ];
-/// For each of the variables, whether it exists and has a value.
-type RawConfig = [Option<Option<Vec<u8>>>; CONFIG_KEYS.len()];
+/// A value, and the file and line it is from.
+type RawValue = (Option<Vec<u8>>, Option<Vec<u8>>, i32);
+/// The last value of each of the variables, if there is any.
+type RawConfig = [Option<RawValue>; CONFIG_KEYS.len()];
 
 #[derive(Clone)]
 struct Colors {
@@ -124,7 +126,10 @@ pub fn sideband_apply_url_config(url: &[u8]) {
 /// demultiplexers that are started later.
 pub fn sideband_load_config() {
     let config = the_repository().config();
-    *lock(&RAW_CONFIG) = Some(CONFIG_KEYS.map(|key| config.get_value(key)));
+    *lock(&RAW_CONFIG) = Some(CONFIG_KEYS.map(|key| {
+        let v = config.get_last(key.as_bytes())?;
+        Some((v.value.clone(), v.kvi.filename.as_deref().map(<[u8]>::to_vec), v.kvi.linenr))
+    }));
 }
 
 /// Returns a color setting and the colors of the keywords.
@@ -138,16 +143,16 @@ fn sideband_colors() -> Colors {
     let raw = lock(&RAW_CONFIG).clone().unwrap_or_else(|| BUG!("sideband_load_config() has not been called"));
     let value_of = |key: &str| raw.iter().zip(CONFIG_KEYS).find(|(_, k)| *k == key).and_then(|(v, _)| v.as_ref());
     let string_of = |key: &str| {
-        let value = value_of(key)?;
+        let (value, filename, linenr) = value_of(key)?;
         if value.is_none() {
             config_error_nonbool(key.as_bytes());
-            die!("bad config variable '{}'", key);
+            git_die_config_linenr(key.as_bytes(), filename.as_deref(), *linenr);
         }
         value.as_deref()
     };
 
     if lock(&ALLOW_CONTROL_CHARACTERS).is_none()
-        && let Some(value) = value_of(ALLOW_KEY)
+        && let Some((value, ..)) = value_of(ALLOW_KEY)
     {
         sideband_allow_control_characters_config(ALLOW_KEY.as_bytes(), value.as_deref());
     }

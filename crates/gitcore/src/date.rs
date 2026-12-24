@@ -9,7 +9,7 @@
 
 use crate::cstdlib::{at, atoi, strtol, strtoumax};
 use crate::ctype::{isalnum, isalpha, isdigit};
-use crate::strbuf::{addf, addftime, rtrim};
+use crate::strbuf::{addftime, rtrim};
 use crate::usage::b;
 use crate::wrapper::getenv;
 use libc::tm;
@@ -169,41 +169,45 @@ fn get_time() -> i64 {
 }
 
 pub fn show_date_relative(time: Timestamp, timebuf: &mut Vec<u8>) {
-    let mut ago = |n: Timestamp, unit: &str| {
-        addf(timebuf, format_args!("{n} {unit}{} ago", if n == 1 { "" } else { "s" }));
-    };
-
     let now = get_time() as Timestamp;
     if now < time {
-        timebuf.extend_from_slice(b"in the future");
+        timebuf.extend_from_slice(&tr!("in the future").0);
         return;
     }
     let mut diff = now - time;
     if diff < 90 {
-        return ago(diff, "second");
+        timebuf.extend(trn!(diff, "{} second ago", "{} seconds ago", diff).0);
+        return;
     }
     // Turn it into minutes
     diff = (diff + 30) / 60;
     if diff < 90 {
-        return ago(diff, "minute");
+        timebuf.extend(trn!(diff, "{} minute ago", "{} minutes ago", diff).0);
+        return;
     }
     // Turn it into hours
     diff = (diff + 30) / 60;
     if diff < 36 {
-        return ago(diff, "hour");
+        timebuf.extend(trn!(diff, "{} hour ago", "{} hours ago", diff).0);
+        return;
     }
     // We deal with number of days from here on
     diff = (diff + 12) / 24;
     if diff < 14 {
-        return ago(diff, "day");
+        timebuf.extend(trn!(diff, "{} day ago", "{} days ago", diff).0);
+        return;
     }
     // Say weeks for the past 10 weeks or so
     if diff < 70 {
-        return ago((diff + 3) / 7, "week");
+        let n = (diff + 3) / 7;
+        timebuf.extend(trn!(n, "{} week ago", "{} weeks ago", n).0);
+        return;
     }
     // Say months for the past 12 months or so
     if diff < 365 {
-        return ago((diff + 15) / 30, "month");
+        let n = (diff + 15) / 30;
+        timebuf.extend(trn!(n, "{} month ago", "{} months ago", n).0);
+        return;
     }
     // Give years and months for 5 years or so
     if diff < 1825 {
@@ -211,14 +215,17 @@ pub fn show_date_relative(time: Timestamp, timebuf: &mut Vec<u8>) {
         let years = totalmonths / 12;
         let months = totalmonths % 12;
         if months == 0 {
-            return ago(years, "year");
+            timebuf.extend(trn!(years, "{} year ago", "{} years ago", years).0);
+            return;
         }
-        addf(timebuf, format_args!("{years} year{}, ", if years == 1 { "" } else { "s" }));
-        addf(timebuf, format_args!("{months} month{} ago", if months == 1 { "" } else { "s" }));
+        let years = trn!(years, "{} year", "{} years", years);
+        // TRANSLATORS: the first argument is "<n> years"
+        timebuf.extend(trn!(months, "{}, {} month ago", "{}, {} months ago", years, months).0);
         return;
     }
     // Otherwise, just years. Centuries is probably overkill.
-    ago((diff + 183) / 365, "year");
+    let n = (diff + 183) / 365;
+    timebuf.extend(trn!(n, "{} year ago", "{} years ago", n).0);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

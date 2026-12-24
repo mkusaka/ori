@@ -167,7 +167,7 @@ fn bisect_reset(commit: Option<&[u8]>, quiet: bool) -> i32 {
         }
         branch.extend_from_slice(commit);
     } else if strbuf::read_file(&mut branch, &git_path("BISECT_START")) == 0 {
-        printf!("We are not bisecting.\n");
+        printf!(_("We are not bisecting.\n"));
     } else {
         strbuf::rtrim(&mut branch);
         branch.truncate(strbuf::until_nul(&branch).len());
@@ -305,7 +305,7 @@ fn decide_next(terms: &BisectTerms, current_term: Option<&[u8]>, missing_good: b
         if !isatty(0) {
             return 0;
         }
-        let yesno = git_prompt(b"Are you sure [Y/n]? ", PROMPT_ECHO);
+        let yesno = git_prompt(&tr!("Are you sure [Y/n]? ").0, PROMPT_ECHO);
         return -i32::from(yesno.starts_with(b"N") || yesno.starts_with(b"n"));
     }
 
@@ -354,11 +354,18 @@ fn bisect_status(terms: &BisectTerms) -> (u32, bool) {
 fn bisect_print_status(terms: &BisectTerms) {
     let (good, bad) = (b(terms.good()), b(terms.bad()));
     let buf = match bisect_status(terms) {
-        (0, false) => xstrfmt!("status: waiting for both '{}' and '{}' commits\n", good, bad),
-        (0, true) => xstrfmt!("status: waiting for '{}' commit(s), '{}' commit known\n", good, bad),
+        (0, false) => xstrfmt!(_("status: waiting for both '{}' and '{}' commits\n"), good, bad),
+        (0, true) => xstrfmt!(_("status: waiting for '{}' commit(s), '{}' commit known\n"), good, bad),
         (nr, false) => {
-            let s = if nr == 1 { "" } else { "s" };
-            xstrfmt!("status: waiting for '{}' commit, {} '{}' commit{} known\n", bad, nr, good, s)
+            trn!(
+                nr as u64,
+                "status: waiting for '{}' commit, {} '{}' commit known\n",
+                "status: waiting for '{}' commit, {} '{}' commits known\n",
+                bad,
+                nr,
+                good
+            )
+            .0
         }
         // If we had both, we'd already be started, and shouldn't get here.
         (_, true) => return,
@@ -395,7 +402,7 @@ fn bisect_terms(terms: &mut BisectTerms, option: Option<&[u8]>) -> i32 {
     }
     match option {
         None => printf!(
-            "Your current terms are '{}' for the old state\nand '{}' for the new state.\n",
+            _("Your current terms are '{}' for the old state\nand '{}' for the new state.\n"),
             b(terms.good()),
             b(terms.bad())
         ),
@@ -653,11 +660,11 @@ fn bisect_autostart(terms: &mut BisectTerms) -> i32 {
     if !is_empty_or_missing_file(&git_path("BISECT_START")) {
         return 0;
     }
-    eprintf!("You need to start by \"git bisect start\"\n\n");
+    eprintf!("{}\n", tr!("You need to start by \"git bisect start\"\n"));
     if !isatty(0) {
         return -1;
     }
-    let yesno = git_prompt(b"Do you want me to do it for you [Y/n]? ", PROMPT_ECHO);
+    let yesno = git_prompt(&tr!("Do you want me to do it for you [Y/n]? ").0, PROMPT_ECHO);
     if yesno.first().is_some_and(|c| c.eq_ignore_ascii_case(&b'n')) { -1 } else { bisect_start(terms, &[]) }
 }
 
@@ -837,7 +844,7 @@ fn bisect_visualize(terms: &BisectTerms, argv: &[Vec<u8>]) -> i32 {
 }
 
 fn do_bisect_run(command: &[u8]) -> i32 {
-    printf!("running {}\n", b(command));
+    printf!(_("running {}\n"), b(command));
     let mut cmd = ChildProcess::new();
     cmd.use_shell = true;
     cmd.arg(command);
@@ -966,11 +973,11 @@ fn bisect_run(terms: &mut BisectTerms, mut argv: &[Vec<u8>]) -> i32 {
                 error!("bisect run cannot continue any more");
             }
             BISECT_INTERNAL_SUCCESS_MERGE_BASE => {
-                stdio::puts("bisect run success");
+                stdio::puts(tr!("bisect run success"));
                 return BISECT_OK;
             }
             BISECT_INTERNAL_SUCCESS_1ST_BAD_FOUND => {
-                printf!("bisect found first '{}' commit\n", b(terms.bad()));
+                printf!(_("bisect found first '{}' commit\n"), b(terms.bad()));
             }
             _ => {
                 error!("bisect run failed: 'git bisect {}' exited with error code {}", b(&new_state), res);
@@ -1062,7 +1069,7 @@ pub fn cmd_bisect(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
         func(&args[1..], prefix)
     } else {
         let Some(cmd) = args.first() else {
-            usage_msg_opt(format_args!("need a command"), GIT_BISECT_USAGE, &options);
+            usage_msg_opt(tr!("need a command"), GIT_BISECT_USAGE, &options);
         };
         if cmd == b"help" {
             usage_with_options(GIT_BISECT_USAGE, &options);
@@ -1072,7 +1079,7 @@ pub fn cmd_bisect(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
             return error!("no terms defined");
         }
         if check_and_set_terms(&mut terms, cmd) != 0 || !(cmd == terms.good() || cmd == terms.bad()) {
-            usage_msg_opt(format_args!("unknown command: '{}'", b(cmd)), GIT_BISECT_USAGE, &options);
+            usage_msg_opt(tr!("unknown command: '{}'", b(cmd)), GIT_BISECT_USAGE, &options);
         }
         bisect_state(&mut terms, &args)
     };

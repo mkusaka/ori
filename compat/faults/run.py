@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Interrupts commands of ori and of upstream Git, and makes system calls fail.
 
-usage: run.py --all PREFIX --results DIR [--every N] [--seconds N] [--jobs N] [scenarios...]
-       run.py [--ori DIR] [--upstream DIR] [--jobs N] [--every N] [--faults LIST] [--formats LIST] [--hash ALGORITHM] [-v] [scenarios...]
+usage: run.py --all PREFIX --results DIR [--share K/N] [--hash ALGORITHM] [--every N] [--seconds N] [--jobs N] [scenarios...]
+       run.py [--ori DIR] [--upstream DIR] [--jobs N] [--every N] [--faults LIST] [--formats LIST] [--hash ALGORITHM] [--fsync] [-v] [scenarios...]
        run.py --controls
        run.py --parallel [--seconds N]
        run.py --children [--jobs N] [-v] [cases...]
@@ -12,7 +12,8 @@ steps of the command and its children: each creation, renaming, linking,
 truncation, writing, syncing and removal of a file in a directory "*.git".
 
 1. The steps of both implementations are compared, without random names and
-   without writes.
+   without writes. If they differ, up to four times more, since an index is written after
+   a refresh or not, depending on the second in which the files changed.
 2. For each step (or each N-th), the command runs again in a new copy and
    - the process gets SIGKILL, SIGTERM or SIGINT instead of a change of the
      directory (a step that creates, renames, links, truncates or removes), or
@@ -28,6 +29,12 @@ truncation, writing, syncing and removal of a file in a directory "*.git".
    what follows must be equal, too. Messages and the content of files are not
    compared here.
 
+--contents only lets writes to files below .git fail, other than objects and the index, and
+compares messages, the entries of the index and the content of the files in .git as well.
+
+--every with a number greater than that of the steps only does 1. --fsync has all files
+synced (core.fsync=all), so that the order of that is compared, too.
+
 --controls runs programs that make a known mistake, which must be found, and a
 correct one. --parallel runs writers at the same time: no successful commit may
 be lost, and nothing may fail for another reason than a lock or those of RACES,
@@ -40,8 +47,10 @@ equal. If they are not, upstream runs again, up to five times in all, and one
 run must be equal; how often that was needed is printed.
 --all runs everything for the installation in PREFIX, with sha1 and sha256, files
 and reftable: the controls, SIGKILL at each step, the other faults at each N-th
-step (5), the signals to waiting commands, and parallel writers for N seconds
-(20). Names of scenarios restrict it to those.
+step (5), those of --contents at each step, the signals to waiting commands, and parallel writers for N seconds
+(20). Names of scenarios restrict it to those. --share K/N only does the K-th of N
+shares, so that N processes or machines can do it, each with its own DIR. --hash only does
+the parts with that algorithm; the others can follow in the same DIR.
 
 With --results, DIR/build.json has the SHA-256 of each program, of the harness
 and the options, and DIR/results.jsonl one line for each case, with the SHA-256
@@ -61,6 +70,7 @@ ENV = {
     "GIT_COMMITTER_NAME": "C O Mitter", "GIT_COMMITTER_EMAIL": "committer@example.com",
     "GIT_COMMITTER_DATE": "1700000000 +0000", "GIT_TEMPLATE_DIR": "",
 }
+FSYNC = {}
 DIRECTORY = {"create", "truncate", "append", "rename", "link", "clone", "symlink", "unlink", "mkdir", "rmdir"}
 FAULTS = {
     "KILL": (signal.SIGKILL, 0, DIRECTORY), "TERM": (signal.SIGTERM, 0, DIRECTORY), "INT": (signal.SIGINT, 0, DIRECTORY),
@@ -154,8 +164,134 @@ SCENARIOS = {
     "clone": (BASE, "clone -q --shared --bare . new.git", ()),
     "init": (BASE, "init -q --bare new.git", ()),
 }
-STDIN = {"update-refs": "create refs/heads/a main\nupdate refs/heads/side main\ndelete refs/heads/gone\ncreate refs/heads/b main\n",
-         "directories": "create refs/heads/a main\ncreate refs/heads/topic main\n"}
+# Index, configuration, worktree metadata and the states of commands that go on later.
+THREE = BASE + "git commit -q -a -m three\n"
+CONFLICT = THREE + "git checkout -q -b clash; echo clash >>f3; git commit -q -a -m clash; git checkout -q -b clash2 main; echo other >>f3; git commit -q -a -m other; git config rerere.enabled true\n"
+SUB = BASE + "git clone -q --bare . other.git; git config protocol.file.allow always; export GIT_ALLOW_PROTOCOL=file\n"
+SUBMODULE = SUB + 'git -c protocol.file.allow=always submodule --quiet add "$PWD/other.git" m; git commit -q -m m\n'
+SCENARIOS |= {
+    "config": (BASE, "config user.x y", ()),
+    "config-section": (BASE + "git config z.a b\n", "config --rename-section z y", ()),
+    "config-worktree": (BASE + "git config extensions.worktreeConfig true\n", "config --worktree user.x y", ()),
+    "branch-move": (BASE + "git config branch.main.remote .\n", "branch -m main trunk", ()),
+    "branch-copy": (BASE + "git config branch.main.remote .\n", "branch -c main trunk", ()),
+    "branch-track": (OTHER, "checkout -q -b new --track origin/main", ()),
+    "remote-rename": (OTHER, "remote rename origin up", ()),
+    "remote-remove": (OTHER, "remote remove origin", ()),
+    "init-worktree": (BASE, "init -q new.git", ()),
+    "clone-worktree": (OTHER, "clone -q --no-local other.git new", ()),
+    "clone-local": (OTHER, "clone -q other.git new", ()),
+    "tag": (BASE, "tag -a -m x v2", ()),
+    "notes": (BASE, "notes add -m x", ()),
+    "add-split": (BASE + "git update-index --split-index\n", "add f3 .", ()),
+    "update-index-split": (BASE, "update-index --split-index", ()),
+    "rm": (BASE, "rm -q f1 d/f1", ()),
+    "mv": (BASE, "mv f1 d/new", ()),
+    "reset": (THREE, "reset -q --hard HEAD~1", ()),
+    "reset-mixed": (THREE, "reset -q HEAD~1", ()),
+    "restore": (THREE, "checkout -q side -- f2 new", ()),
+    "sparse": (THREE, "sparse-checkout set d", ()),
+    "sparse-disable": (THREE + "git sparse-checkout set d\n", "sparse-checkout disable", ()),
+    "commit-amend": (BASE, "commit -q --amend -a -m again", ()),
+    "commit-path": (BASE + "echo x >>f4\n", "commit -q -m path f3", ()),
+    "stash": (BASE + "echo u >u; git add f3\n", "stash push -q -u", ()),
+    "stash-pop": (BASE + "echo u >u; git add f3; echo x >>f4; git stash push -q -u\n", "stash pop -q --index", ()),
+    "merge-squash": (THREE, "merge -q --squash side", ()),
+    "merge-octopus": (THREE + "git checkout -q -b third main~1; echo 3 >third; git add third; git commit -q -m third; git checkout -q main\n", "merge -q -m octopus side third", ()),
+    "merge-autostash": (THREE + "echo x >>f4\n", "merge -q --autostash -m merged side", ()),
+    "merge-conflict": (CONFLICT, "merge -q clash", ()),
+    "merge-abort": (CONFLICT + "git merge -q clash || :\n", "merge --abort", ()),
+    "merge-continue": (CONFLICT + "git merge -q clash || :; echo both >f3; git add f3\n", "commit -q --no-edit", ()),
+    "cherry-pick": (THREE, "cherry-pick side~1 side", ()),
+    "cherry-pick-conflict": (CONFLICT, "cherry-pick clash side", ()),
+    "cherry-pick-continue": (CONFLICT + "git cherry-pick clash side || :; echo both >f3; git add f3\n", "cherry-pick --continue", ()),
+    "cherry-pick-abort": (CONFLICT + "git config core.checkStat minimal; git cherry-pick side clash side~1 || :\n", "cherry-pick --abort", ()),
+    "revert": (THREE, "revert --no-edit HEAD HEAD~1", ()),
+    "rebase-i": (THREE + "echo a >>f5; git commit -q -a -m a; echo b >>f5; git commit -q -a --fixup=HEAD; echo c >c; git add c; git commit -q -m c\n",
+                 "rebase -q -i --autosquash --exec true --update-refs HEAD~3", ()),
+    "rebase-merges": (THREE + "git merge -q -m merged side\n", "rebase -q --rebase-merges --no-ff HEAD~2", ()),
+    "rebase-apply": (THREE + "git checkout -q side\n", "rebase -q --apply main", ()),
+    "rebase-autostash": (THREE + "git checkout -q side; echo x >>f4\n", "rebase -q --autostash main", ()),
+    "rebase-conflict": (CONFLICT, "rebase -q clash", ()),
+    "rebase-continue": (CONFLICT + "git rebase -q clash || :; echo both >f3; git add f3\n", "rebase --continue", ()),
+    "rebase-abort": (CONFLICT + "git rebase -q clash || :\n", "rebase --abort", ()),
+    "am": (THREE + "git format-patch -q --stdout main..side >mbox\n", "am -q mbox", ()),
+    "am-3way-conflict": (CONFLICT + "git format-patch -q --stdout main..clash >mbox\n", "am -q -3 mbox", ()),
+    "am-abort": (CONFLICT + "git format-patch -q --stdout main..clash >mbox; git am -q -3 mbox || :\n", "am --abort", ()),
+    "apply-index": (THREE + "git diff side~1 side >p\n", "apply --index p", ()),
+    "history-fixup": (THREE + "echo x >>f4; git add f4\n", "history fixup HEAD~1", ()),
+    "bisect": (THREE, "bisect start HEAD HEAD~2", ()),
+    "bisect-reset": (THREE + "git bisect start HEAD HEAD~2\n", "bisect reset", ()),
+    "pull-rebase": (OTHER + "git config branch.main.remote origin; git config branch.main.merge refs/heads/main; git commit -q -a -m three\n", "pull -q --rebase", ()),
+    "worktree-move": (BASE + "git worktree add -q wt side\n", "worktree move wt w2", ()),
+    "worktree-remove": (BASE + "git worktree add -q wt side\n", "worktree remove wt", ()),
+    "worktree-lock": (BASE + "git worktree add -q wt side\n", "worktree lock --reason why wt", ()),
+    "worktree-prune": (BASE + "git worktree add -q wt side; rm -rf wt\n", "worktree prune", ()),
+    "worktree-repair": (BASE + "git worktree add -q wt side; mv wt w2\n", "worktree repair w2", ()),
+    "submodule-add": (SUB, "-c protocol.file.allow=always submodule --quiet add ./other.git m", ()),
+    "submodule-update": (SUBMODULE + "git submodule deinit -f -q m 2>/dev/null || git submodule --quiet deinit -f m; rm -rf .git/modules\n",
+                         "-c protocol.file.allow=always submodule --quiet update --init", ()),
+    "submodule-deinit": (SUBMODULE, "submodule --quiet deinit -f m", ()),
+    "fast-import": (THREE, "fast-import --quiet --export-marks=.git/marks", ()),
+}
+# Files that are written with stdio: messages, the state of a sequence, patches, logs and lists.
+PATCHES = THREE + "git format-patch -q --stdout main..side >mbox\n"
+HG = "# HG changeset patch\\n# User A <a@b>\\n# Date 1 0\\nmessage\\n\\n"
+WRITES = {
+    "commit-verbose": (BASE + "echo x >>.git/template; git config commit.template .git/template\n", "commit -q -v -a", ()),
+    "commit-signoff": (BASE, "commit -q -s -a -m three --trailer a:b", ()),
+    "commit-large": (BASE + "seq 1 5000 >.git/message\n", "commit -q -a -F .git/message", ()),
+    "commit-large-editor": (BASE + "seq 1 5000 >.git/message\n", "commit -q -e -a -F .git/message", ()),
+    "merge-edit": (THREE, "merge -q --edit side", ()),
+    "merge-squash-commit": (THREE + "git merge -q --squash side\n", "commit -q --no-edit", ()),
+    "merge-no-commit": (THREE, "merge -q --no-ff --no-commit side", ()),
+    "rebase-i-edit": (CONFLICT + "git config sequence.editor 'sed -i.bak s/^pick/edit/'\n", "rebase -q -i --force-rebase main", ()),
+    "rebase-i-reword": (THREE + "git config sequence.editor 'sed -i.bak s/^pick/reword/'\n", "rebase -q -i HEAD~2", ()),
+    "rebase-i-squash": (THREE + "echo a >>f5; git commit -q -a --squash=HEAD -m a; echo b >>f5; git commit -q -a --fixup=HEAD~1; git config sequence.editor true\n", "rebase -q -i --autosquash HEAD~3", ()),
+    "rebase-i-conflict": (CONFLICT + "git config rebase.updateRefs true\n", "rebase -q -i --reschedule-failed-exec clash", ()),
+    "rebase-edit-todo": (CONFLICT + "git config sequence.editor true; git rebase -q -i clash || :\n", "rebase --edit-todo", ()),
+    "am-hg": (THREE + f"(printf '{HG}'; git diff side~1 side) >hg\n", "am -q --patch-format=hg hg", ()),
+    "am-stgit": (THREE + "(printf 'subject\\n\\nFrom: A <a@b>\\nDate: Thu, 7 Apr 2005 22:13:13 +0000\\n\\nbody\\n'; git diff side~1 side) >stg\n", "am -q --patch-format=stgit stg", ()),
+    "am-stops": (CONFLICT + "git format-patch -q --stdout main..clash >mbox\n", "am -q mbox", ()),
+    "am-interactive-signoff": (PATCHES, "am -q --signoff --keep-cr mbox", ()),
+    "diff-output": (THREE, "diff --output=.git/out side", ()),
+    "diff-output-large": (BASE + "seq 1 9000 >large; git add large; git commit -q -m large\n", "diff --output=.git/out HEAD~1", ()),
+    "log-output": (THREE, "log -p --output=.git/out", ()),
+    "format-patch": (THREE, "format-patch -q -o .git/patches --cover-letter main..side", ()),
+    "format-patch-attach": (THREE, "format-patch -q -o .git/patches --attach --signoff main..side", ()),
+    "notes-editor": (BASE + "git notes add -m x\n", "notes append", ()),
+    "notes-edit": (BASE + "git notes add -m x\n", "notes edit", ()),
+    "notes-merge": (BASE + "git notes add -m x; git notes --ref=y add -m y\n", "notes merge y", ()),
+    "tag-editor": (BASE, "tag -a v2", ()),
+    "tag-edit": (BASE, "tag -a -e -m message v2", ()),
+    "branch-description": (BASE, "branch --edit-description", ()),
+    "history-reword": (THREE, "history reword HEAD~1", ()),
+    "bisect-log": (THREE, "bisect start HEAD HEAD~2", ()),
+    "bisect-skip": (THREE + "git bisect start HEAD HEAD~2\n", "bisect skip", ()),
+    "fetch-head": (OTHER, "fetch -q", ("other.git",)),
+    "export-marks": (THREE, "fast-export --export-marks=.git/marks main", ()),
+    "mailsplit": (PATCHES + "mkdir .git/split\n", "mailsplit -o.git/split mbox", ()),
+    "mailinfo": (BASE, "mailinfo .git/m .git/p", ()),
+    "merge-file": (THREE + "echo a >.git/a; echo b >.git/b; echo c >.git/c\n", "merge-file .git/a .git/b .git/c", ()),
+    "rerere": (CONFLICT + "git merge -q clash || :; echo both >f3\n", "rerere", ()),
+    "sparse-init": (BASE, "sparse-checkout init", ()),
+    "alternates": (BASE, "clone -q --shared --bare . new.git", ()),
+}
+SCENARIOS |= WRITES
+SED = "sed -i.bak '1s/^/more /'"
+EDITOR = {name: SED for name in ("commit-verbose", "commit-large-editor", "merge-edit", "rebase-i-reword", "rebase-i-squash", "notes-editor", "notes-edit", "tag-edit", "history-reword")}
+EDITOR |= {name: "echo message >" for name in ("tag-editor", "branch-description")}
+# What those write that existed before.
+WRITES |= {n: SCENARIOS[n] for n in ("commit", "commit-amend", "merge", "merge-squash", "merge-conflict", "merge-octopus", "merge-autostash", "merge-continue",
+                                     "cherry-pick-conflict", "cherry-pick-continue", "revert", "rebase", "rebase-i", "rebase-merges", "rebase-conflict", "rebase-continue",
+                                     "rebase-apply", "am", "am-3way-conflict", "notes", "tag", "server-info", "fast-import")}
+STDIN = {"mailinfo": "From x\nFrom: A <a@b>\nSubject: subject\nDate: Thu, 1 Jan 1970 00:00:00 +0000\n\nbody\n---\n f3 | 1 +\n\ndiff --git a/f3 b/f3\n",
+         "update-refs": "create refs/heads/a main\nupdate refs/heads/side main\ndelete refs/heads/gone\ncreate refs/heads/b main\n",
+         "directories": "create refs/heads/a main\ncreate refs/heads/topic main\n",
+         "fast-import": "blob\nmark :1\ndata 2\nx\ncommit refs/heads/imported\nmark :2\ncommitter C <c@d> 1 +0000\ndata 2\nc\nfrom refs/heads/main^0\nM 100644 :1 imported\n\n"}
+# Those that end with another status than 0 without a fault.
+STATUS = {"merge-conflict": 1, "cherry-pick-conflict": 1, "rebase-conflict": 1, "am-3way-conflict": 128, "rebase-i-conflict": 1, "am-stops": 128,
+          "bisect-skip": 2, "merge-file": 1, "notes-merge": 1}
 HOOK = "mkdir -p .git/hooks; cp child .git/hooks/%s\n"
 SSH = "git config remote.origin.url host:$PWD/other.git\n"
 TOPIC = BASE + "git commit -q -a -m three; git checkout -q side\n"
@@ -200,12 +336,26 @@ CHILDREN = {
 LOCKED = re.compile(r"Unable to create '[^']*\.lock': File exists|unable to lock|cannot lock ref|data is locked|gc is already running")
 # Failures without a lock, seen in runs of upstream alone.
 RACES = re.compile(r"")
+# Of upstream; programs of ori.
+SCRIPTS = ("git-submodule", "git-merge-octopus", "git-merge-resolve", "git-merge-one-file")
 RANDOM = [(re.compile(p), r) for p, r in (
     (r"(ref_migration\.)\w{6}", r"\1X"),
     (r"(tmp_(?:obj|pack|idx|rev|mtimes|bitmap|midx|objdir-[a-z-]+)[-_]|(?:bulk_fsync|bitmap-ref-tips|tmp_graph)_)\w{6}", r"\1X"),
     (r"^(new\.git/t)\w{6}$", r"\1X"), (r"(info/(?:refs|packs)_)\w{6}$", r"\1X"), (r"(\.tmp-)\d+(-)", r"\1N\2"), (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-)[0-9a-f]{8}", r"\1X"),
     (r"(0x[0-9a-f]{12}-0x[0-9a-f]{12}-[^.]*)\.temp\.\w{6}", r"\1.temp.X"), (r"\.(ref|log)\.temp\.\w{6}", r".\1.temp.X"),
-    (r"(\.git/(?:.*/)?[a-z-]*[._](?:tmp|temp)[._-]?)\w{6}$", r"\1X"))]
+    (r"(\.git/(?:.*/)?[a-z-]*[._](?:tmp|temp)[._-]?)\w{6}$", r"\1X"),
+    (r"(\.git/(?:modules/\w+/)?)t\w{6}$", r"\1tX"), (r"(git-interpret-trailers-)\w{6}$", r"\1X"), (r"(/sharedindex_)\w{6}$", r"\1X"), (r"(/(?:next-index-|index\.stash\.))\d+", r"\1N"))]
+
+
+def numbered(steps):
+    """Each step with the count of the same ones before, that of a write since the last other step of the file."""
+    count, others, found = collections.Counter(), collections.Counter(), []
+    for step in steps:
+        epoch = others[step[1]] if step[0] == "write" else 0
+        others.update(step[1:] if step[0] != "write" else ())
+        count[step, epoch] += 1
+        found.append((*step, epoch, count[step, epoch]))
+    return found
 
 
 def stable(path):
@@ -221,7 +371,7 @@ class Implementation:
         self.dir = tmp / f"bin-{name}"
         self.dir.mkdir()
         wanted = {f.name: f for f in exec_path.iterdir() if f.is_file()} if name != "upstream" else {
-            program: prefix / program for program in ("git-remote-http", "git-sh-setup")}
+            program: prefix / program for program in ("git-remote-http", "git-sh-setup", "git-sh-i18n", "git-sh-i18n--envsubst", *SCRIPTS)}
         wanted["git"] = prefix / "git"
         copies, self.digests = {}, {}
         for program, file in sorted(wanted.items()):
@@ -234,17 +384,21 @@ class Implementation:
             else:
                 os.link(self.dir / first, self.dir / program)
                 self.digests[program] = self.digests[first]
+        for program in SCRIPTS if name == "upstream" else ():
+            # The system's shell drops the variable of the library.
+            script = self.dir / program
+            first, rest = script.read_text().split("\n", 1)
+            script.write_text(f"{first}\nexport DYLD_INSERT_LIBRARIES=$FAULT_LIBRARY\n{rest}")
         for program in ("git-receive-pack", "git-upload-pack"):
             (self.dir / program).unlink(missing_ok=True)
         for program in ("receive-pack", "upload-pack"):
             wrapper = self.dir / f"git-{program}"
-            # The system's shell drops the variable of the library.
             wrapper.write_text(f'#!/bin/sh\nDYLD_INSERT_LIBRARIES=$FAULT_LIBRARY exec "{self.dir}/git" {program} "$@"\n')
             wrapper.chmod(0o755)
 
     def env(self, home, extra=()):
         return {**ENV, "PATH": f"{self.dir}:/usr/bin:/bin:/usr/sbin:/sbin", "GIT_EXEC_PATH": str(self.dir), "HOME": str(home),
-                "GIT_CONFIG_GLOBAL": "/dev/null", **dict(extra)}
+                "GIT_CONFIG_GLOBAL": "/dev/null", **FSYNC, **dict(extra)}
 
 
 class Harness:
@@ -257,14 +411,14 @@ class Harness:
         upstream, ori = Path(args.upstream), Path(args.ori)
         self.upstream = Implementation("upstream", upstream, upstream, self.tmp, self.library)
         self.ori = Implementation("ori", ori / "bin", ori / "libexec/git-core", self.tmp, self.library)
-        self.count, self.results, self.done = 0, None, set()
+        self.count, self.results, self.done, self.editor = 0, None, set(), {}
         if args.results:
             self.open_results(Path(args.results))
 
     def open_results(self, directory):
         build = {
             "harness": {f: hashlib.sha256((HERE / f).read_bytes()).hexdigest() for f in ("run.py", "interpose.c", "control.c")},
-            "options": {k: v for k, v in vars(self.args).items() if k not in ("results", "ori", "upstream", "all", "jobs", "verbose")},
+            "options": {k: v for k, v in vars(self.args).items() if k not in ("results", "ori", "upstream", "all", "jobs", "verbose") and not (k == "hash" and self.args.all)},
         }
         for impl in (self.upstream, self.ori):
             version = subprocess.run(["git", "version", "--build-options"], env=impl.env(self.tmp), executable=impl.dir / "git", capture_output=True, text=True)
@@ -305,16 +459,21 @@ class Harness:
         names = [n for n in self.args.scenarios or SCENARIOS if n in SCENARIOS]
         cases = [n for n in self.args.scenarios or CHILDREN if n in CHILDREN]
         parts = [("controls", "sha1", self.controls)]
-        every = self.args.every
+        every, only = self.args.every, self.args.hash
         for algorithm in ("sha1", "sha256"):
             for name in names:
                 for formats in self.args.formats.split(","):
                     parts.append((f"KILL {name} {formats}", algorithm, lambda n=name, f=formats: self.scenario(n, f, ["KILL"], 1)))
                     parts.append((f"others {name} {formats}", algorithm, lambda n=name, f=formats: self.scenario(n, f, faults.split(","), every)))
+                    if name in WRITES:
+                        parts.append((f"contents {name} {formats}", algorithm, lambda n=name, f=formats: self.written(n, f)))
             for name in cases:
                 parts.append((f"children {name}", algorithm, lambda n=name: self.children([n])))
             parts.append(("parallel", algorithm, self.parallel))
-        for number, (part, algorithm, run) in enumerate(parts, 1):
+        share, shares = map(int, (self.args.share or "1/1").split("/"))
+        # They keep their numbers in the whole.
+        selected = [p for p in list(enumerate(parts, 1))[share - 1::shares] if only in (None, p[1][1])]
+        for number, (part, algorithm, run) in selected:
             part = f"{algorithm} {part}"
             if part in self.done:
                 continue
@@ -325,10 +484,20 @@ class Harness:
         records = [json.loads(line) for line in open(self.results.name)]
         findings = {r["part"]: r["findings"] for r in records if r["kind"] == "part" and r["findings"]}
         count = collections.Counter(r["kind"] for r in records)
-        print(f"{count['part']} of {len(parts)} parts: {count['fault']} faults, {count['signal']} signals to waiting commands, "
+        done = {r["part"] for r in records if r["kind"] == "part"}
+        missing = [n for n, (part, algorithm, _) in selected if f"{algorithm} {part}" not in done]
+        print(f"{len(selected) - len(missing)} of the {len(selected)} parts to do; {len(done)} of {len(parts)} parts are in {self.args.results}: {count['fault']} faults, {count['signal']} signals to waiting commands, "
               f"{count['parallel']} runs of parallel writers; {sum(findings.values())} findings {findings or ''}")
         print(f"ori: {self.ori.digests['git']}")
-        return bool(findings) or count["part"] != len(parts)
+        return bool(findings or missing)
+
+    def written(self, name, formats):
+        """A scenario with --contents."""
+        self.args.contents = True
+        try:
+            return self.scenario(name, formats, ["EIO", "ENOSPC"], 1)
+        finally:
+            self.args.contents = False
 
     def git(self, repo, *args, impl=None, **kw):
         return subprocess.run(["git", *args], cwd=repo, env=(impl or self.upstream).env(repo.parent), stdin=kw.pop("stdin", subprocess.DEVNULL) if "input" not in kw else None,
@@ -352,7 +521,8 @@ class Harness:
         top = self.tmp / f"case-{self.count}"
         top.mkdir()
         subprocess.run(["cp", "-Rpc", base, top / "repo"], check=True)
-        for file in [*(top / "repo").rglob("*.git/config"), top / "repo/.git/config"]:
+        places = ("*.git/config", ".git", "gitdir", "modules/**/config")
+        for file in {f for place in places for f in (top / "repo").rglob(place) if f.is_file()}:
             text = file.read_text()
             if str(base) in text:
                 file.write_text(text.replace(str(base), str(top / "repo")))
@@ -365,7 +535,7 @@ class Harness:
         state.write_bytes(struct.pack("IIiI", 0, target, action, sticky))
         log.write_bytes(b"")
         env = impl.env(top, {"FAULT_STATE": state, "FAULT_LOG": log, "FAULT_ROOT": repo, "FAULT_LIBRARY": self.library,
-                             "DYLD_INSERT_LIBRARIES": self.library})
+                             "DYLD_INSERT_LIBRARIES": self.library, **self.editor})
         env = {k: str(v) for k, v in env.items()}
         p = subprocess.Popen(command, cwd=repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              executable=str(impl.dir / "git") if command[0] == "git" else None, start_new_session=True)
@@ -401,6 +571,15 @@ class Harness:
             rel = os.path.relpath(top, repo)
             files += [stable(os.path.join(rel, n)) for n in names if ".git/" in rel + "/"]
         return sorted(files)
+
+    def contents(self, repo, text):
+        """The index, the messages and the files of the repository, without its objects."""
+        found = {"messages": re.sub(r"\b[0-9a-f]{7,64}\b", "OID", re.sub(r"(git-interpret-trailers-|_|\.temp\.)\w{6}\b", r"\1X", text)), "index": self.git(repo, "ls-files", "--stage").stdout}
+        for file in repo.rglob("*"):
+            name = str(file.relative_to(repo))
+            if file.is_file() and not re.search(r"\.git/(.*/)?(objects|reftable|refs|logs)/|index|\.git/config$|\.bak$", name):
+                found[stable(name)] = file.read_bytes().replace(str(repo).encode(), b".").decode(errors="replace")
+        return found
 
     def judge(self, repo, repos, old, new, extra, status):
         """What is wrong with the state after an interruption."""
@@ -439,6 +618,7 @@ class Harness:
     def scenario(self, name, formats, faults=None, every=None):
         setup, command, others = SCENARIOS[name]
         command, stdin = ["git", *command.split()], STDIN.get(name, "")
+        self.editor = {"GIT_EDITOR": EDITOR[name]} if name in EDITOR else {}
         return self.examine(f"{name}/{formats}", self.prepare(f"{name}-{formats}", setup, formats, others), command, stdin, [".", *others],
                             [self.upstream, self.ori], faults, every)
 
@@ -451,11 +631,11 @@ class Harness:
             old[r] = self.refs(repo / r), "".join(line.split()[0] + "\n" for line in listed.splitlines())
         shutil.rmtree(repo.parent)
 
-        traces, new, extra = {}, {}, {}
+        traces, new, extra, usual = {}, {}, {}, {}
         for impl in impls:
             repo = self.copy(base)
             status, text, steps = self.run(repo, impl, command, stdin)
-            if status:
+            if status != STATUS.get(title.split("/")[0], 0):
                 print(f"{title}: {impl.name} fails without a fault: {status} {text}")
                 return 1
             traces[impl] = steps
@@ -463,12 +643,24 @@ class Harness:
             # Values on the way, such as the commits of a rebase.
             log = self.git(repo, "log", "--all", "--reflog", "--format=%H").stdout
             extra[impl] = {"HEAD", *log.split()}
+            usual[impl] = self.follow(repo, repos)
             shutil.rmtree(repo.parent)
 
         findings = 0
-        # Writes by stdio cannot be seen, and their number does not matter.
-        order = {impl: [step for step in steps if step[0] != "write"] for impl, steps in traces.items()}
-        if len(impls) == 2 and order[impls[0]] != order[impls[1]]:
+        # The number of writes does not matter.
+        visible = lambda steps: [step for step in steps if step[0] != "write"]
+        order = {impl: visible(steps) for impl, steps in traces.items()}
+        # Whether a refreshed index is written depends on the second in which its files changed:
+        # repeated, both must have the same steps once.
+        seen = {impl: [order[impl]] for impl in impls}
+        while differs := len(impls) == 2 and not any(steps in seen[impls[0]] for steps in seen[impls[1]]):
+            if len(seen[impls[0]]) == 5:
+                break
+            for impl in impls:
+                repo = self.copy(base)
+                seen[impl].append(visible(self.run(repo, impl, command, stdin)[2]))
+                shutil.rmtree(repo.parent)
+        if differs:
             findings += 1
             print(f"{title}: the steps differ")
             self.record("order", title=title, **{i.name: order[i] for i in impls})
@@ -476,14 +668,11 @@ class Harness:
             for line in list(difflib.unified_diff(*([" ".join(s) for s in order[i]] for i in impls), "upstream", "ori", lineterm="", n=1))[2:]:
                 print(f"    {line}")
 
-        # The numbers of a step differ when the numbers of writes do, so what is
-        # selected are the same steps, not the same numbers.
+        # The number of a step depends on that of the writes, so what is selected are the
+        # same steps, not the same numbers.
         work, selected = [], None
         for impl in reversed(impls):
-            seen, steps = collections.Counter(), []
-            for number, step in enumerate(traces[impl], 1):
-                seen[step] += 1
-                steps.append((number, (*step, seen[step])))
+            steps = list(enumerate(numbered(traces[impl]), 1))
             selected = selected or {key for number, key in steps if number % every == 0}
             before = ("",)
             for number, key in steps:
@@ -492,6 +681,8 @@ class Harness:
                 before = key
                 for fault in faults:
                     ops = FAULTS[fault][2]
+                    if self.args.contents and (key[0] != "write" or "/objects/" in key[1] or "index" in key[1]):
+                        continue
                     if (ops is None or key[0] in ops or emptied) and key in selected:
                         work.append((impl, number, key, fault))
 
@@ -500,27 +691,55 @@ class Harness:
             action, sticky, _ = FAULTS[fault]
             repo = self.copy(base)
             try:
-                status, text, _ = self.run(repo, impl, command, stdin, number, action, sticky)
+                for _ in range(5):
+                    status, text, steps = self.run(repo, impl, command, stdin, number, action, sticky)
+                    if numbered(steps)[number - 1:number] == [key]:
+                        break
+                    # Another step got the number, since an index was written or not (see above).
+                    shutil.rmtree(repo.parent)
+                    repo = self.copy(base)
+                else:
+                    return None
                 wrong = self.judge(repo, repos, old, new[impl], extra[impl], status)
-                left = self.leftovers(repo)
+                left, content = self.leftovers(repo), self.contents(repo, text) if self.args.contents else {}
                 after = self.follow(repo, repos)
                 if status == "timeout":
                     wrong.append("does not end")
-                return status, wrong, left, after, text
+                return status, wrong, left, after, text, content
             finally:
                 shutil.rmtree(repo.parent, ignore_errors=True)
 
-        results = collections.defaultdict(dict)
+        results, missed = collections.defaultdict(dict), 0
         with cf.ThreadPoolExecutor(self.args.jobs) as pool:
             for item, result in zip(work, pool.map(one, work)):
-                results[item[2], item[3]][item[0]] = item[1], result
+                if result:
+                    results[item[2], item[3]][item[0]] = item[1], result
+                else:
+                    missed += 1
+        # A process whose child dies gets SIGPIPE or not, depending on the time: an outcome that differs
+        # is tried again, and both must have the same one once. A wrong state stays a finding.
+        outcome = lambda result: result[:1] + result[2:4] + result[5:]
+        for (key, fault), found in results.items():
+            seen = {impl: [found[impl][1]] for impl in found}
+            while len(seen) == 2 and not (same := [(a, b) for a in seen[impls[0]] for b in seen[impls[1]] if outcome(a) == outcome(b)]):
+                if len(seen[impls[0]]) == 5:
+                    break
+                for impl in impls:
+                    if result := one((impl, found[impl][0], key, fault)):
+                        seen[impl].append(result)
+                    else:
+                        seen[impl].append(seen[impl][-1])
+            if len(seen) == 2 and same:
+                wrong = [next((r for r in seen[impl] if r[1]), pair) for impl, pair in zip(impls, same[0])]
+                for impl, pair, bad in zip(impls, same[0], wrong):
+                    found[impl] = found[impl][0], (pair[0], bad[1], *pair[2:])
         cases, alone, shared = collections.Counter(), 0, 0
         subject = impls[-1]
         for (key, fault), found in results.items():
             if subject not in found:
                 continue
             cases[fault] += 1
-            number, (status, wrong, left, after, text) = found[subject]
+            number, (status, wrong, left, after, text, content) = found[subject]
             problems, reference = [f"WRONG {w}" for w in wrong], None
             if len(impls) == 2 and impls[0] in found:
                 _, reference = found[impls[0]]
@@ -531,11 +750,14 @@ class Harness:
                 if left != reference[2]:
                     problems += [f"left behind: {x}" for x in left if x not in reference[2]]
                     problems += [f"not left behind: {x}" for x in reference[2] if x not in left]
+                for name in sorted({*content, *reference[5]}):
+                    if content.get(name) != reference[5].get(name):
+                        problems.append(f"{name}: {content.get(name)!r:.300}, upstream {reference[5].get(name)!r:.300}")
                 if after != reference[3]:
                     problems.append(f"afterwards {after}, upstream {reference[3]}")
             elif len(impls) == 2:
                 alone += 1
-            if reference is None and re.search(r"=(?!0)", after.replace("status=0", "")):
+            if reference is None and after != usual[subject] and re.search(r"=(?!0)", after.replace("status=0", "")):
                 problems.append(f"WRONG afterwards {after}")
             what = {i.name: dict(zip(("status", "wrong", "left", "after", "messages"), found[i][1])) for i in impls if i in found}
             self.record("fault" if len(impls) == 2 else "control", title=title, fault=fault, step=number, operation=key, finding=problems, **what)
@@ -543,7 +765,7 @@ class Harness:
                 findings += bool(problems)
                 if len(impls) == 1 and not self.args.verbose:
                     continue
-                print(f"{title}: {fault} at step {number}: {' '.join(map(str, key[:-1]))}")
+                print(f"{title}: {fault} at step {number}: {' '.join(map(str, key[:-2]))}")
                 for problem in problems or [f"like upstream: {w}" for w in wrong]:
                     print(f"    {problem}")
                 if problems and self.args.verbose:
@@ -551,7 +773,8 @@ class Harness:
                     if reference:
                         print("    upstream: " + reference[4].strip().replace("\n", " | ")[:400])
         print(f"{title}: {len(traces[subject])} steps, {sum(cases.values())} faults ({', '.join(f'{v} {k}' for k, v in cases.items())}), "
-              f"{f'{alone} without a counterpart, ' if alone else ''}{f'{shared} violations like upstream, ' if shared else ''}{findings} findings", flush=True)
+              f"{f'{alone} without a counterpart, ' if alone else ''}{f'{shared} violations like upstream, ' if shared else ''}"
+              f"{f'{missed} not reached again, ' if missed else ''}{findings} findings", flush=True)
         shutil.rmtree(base)
         return findings
 
@@ -599,8 +822,10 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
                 """What of ori upstream does not do, either: (upstream's, ori's)."""
                 theirs = [self.interrupt(self.upstream, *item[1:])]
                 ours = self.interrupt(self.ori, *item[1:])
-                # What happens first is a matter of luck in some cases.
-                while ours not in theirs and len(theirs) < 5:
+                # What happens first is a matter of luck in some cases: a thread of
+                # upstream reports the end of a filter in about 1 of 5 runs
+                # before the signal ends the command, which 5 runs often miss.
+                while ours not in theirs and len(theirs) < 25:
                     theirs.append(self.interrupt(self.upstream, *item[1:]))
                 return theirs, ours
 
@@ -669,6 +894,15 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
                     os.kill(child, signal.SIGKILL)
                 except ProcessLookupError:
                     outcome += ", child ended"
+            if child and p.poll() is not None:
+                # What the command left behind reports the end of the child.
+                end = time.time() + 20
+                try:
+                    while time.time() < end:
+                        os.killpg(p.pid, 0)
+                        time.sleep(0.02)
+                except (ProcessLookupError, PermissionError):
+                    pass
             for c in connections:
                 c.close()
             if connections:
@@ -793,7 +1027,10 @@ def main():
     ap.add_argument("--every", type=int, help="only take each N-th step")
     ap.add_argument("--faults", default="KILL,TERM,INT,EIO,EACCES,ENOSPC")
     ap.add_argument("--formats", default="files,reftable")
-    ap.add_argument("--hash", default="sha1", choices=("sha1", "sha256"))
+    ap.add_argument("--hash", choices=("sha1", "sha256"))
+    ap.add_argument("--fsync", action="store_true", help="with core.fsync=all")
+    ap.add_argument("--contents", action="store_true", help="only let writes to other files than objects and the index fail, and compare what all files contain")
+    ap.add_argument("--share", metavar="K/N")
     ap.add_argument("--controls", action="store_true")
     ap.add_argument("--children", action="store_true")
     ap.add_argument("--parallel", action="store_true")
@@ -801,11 +1038,16 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("scenarios", nargs="*")
     args = ap.parse_args()
+    if args.fsync:
+        FSYNC.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.fsync", GIT_CONFIG_VALUE_0="all")
     if args.all and not args.results:
         ap.error("--all needs --results")
+    if args.share and not (args.all and re.fullmatch(r"([1-9]\d*)/([1-9]\d*)", args.share) and int(args.share.split("/")[0]) <= int(args.share.split("/")[1])):
+        ap.error("--share needs --all and K/N")
     if unknown := [n for n in args.scenarios if n not in SCENARIOS and n not in CHILDREN]:
         ap.error(f"no such scenario: {' '.join(unknown)}")
     args.ori = args.all or args.ori
+    args.hash = args.hash or (None if args.all else "sha1")
     args.every = args.every or (5 if args.all else 1)
     args.seconds = args.seconds or (20 if args.all else 10)
     # A shell starts jobs in the background with SIGINT ignored, nohup ignores SIGHUP: so would the commands.
@@ -821,7 +1063,7 @@ def main():
             return bool(harness.children(args.scenarios or list(CHILDREN)))
         if args.parallel:
             return bool(harness.parallel())
-        names = args.scenarios or list(SCENARIOS)
+        names = args.scenarios or list(WRITES if args.contents else SCENARIOS)
         return bool(sum(harness.scenario(name, formats) for name in names for formats in args.formats.split(",")))
     finally:
         shutil.rmtree(harness.tmp, ignore_errors=True)

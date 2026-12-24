@@ -7,11 +7,11 @@ use crate::cstdlib::atoi;
 use crate::parse_options::*;
 use crate::path::{dirname, safe_create_leading_directories};
 use crate::repository::{Repository, the_repository};
-use crate::stdio::{Stream, exit, flush_stdout};
+use crate::stdio::{Stream, exit, stdout};
 use crate::strbuf;
 use crate::tempfile::register_tempfile;
 use crate::unix_socket::{UnixStreamListenOpts, unix_stream_listen};
-use crate::usage::{b, errno};
+use crate::usage::{b, errno, set_c_format};
 use crate::wrapper::{chdir, close, mkdir, open, stat};
 use std::cell::Cell;
 
@@ -81,6 +81,7 @@ impl Cache {
         let line = self.item.split(|&c| c == 0).next().unwrap_or_default();
         let value = line.strip_prefix(key.as_bytes()).and_then(|rest| rest.strip_prefix(b"="));
         if value.is_none() {
+            set_c_format(format_args!("client sent bogus {key} line: %s"));
             error!("client sent bogus {} line: {}", key, b(line));
         }
         value.map(<[u8]>::to_vec)
@@ -185,8 +186,7 @@ fn serve_cache(socket_path: &[u8], debug: bool) {
         die_errno!("unable to bind to '{}'", b(socket_path));
     }
     printf!("ok\n");
-    flush_stdout();
-    close(1);
+    stdout().close_shared();
     if !debug {
         let null = open(b"/dev/null", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o666);
         // SAFETY: takes no pointers.

@@ -86,6 +86,7 @@ fn remove_tempfiles_on_exit() {
         }
         let fd = p.fd.load(SeqCst);
         if fd >= 0 {
+            stdio::abandon(fd);
             close(fd);
         }
         // SAFETY: names stay valid while the node is active, and only this
@@ -268,7 +269,7 @@ impl Tempfile {
         if self.fp.is_some() {
             BUG!("fdopen_tempfile() called for open object");
         }
-        self.fp.insert(Stream::from_temporary(node.fd.load(SeqCst)))
+        self.fp.insert(Stream::from_fd(node.fd.load(SeqCst)))
     }
 
     pub fn fp(&mut self) -> Option<&mut Stream> {

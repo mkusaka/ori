@@ -23,7 +23,6 @@ use crate::wrapper::*;
 use crate::{environment, trace2};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fmt;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -884,12 +883,12 @@ impl ConfigSource<'_> {
         let name = b(self.name);
         let line = self.linenr;
         let msg = match self.origin_type {
-            ConfigOrigin::Blob => xstrfmt!("bad config line {} in blob {}", line, name),
-            ConfigOrigin::File => xstrfmt!("bad config line {} in file {}", line, name),
-            ConfigOrigin::Stdin => xstrfmt!("bad config line {} in standard input", line),
-            ConfigOrigin::SubmoduleBlob => xstrfmt!("bad config line {} in submodule-blob {}", line, name),
-            ConfigOrigin::Cmdline => xstrfmt!("bad config line {} in command line {}", line, name),
-            ConfigOrigin::Unknown => xstrfmt!("bad config line {} in {}", line, name),
+            ConfigOrigin::Blob => xstrfmt!(_("bad config line {} in blob {}"), line, name),
+            ConfigOrigin::File => xstrfmt!(_("bad config line {} in file {}"), line, name),
+            ConfigOrigin::Stdin => xstrfmt!(_("bad config line {} in standard input"), line),
+            ConfigOrigin::SubmoduleBlob => xstrfmt!(_("bad config line {} in submodule-blob {}"), line, name),
+            ConfigOrigin::Cmdline => xstrfmt!(_("bad config line {} in command line {}"), line, name),
+            ConfigOrigin::Unknown => xstrfmt!(_("bad config line {} in {}"), line, name),
         };
         match opts.error_action.unwrap_or(self.default_error_action) {
             ConfigErrorAction::Die => die!("{}", b(&msg)),
@@ -994,22 +993,22 @@ fn git_config_from_blob_ref(f: &mut ConfigFn<'_>, repo: &'static Repository, nam
 // Typed values.
 
 fn die_bad_number(name: &[u8], value: Option<&[u8]>, kvi: &KeyValueInfo) -> ! {
-    let error_type = if errno() == libc::ERANGE { "out of range" } else { "invalid unit" };
-    let place = match (&kvi.filename, kvi.origin_type) {
-        (None, _) => Vec::new(),
-        (Some(_), ConfigOrigin::Stdin) => b" in standard input".to_vec(),
-        (Some(f), o) => {
-            let what = match o {
-                ConfigOrigin::Blob => "blob ",
-                ConfigOrigin::File => "file ",
-                ConfigOrigin::SubmoduleBlob => "submodule-blob ",
-                ConfigOrigin::Cmdline => "command line ",
-                _ => "",
-            };
-            xstrfmt!(" in {}{}", what, b(f))
+    let error_type = if errno() == libc::ERANGE { tr!("out of range") } else { tr!("invalid unit") };
+    let (value, name) = (b(value.unwrap_or(b"")), b(name));
+    let Some(f) = &kvi.filename else { die!("bad numeric config value '{value}' for '{name}': {error_type}") };
+    let f = b(f);
+    match kvi.origin_type {
+        ConfigOrigin::Blob => die!("bad numeric config value '{value}' for '{name}' in blob {f}: {error_type}"),
+        ConfigOrigin::File => die!("bad numeric config value '{value}' for '{name}' in file {f}: {error_type}"),
+        ConfigOrigin::Stdin => die!("bad numeric config value '{value}' for '{name}' in standard input: {error_type}"),
+        ConfigOrigin::SubmoduleBlob => {
+            die!("bad numeric config value '{value}' for '{name}' in submodule-blob {f}: {error_type}")
         }
-    };
-    die!("bad numeric config value '{}' for '{}'{}: {}", b(value.unwrap_or(b"")), b(name), b(&place), error_type)
+        ConfigOrigin::Cmdline => {
+            die!("bad numeric config value '{value}' for '{name}' in command line {f}: {error_type}")
+        }
+        _ => die!("bad numeric config value '{value}' for '{name}' in {f}: {error_type}"),
+    }
 }
 
 macro_rules! typed_value {
@@ -1452,7 +1451,7 @@ impl CommentCharConfig {
             advise!("\nTo use the default comment string (#) please run\n\n{}", b(&buf));
         }
         if let Some((path, id, scope, _)) = self.items.last() {
-            let placeholder = "<comment string>";
+            let placeholder = tr!("<comment string>");
             let mut buf = b"    git config set ".to_vec();
             Self::add_scope_arg(repo, &mut buf, path, *scope);
             addf!(&mut buf, "{} {}\n", COMMENT_KEYS[*id], placeholder);
@@ -1546,7 +1545,7 @@ impl Repository {
     /// Dies if the key has no value.
     pub fn config_get_string(&'static self, key: impl AsRef<[u8]>) -> Option<Vec<u8>> {
         let key = key.as_ref();
-        self.config().get_string(key).unwrap_or_else(|_| git_die_config(self, key, None))
+        self.config().get_string(key).unwrap_or_else(|_| git_die_config(self, key))
     }
 
     pub fn config_get_string_tmp(&'static self, key: impl AsRef<[u8]>) -> Option<Vec<u8>> {
@@ -1582,7 +1581,7 @@ impl Repository {
         let value = self.config_get_value(key)?;
         let mut dest = None;
         if git_config_pathname(&mut dest, key, value.as_deref()) < 0 {
-            git_die_config(self, key, None);
+            git_die_config(self, key);
         }
         dest
     }
@@ -1593,7 +1592,8 @@ impl Repository {
         if output != b"now" {
             let now = crate::date::approxidate(b"now");
             if crate::date::approxidate(&output) >= now {
-                git_die_config(self, key, Some(format_args!("Invalid {}: '{}'", b(key), b(&output))));
+                error!("Invalid {}: '{}'", b(key), b(&output));
+                git_die_config(self, key);
             }
         }
         Some(output)
@@ -1634,10 +1634,8 @@ impl Repository {
     }
 }
 
-pub fn git_die_config(repo: &'static Repository, key: &[u8], err: Option<fmt::Arguments<'_>>) -> ! {
-    if let Some(err) = err {
-        crate::usage::error_fmt(err);
-    }
+/// `git_die_config()`; the caller reports the error first.
+pub fn git_die_config(repo: &'static Repository, key: &[u8]) -> ! {
     let set = repo.config();
     let Some(v) = set.get_last(key) else {
         BUG!("for key '{}' we must have a value to report on", b(key));

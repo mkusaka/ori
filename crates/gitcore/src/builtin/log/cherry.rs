@@ -154,7 +154,7 @@ pub fn cmd_cherry(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _: Opti
         _ => match branch_get_upstream(branch_get(None)) {
             Ok(upstream) => upstream.to_vec(),
             Err(_) => {
-                eprintf!("Could not find a tracked remote branch, please specify <upstream> manually.\n");
+                eprintf!(_("Could not find a tracked remote branch, please specify <upstream> manually.\n"));
                 usage_with_options(&CHERRY_USAGE, &options);
             }
         },

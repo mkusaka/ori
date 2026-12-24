@@ -3,7 +3,7 @@
 use crate::parse::git_env_ulong;
 use crate::stdio::Stream;
 use crate::trace2;
-use crate::usage::{b, errno, set_errno};
+use crate::usage::{Report, b, errno, set_errno};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ffi::CString;
@@ -341,35 +341,35 @@ unsafe impl GlobalAlloc for Xmalloc {
 #[global_allocator]
 static XMALLOC: Xmalloc = Xmalloc;
 
-fn memory_limit_check(size: usize) -> Result<(), String> {
+fn memory_limit_check(size: usize) -> Result<(), Report> {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     let limit = *LIMIT.get_or_init(|| match git_env_ulong("GIT_ALLOC_LIMIT", 0) {
         0 => usize::MAX,
         limit => limit as usize,
     });
     if size > limit {
-        return Err(format!("attempting to allocate {size} over limit {limit}"));
+        return Err(report!(raw "attempting to allocate {} over limit {}", size, limit));
     }
     Ok(())
 }
 
-fn do_xmallocz(size: usize) -> Result<Vec<u8>, String> {
-    let size = size.checked_add(1).ok_or("Data too large to fit into virtual memory space.")?;
+fn do_xmallocz(size: usize) -> Result<Vec<u8>, Report> {
+    let size = size.checked_add(1).ok_or_else(|| report!(raw "Data too large to fit into virtual memory space."))?;
     memory_limit_check(size)?;
     let mut buf = Vec::new();
     may_run_out_of_memory(|| buf.try_reserve_exact(size))
-        .map_err(|_| format!("Out of memory, malloc failed (tried to allocate {size} bytes)"))?;
+        .map_err(|_| report!(raw "Out of memory, malloc failed (tried to allocate {} bytes)", size))?;
     Ok(buf)
 }
 
 /// An empty buffer with room for the data of an object and one more byte. To be
 /// used where the size comes from outside; the limit is GIT_ALLOC_LIMIT.
 pub fn xmallocz(size: usize) -> Vec<u8> {
-    do_xmallocz(size).unwrap_or_else(|err| die!("{}", err))
+    do_xmallocz(size).unwrap_or_else(|err| err.die())
 }
 
 pub fn xmallocz_gently(size: usize) -> Option<Vec<u8>> {
-    do_xmallocz(size).map_err(|err| error!("{}", err)).ok()
+    do_xmallocz(size).map_err(|err| err.error()).ok()
 }
 
 /// Like [`git_mkstemps_mode`], but dies on failure.

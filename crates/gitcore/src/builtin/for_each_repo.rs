@@ -47,7 +47,7 @@ pub fn cmd_for_each_repo(
         strings
     });
     let Some(values) = values else {
-        usage_msg_opt(format_args!("got bad config --config={}", b(&config_key)), USAGE, &options);
+        usage_msg_opt(tr!("got bad config --config={}", b(&config_key)), USAGE, &options);
     };
 
     let mut result = 0;

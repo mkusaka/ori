@@ -21,6 +21,7 @@ use crate::pager::{pager_in_use, term_columns};
 use crate::parse_options::*;
 use crate::parse_options_cb::*;
 use crate::path::repo_git_path;
+use crate::ref_filter::setup_ref_filter_porcelain_msg;
 use crate::ref_filter::*;
 use crate::refs::*;
 use crate::remote::*;
@@ -29,11 +30,12 @@ use crate::stdio::{exit, puts};
 use crate::strbuf;
 use crate::string_list::StringList;
 use crate::strmap::StrMap;
-use crate::usage::{b, die_message_fmt};
+use crate::usage::b;
 use crate::utf8::utf8_strwidth;
 use crate::worktree::{Worktree, get_worktrees};
 use crate::wrapper::write_file_buf;
 use std::cell::{Cell, RefCell};
+use std::convert::Infallible;
 
 const BUILTIN_BRANCH_USAGE: &[&str] = &[
     "git branch [<options>] [-r | -a] [--merged] [--no-merged] [(--forked <branch>)...]",
@@ -178,9 +180,6 @@ fn delete_branches(args: &[Vec<u8>], kinds: u32, mut flags: u32, head_oid: &Obje
         FILTER_REFS_BRANCHES => (&b"refs/heads/"[..], INTERPRET_BRANCH_LOCAL),
         _ => die!("cannot use -a with -d"),
     };
-    // For subsequent UI messages
-    let kind = if remote_branch { "remote-tracking branch" } else { "branch" };
-
     let mut head_rev = None;
     if flags & (DELETE_BRANCH_FORCE | DELETE_BRANCH_NO_HEAD_FALLBACK) == 0 {
         head_rev = lookup_commit_reference(r, head_oid);
@@ -254,8 +253,14 @@ fn delete_branches(args: &[Vec<u8>], kinds: u32, mut flags: u32, head_oid: &Obje
         let refname = &item.string[namespace.len()..];
         let deleted = !dry_run && !refs.ref_exists(&item.string);
         if (dry_run || deleted) && !quiet {
-            let what = if dry_run { "Would delete" } else { "Deleted" };
-            printf!("{} {} {} (was {}).\n", what, kind, b(refname), b(item.util.as_deref().unwrap_or_default()));
+            let (name, was) = (b(refname), b(item.util.as_deref().unwrap_or_default()));
+            let line = match (dry_run, kinds == FILTER_REFS_REMOTES) {
+                (true, true) => tr!("Would delete remote-tracking branch {} (was {}).\n", name, was),
+                (true, false) => tr!("Would delete branch {} (was {}).\n", name, was),
+                (false, true) => tr!("Deleted remote-tracking branch {} (was {}).\n", name, was),
+                (false, false) => tr!("Deleted branch {} (was {}).\n", name, was),
+            };
+            printf!("{}", line);
         }
         if deleted {
             delete_branch_config(refname);
@@ -420,7 +425,7 @@ fn copy_or_rename_branch(oldname: &[u8], newname: &[u8], copy: bool, force: bool
         if refs.ref_exists(&oldref) {
             recovery = true;
         } else {
-            let code = die_message_fmt(format_args!("invalid branch name: '{}'", b(oldname)));
+            let code = die_message!("invalid branch name: '{}'", b(oldname));
             advise_if_enabled!(Advice::RefSyntax, "See 'git help check-ref-format'");
             exit(code);
         }
@@ -569,7 +574,7 @@ fn delete_merged_branches(upstreams: &[Vec<u8>], args: Vec<Vec<u8>>, flags: u32,
             && !git_config_bool(&key, value.value.as_deref())
         {
             if flags & DELETE_BRANCH_QUIET == 0 {
-                eprintf!("Skipping '{}' (branch.{}.deleteMerged is false)\n", b(branch_name), b(branch_name));
+                eprintf!(_("Skipping '{}' (branch.{}.deleteMerged is false)\n"), b(branch_name), b(branch_name));
             }
             continue;
         }
@@ -604,8 +609,8 @@ fn edit_branch_description(branch_name: &[u8]) -> bool {
     strbuf::commented_addf(
         &mut buf,
         &comment,
-        format_args!(
-            "Please edit the description for the branch\n  {}\nLines starting with '{}' will be stripped.\n",
+        fmt!(
+            _("Please edit the description for the branch\n  {}\nLines starting with '{}' will be stripped.\n"),
             b(branch_name),
             b(&comment)
         ),
@@ -634,7 +639,7 @@ fn die_if_upstream_looks_like_remote(new_upstream: &[u8], branch_name: &[u8]) {
         return;
     }
 
-    let code = die_message_fmt(format_args!("--set-upstream-to takes a single <remote>/<branch> argument"));
+    let code = die_message!("--set-upstream-to takes a single <remote>/<branch> argument");
     advise_if_enabled!(
         Advice::SetUpstreamFailure,
         "Did you mean to use: git branch --set-upstream-to={}/{}?",
@@ -645,7 +650,7 @@ fn die_if_upstream_looks_like_remote(new_upstream: &[u8], branch_name: &[u8]) {
 }
 
 /// The branch that the only argument names, or else the current one.
-fn branch_of_args(args: &[Vec<u8>], too_many: &str) -> Option<BranchRef> {
+fn branch_of_args(args: &[Vec<u8>], too_many: impl FnOnce() -> Infallible) -> Option<BranchRef> {
     match args {
         [] => branch_get(None),
         [arg] => {
@@ -653,7 +658,7 @@ fn branch_of_args(args: &[Vec<u8>], too_many: &str) -> Option<BranchRef> {
             copy_branchname(the_repository(), &mut buf, arg, INTERPRET_BRANCH_LOCAL);
             branch_get(Some(&buf))
         }
-        _ => die!("{}", too_many),
+        _ => match too_many() {},
     }
 }
 
@@ -764,6 +769,8 @@ pub fn cmd_branch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
         opt_bool(0, "recurse-submodules", &recurse_submodules_explicit, "recurse through submodules"),
         opt_string(0, "format", &format_arg, "format", "format to use for the output"),
     ];
+
+    setup_ref_filter_porcelain_msg();
 
     show_usage_with_options_if_asked(&args, BUILTIN_BRANCH_USAGE, &options);
     let refs = get_main_ref_store(r);
@@ -955,7 +962,10 @@ pub fn cmd_branch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
         match &args[..] {
             [] => die!("branch name required"),
             [_] if filter.detached => {
-                die!("cannot {} the current branch while not on any", if is_copy { "copy" } else { "rename" });
+                if is_copy {
+                    die!("cannot copy the current branch while not on any");
+                }
+                die!("cannot rename the current branch while not on any");
             }
             [new] => copy_or_rename_branch(head, new, is_copy, force),
             [old, new] => copy_or_rename_branch(old, new, is_copy, force),
@@ -963,7 +973,7 @@ pub fn cmd_branch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
             _ => die!("too many arguments for a rename operation"),
         }
     } else if let Some(new_upstream) = new_upstream {
-        let Some(branch) = branch_of_args(&args, "too many arguments to set new upstream") else {
+        let Some(branch) = branch_of_args(&args, || die!("too many arguments to set new upstream")) else {
             match args.first() {
                 Some(name) if name != b"HEAD" => die!("no such branch '{}'", b(name)),
                 _ => {
@@ -990,7 +1000,7 @@ pub fn cmd_branch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
             return 1;
         }
     } else if unset_upstream.get() {
-        let Some(branch) = branch_of_args(&args, "too many arguments to unset upstream") else {
+        let Some(branch) = branch_of_args(&args, || die!("too many arguments to unset upstream")) else {
             match args.first() {
                 Some(name) if name != b"HEAD" => die!("no such branch '{}'", b(name)),
                 _ => die!("could not unset upstream of HEAD when it does not point to any branch"),

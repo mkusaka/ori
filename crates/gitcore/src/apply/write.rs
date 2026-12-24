@@ -324,7 +324,7 @@ impl ApplyState {
         let cnt = patch.fragments.iter().filter(|frag| frag.rejected).count();
         if cnt == 0 {
             if self.apply_verbosity > VERBOSITY_NORMAL {
-                eprintf!("Applied patch {} cleanly.\n", b(&patch.display_name()));
+                eprintf!("{}\n", tr!("Applied patch {} cleanly.", b(&patch.display_name())));
             }
             return true;
         }
@@ -335,8 +335,13 @@ impl ApplyState {
 
         // Say this even without --verbose
         if loud {
-            let s = if cnt == 1 { "" } else { "s" };
-            eprintf!("Applying patch {} with {cnt} reject{s}...\n", b(&patch.display_name()));
+            let name = patch.display_name();
+            let line =
+                trn!(cnt as u64, "Applying patch %s with {} reject...", "Applying patch %s with {} rejects...", cnt);
+            // The rest of say_patch_name(): the name is an argument of the translation.
+            let at = line.0.windows(2).position(|w| w == b"%s").unwrap_or(line.0.len());
+            let (before, after) = line.0.split_at(at);
+            eprintf!("{}{}{}\n", b(before), b(&name), b(after.get(2..).unwrap_or_default()));
         }
 
         let namebuf = [&new_name[..], b".rej"].concat();
@@ -363,12 +368,12 @@ impl ApplyState {
         for (cnt, frag) in (1..).zip(&patch.fragments) {
             if !frag.rejected {
                 if loud {
-                    eprintf!("Hunk #{cnt} applied cleanly.\n");
+                    eprintf!("{}\n", tr!("Hunk #{cnt} applied cleanly."));
                 }
                 continue;
             }
             if loud {
-                eprintf!("Rejected hunk #{cnt}.\n");
+                eprintf!("{}\n", tr!("Rejected hunk #{cnt}."));
             }
             rej.write(c_str(&frag.patch));
             if frag.patch.last() != Some(&b'\n') {

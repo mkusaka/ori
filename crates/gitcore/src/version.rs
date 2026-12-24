@@ -49,7 +49,7 @@ pub fn get_uname_info(buf: &mut Vec<u8>, full: bool) -> bool {
     let mut info: libc::utsname = unsafe { std::mem::zeroed() };
     // SAFETY: `info` is valid for writes.
     if unsafe { libc::uname(&mut info) } < 0 {
-        addf!(*buf, "uname() failed with error '{}' ({})\n", strerror(errno()), errno());
+        addf!(*buf, _("uname() failed with error '{}' ({})\n"), strerror(errno()), errno());
         return false;
     }
     let mut add = |f: &[libc::c_char], sep: u8| {

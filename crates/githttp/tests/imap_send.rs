@@ -499,5 +499,7 @@ fn without_libcurl() {
     // TLS through a tunnel
     let tunnel = with(&LOGIN, "tunnel = perl tunnel.pl $PORT");
     direct(&with(&tunnel, "host = localhost"), &[], &answers);
+    // longer than a name that TLS can send
+    direct(&with(&tunnel, &format!("host = {}", "x".repeat(300))), &[], &answers);
     direct(&tunnel, &[], &answers);
 }

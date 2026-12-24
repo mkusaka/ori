@@ -129,7 +129,11 @@ pub fn read_author_script(path: &[u8], allow_missing: bool) -> Result<Option<Aut
     for (key, value) in parse_key_value_squoted(until_nul(&buf)).ok_or(())? {
         match NAMES.iter().position(|name| name.as_bytes() == key) {
             Some(i) if values[i].is_some() => {
-                error!("'{}' already given", NAMES[i]);
+                match i {
+                    0 => error!("'GIT_AUTHOR_NAME' already given"),
+                    1 => error!("'GIT_AUTHOR_EMAIL' already given"),
+                    _ => error!("'GIT_AUTHOR_DATE' already given"),
+                };
                 failed = true;
             }
             Some(i) => values[i] = Some(value),
@@ -139,10 +143,14 @@ pub fn read_author_script(path: &[u8], allow_missing: bool) -> Result<Option<Aut
             }
         }
     }
-    for (name, value) in NAMES.iter().zip(&values) {
-        if value.is_none() {
-            error!("missing '{}'", name);
-        }
+    if values[0].is_none() {
+        error!("missing 'GIT_AUTHOR_NAME'");
+    }
+    if values[1].is_none() {
+        error!("missing 'GIT_AUTHOR_EMAIL'");
+    }
+    if values[2].is_none() {
+        error!("missing 'GIT_AUTHOR_DATE'");
     }
     match values {
         [Some(name), Some(email), Some(date)] if !failed => Ok(Some(AuthorScript { name, email, date })),

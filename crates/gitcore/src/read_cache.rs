@@ -964,7 +964,7 @@ impl IndexState {
     /// `remove_file_from_index_with_flags()`
     pub fn remove_file_with_flags(&self, path: &[u8], flags: u32) {
         if flags & (ADD_CACHE_VERBOSE | ADD_CACHE_PRETEND) != 0 {
-            printf!("remove '{}'\n", b(path));
+            printf!(_("remove '{}'\n"), b(path));
         }
         if flags & ADD_CACHE_PRETEND == 0 {
             self.remove_file(path);
@@ -1413,7 +1413,7 @@ impl IndexState {
 
         // SAFETY: isatty only inspects the descriptor.
         let mut progress = (flags & REFRESH_PROGRESS != 0 && unsafe { libc::isatty(2) } != 0)
-            .then(|| start_delayed_progress(the_repository(), "Refresh index", self.nr() as u64));
+            .then(|| start_delayed_progress(the_repository(), tr!("Refresh index"), self.nr() as u64));
 
         crate::trace::performance_enter();
         // Use the multi-threaded preload_index() to refresh most of the cache

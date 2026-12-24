@@ -37,23 +37,31 @@ def program(directory, git, mistake):
 def diff(args, scratch):
     git = args.upstream / "bin-wrappers/git"
 
-    def one(mistake):
-        directory = program(scratch / re.sub(r"\W+", "-", mistake or "none"), git, mistake)
+    def one(job):
+        mistake, traced = job
+        directory = program(scratch / (re.sub(r"\W+", "-", mistake or "none") + ("-traced" if traced else "")), git, mistake)
         known = (mistake or "").startswith("known difference")
-        cases = "wrong_known" if known else "control"
+        processes = ["--processes"] if traced else []
+        cases = "wrong_known" if known else "processes" if traced else "control"
         done = subprocess.run([sys.executable, str(COMPAT / "diff/run.py"), "--upstream", args.upstream, "--ori", directory,
-                               "--jobs", "1", "--dir", HERE / "cases", "-v", cases], capture_output=True, text=True,
+                               "--jobs", "1", "--dir", HERE / "cases", "-v", *processes, cases], capture_output=True, text=True,
                               env={**os.environ, "ORI_WORK": str(WORK)})
         if not re.search(r"^\d+ cases: ", done.stdout, re.M):
-            return mistake, None, done.stdout + done.stderr
-        return mistake, done.returncode != 0, done.stdout
+            return job, None, f"no result, exit {done.returncode}: {done.stdout}{done.stderr}"
+        return job, done.returncode != 0, done.stdout
 
     with cf.ThreadPoolExecutor(args.jobs) as pool:
-        for mistake, found, text in pool.map(one, [None, *MISTAKES]):
+        traced = [m for m in MISTAKES if m.startswith("processes: ")]
+        for (mistake, trace), found, text in pool.map(one, [(None, False), (None, True), *((m, m in traced) for m in MISTAKES)]):
             expected = mistake is not None and mistake not in GAPS
-            where = ", ".join(dict.fromkeys(re.findall(r"^  (status|stdout|stderr|file .*|sizes in .*|stdout and stderr in one pipe):$", text, re.M)))
-            yield found == expected, f"diff: {mistake or 'no mistake'}", (
+            where = ", ".join(dict.fromkeys("".join(m) for m in re.findall(r"^  (status|stdout|stderr|file .*|sizes in .*|stdout and stderr in one pipe|a process left behind|status of a command):$|^  (process|trace) [-+] ", text, re.M)))
+            yield found == expected, f"diff: {mistake or 'no mistake'}{' with --processes' if trace and not mistake else ''}", (
                 f"found in {where or 'the known difference'}" if found else text if found is None else GAPS.get(mistake, "nothing found"))
+    # The shell would report the same error with both programs.
+    done = subprocess.run([sys.executable, str(COMPAT / "diff/run.py"), "--upstream", args.upstream, "--ori", program(scratch / "unreadable", git, None),
+                           "--jobs", "1", "--dir", HERE / "cases", "unreadable"], capture_output=True, text=True, env={**os.environ, "ORI_WORK": str(WORK)})
+    yield done.returncode != 0 and "the shell cannot read this case: unreadable: " in done.stderr, "diff: a case that the shell cannot read", (
+        f"exit {done.returncode}: {(done.stderr or done.stdout).strip().splitlines()[-1]}")
 
 
 def report(args, scratch):
@@ -73,7 +81,9 @@ def report(args, scratch):
                 for n, (t, s) in enumerate(zip(titles, statuses), 1)]
 
     right = tests("pass", "pass", "pass", "known-breakage", "skip")
-    record = {"script": "t0001-x.sh", "exit": 0, "timeout": False, "plan": 5, "skip_all": None, "bail": None, "tests": right}
+    record = {"script": "t0001-x.sh", "exit": 0, "timeout": False, "plan": 5, "skip_all": None, "bail": None, "tests": right,
+              "started": 1000.0, "seconds": 100.0}
+    enough = ["990 1050 500 10666 700 16000", "1050 1110 600 10666 800 16000"]
     unported = [{**right[0], "unported": ["x"]}, *right[1:]]
     cases = {
         "no mistake": (record, False),
@@ -92,10 +102,22 @@ def report(args, scratch):
         "not ported after the last test": ({**record, "unported": ["x"]}, True),
         "a test that upstream does not have": ({**record, "tests": [*right, {"n": 6, "title": "new", "status": "fail"}]}, True),
     }
+    recorded = {
+        "no process left for the user": [enough[0], "1050 1110 10600 10666 10800 16000"],
+        "no process left on the machine": [enough[0], "1050 1110 600 10666 15900 16000"],
+        "no process left, before and after the script only": (["900 990 10600 10666 10800 16000", *enough, "1110 1200 10600 10666 10800 16000"], False),
+        "processes not recorded": [],
+        "processes not recorded at the end": ["990 1030 500 10666 700 16000"],
+        "processes not recorded in the middle": ["900 1010 500 10666 700 16000", "1090 1110 500 10666 700 16000"],
+    }
+    recorded = {name: x if isinstance(x, tuple) else (x, True) for name, x in recorded.items()}
+    cases.update({name: (record, bad) for name, (_, bad) in recorded.items()})
+    cases["a script without its time"] = {k: v for k, v in record.items() if k != "started"}, True
     for number, (name, (made, bad)) in enumerate(cases.items()):
         place = module.RUNS / str(number) / lane
         place.mkdir(parents=True)
         (place / "results.jsonl").write_text(json.dumps(made) + "\n")
+        (place / "processes").write_text("".join(f"{x}\n" for x in recorded.get(name, (enough,))[0]))
         (place / "meta.json").write_text(json.dumps({"binary_sha256": "0" * 64}))
         sys.argv, text = ["report.py", str(number)], io.StringIO()
         status = 0

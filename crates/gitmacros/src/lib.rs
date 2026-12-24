@@ -5,6 +5,8 @@
 //! format into its text, with [`ARG`] in place of every argument, and one
 //! `format_args!()` for each argument.
 
+mod formats;
+
 use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
 
 /// Stands for an argument in the text. `gitcore::gettext` relies on it.
@@ -13,7 +15,7 @@ const ARG: char = '\u{1}';
 type Error = (Span, String);
 
 /// `message!((function) (leading arguments,) (type of the message) "format", arguments...)`
-/// calls `function(leading arguments, &type { text, args })`. The arguments are
+/// calls `function(leading arguments, &type { text, format, args })`. The arguments are
 /// evaluated once and in order, like those of `format_args!()`. With several
 /// formats, the function gets a message for each; together they have to use all
 /// arguments.
@@ -21,7 +23,23 @@ type Error = (Span, String);
 /// Each argument has to be one token tree, as an `expr` of `macro_rules!` is.
 #[proc_macro]
 pub fn message(input: TokenStream) -> TokenStream {
-    expand(input).unwrap_or_else(|(span, text)| {
+    or_error(expand(input))
+}
+
+/// The format of C for the literal format of a macro, as in the field `format`
+/// of [`message!`].
+#[proc_macro]
+pub fn c_format(input: TokenStream) -> TokenStream {
+    let token = input.into_iter().next().ok_or((Span::call_site(), "a format is missing".to_owned()));
+    or_error(token.and_then(|token| {
+        let format = Format::parse(&token)?;
+        let text = format.split(|_| Ok(()))?;
+        Ok(TokenTree::Literal(Literal::string(&format.in_c(&text))).into())
+    }))
+}
+
+fn or_error(result: Result<TokenStream, Error>) -> TokenStream {
+    result.unwrap_or_else(|(span, text)| {
         let mut out = TokenStream::new();
         let mut error = [
             TokenTree::Ident(Ident::new("compile_error", span)),
@@ -84,6 +102,39 @@ impl Format {
             Some(value) if value.contains(ARG) => error("the format has the character that stands for arguments"),
             Some(value) => Ok(Format { value, span: literal.span() }),
         }
+    }
+
+    /// The text; `arg` gets what is between the braces of each argument.
+    fn split(&self, mut arg: impl FnMut(&str) -> Result<(), Error>) -> Result<String, Error> {
+        let mut text = String::new();
+        let mut rest = &self.value[..];
+        while let Some(pos) = rest.find(['{', '}']) {
+            text.push_str(&rest[..pos]);
+            let brace = &rest[pos..=pos];
+            rest = &rest[pos + 1..];
+            if let Some(after) = rest.strip_prefix(brace) {
+                text.push_str(brace);
+                rest = after;
+                continue;
+            }
+            let end = rest.find('}').filter(|_| brace == "{");
+            let end = end.ok_or((self.span, "unmatched brace in the format".to_owned()))?;
+            arg(&rest[..end])?;
+            text.push(ARG);
+            rest = &rest[end + 1..];
+        }
+        text.push_str(rest);
+        Ok(text)
+    }
+
+    /// The format of upstream for this text, see [`formats`].
+    fn in_c(&self, text: &str) -> String {
+        let file = self.span.file().replace('\\', "/");
+        let local = formats::LOCAL.iter().find(|(name, key, _)| *key == text && file.ends_with(name));
+        let found = local.map(|(_, _, format)| *format).or_else(|| {
+            formats::FORMATS.binary_search_by_key(&text, |(key, _)| key).ok().map(|i| formats::FORMATS[i].1)
+        });
+        found.map_or_else(|| text.replace('%', "%%").replace(ARG, "%s"), str::to_owned)
     }
 }
 
@@ -192,26 +243,12 @@ impl Args {
     /// The text of a format, and its arguments as a list.
     fn split(&mut self, format: &Format) -> Result<(String, Vec<TokenTree>), Error> {
         (self.next, self.span) = (0, format.span);
-        let mut text = String::new();
         let mut parts = Vec::new();
-        let mut rest = &format.value[..];
-        while let Some(pos) = rest.find(['{', '}']) {
-            text.push_str(&rest[..pos]);
-            let brace = &rest[pos..=pos];
-            rest = &rest[pos + 1..];
-            if let Some(after) = rest.strip_prefix(brace) {
-                text.push_str(brace);
-                rest = after;
-                continue;
-            }
-            let end = rest.find('}').filter(|_| brace == "{");
-            let end = end.ok_or((format.span, "unmatched brace in the format".to_owned()))?;
-            parts.extend(self.part(&rest[..end])?);
+        let text = format.split(|inner| {
+            parts.extend(self.part(inner)?);
             parts.push(punct(','));
-            text.push(ARG);
-            rest = &rest[end + 1..];
-        }
-        text.push_str(rest);
+            Ok(())
+        })?;
         Ok((text, parts))
     }
 }
@@ -249,16 +286,19 @@ fn expand(input: TokenStream) -> Result<TokenStream, Error> {
     }
     let mut args = Args { used: vec![false; names.len()], names, next: 0, span: Span::call_site() };
 
-    // function(leading, &message { text: "...", args: &[...] })
+    // function(leading, &message { text: "...", format: "...", args: &[...] })
     let ident = |name: &str| TokenTree::Ident(Ident::new(name, Span::call_site()));
     let mut params: Vec<TokenTree> = leading.into_iter().collect();
     for format in formats {
         let (text, parts) = args.split(&format)?;
+        let c_format = Literal::string(&format.in_c(&text));
         let fields = [ident("text"), punct(':'), Literal::string(&text).into(), punct(',')];
+        let c_fields = [ident("format"), punct(':'), c_format.into(), punct(',')];
+        let fields = fields.into_iter().chain(c_fields);
         let list = [ident("args"), punct(':'), punct('&'), group(Delimiter::Bracket, parts)];
         params.push(punct('&'));
         params.extend(message.clone());
-        params.extend([group(Delimiter::Brace, fields.into_iter().chain(list)), punct(',')]);
+        params.extend([group(Delimiter::Brace, fields.chain(list)), punct(',')]);
     }
     if let Some(i) = args.used.iter().position(|used| !used) {
         return Err((values[i].span(), "argument is never used".to_owned()));

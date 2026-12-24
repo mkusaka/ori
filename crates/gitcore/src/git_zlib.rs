@@ -4,6 +4,7 @@
 //! C keeps the buffer positions in `git_zstream`; here every call takes the
 //! remaining input and output and reports how much of each was used.
 
+use crate::usage::set_c_format;
 use libz_sys as z;
 use std::ffi::CStr;
 use std::mem::{MaybeUninit, size_of};
@@ -80,6 +81,7 @@ impl GitZstream {
         };
         let status = init(s.strm.as_mut_ptr(), size_of::<z::z_stream>() as i32);
         if status != Z_OK {
+            set_c_format(format_args!("{name}: %s (%s)"));
             die!("{name}: {} ({})", zerr_to_string(status), s.msg());
         }
         s.mode = mode;
@@ -212,6 +214,7 @@ impl GitZstream {
                 (status, (*strm).avail_in, (*strm).avail_out, (*strm).total_in, (*strm).total_out)
             };
             if status == Z_MEM_ERROR {
+                set_c_format(format_args!("{name}: out of memory"));
                 die!("{name}: out of memory");
             }
 
@@ -241,6 +244,7 @@ impl GitZstream {
 
         // Z_BUF_ERROR: normal, needs more space in the output buffer
         if !matches!(status, Z_BUF_ERROR | Z_OK | Z_STREAM_END) {
+            set_c_format(format_args!("{name}: %s (%s)"));
             error!("{name}: {} ({})", zerr_to_string(status), self.msg());
         }
         ZIo { status, consumed, produced }

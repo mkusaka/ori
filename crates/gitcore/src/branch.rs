@@ -4,6 +4,7 @@ use crate::advice::{Advice, advice_enabled};
 use crate::commit::lookup_commit_reference;
 use crate::config::{ValuePattern, repo_config_set_gently, repo_config_set_multivar_gently};
 use crate::environment::{BranchTrack, RebaseSetup};
+use crate::gettext::translated;
 use crate::hash::ObjectId;
 use crate::object_name::repo_get_oid_mb;
 use crate::refs::{
@@ -21,7 +22,7 @@ use crate::stdio::exit;
 use crate::strbuf;
 use crate::string_list::StringList;
 use crate::submodule_config::{SubmoduleTreeEntry, submodules_of_tree};
-use crate::usage::{b, die_message_fmt};
+use crate::usage::b;
 use crate::worktree::{Worktree, get_worktrees};
 use crate::wrapper::unlink;
 use crate::wt_status::{WtStatusState, wt_status_check_bisect, wt_status_check_rebase};
@@ -112,10 +113,15 @@ fn install_branch_config_multiple_remotes(flag: u32, local: &[u8], origin: Optio
     if flag & BRANCH_CONFIG_VERBOSE != 0 {
         if let [only] = remotes.items.as_slice() {
             // Rebasing is only allowed in the case of a single upstream branch.
-            let how = if rebasing { " by rebasing" } else { "" };
-            printf!("branch '{}' set up to track '{}'{}.\n", b(local), b(&with_origin(&only.string)), how);
+            let upstream = with_origin(&only.string);
+            let line = if rebasing {
+                tr!("branch '{}' set up to track '{}' by rebasing.", b(local), b(&upstream))
+            } else {
+                tr!("branch '{}' set up to track '{}'.", b(local), b(&upstream))
+            };
+            printf!("{}\n", line);
         } else {
-            printf!("branch '{}' set up to track:\n", b(local));
+            printf!("{}\n", tr!("branch '{}' set up to track:", b(local)));
             for remote in remotes.strings() {
                 printf!("  {}\n", b(&with_origin(remote)));
             }
@@ -198,7 +204,7 @@ fn setup_tracking(new_ref: &[u8], orig_ref: &[u8], track: BranchTrack, quiet: bo
         [_] if track == BranchTrack::Simple && src.strip_prefix(b"refs/heads/") != Some(new_ref) => 0,
         [remote] => install_branch_config(config_flags, new_ref, Some(remote), &src),
         _ => {
-            let status = die_message_fmt(format_args!("not tracking: ambiguous information for ref '{}'", b(orig_ref)));
+            let status = die_message!("not tracking: ambiguous information for ref '{}'", b(orig_ref));
             if advice_enabled(Advice::AmbiguousFetchRefspec) {
                 let mut remotes_advice = Vec::new();
                 for remote in &remotes {
@@ -239,7 +245,7 @@ pub fn read_branch_desc(branch_name: &[u8]) -> Option<Vec<u8>> {
 /// for the branch.
 pub fn validate_branchname(name: &[u8], ref_: &mut Vec<u8>) -> bool {
     if !check_branch_ref(the_repository(), ref_, name) {
-        let code = die_message_fmt(format_args!("'{}' is not a valid branch name", b(name)));
+        let code = die_message!("'{}' is not a valid branch name", b(name));
         advise_if_enabled!(Advice::RefSyntax, "See 'git help check-ref-format'");
         exit(code);
     }
@@ -369,9 +375,8 @@ fn dwim_branch_start(r: &'static Repository, start_name: &[u8], track: BranchTra
     };
     let Some(mut oid) = repo_get_oid_mb(r, start_name) else {
         if explicit_tracking {
-            let code =
-                die_message_fmt(format_args!("the requested upstream branch '{}' does not exist", b(start_name)));
-            advise_if_enabled!(Advice::SetUpstreamFailure, "{}", UPSTREAM_ADVICE);
+            let code = die_message!("the requested upstream branch '{}' does not exist", b(start_name));
+            advise_if_enabled!(Advice::SetUpstreamFailure, "{}", translated(UPSTREAM_ADVICE));
             exit(code);
         }
         die!("not a valid object name: '{}'", b(start_name));
@@ -588,10 +593,7 @@ pub fn create_branches_recursively(
     let create_in_submodules = |dry_run| {
         for submodule in &submodules {
             let Some(repo) = submodule.repo else {
-                let code = die_message_fmt(format_args!(
-                    "submodule '{}': unable to find submodule",
-                    b(submodule_name(submodule))
-                ));
+                let code = die_message!("submodule '{}': unable to find submodule", b(submodule_name(submodule)));
                 if advice_enabled(Advice::SubmodulesNotUpdated) {
                     advise!(
                         "You may try updating the submodules using 'git checkout --no-recurse-submodules {} && git submodule update --init'",

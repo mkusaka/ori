@@ -6,14 +6,23 @@
 //! Copyright (c) 2005 Linus Torvalds
 //! Copyright (c) 2005 Junio C Hamano
 
-use crate::exec_cmd::setup_path;
-use crate::run_command::{ChildProcess, capture_command, run_command};
-use crate::stdio::exit;
+use crate::builtin::submodule::shell_words;
+use crate::exec_cmd::{setup_path, system_path};
+use crate::run_command::{ChildProcess, capture_command, exists_in_path, run_command};
+use crate::stdio::{exit, stdout};
 use crate::strbuf::read_file;
 use crate::usage::b;
-use crate::wrapper::{chdir, close, getenv, open, rmdir, setenv, stat, unlink, write_in_full};
+use crate::wrapper::{chdir, close, getcwd, getenv, open, rmdir, setenv, stat, unlink, unsetenv, write_in_full};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
+
+/// Written at once, as a shell does.
+macro_rules! echo {
+    ($($arg:tt)*) => {{
+        printf!("{}\n", format_args!($($arg)*));
+        stdout().flush();
+    }};
+}
 
 /// Runs a command of Git and returns its exit code.
 fn git<S: AsRef<[u8]>>(args: impl IntoIterator<Item = S>) -> i32 {
@@ -34,16 +43,45 @@ fn capture<S: AsRef<[u8]>>(args: impl IntoIterator<Item = S>, no_stderr: bool) -
     (ret, out)
 }
 
+/// What a shell and the first lines of git-sh-setup and git-sh-i18n change in
+/// the environment, which hooks and filters see.
+pub fn sh_i18n() {
+    let place = |path: &[u8]| stat(path).map(|st| (st.st_dev, st.st_ino));
+    if !getenv("PWD").is_some_and(|pwd| pwd.starts_with(b"/") && place(&pwd) == place(b".")) {
+        if let Some(cwd) = getcwd() {
+            setenv("PWD", &cwd);
+        }
+    }
+    unsetenv("CDPATH");
+    setenv("TEXTDOMAIN", b"git");
+    let podir = getenv("GIT_TEXTDOMAINDIR").filter(|dir| !dir.is_empty());
+    setenv("TEXTDOMAINDIR", &podir.unwrap_or_else(|| system_path(b"share/locale")));
+    let gnu =
+        getenv("GIT_INTERNAL_GETTEXT_TEST_FALLBACKS").is_none_or(|v| v.is_empty()) && exists_in_path(b"gettext.sh");
+    setenv("GIT_INTERNAL_GETTEXT_SH_SCHEME", if gnu { b"gnu" } else { b"fallthrough" });
+}
+
+/// `cd` of a shell
+pub fn sh_cd(dir: &[u8]) -> bool {
+    if chdir(dir) != 0 {
+        return false;
+    }
+    setenv("OLDPWD", &getenv("PWD").unwrap_or_default());
+    setenv("PWD", dir);
+    true
+}
+
 /// What sourcing git-sh-setup does.
 fn setup(args: &[Vec<u8>], usage: &str, long_usage: &str, subdirectory_ok: bool) {
     setup_path();
+    sh_i18n();
 
     if args.get(1).is_some_and(|arg| arg == b"-h") {
         let program = args[0].rsplit(|&c| c == b'/').next().unwrap_or_default();
         let dashless = b(program).to_string().replacen('-', " ", 1);
-        printf!("usage: {} {}\n", dashless, usage);
+        echo!("usage: {} {}", dashless, usage);
         if !long_usage.is_empty() {
-            printf!("\n{}\n", long_usage);
+            echo!("\n{}", long_usage);
         }
         exit(0);
     }
@@ -67,46 +105,60 @@ fn setup(args: &[Vec<u8>], usage: &str, long_usage: &str, subdirectory_ok: bool)
     }
 }
 
-/// The arguments of a merge strategy.
-struct Heads<'a> {
-    bases: Vec<&'a [u8]>,
-    head: &'a [u8],
-    remotes: Vec<&'a [u8]>,
+/// The arguments of a merge strategy, as the scripts collect them: with a space
+/// after each merge base and each remote. They do not quote them later.
+#[derive(Default)]
+struct Heads {
+    bases: Vec<u8>,
+    head: Vec<u8>,
+    remotes: Vec<u8>,
 }
 
-/// The first parameters up to -- are merge bases; the rest are heads.
-fn parse_heads(args: &[Vec<u8>]) -> Heads<'_> {
-    let mut heads = Heads { bases: Vec::new(), head: b"", remotes: Vec::new() };
-    let mut sep_seen = false;
-    for arg in &args[1..] {
-        if arg == b"--" {
-            sep_seen = true;
-        } else if !sep_seen {
-            heads.bases.push(arg);
-        } else if heads.head.is_empty() {
-            heads.head = arg;
-        } else {
-            heads.remotes.push(arg);
+impl Heads {
+    /// The first parameters up to -- are merge bases; the rest are heads.
+    fn parse(args: &[Vec<u8>]) -> Heads {
+        let mut heads = Heads::default();
+        let mut sep_seen = false;
+        for arg in &args[1..] {
+            if arg == b"--" || arg.ends_with(b",--") {
+                sep_seen = true;
+            } else if sep_seen && heads.head.is_empty() {
+                heads.head.clone_from(arg);
+            } else {
+                let list = if sep_seen { &mut heads.remotes } else { &mut heads.bases };
+                list.extend_from_slice(arg);
+                list.push(b' ');
+            }
         }
+        heads
     }
-    heads
+
+    /// `case "$remotes" in ?*' '?*)`
+    fn two_remotes(&self) -> bool {
+        self.remotes.len() > 2 && self.remotes[1..self.remotes.len() - 1].contains(&b' ')
+    }
 }
 
 /// Ends the program if the index does not match HEAD.
 fn require_clean_index() {
     if git(["diff-index", "--quiet", "--cached", "HEAD", "--"]) != 0 {
-        printf!("Error: Your local changes to the following files would be overwritten by merge\n");
+        echo!("Error: Your local changes to the following files would be overwritten by merge");
         let (_, names) = capture(["diff-index", "--cached", "--name-only", "HEAD", "--"], false);
         for name in names.split(|&c| c == b'\n').filter(|name| !name.is_empty()) {
-            printf!("    {}\n", b(name));
+            echo!("    {}", b(name));
         }
         exit(2);
     }
 }
 
-fn read_tree_aggressive<'a>(trees: impl IntoIterator<Item = &'a [u8]>) -> bool {
-    let options = ["read-tree", "-u", "-m", "--aggressive"].map(str::as_bytes);
-    git(options.into_iter().chain(trees)) == 0
+/// The arguments with the words of variables that are not quoted.
+fn with_words(args: &[&str], variables: &[&[u8]]) -> Vec<Vec<u8>> {
+    let args = args.iter().map(|arg| arg.as_bytes().to_vec());
+    args.chain(variables.iter().flat_map(|value| shell_words(value))).collect()
+}
+
+fn read_tree_aggressive(trees: &[&[u8]]) -> bool {
+    git(with_words(&["read-tree", "-u", "-m", "--aggressive"], trees)) == 0
 }
 
 fn merge_index() -> i32 {
@@ -118,27 +170,27 @@ pub fn merge_resolve(args: Vec<Vec<u8>>) -> i32 {
     setup(&args, "", "", false);
     require_clean_index();
 
-    let Heads { bases, head, remotes } = parse_heads(&args);
+    let heads = Heads::parse(&args);
 
     // Give up if we are given two or more remotes -- not handling octopus.
-    if remotes.len() > 1 {
+    if heads.two_remotes() {
         return 2;
     }
 
     // Give up if this is a baseless merge.
-    if bases.is_empty() {
+    if heads.bases.is_empty() {
         return 2;
     }
 
     git(["update-index", "-q", "--refresh"]);
-    if !read_tree_aggressive(bases.into_iter().chain([head]).chain(remotes)) {
+    if !read_tree_aggressive(&[&heads.bases, &heads.head, &heads.remotes]) {
         return 2;
     }
-    printf!("Trying simple merge.\n");
+    echo!("Trying simple merge.");
     if capture(["write-tree"], true).0 == 0 {
         return 0;
     }
-    printf!("Simple merge failed, trying Automatic merge.\n");
+    echo!("Simple merge failed, trying Automatic merge.");
     i32::from(merge_index() != 0)
 }
 
@@ -152,73 +204,73 @@ fn pretty_name(sha1: &[u8]) -> Vec<u8> {
 pub fn merge_octopus(args: Vec<Vec<u8>>) -> i32 {
     setup(&args, "", "", false);
 
-    let Heads { head, remotes, .. } = parse_heads(&args);
+    let heads = Heads::parse(&args);
 
     // Reject if this is not an octopus -- resolve should be used instead.
-    if remotes.len() < 2 {
+    if !heads.two_remotes() {
         return 2;
     }
 
     require_clean_index();
     // MRC is the current "merge reference commit"
     // MRT is the current "merge result tree"
-    let mut mrc = vec![capture([&b"rev-parse"[..], b"--verify", b"-q", head], false).1];
+    let mut mrc = capture(with_words(&["rev-parse", "--verify", "-q"], &[&heads.head]), false).1;
     let mut mrt = capture(["write-tree"], false).1;
     let mut non_ff_merge = false;
     let mut octopus_failure = false;
-    for sha1 in remotes {
+    for sha1 in shell_words(&heads.remotes) {
+        let sha1 = sha1.as_slice();
         if octopus_failure {
             // We allow only last one to have a hand-resolvable
             // conflicts.  Last round failed and we still had
             // a head to merge.
-            printf!("Automated merge did not work.\n");
-            printf!("Should not be doing an octopus.\n");
+            echo!("Automated merge did not work.");
+            echo!("Should not be doing an octopus.");
             return 2;
         }
 
         let pretty_name = pretty_name(sha1);
-        let options = [&b"merge-base"[..], b"--all", sha1];
-        let (status, common) = capture(options.into_iter().chain(mrc.iter().map(Vec::as_slice)), false);
+        let (status, common) = capture(with_words(&["merge-base", "--all"], &[sha1, &mrc]), false);
         if status != 0 {
             eprintf!("Unable to find common commit with {}\n", b(&pretty_name));
             return 1;
         }
 
         if common.split(|&c| c == b'\n').any(|commit| commit == sha1) {
-            printf!("Already up to date with {}\n", b(&pretty_name));
+            echo!("Already up to date with {}", b(&pretty_name));
             continue;
         }
 
-        if !non_ff_merge && mrc.len() == 1 && common == mrc[0] {
+        if !non_ff_merge && common == mrc {
             // The first head being merged was a fast-forward.
             // Advance MRC to the head being merged, and use that
             // tree as the intermediate result of the merge.
             // We still need to count this as part of the parent set.
-            printf!("Fast-forwarding to: {}\n", b(&pretty_name));
-            let status = git([&b"read-tree"[..], b"-u", b"-m", head, sha1]);
+            echo!("Fast-forwarding to: {}", b(&pretty_name));
+            let status = git(with_words(&["read-tree", "-u", "-m"], &[&heads.head, sha1]));
             if status != 0 {
                 return status;
             }
-            mrc = vec![sha1.to_vec()];
+            mrc = sha1.to_vec();
             mrt = capture(["write-tree"], false).1;
             continue;
         }
 
         non_ff_merge = true;
 
-        printf!("Trying simple merge with {}\n", b(&pretty_name));
-        let trees = common.split(|&c| c == b'\n').chain([&mrt[..], sha1]).filter(|tree| !tree.is_empty());
-        if !read_tree_aggressive(trees) {
+        echo!("Trying simple merge with {}", b(&pretty_name));
+        if !read_tree_aggressive(&[&common, &mrt, sha1]) {
             return 2;
         }
         let (status, mut next) = capture(["write-tree"], true);
         if status != 0 {
-            printf!("Simple merge did not work, trying automatic merge.\n");
+            echo!("Simple merge did not work, trying automatic merge.");
             octopus_failure = merge_index() != 0;
             next = capture(["write-tree"], true).1;
         }
 
-        mrc.push(sha1.to_vec());
+        mrc.push(b' ');
+        mrc.extend_from_slice(sha1);
         mrt = next;
     }
 
@@ -265,8 +317,8 @@ pub fn merge_one_file(args: Vec<Vec<u8>>) -> i32 {
     setup(&args, ONE_FILE_USAGE, &long_usage, true);
 
     let (status, cdup) = capture(["rev-parse", "--show-toplevel"], false);
-    if status != 0 || chdir(&cdup) != 0 {
-        eprintf!("Cannot chdir to {}, the toplevel of the working tree\n", b(&cdup));
+    if status != 0 || !sh_cd(&cdup) {
+        eprintf!("Cannot chdir to $cdup, the toplevel of the working tree\n");
         return 1;
     }
     if capture(["rev-parse", "--is-inside-work-tree"], true).1 != b"true" {
@@ -275,7 +327,7 @@ pub fn merge_one_file(args: Vec<Vec<u8>>) -> i32 {
     }
 
     let [_, orig, ours, theirs, path, orig_mode, our_mode, their_mode] = &args[..] else {
-        printf!("usage: {} {}\n\n{}\n", "git merge-one-file", ONE_FILE_USAGE, long_usage);
+        echo!("usage: {} {}\n\n{}", "git merge-one-file", ONE_FILE_USAGE, long_usage);
         return 1;
     };
     let update_index = |args: &[&[u8]]| git([&[&b"update-index"[..]], args].concat());
@@ -300,7 +352,7 @@ pub fn merge_one_file(args: Vec<Vec<u8>>) -> i32 {
                 // we do not have it in the index, though.
                 return update_index(&[b"--remove", b"--", path]);
             }
-            printf!("Removing {}\n", b(path));
+            echo!("Removing {}", b(path));
             if is_regular_file(path) {
                 if unlink(path) != 0 {
                     error_errno!("could not remove '{}'", b(path));
@@ -325,7 +377,7 @@ pub fn merge_one_file(args: Vec<Vec<u8>>) -> i32 {
             update_index(&[b"--add", b"--cacheinfo", our_mode, ours, path])
         }
         [false, false, true] => {
-            printf!("Adding {}\n", b(path));
+            echo!("Adding {}", b(path));
             if is_regular_file(path) {
                 eprintf!("ERROR: untracked {} is overwritten by the merge.\n", b(path));
                 return 1;
@@ -343,7 +395,7 @@ pub fn merge_one_file(args: Vec<Vec<u8>>) -> i32 {
                 eprintf!("ERROR: but permissions conflict {}->{}.\n", b(our_mode), b(their_mode));
                 return 1;
             }
-            printf!("Adding {}\n", b(path));
+            echo!("Adding {}", b(path));
             if update_index(&[b"--add", b"--cacheinfo", our_mode, ours, path]) != 0 {
                 return 1;
             }
@@ -366,10 +418,10 @@ pub fn merge_one_file(args: Vec<Vec<u8>>) -> i32 {
             let src1 = unpack_file(ours);
             let src2 = unpack_file(theirs);
             let base = if orig.is_empty() {
-                printf!("Added {} in both, but differently.\n", b(path));
+                echo!("Added {} in both, but differently.", b(path));
                 unpack_file(&capture(["hash-object", "/dev/null"], false).1)
             } else {
-                printf!("Auto-merging {}\n", b(path));
+                echo!("Auto-merging {}", b(path));
                 unpack_file(orig)
             };
 

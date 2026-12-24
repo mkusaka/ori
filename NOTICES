@@ -1,0 +1,1485 @@
+Notices of the sources that ori is ported from
+==============================================
+
+ori is a port of Git 2.98.0 (https://git-scm.com). It is distributed under the
+GNU General Public License, version 2; see LICENSE. The authors of Git keep the
+copyright of what was ported; Git's history names them all.
+
+Some files came to Git with notices of their own. They follow here, each with the
+files of Git and, where one corresponds, the module of ori. The LGPL-2.1, which
+some of them name, is in LICENSES/LGPL-2.1, and the licence of the reftable
+library in LICENSES/reftable. This file is made by compat/notices.py.
+
+------------------------------------------------------------------------------
+alloc.c -> gitcore::alloc
+
+  alloc.c  - specialized allocator for internal objects
+
+  Copyright (C) 2006 Linus Torvalds
+
+  The standard malloc/free wastes too much space for objects, partly because
+  it maintains all the allocation infrastructure, but even more because it ends
+  up with maximal alignment because it doesn't know what the object alignment
+  for the new allocation is.
+
+------------------------------------------------------------------------------
+apply.c -> gitcore::apply
+
+  apply.c
+
+  Copyright (C) Linus Torvalds, 2005
+
+  This applies patches on top of some (arbitrary) version of the SCM.
+
+------------------------------------------------------------------------------
+archive-tar.c -> gitcore::archive::archive_tar
+builtin/get-tar-commit-id.c -> gitcore::builtin::get_tar_commit_id
+
+  Copyright (c) 2005, 2006 Rene Scharfe
+
+------------------------------------------------------------------------------
+archive-zip.c -> gitcore::archive::archive_zip
+
+  Copyright (c) 2006 Rene Scharfe
+
+------------------------------------------------------------------------------
+builtin/add.c -> gitcore::builtin::add
+
+  "git add" builtin command
+
+  Copyright (C) 2006 Linus Torvalds
+
+------------------------------------------------------------------------------
+builtin/annotate.c -> gitcore::builtin::blame
+
+  "git annotate" builtin alias
+
+  Copyright (C) 2006 Ryan Anderson
+
+------------------------------------------------------------------------------
+builtin/archive.c -> gitcore::builtin::archive
+
+  Copyright (c) 2006 Franck Bui-Huu
+  Copyright (c) 2006 Rene Scharfe
+
+------------------------------------------------------------------------------
+builtin/blame.c -> gitcore::builtin::blame
+
+  Blame
+
+  Copyright (c) 2006, 2014 by its authors
+  See COPYING for licensing conditions
+
+------------------------------------------------------------------------------
+builtin/branch.c -> gitcore::builtin::branch
+
+  Builtin "git branch"
+
+  Copyright (c) 2006 Kristian Høgsberg <krh@redhat.com>
+  Based on git-branch.sh by Junio C Hamano.
+
+------------------------------------------------------------------------------
+builtin/cat-file.c -> gitcore::builtin::cat_file
+builtin/commit-tree.c -> gitcore::builtin::commit_tree
+builtin/diff-files.c -> gitcore::builtin::diff_files
+builtin/init-db.c -> gitcore::builtin::init_db
+builtin/ls-tree.c -> gitcore::builtin::ls_tree
+builtin/read-tree.c -> gitcore::builtin::read_tree
+builtin/update-index.c -> gitcore::builtin::update_index
+builtin/write-tree.c -> gitcore::builtin::write_tree
+date.c -> gitcore::date
+read-cache.c -> gitcore::read_cache, gitcore::read_cache::disk
+usage.c -> gitcore::usage
+
+  GIT - The information manager from hell
+
+  Copyright (C) Linus Torvalds, 2005
+
+------------------------------------------------------------------------------
+builtin/checkout-index.c -> gitcore::builtin::checkout_index
+
+  Check-out files from the "current cache directory"
+
+  Copyright (C) 2005 Linus Torvalds
+
+------------------------------------------------------------------------------
+builtin/clean.c -> gitcore::builtin::clean
+
+  "git clean" builtin command
+
+  Copyright (C) 2007 Shawn Bohrer
+
+  Based on git-clean.sh by Pavel Roskin
+
+------------------------------------------------------------------------------
+builtin/clone.c -> gitcore::builtin::clone
+
+  Builtin "git clone"
+
+  Copyright (c) 2007 Kristian Høgsberg <krh@redhat.com>,
+  	 2008 Daniel Barkalow <barkalow@iabervon.org>
+  Based on git-commit.sh by Junio C Hamano and Linus Torvalds
+
+  Clone a repository into a different directory that does not yet exist.
+
+------------------------------------------------------------------------------
+builtin/commit.c -> gitcore::builtin::commit
+
+  Builtin "git commit"
+
+  Copyright (c) 2007 Kristian Høgsberg <krh@redhat.com>
+  Based on git-commit.sh by Junio C Hamano and Linus Torvalds
+
+------------------------------------------------------------------------------
+builtin/count-objects.c -> gitcore::builtin::count_objects
+
+  Builtin "git count-objects".
+
+  Copyright (c) 2006 Junio C Hamano
+
+------------------------------------------------------------------------------
+builtin/diff.c -> gitcore::builtin::diff
+
+  Builtin "git diff"
+
+  Copyright (c) 2006 Junio C Hamano
+
+------------------------------------------------------------------------------
+builtin/difftool.c -> gitcore::builtin::difftool
+
+  "git difftool" builtin command
+
+  This is a wrapper around the GIT_EXTERNAL_DIFF-compatible
+  git-difftool--helper script.
+
+  This script exports GIT_EXTERNAL_DIFF and GIT_PAGER for use by git.
+  The GIT_DIFF* variables are exported for use by git-difftool--helper.
+
+  Any arguments that are unknown to this script are forwarded to 'git diff'.
+
+  Copyright (C) 2016 Johannes Schindelin
+
+------------------------------------------------------------------------------
+builtin/fast-export.c -> gitcore::builtin::fast_export
+
+  "git fast-export" builtin command
+
+  Copyright (C) 2007 Johannes E. Schindelin
+
+------------------------------------------------------------------------------
+builtin/gc.c -> gitcore::builtin::gc, gitcore::builtin::gc::schedule
+
+  git gc builtin command
+
+  Cleanup unreachable files and optimize the repository.
+
+  Copyright (c) 2007 James Bowes
+
+  Based on git-gc.sh, which is
+
+  Copyright (c) 2006 Shawn O. Pearce
+
+------------------------------------------------------------------------------
+builtin/grep.c -> gitcore::builtin::grep
+
+  Builtin "git grep"
+
+  Copyright (c) 2006 Junio C Hamano
+
+------------------------------------------------------------------------------
+builtin/hash-object.c -> gitcore::builtin::hash_object
+
+  GIT - The information manager from hell
+
+  Copyright (C) Linus Torvalds, 2005
+  Copyright (C) Junio C Hamano, 2005
+
+------------------------------------------------------------------------------
+builtin/interpret-trailers.c -> gitcore::builtin::interpret_trailers
+
+  Builtin "git interpret-trailers"
+
+  Copyright (c) 2013, 2014 Christian Couder <chriscool@tuxfamily.org>
+
+------------------------------------------------------------------------------
+builtin/log.c -> gitcore::builtin::log
+
+  Builtin "git log" and related commands (show, whatchanged)
+
+  (C) Copyright 2006 Linus Torvalds
+  	 2006 Junio Hamano
+
+------------------------------------------------------------------------------
+builtin/ls-files.c -> gitcore::builtin::ls_files
+
+  This merges the file listing in the directory cache index
+  with the actual working directory list, and shows different
+  combinations of the two.
+
+  Copyright (C) Linus Torvalds, 2005
+
+------------------------------------------------------------------------------
+builtin/merge-ours.c -> gitcore::builtin::merge_ours
+
+  Implementation of git-merge-ours.sh as builtin
+
+  Copyright (c) 2007 Thomas Harning Jr
+  Original:
+  Original Copyright (c) 2005 Junio C Hamano
+
+  Pretend we resolved the heads, but declare our tree trumps everybody else.
+
+------------------------------------------------------------------------------
+builtin/merge.c -> gitcore::builtin::merge
+
+  Builtin "git merge"
+
+  Copyright (c) 2008 Miklos Vajna <vmiklos@frugalware.org>
+
+  Based on git-merge.sh by Junio C Hamano.
+
+------------------------------------------------------------------------------
+builtin/mktree.c -> gitcore::builtin::mktree
+
+  GIT - the stupid content tracker
+
+  Copyright (c) Junio C Hamano, 2006, 2009
+
+------------------------------------------------------------------------------
+builtin/mv.c -> gitcore::builtin::mv
+
+  "git mv" builtin command
+
+  Copyright (C) 2006 Johannes Schindelin
+
+------------------------------------------------------------------------------
+builtin/notes.c -> gitcore::builtin::notes
+
+  Builtin "git notes"
+
+  Copyright (c) 2010 Johan Herland <johan@herland.net>
+
+  Based on git-notes.sh by Johannes Schindelin,
+  and builtin/tag.c by Kristian Høgsberg and Carlos Rica.
+
+------------------------------------------------------------------------------
+builtin/pack-redundant.c -> gitcore::builtin::pack_redundant
+
+  Copyright 2005, Lukas Sandstrom <lukass@etek.chalmers.se>
+
+  This file is licensed under the GPL v2.
+
+------------------------------------------------------------------------------
+builtin/rebase.c -> gitcore::builtin::rebase
+
+  "git rebase" builtin command
+
+  Copyright (c) 2018 Pratik Karki
+
+------------------------------------------------------------------------------
+builtin/replace.c -> gitcore::builtin::replace
+
+  Builtin "git replace"
+
+  Copyright (c) 2008 Christian Couder <chriscool@tuxfamily.org>
+
+  Based on builtin/tag.c by Kristian Høgsberg <krh@redhat.com>
+  and Carlos Rica <jasampler@gmail.com> that was itself based on
+  git-tag.sh and mktag.c by Linus Torvalds.
+
+------------------------------------------------------------------------------
+builtin/reset.c -> gitcore::builtin::reset
+
+  "git reset" builtin command
+
+  Copyright (c) 2007 Carlos Rica
+
+  Based on git-reset.sh, which is
+
+  Copyright (c) 2005, 2006 Linus Torvalds and Junio C Hamano
+
+------------------------------------------------------------------------------
+builtin/rev-parse.c -> gitcore::builtin::rev_parse
+
+  rev-parse.c
+
+  Copyright (C) Linus Torvalds, 2005
+
+------------------------------------------------------------------------------
+builtin/revert.c -> gitcore::builtin::revert
+
+  This implements the builtins revert and cherry-pick.
+
+  Copyright (c) 2007 Johannes E. Schindelin
+
+  Based on git-revert.sh, which is
+
+  Copyright (c) 2005 Linus Torvalds
+  Copyright (c) 2005 Junio C Hamano
+
+------------------------------------------------------------------------------
+builtin/rm.c -> gitcore::builtin::rm
+
+  "git rm" builtin command
+
+  Copyright (C) Linus Torvalds 2006
+
+------------------------------------------------------------------------------
+builtin/tag.c -> gitcore::builtin::tag
+
+  Builtin "git tag"
+
+  Copyright (c) 2007 Kristian Høgsberg <krh@redhat.com>,
+                     Carlos Rica <jasampler@gmail.com>
+  Based on git-tag.sh and mktag.c by Linus Torvalds.
+
+------------------------------------------------------------------------------
+builtin/upload-archive.c -> gitcore::builtin::upload_archive
+
+  Copyright (c) 2006 Franck Bui-Huu
+
+------------------------------------------------------------------------------
+builtin/var.c -> gitcore::builtin::var
+
+  GIT - The information manager from hell
+
+  Copyright (C) Eric Biederman, 2005
+
+------------------------------------------------------------------------------
+builtin/verify-commit.c -> gitcore::builtin::verify_commit
+
+  Builtin "git commit-commit"
+
+  Copyright (c) 2014 Michael J Gruber <git@drmicha.warpmail.net>
+
+  Based on git-verify-tag
+
+------------------------------------------------------------------------------
+builtin/verify-tag.c -> gitcore::builtin::verify_tag
+
+  Builtin "git verify-tag"
+
+  Copyright (c) 2007 Carlos Rica <jasampler@gmail.com>
+
+  Based on git-verify-tag.sh
+
+------------------------------------------------------------------------------
+cbtree.c -> gitcore::oidtree
+
+  crit-bit tree implementation, does no allocations internally
+  For more information on crit-bit trees: https://cr.yp.to/critbit.html
+  Based on Adam Langley's adaptation of Dan Bernstein's public domain code
+  git clone https://github.com/agl/critbit.git
+
+------------------------------------------------------------------------------
+cbtree.h -> gitcore::oidtree
+
+  crit-bit tree implementation, does no allocations internally
+  For more information on crit-bit trees: https://cr.yp.to/critbit.html
+  Based on Adam Langley's adaptation of Dan Bernstein's public domain code
+  git clone https://github.com/agl/critbit.git
+
+  This is adapted to store arbitrary data (not just NUL-terminated C strings
+  and allocates no memory internally.  The user needs to allocate
+  "struct cb_node" and provide `key_offset` to indicate where the key can be
+  found relative to the `struct cb_node` for memcmp.
+  If "klen" is variable, then it should be embedded into the key.
+  Recursion is bound by the maximum value of "klen" used.
+
+------------------------------------------------------------------------------
+compat/inet_ntop.c
+
+  Copyright (c) 1996-1999 by Internet Software Consortium.
+
+  Permission to use, copy, modify, and distribute this software for any
+  purpose with or without fee is hereby granted, provided that the above
+  copyright notice and this permission notice appear in all copies.
+
+  THE SOFTWARE IS PROVIDED "AS IS" AND INTERNET SOFTWARE CONSORTIUM DISCLAIMS
+  ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES
+  OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL INTERNET SOFTWARE
+  CONSORTIUM BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL
+  DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR
+  PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS
+  ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS
+  SOFTWARE.
+
+------------------------------------------------------------------------------
+compat/inet_pton.c
+
+  Copyright (C) 1996-2001  Internet Software Consortium.
+
+  Permission to use, copy, modify, and distribute this software for any
+  purpose with or without fee is hereby granted, provided that the above
+  copyright notice and this permission notice appear in all copies.
+
+  THE SOFTWARE IS PROVIDED "AS IS" AND INTERNET SOFTWARE CONSORTIUM
+  DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL
+  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL
+  INTERNET SOFTWARE CONSORTIUM BE LIABLE FOR ANY SPECIAL, DIRECT,
+  INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING
+  FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+  NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION
+  WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+------------------------------------------------------------------------------
+compat/obstack.c
+
+  obstack.c - subroutines used implicitly by object stack macros
+  Copyright (C) 1988, 1989, 1990, 1991, 1992, 1993, 1994, 1996, 1997, 1998,
+  1999, 2000, 2001, 2002, 2003, 2004, 2005 Free Software Foundation, Inc.
+  This file is part of the GNU C Library.
+
+  The GNU C Library is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License as published by the Free Software Foundation; either
+  version 2.1 of the License, or (at your option) any later version.
+
+  The GNU C Library is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  Lesser General Public License for more details.
+
+  You should have received a copy of the GNU Lesser General Public
+  License along with the GNU C Library; if not, see
+  <http://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+compat/obstack.h
+
+  obstack.h - object stack macros
+  Copyright (C) 1988-1994,1996-1999,2003,2004,2005,2009
+  Free Software Foundation, Inc.
+  This file is part of the GNU C Library.
+
+  The GNU C Library is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License as published by the Free Software Foundation; either
+  version 2.1 of the License, or (at your option) any later version.
+
+  The GNU C Library is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  Lesser General Public License for more details.
+
+  You should have received a copy of the GNU Lesser General Public
+  License along with the GNU C Library; if not, see
+  <http://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+compat/poll/poll.c
+
+  Emulation for poll(2)
+  Contributed by Paolo Bonzini.
+
+  Copyright 2001-2003, 2006-2011 Free Software Foundation, Inc.
+
+  This file is part of gnulib.
+
+  This program is free software; you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation; either version 2, or (at your option)
+  any later version.
+
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License along
+  with this program; if not, see <http://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+compat/poll/poll.h
+
+  Header for poll(2) emulation
+  Contributed by Paolo Bonzini.
+
+  Copyright 2001, 2002, 2003, 2007, 2009, 2010 Free Software Foundation, Inc.
+
+  This file is part of gnulib.
+
+  This program is free software; you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation; either version 2, or (at your option)
+  any later version.
+
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License along
+  with this program; if not, see <http://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+compat/regex/regcomp.c
+
+  Extended regular expression matching and search library.
+  Copyright (C) 2002-2007,2009,2010 Free Software Foundation, Inc.
+  This file is part of the GNU C Library.
+  Contributed by Isamu Hasegawa <isamu@yamato.ibm.com>.
+
+  The GNU C Library is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License as published by the Free Software Foundation; either
+  version 2.1 of the License, or (at your option) any later version.
+
+  The GNU C Library is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  Lesser General Public License for more details.
+
+  You should have received a copy of the GNU Lesser General Public
+  License along with the GNU C Library; if not, see
+  <http://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+compat/regex/regex.c
+
+  Extended regular expression matching and search library.
+  Copyright (C) 2002, 2003, 2005 Free Software Foundation, Inc.
+  This file is part of the GNU C Library.
+  Contributed by Isamu Hasegawa <isamu@yamato.ibm.com>.
+
+  The GNU C Library is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License as published by the Free Software Foundation; either
+  version 2.1 of the License, or (at your option) any later version.
+
+  The GNU C Library is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  Lesser General Public License for more details.
+
+  You should have received a copy of the GNU Lesser General Public
+  License along with the GNU C Library; if not, see
+  <http://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+compat/regex/regex.h
+
+  Definitions for data structures and routines for the regular
+  expression library.
+  Copyright (C) 1985,1989-93,1995-98,2000,2001,2002,2003,2005,2006,2008
+  Free Software Foundation, Inc.
+  This file is part of the GNU C Library.
+
+  The GNU C Library is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License as published by the Free Software Foundation; either
+  version 2.1 of the License, or (at your option) any later version.
+
+  The GNU C Library is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  Lesser General Public License for more details.
+
+  You should have received a copy of the GNU Lesser General Public
+  License along with the GNU C Library; if not, see
+  <http://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+compat/regex/regex_internal.c
+
+  Extended regular expression matching and search library.
+  Copyright (C) 2002-2006, 2010 Free Software Foundation, Inc.
+  This file is part of the GNU C Library.
+  Contributed by Isamu Hasegawa <isamu@yamato.ibm.com>.
+
+  The GNU C Library is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License as published by the Free Software Foundation; either
+  version 2.1 of the License, or (at your option) any later version.
+
+  The GNU C Library is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  Lesser General Public License for more details.
+
+  You should have received a copy of the GNU Lesser General Public
+  License along with the GNU C Library; if not, see
+  <http://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+compat/regex/regex_internal.h
+
+  Extended regular expression matching and search library.
+  Copyright (C) 2002-2005, 2007, 2008, 2010 Free Software Foundation, Inc.
+  This file is part of the GNU C Library.
+  Contributed by Isamu Hasegawa <isamu@yamato.ibm.com>.
+
+  The GNU C Library is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License as published by the Free Software Foundation; either
+  version 2.1 of the License, or (at your option) any later version.
+
+  The GNU C Library is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  Lesser General Public License for more details.
+
+  You should have received a copy of the GNU Lesser General Public
+  License along with the GNU C Library; if not, see
+  <http://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+compat/regex/regexec.c
+
+  Extended regular expression matching and search library.
+  Copyright (C) 2002-2005, 2007, 2009, 2010 Free Software Foundation, Inc.
+  This file is part of the GNU C Library.
+  Contributed by Isamu Hasegawa <isamu@yamato.ibm.com>.
+
+  The GNU C Library is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License as published by the Free Software Foundation; either
+  version 2.1 of the License, or (at your option) any later version.
+
+  The GNU C Library is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  Lesser General Public License for more details.
+
+  You should have received a copy of the GNU Lesser General Public
+  License along with the GNU C Library; if not, see
+  <http://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+compat/winansi.c
+
+  Copyright 2008 Peter Harris <git@peter.is-a-geek.org>
+
+------------------------------------------------------------------------------
+config.c -> gitcore::config
+
+  GIT - The information manager from hell
+
+  Copyright (C) Linus Torvalds, 2005
+  Copyright (C) Johannes Schindelin, 2005
+
+------------------------------------------------------------------------------
+convert.h -> gitcore::convert
+odb/streaming.c -> gitcore::odb::streaming
+odb/streaming.h -> gitcore::odb::streaming
+
+  Copyright (c) 2011, Google Inc.
+
+------------------------------------------------------------------------------
+csum-file.c -> gitcore::csum_file
+
+  csum-file.c
+
+  Copyright (C) 2005 Linus Torvalds
+
+  Simple file write infrastructure for writing SHA1-summed
+  files. Useful when you write a file that you want to be
+  able to verify hasn't been messed with afterwards.
+
+------------------------------------------------------------------------------
+diff-delta.c -> gitcore::diff_delta
+
+  diff-delta.c: generate a delta between two buffers
+
+  This code was greatly inspired by parts of LibXDiff from Davide Libenzi
+  http://www.xmailserver.org/xdiff-lib.html
+
+  Rewritten for GIT by Nicolas Pitre <nico@fluxnic.net>, (C) 2005-2007
+
+  This code is free software; you can redistribute it and/or modify
+  it under the terms of the GNU General Public License version 2 as
+  published by the Free Software Foundation.
+
+------------------------------------------------------------------------------
+diff-lib.c -> gitcore::diff_lib
+diff.c -> gitcore::diff
+diff.h -> gitcore::diff
+diffcore-break.c -> gitcore::diffcore_break
+diffcore-order.c -> gitcore::diffcore_order
+diffcore-rename.c -> gitcore::diffcore_rename
+diffcore.h
+
+  Copyright (C) 2005 Junio C Hamano
+
+------------------------------------------------------------------------------
+diff-no-index.c -> gitcore::diff_no_index
+
+  "diff --no-index" support
+  Copyright (c) 2007 by Johannes Schindelin
+  Copyright (c) 2008 by Junio C Hamano
+
+------------------------------------------------------------------------------
+diffcore-pickaxe.c -> gitcore::diffcore_pickaxe
+
+  Copyright (C) 2005 Junio C Hamano
+  Copyright (C) 2010 Google Inc.
+
+------------------------------------------------------------------------------
+diffcore-rotate.c -> gitcore::diffcore_rotate
+
+  Copyright (C) 2021, Google LLC.
+  Based on diffcore-order.c, which is Copyright (C) 2005, Junio C Hamano
+
+------------------------------------------------------------------------------
+dir.c -> gitcore::dir
+
+  This handles recursive filename detection with exclude
+  files, index knowledge etc..
+
+  Copyright (C) Linus Torvalds, 2005-2006
+  	 Junio Hamano, 2005-2006
+
+------------------------------------------------------------------------------
+ewah/bitmap.c -> gitcore::ewah::bitmap
+ewah/ewah_bitmap.c -> gitcore::ewah::ewah_bitmap
+ewah/ewah_io.c -> gitcore::ewah::ewah_io
+ewah/ewah_rlw.c -> gitcore::ewah::ewah_rlw
+ewah/ewok.h
+ewah/ewok_rlw.h
+
+  Copyright 2013, GitHub, Inc
+  Copyright 2009-2013, Daniel Lemire, Cliff Moon,
+  David McIntosh, Robert Becho, Google Inc. and Veronika Zenz
+
+  This program is free software; you can redistribute it and/or
+  modify it under the terms of the GNU General Public License
+  as published by the Free Software Foundation; either version 2
+  of the License, or (at your option) any later version.
+
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with this program; if not, see <http://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+gettext.c -> gitcore::gettext, gitmacros
+
+  Copyright (c) 2010 Ævar Arnfjörð Bjarmason
+
+------------------------------------------------------------------------------
+gettext.h -> gitcore::gettext, gitmacros
+
+  Copyright (c) 2010-2011 Ævar Arnfjörð Bjarmason
+
+  This is a skeleton no-op implementation of gettext for Git.
+  You can replace it with something that uses libintl.h and wraps
+  gettext() to try out the translations.
+
+------------------------------------------------------------------------------
+git-archimport.perl
+
+  This tool is copyright (c) 2005, Martin Langhoff.
+  It is released under the Gnu Public License, version 2.
+
+  The basic idea is to walk the output of tla abrowse,
+  fetch the changesets and apply them.
+
+------------------------------------------------------------------------------
+git-cvsimport.perl
+
+  This tool is copyright (c) 2005, Matthias Urlichs.
+  It is released under the Gnu Public License, version 2.
+
+  The basic idea is to aggregate CVS check-ins into related changes.
+  Fortunately, "cvsps" does that for us; all we have to do is to parse
+  its output.
+
+  Checking out the files is done by a single long-running CVS connection
+  / server process.
+
+  The head revision is on branch "origin" by default.
+  You can change that with the '-o' option.
+
+------------------------------------------------------------------------------
+git-cvsserver.perl
+
+  This application is a CVS emulation layer for git.
+  It is intended for clients to connect over SSH.
+  See the documentation for more details.
+
+  Copyright The Open University UK - 2006.
+
+  Authors: Martyn Smith    <martyn@catalyst.net.nz>
+           Martin Langhoff <martin@laptop.org>
+
+
+  Released under the GNU Public License, version 2.
+
+------------------------------------------------------------------------------
+git-cvsserver.perl
+git-cvsserver.perl
+
+  Copyright The Open University UK - 2006.
+
+  Authors: Martyn Smith    <martyn@catalyst.net.nz>
+           Martin Langhoff <martin@laptop.org>
+
+------------------------------------------------------------------------------
+git-difftool--helper.sh
+
+  git-difftool--helper is a GIT_EXTERNAL_DIFF-compatible diff tool launcher.
+  This script is typically launched by using the 'git difftool'
+  convenience command.
+
+  Copyright (c) 2009, 2010 David Aguilar
+
+------------------------------------------------------------------------------
+git-filter-branch.sh
+
+  Rewrite revision history
+  Copyright (c) Petr Baudis, 2006
+  Minimal changes to "port" it to core-git (c) Johannes Schindelin, 2007
+
+  Lets you rewrite the revision history of the current branch, creating
+  a new branch. You can specify a number of filters to modify the commits,
+  files and trees.
+
+------------------------------------------------------------------------------
+git-instaweb.sh
+
+  Copyright (c) 2006 Eric Wong
+
+------------------------------------------------------------------------------
+git-merge-octopus.sh
+
+  Copyright (c) 2005 Junio C Hamano
+
+  Resolve two or more trees.
+
+------------------------------------------------------------------------------
+git-merge-one-file.sh
+
+  Copyright (c) Linus Torvalds, 2005
+
+  This is the git per-file merge script, called with
+
+    $1 - original file SHA1 (or empty)
+    $2 - file in branch1 SHA1 (or empty)
+    $3 - file in branch2 SHA1 (or empty)
+    $4 - pathname in repository
+    $5 - original file mode (or empty)
+    $6 - file in branch1 mode (or empty)
+    $7 - file in branch2 mode (or empty)
+
+  Handle some trivial cases.. The _really_ trivial cases have
+  been handled already by git read-tree, but that one doesn't
+  do any merges that might change the tree layout.
+
+------------------------------------------------------------------------------
+git-merge-resolve.sh
+
+  Copyright (c) 2005 Linus Torvalds
+  Copyright (c) 2005 Junio C Hamano
+
+  Resolve two trees, using enhanced multi-base read-tree.
+
+------------------------------------------------------------------------------
+git-mergetool.sh
+
+  This program resolves merge conflicts in git
+
+  Copyright (c) 2006 Theodore Y. Ts'o
+  Copyright (c) 2009-2016 David Aguilar
+
+  This file is licensed under the GPL v2, or a later version
+  at the discretion of Junio C Hamano.
+
+------------------------------------------------------------------------------
+git-p4.py
+
+  git-p4.py -- A tool for bidirectional operation between a Perforce depot and git.
+
+  Author: Simon Hausmann <simon@lst.de>
+  Copyright: 2007 Simon Hausmann <simon@lst.de>
+             2007 Trolltech ASA
+  License: MIT <http://www.opensource.org/licenses/mit-license.php>
+
+  pylint: disable=bad-whitespace
+  pylint: disable=broad-except
+  pylint: disable=consider-iterating-dictionary
+  pylint: disable=disable
+  pylint: disable=fixme
+  pylint: disable=invalid-name
+  pylint: disable=line-too-long
+  pylint: disable=missing-docstring
+  pylint: disable=no-self-use
+  pylint: disable=superfluous-parens
+  pylint: disable=too-few-public-methods
+  pylint: disable=too-many-arguments
+  pylint: disable=too-many-branches
+  pylint: disable=too-many-instance-attributes
+  pylint: disable=too-many-lines
+  pylint: disable=too-many-locals
+  pylint: disable=too-many-nested-blocks
+  pylint: disable=too-many-statements
+  pylint: disable=ungrouped-imports
+  pylint: disable=unused-import
+  pylint: disable=wrong-import-order
+  pylint: disable=wrong-import-position
+
+------------------------------------------------------------------------------
+git-request-pull.sh
+
+  Copyright 2005, Ryan Anderson <ryan@michonline.com>
+
+  This file is licensed under the GPL v2, or a later version
+  at the discretion of Linus Torvalds.
+
+------------------------------------------------------------------------------
+git-send-email.perl
+
+  Copyright 2002,2005 Greg Kroah-Hartman <greg@kroah.com>
+  Copyright 2005 Ryan Anderson <ryan@michonline.com>
+
+  GPL v2 (See COPYING)
+
+  Ported to support git "mbox" format files by Ryan Anderson <ryan@michonline.com>
+
+  Sends a collection of emails to the given email addresses, disturbingly fast.
+
+  Supports two formats:
+  1. mbox format files (ignoring most headers and MIME formatting - this is designed for sending patches)
+  2. The original format support by Greg's script:
+     first line of the message is who to CC,
+     and second line is the subject of the message.
+
+------------------------------------------------------------------------------
+git-sh-i18n.sh
+
+  This shell library is Git's interface to gettext.sh. See po/README
+  for usage instructions.
+
+  Copyright (c) 2010 Ævar Arnfjörð Bjarmason
+
+------------------------------------------------------------------------------
+git-submodule.sh -> gitcore::builtin::submodule
+
+  git-submodule.sh: add, init, update or list git submodules
+
+  Copyright (c) 2007 Lars Hjemli
+
+------------------------------------------------------------------------------
+git-svn.perl
+
+  Copyright (C) 2006, Eric Wong <normalperson@yhbt.net>
+  License: GPL v2 or later
+
+------------------------------------------------------------------------------
+git-web--browse.sh
+
+  This program launch a web browser on the html page
+  describing a git command.
+
+  Copyright (c) 2007 Christian Couder
+  Copyright (c) 2006 Theodore Y. Ts'o
+
+  This file is heavily stolen from git-mergetool.sh, by
+  Theodore Y. Ts'o (thanks) that is:
+
+  Copyright (c) 2006 Theodore Y. Ts'o
+
+  This file is licensed under the GPL v2, or a later version
+  at the discretion of Junio C Hamano or any other official
+  git maintainer.
+
+------------------------------------------------------------------------------
+gitweb/gitweb.perl
+
+  gitweb - simple web interface to track changes in git repositories
+
+  (C) 2005-2006, Kay Sievers <kay.sievers@vrfy.org>
+  (C) 2005, Christian Gierke
+
+  This program is licensed under the GPLv2
+
+------------------------------------------------------------------------------
+ident.c -> gitcore::ident
+
+  ident.c
+
+  create git identifier lines of the form "name <email> date"
+
+  Copyright (C) 2005 Linus Torvalds
+
+------------------------------------------------------------------------------
+imap-send.c -> githttp::imap_send
+
+  git-imap-send - drops patches into an imap Drafts folder
+                  derived from isync/mbsync - mailbox synchronizer
+
+  Copyright (C) 2000-2002 Michael R. Elkins <me@mutt.org>
+  Copyright (C) 2002-2004 Oswald Buddenhagen <ossi@users.sf.net>
+  Copyright (C) 2004 Theodore Y. Ts'o <tytso@mit.edu>
+  Copyright (C) 2006 Mike McCormack
+
+   This program is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License as published by
+   the Free Software Foundation; either version 2 of the License, or
+   (at your option) any later version.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, see <https://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+khash.h -> gitcore::khash
+
+  The MIT License
+
+  Copyright (c) 2008, 2009, 2011 by Attractive Chaos <attractor@live.co.uk>
+
+  Permission is hereby granted, free of charge, to any person obtaining
+  a copy of this software and associated documentation files (the
+  "Software"), to deal in the Software without restriction, including
+  without limitation the rights to use, copy, modify, merge, publish,
+  distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to
+  the following conditions:
+
+  The above copyright notice and this permission notice shall be
+  included in all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+  BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+  ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+  CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+------------------------------------------------------------------------------
+kwset.c -> gitcore::kwset
+
+  kwset.c - search for any of a set of keywords.
+  Copyright 1989, 1998, 2000, 2005 Free Software Foundation, Inc.
+
+  This program is free software; you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation; either version 2, or (at your option)
+  any later version.
+
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with this program; if not, see <https://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+kwset.h -> gitcore::kwset
+
+  kwset.h - header declaring the keyword set library.
+  Copyright (C) 1989, 1998, 2005 Free Software Foundation, Inc.
+
+  This program is free software; you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation; either version 2, or (at your option)
+  any later version.
+
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with this program; if not, see <https://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+list.h
+
+  Copyright (C) 2002 Free Software Foundation, Inc.
+  (originally part of the GNU C Library and Userspace RCU)
+  Contributed by Ulrich Drepper <drepper@redhat.com>, 2002.
+
+  Copyright (C) 2009 Pierre-Marc Fournier
+  Conversion to RCU list.
+  Copyright (C) 2010 Mathieu Desnoyers <mathieu.desnoyers@efficios.com>
+
+  This library is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License as published by the Free Software Foundation; either
+  version 2.1 of the License, or (at your option) any later version.
+
+  This library is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  Lesser General Public License for more details.
+
+  You should have received a copy of the GNU Lesser General Public
+  License along with this library; if not, see
+  <https://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+lockfile.c -> gitcore::lockfile
+
+  Copyright (c) 2005, Junio C Hamano
+
+------------------------------------------------------------------------------
+merge-ll.c -> gitcore::merge_ll
+
+  Low level 3-way in-core file merge.
+
+  Copyright (c) 2007 Junio C Hamano
+
+------------------------------------------------------------------------------
+name-hash.c -> gitcore::name_hash
+
+  name-hash.c
+
+  Hashing names in the index state
+
+  Copyright (C) 2008 Linus Torvalds
+
+------------------------------------------------------------------------------
+object-file.c -> gitcore::object_file
+
+  GIT - The information manager from hell
+
+  Copyright (C) Linus Torvalds, 2005
+
+  This handles basic git object files - packing, unpacking,
+  creation etc.
+
+------------------------------------------------------------------------------
+patch-delta.c -> gitcore::patch_delta
+
+  patch-delta.c:
+  recreate a buffer from a source and the delta produced by diff-delta.c
+
+  (C) 2005 Nicolas Pitre <nico@fluxnic.net>
+
+  This code is free software; you can redistribute it and/or modify
+  it under the terms of the GNU General Public License version 2 as
+  published by the Free Software Foundation.
+
+------------------------------------------------------------------------------
+preload-index.c -> gitcore::preload_index
+
+  Copyright (C) 2008 Linus Torvalds
+
+------------------------------------------------------------------------------
+progress.c -> gitcore::progress
+
+  Simple text-based progress display module for GIT
+
+  Copyright (c) 2007 by Nicolas Pitre <nico@fluxnic.net>
+
+  This code is free software; you can redistribute it and/or modify
+  it under the terms of the GNU General Public License version 2 as
+  published by the Free Software Foundation.
+
+------------------------------------------------------------------------------
+reftable/basics.c -> gitcore::reftable::basics
+reftable/basics.h -> gitcore::reftable::basics
+reftable/block.c -> gitcore::reftable::block
+reftable/block.h -> gitcore::reftable::block
+reftable/blocksource.c -> gitcore::reftable::blocksource
+reftable/blocksource.h -> gitcore::reftable::blocksource
+reftable/constants.h
+reftable/error.c -> gitcore::reftable::error
+reftable/iter.c -> gitcore::reftable::iter
+reftable/iter.h -> gitcore::reftable::iter
+reftable/merged.c -> gitcore::reftable::merged
+reftable/merged.h -> gitcore::reftable::merged
+reftable/pq.c -> gitcore::reftable::pq
+reftable/pq.h -> gitcore::reftable::pq
+reftable/record.c -> gitcore::reftable::record
+reftable/record.h -> gitcore::reftable::record
+reftable/reftable-basics.h
+reftable/reftable-block.h
+reftable/reftable-blocksource.h
+reftable/reftable-constants.h
+reftable/reftable-error.h
+reftable/reftable-iterator.h
+reftable/reftable-merged.h
+reftable/reftable-record.h
+reftable/reftable-stack.h
+reftable/reftable-table.h
+reftable/reftable-writer.h
+reftable/stack.c -> gitcore::reftable::stack
+reftable/stack.h -> gitcore::reftable::stack
+reftable/system.h -> gitcore::reftable::system
+reftable/table.c -> gitcore::reftable::table
+reftable/table.h -> gitcore::reftable::table
+reftable/tree.c -> gitcore::reftable::tree
+reftable/tree.h -> gitcore::reftable::tree
+reftable/writer.c -> gitcore::reftable::writer
+reftable/writer.h -> gitcore::reftable::writer
+
+  Copyright 2020 Google LLC
+
+  Use of this source code is governed by a BSD-style
+  license that can be found in the LICENSE file or at
+  https://developers.google.com/open-source/licenses/bsd
+
+------------------------------------------------------------------------------
+sh-i18n--envsubst.c -> gitcore::sh_i18n_envsubst
+
+  sh-i18n--envsubst.c - a stripped-down version of gettext's envsubst(1)
+
+  Copyright (C) 2010 Ævar Arnfjörð Bjarmason
+
+  This is a modified version of
+  67d0871a8c:gettext-runtime/src/envsubst.c from the gettext.git
+  repository. It has been stripped down to only implement the
+  envsubst(1) features that we need in the git-sh-i18n fallbacks.
+
+  The "Close standard error" part in main() is from
+  8dac033df0:gnulib-local/lib/closeout.c. The copyright notices for
+  both files are reproduced immediately below.
+
+------------------------------------------------------------------------------
+sh-i18n--envsubst.c -> gitcore::sh_i18n_envsubst
+
+  Substitution of environment variables in shell format strings.
+  Copyright (C) 2003-2007 Free Software Foundation, Inc.
+  Written by Bruno Haible <bruno@clisp.org>, 2003.
+
+  This program is free software; you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation; either version 2, or (at your option)
+  any later version.
+
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with this program; if not, see <https://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+sh-i18n--envsubst.c -> gitcore::sh_i18n_envsubst
+
+  closeout.c - close standard output and standard error
+  Copyright (C) 1998-2007 Free Software Foundation, Inc.
+
+  This program is free software; you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation; either version 2, or (at your option)
+  any later version.
+
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with this program; if not, see <https://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+sha1dc/sha1.c -> crate sha1-checked
+
+  Copyright 2017 Marc Stevens <marc@marc-stevens.nl>, Dan Shumow (danshu@microsoft.com)
+  Distributed under the MIT Software License.
+  See accompanying file LICENSE.txt or copy at
+  https://opensource.org/licenses/MIT
+
+------------------------------------------------------------------------------
+sha1dc/sha1.h -> crate sha1-checked
+sha1dc/ubc_check.c -> crate sha1-checked
+sha1dc/ubc_check.h -> crate sha1-checked
+
+  Copyright 2017 Marc Stevens <marc@marc-stevens.nl>, Dan Shumow <danshu@microsoft.com>
+  Distributed under the MIT Software License.
+  See accompanying file LICENSE.txt or copy at
+  https://opensource.org/licenses/MIT
+
+------------------------------------------------------------------------------
+trace.c -> gitcore::trace
+
+  GIT - The information manager from hell
+
+  Copyright (C) 2000-2002 Michael R. Elkins <me@mutt.org>
+  Copyright (C) 2002-2004 Oswald Buddenhagen <ossi@users.sf.net>
+  Copyright (C) 2004 Theodore Y. Ts'o <tytso@mit.edu>
+  Copyright (C) 2006 Mike McCormack
+  Copyright (C) 2006 Christian Couder
+
+   This program is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License as published by
+   the Free Software Foundation; either version 2 of the License, or
+   (at your option) any later version.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, see <https://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+trailer.c -> gitcore::trailer
+
+  Copyright (c) 2013, 2014 Christian Couder <chriscool@tuxfamily.org>
+
+------------------------------------------------------------------------------
+wildmatch.c -> gitcore::wildmatch
+
+  *  Do shell-style pattern matching for ?, \, [], and * characters.
+  *  It is 8bit clean.
+  *
+  *  Written by Rich $alz, mirror!rs, Wed Nov 26 19:03:17 EST 1986.
+  *  Rich $alz is now <rsalz@bbn.com>.
+  *
+  *  Modified by Wayne Davison to special-case '/' matching, to make '**'
+  *  work differently than '*', and to fix the character-class code.
+
+------------------------------------------------------------------------------
+ws.c -> gitcore::ws
+
+  Whitespace rules
+
+  Copyright (c) 2007 Junio C Hamano
+
+------------------------------------------------------------------------------
+xdiff/xdiff.h -> gitcore::xdiff
+xdiff/xdiffi.h -> gitcore::xdiff::xdiffi
+xdiff/xemit.h -> gitcore::xdiff::xemit
+xdiff/xinclude.h
+xdiff/xmacros.h
+xdiff/xprepare.c -> gitcore::xdiff::xprepare
+xdiff/xprepare.h -> gitcore::xdiff::xprepare
+xdiff/xtypes.h
+xdiff/xutils.h -> gitcore::xdiff::xutils
+
+   LibXDiff by Davide Libenzi ( File Differential Library )
+   Copyright (C) 2003  Davide Libenzi
+
+   This library is free software; you can redistribute it and/or
+   modify it under the terms of the GNU Lesser General Public
+   License as published by the Free Software Foundation; either
+   version 2.1 of the License, or (at your option) any later version.
+
+   This library is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   Lesser General Public License for more details.
+
+   You should have received a copy of the GNU Lesser General Public
+   License along with this library; if not, see
+   <http://www.gnu.org/licenses/>.
+
+   Davide Libenzi <davidel@xmailserver.org>
+
+------------------------------------------------------------------------------
+xdiff/xdiffi.c -> gitcore::xdiff::xdiffi
+xdiff/xemit.c -> gitcore::xdiff::xemit
+xdiff/xutils.c -> gitcore::xdiff::xutils
+
+   LibXDiff by Davide Libenzi ( File Differential Library )
+   Copyright (C) 2003	Davide Libenzi
+
+   This library is free software; you can redistribute it and/or
+   modify it under the terms of the GNU Lesser General Public
+   License as published by the Free Software Foundation; either
+   version 2.1 of the License, or (at your option) any later version.
+
+   This library is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   Lesser General Public License for more details.
+
+   You should have received a copy of the GNU Lesser General Public
+   License along with this library; if not, see
+   <http://www.gnu.org/licenses/>.
+
+   Davide Libenzi <davidel@xmailserver.org>
+
+------------------------------------------------------------------------------
+xdiff/xhistogram.c -> gitcore::xdiff::xhistogram
+
+  Copyright (C) 2010, Google Inc.
+  and other copyright owners as documented in JGit's IP log.
+
+  This program and the accompanying materials are made available
+  under the terms of the Eclipse Distribution License v1.0 which
+  accompanies this distribution, is reproduced below, and is
+  available at http://www.eclipse.org/org/documents/edl-v10.php
+
+  All rights reserved.
+
+  Redistribution and use in source and binary forms, with or
+  without modification, are permitted provided that the following
+  conditions are met:
+
+  - Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+
+  - Redistributions in binary form must reproduce the above
+    copyright notice, this list of conditions and the following
+    disclaimer in the documentation and/or other materials provided
+    with the distribution.
+
+  - Neither the name of the Eclipse Foundation, Inc. nor the
+    names of its contributors may be used to endorse or promote
+    products derived from this software without specific prior
+    written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+  CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+  INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+  OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+  ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+  CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+  SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+  NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+  LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+  CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+  STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+  ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+  ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------------
+xdiff/xmerge.c -> gitcore::xdiff::xmerge
+
+   LibXDiff by Davide Libenzi ( File Differential Library )
+   Copyright (C) 2003-2006 Davide Libenzi, Johannes E. Schindelin
+
+   This library is free software; you can redistribute it and/or
+   modify it under the terms of the GNU Lesser General Public
+   License as published by the Free Software Foundation; either
+   version 2.1 of the License, or (at your option) any later version.
+
+   This library is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   Lesser General Public License for more details.
+
+   You should have received a copy of the GNU Lesser General Public
+   License along with this library; if not, see
+   <http://www.gnu.org/licenses/>.
+
+   Davide Libenzi <davidel@xmailserver.org>
+
+------------------------------------------------------------------------------
+xdiff/xpatience.c -> gitcore::xdiff::xpatience
+
+   LibXDiff by Davide Libenzi ( File Differential Library )
+   Copyright (C) 2003-2016 Davide Libenzi, Johannes E. Schindelin
+
+   This library is free software; you can redistribute it and/or
+   modify it under the terms of the GNU Lesser General Public
+   License as published by the Free Software Foundation; either
+   version 2.1 of the License, or (at your option) any later version.
+
+   This library is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   Lesser General Public License for more details.
+
+   You should have received a copy of the GNU Lesser General Public
+   License along with this library; if not, see
+   <http://www.gnu.org/licenses/>.
+
+   Davide Libenzi <davidel@xmailserver.org>

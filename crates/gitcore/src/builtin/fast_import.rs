@@ -46,7 +46,7 @@ use crate::stdio::{Stream, exit, stdin, stdout};
 use crate::strbuf;
 use crate::string_list::StringList;
 use crate::tree::base_name_compare;
-use crate::usage::{b, die_message_builtin, errno, set_die_routine, set_errno};
+use crate::usage::{b, die_message_builtin, errno, set_c_format, set_die_routine, set_errno};
 use crate::wrapper::{close, fopen_read, fopen_write, unlink_or_warn, write_in_full, xfopen_write};
 use crate::write_or_die::write_or_die;
 use std::cell::{Cell, OnceCell, RefCell, RefMut};
@@ -528,19 +528,23 @@ fn validate_raw_date(src: &[u8], result: &mut Vec<u8>, strict: bool) -> bool {
 }
 
 fn warn_invalid_signature(check: &SignatureCheck, msg: &[u8], mode: SignMode) {
-    let signer = check.signer.as_deref().unwrap_or(b"unknown");
+    let unknown = tr!("unknown");
+    let signer = check.signer.as_deref().unwrap_or(&unknown.0);
     let (subject, subject_len) = find_commit_subject(msg);
-    let action = match mode {
-        SignMode::StripIfInvalid => "stripping",
-        SignMode::SignIfInvalid => "replacing",
+    let (subject, signer) = (b(&subject[..subject_len.min(100)]), b(signer));
+    match mode {
+        SignMode::StripIfInvalid => match subject_len {
+            101.. => warning!("stripping invalid signature for commit '{subject}...'\n  allegedly by {signer}"),
+            1.. => warning!("stripping invalid signature for commit '{subject}'\n  allegedly by {signer}"),
+            0 => warning!("stripping invalid signature for commit\n  allegedly by {signer}"),
+        },
+        SignMode::SignIfInvalid => match subject_len {
+            101.. => warning!("replacing invalid signature for commit '{subject}...'\n  allegedly by {signer}"),
+            1.. => warning!("replacing invalid signature for commit '{subject}'\n  allegedly by {signer}"),
+            0 => warning!("replacing invalid signature for commit\n  allegedly by {signer}"),
+        },
         _ => BUG!("unsupported signing mode"),
-    };
-    let subject = match subject_len {
-        101.. => xstrfmt!(" '{}...'", b(&subject[..100])),
-        1.. => xstrfmt!(" '{}'", b(&subject[..subject_len])),
-        0 => Vec::new(),
-    };
-    warning!("{} invalid signature for commit{}\n  allegedly by {}", action, b(&subject), b(signer));
+    }
 }
 
 fn add_gpgsig_to_commit(commit_data: &mut Vec<u8>, header: &str, sig: Option<&SignatureData>) {
@@ -610,7 +614,7 @@ impl FastImport {
             error_errno!("can't write crash report {}", b(&loc));
             return;
         };
-        eprintf!("fast-import: dumping crash report to {}\n", b(&loc));
+        eprintf!(_("fast-import: dumping crash report to {}\n"), b(&loc));
 
         let date = show_date(time_now() as u64, 0, &DateModeType::Iso8601.into());
         rpt.printf(format_args!("fast-import crash report:\n"));
@@ -1110,6 +1114,7 @@ impl FastImport {
                 let cnt = len.min(BUF_SZ as u64) as usize;
                 let n = stdin().read(&mut in_buf[..cnt]);
                 if n == 0 && stdin().eof() {
+                    set_c_format("EOF in data (%ju bytes remaining)");
                     die!("EOF in data ({} bytes remaining)", len);
                 }
                 c.update(&in_buf[..n]);
@@ -1632,6 +1637,7 @@ impl FastImport {
                 let s = stdin().read(&mut sb[n..]);
                 sb.truncate(n + s);
                 if s == 0 && stdin().eof() {
+                    set_c_format("EOF in data (%lu bytes remaining)");
                     die!("EOF in data ({} bytes remaining)", length - n);
                 }
             }
@@ -1914,7 +1920,7 @@ impl FastImport {
         } else if let Some(oid) = dataref {
             let expected = if is_dir { ObjectType::Tree } else { ObjectType::Blob };
             let Some(ty) = oe.map(|oe| oe.ty).or_else(|| self.r.objects().object_type(&oid)) else {
-                die!("{} not found: {}", expected.name(), b(&self.text()));
+                die!("{} not found: {}", if is_dir { tr!("tree") } else { tr!("blob") }, b(&self.text()));
             };
             if ty != expected {
                 die!("not a {} (actually a {}): {}", expected.name(), ty.name(), b(&self.text()));
@@ -2598,10 +2604,10 @@ impl FastImport {
             // cache it!
             self.object(self.insert_existing_object(oid, ty))
         });
-        let (header, what) = match oe.ty {
+        let header = match oe.ty {
             ObjectType::Tree => return Some(oe), // easy case.
-            ObjectType::Commit => ("tree ", "commit"),
-            ObjectType::Tag => ("object ", "tag"),
+            ObjectType::Commit => "tree ",
+            ObjectType::Tag => "object ",
             _ => die!("not a tree-ish: {}", b(&self.text())),
         };
 
@@ -2616,7 +2622,8 @@ impl FastImport {
         // Peel one layer.
         match buf.get(header.len()..).and_then(|hex| get_oid_hex(hex, self.r.hash_algo())) {
             Some(peeled) => *oid = peeled,
-            None => die!("invalid SHA1 in {}: {}", what, b(&self.text())),
+            None if oe.ty == ObjectType::Tag => die!("invalid SHA1 in tag: {}", b(&self.text())),
+            None => die!("invalid SHA1 in commit: {}", b(&self.text())),
         }
         self.find_object(oid).map(|oe| self.object(oe))
     }
@@ -2977,7 +2984,8 @@ impl FastImport {
             let version = version as u32;
             self.pack_idx_opts.borrow_mut().version = version;
             if version > 2 {
-                git_die_config(self.r, b"pack.indexversion", Some(format_args!("bad pack.indexVersion={}", version)));
+                error!(raw "bad pack.indexVersion={}", version);
+                git_die_config(self.r, b"pack.indexversion");
             }
         }
         if let Some(packsizelimit) = self.r.config_get_ulong("pack.packsizelimit") {

@@ -120,7 +120,7 @@ impl DeltaIslands {
         }
         todo.sort_by_key(|(depth, _)| *depth);
 
-        let mut progress = progress.then(|| start_progress(r, "Propagating island marks", todo.len() as u64));
+        let mut progress = progress.then(|| start_progress(r, tr!("Propagating island marks"), todo.len() as u64));
         for (i, (_, oid)) in todo.iter().enumerate() {
             let Some(root_marks) = self.marks.get(oid).cloned() else { continue };
             let Some(tree) = lookup_tree(r, oid).filter(|tree| tree.parse(r) >= 0) else {
@@ -198,8 +198,8 @@ impl DeltaIslands {
         };
         islands.deduplicate_islands(&remote_islands, core_island_name.as_deref(), r);
         if progress {
-            let s = if islands.counter == 1 { "" } else { "s" };
-            eprintf!("Marked {} island{s}, done.\n", islands.counter);
+            let nr = islands.counter;
+            eprintf!("{}", trn!(nr as u64, "Marked {} island, done.\n", "Marked {} islands, done.\n", nr));
         }
         islands
     }

@@ -1,0 +1,62 @@
+# Ordinary output with translations; the case "translations" has the errors.
+git init --bare -q ../new; git init --ref-format=nothing ../other
+git switch -c "a..b"
+git branch --set-upstream-to=nothing
+git merge nothing
+git cherry-pick --continue
+git stash pop
+git add
+echo x >.gitignore; echo x >x; git add x
+echo c >a; git rm a
+git mv nothing somewhere
+git -c core.abbrev=x log
+git --nothing
+git nothing
+git comit
+git bisect good
+git blame -L 5,6 a
+# Plural forms, and texts that others are inserted into.
+git checkout -q -b topic other; echo c >c; git add c; git commit -q -m three; git branch -q -u master; git status; git status -sb; git branch -vv
+git checkout --detach; echo c >c; git add c; git commit -q -m three; git checkout other
+git checkout --detach; for i in 1 2 3; do git commit -q --allow-empty -m $i; done; git checkout other
+echo c >c; git add c; echo d >a; echo d >d; git status; git commit -m three; git status --short; git status --porcelain
+git rm --cached a; echo x >>.git/info/exclude; echo x >x; git status --ignored
+git checkout -q other; echo c >a; git commit -q -a -m three; git merge -; git status; git commit; git merge --abort; git status
+git checkout -q other; echo c >a; git commit -q -a -m three; git rebase -; git status; git rebase --abort
+git checkout -q other; echo c >a; git commit -q -a -m three; git cherry-pick -; git status; git cherry-pick --abort
+git checkout -q other; echo c >a; git commit -q -a -m three; git revert HEAD^; git status; git revert --skip
+echo c >a; git stash; git stash list; git stash pop; git stash drop
+git bisect start; git bisect bad; git bisect good other; git bisect log; git bisect reset
+git clone . ../new; cd ../new; git commit --allow-empty -m x; git push; git fetch -v; git pull; git remote show origin
+git log --graph --format="%cr %ar" -1; git log --date=relative -1
+git blame -L 5,6 a; git diff --stat; git diff --stat HEAD^
+git fsck --unreachable; git gc; git count-objects -v
+git tag -a -m x one; git tag -a -m y two one; git tag -d one two; git branch -d other; git branch -D topic
+git worktree add ../new; git worktree list; git worktree remove ../new; git worktree prune -v
+EDITOR="cat" git commit --amend; EDITOR=cat git tag -a x; EDITOR=cat git notes add; EDITOR=cat git merge --no-ff --edit other
+EDITOR=cat git commit --amend --cleanup=whitespace; EDITOR=cat git commit --amend -v
+EDITOR=cat git rebase -i --root; EDITOR=cat git add -e; EDITOR=cat git branch --edit-description
+for i in 1 2 3; do echo $i >a; git commit -qam $i; done; GIT_SEQUENCE_EDITOR="sed -i.bak -e '2,\$s/pick/squash/'" EDITOR=cat git rebase -i --root
+printf 'y\nq\n?\n' >input; echo c >a; git add -p <input; git checkout -p <input; git reset -p <input
+printf '1\n2\n*\n\n4\n*\n\nh\nq\n' >input; echo c >a; git add -i <input
+printf '1\n2\n3\n4\n6\n' >input; echo d >d; echo e >e; git clean -i <input; git clean -n; git clean -f
+git help; git help -a | cat; git help -g; git help -c | head -3; git --help
+git; git -c; git -C; git --git-dir; git --namespace; git --work-tree; git --config-env; git --attr-source; git --shallow-file
+git repo structure; git repo info --all; git refs verify; git maintenance run
+# The usage of every command, and what every option does.
+for c in $(git --list-cmds=builtins | grep "^a"); do git $c -h; done
+for c in $(git --list-cmds=builtins | grep "^b"); do git $c -h; done
+for c in $(git --list-cmds=builtins | grep "^c[a-l]"); do git $c -h; done
+for c in $(git --list-cmds=builtins | grep "^c[m-z]"); do git $c -h; done
+for c in $(git --list-cmds=builtins | grep "^d"); do git $c -h; done
+for c in $(git --list-cmds=builtins | grep "^[e-f]"); do git $c -h; done
+for c in $(git --list-cmds=builtins | grep "^[g-k]"); do git $c -h; done
+for c in $(git --list-cmds=builtins | grep "^[l-m]"); do git $c -h; done
+for c in $(git --list-cmds=builtins | grep "^[n-o]"); do git $c -h; done
+for c in $(git --list-cmds=builtins | grep "^p"); do git $c -h; done
+for c in $(git --list-cmds=builtins | grep "^re"); do git $c -h; done
+for c in $(git --list-cmds=builtins | grep "^[r][^e]"); do git $c -h; done
+for c in $(git --list-cmds=builtins | grep "^s[a-t]"); do git $c -h; done
+for c in $(git --list-cmds=builtins | grep "^s[u-z]"); do git $c -h; done
+for c in $(git --list-cmds=builtins | grep "^[t-z]"); do git $c -h; done
+for m in 040000 100644; do printf 'commit x\ncommitter A <a@example.com> 1 +0000\ndata 0\nM %s 1234567890123456789012345678901234567890 d\n' $m | git fast-import 2>&1 | head -1; rm -f .git/fast_import_crash_* .git/objects/pack/tmp_pack_*; done

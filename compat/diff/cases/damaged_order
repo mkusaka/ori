@@ -1,0 +1,8 @@
+# The threads that hash the names of a large index, with core.ignoreCase, find entries out of order.
+git status --short 2>&1 | tail -1
+LC_ALL=C sed 's,b/\([0-9]*[37]\),a/\1,g' .git/index >x; mv x .git/index; git status --short 2>&1 | tail -1
+LC_ALL=C sed 's,b/\([0-9]*[37]\),a/\1,g' .git/index >x; mv x .git/index; git -c core.ignoreCase=false status --short 2>&1 | tail -1
+LC_ALL=C sed 's,d/e/\([0-9]*\)5,d/A/\15,g' .git/index >x; mv x .git/index; git status --short 2>&1 | tail -1
+LC_ALL=C sed 's,b/2500,b/250/,g' .git/index >x; mv x .git/index; git status --short 2>&1 | tail -1
+LC_ALL=C sed 's,c/1100,C/1100,g' .git/index >x; mv x .git/index; git status --short 2>&1 | tail -1
+LC_ALL=C sed 's,c/\([0-9]*\)9,z/\19,g' .git/index >x; mv x .git/index; git ls-files -o; git add C

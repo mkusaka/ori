@@ -592,7 +592,7 @@ pub(crate) fn config_string(repo: &'static Repository, key: &[u8]) -> Option<Vec
     let value = repo.config().get_last(key)?.value.clone();
     Some(value.unwrap_or_else(|| {
         config_error_nonbool(key);
-        git_die_config(repo, key, None)
+        git_die_config(repo, key)
     }))
 }
 

@@ -42,7 +42,7 @@ fn launch_specified_editor(editor: Option<Vec<u8>>, path: &[u8], buffer: Option<
             // Make sure that our message is separated with a whitespace from
             // further cruft that may be written by the editor.
             let term = if is_terminal_dumb() { '\n' } else { ' ' };
-            eprintf!("hint: Waiting for your editor to close the file...{}", term);
+            eprintf!(_("hint: Waiting for your editor to close the file...{}"), term);
         }
         let mut p = ChildProcess::new();
         p.arg(&editor).arg(realpath(path));

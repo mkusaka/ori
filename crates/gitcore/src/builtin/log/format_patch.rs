@@ -16,6 +16,7 @@ use crate::ctype::isspace;
 use crate::date::DateModeType;
 use crate::diff::*;
 use crate::diff_lib::show_interdiff;
+use crate::gettext::Translated;
 use crate::grep::grep_config;
 use crate::hash::ObjectId;
 use crate::ident::{IDENT_NO_DATE, IDENT_NO_NAME, IDENT_STRICT, git_committer_info, split_ident_line};
@@ -44,9 +45,9 @@ use crate::stdio;
 use crate::strbuf::{read_file, until_nul};
 use crate::string_list::StringList;
 use crate::tree_diff::diff_tree_oid;
-use crate::usage::{b, die_message_fmt, errno};
+use crate::usage::{b, errno};
 use crate::version::GIT_VERSION;
-use crate::wrapper::{fopen_for_writing, mkdir};
+use crate::wrapper::{fopen_write, mkdir};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -259,11 +260,8 @@ fn git_format_config(var: &[u8], value: Option<&[u8]>, kvi: &KeyValueInfo, cfg: 
         b"format.mboxrd" => cfg.stdout_mboxrd = git_config_bool(var, value),
         b"format.noprefix" => {
             let Some(no_prefix) = git_parse_maybe_bool(value) else {
-                let status = die_message_fmt(format_args!(
-                    "bad boolean config value '{}' for '{}'",
-                    b(value.unwrap_or_default()),
-                    b(var)
-                ));
+                let status =
+                    die_message!("bad boolean config value '{}' for '{}'", b(value.unwrap_or_default()), b(var));
                 advise!(
                     "'{}' used to accept any value and treat that as 'true'.\n\
                      Now it only accepts boolean values, like what '{}' does.\n",
@@ -315,7 +313,7 @@ impl Output {
             stdio::puts(&filename[self.offset..]);
         }
 
-        let Some(file) = fopen_for_writing(&filename) else {
+        let Some(file) = fopen_write(&filename, libc::O_TRUNC) else {
             error_errno!("cannot open patch file {}", b(&filename));
             return false;
         };
@@ -694,11 +692,13 @@ fn print_bases(bases: &mut Option<Bases>, rev: &RevInfo) {
     rev.diffopt.out().write(&out);
 }
 
-fn diff_title(reroll_count: Option<&[u8]>, kind: &str) -> Vec<u8> {
+/// The title for the difference to an older version, whose number is `None` if
+/// there is no older one with a number.
+fn diff_title(reroll_count: Option<&[u8]>, generic: Translated, rerolled: impl FnOnce(i32) -> Translated) -> Vec<u8> {
     // RFC may be v0, so allow -v1 to diff against v0
     match reroll_count.and_then(strtol_i).filter(|&v| v >= 1) {
-        Some(v) => format!("{kind} against v{}:", v - 1).into(),
-        None => format!("{kind}:").into(),
+        Some(v) => rerolled(v - 1).0,
+        None => generic.0,
     }
 }
 
@@ -1238,7 +1238,8 @@ pub fn cmd_format_patch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _
         }
         rev.idiff_oid1 = Some(*prev);
         rev.idiff_oid2 = list[0].tree_oid(r);
-        rev.idiff_title = Some(diff_title(reroll_count.as_deref(), "Interdiff"));
+        rev.idiff_title =
+            Some(diff_title(reroll_count.as_deref(), tr!("Interdiff:"), |v| tr!("Interdiff against v{}:", v)));
     }
 
     let mut creation_factor = creation_factor.get();
@@ -1257,7 +1258,8 @@ pub fn cmd_format_patch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _
         rev.rdiff1 = Some(rdiff1);
         rev.rdiff2 = Some(rdiff2);
         rev.creation_factor = creation_factor;
-        rev.rdiff_title = Some(diff_title(reroll_count.as_deref(), "Range-diff"));
+        rev.rdiff_title =
+            Some(diff_title(reroll_count.as_deref(), tr!("Range-diff:"), |v| tr!("Range-diff against v{}:", v)));
         get_notes_args(rdiff_notes.borrow().as_ref(), &mut rev);
     }
 
@@ -1315,6 +1317,10 @@ pub fn cmd_format_patch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _
         make_cover_letter(&mut rev, &output, &list, &cfg, &cover);
         print_bases(&mut bases, &rev);
         print_signature(signature.as_deref(), &rev);
+        if let (Some(_), DiffFile::Stream(file)) = (&output.directory, &rev.diffopt.file) {
+            // Upstream does not close it, so the rest is only written when the program ends.
+            std::mem::forget(file.clone());
+        }
         total += 1;
         start_number -= 1;
         // interdiff/range-diff in cover-letter; omit from patches
@@ -1323,7 +1329,7 @@ pub fn cmd_format_patch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _
     }
     rev.add_signoff = do_signoff.get();
 
-    let mut progress = show_progress.get().then(|| start_delayed_progress(r, "Generating patches", total as u64));
+    let mut progress = show_progress.get().then(|| start_delayed_progress(r, tr!("Generating patches"), total as u64));
     while let Some(commit) = list.pop() {
         let nr = total - list.len() as i32;
         if let Some(progress) = &mut progress {
@@ -1386,8 +1392,9 @@ pub fn cmd_format_patch(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _
             }
         }
         if output.directory.is_some() {
-            // Closes the file.
-            rev.diffopt.file = DiffFile::None;
+            if let DiffFile::Stream(file) = std::mem::replace(&mut rev.diffopt.file, DiffFile::None) {
+                file.borrow_mut().close_shared();
+            }
         }
     }
     if let Some(progress) = progress {
