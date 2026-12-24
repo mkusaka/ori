@@ -12,6 +12,9 @@ programs, so that any of them can run, stop and go on alone:
   t1517        this one alone, without the programs that only upstream has, see run.py
   1ofN ... NofN  all the others, with about the same time each, the longest first
 
+With 11 jobs it ends soonest with N = 1: 9 jobs for the others, 1 for packs-qsort, and 1 for packs and then t1517. That is 2.5 hours at
+the speed of 19fe155.
+
 compare.py --label LABEL evaluates all parts together. It refuses parts with other programs, and names each script that is in scope
 (../manifest/scope.tsv) and not recorded.
 """
@@ -53,13 +56,13 @@ def number_of(part):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--of", type=int, default=6)
-    ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--of", type=int, default=1)
+    ap.add_argument("--jobs", type=int, default=9, help="of each part of the others; the first three have 1")
     for name in "label", "ori", "stable":
         ap.add_argument(f"--{name}", required=True)
     a = ap.parse_args()
     for part in plan([], a.of):
-        print(f"python3 -u {HERE / 'run.py'} --label {a.label} --part {part} --jobs {a.jobs} --ori {a.ori}"
+        print(f"python3 -u {HERE / 'run.py'} --label {a.label} --part {part} --jobs {a.jobs if 'of' in part else 1} --ori {a.ori}"
               + (f" --upstream {a.stable}" if part == "packs-qsort" else ""))
 
 

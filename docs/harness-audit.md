@@ -297,6 +297,28 @@ Both are closed in b50bd1c, according to its owner. That commit also judges mark
 they begin to differ. In t0021 and t1701 this drops marks without a report: `fresh()` looks at all lines of the index, also
 at those that a rule explains, finds that not all are marks, and returns nothing. Fixed in 9f415ff, of which the audit only read the change; its owner ran the reproduction.
 
+### Limits of the rules marked "proven"
+
+A rule should accept only forms that upstream itself was seen to give, listed one by one, with the test named. Most have the
+forms in `differences.tsv` or are shown by `proofs.py`. The following accept more, because what they allow depends on threads, on
+processes that run beside each other or on names made from such results; there are too many forms to list them. A wrong result of
+these kinds in these places would not be reported:
+
+| Rule | What it accepts beyond the forms that were seen |
+| --- | --- |
+| t0052.8 | Every mix of the lines of seven threads. The lines of each must be complete and in their order |
+| t5540 (`access.log`, trace of `git push`), t5551 (`access.log`) | Every order of the requests that `git http-push` and `git http-fetch` have at the same time; in t5540 also another number of requests answered with 401. The requests themselves are compared |
+| t5551 (traces) | Every division of the same body into chunks |
+| t5411.32/.38/.51/.57/.95 | Which of three named messages about the end of the hook come, and how often |
+| t5526, t5710.8/.9/.11/.13/.16/.17 | Every order of the lines that two processes write to one file. The lines are compared |
+| t5319, t5326, t5327 | Every name of a pack, and what contains it, where the pack depends on the number of threads; the order of `rev-list --use-bitmap-index` and of `cat-file --unordered`, as sets. The bitmaps of t5326.265 and .267 are compared with the results of a proof |
+| t5334 | Every order of whole commits in `cat-file --unordered` |
+| t0021 (`bug.log`), t2082.5 (`delayed.log`), t1091 (warnings of `read-tree`) | How often a block of the filter's log or the same warning comes, not only once or twice |
+| t0021, t0027, t1092, t1701, t3600 (marks in the index) | Each named entry can be marked as racy or not, on its own; not every combination was seen. That ori always or never marks one of them would not be reported, except in t0027, where the recorded times decide |
+
+Public keys that a test makes with `ssh-keygen` are not told apart in arguments if they have the same type and comment, see
+`NORMALISED` in `compare.py`.
+
 ## Complete run of compat/diff with fbe6847
 
 The case files as they were at the build of fbe6847, with every variant, for that build against upstream dec13ab on macOS
