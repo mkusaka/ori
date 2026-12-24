@@ -2,6 +2,9 @@
 //! `test_tool` example, and compares output, exit code and traces. Upstream is
 //! a test observer only; see loose_objects.rs for how it is found.
 
+#[path = "../../ori/tests/programs/mod.rs"]
+mod programs;
+
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
@@ -31,6 +34,7 @@ struct Pair {
 
 impl Drop for Pair {
     fn drop(&mut self) {
+        programs::check_others(&self.root.join("another-git"));
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -76,6 +80,8 @@ impl Pair {
         let mut path = OsString::from(dir.join("bin"));
         path.push(":");
         path.push(&self.upstream);
+        path.push(":");
+        path.push(programs::refuse_others(&self.root.join("another-git")));
         path.push(":/usr/bin:/bin");
         let here = dir.to_str().unwrap();
         let (program, args) = match args {

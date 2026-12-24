@@ -5,7 +5,7 @@ use crate::parse::git_env_bool;
 use crate::run_command::check_pipe;
 use crate::stdio::{Stream, stdout};
 use crate::usage::{b, errno};
-use crate::wrapper::{FsyncAction, fstat, git_fsync, s_isreg, write_in_full};
+use crate::wrapper::{FsyncAction, fstat, git_fsync, s_isreg, write_in_full, writev_in_full};
 use std::sync::OnceLock;
 
 /// `maybe_flush_or_die(stdout, desc)`: some cases use stdio, but want to flush
@@ -73,6 +73,13 @@ pub fn write_or_die(fd: i32, buf: &[u8]) {
     if !write_in_full(fd, buf) {
         check_pipe(errno());
         die_errno!("write error");
+    }
+}
+
+pub fn writev_or_die(fd: i32, iov: &mut [&[u8]]) {
+    if !writev_in_full(fd, iov) {
+        check_pipe(errno());
+        die_errno!("writev error");
     }
 }
 

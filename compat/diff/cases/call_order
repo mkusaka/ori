@@ -1,0 +1,18 @@
+# Results that depend on the system calls that a command makes, not only on what it does with them.
+# bisect start: the name of the branch is looked up twice, with a warning each time
+git update-ref refs/heads/refs/heads/main main; git bisect start; echo $?; cat .git/BISECT_START
+git update-ref refs/tags/main main; git bisect start main c1; echo $?; cat .git/BISECT_START
+# reset: access(), which follows a symbolic link, tells whether there is a merge
+ln -s nowhere .git/MERGE_HEAD; git reset --soft side; echo $?; git rev-parse HEAD
+ln -s nowhere .git/MERGE_HEAD; git reset --keep side; echo $?; git rev-parse HEAD
+ln -s HEAD .git/MERGE_HEAD; git reset --soft side; echo $?
+# index-pack: each thread opens the pack
+ulimit -n 64; git index-pack --threads=100 -o x.idx ../full.pack; echo $?; ls x.idx
+ulimit -n 64; git index-pack --threads=30 -o x.idx ../full.pack; echo $?; ls x.idx
+ulimit -n 64; git index-pack --threads=100 --stdin <../full.pack >out 2>&1; echo $?; sed 's/tmp_pack_[^'\'']*/X/' out; ls .git/objects/pack | sed 's/_[^.]*$//' | sort -u; rm -f out .git/objects/pack/tmp_*
+# a reflog that is a directory, read from the start and from the end
+rm .git/logs/HEAD; mkdir .git/logs/HEAD; git rev-parse 'HEAD@{1}'; echo $?
+rm .git/logs/HEAD; mkdir .git/logs/HEAD; git rev-parse 'HEAD@{1 day ago}'; echo $?
+rm .git/logs/HEAD; mkdir .git/logs/HEAD; git log -g --format=%gs HEAD; echo $?
+rm .git/logs/HEAD; mkdir .git/logs/HEAD; git reflog expire --expire=all HEAD; echo $?
+rm .git/logs/HEAD; mkdir .git/logs/HEAD; git rev-parse '@{-1}'; echo $?

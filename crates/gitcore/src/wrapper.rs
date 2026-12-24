@@ -7,6 +7,7 @@ use crate::usage::{Report, b, errno, set_errno};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ffi::CString;
+use std::io::IoSlice;
 use std::sync::OnceLock;
 
 pub const MAX_IO_SIZE: usize = 8 * 1024 * 1024;
@@ -59,6 +60,17 @@ pub fn open_once(path: &[u8], flags: i32, mode: u32) -> i32 {
 pub fn close(fd: i32) -> i32 {
     // SAFETY: closing a descriptor number has no memory effects.
     unsafe { libc::close(fd) }
+}
+
+/// A descriptor that is closed at the end of its scope, unless negative.
+pub struct Fd(pub i32);
+
+impl Drop for Fd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            close(self.0);
+        }
+    }
 }
 
 pub fn xopen(path: &[u8], flags: i32, mode: u32) -> i32 {
@@ -141,6 +153,18 @@ pub fn read_in_full(fd: i32, buf: &mut [u8]) -> isize {
     done as isize
 }
 
+/// Like [`read_in_full`], but a file that ends early is an error as well (EIO).
+pub fn read_in_full_or_error(fd: i32, buf: &mut [u8]) -> bool {
+    match read_in_full(fd, buf) {
+        n if n < 0 => false,
+        n if n as usize != buf.len() => {
+            set_errno(libc::EIO);
+            false
+        }
+        _ => true,
+    }
+}
+
 pub fn pread_in_full(fd: i32, buf: &mut [u8], offset: i64) -> isize {
     let mut done = 0;
     while done < buf.len() {
@@ -164,6 +188,54 @@ pub fn write_in_full(fd: i32, mut buf: &[u8]) -> bool {
             }
             n if n < 0 => return false,
             n => buf = &buf[n as usize..],
+        }
+    }
+    true
+}
+
+/// `writev()` with the first `iov` of a call within the limit of the system.
+fn xwritev(fd: i32, iov: &[&[u8]]) -> isize {
+    let mut allowed = MAX_IO_SIZE;
+    let fits = |buf: &&&[u8]| {
+        let fits = buf.len() <= allowed;
+        allowed -= buf.len().min(allowed);
+        fits
+    };
+    let vec: Vec<_> = iov.iter().take_while(fits).map(|buf| IoSlice::new(buf)).collect();
+    // xwrite() deals with a first buffer that is too large.
+    if let ([], Some(first)) = (&vec[..], iov.first()) {
+        return xwrite(fd, first);
+    }
+    loop {
+        // SAFETY: an IoSlice is an iovec on Unix, and the buffers outlive the call.
+        let n = unsafe { libc::writev(fd, vec.as_ptr().cast(), vec.len() as i32) };
+        if n < 0 && (errno() == libc::EINTR || handle_nonblock(fd, libc::POLLOUT)) {
+            continue;
+        }
+        return n;
+    }
+}
+
+/// Like [`write_in_full`], with one call for several buffers.
+#[must_use]
+pub fn writev_in_full(fd: i32, iov: &mut [&[u8]]) -> bool {
+    let mut iov = iov;
+    while !iov.is_empty() {
+        let mut n = match xwritev(fd, iov) {
+            0 => {
+                set_errno(libc::ENOSPC);
+                return false;
+            }
+            n if n < 0 => return false,
+            n => n as usize,
+        };
+        while let Some(first) = iov.first_mut() {
+            if n < first.len() {
+                *first = &first[n..];
+                break;
+            }
+            n -= first.len();
+            iov = &mut iov[1..];
         }
     }
     true
@@ -667,6 +739,28 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     use std::time::Duration;
+
+    /// As [`write_in_full`]: also what a call leaves out because a pipe is full,
+    /// or because it is more than MAX_IO_SIZE.
+    #[test]
+    fn writev_writes_everything() {
+        let buf = |len: usize, seed: usize| (0..len).map(|i| (i * 7 + seed) as u8).collect::<Vec<_>>();
+        for lens in [vec![], vec![5, 70_000, 1], vec![3, MAX_IO_SIZE, 2], vec![MAX_IO_SIZE + 9, 4, 0, 5]] {
+            let bufs: Vec<_> = lens.iter().enumerate().map(|(i, &len)| buf(len, i)).collect();
+            let (mut r, w) = std::io::pipe().unwrap();
+            let read = std::thread::spawn(move || {
+                let mut out = Vec::new();
+                std::io::Read::read_to_end(&mut r, &mut out).unwrap();
+                out
+            });
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&w);
+            assert!(writev_in_full(fd, &mut bufs.iter().map(|b| &b[..]).collect::<Vec<_>>()));
+            drop(w);
+            assert!(read.join().unwrap() == bufs.concat());
+        }
+        assert!(!writev_in_full(-1, &mut [b"x", b"y"]));
+        assert_eq!(errno(), libc::EBADF);
+    }
 
     /// The result of `f`, which opens a FIFO for reading, and errno, when
     /// signals arrive before somebody else opens it for writing.

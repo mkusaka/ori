@@ -1534,7 +1534,6 @@ fn lookup_stash(r: &'static Repository, oid: &ObjectId, name: &[u8]) -> Option<C
 }
 
 fn do_export_stash(r: &'static Repository, ref_: Option<&[u8]>, args: &[Vec<u8>]) -> i32 {
-    let refs = get_main_ref_store(r);
     // This is an arbitrary, fixed date, specifically the one used by git
     // format-patch.  The goal is merely to produce reproducible output.
     prepare_fallback_ident(b"git stash", b"git@stash");
@@ -1553,7 +1552,7 @@ fn do_export_stash(r: &'static Repository, ref_: Option<&[u8]>, args: &[Vec<u8>]
         // Walk the reflog, finding each stash entry, and load data into the
         // array.
         let mut count = 0;
-        let res = refs.for_each_reflog_ent_reverse(REF_STASH, &mut |ent| {
+        let res = get_main_ref_store(r).for_each_reflog_ent_reverse(REF_STASH, &mut |ent| {
             count += 1;
             match lookup_stash(r, &ent.new_oid, ent.new_oid.to_string().as_bytes()) {
                 Some(stash) => {
@@ -1586,7 +1585,7 @@ fn do_export_stash(r: &'static Repository, ref_: Option<&[u8]>, args: &[Vec<u8>]
         prev = lookup_commit_reference(r, &out).unwrap_or_else(|| BUG!("{} is not a commit", out));
     }
     if let Some(ref_) = ref_ {
-        refs.update_ref(None, ref_, &prev.object.oid, None, 0, ActionOnErr::Die);
+        get_main_ref_store(r).update_ref(None, ref_, &prev.object.oid, None, 0, ActionOnErr::Die);
     } else {
         puts(prev.object.oid.to_string());
     }

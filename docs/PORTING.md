@@ -173,6 +173,11 @@ which depend on the locale, and not `eq_ignore_ascii_case()`, which is for
 comparisons with `tolower()` of `sane-ctype.h`.
 `docs/platform-functions.tsv` lists the functions.
 
+A structure that upstream starts with zeros (`= { 0 }`, `memset()`) must not be
+made with the constructor that stands for its init function, and the other way
+round: `DiffOptions::new()` is `repo_diff_setup()`, `DiffOptions::zeroed()` is
+`{ 0 }`. `docs/initial-values.tsv` lists the structures.
+
 ## Unported behaviour
 
 Code paths that are not ported yet must `die!("not ported: ...")`. Never

@@ -22,6 +22,7 @@ use crate::ident::git_committer_info;
 use crate::lockfile::{LOCK_DIE_ON_ERROR, LOCK_NO_DEREF, LockFile, unable_to_lock_message};
 use crate::parse::strtoumax;
 use crate::path::{ScldError, adjust_shared_perm, normalize_path, safe_create_dir, safe_create_leading_directories};
+use crate::stdio::Stream;
 use crate::strbuf;
 use crate::usage::set_errno;
 use crate::wrapper::*;
@@ -209,7 +210,8 @@ fn unlock_ref(slot: &mut Option<RefLock>) {
 /// Writes `oid` into the open lock file and closes it.
 fn write_ref_to_lockfile(lock: &mut RefLock, oid: &ObjectId, err: &mut Vec<u8>) -> RefResult {
     let fd = lock.lk.fd();
-    if !write_in_full(fd, xstrfmt!("{}\n", oid).as_slice())
+    if !write_in_full(fd, oid.to_string().as_bytes())
+        || !write_in_full(fd, b"\n")
         || fsync_component(FSYNC_COMPONENT_REFERENCE, fd) < 0
         || !close_ref_gently(lock)
     {
@@ -1881,14 +1883,8 @@ impl RefStorageBe for FilesRefStore {
 
     fn for_each_reflog_ent_reverse(&self, refs: Refs, refname: &[u8], f: &mut dyn FnMut(&ReflogEnt<'_>) -> i32) -> i32 {
         files_downcast(refs, REF_STORE_READ, "for_each_reflog_ent_reverse");
-        let fd = open(&self.reflog_path(refs, refname), libc::O_RDONLY, 0);
-        if fd < 0 {
-            return -1;
-        }
-        let ret =
-            for_each_line_reverse(fd, refname, &mut |line| show_one_reflog_ent(refs, refname, line, f).unwrap_or(0));
-        close(fd);
-        ret
+        let Some(mut logfp) = fopen_read(&self.reflog_path(refs, refname)) else { return -1 };
+        for_each_line_reverse(&mut logfp, refname, &mut |line| show_one_reflog_ent(refs, refname, line, f).unwrap_or(0))
     }
 
     fn reflog_exists(&self, refs: Refs, refname: &[u8]) -> bool {
@@ -1952,38 +1948,56 @@ impl RefStorageBe for FilesRefStore {
 
 /// Calls `f` for each line, which includes the newline, from the last to the
 /// first one, until it returns nonzero.
-fn for_each_line_reverse(fd: i32, refname: &[u8], f: &mut dyn FnMut(&[u8]) -> i32) -> i32 {
-    const BLOCK: usize = 8192;
-    let Some(st) = fstat(fd) else {
-        return error!("cannot seek back reflog for {}: {}", b(refname), strerror(errno()));
-    };
-    let mut pos = st.st_size as usize;
-    // The start of a line whose beginning has not been read yet.
+fn for_each_line_reverse(logfp: &mut Stream, refname: &[u8], f: &mut dyn FnMut(&[u8]) -> i32) -> i32 {
+    let cannot_seek = || error!("cannot seek back reflog for {}: {}", b(refname), strerror(errno()));
+    // Jump to the end
+    let Some(mut pos) = logfp.seek(0, libc::SEEK_END) else { return cannot_seek() };
+    // The end of a line whose beginning has not been read yet.
     let mut rest: Vec<u8> = Vec::new();
+    let mut at_tail = true;
     while pos > 0 {
-        let cnt = pos.min(BLOCK);
-        pos -= cnt;
-        let mut buf = vec![0; cnt];
-        if pread_in_full(fd, &mut buf, pos as i64) != cnt as isize {
+        // Fill next block from the end
+        let cnt = pos.min(i64::from(libc::BUFSIZ));
+        if logfp.seek(pos - cnt, libc::SEEK_SET).is_none() {
+            return cannot_seek();
+        }
+        let mut buf = vec![0; cnt as usize];
+        if logfp.read(&mut buf) != buf.len() {
             return error!("cannot read {} bytes from reflog for {}: {}", cnt, b(refname), strerror(errno()));
         }
-        buf.append(&mut rest);
-        let mut end = buf.len();
-        // The final newline of a line does not start another one.
-        while let Some(start) = buf[..end - 1].iter().rposition(|&c| c == b'\n').map(|i| i + 1) {
-            let ret = f(&buf[start..end]);
+        pos -= cnt;
+
+        let mut endp = buf.len();
+        // Looking at the final LF at the end of the file
+        let mut scanp = endp - usize::from(at_tail && buf.ends_with(b"\n"));
+        at_tail = false;
+        if scanp == 0 {
+            break; // The file is one LF, which is not a line.
+        }
+        // The newline is the end of the previous line, so we have the complete
+        // line that starts after it, apart from what was read before.
+        while let Some(bp) = buf[..scanp].iter().rposition(|&c| c == b'\n') {
+            let line = [&buf[bp + 1..endp], &rest].concat();
+            rest.clear();
+            (scanp, endp) = (bp, bp + 1);
+            let ret = f(&line);
             if ret != 0 {
                 return ret;
             }
-            end = start;
         }
-        buf.truncate(end);
+        // To be combined with the data from the next read. A newline at the very
+        // beginning is the exact end of the previous line.
+        buf.truncate(endp);
+        buf.append(&mut rest);
         rest = buf;
+        if scanp > 0 && pos == 0 {
+            return f(&rest);
+        }
     }
-    if rest == b"\n" && st.st_size > 1 {
+    if !rest.is_empty() {
         BUG!("reverse reflog parser had leftover data");
     }
-    if rest.is_empty() { 0 } else { f(&rest) }
+    0
 }
 
 impl FilesRefStore {
@@ -2048,7 +2062,11 @@ impl FilesRefStore {
             reflog_lock.rollback();
             return status;
         }
-        if update && (!write_in_full(lock.lk.fd(), &xstrfmt!("{}\n", last_kept_oid)) || !close_ref_gently(lock)) {
+        if update
+            && (!write_in_full(lock.lk.fd(), last_kept_oid.to_string().as_bytes())
+                || !write_in_full(lock.lk.fd(), b"\n")
+                || !close_ref_gently(lock))
+        {
             let status = error!("couldn't write {}", b(lock.lk.path()));
             reflog_lock.rollback();
             return status;
@@ -2175,4 +2193,34 @@ fn fsck_ref(refs: Refs, o: &mut dyn FsckRefReporter, refname: &[u8], path: &[u8]
         ret = -1;
     }
     ret
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_in_reverse() {
+        let long = |len: usize| [vec![b'x'; len], b"\n".to_vec()].concat();
+        let block = libc::BUFSIZ as usize;
+        let mut contents = vec![b"\n".to_vec(), b"a\n".to_vec(), b"a\nb\n\nc\n".to_vec(), b"a\nno newline".to_vec()];
+        // The end of a line at each place around the limits of blocks
+        for len in (block - 3..block + 3).chain(3 * block - 3..3 * block + 3) {
+            contents.push([long(len), b"last\n".to_vec()].concat());
+            contents.push([b"first\n".to_vec(), long(len)].concat());
+            contents.push([b"first\n".to_vec(), long(1), long(len), long(7)].concat());
+        }
+        for content in contents {
+            let mut file = crate::tempfile::mks_tempfile_tsm(b"ori-XXXXXX", 0, 0o600).unwrap();
+            assert!(write_in_full(file.fd(), &content));
+            let mut lines = Vec::new();
+            let mut fp = fopen_read(file.path()).unwrap();
+            assert_eq!(for_each_line_reverse(&mut fp, b"x", &mut |line| (lines.push(line.to_vec()), 0).1), 0);
+            lines.reverse();
+            // A file of one newline has no line.
+            assert_eq!(lines.concat(), if content == b"\n" { b"" } else { &content[..] });
+            assert!(lines.iter().rev().skip(1).all(|line| line.iter().filter(|&&c| c == b'\n').count() == 1));
+            file.delete();
+        }
+    }
 }

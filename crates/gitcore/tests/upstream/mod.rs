@@ -5,7 +5,11 @@
 
 #![allow(dead_code)]
 
+#[path = "../../../ori/tests/programs/mod.rs"]
+pub mod programs;
+
 use gitcore::repository::{Repository, the_repository};
+use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -32,6 +36,7 @@ impl Drop for Repo {
     fn drop(&mut self) {
         let _ = std::env::set_current_dir("/");
         let _ = std::fs::remove_dir_all(&self.dir);
+        programs::check_others(&self.others());
     }
 }
 
@@ -52,14 +57,26 @@ impl Repo {
         Repo { upstream: self.upstream.clone(), dir }
     }
 
+    /// Beside the repository, where it does not show up as untracked.
+    fn others(&self) -> PathBuf {
+        PathBuf::from(format!("{}-another-git", self.dir.display()))
+    }
+
+    /// `$PATH` with upstream's programs.
+    pub fn path(&self) -> OsString {
+        let mut path = self.upstream.clone().into_os_string();
+        path.push(":");
+        path.push(programs::refuse_others(&self.others()));
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        path
+    }
+
     fn command(&self, program: &str) -> Command {
         let mut cmd = Command::new(self.upstream.join(program));
         // Also what ours runs is upstream's git.
-        let mut path = self.upstream.clone().into_os_string();
-        path.push(":");
-        path.push(std::env::var_os("PATH").unwrap_or_default());
         cmd.current_dir(&self.dir)
-            .env("PATH", path)
+            .env("PATH", self.path())
             .env("GIT_EXEC_PATH", &self.upstream)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")

@@ -17,9 +17,10 @@ pub struct JsonWriter {
     pretty: bool,
 }
 
+/// As in C, a NUL ends the string.
 fn append_quoted_string(out: &mut Vec<u8>, s: &[u8]) {
     out.push(b'"');
-    for &c in s {
+    for &c in s.iter().take_while(|&&c| c != 0) {
         match c {
             b'"' => out.extend_from_slice(b"\\\""),
             b'\\' => out.extend_from_slice(b"\\\\"),
@@ -28,7 +29,7 @@ fn append_quoted_string(out: &mut Vec<u8>, s: &[u8]) {
             b'\t' => out.extend_from_slice(b"\\t"),
             0x0c => out.extend_from_slice(b"\\f"),
             0x08 => out.extend_from_slice(b"\\b"),
-            0..0x20 => addf!(*out, "\\u{c:04x}"),
+            1..0x20 => addf!(*out, "\\u{c:04x}"),
             _ => out.push(c),
         }
     }
@@ -308,6 +309,17 @@ mod tests {
         build(&mut jw, pretty);
         assert!(jw.is_terminated());
         assert_eq!(String::from_utf8_lossy(&jw.json), expect);
+    }
+
+    #[test]
+    fn nul_ends_a_string() {
+        check(false, r#"["a","","\u0001b"]"#, |jw, pretty| {
+            jw.array_begin(pretty);
+            jw.array_string("a\0b");
+            jw.array_string("\0");
+            jw.array_string("\u{1}b\0");
+            jw.end();
+        });
     }
 
     fn obj1(jw: &mut JsonWriter, pretty: bool) {

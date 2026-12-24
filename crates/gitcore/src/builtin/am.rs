@@ -496,6 +496,7 @@ impl AmState {
                 patches.push(mkpath!("{}/{}", b(series_dir), b(c_str(&sb))));
             }
         }
+        drop(fp);
         self.split_mail_conv(stgit_patch_to_mail, &patches)
     }
 
@@ -693,10 +694,12 @@ impl AmState {
         let mut info = Vec::new();
         let status = mi.run(&mut input, &mut info, &self.path("msg"), &self.path("patch"));
         info_file.write(&info);
-        drop(info_file);
         if status != 0 {
+            drop(info_file);
             die!("could not parse patch");
         }
+        drop(input);
+        drop(info_file);
 
         if mi.format_flowed {
             warning!("Patch sent with format=flowed; space at the end of lines might be lost.");
@@ -721,6 +724,7 @@ impl AmState {
                 author.date.extend_from_slice(x);
             }
         }
+        drop(fp);
 
         // Skip pine's internal folder data
         if author.name == b"Mail System Internal Data" {
@@ -1359,7 +1363,7 @@ fn read_reply() -> Option<u8> {
 /// non-indented lines and checking if they look like they begin with valid
 /// header field names.
 fn is_mail(fp: &mut Stream) -> bool {
-    if !fp.rewind() {
+    if fp.seek(0, libc::SEEK_SET).is_none() {
         die_errno!("fseek failed");
     }
     let mut sb = Vec::new();

@@ -736,14 +736,14 @@ impl Resolver<'_> {
     }
 
     /// Returns the data of the delta's object, and sets the name in the entry.
-    fn resolve_delta(&self, job: &mut Job, base: &[u8]) -> Vec<u8> {
-        let delta_data = unpack_data(self.pack_fd, &job.entry, job.end, None);
+    fn resolve_delta(&self, pack_fd: i32, job: &mut Job, base: &[u8]) -> Vec<u8> {
+        let delta_data = unpack_data(pack_fd, &job.entry, job.end, None);
         let Some(result) = patch_delta(base, &delta_data) else {
             bad_object(job.entry.idx.offset, fmt!(_("failed to apply delta")));
         };
         let ty = job.entry.object_type();
         job.entry.idx.oid = hash_object_file(self.algo, &result, ty);
-        sha1_object(self.checks, self.pack_fd, Ok(&result), result.len(), ty, &job.entry.idx.oid);
+        sha1_object(self.checks, pack_fd, Ok(&result), result.len(), ty, &job.entry.idx.oid);
         self.counter.lock().unwrap().1 += 1;
         result
     }
@@ -774,7 +774,7 @@ impl Resolver<'_> {
     }
 
     /// `threaded_second_pass()`
-    fn second_pass(&self) {
+    fn second_pass(&self, pack_fd: i32) {
         loop {
             {
                 let (progress, nr_resolved_deltas) = &mut *self.counter.lock().unwrap();
@@ -809,7 +809,7 @@ impl Resolver<'_> {
             // limit is exceeded, so in the typical case, this does
             // not happen.
             let parent_data = parent.map(|parent| {
-                let data = work.get_base_data(self.pack_fd, parent, self.base_cache_limit);
+                let data = work.get_base_data(pack_fd, parent, self.base_cache_limit);
                 work.base(parent).retain_data += 1;
                 data
             });
@@ -818,7 +818,7 @@ impl Resolver<'_> {
             drop(work);
 
             let done = job.map(|mut job| {
-                let resolved = parent_data.map(|base| self.resolve_delta(&mut job, &base));
+                let resolved = parent_data.map(|base| self.resolve_delta(pack_fd, &mut job, &base));
                 let mut base = self.make_base(&job.entry, job.child, parent);
                 if base.children_remaining != 0 {
                     // Since this child has its own delta children,
@@ -826,7 +826,7 @@ impl Resolver<'_> {
                     // Inflate now so that future iterations will
                     // have access to this object's data while
                     // outside the work mutex.
-                    let data = resolved.unwrap_or_else(|| unpack_data(self.pack_fd, &job.entry, job.end, None));
+                    let data = resolved.unwrap_or_else(|| unpack_data(pack_fd, &job.entry, job.end, None));
                     base.data = Some(Arc::new(data));
                 }
                 (job, base)
@@ -992,7 +992,7 @@ fn parse_pack_objects<'a>(
 /// - if used as a base, uncompress the object and apply all deltas,
 ///   recursively checking if the resulting object is used as a base
 ///   for some more deltas.
-fn resolve_deltas(r: &'static Repository, resolver: &mut Resolver<'_>, opts: &Options) {
+fn resolve_deltas(r: &'static Repository, resolver: &mut Resolver<'_>, curr_pack: &[u8], opts: &Options) {
     if resolver.nr_deltas() == 0 {
         return;
     }
@@ -1008,15 +1008,17 @@ fn resolve_deltas(r: &'static Repository, resolver: &mut Resolver<'_>, opts: &Op
 
     if opts.nr_threads > 1 || getenv("GIT_FORCE_THREADS").is_some() {
         let resolver = &*resolver;
+        let pack_fds: Vec<i32> = (0..opts.nr_threads).map(|_| xopen(curr_pack, libc::O_RDONLY, 0)).collect();
         std::thread::scope(|s| {
-            for _ in 0..opts.nr_threads {
-                if let Err(err) = std::thread::Builder::new().spawn_scoped(s, || resolver.second_pass()) {
+            for &pack_fd in &pack_fds {
+                if let Err(err) = std::thread::Builder::new().spawn_scoped(s, move || resolver.second_pass(pack_fd)) {
                     die!("unable to create thread: {}", io_strerror(&err));
                 }
             }
         });
+        pack_fds.into_iter().for_each(|fd| _ = close(fd));
     } else {
-        resolver.second_pass();
+        resolver.second_pass(resolver.pack_fd);
     }
 }
 
@@ -1151,7 +1153,7 @@ fn fix_unresolved_deltas(r: &'static Repository, resolver: &mut Resolver<'_>, f:
         // second_pass() (which will pick up the added
         // object).
         append_obj_to_pack(r, &mut work.objects, f, oid, &data, ty);
-        resolver.second_pass();
+        resolver.second_pass(resolver.pack_fd);
 
         let (progress, nr_resolved_deltas) = resolver.counter.get_mut().unwrap();
         display(progress, *nr_resolved_deltas);
@@ -1363,7 +1365,7 @@ fn repack_local_links(r: &'static Repository, outgoing_links: &OidSet) {
             }
         }
 
-        if !write_in_full(cmd.in_, &xstrfmt!("{}\n", oid)) {
+        if !write_in_full(cmd.in_, oid.to_string().as_bytes()) || !write_in_full(cmd.in_, b"\n") {
             die!("failed to feed local object to pack-objects");
         }
     }
@@ -1640,7 +1642,7 @@ pub fn cmd_index_pack(args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
     if report_end_of_input {
         let _ = write_in_full(2, b"\0");
     }
-    resolve_deltas(r, &mut resolver, &opts);
+    resolve_deltas(r, &mut resolver, &curr_pack, &opts);
     conclude_pack(r, &mut resolver, &mut input, fix_thin_pack, &curr_pack, &mut pack_hash);
     let nr_deltas = resolver.nr_deltas();
     let work = resolver.work.into_inner().unwrap();
