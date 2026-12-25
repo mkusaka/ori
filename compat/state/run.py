@@ -334,8 +334,6 @@ def main():
         plan = parts.plan(parts.in_scope(UP / "t"), parts.number_of(a.part))
         if a.tests or a.part not in plan:
             ap.error(f"the parts are {', '.join(plan)}, without other scripts")
-        if (a.part == "packs-qsort") == (Path(a.upstream).resolve() == (WORK / "upstream-install").resolve()):
-            ap.error("packs-qsort, and only that, needs another --upstream, built with INTERNAL_QSORT=1")
         scripts, a.label = plan[a.part], f"{a.label}.{a.part}"
         a.without = a.without or (parts.WITHOUT if a.part == "t1517" else "")
     base = WORK / "state" / a.label

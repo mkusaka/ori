@@ -466,7 +466,7 @@ def patterns(lines):
     if lines in ("*", "order", "marks", *FORMS):
         return []
     if lines.startswith(WRITTEN):
-        if not re.fullmatch(rf"\S+( ({'|'.join(TABLE)})|( [0-9a-f]{{12}}=[0-9a-f]{{12}}/[0-9a-f]{{12}})+)", lines[len(WRITTEN):]):
+        if not re.fullmatch(rf"\S+( ({'|'.join(TABLE)})|( [0-9a-f]{{12}}=[0-9a-f]{{12}})+)", lines[len(WRITTEN):]):
             raise SystemExit(f"{DIFFERENCES.name}: {lines}: not a file and its results")
         return []
     return [next((lines[len(way):] for way in WAYS if lines.startswith(way)), lines)]
@@ -587,7 +587,7 @@ def without(lines, value, store):
     return [line for line in text(value, store).splitlines() if not re.fullmatch(lines, line)]
 
 
-EXAMINED = "environment", "display", "implementation", "stable sort", "proven", "finding"
+EXAMINED = "environment", "display", "implementation", "proven", "finding"
 
 
 def changes(a, b):
@@ -611,9 +611,9 @@ def bytes_of(lines):
 def written(lines, a, b, beside):
     """Whether each side has the bytes that a proof shows for those of the file from which they were made."""
     path, *known = lines[len(WRITTEN):].split(" ")
-    results = {k: (v, v) for k, v in TABLE[known[0]].items()} if known[0] in TABLE else {k[:12]: k[13:].split("/") for k in known}
+    results = TABLE.get(known[0]) or dict(k.split("=") for k in known)
     (x, own), (y, theirs) = bytes_of(a), bytes_of(b)
-    return x == y and all(results.get(bytes_of([beside(side, path)])[1], ("", ""))[side] == value for side, value in enumerate((own, theirs)))
+    return x == y and all(results.get(bytes_of([beside(side, path)])[1]) == value for side, value in enumerate((own, theirs)))
 
 
 def by_rules(rules, a, b, raced=None, beside=None):
@@ -907,17 +907,6 @@ CLOCK = "-tick", "-tock", "-tick2", "-tock2"  # see Recorder in run.py
 SAME = "-same", "-same2"
 
 
-def stable(out):
-    """The runs of the same ori beside an upstream that was built with INTERNAL_QSORT=1, if there are any; their
-    label is that of `out` with -qsort."""
-    base = out.parents[1]
-    beside = base.with_name(base.name + "-qsort")
-    if (beside / out.relative_to(base) / "done").exists():
-        ori, upstream = ([json.loads((b / "build.json").read_text())[side]["programs"] for b in (base, beside)] for side in ("ori", "upstream"))
-        if ori[0] == ori[1] and upstream[0] != upstream[1]:
-            return beside / out.relative_to(base)
-
-
 class Both(snapshot.Store):
     """The contents of a store, or else of another one."""
     def __init__(self, directory, other):
@@ -942,8 +931,6 @@ def contents(out):
 def differences(out, store=None):
     """[(kind, test, where, upstream, ori, class)] of all pairs of runs, each difference once, with
     the worst of its classes. The class is one of differences.tsv or
-      stable sort       it is in all pairs, but none has it beside an upstream with a stable sort: upstream leaves
-                        equal elements in the order that qsort() of macOS gives them
       nondeterministic  another run of upstream differs there in the same way
       clock             likewise, but only a run in which the clock was forced
       timing            it is in all pairs, but gone or explained in those in which both sides have the same clock
@@ -1104,14 +1091,6 @@ def differences(out, store=None):
                 elif key in pinned:  # what is left, without the times
                     found[key] = *difference, *pinned[key][3:5], rule
     result = {**pinned, **found}
-    if any(d[-1] == "" for d in result.values()) and (beside := stable(out)):
-        there = differences(beside)
-        still = {d[:3] for d in there if d[-1] in UNEXPLAINED}
-        usable = not {CUT, events.LOST} & {d[-1] for d in there}
-        for key, (*difference, rule) in result.items():
-            if usable and rule == "" and key[0] != "left" and key not in still and all(
-                    Run(run, store).outcome(key[1]) == runs["upstream"].outcome(key[1]) for run in beside.iterdir() if run.is_dir()):
-                result[key] = *difference, "stable sort"
     return [*result.values(), *cut, *lost(out)]
 
 
@@ -1451,15 +1430,11 @@ def fields(a, b, store):
 def recorded(label, lane):
     """The directories of a label, that is of its parts (parts.py), if they belong together, and what is wrong otherwise."""
     state, problems, seen = label.parent, [], {}
-    bases = [base for base in [label, *sorted(state.glob(f"{label.name}.*"))] if (base / "build.json").exists() and (base is label or not base.name.endswith("-qsort"))]
+    bases = [base for base in [label, *sorted(state.glob(f"{label.name}.*"))] if (base / "build.json").exists()]
     builds = {base: json.loads((base / "build.json").read_text()) for base in bases}
     for base in bases:
-        beside = base.with_name(f"{base.name}-qsort")
-        for other, keys in (base, ("upstream", "ori", "harness")), (beside, ("ori", "harness")):
-            if (other / "build.json").exists():
-                build = json.loads((other / "build.json").read_text())
-                if differing := [key for key in keys if build.get(key) != builds[bases[0]].get(key)]:
-                    problems.append(f"{other.name} has other {', '.join(differing)} than {bases[0].name}")
+        if differing := [key for key in ("upstream", "ori", "harness") if builds[base].get(key) != builds[bases[0]].get(key)]:
+            problems.append(f"{base.name} has other {', '.join(differing)} than {bases[0].name}")
         if builds[base].get("left out") != builds[bases[0]].get("left out") and not base.name.endswith(".t1517"):
             problems.append(f"{base.name} left out other programs than {bases[0].name}")
         for done in (base / lane).glob("*/done"):
@@ -1522,9 +1497,8 @@ def rules_and_programs():
 def saved(out):
     """evaluated(), which is kept for a script that is complete, until a program, a table or a recording changes."""
     base = out.parents[1]
-    beside = base.with_name(f"{base.name}-qsort")
-    key = [rules_and_programs(), sys.platform, str(WORK), str(out), *((b / "build.json").read_text() for b in (base, beside) if (b / "build.json").exists())]
-    for directory in out, beside / out.relative_to(base), upstream_more(out):
+    key = [rules_and_programs(), sys.platform, str(WORK), str(out), (base / "build.json").read_text() if (base / "build.json").exists() else ""]
+    for directory in out, upstream_more(out):
         key += sorted(f"{path.relative_to(directory)} {(st := path.stat()).st_size} {st.st_mtime_ns}" for path in directory.rglob("*") if path.is_file()), "|"
     key = hashlib.sha256(json.dumps(key).encode()).hexdigest()
     path = base / "evaluated" / out.parent.name / out.name
@@ -1552,15 +1526,13 @@ def summary(bases, lane, jobs=1, texts=None):
         version = dict(line.split(": ", 1) for line in build[name]["version"].splitlines() if ": " in line)
         print(f"# {name}: commit {version.get('built from commit', 'unknown')}, sha256 of git {build[name]['programs']['bin/git']}")
     print(f"# lane {lane}")
-    # The same recordings have other classes with other rules, and beside those of an upstream with a stable sort.
+    # The same recordings have other classes with other rules.
     evaluation = ("compare.py", "processes.py", "snapshot.py", "packs.py", "differences.tsv", "bitmaps.tsv")
     print(f"# evaluated with {' '.join(f'{name} {hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()[:16]}' for name in evaluation)}")
     print(f"# parts: {' '.join(b.name for b in bases)}")
-    beside = sorted(p.parent.name for b in bases for p in b.with_name(f"{b.name}-qsort").glob(f"{lane}/*/done"))
     done = {p.parent.name for b in bases for p in b.glob(f"{lane}/*/done")}
     missing = [name[:-3] for name in parts.in_scope(WORK / "upstream/t") if name[:-3] not in done]
     print(f"# in scope and NOT RECORDED: {len(missing)} {' '.join(missing)}" if missing else "# all scripts in scope are recorded")
-    print(f"# also recorded beside an upstream with a stable sort: {' '.join(beside) or 'nothing'}")
     for b in bases:
         if b is base or b.name.endswith(".t1517"):
             print(f"# left out on both sides in {b.name}: {' '.join(json.loads((b / 'build.json').read_text()).get('left out', [])) or 'nothing'}")

@@ -13,7 +13,6 @@ import snapshot
 
 WORK = Path(os.environ.get("ORI_WORK", Path(__file__).resolve().parents[2] / ".work"))
 HELPERS = WORK / "upstream/t/helper"
-STABLE = WORK / "state/install-qsort/bin/git"  # upstream built with INTERNAL_QSORT=1
 
 
 class Trash:
@@ -358,20 +357,6 @@ def nested_clone(git, times):
                 "cd clone && echo left: $(ls -d thing1/x thing2/x .git/modules/hippo/HEAD .git/modules/hippo/index .git/modules/hippo/hooks/HEAD .git/modules/hippo/hooks/index 2>/dev/null); } >err", 0)
 
 
-def duplicates(git, _):
-    """t5308.3, the order of equal objects in the index of a pack: write_idx_file() sorts by the name only, with
-    qsort(). That of macOS keeps the order of up to 7 elements, glibc, ori and upstream built with
-    INTERNAL_QSORT=1 (--git, as all that git index-pack needs is in that program) that of any number."""
-    for copies in 1, 2, 3, 4, 5, 50, 100:
-        t = Trash(git)
-        pack = b"PACK" + struct.pack(">II", 2, 2 * copies) + (b"\x32" + zlib.compress(b"\7\x4c") + b"\x30" + zlib.compress(b"")) * copies
-        (t.path / "p.pack").write_bytes(pack + hashlib.sha1(pack).digest())
-        t.sh("git index-pack p.pack")
-        offsets = struct.unpack_from(f">{2 * copies}I", (t.path / "p.idx").read_bytes(), 8 + 1024 + 2 * copies * 24)
-        halves = offsets[:copies], offsets[copies:]
-        print(f"  {2 * copies} objects: {'as in the pack' if all(sorted(h) == list(h) for h in halves) else 'in another order'}")
-
-
 def preferred(git, _):
     """t5326, bitmaps of a multi-pack-index: git multi-pack-index write prefers the pack with the oldest time in seconds,
     and of several the first in the order of the directory. The bitmap has the objects of that pack first,
@@ -422,16 +407,15 @@ def delta_threads(git, times):
 
 
 def bitmap_order(git, times):
-    """t5326.265 and .267: the bitmaps that upstream and an upstream with a stable sort (STABLE) write for the same pack
-    or multi-pack-index, as the rule "written for" of differences.tsv has them: file=its bitmap from upstream/from the stable sort."""
+    """t5326.265 and .267: the bitmaps that upstream writes for a pack or multi-pack-index, as the rule "written for" of
+    differences.tsv has them: file=its bitmap. A result that depends on more than the file would be there twice."""
     with tempfile.TemporaryDirectory() as directory:
         env = {"PATH": "/usr/bin:/bin", "HOME": directory, "TEST_OUTPUT_DIRECTORY": directory}
         subprocess.run(["sh", "t5326-multi-pack-bitmaps.sh", "--run=1-264", "--debug"], cwd=WORK / "upstream/t", env=env,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        found = {test: collections.defaultdict(lambda: (collections.Counter(), collections.Counter())) for test in (265, 267)}
-        for number in range(2 * times):
-            side = number % 2
-            t = Trash((git, STABLE)[side])
+        found = {test: collections.defaultdict(collections.Counter) for test in (265, 267)}
+        for _ in range(times):
+            t = Trash(git)
             shutil.copytree(Path(directory, "trash directory.t5326-multi-pack-bitmaps/.git"), t.path / ".git")
             t.env.update(GIT_AUTHOR_NAME="A U Thor", GIT_AUTHOR_EMAIL="author@example.com", GIT_COMMITTER_NAME="C O Mitter",
                          GIT_COMMITTER_EMAIL="committer@example.com")
@@ -440,7 +424,7 @@ def bitmap_order(git, times):
 
             def note(test, file, bitmap):
                 (file,), (bitmap,) = packs.glob(file), packs.glob(bitmap)
-                found[test][hashlib.sha1(file.read_bytes()).hexdigest()][side][hashlib.sha1(bitmap.read_bytes()).hexdigest()] += 1
+                found[test][hashlib.sha1(file.read_bytes()).hexdigest()][hashlib.sha1(bitmap.read_bytes()).hexdigest()] += 1
             note(265, "*.pack", "*.bitmap")
             # The rest of 265, 266 and 267 with the dates of the test.
             t.sh("""
@@ -457,8 +441,8 @@ def bitmap_order(git, times):
             tip = t.sh("git rev-parse HEAD").strip()
         print("  HEAD after 267:", tip)
         for test, files in found.items():
-            for file, sides in files.items():
-                print(f"  {test} {file[:12]}=" + "/".join(",".join(b[:12] for b in side) or "-" for side in sides), " times", *(sum(side.values()) for side in sides))
+            for file, bitmaps in files.items():
+                print(f"  {test} {file[:12]}=" + ",".join(b[:12] for b in bitmaps), " times", sum(bitmaps.values()))
 
 
 def indexes(git, _):
@@ -645,7 +629,7 @@ def stale_directory(git, _):
         print(f"  {name}: {re.findall(r'untr/invalidated.*?value.:.([0-9]+)', (t.path / '.git/t').read_text())} directories lose the mark")
 
 
-PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, duplicates, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options, early_ends, pack_times, unreachable_times, split_racy, nested_clone, index_objects, expired_copy, moved, stale_directory)}
+PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options, early_ends, pack_times, unreachable_times, split_racy, nested_clone, index_objects, expired_copy, moved, stale_directory)}
 
 
 def main():

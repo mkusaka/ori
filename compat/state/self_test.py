@@ -798,13 +798,12 @@ def results(_):
     pack = ".git/objects/pack/pack-{2ac6e7636210b96d}"
     for test, where in ("265", f"{pack}.bitmap"), ("267", f"{midx}-{{}}.bitmap"):
         rule, = [r for r in known if r[0] == f"t5326-*:{test}"]
-        table = [k.replace("=", "/").split("/") for k in rule[3].split(" ")[3:]]
-        good = [refused("t5326-x", "layout", where, test, [f"bitmap 1 | {own}"], [f"bitmap 1 | {theirs}"], [f"bitmap 1 | {table[n - 1][2]}"], (x[0], x[0]), True)
-                and ruled("t5326-x", "layout", where, test, ([f"bitmap 1 | {own}"], [f"bitmap 1 | {table[n - 1][2]}"]), (x[0], table[n - 1][0]))
-                and not ruled("t5326-x", "layout", where, test, ([f"bitmap 1 | {own}"], [f"bitmap 2 | {theirs}"]), (x[0], x[0]))
-                for n, x in enumerate(table) for own, theirs in [x[1:]]]
+        table = [k.split("=") for k in rule[3].split(" ")[3:]]
+        good = [refused("t5326-x", "layout", where, test, [f"bitmap 1 | {one[1]}"], [f"bitmap 1 | {two[1]}"], [f"bitmap 1 | {table[n - 2][1]}"], (one[0], two[0]), True)
+                and not ruled("t5326-x", "layout", where, test, ([f"bitmap 1 | {one[1]}"], [f"bitmap 2 | {two[1]}"]), (one[0], two[0]))
+                for n, one in enumerate(table) for two in [table[n - 1]]]
         check(f"t5326.{test}: calls it proven, not equal", rule[4] == "proven", rule[4])
-        check(f"t5326.{test}: takes the bitmap of the stable sort for the pack that ori has, and no other", len(good) > 3 and all(good), str(good))
+        check(f"t5326.{test}: takes the bitmap of upstream for the pack that a side has, and no other", len(good) > 3 and all(good), str(good))
     rows = list(zip(*(compare.TABLE[name].items() for name in compare.TABLE)))
     for script, test, kind, where, column in (("t5326-x", "222", "layout", f"{midx}-{{}}.bitmap", "bitmap"), ("t5327-x", "205", "layout", f"{midx}-{{}}.rev", "rev"),
                                               ("t5327-x", "205", "layout", midx, "index")):
@@ -1248,8 +1247,7 @@ def rules(_):
     other = {"darwin": "linux", "linux": "darwin"}[sys.platform]
     only = [r for r in every if r not in compare.read_rules(compare.DIFFERENCES.read_text(), other)]
     check("has the rules of this system and no others", compare.examined() == compare.read_rules(compare.DIFFERENCES.read_text(), sys.platform)
-          and bool(only) and all(r in compare.examined() for r in only) and any("qsort()" in r[5] for r in every)
-          and not any("qsort()" in r[5] for r in compare.read_rules(compare.DIFFERENCES.read_text(), "linux")))
+          and bool(only) and all(r in compare.examined() for r in only) and any(r not in compare.examined() for r in every))
     H, G, I = "1" * 40, "2" * 40, "f2377b316d0d92e3c29a2d6dba598ca02fb80e9c"
     entry = lambda oid, path, stat, size: f"100644 {oid} 0 {path}\tstat {stat} size {size} valid 0 extended 0 flags 0000 length {len(path)}"
     log = '127.0.0.1 - {} <> "{} {}/x HTTP/1.1" {}'.format
@@ -1601,21 +1599,6 @@ def classes(directory):
     ]:
         found = classified(**runs)
         check(f"gives {runs} the class {wanted}", found == wanted, str(found))
-    # Beside another upstream: only with the same ori, and only what is not open there.
-    for wanted, ori, other, beside in [("stable sort", "o", "s", (b, b)), ("", "o", "s", (a, b)), ("", "p", "s", (b, b)), ("", "o", "u", (b, b)),
-                                       ("not repeated", "o", "s", (b, b))]:
-        out = Path(tempfile.mkdtemp(dir=directory)) / "lane/script"
-        base = out.parents[1]
-        twin = base.with_name(base.name + "-qsort")
-        classified(twin / "lane/script", upstream=beside[0], ori=beside[1])
-        for where, build in (base, ("u", "o")), (twin, (other, ori)):
-            (where / "build.json").write_text(json.dumps({side: {"programs": p} for side, p in zip(("upstream", "ori"), build)}))
-        (twin / "lane/script/done").touch()
-        found = classified(out, upstream=a, ori=b, **(dict(upstream_2=a, ori_2=a) if wanted == "not repeated" else {}))
-        check(f"beside a stable sort: gives {ori, other, beside} the class {wanted!r}", found == [wanted], str(found))
-        if wanted == "stable sort":
-            (twin / "lane/script/ori/result.json").write_text('{"timeout": true}')
-            check("beside a stable sort that was cut short: open", [d[-1] for d in compare.differences(out)] == [""])
 
 
 def split(directory):
@@ -1623,8 +1606,7 @@ def split(directory):
     scope = parts.in_scope(run.UP / "t")
     for number in 1, 6:
         plan = parts.plan(scope, number)
-        check(f"each script in scope is in one of {number} parts and those before them", scope == sorted(s for part, these in plan.items() if part != "packs-qsort" for s in these))
-        check("those of qsort() are in both parts", len(plan["packs-qsort"]) == len(parts.QSORT) and {*plan["packs-qsort"]} < {*plan["packs"]})
+        check(f"each script in scope is in one of {number} parts and those before them", scope == sorted(s for these in plan.values() for s in these))
     check("a script without a time comes first", parts.plan([*scope, "t0000-x.sh"], 6)["packs"] == plan["packs"]
           and "t0000-x.sh" in [s for these in parts.plan([*scope, "t0000-x.sh"], 200).values() for s in these[:1]])
     numbers = [name[:5] for name in scope]
@@ -1639,20 +1621,17 @@ def split(directory):
         (base / "lane" / script / "done").touch()
         (base / "build.json").write_text(json.dumps(build))
 
-    for wrong, name, args in [("", "x.z", {}), ("", "x.packs-qsort", dict(script="a", upstream="s")), ("", "x.t1517", dict(script="c", left_out=["p"])), ("", "xy", dict(ori="p")),
+    for wrong, name, args in [("", "x.z", {}), ("", "x.t1517", dict(script="c", left_out=["p"])), ("", "xy", dict(ori="p")),
                               ("x.z has other ori than x.packs", "x.z", dict(ori="p")), ("x.z has other upstream than x.packs", "x.z", dict(upstream="s")),
                               ("x.z has other harness than x.packs", "x.z", dict(harness="i")), ("x.z left out other programs than x.packs", "x.z", dict(left_out=["p"])),
-                              ("x.packs-qsort has other ori than x.packs", "x.packs-qsort", dict(script="a", ori="p")), ("a is in x.packs and x.z", "x.z", dict(script="a"))]:
+                              ("a is in x.packs and x.z", "x.z", dict(script="a"))]:
         for old in directory.glob("x*"):
             shutil.rmtree(old)
         part("x.packs")
         part(name, **{"script": "b", **args})
         bases, problems = compare.recorded(label, "lane")
         check(f"puts {name} {args} beside x.packs: {wrong or 'right'}", problems == [wrong] * bool(wrong)
-              and [b.name for b in bases] == sorted({"x.packs", name} - {"x.packs-qsort", "xy"}), str((bases, problems)))
-    part("x.packs-qsort", ori="o", upstream="s")
-    bases, problems = compare.recorded(label.with_name("x.packs-qsort"), "lane")
-    check("evaluates the part beside a stable sort if it is named", [b.name for b in bases] == ["x.packs-qsort"] and not problems, str((bases, problems)))
+              and [b.name for b in bases] == sorted({"x.packs", name} - {"xy"}), str((bases, problems)))
     order, work = [], run.WORK
     run.WORK = directory
 
@@ -1724,11 +1703,10 @@ def cut(directory):
 
     def other(tools):
         compare.rules_and_programs = lambda: tools
-    beside = directory / "many-qsort"
     try:
         for change in [("at first", lambda: None, True), ("without a change", lambda: None, False), ("with another recording", lambda: write(out / "ori-2", whole, "z") or write(out / "upstream-2", whole), True),
                        ("after that", lambda: None, False), ("with a longer log", lambda: (out / "ori/log.z").write_bytes(zlib.compress(b"") + b" "), True), ("with other rules", lambda: other("x"), True),
-                       ("with other programs", lambda: (base / "build.json").write_text('{"ori": 1}'), True), ("beside a stable sort", lambda: write(beside / "lane/c/ori", whole), True),
+                       ("with other programs", lambda: (base / "build.json").write_text('{"ori": 1}'), True),
                        ("in the end", lambda: None, False)]:
             counted(*change)
     finally:
