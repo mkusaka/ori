@@ -1,0 +1,21 @@
+git init -q -b main .
+git config maintenance.auto false; git config gc.auto 0; git config pack.threads 1; git config index.threads 1; git config pack.writeReverseIndex true
+n='1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50'
+few='1 2 3 4 5 6 7 8 9 10 11 12'
+# a file for each commit, and all of them in one second
+for i in $n; do echo $i >f$i; done
+seq 1 200 >source; git add .; git commit -q -m base
+# branches of one commit each, with an author and a committer of its own
+for i in $few; do
+	git checkout -q -b b$i main; echo b$i >b$i; git add .
+	GIT_AUTHOR_NAME=author$i GIT_COMMITTER_NAME=committer$i git commit -q -m b$i
+done
+# a branch with one commit of each of them
+git checkout -q -b people main
+for i in $few; do GIT_AUTHOR_NAME=author$i GIT_COMMITTER_NAME=committer$i git merge -q --no-ff -m m$i b$i; done
+# conflicts in all files, and changes in some that have none
+git checkout -q -b left main; for i in $few; do echo left >f$i; done; git commit -q -a -m left
+git checkout -q -b right main; for i in $few; do echo right >f$i; done; git commit -q -a -m right
+git checkout -q main
+# commits without parents, all alike to a comparison by generation and time
+for i in $n; do git update-ref refs/roots/$i $(git commit-tree -m root$i $(printf '100644 blob %s\tr%s\n' $(git rev-parse :f$i) $i | git mktree)); done
