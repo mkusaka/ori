@@ -1,4 +1,5 @@
-//! `QSORT()`: sorts with `qsort()` of the C library.
+//! `QSORT()` and `QSORT_S()`: sorts with `qsort()` of the C library, and with the
+//! merge sort of Git. Ported from compat/posix.h and compat/qsort_s.c.
 //!
 //! C leaves the order of elements that compare equal to the library: glibc
 //! keeps it, macOS does not. Use these functions where C uses `QSORT()` and the
@@ -6,6 +7,10 @@
 //! initial order as in C. `QSORT_S()`, `string_list_sort()` and
 //! `STABLE_QSORT()` are merge sorts of Git itself: use `slice::sort_by()` for
 //! them, and for `QSORT()` if no two elements compare equal.
+//!
+//! `slice::sort_by()` may panic if the comparison is no order, such as one that
+//! finds a < b < c < a, and its result is then another one than that of C. Use
+//! [`merge_sort_by()`] there.
 
 use std::any::Any;
 use std::cell::OnceCell;
@@ -72,7 +77,12 @@ pub fn qsort_by<T>(items: &mut [T], compare: impl Fn(&T, &T) -> Ordering) {
     if items.len() < 2 {
         return;
     }
-    let mut order = order_by(items, compare);
+    let order = order_by(items, compare);
+    reorder(items, order);
+}
+
+/// Moves the item at `order[i]` to `i`, for all of them.
+fn reorder<T>(items: &mut [T], mut order: Vec<usize>) {
     for start in 0..order.len() {
         let mut at = start;
         while order[at] != start {
@@ -87,6 +97,39 @@ pub fn qsort_by<T>(items: &mut [T], compare: impl Fn(&T, &T) -> Ordering) {
 /// [`qsort_by()`] with the order of a key.
 pub fn qsort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
     qsort_by(items, |a, b| key(a).cmp(&key(b)));
+}
+
+/// `git_qsort_s()` and `git_stable_qsort()`, with the same comparisons in the same
+/// sequence: any comparison gives the result of C.
+pub fn merge_sort_by<T>(items: &mut [T], compare: impl Fn(&T, &T) -> Ordering) {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    let mut tmp = Vec::with_capacity(items.len());
+    msort_with_tmp(&mut order, &mut tmp, &|a, b| compare(&items[a], &items[b]));
+    reorder(items, order);
+}
+
+fn msort_with_tmp(order: &mut [usize], tmp: &mut Vec<usize>, compare: &impl Fn(usize, usize) -> Ordering) {
+    if order.len() <= 1 {
+        return;
+    }
+    let (b1, b2) = order.split_at_mut(order.len() / 2);
+    msort_with_tmp(b1, tmp, compare);
+    msort_with_tmp(b2, tmp, compare);
+
+    tmp.clear();
+    let (mut b1, mut b2) = (&*b1, &*b2);
+    while let ([first, rest1 @ ..], [second, rest2 @ ..]) = (b1, b2) {
+        if compare(*first, *second).is_le() {
+            tmp.push(*first);
+            b1 = rest1;
+        } else {
+            tmp.push(*second);
+            b2 = rest2;
+        }
+    }
+    // What is left of the second half is in its place.
+    tmp.extend_from_slice(b1);
+    order[..tmp.len()].copy_from_slice(tmp);
 }
 
 #[cfg(test)]
@@ -180,6 +223,42 @@ mod tests {
             }
             sorted.sort_unstable();
             assert_eq!(sorted, numbers);
+        }
+    }
+
+    #[test]
+    fn merge_sort() {
+        for len in NUMBERS {
+            let numbers: Vec<u32> = (0..len as u32).collect();
+            for (i, compare) in COMPARISONS.into_iter().enumerate() {
+                let mut ours = numbers.clone();
+                merge_sort_by(&mut ours, |&a, &b| compare(a, b));
+                if i < 9 {
+                    let mut stable = numbers.clone();
+                    stable.sort_by(|&a, &b| compare(a, b));
+                    assert!(ours == stable, "{len} elements, comparison {i}");
+                }
+                ours.sort_unstable();
+                assert_eq!(ours, numbers);
+            }
+        }
+    }
+
+    /// Each number is less than the next one, and 2 is less than 0. The results are
+    /// those of git_stable_qsort().
+    #[test]
+    fn merge_sort_without_an_order() {
+        for (mut numbers, sorted, compared) in [
+            ([0, 1, 2], [0, 1, 2], vec![(1, 2), (0, 1)]),
+            ([2, 1, 0], [2, 0, 1], vec![(1, 0), (2, 0)]),
+            ([1, 0, 2], [1, 2, 0], vec![(0, 2), (1, 2)]),
+        ] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            merge_sort_by(&mut numbers, |&a, &b| {
+                calls.borrow_mut().push((a, b));
+                if (a + 1) % 3 == b { Ordering::Less } else { Ordering::Greater }
+            });
+            assert_eq!((numbers, calls.into_inner()), (sorted, compared));
         }
     }
 
