@@ -1,0 +1,12 @@
+{
+ "impl": "ori",
+ "lane": "sha256-reftable",
+ "os": "Linux",
+ "release": "6.12.118+deb13-cloud-arm64",
+ "machine": "aarch64",
+ "scripts": 1063,
+ "started": "2026-12-24T20:27:37+0000",
+ "binary_sha256": "9805d93fa6e217bbd9c8e32821dd602ce080580553a322ea3545da03b158fc37",
+ "ori_commit": "d32ccc58381ca0ca817cc8737da1611c8dc0b3b4",
+ "ori_dirty": false
+}
