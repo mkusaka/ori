@@ -856,6 +856,7 @@ def texts(_):
     folder = "/var/folders/ab/" + "x" * 30 + "/T/"
     for first, second, others in (folder + "a1B2_c3D4e/0001-x.patch", folder + "zzzzzzzzzz/0001-x.patch", [folder + "a1B2_c3D4e/0001-y.patch", folder + "a1B2_c3D4/0001-x.patch", folder + "a/a1B2_c3D4e/0001-x.patch", "/x" + folder + "a1B2_c3D4e/0001-x.patch"]), \
             ("/private" + folder + "a1B2_c3D4e", "/private" + folder + "zzzzzzzzzz", [folder + "a1B2_c3D4e"]), ("/tmp/a1B2_c3D4e", "/tmp/zzzzzzzzzz", ["/tmp/a1B2_c3D4ef", "/tmq/a1B2_c3D4e"]), \
+            ("/var/tmp/a1B2_c3D4e/0001-x.patch", "/var/tmp/zzzzzzzzzz/0001-x.patch", ["/var/tmp/a1B2_c3D4e/0001-y.patch", "/var/tmp/a1B2_c3D4ef/0001-x.patch", "/x/var/tmp/a1B2_c3D4e/0001-x.patch"]), \
             ("/r/.git/.gitsendemail.header.a1B2_c", "/r/.git/.gitsendemail.header.zzzzzz", ["/r/.git/.gitsendemail.msg.zzzzzz", "/r/.git/.gitsendemail.header.zzzzzzz", "/r/.git/.gitsendemail.header.zzzzzz.x"]):
         a, b, *rest = map(compare.argument, (first, second, *others))
         check(f"takes only the random part of the names of git send-email for random: {first}", a == b and a not in rest, str((a, b, rest)))
@@ -1066,9 +1067,10 @@ def texts(_):
     check("puts the parts of each side band together while a pack is sent, and changes no byte", a == b and a not in others, a + str(others))
     a, b = (compare.text(side(*v), None) for v in ((b"\1x", b"\2y", b"\1z"), (b"\1xz", b"\2y")))
     check("not where no pack is sent", a != b)
-    for path, good in ("/v/T//.git_cron_edit_tmp{}", True), ("/v/T/git-difftool.{}/left/", True), ("/v/T/git-difftoolx.{}/left/", False), ("/v/T/git-difftool.{}x/left", False), ("/v/T//.git_cron_edit_x{}", False), ("/v/T//.git_cron_edit_tmp{}x", False):
+    for path, good in ("/v/T//.git_cron_edit_tmp{}", True), ("/v/T/git-difftool.{}/left/", True), ("/v/T/git-difftoolx.{}/left/", False), ("/v/T/git-difftool.{}x/left", False), ("/v/T//.git_cron_edit_x{}", False), ("/v/T//.git_cron_edit_tmp{}x", False), \
+            ("/r/.git/schedule_daily_{}.xml", True), ("/r/.git/schedule_daily_{}", True), ("/r/.git/schedule_x_{}.xml", False), ("/r/.git/schedule_daily_{}.xmlx", False):
         kinds = [compare.name(processes.Process(0, ["crontab", path.format(v)], start=0, last=1)) for v in ("dTu1N5", "SIzNkp")]
-        check(f"the random name of a file for crontab or a directory of git difftool: {path}", (kinds[0] == kinds[1]) == good, str(kinds))
+        check(f"the random name of a file for crontab or schtasks or a directory of git difftool: {path}", (kinds[0] == kinds[1]) == good, str(kinds))
     objects = lambda *these: [(("state", "3", f".git/objects/{o * 2}/{o * 38}"), *(("-", v) if new else (v, "-"))) for o, new, v in these]
     x, small, big = "object 444 links 1 | " + "1" * 40 + "\ntree 5", "object 444 links 1 | " + "2" * 40 + "\ntree 5", "object 444 links 1 | " + "2" * 40 + "\ntree 6"
     folder = (("state", "3", ".git/objects/22/"), "-", "dir 755")
@@ -1167,6 +1169,7 @@ def rules(_):
     connectivity = " > git --shallow-file /t d/.git/shallow.lock rev-list --objects --stdin --not --all --alternate-refs --quiet --connectivity-check=full"
     tag = lambda *signature, payload="message": ["object " + H, "type commit", "", payload, *signature]
     one, two = pgp(1), pgp(2)
+    signed = lambda signature, payload="message", first="gpgsig ": ["tree " + H, *(prefix + line for prefix, line in zip([first, *" " * len(signature)], signature)), "", payload]
     get = '127.0.0.1 - - <> "GET /smart_namespace/repo.git/objects/{} HTTP/1.1" {} {}'.format
     ipc = lambda names: ["file 644 links 1", *(f"sent:{c}{n:0>8} rcvd:{c}{n:0>8}" for c, n in names.split()), "client (good 4)"]
     asks = [get("aa/1", 200, 10), get("bb/2", 200, 20)]
@@ -1182,6 +1185,8 @@ def rules(_):
     count, always = "echo . >>count; sed s/^/clean:/", 'test-tool rot13-filter --always-delay --log="/r/trash directory.t2082-x/delayed.log" clean smudge delay'
     cleaned = ["START", "init handshake complete", *(f"IN: clean {name}.d 5 [OK] -- OUT: 5 . [OK]" for name in "WX"), "STOP"]
     hello = "100644 ce013625030ba8dba906f756967f9e9ca394464a 0 hello\tstat {} size 6 valid 0 extended 0 flags 0000 length 5".format
+    schedule = "error: unable to create '/r/trash directory/repo/.git/objects/schedule.lock': {}.".format
+    marked_root = "untracked dir '' valid {} check_only False exclude 23dda0c04bfe9f71e3477f4d9f66afc14ad1fad1 []".format
     place = "/r/trash directory.t6500-x/expired/pack"
     expired = f"git -C cruft--max-size gc --cruft --expire-to={place} > git repack -d --expire-to={place} > git pack-objects --local {place} --cruft --non-empty"
     delay = "test-tool rot13-filter --log=bug.log clean smudge delay"
@@ -1271,6 +1276,23 @@ def rules(_):
         ("t5003-x", "status", archive, ["0"], ["141"], [(["128"],), ("where", "git archive HEAD")]),
         ("t5003-x", "stdout", archive, ["= x", "# 0002"], ["= x"], [(["= y"],), (["= x", "# 0000"],), (["= x", "# 0002", "= z"],)]),
         ("t5526-x", "stderr", "git fetch --recurse-submodules same-name-2", ["From x", ours, theirs, "Errors"], ["From x", theirs, ours, "Errors"], [(["From x", ours, "Errors"],), (["Errors", theirs, ours, "From x"],)]),
+        *((script, kind, where, tag(*one), tag(*two), [(tag(*two, payload="massage"),), (tag(),), (tag(*pgp(2, key=b"\2" * 20)),), (other,), ("where", "x")]) for script, kind, where, other in (
+            ("t4202-x:132", "state", "forged", "t4202-x:131"), ("t4202-x:132", "stdout", "git cat-file tag signed_tag_bad", "t4202-x:133"))),
+        ("t7003-x:31", "stdout", f"git filter-branch -f --msg-filter cat > git-filter-branch -f --msg-filter cat > git cat-file commit {H}", signed(one), signed(two),
+         [(signed(two, payload="massage"),), (signed(two)[:-1],), (signed(pgp(2, key=b"\2" * 20)),), (signed(two, first="gpgsix "),), ("t7003-x:30",), ("where", f"git cat-file commit {H}")]),
+        ("t4202-x:136", "state", "raw", ["object x", "A" * 64, "A" * 20 + "=="], ["object x", "A" * 64, "B" * 20 + "=="],
+         [(["object y", "A" * 64, "B" * 20 + "=="],), (["object x", "A" * 64],), (["object x", "A" * 64, "x"],), (["object x", "A" * 64, G],), ("t4202-x:135",), ("where", "x")]),
+        ("t5534-x:9", "state", "push", ["nonce 1", "= " + "A" * 64, "= =eC6y"], ["nonce 1", "= " + "B" * 64, "= =A7zV"],
+         [(["nonce 2", "= " + "B" * 64, "= =A7zV"],), (["nonce 1", "= " + "B" * 64],), (["nonce 1", "= " + "B" * 65, "= =A7zV"],), (["nonce 1", "= " + G, "= =A7zV"],), ("t5534-x:6",), ("where", "x")]),
+        ("t2080-x:2", "variables", "git -C various_sequential checkout --recurse-submodules B2 > git submodule foreach --quiet > git rev-parse --git-dir",
+         ["A=1", "GIT_TRACE2_PARENT_NAME=checkout/_run_dashed_"], ["A=1", "GIT_TRACE2_PARENT_NAME=checkout/submodule"],
+         [(["A=2", "GIT_TRACE2_PARENT_NAME=checkout/submodule"],), (["A=1", "GIT_TRACE2_PARENT_NAME=x"],), (["A=1"],), ("t2080-x:7",), ("where", "git submodule foreach > x")]),
+        ("t2080-x:5", "variables", "git clone --recurse-submodules --branch B2 various various_parallel_clone > git submodule update --recursive > git rev-parse --git-dir",
+         ["GIT_TRACE2_PARENT_NAME=clone/_run_dashed_"], ["GIT_TRACE2_PARENT_NAME=clone/submodule"], [(["GIT_TRACE2_PARENT_NAME=x"],), ("where", "git clone --branch B2 various various_parallel_clone > x")]),
+        ("t5534-x:9", "stdin", "git receive-pack dst #2", ["= " + "A" * 64], ["= " + "B" * 64], [(["= " + G],), ("where", "git receive-pack dst2")]),
+        ("t7527-x:35", "stderr", "git fsmonitor--daemon start > git fsmonitor--daemon run --detach --ipc-threads=8",
+         ["BUG: compat/fsmonitor/fsm-listen-linux.c:144: double remove of watch for '/t/T1/T2/T3'"], ["BUG: crates/gitcore/src/fsm_listen_linux.rs:175: double remove of watch for '/t/T1/T2/T3'"],
+         [(["BUG: crates/gitcore/src/fsm_listen_linux.rs:175: x"],), ([],), ("t7527-x:36",), ("where", "git fsmonitor--daemon start")]),
         ("t7004-x", "stdout", "git cat-file tag signed-tag", tag(*one), tag(*two), [
             (tag(*two, payload="massage"),), (tag(),), (tag(*two[:-1]),), (tag(*two, "x"),), ([*tag(), *two[:1], "Comment: x", *two[1:]],),
             *((tag(*pgp(2, **{what: value})),) for what, value in (("kind", 1), ("key", b"\2" * 20), ("algorithm", 1), ("hashed_with", 10), ("extra", b"\2\x1cx"))),
@@ -1291,8 +1313,14 @@ def rules(_):
           for script, kind, where, prefix, first, other in (
               ("t6200-x:8", "state", "actual", "# ", "# ", ("t6200-x:7",)), ("t6200-x:9", "stdout", "git fmt-merge-msg", "# ", "# ", ("t6200-x:30",)), ("t9305-x", "state", "output", "", "", ("t9306-x",)),
               ("t9305-x", "stdin", "git -C new fast-import --quiet --signed-commits=strip", "", "", ("t9306-x",)), ("t9350-x:37", "stdout", "git -C new cat-file commit refs/heads/ssh-signing", " ", "gpgsig ", ("t9350-x:36",)),
+              ("t9306-x:8", "state", "output", "", "", ("t9306-x:7",)), ("t9306-x:20", "stdout", "git -C import cat-file tag ssh-signed", "", "", ("where", "git -C import cat-file tag gpg-signed")),
               ("t7528-x:16", "state", "forged1", " ", "gpgsig ", ("t7528-x:18",)))),
         ("t6423-x:71", "state", "12n2/.git/index", [hello("file")], [hello("file-ctime")], [([hello("file-mtime")],), ([hello("file-ctime").replace("size 6", "size 0")],), ("t6423-x:70",), ("where", "12n1/.git/index")]),
+        ("t7900-x:82", "stderr", "git -C repo maintenance start --scheduler=systemd", [schedule("Result too large"), "fatal: x"], [schedule("File exists"), "fatal: x"],
+         [([schedule("Permission denied"), "fatal: x"],), ([schedule("File exists"), "fatal: y"],), ([schedule("File exists")],), ("t7900-x:81",), ("where", "git maintenance start --scheduler=systemd")]),
+        ("t7508-x:130", "state", "slowstatus/.git/index", ["a", marked_root("None")], ["a", marked_root("file size 192")],
+         [(["a", marked_root("file size 224")],), (["a", marked_root("file size 192").replace("False", "True")],), (["a", marked_root("file size 192").replace("23dd", "33dd")],), (["b", marked_root("file size 192")],),
+          ("t7508-x:129",), ("where", ".git/index")]),
         ("t6500-x:28", "state", "expired/pack-{d5848feb86a612c1}.pack", ["-"], ["pack 444 links 1 | 7fa6f4e502a1eec253038a309fb4c44f96f4ac5d", "right"],
          [(["pack 444 links 1 | " + H, "right"],), (["pack 444 links 1 | 7fa6f4e502a1eec253038a309fb4c44f96f4ac5d", "x"],), ("t6500-x:29",), ("where", "expired/pack-{d5848feb86a612c2}.pack")]),
         ("t6500-x:28", "stdout", expired, [], ["e3d12029aaf1970626ea6fb8fcf7468e37b137e9"], [([H],), ("t6500-x:27",), ("where", expired.replace(" --cruft --non", " --non"))]),
