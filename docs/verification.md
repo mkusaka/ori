@@ -220,11 +220,30 @@ date.
 `review` means that the condition is read and signed off for each block, which
 never makes a property more than `partial`.
 
+## Order of the work
+
+Decided on Dec 25 2026. After phase 1 the faithful version is finished first, in
+this order:
+
+1. **Reduce `unsafe`.** Each block of [unsafe.tsv](unsafe.tsv) is replaced by safe
+   code, moved behind a small safe interface that many callers share, or kept with
+   its precondition. The number of blocks alone is no goal: a block must not get a
+   weaker check, and behaviour, order of system calls and errors stay as they are.
+2. **Proofs** of the properties in this file, on the code that results.
+3. **Compatibility again:** the whole final check of phase 1, from the start, with one
+   build of the resulting commit.
+
+In all of this each function keeps its counterpart in C
+([porting-map.tsv](porting-map.tsv)). Large changes of the design, and the work on
+performance that needs them, belong to a separate fast version that starts later
+from the finished faithful one.
+
 ## Tools and methods to be evaluated in phase 3
 
 Nothing here changes the list of properties, their status or the rules above. The
-evaluation starts when phases 1 and 2 are complete. Until then these are
-candidates: their present state, versions and licences have to be checked first.
+evaluation starts when phase 1 is complete and `unsafe` has been reduced (see
+"Order of the work"). Until then these are candidates: their present state,
+versions and licences have to be checked first.
 
 | Candidate | Possible use here | Priority |
 |-----------|-------------------|----------|
