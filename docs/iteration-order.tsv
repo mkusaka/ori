@@ -90,6 +90,7 @@ builtin/worktree.c	pathcmp	array, QSORT() by path	worktrees with the same path: 
 pathspec.c	pathspec_item_cmp	array, QSORT() by path	with a maximal depth: paths that differ in their magic only	pathspec.rs	same: calls qsort()
 bundle-uri.c	compare_creation_token_decreasing	array, QSORT()	bundles with the same creationToken: order of the downloads	bundle_uri.rs	same: calls qsort()
 refs/reftable-backend.c	transaction_update_cmp	array, QSORT()	a reference and the first entry of its reflog when references are migrated	refs/reftable_backend.rs	same: calls qsort()
+ref-filter.c, versioncmp.c	compare_refs, versioncmp	array, QSORT_S()	versioncmp() is no order with some values of versionsort.suffix: v1 < v1--rc < v1-rc < v1 with "-rc". The output of for-each-ref, tag, branch and ls-remote depends on the algorithm, with any C library	ref_filter.rs	fixed: calls merge_sort_by() of qsort.rs, which is that of Git
 line-log.c, refs/packed-backend.c, diff.c	range_cmp, jump_list_entry_cmp, dirstat_compare	array, QSORT()	ranges with the same start are merged; the numbers of a path are added up	line_log.rs, refs/packed_backend.rs, diff/stat.rs	no effect
 diffcore-delta.c	spanhash_cmp	array, QSORT()	empty slots only are equal	diffcore_delta.rs	no effect
 reftable/writer.c	reftable_writer_add_refs, reftable_writer_add_logs	array, qsort() by key	records with the same key are an error in any order	reftable/writer.rs	no effect
