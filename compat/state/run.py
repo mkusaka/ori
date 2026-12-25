@@ -151,12 +151,26 @@ class Recorder(threading.Thread):
             if self.clock == "tock":
                 time.sleep(1 - time.time() % 1)
 
+    def end(self):
+        """Lets it end after what the script has reported."""
+        while self.is_alive():
+            # It may wait for the end of either pipe.
+            for name, flags in (self.pipe, os.O_WRONLY), (f"{self.pipe}.reply", os.O_RDONLY):
+                try:
+                    fd = os.open(name, flags | os.O_NONBLOCK)
+                except OSError:
+                    continue
+                if flags == os.O_WRONLY:
+                    os.write(fd, b"quit")
+                os.close(fd)
+            self.join(0.05)
+
     def run(self):
         with open(self.out, "w") as out:
             while True:
                 with open(self.pipe) as pipe:
                     test = pipe.read().strip()
-                # Several, if this thread did not run between two of them, see run_one().
+                # Several, if this thread did not run between two of them, see end().
                 if re.fullmatch("(quit)+", test):
                     return
                 try:
@@ -167,8 +181,11 @@ class Recorder(threading.Thread):
                 out.write(json.dumps([test, os.path.getsize(self.log), changed, removed, *more]) + "\n")
                 if test.isdigit():
                     self.before(int(test) + 1)
-                with open(f"{self.pipe}.reply", "w") as reply:
-                    reply.write("done\n")
+                try:
+                    with open(f"{self.pipe}.reply", "w") as reply:
+                        reply.write("done\n")
+                except BrokenPipeError:  # the script was killed, and end() has opened the pipe
+                    return
 
 
 def run_one(script, prefix, lane, directory, out, timeout, clock="", tests=(), begin=0):
@@ -208,17 +225,7 @@ def run_one(script, prefix, lane, directory, out, timeout, clock="", tests=(), b
             pass
         p.wait()
         script_group = None
-    while recorder.is_alive():
-        # It may wait for the end of either pipe.
-        for name, flags in (pipe, os.O_WRONLY), (f"{pipe}.reply", os.O_RDONLY):
-            try:
-                fd = os.open(name, flags | os.O_NONBLOCK)
-            except OSError:
-                continue
-            if flags == os.O_WRONLY:
-                os.write(fd, b"quit")
-            os.close(fd)
-        recorder.join(0.05)
+    recorder.end()
     left = end_all(directory)
     (out / "log.z").write_bytes(zlib.compress(log.read_bytes(), 1))
     remove(directory)

@@ -678,30 +678,30 @@ def reftables(directory):
 
 def recorder(directory):
     """How the thread that takes the snapshots ends."""
-    def states(number, *parts):
-        """What it has written when these parts come before it reads."""
-        top, reads = Path(directory) / str(number), []
+    def states(number, *reports, quits=0, killed=False):
+        """The tests that it has written, and the state that it takes after each. The last report gets no reply if the script was killed then."""
+        top = Path(directory) / str(number)
         (top / "trash").mkdir(parents=True)
         (top / "log").touch()
         r = run.Recorder(top / "pipe", top / "log", top / "trash", snapshot.Store(top / "store"), top / "states", GIT)
-        real = r.snapshots.take
-        r.snapshots.take = lambda: reads.append(1) or real()
         r.start()
-        for part in parts:
+        for report in reports:
+            (top / "pipe").write_text(f"{report}\n")
+            if report != reports[-1] or not killed:
+                (top / "pipe.reply").read_text()
+        if quits:
+            # As end(), but the thread does not read in between.
             with open(top / "pipe", "wb", buffering=0) as pipe:
-                for piece in part:
-                    pipe.write(piece)
-            if b"quit" not in part[-1]:
-                with open(top / "pipe.reply") as reply:
-                    reply.read()
-        r.join(5)
-        return [json.loads(line)[0] for line in (top / "states").read_text().splitlines()], r.is_alive()
-    found = [states(n, *parts) for n, parts in enumerate(([[b"1\n"], [b"quit"]], [[b"1\n"], [b"quit", b"quit"]], [[b"quit"] * 5]))]
-    check("ends without another state if it is told to more than once before it reads", found == [(["1"], False), (["1"], False), ([], False)], str(found))
-    # A script that was killed while it reported: its last state is there, under a name that no complete run has.
-    threading.Thread(target=lambda: [time.sleep(1), open(Path(directory) / "k/pipe.reply").read()], daemon=True).start()
-    found = states("k", [b"2\nquit"], [b"quit"])
-    check("does not take a report and the end together for the end", found == (["2\nquit"], False), str(found))
+                for _ in range(quits):
+                    pipe.write(b"quit")
+            r.join(5)
+        found = r.is_alive()
+        r.end()
+        return [json.loads(line)[0] for line in (top / "states").read_text().splitlines()], found
+    found = [states(n, *reports, quits=quits) for n, (reports, quits) in enumerate(((["1"], 1), (["1", "done"], 2), ([], 5)))]
+    check("ends without another state if it is told to more than once before it reads", found == [(["1"], False), (["1", "done"], False), ([], False)], str(found))
+    found = states("killed", "1", "2", killed=True)[0]
+    check("keeps the last state of a script that was killed after its report", len(found) == 2 and re.fullmatch(r"2\n?(quit)*", found[1]), str(found))
 
 
 def runs(directory):
@@ -1449,8 +1449,7 @@ def rules(_):
         ("t4202-x:95", "stdout", "git log --oneline --reverse", ["1", "2", "3"], ["1", "2", "3", "4"], [(["1", "2", "4"],), ([],), (["2", "3"],), (["1", "2", "x", "4"],), ("t4202-x:94",), ("where", "git log --oneline")]),
         ("t4202-x:95", "status", "git log --oneline --reverse", ["None"], ["0"], [(["1"],), (["signal 9"],), ("t4202-x:94",), ("where", "git log --oneline")]),
         ("t0007-x:18", "stdout", "git var GIT_ATTR_SYSTEM #2", ["/w/upstream-install/etc/gitattributes"], ["/w/x/programs/ori/etc/gitattributes"], [(["/etc/gitattributes"],), (["/w/x/programs/ori/etc/gitattributes", "x"],), ("where", "git var GIT_ATTR_GLOBAL")]),
-        ("t9902-x:265", "stdout", "git --list-cmds=main,others,alias,nohelpers", ["p4", "rm", "svn"], ["rm"], [([],), (["rm", "x"],), (["mv"],), ("t9902-x:264",), ("where", "git --list-cmds=main")])
-        if sys.platform == "linux" else ("t9902-x:270", "state", "out", ["p4", "rm"], ["rm"], [(["mv"],)]),
+        ("t9902-x:265", "stdout", "git --list-cmds=main,others,alias,nohelpers", ["p4", "rm", "svn"], ["rm"], [([],), (["rm", "x"],), (["mv"],), ("t9902-x:264",), ("where", "git help -a")]),
         ("t7610-x:25", "state", "actual", ["/var/tmp/git-mergetool-tpjnuu/both_LOCAL_661187", "x"], ["/var/tmp/git-mergetool-EKcrdY/both_LOCAL_672996", "x"],
          [(["/var/tmp/git-mergetool-EKcrdY/both_BASE_672996", "x"],), (["/var/tmp/git-mergetool-EKcrdY/both_LOCAL_672996", "y"],), ("t7610-x:24",), ("where", "expect")]),
         ("t5702-x:76", "status", old_fetch, ["0"], ["141"], [(["128"],), ("t5702-x:75",), ("where", "git -C http_child fetch")]),
