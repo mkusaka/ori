@@ -217,6 +217,8 @@ crates/gitcore/src/progress.rs	set_timer	block	setitimer	`v` is a valid timer va
 crates/gitcore/src/progress.rs	set_progress_signal	block	sigaction,sigemptyset,zeroed	the zeroed sigaction is completed before use, and the handler only stores to an atomic.	U05
 crates/gitcore/src/progress.rs	clear_progress_signal	block	signal	ignoring a signal needs no handler.	U05
 crates/gitcore/src/progress.rs	is_foreground_fd	block	getpgid,tcgetpgrp	plain queries.	U05
+crates/gitcore/src/qsort.rs	compare_entries	block	-	qsort() calls this with pointers to two elements of its array, or to copies of them, and changes neither meanwhile.	U15
+crates/gitcore/src/qsort.rs	order_by	block	qsort	the pointer, the number and the size are those of the elements of the vector, which can be moved as bytes. compare_entries() takes pointers to such elements and does not unwind. qsort() of macOS and glibc stays within the array for any results of the comparison.	U15
 crates/gitcore/src/read_cache.rs	fake_lstat	block	zeroed	the structure consists of integers.	U10
 crates/gitcore/src/read_cache.rs	refresh	block	isatty	isatty only inspects the descriptor.	U11
 crates/gitcore/src/refs/reftable_backend.rs	write_options	block	umask	umask() has no preconditions; the mask is restored at once.	U11
