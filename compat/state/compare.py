@@ -7,7 +7,7 @@ A difference is found where it begins: the state of a path is reported for the
 first test after which it differs, and again after each test in which one side
 changes it.
 """
-import argparse, base64, collections, concurrent.futures as cf, contextlib, difflib, fnmatch, functools, hashlib, io, itertools, json, os, re, struct, sys, tarfile, zipfile, zlib
+import argparse, base64, collections, concurrent.futures as cf, contextlib, difflib, fnmatch, functools, hashlib, io, itertools, json, math, os, re, struct, sys, tarfile, zipfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -265,32 +265,69 @@ def plain(where):
     return re.sub(r" #\d+(?= > |$)", "", where)
 
 
-def longest(a, b):
-    """The positions of a longest common subsequence. SequenceMatcher looks for long blocks
-    instead: of two processes that change places in a loop, it moves whole rounds."""
+# longest() needs a time that grows with the product of the numbers of lines, about 10 s for this one, explained() one
+# that grows with the lines that it looks at. What needs more is no match and not explained: it is shown as a difference.
+PRODUCT, LOOKED_AT = 100_000_000_000, 50_000_000
+
+
+def middle(a, b):
+    """Where the lines begin and end that are left without those that both have at their begin and end."""
     start, x, y = 0, len(a), len(b)
     while start < min(x, y) and a[start] == b[start]:
         start += 1
     while min(x, y) > start and a[x - 1] == b[y - 1]:
         x, y = x - 1, y - 1
+    return start, x, y
+
+
+def longest(a, b):
+    """The positions of a longest common subsequence. SequenceMatcher looks for long blocks
+    instead: of two processes that change places in a loop, it moves whole rounds. Beyond PRODUCT only what both have
+    at their begin and end."""
+    start, x, y = middle(a, b)
     found = [(i, i) for i in range(start)] + [(x + i, y + i) for i in range(len(a) - x)]
-    if (x - start) * (y - start) > 4_000_000:
-        blocks = difflib.SequenceMatcher(None, a[start:x], b[start:y], autojunk=False).get_matching_blocks()
-        return sorted(found + [(start + m.a + i, start + m.b + i) for m in blocks for i in range(m.size)])
-    # rows[i][j]: the length for a[i:x] and b[j:y]
-    rows = [[0] * (y - start + 1)]
-    for i in range(x - 1, start - 1, -1):
-        row, below = [0] * (y - start + 1), rows[-1]
-        for j in range(y - start - 1, -1, -1):
-            row[j] = below[j + 1] + 1 if a[i] == b[start + j] else max(below[j], row[j + 1])
-        rows.append(row)
-    rows.reverse()
-    i, j = 0, 0
-    while i < x - start and j < y - start:
+    height, width = x - start, y - start
+    if height * width > PRODUCT:
+        return found
+    # Row i has a bit for each line of b[start:y], the last one in the lowest: 0 where the longest common subsequence of
+    # a[start + i:x] and the lines from there on is longer than without that line (Hyyro, "Bit-Parallel LCS-length
+    # Computation Revisited"). Only every step-th row is kept; the rows between them are made again on the way.
+    full, places = (1 << width) - 1, {line: [] for line in a[start:x]}
+    for j in range(width):
+        if (here := places.get(b[start + j])) is not None:
+            here.append(width - 1 - j)
+
+    @functools.lru_cache(1 + 500_000_000 // (width + 1))  # 64 MB
+    def bits(line):
+        out = bytearray(width // 8 + 1)
+        for place in places[line]:
+            out[place >> 3] |= 1 << (place & 7)
+        return int.from_bytes(out, "little")
+
+    def above(i, row):
+        """Row i, from the one below."""
+        common = row & bits(a[start + i])
+        return (row + common | row - common) & full
+
+    def length(row, j):
+        return width - j - (row & (1 << width - j) - 1).bit_count()
+    step = math.isqrt(height) + 1
+    kept, row = {height: full}, full
+    for i in range(height - 1, -1, -1):
+        row = above(i, row)
+        if i % step == 0:
+            kept[i] = row
+    i, j, rows = 0, 0, {}
+    while i < height and j < width:
+        if i not in rows or i + 1 not in rows:
+            last = min(i - i % step + step, height)
+            rows = {last: kept[last]}
+            for k in range(last - 1, i - 1, -1):
+                rows[k] = above(k, rows[k + 1])
         if a[start + i] == b[start + j]:
             found.append((start + i, start + j))
             i, j = i + 1, j + 1
-        elif rows[i + 1][j] >= rows[i][j + 1]:
+        elif length(rows[i + 1], j) >= length(rows[i], j + 1):
             i += 1
         else:
             j += 1
@@ -493,15 +530,14 @@ def within(short, long):
 @functools.lru_cache(64)
 def segments(a, b):
     """[(equal, lines of a, lines of b)]"""
-    found, i, j = [], 0, 0
+    found, i, j, same = [], 0, 0, 0
     for k, m in [*longest(a, b), (len(a), len(b))]:
-        if (k, m) != (i, j):
-            found.append((False, a[i:k], b[j:m]))
-        if k < len(a):
-            if found and found[-1][0]:
-                found[-1] = True, (*found[-1][1], a[k]), ()
-            else:
-                found.append((True, a[k:k + 1], ()))
+        if (k, m) != (i, j) or k == len(a):
+            if same < i:
+                found.append((True, a[same:i], ()))
+            if (k, m) != (i, j):
+                found.append((False, a[i:k], b[j:m]))
+            same = k
         i, j = k + 1, m + 1
     return found
 
@@ -510,7 +546,7 @@ def explained(a, again, b):
     """Whether b differs from a only where the second run of upstream does. What both have in common
     b has in the same order. In between it has the lines of one of them, some of the additional
     ones of the longer, or as many that are similar(). No line is missing that both have.
-    The arguments are lists of lines."""
+    The arguments are lists of lines. What is too much to find out is not explained, see LOOKED_AT."""
     a, again, b = map(tuple, (a, again, b))
     if a == again or b == again:
         return b == again
@@ -522,14 +558,28 @@ def explained(a, again, b):
         short, long = sorted((x, y), key=len)
         return z in (x, y) or within(short, z) and within(z, long) \
             or len(x) == len(y) == len(z) and all(map(similar, x, y, z))
-    ends, parts = {0}, segments(a, again)
+    start, i, j = middle(a, again)
+    if (i - start) * (j - start) > PRODUCT:
+        return False
+    ends, parts, looked_at = {0}, segments(a, again), 0
     for i, (equal, x, y) in enumerate(parts):
+        looked_at += len(ends) * len(x)
         if equal:
             ends = {p + len(x) for p in ends if b[p:p + len(x)] == x}
         else:
-            following = parts[i + 1][1][0] if i + 1 < len(parts) else None
-            ends = {n for p in ends for n in range(p, min(len(b), p + max(len(x), len(y))) + 1)
-                    if (n == len(b) if following is None else b[n:n + 1] == (following,)) and allowed(x, y, b[p:n])}
+            following, before, ends = parts[i + 1][1][0] if i + 1 < len(parts) else None, ends, set()
+            for p in before:
+                last = min(len(b), p + max(len(x), len(y)))
+                looked_at += last - p
+                for n in range(p, last + 1):
+                    if n not in ends and (n == len(b) if following is None else b[n:n + 1] == (following,)):
+                        looked_at += len(x) + len(y) + n - p
+                        if looked_at > LOOKED_AT:
+                            return False
+                        if allowed(x, y, b[p:n]):
+                            ends.add(n)
+        if looked_at > LOOKED_AT:
+            return False
     return len(b) in ends
 
 

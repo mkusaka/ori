@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Controls of the comparison: every kind of difference must be found, and what
 is normalised must not be. Uses upstream only."""
-import argparse, base64, errno, fnmatch, hashlib, io, json, os, re, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
+import argparse, base64, errno, fnmatch, hashlib, io, itertools, json, os, random, re, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
 from pathlib import Path
 
 import compare, packs, parts, processes, programs, run, snapshot
@@ -819,6 +819,45 @@ def texts(_):
 
     def compared(p, q):
         return [kind for kind, *_ in compare.compare_processes(p, q, "")]
+
+    def simple(a, b):
+        """The same by the definition, with a table of all lengths."""
+        rows = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
+        for i, j in itertools.product(reversed(range(len(a))), reversed(range(len(b)))):
+            rows[i][j] = rows[i + 1][j + 1] + 1 if a[i] == b[j] else max(rows[i + 1][j], rows[i][j + 1])
+        found, i, j = [], 0, 0
+        while i < len(a) and j < len(b):
+            if a[i] == b[j]:
+                found.append((i, j))
+            i, j = (i + 1, j + 1) if a[i] == b[j] else (i + 1, j) if rows[i + 1][j] >= rows[i][j + 1] else (i, j + 1)
+        return found
+    numbers = random.Random(1)
+    pairs = [[[numbers.randrange(kinds) for _ in range(numbers.randrange(40))] for _ in range(2)] for kinds in (2, 3, 9, 30) for _ in range(300)]
+    wrong = [pair for pair in pairs if len(compare.longest(*pair)) != len(simple(*pair)) or any(pair[0][i] != pair[1][j] for i, j in compare.longest(*pair))
+             or any(p >= q for x, y in itertools.pairwise(compare.longest(*pair)) for p, q in zip(x, y))]
+    check(f"a common subsequence is one of the longest, for {len(pairs)} pairs", not wrong, str(wrong[:1]))
+    # As t5004: every second line is equal; a cubic time would take hours here.
+    began, large = time.process_time(), [[f"{side}{i}" if i % 2 else "x" for i in range(30_000)] for side in "ab"]
+    check("thirty thousand lines, every second one equal, in a few seconds", len(compare.longest(*large)) == 15_000 and time.process_time() - began < 60, f"{time.process_time() - began} s")
+    product, looked_at = compare.PRODUCT, compare.LOOKED_AT
+    try:
+        less, more = ["x", *(f"y {i}" for i in range(200)), "z"], ["x", *(w for i in range(200) for w in (f"y {i}", "x")), "z"]
+        known = compare.explained(less, more, more[:-2] + more[-1:])
+        for name, value in ("PRODUCT", 5000), ("LOOKED_AT", 300):
+            compare.PRODUCT, compare.LOOKED_AT = product, looked_at
+            setattr(compare, name, value)
+            compare.segments.cache_clear()
+            check(f"explains nothing beyond the limit {name}, but what is equal", known and not compare.explained(less, more, more[:-2] + more[-1:])
+                  and compare.explained(less, more, more) and not compare.explained(less, less, more))
+        compare.PRODUCT = 5
+        check("beyond the limit only the begin and the end are common", compare.longest([*"abcdef"], [*"axcdyf"]) == [(0, 0), (5, 5)])
+        side = [[one(name, 2 * n, 2 * n + 1) for n, name in enumerate(names)] for names in (["a", "b", "c", "d", "e"], ["a", "x", "c", "y", "e"], ["a", "d", "c", "b", "e"])]
+        check("beyond the limit no difference of processes is lost", compared(side[0], side[1]) == ["started"] * 4 and compared(side[0], side[2]) == ["order"],
+              str([compared(side[0], other) for other in side[1:]]))
+    finally:
+        compare.PRODUCT, compare.LOOKED_AT = product, looked_at
+        compare.segments.cache_clear()
+
     together, apart = [one("a", 0, 5), one("b", 1, 6)], [one("a", 0, 1), one("b", 2, 3)]
     daemon = one("daemon", 0, 9)
     kinds = [compared(p, q) for p, q in ((together, together[::-1]), (together, apart[::-1]), (apart, together[::-1]),
