@@ -2247,7 +2247,15 @@ fn cmp_ref_sorting(s: &RefSorting, atom: &UsedAtom, a: &RefArrayItem, b: &RefArr
     let cmp = if s.sort_flags & REF_SORTING_VERSION != 0 {
         versioncmp_configured(until_nul(va.s()), until_nul(vb.s())).cmp(&0)
     } else if atom.cmp_type.get() == CmpType::Str {
-        if s.sort_flags & REF_SORTING_ICASE != 0 { strcasecmp(va.s(), vb.s()) } else { va.s().cmp(vb.s()) }
+        if s.sort_flags & REF_SORTING_ICASE == 0 {
+            va.s().cmp(vb.s())
+        } else if matches!(atom.arg, AtomArg::Raw { size: false }) {
+            // memcasecmp(): not only up to a NUL, and in any locale
+            let lower = |value: &'_ AtomValue| value.s().to_ascii_lowercase();
+            lower(va).cmp(&lower(vb))
+        } else {
+            strcasecmp(va.s(), vb.s())
+        }
     } else {
         va.value.cmp(&vb.value)
     };
