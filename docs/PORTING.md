@@ -159,6 +159,11 @@ below them, with the same initial size, insertions and removals as in C; do not
 sort, and use the maps of the standard library only for lookups.
 `docs/iteration-order.tsv` lists the places.
 
+Where C sorts with `QSORT()` and the comparison does not tell all elements apart,
+use `crate::qsort`, which calls `qsort()` of the C library, with the elements in
+the same initial order: that of macOS is not stable. `QSORT_S()`,
+`string_list_sort()` and `STABLE_QSORT()` are stable: use `slice::sort_by()`.
+
 A loop over a directory does its work where C does it: inside the loop, with the
 directory open, unless C itself collects the names first. Use
 `crate::dir::read_dir()`, which returns the names as C sees them.
