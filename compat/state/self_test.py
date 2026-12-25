@@ -217,6 +217,11 @@ def object_names(directory):
         check(f"finds another message in {name} objects", one != message and one[".git/refs/heads/main" if not same else ".git/packed-refs"]
               != message[".git/refs/heads/main" if not same else ".git/packed-refs"])
         check(f"finds another file in {name} objects", one != blob)
+    names = snapshot.Names()
+    names.add({"ab" * 20: "cd" * 20})
+    same = [names.replace(text.replace("N", "ab" * 20).encode()).decode() for text in ("0052N HEAD", "N", "want N", "52N", "00052N", "ababab1 abababa")]
+    check("shows another name of an object also behind the length of a packet, and in no other longer number",
+          same == ["0052" + "cd" * 20 + " HEAD", "cd" * 20, "want " + "cd" * 20, "52" + "ab" * 20, "00052" + "ab" * 20, "ababab1 " + ("cd" * 20)[:7]], str(same))
     trace = "\"$(printf 'trace: built-in: git x\\n{}trace: exec: y')\""
     three = [shown("two", now=False, blob=trace.format(more)) for more in
              ("", "trace: resolved executable dir: /x/bin\\n", "trace: resolved executable\\n")]
@@ -248,7 +253,7 @@ def object_names(directory):
         subprocess.run(["sh", "-c", f"git init -q; echo 1 >a; echo 2 >b; git add a b; {script}"], cwd=there, check=True,
                        env={"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), **QUIET})
         return (there / ".git/index").read_bytes()
-    raw = index(":"), index(":", 1.1), index("git update-index --chmod=+x a"), index("echo 1 >b; git add b")
+    raw = index(":"), index(":", 1.1), index("git update-index --chmod=+x a"), index("echo 3 >b; git add b")
     text = [s.blob(data) for data in raw]
     check("shows an index in a blob without the times, but with anything else", raw[0] != raw[1] and text[0] == text[1] and len({*text}) == 3, str(text))
     check("leaves a blob that only begins as an index", s.blob(raw[0][:-30]) != text[0] and s.blob(b"DIRC" + b"x" * 40) == b"DIRC" + b"x" * 40)
@@ -1183,13 +1188,6 @@ def texts(_):
             ("/r/.git/schedule_daily_{}.xml", True), ("/r/.git/schedule_daily_{}", True), ("/r/.git/schedule_x_{}.xml", False), ("/r/.git/schedule_daily_{}.xmlx", False):
         kinds = [compare.name(processes.Process(0, ["crontab", path.format(v)], start=0, last=1)) for v in ("dTu1N5", "SIzNkp")]
         check(f"the random name of a file for crontab or schtasks or a directory of git difftool: {path}", (kinds[0] == kinds[1]) == good, str(kinds))
-    objects = lambda *these: [(("state", "3", f".git/objects/{o * 2}/{o * 38}"), *(("-", v) if new else (v, "-"))) for o, new, v in these]
-    x, small, big = "object 444 links 1 | " + "1" * 40 + "\ntree 5", "object 444 links 1 | " + "2" * 40 + "\ntree 5", "object 444 links 1 | " + "2" * 40 + "\ntree 6"
-    folder = (("state", "3", ".git/objects/22/"), "-", "dir 755")
-    found = [set(k[2][13:15] + ("/" if k[2].endswith("/") else "") for k in compare.replaced(v, None)) for v in (
-        [*objects(("1", 0, x), ("2", 1, small)), folder], [*objects(("1", 0, x), ("2", 1, big)), folder], objects(("1", 0, x), ("3", 0, x), ("2", 1, small)), [*objects(("1", 0, x)), folder],
-        objects(("1", 0, x), ("2", 1, small.replace("tree", "blob"))))]
-    check("an object is there instead of another only with the same type and size, one for one", found == [{"11", "22", "22/"}, set(), set(), set(), set()], str(found))
     rate = "Writing objects: 100% ({}/12), {} KiB | {}/s, done.\n(1/1), 306 bytes | {}/s, done."
     a, b, *others = (compare.text(rate.format(*v, v[2]).encode(), None) for v in ((12, "1.02", "349.00 KiB"), (12, "1.02", "1.02 MiB"), (12, "1.03", "1.02 MiB"), (11, "1.02", "1.02 MiB")))
     check("ignores the rate of a transfer, but not what is transferred", a == b and a not in others, a + b + str(others))
@@ -1320,6 +1318,9 @@ def rules(_):
     dumb = lambda name, answer: f'127.0.0.1 - - <> "GET /auth/dumb/repo.git/objects/{name * 2}/{name * 38} HTTP/1.1" {answer}'
     sent_off, modified = "== Info: Request completely sent off", "<= Recv header: Last-Modified: Fri, 25 Dec 2026 07:37:2{} GMT".format
     keep = "trace: built-in: git index-pack --stdin --fix-thin '--keep=fetch-pack {} on host' --promisor --fsck-objects".format
+    huge, trace_of = "\x1b[32m+\x1b[m\x1b[32m", "trace: built-in: git fast-{} --x".format
+    old_pack, new_pack = (f"P pack-{name}.pack" for name in ("672d890c96136722b9834703f2b2d9e00b95a292", "99ea051c2bd7708f7813b09286b0fc5545dda95d"))
+    server = "git -C server -c repack.writebitmaps=false repack -a -d > "
     tls, got_data = ["<= Recv SSL data, 0000000005 bytes (0x00000005)", "<= Recv SSL data: <>"], lambda data: f"<= Recv data, {len(data)} bytes: {data}"
     task, bits = "trace: run_command: git -c fetch.bundleURI= fetch --append one", lambda digit: f"Found bitmap for '{H}'. 768 bits / {digit * 8} checksum"
     enter = "<time> <place> | d0 | main                     | {} | r1  | {} | {} | {}".format
@@ -1459,7 +1460,7 @@ def rules(_):
         ("t5550-x", "state", "httpd/access.log", [dumb("a", "200 9"), dumb("b", "401 421"), dumb("b", "200 9")], [dumb("b", "200 9"), dumb("a", "401 421"), dumb("a", "200 9")],
          [([dumb("b", "200 9")],), ([dumb("a", "200 9"), dumb("b", "404 9")],), ([dumb("a", "200 9"), dumb("b", "200 9"), dumb("c", "200 9")],), ("where", "httpd/error.log")]),
         ("t5550-x:46", "stderr", "git ls-remote http://127.0.0.1:55550/dumb/repo.git #2 > git remote-http x", [sent_off, "=> Send header: a", "=> Send header: b", modified(1)], ["=> Send header: b", modified(2), "=> Send header: a"],
-         [(["=> Send header: b", modified(2)],), (["=> Send header: b", "=> Send header: a", "=> Send header: c"],), ("t5550-x:48",), ("where", "git ls-remote http://127.0.0.1:55550/smart/repo.git > git remote-http x")]),
+         [(["=> Send header: b", modified(2)],), (["=> Send header: b", "=> Send header: a", "=> Send header: c"],), ("t5550-x:44",), ("where", "git ls-remote http://127.0.0.1:55550/smart/repo.git > git remote-http x")]),
         ("t5561-x", "state", "out", ["HTTP/1.1 200 OK", "Date: " + modified(1)[31:], "Content-Length: 1156", "x"], ["HTTP/1.1 200 OK", "Date: " + modified(2)[31:], "Transfer-Encoding: chunked", "x"],
          [(["HTTP/1.1 200 OK", "Date: " + modified(2)[31:], "Content-Length: 1157", "x"],), (["HTTP/1.1 200 OK", "Date: " + modified(2)[31:], "Transfer-Encoding: chunked", "y"],), (["HTTP/1.1 200 OK", "x"],), ("where", "exp")]),
         ("t5616-x:24", "state", "trace", ["trace: a", keep(1), "trace: b"], ["trace: b", keep(2), "trace: a"], [(["trace: a", keep(2)],), (["trace: b", keep(2), "trace: c"],), ("t5616-x:25",), ("where", "x")]),
@@ -1471,7 +1472,33 @@ def rules(_):
          [([],), ([log("u", "PROPFIND", "/auth/dumb/test_repo.git", "404 1")],), ("t5540-x:20",), ("where", "x")]),
         ("t7063-x:38", "state", "trace.output", ["a", *lock_lines, "b"], ["a", "b"], [(["a", *lock_lines[:-1], "b"],), (["a"],), (["a", *(line.replace("cache_nr:5", "cache_nr:4") for line in lock_lines), "b"],), ("t7063-x:37",), ("where", "x")]),
         ("t0028-x:10", "stderr", "git reset --hard HEAD", ["source (test.utf16, considered utf-16):", "| 0: ff", "| 8: 6c", "", "x"], ["x"],
-         [(["y"],), (["source (test.utf16, considered utf-16):", "", "x"],), (["source (other.utf16, considered utf-16):", "| 0: ff", "", "x"],), ("t0028-x:9",), ("where", "git reset --hard HEAD^")]),
+         [(["y"],), (["source (test.utf16, considered utf-16):", "", "x"],), (["source (other.utf16, considered utf-16):", "| 0: ff", "", "x"],), ("t0028-x:11",), ("where", "git reset --soft HEAD")]),
+        ("t3701-x:51", "stdout", "git add -p", ["a", huge + " " * 9], ["a", huge + " " * 7 + "\x1b[1;34m(1/1) Stage addition [y]?"], [(["b", huge + " "],), (["a", huge + "Y"],), (["a"],), ("t3701-x:50",), ("where", "git add -e")]),
+        ("t5331-x:13", "stdout", "git pack-objects --stdin-packs pack", ["4a438cd8cc203883be8cb12a1a163c6799413e3d"], ["10236ba8a3ce5c4d6d941469f704292e15add19e"], [([H],), ([],), ("t5331-x:12",), ("where", "git pack-objects pack")]),
+        ("t5700-x:20", "state", "log", ["a", "<= Recv data, 15 bytes: a..0006.}0000..", "b"], ["b", "<= Recv data, 0000000015 bytes (0x0000000f)", "a", "<= Recv data: a..0006.}0000.."],
+         [(["a"],), (["b", "<= Recv data, 0000000016 bytes (0x00000010)", "a", "<= Recv data: a..0006.}0000..."],), ("t5700-x:19",), ("where", "x")]),
+        ("t5801-x:4", "state", "vcs-fetch.trace", ["a", trace_of("import"), trace_of("export"), "b"], ["a", trace_of("export"), trace_of("import"), "b"],
+         [(["a", trace_of("export"), "b"],), ([trace_of("export"), trace_of("import"), "a", "b"][::-1],), ("t5801-x:5",), ("where", "x")]),
+        ("t2200-x:17", "state", ".git/index", ["a", "tree /dir2 -1 -"], ["a", "tree /dir2 1 d4c9d4a004f68fc63a3747b8000742f09497ba9c"], [(["a", "tree /dir2 1 " + H],), (["a", "tree /dir1 -1 -"],), (["a"],), ("t2200-x:16",), ("where", "x")]),
+        ("t3700-x:29", "state", ".git/index", ["tree . -1 -", "tree /1 -1 -"], ["tree . -1 -", "tree /1 3 " + H], [(["tree . 1 " + H, "tree /1 -1 -"],), (["tree . -1 -"],), ("t3700-x:28",), ("where", "x")]),
+        ("t7705-x:3", "state", "geometric-incremental-cruft/.git/objects/info/packs", ["P a", "P b", old_pack], ["P b", "P a", new_pack], [(["P a", "P b"][:1],), (["P b", "P a", old_pack.replace("6", "7")],), ("t7705-x:4",)]),
+        ("t6135-x:23", "stderr", "git restore -W -S .", [], ["label\u263a is not a valid attribute name: .gitattributes:10"], [(["label\u263a is not a valid attribute name: .gitattributes:11"],), (["fatal: x"],), ("t6135-x:22",), ("where", "git restore .")]),
+        ("t5710-x:26", "stdin", server + "git pack-objects x", ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("t5710-x:27",), ("where", "git pack-objects x")]),
+        ("t5710-x:26", "stdout", server + "git pack-objects x", [H], [G], [(["x"],), ([],), ("t5710-x:27",)]),
+        ("t5710-x:26", "started", server + "git pack-objects x", ["-"], ["started"], [("t5710-x:27",), ("where", server + "git prune-packed")]),
+        ("t1092-x:51", "state", "sparse-index/.git/index", [entry(a, "deep/a", "file", 2)], [entry(a, "deep/a", "file-ctime-mtime", 2)],
+         [([entry(a, "deep/a", "file", 0)],), ([entry(a, "deep/a", "file-ino", 2)],), ([entry(a, "deep/b", "file-ctime-mtime", 2)],), ("t1092-x:50",), ("where", "x/.git/index")]),
+        *(("t5326-x:" + test, "layout", ".git/objects/pack/" + where, ["1"], ["2"], [("t5310-x",), ("where", ".git/objects/pack/pack-{1}.keep")]) for test, where in (
+            ("265", "pack-{12}.pack"), ("267", "multi-pack-index"), ("353", "pack-{12}.bitmap.bak"), ("124", "multi-pack-index-{}.bitmap"))),
+        ("t5326-x:115", "layout", "repo/.git/objects/pack/multi-pack-index", ["1"], ["2"], [("t5310-x",), ("where", "repo/.git/objects/pack/multi-pack-index.d")]),
+        ("t5326-x:116", "stderr", "git rev-list --test-bitmap refs/tags/old-tip", [bits("a"), "OK!"], [bits("b"), "OK!"], [([bits("b"), "x"],), ("t5326-x:117",)]),
+        ("t5326-x:265", "state", ".git/objects/info/packs", [f"P pack-{H}.pack"], [f"P pack-{G}.pack"], [([],), ("t5326-x:264",)]),
+        ("t5326-x:265", "stdout", "git pack-objects --all --stdout --progress", ["1"], ["2"], [("t5326-x:264",), ("where", "git pack-objects --all --stdout")]),
+        ("t5327-x:271", "layout", ".git/objects/pack/multi-pack-index-{}.rev", ["1"], ["2"], [("t5310-x",)]),
+        ("t5327-x:272", "stderr", "git rev-list --test-bitmap HEAD~", [bits("a"), "OK!"], [bits("b"), "OK!"], [([bits("b"), "x"],), ("t5327-x:274",)]),
+        ("t5327-x:301", "stdout", "git rev-list --objects --use-bitmap-index second", ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("where", "git rev-list --objects second")]),
+        ("t5334-x:17", "layout", ".git/objects/pack/multi-pack-index.d/multi-pack-index-{5}.midx", ["1"], ["2"], [("t5334-x:16",), ("where", ".git/objects/pack/multi-pack-index.d/multi-pack-index-chain")]),
+        ("t5334-x:17", "stdout", "git multi-pack-index write --bitmap --incremental --no-write-chain-file --base=none", [H], [G], [([],), (["x"],), ("t5334-x:16",)]),
         ("t4202-x:131", "state", "pubring.kbx", ["1"], ["2"], [("t4202-x:130",), ("where", "x.kbx")]),
         ("t2080-x:5", "variables", "git clone --recurse-submodules --branch B2 various various_parallel_clone > git submodule update --recursive > git rev-parse --git-dir",
          ["GIT_TRACE2_PARENT_NAME=clone/_run_dashed_"], ["GIT_TRACE2_PARENT_NAME=clone/submodule"], [(["GIT_TRACE2_PARENT_NAME=x"],), ("where", "git clone --branch B2 various various_parallel_clone > x")]),
@@ -1633,13 +1660,6 @@ def classes(directory):
     out = Path(directory) / "more6/label/lane/script"
     (out.parents[2] / "upstream-more/build.json").write_text('{"upstream": "another"}')
     check("does not take the runs of another upstream", [d[-1] for d in compare.differences(out)] == [""] * 2)
-    # A rule for objects that are there instead of others
-    rule = ["*", "state", r"\.git/objects/[0-9a-f]{2}/([0-9a-f]{38})?", "replaced", "environment", ""]
-    there = lambda c, what: {f".git/objects/{c * 2}/": "dir 755", f".git/objects/{c * 2}/{c * 38}": what}
-    for wanted, runs in [(["environment"] * 4, dict(upstream=there("1", "tree 5"), ori=there("2", "tree 5"))), ([""] * 4, dict(upstream=there("1", "tree 5"), ori=there("2", "tree 6"))),
-                         ([""] * 2, dict(upstream={}, ori=there("2", "tree 5"))), ([""], dict(upstream=there("1", "tree 5"), ori=there("1", "tree 6")))]:
-        found = classified(**runs)
-        check(f"accepts objects only instead of others of the same type and size: {runs}", found == wanted, str(found))
     # The rule for threads needs both pairs with one processor, equal there.
     rule = ["*", "state", "file", r"P [0-9a-f]{4}", "proven threads", ""]
     p, q, equal = "P 1111", "P 2222", dict(upstream_same="P 3333", ori_same="P 3333", upstream_same2="P 3333", ori_same2="P 3333")

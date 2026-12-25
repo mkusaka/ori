@@ -370,8 +370,9 @@ def preferred(git, _):
             os.utime(pack, (now - (pack == oldest),) * 2)
         t.sh("rm -f .git/objects/pack/multi-pack-index*; git multi-pack-index write --bitmap 2>/dev/null")
         bitmap, = directory.glob("multi-pack-index-*.bitmap")
-        shown = t.sh("git rev-list --objects --use-bitmap-index HEAD").splitlines()
-        print(f"  {name}: {hashlib.sha1(bitmap.read_bytes()).hexdigest()}, rev-list {snapshot.digest(chr(10).join(shown).encode())[:12]}, "
+        shown, data = t.sh("git rev-list --objects --use-bitmap-index HEAD").splitlines(), bitmap.read_bytes()
+        alone = t.sh("rm -rf .git/objects/pack/multi-pack-index*; git multi-pack-index write --bitmap --incremental --no-write-chain-file --base=none 2>/dev/null").strip()
+        print(f"  {name}: {hashlib.sha1(data).hexdigest()}, one layer {alone[:12]}, rev-list {snapshot.digest(chr(10).join(shown).encode())[:12]}, "
               f"sorted {snapshot.digest(chr(10).join(sorted(line.split()[0] for line in shown)).encode())[:12]}")
 
 
@@ -536,43 +537,6 @@ def fetch_error(git, times):
         print("  exit codes:", ", ".join(f"{n} times {code}" for code, n in collections.Counter(codes).most_common()))
 
 
-def index_objects(git, _):
-    """t6430.35 and .36, which commit an index file: all objects after them, under names that leave out what is special to the
-    run in index files, stat data and racy marks, and in the names of these objects in trees, commits and tags."""
-    for last in 35, 36:
-        with tempfile.TemporaryDirectory() as directory:
-            env = {"PATH": "/usr/bin:/bin:/usr/sbin", "HOME": directory, "TEST_OUTPUT_DIRECTORY": directory,
-                   "GIT_TEST_INSTALLED": str(git.parent), "GIT_TEST_EXEC_PATH": str(git.parents[1] / "libexec/git-core")}
-            subprocess.run(["/bin/bash", "t6430-merge-recursive.sh", "-d", f"--run=1-{last}"], cwd=WORK / "upstream/t", env=env, stdout=subprocess.DEVNULL, check=True)
-
-            def run(*args):
-                return subprocess.run([git, "-C", f"{directory}/trash directory.t6430-merge-recursive", *args], env=env, capture_output=True, check=True).stdout
-            types = dict(line.split() for line in run("cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)").decode().splitlines())
-            files, names = 0, {}
-
-            def named(old):
-                nonlocal files
-                if old not in types or old in names:
-                    return names.get(old, old)
-                data = run("cat-file", types[old], old)
-                if types[old] == "tree":
-                    out, i = [], 0
-                    while i < len(data):
-                        end = data.index(b"\0", i)
-                        out.append(data[i:end] + b" " + named(data[end + 1:end + 21].hex()).encode())
-                        i = end + 21
-                    data = b"\n".join(out)
-                elif types[old] != "blob":
-                    data = re.sub(rb"\b[0-9a-f]{40}\b", lambda m: named(m[0].decode()).encode(), data)
-                elif data[:4] == b"DIRC":
-                    files += 1
-                    data = re.sub(r" size \d+ valid", " size <> valid", snapshot.parse_index(data, [], {})).encode()
-                names[old] = hashlib.sha1(types[old].encode() + b"\0" + data).hexdigest()
-                return names[old]
-            every = sorted(map(named, types))
-            print(f"  after {last}: {len(every)} objects, {files} index files, {hashlib.sha1(' '.join(every).encode()).hexdigest()}")
-
-
 def counted(t, times, script, status):
     found = collections.Counter()
     for _ in range(times):
@@ -671,7 +635,35 @@ def encoded(git, _):
         print(f"  {name}: {len(lines)} lines" + (f", {lines[0]}" if lines else ""))
 
 
-PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options, early_ends, pack_times, unreachable_times, split_racy, nested_clone, index_objects, expired_copy, moved, stale_directory, ticks, head, encoded)}
+def attributes(git, _):
+    """t6135.23: git restore reads the attributes, and warns of a wrong one, if the index is from the second of a file, whose contents it then compares."""
+    for name, pause in ("the index in the second of the file", 0), ("the index a second later", 1.1):
+        t = Trash(git)
+        time.sleep(1.05 - time.time() % 1)
+        t.sh("git init -q; printf '* label\\342\\230\\272\\n' >.gitattributes; echo a >a")
+        time.sleep(pause)
+        t.sh("git add . 2>/dev/null; git commit -q -m x 2>/dev/null")
+        print(f"  {name}: {len(t.sh('git restore -W -S . 2>&1').splitlines())} warnings")
+
+
+def promisor_order(git, _):
+    """t5710.26: git repack -a -d of a partial clone gives the objects of its packs to git pack-objects pack after pack, the newest by its time in seconds first,
+    and those of one second in another order, so that the bytes and the name of the new pack depend on these times."""
+    t = Trash(git)
+    t.sh("export GIT_AUTHOR_DATE=@1112354055 GIT_COMMITTER_DATE=@1112354055; git init -q; git config maintenance.auto false; git config remote.o.promisor true; git config remote.o.url x; "
+         "for i in 1 2 3; do echo $i >$i; git add $i; git commit -q -m $i; git repack -q -d; done; for p in .git/objects/pack/*.pack; do : >${p%.pack}.promisor; done")
+    directory, now = t.path / ".git/objects/pack", int(time.time()) - 9
+    packs = sorted(directory.glob("*.pack"))
+    for name, newest in ("all in the same second", None), *((f"pack {n} one second newer", pack) for n, pack in enumerate(packs, 1)):
+        copy = Trash(git)
+        shutil.copytree(t.path / ".git", copy.path / ".git")
+        for pack in packs:
+            os.utime(copy.path / ".git/objects/pack" / pack.name, (now + (pack == newest),) * 2)
+        copy.sh("git -c repack.writebitmaps=false repack -a -d -q")
+        print(f"  {name}: {' '.join(p.name for p in (copy.path / '.git/objects/pack').glob('*.pack'))}")
+
+
+PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options, early_ends, pack_times, unreachable_times, split_racy, nested_clone, expired_copy, moved, stale_directory, ticks, head, encoded, attributes, promisor_order)}
 
 
 def main():

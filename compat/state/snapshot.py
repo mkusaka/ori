@@ -42,7 +42,7 @@ NORMALISED = {
                    "depends on whether they were made in the same second. The compressed bytes are not compared for them.",
     "commented signature": "In the message of a merge the signature of a tag, which git fmt-merge-msg adds as a comment, with the time or "
                            "the key that the program names there.",
-    "committed names": "In blobs the random part of the names .merge_file_XXXXXX and .merge_link_XXXXXX, and an index in its normal form.",
+    "committed names": "In blobs the random part of the names .merge_file_XXXXXX and .merge_link_XXXXXX, and an index in its normal form, without the sizes, which can be 0 to mark an entry as racy.",
     "nonce": "That of a push certificate in an object, if its time is one of the run.",
     "push-certificate": "The fingerprint of the key that the test makes.",
     "pack-stream": "Packs with such objects in the input and output of programs are shown as the list of their "
@@ -99,7 +99,10 @@ class Names:
             if m[0][2:3] == b"/":
                 name = self.get((m[0][:2] + m[0][3:]).decode()).encode()
                 return name[:2] + b"/" + name[2:]
-            return self.get(m[0].decode()).encode()
+            name = m[0].decode()
+            # In the protocol the length of the packet can stand before it.
+            size = 4 if len(name) in (44, 68) and self.full(name[4:]) else 0
+            return (name[:size] + self.get(name[size:])).encode()
         return HEX_NAME.sub(shown, data) if self.shown else data
 
 
@@ -690,7 +693,8 @@ class Snapshots:
             return PUSHER.sub(rb"\1<>", head) + separator + SIGNATURE.sub(signature, rest)
         if data[:4] == b"DIRC" and len(data) >= 32:
             with contextlib.suppress(Corrupt, ValueError, IndexError, struct.error):
-                return parse_index(data, [], self.shared).encode()
+                # The size can be 0 to mark an entry as racy.
+                return re.sub(r" size \d+ (?=valid )", " size <> ", parse_index(data, [], self.shared)).encode()
         return b"<date>\n" if len(data) == 29 and DATE.fullmatch(data) else EXECUTABLE.sub(b"", data) if data[:6] == b"trace:" else MERGED.sub(b"<>", data)
 
     def message(self, data):

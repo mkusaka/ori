@@ -998,25 +998,6 @@ def shapes(compared, store):
     return {what for what, side in counts if counts[what, True] == counts[what, False]}
 
 
-def replaced(compared, store):
-    """The objects that only one side has, as test, directory, type and size, of which both sides have the same number: their
-    names depend on random numbers or times. That is for a rule whose proof compares the contents. A directory of objects that only one side has goes with them."""
-    found = {}
-    for (kind, test, where), a, b in compared:
-        if kind == "state" and "-" in (a, b) and (m := OBJECT.fullmatch(where)):
-            if not where.endswith("/"):
-                what = re.sub(r"(?<= \| )[0-9a-f]{40}$", "<>", text(b if a == "-" else a, store), flags=re.M)
-                found[kind, test, where] = (test, where[:m.end() - len(re.search(r"[0-9a-f]{2}/[0-9a-f]+$", where)[0])], what), a == "-"
-    counts = collections.Counter(found.values())
-    out = {key: what for key, (what, _) in found.items() if counts[what, True] == counts[what, False]}
-    for (kind, test, where), a, b in compared:
-        if kind == "state" and "-" in (a, b) and where.endswith("/") and OBJECT.fullmatch(where):
-            inside = [out.get(key) for key in found if key[1] == test and key[2].startswith(where)]
-            if inside and all(inside):
-                out[kind, test, where] = inside[0]
-    return out
-
-
 def renamed(difference, these, store):
     """What is the same in all runs of an object that only one side has and whose name depends on the time, as that of a
     push certificate; a directory counts as the object in it."""
@@ -1148,7 +1129,7 @@ def differences(out, store=None):
             lists = [compared(upstream, runs[n]) for n in names if n in runs and runs[n] is not upstream] if these else []
             return [{key: v for key, _, v in found} for found in lists], set().union(*(shapes(found, store) for found in lists))
         (itself, varying), (clock, varying_clock) = (others(["upstream" + n for n in names]) for names in ((SAME, ()) if number in SAME else (PAIRS, CLOCK)))
-        balanced, in_place = shapes(these, store), replaced(these, store)
+        balanced = shapes(these, store)
         judged_here = {}
         for key, a, b in these:
             kind, test, where = key
@@ -1160,8 +1141,7 @@ def differences(out, store=None):
                 continue
             # Pairs with one processor have only one thread, and must be equal.
             more = threads if number not in SAME and len(twins) == 4 and gone(key, a, b) else []
-            matching = [[*r[:3], "*", *r[4:]] if r[3] == "replaced" else r for r in about((*rules, *more), kind, where, test)
-                        if r[3] != "replaced" or key in in_place]
+            matching = about((*rules, *more), kind, where, test)
 
             def raced(side, entry):
                 return runs[("upstream", "ori")[side] + number].raced(test, where, entry)
@@ -1293,6 +1273,7 @@ NORMALISED = {
     "ssh-signature": "A file that is one whole binary signature of ssh-keygen: the numbers of the key and of the signature. Its "
                      "namespace, hash, kinds and lengths are compared.",
     "gpg-signature": "Likewise one of GnuPG: the time, and the numbers that follow from it.",
+    "gzip": "The time in the header of what gzip has written; that there is none is shown.",
     "cron": "The name of the temporary file that git maintenance gives to crontab ends in random characters.",
     "tar": "Tar files in the trash directory are shown as the list of their members with everything in the headers.",
     "stdin": "Of what a program reads from its standard input only the part is compared that both have read; "
@@ -1500,6 +1481,8 @@ def readable(value, is_file=False):
             return archive(value)
         except (tarfile.TarError, EOFError):
             pass
+    if value[:3] == b"\x1f\x8b\x08" and any(value[4:8]):
+        value = value[:4] + b"<time>" + value[8:]
     if value[:1] in (b"\x88", b"\x89") and is_file:
         with contextlib.suppress(ValueError, IndexError):
             return f"binary signature: {signature_packets(value)}\n"
