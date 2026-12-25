@@ -10,6 +10,7 @@ runs on macOS and Linux. It neither contains nor calls the C implementation.
 * [docs/known-differences.md](docs/known-differences.md): where it differs on
   purpose
 * [compat/results](compat/results): results of comparisons with upstream
+* [docs/PLAN.md](docs/PLAN.md): what comes next
 
 Build and install:
 
