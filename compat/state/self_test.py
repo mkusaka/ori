@@ -1505,6 +1505,8 @@ def rules(_):
          [(["Cloning", "remote: y"],), (["remote: y", "Cloning", "error: git upload-pack: x", "z"],), (["Cloning", "remote: z", "error: git upload-pack: x"],), ("t0411-x:4",), ("where", "x")]),
         ("t5616-x:26", "state", "err", ["x", *filters], ["x", *filters[::-1]], [(["x", filters[0]],), ([*filters[::-1], "y"],), ("t5616-x:27",), ("where", "x")]),
         ("t5526-x:40", "order", fetching, ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("t5526-x:41",), ("where", "git fetch origin")]),
+        ("t7527-x:18", "state", ".git/trace", ["a", "event: rapid/nested/dir2"], ["a", "inotify_event: '/t/rapid/nested/dir9/subdir', mask=0x40000100 IN_CREATE|IN_ISDIR", "event: rapid/nested/dir9/subdir", "event: rapid/nested/dir2"],
+         [(["a"],), (["a", "event: rapid/nested/dir2", "event: rapid/nested/dir2/x"],), ("t7527-x:19",), ("where", "x")]),
         ("t4202-x:131", "state", "pubring.kbx", ["1"], ["2"], [("t4202-x:130",), ("where", "x.kbx")]),
         ("t2080-x:5", "variables", "git clone --recurse-submodules --branch B2 various various_parallel_clone > git submodule update --recursive > git rev-parse --git-dir",
          ["GIT_TRACE2_PARENT_NAME=clone/_run_dashed_"], ["GIT_TRACE2_PARENT_NAME=clone/submodule"], [(["GIT_TRACE2_PARENT_NAME=x"],), ("where", "git clone --branch B2 various various_parallel_clone > x")]),
