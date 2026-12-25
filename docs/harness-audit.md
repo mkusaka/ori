@@ -313,7 +313,7 @@ these kinds in these places would not be reported:
 | --- | --- |
 | t0052.8 | Every mix of the lines of seven threads. The lines of each must be complete and in their order |
 | t5540 (`access.log`, trace of `git push`), t5550, t5551 (`access.log`) | Every order of the requests that `git http-push` and `git http-fetch` have at the same time; in t5540 and t5550 also another number of requests answered with 401. The requests themselves are compared |
-| t5551, t5559, t5564 (traces) | Every division of the same body into chunks, or into frames and records of TLS |
+| t5541, t5551, t5559, t5564, t5700.20 (traces) | Every division of the same body into chunks, or into frames and records of TLS; in t5700.20 also every mixture of the lines of two programs |
 | t5411.32/.38/.51/.57/.95 | Which of three named messages about the end of the hook come, and how often |
 | t5514.13, t5526, t5616.24/.35/.36, t5710.8/.9/.11/.13/.16/.17 | Every order of the lines that two processes write to one file. The lines are compared |
 | t5319, t5326, t5327, t5616.17 | Every name of a pack, and what contains it, where the pack depends on the number of threads; the order of `rev-list --use-bitmap-index` and of `cat-file --unordered`, as sets. The bitmaps of t5326.265 and .267 are compared with the results of a proof |
@@ -331,7 +331,8 @@ Public keys that a test makes with `ssh-keygen` are not told apart in arguments 
 Until 993bc1c the recorder kept the text of an index as long as the file itself did not change, unless it was younger than 50 ms.
 The text also says whether the entries have the times, the inode and the size of the files in the work tree, which change
 without the index. A test that writes such a file after a slower program so had another text than after a faster one: with
-d32ccc5 on Linux all 9 items of t4018 and others in t4060 and t7400, always "not repeated". It could not hide a difference between the programs
+d32ccc5 all 9 items of t4018 on Linux and those of t4041, t4060, t7064 and t7506 on macOS, always "not repeated"; none of them came again
+with the new recorder. It could not hide a difference between the programs
 in the index itself, but one in what a program does with the files later was reported as this. Now each snapshot reads each index.
 
 ## Complete run of compat/diff with fbe6847
