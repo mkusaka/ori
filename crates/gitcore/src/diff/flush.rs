@@ -12,6 +12,7 @@ use crate::environment::print_sha1_ellipsis;
 use crate::hash::HashCtx;
 use crate::object::{s_isdir, s_isgitlink};
 use crate::promisor_remote::repo_has_promisor_remote;
+use crate::qsort::qsort_by;
 use crate::quote::{quote_c_style, write_name_quoted};
 use crate::repository::the_repository;
 use crate::submodule::set_diffopt_flags_from_submodule_config;
@@ -656,7 +657,7 @@ fn diffcore_skip_stat_unmatch(diffopt: &mut DiffOptions) {
 
 /// Sorts the queue by path.
 pub fn diffcore_fix_diff_index(queue: &mut DiffQueue) {
-    queue.sort_by_key(|p| p.one.path());
+    qsort_by(queue, |a, b| a.one.path.borrow().cmp(&b.one.path.borrow()));
 }
 
 /// Runs the requested transformations of the queue.

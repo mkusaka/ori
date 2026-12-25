@@ -46,6 +46,7 @@ use crate::path::{is_ntfs_dotgit, is_ntfs_dotgitmodules};
 use crate::pathspec::{PATHSPEC_ALL_MAGIC, PATHSPEC_PREFER_CWD, Pathspec, ce_path_match, parse_pathspec};
 use crate::progress::start_delayed_progress;
 use crate::promisor_remote::promisor_remote_get_direct;
+use crate::qsort::qsort_by;
 use crate::refs::repo_resolve_gitlink_ref;
 use crate::repository::{Repository, the_repository};
 use crate::resolve_undo::ResolveUndo;
@@ -1351,7 +1352,7 @@ impl IndexState {
 
         // Sort the cache entry -- we need to nuke the cache tree, though.
         *self.cache_tree.borrow_mut() = None;
-        self.sort_entries();
+        qsort_by(&mut self.cache.borrow_mut(), |a, b| cmp_cache_name_compare(a, b));
 
         // If there is stage #0 entry for this, we do not need to show it.  We use
         // CE_UPDATE bit to mark such an entry.

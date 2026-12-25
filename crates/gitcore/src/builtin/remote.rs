@@ -14,6 +14,7 @@ use crate::parse_options::*;
 use crate::parse_options_cb::{opt_dry_run, opt_string_list, opt_verbose};
 use crate::path::repo_git_path;
 use crate::progress::{Progress, start_delayed_progress};
+use crate::qsort::qsort_by;
 use crate::rebase::{RebaseType, rebase_parse_value};
 use crate::refs::{
     REF_ISSYMREF, REF_NO_DEREF, REF_SKIP_CREATE_REFLOG, REF_SKIP_OID_VERIFICATION, REFS_FOR_EACH_INCLUDE_BROKEN,
@@ -929,7 +930,7 @@ fn show_local_branches(remote: &Remote, branch_list: &BranchList) {
 /// Shows what `git push` does with the local refs.
 fn show_push_refs(states: &mut RefStates) {
     let push = &mut states.push;
-    push.sort_by(|(a, a_push), (b, b_push)| (a, &a_push.dest).cmp(&(b, &b_push.dest)));
+    qsort_by(push, |(a, a_push), (b, b_push)| (a, &a_push.dest).cmp(&(b, &b_push.dest)));
     if push.is_empty() {
         return;
     }
