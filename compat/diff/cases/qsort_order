@@ -54,3 +54,8 @@ for i in $(seq 50); do git update-ref refs/remotes/r$((i % 5))/x$i refs/roots/$i
 for i in $(seq 50); do { seq 1 100; echo $i; } >t; git update-ref refs/remotes/r$((i % 9))/y$i $(git commit-tree -m y$i $(printf '100644 blob %s\tt\n' $(git hash-object -w t) | git mktree)); done; git -c pack.island='refs/remotes/(r[0-9]+)/' repack -q -a -d -f --delta-islands --path-walk; git verify-pack -v .git/objects/pack/*.pack
 # bundles with the same creationToken
 { printf '[bundle]\nversion = 1\nmode = all\nheuristic = creationToken\n'; for i in $(seq 12); do printf '[bundle "b%s"]\nuri = file://%s/../b%s.bundle\ncreationToken = %s\n' $i "$PWD" $i $((i / 9 + 1)); done; } >../list; git clone -q --bundle-uri="file://$PWD/../list" "file://$PWD" ../new; echo $?; rm -f ../new/.git/objects/bundles/tmp_uri_*
+# QSORT_S() is the merge sort of Git. With this suffix versioncmp() is no order, v1 < v1--rc < v1-rc < v1, so that the
+# result depends on the comparisons that are made
+for i in 1 2 3; do for s in '' -rc --rc; do git tag v$i$s; done; done; git -c versionsort.suffix=-rc tag --sort=version:refname; git -c versionsort.suffix=-rc tag --sort=-version:refname
+for i in $(seq 14); do for s in '' -rc --rc; do git update-ref refs/heads/v$i$s HEAD; done; done; git -c versionsort.suffix=-rc branch --sort=version:refname; git -c versionsort.suffix=-rc ls-remote --sort=version:refname .
+for i in $(seq 40); do for s in + -rc --rc; do echo "create refs/tags/v1$s$i $(git rev-parse HEAD)"; done; done | git update-ref --stdin; git -c versionsort.suffix=-rc for-each-ref --sort=version:refname refs/tags; git -c versionsort.suffix=-rc -c versionsort.suffix=rc for-each-ref --sort=objecttype --sort=version:refname --ignore-case refs/tags
