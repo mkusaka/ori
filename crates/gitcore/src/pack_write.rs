@@ -11,6 +11,7 @@ use crate::pack_mtimes::{MTIMES_SIGNATURE, MTIMES_VERSION};
 use crate::pack_revindex::{RIDX_SIGNATURE, RIDX_VERSION};
 use crate::packfile::{PACK_IDX_SIGNATURE, PACK_SIGNATURE, PACK_VERSION};
 use crate::path::adjust_shared_perm;
+use crate::qsort::qsort_by;
 use crate::repository::Repository;
 use crate::usage::{b, errno};
 use crate::wrapper::{read_in_full, stat, unlink, xfopen_write, xopen, xread};
@@ -97,7 +98,7 @@ pub fn write_idx_file<E: AsRef<PackIdxEntry>>(
     hash: &ObjectId,
 ) -> Vec<u8> {
     let last_obj_offset = objects.iter().map(|e| (**e).as_ref().offset).max().unwrap_or(0);
-    objects.sort_by_key(|e| (**e).as_ref().oid);
+    qsort_by(objects, |a, b| (**a).as_ref().oid.cmp(&(**b).as_ref().oid));
     let entries = || objects.iter().map(|e| (**e).as_ref());
 
     let verify = opts.flags & WRITE_IDX_VERIFY != 0;

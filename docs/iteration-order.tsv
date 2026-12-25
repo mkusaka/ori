@@ -1,8 +1,9 @@
 # Every place where C walks a hash table, or picks the first of equal entries, and what depends on the order.
 # The tables are crate::khash (khash.h), crate::hashmap (hashmap.c), and OidSet, KhOidMap, OidMap, StrMap and StrSet on
 # top of them: the same functions for the hash, growth, chains and deleted slots, so that the order is that of C.
-# Where C sorts with equal elements, the order is that of qsort() of the C library. ori sorts stably, as glibc does.
-# macOS does so only for up to 7 elements.
+# Where C sorts with QSORT() and elements compare equal, their order is that of qsort() of the C library: glibc keeps the
+# order that they had, macOS does so only for up to 7 elements. ori calls the same function there (qsort.rs).
+# QSORT_S(), string_list_sort() and STABLE_QSORT() are merge sorts of Git itself, and stable everywhere.
 # Clippy's iter_over_hash_type reports loops over the tables of the standard library.
 # C file	C function	table	what the order reaches	Rust file (below crates/gitcore/src)	result
 attr.c	all_attrs_init	hashmap	numbers of the attributes are used, not the order	attr.rs	no effect
@@ -66,12 +67,33 @@ sub-process.c	subprocess_find_entry	hashmap	lookups only; the processes end in t
 upload-pack.c	send_shallow_list	oidset	arguments of the revision walk, errors	upload_pack.rs	fixed: was sorted
 upload-pack.c	send_wanted_ref_info	strmap	"wanted-refs" section of the answer	upload_pack.rs	same
 builtin/fast-export.c, builtin/submodule--helper.c, builtin/receive-pack.c, notes.c, urlmatch.c, reflog-walk.c	-	string_list, lookups	sorted in C as well, or never iterated	-	same
-pack-write.c	write_idx_file, sha1_compare	array, QSORT() by name	an object that is several times in a pack, which only damaged packs or those of tests have: order in the .idx, and so in the .rev; which copy is found	pack_write.rs	depends on qsort(); ori keeps the order of the pack: shown with upstream built with INTERNAL_QSORT=1, whose files are the same
-midx.c	verify_midx_file	array, QSORT() by pack	order of the messages about objects of the same pack	midx.rs	depends on qsort(); ori keeps the order of the names
-fmt-merge-msg.c	add_people_info	string_list, QSORT() by number	order of people with the same number of commits	fmt_merge_msg.rs	depends on qsort(); ori keeps the order by name
-builtin/pack-objects.c	stdin_packs_add_pack_entries, pack_mtime_cmp	array, QSORT() by time	packs with the same modification time	builtin/pack_objects/enumerate.rs	depends on qsort(); ori keeps the order of the table
-builtin/pack-redundant.c	cmp_remaining_objects	array, QSORT()	packs with the same number of objects	builtin/pack_redundant.rs	depends on qsort(); ori keeps the order
-builtin/name-rev.c	cmp_by_tag_and_age	array, QSORT()	tags of the same second	builtin/name_rev.rs	depends on qsort(); ori keeps the order of the references
-commit-reach.c, pack-bitmap-write.c, pseudo-merge.c	compare_commits_by_gen, bitmapped_commit_date_cmp, commit_date_cmp	array, QSORT()	commits of the same generation and second	commit_reach.rs, pack_bitmap_write.rs, pseudo_merge.rs	depends on qsort(); ori keeps the order
-midx-write.c, repack-geometry.c	compare_by_mtime, pack_geometry_cmp	array, QSORT()	packs with the same time or number of objects	midx_write.rs, repack_geometry.rs	depends on qsort(); ori keeps the order
+pack-write.c	write_idx_file, sha1_compare	array, QSORT() by name	an object that is several times in a pack, which only damaged packs or those of tests have: order in the .idx, and so in the .rev; which copy is found	pack_write.rs	same: calls qsort()
+midx.c	verify_midx_file	array, QSORT() by pack	order of the messages about objects of the same pack	midx.rs	same: calls qsort()
+fmt-merge-msg.c	add_people_info	array, QSORT() by number	order of people with the same number of commits	fmt_merge_msg.rs	same: calls qsort()
+builtin/pack-objects.c	stdin_packs_add_pack_entries, pack_mtime_cmp	array, QSORT() by time	packs with the same modification time	builtin/pack_objects/enumerate.rs	same: calls qsort()
+builtin/pack-objects.c, delta-islands.c	type_size_sort, island_delta_cmp	array, QSORT()	no elements are equal, but with islands the comparison is no order: of two sets that differ the first is less, in either order. The deltas depend on the algorithm, with any C library; the sort of Rust ended in a panic	builtin/pack_objects/search.rs	same: calls qsort()
+builtin/pack-redundant.c	cmp_remaining_objects	array, QSORT()	packs with the same number of objects	builtin/pack_redundant.rs	same: calls qsort()
+builtin/name-rev.c	cmp_by_tag_and_age, tipcmp	array, QSORT()	tags of the same second; references to the same object	builtin/name_rev.rs	same: calls qsort()
+commit-reach.c, pack-bitmap-write.c, pseudo-merge.c, commit-graph.c	compare_commits_by_gen, compare_commit_and_index_by_generation, bitmapped_commit_date_cmp, commit_date_cmp, commit_gen_cmp	array, QSORT()	commits of the same generation and second: the order of walks, bitmaps, and which changed paths are computed with --max-new-filters	commit_reach.rs, pack_bitmap_write.rs, pseudo_merge.rs, commit_graph.rs	same: calls qsort()
+pack-bitmap-write.c	date_compare	array, QSORT()	as above; no order for dates that are more than 2^31 seconds apart, as the difference is returned as an int	pack_bitmap_write.rs	same: calls qsort()
+midx-write.c, repack-geometry.c	compare_by_mtime, pack_geometry_cmp	array, QSORT()	packs with the same time or number of objects	midx_write.rs, repack_geometry.rs	same: calls qsort()
+midx-write.c, pack-check.c, pack-bitmap.c	midx_oid_compare, midx_pack_order_cmp, compare_entries, bitmapped_pack_cmp	array, QSORT()	damaged packs only: an object that is several times in a pack, several objects at one offset	midx_write.rs, pack_check.rs, pack_bitmap.rs	same: calls qsort()
+builtin/index-pack.c	compare_ofs_delta_entry, compare_ref_delta_entry	array, QSORT() by base	order in which the deltas of a base are resolved	builtin/index_pack.rs	same: calls qsort()
+delta-islands.c	tree_depth_compare	array, QSORT() by depth	order in which trees of a depth are read, errors	delta_islands.rs	same: calls qsort()
+diff.c	diffcore_fix_diff_index, diffnamecmp	array, QSORT() by path	copies of one file in a merge with conflicts: output of git show --remerge-diff -C. Nothing is equal in git diff-index	diff/flush.rs	same: calls qsort()
+read-cache.c	overlay_tree_on_index	array, QSORT() by path and stage	the entries of an unmerged path, which all are in stage 3 then: git ls-files --with-tree	read_cache.rs	same: calls qsort()
+builtin/fast-export.c	depth_first	array, QSORT() by path	copies of one file: output	builtin/fast_export.rs	same: calls qsort()
+builtin/show-branch.c	compare_ref_name	array, QSORT() with numbers	names such as v1 and v01: output	builtin/show_branch.rs	same: calls qsort()
+builtin/mktree.c, builtin/fast-import.c	ent_compare, tecmp0, tecmp1	array, QSORT() by name	entries of the same name: the tree	builtin/mktree.rs, builtin/fast_import.rs	same: calls qsort()
+builtin/remote.c	cmp_string_with_push	array, QSORT()	refspecs that are the same apart from the force: output of git remote show	builtin/remote.rs	same: calls qsort()
+builtin/worktree.c	pathcmp	array, QSORT() by path	worktrees with the same path: output of git worktree list	builtin/worktree.rs	same: calls qsort()
+pathspec.c	pathspec_item_cmp	array, QSORT() by path	with a maximal depth: paths that differ in their magic only	pathspec.rs	same: calls qsort()
+bundle-uri.c	compare_creation_token_decreasing	array, QSORT()	bundles with the same creationToken: order of the downloads	bundle_uri.rs	same: calls qsort()
+refs/reftable-backend.c	transaction_update_cmp	array, QSORT()	a reference and the first entry of its reflog when references are migrated	refs/reftable_backend.rs	same: calls qsort()
+ref-filter.c, versioncmp.c	compare_refs, versioncmp	array, QSORT_S()	versioncmp() is no order with some values of versionsort.suffix: v1 < v1--rc < v1-rc < v1 with "-rc". The output of for-each-ref, tag, branch and ls-remote depends on the algorithm, with any C library	ref_filter.rs	fixed: calls merge_sort_by() of qsort.rs, which is that of Git
+line-log.c, refs/packed-backend.c, diff.c	range_cmp, jump_list_entry_cmp, dirstat_compare	array, QSORT()	ranges with the same start are merged; the numbers of a path are added up	line_log.rs, refs/packed_backend.rs, diff/stat.rs	no effect
+diffcore-delta.c	spanhash_cmp	array, QSORT()	empty slots only are equal	diffcore_delta.rs	no effect
+reftable/writer.c	reftable_writer_add_refs, reftable_writer_add_logs	array, qsort() by key	records with the same key are an error in any order	reftable/writer.rs	no effect
+builtin/pack-objects.c	pack_offset_sort	array, QSORT()	several objects at one offset, which only a damaged .idx has; packs are in the order of their addresses	builtin/pack_objects/select.rs	same within a pack: calls qsort(); the order of packs depends on addresses of the heap
+bisect.c, commit-graph.c, delta lists without islands, diffcore-order.c, dir.c, fetch-pack.c, help.c, merge-ort.c, oid-array.c, refs.c, refs/ref-cache.c, builtin/describe.c, builtin/index-pack.c (delta_pos_compare, cmp_uint32), builtin/worktree.c (prune_cmp)	-	array, QSORT()	the comparison tells all elements apart, or equal ones are alike	slice::sort_by() and the like	no effect
 server-info.c	compare_info	array, QSORT()	new packs in objects/info/packs	server_info.rs	depends on addresses of the heap: upstream varies from run to run

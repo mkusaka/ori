@@ -37,6 +37,7 @@ use crate::packfile_list::packfile_list_find_oid;
 use crate::parse::{git_parse_ulong, strtoumax};
 use crate::parse_options::*;
 use crate::path::{repo_git_path, safe_create_file_with_leading_directories, safe_create_leading_directories};
+use crate::qsort::qsort_by;
 use crate::quote::{quote_c_style, unquote_c_style};
 use crate::read_cache::verify_path;
 use crate::refs::{REFNAME_ALLOW_ONELEVEL, RefValue, check_refname_format, get_main_ref_store};
@@ -265,7 +266,9 @@ impl TreeContent {
     /// `mktree()`: the tree object for a version. Sorts the entries.
     fn mktree(&self, v: usize) -> Vec<u8> {
         let mut entries = self.entries.borrow_mut();
-        entries.sort_by(|a, b| base_name_compare(&a.name, a.mode[v].get().into(), &b.name, b.mode[v].get().into()));
+        qsort_by(&mut entries, |a, b| {
+            base_name_compare(&a.name, a.mode[v].get().into(), &b.name, b.mode[v].get().into())
+        });
         let mut out = Vec::with_capacity(entries.iter().map(|e| e.name.len() + 34).sum());
         for e in entries.iter().filter(|e| e.mode[v].get() != 0) {
             addf!(out, "{:o} {}\0", e.mode[v].get() & !NO_DELTA, b(&e.name));

@@ -15,6 +15,7 @@ use crate::ewah::Bitmap;
 use crate::hash::ObjectId;
 use crate::object::{ObjectArray, add_object_array};
 use crate::prio_queue::PrioQueue;
+use crate::qsort::{qsort_by, qsort_by_key};
 use crate::repository::{Repository, the_repository};
 use crate::tag::deref_tag;
 use crate::trace2;
@@ -272,7 +273,7 @@ fn remove_redundant_with_gen(r: &'static Repository, array: &mut Vec<CommitRef>)
     let mut count_still_independent = array.len();
     let mut min_gen_pos = 0;
     let mut sorted = array.clone();
-    sorted.sort_by(compare_commits_by_gen);
+    qsort_by(&mut sorted, compare_commits_by_gen);
     let mut min_generation = commit_graph_generation(sorted[0]);
 
     // Mark all parents of the input as STALE
@@ -288,7 +289,7 @@ fn remove_redundant_with_gen(r: &'static Repository, array: &mut Vec<CommitRef>)
             }
         }
     }
-    walk_start.sort_by(compare_commits_by_gen);
+    qsort_by(&mut walk_start, compare_commits_by_gen);
 
     // remove STALE bit for now to allow walking through parents
     for c in &walk_start {
@@ -636,7 +637,7 @@ fn can_all_reach(
         }
         list.push(c);
     }
-    list.sort_by(compare_commits_by_gen);
+    qsort_by(list, compare_commits_by_gen);
 
     let found = |c: &CommitRef| c.object.flags() & (with_flag | RESULT) != 0;
     for &start in list.iter() {
@@ -861,7 +862,7 @@ pub fn tips_reachable_from_bases(r: &'static Repository, bases: &[CommitRef], ti
     // number to the next lowest (un-found) generation number.
     let mut commits: Vec<(u64, CommitRef)> = tips.iter().map(|&c| (commit_graph_generation(c), c)).collect();
     // Sort with generation number ascending.
-    commits.sort_by_key(|(generation, _)| *generation);
+    qsort_by_key(&mut commits, |(generation, _)| *generation);
     let mut min_generation_index = 0;
     let mut min_generation = commits[0].0;
     for c in tips {

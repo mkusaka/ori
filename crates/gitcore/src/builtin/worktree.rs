@@ -23,6 +23,7 @@ use crate::parse_options_cb::*;
 use crate::path::{
     file_exists, repo_common_path, repo_git_path, safe_create_dir, safe_create_leading_directories, worktree_git_path,
 };
+use crate::qsort::qsort_by;
 use crate::quote::{quote_path, write_name_quoted};
 use crate::read_cache::IndexState;
 use crate::refs::{
@@ -860,7 +861,7 @@ fn list(mut args: Args, prefix: Prefix, _settings: &Settings) -> i32 {
 
     let mut worktrees = get_worktrees(the_repository());
     // sort worktrees by path but keep main worktree at top
-    worktrees[1..].sort_by(|a, b| fspathcmp(&a.path, &b.path));
+    qsort_by(&mut worktrees[1..], |a, b| fspathcmp(&a.path, &b.path));
 
     if porcelain {
         for wt in &worktrees {

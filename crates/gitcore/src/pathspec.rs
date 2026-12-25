@@ -10,6 +10,7 @@ use crate::dir::{
     match_pathspec, no_wildcard, path_in_cone_mode_sparse_checkout, path_in_sparse_checkout, simple_length,
 };
 use crate::parse::git_env_bool;
+use crate::qsort::qsort_by;
 use crate::quote::unquote_c_style;
 use crate::read_cache::IndexState;
 use crate::repository::the_repository;
@@ -560,7 +561,7 @@ pub fn parse_pathspec<S: AsRef<[u8]>>(magic_mask: u32, flags: u32, prefix: Optio
         if flags & PATHSPEC_KEEP_ORDER != 0 {
             BUG!("PATHSPEC_MAXDEPTH_VALID and PATHSPEC_KEEP_ORDER are incompatible");
         }
-        pathspec.items.sort_by(|a, b| a.match_.cmp(&b.match_));
+        qsort_by(&mut pathspec.items, |a, b| a.match_.cmp(&b.match_));
     }
     pathspec
 }

@@ -11,6 +11,7 @@ use crate::cstdlib::{c_str, strtoumax};
 use crate::fetch_pack::fetch_pack_fsck_objects;
 use crate::parse::{git_parse_int, git_parse_maybe_bool};
 use crate::pkt_line::{PacketReadStatus, PacketReader, PacketWriter};
+use crate::qsort::qsort_by_key;
 use crate::refs::{ActionOnErr, get_main_ref_store};
 use crate::remote::relative_url;
 use crate::repository::Repository;
@@ -306,7 +307,7 @@ fn unbundle_from_file(r: &'static Repository, file: &[u8]) -> i32 {
 
 fn sort_by_creation_token(list: &BundleList) -> Vec<Rc<RemoteBundleInfo>> {
     let mut bundles = list.all();
-    bundles.sort_by_key(|bundle| std::cmp::Reverse(bundle.creation_token.get()));
+    qsort_by_key(&mut bundles, |bundle| std::cmp::Reverse(bundle.creation_token.get()));
     bundles
 }
 

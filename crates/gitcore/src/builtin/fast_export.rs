@@ -21,6 +21,7 @@ use crate::object_file::check_object_signature;
 use crate::parse::git_parse_maybe_bool;
 use crate::parse_options::*;
 use crate::parse_options_cb::opt_strvec;
+use crate::qsort::qsort_by;
 use crate::quote::quote_c_style;
 use crate::refs::repo_dwim_ref;
 use crate::refspec::Refspec;
@@ -403,7 +404,7 @@ impl FastExport {
         // Handle files below a directory first, in case they are all deleted
         // and the directory changes to a file or symlink.
         let mut queue = queue.clone();
-        queue.sort_by(|a, b| {
+        qsort_by(&mut queue, |a, b| {
             let (name_a, name_b) = (a.one.path.borrow(), b.one.path.borrow());
             let len = name_a.len().min(name_b.len());
             // Comparing the names will sort 'd' before 'd/e', we want 'd/e' before 'd'.

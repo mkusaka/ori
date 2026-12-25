@@ -21,6 +21,7 @@ use crate::parse_options::*;
 use crate::parse_options_cb::opt_color;
 use crate::pretty::{CmitFmt, pp_commit_easy};
 use crate::prio_queue::PrioQueue;
+use crate::qsort::qsort_by;
 use crate::refs::{RESOLVE_REF_READING, Reference, ReflogCutoff, get_main_ref_store, repo_dwim_ref};
 use crate::repository::{Repository, the_repository};
 use crate::stdio::puts;
@@ -259,7 +260,7 @@ struct RefNames(Vec<Vec<u8>>);
 
 impl RefNames {
     fn sort_range(&mut self, bottom: usize) {
-        self.0[bottom..].sort_by(|a, b| version_cmp(a, b).cmp(&0));
+        qsort_by(&mut self.0[bottom..], |a, b| version_cmp(a, b).cmp(&0));
     }
 
     fn append_ref(&mut self, refname: &[u8], oid: &ObjectId, allow_dups: bool) {

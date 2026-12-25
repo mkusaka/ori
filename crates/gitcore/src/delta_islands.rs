@@ -11,6 +11,7 @@ use crate::oidset::KhOidMap;
 use crate::pack_bitmap::NEEDS_BITMAP;
 use crate::pack_objects::PackingData;
 use crate::progress::start_progress;
+use crate::qsort::qsort_by_key;
 use crate::refs::{Reference, get_main_ref_store};
 use crate::regex::{RegMatch, Regex};
 use crate::repository::Repository;
@@ -118,7 +119,7 @@ impl DeltaIslands {
                 todo.push((to_pack.tree_depth(i), entry.idx.oid));
             }
         }
-        todo.sort_by_key(|(depth, _)| *depth);
+        qsort_by_key(&mut todo, |(depth, _)| *depth);
 
         let mut progress = progress.then(|| start_progress(r, tr!("Propagating island marks"), todo.len() as u64));
         for (i, (_, oid)) in todo.iter().enumerate() {

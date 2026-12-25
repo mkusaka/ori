@@ -22,6 +22,7 @@ use crate::packfile::{OBJ_OFS_DELTA, OBJ_REF_DELTA, PackCursor, PackedGit, has_o
 use crate::parse::git_env_bool;
 use crate::progress::{Progress, start_progress};
 use crate::pseudo_merge::PseudoMergeMap;
+use crate::qsort::qsort_by_key;
 use crate::refs::{Reference, RefsForEachRefOptions, get_main_ref_store};
 use crate::repository::Repository;
 use crate::revision::{BOUNDARY, RevInfo, SEEN, UNINTERESTING, reset_revision_walk};
@@ -1407,7 +1408,7 @@ impl BitmapIndex {
                         packs.push(pack);
                     }
                 }
-                packs.sort_by_key(|pack| pack.bitmap_pos);
+                qsort_by_key(&mut packs, |pack| pack.bitmap_pos);
             }
             of => {
                 let (pack, pack_int_id, from_midx) = match of {

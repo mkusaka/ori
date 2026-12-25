@@ -1,0 +1,61 @@
+# QSORT() of C with elements that compare equal: their order is that of qsort() of the C library, which keeps it on
+# macOS for up to 7 elements only.
+# name-rev: tags of the same second, and names of the same object
+for i in 01 02 03 04 05 06 07 08 09 10 11 12; do git tag -a -m $i v$i; done; git name-rev HEAD; git name-rev --tags --name-only HEAD
+for k in 7 8 9 13 40 41 100 257; do for i in $(seq 1 $k); do git tag -f -a -m $i v$i >/dev/null; done; git name-rev HEAD; done
+for i in $(seq 1 60); do git tag -a -m $i v$i b$((i % 12 + 1)); done; git rev-list --all | git name-rev --annotate-stdin; git name-rev --all
+o=$(git rev-parse HEAD:source); for i in $(seq 1 60); do git update-ref refs/tags/o$i $o; done; git name-rev $o; git name-rev --refs='refs/tags/o*' $o HEAD
+for i in $(seq 1 60); do git tag o$i HEAD:f$((i % 4 + 1)); done; for i in 1 2 3 4; do git name-rev $(git rev-parse HEAD:f$i); done
+# fmt-merge-msg: people with the same number of commits
+git rev-parse people | sed "s/\$/$(printf '\t\t')branch 'people' of x/" | git fmt-merge-msg --log
+git checkout -q people; for i in 3 7 11; do GIT_AUTHOR_NAME=author$i git commit -q --allow-empty -m more; done; git checkout -q main; git rev-parse people | sed "s/\$/$(printf '\t\t')branch 'people' of x/" | git fmt-merge-msg --log=5
+# show-branch: names with the same numbers
+for i in 1 01 001 0001 00001 000001 0000001 00000001 000000001 0000000001; do git branch v$i b3; done; git show-branch --list 'v*'; git show-branch 'v*'
+for i in 1 2; do for z in '' 0 00 000 0000 00000 000000; do git branch v$z$i b$i; done; done; git show-branch --sha1-name 'v*'
+# diff: copies of one file and conflicts, sorted by path once more
+git checkout -q left; git merge right >/dev/null; for i in $(seq 12); do echo done >f$i; seq 1 200 >c$i; done; seq 1 201 >source; git add .; git commit -q -m resolved; git show --remerge-diff -C --format=
+# ls-files --with-tree: all stages of a path become the same one
+git checkout -q left; git merge right >/dev/null; git ls-files --with-tree=main --format='%(objectname) %(stage) %(path)'; git ls-files -m --with-tree=main
+# fast-export: copies of one file
+seq 1 201 >source; for i in $(seq 12); do seq 1 200 >c$i; done; git add .; git commit -q -m copies; git fast-export -C --no-data --reference-excluded-parents HEAD~..HEAD
+# mktree: entries of the same name
+for i in $(seq 50); do printf '100644 blob %s\tsame\n' $(git rev-parse HEAD:f$i); done | git mktree | xargs git ls-tree
+for i in $(seq 50); do printf '100644 blob %s\tname%s\n' $(git rev-parse HEAD:f$i) $((i % 5)); done | git mktree | xargs git ls-tree
+# fast-import: a tree that has them already
+t=$(for i in $(seq 50); do printf '100644 blob %s\tname%s\n' $(git rev-parse HEAD:f$i) $((i % 5)); done | git mktree); { printf 'commit refs/heads/new\ncommitter C <c@example.com> 0 +0000\ndata 0\nM 040000 %s dir\nM 100644 inline dir/other\ndata 1\nx\n' $t; } | git fast-import --quiet; echo $?; git ls-tree new:dir
+# remote show: refspecs that differ in the force only
+git remote add o ../nowhere; for i in 1 2 3 4 5 6 7; do git config --add remote.o.push refs/heads/b1:refs/heads/x; git config --add remote.o.push +refs/heads/b1:refs/heads/x; done; git remote show -n o
+# worktree list: several of them with one path
+for i in $(seq 12); do git worktree add -q ../w$i b$i; done; for i in $(seq 12); do echo "$PWD/../same/.git" >.git/worktrees/w$i/gitdir; done; git worktree list --porcelain; git worktree list
+# index-pack: many copies of one object in a pack
+for k in 8 40 100 1000; do perl -e 'use Compress::Zlib; use Digest::SHA qw(sha1 sha256); my ($n, $hash) = @ARGV; my $p = pack("A4NN", "PACK", 2, $n); $p .= pack("C", 0x31) . compress($_ % 3 ? "a" : "b", $_ % 9) for 1..$n; print $p, $hash eq "sha1" ? sha1($p) : sha256($p)' $k $GIT_DEFAULT_HASH >many; git index-pack -o many$k.idx --rev-index many; mv many many$k.pack; git index-pack --verify many$k.pack; git show-index <many$k.idx; done
+# packs of the same time and number of objects
+for i in $(seq 12); do git rev-parse HEAD:f$i | git pack-objects -q .git/objects/pack/pack; done; find .git/objects/pack -type f -exec touch -t 202001010000 {} +; git repack -d --geometric=2; ls .git/objects/pack; git repack -d --geometric=3 --write-midx; ls .git/objects/pack
+for i in $(seq 12); do git rev-parse HEAD:f$i | git pack-objects -q .git/objects/pack/pack; done; for i in 1 2 3; do git rev-parse HEAD:f$i HEAD:f$((i + 3)) | git pack-objects -q .git/objects/pack/pack; done; find .git/objects/pack -type f -exec touch -t 202001010000 {} +; git repack -d --geometric=2; ls .git/objects/pack
+for i in $(seq 12); do git rev-parse HEAD:f$i | git pack-objects -q .git/objects/pack/pack; done; find .git/objects/pack -type f -exec touch -t 202001010000 {} +; git multi-pack-index write; git multi-pack-index repack --batch-size=300; git multi-pack-index expire; ls .git/objects/pack
+for i in $(seq 12); do git rev-parse HEAD:f$i | git pack-objects -q .git/objects/pack/pack; done; find .git/objects/pack -type f -exec touch -t 202001010000 {} +; ls .git/objects/pack | grep 'pack$' | git pack-objects -q --stdin-packs all; git verify-pack -v all-*.pack
+for i in $(seq 12); do git rev-parse HEAD:f$i HEAD:f$((i + 1)) | git pack-objects -q .git/objects/pack/pack; done; find .git/objects/pack -type f -exec touch -t 202001010000 {} +; git pack-redundant --i-still-use-this --all; echo $?; git pack-redundant --i-still-use-this --all --verbose
+# multi-pack-index verify: objects of one pack
+git repack -q -a -d; git multi-pack-index write; m=.git/objects/pack/multi-pack-index; chmod u+w $m; perl -0777 -i -pe '/OOFF(.{8})/s; my $at = unpack("Q>", $1); for my $i (0..39) { substr($_, $at + 8 * $i + 7, 1) ^= "\1" }' $m; git multi-pack-index verify --no-progress; echo $?
+# fsck: objects at one offset
+git repack -q -a -d; i=$(ls .git/objects/pack/*.idx); rm -f .git/objects/pack/*.rev; chmod u+w $i; perl -0777 -i -pe 'my $r = $ENV{GIT_DEFAULT_HASH} eq "sha1" ? 20 : 32; my $n = unpack("N", substr($_, 1028, 4)); my $at = 1032 + $n * ($r + 4); my $o = substr($_, $at, 4); for my $k (1..30) { substr($_, $at + 4 * $k, 4) = $o }' $i; git fsck --no-progress
+# multi-pack-index: many copies of one object in a pack
+perl -e 'use Compress::Zlib; use Digest::SHA qw(sha1 sha256); my ($n, $hash) = @ARGV; my $p = pack("A4NN", "PACK", 2, $n); $p .= pack("C", 0x31) . compress($_ % 3 ? "a" : "b", $_ % 9) for 1..$n; print $p, $hash eq "sha1" ? sha1($p) : sha256($p)' 100 $GIT_DEFAULT_HASH >pack-1.pack; git index-pack pack-1.pack >/dev/null; mv pack-1.* .git/objects/pack; git multi-pack-index write; shasum <.git/objects/pack/multi-pack-index
+# bitmaps: commits of the same second
+for i in $(seq 60); do git update-ref refs/near/$i $(GIT_COMMITTER_DATE="$((1112911993 + i * 7 % 5)) +0000" git commit-tree -m near$i HEAD:); done; git repack -q -a -d -b
+git checkout -q --orphan long; for i in $(seq 1 150); do GIT_COMMITTER_DATE="$((1112911993 + i * 7 % 5)) +0000" git commit -q --allow-empty -m $i; done; git repack -q -a -d -b
+git -c bitmapPseudoMerge.all.pattern=refs/roots/ -c bitmapPseudoMerge.all.stableSize=7 -c bitmapPseudoMerge.all.stableThreshold=now -c bitmapPseudoMerge.all.threshold=now repack -q -a -d -b; git rev-list --count --use-bitmap-index --all
+# dates that are further apart than an int can tell
+for i in $(seq 1 60); do git update-ref refs/far/$i $(GIT_COMMITTER_DATE="@$((i * 700000000 % 9000000000 + 1)) +0000" git commit-tree -m far$i HEAD:); done; git repack -q -a -d -b; git rev-list --count --use-bitmap-index --all
+# commit-graph: the first filters that are computed
+git commit-graph write --reachable --changed-paths --max-new-filters=20; git commit-graph write --reachable --changed-paths --max-new-filters=20
+# islands that have nothing in common are before each other
+for i in $(seq 50); do git update-ref refs/remotes/r$((i % 5))/x$i refs/roots/$i; { seq 1 100; echo $i; } >t; git update-ref refs/remotes/r$((i % 7))/y$i $(git commit-tree -m y$i $(printf '100644 blob %s\tt\n' $(git hash-object -w t) | git mktree)); done; git -c pack.island='refs/remotes/(r[0-9]+)/' repack -q -a -d -f --delta-islands; git verify-pack -v .git/objects/pack/*.pack
+for i in $(seq 50); do { seq 1 100; echo $i; } >t; git update-ref refs/remotes/r$((i % 9))/y$i $(git commit-tree -m y$i $(printf '100644 blob %s\tt\n' $(git hash-object -w t) | git mktree)); done; git -c pack.island='refs/remotes/(r[0-9]+)/' repack -q -a -d -f --delta-islands --path-walk; git verify-pack -v .git/objects/pack/*.pack
+# bundles with the same creationToken
+{ printf '[bundle]\nversion = 1\nmode = all\nheuristic = creationToken\n'; for i in $(seq 12); do printf '[bundle "b%s"]\nuri = file://%s/../b%s.bundle\ncreationToken = %s\n' $i "$PWD" $i $((i / 9 + 1)); done; } >../list; git clone -q --bundle-uri="file://$PWD/../list" "file://$PWD" ../new; echo $?; rm -f ../new/.git/objects/bundles/tmp_uri_*
+# QSORT_S() is the merge sort of Git. With this suffix versioncmp() is no order, v1 < v1--rc < v1-rc < v1, so that the
+# result depends on the comparisons that are made
+for i in 1 2 3; do for s in '' -rc --rc; do git tag v$i$s; done; done; git -c versionsort.suffix=-rc tag --sort=version:refname; git -c versionsort.suffix=-rc tag --sort=-version:refname
+for i in $(seq 14); do for s in '' -rc --rc; do git update-ref refs/heads/v$i$s HEAD; done; done; git -c versionsort.suffix=-rc branch --sort=version:refname; git -c versionsort.suffix=-rc ls-remote --sort=version:refname .
+for i in $(seq 40); do for s in + -rc --rc; do echo "create refs/tags/v1$s$i $(git rev-parse HEAD)"; done; done | git update-ref --stdin; git -c versionsort.suffix=-rc for-each-ref --sort=version:refname refs/tags; git -c versionsort.suffix=-rc -c versionsort.suffix=rc for-each-ref --sort=objecttype --sort=version:refname --ignore-case refs/tags

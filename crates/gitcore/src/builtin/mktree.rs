@@ -9,6 +9,7 @@ use crate::object::{ObjectType, s_isgitlink};
 use crate::odb::{OBJECT_INFO_LOOKUP_REPLACE, OBJECT_INFO_SKIP_FETCH_OBJECT, ObjectInfo, WANT_TYPE};
 use crate::parse::strtoumax;
 use crate::parse_options::*;
+use crate::qsort::qsort_by;
 use crate::quote::unquote_c_style;
 use crate::repository::{Repository, the_repository};
 use crate::stdio::{flush_stdout, puts, stdin};
@@ -26,7 +27,7 @@ struct Treeent {
 }
 
 fn write_tree(repo: &'static Repository, entries: &mut [Treeent]) -> ObjectId {
-    entries.sort_by(|a, b| base_name_compare(&a.name, a.mode, &b.name, b.mode));
+    qsort_by(entries, |a, b| base_name_compare(&a.name, a.mode, &b.name, b.mode));
     let mut buf = Vec::new();
     for ent in entries {
         addf!(buf, "{:o} {}\0", ent.mode, b(&ent.name));

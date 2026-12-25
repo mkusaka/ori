@@ -34,6 +34,7 @@ use crate::parse::git_parse_maybe_bool;
 use crate::parse_options::{Opt, PARSE_OPT_LASTARG_DEFAULT, PARSE_OPT_NONEG, Slot, opt_callback};
 use crate::parse_options_cb::{opt_string_list, parse_opt_commits};
 use crate::pretty::{TrailerFormat, format_sanitized_subject};
+use crate::qsort::merge_sort_by;
 use crate::quote::{perl_quote_buf, python_quote_buf, sq_quote_buf, tcl_quote_buf};
 use crate::refs::iterator::do_for_each_ref_iterator;
 use crate::refs::repo_dwim_ref;
@@ -2246,7 +2247,15 @@ fn cmp_ref_sorting(s: &RefSorting, atom: &UsedAtom, a: &RefArrayItem, b: &RefArr
     let cmp = if s.sort_flags & REF_SORTING_VERSION != 0 {
         versioncmp_configured(until_nul(va.s()), until_nul(vb.s())).cmp(&0)
     } else if atom.cmp_type.get() == CmpType::Str {
-        if s.sort_flags & REF_SORTING_ICASE != 0 { strcasecmp(va.s(), vb.s()) } else { va.s().cmp(vb.s()) }
+        if s.sort_flags & REF_SORTING_ICASE == 0 {
+            va.s().cmp(vb.s())
+        } else if matches!(atom.arg, AtomArg::Raw { size: false }) {
+            // memcasecmp(): not only up to a NUL, and in any locale
+            let lower = |value: &'_ AtomValue| value.s().to_ascii_lowercase();
+            lower(va).cmp(&lower(vb))
+        } else {
+            strcasecmp(va.s(), vb.s())
+        }
     } else {
         va.value.cmp(&vb.value)
     };
@@ -2368,7 +2377,8 @@ impl RefArray {
     pub fn sort(&mut self, sorting: &[RefSorting]) {
         let Some(first) = sorting.first() else { return };
         let atoms = used_atoms();
-        self.items.sort_by(|a, b| {
+        // versioncmp() is no order with some suffixes: v1 < v1--rc < v1-rc < v1 with "-rc".
+        merge_sort_by(&mut self.items, |a, b| {
             let cmp = sorting.iter().map(|s| cmp_ref_sorting(s, &atoms[s.atom], a, b)).find(|cmp| cmp.is_ne());
             cmp.unwrap_or_else(|| {
                 if first.sort_flags & REF_SORTING_ICASE != 0 {

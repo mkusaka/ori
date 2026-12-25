@@ -19,6 +19,7 @@ use crate::parse_options_cb::opt_string_list;
 use crate::pretty::{
     CmitFmt, PrettyPrintContext, UserformatWant, get_commit_format, pretty_print_commit, userformat_find_requirements,
 };
+use crate::qsort::qsort_by_key;
 use crate::refs::{Reference, get_main_ref_store};
 use crate::repository::{Repository, the_repository};
 use crate::revision::RevInfo;
@@ -271,7 +272,7 @@ impl Names {
         // Try to set better names first, so that worse ones spread
         // less: prefer tags, and older is better.
         let mut tip_table = std::mem::take(&mut self.tip_table);
-        tip_table.sort_by_key(|e| (!e.from_tag, e.taggerdate));
+        qsort_by_key(&mut tip_table, |e| (!e.from_tag, e.taggerdate));
         for e in &tip_table {
             if let Some(commit) = e.commit {
                 self.name_rev(commit, &e.refname, e.taggerdate, e.from_tag, e.deref);
@@ -282,7 +283,7 @@ impl Names {
 
     fn get_exact_ref_match(&mut self, o: ObjectRef) -> Option<Vec<u8>> {
         if !self.tip_table_sorted {
-            self.tip_table.sort_by_key(|e| e.oid);
+            qsort_by_key(&mut self.tip_table, |e| e.oid);
             self.tip_table_sorted = true;
         }
         let table = &self.tip_table;
