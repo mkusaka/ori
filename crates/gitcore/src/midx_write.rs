@@ -33,6 +33,7 @@ use crate::packfile::{PackedGit, for_each_file_in_pack_dir, unlink_pack_path};
 use crate::parse::git_env_bool;
 use crate::path::{adjust_shared_perm, safe_create_leading_directories};
 use crate::progress::{Progress, start_delayed_progress};
+use crate::qsort::{qsort_by, qsort_by_key};
 use crate::refs::{REF_ISBROKEN, REF_ISSYMREF, Reference, get_main_ref_store};
 use crate::repository::Repository;
 use crate::revision::{RevInfo, setup_revisions};
@@ -393,7 +394,7 @@ impl WriteMidxContext<'_> {
             } else {
                 self.midx_fanout_add(&mut fanout, start_pack, cur_fanout);
             }
-            fanout.sort_by(midx_oid_compare);
+            qsort_by(&mut fanout, midx_oid_compare);
 
             // The batch is now sorted by OID and then mtime (descending).
             // Take only the first duplicate.
@@ -420,7 +421,7 @@ impl WriteMidxContext<'_> {
                 (pack, e.offset, i)
             })
             .collect();
-        data.sort_by_key(|&(pack, offset, _)| (pack, offset));
+        qsort_by_key(&mut data, |&(pack, offset, _)| (pack, offset));
 
         for (i, &(_, _, nr)) in (0..).zip(&data) {
             let pack = self.midx_pack_perm(self.entries[nr as usize].pack_int_id);
@@ -1286,7 +1287,7 @@ fn fill_included_packs_batch(m: &MultiPackIndex, pack_kept_objects: bool, batch_
             (m.nth_midxed_pack(i).map_or(0, |p| p.mtime.get()), i)
         })
         .collect();
-    packs.sort_by_key(|&(mtime, _)| mtime);
+    qsort_by_key(&mut packs, |&(mtime, _)| mtime);
 
     let mut total_size = 0u64;
     for (_, pack_int_id) in packs {

@@ -9,6 +9,7 @@ use crate::object_file::{check_object_signature, stream_object_signature};
 use crate::odb::FsckObjectCb;
 use crate::packfile::{OBJ_BLOB, PackCursor, PackedGit};
 use crate::progress::Progress;
+use crate::qsort::qsort_by_key;
 use crate::usage::b;
 
 impl PackedGit {
@@ -74,7 +75,7 @@ impl PackedGit {
         let nr_objects = self.num_objects.get();
         // first sort entries by pack offset, since unpacking them is more efficient that way
         let mut entries: Vec<(i64, u32)> = (0..nr_objects).map(|i| (self.nth_packed_object_offset(i), i)).collect();
-        entries.sort_unstable();
+        qsort_by_key(&mut entries, |&(offset, _)| offset);
         entries.push((pack_sig_ofs, 0));
 
         for (i, pair) in entries.windows(2).enumerate() {

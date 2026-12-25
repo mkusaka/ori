@@ -7,6 +7,7 @@ use crate::hash::ObjectId;
 use crate::hex::get_oid_hex;
 use crate::packfile::{PackedGit, odb_pack_name, repo_packs};
 use crate::pager::isatty;
+use crate::qsort::qsort_by_key;
 use crate::repository::{Repository, the_repository};
 use crate::stdio::{Stream, stdin};
 use crate::usage::{b, show_usage_if_asked, you_still_use_that};
@@ -81,7 +82,9 @@ fn minimize(local_packs: &mut [Pack], all_objects: &[ObjectId]) -> Vec<usize> {
     while !non_unique.is_empty() {
         // sort the non_unique packs, greater size of remaining_objects first;
         // with the same remaining_objects, big pack first
-        non_unique.sort_by_key(|&i| Reverse((local_packs[i].remaining_objects.len(), local_packs[i].objects.len())));
+        qsort_by_key(&mut non_unique, |&i| {
+            Reverse((local_packs[i].remaining_objects.len(), local_packs[i].objects.len()))
+        });
         let first = non_unique.remove(0);
         if local_packs[first].remaining_objects.is_empty() {
             break;

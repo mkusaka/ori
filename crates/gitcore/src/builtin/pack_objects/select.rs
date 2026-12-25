@@ -11,13 +11,14 @@ use crate::odb::{
     OBJECT_INFO_FOR_PREFETCH, OBJECT_INFO_LOOKUP_REPLACE, OBJECT_INFO_SKIP_FETCH_OBJECT, ObjectInfo, WANT_SIZE,
     WANT_TYPE,
 };
-use crate::pack_objects::DfsState;
+use crate::pack_objects::{DfsState, ObjectEntry};
 use crate::packfile::{
     BadOfsDelta, OBJ_OFS_DELTA, OBJ_REF_DELTA, PackCursor, PackedGit, full_object_type, has_object_kept_pack,
     parse_ofs_delta, unpack_object_header_buffer,
 };
 use crate::progress::start_progress;
 use crate::promisor_remote::{promisor_remote_get_direct, repo_has_promisor_remote};
+use crate::qsort::qsort_by;
 use crate::tree_walk::TreeDesc;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -763,14 +764,14 @@ impl Packer {
         }
 
         // avoid filesystem trashing with loose objects
+        let key = |(e, entry): (usize, &ObjectEntry)| match self.to_pack.in_pack(e) {
+            None => (0, 0, Some(entry.idx.oid)),
+            Some(p) => (std::ptr::from_ref(p).addr(), entry.in_pack_offset, None),
+        };
+        let keys: Vec<_> = self.to_pack.objects.iter().enumerate().map(key).collect();
         let mut sorted_by_offset: Vec<usize> = (0..nr).collect();
-        sorted_by_offset.sort_by_cached_key(|&e| {
-            let entry = &self.to_pack.objects[e];
-            match self.to_pack.in_pack(e) {
-                None => (0, 0, Some(entry.idx.oid)),
-                Some(p) => (std::ptr::from_ref(p).addr(), entry.in_pack_offset, None),
-            }
-        });
+        qsort_by(&mut sorted_by_offset, |&a, &b| keys[a].cmp(&keys[b]));
+        drop(keys);
 
         let threshold = self.r.big_file_threshold() as usize;
         for (i, e) in sorted_by_offset.into_iter().enumerate() {

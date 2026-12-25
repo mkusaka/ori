@@ -19,6 +19,7 @@ use crate::packfile::{PackEntry, PackedGit, for_each_file_in_pack_dir, for_each_
 use crate::parse::git_env_bool;
 use crate::progress::Progress;
 use crate::progress::{start_delayed_progress, start_sparse_progress};
+use crate::qsort::qsort_by_key;
 use crate::repository::Repository;
 use crate::stdio::Stream;
 use crate::trace2;
@@ -811,7 +812,7 @@ pub fn verify_midx_file(source: &'static OdbSourcePacked, flags: u32) -> bool {
     let mut pairs: Vec<(u32, u32)> = (0..m.total_objects()).map(|i| (i, m.nth_midxed_pack_int_id(i))).collect();
     progress = show.then(|| start_sparse_progress(r, tr!("Sorting objects by packfile"), u64::from(m.num_objects)));
     midx_display_sparse_progress(&mut progress, 0);
-    pairs[..m.num_objects as usize].sort_by_key(|&(_, pack_int_id)| std::cmp::Reverse(pack_int_id));
+    qsort_by_key(&mut pairs[..m.num_objects as usize], |&(_, pack_int_id)| std::cmp::Reverse(pack_int_id));
     stop_progress(&mut progress);
 
     progress = show.then(|| start_sparse_progress(r, tr!("Verifying object offsets"), u64::from(m.num_objects)));

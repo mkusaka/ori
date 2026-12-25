@@ -24,6 +24,7 @@ use crate::patch_delta::patch_delta;
 use crate::path::safe_create_file_with_leading_directories;
 use crate::progress::{Progress, start_delayed_progress, start_progress};
 use crate::promisor_remote::{promisor_remote_get_direct, repo_has_promisor_remote};
+use crate::qsort::qsort_by_key;
 use crate::replace_object::disable_replace_refs;
 use crate::repository::{Repository, the_repository};
 use crate::run_command::{ChildProcess, finish_command, start_command};
@@ -998,8 +999,8 @@ fn resolve_deltas(r: &'static Repository, resolver: &mut Resolver<'_>, curr_pack
     }
 
     // Sort deltas by base SHA1/offset for fast searching
-    resolver.ofs_deltas.sort_by_key(|delta| delta.0);
-    resolver.ref_deltas.sort_by_key(|delta| delta.0);
+    qsort_by_key(&mut resolver.ofs_deltas, |delta| delta.0);
+    qsort_by_key(&mut resolver.ref_deltas, |delta| delta.0);
 
     if opts.verbose || opts.show_resolving_progress {
         let progress = start_progress(r, tr!("Resolving deltas"), resolver.nr_deltas() as u64);
