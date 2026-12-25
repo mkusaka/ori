@@ -60,7 +60,8 @@ affected; those that print the environment or run many processes at once can dif
 Where a shell script of upstream is a program of ori (SCRIPTS), what the script itself traces is left
 out, but not what the commands do that it starts. If the line or the setup limits the size of files
 (ulimit -f), which holds for traces, too, these are written to pipes. A trace that cannot be
-read is unexpected, also for a known difference.
+read is unexpected, also for a known difference, and so are other processes than upstream's
+in a line whose known difference is as recorded.
 """
 import argparse, collections, concurrent.futures as cf, contextlib, ctypes, errno, fcntl, hashlib, hmac, json, os, re, select, shlex, shutil, signal, stat, struct, subprocess, sys, tempfile
 import threading, time
@@ -384,8 +385,10 @@ def shell(first, script, root, variables, cases=HERE / "cases", together=False, 
 TIMEOUT, WAIT = 600, 30
 ALARM = -signal.SIGALRM, 128 + signal.SIGALRM
 ALARM_TRACED = accepting(rf"\n +(signal {signal.SIGALRM:d}|child_exit {ALARM[1]})$", re.M)
-SIGPIPE = "0|", f"{128 + signal.SIGPIPE}|"
+SIGPIPE = f"{128 + signal.SIGPIPE}|"
 APART = "equal apart from SIGPIPE in a pipe"
+# How long curl tried, in the messages of git-remote-http.
+CONNECTING = accepting(r"(Failed to connect to \S+ port \d+ after )\d+(?= ms: )")
 LIMIT_MET = "not run (time limit)"
 BACKGROUND = 60  # more than maintenance needs on a loaded machine
 
@@ -465,14 +468,18 @@ def nonces(line, directories):
 
 
 # Those of mkstemps() and of File::Temp in git-send-email, with the text before them.
-RANDOM = accepting(r"(\.git_(?:signing_buffer|signing_key|vtag|cron_edit)_tmp|/schedule_[a-z]+_|/sharedindex_)([A-Za-z0-9]{6})\b"
+RANDOM = accepting(r"(\.git_(?:signing_buffer|signing_key|vtag|cron_edit)_tmp|/schedule_[a-z]+_|/sharedindex_|/ref_migration\.)([A-Za-z0-9]{6})\b"
                    r"|(\.gitsendemail\.header\.)(\w{6})\b|((?<='format-patch', '-o', ')[^']*/)(\w{10})(?=')", re.A)
 
 
 def clean(value, prefix, root, names=None):
     """Without what is another name or number in every run. `names` gets the random names."""
     # Upstream runs in its build directory, where the programs are not in a directory of their own.
-    value = str(value).replace(f"{prefix}/libexec/git-core/", "<prefix>/").replace(str(prefix), "<prefix>").replace(str(root), "<root>")
+    value = str(value)
+    if prefix == WORK / "upstream":
+        # It runs where it was built, but was built for this place.
+        value = value.replace(f"{WORK / 'upstream-install'}/", f"{prefix}/")
+    value = value.replace(f"{prefix}/libexec/git-core/", "<prefix>/").replace(str(prefix), "<prefix>").replace(str(root), "<root>")
     if names is not None:
         names.update(name[name.lastindex] for name in RANDOM.finditer(value))
     value = RANDOM.sub(lambda name: name[name.lastindex - 1] + "X" * len(name[name.lastindex]), value)
@@ -534,12 +541,13 @@ def statuses(bin_dir, line, variables, root, cases, before, limit=None):
     return found, done["seconds"]
 
 
-def without_sigpipe(statuses):
-    """With SIGPIPE and 0 as one status for the commands that write to a pipe."""
+def without_mark(statuses, sigpipe=True):
+    """The statuses without the mark of a pipe, which `test -p` sometimes misses: it alone is no difference.
+    Without `sigpipe`, that of a command that writes to a pipe counts as 0."""
     found = collections.Counter()
     for entry, count in statuses.items():
         status, _, command = entry.partition(": ")
-        found[f"0 or SIGPIPE: {command}" if status in SIGPIPE else entry] += count
+        found["0" if status == SIGPIPE and not sigpipe else status.removesuffix("|"), command] += count
     return found
 
 
@@ -578,7 +586,7 @@ def processes(trace, prefix, root):
                 lines.append(cleaned([e.get(k) for k in ("event", "child_class", "hook_name", "cd", "use_shell", "exe", "argv")]))
             elif e["event"] == "error":
                 # Nobody sees those of a daemon.
-                lines.append(f"error {cleaned(e.get('msg'))}")
+                lines.append(f"error {cleaned(CONNECTING.sub(r'\1<time>', str(e.get('msg'))))}")
             elif e["event"] == "child_exit":
                 lines.append(f"child_exit {e['code']}")
             elif e["event"] in ("exit", "signal"):
@@ -600,13 +608,15 @@ def processes(trace, prefix, root):
             scripted = True
         else:
             found[cleaned(name) + "".join("\n      " + l for l in lines)] += 1
+    commands = (trace / "commands").read_text(errors="replace").splitlines() if (trace / "commands").exists() else []
+    # Also where the line sends the events somewhere else.
+    scripted |= any(SCRIPTS.fullmatch(word[1]) for word in map(re.compile(r"trace: run_command: (\S+)").match, commands) if word)
     if scripted:
         # git-sh-setup and git-sh-i18n
         return collections.Counter({p: n for p, n in found.items() if not SETUP.match(p)}), sids
-    if (trace / "commands").exists():
-        for line in (trace / "commands").read_text(errors="replace").splitlines():
-            if line.startswith("trace: run_command:"):
-                found[cleaned(nonces(line, directories))] += 1
+    for line in commands:
+        if line.startswith("trace: run_command:"):
+            found[cleaned(nonces(line, directories))] += 1
     for name in names:
         # The same in all places, and another one where it was.
         places = sorted(clean(text, prefix, root) for text in raw if name in text)
@@ -798,7 +808,7 @@ def main():
             elif not same_sizes(up["sizes"].get(path, []), ori["sizes"].get(path, [])):
                 found[f"sizes in {path}"] = up["sizes"].get(path), ori["sizes"].get(path)
         a, b = up.get("statuses", collections.Counter()), ori.get("statuses", collections.Counter())
-        if without_sigpipe(a) != without_sigpipe(b):
+        if without_mark(a, False) != without_mark(b, False):
             found["status of a command"] = sorted((a - b).elements()), sorted((b - a).elements())
         return found
 
@@ -863,8 +873,11 @@ def main():
                     for key in ("stdout", "stderr")}
             record = {"differs": list(found), "upstream status": up["status"], "status": ori["status"], **text}
         report = [f"  {key}:\n    - {a!r:.1500}\n    + {b!r:.1500}" for key, (a, b) in found.items()]
+        others = len(report)
         for sign, only in ("-", up["processes"] - ori["processes"]), ("+", ori["processes"] - up["processes"]):
             report += [f"  process {sign} {p}" for p in only]
+        if record and report[others:]:
+            record["processes"] = report[others:]
         for sign, side in ("-", up), ("+", ori):
             if side["trace"]:
                 report.append(f"  trace {sign} cannot be read: {side['trace']}")
@@ -889,7 +902,7 @@ def main():
             return name, variant, line, [f"  time limit: {x}" for x in met] + report, None, LIMIT_MET, measured
         return name, variant, line, report, record, (
             "both wait" if up["status"] == ori["status"] == "timeout" else
-            APART if up.get("statuses") != ori.get("statuses") else "equal"), measured
+            APART if without_mark(up.get("statuses", {})) != without_mark(ori.get("statuses", {})) else "equal"), measured
 
     done, results = {}, None
     if args.results:
@@ -939,14 +952,22 @@ def main():
                 continue
             if record:
                 key = " ".join([line.removeprefix("known:").strip(), *variant.split()])
+                # The .known files are of runs without --processes.
+                traced = record.pop("processes", [])
                 if report:
                     recorded.setdefault(name, {})[key] = record
                 expected = known_differences(args.dir, name)[0].get(key)
+                if traced and record == expected:
+                    differ += 1
+                    traced = ["  known difference as recorded, but the processes differ as well", *traced]
+                    write(name, variant, line, "unexpected", times, repeated, measured, traced)
+                    print(title, *(traced if args.v else traced[:1]), sep="\n", flush=True)
+                    continue
                 if report and (args.record_known or record == expected):
                     known += 1
                     write(name, variant, line, "known", times, repeated, measured)
                     continue
-                report = [f"  expected: {json.dumps(expected)}", f"  found:    {json.dumps(record)}"]
+                report = [f"  expected: {json.dumps(expected)}", f"  found:    {json.dumps(record)}", *traced]
             waiting += result == "both wait" and not report
             apart += result == APART and not report
             write(name, variant, line, "unexpected" if report else result, times, repeated, measured, report)

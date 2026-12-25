@@ -187,4 +187,4 @@ printf '#!/bin/sh\necho out; echo err >&2; exit 1\n' >../up/hooks/pre-receive; c
 printf '#!/bin/sh\necho "out $1"; test "$1" = refs/heads/main\n' >../up/hooks/update; chmod +x ../up/hooks/update; git push origin main topic
 printf '#!/bin/sh\necho "out $1"; test "$1" = refs/heads/main\n' >../up/hooks/update; chmod +x ../up/hooks/update; git push --porcelain --atomic origin main topic
 printf '#!/bin/sh\necho "$GIT_PUSH_OPTION_COUNT $GIT_PUSH_OPTION_0"; printf "no newline"\n' >../up/hooks/post-receive; chmod +x ../up/hooks/post-receive; git push -o zero origin main
-git -C ../up config receive.procReceiveRefs refs/for; printf '#!/bin/sh\nexit 1\n' >../up/hooks/proc-receive; chmod +x ../up/hooks/proc-receive; git push origin main:refs/for/main topic
+git -C ../up config receive.procReceiveRefs refs/for; printf '#!/bin/sh\nexec >&-; cat >/dev/null; exit 1\n' >../up/hooks/proc-receive; chmod +x ../up/hooks/proc-receive; git push origin main:refs/for/main topic

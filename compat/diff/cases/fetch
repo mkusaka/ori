@@ -72,7 +72,7 @@ git fetch origin $(git -C ../up show-ref --hash refs/heads/topic)
 git fetch origin $(git -C ../up show-ref --hash refs/heads/topic):refs/heads/exact
 git fetch origin $(git -C ../up show-ref --hash refs/hidden/one)
 git -c protocol.version=0 fetch origin $(git -C ../up show-ref --hash refs/heads/topic)
-git fetch origin 1111111111111111111111111111111111111111
+git fetch --upload-pack='git-upload-pack 2>err' origin 1111111111111111111111111111111111111111; echo $?; n=0; until [ -s err ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; cat err
 git -c protocol.version=0 fetch origin 1111111111111111111111111111111111111111
 git fetch ../up
 git fetch -u "git upload-pack" ../up
@@ -209,7 +209,7 @@ for i in 1 2 3 4 5 6 7 8 9; do git commit-tree -m $i -p main main^{tree}; done >
 git -c protocol.version=0 fetch --negotiate-only --negotiation-tip=main origin
 git fetch --negotiate-only --recurse-submodules --negotiation-tip=main origin
 git fetch -o one origin
-git -c protocol.version=0 fetch -o one origin
+git -c protocol.version=0 fetch --upload-pack='f() { git-upload-pack "$1" | (trap "" PIPE; tee /dev/null 2>/dev/null); }; f' -o one origin
 git fetch --recurse-submodules=no
 git fetch --recurse-submodules=yes
 git fetch --recurse-submodules=bogus

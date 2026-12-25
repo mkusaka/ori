@@ -142,7 +142,7 @@ git archive --format=zip subst >z.zip; unzip -p z.zip; rm z.zip
 git archive subst crlf | tar xOf -
 git -c core.abbrev=12 -c log.date=iso archive subst subst | tar xOf -
 git -c i18n.logOutputEncoding=latin1 archive --prefix=p/ subst subst | tar xOf -
-git archive --remote=../bare.git HEAD | git get-tar-commit-id
+git archive --remote=../bare.git HEAD | { git get-tar-commit-id; s=$?; cat >/dev/null; exit $s; }
 git archive --remote=../bare.git --prefix=p/ HEAD dir | tar tf -
 git archive --remote=../bare.git HEAD | shasum
 git archive --remote=../bare.git -o ../o.zip HEAD && shasum ../o.zip; rm -f ../o.zip
@@ -169,7 +169,7 @@ git archive --remote=../bare.git --exec='head -c 22 >/dev/null; printf "0008ACK0
 git archive --remote=../bare.git --exec='head -c 22 >/dev/null; printf "0008ACK0000\060\060\060\071\001data\060\060\060\060"; exit 3; true' HEAD
 git archive --remote=../bare.git --exec='head -c 22 >/dev/null; printf "0008ACK0000\060\060\060\071\001data"; true' HEAD
 known: git archive --remote=
-(git archive --remote=nowhere HEAD; echo $?) 2>&1 | sort
-git -c remote.up.url=../bare.git archive --remote=up HEAD | git get-tar-commit-id
+(git archive --remote=nowhere --exec='f() { git-upload-archive "$1"; s=$?; exec >&-; cat >/dev/null; exit $s; }; f' HEAD; echo $?) 2>&1 | sort
+git -c remote.up.url=../bare.git archive --remote=up HEAD | { git get-tar-commit-id; s=$?; cat >/dev/null; exit $s; }
 git -c remote.up.url=../bare.git -c remote.up.uploadarchive=nothing archive --remote=up HEAD
 GIT_ALLOW_PROTOCOL=https git archive --remote=../bare.git HEAD

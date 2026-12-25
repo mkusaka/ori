@@ -8,3 +8,4 @@ git hook run pre-commit -- /tmp/.git_signing_key_tmp$(../name 6)
 git hook run pre-commit -- .git/.gitsendemail.header.$(../name 6)
 git hook run pre-commit -- .git/sharedindex_$(../name 6)
 git format-patch -o ../$(../name 10) -1 >/dev/null; rm -r ../??????????; : $!
+git ls-remote http://localhost:1/ 2>/dev/null; : $!

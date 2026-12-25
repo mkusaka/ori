@@ -178,6 +178,9 @@ elif name.startswith("known difference") and args[0] == "get-tar-commit-id":
         status = 1
     elif name == "known difference: as recorded":
         pass
+    elif name == "known difference: as recorded, another error in the trace" and "GIT_TRACE2_EVENT" in env:
+        path = next(Path(env["GIT_TRACE2_EVENT"]).iterdir())
+        path.write_text(path.read_text() + '{"event":"error","sid":"x","msg":"other"}\n')
 elif name == "file written again" and args[0] == "log":
     os.utime("file")
 elif name == "temporary file" and args[0] == "log":
@@ -205,6 +208,8 @@ TRACE = {
     "processes: another name of a header in one place": (b"email.header.", rb"(run_command:.*email.header.)\w{6}", rb"\1aaaaaa", 1),
     "processes: short name of a header": (b"email.header.", rb"(email.header.\w{5})\w", rb"\1", 0),
     "processes: short name of a shared index": (b"/sharedindex_", rb"(/sharedindex_\w{5})\w", rb"\1", 0),
+    "processes: another time to connect": (b"Failed to connect", rb"(after )\d+( ms: )", rb"\g<1>4321\2", 0),
+    "processes: another port in an error": (b"Failed to connect", rb"(port )\d+( after )", rb"\g<1>2\2", 0),
     "processes: short name of a directory": (b'"format-patch","-o"', rb'("-o","../\w{9})\w', rb"\1", 0),
 }
 # The runner reads it through a pipe where files cannot be written.

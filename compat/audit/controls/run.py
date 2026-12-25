@@ -27,6 +27,7 @@ sys.dont_write_bytecode = True
 
 GAPS = {
     "known difference: as recorded": "equal to the record",
+    "processes: another time to connect": "time that curl took",
     "keybox: other times": "times of the clock, which GnuPG writes",
 }
 TEXT = (HERE / "mistake.py").read_text()
@@ -63,13 +64,13 @@ def diff(args, scratch):
         return job, done.returncode != 0, done.stdout
 
     with cf.ThreadPoolExecutor(args.jobs) as pool:
-        traced = [m for m in MISTAKES if m.startswith("processes: ")]
-        for (mistake, trace), found, text in pool.map(one, [(None, False), (None, True), *((m, m in traced) for m in MISTAKES)]):
+        traced = [m for m in MISTAKES if m.startswith("processes: ") or m.endswith(" in the trace")]
+        for (mistake, trace), found, text in pool.map(one, [(None, False), (None, True), ("known difference: as recorded", True), *((m, m in traced) for m in MISTAKES)]):
             expected = mistake is not None and mistake not in GAPS
             where = ", ".join(dict.fromkeys("".join(m) for m in re.findall(r"^  (status|stdout|stderr|file .*|sizes in .*|stdout and stderr in one pipe|a process left behind|status of a command):$|^  (process|trace) [-+] |^  (files that change while the runner reads)", text, re.M)))
             # What only the trace says must be found there.
-            right = found == expected and (mistake not in TRACE or where == "process")
-            yield right, f"diff: {mistake or 'no mistake'}{' with --processes' if trace and not mistake else ''}", (
+            right = found == expected and (mistake not in TRACE or not expected or where == "process")
+            yield right, f"diff: {mistake or 'no mistake'}{' with --processes' if trace and mistake not in traced else ''}", (
                 f"found in {where or 'the known difference'}" if found else text if found is None else GAPS.get(mistake, "nothing found"))
     # The shell would report the same error with both programs.
     done = subprocess.run([sys.executable, str(COMPAT / "diff/run.py"), "--upstream", args.upstream, "--ori", program(scratch / "unreadable", git, None),
@@ -236,6 +237,22 @@ def events(args, scratch):
 def signals(args, scratch):
     """Ends of a command in the middle of a line: what counts, and what is in the results."""
     git = args.upstream / "bin-wrappers/git"
+    spec = importlib.util.spec_from_file_location("diff_run", COMPAT / "diff/run.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    for title, a, b, equal, apart in (
+            ("a missing mark of a pipe", "0|", "0", True, False), ("SIGPIPE without the mark", "0|", "141", False, True),
+            ("SIGPIPE with the mark, 0 without it", "0", "141|", True, True), ("another status without the mark", "1|", "0", False, True)):
+        a, b = {f"{a}: git x": 1}, {f"{b}: git x": 1}
+        found = module.without_mark(a, False) == module.without_mark(b, False), module.without_mark(a) != module.without_mark(b)
+        yield found == (equal, apart), f"signals: {title}", f"no difference: {found[0]}, statuses differ: {found[1]}"
+    # The place that a program was built for, in what it says about its processes.
+    built, installed = module.WORK / "upstream", module.WORK / "ori-install"
+    for title, text, prefix, equal in (
+            ("the place of upstream", f"{built}-install/etc/gitconfig", built, True), ("the place of upstream from ori", f"{built}-install/etc/gitconfig", installed, False),
+            ("another place beside upstream", f"{built}-other/etc/gitconfig", built, False)):
+        found = module.clean(text, prefix, Path("/nowhere")) == module.clean(f"{installed}/etc/gitconfig", installed, Path("/nowhere"))
+        yield found == equal, f"signals: processes: {title}", f"no difference: {found}"
     cases = {
         "SIGPIPE without a pipe": ("git version --build-options; echo end", 13, "unexpected", ""),
         "SIGPIPE before a pipe of another command": ("git version --build-options; echo end | cat", 13, "unexpected", ""),
