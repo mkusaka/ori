@@ -89,6 +89,11 @@ def states(directory):
     maps = [state_text(repo, ".git/objects/loose-object-idx", f"printf '# loose-object-idx\\n{''.join(lines)}' >.git/objects/loose-object-idx")
             for lines in (names, names[::-1], (names[0], names[1].replace("4", "5", 1)))]
     check("ignores the order of loose-object-idx, but no line", maps[0] == maps[1] != maps[2], str(maps))
+    repo.snapshots.names.add({"1" * 40: "a" * 40})
+    maps = [state_text(repo, ".git/objects/loose-object-idx", f"printf '# loose-object-idx\\n{''.join(lines)}' >.git/objects/loose-object-idx")
+            for lines in (names, (names[0].replace("2", "6"), names[1]), (names[0], names[1].replace("4", "5", 1)))]
+    check("ignores the other name of an object there only if the first one depends on the run", maps[0] == maps[1] != maps[2], str(maps))
+    repo.snapshots.names = snapshot.Names()
     repo.sh("rm -f .git/index.lock .git/MERGE_HEAD .git/objects/loose-object-idx")
     repo.snapshots.take()
     changed, _ = repo.changes("git update-index --no-split-index --no-skip-worktree a; git reset -q --hard; sleep 1; "
@@ -96,7 +101,11 @@ def states(directory):
     before = repo.snapshots.state[".git/index"]
     repo.changes("sleep 1; cp a a.new && mv a.new a && git update-index --refresh")
     check("ignores the times and inodes in the index", repo.snapshots.state[".git/index"] == before)
-    repo.changes("touch a")
+    for name in "a", "d/b":  # long after the last snapshot, and long after the index was written
+        changed, _ = repo.changes(f"sleep 0.2; touch {name}")
+        check(f"finds that an index no longer has the times of {name}, which was written without it", ".git/index" in changed, str(changed))
+        changed, _ = repo.changes("sleep 0.2")
+        check("reads an index again without another result", not changed, str(changed))
     check("a difference between index and file is found when the index is written",
           "stat file-ctime-mtime " in state_text(repo, ".git/index", "sleep 1; touch a; git update-index --assume-unchanged d/b"))
     now = snapshot.Snapshots(repo.trash, snapshot.Store(repo.top / "store"), int(time.time()) - 5, GIT)
@@ -224,10 +233,25 @@ def object_names(directory):
     def certificate(key="A", time=1500, nonce="1500-" + "0" * 40, to="dst", signed="x"):
         return s.blob(f"certificate version 0.1\npusher SHA256:{key * 43} {time} +0000\npushee {to}\nnonce {nonce}\n\nline\n"
                       f"-----BEGIN SSH SIGNATURE-----\n{signed}\n-----END SSH SIGNATURE-----\n".encode())
-    others = [certificate(**c) for c in (dict(key="B", time=1501, signed="y"), dict(time=500), dict(nonce="1500-" + "1" * 40),
-                                         dict(to="x"), dict(signed=""))]
-    check("ignores the key, time and signature of a push certificate, but not the nonce or anything else",
-          [o == certificate() for o in others] == [True] + 4 * [False], str(others))
+    others = [certificate(**c) for c in (dict(key="B", time=1501, signed="y"), dict(nonce="1501-" + "1" * 40), dict(time=500), dict(nonce="500-" + "0" * 40),
+                                         dict(nonce="1500-" + "0" * 39), dict(to="x"), dict(signed=""))]
+    check("ignores the key, time, signature and a nonce of the run in a push certificate, but nothing else",
+          [o == certificate() for o in others] == 2 * [True] + 5 * [False], str(others))
+    for name in "file", "link":
+        same = [s.blob(f"<<<<<<< .merge_{name}_{x}\n{y}\n".encode()) for x, y in (("a1B2c3", "x"), ("zzzzzz", "x"), ("a1B2c3", "y"), ("a1B2c3d", "x"))]
+        check(f"ignores only the random part of .merge_{name}_XXXXXX in a blob", same[0] == same[1] and len({*same}) == 3, str(same))
+    # A committed index
+    def index(script, wait=0):
+        shutil.rmtree(there := Path(directory) / "i", ignore_errors=True)
+        there.mkdir()
+        time.sleep(wait)
+        subprocess.run(["sh", "-c", f"git init -q; echo 1 >a; echo 2 >b; git add a b; {script}"], cwd=there, check=True,
+                       env={"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), **QUIET})
+        return (there / ".git/index").read_bytes()
+    raw = index(":"), index(":", 1.1), index("git update-index --chmod=+x a"), index("echo 1 >b; git add b")
+    text = [s.blob(data) for data in raw]
+    check("shows an index in a blob without the times, but with anything else", raw[0] != raw[1] and text[0] == text[1] and len({*text}) == 3, str(text))
+    check("leaves a blob that only begins as an index", s.blob(raw[0][:-30]) != text[0] and s.blob(b"DIRC" + b"x" * 40) == b"DIRC" + b"x" * 40)
     check("keeps the names of objects with fixed times", shown("two", now=False)["id"].split()[-2:] == subprocess.run(
         [GIT, "-C", Path(directory) / "o", "rev-parse", "HEAD~2", "v1"], capture_output=True, text=True).stdout.replace("\n", " ").split()[:1]
         + [subprocess.run([GIT, "-C", Path(directory) / "o", "rev-parse", "--short", "v1"], capture_output=True, text=True).stdout.strip()])
@@ -252,6 +276,15 @@ def messages(directory):
     check("replaces a signature, but not its kind or an empty one", signed[0] == signed[1] and len({plain, *signed}) == 4, str(signed))
     check("replaces no signature in the message of a commit", shown(now, now, "", armour.format("PGP", "a\n")) !=
           shown(now, now, "", armour.format("PGP", "b\n")))
+    def merged(body="a", kind="PGP", said="gpg: Signature made Fri Dec 25 08:31:08 2026 UTC", more="gpg: using DSA key 1", first="# "):
+        lines = f"-----BEGIN {kind} SIGNATURE-----\n{body}\n-----END {kind} SIGNATURE-----\n{said}\n{more}".splitlines()
+        return shown(now, now, "", "".join(f"{first}{line}\n" for line in lines))
+    ssh = 'Good "git" signature with ED25519 key SHA256:'
+    same = [merged(), merged("b", said="gpg: Signature made Sat Dec 26 08:31:08 2026 UTC")], [merged("a", "SSH", ssh + "a" * 43), merged("b", "SSH", ssh + "b" * 43)]
+    other = [merged(more="gpg: using DSA key 2"), merged(said="gpg: BAD signature"), merged(kind="SSH"), merged("a", "SSH", ssh.replace("Good", "Bad") + "a" * 43),
+             merged(first=""), merged("b", first="")]
+    check("replaces a signature that git fmt-merge-msg has added as a comment, and what it says of the time or key, but nothing else",
+          all(a == b for a, b in same) and len({*(a for a, _ in same), *other}) == 8, str((same, other)))
     tag = "object 1\ntype commit\ntag v\ntagger A <a@b> {} +0000\n\nmessage\n{}{}"
     a, b, c, d = (shown(now, armour.format("PGP", body), after, text=tag) for body, after in (("a\n", ""), ("b\n", ""), ("a\n", "x"), ("b\n", "x")))
     check("replaces the signature at the end of a tag, but not text before the end", a == b != c != d, str((a, b, c, d)))
