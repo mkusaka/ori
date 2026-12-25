@@ -247,7 +247,7 @@ Phase 1 (full compatibility) stays as it is. After it:
 In steps 1 to 3 each function keeps its counterpart in C
 ([porting-map.tsv](porting-map.tsv)).
 
-## Tools and methods to be evaluated in phase 3
+## Tools and methods to be evaluated for the proofs
 
 Nothing here changes the list of properties, their status or the rules above. The
 evaluation starts when phase 1 is complete and `unsafe` has been reduced (see
@@ -259,7 +259,7 @@ versions and licences have to be checked first.
 | `vstd` (part of Verus) | order of the index and of references, heaps, reachability; perhaps the memory management of U01 and U03 | first |
 | `state_machines_macros` (part of Verus) | the transitions of locks, reference updates, reftable stacks and `gc` | high |
 | `verus-spec-check` | finds specifications that are too weak: it breaks the code on purpose and looks whether the specification notices. To be compared with our negative controls; perhaps for the Kani harnesses, too | high |
-| Vest | binary formats (index, reftable, multi-pack-index) | later: it probably needs its own parsers in place of the production functions, which would end the correspondence with the C source. Phase 4 at the earliest |
+| Vest | binary formats (index, reftable, multi-pack-index) | later: it probably needs its own parsers in place of the production functions, which would end the correspondence with the C source. The fast version at the earliest |
 | `verus-tla` | liveness ("some day it goes on") | low: nearly all properties of the list are about safety |
 | `verified-memory-allocator` | an example for U01 and U03 | reading only |
 
