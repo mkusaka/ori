@@ -222,21 +222,30 @@ never makes a property more than `partial`.
 
 ## Order of the work
 
-Decided on Dec 25 2026. After phase 1 the faithful version is finished first, in
-this order:
+Decided on Dec 25 2026. ori will be provided in two versions:
 
-1. **Reduce `unsafe`.** Each block of [unsafe.tsv](unsafe.tsv) is replaced by safe
-   code, moved behind a small safe interface that many callers share, or kept with
-   its precondition. The number of blocks alone is no goal: a block must not get a
-   weaker check, and behaviour, order of system calls and errors stay as they are.
-2. **Proofs** of the properties in this file, on the code that results.
-3. **Compatibility again:** the whole final check of phase 1, from the start, with one
-   build of the resulting commit.
+- **Faithful version:** the structure and the processing of Git 2.98.0 in C, moved
+  to Rust as they are. This is the present code. It is finished when `unsafe` is
+  reduced as far as possible and the proofs are done.
+- **Fast version:** split off from the finished faithful version. Seen from outside
+  it behaves like upstream, but algorithms and design may change, for performance
+  and for proofs. It is not started before the faithful version is finished.
 
-In all of this each function keeps its counterpart in C
-([porting-map.tsv](porting-map.tsv)). Large changes of the design, and the work on
-performance that needs them, belong to a separate fast version that starts later
-from the finished faithful one.
+Phase 1 (full compatibility) stays as it is. After it:
+
+1. **Reduce `unsafe` in the faithful version.** Each block of
+   [unsafe.tsv](unsafe.tsv) is replaced by safe code, moved behind a small safe
+   interface that many callers share, or kept with its precondition. The number of
+   blocks alone is no goal: a block must not get a weaker check, and behaviour,
+   order of system calls and errors stay as they are.
+2. **Prove** the properties in this file, on the code that results.
+3. **Check compatibility again:** the whole final check of phase 1, from the start,
+   with one build of the resulting commit. The faithful version is then finished.
+4. **Split off the fast version.** Work on performance and large changes of the
+   design are done there only.
+
+In steps 1 to 3 each function keeps its counterpart in C
+([porting-map.tsv](porting-map.tsv)).
 
 ## Tools and methods to be evaluated in phase 3
 
