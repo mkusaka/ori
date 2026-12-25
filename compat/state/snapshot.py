@@ -6,7 +6,7 @@ of both implementations, and brought into a text form, so that a difference can
 be read. What a normal form leaves out is listed in NORMALISED; everything that
 is not mentioned there is compared byte for byte.
 """
-import bisect, hashlib, os, re, stat, struct, subprocess, sys, tempfile, time, zlib
+import bisect, contextlib, hashlib, os, re, stat, struct, subprocess, sys, tempfile, time, zlib
 from pathlib import Path
 
 sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
@@ -40,6 +40,10 @@ NORMALISED = {
                    "and <PGP SIGNATURE> or the like there and with such names for the others, everywhere where at least 7 digits "
                    "of the name appear. Those that agree in all this are shown once: whether there are two "
                    "depends on whether they were made in the same second. The compressed bytes are not compared for them.",
+    "commented signature": "In the message of a merge the signature of a tag, which git fmt-merge-msg adds as a comment, with the time or "
+                           "the key that the program names there.",
+    "committed names": "In blobs the random part of the names .merge_file_XXXXXX and .merge_link_XXXXXX, and an index in its normal form, without the sizes, which can be 0 to mark an entry as racy.",
+    "nonce": "That of a push certificate in an object, if its time is one of the run.",
     "push-certificate": "The fingerprint of the key that the test makes.",
     "pack-stream": "Packs with such objects in the input and output of programs are shown as the list of their "
                    "objects; for the others there with the hash of the compressed bytes.",
@@ -95,7 +99,10 @@ class Names:
             if m[0][2:3] == b"/":
                 name = self.get((m[0][:2] + m[0][3:]).decode()).encode()
                 return name[:2] + b"/" + name[2:]
-            return self.get(m[0].decode()).encode()
+            name = m[0].decode()
+            # In the protocol the length of the packet can stand before it.
+            size = 4 if len(name) in (44, 68) and self.full(name[4:]) else 0
+            return (name[:size] + self.get(name[size:])).encode()
         return HEX_NAME.sub(shown, data) if self.shown else data
 
 
@@ -556,10 +563,17 @@ def signature(m):
 EXECUTABLE = re.compile(rb"^trace: resolved executable (?:path from Darwin stack|dir): /.*\n", re.M)
 # The test makes the key. The nonce is not left out: with the same clock it is the same.
 PUSHER = re.compile(rb"^(pusher )SHA256:[A-Za-z0-9+/]{43}(?= )", re.M)
+# The nonce of a push certificate: the time, and a hash of that. git receive-pack checks it when it comes back.
+NONCE = re.compile(rb"^nonce (\d+)-[0-9a-f]{40}$", re.M)
+# git fmt-merge-msg puts the signature of a tag and what the program says of it into the message, as a comment
+COMMENTED = re.compile(rb"^# -----BEGIN (PGP SIGNATURE|PGP MESSAGE|SSH SIGNATURE|SIGNED MESSAGE)-----\n(?:#.*\n)*?# -----END \1-----$", re.M)
+SAID = re.compile(rb"^(# (?:gpg|gpgsm): Signature made ).+$|^(# Good \"git\" signature .*with \S+ key SHA256:)[A-Za-z0-9+/]{43}$", re.M)
+MERGED = re.compile(rb"(?<=\.merge_file_)\w{6}\b|(?<=\.merge_link_)\w{6}\b")
+STAT = re.compile(rb"(?<=\tstat )(?:zero|no file|file[-a-z]*)(?= size \d+ valid )")
 AUTHOR = re.compile(rb"^( ?(?:author|committer|tagger) .*> )(\d+)(?= [+-]\d{4}$)", re.M)
 
 
-for pattern in REFLOG, SIGNATURE, DATE, EXECUTABLE, PUSHER, AUTHOR, HEX_NAME:
+for pattern in REFLOG, SIGNATURE, DATE, EXECUTABLE, PUSHER, NONCE, COMMENTED, SAID, MERGED, STAT, AUTHOR, HEX_NAME:
     accepting(pattern.pattern, pattern.flags, "snapshot.py")
 
 GONE = FileNotFoundError, NotADirectoryError  # also if a directory above it has gone
@@ -569,7 +583,7 @@ class Snapshots:
     """`git` reads the objects in packs; it is not one of the programs under test."""
     def __init__(self, root, store, since, git):
         self.root, self.store, self.since, self.git = str(root), store, since, git
-        self.cache, self.state = {}, {}
+        self.cache, self.state, self.shared = {}, {}, {}
         self.names, self.seen, self.normal, self.directories = Names(), set(), {}, {}
         self.racy, self.usual, self.marked = [], None, {}
         # What packs.py checks bitmaps and indexes against; it is kept when the files go.
@@ -670,22 +684,29 @@ class Snapshots:
         return shown
 
     def blob(self, data):
-        """The output of the program date, a push certificate as message() does it, or a trace without what
-        depends on the build."""
+        """The output of the program date, a push certificate as message() does it, an index in its normal form, a trace
+        without what depends on the build, and otherwise only without the random part of the names of temporary files."""
         if data.startswith(b"certificate version "):
             head, separator, rest = data.partition(b"\n\n")
             head = re.sub(rb"(?m)^(pusher .* )(\d+)(?= [+-]\d{4}$)", lambda m: m[1] + self.now(int(m[2])).encode(), head)
+            head = NONCE.sub(lambda m: b"nonce <now>-<>" if self.now(int(m[1])) == "<now>" else m[0], head)
             return PUSHER.sub(rb"\1<>", head) + separator + SIGNATURE.sub(signature, rest)
-        return b"<date>\n" if len(data) == 29 and DATE.fullmatch(data) else EXECUTABLE.sub(b"", data) if data[:6] == b"trace:" else data
+        if data[:4] == b"DIRC" and len(data) >= 32:
+            with contextlib.suppress(Corrupt, ValueError, IndexError, struct.error):
+                # The size can be 0 to mark an entry as racy.
+                return re.sub(r" size \d+ (?=valid )", " size <> ", parse_index(data, [], self.shared)).encode()
+        return b"<date>\n" if len(data) == 29 and DATE.fullmatch(data) else EXECUTABLE.sub(b"", data) if data[:6] == b"trace:" else MERGED.sub(b"<>", data)
 
     def message(self, data):
-        """A commit or tag without the time of the clock and signatures."""
+        """A commit or tag without the time of the clock and signatures, also where they are comments."""
         head, separator, message = data.partition(b"\n\n")
         head = SIGNATURE.sub(signature, AUTHOR.sub(lambda m: m[1] + self.now(int(m[2])).encode(), head))
         # That of a tag is the end of the message.
         if head.startswith(b"object ") and (all_of_them := list(SIGNATURE.finditer(message))) and not message[all_of_them[-1].end():].strip():
             last = all_of_them[-1]
             message = message[:last.start()] + signature(last) + message[last.end():]
+        elif COMMENTED.search(message):
+            message = SAID.sub(lambda m: (m[1] or m[2]) + b"<>", COMMENTED.sub(rb"# <\1>", message))
         return head + separator + message
 
     def tree(self, data, rawsz):
@@ -763,6 +784,8 @@ class Snapshots:
                 return "mtimes", text.encode(), data
             elif path.endswith("objects/loose-object-idx"):
                 first, *rest = data.splitlines(keepends=True)
+                # The other name of an object whose name differs between runs does so, too.
+                rest = [re.sub(rb"^([0-9a-f]+) [0-9a-f]+$", rb"\1 <>", line, flags=re.M) if self.names.full(line.split()[0].decode()) else line for line in rest]
                 return "loose-map", b"".join([first, *sorted(rest)]), data
             elif "logs/" in path:
                 return "reflog", REFLOG.sub(lambda m: m[1] + self.now(int(m[2])).encode() + m[3], data), data
@@ -817,7 +840,7 @@ class Snapshots:
             elif m := SHARED.match(base):
                 if key not in self.cache:
                     try:
-                        self.cache[key] = digest(self.contents(path, st)[1] or b"")
+                        self.cache[key] = digest(STAT.sub(b"<>", self.contents(path, st)[1] or b""))
                     except GONE:
                         continue
                 self.shared[m[1]] = "{" + self.cache[key][:16] + "}"
@@ -911,11 +934,15 @@ class Snapshots:
                 new[path] = f"special {kind:o} {mode:o}"
             else:
                 key = path, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
-                if key not in self.cache:
+                # What an index is compared with, the files in the work tree, can change without it.
+                if (old := self.cache.get(key)) is None or old[1].startswith("index "):
+                    marks = self.marked.get(path)
                     try:
                         self.cache[key] = self.file(path, st)
                     except GONE:
                         continue
+                    if old:  # the marks are those of the time when it was written
+                        self.marked[path] = marks
                 name, line, raw = self.cache[key]
                 if TEMPORARY.match(path):
                     name = f"{path[:-6]}{{{line.split()[1][:16]}}}"

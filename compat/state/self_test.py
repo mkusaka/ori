@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Controls of the comparison: every kind of difference must be found, and what
 is normalised must not be. Uses upstream only."""
-import argparse, base64, errno, fnmatch, hashlib, io, json, os, re, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
+import argparse, base64, errno, fnmatch, hashlib, io, itertools, json, os, random, re, shutil, struct, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
 from pathlib import Path
 
 import compare, packs, parts, processes, programs, run, snapshot
@@ -89,6 +89,11 @@ def states(directory):
     maps = [state_text(repo, ".git/objects/loose-object-idx", f"printf '# loose-object-idx\\n{''.join(lines)}' >.git/objects/loose-object-idx")
             for lines in (names, names[::-1], (names[0], names[1].replace("4", "5", 1)))]
     check("ignores the order of loose-object-idx, but no line", maps[0] == maps[1] != maps[2], str(maps))
+    repo.snapshots.names.add({"1" * 40: "a" * 40})
+    maps = [state_text(repo, ".git/objects/loose-object-idx", f"printf '# loose-object-idx\\n{''.join(lines)}' >.git/objects/loose-object-idx")
+            for lines in (names, (names[0].replace("2", "6"), names[1]), (names[0], names[1].replace("4", "5", 1)))]
+    check("ignores the other name of an object there only if the first one depends on the run", maps[0] == maps[1] != maps[2], str(maps))
+    repo.snapshots.names = snapshot.Names()
     repo.sh("rm -f .git/index.lock .git/MERGE_HEAD .git/objects/loose-object-idx")
     repo.snapshots.take()
     changed, _ = repo.changes("git update-index --no-split-index --no-skip-worktree a; git reset -q --hard; sleep 1; "
@@ -96,7 +101,11 @@ def states(directory):
     before = repo.snapshots.state[".git/index"]
     repo.changes("sleep 1; cp a a.new && mv a.new a && git update-index --refresh")
     check("ignores the times and inodes in the index", repo.snapshots.state[".git/index"] == before)
-    repo.changes("touch a")
+    for name in "a", "d/b":  # long after the last snapshot, and long after the index was written
+        changed, _ = repo.changes(f"sleep 0.2; touch {name}")
+        check(f"finds that an index no longer has the times of {name}, which was written without it", ".git/index" in changed, str(changed))
+        changed, _ = repo.changes("sleep 0.2")
+        check("reads an index again without another result", not changed, str(changed))
     check("a difference between index and file is found when the index is written",
           "stat file-ctime-mtime " in state_text(repo, ".git/index", "sleep 1; touch a; git update-index --assume-unchanged d/b"))
     now = snapshot.Snapshots(repo.trash, snapshot.Store(repo.top / "store"), int(time.time()) - 5, GIT)
@@ -208,6 +217,11 @@ def object_names(directory):
         check(f"finds another message in {name} objects", one != message and one[".git/refs/heads/main" if not same else ".git/packed-refs"]
               != message[".git/refs/heads/main" if not same else ".git/packed-refs"])
         check(f"finds another file in {name} objects", one != blob)
+    names = snapshot.Names()
+    names.add({"ab" * 20: "cd" * 20})
+    same = [names.replace(text.replace("N", "ab" * 20).encode()).decode() for text in ("0052N HEAD", "N", "want N", "52N", "00052N", "ababab1 abababa")]
+    check("shows another name of an object also behind the length of a packet, and in no other longer number",
+          same == ["0052" + "cd" * 20 + " HEAD", "cd" * 20, "want " + "cd" * 20, "52" + "ab" * 20, "00052" + "ab" * 20, "ababab1 " + ("cd" * 20)[:7]], str(same))
     trace = "\"$(printf 'trace: built-in: git x\\n{}trace: exec: y')\""
     three = [shown("two", now=False, blob=trace.format(more)) for more in
              ("", "trace: resolved executable dir: /x/bin\\n", "trace: resolved executable\\n")]
@@ -224,10 +238,25 @@ def object_names(directory):
     def certificate(key="A", time=1500, nonce="1500-" + "0" * 40, to="dst", signed="x"):
         return s.blob(f"certificate version 0.1\npusher SHA256:{key * 43} {time} +0000\npushee {to}\nnonce {nonce}\n\nline\n"
                       f"-----BEGIN SSH SIGNATURE-----\n{signed}\n-----END SSH SIGNATURE-----\n".encode())
-    others = [certificate(**c) for c in (dict(key="B", time=1501, signed="y"), dict(time=500), dict(nonce="1500-" + "1" * 40),
-                                         dict(to="x"), dict(signed=""))]
-    check("ignores the key, time and signature of a push certificate, but not the nonce or anything else",
-          [o == certificate() for o in others] == [True] + 4 * [False], str(others))
+    others = [certificate(**c) for c in (dict(key="B", time=1501, signed="y"), dict(nonce="1501-" + "1" * 40), dict(time=500), dict(nonce="500-" + "0" * 40),
+                                         dict(nonce="1500-" + "0" * 39), dict(to="x"), dict(signed=""))]
+    check("ignores the key, time, signature and a nonce of the run in a push certificate, but nothing else",
+          [o == certificate() for o in others] == 2 * [True] + 5 * [False], str(others))
+    for name in "file", "link":
+        same = [s.blob(f"<<<<<<< .merge_{name}_{x}\n{y}\n".encode()) for x, y in (("a1B2c3", "x"), ("zzzzzz", "x"), ("a1B2c3", "y"), ("a1B2c3d", "x"))]
+        check(f"ignores only the random part of .merge_{name}_XXXXXX in a blob", same[0] == same[1] and len({*same}) == 3, str(same))
+    # A committed index
+    def index(script, wait=0):
+        shutil.rmtree(there := Path(directory) / "i", ignore_errors=True)
+        there.mkdir()
+        time.sleep(wait)
+        subprocess.run(["sh", "-c", f"git init -q; echo 1 >a; echo 2 >b; git add a b; {script}"], cwd=there, check=True,
+                       env={"PATH": f"{WORK}/upstream-install/bin:/usr/bin:/bin", "HOME": str(directory), **QUIET})
+        return (there / ".git/index").read_bytes()
+    raw = index(":"), index(":", 1.1), index("git update-index --chmod=+x a"), index("echo 3 >b; git add b")
+    text = [s.blob(data) for data in raw]
+    check("shows an index in a blob without the times, but with anything else", raw[0] != raw[1] and text[0] == text[1] and len({*text}) == 3, str(text))
+    check("leaves a blob that only begins as an index", s.blob(raw[0][:-30]) != text[0] and s.blob(b"DIRC" + b"x" * 40) == b"DIRC" + b"x" * 40)
     check("keeps the names of objects with fixed times", shown("two", now=False)["id"].split()[-2:] == subprocess.run(
         [GIT, "-C", Path(directory) / "o", "rev-parse", "HEAD~2", "v1"], capture_output=True, text=True).stdout.replace("\n", " ").split()[:1]
         + [subprocess.run([GIT, "-C", Path(directory) / "o", "rev-parse", "--short", "v1"], capture_output=True, text=True).stdout.strip()])
@@ -252,6 +281,15 @@ def messages(directory):
     check("replaces a signature, but not its kind or an empty one", signed[0] == signed[1] and len({plain, *signed}) == 4, str(signed))
     check("replaces no signature in the message of a commit", shown(now, now, "", armour.format("PGP", "a\n")) !=
           shown(now, now, "", armour.format("PGP", "b\n")))
+    def merged(body="a", kind="PGP", said="gpg: Signature made Fri Dec 25 08:31:08 2026 UTC", more="gpg: using DSA key 1", first="# "):
+        lines = f"-----BEGIN {kind} SIGNATURE-----\n{body}\n-----END {kind} SIGNATURE-----\n{said}\n{more}".splitlines()
+        return shown(now, now, "", "".join(f"{first}{line}\n" for line in lines))
+    ssh = 'Good "git" signature with ED25519 key SHA256:'
+    same = [merged(), merged("b", said="gpg: Signature made Sat Dec 26 08:31:08 2026 UTC")], [merged("a", "SSH", ssh + "a" * 43), merged("b", "SSH", ssh + "b" * 43)]
+    other = [merged(more="gpg: using DSA key 2"), merged(said="gpg: BAD signature"), merged(kind="SSH"), merged("a", "SSH", ssh.replace("Good", "Bad") + "a" * 43),
+             merged(first=""), merged("b", first="")]
+    check("replaces a signature that git fmt-merge-msg has added as a comment, and what it says of the time or key, but nothing else",
+          all(a == b for a, b in same) and len({*(a for a, _ in same), *other}) == 8, str((same, other)))
     tag = "object 1\ntype commit\ntag v\ntagger A <a@b> {} +0000\n\nmessage\n{}{}"
     a, b, c, d = (shown(now, armour.format("PGP", body), after, text=tag) for body, after in (("a\n", ""), ("b\n", ""), ("a\n", "x"), ("b\n", "x")))
     check("replaces the signature at the end of a tag, but not text before the end", a == b != c != d, str((a, b, c, d)))
@@ -638,6 +676,34 @@ def reftables(directory):
     check("finds a log in a reftable", results[2] != results[3])
 
 
+def recorder(directory):
+    """How the thread that takes the snapshots ends."""
+    def states(number, *reports, quits=0, killed=False):
+        """The tests that it has written, and the state that it takes after each. The last report gets no reply if the script was killed then."""
+        top = Path(directory) / str(number)
+        (top / "trash").mkdir(parents=True)
+        (top / "log").touch()
+        r = run.Recorder(top / "pipe", top / "log", top / "trash", snapshot.Store(top / "store"), top / "states", GIT)
+        r.start()
+        for report in reports:
+            (top / "pipe").write_text(f"{report}\n")
+            if report != reports[-1] or not killed:
+                (top / "pipe.reply").read_text()
+        if quits:
+            # As end(), but the thread does not read in between.
+            with open(top / "pipe", "wb", buffering=0) as pipe:
+                for _ in range(quits):
+                    pipe.write(b"quit")
+            r.join(5)
+        found = r.is_alive()
+        r.end()
+        return [json.loads(line)[0] for line in (top / "states").read_text().splitlines()], found
+    found = [states(n, *reports, quits=quits) for n, (reports, quits) in enumerate(((["1"], 1), (["1", "done"], 2), ([], 5)))]
+    check("ends without another state if it is told to more than once before it reads", found == [(["1"], False), (["1", "done"], False), ([], False)], str(found))
+    found = states("killed", "1", "2", killed=True)[0]
+    check("keeps the last state of a script that was killed after its report", len(found) == 2 and re.fullmatch(r"2\n?(quit)*", found[1]), str(found))
+
+
 def runs(directory):
     top = Path(directory)
     programs.observed(WORK / "upstream-install", top / "p")
@@ -737,13 +803,12 @@ def results(_):
     pack = ".git/objects/pack/pack-{2ac6e7636210b96d}"
     for test, where in ("265", f"{pack}.bitmap"), ("267", f"{midx}-{{}}.bitmap"):
         rule, = [r for r in known if r[0] == f"t5326-*:{test}"]
-        table = [k.replace("=", "/").split("/") for k in rule[3].split(" ")[3:]]
-        good = [refused("t5326-x", "layout", where, test, [f"bitmap 1 | {own}"], [f"bitmap 1 | {theirs}"], [f"bitmap 1 | {table[n - 1][2]}"], (x[0], x[0]), True)
-                and ruled("t5326-x", "layout", where, test, ([f"bitmap 1 | {own}"], [f"bitmap 1 | {table[n - 1][2]}"]), (x[0], table[n - 1][0]))
-                and not ruled("t5326-x", "layout", where, test, ([f"bitmap 1 | {own}"], [f"bitmap 2 | {theirs}"]), (x[0], x[0]))
-                for n, x in enumerate(table) for own, theirs in [x[1:]]]
+        table = [k.split("=") for k in rule[3].split(" ")[3:]]
+        good = [refused("t5326-x", "layout", where, test, [f"bitmap 1 | {one[1]}"], [f"bitmap 1 | {two[1]}"], [f"bitmap 1 | {table[n - 2][1]}"], (one[0], two[0]), True)
+                and not ruled("t5326-x", "layout", where, test, ([f"bitmap 1 | {one[1]}"], [f"bitmap 2 | {two[1]}"]), (one[0], two[0]))
+                for n, one in enumerate(table) for two in [table[n - 1]]]
         check(f"t5326.{test}: calls it proven, not equal", rule[4] == "proven", rule[4])
-        check(f"t5326.{test}: takes the bitmap of the stable sort for the pack that ori has, and no other", len(good) > 3 and all(good), str(good))
+        check(f"t5326.{test}: takes the bitmap of upstream for the pack that a side has, and no other", len(good) > 3 and all(good), str(good))
     rows = list(zip(*(compare.TABLE[name].items() for name in compare.TABLE)))
     for script, test, kind, where, column in (("t5326-x", "222", "layout", f"{midx}-{{}}.bitmap", "bitmap"), ("t5327-x", "205", "layout", f"{midx}-{{}}.rev", "rev"),
                                               ("t5327-x", "205", "layout", midx, "index")):
@@ -819,6 +884,45 @@ def texts(_):
 
     def compared(p, q):
         return [kind for kind, *_ in compare.compare_processes(p, q, "")]
+
+    def simple(a, b):
+        """The same by the definition, with a table of all lengths."""
+        rows = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
+        for i, j in itertools.product(reversed(range(len(a))), reversed(range(len(b)))):
+            rows[i][j] = rows[i + 1][j + 1] + 1 if a[i] == b[j] else max(rows[i + 1][j], rows[i][j + 1])
+        found, i, j = [], 0, 0
+        while i < len(a) and j < len(b):
+            if a[i] == b[j]:
+                found.append((i, j))
+            i, j = (i + 1, j + 1) if a[i] == b[j] else (i + 1, j) if rows[i + 1][j] >= rows[i][j + 1] else (i, j + 1)
+        return found
+    numbers = random.Random(1)
+    pairs = [[[numbers.randrange(kinds) for _ in range(numbers.randrange(40))] for _ in range(2)] for kinds in (2, 3, 9, 30) for _ in range(300)]
+    wrong = [pair for pair in pairs if len(compare.longest(*pair)) != len(simple(*pair)) or any(pair[0][i] != pair[1][j] for i, j in compare.longest(*pair))
+             or any(p >= q for x, y in itertools.pairwise(compare.longest(*pair)) for p, q in zip(x, y))]
+    check(f"a common subsequence is one of the longest, for {len(pairs)} pairs", not wrong, str(wrong[:1]))
+    # As t5004: every second line is equal; a cubic time would take hours here.
+    began, large = time.process_time(), [[f"{side}{i}" if i % 2 else "x" for i in range(30_000)] for side in "ab"]
+    check("thirty thousand lines, every second one equal, in a few seconds", len(compare.longest(*large)) == 15_000 and time.process_time() - began < 60, f"{time.process_time() - began} s")
+    product, looked_at = compare.PRODUCT, compare.LOOKED_AT
+    try:
+        less, more = ["x", *(f"y {i}" for i in range(200)), "z"], ["x", *(w for i in range(200) for w in (f"y {i}", "x")), "z"]
+        known = compare.explained(less, more, more[:-2] + more[-1:])
+        for name, value in ("PRODUCT", 5000), ("LOOKED_AT", 300):
+            compare.PRODUCT, compare.LOOKED_AT = product, looked_at
+            setattr(compare, name, value)
+            compare.segments.cache_clear()
+            check(f"explains nothing beyond the limit {name}, but what is equal", known and not compare.explained(less, more, more[:-2] + more[-1:])
+                  and compare.explained(less, more, more) and not compare.explained(less, less, more))
+        compare.PRODUCT = 5
+        check("beyond the limit only the begin and the end are common", compare.longest([*"abcdef"], [*"axcdyf"]) == [(0, 0), (5, 5)])
+        side = [[one(name, 2 * n, 2 * n + 1) for n, name in enumerate(names)] for names in (["a", "b", "c", "d", "e"], ["a", "x", "c", "y", "e"], ["a", "d", "c", "b", "e"])]
+        check("beyond the limit no difference of processes is lost", compared(side[0], side[1]) == ["started"] * 4 and compared(side[0], side[2]) == ["order"],
+              str([compared(side[0], other) for other in side[1:]]))
+    finally:
+        compare.PRODUCT, compare.LOOKED_AT = product, looked_at
+        compare.segments.cache_clear()
+
     together, apart = [one("a", 0, 5), one("b", 1, 6)], [one("a", 0, 1), one("b", 2, 3)]
     daemon = one("daemon", 0, 9)
     kinds = [compared(p, q) for p, q in ((together, together[::-1]), (together, apart[::-1]), (apart, together[::-1]),
@@ -868,6 +972,19 @@ def texts(_):
     x, y, *rest = (compare.readable(data, is_file) for data, is_file in ((ssh_signature(1), True), (ssh_signature(2), True), (ssh_signature(1), False), (ssh_signature(2) + b"\0", True),
                    *((ssh_signature(2, **other), True) for other in ({"name": b"file"}, {"algorithm": b"sha256"}, {"kind": b"ssh-rsa"}, {"size": 65}))))
     check("shows of a file with one binary SSH signature all but the numbers", x == y and x not in rest and len({*rest}) == 6, str((x, y, rest)))
+    packet = lambda *number, **other: base64.b64decode("".join(pgp(*number, **other)[2:-2]))
+    x, y, *rest = (compare.readable(data, is_file) for data, is_file in ((packet(1), True), (packet(2), True), (packet(1), False), (packet(1) + b"\0", True), (packet(1) * 2, True),
+                                                                         (packet(2, key=b"\2" * 20), True), (packet(2, algorithm=1), True)))
+    check("shows of a file with binary signatures of GnuPG all but the times and numbers", x == y and x not in rest and len({*rest}) == 5, str((x, y, rest)))
+    armoured = lambda *packets: [compare.FILE_ARMOUR[0], "Comment: x", "", *(text[i:i + 64] for text in [base64.b64encode(b"".join(packets)).decode()] for i in range(0, len(text), 64)),
+                                 "=" + base64.b64encode(compare.checksum(b"".join(packets))).decode(), compare.FILE_ARMOUR[1]]
+    x, y, *rest = (compare.signatures(armoured(*these)) for these in ((packet(1), packet(3)), (packet(2), packet(4)), (packet(1),), (packet(1), packet(3, key=b"\2" * 20)), (packet(1), b"\1\2")))
+    check("shows an armoured file with two signatures likewise", x == y and x not in rest and len({*map(str, rest)}) == 3, str((x, y, rest)))
+    line = "<> [cgi:error] [pid {}] AH1: {}"
+    x, y, z, w = (compare.text(line.format(*v).replace("<>", "[Fri Dec 25 08:31:08.123456 2026]").encode(), None) for v in (("12:tid 12", "a"), ("13:tid 13", "a"), ("12:tid 12", "b"), ("12:x 12", "a")))
+    check("ignores the numbers of a process and its thread in the log of Apache", x == y and len({x, z, w}) == 3, str((x, y, z, w)))
+    x, y, z, w = (compare.argument(f"socks4://localhost/var/tmp/tmp.{v}") for v in ("XuGZYsKBSE/%2530.sock", "KeCtCceCQK/%2530.sock", "KeCtCceCQK/x.sock", "KeCtCceCQKx/%2530.sock"))
+    check("ignores the random part of the name that mktemp -d gives to a directory", x == y and len({x, z, w}) == 3, str((x, y, z, w)))
     left, line, other = "r/.git/objects/bundles/tmp_uri_{}", "file 1 644 links 1", "file 2 644 links 1"
 
     def run(*states):
@@ -1071,13 +1188,6 @@ def texts(_):
             ("/r/.git/schedule_daily_{}.xml", True), ("/r/.git/schedule_daily_{}", True), ("/r/.git/schedule_x_{}.xml", False), ("/r/.git/schedule_daily_{}.xmlx", False):
         kinds = [compare.name(processes.Process(0, ["crontab", path.format(v)], start=0, last=1)) for v in ("dTu1N5", "SIzNkp")]
         check(f"the random name of a file for crontab or schtasks or a directory of git difftool: {path}", (kinds[0] == kinds[1]) == good, str(kinds))
-    objects = lambda *these: [(("state", "3", f".git/objects/{o * 2}/{o * 38}"), *(("-", v) if new else (v, "-"))) for o, new, v in these]
-    x, small, big = "object 444 links 1 | " + "1" * 40 + "\ntree 5", "object 444 links 1 | " + "2" * 40 + "\ntree 5", "object 444 links 1 | " + "2" * 40 + "\ntree 6"
-    folder = (("state", "3", ".git/objects/22/"), "-", "dir 755")
-    found = [set(k[2][13:15] + ("/" if k[2].endswith("/") else "") for k in compare.replaced(v, None)) for v in (
-        [*objects(("1", 0, x), ("2", 1, small)), folder], [*objects(("1", 0, x), ("2", 1, big)), folder], objects(("1", 0, x), ("3", 0, x), ("2", 1, small)), [*objects(("1", 0, x)), folder],
-        objects(("1", 0, x), ("2", 1, small.replace("tree", "blob"))))]
-    check("an object is there instead of another only with the same type and size, one for one", found == [{"11", "22", "22/"}, set(), set(), set(), set()], str(found))
     rate = "Writing objects: 100% ({}/12), {} KiB | {}/s, done.\n(1/1), 306 bytes | {}/s, done."
     a, b, *others = (compare.text(rate.format(*v, v[2]).encode(), None) for v in ((12, "1.02", "349.00 KiB"), (12, "1.02", "1.02 MiB"), (12, "1.03", "1.02 MiB"), (11, "1.02", "1.02 MiB")))
     check("ignores the rate of a transfer, but not what is transferred", a == b and a not in others, a + b + str(others))
@@ -1092,6 +1202,23 @@ def pgp(number, kind=0, key=b"\1" * 20, algorithm=17, hashed_with=8, extra=b""):
     packet = bytes([0x88, len(body)]) + body
     text = lambda data: base64.b64encode(data).decode()
     return [compare.ARMOUR[0], "", *(text(packet)[i:i + 64] for i in range(0, len(text(packet)), 64)), "=" + text(compare.checksum(packet)), compare.ARMOUR[1]]
+
+
+def gpgsm(number, digest=b"\1" * 32, certificate=b"\2" * 40, digits=256, wrong=b"", indefinite=True):
+    """The same of gpgsm, a structure in DER or, as gpgsm writes the outer part, with lengths that are not known before."""
+    def node(tag, *inside, open_=False):
+        body = b"".join(inside)
+        size = len(body)
+        return bytes([tag, 0x80]) + body + b"\0\0" if open_ and indefinite else bytes([tag]) + (bytes([size]) if size < 128 else b"\x82" + size.to_bytes(2)) + body
+    name = lambda number: node(6, bytes.fromhex("2a864886f70d01") + bytes(number))
+    when = node(0x17, b"2612250849%02dZ" % number)
+    signer = node(0x30, node(2, b"\1"), node(0x30, name([1, 1])), node(0x30, name([2, 1])),
+                  node(0xa0, node(0x30, name([9, 5]), node(0x31, when)), node(0x30, name([9, 4]), node(0x31, node(4, digest)))),
+                  node(0x30, name([1, 1])), node(4, bytes([number]) * digits), wrong)
+    data = node(0x30, name([7, 2]), node(0xa0, node(0x30, node(2, b"\1"), node(0x31), node(0x30, name([7, 1])), node(0xa0, node(0x30, certificate[:0], node(4, certificate))),
+                                                  node(0x31, signer), open_=True), open_=True), open_=True)
+    text = base64.b64encode(data).decode()
+    return [compare.CMS_ARMOUR[0], *(text[i:i + 64] for i in range(0, len(text), 64)), compare.CMS_ARMOUR[1]]
 
 
 def ssh_signature(number, name=b"git", algorithm=b"sha512", kind=b"ssh-ed25519", size=64):
@@ -1148,8 +1275,7 @@ def rules(_):
     other = {"darwin": "linux", "linux": "darwin"}[sys.platform]
     only = [r for r in every if r not in compare.read_rules(compare.DIFFERENCES.read_text(), other)]
     check("has the rules of this system and no others", compare.examined() == compare.read_rules(compare.DIFFERENCES.read_text(), sys.platform)
-          and bool(only) and all(r in compare.examined() for r in only) and any("qsort()" in r[5] for r in every)
-          and not any("qsort()" in r[5] for r in compare.read_rules(compare.DIFFERENCES.read_text(), "linux")))
+          and bool(only) and all(r in compare.examined() for r in only) and any(r not in compare.examined() for r in every))
     H, G, I = "1" * 40, "2" * 40, "f2377b316d0d92e3c29a2d6dba598ca02fb80e9c"
     entry = lambda oid, path, stat, size: f"100644 {oid} 0 {path}\tstat {stat} size {size} valid 0 extended 0 flags 0000 length {len(path)}"
     log = '127.0.0.1 - {} <> "{} {}/x HTTP/1.1" {}'.format
@@ -1186,6 +1312,25 @@ def rules(_):
     cleaned = ["START", "init handshake complete", *(f"IN: clean {name}.d 5 [OK] -- OUT: 5 . [OK]" for name in "WX"), "STOP"]
     hello = "100644 ce013625030ba8dba906f756967f9e9ca394464a 0 hello\tstat {} size 6 valid 0 extended 0 flags 0000 length 5".format
     schedule = "error: unable to create '/r/trash directory/repo/.git/objects/schedule.lock': {}.".format
+    said = '[GNUPG:] SIG_ID {} 2026-12-{} {}'.format
+    valid = lambda day, seconds, key="A" * 40, rest="0 4 0 1 10 00": f"[GNUPG:] VALIDSIG {key} 2026-12-{day} {seconds} {rest} {key}"
+    old_fetch = "git -C http_child -c protocol.version=2 fetch http://127.0.0.1:1/one_time_script/http_parent > git remote-http x"
+    dumb = lambda name, answer: f'127.0.0.1 - - <> "GET /auth/dumb/repo.git/objects/{name * 2}/{name * 38} HTTP/1.1" {answer}'
+    sent_off, modified = "== Info: Request completely sent off", "<= Recv header: Last-Modified: Fri, 25 Dec 2026 07:37:2{} GMT".format
+    keep = "trace: built-in: git index-pack --stdin --fix-thin '--keep=fetch-pack {} on host' --promisor --fsck-objects".format
+    said_by = "<> [cgi:error] <> [client 127.0.0.1:<>] AH01215: stderr from /t/git-http-backend: {}".format
+    filters = [f"fatal: {what}filter 'blob:none' not supported" for what in ("", "remote error: ")]
+    fetching = "git fetch --recurse-submodules origin refs/changes/3:refs/heads/my_branch"
+    wire = "packet:   fetch-pack< {}".format
+    huge, trace_of = "\x1b[32m+\x1b[m\x1b[32m", "trace: built-in: git fast-{} --x".format
+    old_pack, new_pack = (f"P pack-{name}.pack" for name in ("672d890c96136722b9834703f2b2d9e00b95a292", "99ea051c2bd7708f7813b09286b0fc5545dda95d"))
+    server = "git -C server -c repack.writebitmaps=false repack -a -d > "
+    tls, got_data = ["<= Recv SSL data, 0000000005 bytes (0x00000005)", "<= Recv SSL data: <>"], lambda data: f"<= Recv data, {len(data)} bytes: {data}"
+    task, bits = "trace: run_command: git -c fetch.bundleURI= fetch --append one", lambda digit: f"Found bitmap for '{H}'. 768 bits / {digit * 8} checksum"
+    enter = "<time> <place> | d0 | main                     | {} | r1  | {} | {} | {}".format
+    lock_lines = [enter("region_enter", "<time>", "         ", "index        | label:do_write_index /t/worktree/.git/index.lock"), enter("region_enter", "<time>", "         ", "cache_tree   | ..label:write"),
+               enter("region_leave", "<time>", "<time>", "cache_tree   | ..label:write"), *(enter("data        ", "<time>", "<time>", f"index        | ..write/{what}") for what in ("version:3", "cache_nr:5")),
+               enter("region_leave", "<time>", "<time>", "index        | label:do_write_index /t/worktree/.git/index.lock")]
     marked_root = "untracked dir '' valid {} check_only False exclude 23dda0c04bfe9f71e3477f4d9f66afc14ad1fad1 []".format
     place = "/r/trash directory.t6500-x/expired/pack"
     expired = f"git -C cruft--max-size gc --cruft --expire-to={place} > git repack -d --expire-to={place} > git pack-objects --local {place} --cruft --non-empty"
@@ -1287,6 +1432,87 @@ def rules(_):
         ("t2080-x:2", "variables", "git -C various_sequential checkout --recurse-submodules B2 > git submodule foreach --quiet > git rev-parse --git-dir",
          ["A=1", "GIT_TRACE2_PARENT_NAME=checkout/_run_dashed_"], ["A=1", "GIT_TRACE2_PARENT_NAME=checkout/submodule"],
          [(["A=2", "GIT_TRACE2_PARENT_NAME=checkout/submodule"],), (["A=1", "GIT_TRACE2_PARENT_NAME=x"],), (["A=1"],), ("t2080-x:7",), ("where", "git submodule foreach > x")]),
+        *((script, kind, where, ["x", *(prefix + line for line in first)], ["x", *(prefix + line for line in second)],
+           [(["y", *(prefix + line for line in second)],), (["x", *(prefix + line for line in second[:-1])],), (["x"],), *((["x", *(prefix + line for line in wrong)],) for wrong in worse), other, ("where", "x")])
+          for first, second, worse, prefix, places in (
+              (gpgsm(1), gpgsm(2), [gpgsm(2, digest=b"\3" * 32), gpgsm(2, certificate=b"\3" * 40), gpgsm(2, digits=128), gpgsm(2, wrong=b"\5\0"), gpgsm(2, indefinite=False)], "", [
+                  ("t9305-x", "state", "output", ("t9304-x",)), ("t9306-x", "stdin", "git -C import fast-import --quiet --signed-tags=abort-if-invalid", ("t9304-x",)),
+                  ("t9350-x:22", "stdout", "git fast-export --signed-tags=verbatim x509-signed", ("t9350-x:21",))]),
+              (one, two, [pgp(2, key=b"\2" * 20)], "", [
+                  ("t1461-x:300", "state", "actual", ("t1461-x:299",)), ("t1461-x:424", "stdout", "git cat-file commit third-signed", ("t1461-x:423",)),
+                  ("t6300-x:301", "stdout", "git for-each-ref --format=%(contents:signature) refs/tags/signed-empty", ("t6300-x:300",)),
+                  ("t5801-x:25", "stdin", "git push origin signed-tag-2 > git remote-testgit origin /t/server", ("t5801-x:24",)),
+                  ("t6050-x:34", "state", "orig", ("t6050-x:33",)), ("t7510-x:12", "state", "forged1", ("t7510-x:14",)), ("t9305-x", "stdout", "git fast-export --signed-commits=verbatim openpgp-signing", ("t9304-x",))]),
+              (one, two, [pgp(2, key=b"\2" * 20)], "# ", [("t6050-x:35", "state", "actual", ("t6050-x:36",)), ("t6200-x:6", "stdout", "git fmt-merge-msg", ("t6200-x:5",)),
+                                                           ("t7600-x:77", "stdout", "git cat-file -p HEAD", ("t7600-x:76",))]))
+          for script, kind, where, other in places),
+        ("t7510-x:9", "stderr", "git verify-commit --raw initial", [said("a" * 27, 24, 1798188194), valid(24, 1798188194)], [said("b" * 27, 25, 1798188195), valid(25, 1798188195)],
+         [([said("b" * 27, 25, 1798188195), valid(25, 1798188195, key="B" * 40)],), ([said("b" * 27, 25, 1798188195), valid(25, 1798188195, rest="0 4 0 1 8 00")],), ([said("b" * 26, 25, 1), valid(25, 1798188195)],),
+          ([valid(25, 1798188195)],), ([said("b" * 27, 25, 1798188195), valid(25, 1798188195).replace("VALIDSIG", "BADSIG")],), ("t7510-x:8",), ("where", "git verify-commit initial")]),
+        ("t4202-x:95", "stdout", "git log --oneline --reverse", ["1", "2", "3"], ["1", "2", "3", "4"], [(["1", "2", "4"],), ([],), (["2", "3"],), (["1", "2", "x", "4"],), ("t4202-x:94",), ("where", "git log --oneline")]),
+        ("t4202-x:95", "status", "git log --oneline --reverse", ["None"], ["0"], [(["1"],), (["signal 9"],), ("t4202-x:94",), ("where", "git log --oneline")]),
+        ("t0007-x:18", "stdout", "git var GIT_ATTR_SYSTEM #2", ["/w/upstream-install/etc/gitattributes"], ["/w/x/programs/ori/etc/gitattributes"], [(["/etc/gitattributes"],), (["/w/x/programs/ori/etc/gitattributes", "x"],), ("where", "git var GIT_ATTR_GLOBAL")]),
+        ("t9902-x:265", "stdout", "git --list-cmds=main,others,alias,nohelpers", ["p4", "rm", "svn"], ["rm"], [([],), (["rm", "x"],), (["mv"],), ("t9902-x:264",), ("where", "git help -a")]),
+        ("t7610-x:25", "state", "actual", ["/var/tmp/git-mergetool-tpjnuu/both_LOCAL_661187", "x"], ["/var/tmp/git-mergetool-EKcrdY/both_LOCAL_672996", "x"],
+         [(["/var/tmp/git-mergetool-EKcrdY/both_BASE_672996", "x"],), (["/var/tmp/git-mergetool-EKcrdY/both_LOCAL_672996", "y"],), ("t7610-x:24",), ("where", "expect")]),
+        ("t5702-x:76", "status", old_fetch, ["0"], ["141"], [(["128"],), ("t5702-x:75",), ("where", "git -C http_child fetch")]),
+        ("t5702-x:76", "stdout", old_fetch, ["= x", "# 0002"], ["= x"], [(["= y"],), (["= x", "# 0000"],), ("t5702-x:75",)]),
+        ("t5541-x:38", "state", "httpd/www/push-cert", ["nonce 1798184251-" + H, "", "A" * 64, "A" * 20 + "==", "=dlkI"], ["nonce 1798184255-" + G, "", "B" * 64, "B" * 20 + "==", "=abcd"],
+         [(["nonce 1798184255-" + G[1:], "", "B" * 64, "B" * 20 + "==", "=abcd"],), (["nonce 1798184255-" + G, "", "B" * 64, "=abcd"],), (["nonce 1798184255-" + G, "x", "B" * 64, "B" * 20 + "==", "=abcd"],),
+          ("t5541-x:37",), ("where", "httpd/www/x")]),
+        ("t5550-x", "state", "httpd/access.log", [dumb("a", "200 9"), dumb("b", "401 421"), dumb("b", "200 9")], [dumb("b", "200 9"), dumb("a", "401 421"), dumb("a", "200 9")],
+         [([dumb("b", "200 9")],), ([dumb("a", "200 9"), dumb("b", "404 9")],), ([dumb("a", "200 9"), dumb("b", "200 9"), dumb("c", "200 9")],), ("where", "httpd/error.log")]),
+        ("t5550-x:46", "stderr", "git ls-remote http://127.0.0.1:55550/dumb/repo.git #2 > git remote-http x", [sent_off, "=> Send header: a", "=> Send header: b", modified(1)], ["=> Send header: b", modified(2), "=> Send header: a"],
+         [(["=> Send header: b", modified(2)],), (["=> Send header: b", "=> Send header: a", "=> Send header: c"],), ("t5550-x:44",), ("where", "git ls-remote http://127.0.0.1:55550/smart/repo.git > git remote-http x")]),
+        ("t5561-x", "state", "out", ["HTTP/1.1 200 OK", "Date: " + modified(1)[31:], "Content-Length: 1156", "x"], ["HTTP/1.1 200 OK", "Date: " + modified(2)[31:], "Transfer-Encoding: chunked", "x"],
+         [(["HTTP/1.1 200 OK", "Date: " + modified(2)[31:], "Content-Length: 1157", "x"],), (["HTTP/1.1 200 OK", "Date: " + modified(2)[31:], "Transfer-Encoding: chunked", "y"],), (["HTTP/1.1 200 OK", "x"],), ("where", "exp")]),
+        ("t5616-x:24", "state", "trace", ["trace: a", keep(1), "trace: b"], ["trace: b", keep(2), "trace: a"], [(["trace: a", keep(2)],), (["trace: b", keep(2), "trace: c"],), ("t5616-x:25",), ("where", "x")]),
+        ("t5514-x:13", "state", "trace", [task, "trace: built-in: git fetch --append one", "trace: built-in: git upload-pack x"], [task, "trace: built-in: git upload-pack x", "trace: built-in: git fetch --append one"],
+         [(["trace: built-in: git upload-pack x", task, "trace: built-in: git fetch --append one", "x"],), ([task, "trace: built-in: git upload-pack x"],), ("t5514-x:12",), ("where", "x")]),
+        ("t6002-x:52", "state", "actual", ["a (dist=1)", "b (dist=1)"], ["b (dist=1)", "a (dist=1)"], [(["a (dist=1)"],), (["b (dist=2)", "a (dist=1)"],), ("t6002-x:51",), ("where", "x")]),
+        ("t5327-x:49", "stderr", "git rev-list --test-bitmap HEAD", [bits("a"), "OK!"], [bits("b"), "OK!"], [([bits("b"), "BAD"],), ([bits("b").replace("768", "x"), "OK!"],), ("t5327-x:48",), ("where", "git rev-list --test-bitmap x")]),
+        ("t5540-x:21", "state", "httpd/access.log", [log("-", "PROPFIND", "/auth/dumb/test_repo.git", "401 421"), log("u", "PROPFIND", "/auth/dumb/test_repo.git", "207 1")], [log("u", "PROPFIND", "/auth/dumb/test_repo.git", "207 1")],
+         [([],), ([log("u", "PROPFIND", "/auth/dumb/test_repo.git", "404 1")],), ("t5540-x:20",), ("where", "x")]),
+        ("t7063-x:38", "state", "trace.output", ["a", *lock_lines, "b"], ["a", "b"], [(["a", *lock_lines[:-1], "b"],), (["a"],), (["a", *(line.replace("cache_nr:5", "cache_nr:4") for line in lock_lines), "b"],), ("t7063-x:37",), ("where", "x")]),
+        ("t0028-x:10", "stderr", "git reset --hard HEAD", ["source (test.utf16, considered utf-16):", "| 0: ff", "| 8: 6c", "", "x"], ["x"],
+         [(["y"],), (["source (test.utf16, considered utf-16):", "", "x"],), (["source (other.utf16, considered utf-16):", "| 0: ff", "", "x"],), ("t0028-x:11",), ("where", "git reset --soft HEAD")]),
+        ("t3701-x:51", "stdout", "git add -p", ["a", huge + " " * 9], ["a", huge + " " * 7 + "\x1b[1;34m(1/1) Stage addition [y]?"], [(["b", huge + " "],), (["a", huge + "Y"],), (["a"],), ("t3701-x:50",), ("where", "git add -e")]),
+        ("t5331-x:13", "stdout", "git pack-objects --stdin-packs pack", ["4a438cd8cc203883be8cb12a1a163c6799413e3d"], ["10236ba8a3ce5c4d6d941469f704292e15add19e"], [([H],), ([],), ("t5331-x:12",), ("where", "git pack-objects pack")]),
+        ("t5700-x:20", "state", "log", ["a", got_data("ab"), wire(1), got_data("cd"), wire(2)], ["a", wire(1), "<= Recv data, 0000000003 bytes (0x00000003)", wire(2), "<= Recv data: abc", got_data("d")],
+         [(["a", wire(1), got_data("abce"), wire(2)],), (["a", wire(2), got_data("abcd"), wire(1)],), ([wire(1), got_data("abcd"), wire(2)],), ([got_data("abcd"), "a", wire(1), wire(2)],), ("t5700-x:19",), ("where", "x")]),
+        ("t5801-x:4", "state", "vcs-fetch.trace", ["a", trace_of("import"), trace_of("export"), "b"], ["a", trace_of("export"), trace_of("import"), "b"],
+         [(["a", trace_of("export"), "b"],), ([trace_of("export"), trace_of("import"), "a", "b"][::-1],), ("t5801-x:5",), ("where", "x")]),
+        ("t2200-x:17", "state", ".git/index", ["a", "tree /dir2 -1 -"], ["a", "tree /dir2 1 d4c9d4a004f68fc63a3747b8000742f09497ba9c"], [(["a", "tree /dir2 1 " + H],), (["a", "tree /dir1 -1 -"],), (["a"],), ("t2200-x:15",), ("where", "x")]),
+        ("t3700-x:29", "state", ".git/index", ["tree . -1 -", "tree /1 -1 -"], ["tree . -1 -", "tree /1 3 " + H], [(["tree . 1 " + H, "tree /1 -1 -"],), (["tree . -1 -"],), ("t3700-x:28",), ("where", "x")]),
+        ("t7705-x:3", "state", "geometric-incremental-cruft/.git/objects/info/packs", ["P a", "P b", old_pack], ["P b", "P a", new_pack], [(["P a", "P b"][:1],), (["P b", "P a", old_pack.replace("6", "7")],), ("t7705-x:4",)]),
+        ("t6135-x:23", "stderr", "git restore -W -S .", [], ["label\u263a is not a valid attribute name: .gitattributes:10"], [(["label\u263a is not a valid attribute name: .gitattributes:11"],), (["fatal: x"],), ("t6135-x:22",), ("where", "git restore .")]),
+        ("t5710-x:26", "stdin", server + "git pack-objects x", ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("t5710-x:27",), ("where", "git pack-objects x")]),
+        ("t5710-x:26", "stdout", server + "git pack-objects x", [H], [G], [(["x"],), ([],), ("t5710-x:27",)]),
+        ("t5710-x:26", "started", server + "git pack-objects x", ["-"], ["started"], [("t5710-x:27",), ("where", server + "git prune-packed")]),
+        ("t1092-x:51", "state", "sparse-index/.git/index", [entry(a, "deep/a", "file", 2)], [entry(a, "deep/a", "file-ctime-mtime", 2)],
+         [([entry(a, "deep/a", "file", 0)],), ([entry(a, "deep/a", "file-ino", 2)],), ([entry(a, "deep/b", "file-ctime-mtime", 2)],), ("t1092-x:50",), ("where", "x/.git/index")]),
+        *(("t5326-x:" + test, "layout", ".git/objects/pack/" + where, ["1"], ["2"], [("t5310-x",), ("where", ".git/objects/pack/pack-{1}.keep")]) for test, where in (
+            ("265", "pack-{12}.pack"), ("267", "multi-pack-index"), ("353", "pack-{12}.bitmap.bak"), ("124", "multi-pack-index-{}.bitmap"))),
+        ("t5326-x:115", "layout", "repo/.git/objects/pack/multi-pack-index", ["1"], ["2"], [("t5310-x",), ("where", "repo/.git/objects/pack/multi-pack-index.d")]),
+        ("t5326-x:116", "stderr", "git rev-list --test-bitmap refs/tags/old-tip", [bits("a"), "OK!"], [bits("b"), "OK!"], [([bits("b"), "x"],), ("t5326-x:117",)]),
+        ("t5326-x:265", "state", ".git/objects/info/packs", [f"P pack-{H}.pack"], [f"P pack-{G}.pack"], [([],), ("t5326-x:264",)]),
+        ("t5326-x:265", "stdout", "git pack-objects --all --stdout --progress", ["1"], ["2"], [("t5326-x:264",), ("where", "git pack-objects --all --stdout")]),
+        ("t5327-x:271", "layout", ".git/objects/pack/multi-pack-index-{}.rev", ["1"], ["2"], [("t5310-x",)]),
+        ("t5327-x:272", "stderr", "git rev-list --test-bitmap HEAD~", [bits("a"), "OK!"], [bits("b"), "OK!"], [([bits("b"), "x"],), ("t5327-x:274",)]),
+        ("t5327-x:301", "stdout", "git rev-list --objects --use-bitmap-index second", ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("where", "git rev-list --objects second")]),
+        ("t5334-x:17", "layout", ".git/objects/pack/multi-pack-index.d/multi-pack-index-{5}.midx", ["1"], ["2"], [("t5334-x:16",), ("where", ".git/objects/pack/multi-pack-index.d/multi-pack-index-chain")]),
+        ("t5334-x:17", "stdout", "git multi-pack-index write --bitmap --incremental --no-write-chain-file --base=none", [H], [G], [([],), (["x"],), ("t5334-x:16",)]),
+        ("t0411-x:3", "state", "err", ["Cloning", "error: git upload-pack: x", "remote: y"], ["Cloning", "remote: y", "error: git upload-pack: x"],
+         [(["Cloning", "remote: y"],), (["remote: y", "Cloning", "error: git upload-pack: x", "z"],), (["Cloning", "remote: z", "error: git upload-pack: x"],), ("t0411-x:4",), ("where", "x")]),
+        ("t5616-x:26", "state", "err", ["x", *filters], ["x", *filters[::-1]], [(["x", filters[0]],), ([*filters[::-1], "y"],), ("t5616-x:27",), ("where", "x")]),
+        ("t5526-x:40", "order", fetching, ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("t5526-x:41",), ("where", "git fetch origin")]),
+        ("t7527-x:18", "state", ".git/trace", ["a", "event: rapid/nested/dir2"], ["a", "inotify_event: '/t/rapid/nested/dir9/subdir', mask=0x40000100 IN_CREATE|IN_ISDIR", "event: rapid/nested/dir9/subdir", "event: rapid/nested/dir2"],
+         [(["a"],), (["a", "event: rapid/nested/dir2", "event: rapid/nested/dir2/x"],), ("t7527-x:19",), ("where", "x")]),
+        ("t5561-x", "state", "httpd/error.log", ["a", said_by("Repository "), said_by("not exported"), "b"], ["a", said_by("Repository not exported"), "b"],
+         [(["a", said_by("Repository not"), "b"],), ([said_by("Repository not exported"), "a", "b"],), (["a", said_by("Repository not exported").replace("client 127", "client 128"), "b"],), ("where", "httpd/access.log")]),
+        ("t5541-x:43", "state", "httpd/error.log", ["a"], ["a", "<> [cgi:error] <> (32)Broken pipe: [client 127.0.0.1:<>] AH02651: Error writing request body to script /t/httpd/error-no-report.sh"],
+         [(["b"],), (["a", "<> [cgi:error] <> (32)Broken pipe: [client 127.0.0.1:<>] AH02651: Error writing request body to script /t/git-http-backend"],), ("t5541-x:42",), ("where", "x")]),
+        ("t4202-x:131", "state", "pubring.kbx", ["1"], ["2"], [("t4202-x:130",), ("where", "x.kbx")]),
         ("t2080-x:5", "variables", "git clone --recurse-submodules --branch B2 various various_parallel_clone > git submodule update --recursive > git rev-parse --git-dir",
          ["GIT_TRACE2_PARENT_NAME=clone/_run_dashed_"], ["GIT_TRACE2_PARENT_NAME=clone/submodule"], [(["GIT_TRACE2_PARENT_NAME=x"],), ("where", "git clone --branch B2 various various_parallel_clone > x")]),
         ("t5534-x:9", "stdin", "git receive-pack dst #2", ["= " + "A" * 64], ["= " + "B" * 64], [(["= " + G],), ("where", "git receive-pack dst2")]),
@@ -1311,9 +1537,9 @@ def rules(_):
            [(["y", *ssh(2, prefix, first)],), (["x", *ssh(2, prefix, first, name=b"file")],), (["x", *ssh(2, prefix, first, algorithm=b"sha256")],), (["x", *ssh(2, prefix, first)[:-1]],),
             (["x", *ssh(2, prefix, first, size=65)],), (["x", *ssh(2, prefix, first, kind=b"ssh-rsa")],), (["x"],), other, ("where", "x")])
           for script, kind, where, prefix, first, other in (
-              ("t6200-x:8", "state", "actual", "# ", "# ", ("t6200-x:7",)), ("t6200-x:9", "stdout", "git fmt-merge-msg", "# ", "# ", ("t6200-x:30",)), ("t9305-x", "state", "output", "", "", ("t9306-x",)),
+              ("t6200-x:8", "state", "actual", "# ", "# ", ("t6200-x:5",)), ("t6200-x:9", "stdout", "git fmt-merge-msg", "# ", "# ", ("t6200-x:30",)), ("t9305-x", "state", "output", "", "", ("t9304-x",)),
               ("t9305-x", "stdin", "git -C new fast-import --quiet --signed-commits=strip", "", "", ("t9306-x",)), ("t9350-x:37", "stdout", "git -C new cat-file commit refs/heads/ssh-signing", " ", "gpgsig ", ("t9350-x:36",)),
-              ("t9306-x:8", "state", "output", "", "", ("t9306-x:7",)), ("t9306-x:20", "stdout", "git -C import cat-file tag ssh-signed", "", "", ("where", "git -C import cat-file tag gpg-signed")),
+              ("t9306-x:8", "state", "output", "", "", ("t9304-x",)), ("t9306-x:20", "stdout", "git -C import cat-file tag ssh-signed", "", "", ("where", "git -C import cat-file tag gpg-signed")),
               ("t7528-x:16", "state", "forged1", " ", "gpgsig ", ("t7528-x:18",)))),
         ("t6423-x:71", "state", "12n2/.git/index", [hello("file")], [hello("file-ctime")], [([hello("file-mtime")],), ([hello("file-ctime").replace("size 6", "size 0")],), ("t6423-x:70",), ("where", "12n1/.git/index")]),
         ("t7900-x:82", "stderr", "git -C repo maintenance start --scheduler=systemd", [schedule("Result too large"), "fatal: x"], [schedule("File exists"), "fatal: x"],
@@ -1327,7 +1553,7 @@ def rules(_):
         ("t6200-x:30", "stdout", "git fetch origin > sh -c x > git-upload-pack /t/.", ["1"], ["2"], [("t6200-x:29",), ("where", "git fetch origin"), ("where", "git fetch other > git-upload-pack /t/.")]),
         ("t6200-x:30", "stdin", "git fetch origin > git index-pack --stdin --fix-thin", ["1"], ["2"], [("t6200-x:29",), ("where", "git fetch origin > git unpack-objects")]),
         ("t6200-x:30", "layout", "remote/.git/objects/pack/pack-{b1a76387e0918d2a}.idx", ["idx b1a76387e0918d2a0df4c3142ccf4a7952b0005c 444 links 1 | " + H], ["idx b1a76387e0918d2a0df4c3142ccf4a7952b0005c 444 links 1 | " + G],
-         [(["idx " + H + " 444 links 1 | " + G],), (["idx b1a76387e0918d2a0df4c3142ccf4a7952b0005c 644 links 1 | " + G],), ("t6200-x:29",), ("where", ".git/objects/pack/pack-{b1a76387e0918d2a}.idx")]),
+         [(["idx b1a76387e0918d2a0df4c3142ccf4a7952b0005c 644 links 1 | " + G],), ("t6200-x:29",), ("where", ".git/objects/pack/pack-{b1a76387e0918d2a}.idx")]),
         ("t7800-x:84", "stderr", "git difftool --dir-diff --no-symlinks --extcmd /t/modify-both-files branch", ["a", "warning: temporary files exist in '/t d/git-difftool.p5y8Th'."], ["a", "warning: temporary files exist in '/t d/git-difftool.LhwKvh'."],
          [(["a", "warning: temporary files exist in '/t d/git-difftool.LhwKv'."],), (["b", "warning: temporary files exist in '/t d/git-difftool.LhwKvh'."],), ("t7800-x:83",), ("where", "git diff")]),
         ("t7610-x:25", "state", "actual", ["a", f"/var/folders/ab/{'x' * 30}/T/git-mergetool-XXXXXX.5w1NYVLxok/both_LOCAL_47405"], ["a", f"/var/folders/ab/{'x' * 30}/T/git-mergetool-XXXXXX.o1YQP5J9h7/both_LOCAL_4538"],
@@ -1353,10 +1579,15 @@ def rules(_):
         ("t7422-x", "status", "git submodule status --recursive > git submodule--helper status --recursive --", ["None"], ["signal 13"],
          [(["0"],), (["signal 15"],), (["141"],), ("t7421-x",), ("where", "git submodule status --recursive"), ("where", "git submodule status > git submodule--helper status --")]),
         ("t0052-x:8", "state", "actual", ipc("A1 A2 B1 B2"), ipc("B1 A1 B2 A2"), [(ipc("B2 A1 B1 A2"),), (ipc("A1 B1 A2"),), (ipc("A1 B1 A2 B3"),), ([*ipc("B1 A1 B2 A2")[:-1], "client (good 3)"],), ([*ipc("B1 A1 B2 A2"), "x"],), ("t0052-x:7",), ("where", "expect")]),
-        ("t5551-x", "state", "httpd/access.log", asks, asks[::-1], [(asks[:1],), ([asks[0], get("bb/2", 404, 20)],), ([asks[0], get("bb/2", 200, 21)],), ([*asks, asks[0]],), ("t5550-x",)]),
+        ("t5551-x", "state", "httpd/access.log", asks, asks[::-1], [(asks[:1],), ([asks[0], get("bb/2", 404, 20)],), ([asks[0], get("bb/2", 200, 21)],), ([*asks, asks[0]],), ("t5549-x",)]),
         ("t5551-x", "state", "err", answer("abcdef", 6), answer("abcdef", 2, 4), [
             (answer("abcdeg", 2, 4),), (answer("abcde", 5),), (answer("abcdef", 2, 4, status="404 Not Found"),), (answer("abcdef", 2, 4)[:-3],),
             (answer("abcdef", 2, 4, end=False),), ([*answer("abcdef", 2, 4), "=> Send header: x"],), ("t5550-x",), ("where", "actual")]),
+        ("t5564-x:4", "state", "trace", answer("abcdef", 6), answer("abcdef", 2, 4), [(answer("abcdeg", 2, 4),), (answer("abcdef", 2, 4, end=False),), ("t5564-x:3",), ("where", "x")]),
+        ("t5559-x", "state", "err", [*tls, got_data("ab"), *tls, got_data("cd"), sent_off, "=> Send header: x"], [sent_off, *tls, *tls, got_data("abcd"), "=> Send header: x"],
+         [([*tls, got_data("abce"), sent_off, "=> Send header: x"],), ([got_data("ab"), "=> Send header: x", got_data("cd"), sent_off],), ([*tls, got_data("abcd"), "=> Send header: x"],),
+          ([*tls, got_data("ab"), "<= Recv header: x", got_data("cd"), sent_off, "=> Send header: x"],), ([*tls, got_data("abcd").replace("4 bytes", "5 bytes"), sent_off, "=> Send header: x"],),
+          ("t5558-x",), ("where", "httpd/access.log")]),
         ("t5551-x", "state", "trace", answer("abcdef"), answer("abcdef", 6), [(answer("abcdeg", 6),), (answer("abcdef", length=7),), (answer("abcdef", 6, more="x"),)]),
     ]:
         def explained(script, where, y):
@@ -1396,6 +1627,23 @@ def classes(directory):
     ]:
         found = classified(**runs)
         check(f"finds marks beside what a rule explains: {runs}", found == wanted, str(found))
+    # The times and the inode in an index: upstream alone must have had both forms, with any clock.
+    line = "index\n100644 " + "1" * 40 + " 0 {}\tstat file{} size {} valid 0 extended 0 flags 0000 length 1"
+    a, times, inode, both, size = (line.format("a", stat, 5) for stat in ("", "-ctime-mtime", "-ino", "-ctime-mtime-ino", "-size"))
+    # A wrong one, which upstream has as often: the size, the contents or the name of an entry.
+    others = [line.format("a", "", 0), a.replace("1" * 40, "2" * 40), line.format("b", "", 5)]
+    for wanted, runs in [
+        (["proven"], dict(upstream=a, ori=times, upstream_tick=times, ori_tick=times)), (["proven"], dict(upstream=times, ori=a, upstream_same=a, ori_same=a)),
+        (["not repeated"], dict(upstream=a, ori=times, upstream_2=a, ori_2=a)), (["unclear"], dict(upstream=a, ori=times, ori_2=times, upstream_2=inode)),
+        (["proven"], dict(upstream=a, ori=both, upstream_2=inode, ori_2=inode, upstream_3=times, ori_3=times)),
+        (["proven"], dict(upstream=f"{a}\nx", ori=f"{times}\nx", upstream_2=f"{times}\nx", ori_2=f"{times}\nx")),
+        (["proven"], dict(upstream=a, ori=line.format("a", "-ctime-mtime", 0), upstream_same=line.format("a", "-ino", 0), ori_same=a, upstream_same2=both, ori_same2=both)),
+        ([""], dict(upstream=a, ori=line.format("a", "-ctime-mtime", 0), upstream_same=both, ori_same=line.format("a", "-ctime-mtime", 0))),
+        ([""], dict(upstream=a, ori=line.format("a", "-ctime-mtime", 6), upstream_same=line.format("a", "-ctime-mtime", 6).replace("size 6", "size 7"), ori_same=line.format("a", "-ctime-mtime", 6))),
+        *(([""], dict(upstream=a, ori=wrong, upstream_same=both, ori_same=wrong)) for wrong in (size, *others, f"{times}\ny")),
+    ]:
+        found = classified(**runs)
+        check(f"the times or the inode in an index: gives {runs} the class {wanted}", found == wanted, str(found))
     # Contents that have other names of objects in them are only in memory
     out = Path(directory) / "renamed/lane/script"
     store, name = snapshot.Store(out.parents[1] / "contents"), "ab" * 20
@@ -1425,13 +1673,6 @@ def classes(directory):
     out = Path(directory) / "more6/label/lane/script"
     (out.parents[2] / "upstream-more/build.json").write_text('{"upstream": "another"}')
     check("does not take the runs of another upstream", [d[-1] for d in compare.differences(out)] == [""] * 2)
-    # A rule for objects that are there instead of others
-    rule = ["*", "state", r"\.git/objects/[0-9a-f]{2}/([0-9a-f]{38})?", "replaced", "environment", ""]
-    there = lambda c, what: {f".git/objects/{c * 2}/": "dir 755", f".git/objects/{c * 2}/{c * 38}": what}
-    for wanted, runs in [(["environment"] * 4, dict(upstream=there("1", "tree 5"), ori=there("2", "tree 5"))), ([""] * 4, dict(upstream=there("1", "tree 5"), ori=there("2", "tree 6"))),
-                         ([""] * 2, dict(upstream={}, ori=there("2", "tree 5"))), ([""], dict(upstream=there("1", "tree 5"), ori=there("1", "tree 6")))]:
-        found = classified(**runs)
-        check(f"accepts objects only instead of others of the same type and size: {runs}", found == wanted, str(found))
     # The rule for threads needs both pairs with one processor, equal there.
     rule = ["*", "state", "file", r"P [0-9a-f]{4}", "proven threads", ""]
     p, q, equal = "P 1111", "P 2222", dict(upstream_same="P 3333", ori_same="P 3333", upstream_same2="P 3333", ori_same2="P 3333")
@@ -1501,21 +1742,6 @@ def classes(directory):
     ]:
         found = classified(**runs)
         check(f"gives {runs} the class {wanted}", found == wanted, str(found))
-    # Beside another upstream: only with the same ori, and only what is not open there.
-    for wanted, ori, other, beside in [("stable sort", "o", "s", (b, b)), ("", "o", "s", (a, b)), ("", "p", "s", (b, b)), ("", "o", "u", (b, b)),
-                                       ("not repeated", "o", "s", (b, b))]:
-        out = Path(tempfile.mkdtemp(dir=directory)) / "lane/script"
-        base = out.parents[1]
-        twin = base.with_name(base.name + "-qsort")
-        classified(twin / "lane/script", upstream=beside[0], ori=beside[1])
-        for where, build in (base, ("u", "o")), (twin, (other, ori)):
-            (where / "build.json").write_text(json.dumps({side: {"programs": p} for side, p in zip(("upstream", "ori"), build)}))
-        (twin / "lane/script/done").touch()
-        found = classified(out, upstream=a, ori=b, **(dict(upstream_2=a, ori_2=a) if wanted == "not repeated" else {}))
-        check(f"beside a stable sort: gives {ori, other, beside} the class {wanted!r}", found == [wanted], str(found))
-        if wanted == "stable sort":
-            (twin / "lane/script/ori/result.json").write_text('{"timeout": true}')
-            check("beside a stable sort that was cut short: open", [d[-1] for d in compare.differences(out)] == [""])
 
 
 def split(directory):
@@ -1523,8 +1749,7 @@ def split(directory):
     scope = parts.in_scope(run.UP / "t")
     for number in 1, 6:
         plan = parts.plan(scope, number)
-        check(f"each script in scope is in one of {number} parts and those before them", scope == sorted(s for part, these in plan.items() if part != "packs-qsort" for s in these))
-        check("those of qsort() are in both parts", len(plan["packs-qsort"]) == len(parts.QSORT) and {*plan["packs-qsort"]} < {*plan["packs"]})
+        check(f"each script in scope is in one of {number} parts and those before them", scope == sorted(s for these in plan.values() for s in these))
     check("a script without a time comes first", parts.plan([*scope, "t0000-x.sh"], 6)["packs"] == plan["packs"]
           and "t0000-x.sh" in [s for these in parts.plan([*scope, "t0000-x.sh"], 200).values() for s in these[:1]])
     numbers = [name[:5] for name in scope]
@@ -1539,20 +1764,17 @@ def split(directory):
         (base / "lane" / script / "done").touch()
         (base / "build.json").write_text(json.dumps(build))
 
-    for wrong, name, args in [("", "x.z", {}), ("", "x.packs-qsort", dict(script="a", upstream="s")), ("", "x.t1517", dict(script="c", left_out=["p"])), ("", "xy", dict(ori="p")),
+    for wrong, name, args in [("", "x.z", {}), ("", "x.t1517", dict(script="c", left_out=["p"])), ("", "xy", dict(ori="p")),
                               ("x.z has other ori than x.packs", "x.z", dict(ori="p")), ("x.z has other upstream than x.packs", "x.z", dict(upstream="s")),
                               ("x.z has other harness than x.packs", "x.z", dict(harness="i")), ("x.z left out other programs than x.packs", "x.z", dict(left_out=["p"])),
-                              ("x.packs-qsort has other ori than x.packs", "x.packs-qsort", dict(script="a", ori="p")), ("a is in x.packs and x.z", "x.z", dict(script="a"))]:
+                              ("a is in x.packs and x.z", "x.z", dict(script="a"))]:
         for old in directory.glob("x*"):
             shutil.rmtree(old)
         part("x.packs")
         part(name, **{"script": "b", **args})
         bases, problems = compare.recorded(label, "lane")
         check(f"puts {name} {args} beside x.packs: {wrong or 'right'}", problems == [wrong] * bool(wrong)
-              and [b.name for b in bases] == sorted({"x.packs", name} - {"x.packs-qsort", "xy"}), str((bases, problems)))
-    part("x.packs-qsort", ori="o", upstream="s")
-    bases, problems = compare.recorded(label.with_name("x.packs-qsort"), "lane")
-    check("evaluates the part beside a stable sort if it is named", [b.name for b in bases] == ["x.packs-qsort"] and not problems, str((bases, problems)))
+              and [b.name for b in bases] == sorted({"x.packs", name} - {"xy"}), str((bases, problems)))
     order, work = [], run.WORK
     run.WORK = directory
 
@@ -1624,11 +1846,10 @@ def cut(directory):
 
     def other(tools):
         compare.rules_and_programs = lambda: tools
-    beside = directory / "many-qsort"
     try:
         for change in [("at first", lambda: None, True), ("without a change", lambda: None, False), ("with another recording", lambda: write(out / "ori-2", whole, "z") or write(out / "upstream-2", whole), True),
                        ("after that", lambda: None, False), ("with a longer log", lambda: (out / "ori/log.z").write_bytes(zlib.compress(b"") + b" "), True), ("with other rules", lambda: other("x"), True),
-                       ("with other programs", lambda: (base / "build.json").write_text('{"ori": 1}'), True), ("beside a stable sort", lambda: write(beside / "lane/c/ori", whole), True),
+                       ("with other programs", lambda: (base / "build.json").write_text('{"ori": 1}'), True),
                        ("in the end", lambda: None, False)]:
             counted(*change)
     finally:
@@ -1669,7 +1890,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, damaged, bitmaps, formats, restarts, refused, results, marks, reftables, observer, runs, split, cut, servers:
+        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, damaged, bitmaps, formats, restarts, refused, results, marks, reftables, observer, recorder, runs, split, cut, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)
