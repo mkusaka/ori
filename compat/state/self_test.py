@@ -1318,6 +1318,7 @@ def rules(_):
     dumb = lambda name, answer: f'127.0.0.1 - - <> "GET /auth/dumb/repo.git/objects/{name * 2}/{name * 38} HTTP/1.1" {answer}'
     sent_off, modified = "== Info: Request completely sent off", "<= Recv header: Last-Modified: Fri, 25 Dec 2026 07:37:2{} GMT".format
     keep = "trace: built-in: git index-pack --stdin --fix-thin '--keep=fetch-pack {} on host' --promisor --fsck-objects".format
+    said_by = "<> [cgi:error] <> [client 127.0.0.1:<>] AH01215: stderr from /t/git-http-backend: {}".format
     filters = [f"fatal: {what}filter 'blob:none' not supported" for what in ("", "remote error: ")]
     fetching = "git fetch --recurse-submodules origin refs/changes/3:refs/heads/my_branch"
     wire = "packet:   fetch-pack< {}".format
@@ -1507,6 +1508,10 @@ def rules(_):
         ("t5526-x:40", "order", fetching, ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("t5526-x:41",), ("where", "git fetch origin")]),
         ("t7527-x:18", "state", ".git/trace", ["a", "event: rapid/nested/dir2"], ["a", "inotify_event: '/t/rapid/nested/dir9/subdir', mask=0x40000100 IN_CREATE|IN_ISDIR", "event: rapid/nested/dir9/subdir", "event: rapid/nested/dir2"],
          [(["a"],), (["a", "event: rapid/nested/dir2", "event: rapid/nested/dir2/x"],), ("t7527-x:19",), ("where", "x")]),
+        ("t5561-x", "state", "httpd/error.log", ["a", said_by("Repository "), said_by("not exported"), "b"], ["a", said_by("Repository not exported"), "b"],
+         [(["a", said_by("Repository not"), "b"],), ([said_by("Repository not exported"), "a", "b"],), (["a", said_by("Repository not exported").replace("client 127", "client 128"), "b"],), ("where", "httpd/access.log")]),
+        ("t5541-x:43", "state", "httpd/error.log", ["a"], ["a", "<> [cgi:error] <> (32)Broken pipe: [client 127.0.0.1:<>] AH02651: Error writing request body to script /t/httpd/error-no-report.sh"],
+         [(["b"],), (["a", "<> [cgi:error] <> (32)Broken pipe: [client 127.0.0.1:<>] AH02651: Error writing request body to script /t/git-http-backend"],), ("t5541-x:42",), ("where", "x")]),
         ("t4202-x:131", "state", "pubring.kbx", ["1"], ["2"], [("t4202-x:130",), ("where", "x.kbx")]),
         ("t2080-x:5", "variables", "git clone --recurse-submodules --branch B2 various various_parallel_clone > git submodule update --recursive > git rev-parse --git-dir",
          ["GIT_TRACE2_PARENT_NAME=clone/_run_dashed_"], ["GIT_TRACE2_PARENT_NAME=clone/submodule"], [(["GIT_TRACE2_PARENT_NAME=x"],), ("where", "git clone --branch B2 various various_parallel_clone > x")]),

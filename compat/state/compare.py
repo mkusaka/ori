@@ -961,6 +961,22 @@ def apart(lines):
     return packet + bodies(records(rest.splitlines()))
 
 
+SAYS = re.compile(r"(<> \[cgi:error\] <> \[client 127\.0\.0\.1:<>\] AH01215: stderr from /.*/git-http-backend: )(.*)")
+
+
+def pieces(lines):
+    """Lines of the log of Apache in which what a program wrote to its standard error is one line for all that come one after another: Apache makes
+    one of each piece that it reads."""
+    out = []
+    for line in lines:
+        m, before = SAYS.fullmatch(line), SAYS.fullmatch(out[-1]) if out else None
+        if m and before and m[1] == before[1]:
+            out[-1] += m[2]
+        else:
+            out.append(line)
+    return out
+
+
 def listed(lines):
     """The output of git verify-pack -v without what depends on order and deltas: objects with their types. The size is that
     of the delta, if there is one."""
@@ -981,7 +997,7 @@ def by_client(lines):
 
 
 # Rules whose third field is one of these names apply if both sides are the same in that form.
-FORMS = {"signatures": signatures, "bodies": bodies, "listed": listed, "by client": by_client, "records": records, "apart": apart}
+FORMS = {"signatures": signatures, "bodies": bodies, "listed": listed, "by client": by_client, "records": records, "apart": apart, "pieces": pieces}
 RULES = read_rules(DIFFERENCES.read_text(), sys.platform)
 
 

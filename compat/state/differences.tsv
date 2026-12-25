@@ -13,6 +13,7 @@
 # ssh-keygen without the numbers of its key,
 # "records" if both traces of curl are equal without the records of TLS that arrive, and with the data between other lines as one piece,
 # "apart" if each program has the same lines of packets, and the trace of curl is the same as in "bodies", also if a packet is within a piece of data,
+# "pieces" if both logs of Apache are equal with what a program has written to its standard error as one piece,
 # "begin" if one side is the begin of the other,
 # "bodies" if both traces of curl are equal with the bodies of the answers instead of their chunks.
 # "written for <path> <file>=<result of upstream> ..." or "written for <path> <column of bitmaps.tsv>" if each side has
@@ -241,3 +242,5 @@ t0411-*:3	both	state	err	order of (remote: .*|(error|fatal): git upload-pack: .*
 t5616-*:26	both	state	err	order of fatal: (remote error: )?filter 'blob:none' not supported	proven	git upload-pack sends the message to the client before it writes the same to the file (send_err_and_die() in upload-pack.c), and the client writes it there, too
 t5526-*:40	both	stderr|order	git fetch --recurse-submodules origin refs/changes/3:refs/heads/my_branch	order	proven	two git fetch run at the same time, and what follows for each of the two submodules begins when it has ended (fetch_finish() in submodule.c): in the run with the other order the second one ended first
 t7527-*:18	linux	state	\.git/trace	(inotify_event: '/.*/|event: )rapid/nested/dir\d+/subdir(/deep)?(', mask=0x40000100 IN_CREATE\|IN_ISDIR)?	proven	the kernel only tells of what is made below a directory once the daemon watches that: in 24 runs of upstream alone 6 had such events, of seven different directories
+t5561-*	both	state	httpd/error\.log	pieces	proven	Apache writes a line for each piece of standard error that it reads: 3 divisions of the same text in 9 runs of upstream alone
+t5541-*:43	both	state	httpd/error\.log	<> \[cgi:error\] <> \(32\)Broken pipe: \[client 127\.0\.0\.1:<>\] AH02651: Error writing request body to script /.*/httpd/error-no-report\.sh	proven	the script of the test ends without reading the request, before or after Apache has sent all of it: so in one of 7 runs of upstream alone and two of ori
