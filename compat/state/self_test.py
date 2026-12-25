@@ -638,6 +638,34 @@ def reftables(directory):
     check("finds a log in a reftable", results[2] != results[3])
 
 
+def recorder(directory):
+    """How the thread that takes the snapshots ends."""
+    def states(number, *parts):
+        """What it has written when these parts come before it reads."""
+        top, reads = Path(directory) / str(number), []
+        (top / "trash").mkdir(parents=True)
+        (top / "log").touch()
+        r = run.Recorder(top / "pipe", top / "log", top / "trash", snapshot.Store(top / "store"), top / "states", GIT)
+        real = r.snapshots.take
+        r.snapshots.take = lambda: reads.append(1) or real()
+        r.start()
+        for part in parts:
+            with open(top / "pipe", "wb", buffering=0) as pipe:
+                for piece in part:
+                    pipe.write(piece)
+            if b"quit" not in part[-1]:
+                with open(top / "pipe.reply") as reply:
+                    reply.read()
+        r.join(5)
+        return [json.loads(line)[0] for line in (top / "states").read_text().splitlines()], r.is_alive()
+    found = [states(n, *parts) for n, parts in enumerate(([[b"1\n"], [b"quit"]], [[b"1\n"], [b"quit", b"quit"]], [[b"quit"] * 5]))]
+    check("ends without another state if it is told to more than once before it reads", found == [(["1"], False), (["1"], False), ([], False)], str(found))
+    # A script that was killed while it reported: its last state is there, under a name that no complete run has.
+    threading.Thread(target=lambda: [time.sleep(1), open(Path(directory) / "k/pipe.reply").read()], daemon=True).start()
+    found = states("k", [b"2\nquit"], [b"quit"])
+    check("does not take a report and the end together for the end", found == (["2\nquit"], False), str(found))
+
+
 def runs(directory):
     top = Path(directory)
     programs.observed(WORK / "upstream-install", top / "p")
@@ -1708,7 +1736,7 @@ def servers(directory):
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, damaged, bitmaps, formats, restarts, refused, results, marks, reftables, observer, runs, split, cut, servers:
+        for test in texts, background, rules, classes, states, vanishing, extensions, object_names, messages, layouts, damaged, bitmaps, formats, restarts, refused, results, marks, reftables, observer, recorder, runs, split, cut, servers:
             sub = Path(directory, test.__name__)
             sub.mkdir()
             test(sub)

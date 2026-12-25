@@ -156,7 +156,8 @@ class Recorder(threading.Thread):
             while True:
                 with open(self.pipe) as pipe:
                     test = pipe.read().strip()
-                if test == "quit":
+                # Several, if this thread did not run between two of them, see run_one().
+                if re.fullmatch("(quit)+", test):
                     return
                 try:
                     changed, removed, *more = self.snapshots.take()
