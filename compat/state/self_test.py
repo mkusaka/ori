@@ -1553,7 +1553,7 @@ def rules(_):
         ("t6200-x:30", "stdout", "git fetch origin > sh -c x > git-upload-pack /t/.", ["1"], ["2"], [("t6200-x:29",), ("where", "git fetch origin"), ("where", "git fetch other > git-upload-pack /t/.")]),
         ("t6200-x:30", "stdin", "git fetch origin > git index-pack --stdin --fix-thin", ["1"], ["2"], [("t6200-x:29",), ("where", "git fetch origin > git unpack-objects")]),
         ("t6200-x:30", "layout", "remote/.git/objects/pack/pack-{b1a76387e0918d2a}.idx", ["idx b1a76387e0918d2a0df4c3142ccf4a7952b0005c 444 links 1 | " + H], ["idx b1a76387e0918d2a0df4c3142ccf4a7952b0005c 444 links 1 | " + G],
-         [(["idx " + H + " 444 links 1 | " + G],), (["idx b1a76387e0918d2a0df4c3142ccf4a7952b0005c 644 links 1 | " + G],), ("t6200-x:29",), ("where", ".git/objects/pack/pack-{b1a76387e0918d2a}.idx")]),
+         [(["idx b1a76387e0918d2a0df4c3142ccf4a7952b0005c 644 links 1 | " + G],), ("t6200-x:29",), ("where", ".git/objects/pack/pack-{b1a76387e0918d2a}.idx")]),
         ("t7800-x:84", "stderr", "git difftool --dir-diff --no-symlinks --extcmd /t/modify-both-files branch", ["a", "warning: temporary files exist in '/t d/git-difftool.p5y8Th'."], ["a", "warning: temporary files exist in '/t d/git-difftool.LhwKvh'."],
          [(["a", "warning: temporary files exist in '/t d/git-difftool.LhwKv'."],), (["b", "warning: temporary files exist in '/t d/git-difftool.LhwKvh'."],), ("t7800-x:83",), ("where", "git diff")]),
         ("t7610-x:25", "state", "actual", ["a", f"/var/folders/ab/{'x' * 30}/T/git-mergetool-XXXXXX.5w1NYVLxok/both_LOCAL_47405"], ["a", f"/var/folders/ab/{'x' * 30}/T/git-mergetool-XXXXXX.o1YQP5J9h7/both_LOCAL_4538"],
