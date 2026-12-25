@@ -1,0 +1,3 @@
+# git for-each-ref --ignore-case --sort=raw
+# contents with a NUL, compared as a whole and without the locale
+git init -q nul; cd nul; i=0; for c in 'a\0b' 'A\0a' 'a\0C' 'A\0B2' a 'A\0' 'a\0b1' 'B\0a' 'b\0A' '\303\204' '\303\244'; do i=$((i+1)); git update-ref refs/tags/t$i $(printf "$c" | git hash-object -w --stdin); done; for s in raw -raw raw:size '*raw'; do git for-each-ref --sort=$s; git for-each-ref --ignore-case --sort=$s; LC_ALL=en_US.ISO8859-1 git for-each-ref --ignore-case --sort=$s; done; git tag --ignore-case --sort=raw
