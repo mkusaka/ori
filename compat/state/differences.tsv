@@ -12,6 +12,7 @@
 # "signatures" if both are equal with each signature of GnuPG shown without its time and numbers and each of
 # ssh-keygen without the numbers of its key,
 # "records" if both traces of curl are equal without the records of TLS that arrive, and with the data between other lines as one piece,
+# "apart" if each program has the same lines of packets, and the trace of curl is the same as in "bodies", also if a packet is within a piece of data,
 # "begin" if one side is the begin of the other,
 # "bodies" if both traces of curl are equal with the bodies of the answers instead of their chunks.
 # "written for <path> <file>=<result of upstream> ..." or "written for <path> <column of bitmaps.tsv>" if each side has
@@ -209,11 +210,11 @@ t1092-*:51	both	state	(full-checkout|sparse-checkout|sparse-index)/\.git/index	e
 t5331-*:13	darwin	stdout	git pack-objects --stdin-packs pack	each 4a438cd8cc203883be8cb12a1a163c6799413e3d|10236ba8a3ce5c4d6d941469f704292e15add19e	proven	the hash of the bytes of the pack, which has the objects in the order of the packs, and that depends on their times in seconds; upstream alone gave both in 6 runs of d32ccc5
 t5541-*:4,6	both	state|stderr	test_repo_clone/err|git push -v -v > git remote-http .*	bodies	proven	as in t5551: in 25 repetitions of tests 1 to 6 on macOS upstream alone divided the advertisement 24 times in one way and once in the other, ori 13 and 12 times
 t5559-*	both	state	httpd/access\.log|log	order	proven	as in t5551: git http-fetch has several requests at the same time: 6 orders of the same lines in 7 runs of upstream alone
-t5700-*:20	darwin	state	log	order but <= Recv data, 0*15 bytes( \(0x0000000f\)|: a\.\.0006\.\}0000\.\.)|<= Recv data: a\.\.0006\.\}0000\.\.	proven	git fetch and git remote-http write the trace at the same time: the same lines, and in 5 of 7 runs of upstream alone another one between the two of one piece of data
+t5700-*:20	both	state	log	apart	proven	git fetch and git remote-http write the trace at the same time: 5 mixtures in 7 runs of upstream alone on macOS, and the lines of each are the same and in the same order in all runs of both
 t5801-*:3,4	both	state	vcs-(clone|fetch)\.trace	order of trace: built-in: git fast-(im|ex)port .*	proven	two processes write the trace that run at the same time; upstream alone gave both orders in 7 runs of d32ccc5 on macOS
 t4018-*	both	stdout|stdin	git clone --bare --no-local \. bare\.git > (sh -c git-upload-pack .*|git index-pack --stdin .*)	*	proven threads	proofs.py delta_threads: the bytes of the pack
-t2200-*:17	darwin	state	\.git/index	each tree /dir2 (-1 -|1 d4c9d4a004f68fc63a3747b8000742f09497ba9c)	proven	whether git had to add the files again, which it does if the index is from their second: upstream alone gave both in 5 runs of d32ccc5
-t3700-*:29	darwin	state	\.git/index	each tree /1(/[23])? (-1 -|\d [0-9a-f]{40})	proven	whether git had to add the files again, which it does if the index is from their second: upstream alone gave both in 7 runs of d32ccc5
+t2200-*:11,12,16,17	both	state	\.git/index	each tree /dir2 (-1 -|1 d4c9d4a004f68fc63a3747b8000742f09497ba9c)	proven	proofs.py cache_tree: git adds an unchanged file again if the index is from its second; upstream alone gave both in its runs of d32ccc5 on macOS
+t3700-*:29	both	state	\.git/index	each tree /1(/[23])? (-1 -|\d [0-9a-f]{40})	proven	proofs.py cache_tree: git adds an unchanged file again if the index is from its second; upstream alone gave both in its runs of d32ccc5 on macOS
 t7705-*:3	darwin	state	geometric-incremental-cruft/\.git/objects/info/packs	order but P pack-(672d890c96136722b9834703f2b2d9e00b95a292|99ea051c2bd7708f7813b09286b0fc5545dda95d)\.pack	proven	besides the order, see above, the name of a pack with other deltas or another order: upstream alone gave both names in 7 runs of d32ccc5
 t6135-*:23	both	stderr	git restore -W -S \.	label\S+ is not a valid attribute name: \.gitattributes:10	proven	proofs.py attributes: git reads the attributes if it has to compare a file, because the index is from its second
 t5710-*:26	both	stdin	git -C server -c repack\.writebitmaps=false repack -a -d > git pack-objects .*	order	proven	proofs.py promisor_order: the objects come pack after pack, the newest second first

@@ -1318,6 +1318,7 @@ def rules(_):
     dumb = lambda name, answer: f'127.0.0.1 - - <> "GET /auth/dumb/repo.git/objects/{name * 2}/{name * 38} HTTP/1.1" {answer}'
     sent_off, modified = "== Info: Request completely sent off", "<= Recv header: Last-Modified: Fri, 25 Dec 2026 07:37:2{} GMT".format
     keep = "trace: built-in: git index-pack --stdin --fix-thin '--keep=fetch-pack {} on host' --promisor --fsck-objects".format
+    wire = "packet:   fetch-pack< {}".format
     huge, trace_of = "\x1b[32m+\x1b[m\x1b[32m", "trace: built-in: git fast-{} --x".format
     old_pack, new_pack = (f"P pack-{name}.pack" for name in ("672d890c96136722b9834703f2b2d9e00b95a292", "99ea051c2bd7708f7813b09286b0fc5545dda95d"))
     server = "git -C server -c repack.writebitmaps=false repack -a -d > "
@@ -1475,11 +1476,11 @@ def rules(_):
          [(["y"],), (["source (test.utf16, considered utf-16):", "", "x"],), (["source (other.utf16, considered utf-16):", "| 0: ff", "", "x"],), ("t0028-x:11",), ("where", "git reset --soft HEAD")]),
         ("t3701-x:51", "stdout", "git add -p", ["a", huge + " " * 9], ["a", huge + " " * 7 + "\x1b[1;34m(1/1) Stage addition [y]?"], [(["b", huge + " "],), (["a", huge + "Y"],), (["a"],), ("t3701-x:50",), ("where", "git add -e")]),
         ("t5331-x:13", "stdout", "git pack-objects --stdin-packs pack", ["4a438cd8cc203883be8cb12a1a163c6799413e3d"], ["10236ba8a3ce5c4d6d941469f704292e15add19e"], [([H],), ([],), ("t5331-x:12",), ("where", "git pack-objects pack")]),
-        ("t5700-x:20", "state", "log", ["a", "<= Recv data, 15 bytes: a..0006.}0000..", "b"], ["b", "<= Recv data, 0000000015 bytes (0x0000000f)", "a", "<= Recv data: a..0006.}0000.."],
-         [(["a"],), (["b", "<= Recv data, 0000000016 bytes (0x00000010)", "a", "<= Recv data: a..0006.}0000..."],), ("t5700-x:19",), ("where", "x")]),
+        ("t5700-x:20", "state", "log", ["a", got_data("ab"), wire(1), got_data("cd"), wire(2)], ["a", wire(1), "<= Recv data, 0000000003 bytes (0x00000003)", wire(2), "<= Recv data: abc", got_data("d")],
+         [(["a", wire(1), got_data("abce"), wire(2)],), (["a", wire(2), got_data("abcd"), wire(1)],), ([wire(1), got_data("abcd"), wire(2)],), ([got_data("abcd"), "a", wire(1), wire(2)],), ("t5700-x:19",), ("where", "x")]),
         ("t5801-x:4", "state", "vcs-fetch.trace", ["a", trace_of("import"), trace_of("export"), "b"], ["a", trace_of("export"), trace_of("import"), "b"],
          [(["a", trace_of("export"), "b"],), ([trace_of("export"), trace_of("import"), "a", "b"][::-1],), ("t5801-x:5",), ("where", "x")]),
-        ("t2200-x:17", "state", ".git/index", ["a", "tree /dir2 -1 -"], ["a", "tree /dir2 1 d4c9d4a004f68fc63a3747b8000742f09497ba9c"], [(["a", "tree /dir2 1 " + H],), (["a", "tree /dir1 -1 -"],), (["a"],), ("t2200-x:16",), ("where", "x")]),
+        ("t2200-x:17", "state", ".git/index", ["a", "tree /dir2 -1 -"], ["a", "tree /dir2 1 d4c9d4a004f68fc63a3747b8000742f09497ba9c"], [(["a", "tree /dir2 1 " + H],), (["a", "tree /dir1 -1 -"],), (["a"],), ("t2200-x:15",), ("where", "x")]),
         ("t3700-x:29", "state", ".git/index", ["tree . -1 -", "tree /1 -1 -"], ["tree . -1 -", "tree /1 3 " + H], [(["tree . 1 " + H, "tree /1 -1 -"],), (["tree . -1 -"],), ("t3700-x:28",), ("where", "x")]),
         ("t7705-x:3", "state", "geometric-incremental-cruft/.git/objects/info/packs", ["P a", "P b", old_pack], ["P b", "P a", new_pack], [(["P a", "P b"][:1],), (["P b", "P a", old_pack.replace("6", "7")],), ("t7705-x:4",)]),
         ("t6135-x:23", "stderr", "git restore -W -S .", [], ["label\u263a is not a valid attribute name: .gitattributes:10"], [(["label\u263a is not a valid attribute name: .gitattributes:11"],), (["fatal: x"],), ("t6135-x:22",), ("where", "git restore .")]),

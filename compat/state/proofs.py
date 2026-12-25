@@ -663,7 +663,20 @@ def promisor_order(git, _):
         print(f"  {name}: {' '.join(p.name for p in (copy.path / '.git/objects/pack').glob('*.pack'))}")
 
 
-PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options, early_ends, pack_times, unreachable_times, split_racy, nested_clone, expired_copy, moved, stale_directory, ticks, head, encoded, attributes, promisor_order)}
+def cache_tree(git, _):
+    """t2200.11-.17 and t3700.29: git add -u adds a file that has not changed again if the index is from the second of the file, and the
+    tree of its directory in the cache tree is no longer valid then."""
+    for name, pause in ("the index in the second of the file", 0), ("the index a second later", 1.1):
+        t = Trash(git)
+        time.sleep(1.05 - time.time() % 1)
+        t.sh("git init -q; mkdir dir2; echo a >dir2/f; echo b >b")
+        time.sleep(pause)
+        t.sh("git add .; git commit -q -m x; echo c >b; git add -u")
+        lines = snapshot.parse_index((t.path / ".git/index").read_bytes(), [], {}).splitlines()
+        print(f"  {name}: {', '.join(line for line in lines if line.startswith('tree /'))}")
+
+
+PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options, early_ends, pack_times, unreachable_times, split_racy, nested_clone, expired_copy, moved, stale_directory, ticks, head, encoded, attributes, promisor_order, cache_tree)}
 
 
 def main():

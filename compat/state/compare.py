@@ -953,6 +953,14 @@ def records(lines):
     return out + sorted(sent)
 
 
+def apart(lines):
+    """Lines of a trace that git remote-http and its caller write at the same time: those of GIT_TRACE_PACKET by program and those of GIT_TRACE_CURL
+    with bodies(), each in their order. One can stand within a piece of data of the other."""
+    packet = sorted((line for line in lines if PACKET.match(line)), key=lambda line: PACKET.match(line)[1])
+    rest = RECEIVED.sub(received, "\n".join([*(line for line in lines if not PACKET.match(line)), ""]))
+    return packet + bodies(records(rest.splitlines()))
+
+
 def listed(lines):
     """The output of git verify-pack -v without what depends on order and deltas: objects with their types. The size is that
     of the delta, if there is one."""
@@ -973,7 +981,7 @@ def by_client(lines):
 
 
 # Rules whose third field is one of these names apply if both sides are the same in that form.
-FORMS = {"signatures": signatures, "bodies": bodies, "listed": listed, "by client": by_client, "records": records}
+FORMS = {"signatures": signatures, "bodies": bodies, "listed": listed, "by client": by_client, "records": records, "apart": apart}
 RULES = read_rules(DIFFERENCES.read_text(), sys.platform)
 
 
