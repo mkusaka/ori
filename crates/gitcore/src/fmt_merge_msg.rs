@@ -17,6 +17,7 @@ use crate::ident::{IDENT_NO_DATE, git_author_info, git_committer_info};
 use crate::object::ObjectType;
 use crate::object_name::repo_peel_to_type;
 use crate::pretty::{CmitFmt, PrettyPrintContext, repo_format_commit_message};
+use crate::qsort::qsort_by_key;
 use crate::refs::{RESOLVE_REF_READING, get_main_ref_store};
 use crate::repository::{Repository, the_repository};
 use crate::revision::{ADDED, RevInfo, SEEN, SHOWN, TREESAME, UNINTERESTING, setup_revisions};
@@ -390,7 +391,7 @@ fn add_people_count(out: &mut Vec<u8>, people: &StringList<i32>) {
 }
 
 fn credit_people(out: &mut Vec<u8>, them: &mut StringList<i32>, label: &str, me: &[u8]) {
-    them.items.sort_by_key(|person| std::cmp::Reverse(person.util));
+    qsort_by_key(&mut them.items, |person| std::cmp::Reverse(person.util));
     match &them.items[..] {
         [] => return,
         [one] if me.strip_prefix(&one.string[..]).is_some_and(|rest| rest.starts_with(b" <")) => return,

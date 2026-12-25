@@ -14,6 +14,7 @@ use crate::pack_bitmap::{BITMAP_PSEUDO_MERGE, read_bitmap};
 use crate::pack_bitmap_write::BitmapWriter;
 use crate::pack_objects::PackingData;
 use crate::progress::start_progress;
+use crate::qsort::qsort_by_key;
 use crate::refs::get_main_ref_store;
 use crate::regex::Regex;
 use crate::repository::Repository;
@@ -336,8 +337,8 @@ pub fn select_pseudo_merges(writer: &mut BitmapWriter, to_pack: &PackingData) {
     for (i, item) in (1..).zip(&mut groups.items) {
         let group = item.util.as_mut().expect("each item has a group");
         for mut matches in std::mem::take(&mut group.matches).into_values() {
-            matches.stable.sort_by_key(|c| c.date());
-            matches.unstable.sort_by_key(|c| c.date());
+            qsort_by_key(&mut matches.stable, |c| c.date());
+            qsort_by_key(&mut matches.unstable, |c| c.date());
             select_pseudo_merges_1(writer, group, &matches);
         }
         if let Some(progress) = &mut progress {

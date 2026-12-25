@@ -188,6 +188,7 @@ pub mod protocol;
 pub mod protocol_caps;
 pub mod prune_packed;
 pub mod pseudo_merge;
+pub mod qsort;
 pub mod quote;
 pub mod range_diff;
 pub mod reachable;

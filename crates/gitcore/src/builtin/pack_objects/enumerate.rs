@@ -23,6 +23,7 @@ use crate::pack_bitmap::{NEEDS_BITMAP, for_each_preferred_bitmap_tip, prepare_bi
 use crate::pack_objects::PackingRegion;
 use crate::packfile::{PackedGit, has_object_kept_pack, is_promisor_object, repo_packs};
 use crate::path_walk::{PathWalkInfo, walk_objects_by_path};
+use crate::qsort::qsort_by_key;
 use crate::reachable::add_unseen_recent_objects_to_traversal;
 use crate::repository::Repository;
 use crate::revision::{REVARG_CANNOT_BE_FILENAME, RevInfo, SEEN, SetupRevisionOpt, UNINTERESTING, setup_revisions};
@@ -296,7 +297,7 @@ impl Packer {
 
         // order packs by descending mtime so that objects are laid out
         // roughly as newest-to-oldest
-        infos.sort_by_key(|(p, _)| std::cmp::Reverse(p.mtime.get()));
+        qsort_by_key(&mut infos, |(p, _)| std::cmp::Reverse(p.mtime.get()));
 
         for (p, kind) in infos {
             if kind & STDIN_PACK_EXCLUDE_OPEN != 0 {

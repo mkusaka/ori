@@ -16,6 +16,7 @@ use crate::ident::{IDENT_NO_DATE, IdentSplit, WantIdent, fmt_ident, git_committe
 use crate::lockfile::LOCKFILE_PID_ENABLED;
 use crate::parse::{git_env_bool, strtoumax};
 use crate::path::{adjust_shared_perm, calc_shared_perm, safe_create_dir, safe_create_leading_directories};
+use crate::qsort::qsort_by;
 use crate::reftable::record::HashBytes;
 use crate::reftable::{
     Addition, Error, Hash, LogRecord, LogUpdate, LogValue, RecordIterator, RefRecord, RefValue as RecordValue, Stack,
@@ -672,7 +673,7 @@ impl ReftableRefStore {
 
         // If there is an index set, it should take preference (default is 0).
         // This ensures that updates with indexes are sorted amongst themselves.
-        updates.sort_by(|a, b| {
+        qsort_by(updates, |a, b| {
             let (a, b) = (&transaction.updates[a.0], &transaction.updates[b.0]);
             if a.index != 0 || b.index != 0 { a.index.cmp(&b.index) } else { a.refname.cmp(&b.refname) }
         });

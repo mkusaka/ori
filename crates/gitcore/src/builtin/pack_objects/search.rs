@@ -8,6 +8,7 @@ use crate::object::ObjectType;
 use crate::odb::{disable_obj_read_lock, enable_obj_read_lock};
 use crate::pack_objects::{OE_Z_DELTA_BITS, PackingData};
 use crate::progress::{Progress, start_progress};
+use crate::qsort::qsort_by;
 use crate::usage::io_strerror;
 use std::cmp::Ordering;
 use std::rc::Rc;
@@ -514,7 +515,7 @@ fn should_attempt_deltas(to_pack: &PackingData, e: usize) -> bool {
 /// less susceptible to be accessed often.
 fn type_size_sort(to_pack: &PackingData, islands: Option<&DeltaIslands>, list: &mut [usize]) {
     let ty = |e: usize| to_pack.objects[e].type_.map_or(-1, |ty| ty as i32);
-    list.sort_unstable_by(|&a, &b| {
+    let compare = |a: usize, b: usize| {
         let (x, y) = (&to_pack.objects[a], &to_pack.objects[b]);
         ty(b)
             .cmp(&ty(a))
@@ -523,7 +524,14 @@ fn type_size_sort(to_pack: &PackingData, islands: Option<&DeltaIslands>, list: &
             .then_with(|| islands.map_or(Ordering::Equal, |islands| islands.delta_cmp(&x.idx.oid, &y.idx.oid)))
             .then_with(|| to_pack.size(b).cmp(&to_pack.size(a)))
             .then_with(|| a.cmp(&b)) // newest first
-    });
+    };
+    // Of two objects whose islands are different sets the first comes first, in either
+    // order: the result depends on the algorithm.
+    if islands.is_some() {
+        qsort_by(list, |&a, &b| compare(a, b));
+    } else {
+        list.sort_unstable_by(|&a, &b| compare(a, b));
+    }
 }
 
 impl Packer {

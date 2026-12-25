@@ -2,6 +2,7 @@
 //! objects. Ported from repack-geometry.c.
 
 use crate::packfile::{PackedGit, repo_packs};
+use crate::qsort::qsort_by_key;
 use crate::repack::{ExistingPacks, PackObjectsArgs, pack_stem, repack_remove_redundant_pack};
 use crate::string_list::StringList;
 use crate::usage::b;
@@ -131,8 +132,8 @@ impl PackGeometry {
                 self.pack.push(p);
             }
         }
-        self.pack.sort_by_key(|p| pack_geometry_weight(p));
-        self.promisor_pack.sort_by_key(|p| pack_geometry_weight(p));
+        qsort_by_key(&mut self.pack, |p| pack_geometry_weight(p));
+        qsort_by_key(&mut self.promisor_pack, |p| pack_geometry_weight(p));
     }
 
     /// `pack_geometry_split()`

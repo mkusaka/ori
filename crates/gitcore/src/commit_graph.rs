@@ -37,6 +37,7 @@ use crate::packfile::PackedGit;
 use crate::parse::{git_env_bool, git_env_ulong};
 use crate::path::{adjust_shared_perm, safe_create_leading_directories};
 use crate::progress::{Progress, start_delayed_progress, start_progress};
+use crate::qsort::qsort_by_key;
 use crate::refs::get_main_ref_store;
 use crate::replace_object::{prepare_replace_object, replace_refs_enabled};
 use crate::repository::Repository;
@@ -1241,7 +1242,7 @@ impl WriteContext<'_> {
         } else {
             // lower generation commits first; use date as a heuristic when
             // generations are equal
-            sorted_commits.sort_by_key(|c| (generation(*c), c.date()));
+            qsort_by_key(&mut sorted_commits, |c| (generation(*c), c.date()));
         }
         let max_new_filters = match self.opts.max_new_filters {
             n if n >= 0 => n,
