@@ -233,11 +233,7 @@ Decided on Dec 25 2026. ori will be provided in two versions:
 
 Phase 1 (full compatibility) stays as it is. After it:
 
-1. **Reduce `unsafe` in the faithful version.** Each block of
-   [unsafe.tsv](unsafe.tsv) is replaced by safe code, moved behind a small safe
-   interface that many callers share, or kept with its precondition. The number of
-   blocks alone is no goal: a block must not get a weaker check, and behaviour,
-   order of system calls and errors stay as they are.
+1. **Reduce `unsafe` in the faithful version**, by the rules below.
 2. **Prove** the properties in this file, on the code that results.
 3. **Check compatibility again:** the whole final check of phase 1, from the start,
    with one build of the resulting commit. The faithful version is then finished.
@@ -246,6 +242,29 @@ Phase 1 (full compatibility) stays as it is. After it:
 
 In steps 1 to 3 each function keeps its counterpart in C
 ([porting-map.tsv](porting-map.tsv)).
+
+### Does this block have to be unsafe?
+
+This is asked for every entry of [unsafe.tsv](unsafe.tsv), including those that
+look obvious. A block is removed unless a reason to keep it is shown; that C does
+the same, or that the present comment is correct, is no reason. In this order:
+
+1. Can safe Rust or the standard library do it with the same result (`IsTerminal`
+   for `isatty`, `try_clone` for `dup`, `parent_id` for `getppid`)?
+2. Can other types or ownership do it, with the C function still recognisable
+   (indexes instead of pointers, `Arc`, `Mutex`, `OnceLock`, scoped threads)?
+3. Can one small safe function hold it for all its callers?
+4. Can a maintained general crate do it? This moves the `unsafe` and does not
+   remove it, so it is counted separately, with the crate as a trust boundary.
+
+What is kept gets a recorded reason: which of the four were tried, and why each
+fails (behaviour, order of system calls, signal safety, or a measured cost that is
+not acceptable). "Faster" without a measurement is no reason. Code outside of the
+files that need it is then compiled with `unsafe_code` denied, so that no new block
+comes in unnoticed.
+
+The number of blocks alone is no goal: no check gets weaker, and behaviour, order of
+system calls and errors stay as they are.
 
 ## Tools and methods to be evaluated for the proofs
 
