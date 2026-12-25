@@ -1318,6 +1318,8 @@ def rules(_):
     dumb = lambda name, answer: f'127.0.0.1 - - <> "GET /auth/dumb/repo.git/objects/{name * 2}/{name * 38} HTTP/1.1" {answer}'
     sent_off, modified = "== Info: Request completely sent off", "<= Recv header: Last-Modified: Fri, 25 Dec 2026 07:37:2{} GMT".format
     keep = "trace: built-in: git index-pack --stdin --fix-thin '--keep=fetch-pack {} on host' --promisor --fsck-objects".format
+    filters = [f"fatal: {what}filter 'blob:none' not supported" for what in ("", "remote error: ")]
+    fetching = "git fetch --recurse-submodules origin refs/changes/3:refs/heads/my_branch"
     wire = "packet:   fetch-pack< {}".format
     huge, trace_of = "\x1b[32m+\x1b[m\x1b[32m", "trace: built-in: git fast-{} --x".format
     old_pack, new_pack = (f"P pack-{name}.pack" for name in ("672d890c96136722b9834703f2b2d9e00b95a292", "99ea051c2bd7708f7813b09286b0fc5545dda95d"))
@@ -1499,6 +1501,10 @@ def rules(_):
         ("t5327-x:301", "stdout", "git rev-list --objects --use-bitmap-index second", ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("where", "git rev-list --objects second")]),
         ("t5334-x:17", "layout", ".git/objects/pack/multi-pack-index.d/multi-pack-index-{5}.midx", ["1"], ["2"], [("t5334-x:16",), ("where", ".git/objects/pack/multi-pack-index.d/multi-pack-index-chain")]),
         ("t5334-x:17", "stdout", "git multi-pack-index write --bitmap --incremental --no-write-chain-file --base=none", [H], [G], [([],), (["x"],), ("t5334-x:16",)]),
+        ("t0411-x:3", "state", "err", ["Cloning", "error: git upload-pack: x", "remote: y"], ["Cloning", "remote: y", "error: git upload-pack: x"],
+         [(["Cloning", "remote: y"],), (["remote: y", "Cloning", "error: git upload-pack: x", "z"],), (["Cloning", "remote: z", "error: git upload-pack: x"],), ("t0411-x:4",), ("where", "x")]),
+        ("t5616-x:26", "state", "err", ["x", *filters], ["x", *filters[::-1]], [(["x", filters[0]],), ([*filters[::-1], "y"],), ("t5616-x:27",), ("where", "x")]),
+        ("t5526-x:40", "order", fetching, ["a", "b"], ["b", "a"], [(["a"],), (["b", "c"],), ("t5526-x:41",), ("where", "git fetch origin")]),
         ("t4202-x:131", "state", "pubring.kbx", ["1"], ["2"], [("t4202-x:130",), ("where", "x.kbx")]),
         ("t2080-x:5", "variables", "git clone --recurse-submodules --branch B2 various various_parallel_clone > git submodule update --recursive > git rev-parse --git-dir",
          ["GIT_TRACE2_PARENT_NAME=clone/_run_dashed_"], ["GIT_TRACE2_PARENT_NAME=clone/submodule"], [(["GIT_TRACE2_PARENT_NAME=x"],), ("where", "git clone --branch B2 various various_parallel_clone > x")]),
