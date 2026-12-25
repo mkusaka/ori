@@ -200,6 +200,8 @@ RANDOM = re.compile(r"(?m)(?<=\.merge_(?:file|link)_)\w{6}\b|(?<=/git-blob-)\w{6
                     # and for schtasks, and the copy that the test makes
                     r"|(?:(?<=/schedule_hourly_)|(?<=/schedule_daily_)|(?<=/schedule_weekly_))\w{6}(?=(?:\.xml)?(?:$|[\" ]))"
                     r"|(?<=\bgit-difftool\.)\w{6}(?=/|$)"
+                    # mktemp -d without a template, on Linux
+                    r"|(?<=/tmp/tmp\.)\w{10}(?=/|$)"
                     # git send-email: File::Temp with the directory of the system or a template
                     r"|(?:(?<=^/var/folders/\w\w/\w{30}/T/)|(?<=^/private/var/folders/\w\w/\w{30}/T/)|(?<=^/var/tmp/)|(?<=^/tmp/))\w{10}(?=$|/)|(?<=/\.gitsendemail\.msg\.)\w{6}$|(?<=/\.gitsendemail\.header\.)\w{6}$")
 
@@ -453,7 +455,7 @@ DIFFERENCES = Path(__file__).with_name("differences.tsv")
 SYSTEMS = {"darwin": ("darwin",), "linux": ("linux",), "both": ("darwin", "linux")}
 
 
-WRITTEN = "written for "
+WRITTEN, BEGIN = "written for ", "begin"
 # What proofs.py indexes prints: by the index, what is made from it.
 TABLE = {name: dict(zip(columns[0], columns[n])) for columns in [list(zip(*(line.split("\t") for line in
          Path(__file__).with_name("bitmaps.tsv").read_text().splitlines() if not line.startswith("#"))))]
@@ -463,7 +465,7 @@ WAYS = "each ", "block ", "order of ", "order but ", "order in ", "distinct but 
 
 def patterns(lines):
     """The regular expressions in a field "lines"."""
-    if lines in ("*", "order", "marks", *FORMS):
+    if lines in ("*", "order", "marks", BEGIN, *FORMS):
         return []
     if lines.startswith(WRITTEN):
         if not re.fullmatch(rf"\S+( ({'|'.join(TABLE)})|( [0-9a-f]{{12}}=[0-9a-f]{{12}})+)", lines[len(WRITTEN):]):
@@ -505,6 +507,35 @@ def racy(a, b):
     pairs = [(x, y) for x, y in zip(a, b) if x != y]
     return bool(pairs) and len(a) == len(b) and all(
         RACY.sub("0", x) == RACY.sub("0", y) and "\tstat file size 0 " in x + y for x, y in pairs)
+
+
+STAMPED = re.compile(r"(\d{6} [0-9a-f]+ \d .*\tstat |untracked dir '.*' valid )file((?:-ctime)?(?:-mtime)?)((?:-ino)?)((?:-size)? size )(\d+)(.*)")
+
+
+def stamps(line):
+    """Whether an entry of an index has the times of its file, whether it has its inode, and the size, by the rest of the line."""
+    m = STAMPED.fullmatch(line)
+    return ((m[1], m[4], m[6]), (m[2], m[3], m[5])) if m else (line, None)
+
+
+def stamped(a, b, others):
+    """Whether the lines of two indexes differ only in that, and for each entry both forms are also in the others, those of upstream alone.
+    See proofs.py ticks: a file that is written twice within a tick of the clock of Linux has the same times, and one that is made
+    after another was removed can have its inode. The size may be 0 on one side, as in racy(), which has a stricter rule for what differs only in that."""
+    if a == b or len(a) != len(b):
+        return False
+    seen = {}
+    for line in itertools.chain.from_iterable(others):
+        entry, found = stamps(line)
+        if found:
+            for what, value in enumerate(found):
+                seen.setdefault((entry, what), set()).add(value)
+    for x, y in zip(a, b):
+        (entry, found), (other, also) = stamps(x), stamps(y)
+        if entry != other or x != y and any(u != v and (not {u, v} <= seen.get((entry, what), set()) or what == 2 and "0" not in (u, v))
+                                            for what, (u, v) in enumerate(zip(found, also))):
+            return False
+    return True
 
 
 VARIABLE = re.compile(r"((?<=SHA256:)[A-Za-z0-9+/]{43}|[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d(?: [A-Z]+)? \d{4}"
@@ -620,7 +651,7 @@ def by_rules(rules, a, b, raced=None, beside=None):
     """The lines that rules explain, as an expression, and the class: the last one in EXAMINED
     of the rules that are needed, or empty if something is left. a and b are lists of lines. `raced` says of a side, 0 or 1, and an
     entry of an index whether it could be marked, `beside` the value of another path in the same state."""
-    simple = [r for r in rules if r[3] not in ("*", "order", "marks", *FORMS) and not r[3].startswith((*WAYS, WRITTEN))]
+    simple = [r for r in rules if r[3] not in ("*", "order", "marks", BEGIN, *FORMS) and not r[3].startswith((*WAYS, WRITTEN))]
     explained = "|".join(r[3] for r in simple) or "(?!)"
     left = [[line for line in lines if not re.fullmatch(explained, line)] for lines in (a, b)]
     needed = [r[4] for r in simple if any(re.fullmatch(r[3], line) for line in changes(a, b))]
@@ -633,6 +664,10 @@ def by_rules(rules, a, b, raced=None, beside=None):
             continue
         if lines.startswith(WRITTEN):
             if beside and written(lines, a, b, beside):
+                return "(?!)", rule
+            continue
+        if lines == BEGIN:
+            if 0 < min(map(len, (a, b))) and [*a][:len(b)] == [*b][:len(a)]:
                 return "(?!)", rule
             continue
         if lines in FORMS:
@@ -667,6 +702,8 @@ def by_rules(rules, a, b, raced=None, beside=None):
 
 SSH_ARMOUR = "-----BEGIN SSH SIGNATURE-----", "-----END SSH SIGNATURE-----"
 ARMOUR = "-----BEGIN PGP SIGNATURE-----", "-----END PGP SIGNATURE-----"
+FILE_ARMOUR = "-----BEGIN PGP ARMORED FILE-----", "-----END PGP ARMORED FILE-----"
+CMS_ARMOUR = "-----BEGIN SIGNED MESSAGE-----", "-----END SIGNED MESSAGE-----"
 
 
 def checksum(data):
@@ -679,9 +716,18 @@ def checksum(data):
     return value.to_bytes(3)
 
 
+def signature_packets(data):
+    """One or more signatures of OpenPGP, as signature_packet() shows them."""
+    shown = []
+    while data or not shown:
+        what, data = signature_packet(data)
+        shown.append(what)
+    return "; ".join(shown)
+
+
 def signature_packet(data):
     """A signature of OpenPGP (RFC 4880, 5.2) without what differs between two signatures of one key for the
-    same data: the time, the first bits of the hash, which covers the time, and the numbers of the signature itself."""
+    same data: the time, the first bits of the hash, which covers the time, and the numbers of the signature itself. And what is behind it."""
     def lengths(data, i):
         """Length and start of a subpacket."""
         first = data[i]
@@ -694,7 +740,7 @@ def signature_packet(data):
     else:
         size = 1 << (tag & 3)
         length, start = int.from_bytes(data[1:1 + size]), 1 + size
-    body = data[start:]
+    body, data = data[start:start + length], data[start + length:]
     if (tag & 0x3f if tag & 0x40 else tag >> 2 & 15) != 2 or tag & 0xc3 == 0x83 or len(body) != length or body[0] != 4:
         raise ValueError("not one signature of version 4")
     shown, i = [f"type {body[1]} key algorithm {body[2]} hash {body[3]}"], 4
@@ -714,7 +760,56 @@ def signature_packet(data):
         numbers += 1
     if i != len(body) or not numbers:
         raise ValueError("wrong length")
-    return "; ".join([*shown, f"{numbers} numbers"])
+    return "; ".join([*shown, f"{numbers} numbers"]), data
+
+
+def cms(data):
+    """A signature of gpgsm (RFC 5652) with everything that is in it, also the certificates, but without the time of the signature
+    and the number that is the signature itself."""
+    def node(data):
+        """(tag, contents or the nodes in it) and what is behind it."""
+        tag, length, data = data[0], data[1], data[2:]
+        if length > 0x80:
+            size = length & 0x7f
+            length, data = int.from_bytes(data[:size]), data[size:]
+        elif length == 0x80:  # to the next node of two zeros
+            inside = []
+            while data[:2] != b"\0\0":
+                child, data = node(data)
+                inside.append(child)
+            return (tag, [*inside, "without a length"]), data[2:]
+        if len(data) < length:
+            raise ValueError("wrong length")
+        body, data = data[:length], data[length:]
+        if not tag & 0x20:
+            return (tag, body), data
+        inside = []
+        while body:
+            child, body = node(body)
+            inside.append(child)
+        return (tag, inside), data
+
+    def shown(node):
+        if isinstance(node, str):
+            return node
+        tag, inside = node
+        if isinstance(inside, str):
+            return inside
+        return f"{tag:x}:{inside.hex()}" if isinstance(inside, bytes) else f"{tag:x}({' '.join(map(shown, inside))})"
+    (tag, whole), rest = node(data)
+    if rest or tag != 0x30 or whole[0] != (6, bytes.fromhex("2a864886f70d010702")):
+        raise ValueError("no signed data")
+    signers = [node for node in whole[1][1][0][1] if node[0] == 0x31][-1][1]
+    if not signers:
+        raise ValueError("no signature")
+    for _, signer in signers:
+        for place in [i for i, (tag, _) in enumerate(signer) if tag == 4]:
+            signer[place] = 4, f"<{len(signer[place][1])} bytes>"
+        for _, attribute in next((inside for tag, inside in signer if tag == 0xa0), ()):
+            if attribute[0] == (6, bytes.fromhex("2a864886f70d010905")):
+                (tag, times), = attribute[1:]
+                attribute[1] = tag, [(kind, "<time>") if kind in (0x17, 0x18) else (kind, value) for kind, value in times]
+    return shown((tag, whole))
 
 
 def ssh_signature(data):
@@ -740,10 +835,15 @@ def ssh_signature(data):
     return "; ".join(shown)
 
 
+# What GnuPG says of a signature: its time, which is also in the first word after SIG_ID
+STATUS = re.compile(r"(?<=\[GNUPG:\] )(SIG_ID )[A-Za-z0-9+/]{27} \d{4}-\d\d-\d\d \d+$|(?<=\[GNUPG:\] )(VALIDSIG [0-9A-F]{40} )\d{4}-\d\d-\d\d \d+(?= )"
+                    r"|((?:^|(?<=^# ))(?:gpg|gpgsm): Signature made )(?:[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \d{4}|\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?= )")
+
+
 def signatures(lines):
-    """Lines with each complete signature of GnuPG as what signature_packet() says, or of ssh-keygen as ssh_signature() does;
-    anything else stays as it is."""
-    out, i, lines = [], 0, [*lines]
+    """Lines with each complete signature of GnuPG as what signature_packet() or cms() says, or of ssh-keygen as ssh_signature() does, and
+    without the time of a signature where GnuPG names it; anything else stays as it is."""
+    out, i, lines = [], 0, [STATUS.sub(lambda m: (m[1] or m[2] or m[3]) + "<>", line) for line in lines]
     while i < len(lines):
         prefix, begin, rest = lines[i].partition(SSH_ARMOUR[0])
         prefix = re.sub("^gpgsig(-sha256)? $", " ", prefix)
@@ -759,10 +859,23 @@ def signatures(lines):
                     if i < len(lines):  # what ssh-keygen says of it
                         lines[i] = re.sub(r"(?<= key SHA256:)[A-Za-z0-9+/]{43}$", "<>", lines[i])
                     continue
-        prefix, begin, rest = lines[i].partition(ARMOUR[0])
+        prefix, begin, rest = lines[i].partition(CMS_ARMOUR[0])
         prefix = re.sub("^gpgsig(-sha256)? $", " ", prefix)
-        end = next((k for k in range(i + 1, len(lines)) if lines[k] == prefix + ARMOUR[1]), 0) if begin and not rest else 0
+        end = next((k for k in range(i + 1, len(lines)) if lines[k] == prefix + CMS_ARMOUR[1]), 0) if begin and not rest else 0
         block = [line[len(prefix):] for line in lines[i + 1:end] if line.startswith(prefix)]
+        if end and len(block) == end - i - 1:
+            with contextlib.suppress(ValueError, IndexError, TypeError):
+                shown = cms(base64.b64decode("".join(block), validate=True))
+                if all(len(line) == 64 for line in block[:-1]):
+                    out += [lines[i], f"{prefix}<{shown}>", lines[end]]
+                    i = end + 1
+                    continue
+        begin, last = FILE_ARMOUR if lines[i] == FILE_ARMOUR[0] else ARMOUR
+        prefix, begin, rest = lines[i].partition(begin)
+        prefix = re.sub("^gpgsig(-sha256)? $", " ", prefix)
+        end = next((k for k in range(i + 1, len(lines)) if lines[k] == prefix + last), 0) if begin and not rest else 0
+        # In a comment the empty line is only "#".
+        block = [line[len(prefix):] for line in lines[i + 1:end] if line.startswith(prefix) or prefix == "# " and line == "#"]
         try:
             if not end or len(block) != end - i - 1 or "" not in block:
                 raise ValueError("incomplete")
@@ -773,7 +886,7 @@ def signatures(lines):
             packet = base64.b64decode("".join(data), validate=True)
             if checksum(packet) != base64.b64decode(check[1:], validate=True):
                 raise ValueError("wrong checksum")
-            packet = signature_packet(packet)
+            packet = signature_packets(packet)
         except (ValueError, IndexError):
             out.append(lines[i])
             i += 1
@@ -824,6 +937,22 @@ def bodies(lines):
     return out
 
 
+RECORDS = re.compile(r"(?:(?:\S+ +)*<= Recv SSL data, \d+ bytes \(0x[0-9a-f]+\)\n(?:(?:\S+ +)*<= Recv SSL data: <>\n)*)+")
+
+
+def records(lines):
+    """Lines of a trace of curl with TLS: data that arrives without anything else in between is one piece, in however many frames and
+    records. That a request is sent libcurl says when it has looked again: how often is shown, not where."""
+    out, sent = [], [line for line in lines if line.endswith("== Info: Request completely sent off")]
+    lines = [line for line in lines if not line.endswith("== Info: Request completely sent off")]
+    for line in RECORDS.sub("", "\n".join([*lines, ""])).splitlines():
+        if out and (m := JOINED.fullmatch(line)) and (n := JOINED.fullmatch(out[-1])) and m[1] == n[1] and all(int(x[2]) == len(x[3]) for x in (m, n)):
+            out[-1] = f"{m[1]}<= Recv data, {int(n[2]) + int(m[2])} bytes: {n[3]}{m[3]}"
+        else:
+            out.append(line)
+    return out + sorted(sent)
+
+
 def listed(lines):
     """The output of git verify-pack -v without what depends on order and deltas: objects with their types. The size is that
     of the delta, if there is one."""
@@ -844,7 +973,7 @@ def by_client(lines):
 
 
 # Rules whose third field is one of these names apply if both sides are the same in that form.
-FORMS = {"signatures": signatures, "bodies": bodies, "listed": listed, "by client": by_client}
+FORMS = {"signatures": signatures, "bodies": bodies, "listed": listed, "by client": by_client, "records": records}
 RULES = read_rules(DIFFERENCES.read_text(), sys.platform)
 
 
@@ -937,6 +1066,8 @@ def differences(out, store=None):
                         and one processor, and there the test has the same result
       proven            only the marks of racy entries of an index, which depend on the clock: both programs
                         gave both results in their runs, and the same ones when the clock was forced
+                        Or only whether the times or the inode in an index are those of the file, if upstream alone had both forms
+                        of each entry in its runs, see stamped()
       seen              one of the further runs of upstream alone, see more.py, has all differences of the test that nothing else
                         explains, together and with the same contents
       not repeated      another pair does not have the difference, or it is one in marks of racy entries
@@ -1065,6 +1196,8 @@ def differences(out, store=None):
                                  if n in keys and test in map(str, runs["upstream" + n].result.get("forced", ()))]
                     rule = "" if any(at_forced) else "proven" if both and at_forced \
                         else "" if never else "not repeated"
+                elif kind == "state" and stamped(*rest, [without(lines, run.value(test, where), run.store) for run in (*upstream_runs, *further)]):
+                    rule = "proven"
                 elif same(itself, varying):
                     rule = "nondeterministic"
                 elif test not in forced and same(clock, varying_clock):
@@ -1139,7 +1272,7 @@ NORMALISED = {
                "output is only known in ori; that of the programs they start is compared.",
     "temporary-name": "In arguments: the process id in the name of the temporary packs of git repack and in the reason "
                       "for the .keep file of git index-pack, and the random part of the name bitmap-ref-tips_XXXXXX. "
-                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX, git-blob-XXXXXX, shallow_XXXXXX, tmp_objdir-incoming-XXXXXX and objects/bundles/tmp_uri_XXXXXX (also with .temp), .gitsendemail.msg.XXXXXX, .gitsendemail.header.XXXXXX, the directory XXXXXXXXXX of git send-email, and "
+                      "Everywhere: that of the names .merge_file_XXXXXX, .merge_link_XXXXXX, git-blob-XXXXXX, shallow_XXXXXX, tmp_objdir-incoming-XXXXXX and objects/bundles/tmp_uri_XXXXXX (also with .temp), .gitsendemail.msg.XXXXXX, .gitsendemail.header.XXXXXX, the directories tmp.XXXXXXXXXX of mktemp and XXXXXXXXXX of git send-email, and "
                       "the hash in the name of shared indexes, which contain stat data, also in what test-tool dump-split-index shows.",
     "program-path": "A program in the directory of git's own ones is the same with or without the path: upstream's scripts "
                     "find it with $PATH, ori has no such scripts.",
@@ -1159,6 +1292,7 @@ NORMALISED = {
                "of the same type and comment look the same. Which key signed is in the results of the tests.",
     "ssh-signature": "A file that is one whole binary signature of ssh-keygen: the numbers of the key and of the signature. Its "
                      "namespace, hash, kinds and lengths are compared.",
+    "gpg-signature": "Likewise one of GnuPG: the time, and the numbers that follow from it.",
     "cron": "The name of the temporary file that git maintenance gives to crontab ends in random characters.",
     "tar": "Tar files in the trash directory are shown as the list of their members with everything in the headers.",
     "stdin": "Of what a program reads from its standard input only the part is compared that both have read; "
@@ -1192,7 +1326,7 @@ HTTPD = re.compile(r"(?m)(?<=^127\.0\.0\.1 - )(\S+ )\[\d\d/[A-Z][a-z]{2}/\d{4}:\
                    r"|((?:POST \S+/git-receive-pack HTTP/1\.1\" 200|\"PROPFIND \S+ HTTP/1\.1\" 207) )\d+$"
                    r"|((?:PUT|MOVE) /\S+/objects/[0-9a-f]{2}/[0-9a-f]{38}_)[0-9a-f]{40}(?= )"
                    r"|^\[[A-Z][a-z]{2} [A-Z][a-z]{2} \d\d \d\d:\d\d:\d\d\.\d{6} \d{4}\](?= \[\w+:\w+\])"
-                   r"|(?<=:(?:warn|info)\] )\[pid \d+\]|(?<=:notice\] )\[pid \d+\]|(?<=:error\] )\[pid \d+\]|(?<=\[client 127\.0\.0\.1:)\d+(?=\])")
+                   r"|(?<=:(?:warn|info)\] )\[pid \d+(?::tid \d+)?\]|(?<=:notice\] )\[pid \d+(?::tid \d+)?\]|(?<=:error\] )\[pid \d+(?::tid \d+)?\]|(?<=\[client 127\.0\.0\.1:)\d+(?=\])")
 CURL = re.compile(r"(?m)(?<=<= Recv header: [Dd]ate: )[A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d(?= GMT$)"
                   r"|(<= Recv header: ETag: (?:W/)?\"[0-9a-f]+-)[0-9a-f]+(?=\"$)"
                   r"|(?<=== Info: Found bundle for host: )0x[0-9a-f]+(?= )"
@@ -1366,6 +1500,9 @@ def readable(value, is_file=False):
             return archive(value)
         except (tarfile.TarError, EOFError):
             pass
+    if value[:1] in (b"\x88", b"\x89") and is_file:
+        with contextlib.suppress(ValueError, IndexError):
+            return f"binary signature: {signature_packets(value)}\n"
     if value.startswith(b"SSHSIG") and is_file:
         try:
             return f"binary SSH signature: {ssh_signature(value)}\n"

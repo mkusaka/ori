@@ -629,7 +629,49 @@ def stale_directory(git, _):
         print(f"  {name}: {re.findall(r'untr/invalidated.*?value.:.([0-9]+)', (t.path / '.git/t').read_text())} directories lose the mark")
 
 
-PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options, early_ends, pack_times, unreachable_times, split_racy, nested_clone, index_objects, expired_copy, moved, stale_directory)}
+def ticks(git, times):
+    """What an index says of a file that was written again, on Linux: it has the same times if that was within a tick of the clock, 4 ms
+    or more, and if it was made again after it had been removed, the same inode or not. On ext4 (not in a tmpfs, see TMPDIR)
+    a file that was removed and made again after another one showed all four forms in 200 repetitions."""
+    t, shown = Trash(git), {}
+    t.sh("git init -q")
+    for name, script in ("written again", "echo b >f"), ("written again after 20 ms", "sleep 0.02; echo b >f"), ("removed and made again", "rm f; echo b >f"), \
+            ("removed and made again after another file", "rm f; echo x >g$i; echo b >f"):
+        counts = collections.Counter()
+        for i in range(times):
+            t.env["i"] = str(i)
+            t.sh(f"echo a >f; git update-index --add f; {script}")
+            data = (t.path / ".git/index").read_bytes()
+            text = snapshot.parse_index(data, [t.path], {})
+            counts[re.search(r"0 f\tstat (\S+) ", text)[1]] += 1
+        print(f"  {name}: " + ", ".join(f"{n} times {what}" for what, n in counts.most_common()))
+
+
+def head(git, times):
+    """t4202.95: how git log ends whose output goes to head -n3: it has written all of its 14 lines before head ends, or gets SIGPIPE."""
+    t = Trash(git)
+    t.sh("git init -q; for i in $(seq 14); do git commit -q --allow-empty -m $i; done")
+    found = collections.Counter()
+    for _ in range(times):
+        with subprocess.Popen(["head", "-n3"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as reader:
+            found[subprocess.run([git, "log", "--oneline", "--reverse"], cwd=t.path, env=t.env, stdout=reader.stdin).returncode] += 1
+    print("  " + ", ".join(f"{n} times status {status}" for status, n in found.most_common()))
+
+
+def encoded(git, _):
+    """t0028.10: git reset --hard encodes a file with a working-tree-encoding again, and traces that, if the index was written in the second of the
+    file; it cannot know then whether the file has changed."""
+    for name, pause in ("the index in the second of the file", 0), ("the index a second later", 1.1):
+        t = Trash(git)
+        time.sleep(1.05 - time.time() % 1)
+        t.sh("git init -q; echo '*.utf16 text working-tree-encoding=utf-16' >.gitattributes; printf hallo | iconv -t UTF-16 >test.utf16")
+        time.sleep(pause)
+        t.sh("git add .; git commit -q -m x")
+        lines = t.sh("GIT_TRACE_WORKING_TREE_ENCODING=1 git reset -q --hard HEAD 2>&1").splitlines()
+        print(f"  {name}: {len(lines)} lines" + (f", {lines[0]}" if lines else ""))
+
+
+PROOFS = {f.__name__: f for f in (big, converted, rewritten, between, reused, filtered, refreshed, copied, status_writes, orders, not_our_ref, split, filter_program, patterns, preferred, unordered, delta_threads, bitmap_order, indexes, helper_end, fetch_error, push_options, early_ends, pack_times, unreachable_times, split_racy, nested_clone, index_objects, expired_copy, moved, stale_directory, ticks, head, encoded)}
 
 
 def main():
