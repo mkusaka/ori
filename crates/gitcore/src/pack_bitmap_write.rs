@@ -20,6 +20,7 @@ use crate::path::adjust_shared_perm;
 use crate::prio_queue::PrioQueue;
 use crate::progress::{Progress, start_progress};
 use crate::pseudo_merge::{PseudoMergeGroup, load_pseudo_merges_from_config, select_pseudo_merges};
+use crate::qsort::{qsort_by, qsort_by_key};
 use crate::repository::Repository;
 use crate::revision::{RevInfo, reset_revision_walk};
 use crate::string_list::StringList;
@@ -228,7 +229,7 @@ impl BitmapWriter {
         let nr = self.nr_selected_commits();
 
         if nr > 1 {
-            self.selected[..nr].sort_by_key(|stored| stored.commit.date());
+            qsort_by_key(&mut self.selected[..nr], |stored| stored.commit.date());
             for (i, stored) in self.selected[..nr].iter().enumerate() {
                 let oid = &stored.commit.object.oid;
                 let Some(at) = self.bitmaps.get_mut(oid) else {
@@ -620,7 +621,10 @@ impl BitmapWriter {
 
     /// `bitmap_writer_select_commits()`: select the commits that will be bitmapped.
     pub fn select_commits(&mut self, to_pack: &PackingData, mut indexed_commits: Vec<CommitRef>) {
-        indexed_commits.sort_by_key(|c| std::cmp::Reverse(c.date()));
+        // date_compare() of C returns the difference as an int, which is no order
+        // for dates that are more than 2^31 seconds apart.
+        let difference = |a: &CommitRef, b: &CommitRef| b.date().wrapping_sub(a.date()) as i32;
+        qsort_by(&mut indexed_commits, |a, b| difference(a, b).cmp(&0));
 
         if indexed_commits.len() < 100 {
             for commit in indexed_commits {
