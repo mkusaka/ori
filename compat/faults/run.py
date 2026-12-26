@@ -1837,8 +1837,9 @@ count={made.dir}/count; n=$(cat $count 2>/dev/null || echo 0); echo $((n + 1)) >
                 self.record("signal", title=title, finding=bad, **how)
                 if bad or self.args.verbose or len(theirs) > 1:
                     print(f"{title}: {ours['outcome']}" + (f"; {len(theirs)} runs of upstream" if len(theirs) > 1 else ""))
-                for upstream in theirs if bad else ():
-                    print("\n".join(f"    {k}: upstream {upstream[k]}\n    {k}: ori      {ours[k]}" for k in ours if upstream[k] != ours[k]))
+                # Not "upstream": compare() still needs that one for the signals that follow.
+                for expected in theirs if bad else ():
+                    print("\n".join(f"    {k}: upstream {expected[k]}\n    {k}: ori      {ours[k]}" for k in ours if expected[k] != ours[k]))
                 sys.stdout.flush()
         print(f"{len(work)} signals, {repeated} with repeated runs of upstream, {f'{self.uncompared - before} not compared, ' if self.uncompared > before else ''}{findings} findings", flush=True)
         return findings
