@@ -206,7 +206,9 @@ fn load_index_extensions(repo: Option<i32>, map: &[u8], algo: HashAlgo, mut offs
 /// `create_from_disk()`: parses the entry at `start` and returns its size.
 ///
 /// Entries that do not lie within the file or whose name is not terminated are
-/// refused, where C has undefined behaviour.
+/// refused, where C has undefined behaviour. So are names with a NUL within:
+/// C takes some of them for longer than others, and a tree with one would be
+/// damaged.
 fn create_from_disk(
     out: &mut SendEntries,
     map: &[u8],
@@ -258,8 +260,12 @@ fn create_from_disk(
     let suffix_len = if len == CE_NAMEMASK as usize {
         rest.iter().position(|&c| c == 0).ok_or_else(corrupt)?
     } else {
-        len.checked_sub(copy_len).filter(|&n| rest.get(n) == Some(&0)).ok_or_else(corrupt)?
+        len.checked_sub(copy_len).filter(|&n| n < rest.len()).ok_or_else(corrupt)?
     };
+    if rest[..=suffix_len].iter().position(|&c| c == 0) != Some(suffix_len) {
+        let name: Vec<u8> = rest[..suffix_len].iter().copied().take_while(|&c| c != 0).collect();
+        return Err(report!("malformed name field in the index, near path '{}'", b(&name)));
+    }
 
     let ce = out.alloc_after(algo.null_oid(), copy_len, &rest[..suffix_len]);
     let field = |i: usize| be32(ondisk, 4 * i);

@@ -50,6 +50,17 @@ for at; do
 done
 cat ~/good >"$file"
 X
+# ~/twice FILE N ALGORITHM: the entry N of a bitmap file gets the commit of the first one
+cat >../home/twice <<'X'
+#!/bin/sh
+chmod +w "$1"
+n=$2 hash=$3 perl -0777 -i -pe '
+	$d = $_;
+	sub skip { $p += 12 + 8 * unpack("N", substr($d, $p + 4, 4)) }
+	$p = 12 + ($ENV{hash} eq "sha1" ? 20 : 32); skip for 1 .. 4; $first = substr($d, $p, 4);
+	for my $i (2 .. $ENV{n}) { $p += 6; skip }
+	substr($_, $p, 4) = $first;' "$1"
+X
 printf '#!/bin/sh\nexec %s "$@"\n' "$(command -v git)" >../home/up
 chmod +x ../home/*
 [ -s pack.git/objects/pack/pack-*.bitmap ] && [ -s midx.git/objects/pack/multi-pack-index ]

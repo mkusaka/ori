@@ -318,6 +318,31 @@ fn refresh() {
     assert!(probe("nothing").contains("not in index"));
 }
 
+/// A NUL within a name is refused in each version of the format. Upstream takes the name up to the NUL in some
+/// places and all of it in others.
+#[test]
+fn nul_in_name() {
+    for version in ["2", "4"] {
+        let Some(repo) = Repo::new("nul", "sha1") else { return };
+        populate(&repo);
+        repo.git(&["update-index", "--index-version", version]);
+        let files = index_files(&repo);
+        let (path, (data, _)) = files.first_key_value().unwrap();
+        let at = data.windows(4).position(|w| w == b"file").unwrap();
+        let mut data = data.clone();
+        data[at + 2] = 0;
+        std::fs::write(path, data).unwrap();
+        let out = repo.run(&ours(), &["read-cache"], &[], b"");
+        assert_eq!(out.status.code(), Some(128), "version {version}");
+        assert!(
+            text(&out.stderr).starts_with("fatal: malformed name field in the index, near path '"),
+            "{}",
+            text(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+    }
+}
+
 /// Damages index files in many places. Neither side may accept what the other
 /// one rejects, except where upstream reads beyond the end of the file.
 #[test]

@@ -501,14 +501,17 @@ impl BitmapIndex {
 
     /// Returns where the bitmap has been stored.
     fn store_bitmap(&self, root: EwahBitmap, oid: &ObjectId, xor: Option<usize>, map_pos: usize) -> Option<usize> {
-        let mut stored = self.stored.borrow_mut();
-        let at = stored.len();
-        stored.push(StoredBitmap { root: Rc::new(root), xor, map_pos });
-        // There shouldn't be duplicated commits in the index.
-        if self.bitmaps.borrow_mut().insert(*oid, at).is_some() {
+        let mut bitmaps = self.bitmaps.borrow_mut();
+        // There shouldn't be duplicated commits in the index. The first one
+        // stays.
+        if bitmaps.contains_key(oid) {
             error!("duplicate entry in bitmap index: '{}'", oid);
             return None;
         }
+        let mut stored = self.stored.borrow_mut();
+        let at = stored.len();
+        stored.push(StoredBitmap { root: Rc::new(root), xor, map_pos });
+        bitmaps.insert(*oid, at);
         Some(at)
     }
 
