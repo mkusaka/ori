@@ -66,7 +66,7 @@ dir_iterator.rs next_directory_entry	dir-iterator.c next_directory_entry	only th
 entry.rs streaming_write_entry	entry.c streaming_write_entry	only that it failed	0	same	checkout, damaged_errors: Worktrees and files
 fsck.rs fsck_commit	fsck.c fsck_commit	the number of C	7	same	fsck, damaged
 fsck.rs fsck_tag	fsck.c fsck_tag	the number of C	5	same	fsck, damaged
-fsck.rs object_name_line	fsck.c (another name or part of its caller)	the number of C	0	known difference (known-differences.md)	fsck, damaged
+fsck.rs object_name_line	fsck.c (another name or part of its caller)	the number of C	0	known difference	fsck, damaged
 gpg_interface.rs write_signature	gpg-interface.c (another name or part of its caller)	the number of C	0	same	tag
 grep.rs patmatch	grep.c patmatch	the number of C	0	same	grep
 grep/pcre2.rs new	grep.c (another name or part of its caller)	the message	1	same	grep
@@ -241,7 +241,7 @@ reftable/basics.rs try_zeroed	reftable/basics.c (another name or part of its cal
 reftable/block.rs add	reftable/block.c block_writer_add	the REFTABLE_*_ERROR	2	same	damaged, damaged_errors: Reftables
 reftable/block.rs finish	reftable/block.c block_writer_finish	the REFTABLE_*_ERROR	3	same	damaged, damaged_errors: Reftables
 reftable/block.rs first_key	reftable/block.c reftable_block_first_key	the REFTABLE_*_ERROR	1	same	damaged, damaged_errors: Reftables
-reftable/block.rs init	reftable/block.c block_writer_init, reftable_block_init, block_iter_init	the REFTABLE_*_ERROR	1	same, apart from a block that is too small for its header, where C writes beyond the end (known-differences.md)	damaged, damaged_errors: Reftables
+reftable/block.rs init	reftable/block.c block_writer_init, reftable_block_init, block_iter_init	the REFTABLE_*_ERROR	1	same, apart from a block that is too small for its header, where C writes beyond the end	damaged, damaged_errors: Reftables
 reftable/block.rs init_1	reftable/block.c (another name or part of its caller)	the REFTABLE_*_ERROR	11	same	damaged, damaged_errors: Reftables
 reftable/block.rs next	reftable/block.c block_iter_next	the REFTABLE_*_ERROR	3	same	damaged, damaged_errors: Reftables
 reftable/block.rs read_block	reftable/block.c read_block	the REFTABLE_*_ERROR	0	same	damaged, damaged_errors: Reftables
@@ -371,8 +371,8 @@ regex.rs new	(another name or part of its caller)	the message	0	same	grep
 regex.rs try_exec_buf	(another name or part of its caller)	the number of C	0	same	grep
 remote/ref_list.rs match_explicit	remote.c match_explicit	the number of C	2	same	not by a file: the other side
 remote/ref_list.rs match_explicit_lhs	remote.c match_explicit_lhs	the number of C	0	same	not by a file: the other side
-repack_midx.rs add_objects	repack-midx.c (another name or part of its caller)	the number of C	1	known difference (known-differences.md)	damaged: The multi-pack-index
-repack_midx.rs include_packs	repack-midx.c midx_compaction_step_include_packs	the number of C	1	known difference (known-differences.md)	damaged: The multi-pack-index
+repack_midx.rs add_objects	repack-midx.c (another name or part of its caller)	the number of C	1	known difference	damaged: The multi-pack-index
+repack_midx.rs include_packs	repack-midx.c midx_compaction_step_include_packs	the number of C	1	known difference	damaged: The multi-pack-index
 repack_midx.rs repack_make_midx_compaction_plan	repack-midx.c repack_make_midx_compaction_plan	the number of C	5	same	damaged: The multi-pack-index
 rerere.rs handle_cache	rerere.c handle_cache	the kind (Unparsable)	0	same	rerere
 rerere.rs handle_conflict	rerere.c handle_conflict	the kind (Unparsable)	1	same	rerere

@@ -12,7 +12,7 @@ The kinds:
 read-packs.tsv and read-common.tsv say what came out for each place: the C file, function,
 kind, text and a counter for equal texts in a function, which are the key; then the status
 and a note. The status is "unread", "same", "fixed" (it was different), "differs" (with the
-reason, see also docs/known-differences.md) or "n/a" (not on this platform, unreachable).
+reason) or "n/a" (not on this platform, unreachable).
 --update adds the places that are missing as "unread" and fails for those that are
 no longer there; without options, the script counts.
 """

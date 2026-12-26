@@ -459,8 +459,8 @@ fn print(kind: Kind, before: usize, text: &str, times: usize, native: bool) -> V
     log
 }
 
-/// The number and the size of the writes of `fprintf()` may differ from those of C, see
-/// docs/known-differences.md, and are only shown. What has arrived after each step must be equal, and the errors.
+/// The number and the size of the writes of `fprintf()` may differ from those of C,
+/// and are only shown. What has arrived after each step must be equal, and the errors.
 #[test]
 fn printing() {
     // SAFETY: the process ignores these signals from now on.

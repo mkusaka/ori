@@ -1,8 +1,7 @@
 # Points that are not verified
 
 What the comparison with upstream has not shown, either way. A point leaves this list only with evidence that is
-named in the commit. Known differences are in [known-differences.md](known-differences.md), the limits of the
-harnesses in [harness-audit.md](harness-audit.md).
+named in the commit. The limits of the harnesses are in [harness-audit.md](harness-audit.md).
 
 | Point | What is known | What is missing |
 |---|---|---|

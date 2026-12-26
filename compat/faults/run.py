@@ -383,14 +383,14 @@ LOCKED = accepting(r"Unable to create '[^']*\.lock': File exists|unable to lock|
 # Failures without a lock, seen in runs of upstream alone: git gc removes a directory of loose objects when another
 # process is about to write to it (macOS may say EINVAL then), and two processes compact the tables of references.
 RACES = accepting(r"unable to (?:write file \S*/objects/\w\w/(?:OID)+|create temporary file): (?:No such file or directory" + ("|Invalid argument" if MACOS else "") + r")|unable to compact stack: data concurrently modified|^pack-refs: 251: $")
-# The end of `git log --remerge-diff` when an object of the merge cannot be written (docs/known-differences.md):
+# The end of `git log --remerge-diff` when an object of the merge cannot be written:
 # upstream reads through a null pointer, ori stops at the same place. Only on the systems where that was seen.
 REMERGE = {"darwin", "linux"}
 REMERGE_PLACE = accepting(r"/tmp_objdir-remerge-diff-X/\w\w(?:/tmp_obj_X)?$")
 REMERGE_BUG = accepting(r"^BUG: crates/gitcore/src/log_tree\.rs:\d+: no tree after the merge\n?", re.M)
 REMERGE_END = accepting(r"(?:^|\n)error: (?:unable to create temporary file: [^\n]+|insufficient permission for adding an object to repository "
                         r"database \.git/objects/tmp_objdir-remerge-diff-X)\nBUG: [^\n]+\n?$")
-# The message of `git gc` when repack or prune fails (docs/known-differences.md): upstream names the command from
+# The message of `git gc` when repack or prune fails: upstream names the command from
 # arguments that it has cleared. Only this line.
 GC_NAME = accepting(r"^error: failed to run (?:repack|prune)$", re.M)
 # Of upstream; programs of ori.
@@ -1674,7 +1674,7 @@ count={made.dir}/count; n=$(cat $count 2>/dev/null || echo 0); echo $((n + 1)) >
 
     def stale(self):
         """How often updates of a reference get lost, one process packing the references and two adding to one, on the
-        file system of the temporary directory. That is a race of upstream (docs/known-differences.md), so that this
+        file system of the temporary directory. That is a race of upstream, so that this
         is no comparison: it counts them. A lost one is a finding if its cause was another one."""
         mixes = {"upstream": (self.upstream, self.upstream), "ori": (self.ori, self.ori), "mixed": (self.upstream, self.ori)}
         return sum(self.guarded("stale", f"stale packed-refs {mix}", lambda: self.stale_updates(mix, impls)) for mix, impls in mixes.items())

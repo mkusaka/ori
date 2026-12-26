@@ -60,8 +60,7 @@ git upload-pack nothing
 git verify-tag nothing
 git replace nothing HEAD; git replace -d nothing
 GIT_TRACE2_EVENT="$HOME/trace" git show nothing; grep '"event":"error"' "$HOME/trace" | sed 's/.*"msg"/"msg"/'; rm "$HOME/trace"
-# Upstream translates more here. These wait until ordinary output is translated,
-# see docs/known-differences.md:
+# Upstream translates more here. These wait until ordinary output is translated:
 #git init --bare -q ../new; git init --ref-format=nothing ../other
 #git switch -c "a..b"
 #git branch --set-upstream-to=nothing

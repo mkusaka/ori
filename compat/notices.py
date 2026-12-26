@@ -54,6 +54,26 @@ ori is a port of Git {TAG[1:]} (https://git-scm.com). It is distributed under th
 GNU General Public License, version 2; see LICENSE. The authors of Git keep the
 copyright of what was ported; Git's history names them all.
 
+Git puts this note before the licence:
+
+   Note that the only valid version of the GPL as far as this project
+   is concerned is _this_ particular version of the license (ie v2, not
+   v2.2 or v3.x or whatever), unless explicitly otherwise stated.
+
+   HOWEVER, in order to allow a migration to GPLv3 if that seems like
+   a good idea, I also ask that people involved with the project make
+   their preferences known. In particular, if you trust me to make that
+   decision, you might note so in your copyright message, ie something
+   like
+
+          This file is licensed under the GPL v2, or a later version
+          at the discretion of Linus.
+
+    might avoid issues. But we can also just decide to synchronize and
+    contact all copyright holders on record if/when the occasion arises.
+
+                          Linus Torvalds
+
 Some files came to Git with notices of their own. They follow here, each with the
 files of Git and, where one corresponds, the module of ori. The LGPL-2.1, which
 some of them name, is in LICENSES/LGPL-2.1, and the licence of the reftable

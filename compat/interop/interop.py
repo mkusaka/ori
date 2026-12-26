@@ -355,7 +355,7 @@ def views(site, reflogs, first):
     """What both implementations are asked about a site: (name, arguments).
     `reflogs` gets the names of the reflogs, when upstream was asked for them."""
     yield "refs", ["for-each-ref", "--include-root-refs", "--format=" + REF]
-    # Not together with the root refs: see %(symref) in docs/known-differences.md.
+    # Not together with the root refs, whose %(symref) differs.
     yield "symrefs", ["for-each-ref", "--format=%(refname) %(symref)"]
     yield "HEAD", ["symbolic-ref", "HEAD"]
     yield "reflogs", ["reflog", "list"]
