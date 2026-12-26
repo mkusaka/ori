@@ -1,0 +1,3 @@
+# The first of two bitmaps for the same commit counts.
+~/twice pack.git/objects/pack/*.bitmap 2 $(git -C pack.git rev-parse --show-object-format); for a in main main~1 '--objects --all' 'main~3..main'; do git -C pack.git rev-list --use-bitmap-index --count $a; done; git -C pack.git rev-list --test-bitmap main 2>/dev/null
+~/twice pack.git/objects/pack/*.bitmap 5 $(git -C pack.git rev-parse --show-object-format); for a in main main~1 '--objects --all' 'main~3..main'; do git -C pack.git rev-list --use-bitmap-index --count $a; done; git -C pack.git rev-list --test-bitmap main 2>/dev/null

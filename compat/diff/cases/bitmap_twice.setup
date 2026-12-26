@@ -1,0 +1,24 @@
+# A repository with a bitmap, and a program that damages it
+git init -q -b main .
+git config maintenance.auto false
+git config pack.threads 1
+seq 1 300 >numbers && mkdir dir
+for i in 1 2 3 4 5 6; do
+	seq $i 50 >dir/$i && sed "${i}0s/\$/ $i/" numbers >n && mv n numbers
+	git add -A && git commit -q -m "commit $i"
+done
+git tag -a -m annotated v1 HEAD~2
+copy () { git clone -q --bare --no-local --template= . $1.git && git -C $1.git config pack.threads 1 && git -C $1.git config repack.updateServerInfo false; }
+copy pack && git -C pack.git repack -q -adfb
+# ~/twice FILE N ALGORITHM: the entry N of a bitmap file gets the commit of the first one
+cat >../home/twice <<'X'
+#!/bin/sh
+chmod +w "$1"
+n=$2 hash=$3 perl -0777 -i -pe '
+	$d = $_;
+	sub skip { $p += 12 + 8 * unpack("N", substr($d, $p + 4, 4)) }
+	$p = 12 + ($ENV{hash} eq "sha1" ? 20 : 32); skip for 1 .. 4; $first = substr($d, $p, 4);
+	for my $i (2 .. $ENV{n}) { $p += 6; skip }
+	substr($_, $p, 4) = $first;' "$1"
+X
+chmod +x ../home/twice
