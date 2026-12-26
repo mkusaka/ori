@@ -1274,7 +1274,7 @@ def rules(_):
             check(f"refuses a rule without a system: {bad!r}", True)
     other = {"darwin": "linux", "linux": "darwin"}[sys.platform]
     only = [r for r in every if r not in compare.read_rules(compare.DIFFERENCES.read_text(), other)]
-    check("has the rules of this system and no others", compare.examined() == compare.read_rules(compare.DIFFERENCES.read_text(), sys.platform)
+    check("has the rules of this system and no others", compare.examined() == compare.read_rules(compare.DIFFERENCES.read_text() + compare.LOCAL, sys.platform)
           and bool(only) and all(r in compare.examined() for r in only) and any(r not in compare.examined() for r in every))
     H, G, I = "1" * 40, "2" * 40, "f2377b316d0d92e3c29a2d6dba598ca02fb80e9c"
     entry = lambda oid, path, stat, size: f"100644 {oid} 0 {path}\tstat {stat} size {size} valid 0 extended 0 flags 0000 length {len(path)}"
@@ -1292,7 +1292,6 @@ def rules(_):
     sub = [("2edac7811406b9e43f9a35ae5ec4737a14123c98", ".gitmodules", 48), ("cb86f59c3a97156b1a8c87577a2f4c0c1afbd887", "frotz/nitfol", 6)]
     index = [[entry(oid, path, stat, size) for oid, path, size in sub] for stat in ("file", "file-ctime-mtime-ino")]
     a = "78981922613b2afb6025042ff6bd878ac1994e85"
-    connectivity = " > git --shallow-file /t d/.git/shallow.lock rev-list --objects --stdin --not --all --alternate-refs --quiet --connectivity-check=full"
     tag = lambda *signature, payload="message": ["object " + H, "type commit", "", payload, *signature]
     one, two = pgp(1), pgp(2)
     signed = lambda signature, payload="message", first="gpgsig ": ["tree " + H, *(prefix + line for prefix, line in zip([first, *" " * len(signature)], signature)), "", payload]

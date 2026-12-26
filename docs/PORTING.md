@@ -213,6 +213,8 @@ failure does not count as passing because of such an error.
 * `compat/wire/run.py --build` runs ori and upstream at the two ends of all transports, also with
   conversations that are cut or damaged, and upstream's scripts with such pairs. It records the
   commit and the hashes of the binaries, and goes on after an interruption.
+* `ORI_WORK/withheld` can have more rules and cases for the harnesses that are not in
+  the repository (`compat/local.py`). Records are kept without the paths of the machine.
 * `compat/harness/report.py` ends with 1 if there is anything to look at.
 * `compat/exhaustion.py FILE -- COMMAND` records whether the machine had processes left while the
   command ran, and fails if not: two sides that cannot fork are equal. A final run of a comparison or of

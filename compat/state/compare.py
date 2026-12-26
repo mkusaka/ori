@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(1, str(ROOT / "compat"))
-import events, parts, processes, programs, snapshot
+import events, local, parts, processes, programs, snapshot
 from patterns import accepting
 
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
@@ -452,6 +452,7 @@ def compare_runs(a, b, runs=(), only=()):
 
 # Read once: a run that takes hours must not get rules that its code does not know.
 DIFFERENCES = Path(__file__).with_name("differences.tsv")
+LOCAL = local.added("compat/state/differences.tsv")
 SYSTEMS = {"darwin": ("darwin",), "linux": ("linux",), "both": ("darwin", "linux")}
 
 
@@ -998,7 +999,7 @@ def by_client(lines):
 
 # Rules whose third field is one of these names apply if both sides are the same in that form.
 FORMS = {"signatures": signatures, "bodies": bodies, "listed": listed, "by client": by_client, "records": records, "apart": apart, "pieces": pieces}
-RULES = read_rules(DIFFERENCES.read_text(), sys.platform)
+RULES = read_rules(DIFFERENCES.read_text() + LOCAL, sys.platform)
 
 
 OBJECT = re.compile(r"(?:.*/)?objects/[0-9a-f]{2}/(?:[0-9a-f]{38}|[0-9a-f]{62})?$")
@@ -1673,6 +1674,8 @@ def summary(bases, lane, jobs=1, texts=None):
     # The same recordings have other classes with other rules.
     evaluation = ("compare.py", "processes.py", "snapshot.py", "packs.py", "differences.tsv", "bitmaps.tsv")
     print(f"# evaluated with {' '.join(f'{name} {hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()[:16]}' for name in evaluation)}")
+    if LOCAL:
+        print(f"# and with {len(LOCAL.splitlines())} rules that are not in the repository, {hashlib.sha256(LOCAL.encode()).hexdigest()[:16]}")
     print(f"# parts: {' '.join(b.name for b in bases)}")
     done = {p.parent.name for b in bases for p in b.glob(f"{lane}/*/done")}
     missing = [name[:-3] for name in parts.in_scope(WORK / "upstream/t") if name[:-3] not in done]

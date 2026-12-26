@@ -19,8 +19,9 @@ import subprocess, sys, tempfile, threading, zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "diff"))
+sys.path[:0] = [str(HERE.parent / "diff"), str(HERE.parent)]
 sys.dont_write_bytecode = True
+import local
 import run as diff
 
 LIMIT = 100
@@ -275,7 +276,7 @@ def crashed(status):
 class Runner:
     def __init__(self, args, scratch):
         self.args, self.scratch, self.thread = args, scratch, threading.local()
-        self.known = [l.split("\t") for l in (HERE / "known.tsv").read_text().splitlines() if l and l[0] != "#"]
+        self.known = [l.split("\t") for l in ((HERE / "known.tsv").read_text() + local.added("compat/fuzz/known.tsv")).splitlines() if l and l[0] != "#"]
         self.prepared = {}
         for algo in "sha1", "sha256":
             root = scratch / algo / "w"

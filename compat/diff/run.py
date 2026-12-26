@@ -12,7 +12,7 @@ error and all files below the directory must be equal, with their modes, links a
 attributes; of their times, whether the command kept them, set them to now or to another
 value, and whether those in an index are the ones of the files. If a line writes to standard
 output and to standard error, both run again with one pipe for the two. Lines that start with `known:` have a
-difference listed in docs/known-differences.md. cases/<name>.known holds, for each of
+difference that is meant. cases/<name>.known holds, for each of
 them, what differs, how upstream ended and exactly what ori did; anything else is
 unexpected. --record-known writes these files: review the change as you would code. They are
 made on macOS; cases/<name>.linux.known has the entries that are others on Linux.
@@ -907,7 +907,7 @@ def main():
     done, results = {}, None
     if args.results:
         args.results.mkdir(parents=True, exist_ok=True)
-        meta = {"ori": identity(ori_bin / "git"), "upstream": identity(args.upstream / "git"), "system": list(os.uname())}
+        meta = {"ori": identity(ori_bin / "git"), "upstream": identity(args.upstream / "git"), "system": [v for n, v in enumerate(os.uname()) if n != 1]}
         file = args.results / "meta.json"
         if file.exists() and json.loads(file.read_text()) != meta:
             sys.exit(f"{file} is about other programs")

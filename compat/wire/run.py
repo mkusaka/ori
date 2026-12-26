@@ -238,7 +238,7 @@ class Run:
         self.reference = WORK / "wire" / f"upstream-{self.binaries['upstream'][:12]}"
         self.out.mkdir(parents=True, exist_ok=True)
         meta = {"ori commit": self.commit, "ori": str(ori), "sha256": self.binaries, "tests": git("rev-parse", "HEAD"),
-                "tests changed": bool(git("status", "--porcelain", "--", "compat")), "system": " ".join(os.uname())}
+                "tests changed": bool(git("status", "--porcelain", "--", "compat")), "system": " ".join(v for n, v in enumerate(os.uname()) if n != 1)}
         self.suffix = f"-{args.name}" if args.name else ""
         for file in self.out.glob("meta*.json"):
             if json.loads(file.read_text())["sha256"] != self.binaries:
@@ -367,6 +367,8 @@ class Run:
         if wanted("cases"):
             for layout in chosen("client", "server"):
                 self.cases("cases", layout, HERE / "cases", ["transports", "faults", "http_faults"])
+                if (more := WORK / "withheld/compat/wire/cases").is_dir():
+                    self.cases("cases-local", layout, more, sorted(p.name for p in more.iterdir() if "." not in p.name))
             for layout in chosen("both"):
                 self.cases("cases", layout, HERE / "cases", ["transports"])
         if wanted("areas"):

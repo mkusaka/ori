@@ -25,6 +25,9 @@ s skipped for a missing prerequisite, - no such test in this lane.
 import argparse, fnmatch, hashlib, json, re, sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import local
+
 HERE = Path(__file__).resolve().parent
 RUNS = HERE.parents[1] / ".work" / "runs"
 LANES = list(json.loads((HERE.parent / "harness" / "lanes.json").read_text()))
@@ -47,10 +50,12 @@ def load(label, lane):
 
 
 def title(test):
-    # The title of a skipped test is in the reason.
+    # The title of a skipped test is in the reason. Some titles have the directory of the run: not that of this machine.
     if test["status"] == "skip":
-        return re.sub(r" \(missing .*\)$", "", test.get("reason", "")).strip()
-    return test["title"].strip()
+        name = re.sub(r" \(missing .*\)$", "", test.get("reason", ""))
+    else:
+        name = test["title"]
+    return local.clean(name.strip().encode()).decode()
 
 
 def calls_test_tool(script):
