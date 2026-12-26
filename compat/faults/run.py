@@ -459,22 +459,28 @@ def differing(name, one, other):
 
 def lost_updates(updates, kept, versions):
     """How many of the updates [(begin, end, old, new)] did not stay, and those for which a stale packed-refs is not
-    shown to be the cause: another update began with the same old value. While that one ran, a version of the file with
-    another value replaced the one with the old value, or one like it, with the same inode, size and second.
-    versions: [(begin, end, identity, value)] in their order. What was added to a lost one is lost with it."""
-    lost, unexplained, explained = 0, [], set()
-    for update in sorted(updates):
-        if update[3] in kept:
-            continue
-        lost += 1
-        others = [u for u in updates if u[2] == update[2] and u is not update]
-        if update[2] in explained or any(value == other[2] and identity == later[2] and later[3] != value and later[0] <= other[1] and later[1] >= other[0]
+    shown to be the cause: while another update ran, a version of the file with the lost value, or with one added to it,
+    replaced the one with the old value of that update, or one like it, with the same inode, size and second. The other
+    one need not have the old value of the lost one: it may have got its own from what the lost one had replaced.
+    versions: [(begin, end, identity, value)] in their order."""
+    added, unexplained, places, like = collections.defaultdict(list), [], collections.defaultdict(list), collections.defaultdict(list)
+    for update in updates:
+        added[update[2]].append(update[3])
+    for i, (_, _, identity, value) in enumerate(versions):
+        places[value].append(i)
+        like[identity].append(i)
+    lost = [update for update in sorted(updates) if update[3] not in kept]
+    for update in lost:
+        values, more = {update[3]}, [update[3]]
+        while more:
+            new = [value for value in added[more.pop()] if value not in values]
+            values.update(new)
+            more += new
+        if not any(j > i and versions[j][3] in values and versions[j][0] <= other[1] and versions[j][1] >= other[0]
                    and versions[i + 1][1] >= other[0]
-                   for other in others for i, (_, _, identity, value) in enumerate(versions[:-1]) for later in versions[i + 1:]):
-            explained.add(update[3])
-        else:
+                   for other in updates if other is not update for i in places[other[2]] for j in like[versions[i][2]]):
             unexplained.append(update)
-    return lost, unexplained
+    return len(lost), unexplained
 
 
 # Seconds: for the command under a fault, for each other one (what follows, the writers), for the preparation; until a child
@@ -1708,6 +1714,7 @@ count={made.dir}/count; n=$(cat $count 2>/dev/null || echo 0); echo $((n + 1)) >
         lost, unexplained = lost_updates(updates, kept, versions)
         reused = len(versions) - len({v[2] for v in versions})
         wrong = [f"{len(unexplained)} updates lost for another reason"] if unexplained else []
+        raw = {"unexplained": unexplained, "updates": updates, "kept": sorted(kept), "versions": versions} if unexplained else None
         wrong += [f"{count} x {error}" for error, count in failed.items() if not LOCKED.search(error)]
         wrong += [] if reused else ["no two versions of packed-refs with the same inode, size and second: the case was not met"]
         kind = subprocess.run(["stat", "-f", "-c", "%T", repo], capture_output=True, text=True).stdout.strip()
@@ -1716,18 +1723,22 @@ count={made.dir}/count; n=$(cat $count 2>/dev/null || echo 0); echo $((n + 1)) >
         for w in wrong:
             print("    WRONG " + w)
         sys.stdout.flush()
-        self.record("stale", title=f"stale packed-refs {mix}", filesystem=kind, updates=len(updates), lost=lost, explained=lost - len(unexplained), versions=len(versions), reused=reused, finding=wrong)
+        self.record("stale", title=f"stale packed-refs {mix}", filesystem=kind, updates=len(updates), lost=lost, explained=lost - len(unexplained), versions=len(versions), reused=reused, finding=wrong, raw=raw)
         shutil.rmtree(repo.parent, ignore_errors=True)
         shutil.rmtree(base)
         return len(wrong)
 
     def stale_controls(self):
-        """b replaces a, which was packed and then replaced: explained only by a version like that with a."""
+        """b replaces a, which was packed and then replaced: explained only by a version like that with a, which has b or
+        what was added to it. The last two: w replaces x, which its writer did not see, and v, added to x, replaces w."""
         same, other = (7, 100, 5, 5), (8, 100, 5, 5)
         updates = [(1, 2, "0", "a"), (3, 4, "a", "b"), (6, 9, "a", "c")]
         results = [lost_updates(updates, {"0", "a", "c"}, [(2.1, 2.5, same, "a"), (begin, begin + .5, which, "b")])
                    for begin, which in ((7, same), (7, other), (4.5, same), (9.5, same))]
-        good = [(lost, len(unexplained)) for lost, unexplained in results] == [(1, 0), (1, 1), (1, 1), (1, 1)]
+        results += [lost_updates([*updates, (4.2, 4.4, "b", "d")], {"0", "a", "c"}, [(2.1, 2.5, same, "a"), (7, 7.5, same, value)]) for value in "de"]
+        twice = [(1, 2, "p", "x"), (0.5, 5, "p", "w"), (3, 9, "x", "v")]
+        results += [lost_updates(twice, {"p", "x", "v"}, [(0.1, 0.4, same, "p"), (2.1, 2.5, same, "x"), (7, 7.5, which, "w")]) for which in (same, other)]
+        good = [(lost, len(unexplained)) for lost, unexplained in results] == [(1, 0), (1, 1), (1, 1), (1, 1), (2, 0), (2, 2), (1, 0), (1, 1)]
         print(f"control stale: {'as expected' if good else results}")
         return not good
 
