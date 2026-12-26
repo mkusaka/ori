@@ -1,0 +1,37 @@
+# The official tests that have no match in a lane on Linux, and what report.py says of them: the same in all lanes. check_lane.py
+# accepts exactly these. t1517 has tests for each command that is installed; the commands of these are scripts or helpers
+# that ori has as programs of another kind or does not have, so that the script does not make the tests.
+not-run	t1517-outside-repo.sh	126	'git filter-branch -h' outside a repository
+not-run	t1517-outside-repo.sh	174	'git instaweb -h' outside a repository
+not-run	t1517-outside-repo.sh	175	'git instaweb --help-all' outside a repository
+not-run	t1517-outside-repo.sh	204	'git merge-octopus -h' outside a repository
+not-run	t1517-outside-repo.sh	208	'git merge-one-file -h' outside a repository
+not-run	t1517-outside-repo.sh	220	'git merge-resolve -h' outside a repository
+not-run	t1517-outside-repo.sh	228	'git mergetool -h' outside a repository
+not-run	t1517-outside-repo.sh	266	'git quiltimport -h' outside a repository
+not-run	t1517-outside-repo.sh	267	'git quiltimport --help-all' outside a repository
+not-run	t1517-outside-repo.sh	304	'git request-pull -h' outside a repository
+not-run	t1517-outside-repo.sh	305	'git request-pull --help-all' outside a repository
+not-run	t1517-outside-repo.sh	354	'git submodule -h' outside a repository
+not-run	t1517-outside-repo.sh	396	'git web--browse -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git difftool--helper --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git difftool--helper -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git filter-branch --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git merge-octopus --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git merge-one-file --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git merge-resolve --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git mergetool --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git send-email --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git send-email -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git submodule --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git web--browse --help-all' outside a repository

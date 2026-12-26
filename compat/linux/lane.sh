@@ -9,6 +9,8 @@
 #   lane.sh nextest [<argument>...]   the tests of the crates, after build
 #   lane.sh diff [<argument>...]      compat/diff/run.py
 #   lane.sh test <lane> [<glob>...]   the official tests with ori
+#   lane.sh full <step> [<k>/<n>]     a step of the whole comparison, or a share of it (full.sh)
+#   lane.sh send                      only the tree of the commit HEAD
 #   lane.sh copy <directory>          copy the records of all runs out
 #
 # The order matters: the manifest is the denominator for ori, so it must exist
@@ -38,9 +40,11 @@ rev=$(git -C "$root" rev-parse --verify "${ORI_REV:-HEAD}^{commit}")
 die () { echo >&2 "$*"; exit 1; }
 
 # in_container <network> <script> [<argument>...]
+# The servers of the tests listen on ports up to 49999: no connection may get one of them by chance.
 in_container () {
 	network=$1 script=$2; shift 2
-	docker run --rm -i --init --platform linux/arm64 --network "$network" --cpus "$jobs" \
+	docker run --rm -i --init --platform linux/arm64 --network "$network" --cpus "$jobs" ${options:-} \
+		--sysctl "net.ipv4.ip_local_port_range=51000 60999" \
 		-v ori-linux-tree:/ori -v ori-linux-cargo:/cargo \
 		-e JOBS="$jobs" -e ORI_COMMIT="$rev" \
 		"$image" sh -euc "$script" sh "$@"
@@ -146,6 +150,14 @@ test)
 	in_container none '
 		lane=$1; shift
 		python3 compat/harness/run.py --impl ori --lane "$lane" --jobs "$JOBS" "$@"' "$@"
+	;;
+full)
+	# compat/faults watches system calls by a filter of its own, and has its trees in /dev/shm.
+	options='--security-opt seccomp=unconfined --shm-size 4g'
+	in_container none 'sh compat/linux/full.sh "$@"' "$@"
+	;;
+send)
+	send_tree
 	;;
 copy)
 	in_container none 'tar -cf - -C .work runs' | tar -xf - -C "$1"

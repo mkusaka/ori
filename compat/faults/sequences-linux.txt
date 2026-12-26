@@ -1,0 +1,9 @@
+# usual sequence and further ones, found in both programs on Linux with 1111a6a, the build 19fe155
+# sha1 and sha256, files and reftable: 5 rounds each (merge-autostash sha256: 4 or 5)
+merge-autostash=3
+rebase-i=3
+# sha1 with files: 4 rounds; sha256 was not measured on Linux (macOS: 3)
+rebase-autostash/files=3
+# number of macOS (sha1 and sha256, 3 searches each), not measured on Linux
+rebase-autostash/reftable=3
+# pull-rebase: not measured on Linux, no number (macOS, files with sha1: only the usual one)

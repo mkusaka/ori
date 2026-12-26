@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Divides the comparisons for runs on several machines.
+
+usage: share.py diff|state K/N
+
+Prints the names of the K-th of N shares, one per line: case files of compat/diff, by the number of their lines and
+variants, or scripts of compat/state (linux.txt), by the time that they take (times.tsv). Each name is in one share, whatever N is.
+"""
+import sys
+from pathlib import Path
+
+COMPAT = Path(__file__).resolve().parents[1]
+
+
+def diff():
+    cases = COMPAT / "diff/cases"
+    for file in sorted(p for p in cases.iterdir() if p.is_file() and "." not in p.name):
+        variants = cases / f"{file.name}.env"
+        lines = sum(bool(l) and l[0] != "#" for l in file.read_text().splitlines())
+        yield file.name, lines * (len(variants.read_text().splitlines()) if variants.exists() else 1)
+
+
+def state():
+    rows = [l.split("\t") for l in (COMPAT / "state/times.tsv").read_text().splitlines() if l and l[0] != "#"]
+    times = {script: float(seconds) for script, seconds in rows}
+    for script in (COMPAT / "state/linux.txt").read_text().splitlines():
+        if script and script[0] != "#":
+            yield script, times.get(script, 60)
+
+
+def shares(items, n):
+    """The longest first, each to the share that has the least so far."""
+    found = [[0, i, []] for i in range(n)]
+    for name, weight in sorted(items, key=lambda item: (-item[1], item[0])):
+        least = min(found)
+        least[0] += weight
+        least[2].append(name)
+    return [names for _, _, names in sorted(found, key=lambda share: share[1])]
+
+
+if __name__ == "__main__":
+    what, share = sys.argv[1:]
+    k, n = map(int, share.split("/"))
+    if not 1 <= k <= n:
+        sys.exit(f"{share}: not a share")
+    print(*shares({"diff": diff, "state": state}[what](), n)[k - 1], sep="\n")

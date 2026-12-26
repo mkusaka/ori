@@ -1,0 +1,62 @@
+#!/bin/sh
+# One step of the whole comparison on Linux, in the container: "lane.sh full STEP [K/N]" starts it.
+#
+#   controls-state, controls-diff, controls-faults   whether the harnesses find what they must find
+#   diff K/N       compat/diff: output, status, files
+#   processes K/N  the same with the programs that git starts
+#   faults K/N     compat/faults: signals and failing system calls at each step
+#   listing K/N    the same while directories are listed
+#   state K/N      compat/state: repositories, processes and output after each official test, lane sha1-files
+#
+# K/N is the K-th of N shares; all of them together are the whole. The results are in .work/full/STEP-K, and those of the
+# recorder of compat/state in .work/state. The exit status is that of the harness: anything but 0 has to be looked at. What
+# is not run is said, and never counted as equal.
+set -eu
+step=$1 share=${2:-1/1} work=/ori/.work
+up=$work/upstream ori=$work/ori-install out=$work/full/$step-${share%/*}
+export ORI_WORK=$work PYTHONDONTWRITEBYTECODE=1
+mkdir -p "$out"
+$ori/bin/git version --build-options | tee "$out/version.txt"
+counted () { python3 compat/exhaustion.py "$out/processes" -- "$@"; }
+# How many sequences of steps each scenario has at least on Linux: a run that finds fewer is "not compared".
+sequences=$(sed -n 's/^\([a-z0-9/-]*=[0-9]*\)$/--sequences \1/p' compat/faults/sequences-linux.txt | tr '\n' ' ')
+rc=0
+case $step in
+controls-state) python3 compat/state/self_test.py || rc=$? ;;
+controls-diff) TMPDIR=/var/tmp python3 compat/audit/controls/run.py --upstream $up --jobs 1 || rc=$? ;;
+controls-faults)
+	python3 compat/faults/run.py --upstream $up --ori $ori --controls --jobs 1 || rc=$?
+	python3 compat/faults/run.py --upstream $up --ori $ori --listing --controls --jobs 1 || rc=$?
+	;;
+diff | processes)
+	option=; test "$step" = diff || option=--processes
+	counted python3 compat/diff/run.py --upstream $up --ori $ori --jobs "$JOBS" --again 3 -v --results "$out/results" $option \
+		$(python3 compat/linux/share.py diff "$share") || rc=$?
+	;;
+faults) counted python3 compat/faults/run.py --upstream $up --all $ori --results "$out/results" --jobs "$JOBS" --share "$share" $sequences || rc=$? ;;
+listing) counted python3 compat/faults/run.py --upstream $up --listing --all $ori --results "$out/results" --jobs "$JOBS" --share "$share" || rc=$? ;;
+state)
+	python3 compat/linux/share.py state "$share" >"$out/scripts.txt"
+	record () { counted python3 compat/state/run.py --upstream $work/upstream-install --ori $ori --lane sha1-files --label full --jobs "$JOBS" --timeout 7200 --again "$@"; }
+	record $(grep -v '^t1517-' "$out/scripts.txt") || rc=$?
+	# Both sides without the programs that only upstream has.
+	if grep -q '^t1517-' "$out/scripts.txt"; then record --part t1517 || rc=$?; fi
+	while read -r script; do
+		for part in full full.t1517; do
+			at=$work/state/$part/sha1-files/${script%.sh}
+			test ! -e "$at/cut" || { echo "CUT SHORT $script"; rc=5; }
+			test ! -e "$at/done" || continue 2
+		done
+		echo "NOT RUN $script"; rc=5
+	done <"$out/scripts.txt"
+	python3 compat/state/compare.py --label full -v >"$out/compare.txt" 2>&1 || rc=$?
+	python3 compat/state/compare.py --label full --summary >"$out/summary.txt" 2>&1 || rc=$?
+	# Findings are not in the status of compare.py: they follow the last title of the summary.
+	awk '/^# script\ttest\tclass\t/ { found = 1; next } found' "$out/summary.txt" >"$out/findings.txt"
+	cat "$out/findings.txt"
+	test ! -s "$out/findings.txt" || rc=1
+	;;
+*) echo "no such step: $step" >&2; exit 129 ;;
+esac
+echo "$step $share: status $rc" | tee "$out/status.txt"
+exit $rc

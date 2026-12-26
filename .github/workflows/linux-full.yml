@@ -1,0 +1,162 @@
+# The whole comparison with upstream on Linux, started by hand and divided among machines.
+#
+# A red job is a step whose harness did not end with 0: differences, or something that was not run. It has to be looked
+# at with the records in its artifact. The order of the system calls (recorded by the tracing of the kernel) and
+# compat/wire are not part of this, nor are the cases that are kept outside of the repository.
+name: Linux, whole comparison
+on:
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: Steps to run
+        type: choice
+        default: all
+        options: [all, controls, official, diff, processes, faults, listing, state]
+permissions:
+  contents: read
+env:
+  JOBS: 4
+jobs:
+  environment:
+    name: Image and upstream Git
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: /tmp/environment/environment.tar.gz
+          key: environment-${{ hashFiles('compat/upstream/BASE', 'compat/linux/Dockerfile', 'compat/linux/lane.sh', 'compat/linux/ci.sh') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: sh compat/linux/ci.sh environment /tmp/environment
+  build:
+    name: Build and tests of the crates
+    needs: environment
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - &environment
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/environment/environment.tar.gz
+          key: environment-${{ hashFiles('compat/upstream/BASE', 'compat/linux/Dockerfile', 'compat/linux/lane.sh', 'compat/linux/ci.sh') }}
+          fail-on-cache-miss: true
+      - run: sh compat/linux/ci.sh environment /tmp/environment
+      - run: compat/linux/lane.sh build
+      - run: sh compat/linux/ci.sh keep-build /tmp/build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: build, path: /tmp/build/build.tar.gz, retention-days: 7, compression-level: 0}
+      - run: compat/linux/lane.sh nextest
+  official:
+    name: Official tests, ${{ matrix.lane }}
+    needs: build
+    if: inputs.steps == 'all' || inputs.steps == 'official'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [sha1-files, sha256-files, sha1-reftable, sha256-reftable]
+    steps:
+      - *checkout
+      - *environment
+      - run: sh compat/linux/ci.sh environment /tmp/environment
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: build, path: /tmp/build}
+      - run: sh compat/linux/ci.sh use-build /tmp/build
+      - run: sh compat/linux/ci.sh lane ${{ matrix.lane }}
+      - if: always()
+        run: sh compat/linux/ci.sh results /tmp/results
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: 'official-${{ matrix.lane }}', path: /tmp/results/results.tar.gz, retention-days: 90, compression-level: 0}
+  controls:
+    name: Controls, ${{ matrix.step }}
+    needs: build
+    if: inputs.steps == 'all' || inputs.steps == 'controls'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        step: [controls-state, controls-diff, controls-faults]
+        share: [1]
+    env: {STEP: '${{ matrix.step }}', SHARE: 1/1}
+    steps: &full
+      - *checkout
+      - *environment
+      - run: sh compat/linux/ci.sh environment /tmp/environment
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: build, path: /tmp/build}
+      - run: sh compat/linux/ci.sh use-build /tmp/build
+      - run: compat/linux/lane.sh full "$STEP" "$SHARE"
+      - if: always()
+        run: sh compat/linux/ci.sh results /tmp/results
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: 'full-${{ env.STEP }}-${{ matrix.share }}', path: /tmp/results/results.tar.gz, retention-days: 90, compression-level: 0}
+  diff:
+    name: compat/diff, ${{ matrix.share }} of 4
+    needs: build
+    if: inputs.steps == 'all' || inputs.steps == 'diff'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4]
+    env: {STEP: diff, SHARE: '${{ matrix.share }}/4'}
+    steps: *full
+  processes:
+    name: compat/diff --processes, ${{ matrix.share }} of 4
+    needs: build
+    if: inputs.steps == 'all' || inputs.steps == 'processes'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4]
+    env: {STEP: processes, SHARE: '${{ matrix.share }}/4'}
+    steps: *full
+  faults:
+    name: compat/faults, ${{ matrix.share }} of 16
+    needs: build
+    if: inputs.steps == 'all' || inputs.steps == 'faults'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    env: {STEP: faults, SHARE: '${{ matrix.share }}/16'}
+    steps: *full
+  listing:
+    name: compat/faults --listing, ${{ matrix.share }} of 4
+    needs: build
+    if: inputs.steps == 'all' || inputs.steps == 'listing'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4]
+    env: {STEP: listing, SHARE: '${{ matrix.share }}/4'}
+    steps: *full
+  state:
+    name: compat/state, ${{ matrix.share }} of 12
+    needs: build
+    if: inputs.steps == 'all' || inputs.steps == 'state'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    env: {STEP: state, SHARE: '${{ matrix.share }}/12'}
+    steps: *full
