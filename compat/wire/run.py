@@ -216,6 +216,18 @@ def load(path):
         return None
 
 
+def short_directory():
+    """A new directory with a short name: with a process ID of five digits in it, the socket of gpg-agent in the test
+    with the longest name did not fit, and upstream and ori both skipped the tests of signatures."""
+    for n in range(1000):
+        try:
+            os.mkdir(f"/tmp/w{n}")
+            return f"/tmp/w{n}"
+        except FileExistsError:
+            pass
+    sys.exit("no free directory /tmp/w0 to /tmp/w999")
+
+
 class Run:
     def __init__(self, args):
         self.args, self.problems, self.lines = args, 0, []
@@ -371,8 +383,9 @@ class Run:
             if wanted("gpg") and chosen("both"):
                 tests = [p.name for p in sorted((self.up / "t").glob("t[0-9]*.sh")) if re.search("GPG|lib-gpg", p.read_text(errors="replace"))]
                 # The socket of gpg-agent needs a short path.
-                self.suite("gpg", ["both"], lane, "bin", tests, a.ports - 10000, tmp=f"/tmp/w{os.getpid()}")
-                shutil.rmtree(f"/tmp/w{os.getpid()}", ignore_errors=True)
+                tmp = short_directory()
+                self.suite("gpg", ["both"], lane, "bin", tests, a.ports - 10000, tmp=tmp)
+                shutil.rmtree(tmp, ignore_errors=True)
         for name in "client", "server", "both":
             counts, loops = {}, 0
             files = self.out.glob(f"layouts*/{name}.used") if a.report else [self.out / f"layouts{self.suffix}" / f"{name}.used"]
