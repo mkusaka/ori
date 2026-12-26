@@ -94,6 +94,9 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: build, path: /tmp/build}
       - run: sh compat/linux/ci.sh use-build /tmp/build
+      # compat/faults reads the arguments of system calls from the memory of the programs that it watches. Debian allows
+      # that, as in the virtual machine of lima.yaml; this machine only for debuggers.
+      - run: sudo sysctl -w kernel.yama.ptrace_scope=0
       - run: compat/linux/lane.sh full "$STEP" "$SHARE"
       - if: always()
         run: sh compat/linux/ci.sh results /tmp/results
