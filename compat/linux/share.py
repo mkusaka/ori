@@ -4,12 +4,15 @@
 usage: share.py diff|state K/N
 
 Prints the names of the K-th of N shares, one per line: case files of compat/diff, by the number of their lines and
-variants, or scripts of compat/state (linux.txt), by the time that they take (times.tsv). Each name is in one share, whatever N is.
+variants, or scripts of compat/state (linux.txt), by the time that they take (times.tsv), but for those in ELSEWHERE.
+Each name is in one share, whatever N is.
 """
 import sys
 from pathlib import Path
 
 COMPAT = Path(__file__).resolve().parents[1]
+# These need rules that are not in the repository (compat/local.py), and run where those are.
+ELSEWHERE = {"t5538-push-shallow.sh"}
 
 
 def diff():
@@ -24,7 +27,7 @@ def state():
     rows = [l.split("\t") for l in (COMPAT / "state/times.tsv").read_text().splitlines() if l and l[0] != "#"]
     times = {script: float(seconds) for script, seconds in rows}
     for script in (COMPAT / "state/linux.txt").read_text().splitlines():
-        if script and script[0] != "#":
+        if script and script[0] != "#" and script not in ELSEWHERE:
             yield script, times.get(script, 60)
 
 

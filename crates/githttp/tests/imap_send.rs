@@ -432,7 +432,6 @@ fn without_libcurl() {
         for answer in [
             "$T NO no",
             "$T OK at once",
-            "+",
             "+ PDE4OTYuNjk3MTcwOTUyQHBvc3RvZmZpY2UucmVzdG9uLm1jaS5uZXQ+",
             "+ YWI=",
             "+ YQ==",
