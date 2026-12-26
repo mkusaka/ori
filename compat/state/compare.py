@@ -1049,7 +1049,8 @@ class Both(snapshot.Store):
         self.other = other
 
     def get(self, name):
-        return super().get(name) if (self.directory / name[:2] / name[2:]).exists() else self.other.get(name)
+        here = name in self.temporary or (self.directory / name[:2] / name[2:]).exists()
+        return super().get(name) if here else self.other.get(name)
 
 
 def upstream_more(out):
