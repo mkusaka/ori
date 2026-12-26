@@ -14,7 +14,7 @@
 set -eu
 step=$1 share=${2:-1/1} work=/ori/.work
 up=$work/upstream ori=$work/ori-install out=$work/full/$step-${share%/*}
-export ORI_WORK=$work PYTHONDONTWRITEBYTECODE=1
+export ORI_WORK=$work PYTHONDONTWRITEBYTECODE=1 TMPDIR=/var/tmp
 mkdir -p "$out"
 $ori/bin/git version --build-options | tee "$out/version.txt"
 counted () { python3 compat/exhaustion.py "$out/processes" -- "$@"; }
@@ -23,7 +23,7 @@ sequences=$(sed -n 's/^\([a-z0-9/-]*=[0-9]*\)$/--sequences \1/p' compat/faults/s
 rc=0
 case $step in
 controls-state) python3 compat/state/self_test.py || rc=$? ;;
-controls-diff) TMPDIR=/var/tmp python3 compat/audit/controls/run.py --upstream $up --jobs 1 || rc=$? ;;
+controls-diff) python3 compat/audit/controls/run.py --upstream $up --jobs 1 || rc=$? ;;
 controls-faults)
 	python3 compat/faults/run.py --upstream $up --ori $ori --controls --jobs 1 || rc=$?
 	python3 compat/faults/run.py --upstream $up --ori $ori --listing --controls --jobs 1 || rc=$?
