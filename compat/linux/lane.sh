@@ -40,11 +40,11 @@ rev=$(git -C "$root" rev-parse --verify "${ORI_REV:-HEAD}^{commit}")
 die () { echo >&2 "$*"; exit 1; }
 
 # in_container <network> <script> [<argument>...]
-# The servers of the tests listen on ports up to 49999: no connection may get one of them by chance.
+# The servers of the tests listen on ports up to 59999 (compat/state adds 50000): no connection may get one of them by chance.
 in_container () {
 	network=$1 script=$2; shift 2
 	docker run --rm -i --init --platform linux/arm64 --network "$network" --cpus "$jobs" ${options:-} \
-		--sysctl "net.ipv4.ip_local_port_range=51000 60999" \
+		--sysctl "net.ipv4.ip_local_port_range=60000 65000" \
 		-v ori-linux-tree:/ori -v ori-linux-cargo:/cargo \
 		-e JOBS="$jobs" -e ORI_COMMIT="$rev" \
 		"$image" sh -euc "$script" sh "$@"
