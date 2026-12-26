@@ -836,8 +836,8 @@ def ssh_signature(data):
     return "; ".join(shown)
 
 
-# What GnuPG says of a signature: its time, which is also in the first word after SIG_ID
-STATUS = re.compile(r"(?<=\[GNUPG:\] )(SIG_ID )[A-Za-z0-9+/]{27} \d{4}-\d\d-\d\d \d+$|(?<=\[GNUPG:\] )(VALIDSIG [0-9A-F]{40} )\d{4}-\d\d-\d\d \d+(?= )"
+# What GnuPG says of a signature: its time, which is also in the first word after SIG_ID; gpgsm writes it as 20261226T204259
+STATUS = re.compile(r"(?<=\[GNUPG:\] )(SIG_ID )[A-Za-z0-9+/]{27} \d{4}-\d\d-\d\d \d+$|(?<=\[GNUPG:\] )(VALIDSIG [0-9A-F]{40} )\d{4}-\d\d-\d\d (?:\d+|\d{8}T\d{6})(?= )"
                     r"|((?:^|(?<=^# ))(?:gpg|gpgsm): Signature made )(?:[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \d{4}|\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?= )")
 
 
