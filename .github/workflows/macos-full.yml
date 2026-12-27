@@ -11,7 +11,12 @@ on:
         description: Step to run
         type: choice
         default: all
-        options: [all, diff, processes, fuzz, faults, listing, state]
+        options: [all, official, diff, processes, fuzz, faults, listing, state]
+      machine:
+        description: The machine; macos-26-intel has another processor
+        type: choice
+        default: macos-26
+        options: [macos-26, macos-26-intel, macos-15-intel]
       share:
         description: Only this share of the step, to try it
         default: ''
@@ -35,7 +40,7 @@ jobs:
         run: echo "matrix=$(python3 compat/macos/plan.py "$STEP" ${SHARE:+"$SHARE"})" >>"$GITHUB_OUTPUT"
   build:
     name: Upstream Git and ori
-    runs-on: macos-26
+    runs-on: ${{ inputs.machine }}
     timeout-minutes: 90
     steps:
       - &checkout
@@ -46,7 +51,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/environment/upstream.tar.gz
-          key: macos-26-${{ hashFiles('compat/upstream/BASE', 'compat/upstream/build.sh') }}
+          key: ${{ inputs.machine }}-${{ hashFiles('compat/upstream/BASE', 'compat/upstream/build.sh') }}
       - run: sh compat/macos/ci.sh environment /tmp/environment
       - run: sh compat/macos/ci.sh build /tmp/build
       # From here and not from the cache, so that all machines have the same programs.
@@ -56,7 +61,7 @@ jobs:
   step:
     name: ${{ matrix.step }}, ${{ matrix.share }} of ${{ matrix.of }}
     needs: [plan, build]
-    runs-on: macos-26
+    runs-on: ${{ inputs.machine }}
     timeout-minutes: 350
     strategy:
       fail-fast: false

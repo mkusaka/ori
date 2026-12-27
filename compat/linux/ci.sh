@@ -5,7 +5,8 @@
 #   ci.sh keep-build DIR      the installation of ori into DIR/build.tar.gz
 #   ci.sh use-build DIR       the same back, for another machine
 #   ci.sh lane LANE           the official tests of one lane, compared with the manifest
-#   ci.sh results DIR         the records of all runs into DIR/results.tar.gz
+#   ci.sh results DIR         the records of all runs into DIR/results.tar.gz, those of the fuzzer encrypted into DIR/results.cms
+#                             instead, for the reason in ../macos/ci.sh
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/../upstream/BASE"
@@ -50,6 +51,11 @@ lane)
 	;;
 results)
 	mkdir -p "$what"
+	in_volume 'cat .work/full/*/count.tsv 2>/dev/null || :' >"$what/count.tsv"
+	if in_volume 'ls -d .work/full/fuzz-* >/dev/null 2>&1'; then
+		in_volume 'tar -czf - -C .work full' | openssl cms -encrypt -binary -stream -aes256 -outform DER -out "$what/results.cms" "$here/../results.crt"
+		exit
+	fi
 	in_volume 'cd .work; ls -d runs full state wire 2>/dev/null | tar -czf - --exclude=tmp --exclude="*/layouts*/*/*" -T -' >"$what/results.tar.gz"
 	;;
 *)

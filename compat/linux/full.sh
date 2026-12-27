@@ -4,6 +4,8 @@
 #   controls-state, controls-diff, controls-faults   whether the harnesses find what they must find
 #   diff K/N       compat/diff: output, status, files
 #   processes K/N  the same with the programs that git starts
+#   german K/N     compat/diff in the locale de_DE.UTF-8
+#   fuzz K/N       compat/fuzz with the seeds 1 to 200; what it finds only goes into the records, which ci.sh encrypts
 #   faults K/N     compat/faults: signals and failing system calls at each step
 #   again          compat/faults: the sequences of steps at an index of again-linux.jsonl, which a whole run seldom meets
 #   listing K/N    the same while directories are listed
@@ -30,10 +32,18 @@ controls-faults)
 	python3 compat/faults/run.py --upstream $up --ori $ori --controls --jobs 1 || rc=$?
 	python3 compat/faults/run.py --upstream $up --ori $ori --listing --controls --jobs 1 || rc=$?
 	;;
-diff | processes)
-	option=; test "$step" = diff || option=--processes
+diff | processes | german)
+	case $step in diff) option= ;; processes) option=--processes ;; german) option='--locale de_DE.UTF-8' ;; esac
 	counted python3 compat/diff/run.py --upstream $up --ori $ori --jobs "$JOBS" --again 3 -v --results "$out/results" $option \
 		$(python3 compat/linux/share.py diff "$share") || rc=$?
+	python3 compat/macos/count.py "$step" "$share" "$out" 1-200 || rc=5
+	;;
+fuzz)
+	counted python3 compat/fuzz/fuzz.py --upstream $up --ori $ori --jobs "$JOBS" --seeds 1-200 --share "$share" --results "$out/results.tsv" >"$out/log.txt" 2>&1 || rc=$?
+	echo "$rc" >"$out/fuzz-status.txt"
+	# 1 is that something was found, or that a rule is missing here.
+	test "$rc" != 1 || rc=0
+	python3 compat/macos/count.py fuzz "$share" "$out" 1-200 || rc=5
 	;;
 faults) counted python3 compat/faults/run.py --upstream $up --all $ori --results "$out/results" --jobs "$JOBS" --share "$share" $sequences || rc=$? ;;
 again) counted python3 compat/faults/run.py --upstream $up --ori $ori --only compat/faults/again-linux.jsonl --results "$out/results" --jobs "$JOBS" || rc=$? ;;

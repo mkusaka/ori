@@ -11,7 +11,7 @@ on:
         description: Steps to run
         type: choice
         default: all
-        options: [all, controls, official, diff, processes, faults, again, listing, state, wire]
+        options: [all, controls, official, diff, processes, german, fuzz, faults, again, listing, state, wire]
 permissions:
   contents: read
 env:
@@ -102,7 +102,7 @@ jobs:
         run: sh compat/linux/ci.sh results /tmp/results
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: {name: 'full-${{ env.STEP }}-${{ matrix.share }}', path: /tmp/results/results.tar.gz, retention-days: 90, compression-level: 0}
+        with: {name: 'full-${{ env.STEP }}-${{ matrix.share }}', path: /tmp/results, retention-days: 90, compression-level: 0}
   diff:
     name: compat/diff, ${{ matrix.share }} of 4
     needs: build
@@ -126,6 +126,30 @@ jobs:
       matrix:
         share: [1, 2, 3, 4]
     env: {STEP: processes, SHARE: '${{ matrix.share }}/4'}
+    steps: *full
+  german:
+    name: compat/diff in German, ${{ matrix.share }} of 4
+    needs: build
+    if: inputs.steps == 'all' || inputs.steps == 'german'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4]
+    env: {STEP: german, SHARE: '${{ matrix.share }}/4'}
+    steps: *full
+  fuzz:
+    name: compat/fuzz, ${{ matrix.share }} of 10
+    needs: build
+    if: inputs.steps == 'all' || inputs.steps == 'fuzz'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    env: {STEP: fuzz, SHARE: '${{ matrix.share }}/10'}
     steps: *full
   faults:
     name: compat/faults, ${{ matrix.share }} of 16

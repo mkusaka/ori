@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Divides the comparisons for runs on several machines.
 
-usage: share.py diff|state|state-macos|wire K/N
+usage: share.py diff|state|state-macos|official|wire K/N
 
 Prints the names of the K-th of N shares, one per line: case files of compat/diff, by the number of their lines and
 variants, scripts of compat/state (linux.txt), by the time that they take (times.tsv), but for those in ELSEWHERE, or
-lines of compat/wire/units.tsv. The scripts for macOS are all in scope that upstream in ORI_WORK has.
+lines of compat/wire/units.tsv. The scripts for macOS, and those of the official
+tests, are all in scope that upstream in ORI_WORK has.
 Each name is in one share, whatever N is.
 """
 import os, sys
@@ -42,6 +43,11 @@ def state_macos():
             yield script, known.get(script, 60)
 
 
+def official():
+    yield from ((script, seconds) for script, seconds in state_macos())
+    yield from ((script, 60) for script in ELSEWHERE)
+
+
 def wire():
     for line in (COMPAT / "wire/units.tsv").read_text().splitlines():
         if line and line[0] != "#":
@@ -63,4 +69,4 @@ if __name__ == "__main__":
     k, n = map(int, share.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"{share}: not a share")
-    print(*shares({"diff": diff, "state": state, "state-macos": state_macos, "wire": wire}[what](), n)[k - 1], sep="\n")
+    print(*shares({"diff": diff, "state": state, "state-macos": state_macos, "official": official, "wire": wire}[what](), n)[k - 1], sep="\n")

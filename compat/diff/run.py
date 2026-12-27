@@ -756,6 +756,7 @@ def main():
     ap.add_argument("-v", action="store_true", help="show the values that differ")
     ap.add_argument("--processes", action="store_true", help="also compare the commands that git starts")
     ap.add_argument("--only-statuses", action="store_true", help="compare only those, for lines with several commands")
+    ap.add_argument("--locale", help="LC_ALL of the cases that do not set it, for instance de_DE.UTF-8")
     ap.add_argument("cases", nargs="*")
     args = ap.parse_args()
     # The cases run elsewhere: with relative directories PATH would select the system's Git.
@@ -769,6 +770,8 @@ def main():
             sys.exit(f"{path}/git is not a build of 2.98.0: {version!r}")
     # Both read upstream's translations; they only matter with another locale than C.
     ENV["GIT_TEXTDOMAINDIR"] = str(args.upstream / "po/build/locale")
+    if args.locale:
+        ENV["LC_ALL"] = args.locale
     watching = {tuple(x.split("\t", 1)) for x in events.watching("case")}
     names = args.cases or sorted(p.name for p in args.dir.iterdir() if not p.suffix)
     jobs = []
@@ -965,7 +968,7 @@ def main():
                     write(name, variant, line, "unexpected", times, repeated, measured, traced)
                     print(title, *(traced if args.v else traced[:1]), sep="\n", flush=True)
                     continue
-                if report and (args.record_known or record == expected):
+                if report and (args.record_known or args.locale or record == expected):
                     known += 1
                     write(name, variant, line, "known", times, repeated, measured)
                     continue

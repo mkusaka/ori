@@ -9,6 +9,7 @@
 #   ci.sh full STEP K/N       the K-th of N shares of a step of the whole comparison:
 #       diff                  compat/diff: output, status, files
 #       processes             the same with the programs that git starts
+#       official              the official tests in all lanes, with upstream and with ori on this machine
 #       fuzz                  compat/fuzz with the seeds of $SEEDS
 #       faults                compat/faults: signals and failing calls at each step
 #       listing               the same while directories are listed
@@ -87,6 +88,7 @@ full)
 		names=$(python3 compat/linux/share.py diff "$share")
 		counted python3 compat/diff/run.py --upstream "$up" --ori "$ori" --jobs "$jobs" --again 3 -v --results "$out/results" $option $names || rc=$?
 		;;
+	official) counted python3 compat/macos/official.py --share "$share" --jobs "$jobs" --out "$out" || rc=$? ;;
 	fuzz)
 		counted python3 compat/fuzz/fuzz.py --upstream "$up" --ori "$ori" --jobs "$jobs" --seeds "${SEEDS:-1-200}" --share "$share" --results "$out/results.tsv" >"$out/log.txt" 2>&1 || rc=$?
 		echo "$rc" >"$out/fuzz-status.txt"
@@ -119,9 +121,9 @@ results)
 	cd "$work"
 	cp full/*/count.tsv "$what/" 2>/dev/null || :
 	if ls -d full/fuzz-* >/dev/null 2>&1; then
-		tar -czf - full/fuzz-* | "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -stream -aes256 -outform DER -out "$what/results.cms" "$here/results.crt"
+		tar -czf - full/fuzz-* | "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -stream -aes256 -outform DER -out "$what/results.cms" "$here/../results.crt"
 	else
-		ls -d full state 2>/dev/null | tar -czf "$what/results.tar.gz" --exclude state/run -T -
+		ls -d full state runs 2>/dev/null | tar -czf "$what/results.tar.gz" --exclude state/run --exclude 'runs/*/tmp' -T -
 	fi
 	;;
 *)

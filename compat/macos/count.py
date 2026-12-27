@@ -5,7 +5,8 @@ usage: count.py STEP K/N DIR SEEDS                    after a share, with its re
        count.py --total all|STEP DIR                    after all shares, with their count.tsv somewhere below DIR
 
 count.tsv has: step, K/N, cases of the share, cases of the whole, results. The numbers of cases come from the lists, not from the results. A case is
-a line of compat/diff with one variant, a case of the fuzzer, a part of compat/faults, or a script of compat/state.
+a line of compat/diff with one variant, a case of the fuzzer, a part of compat/faults, a script of compat/state, or a script of the official
+tests in one lane.
 """
 import json, os, sys
 from pathlib import Path
@@ -18,7 +19,13 @@ import plan, share
 
 def count(step, part, out, seeds):
     k, n = map(int, part.split("/"))
-    if step == "fuzz":
+    if step == "official":
+        rows = [line.split("\t") for line in (out / "lanes.tsv").read_text().splitlines()]
+        whole, mine = list(share.official()), json.loads((out / "scripts.json").read_text())
+        cases, total = 4 * len(mine), 4 * len(whole)
+        found = [r for r in rows if r[2] == "recorded"]
+        right = sorted(mine) == sorted(share.shares(whole, n)[k - 1]) and len(found) == cases
+    elif step == "fuzz":
         import fuzz
         first, last = map(int, seeds.split("-"))
         whole = fuzz.all_cases(list(fuzz.TARGETS), first, last)
@@ -51,7 +58,7 @@ def total(step, top):
     """Whether each step has all its shares (plan.py), and their cases and results add up to the whole."""
     rows, wrong = [f.read_text().split() for f in top.rglob("count.tsv")], False
     for name, n in plan.SHARES.items():
-        if step not in ("all", name):
+        if name not in ([s for s in plan.SHARES if s != "official"] if step == "all" else [step]):
             continue
         mine = [r for r in rows if r[0] == name]
         shares, wholes = sorted(r[1] for r in mine), {int(r[3]) for r in mine}
