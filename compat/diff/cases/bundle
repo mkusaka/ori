@@ -41,7 +41,7 @@ git bundle create -q x --objects main
 git bundle create -q x --boundary main~2..main
 git bundle create -q x --first-parent main
 git bundle create -q --all-progress --no-all-progress --all-progress-implied x main
-git bundle create --progress x main 2>&1 | tr '\r' '\n' | grep -v '[0-9]% ([0-9]*/[0-9]*)$' | sed 's/, [0-9.]* [KM]iB.*done/, done/'
+git bundle create --progress x main 2>&1 | tr '\r' '\n' | grep -v '[0-9]% ([0-9]*/[0-9]*)$' | sed 's/, [0-9.]* [KM]iB[^,]*,/,/'
 mkdir d; cd d; git bundle create -q x main; git bundle verify x
 git bundle create -q none/x main
 touch x.lock; git bundle create -q x main

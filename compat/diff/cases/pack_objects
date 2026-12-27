@@ -21,7 +21,7 @@ git pack-objects -q a <all
 git pack-objects --progress a <all
 git pack-objects --all-progress a <all
 git pack-objects --all-progress-implied a <all
-git pack-objects --all-progress-implied --progress --stdout <all 2>&1 >out | tr '\r' '\n' | grep -v '^[A-Z][a-z ]*: *[0-9]*% ([0-9]*/[0-9]*)$' | sed 's/, [0-9.]* [KM]iB.*done/, done/'
+git pack-objects --all-progress-implied --progress --stdout <all 2>&1 >out | tr '\r' '\n' | grep -v '^[A-Z][a-z ]*: *[0-9]*% ([0-9]*/[0-9]*)$' | sed 's/, [0-9.]* [KM]iB[^,]*,/,/'
 git pack-objects --stdout <all
 git pack-objects --stdout <names
 git pack-objects -q --stdout <oids
