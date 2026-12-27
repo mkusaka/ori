@@ -28,7 +28,7 @@ jobs:
         id: cache
         with:
           path: /tmp/environment/environment.tar.gz
-          key: environment-${{ hashFiles('compat/upstream/BASE', 'compat/linux/Dockerfile', 'compat/linux/lane.sh', 'compat/linux/ci.sh') }}
+          key: environment-1-${{ hashFiles('compat/upstream/BASE', 'compat/linux/Dockerfile', 'compat/linux/upstream.sh') }}
       - if: steps.cache.outputs.cache-hit != 'true'
         run: sh compat/linux/ci.sh environment /tmp/environment
   build:
@@ -44,7 +44,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/environment/environment.tar.gz
-          key: environment-${{ hashFiles('compat/upstream/BASE', 'compat/linux/Dockerfile', 'compat/linux/lane.sh', 'compat/linux/ci.sh') }}
+          key: environment-1-${{ hashFiles('compat/upstream/BASE', 'compat/linux/Dockerfile', 'compat/linux/upstream.sh') }}
           fail-on-cache-miss: true
       - run: sh compat/linux/ci.sh environment /tmp/environment
       - run: compat/linux/lane.sh build

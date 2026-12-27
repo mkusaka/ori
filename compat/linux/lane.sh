@@ -6,7 +6,7 @@
 #   lane.sh reference                 run its tests: all lanes, and once traced
 #   lane.sh manifest                  write compat/manifest/linux.tsv from that
 #   lane.sh build                     build and install the commit HEAD of ori
-#   lane.sh nextest [<argument>...]   the tests of the crates, after build
+#   lane.sh nextest [<argument>...]   the tests of the crates, after build or send
 #   lane.sh diff [<argument>...]      compat/diff/run.py
 #   lane.sh test <lane> [<glob>...]   the official tests with ori
 #   lane.sh full <step> [<k>/<n>]     a step of the whole comparison, or a share of it (full.sh)
@@ -81,23 +81,7 @@ stop)
 	stop
 	;;
 upstream)
-	got=$(git -C "$src" rev-parse "$tag^{commit}")
-	test "$got" = "$commit" || die "base mismatch: $got != $commit"
-	in_container none 'test ! -e .work/upstream && mkdir -p .work/upstream' || die "upstream was already built"
-	git -C "$src" archive "$commit" | in_container none 'tar -xf - -C .work/upstream'
-	in_container none '
-		cd .work/upstream
-		: >".exported-$1"
-		cat >config.mak <<-EOF
-		prefix = /ori/.work/upstream-install
-		CFLAGS = -O2 -g -Wall
-		USE_LIBPCRE2 = YesPlease
-		GIT_BUILT_FROM_COMMIT = $1
-		DEFAULT_TEST_TARGET = prove
-		EOF
-		make -j"$JOBS" all
-		make -C t -j"$JOBS" unit-tests
-		./git version --build-options | tee build-options.txt' "$commit"
+	. "$here/upstream.sh"
 	;;
 reference)
 	check_load
@@ -130,6 +114,7 @@ build)
 		.work/ori-install/bin/git version'
 	;;
 nextest)
+	in_container bridge 'cargo fetch --locked'
 	in_container bridge '
 		test ! -x /cargo/bin/cargo-nextest || exit 0
 		mkdir -p /cargo/bin && cd /cargo/bin
