@@ -93,8 +93,10 @@ def build():
 
 
 def script(path, text):
+    """In bash also where sh is another one: dash does not pass on variables whose names are not valid in a shell, which
+    a case of compat/diff has."""
     path.unlink(missing_ok=True)
-    path.write_text("#!/bin/sh\n" + text)
+    path.write_text("#!/bin/bash\n" + text)
     path.chmod(0o755)
 
 

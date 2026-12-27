@@ -886,7 +886,9 @@ def main():
             report.append(f"  macOS gave no events to the daemon of {' and '.join(silent)}")
             record = None
         if report and record is None and args.again:
-            varies = sum(bool(differences(up, observe(upstream_bin, "together" in up))) for _ in range(args.again))
+            # What upstream starts can vary by itself like everything else.
+            itself = [observe(upstream_bin, "together" in up) for _ in range(args.again)]
+            varies = sum(bool(differences(up, x)) or x["processes"] != up["processes"] for x in itself)
             report.append(f"  upstream differs from itself in {varies} of {args.again} runs")
         if up["left"] and ori["left"]:
             report.append(f"  with both a process still runs after {BACKGROUND} s")
