@@ -41,3 +41,31 @@ What is unexpected or found has a cause in each case:
   of messages, and one race in which `pack-objects` of the server ends normally or by SIGPIPE with either program.
 - `--listing`: all are `git gc`, "failed to run repack" (or "prune") where upstream prints "(null)"; no status and no file differs.
 - `compat/faults` on Linux: upstream did not end within 180 s after one KILL in `git submodule add` (sha256, reftable), so this one says nothing.
+
+## darwin-d3b8a8f3c841, linux-d3b8a8f3c841
+
+The commit is adb16984 in the published history. Cases whose reason is not published yet are left out of these records (47 of
+compat/diff, 4 of compat/wire with 8 of its areas, one script of compat/state); the numbers here are without them. They were run and have no
+other result than the known one.
+
+| Comparison | macOS 27.0 | Linux |
+|---|---|---|
+| Official suite, tests of the manifest that match | 125,481 of 125,533, 52 not run (t1517) | 127,961 of 128,013, 52 not run (t1517) |
+| `compat/diff`, 24,454 cases | all equal or known | 4 unexpected, 2 equal apart from SIGPIPE, the others equal or known |
+| the same with `--processes` | the lines that are not equal are explained | the same |
+| the same in German | only messages that ori does not translate, and 3 times | not run |
+| `compat/faults`, all parts | 1523 parts, 85,578 faults, no finding, none left uncompared | 1525 parts, 85,307 faults, 1 finding (a race of messages), none left uncompared |
+| `compat/faults --listing`, 99 parts | 76 findings | 76 findings |
+| `compat/state`, 945 scripts | 93 lines of findings, all known; every varying line is explained | the same |
+| `compat/wire`, cases (1130 as client, 1130 as server, 286 both) | equal, but 4 where both programs wait for ever | the same, and 2 lines that vary with upstream alone |
+| `compat/wire`, transport cases (2778 for each role) | equal | equal, but 3 times the order of messages |
+| `compat/wire`, official scripts with both programs, forced protocol versions, GPG | no difference | no difference |
+| `compat/fuzz`, 9,600 cases of seeds 1-200 | 45 not equal, each examined: no mistake of ori | not run |
+
+- `--listing`: all are `git gc`, "failed to run repack" (or "prune") where upstream prints "(null)"; no status and no file differs.
+- `compat/diff` on Linux: upstream has no memory for `pack-objects --window=1000000000` (two lines), one race of messages, and one case in which
+  a file changes twice within one step of the clock, as often with upstream as with ori.
+- `compat/faults` on Linux: the sequence of steps at the index depends on the second. 258 faults did not meet theirs again at first. 63 did when they were
+  repeated (`again-round-1`, `again-contents-2` and further ones), and 195 with a harness that lets two steps wait (`again-actions`: all 1,074 faults of this sequence).
+- `compat/faults` on macOS: 9 faults did not meet theirs at first; `again-round-1` has them.
+- `compat/state`: the rare forms of the times in an index are in 123 runs of ori and 138 of upstream on Linux.

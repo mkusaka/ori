@@ -1,0 +1,237 @@
+manifest darwin.tsv sha256 c32aaa9b6cd8a969d6d789968b19949ac4cce957b90f17bd72dde0bcfd77dd19
+
+== sha1-files: commit d3b8a8f3c8411bf92ad4eb7ed2c523e3d73a2917 binary d963751516691bd3
+group         total        match  environment      display    different  unsupported      not-run   match %  change  broken  fixed  skipped
+t0             4089         4089            0            0            0            0            0    100.00              52      0       62
+t1             4285         4272            0            0            0            0           13     99.70              79      0      175
+t2              962          962            0            0            0            0            0    100.00              13      0        0
+t3             3993         3993            0            0            0            0            0    100.00              77      0       46
+t4             3631         3631            0            0            0            0            0    100.00              48      0       29
+t5             5240         5240            0            0            0            0            0    100.00              15      0       75
+t6             2398         2398            0            0            0            0            0    100.00              33      0       69
+t7             3128         3128            0            0            0            0            0    100.00              25      0      240
+t8              505          505            0            0            0            0            0    100.00               0      0        1
+t9             1015         1015            0            0            0            0            0    100.00               5      0       44
+(setup)        2225         2225            0            0            0            0            0    100.00               0      0       25
+all           31471        31458            0            0            0            0           13     99.96             347      0      766
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git difftool--helper -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git difftool--helper --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git filter-branch --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git merge-octopus --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git merge-one-file --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git merge-resolve --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git mergetool --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git send-email -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git send-email --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git submodule --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git web--browse --help-all' outside a repository
+not-run	t1517-outside-repo.sh	126	'git filter-branch -h' outside a repository
+not-run	t1517-outside-repo.sh	174	'git instaweb -h' outside a repository
+not-run	t1517-outside-repo.sh	175	'git instaweb --help-all' outside a repository
+not-run	t1517-outside-repo.sh	204	'git merge-octopus -h' outside a repository
+not-run	t1517-outside-repo.sh	208	'git merge-one-file -h' outside a repository
+not-run	t1517-outside-repo.sh	220	'git merge-resolve -h' outside a repository
+not-run	t1517-outside-repo.sh	228	'git mergetool -h' outside a repository
+not-run	t1517-outside-repo.sh	266	'git quiltimport -h' outside a repository
+not-run	t1517-outside-repo.sh	267	'git quiltimport --help-all' outside a repository
+not-run	t1517-outside-repo.sh	304	'git request-pull -h' outside a repository
+not-run	t1517-outside-repo.sh	305	'git request-pull --help-all' outside a repository
+not-run	t1517-outside-repo.sh	354	'git submodule -h' outside a repository
+not-run	t1517-outside-repo.sh	396	'git web--browse -h' outside a repository
+
+== sha256-files: commit d3b8a8f3c8411bf92ad4eb7ed2c523e3d73a2917 binary d963751516691bd3
+group         total        match  environment      display    different  unsupported      not-run   match %  change  broken  fixed  skipped
+t0             4076         4076            0            0            0            0            0    100.00              52      0       75
+t1             4251         4238            0            0            0            0           13     99.69              76      0      177
+t2              962          962            0            0            0            0            0    100.00              13      0        0
+t3             3992         3992            0            0            0            0            0    100.00              77      0       47
+t4             3631         3631            0            0            0            0            0    100.00              48      0       29
+t5             5236         5236            0            0            0            0            0    100.00              15      0       78
+t6             2398         2398            0            0            0            0            0    100.00              33      0       69
+t7             3128         3128            0            0            0            0            0    100.00              25      0      240
+t8              505          505            0            0            0            0            0    100.00               0      0        1
+t9             1015         1015            0            0            0            0            0    100.00               5      0       44
+(setup)        2225         2225            0            0            0            0            0    100.00               0      0       25
+all           31419        31406            0            0            0            0           13     99.96             344      0      785
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git difftool--helper -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git difftool--helper --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git filter-branch --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git merge-octopus --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git merge-one-file --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git merge-resolve --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git mergetool --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git send-email -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git send-email --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git submodule --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git web--browse --help-all' outside a repository
+not-run	t1517-outside-repo.sh	126	'git filter-branch -h' outside a repository
+not-run	t1517-outside-repo.sh	174	'git instaweb -h' outside a repository
+not-run	t1517-outside-repo.sh	175	'git instaweb --help-all' outside a repository
+not-run	t1517-outside-repo.sh	204	'git merge-octopus -h' outside a repository
+not-run	t1517-outside-repo.sh	208	'git merge-one-file -h' outside a repository
+not-run	t1517-outside-repo.sh	220	'git merge-resolve -h' outside a repository
+not-run	t1517-outside-repo.sh	228	'git mergetool -h' outside a repository
+not-run	t1517-outside-repo.sh	266	'git quiltimport -h' outside a repository
+not-run	t1517-outside-repo.sh	267	'git quiltimport --help-all' outside a repository
+not-run	t1517-outside-repo.sh	304	'git request-pull -h' outside a repository
+not-run	t1517-outside-repo.sh	305	'git request-pull --help-all' outside a repository
+not-run	t1517-outside-repo.sh	354	'git submodule -h' outside a repository
+not-run	t1517-outside-repo.sh	396	'git web--browse -h' outside a repository
+
+== sha1-reftable: commit d3b8a8f3c8411bf92ad4eb7ed2c523e3d73a2917 binary d963751516691bd3
+group         total        match  environment      display    different  unsupported      not-run   match %  change  broken  fixed  skipped
+t0             4077         4077            0            0            0            0            0    100.00              52      0       74
+t1             4267         4254            0            0            0            0           13     99.70              79      0      184
+t2              960          960            0            0            0            0            0    100.00              13      0        2
+t3             3990         3990            0            0            0            0            0    100.00              77      0       49
+t4             3631         3631            0            0            0            0            0    100.00              48      0       29
+t5             5154         5154            0            0            0            0            0    100.00              12      0       88
+t6             2396         2396            0            0            0            0            0    100.00              33      0       71
+t7             3128         3128            0            0            0            0            0    100.00              25      0      240
+t8              505          505            0            0            0            0            0    100.00               0      0        1
+t9             1015         1015            0            0            0            0            0    100.00               5      0       44
+(setup)        2218         2218            0            0            0            0            0    100.00               0      0       25
+all           31341        31328            0            0            0            0           13     99.96             344      0      807
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git difftool--helper -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git difftool--helper --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git filter-branch --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git merge-octopus --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git merge-one-file --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git merge-resolve --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git mergetool --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git send-email -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git send-email --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git submodule --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git web--browse --help-all' outside a repository
+not-run	t1517-outside-repo.sh	126	'git filter-branch -h' outside a repository
+not-run	t1517-outside-repo.sh	174	'git instaweb -h' outside a repository
+not-run	t1517-outside-repo.sh	175	'git instaweb --help-all' outside a repository
+not-run	t1517-outside-repo.sh	204	'git merge-octopus -h' outside a repository
+not-run	t1517-outside-repo.sh	208	'git merge-one-file -h' outside a repository
+not-run	t1517-outside-repo.sh	220	'git merge-resolve -h' outside a repository
+not-run	t1517-outside-repo.sh	228	'git mergetool -h' outside a repository
+not-run	t1517-outside-repo.sh	266	'git quiltimport -h' outside a repository
+not-run	t1517-outside-repo.sh	267	'git quiltimport --help-all' outside a repository
+not-run	t1517-outside-repo.sh	304	'git request-pull -h' outside a repository
+not-run	t1517-outside-repo.sh	305	'git request-pull --help-all' outside a repository
+not-run	t1517-outside-repo.sh	354	'git submodule -h' outside a repository
+not-run	t1517-outside-repo.sh	396	'git web--browse -h' outside a repository
+
+== sha256-reftable: commit d3b8a8f3c8411bf92ad4eb7ed2c523e3d73a2917 binary d963751516691bd3
+group         total        match  environment      display    different  unsupported      not-run   match %  change  broken  fixed  skipped
+t0             4076         4076            0            0            0            0            0    100.00              52      0       75
+t1             4233         4220            0            0            0            0           13     99.69              76      0      186
+t2              960          960            0            0            0            0            0    100.00              13      0        2
+t3             3990         3990            0            0            0            0            0    100.00              77      0       49
+t4             3631         3631            0            0            0            0            0    100.00              48      0       29
+t5             5150         5150            0            0            0            0            0    100.00              12      0       91
+t6             2396         2396            0            0            0            0            0    100.00              33      0       71
+t7             3128         3128            0            0            0            0            0    100.00              25      0      240
+t8              505          505            0            0            0            0            0    100.00               0      0        1
+t9             1015         1015            0            0            0            0            0    100.00               5      0       44
+(setup)        2218         2218            0            0            0            0            0    100.00               0      0       25
+all           31302        31289            0            0            0            0           13     99.96             341      0      813
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git archimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsexportcommit --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsimport --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git cvsserver --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git difftool--helper -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git difftool--helper --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git filter-branch --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git merge-octopus --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git merge-one-file --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git merge-resolve --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git mergetool --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git p4 --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git send-email -h' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git send-email --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git submodule --help-all' outside a repository
+problem	t1517-outside-repo.sh: no result for a known breakage: 'git web--browse --help-all' outside a repository
+not-run	t1517-outside-repo.sh	126	'git filter-branch -h' outside a repository
+not-run	t1517-outside-repo.sh	174	'git instaweb -h' outside a repository
+not-run	t1517-outside-repo.sh	175	'git instaweb --help-all' outside a repository
+not-run	t1517-outside-repo.sh	204	'git merge-octopus -h' outside a repository
+not-run	t1517-outside-repo.sh	208	'git merge-one-file -h' outside a repository
+not-run	t1517-outside-repo.sh	220	'git merge-resolve -h' outside a repository
+not-run	t1517-outside-repo.sh	228	'git mergetool -h' outside a repository
+not-run	t1517-outside-repo.sh	266	'git quiltimport -h' outside a repository
+not-run	t1517-outside-repo.sh	267	'git quiltimport --help-all' outside a repository
+not-run	t1517-outside-repo.sh	304	'git request-pull -h' outside a repository
+not-run	t1517-outside-repo.sh	305	'git request-pull --help-all' outside a repository
+not-run	t1517-outside-repo.sh	354	'git submodule -h' outside a repository
+not-run	t1517-outside-repo.sh	396	'git web--browse -h' outside a repository

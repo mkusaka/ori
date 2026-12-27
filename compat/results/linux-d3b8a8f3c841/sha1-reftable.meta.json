@@ -1,0 +1,15 @@
+{
+ "impl": "ori",
+ "lane": "sha1-reftable",
+ "os": "Linux",
+ "release": "6.12.118+deb13-cloud-arm64",
+ "machine": "aarch64",
+ "scripts": 1063,
+ "started": "2026-12-26T04:57:52+0000",
+ "binary_sha256": "7076f9a3ecf7c6acaf91df648cda1c19b1efc337e9bc1cd18d2305cb719b4ef8",
+ "ori_commit": "d3b8a8f3c8411bf92ad4eb7ed2c523e3d73a2917",
+ "ori_dirty": false,
+ "updated": [
+  "t5548-push-porcelain.sh"
+ ]
+}
