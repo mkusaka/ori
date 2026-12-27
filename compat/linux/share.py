@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Divides the comparisons for runs on several machines.
 
-usage: share.py diff|state K/N
+usage: share.py diff|state|wire K/N
 
 Prints the names of the K-th of N shares, one per line: case files of compat/diff, by the number of their lines and
-variants, or scripts of compat/state (linux.txt), by the time that they take (times.tsv), but for those in ELSEWHERE.
+variants, scripts of compat/state (linux.txt), by the time that they take (times.tsv), but for those in ELSEWHERE, or
+lines of compat/wire/units.tsv.
 Each name is in one share, whatever N is.
 """
 import sys
@@ -31,6 +32,12 @@ def state():
             yield script, times.get(script, 60)
 
 
+def wire():
+    for line in (COMPAT / "wire/units.tsv").read_text().splitlines():
+        if line and line[0] != "#":
+            yield line, 1
+
+
 def shares(items, n):
     """The longest first, each to the share that has the least so far."""
     found = [[0, i, []] for i in range(n)]
@@ -46,4 +53,4 @@ if __name__ == "__main__":
     k, n = map(int, share.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"{share}: not a share")
-    print(*shares({"diff": diff, "state": state}[what](), n)[k - 1], sep="\n")
+    print(*shares({"diff": diff, "state": state, "wire": wire}[what](), n)[k - 1], sep="\n")

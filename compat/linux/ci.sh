@@ -50,7 +50,7 @@ lane)
 	;;
 results)
 	mkdir -p "$what"
-	in_volume 'cd .work; ls -d runs full state 2>/dev/null | tar -czf - --exclude=tmp -T -' >"$what/results.tar.gz"
+	in_volume 'cd .work; ls -d runs full state wire 2>/dev/null | tar -czf - --exclude=tmp -T -' >"$what/results.tar.gz"
 	;;
 *)
 	sed -n '2,/^set -eu/{/^#/s/^# \{0,1\}//p;}' "$0"

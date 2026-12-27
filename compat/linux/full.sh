@@ -7,6 +7,7 @@
 #   faults K/N     compat/faults: signals and failing system calls at each step
 #   again          compat/faults: the sequences of steps at an index of again-linux.jsonl, which a whole run seldom meets
 #   listing K/N    the same while directories are listed
+#   wire K/N       compat/wire: ori and upstream at the two ends of a connection, the lines of units.tsv
 #   state K/N      compat/state: repositories, processes and output after each official test, lane sha1-files
 #
 # K/N is the K-th of N shares; all of them together are the whole. The results are in .work/full/STEP-K, and those of the
@@ -37,6 +38,15 @@ diff | processes)
 faults) counted python3 compat/faults/run.py --upstream $up --all $ori --results "$out/results" --jobs "$JOBS" --share "$share" $sequences || rc=$? ;;
 again) counted python3 compat/faults/run.py --upstream $up --ori $ori --only compat/faults/again-linux.jsonl --results "$out/results" --jobs "$JOBS" || rc=$? ;;
 listing) counted python3 compat/faults/run.py --upstream $up --listing --all $ori --results "$out/results" --jobs "$JOBS" --share "$share" || rc=$? ;;
+wire)
+	python3 compat/linux/share.py wire "$share" >"$out/units.tsv"
+	while read -r name arguments; do
+		echo "== $name"
+		# 2: something was not run or not recorded, anything else but 0: differences.
+		counted python3 compat/wire/run.py --upstream $up --ori $ori --commit "$ORI_COMMIT" --out "$out/results" --name "$name" --jobs "$JOBS" $arguments </dev/null || rc=$?
+		cat "$out/results/report-$name.txt" || rc=2
+	done <"$out/units.tsv"
+	;;
 state)
 	python3 compat/linux/share.py state "$share" >"$out/scripts.txt"
 	record () { counted python3 compat/state/run.py --upstream $work/upstream-install --ori $ori --lane sha1-files --label full --jobs "$JOBS" --timeout 7200 --again "$@"; }

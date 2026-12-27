@@ -1,0 +1,22 @@
+# The parts of run.py for runs on several machines, one per line: name, arguments. The parts of versions and gpg need both layouts at once.
+cases-client	--part cases --layout client
+cases-server	--part cases --layout server
+cases-both	--part cases --layout both
+areas-client	--part areas --layout client
+areas-server	--part areas --layout server
+versions-sha1-reftable	--part versions --lane sha1-reftable
+versions-sha256-files	--part versions --lane sha256-files
+versions-sha1-files	--part versions --lane sha1-files
+versions-sha256-reftable	--part versions --lane sha256-reftable
+suite-client-sha256-files	--part suite --layout client --lane sha256-files
+suite-server-sha256-files	--part suite --layout server --lane sha256-files
+suite-client-sha1-reftable	--part suite --layout client --lane sha1-reftable
+suite-server-sha1-reftable	--part suite --layout server --lane sha1-reftable
+suite-client-sha1-files	--part suite --layout client --lane sha1-files
+suite-server-sha1-files	--part suite --layout server --lane sha1-files
+suite-client-sha256-reftable	--part suite --layout client --lane sha256-reftable
+suite-server-sha256-reftable	--part suite --layout server --lane sha256-reftable
+gpg-sha256-files	--part gpg --lane sha256-files
+gpg-sha1-reftable	--part gpg --lane sha1-reftable
+gpg-sha256-reftable	--part gpg --lane sha256-reftable
+gpg-sha1-files	--part gpg --lane sha1-files

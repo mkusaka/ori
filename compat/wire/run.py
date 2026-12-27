@@ -72,6 +72,9 @@ def sha256(path):
 
 
 def git(*args):
+    """About the checkout; nothing where there is no git, as in the container of compat/linux."""
+    if not shutil.which("git"):
+        return ""
     return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True).stdout.strip()
 
 

@@ -1,8 +1,8 @@
 # The whole comparison with upstream on Linux, started by hand and divided among machines.
 #
 # A red job is a step whose harness did not end with 0: differences, or something that was not run. It has to be looked
-# at with the records in its artifact. The order of the system calls (recorded by the tracing of the kernel) and
-# compat/wire are not part of this, nor are the cases that are kept outside of the repository.
+# at with the records in its artifact. The order of the system calls (recorded by the tracing of the kernel) is not part
+# of this, nor are the cases that are kept outside of the repository.
 name: Linux, whole comparison
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ on:
         description: Steps to run
         type: choice
         default: all
-        options: [all, controls, official, diff, processes, faults, again, listing, state]
+        options: [all, controls, official, diff, processes, faults, again, listing, state, wire]
 permissions:
   contents: read
 env:
@@ -173,4 +173,16 @@ jobs:
       matrix:
         share: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     env: {STEP: state, SHARE: '${{ matrix.share }}/12'}
+    steps: *full
+  wire:
+    name: compat/wire, ${{ matrix.share }} of 21
+    needs: build
+    if: inputs.steps == 'all' || inputs.steps == 'wire'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+    env: {STEP: wire, SHARE: '${{ matrix.share }}/21'}
     steps: *full
