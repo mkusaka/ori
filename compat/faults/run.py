@@ -108,7 +108,7 @@ HERE = Path(__file__).resolve().parent
 MACOS = sys.platform == "darwin"
 # What sees the steps, and how files are copied without their content where the file system can do that.
 OBSERVER = "interpose.c" if MACOS else "supervise.c"
-# Without System Integrity Protection the programs of macOS would load the library, too; they get a part that does nothing.
+# Without System Integrity Protection the programs of macOS load the library, too, and need it for arm64e. It does nothing in them.
 UNPROTECTED = ["-arch", "arm64", "-arch", "arm64e"] if MACOS and os.uname().machine == "arm64" and b"enabled" not in subprocess.run(["csrutil", "status"], capture_output=True).stdout else []
 CLONE, CLONE_TREE = (["cp", "-c"], ["cp", "-Rpc"]) if MACOS else (["cp", "--reflink=auto"], ["cp", "-Rp", "--reflink=auto"])
 WORK = Path(os.environ.get("ORI_WORK", HERE.parents[1] / ".work"))

@@ -11,22 +11,11 @@
  *              with ".go" at the end of the name. Without it, it waits for the next second.
  * FAULT_LOG    gets a line "NUMBER PID OPERATION PATH [PATH]" for each step
  */
-#ifdef __arm64e__
-/*
- * For the programs of macOS, where System Integrity Protection is off, as on the machines of GitHub Actions: where it is on, they take
- * no inserted library and do not pass the variable on. Without this part they would end at the start; it does the same.
- */
-#include <stdlib.h>
-
-__attribute__((constructor)) static void leave(void)
-{
-	unsetenv("DYLD_INSERT_LIBRARIES");
-}
-#else
 #include <errno.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mach-o/dyld.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -54,11 +43,33 @@ static const char *root, *held;
 static int reads;
 static int log_fd = -1;
 
+/*
+ * Whether this is a program of macOS. Where System Integrity Protection is on, these take no inserted library and do not pass the
+ * variable on. Where it is off, as on the machines of GitHub Actions, it has to be the same.
+ */
+static int of_macos(void)
+{
+	static const char *const places[] = { "/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/System/" };
+	char path[PATH_MAX];
+	uint32_t size = sizeof(path);
+
+	if (_NSGetExecutablePath(path, &size))
+		return 0;
+	for (size_t i = 0; i < sizeof(places) / sizeof(*places); i++)
+		if (!strncmp(path, places[i], strlen(places[i])))
+			return 1;
+	return 0;
+}
+
 __attribute__((constructor)) static void load(void)
 {
 	const char *path = getenv("FAULT_STATE"), *log = getenv("FAULT_LOG");
 	int fd;
 
+	if (of_macos()) {
+		unsetenv("DYLD_INSERT_LIBRARIES");
+		return;
+	}
 	root = getenv("FAULT_ROOT");
 	held = getenv("FAULT_HELD");
 	reads = getenv("FAULT_READS") != NULL;
@@ -156,6 +167,8 @@ static int step(const char *op, const char *path, const char *other)
 	unsigned n;
 	int len, saved = errno;
 
+	if (!state)
+		return 0;
 	if (!counts(path) && !(other && counts(other)) && !listed(path)) {
 		errno = saved;
 		return 0;
@@ -374,4 +387,3 @@ static int my_fcntl(int fd, int cmd, ...)
 	return fcntl(fd, cmd, arg);
 }
 INTERPOSE(fcntl)
-#endif
