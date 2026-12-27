@@ -336,7 +336,7 @@ homebrew-core (long history), and one with fewer than 1,000 files.
 
 ## Open
 
-1. **150 worktrees, `status` in all of them at once.** Nobody has measured it. If most of the work is repeated, the new shape and the daemon come first; if not, making the present code faster comes first.
+1. **150 worktrees, `status` in all of them at once.** Measured for a small repository only (see below). Missing: a large one, worktrees on different commits, and with changes.
 2. After `status`, `add` and `worktree add`: does the shape pay off? Otherwise the design is reconsidered before other commands move.
 3. How much of a tree do agents really read?
 4. Linux: nothing above has been measured there.
@@ -344,3 +344,18 @@ homebrew-core (long history), and one with fewer than 1,000 files.
 6. Which proofs of the faithful version are still worth it. Specifications can be used again; proofs of code that will be replaced cannot.
 7. Is hyper on ritsu fast enough for packs of several GB, or is a client of our own needed?
 8. Limits for the commands of every day. The 20 % and 5 % above are proposals.
+
+### 150 worktrees: first measurement
+
+1,000 files, all worktrees on one commit and unchanged, Git 2.98.0 with the untracked cache filled, 8 runs, load about 230. Medians:
+
+| | Until all are done | CPU time of all |
+|---|---|---|
+| `status`, 150 at once | 0.91 s | 3.3 s |
+| `status`, at most 32 at once | 0.97 s | 3.3 s |
+| `status`, at most 8 at once | 1.3 s | 3.3 s |
+| `git version`, 150 at once | 0.62 s | 1.4 s |
+
+- **About 40 % of the CPU time is starting the program.** Several questions in one call, and a quicker start, count most here.
+- In one trace of 16 ms, 7 ms passed before the index had been read, 4.6 ms went into comparing the index with the tree of HEAD, 3.5 ms into `lstat`, 0.9 ms into untracked files. The comparison with HEAD is the same work in all 150: a case for kept results.
+- Limiting how many run at once saved no CPU time and made it slower. The shared limit of threads has to show its use with large repositories, where each command starts more threads.
