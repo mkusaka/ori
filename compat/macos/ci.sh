@@ -14,6 +14,7 @@
 #       faults                compat/faults: signals and failing calls at each step
 #       listing               the same while directories are listed
 #       state                 compat/state: repositories, processes and output after each official test, lane sha1-files
+#       tty                   compat/harness/terminal.py: the official tests that need a terminal, a share of the lanes
 #   ci.sh results DIR         the records into DIR/results.tar.gz, those of the fuzzer into DIR/results.cms
 #
 # The fuzzer finds damaged files with which upstream crashes or reads what it must not. Some of that is not reported yet, and logs and
@@ -106,6 +107,7 @@ full)
 		JOBS=$jobs
 		. compat/state/share.sh
 		;;
+	tty) counted python3 compat/harness/terminal.py --jobs "$jobs" --share "$share" --out "$out" || rc=$? ;;
 	*)
 		echo >&2 "no step $what"
 		exit 129

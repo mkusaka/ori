@@ -13,6 +13,9 @@ The record has the start times of fseventsd before and after the script ("fseven
 ../events.tsv fails and fseventsd started meanwhile, it runs again, alone, by the rule in ../events.py; "repeated" has the
 records of the runs before the last one, whose TAP output is in tap/<script>.<n>.tap, and "events_lost" says that
 each of them met a new start. events.jsonl has what the log of the system says about each failure of a listed script.
+
+Upstream leaves out the tests that need a terminal (TTY) on macOS. --with-tty runs a copy of the tests with tty.patch, by
+default the scripts that have such tests; terminal.py does that with both programs and compares them.
 """
 import argparse, concurrent.futures as cf, fnmatch, hashlib, json, os, platform
 import re, shutil, signal, subprocess, sys, tempfile, time
@@ -25,6 +28,7 @@ import events
 from exhaustion import Recorder
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 UP = WORK / "upstream"
+TESTS = UP / "t"
 LANES = json.loads((Path(__file__).parent / "lanes.json").read_text())
 # Servers listen on the number of the script by default, so that lanes which run
 # at the same time would compete for them.
@@ -93,6 +97,25 @@ exec "{program}" "$@"
     return directory
 
 
+def copy_tests(directory):
+    """The tests with tty.patch. The programs stay those of the build: test-lib.sh looks for GIT-BUILD-DIR."""
+    built = {"helper", "unit-tests"}
+    tests = directory / "t"
+    shutil.copytree(UP / "t", tests, symlinks=True, ignore=lambda at, names: built if Path(at) == UP / "t" else ())
+    for name in built:
+        (tests / name).symlink_to((UP / "t" / name).resolve())
+    (directory / "GIT-BUILD-DIR").write_text(f"{UP.resolve()}\n")
+    subprocess.run(["patch", "-s", "-p1", "-F0", "-i", Path(__file__).with_name("tty.patch")], cwd=directory, check=True)
+    return tests
+
+
+def tty_scripts():
+    """Those that load lib-terminal.sh, themselves or through a file that they load."""
+    texts = {p.name: p.read_text(errors="replace") for p in (UP / "t").glob("*.sh")}
+    loads = {"lib-terminal.sh"} | {name for name, text in texts.items() if "/lib-terminal.sh" in text}
+    return [name for name, text in texts.items() if name in loads or any(f"/{other}" in text for other in loads)]
+
+
 def run_one(script, impl_dir, lane, out, tmp, ports, timeout, verbose, trace=False):
     root = Path(tempfile.mkdtemp(prefix="o", dir=tmp))
     keep = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR")
@@ -114,7 +137,7 @@ def run_one(script, impl_dir, lane, out, tmp, ports, timeout, verbose, trace=Fal
     start = time.time()
     timed_out = False
     with open(tap, "ab") as fh:
-        p = subprocess.Popen(args, cwd=UP / "t", env=env, stdin=subprocess.DEVNULL,
+        p = subprocess.Popen(args, cwd=TESTS, env=env, stdin=subprocess.DEVNULL,
                              stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             rc = p.wait(timeout)
@@ -161,6 +184,7 @@ def run_script(script, impl_dir, lane, out, *args):
 
 
 def main():
+    global TESTS
     ap = argparse.ArgumentParser()
     ap.add_argument("--impl", choices=["upstream", "ori"], required=True)
     ap.add_argument("--ori-dir", default=str(WORK / "ori-install" / "bin"))
@@ -177,11 +201,14 @@ def main():
                     help="keep the records of all other scripts; the binary must be the same")
     ap.add_argument("--trace-subject", action="store_true",
                     help="record which tests start the implementation (for upstream)")
+    ap.add_argument("--with-tty", action="store_true", help="also run the tests that need a terminal on macOS")
     ap.add_argument("tests", nargs="*", help="globs such as 't00*'; default: all")
     a = ap.parse_args()
     scripts = sorted(p.name for p in (UP / "t").glob("t[0-9]*.sh"))
     if a.tests:
         scripts = [s for s in scripts if any(fnmatch.fnmatch(s, g.rstrip("*") + "*") for g in a.tests)]
+    elif a.with_tty:
+        scripts = sorted(set(scripts) & set(tty_scripts()))
     if not scripts:
         # before anything is removed: a run of nothing must not look like one without failures
         sys.exit(f"no test scripts to run in {UP / 't'}; is ORI_WORK right?")
@@ -189,6 +216,8 @@ def main():
     old_meta, records = {}, {}
     if a.update:
         old_meta = json.loads((out / "meta.json").read_text())
+        if ("with_tty" in old_meta) != a.with_tty:
+            sys.exit("--update: --with-tty must be as it was")
         records = {r["script"]: r for r in map(json.loads, open(out / "results.jsonl"))}
     else:
         shutil.rmtree(out, ignore_errors=True)
@@ -197,6 +226,9 @@ def main():
         shutil.rmtree(out / "tmp", ignore_errors=True)
     tmp = a.tmp or out / "tmp"
     tmp.mkdir(parents=True, exist_ok=True)
+    if a.with_tty:
+        shutil.rmtree(out / "tests", ignore_errors=True)
+        TESTS = copy_tests(out / "tests")
     ports = a.ports if a.ports is not None else 10000 * (1 + list(LANES).index(a.lane))
     impl = Path(a.ori_dir) if a.impl == "ori" else None
     if a.trace_subject:
@@ -205,6 +237,8 @@ def main():
     meta = {"impl": a.impl, "lane": a.lane, "os": platform.system(), "release": platform.release(),
             "machine": platform.machine(), "scripts": len(scripts), "started": time.strftime("%FT%T%z"),
             "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
+    if a.with_tty:
+        meta["with_tty"] = hashlib.sha256(Path(__file__).with_name("tty.patch").read_bytes()).hexdigest()
     if impl and "ORI_COMMIT" in os.environ:
         # compat/linux/lane.sh: a clean export in a place without Git
         meta.update(ori_commit=os.environ["ORI_COMMIT"], ori_dirty=False)
@@ -256,6 +290,7 @@ def main():
     (out / "timing.json").write_text(json.dumps(timing, sort_keys=True, indent=0))
     if not a.tmp:
         shutil.rmtree(tmp, ignore_errors=True)
+    shutil.rmtree(out / "tests", ignore_errors=True)
     print(json.dumps(totals, sort_keys=True))
 
 

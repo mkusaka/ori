@@ -199,6 +199,8 @@ failure does not count as passing because of such an error.
   With `--tmp /tmp/g`, or a path as short, it also runs those that need GPG:
   the socket of gpg-agent does not fit into the path of a run below `.work`.
   They are not in the manifest; compare with a run of upstream.
+* `compat/harness/terminal.py` runs the tests that need a terminal, which upstream skips on macOS, with both
+  programs and compares them (`compat/manifest/tty.tsv`; `compat/harness/tty.patch` is what it changes).
 * `compat/harness/test_tool_diff.py` compares the `test_tool` example with
   upstream's `test-tool` (`cargo build --examples` first).
 * `cargo test` and `cargo clippy --all-targets` stay clean.

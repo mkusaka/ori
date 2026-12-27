@@ -1,0 +1,145 @@
+# Tests of upstream v2.98.0 that it skips on macOS for a missing terminal (TTY), the same in all lanes. They are run by
+# compat/harness/terminal.py; darwin.tsv has them as skipped.
+# script	number	title
+t0021-conversion.sh	35	delayed checkout shows progress by default on tty (pathspec checkout)
+t0021-conversion.sh	37	delayed checkout omits progress with --quiet (pathspec checkout)
+t0021-conversion.sh	38	delayed checkout honors --[no]-progress (pathspec checkout)
+t0021-conversion.sh	39	delayed checkout shows progress by default on tty (branch checkout)
+t0021-conversion.sh	41	delayed checkout omits progress with --quiet (branch checkout)
+t0021-conversion.sh	42	delayed checkout honors --[no]-progress (branch checkout)
+t0410-partial-clone.sh	37	promisor.quiet=false shows progress messages
+t0410-partial-clone.sh	38	promisor.quiet=true does not show progress messages
+t0410-partial-clone.sh	39	promisor.quiet=unconfigured shows progress messages
+t1300-config.sh	129	get --type=color does not use a pager
+t1300-config.sh	390	get --type=color does not use a pager
+t1461-refs-list.sh	247	%(color) shows color with a tty
+t1800-hook.sh	24	git hook run -j1: stdout and stderr are connected to a TTY
+t1800-hook.sh	25	git hook run -jN: stdout and stderr are not connected to a TTY
+t1800-hook.sh	26	git commit: stdout and stderr are connected to a TTY
+t3203-branch-output.sh	39	%(color) present with tty
+t3701-add-interactive.sh	50	print again the hunk (PAGER)
+t3701-add-interactive.sh	51	P handles SIGPIPE when writing to pager
+t4014-format-patch.sh	104	format-patch --stdout paginates
+t4014-format-patch.sh	105	format-patch --stdout pagination can be disabled
+t4202-log.sh	81	log output on a TTY
+t5523-push-upstream.sh	11	progress messages go to tty
+t5523-push-upstream.sh	14	push -q suppresses progress
+t5523-push-upstream.sh	15	push --no-progress suppresses progress
+t5523-push-upstream.sh	16	quiet push
+t5523-push-upstream.sh	17	quiet push -u
+t5541-http-push-smart.sh	26	push shows progress when stderr is a tty
+t5541-http-push-smart.sh	27	push --quiet silences status and progress
+t5541-http-push-smart.sh	28	push --no-progress silences progress but not status
+t6006-rev-list-format.sh	28	%Cred respects --color=auto (stdout is tty)
+t6006-rev-list-format.sh	35	%C(...) respects --color=auto (stdout is tty)
+t6006-rev-list-format.sh	42	%C(auto,...) respects --color=auto (stdout is tty)
+t6020-bundle-misc.sh	26	create --quiet disables all bundle progress
+t6300-for-each-ref.sh	248	%(color) shows color with a tty
+t6500-gc.sh	11	with TTY: gc --no-quiet
+t7004-tag.sh	218	%(color) present with tty
+t7006-pager.sh	3	some commands use a pager
+t7006-pager.sh	4	pager runs from subdir
+t7006-pager.sh	5	LESS and LV envvars are set for pagination
+t7006-pager.sh	6	LESS and LV envvars set by git-sh-setup
+t7006-pager.sh	7	some commands do not use a pager
+t7006-pager.sh	10	git --paginate rev-list uses a pager
+t7006-pager.sh	12	no pager with --no-pager
+t7006-pager.sh	13	configuration can disable pager
+t7006-pager.sh	14	configuration can enable pager (from subdir)
+t7006-pager.sh	15	git tag -l defaults to paging
+t7006-pager.sh	16	git tag -l respects pager.tag
+t7006-pager.sh	17	git tag -l respects --no-pager
+t7006-pager.sh	18	git tag with no args defaults to paging
+t7006-pager.sh	19	git tag with no args respects pager.tag
+t7006-pager.sh	20	git tag --contains defaults to paging
+t7006-pager.sh	21	git tag --contains respects pager.tag
+t7006-pager.sh	22	git tag -a defaults to not paging
+t7006-pager.sh	23	git tag -a ignores pager.tag
+t7006-pager.sh	24	git tag -a respects --paginate
+t7006-pager.sh	25	git tag as alias ignores pager.tag with -a
+t7006-pager.sh	26	git tag as alias respects pager.tag with -l
+t7006-pager.sh	27	git branch defaults to paging
+t7006-pager.sh	28	git branch respects pager.branch
+t7006-pager.sh	29	git branch respects --no-pager
+t7006-pager.sh	30	git branch --edit-description ignores pager.branch
+t7006-pager.sh	31	git branch --set-upstream-to ignores pager.branch
+t7006-pager.sh	32	git config ignores pager.config when setting
+t7006-pager.sh	33	git config --edit ignores pager.config
+t7006-pager.sh	34	git config --get ignores pager.config
+t7006-pager.sh	35	git config --get-urlmatch defaults to paging
+t7006-pager.sh	36	git config --get-all respects pager.config
+t7006-pager.sh	37	git config --list defaults to paging
+t7006-pager.sh	40	color when writing to a pager
+t7006-pager.sh	41	colors are suppressed by color.pager
+t7006-pager.sh	43	colors are sent to pager for external commands
+t7006-pager.sh	45	git log - default pager is used by default
+t7006-pager.sh	46	git log - PAGER overrides default pager
+t7006-pager.sh	47	git log - repository-local core.pager setting overrides PAGER
+t7006-pager.sh	48	git log - core.pager overrides PAGER from subdirectory
+t7006-pager.sh	49	git log - GIT_PAGER overrides core.pager
+t7006-pager.sh	50	git -p log - default pager is used by default
+t7006-pager.sh	51	git -p log - PAGER overrides default pager
+t7006-pager.sh	52	git -p log - repository-local core.pager setting overrides PAGER
+t7006-pager.sh	53	git -p log - core.pager overrides PAGER from subdirectory
+t7006-pager.sh	54	git -p log - GIT_PAGER overrides core.pager
+t7006-pager.sh	55	git aliasedlog - default pager is used by default
+t7006-pager.sh	56	git aliasedlog - PAGER overrides default pager
+t7006-pager.sh	57	git aliasedlog - repository-local core.pager setting overrides PAGER
+t7006-pager.sh	58	git aliasedlog - core.pager overrides PAGER from subdirectory
+t7006-pager.sh	59	git aliasedlog - GIT_PAGER overrides core.pager
+t7006-pager.sh	60	git -p aliasedlog - default pager is used by default
+t7006-pager.sh	61	git -p aliasedlog - PAGER overrides default pager
+t7006-pager.sh	62	git -p aliasedlog - repository-local core.pager setting overrides PAGER
+t7006-pager.sh	63	git -p aliasedlog - core.pager overrides PAGER from subdirectory
+t7006-pager.sh	64	git -p aliasedlog - GIT_PAGER overrides core.pager
+t7006-pager.sh	65	git -p true - default pager is used by default
+t7006-pager.sh	66	git -p true - PAGER overrides default pager
+t7006-pager.sh	67	git -p true - repository-local core.pager setting overrides PAGER
+t7006-pager.sh	68	git -p true - core.pager overrides PAGER from subdirectory
+t7006-pager.sh	69	git -p true - GIT_PAGER overrides core.pager
+t7006-pager.sh	70	git -p request-pull - default pager is used by default
+t7006-pager.sh	71	git -p request-pull - PAGER overrides default pager
+t7006-pager.sh	72	git -p request-pull - repository-local core.pager setting overrides PAGER
+t7006-pager.sh	73	git -p request-pull - core.pager overrides PAGER from subdirectory
+t7006-pager.sh	74	git -p request-pull - GIT_PAGER overrides core.pager
+t7006-pager.sh	75	git -p - default pager is used by default
+t7006-pager.sh	76	git -p - PAGER overrides default pager
+t7006-pager.sh	77	git -p - repository-local core.pager setting is not used
+t7006-pager.sh	78	git -p - GIT_PAGER overrides core.pager
+t7006-pager.sh	79	core.pager in repo config works and retains cwd
+t7006-pager.sh	80	core.pager is found via alias in subdirectory
+t7006-pager.sh	81	no pager for 'git -p nonsense'
+t7006-pager.sh	82	git shortlog - default pager is used by default
+t7006-pager.sh	83	git shortlog - PAGER overrides default pager
+t7006-pager.sh	84	git shortlog - repository-local core.pager setting overrides PAGER
+t7006-pager.sh	85	git shortlog - core.pager overrides PAGER from subdirectory
+t7006-pager.sh	86	git shortlog - GIT_PAGER overrides core.pager
+t7006-pager.sh	88	no pager for 'git shortlog'
+t7006-pager.sh	89	git shortlog - core.pager is not used from subdirectory
+t7006-pager.sh	90	git -p shortlog - default pager is used by default
+t7006-pager.sh	91	git -p shortlog - core.pager overrides PAGER from subdirectory
+t7006-pager.sh	92	git -p apply </dev/null - core.pager overrides PAGER from subdirectory
+t7006-pager.sh	93	command-specific pager
+t7006-pager.sh	94	command-specific pager overrides core.pager
+t7006-pager.sh	95	command-specific pager overridden by environment
+t7006-pager.sh	97	command-specific pager works for external commands
+t7006-pager.sh	98	sub-commands of externals use their own pager
+t7006-pager.sh	99	external command pagers override sub-commands
+t7006-pager.sh	101	git tag with auto-columns
+t7006-pager.sh	104	git returns SIGPIPE on early pager exit
+t7006-pager.sh	105	git returns SIGPIPE on early pager non-zero exit
+t7006-pager.sh	106	git discards pager non-zero exit without SIGPIPE
+t7006-pager.sh	107	git errors when asked to execute nonexisting pager
+t7006-pager.sh	108	git returns SIGPIPE on propagated signals from pager
+t7006-pager.sh	109	non-existent pager doesnt cause crash
+t7301-clean-interactive.sh	23	git clean -i paints the header in HEADER color
+t7508-status.sh	43	status with color.ui
+t7508-status.sh	44	status with color.status
+t7508-status.sh	45	status -s with color.ui
+t7508-status.sh	46	status -s with color.status
+t7508-status.sh	47	status -s keeps colors with -z
+t7508-status.sh	48	status -s -b with color.status
+t7508-status.sh	49	status --porcelain ignores color.ui
+t7508-status.sh	50	status --porcelain ignores color.status
+t7700-repack.sh	37	--quiet disables progress
+t9211-scalar-clone.sh	10	progress with tty

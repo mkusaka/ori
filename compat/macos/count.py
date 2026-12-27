@@ -5,8 +5,8 @@ usage: count.py STEP K/N DIR SEEDS                    after a share, with its re
        count.py --total all|STEP DIR                    after all shares, with their count.tsv somewhere below DIR
 
 count.tsv has: step, K/N, cases of the share, cases of the whole, results. The numbers of cases come from the lists, not from the results. A case is
-a line of compat/diff with one variant, a case of the fuzzer, a part of compat/faults, a script of compat/state, or a script of the official
-tests in one lane.
+a line of compat/diff with one variant, a case of the fuzzer, a part of compat/faults, a script of compat/state, a script of the official
+tests in one lane, or a test of compat/manifest/tty.tsv in one lane.
 """
 import json, os, sys
 from pathlib import Path
@@ -43,6 +43,13 @@ def count(step, part, out, seeds):
         found = [s for s in mine if any(d.is_dir() and (d / "done").exists() and not (d / "cut").exists() for d in recorded.glob(f"full*/sha1-files/{s[:-3]}"))]
         cases, total = len(mine), len(whole)
         right = found == mine
+    elif step == "tty":
+        tests = sum(line[0] != "#" for line in open(COMPAT / "manifest/tty.tsv"))
+        lanes = list(json.loads((COMPAT / "harness/lanes.json").read_text()))
+        cases, total = tests * len(lanes[k - 1::n]), tests * len(lanes)
+        rows = [line.split("\t") for line in (out / "results.tsv").read_text().splitlines()]
+        found = [r for r in rows if r[3] == "tty" and not any(s == "-" or s.startswith("skip") for s in r[4:6])]
+        right = len(found) == cases
     else:
         sizes = dict(share.diff())
         cases, total = sum(sizes[name] for name in share.shares(share.diff(), n)[k - 1]), sum(sizes.values())

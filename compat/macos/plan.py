@@ -8,7 +8,7 @@ A share takes about 10 to 30 minutes on a machine of GitHub Actions, of which 5 
 """
 import json, sys
 
-SHARES = {"diff": 10, "processes": 10, "fuzz": 10, "faults": 16, "listing": 4, "state": 20, "official": 8}
+SHARES = {"diff": 10, "processes": 10, "fuzz": 10, "faults": 16, "listing": 4, "state": 20, "official": 8, "tty": 2}
 
 if __name__ == "__main__":
     step, only = sys.argv[1], sys.argv[2:]

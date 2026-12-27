@@ -1,0 +1,55 @@
+What compat/harness/run.py --with-tty changes in its copy of upstream's tests, for upstream and for ori, on macOS:
+
+lib-terminal.sh does not leave out Darwin any more. It does so for a hang seen once in about 2000 runs on Mac OS X 10.5.
+
+test-terminal.perl starts the command when both readers of its output are about to read. Before, a command that ended early
+lost its output, with status 0; the comment below has the reason.
+
+--- a/t/lib-terminal.sh
++++ b/t/lib-terminal.sh
+@@ -29,8 +29,6 @@
+ 	# After 2000 iterations or so it hangs.
+ 	# https://rt.cpan.org/Ticket/Display.html?id=65692
+ 	#
+-	test "$(uname -s)" != Darwin &&
+-
+ 	perl "$TEST_DIRECTORY"/test-terminal.perl \
+ 		sh -c "test -t 1 && test -t 2"
+ '
+--- a/t/test-terminal.perl
++++ b/t/test-terminal.perl
+@@ -5,6 +5,12 @@
+ use IO::Pty;
+ use File::Copy;
+ 
++# macOS discards the output of a terminal about 0.6 s after its last slave was
++# closed, if nobody reads it. That was so for each command which ended before
++# this script closed its own slaves: it waited for itself. The command starts
++# when both readers have closed $go, that is when the slaves are closed here.
++pipe(my $wait, my $go) or die "pipe failed: $!";
++
+ # Run @$argv in the background with stdio redirected to $out and $err.
+ sub start_child {
+ 	my ($argv, $out, $err) = @_;
+@@ -12,6 +18,8 @@
+ 	if (not defined $pid) {
+ 		die "fork failed: $!"
+ 	} elsif ($pid == 0) {
++		close $go;
++		readline $wait;
+ 		open STDOUT, ">&", $out;
+ 		open STDERR, ">&", $err;
+ 		close $out;
+@@ -55,10 +63,12 @@
+ 	defined $pid or die "fork failed: $!";
+ 	if (!$pid) {
+ 		close($out);
++		close($go);
+ 		xsendfile(\*STDERR, $err);
+ 		exit 0;
+ 	}
+ 	close($err);
++	close($go);
+ 	xsendfile(\*STDOUT, $out);
+ 	finish_child($pid) == 0
+ 		or exit 1;
