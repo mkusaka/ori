@@ -5,6 +5,7 @@
 #   diff K/N       compat/diff: output, status, files
 #   processes K/N  the same with the programs that git starts
 #   faults K/N     compat/faults: signals and failing system calls at each step
+#   again          compat/faults: the sequences of steps at an index of again-linux.jsonl, which a whole run seldom meets
 #   listing K/N    the same while directories are listed
 #   state K/N      compat/state: repositories, processes and output after each official test, lane sha1-files
 #
@@ -34,6 +35,7 @@ diff | processes)
 		$(python3 compat/linux/share.py diff "$share") || rc=$?
 	;;
 faults) counted python3 compat/faults/run.py --upstream $up --all $ori --results "$out/results" --jobs "$JOBS" --share "$share" $sequences || rc=$? ;;
+again) counted python3 compat/faults/run.py --upstream $up --ori $ori --only compat/faults/again-linux.jsonl --results "$out/results" --jobs "$JOBS" || rc=$? ;;
 listing) counted python3 compat/faults/run.py --upstream $up --listing --all $ori --results "$out/results" --jobs "$JOBS" --share "$share" || rc=$? ;;
 state)
 	python3 compat/linux/share.py state "$share" >"$out/scripts.txt"

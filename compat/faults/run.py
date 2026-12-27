@@ -801,10 +801,10 @@ class Harness:
         return top / "repo"
 
     def run(self, repo, impl, command, stdin, target=0, action=0, sticky=0, phase=None, hold=0, change=None):
-        """Exit status, messages and the steps [(operation, path, path)]."""
+        """Exit status, messages and the steps [(operation, path, path)]. hold is a step that waits for the next second, or two of them."""
         top = repo.parent
         state, log = top / "state", top / "log"
-        state.write_bytes(struct.pack("IIiII", 0, target, action, sticky, hold))
+        state.write_bytes(struct.pack("IIiIII", 0, target, action, sticky, *(hold if isinstance(hold, tuple) else (hold, 0))))
         log.write_bytes(b"")
         env = impl.env(top, {"FAULT_STATE": state, "FAULT_LOG": log, "FAULT_ROOT": repo, **self.editor})
         if self.reading:
@@ -1351,6 +1351,15 @@ class Harness:
                     where = places[other][min(max(at + near, 0), len(places[other]) - 1)]
                     keep(other, where, probe(other, where))
                     runs += 1
+        # A sequence that --only names can need two new seconds, at the places that gave the others.
+        for steps in self.named_sequences(title) if self.args.only else ():
+            for impl in impls:
+                known = sorted({hold for hold, _ in found[impl].values() if not isinstance(hold, tuple)})
+                for pair in (tuple(sorted((a, b))) for others in (known, places[impl]) for a in known for b in others if a != b):
+                    if steps in found[impl] or steps == tuple(at_index(traces[impl])):
+                        break
+                    keep(impl, pair, probe(impl, pair))
+                    runs += 1
         for (side, status), text in failed.items():
             print(f"{title}: {side} fails without a fault when another second begins: {status} {text}")
             self.record("start", title=title, finding=[f"{side}: status {status} when another second begins"], messages=text)
@@ -1364,6 +1373,11 @@ class Harness:
             print(f"{title}:")
             self.not_compared("order", title, reasons)
         return [{impl: found[impl][steps] for impl in impls} for steps in both], len(failed), runs
+
+    def named_sequences(self, title):
+        """The sequences of steps at the index that the lines of --only have for this title, each once."""
+        return dict.fromkeys(tuple(tuple(step) for step in line["sequence"]) for line in self.args.only
+                             if line.get("title") == title and line.get("hash", self.args.hash) == self.args.hash and isinstance(line.get("sequence"), list))
 
     def chosen(self, title, work, sequences, impls):
         """How many faults there are, the items of those that --only names, and the lines that name none."""
@@ -1665,6 +1679,14 @@ count={made.dir}/count; n=$(cat $count 2>/dev/null || echo 0); echo $((n + 1)) >
         selected("selection of the other sequence", {"sequence": "other"}, lambda orders, cases: cases_of({0, 1}) == whole[1])
         selected("selection of the usual sequence", {"sequence": "usual"}, lambda orders, cases: cases_of({0, 1}) == whole[0])
         selected("selection of what is not there", {**name, "sequence": steps[1:]}, lambda orders, cases: cases == [], ["both"], reason="named, but there is no such fault")
+        # Steps that come only if two seconds begin during the run: without --only they are not looked for.
+        twice = f'case "$(cat {second})" in both) {writes}; {update} --chmod=-x f1;; new) {writes};; *) {drops};; esac'
+        self.begin = lambda phase, hold, target: second.write_text("both" if isinstance(hold, tuple) else "new" if hold or phase != START else "old")
+        case("two seconds that are not named", [], twice, twice, last=None, good=lambda orders, cases: len(orders[0]["sequences"]) == 1)
+        self.args.only = [{"title": "control two seconds", "sequence": steps + steps}]
+        case("two seconds", [], twice, twice, last=None, good=lambda orders, cases: [x["ori"] for x in orders[0]["sequences"]].count([tuple(x) for x in steps + steps]) == 1
+             and cases and all(x["sequence"] and x["upstream"] and x["ori"] for x in cases))
+        self.args.only, self.begin = None, told
         # Of upstream the first recording is the rare one; what counts is what is usual.
         case("rare first recording", [], f'if [ $n = 0 ]; then {writes}; else {drops}; fi', drops, last=None, good=lambda orders, cases: len(orders[0]["attempts"]["upstream"]) == 3
              and not any("tries" in a[0] for x in cases for a in x.get("attempts", {}).values()) and all(x["upstream"] and x["ori"] for x in cases))
@@ -1678,6 +1700,10 @@ count={made.dir}/count; n=$(cat $count 2>/dev/null || echo 0); echo $((n + 1)) >
         repo, begin = self.copy(base), time.time()
         held = self.run(repo, self.upstream, words, "", phase=START, hold=7)[2]
         expect("hold until the next second", [], last=0, call=lambda: held != plain or time.time() < int(begin) + 1 + START or (repo / ".git/refs/heads/main").stat().st_mtime < int(begin) + 1)
+        shutil.rmtree(repo.parent)
+        repo, begin = self.copy(base), time.time()
+        held = self.run(repo, self.upstream, words, "", phase=START, hold=(7, 9))[2]
+        expect("two holds until the next second", [], last=0, call=lambda: held != plain or time.time() < int(begin) + 2)
         shutil.rmtree(repo.parent)
         shutil.rmtree(base)
         case("other steps", [], drops, writes, findings=1, last=None, good=lambda orders, cases: orders[0]["finding"] == ["the steps differ"])

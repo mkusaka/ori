@@ -59,6 +59,7 @@ struct state {
 	int action; /* a signal to send instead of the step, or -errno */
 	unsigned sticky; /* also fail all later steps */
 	unsigned hold; /* the number of a step that waits until the next second has begun, or 0 */
+	unsigned also; /* another one */
 };
 
 /* Which arguments have what is changed. */
@@ -475,7 +476,7 @@ static void answer(const struct seccomp_notif *request, struct seccomp_notif_res
 	write_line(line, snprintf(line, sizeof(line), "%u\t%d\t%s\t%s\t%s\n", state.next, pid, op, one, two));
 	if (state.next == state.hold && held)
 		hold_for(held);
-	else if (state.next == state.hold)
+	else if (state.next == state.hold || state.next == state.also)
 		hold();
 	if (!state.target || (state.sticky ? state.next < state.target : state.next != state.target))
 		return;

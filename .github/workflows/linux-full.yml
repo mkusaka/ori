@@ -11,7 +11,7 @@ on:
         description: Steps to run
         type: choice
         default: all
-        options: [all, controls, official, diff, processes, faults, listing, state]
+        options: [all, controls, official, diff, processes, faults, again, listing, state]
 permissions:
   contents: read
 env:
@@ -138,6 +138,17 @@ jobs:
       matrix:
         share: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     env: {STEP: faults, SHARE: '${{ matrix.share }}/16'}
+    steps: *full
+  again:
+    name: compat/faults, sequences that are seldom met
+    needs: build
+    if: inputs.steps == 'all' || inputs.steps == 'again'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    strategy:
+      matrix:
+        share: [1]
+    env: {STEP: again, SHARE: 1/1}
     steps: *full
   listing:
     name: compat/faults --listing, ${{ matrix.share }} of 4

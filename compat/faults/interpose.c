@@ -34,6 +34,7 @@ struct state {
 	int action; /* a signal to send instead of the step, or -errno */
 	unsigned sticky; /* also fail all later steps */
 	unsigned hold; /* the number of a step that waits until the next second has begun, or 0 */
+	unsigned also; /* another one */
 };
 
 static struct state *state;
@@ -152,7 +153,7 @@ static int step(const char *op, const char *path, const char *other)
 	write(log_fd, line, len);
 	if (n == state->hold && held)
 		hold_for(held);
-	else if (n == state->hold)
+	else if (n == state->hold || n == state->also)
 		hold();
 	errno = saved;
 	if (!state->target || (state->sticky ? n < state->target : n != state->target))
