@@ -986,7 +986,7 @@ impl RefFormatting {
 
     fn handle(&mut self, atom: &UsedAtom, value: &AtomValue) -> ParseResult<()> {
         let without =
-            |atom: &str, other: &str| Err(xstrfmt!("format: %({}) atom used without a %({}) atom", atom, other));
+            |atom: &str, other: &str| Err(xstrfmt!(_("format: %({}) atom used without a %({}) atom"), atom, other));
         match value.handler {
             Handler::Append => self.append(value.s()),
             Handler::Align => {

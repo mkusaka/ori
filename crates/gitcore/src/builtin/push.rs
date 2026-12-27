@@ -5,6 +5,7 @@ use crate::color::{GIT_COLOR_RED, GIT_COLOR_RESET, GitColorbool, color_parse, gi
 use crate::config::{KeyValueInfo, config_error_nonbool, git_config_bool, repo_config};
 use crate::cstdlib::StrCase;
 use crate::environment::{BranchTrack, PushDefault, git_default_config};
+use crate::gettext::translated;
 use crate::parse_options::*;
 use crate::parse_options_cb::{opt_ipversion, opt_string_list, opt_verbosity};
 use crate::path::file_exists;
@@ -296,7 +297,7 @@ fn advise_rejected(reject_reasons: u32) {
         return;
     };
     if advice_enabled(advice) && advice_enabled(Advice::PushUpdateRejected) {
-        advise!("{}", message);
+        advise!("{}", translated(message));
     }
 }
 

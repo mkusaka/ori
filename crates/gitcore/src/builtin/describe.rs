@@ -11,6 +11,7 @@ use crate::config::repo_config;
 use crate::diff::diff_result_code;
 use crate::diff_lib::run_diff_index;
 use crate::environment::{DEFAULT_ABBREV, git_default_config};
+use crate::gettext::translated;
 use crate::hash::ObjectId;
 use crate::list_objects::{ShowObjects, traverse_commit_list};
 use crate::lockfile::LockFile;
@@ -347,10 +348,11 @@ impl Describer {
         seen_commits += finish_depth_computation(&mut queue, &mut all_matches[0]);
 
         if self.debug {
-            let label_width = PRIO_NAMES.iter().map(|n| n.len()).max().unwrap_or(0);
+            let labels = PRIO_NAMES.map(|name| translated(name).0);
+            let label_width = labels.iter().map(Vec::len).max().unwrap_or(0);
             for t in &all_matches {
                 let name = &names[t.name];
-                eprintf!(" {:<label_width$} {:8} {}\n", PRIO_NAMES[name.prio], t.depth, b(&name.path));
+                eprintf!(" {:<label_width$} {:8} {}\n", b(&labels[name.prio]), t.depth, b(&name.path));
             }
             eprintf!(_("traversed {} commits\n"), seen_commits);
             if let Some(c) = gave_up_on {

@@ -1099,7 +1099,7 @@ fn add_possible_reference_from_superproject(
             die!("submodule '{}' cannot add alternate: {}", b(submodule_name), b(&err));
         }
         SubmoduleAlternateErrorMode::Info => {
-            eprintf!("submodule '{}' cannot add alternate: {}\n", b(submodule_name), b(&err));
+            eprintf_ln!(_("submodule '{}' cannot add alternate: {}"), b(submodule_name), b(&err));
         }
         SubmoduleAlternateErrorMode::Ignore => {}
     }

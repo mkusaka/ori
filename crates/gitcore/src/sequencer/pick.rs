@@ -71,7 +71,7 @@ pub(super) fn error_dirty_index(r: &'static Repository, opts: &ReplayOpts) -> i3
         return error_resolve_conflict(opts.action.name());
     }
 
-    error!("your local changes would be overwritten by {}.", opts.action.name());
+    error!("your local changes would be overwritten by {}.", translated(opts.action.name()));
 
     if advice_enabled(Advice::CommitBeforeMerge) {
         advise!("commit your changes or stash them to proceed.");
@@ -183,7 +183,7 @@ fn do_recursive_merge(
     }
 
     if !r.index().write_locked(&mut index_lock, COMMIT_LOCK | SKIP_IF_UNCHANGED) {
-        return error!("{}: Unable to write new index file", opts.action.name());
+        return error!("{}: Unable to write new index file", translated(opts.action.name()));
     }
 
     if clean == 0 {

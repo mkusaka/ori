@@ -255,7 +255,7 @@ pub fn list_commands(main_cmds: &Cmdnames, other_cmds: &Cmdnames) {
         git_column_config(var, value, Some(b"help"), &mut colopts)
     });
     if !main_cmds.names.is_empty() {
-        printf!("available git commands in '{}'\n\n", b(&git_exec_path()));
+        printf!("{}\n\n", tr!("available git commands in '{}'", b(&git_exec_path())));
         pretty_print_cmdnames(main_cmds, colopts);
         puts("");
     }

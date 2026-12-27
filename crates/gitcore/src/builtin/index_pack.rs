@@ -949,6 +949,9 @@ fn parse_pack_objects<'a>(
     let idx = PackIdxEntry { oid: algo.null_oid(), crc32: 0, offset: input.consumed_bytes };
     objects.push(ObjectEntry { idx, size: 0, hdr_size: 0, ty: 0, real_type: 0 });
     stop(&mut input.progress);
+    // stop_progress() of upstream looks its text up even without progress. So the translations are
+    // read before the threads open the pack, after which there may be no file descriptor left.
+    let _ = tr!("done");
 
     // Check pack integrity
     input.flush();

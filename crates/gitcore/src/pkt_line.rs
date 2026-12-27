@@ -182,7 +182,7 @@ pub fn packet_write_fmt_gently(fd: i32, args: fmt::Arguments<'_>) -> i32 {
 
 fn do_packet_write(fd_out: i32, buf: &[u8]) -> Result<(), Vec<u8>> {
     if buf.len() > LARGE_PACKET_DATA_MAX {
-        return Err(b"packet write failed - data exceeds max packet size".to_vec());
+        return Err(tr!("packet write failed - data exceeds max packet size").0);
     }
     packet_trace(buf, true);
     // Write the header and the buffer in 2 parts so that we do

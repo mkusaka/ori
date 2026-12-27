@@ -3,6 +3,7 @@
 use crate::builtin::diagnose::{DEFAULT_SUFFIX, create_directories, local_now, output_directory};
 use crate::diagnose::{DiagnoseMode, create_diagnostics_archive, option_parse_diagnose};
 use crate::editor::launch_editor;
+use crate::gettext::translated;
 use crate::help::get_version_info;
 use crate::hook::{HOOK_NAME_LIST, hook_exists};
 use crate::parse_options::*;
@@ -22,7 +23,7 @@ fn get_libc_info(info: &mut Vec<u8>) {
         addf!(*info, "glibc: {}\n", b(version.to_bytes()));
     }
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-    info.extend_from_slice(b"no libc information available\n");
+    info.extend(tr!("no libc information available\n").0);
 }
 
 fn get_system_info(sys_info: &mut Vec<u8>) {
@@ -34,7 +35,7 @@ fn get_system_info(sys_info: &mut Vec<u8>) {
     get_uname_info(sys_info, true);
     // There is no C compiler to name.
     sys_info.extend(tr!("compiler info: ").0);
-    sys_info.extend_from_slice(b"no compiler information available\n");
+    sys_info.extend(tr!("no compiler information available\n").0);
     sys_info.extend_from_slice(&tr!("libc info: ").0);
     get_libc_info(sys_info);
     let shell = getenv("SHELL").unwrap_or_else(|| b"<unset>".to_vec());
@@ -123,7 +124,7 @@ pub fn cmd_bugreport(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _rep
     }
 
     // Prepare the report contents
-    let mut buffer = TEMPLATE.as_bytes().to_vec();
+    let mut buffer = translated(TEMPLATE).0;
     addf!(buffer, "\n\n[{}]\n", tr!("System Info"));
     get_system_info(&mut buffer);
     addf!(buffer, "\n\n[{}]\n", tr!("Enabled Hooks"));

@@ -87,11 +87,11 @@ fn fsck_objects_error_func(
     let type_ = printable_type(o.repo, oid, type_);
     match msg_type {
         FsckMsgType::Warn => {
-            eprintf!(_("warning in {} {}: {}\n"), type_, oid, b(message));
+            eprintf_ln!(_("warning in {} {}: {}"), type_, oid, b(message));
             0
         }
         FsckMsgType::Error => {
-            eprintf!(_("error in {} {}: {}\n"), type_, oid, b(message));
+            eprintf_ln!(_("error in {} {}: {}"), type_, oid, b(message));
             1
         }
         _ => BUG!("{:?} (FSCK_IGNORE?) should never trigger this callback", msg_type),
@@ -108,7 +108,7 @@ impl Fsck {
     fn objerror(&mut self, obj: ObjectRef, err: Translated, walk_options: &FsckOptions) -> i32 {
         self.errors_found |= ERROR_OBJECT;
         let type_ = printable_type(self.repo, &obj.oid, obj.type_());
-        eprintf!(_("error in {} {}: {}\n"), type_, b(&walk_options.describe_object(&obj.oid)), err);
+        eprintf_ln!(_("error in {} {}: {}"), type_, b(&walk_options.describe_object(&obj.oid)), err);
         -1
     }
 
@@ -126,10 +126,13 @@ impl Fsck {
         let type_of = |obj: ObjectRef| printable_type(repo, &obj.oid, obj.type_());
         let Some(obj) = obj else {
             let parent = parent.unwrap_or_else(|| BUG!("no object to mark"));
-            printf!(_("broken link from {:>7} {}\n"), type_of(parent), b(&options.describe_object(&parent.oid)));
+            printf!(
+                "{}\n",
+                tr!("broken link from {:>7} {}", type_of(parent), b(&options.describe_object(&parent.oid)))
+            );
             let unknown = tr!("unknown");
             let type_ = if type_ == ObjectType::Any { &unknown.0 } else { type_.name().as_bytes() };
-            printf!(_("broken link from {:>7} {}\n"), b(type_), unknown);
+            printf!("{}\n", tr!("broken link from {:>7} {}", b(type_), unknown));
             self.errors_found |= ERROR_REACHABLE;
             return 1;
         };
@@ -153,13 +156,14 @@ impl Fsck {
             if let Some(parent) = parent
                 && !repo.objects().has_object(&obj.oid, odb::ODB_HAS_OBJECT_RECHECK_PACKED)
             {
-                printf!(
-                    _("broken link from {:>7} {}\n              to {:>7} {}\n"),
+                let text = tr!(
+                    "broken link from {:>7} {}\n              to {:>7} {}",
                     type_of(parent),
                     b(&options.describe_object(&parent.oid)),
                     type_of(obj),
                     b(&options.describe_object(&obj.oid))
                 );
+                printf!("{}\n", text);
                 self.errors_found |= ERROR_REACHABLE;
             }
             return 1;
@@ -563,7 +567,7 @@ impl Fsck {
     fn fsck_refs(&mut self) {
         let mut progress = self.show_progress.then(|| start_progress(self.repo, tr!("Checking ref database"), 1));
         if self.verbose {
-            eprintf!("Checking ref database\n");
+            eprintf_ln!(_("Checking ref database"));
         }
         let mut refs_verify = ChildProcess::new();
         refs_verify.git_cmd = true;

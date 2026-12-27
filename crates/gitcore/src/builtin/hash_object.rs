@@ -32,7 +32,7 @@ fn hash_fd(fd: i32, type_: &[u8], path: Option<&[u8]>, flags: u32) {
     let Some(oid) = oid else {
         let path = path.unwrap_or(b"(null)");
         if flags & INDEX_WRITE_OBJECT != 0 {
-            die!("Unable to add {} to database", b(path));
+            die!(raw "Unable to add {} to database", b(path));
         }
         die!("Unable to hash {}", b(path));
     };

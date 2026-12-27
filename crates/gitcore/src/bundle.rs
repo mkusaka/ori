@@ -184,16 +184,18 @@ pub fn verify_bundle(r: &'static Repository, header: &BundleHeader, flags: u32) 
 
     // TODO: preserve this verbose language.
     if flags & VERIFY_BUNDLE_VERBOSE != 0 {
-        match header.references.len() {
-            1 => printf!("{}\n", tr!("The bundle contains this ref:")),
-            n => printf!("The bundle contains these {} refs:\n", n),
-        }
+        let n = header.references.len();
+        printf!("{}\n", trn!(n as u64, "The bundle contains this ref:", "The bundle contains these {} refs:", n));
         list_refs(&header.references, &[]);
 
         match header.prerequisites.len() {
             0 => printf!("{}\n", tr!("The bundle records a complete history.")),
-            1 => printf!("{}\n", tr!("The bundle requires this ref:")),
-            n => printf!("The bundle requires these {} refs:\n", n),
+            n => {
+                printf!(
+                    "{}\n",
+                    trn!(n as u64, "The bundle requires this ref:", "The bundle requires these {} refs:", n)
+                );
+            }
         }
         list_refs(&header.prerequisites, &[]);
 

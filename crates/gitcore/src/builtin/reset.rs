@@ -19,6 +19,7 @@ use crate::diff_lib::do_diff_cache;
 use crate::diffcore::DiffFilepair;
 use crate::dir::path_in_sparse_checkout;
 use crate::environment::{DEFAULT_ABBREV, git_default_config};
+use crate::gettext::translated;
 use crate::hash::ObjectId;
 use crate::lockfile::{LOCK_DIE_ON_ERROR, LockFile};
 use crate::object_name::{repo_find_unique_abbrev, repo_get_oid, repo_get_oid_committish, repo_get_oid_treeish};
@@ -218,7 +219,7 @@ fn reflog_message(action: &str, rev: Option<&[u8]>) -> Vec<u8> {
 
 fn die_if_unmerged_cache(reset_type: ResetType) {
     if is_merge() || the_repository().index().is_unmerged() {
-        die!("Cannot do a {} reset in the middle of a merge.", reset_type.name());
+        die!("Cannot do a {} reset in the middle of a merge.", translated(reset_type.name()));
     }
 }
 
@@ -416,7 +417,7 @@ pub fn cmd_reset(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: O
         if reset_type == ResetType::Mixed {
             warning!("--mixed with paths is deprecated; use 'git reset -- <paths>' instead.");
         } else if reset_type != ResetType::None {
-            die!("Cannot do {} reset with paths.", reset_type.name());
+            die!("Cannot do {} reset with paths.", translated(reset_type.name()));
         }
     }
     if reset_type == ResetType::None {
@@ -430,7 +431,7 @@ pub fn cmd_reset(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: O
     }
 
     if reset_type == ResetType::Mixed && r.is_bare() {
-        die!("{} reset is not allowed in a bare repository", reset_type.name());
+        die!("{} reset is not allowed in a bare repository", translated(reset_type.name()));
     }
 
     if intent_to_add && reset_type != ResetType::Mixed {

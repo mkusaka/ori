@@ -1018,7 +1018,7 @@ fn suggest_reattach(commit: CommitRef, revs: &mut RevInfo) {
     match lost.saturating_sub(ORPHAN_CUTOFF) {
         0 => {}
         1 => last.into_iter().for_each(|c| describe_one_orphan(&mut sb, c)),
-        more => addf!(sb, _(" ... and {} more.\n"), more),
+        more => addf!(sb, "{}", trn!(more as u64, " ... and {} more.\n", " ... and {} more.\n", more)),
     }
 
     eprintf!(
@@ -1340,7 +1340,9 @@ fn parse_branchname_arg(
     match argv.iter().position(|arg| opts.accept_pathspec && arg == b"--") {
         Some(0) => return 1,             // case (2)
         Some(1) => has_dash_dash = true, // case (3) or (1)
-        Some(n) => die!("only one reference expected, {} given.", n),
+        Some(n) => {
+            die!(Q_(n as u64, "only one reference expected, {} given.", "only one reference expected, {} given."), n)
+        }
         None => {}
     }
     opts.count_checkout_paths.set(!opts.quiet.get() && !has_dash_dash);
