@@ -46,7 +46,7 @@ truncation, writing, syncing and removal of a file in a directory "*.git".
 in FILE, of which all but the title can be missing. The operation is that of the records, the step
 its number with ori, the sequence "usual", "other", or the list of its steps at the index. If FILE
 has the results of a run, or is a directory with them, it is the faults that were not compared
-there. How many of all faults were selected is printed; a line that names none is "not compared".
+there, but for those of --contents. How many of all faults were selected is printed; a line that names none is "not compared".
 
 --listing is about commands that list the references while something fails or changes. Only here,
 opendir, readdir (getdents64 on Linux), open and read are steps, too, for what is below refs/ and
@@ -1403,7 +1403,7 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
             if bool(found) != bool(expected):
                 failed = 1
                 print(f"control {mode}: {'not found' if expected else 'must have no finding'}")
-        return failed + self.observed() + self.documented_only() + self.unexpected() + self.limited() + (0 if MACOS else self.stale_controls())
+        return failed + self.observed() + self.documented_only() + self.unexpected() + self.named_again() + self.limited() + (0 if MACOS else self.stale_controls())
 
     def documented_only(self):
         """The documented end of --remerge-diff and message of gc are accepted, and nothing that differs from it in one point."""
@@ -1432,6 +1432,21 @@ git rev-list --objects --all | git pack-objects -q --stdout >new.pack; echo >>f4
         failed = bool(wrong or refused)
         print(f"control documented: {'as expected' if not failed else f'not accepted {refused}, accepted {wrong}'}")
         return failed
+
+    def named_again(self):
+        """--only with the results of a run: a title is in several parts, and each fault gets the steps of its own."""
+        file, title = self.tmp / "named.jsonl", "add/files"
+        order = lambda *steps: {"kind": "order", "hash": "sha1", "title": title, "sequences": [{"upstream": [x], "ori": [x]} for x in steps]}
+        fault = lambda name, sequence, reasons=(1,): {"kind": "fault", "hash": "sha1", "title": title, "fault": name, "operation": ["x"], "sequence": sequence, "not_compared": list(reasons)}
+        end = lambda name: {"kind": "part", "part": f"sha1 {name} add files"}
+        file.write_text("".join(json.dumps(x) + "\n" for x in (
+            order("a", "b"), fault("KILL", 2), fault("KILL", 1, ()), end("KILL"), order("c", "d"), fault("TERM", 1), fault("INT", 0), end("others"),
+            order("e"), fault("EIO", 1), end("contents"), order("f"), fault("EACCES", 1))))
+        lines, without = named([file])
+        found = [(x["fault"], x["sequence"]) for x in lines], without
+        right = found == ([("KILL", ["b"]), ("TERM", ["c"]), ("INT", "usual"), ("EACCES", ["f"])], 1)
+        print(f"control named again: {'as expected' if right else f'FAILED: {found}'}", flush=True)
+        return not right
 
     def unexpected(self):
         """A writer that fails once with a message that nobody has seen before is a finding."""
@@ -2055,24 +2070,36 @@ count={made.dir}/count; n=$(cat $count 2>/dev/null || echo 0); echo $((n + 1)) >
 
 
 def named(files):
-    """The lines of --only. From the results of a run: the faults that were not compared, with the steps at the index of their sequence."""
-    lines = []
+    """The lines of --only. From the results of a run: the faults that were not compared, with the steps at the index of
+    their sequence. Also how many it leaves out, since they need --contents."""
+    lines, without = [], 0
     for file in files:
         path = Path(file)
         records = [json.loads(line) for line in open(path / "results.jsonl" if path.is_dir() else path) if line.strip()]
         if not any("kind" in x for x in records):
             lines += records
             continue
-        orders = {(x["hash"], x["title"]): x["sequences"] for x in records if x["kind"] == "order" and "sequences" in x}
-        lines += [{"title": x["title"], "hash": x["hash"], "fault": x["fault"], "operation": x["operation"],
-                   "sequence": orders[x["hash"], x["title"]][x["sequence"] - 1]["ori"] if x.get("sequence") else "usual"}
-                  for x in records if x["kind"] == "fault" and x.get("not_compared")]
+        # A title can be in several parts, each with sequences of its own; the record of a part follows those of its cases.
+        part = []
+        for record in [*records, {"kind": "part", "part": ""}]:
+            if record["kind"] != "part":
+                part.append(record)
+                continue
+            left = [x for x in part if x["kind"] == "fault" and x.get("not_compared")]
+            orders = {(x["hash"], x["title"]): x["sequences"] for x in part if x["kind"] == "order" and "sequences" in x}
+            part = []
+            if left and record["part"].split()[1:2] == ["contents"]:
+                print(f"--only: {len(left)} of {record['part']} are not compared: they need --contents")
+                without += len(left)
+                continue
+            lines += [{"title": x["title"], "hash": x["hash"], "fault": x["fault"], "operation": x["operation"],
+                       "sequence": orders[x["hash"], x["title"]][x["sequence"] - 1]["ori"] if x.get("sequence") else "usual"} for x in left]
     for line in lines:
         if unknown := set(line) - {"title", "hash", "fault", "step", "operation", "sequence"}:
             sys.exit(f"--only: {line}: unknown {', '.join(sorted(unknown))}")
         if line.get("title", "").split("/")[0] not in SCENARIOS or not line["title"].endswith(("/files", "/reftable")):
             sys.exit(f"--only: {line}: no title SCENARIO/FORMAT")
-    return lines
+    return lines, without
 
 
 def main():
@@ -2102,7 +2129,7 @@ def main():
     if args.only is not None:
         if args.all or args.scenarios or args.every or args.contents or args.controls or args.children or args.parallel:
             ap.error("--only names what to run")
-        args.only = named(args.only)
+        args.only, without = named(args.only)
         if not args.only:
             ap.error("--only names nothing")
         # A line without an algorithm is for that of --hash.
@@ -2146,7 +2173,7 @@ def main():
             for algorithm in algorithms:
                 args.hash = algorithm
                 findings += sum(harness.scenario(*title.split("/")) for title in dict.fromkeys(line["title"] for line in args.only if line["hash"] == algorithm))
-            return bool(findings or harness.uncompared)
+            return bool(findings or harness.uncompared or without)
         names = args.scenarios or list(WRITES if args.contents else SCENARIOS)
         findings = sum(harness.scenario(name, formats) for name in names for formats in args.formats.split(","))
         return bool(findings or harness.uncompared)
