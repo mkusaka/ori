@@ -117,6 +117,7 @@ full)
 results)
 	mkdir -p "$what"
 	cd "$work"
+	cp full/*/count.tsv "$what/" 2>/dev/null || :
 	if ls -d full/fuzz-* >/dev/null 2>&1; then
 		tar -czf - full/fuzz-* | "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -stream -aes256 -outform DER -out "$what/results.cms" "$here/results.crt"
 	else

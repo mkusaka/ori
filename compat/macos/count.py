@@ -2,7 +2,7 @@
 """Whether each case of a share has one result, and whether the shares together are the whole.
 
 usage: count.py STEP K/N DIR SEEDS                    after a share, with its records in DIR; writes DIR/count.tsv
-       count.py --total DIR...                          the count.tsv of all shares of one step
+       count.py --total all|STEP DIR                    after all shares, with their count.tsv somewhere below DIR
 
 count.tsv has: step, K/N, cases of the share, cases of the whole, results. The numbers of cases come from the lists, not from the results. A case is
 a line of compat/diff with one variant, a case of the fuzzer, a part of compat/faults, or a script of compat/state.
@@ -13,7 +13,7 @@ from pathlib import Path
 COMPAT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(COMPAT / "linux"), str(COMPAT / "fuzz")]
 sys.dont_write_bytecode = True
-import share
+import plan, share
 
 
 def count(step, part, out, seeds):
@@ -47,18 +47,23 @@ def count(step, part, out, seeds):
     return not right
 
 
-def total(files):
-    rows = [Path(f, "count.tsv").read_text().split() for f in files]
-    steps, n = {r[0] for r in rows}, {r[1].split("/")[1] for r in rows}
-    wholes, shares = {int(r[3]) for r in rows}, sorted(int(r[1].split("/")[0]) for r in rows)
-    cases, results = sum(int(r[2]) for r in rows), sum(int(r[4]) for r in rows)
-    right = len(steps) == len(n) == len(wholes) == 1 and shares == list(range(1, int(*n) + 1)) and {cases, results} == wholes
-    print(f"{' '.join(steps)}: {len(rows)} shares, {cases} cases, {results} results, the whole has {wholes}: {'complete' if right else 'NOT COMPLETE'}")
-    return not right
+def total(step, top):
+    """Whether each step has all its shares (plan.py), and their cases and results add up to the whole."""
+    rows, wrong = [f.read_text().split() for f in top.rglob("count.tsv")], False
+    for name, n in plan.SHARES.items():
+        if step not in ("all", name):
+            continue
+        mine = [r for r in rows if r[0] == name]
+        shares, wholes = sorted(r[1] for r in mine), {int(r[3]) for r in mine}
+        cases, results = sum(int(r[2]) for r in mine), sum(int(r[4]) for r in mine)
+        right = shares == sorted(f"{k}/{n}" for k in range(1, n + 1)) and wholes == {cases} == {results}
+        wrong |= not right
+        print(f"{name}: {len(mine)} of {n} shares, {cases} cases, {results} results, the whole has {' or '.join(map(str, wholes)) or 'none'}: {'complete' if right else 'NOT COMPLETE'}")
+    return wrong
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--total"]:
-        sys.exit(total(sys.argv[2:]))
+        sys.exit(total(sys.argv[2], Path(sys.argv[3])))
     step, part, out, seeds = sys.argv[1:]
     sys.exit(count(step, part, Path(out), seeds))
