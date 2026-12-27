@@ -69,3 +69,28 @@ other result than the known one.
   repeated (`again-round-1`, `again-contents-2` and further ones), and 195 with a harness that lets two steps wait (`again-actions`: all 1,074 faults of this sequence).
 - `compat/faults` on macOS: 9 faults did not meet theirs at first; `again-round-1` has them.
 - `compat/state`: the rare forms of the times in an index are in 123 runs of ori and 138 of upstream on Linux.
+
+## Runs in GitHub Actions after d3b8a8f
+
+These are not candidates, and their records are not kept here: they cover what was not run with d3b8a8f, and the changes since
+(`rev-list --test-bitmap`, translated messages). The sources of ori are those of 8868cb89 in all of them.
+
+| Run | What | Cases, each with one result | Not run | Not equal to upstream |
+|---|---|---|---|---|
+| 52176907924, Linux | official suite, tests of the manifest | 127,961 of 128,013 | 52 (t1517) | none |
+| | `compat/diff` | 24,628 | none | 32 known, 3 only by SIGPIPE, 2 explained |
+| | the same with `--processes` | 24,628 | none | 2 known, 6 only by SIGPIPE, 46 explained |
+| | the same in German | 24,628 | none | 32 known, 1 only by SIGPIPE, 5 that vary with upstream alone |
+| | `compat/fuzz`, seeds 1-200 | 9,600 | none | 156, each examined: no mistake of ori left |
+| | `compat/faults` | 1,525 parts, 85,498 faults, 720 signals | none | 12 known, 2 races of the last message |
+| | `compat/faults --listing` | 99 parts | none | the 76 messages of `git gc` that are known |
+| | `compat/state` | 944 scripts | none | the 93 lines of findings that are known |
+| | `compat/wire` | 21 units | none | 4 cases where both programs wait for ever |
+| 52159867391, Linux | all of these, with another division into jobs | the same numbers of cases | none | the same, but for races |
+| 52159875799, macOS 26 | official suite with a terminal, four lanes: the tests that need one | 568 | none | none |
+| | the other tests of these scripts | 12,090 | 774, which upstream skips as well | none |
+
+- Before the two changes, 204 of 24,454 cases in German and 2 of the 9,600 cases of the fuzzer were not equal because of ori.
+- `cat-file --batch-command` with a server that is cut off: `upload-pack` ends by SIGPIPE in 819 of 1,931 runs with upstream and in 757 of 1,696 with ori.
+- `compat/state`: 38 and 40 lines vary in a way that these runs alone do not explain. 5 of them are in both runs: the order of a trace, the process ID in
+  it, times in an index, and names of temporary packs.
