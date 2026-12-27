@@ -10,16 +10,20 @@
 #       diff                  compat/diff: output, status, files
 #       processes             the same with the programs that git starts
 #       fuzz                  compat/fuzz with the seeds of $SEEDS
+#       faults                compat/faults: signals and failing calls at each step
+#       listing               the same while directories are listed
+#       state                 compat/state: repositories, processes and output after each official test, lane sha1-files
 #   ci.sh results DIR         the records into DIR/results.tar.gz
 #
-# The results are in .work/full/STEP-K: machine.txt, count.tsv (how many cases the share and the whole have, and how many have a result),
+# The results are in full/STEP-K below $ORI_WORK, by default ~/ori-work: machine.txt, count.tsv (how many cases the share and the whole have, and how many have a result),
 # status.txt and the records of the harness. The exit status is that of the harness, or 5 if a case has no result.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 cd "$root"
 . compat/upstream/BASE
-export ORI_WORK=$root/.work PYTHONDONTWRITEBYTECODE=1 PCRE2_SYS_STATIC=0 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+# Not below the checkout: cargo would take the crate of upstream for a part of the workspace of ori.
+export ORI_WORK=${ORI_WORK:-$HOME/ori-work} PYTHONDONTWRITEBYTECODE=1 PCRE2_SYS_STATIC=0 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
 work=$ORI_WORK jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
 mkdir -p "$work"
 command=$1 what=${2:-}
@@ -81,6 +85,17 @@ full)
 	fuzz)
 		counted python3 compat/fuzz/fuzz.py --upstream "$up" --ori "$ori" --jobs "$jobs" --seeds "${SEEDS:-1-200}" --share "$share" --results "$out/results.tsv" || rc=$?
 		;;
+	faults)
+		# How many sequences of steps each scenario has at least on macOS: a run that finds fewer is "not compared".
+		counted python3 compat/faults/run.py --upstream "$up" --all "$ori" --results "$out/results" --jobs "$jobs" --share "$share" \
+			--sequences merge-autostash=3 --sequences rebase-i=3 --sequences rebase-autostash=3 || rc=$?
+		;;
+	listing) counted python3 compat/faults/run.py --upstream "$up" --listing --all "$ori" --results "$out/results" --jobs "$jobs" --share "$share" || rc=$? ;;
+	state)
+		python3 compat/linux/share.py state-macos "$share" >"$out/scripts.txt"
+		JOBS=$jobs
+		. compat/state/share.sh
+		;;
 	*)
 		echo >&2 "no step $what"
 		exit 129
@@ -93,7 +108,7 @@ full)
 	;;
 results)
 	mkdir -p "$what"
-	tar -czf "$what/results.tar.gz" -C "$work" full
+	(cd "$work" && ls -d full state 2>/dev/null) | tar -czf "$what/results.tar.gz" -C "$work" --exclude state/run -T -
 	;;
 *)
 	sed -n '2,/^set -eu/{/^#/s/^# \{0,1\}//p;}' "$0"

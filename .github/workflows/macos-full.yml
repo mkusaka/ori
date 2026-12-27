@@ -10,7 +10,7 @@ on:
       step:
         description: Step to run
         type: choice
-        options: [diff, processes, fuzz]
+        options: [diff, processes, fuzz, faults, listing, state]
       shares:
         description: The shares to run, as a JSON list
         default: '[1]'
