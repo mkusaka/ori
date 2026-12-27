@@ -13,7 +13,12 @@
 #       faults                compat/faults: signals and failing calls at each step
 #       listing               the same while directories are listed
 #       state                 compat/state: repositories, processes and output after each official test, lane sha1-files
-#   ci.sh results DIR         the records into DIR/results.tar.gz
+#   ci.sh results DIR         the records into DIR/results.tar.gz, those of the fuzzer into DIR/results.cms
+#
+# The fuzzer finds damaged files with which upstream crashes or reads what it must not. Some of that is not reported yet, and logs and
+# artifacts are public: only the numbers of cases are printed, and the records are encrypted for the owner of the key of
+# results.crt, who evaluates them:  openssl cms -decrypt -binary -inform DER -in results.cms -inkey KEY | tar -xzf -
+# The other steps have nothing of that kind; what they need for it is not in the repository (compat/local.py).
 #
 # The results are in full/STEP-K below $ORI_WORK, by default ~/ori-work: machine.txt, count.tsv (how many cases the share and the whole have, and how many have a result),
 # status.txt and the records of the harness. The exit status is that of the harness, or 5 if a case has no result.
@@ -83,7 +88,10 @@ full)
 		counted python3 compat/diff/run.py --upstream "$up" --ori "$ori" --jobs "$jobs" --again 3 -v --results "$out/results" $option $names || rc=$?
 		;;
 	fuzz)
-		counted python3 compat/fuzz/fuzz.py --upstream "$up" --ori "$ori" --jobs "$jobs" --seeds "${SEEDS:-1-200}" --share "$share" --results "$out/results.tsv" || rc=$?
+		counted python3 compat/fuzz/fuzz.py --upstream "$up" --ori "$ori" --jobs "$jobs" --seeds "${SEEDS:-1-200}" --share "$share" --results "$out/results.tsv" >"$out/log.txt" 2>&1 || rc=$?
+		echo "$rc" >"$out/fuzz-status.txt"
+		# 1 is that something was found, or that a rule is missing here. Whether each case has a result is checked below.
+		test "$rc" != 1 || rc=0
 		;;
 	faults)
 		# How many sequences of steps each scenario has at least on macOS: a run that finds fewer is "not compared".
@@ -108,7 +116,12 @@ full)
 	;;
 results)
 	mkdir -p "$what"
-	(cd "$work" && ls -d full state 2>/dev/null) | tar -czf "$what/results.tar.gz" -C "$work" --exclude state/run -T -
+	cd "$work"
+	if ls -d full/fuzz-* >/dev/null 2>&1; then
+		tar -czf - full/fuzz-* | "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -stream -aes256 -outform DER -out "$what/results.cms" "$here/results.crt"
+	else
+		ls -d full state 2>/dev/null | tar -czf "$what/results.tar.gz" --exclude state/run -T -
+	fi
 	;;
 *)
 	sed -n '2,/^set -eu/{/^#/s/^# \{0,1\}//p;}' "$0"

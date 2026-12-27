@@ -66,4 +66,4 @@ jobs:
         run: sh compat/macos/ci.sh results /tmp/results
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: {name: 'macos-${{ inputs.step }}-${{ matrix.share }}', path: /tmp/results/results.tar.gz, retention-days: 90, compression-level: 0}
+        with: {name: 'macos-${{ inputs.step }}-${{ matrix.share }}', path: /tmp/results, retention-days: 90, compression-level: 0}
