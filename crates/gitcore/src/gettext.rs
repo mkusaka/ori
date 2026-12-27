@@ -103,8 +103,12 @@ pub fn git_gettext_enabled() -> bool {
 
 /// The catalogues are read when the first message is needed.
 pub fn git_setup_gettext() {
-    let podir = getenv("GIT_TEXTDOMAINDIR").unwrap_or_else(|| crate::exec_cmd::system_path(b"share/locale"));
-    if !crate::abspath::is_directory(&podir) {
+    setup_gettext_in(getenv("GIT_TEXTDOMAINDIR").unwrap_or_else(|| crate::exec_cmd::system_path(b"share/locale")));
+}
+
+/// Does nothing if there is a directory already.
+pub(crate) fn setup_gettext_in(podir: Vec<u8>) {
+    if git_gettext_enabled() || !crate::abspath::is_directory(&podir) {
         return;
     }
     setlocale(libc::LC_MESSAGES, Some(c""));

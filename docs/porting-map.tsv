@@ -380,6 +380,7 @@ builtin/diagnose.c	gitcore::builtin::diagnose	ported
 builtin/bugreport.c	gitcore::builtin::bugreport	ported
 compat/compiler.h	gitcore::builtin::bugreport	ported (there is no C compiler to describe)
 shell.c	gitcore::shell	ported (executable git-shell in crates/ori)
+git-sh-i18n.sh	gitcore::sh_i18n	ported for the scripts that are programs here; the other scripts use scripts/git-sh-i18n.sh
 sh-i18n--envsubst.c	gitcore::sh_i18n_envsubst	ported (executable git-sh-i18n--envsubst in crates/ori)
 daemon.c	gitcore::daemon	ported (executable git-daemon in crates/ori)
 http-backend.c	gitcore::http_backend	ported (executable git-http-backend in crates/ori)

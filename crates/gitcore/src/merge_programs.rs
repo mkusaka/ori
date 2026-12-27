@@ -8,13 +8,14 @@
 
 use crate::abspath::{absolute_path, is_directory};
 use crate::builtin::submodule::shell_words;
-use crate::exec_cmd::{setup_path, system_path};
+use crate::exec_cmd::setup_path;
 use crate::path::normalize_path;
-use crate::run_command::{ChildProcess, capture_command, exists_in_path, run_command};
+use crate::run_command::{ChildProcess, capture_command, run_command};
+use crate::sh_i18n::{eval_gettext, sh_gettext, sh_i18n};
 use crate::stdio::{exit, stdout};
 use crate::strbuf::read_file;
 use crate::usage::b;
-use crate::wrapper::{chdir, close, getcwd, getenv, open, rmdir, setenv, stat, unlink, unsetenv, write_in_full};
+use crate::wrapper::{chdir, close, getenv, open, rmdir, setenv, stat, unlink, write_in_full};
 
 /// Written at once, as a shell does.
 macro_rules! echo {
@@ -43,24 +44,6 @@ fn capture<S: AsRef<[u8]>>(args: impl IntoIterator<Item = S>, no_stderr: bool) -
     (ret, out)
 }
 
-/// What a shell and the first lines of git-sh-setup and git-sh-i18n change in
-/// the environment, which hooks and filters see.
-pub fn sh_i18n() {
-    let place = |path: &[u8]| stat(path).map(|st| (st.st_dev, st.st_ino));
-    if !getenv("PWD").is_some_and(|pwd| pwd.starts_with(b"/") && place(&pwd) == place(b".")) {
-        if let Some(cwd) = getcwd() {
-            setenv("PWD", &cwd);
-        }
-    }
-    unsetenv("CDPATH");
-    setenv("TEXTDOMAIN", b"git");
-    let podir = getenv("GIT_TEXTDOMAINDIR").filter(|dir| !dir.is_empty());
-    setenv("TEXTDOMAINDIR", &podir.unwrap_or_else(|| system_path(b"share/locale")));
-    let gnu =
-        getenv("GIT_INTERNAL_GETTEXT_TEST_FALLBACKS").is_none_or(|v| v.is_empty()) && exists_in_path(b"gettext.sh");
-    setenv("GIT_INTERNAL_GETTEXT_SH_SCHEME", if gnu { b"gnu" } else { b"fallthrough" });
-}
-
 /// `cd` of a shell
 pub fn sh_cd(dir: &[u8]) -> bool {
     if chdir(dir) != 0 {
@@ -84,6 +67,14 @@ pub fn sh_absolute_dir(dir: &[u8]) -> Option<Vec<u8>> {
     Some(path)
 }
 
+/// The end of `require_work_tree` of git-sh-setup.
+pub fn die_without_work_tree(program_name: &[u8]) -> ! {
+    let variables = [("program_name", program_name)];
+    let text = eval_gettext("fatal: $program_name cannot be used without a working tree.", &variables);
+    eprintf!("{}\n", b(&text));
+    exit(1)
+}
+
 /// What sourcing git-sh-setup does.
 fn setup(args: &[Vec<u8>], usage: &str, long_usage: &str, subdirectory_ok: bool) {
     setup_path();
@@ -91,10 +82,16 @@ fn setup(args: &[Vec<u8>], usage: &str, long_usage: &str, subdirectory_ok: bool)
 
     if args.get(1).is_some_and(|arg| arg == b"-h") {
         let program = args[0].rsplit(|&c| c == b'/').next().unwrap_or_default();
-        let dashless = b(program).to_string().replacen('-', " ", 1);
-        echo!("usage: {} {}", dashless, usage);
-        if !long_usage.is_empty() {
-            echo!("\n{}", long_usage);
+        let mut dashless = program.to_vec();
+        if let Some(dash) = dashless.iter().position(|&c| c == b'-') {
+            dashless[dash] = b' ';
+        }
+        let variables: &[(&str, &[u8])] = &[("dashless", &dashless), ("USAGE", usage.as_bytes())];
+        if long_usage.is_empty() {
+            echo!("{}", b(&eval_gettext("usage: $dashless $USAGE", variables)));
+        } else {
+            // This is one message for gettext, which has no translation.
+            echo!("{}", b(&eval_gettext(&format!("usage: $dashless $USAGE\n\n{long_usage}"), variables)));
         }
         exit(0);
     }
@@ -104,11 +101,11 @@ fn setup(args: &[Vec<u8>], usage: &str, long_usage: &str, subdirectory_ok: bool)
         exit(status);
     }
     if !subdirectory_ok && !capture(["rev-parse", "--show-cdup"], false).1.is_empty() {
-        eprintf!("You need to run this command from the toplevel of the working tree.\n");
+        eprintf!("{}\n", b(&sh_gettext("You need to run this command from the toplevel of the working tree.")));
         exit(1);
     }
     let Some(git_dir) = sh_absolute_dir(&git_dir) else {
-        eprintf!("Unable to determine absolute path of git directory\n");
+        eprintf!("{}\n", b(&sh_gettext("Unable to determine absolute path of git directory")));
         exit(1);
     };
     // The shell passes on the new value of a variable that came from the
@@ -155,7 +152,8 @@ impl Heads {
 /// Ends the program if the index does not match HEAD.
 fn require_clean_index() {
     if git(["diff-index", "--quiet", "--cached", "HEAD", "--"]) != 0 {
-        echo!("Error: Your local changes to the following files would be overwritten by merge");
+        let text = sh_gettext("Error: Your local changes to the following files would be overwritten by merge");
+        echo!("{}", b(&text));
         let (_, names) = capture(["diff-index", "--cached", "--name-only", "HEAD", "--"], false);
         for name in names.split(|&c| c == b'\n').filter(|name| !name.is_empty()) {
             echo!("    {}", b(name));
@@ -237,20 +235,21 @@ pub fn merge_octopus(args: Vec<Vec<u8>>) -> i32 {
             // We allow only last one to have a hand-resolvable
             // conflicts.  Last round failed and we still had
             // a head to merge.
-            echo!("Automated merge did not work.");
-            echo!("Should not be doing an octopus.");
+            echo!("{}", b(&sh_gettext("Automated merge did not work.")));
+            echo!("{}", b(&sh_gettext("Should not be doing an octopus.")));
             return 2;
         }
 
         let pretty_name = pretty_name(sha1);
+        let variables: &[(&str, &[u8])] = &[("pretty_name", &pretty_name)];
         let (status, common) = capture(with_words(&["merge-base", "--all"], &[sha1, &mrc]), false);
         if status != 0 {
-            eprintf!("Unable to find common commit with {}\n", b(&pretty_name));
+            eprintf!("{}\n", b(&eval_gettext("Unable to find common commit with $pretty_name", variables)));
             return 1;
         }
 
         if common.split(|&c| c == b'\n').any(|commit| commit == sha1) {
-            echo!("Already up to date with {}", b(&pretty_name));
+            echo!("{}", b(&eval_gettext("Already up to date with $pretty_name", variables)));
             continue;
         }
 
@@ -259,7 +258,7 @@ pub fn merge_octopus(args: Vec<Vec<u8>>) -> i32 {
             // Advance MRC to the head being merged, and use that
             // tree as the intermediate result of the merge.
             // We still need to count this as part of the parent set.
-            echo!("Fast-forwarding to: {}", b(&pretty_name));
+            echo!("{}", b(&eval_gettext("Fast-forwarding to: $pretty_name", variables)));
             let status = git(with_words(&["read-tree", "-u", "-m"], &[&heads.head, sha1]));
             if status != 0 {
                 return status;
@@ -271,13 +270,13 @@ pub fn merge_octopus(args: Vec<Vec<u8>>) -> i32 {
 
         non_ff_merge = true;
 
-        echo!("Trying simple merge with {}", b(&pretty_name));
+        echo!("{}", b(&eval_gettext("Trying simple merge with $pretty_name", variables)));
         if !read_tree_aggressive(&[&common, &mrt, sha1]) {
             return 2;
         }
         let (status, mut next) = capture(["write-tree"], true);
         if status != 0 {
-            echo!("Simple merge did not work, trying automatic merge.");
+            echo!("{}", b(&sh_gettext("Simple merge did not work, trying automatic merge.")));
             octopus_failure = merge_index() != 0;
             next = capture(["write-tree"], true).1;
         }
@@ -331,12 +330,11 @@ pub fn merge_one_file(args: Vec<Vec<u8>>) -> i32 {
 
     let (status, cdup) = capture(["rev-parse", "--show-toplevel"], false);
     if status != 0 || !sh_cd(&cdup) {
-        eprintf!("Cannot chdir to $cdup, the toplevel of the working tree\n");
+        eprintf!("{}\n", b(&sh_gettext("Cannot chdir to $cdup, the toplevel of the working tree")));
         return 1;
     }
     if capture(["rev-parse", "--is-inside-work-tree"], true).1 != b"true" {
-        eprintf!("fatal: {} cannot be used without a working tree.\n", b(&args[0]));
-        return 1;
+        die_without_work_tree(&args[0]);
     }
 
     let [_, orig, ours, theirs, path, orig_mode, our_mode, their_mode] = &args[..] else {

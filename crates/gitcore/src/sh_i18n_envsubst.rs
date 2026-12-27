@@ -38,7 +38,7 @@ pub fn cmd_main(argv: Vec<Vec<u8>>) -> i32 {
             }
             find_variables(&argv[2], stdio::puts);
         }
-        _ => _ = error!("too many arguments"),
+        _ => _ = error!(raw "too many arguments"),
     }
     // Close standard error. All we can do at this point is to set an exit
     // status.
@@ -76,6 +76,34 @@ fn find_variables<'a>(mut string: &'a [u8], mut callback: impl FnMut(&'a [u8])) 
             callback(variable);
         }
     }
+}
+
+/// What `echo "$text" | envsubst "$format"` does with these values, as a whole.
+pub fn substitute(format: &[u8], text: &[u8], values: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut variables = Vec::new();
+    find_variables(format, |variable| variables.push(variable));
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(dollar) = rest.iter().position(|&c| c == b'$') {
+        out.extend_from_slice(&rest[..dollar]);
+        rest = &rest[dollar..];
+        let brace = usize::from(rest.get(1) == Some(&b'{'));
+        let name = &rest[1 + brace..];
+        let len = name.iter().position(|&c| !continues_name(c)).unwrap_or(name.len());
+        let name = &name[..len];
+        let closed = brace == 0 || rest.get(2 + len) == Some(&b'}');
+        if name.first().is_some_and(|&c| starts_name(c)) && closed && variables.contains(&name) {
+            if let Some((_, value)) = values.iter().find(|(variable, _)| variable.as_bytes() == name) {
+                out.extend_from_slice(value);
+            }
+            rest = &rest[1 + len + 2 * brace..];
+        } else {
+            out.push(b'$');
+            rest = &rest[1..];
+        }
+    }
+    out.extend_from_slice(rest);
+    out
 }
 
 fn do_getc() -> Option<u8> {

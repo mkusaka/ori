@@ -4,9 +4,10 @@
 //! Copyright (c) 2007 Lars Hjemli
 
 use crate::exec_cmd::git_exec_path;
-use crate::merge_programs::{sh_absolute_dir, sh_cd, sh_i18n};
+use crate::merge_programs::{die_without_work_tree, sh_absolute_dir, sh_cd};
 use crate::repository::Repository;
 use crate::run_command::{ChildProcess, capture_command, run_command};
+use crate::sh_i18n::{eval_gettext, sh_gettext, sh_i18n};
 use crate::stdio::exit;
 use crate::strbuf;
 use crate::usage::b;
@@ -14,7 +15,7 @@ use crate::wrapper::{cstr, getenv, setenv};
 use std::collections::HashMap;
 use std::ffi::CStr;
 
-const USAGE: &str = "usage: git submodule [--quiet] [--cached]
+const USAGE: &str = "[--quiet] [--cached]
    or: git submodule [--quiet] add [-b <branch>] [-f|--force] [--name <name>] [--reference <repository>] [--] <repository> [<path>]
    or: git submodule [--quiet] status [--cached] [--recursive] [--] [<path>...]
    or: git submodule [--quiet] init [--] [<path>...]
@@ -25,12 +26,15 @@ const USAGE: &str = "usage: git submodule [--quiet] [--cached]
    or: git submodule [--quiet] summary [--cached|--files] [--summary-limit <n>] [commit] [--] [<path>...]
    or: git submodule [--quiet] foreach [--recursive] <command>
    or: git submodule [--quiet] sync [--recursive] [--] [<path>...]
-   or: git submodule [--quiet] absorbgitdirs [--] [<path>...]
-";
+   or: git submodule [--quiet] absorbgitdirs [--] [<path>...]";
+
+fn usage_text() -> Vec<u8> {
+    eval_gettext("usage: $dashless $USAGE", &[("dashless", b"git submodule"), ("USAGE", USAGE.as_bytes())])
+}
 
 /// `usage` of git-sh-setup.
 fn usage() -> ! {
-    eprintf!("{}", USAGE);
+    eprintf!("{}\n", b(&usage_text()));
     exit(1)
 }
 
@@ -266,7 +270,6 @@ fn rev_parse(args: &[&str], no_stderr: bool) -> Result<Vec<u8>, i32> {
 
 /// Goes to the top of the work tree and returns the prefix.
 fn sh_setup() -> Vec<u8> {
-    sh_i18n();
     let git_dir = rev_parse(&["--git-dir"], false).unwrap_or_else(|code| exit(code));
     // An exported variable stays exported, and becomes absolute.
     if getenv("GIT_DIR").is_some() {
@@ -279,11 +282,10 @@ fn sh_setup() -> Vec<u8> {
         if rev_parse(&["--show-toplevel"], false).is_ok_and(|cdup| sh_cd(&cdup)) {
             return wt_prefix;
         }
-        eprintf!("Cannot chdir to $cdup, the toplevel of the working tree\n");
+        eprintf!("{}\n", b(&sh_gettext("Cannot chdir to $cdup, the toplevel of the working tree")));
         exit(1);
     }
-    eprintf!("fatal: {}/git-submodule cannot be used without a working tree.\n", b(&git_exec_path()));
-    exit(1)
+    die_without_work_tree(&[&git_exec_path()[..], b"/git-submodule"].concat())
 }
 
 /// Pathname expansion of the shell: the names that match, or the word itself.
@@ -316,8 +318,9 @@ pub fn shell_words(value: &[u8]) -> Vec<Vec<u8>> {
 
 pub fn cmd_submodule(args: Vec<Vec<u8>>, _prefix: Option<&'static [u8]>, _repo: Option<&'static Repository>) -> i32 {
     let mut args = &args[1..];
+    sh_i18n();
     if args.first().is_some_and(|arg| arg == b"-h") {
-        printf!("{}", USAGE);
+        printf!("{}\n", b(&usage_text()));
         return 0;
     }
     let wt_prefix = sh_setup();

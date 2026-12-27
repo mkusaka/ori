@@ -223,6 +223,7 @@ pub mod sequencer;
 pub mod serve;
 pub mod server_info;
 pub mod setup;
+pub mod sh_i18n;
 pub mod sh_i18n_envsubst;
 pub mod shallow;
 pub mod shell;
