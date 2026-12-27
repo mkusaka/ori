@@ -87,7 +87,7 @@ full)
 	case $what in
 	diff | processes | german)
 		case $what in diff) option= ;; processes) option=--processes ;; german) option='--locale de_DE.UTF-8' ;; esac
-		names=$(python3 compat/linux/share.py diff "$share")
+		names=$(python3 compat/share.py diff "$share")
 		counted python3 compat/diff/run.py --upstream "$up" --ori "$ori" --jobs "$jobs" --again 3 -v --results "$out/results" $option $names || rc=$?
 		;;
 	official) counted python3 compat/macos/official.py --share "$share" --jobs "$jobs" --out "$out" || rc=$? ;;
@@ -104,7 +104,7 @@ full)
 		;;
 	listing) counted python3 compat/faults/run.py --upstream "$up" --listing --all "$ori" --results "$out/results" --jobs "$jobs" --share "$share" || rc=$? ;;
 	state)
-		python3 compat/linux/share.py state-macos "$share" >"$out/scripts.txt"
+		python3 compat/share.py state-macos "$share" >"$out/scripts.txt"
 		JOBS=$jobs
 		. compat/state/share.sh
 		;;
@@ -115,7 +115,7 @@ full)
 		;;
 	esac
 	date -u '+%FT%TZ end' >>"$out/machine.txt"
-	python3 compat/macos/count.py "$what" "$share" "$out" "${SEEDS:-1-200}" || rc=5
+	python3 compat/count.py "$what" "$share" "$out" "${SEEDS:-1-200}" || rc=5
 	echo "$what $share: status $rc" | tee "$out/status.txt"
 	exit $rc
 	;;

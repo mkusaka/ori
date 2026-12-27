@@ -11,7 +11,7 @@ import argparse, collections, json, os, subprocess, sys
 from pathlib import Path
 
 COMPAT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(COMPAT / "linux"), str(COMPAT / "harness")]
+sys.path[:0] = [str(COMPAT), str(COMPAT / "harness")]
 sys.dont_write_bytecode = True
 import report, share
 
@@ -26,8 +26,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--ori", type=Path, default=WORK / "ori-install", help="the installation of ori")
     a = ap.parse_args()
-    k, n = map(int, a.share.split("/"))
-    scripts = share.shares(share.official(), n)[k - 1]
+    k = a.share.split("/")[0]
+    scripts = share.share_of("official", a.share)
     (a.out / "scripts.json").write_text(json.dumps(scripts))
     label, records = f"official-{k}", {}
     for lane in LANES:

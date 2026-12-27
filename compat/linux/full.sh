@@ -35,21 +35,19 @@ controls-faults)
 diff | processes | german)
 	case $step in diff) option= ;; processes) option=--processes ;; german) option='--locale de_DE.UTF-8' ;; esac
 	counted python3 compat/diff/run.py --upstream $up --ori $ori --jobs "$JOBS" --again 3 -v --results "$out/results" $option \
-		$(python3 compat/linux/share.py diff "$share") || rc=$?
-	python3 compat/macos/count.py "$step" "$share" "$out" 1-200 || rc=5
+		$(python3 compat/share.py diff "$share") || rc=$?
 	;;
 fuzz)
 	counted python3 compat/fuzz/fuzz.py --upstream $up --ori $ori --jobs "$JOBS" --seeds 1-200 --share "$share" --results "$out/results.tsv" >"$out/log.txt" 2>&1 || rc=$?
 	echo "$rc" >"$out/fuzz-status.txt"
 	# 1 is that something was found, or that a rule is missing here.
 	test "$rc" != 1 || rc=0
-	python3 compat/macos/count.py fuzz "$share" "$out" 1-200 || rc=5
 	;;
 faults) counted python3 compat/faults/run.py --upstream $up --all $ori --results "$out/results" --jobs "$JOBS" --share "$share" $sequences || rc=$? ;;
 again) counted python3 compat/faults/run.py --upstream $up --ori $ori --only compat/faults/again-linux.jsonl --results "$out/results" --jobs "$JOBS" || rc=$? ;;
 listing) counted python3 compat/faults/run.py --upstream $up --listing --all $ori --results "$out/results" --jobs "$JOBS" --share "$share" || rc=$? ;;
 wire)
-	python3 compat/linux/share.py wire "$share" >"$out/units.tsv"
+	python3 compat/share.py wire "$share" >"$out/units.tsv"
 	while read -r name arguments; do
 		echo "== $name"
 		# 2: something was not run or not recorded, anything else but 0: differences.
@@ -58,10 +56,14 @@ wire)
 	done <"$out/units.tsv"
 	;;
 state)
-	python3 compat/linux/share.py state "$share" >"$out/scripts.txt"
+	python3 compat/share.py state "$share" >"$out/scripts.txt"
 	. compat/state/share.sh
 	;;
 *) echo "no such step: $step" >&2; exit 129 ;;
+esac
+case $step in
+controls-* | again) ;;
+*) python3 compat/count.py "$step" "$share" "$out" 1-200 || rc=5 ;;
 esac
 echo "$step $share: status $rc" | tee "$out/status.txt"
 exit $rc

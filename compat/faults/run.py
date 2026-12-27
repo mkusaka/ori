@@ -81,7 +81,7 @@ took and what its processes did is recorded.
 and reftable: the controls, SIGKILL at each step, the other faults at each N-th
 step (5), those of --contents at each step, the signals to waiting commands, and parallel writers for N seconds
 (20). Names of scenarios restrict it to those. --share K/N only does the K-th of N
-shares, so that N processes or machines can do it, each with its own DIR. --hash only does
+shares (../share.py), so that N processes or machines can do it, each with its own DIR. --hash only does
 the parts with that algorithm; the others can follow in the same DIR.
 
 A command that meets a time limit (LIMITS), on either side or on both, also one that
@@ -103,6 +103,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from patterns import accepting
+import share as divide
 
 HERE = Path(__file__).resolve().parent
 MACOS = sys.platform == "darwin"
@@ -731,7 +732,8 @@ class Harness:
                 parts.append(("stale packed-refs", algorithm, self.stale))
         share, shares = map(int, (self.args.share or "1/1").split("/"))
         # They keep their numbers in the whole.
-        selected = [p for p in list(enumerate(parts, 1))[share - 1::shares] if only in (None, p[1][1])]
+        mine = set(divide.shares("listing" if self.args.listing else "faults", [f"{algorithm} {part}" for part, algorithm, _ in parts], shares)[share - 1])
+        selected = [p for p in enumerate(parts, 1) if f"{p[1][1]} {p[1][0]}" in mine and only in (None, p[1][1])]
         # What there is to do, for who adds up the shares.
         (Path(self.args.results) / "parts.json").write_text(json.dumps({"of": len(parts), "parts": [f"{algorithm} {part}" for _, (part, algorithm, _) in selected]}))
         for number, (part, algorithm, run) in selected:

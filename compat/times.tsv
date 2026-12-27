@@ -1,0 +1,2626 @@
+# step	name	seconds, on Linux in December 2026: faults (one part after the other with 4 jobs), diff (sum of both programs) and wire in GitHub Actions,
+# state (sum of all runs of a script) in a virtual machine. Only the ratios within a step matter, see share.py.
+faults	sha1 KILL add files	13
+faults	sha1 KILL add reftable	12
+faults	sha1 KILL add-large files	11
+faults	sha1 KILL add-large reftable	11
+faults	sha1 KILL add-split files	11
+faults	sha1 KILL add-split reftable	11
+faults	sha1 KILL alternates files	5.0
+faults	sha1 KILL alternates reftable	5.0
+faults	sha1 KILL am files	34
+faults	sha1 KILL am reftable	35
+faults	sha1 KILL am-3way-conflict files	40
+faults	sha1 KILL am-3way-conflict reftable	40
+faults	sha1 KILL am-abort files	26
+faults	sha1 KILL am-abort reftable	27
+faults	sha1 KILL am-hg files	24
+faults	sha1 KILL am-hg reftable	22
+faults	sha1 KILL am-interactive-signoff files	31
+faults	sha1 KILL am-interactive-signoff reftable	32
+faults	sha1 KILL am-stgit files	23
+faults	sha1 KILL am-stgit reftable	25
+faults	sha1 KILL am-stops files	17
+faults	sha1 KILL am-stops reftable	17
+faults	sha1 KILL apply-index files	11
+faults	sha1 KILL apply-index reftable	11
+faults	sha1 KILL bisect files	13
+faults	sha1 KILL bisect reftable	14
+faults	sha1 KILL bisect-log files	13
+faults	sha1 KILL bisect-log reftable	14
+faults	sha1 KILL bisect-reset files	13
+faults	sha1 KILL bisect-reset reftable	13
+faults	sha1 KILL bisect-skip files	3.0
+faults	sha1 KILL bisect-skip reftable	3.0
+faults	sha1 KILL branch-copy files	3.0
+faults	sha1 KILL branch-copy reftable	3.0
+faults	sha1 KILL branch-description files	3.0
+faults	sha1 KILL branch-description reftable	3.0
+faults	sha1 KILL branch-move files	3.0
+faults	sha1 KILL branch-move reftable	4.0
+faults	sha1 KILL branch-track files	12
+faults	sha1 KILL branch-track reftable	13
+faults	sha1 KILL checkout files	11
+faults	sha1 KILL checkout reftable	12
+faults	sha1 KILL cherry-pick files	33
+faults	sha1 KILL cherry-pick reftable	39
+faults	sha1 KILL cherry-pick-abort files	12
+faults	sha1 KILL cherry-pick-abort reftable	14
+faults	sha1 KILL cherry-pick-conflict files	20
+faults	sha1 KILL cherry-pick-conflict reftable	21
+faults	sha1 KILL cherry-pick-continue files	30
+faults	sha1 KILL cherry-pick-continue reftable	37
+faults	sha1 KILL clone files	5.0
+faults	sha1 KILL clone reftable	4.0
+faults	sha1 KILL clone-local files	21
+faults	sha1 KILL clone-local reftable	16
+faults	sha1 KILL clone-worktree files	14
+faults	sha1 KILL clone-worktree reftable	17
+faults	sha1 KILL commit files	13
+faults	sha1 KILL commit reftable	14
+faults	sha1 KILL commit-amend files	13
+faults	sha1 KILL commit-amend reftable	13
+faults	sha1 KILL commit-graph files	3.0
+faults	sha1 KILL commit-graph reftable	3.0
+faults	sha1 KILL commit-graph-chain files	3.0
+faults	sha1 KILL commit-graph-chain reftable	3.0
+faults	sha1 KILL commit-graph-merge files	3.0
+faults	sha1 KILL commit-graph-merge reftable	3.0
+faults	sha1 KILL commit-large files	13
+faults	sha1 KILL commit-large reftable	13
+faults	sha1 KILL commit-large-editor files	14
+faults	sha1 KILL commit-large-editor reftable	14
+faults	sha1 KILL commit-path files	13
+faults	sha1 KILL commit-path reftable	12
+faults	sha1 KILL commit-signoff files	13
+faults	sha1 KILL commit-signoff reftable	13
+faults	sha1 KILL commit-verbose files	12
+faults	sha1 KILL commit-verbose reftable	13
+faults	sha1 KILL compact files	4.0
+faults	sha1 KILL compact reftable	5.0
+faults	sha1 KILL compatible files	12
+faults	sha1 KILL compatible reftable	11
+faults	sha1 KILL config files	3.0
+faults	sha1 KILL config reftable	3.0
+faults	sha1 KILL config-section files	3.0
+faults	sha1 KILL config-section reftable	3.0
+faults	sha1 KILL config-worktree files	3.0
+faults	sha1 KILL config-worktree reftable	3.0
+faults	sha1 KILL copy-branch files	3.0
+faults	sha1 KILL copy-branch reftable	3.0
+faults	sha1 KILL delete-nested files	3.0
+faults	sha1 KILL delete-nested reftable	3.0
+faults	sha1 KILL delete-ref files	3.0
+faults	sha1 KILL delete-ref reftable	3.0
+faults	sha1 KILL diff-output files	11
+faults	sha1 KILL diff-output reftable	11
+faults	sha1 KILL diff-output-large files	11
+faults	sha1 KILL diff-output-large reftable	11
+faults	sha1 KILL directories files	3.0
+faults	sha1 KILL directories reftable	3.0
+faults	sha1 KILL export-marks files	3.0
+faults	sha1 KILL export-marks reftable	3.0
+faults	sha1 KILL fast-forward files	11
+faults	sha1 KILL fast-forward reftable	12
+faults	sha1 KILL fast-import files	4.0
+faults	sha1 KILL fast-import reftable	4.0
+faults	sha1 KILL fetch files	6.0
+faults	sha1 KILL fetch reftable	7.0
+faults	sha1 KILL fetch-head files	6.0
+faults	sha1 KILL fetch-head reftable	8.0
+faults	sha1 KILL fetch-large files	6.0
+faults	sha1 KILL fetch-large reftable	9.0
+faults	sha1 KILL format-patch files	3.0
+faults	sha1 KILL format-patch reftable	3.0
+faults	sha1 KILL format-patch-attach files	3.0
+faults	sha1 KILL format-patch-attach reftable	4.0
+faults	sha1 KILL fsync files	13
+faults	sha1 KILL fsync reftable	13
+faults	sha1 KILL fsync-batch files	14
+faults	sha1 KILL fsync-batch reftable	14
+faults	sha1 KILL fsync-object-files files	13
+faults	sha1 KILL fsync-object-files reftable	13
+faults	sha1 KILL gc files	6.0
+faults	sha1 KILL gc reftable	12
+faults	sha1 KILL gc-garbage files	6.0
+faults	sha1 KILL gc-garbage reftable	5.0
+faults	sha1 KILL hash-object files	3.0
+faults	sha1 KILL hash-object reftable	3.0
+faults	sha1 KILL history-fixup files	5.0
+faults	sha1 KILL history-fixup reftable	5.0
+faults	sha1 KILL history-reword files	4.0
+faults	sha1 KILL history-reword reftable	4.0
+faults	sha1 KILL index-pack files	4.0
+faults	sha1 KILL index-pack reftable	5.0
+faults	sha1 KILL init files	3.0
+faults	sha1 KILL init reftable	3.0
+faults	sha1 KILL init-worktree files	3.0
+faults	sha1 KILL init-worktree reftable	4.0
+faults	sha1 KILL log-output files	3.0
+faults	sha1 KILL log-output reftable	3.0
+faults	sha1 KILL mailinfo files	3.0
+faults	sha1 KILL mailinfo reftable	3.0
+faults	sha1 KILL mailsplit files	3.0
+faults	sha1 KILL mailsplit reftable	3.0
+faults	sha1 KILL merge files	29
+faults	sha1 KILL merge reftable	30
+faults	sha1 KILL merge-abort files	12
+faults	sha1 KILL merge-abort reftable	13
+faults	sha1 KILL merge-autostash files	213
+faults	sha1 KILL merge-autostash reftable	308
+faults	sha1 KILL merge-conflict files	24
+faults	sha1 KILL merge-conflict reftable	25
+faults	sha1 KILL merge-continue files	12
+faults	sha1 KILL merge-continue reftable	14
+faults	sha1 KILL merge-edit files	30
+faults	sha1 KILL merge-edit reftable	29
+faults	sha1 KILL merge-file files	3.0
+faults	sha1 KILL merge-file reftable	3.0
+faults	sha1 KILL merge-no-commit files	24
+faults	sha1 KILL merge-no-commit reftable	26
+faults	sha1 KILL merge-octopus files	44
+faults	sha1 KILL merge-octopus reftable	45
+faults	sha1 KILL merge-squash files	23
+faults	sha1 KILL merge-squash reftable	26
+faults	sha1 KILL merge-squash-commit files	12
+faults	sha1 KILL merge-squash-commit reftable	12
+faults	sha1 KILL midx files	13
+faults	sha1 KILL midx reftable	13
+faults	sha1 KILL midx-chain files	3.0
+faults	sha1 KILL midx-chain reftable	3.0
+faults	sha1 KILL midx-expire files	13
+faults	sha1 KILL midx-expire reftable	13
+faults	sha1 KILL midx-unchain files	13
+faults	sha1 KILL midx-unchain reftable	13
+faults	sha1 KILL migrate-refs files	4.0
+faults	sha1 KILL migrate-refs reftable	5.0
+faults	sha1 KILL mv files	11
+faults	sha1 KILL mv reftable	11
+faults	sha1 KILL notes files	3.0
+faults	sha1 KILL notes reftable	3.0
+faults	sha1 KILL notes-edit files	4.0
+faults	sha1 KILL notes-edit reftable	5.0
+faults	sha1 KILL notes-editor files	4.0
+faults	sha1 KILL notes-editor reftable	4.0
+faults	sha1 KILL notes-merge files	3.0
+faults	sha1 KILL notes-merge reftable	4.0
+faults	sha1 KILL pack-refs files	3.0
+faults	sha1 KILL pack-refs reftable	3.0
+faults	sha1 KILL prune files	3.0
+faults	sha1 KILL prune reftable	3.0
+faults	sha1 KILL prune-temporary files	4.0
+faults	sha1 KILL prune-temporary reftable	4.0
+faults	sha1 KILL pull-rebase files	45
+faults	sha1 KILL pull-rebase reftable	56
+faults	sha1 KILL push files	10
+faults	sha1 KILL push reftable	9.0
+faults	sha1 KILL push-keep files	5.0
+faults	sha1 KILL push-keep reftable	9.0
+faults	sha1 KILL rebase files	45
+faults	sha1 KILL rebase reftable	56
+faults	sha1 KILL rebase-abort files	13
+faults	sha1 KILL rebase-abort reftable	16
+faults	sha1 KILL rebase-apply files	45
+faults	sha1 KILL rebase-apply reftable	52
+faults	sha1 KILL rebase-autostash files	393
+faults	sha1 KILL rebase-autostash reftable	654
+faults	sha1 KILL rebase-conflict files	31
+faults	sha1 KILL rebase-conflict reftable	35
+faults	sha1 KILL rebase-continue files	28
+faults	sha1 KILL rebase-continue reftable	31
+faults	sha1 KILL rebase-edit-todo files	3.0
+faults	sha1 KILL rebase-edit-todo reftable	3.0
+faults	sha1 KILL rebase-i files	139
+faults	sha1 KILL rebase-i reftable	231
+faults	sha1 KILL rebase-i-conflict files	31
+faults	sha1 KILL rebase-i-conflict reftable	34
+faults	sha1 KILL rebase-i-edit files	33
+faults	sha1 KILL rebase-i-edit reftable	37
+faults	sha1 KILL rebase-i-reword files	47
+faults	sha1 KILL rebase-i-reword reftable	63
+faults	sha1 KILL rebase-i-squash files	46
+faults	sha1 KILL rebase-i-squash reftable	56
+faults	sha1 KILL rebase-merges files	75
+faults	sha1 KILL rebase-merges reftable	106
+faults	sha1 KILL reflog-delete files	3.0
+faults	sha1 KILL reflog-delete reftable	3.0
+faults	sha1 KILL reflog-expire files	3.0
+faults	sha1 KILL reflog-expire reftable	4.0
+faults	sha1 KILL remerge-diff files	3.0
+faults	sha1 KILL remerge-diff reftable	3.0
+faults	sha1 KILL remote-remove files	4.0
+faults	sha1 KILL remote-remove reftable	4.0
+faults	sha1 KILL remote-rename files	7.0
+faults	sha1 KILL remote-rename reftable	4.0
+faults	sha1 KILL rename-branch files	3.0
+faults	sha1 KILL rename-branch reftable	3.0
+faults	sha1 KILL rename-over-directories files	3.0
+faults	sha1 KILL rename-over-directories reftable	3.0
+faults	sha1 KILL repack files	4.0
+faults	sha1 KILL repack reftable	4.0
+faults	sha1 KILL repack-cruft files	5.0
+faults	sha1 KILL repack-cruft reftable	6.0
+faults	sha1 KILL repack-midx files	13
+faults	sha1 KILL repack-midx reftable	14
+faults	sha1 KILL repack-midx-chain files	4.0
+faults	sha1 KILL repack-midx-chain reftable	4.0
+faults	sha1 KILL rerere files	3.0
+faults	sha1 KILL rerere reftable	3.0
+faults	sha1 KILL reset files	12
+faults	sha1 KILL reset reftable	12
+faults	sha1 KILL reset-mixed files	12
+faults	sha1 KILL reset-mixed reftable	13
+faults	sha1 KILL restore files	11
+faults	sha1 KILL restore reftable	11
+faults	sha1 KILL revert files	31
+faults	sha1 KILL revert reftable	33
+faults	sha1 KILL rm files	11
+faults	sha1 KILL rm reftable	12
+faults	sha1 KILL server-info files	3.0
+faults	sha1 KILL server-info reftable	3.0
+faults	sha1 KILL shared files	14
+faults	sha1 KILL shared reftable	15
+faults	sha1 KILL sparse files	11
+faults	sha1 KILL sparse reftable	12
+faults	sha1 KILL sparse-disable files	11
+faults	sha1 KILL sparse-disable reftable	11
+faults	sha1 KILL sparse-init files	12
+faults	sha1 KILL sparse-init reftable	11
+faults	sha1 KILL stale-table files	3.0
+faults	sha1 KILL stale-table reftable	3.0
+faults	sha1 KILL stash files	24
+faults	sha1 KILL stash reftable	25
+faults	sha1 KILL stash-pop files	23
+faults	sha1 KILL stash-pop reftable	25
+faults	sha1 KILL submodule-add files	39
+faults	sha1 KILL submodule-add reftable	32
+faults	sha1 KILL submodule-deinit files	3.0
+faults	sha1 KILL submodule-deinit reftable	3.0
+faults	sha1 KILL submodule-update files	203
+faults	sha1 KILL submodule-update reftable	206
+faults	sha1 KILL symbolic-ref files	3.0
+faults	sha1 KILL symbolic-ref reftable	3.0
+faults	sha1 KILL symlink-ref files	3.0
+faults	sha1 KILL symlink-ref reftable	3.0
+faults	sha1 KILL tag files	3.0
+faults	sha1 KILL tag reftable	3.0
+faults	sha1 KILL tag-edit files	3.0
+faults	sha1 KILL tag-edit reftable	3.0
+faults	sha1 KILL tag-editor files	3.0
+faults	sha1 KILL tag-editor reftable	3.0
+faults	sha1 KILL update-index-split files	11
+faults	sha1 KILL update-index-split reftable	11
+faults	sha1 KILL update-refs files	4.0
+faults	sha1 KILL update-refs reftable	3.0
+faults	sha1 KILL worktree files	13
+faults	sha1 KILL worktree reftable	12
+faults	sha1 KILL worktree-lock files	3.0
+faults	sha1 KILL worktree-lock reftable	3.0
+faults	sha1 KILL worktree-move files	3.0
+faults	sha1 KILL worktree-move reftable	3.0
+faults	sha1 KILL worktree-prune files	3.0
+faults	sha1 KILL worktree-prune reftable	3.0
+faults	sha1 KILL worktree-remove files	11
+faults	sha1 KILL worktree-remove reftable	11
+faults	sha1 KILL worktree-repair files	3.0
+faults	sha1 KILL worktree-repair reftable	3.0
+faults	sha1 children alias	5.0
+faults	sha1 children clone-checkout	6.0
+faults	sha1 children clone-http	12
+faults	sha1 children clone-pack	6.0
+faults	sha1 children clone-ssh	6.0
+faults	sha1 children commit-editor	39
+faults	sha1 children commit-msg	6.0
+faults	sha1 children commit-post-commit	5.0
+faults	sha1 children commit-pre-commit	5.0
+faults	sha1 children commit-sign	5.0
+faults	sha1 children commit-transaction	5.0
+faults	sha1 children fetch-http	13
+faults	sha1 children fetch-pack	7.0
+faults	sha1 children fetch-ssh	7.0
+faults	sha1 children fetch-transaction	7.0
+faults	sha1 children filter	5.0
+faults	sha1 children filter-ignoring	39
+faults	sha1 children merge-editor	40
+faults	sha1 children pager	73
+faults	sha1 children push-http	13
+faults	sha1 children push-pre-push	7.0
+faults	sha1 children push-pre-receive	7.0
+faults	sha1 children push-ssh	5.0
+faults	sha1 children rebase-apply	7.0
+faults	sha1 children rebase-exec	6.0
+faults	sha1 children rebase-post-rewrite	5.0
+faults	sha1 children rebase-pre-commit	6.0
+faults	sha1 children rebase-pre-rebase	6.0
+faults	sha1 children rebase-reword	6.0
+faults	sha1 children rebase-sequence	39
+faults	sha1 contents alternates files	4.0
+faults	sha1 contents alternates reftable	4.0
+faults	sha1 contents am files	32
+faults	sha1 contents am reftable	30
+faults	sha1 contents am-3way-conflict files	38
+faults	sha1 contents am-3way-conflict reftable	39
+faults	sha1 contents am-hg files	21
+faults	sha1 contents am-hg reftable	21
+faults	sha1 contents am-interactive-signoff files	31
+faults	sha1 contents am-interactive-signoff reftable	32
+faults	sha1 contents am-stgit files	20
+faults	sha1 contents am-stgit reftable	22
+faults	sha1 contents am-stops files	17
+faults	sha1 contents am-stops reftable	17
+faults	sha1 contents bisect-log files	12
+faults	sha1 contents bisect-log reftable	13
+faults	sha1 contents bisect-skip files	3.0
+faults	sha1 contents bisect-skip reftable	3.0
+faults	sha1 contents branch-description files	3.0
+faults	sha1 contents branch-description reftable	3.0
+faults	sha1 contents cherry-pick-conflict files	20
+faults	sha1 contents cherry-pick-conflict reftable	21
+faults	sha1 contents cherry-pick-continue files	30
+faults	sha1 contents cherry-pick-continue reftable	34
+faults	sha1 contents commit files	11
+faults	sha1 contents commit reftable	11
+faults	sha1 contents commit-amend files	11
+faults	sha1 contents commit-amend reftable	11
+faults	sha1 contents commit-large files	11
+faults	sha1 contents commit-large reftable	13
+faults	sha1 contents commit-large-editor files	12
+faults	sha1 contents commit-large-editor reftable	12
+faults	sha1 contents commit-signoff files	11
+faults	sha1 contents commit-signoff reftable	11
+faults	sha1 contents commit-verbose files	11
+faults	sha1 contents commit-verbose reftable	11
+faults	sha1 contents diff-output files	11
+faults	sha1 contents diff-output reftable	11
+faults	sha1 contents diff-output-large files	12
+faults	sha1 contents diff-output-large reftable	11
+faults	sha1 contents export-marks files	3.0
+faults	sha1 contents export-marks reftable	3.0
+faults	sha1 contents fast-import files	3.0
+faults	sha1 contents fast-import reftable	4.0
+faults	sha1 contents fetch-head files	4.0
+faults	sha1 contents fetch-head reftable	5.0
+faults	sha1 contents format-patch files	3.0
+faults	sha1 contents format-patch reftable	3.0
+faults	sha1 contents format-patch-attach files	3.0
+faults	sha1 contents format-patch-attach reftable	3.0
+faults	sha1 contents history-reword files	4.0
+faults	sha1 contents history-reword reftable	4.0
+faults	sha1 contents log-output files	4.0
+faults	sha1 contents log-output reftable	3.0
+faults	sha1 contents mailinfo files	3.0
+faults	sha1 contents mailinfo reftable	3.0
+faults	sha1 contents mailsplit files	3.0
+faults	sha1 contents mailsplit reftable	3.0
+faults	sha1 contents merge files	28
+faults	sha1 contents merge reftable	29
+faults	sha1 contents merge-autostash files	105
+faults	sha1 contents merge-autostash reftable	178
+faults	sha1 contents merge-conflict files	24
+faults	sha1 contents merge-conflict reftable	24
+faults	sha1 contents merge-continue files	11
+faults	sha1 contents merge-continue reftable	12
+faults	sha1 contents merge-edit files	27
+faults	sha1 contents merge-edit reftable	28
+faults	sha1 contents merge-file files	3.0
+faults	sha1 contents merge-file reftable	3.0
+faults	sha1 contents merge-no-commit files	23
+faults	sha1 contents merge-no-commit reftable	24
+faults	sha1 contents merge-octopus files	42
+faults	sha1 contents merge-octopus reftable	44
+faults	sha1 contents merge-squash files	23
+faults	sha1 contents merge-squash reftable	25
+faults	sha1 contents merge-squash-commit files	11
+faults	sha1 contents merge-squash-commit reftable	11
+faults	sha1 contents notes files	4.0
+faults	sha1 contents notes reftable	3.0
+faults	sha1 contents notes-edit files	3.0
+faults	sha1 contents notes-edit reftable	4.0
+faults	sha1 contents notes-editor files	3.0
+faults	sha1 contents notes-editor reftable	4.0
+faults	sha1 contents notes-merge files	3.0
+faults	sha1 contents notes-merge reftable	4.0
+faults	sha1 contents rebase files	42
+faults	sha1 contents rebase reftable	51
+faults	sha1 contents rebase-apply files	42
+faults	sha1 contents rebase-apply reftable	49
+faults	sha1 contents rebase-conflict files	32
+faults	sha1 contents rebase-conflict reftable	32
+faults	sha1 contents rebase-continue files	25
+faults	sha1 contents rebase-continue reftable	29
+faults	sha1 contents rebase-edit-todo files	3.0
+faults	sha1 contents rebase-edit-todo reftable	3.0
+faults	sha1 contents rebase-i files	107
+faults	sha1 contents rebase-i reftable	168
+faults	sha1 contents rebase-i-conflict files	31
+faults	sha1 contents rebase-i-conflict reftable	35
+faults	sha1 contents rebase-i-edit files	35
+faults	sha1 contents rebase-i-edit reftable	40
+faults	sha1 contents rebase-i-reword files	49
+faults	sha1 contents rebase-i-reword reftable	57
+faults	sha1 contents rebase-i-squash files	46
+faults	sha1 contents rebase-i-squash reftable	47
+faults	sha1 contents rebase-merges files	79
+faults	sha1 contents rebase-merges reftable	85
+faults	sha1 contents rerere files	3.0
+faults	sha1 contents rerere reftable	3.0
+faults	sha1 contents revert files	32
+faults	sha1 contents revert reftable	35
+faults	sha1 contents server-info files	3.0
+faults	sha1 contents server-info reftable	3.0
+faults	sha1 contents sparse-init files	11
+faults	sha1 contents sparse-init reftable	11
+faults	sha1 contents tag files	3.0
+faults	sha1 contents tag reftable	3.0
+faults	sha1 contents tag-edit files	3.0
+faults	sha1 contents tag-edit reftable	3.0
+faults	sha1 contents tag-editor files	3.0
+faults	sha1 contents tag-editor reftable	3.0
+faults	sha1 controls	696
+faults	sha1 others add files	12
+faults	sha1 others add reftable	12
+faults	sha1 others add-large files	11
+faults	sha1 others add-large reftable	12
+faults	sha1 others add-split files	11
+faults	sha1 others add-split reftable	11
+faults	sha1 others alternates files	7.0
+faults	sha1 others alternates reftable	7.0
+faults	sha1 others am files	36
+faults	sha1 others am reftable	32
+faults	sha1 others am-3way-conflict files	39
+faults	sha1 others am-3way-conflict reftable	39
+faults	sha1 others am-abort files	25
+faults	sha1 others am-abort reftable	26
+faults	sha1 others am-hg files	23
+faults	sha1 others am-hg reftable	24
+faults	sha1 others am-interactive-signoff files	32
+faults	sha1 others am-interactive-signoff reftable	36
+faults	sha1 others am-stgit files	24
+faults	sha1 others am-stgit reftable	24
+faults	sha1 others am-stops files	17
+faults	sha1 others am-stops reftable	17
+faults	sha1 others apply-index files	11
+faults	sha1 others apply-index reftable	11
+faults	sha1 others bisect files	13
+faults	sha1 others bisect reftable	16
+faults	sha1 others bisect-log files	13
+faults	sha1 others bisect-log reftable	15
+faults	sha1 others bisect-reset files	12
+faults	sha1 others bisect-reset reftable	13
+faults	sha1 others bisect-skip files	3.0
+faults	sha1 others bisect-skip reftable	3.0
+faults	sha1 others branch-copy files	3.0
+faults	sha1 others branch-copy reftable	3.0
+faults	sha1 others branch-description files	3.0
+faults	sha1 others branch-description reftable	3.0
+faults	sha1 others branch-move files	3.0
+faults	sha1 others branch-move reftable	4.0
+faults	sha1 others branch-track files	13
+faults	sha1 others branch-track reftable	14
+faults	sha1 others checkout files	11
+faults	sha1 others checkout reftable	13
+faults	sha1 others cherry-pick files	35
+faults	sha1 others cherry-pick reftable	39
+faults	sha1 others cherry-pick-abort files	13
+faults	sha1 others cherry-pick-abort reftable	14
+faults	sha1 others cherry-pick-conflict files	20
+faults	sha1 others cherry-pick-conflict reftable	23
+faults	sha1 others cherry-pick-continue files	33
+faults	sha1 others cherry-pick-continue reftable	40
+faults	sha1 others clone files	7.0
+faults	sha1 others clone reftable	7.0
+faults	sha1 others clone-local files	22
+faults	sha1 others clone-local reftable	21
+faults	sha1 others clone-worktree files	16
+faults	sha1 others clone-worktree reftable	16
+faults	sha1 others commit files	14
+faults	sha1 others commit reftable	14
+faults	sha1 others commit-amend files	13
+faults	sha1 others commit-amend reftable	13
+faults	sha1 others commit-graph files	3.0
+faults	sha1 others commit-graph reftable	3.0
+faults	sha1 others commit-graph-chain files	3.0
+faults	sha1 others commit-graph-chain reftable	3.0
+faults	sha1 others commit-graph-merge files	3.0
+faults	sha1 others commit-graph-merge reftable	3.0
+faults	sha1 others commit-large files	12
+faults	sha1 others commit-large reftable	12
+faults	sha1 others commit-large-editor files	13
+faults	sha1 others commit-large-editor reftable	13
+faults	sha1 others commit-path files	12
+faults	sha1 others commit-path reftable	12
+faults	sha1 others commit-signoff files	14
+faults	sha1 others commit-signoff reftable	12
+faults	sha1 others commit-verbose files	13
+faults	sha1 others commit-verbose reftable	14
+faults	sha1 others compact files	4.0
+faults	sha1 others compact reftable	4.0
+faults	sha1 others compatible files	12
+faults	sha1 others compatible reftable	11
+faults	sha1 others config files	3.0
+faults	sha1 others config reftable	3.0
+faults	sha1 others config-section files	3.0
+faults	sha1 others config-section reftable	3.0
+faults	sha1 others config-worktree files	3.0
+faults	sha1 others config-worktree reftable	3.0
+faults	sha1 others copy-branch files	3.0
+faults	sha1 others copy-branch reftable	3.0
+faults	sha1 others delete-nested files	3.0
+faults	sha1 others delete-nested reftable	3.0
+faults	sha1 others delete-ref files	3.0
+faults	sha1 others delete-ref reftable	3.0
+faults	sha1 others diff-output files	11
+faults	sha1 others diff-output reftable	11
+faults	sha1 others diff-output-large files	11
+faults	sha1 others diff-output-large reftable	12
+faults	sha1 others directories files	3.0
+faults	sha1 others directories reftable	3.0
+faults	sha1 others export-marks files	3.0
+faults	sha1 others export-marks reftable	3.0
+faults	sha1 others fast-forward files	11
+faults	sha1 others fast-forward reftable	12
+faults	sha1 others fast-import files	4.0
+faults	sha1 others fast-import reftable	5.0
+faults	sha1 others fetch files	6.0
+faults	sha1 others fetch reftable	7.0
+faults	sha1 others fetch-head files	6.0
+faults	sha1 others fetch-head reftable	8.0
+faults	sha1 others fetch-large files	6.0
+faults	sha1 others fetch-large reftable	8.0
+faults	sha1 others format-patch files	3.0
+faults	sha1 others format-patch reftable	3.0
+faults	sha1 others format-patch-attach files	3.0
+faults	sha1 others format-patch-attach reftable	3.0
+faults	sha1 others fsync files	14
+faults	sha1 others fsync reftable	14
+faults	sha1 others fsync-batch files	14
+faults	sha1 others fsync-batch reftable	14
+faults	sha1 others fsync-object-files files	13
+faults	sha1 others fsync-object-files reftable	14
+faults	sha1 others gc files	9.0
+faults	sha1 others gc reftable	11
+faults	sha1 others gc-garbage files	5.0
+faults	sha1 others gc-garbage reftable	8.0
+faults	sha1 others hash-object files	3.0
+faults	sha1 others hash-object reftable	3.0
+faults	sha1 others history-fixup files	4.0
+faults	sha1 others history-fixup reftable	5.0
+faults	sha1 others history-reword files	3.0
+faults	sha1 others history-reword reftable	4.0
+faults	sha1 others index-pack files	4.0
+faults	sha1 others index-pack reftable	4.0
+faults	sha1 others init files	3.0
+faults	sha1 others init reftable	3.0
+faults	sha1 others init-worktree files	4.0
+faults	sha1 others init-worktree reftable	3.0
+faults	sha1 others log-output files	3.0
+faults	sha1 others log-output reftable	3.0
+faults	sha1 others mailinfo files	3.0
+faults	sha1 others mailinfo reftable	3.0
+faults	sha1 others mailsplit files	3.0
+faults	sha1 others mailsplit reftable	3.0
+faults	sha1 others merge files	29
+faults	sha1 others merge reftable	31
+faults	sha1 others merge-abort files	12
+faults	sha1 others merge-abort reftable	13
+faults	sha1 others merge-autostash files	252
+faults	sha1 others merge-autostash reftable	354
+faults	sha1 others merge-conflict files	25
+faults	sha1 others merge-conflict reftable	24
+faults	sha1 others merge-continue files	13
+faults	sha1 others merge-continue reftable	15
+faults	sha1 others merge-edit files	29
+faults	sha1 others merge-edit reftable	31
+faults	sha1 others merge-file files	3.0
+faults	sha1 others merge-file reftable	3.0
+faults	sha1 others merge-no-commit files	24
+faults	sha1 others merge-no-commit reftable	25
+faults	sha1 others merge-octopus files	45
+faults	sha1 others merge-octopus reftable	49
+faults	sha1 others merge-squash files	23
+faults	sha1 others merge-squash reftable	25
+faults	sha1 others merge-squash-commit files	12
+faults	sha1 others merge-squash-commit reftable	12
+faults	sha1 others midx files	13
+faults	sha1 others midx reftable	13
+faults	sha1 others midx-chain files	3.0
+faults	sha1 others midx-chain reftable	3.0
+faults	sha1 others midx-expire files	13
+faults	sha1 others midx-expire reftable	13
+faults	sha1 others midx-unchain files	13
+faults	sha1 others midx-unchain reftable	13
+faults	sha1 others migrate-refs files	4.0
+faults	sha1 others migrate-refs reftable	6.0
+faults	sha1 others mv files	11
+faults	sha1 others mv reftable	11
+faults	sha1 others notes files	4.0
+faults	sha1 others notes reftable	3.0
+faults	sha1 others notes-edit files	4.0
+faults	sha1 others notes-edit reftable	5.0
+faults	sha1 others notes-editor files	4.0
+faults	sha1 others notes-editor reftable	5.0
+faults	sha1 others notes-merge files	3.0
+faults	sha1 others notes-merge reftable	4.0
+faults	sha1 others pack-refs files	3.0
+faults	sha1 others pack-refs reftable	3.0
+faults	sha1 others prune files	3.0
+faults	sha1 others prune reftable	3.0
+faults	sha1 others prune-temporary files	4.0
+faults	sha1 others prune-temporary reftable	4.0
+faults	sha1 others pull-rebase files	49
+faults	sha1 others pull-rebase reftable	55
+faults	sha1 others push files	8.0
+faults	sha1 others push reftable	10
+faults	sha1 others push-keep files	6.0
+faults	sha1 others push-keep reftable	8.0
+faults	sha1 others rebase files	46
+faults	sha1 others rebase reftable	58
+faults	sha1 others rebase-abort files	13
+faults	sha1 others rebase-abort reftable	15
+faults	sha1 others rebase-apply files	42
+faults	sha1 others rebase-apply reftable	48
+faults	sha1 others rebase-autostash files	471
+faults	sha1 others rebase-autostash reftable	793
+faults	sha1 others rebase-conflict files	33
+faults	sha1 others rebase-conflict reftable	33
+faults	sha1 others rebase-continue files	28
+faults	sha1 others rebase-continue reftable	29
+faults	sha1 others rebase-edit-todo files	3.0
+faults	sha1 others rebase-edit-todo reftable	3.0
+faults	sha1 others rebase-i files	166
+faults	sha1 others rebase-i reftable	258
+faults	sha1 others rebase-i-conflict files	31
+faults	sha1 others rebase-i-conflict reftable	34
+faults	sha1 others rebase-i-edit files	34
+faults	sha1 others rebase-i-edit reftable	42
+faults	sha1 others rebase-i-reword files	53
+faults	sha1 others rebase-i-reword reftable	72
+faults	sha1 others rebase-i-squash files	49
+faults	sha1 others rebase-i-squash reftable	51
+faults	sha1 others rebase-merges files	81
+faults	sha1 others rebase-merges reftable	95
+faults	sha1 others reflog-delete files	3.0
+faults	sha1 others reflog-delete reftable	4.0
+faults	sha1 others reflog-expire files	3.0
+faults	sha1 others reflog-expire reftable	5.0
+faults	sha1 others remerge-diff files	6.0
+faults	sha1 others remerge-diff reftable	7.0
+faults	sha1 others remote-remove files	4.0
+faults	sha1 others remote-remove reftable	4.0
+faults	sha1 others remote-rename files	7.0
+faults	sha1 others remote-rename reftable	5.0
+faults	sha1 others rename-branch files	3.0
+faults	sha1 others rename-branch reftable	3.0
+faults	sha1 others rename-over-directories files	3.0
+faults	sha1 others rename-over-directories reftable	4.0
+faults	sha1 others repack files	3.0
+faults	sha1 others repack reftable	3.0
+faults	sha1 others repack-cruft files	4.0
+faults	sha1 others repack-cruft reftable	4.0
+faults	sha1 others repack-midx files	14
+faults	sha1 others repack-midx reftable	14
+faults	sha1 others repack-midx-chain files	4.0
+faults	sha1 others repack-midx-chain reftable	4.0
+faults	sha1 others rerere files	3.0
+faults	sha1 others rerere reftable	3.0
+faults	sha1 others reset files	12
+faults	sha1 others reset reftable	13
+faults	sha1 others reset-mixed files	12
+faults	sha1 others reset-mixed reftable	12
+faults	sha1 others restore files	11
+faults	sha1 others restore reftable	11
+faults	sha1 others revert files	31
+faults	sha1 others revert reftable	36
+faults	sha1 others rm files	11
+faults	sha1 others rm reftable	11
+faults	sha1 others server-info files	3.0
+faults	sha1 others server-info reftable	3.0
+faults	sha1 others shared files	15
+faults	sha1 others shared reftable	14
+faults	sha1 others sparse files	11
+faults	sha1 others sparse reftable	11
+faults	sha1 others sparse-disable files	11
+faults	sha1 others sparse-disable reftable	11
+faults	sha1 others sparse-init files	12
+faults	sha1 others sparse-init reftable	12
+faults	sha1 others stale-table files	3.0
+faults	sha1 others stale-table reftable	3.0
+faults	sha1 others stash files	22
+faults	sha1 others stash reftable	25
+faults	sha1 others stash-pop files	24
+faults	sha1 others stash-pop reftable	26
+faults	sha1 others submodule-add files	39
+faults	sha1 others submodule-add reftable	40
+faults	sha1 others submodule-deinit files	4.0
+faults	sha1 others submodule-deinit reftable	3.0
+faults	sha1 others submodule-update files	29
+faults	sha1 others submodule-update reftable	28
+faults	sha1 others symbolic-ref files	3.0
+faults	sha1 others symbolic-ref reftable	3.0
+faults	sha1 others symlink-ref files	3.0
+faults	sha1 others symlink-ref reftable	3.0
+faults	sha1 others tag files	3.0
+faults	sha1 others tag reftable	3.0
+faults	sha1 others tag-edit files	3.0
+faults	sha1 others tag-edit reftable	3.0
+faults	sha1 others tag-editor files	3.0
+faults	sha1 others tag-editor reftable	3.0
+faults	sha1 others update-index-split files	11
+faults	sha1 others update-index-split reftable	11
+faults	sha1 others update-refs files	3.0
+faults	sha1 others update-refs reftable	3.0
+faults	sha1 others worktree files	12
+faults	sha1 others worktree reftable	12
+faults	sha1 others worktree-lock files	3.0
+faults	sha1 others worktree-lock reftable	3.0
+faults	sha1 others worktree-move files	3.0
+faults	sha1 others worktree-move reftable	3.0
+faults	sha1 others worktree-prune files	3.0
+faults	sha1 others worktree-prune reftable	3.0
+faults	sha1 others worktree-remove files	11
+faults	sha1 others worktree-remove reftable	11
+faults	sha1 others worktree-repair files	3.0
+faults	sha1 others worktree-repair reftable	3.0
+faults	sha1 parallel	126
+faults	sha1 stale packed-refs	64
+faults	sha256 KILL add files	11
+faults	sha256 KILL add reftable	11
+faults	sha256 KILL add-large files	11
+faults	sha256 KILL add-large reftable	11
+faults	sha256 KILL add-split files	11
+faults	sha256 KILL add-split reftable	11
+faults	sha256 KILL alternates files	5.0
+faults	sha256 KILL alternates reftable	4.0
+faults	sha256 KILL am files	31
+faults	sha256 KILL am reftable	35
+faults	sha256 KILL am-3way-conflict files	40
+faults	sha256 KILL am-3way-conflict reftable	41
+faults	sha256 KILL am-abort files	26
+faults	sha256 KILL am-abort reftable	27
+faults	sha256 KILL am-hg files	23
+faults	sha256 KILL am-hg reftable	24
+faults	sha256 KILL am-interactive-signoff files	35
+faults	sha256 KILL am-interactive-signoff reftable	37
+faults	sha256 KILL am-stgit files	24
+faults	sha256 KILL am-stgit reftable	22
+faults	sha256 KILL am-stops files	17
+faults	sha256 KILL am-stops reftable	17
+faults	sha256 KILL apply-index files	11
+faults	sha256 KILL apply-index reftable	11
+faults	sha256 KILL bisect files	13
+faults	sha256 KILL bisect reftable	14
+faults	sha256 KILL bisect-log files	13
+faults	sha256 KILL bisect-log reftable	15
+faults	sha256 KILL bisect-reset files	13
+faults	sha256 KILL bisect-reset reftable	13
+faults	sha256 KILL bisect-skip files	3.0
+faults	sha256 KILL bisect-skip reftable	3.0
+faults	sha256 KILL branch-copy files	3.0
+faults	sha256 KILL branch-copy reftable	3.0
+faults	sha256 KILL branch-description files	3.0
+faults	sha256 KILL branch-description reftable	3.0
+faults	sha256 KILL branch-move files	3.0
+faults	sha256 KILL branch-move reftable	4.0
+faults	sha256 KILL branch-track files	12
+faults	sha256 KILL branch-track reftable	14
+faults	sha256 KILL checkout files	12
+faults	sha256 KILL checkout reftable	12
+faults	sha256 KILL cherry-pick files	32
+faults	sha256 KILL cherry-pick reftable	37
+faults	sha256 KILL cherry-pick-abort files	12
+faults	sha256 KILL cherry-pick-abort reftable	14
+faults	sha256 KILL cherry-pick-conflict files	22
+faults	sha256 KILL cherry-pick-conflict reftable	23
+faults	sha256 KILL cherry-pick-continue files	30
+faults	sha256 KILL cherry-pick-continue reftable	34
+faults	sha256 KILL clone files	5.0
+faults	sha256 KILL clone reftable	4.0
+faults	sha256 KILL clone-local files	23
+faults	sha256 KILL clone-local reftable	17
+faults	sha256 KILL clone-worktree files	18
+faults	sha256 KILL clone-worktree reftable	16
+faults	sha256 KILL commit files	13
+faults	sha256 KILL commit reftable	12
+faults	sha256 KILL commit-amend files	13
+faults	sha256 KILL commit-amend reftable	13
+faults	sha256 KILL commit-graph files	3.0
+faults	sha256 KILL commit-graph reftable	3.0
+faults	sha256 KILL commit-graph-chain files	3.0
+faults	sha256 KILL commit-graph-chain reftable	3.0
+faults	sha256 KILL commit-graph-merge files	3.0
+faults	sha256 KILL commit-graph-merge reftable	3.0
+faults	sha256 KILL commit-large files	13
+faults	sha256 KILL commit-large reftable	13
+faults	sha256 KILL commit-large-editor files	13
+faults	sha256 KILL commit-large-editor reftable	13
+faults	sha256 KILL commit-path files	13
+faults	sha256 KILL commit-path reftable	13
+faults	sha256 KILL commit-signoff files	12
+faults	sha256 KILL commit-signoff reftable	13
+faults	sha256 KILL commit-verbose files	12
+faults	sha256 KILL commit-verbose reftable	12
+faults	sha256 KILL compact files	4.0
+faults	sha256 KILL compact reftable	5.0
+faults	sha256 KILL compatible files	11
+faults	sha256 KILL compatible reftable	11
+faults	sha256 KILL config files	3.0
+faults	sha256 KILL config reftable	3.0
+faults	sha256 KILL config-section files	5.0
+faults	sha256 KILL config-section reftable	3.0
+faults	sha256 KILL config-worktree files	3.0
+faults	sha256 KILL config-worktree reftable	3.0
+faults	sha256 KILL copy-branch files	3.0
+faults	sha256 KILL copy-branch reftable	3.0
+faults	sha256 KILL delete-nested files	3.0
+faults	sha256 KILL delete-nested reftable	3.0
+faults	sha256 KILL delete-ref files	3.0
+faults	sha256 KILL delete-ref reftable	3.0
+faults	sha256 KILL diff-output files	11
+faults	sha256 KILL diff-output reftable	11
+faults	sha256 KILL diff-output-large files	11
+faults	sha256 KILL diff-output-large reftable	11
+faults	sha256 KILL directories files	3.0
+faults	sha256 KILL directories reftable	3.0
+faults	sha256 KILL export-marks files	4.0
+faults	sha256 KILL export-marks reftable	4.0
+faults	sha256 KILL fast-forward files	12
+faults	sha256 KILL fast-forward reftable	12
+faults	sha256 KILL fast-import files	4.0
+faults	sha256 KILL fast-import reftable	6.0
+faults	sha256 KILL fetch files	7.0
+faults	sha256 KILL fetch reftable	5.0
+faults	sha256 KILL fetch-head files	6.0
+faults	sha256 KILL fetch-head reftable	7.0
+faults	sha256 KILL fetch-large files	9.0
+faults	sha256 KILL fetch-large reftable	9.0
+faults	sha256 KILL format-patch files	3.0
+faults	sha256 KILL format-patch reftable	3.0
+faults	sha256 KILL format-patch-attach files	3.0
+faults	sha256 KILL format-patch-attach reftable	3.0
+faults	sha256 KILL fsync files	13
+faults	sha256 KILL fsync reftable	14
+faults	sha256 KILL fsync-batch files	14
+faults	sha256 KILL fsync-batch reftable	14
+faults	sha256 KILL fsync-object-files files	13
+faults	sha256 KILL fsync-object-files reftable	13
+faults	sha256 KILL gc files	6.0
+faults	sha256 KILL gc reftable	12
+faults	sha256 KILL gc-garbage files	6.0
+faults	sha256 KILL gc-garbage reftable	5.0
+faults	sha256 KILL hash-object files	3.0
+faults	sha256 KILL hash-object reftable	3.0
+faults	sha256 KILL history-fixup files	4.0
+faults	sha256 KILL history-fixup reftable	5.0
+faults	sha256 KILL history-reword files	4.0
+faults	sha256 KILL history-reword reftable	4.0
+faults	sha256 KILL index-pack files	4.0
+faults	sha256 KILL index-pack reftable	5.0
+faults	sha256 KILL init files	3.0
+faults	sha256 KILL init reftable	3.0
+faults	sha256 KILL init-worktree files	3.0
+faults	sha256 KILL init-worktree reftable	3.0
+faults	sha256 KILL log-output files	3.0
+faults	sha256 KILL log-output reftable	3.0
+faults	sha256 KILL mailinfo files	3.0
+faults	sha256 KILL mailinfo reftable	3.0
+faults	sha256 KILL mailsplit files	3.0
+faults	sha256 KILL mailsplit reftable	3.0
+faults	sha256 KILL merge files	29
+faults	sha256 KILL merge reftable	30
+faults	sha256 KILL merge-abort files	12
+faults	sha256 KILL merge-abort reftable	13
+faults	sha256 KILL merge-autostash files	213
+faults	sha256 KILL merge-autostash reftable	289
+faults	sha256 KILL merge-conflict files	24
+faults	sha256 KILL merge-conflict reftable	25
+faults	sha256 KILL merge-continue files	12
+faults	sha256 KILL merge-continue reftable	13
+faults	sha256 KILL merge-edit files	29
+faults	sha256 KILL merge-edit reftable	31
+faults	sha256 KILL merge-file files	3.0
+faults	sha256 KILL merge-file reftable	3.0
+faults	sha256 KILL merge-no-commit files	24
+faults	sha256 KILL merge-no-commit reftable	25
+faults	sha256 KILL merge-octopus files	47
+faults	sha256 KILL merge-octopus reftable	50
+faults	sha256 KILL merge-squash files	23
+faults	sha256 KILL merge-squash reftable	25
+faults	sha256 KILL merge-squash-commit files	13
+faults	sha256 KILL merge-squash-commit reftable	11
+faults	sha256 KILL midx files	13
+faults	sha256 KILL midx reftable	13
+faults	sha256 KILL midx-chain files	3.0
+faults	sha256 KILL midx-chain reftable	3.0
+faults	sha256 KILL midx-expire files	13
+faults	sha256 KILL midx-expire reftable	13
+faults	sha256 KILL midx-unchain files	13
+faults	sha256 KILL midx-unchain reftable	13
+faults	sha256 KILL migrate-refs files	4.0
+faults	sha256 KILL migrate-refs reftable	4.0
+faults	sha256 KILL mv files	11
+faults	sha256 KILL mv reftable	11
+faults	sha256 KILL notes files	3.0
+faults	sha256 KILL notes reftable	3.0
+faults	sha256 KILL notes-edit files	4.0
+faults	sha256 KILL notes-edit reftable	5.0
+faults	sha256 KILL notes-editor files	4.0
+faults	sha256 KILL notes-editor reftable	4.0
+faults	sha256 KILL notes-merge files	3.0
+faults	sha256 KILL notes-merge reftable	4.0
+faults	sha256 KILL pack-refs files	3.0
+faults	sha256 KILL pack-refs reftable	3.0
+faults	sha256 KILL prune files	3.0
+faults	sha256 KILL prune reftable	4.0
+faults	sha256 KILL prune-temporary files	4.0
+faults	sha256 KILL prune-temporary reftable	4.0
+faults	sha256 KILL pull-rebase files	41
+faults	sha256 KILL pull-rebase reftable	55
+faults	sha256 KILL push files	8.0
+faults	sha256 KILL push reftable	13
+faults	sha256 KILL push-keep files	4.0
+faults	sha256 KILL push-keep reftable	8.0
+faults	sha256 KILL rebase files	46
+faults	sha256 KILL rebase reftable	48
+faults	sha256 KILL rebase-abort files	13
+faults	sha256 KILL rebase-abort reftable	16
+faults	sha256 KILL rebase-apply files	45
+faults	sha256 KILL rebase-apply reftable	54
+faults	sha256 KILL rebase-autostash files	388
+faults	sha256 KILL rebase-autostash reftable	637
+faults	sha256 KILL rebase-conflict files	30
+faults	sha256 KILL rebase-conflict reftable	35
+faults	sha256 KILL rebase-continue files	27
+faults	sha256 KILL rebase-continue reftable	33
+faults	sha256 KILL rebase-edit-todo files	3.0
+faults	sha256 KILL rebase-edit-todo reftable	3.0
+faults	sha256 KILL rebase-i files	139
+faults	sha256 KILL rebase-i reftable	227
+faults	sha256 KILL rebase-i-conflict files	31
+faults	sha256 KILL rebase-i-conflict reftable	36
+faults	sha256 KILL rebase-i-edit files	35
+faults	sha256 KILL rebase-i-edit reftable	42
+faults	sha256 KILL rebase-i-reword files	47
+faults	sha256 KILL rebase-i-reword reftable	57
+faults	sha256 KILL rebase-i-squash files	43
+faults	sha256 KILL rebase-i-squash reftable	56
+faults	sha256 KILL rebase-merges files	70
+faults	sha256 KILL rebase-merges reftable	105
+faults	sha256 KILL reflog-delete files	3.0
+faults	sha256 KILL reflog-delete reftable	4.0
+faults	sha256 KILL reflog-expire files	3.0
+faults	sha256 KILL reflog-expire reftable	6.0
+faults	sha256 KILL remerge-diff files	3.0
+faults	sha256 KILL remerge-diff reftable	3.0
+faults	sha256 KILL remote-remove files	5.0
+faults	sha256 KILL remote-remove reftable	4.0
+faults	sha256 KILL remote-rename files	7.0
+faults	sha256 KILL remote-rename reftable	4.0
+faults	sha256 KILL rename-branch files	3.0
+faults	sha256 KILL rename-branch reftable	4.0
+faults	sha256 KILL rename-over-directories files	4.0
+faults	sha256 KILL rename-over-directories reftable	3.0
+faults	sha256 KILL repack files	4.0
+faults	sha256 KILL repack reftable	4.0
+faults	sha256 KILL repack-cruft files	5.0
+faults	sha256 KILL repack-cruft reftable	5.0
+faults	sha256 KILL repack-midx files	13
+faults	sha256 KILL repack-midx reftable	14
+faults	sha256 KILL repack-midx-chain files	4.0
+faults	sha256 KILL repack-midx-chain reftable	4.0
+faults	sha256 KILL rerere files	3.0
+faults	sha256 KILL rerere reftable	3.0
+faults	sha256 KILL reset files	12
+faults	sha256 KILL reset reftable	12
+faults	sha256 KILL reset-mixed files	12
+faults	sha256 KILL reset-mixed reftable	13
+faults	sha256 KILL restore files	11
+faults	sha256 KILL restore reftable	11
+faults	sha256 KILL revert files	33
+faults	sha256 KILL revert reftable	37
+faults	sha256 KILL rm files	11
+faults	sha256 KILL rm reftable	11
+faults	sha256 KILL server-info files	3.0
+faults	sha256 KILL server-info reftable	3.0
+faults	sha256 KILL shared files	14
+faults	sha256 KILL shared reftable	15
+faults	sha256 KILL sparse files	12
+faults	sha256 KILL sparse reftable	12
+faults	sha256 KILL sparse-disable files	11
+faults	sha256 KILL sparse-disable reftable	11
+faults	sha256 KILL sparse-init files	12
+faults	sha256 KILL sparse-init reftable	11
+faults	sha256 KILL stale-table files	3.0
+faults	sha256 KILL stale-table reftable	3.0
+faults	sha256 KILL stash files	23
+faults	sha256 KILL stash reftable	26
+faults	sha256 KILL stash-pop files	23
+faults	sha256 KILL stash-pop reftable	25
+faults	sha256 KILL submodule-add files	41
+faults	sha256 KILL submodule-add reftable	32
+faults	sha256 KILL submodule-deinit files	3.0
+faults	sha256 KILL submodule-deinit reftable	3.0
+faults	sha256 KILL submodule-update files	204
+faults	sha256 KILL submodule-update reftable	30
+faults	sha256 KILL symbolic-ref files	3.0
+faults	sha256 KILL symbolic-ref reftable	3.0
+faults	sha256 KILL symlink-ref files	3.0
+faults	sha256 KILL symlink-ref reftable	3.0
+faults	sha256 KILL tag files	4.0
+faults	sha256 KILL tag reftable	3.0
+faults	sha256 KILL tag-edit files	3.0
+faults	sha256 KILL tag-edit reftable	3.0
+faults	sha256 KILL tag-editor files	3.0
+faults	sha256 KILL tag-editor reftable	4.0
+faults	sha256 KILL update-index-split files	11
+faults	sha256 KILL update-index-split reftable	11
+faults	sha256 KILL update-refs files	3.0
+faults	sha256 KILL update-refs reftable	3.0
+faults	sha256 KILL worktree files	12
+faults	sha256 KILL worktree reftable	13
+faults	sha256 KILL worktree-lock files	3.0
+faults	sha256 KILL worktree-lock reftable	3.0
+faults	sha256 KILL worktree-move files	3.0
+faults	sha256 KILL worktree-move reftable	3.0
+faults	sha256 KILL worktree-prune files	3.0
+faults	sha256 KILL worktree-prune reftable	4.0
+faults	sha256 KILL worktree-remove files	11
+faults	sha256 KILL worktree-remove reftable	11
+faults	sha256 KILL worktree-repair files	3.0
+faults	sha256 KILL worktree-repair reftable	3.0
+faults	sha256 children alias	6.0
+faults	sha256 children clone-checkout	6.0
+faults	sha256 children clone-http	12
+faults	sha256 children clone-pack	7.0
+faults	sha256 children clone-ssh	6.0
+faults	sha256 children commit-editor	39
+faults	sha256 children commit-msg	5.0
+faults	sha256 children commit-post-commit	5.0
+faults	sha256 children commit-pre-commit	5.0
+faults	sha256 children commit-sign	6.0
+faults	sha256 children commit-transaction	6.0
+faults	sha256 children fetch-http	13
+faults	sha256 children fetch-pack	7.0
+faults	sha256 children fetch-ssh	6.0
+faults	sha256 children fetch-transaction	7.0
+faults	sha256 children filter	5.0
+faults	sha256 children filter-ignoring	39
+faults	sha256 children merge-editor	40
+faults	sha256 children pager	73
+faults	sha256 children push-http	12
+faults	sha256 children push-pre-push	7.0
+faults	sha256 children push-pre-receive	7.0
+faults	sha256 children push-ssh	7.0
+faults	sha256 children rebase-apply	6.0
+faults	sha256 children rebase-exec	5.0
+faults	sha256 children rebase-post-rewrite	6.0
+faults	sha256 children rebase-pre-commit	5.0
+faults	sha256 children rebase-pre-rebase	6.0
+faults	sha256 children rebase-reword	5.0
+faults	sha256 children rebase-sequence	39
+faults	sha256 contents alternates files	4.0
+faults	sha256 contents alternates reftable	4.0
+faults	sha256 contents am files	31
+faults	sha256 contents am reftable	32
+faults	sha256 contents am-3way-conflict files	38
+faults	sha256 contents am-3way-conflict reftable	37
+faults	sha256 contents am-hg files	22
+faults	sha256 contents am-hg reftable	23
+faults	sha256 contents am-interactive-signoff files	31
+faults	sha256 contents am-interactive-signoff reftable	33
+faults	sha256 contents am-stgit files	20
+faults	sha256 contents am-stgit reftable	21
+faults	sha256 contents am-stops files	16
+faults	sha256 contents am-stops reftable	17
+faults	sha256 contents bisect-log files	12
+faults	sha256 contents bisect-log reftable	15
+faults	sha256 contents bisect-skip files	3.0
+faults	sha256 contents bisect-skip reftable	3.0
+faults	sha256 contents branch-description files	4.0
+faults	sha256 contents branch-description reftable	3.0
+faults	sha256 contents cherry-pick-conflict files	20
+faults	sha256 contents cherry-pick-conflict reftable	22
+faults	sha256 contents cherry-pick-continue files	29
+faults	sha256 contents cherry-pick-continue reftable	34
+faults	sha256 contents commit files	12
+faults	sha256 contents commit reftable	11
+faults	sha256 contents commit-amend files	11
+faults	sha256 contents commit-amend reftable	11
+faults	sha256 contents commit-large files	11
+faults	sha256 contents commit-large reftable	11
+faults	sha256 contents commit-large-editor files	12
+faults	sha256 contents commit-large-editor reftable	12
+faults	sha256 contents commit-signoff files	11
+faults	sha256 contents commit-signoff reftable	11
+faults	sha256 contents commit-verbose files	11
+faults	sha256 contents commit-verbose reftable	12
+faults	sha256 contents diff-output files	11
+faults	sha256 contents diff-output reftable	11
+faults	sha256 contents diff-output-large files	12
+faults	sha256 contents diff-output-large reftable	12
+faults	sha256 contents export-marks files	3.0
+faults	sha256 contents export-marks reftable	3.0
+faults	sha256 contents fast-import files	3.0
+faults	sha256 contents fast-import reftable	5.0
+faults	sha256 contents fetch-head files	3.0
+faults	sha256 contents fetch-head reftable	4.0
+faults	sha256 contents format-patch files	3.0
+faults	sha256 contents format-patch reftable	3.0
+faults	sha256 contents format-patch-attach files	3.0
+faults	sha256 contents format-patch-attach reftable	3.0
+faults	sha256 contents history-reword files	4.0
+faults	sha256 contents history-reword reftable	4.0
+faults	sha256 contents log-output files	3.0
+faults	sha256 contents log-output reftable	3.0
+faults	sha256 contents mailinfo files	3.0
+faults	sha256 contents mailinfo reftable	3.0
+faults	sha256 contents mailsplit files	3.0
+faults	sha256 contents mailsplit reftable	3.0
+faults	sha256 contents merge files	27
+faults	sha256 contents merge reftable	29
+faults	sha256 contents merge-autostash files	105
+faults	sha256 contents merge-autostash reftable	175
+faults	sha256 contents merge-conflict files	24
+faults	sha256 contents merge-conflict reftable	24
+faults	sha256 contents merge-continue files	11
+faults	sha256 contents merge-continue reftable	12
+faults	sha256 contents merge-edit files	28
+faults	sha256 contents merge-edit reftable	30
+faults	sha256 contents merge-file files	3.0
+faults	sha256 contents merge-file reftable	3.0
+faults	sha256 contents merge-no-commit files	23
+faults	sha256 contents merge-no-commit reftable	24
+faults	sha256 contents merge-octopus files	43
+faults	sha256 contents merge-octopus reftable	43
+faults	sha256 contents merge-squash files	23
+faults	sha256 contents merge-squash reftable	24
+faults	sha256 contents merge-squash-commit files	11
+faults	sha256 contents merge-squash-commit reftable	12
+faults	sha256 contents notes files	3.0
+faults	sha256 contents notes reftable	3.0
+faults	sha256 contents notes-edit files	3.0
+faults	sha256 contents notes-edit reftable	4.0
+faults	sha256 contents notes-editor files	3.0
+faults	sha256 contents notes-editor reftable	3.0
+faults	sha256 contents notes-merge files	3.0
+faults	sha256 contents notes-merge reftable	4.0
+faults	sha256 contents rebase files	41
+faults	sha256 contents rebase reftable	48
+faults	sha256 contents rebase-apply files	42
+faults	sha256 contents rebase-apply reftable	43
+faults	sha256 contents rebase-conflict files	31
+faults	sha256 contents rebase-conflict reftable	34
+faults	sha256 contents rebase-continue files	26
+faults	sha256 contents rebase-continue reftable	27
+faults	sha256 contents rebase-edit-todo files	3.0
+faults	sha256 contents rebase-edit-todo reftable	3.0
+faults	sha256 contents rebase-i files	107
+faults	sha256 contents rebase-i reftable	168
+faults	sha256 contents rebase-i-conflict files	32
+faults	sha256 contents rebase-i-conflict reftable	32
+faults	sha256 contents rebase-i-edit files	35
+faults	sha256 contents rebase-i-edit reftable	42
+faults	sha256 contents rebase-i-reword files	49
+faults	sha256 contents rebase-i-reword reftable	59
+faults	sha256 contents rebase-i-squash files	44
+faults	sha256 contents rebase-i-squash reftable	53
+faults	sha256 contents rebase-merges files	75
+faults	sha256 contents rebase-merges reftable	99
+faults	sha256 contents rerere files	3.0
+faults	sha256 contents rerere reftable	3.0
+faults	sha256 contents revert files	31
+faults	sha256 contents revert reftable	34
+faults	sha256 contents server-info files	3.0
+faults	sha256 contents server-info reftable	3.0
+faults	sha256 contents sparse-init files	11
+faults	sha256 contents sparse-init reftable	12
+faults	sha256 contents tag files	3.0
+faults	sha256 contents tag reftable	3.0
+faults	sha256 contents tag-edit files	3.0
+faults	sha256 contents tag-edit reftable	3.0
+faults	sha256 contents tag-editor files	3.0
+faults	sha256 contents tag-editor reftable	3.0
+faults	sha256 others add files	12
+faults	sha256 others add reftable	11
+faults	sha256 others add-large files	11
+faults	sha256 others add-large reftable	11
+faults	sha256 others add-split files	11
+faults	sha256 others add-split reftable	11
+faults	sha256 others alternates files	10
+faults	sha256 others alternates reftable	9.0
+faults	sha256 others am files	35
+faults	sha256 others am reftable	37
+faults	sha256 others am-3way-conflict files	41
+faults	sha256 others am-3way-conflict reftable	39
+faults	sha256 others am-abort files	24
+faults	sha256 others am-abort reftable	25
+faults	sha256 others am-hg files	23
+faults	sha256 others am-hg reftable	24
+faults	sha256 others am-interactive-signoff files	34
+faults	sha256 others am-interactive-signoff reftable	38
+faults	sha256 others am-stgit files	24
+faults	sha256 others am-stgit reftable	24
+faults	sha256 others am-stops files	17
+faults	sha256 others am-stops reftable	16
+faults	sha256 others apply-index files	11
+faults	sha256 others apply-index reftable	11
+faults	sha256 others bisect files	14
+faults	sha256 others bisect reftable	13
+faults	sha256 others bisect-log files	13
+faults	sha256 others bisect-log reftable	15
+faults	sha256 others bisect-reset files	12
+faults	sha256 others bisect-reset reftable	13
+faults	sha256 others bisect-skip files	3.0
+faults	sha256 others bisect-skip reftable	3.0
+faults	sha256 others branch-copy files	3.0
+faults	sha256 others branch-copy reftable	3.0
+faults	sha256 others branch-description files	3.0
+faults	sha256 others branch-description reftable	3.0
+faults	sha256 others branch-move files	3.0
+faults	sha256 others branch-move reftable	4.0
+faults	sha256 others branch-track files	13
+faults	sha256 others branch-track reftable	19
+faults	sha256 others checkout files	11
+faults	sha256 others checkout reftable	12
+faults	sha256 others cherry-pick files	34
+faults	sha256 others cherry-pick reftable	39
+faults	sha256 others cherry-pick-abort files	14
+faults	sha256 others cherry-pick-abort reftable	14
+faults	sha256 others cherry-pick-conflict files	21
+faults	sha256 others cherry-pick-conflict reftable	23
+faults	sha256 others cherry-pick-continue files	30
+faults	sha256 others cherry-pick-continue reftable	38
+faults	sha256 others clone files	9.0
+faults	sha256 others clone reftable	8.0
+faults	sha256 others clone-local files	22
+faults	sha256 others clone-local reftable	16
+faults	sha256 others clone-worktree files	19
+faults	sha256 others clone-worktree reftable	27
+faults	sha256 others commit files	13
+faults	sha256 others commit reftable	13
+faults	sha256 others commit-amend files	12
+faults	sha256 others commit-amend reftable	12
+faults	sha256 others commit-graph files	3.0
+faults	sha256 others commit-graph reftable	3.0
+faults	sha256 others commit-graph-chain files	3.0
+faults	sha256 others commit-graph-chain reftable	3.0
+faults	sha256 others commit-graph-merge files	3.0
+faults	sha256 others commit-graph-merge reftable	3.0
+faults	sha256 others commit-large files	13
+faults	sha256 others commit-large reftable	12
+faults	sha256 others commit-large-editor files	12
+faults	sha256 others commit-large-editor reftable	12
+faults	sha256 others commit-path files	12
+faults	sha256 others commit-path reftable	12
+faults	sha256 others commit-signoff files	15
+faults	sha256 others commit-signoff reftable	13
+faults	sha256 others commit-verbose files	12
+faults	sha256 others commit-verbose reftable	14
+faults	sha256 others compact files	4.0
+faults	sha256 others compact reftable	4.0
+faults	sha256 others compatible files	13
+faults	sha256 others compatible reftable	12
+faults	sha256 others config files	3.0
+faults	sha256 others config reftable	3.0
+faults	sha256 others config-section files	4.0
+faults	sha256 others config-section reftable	3.0
+faults	sha256 others config-worktree files	3.0
+faults	sha256 others config-worktree reftable	3.0
+faults	sha256 others copy-branch files	3.0
+faults	sha256 others copy-branch reftable	3.0
+faults	sha256 others delete-nested files	4.0
+faults	sha256 others delete-nested reftable	3.0
+faults	sha256 others delete-ref files	3.0
+faults	sha256 others delete-ref reftable	3.0
+faults	sha256 others diff-output files	11
+faults	sha256 others diff-output reftable	11
+faults	sha256 others diff-output-large files	11
+faults	sha256 others diff-output-large reftable	11
+faults	sha256 others directories files	3.0
+faults	sha256 others directories reftable	3.0
+faults	sha256 others export-marks files	3.0
+faults	sha256 others export-marks reftable	3.0
+faults	sha256 others fast-forward files	12
+faults	sha256 others fast-forward reftable	13
+faults	sha256 others fast-import files	4.0
+faults	sha256 others fast-import reftable	6.0
+faults	sha256 others fetch files	7.0
+faults	sha256 others fetch reftable	7.0
+faults	sha256 others fetch-head files	6.0
+faults	sha256 others fetch-head reftable	7.0
+faults	sha256 others fetch-large files	8.0
+faults	sha256 others fetch-large reftable	11
+faults	sha256 others format-patch files	3.0
+faults	sha256 others format-patch reftable	3.0
+faults	sha256 others format-patch-attach files	3.0
+faults	sha256 others format-patch-attach reftable	3.0
+faults	sha256 others fsync files	14
+faults	sha256 others fsync reftable	13
+faults	sha256 others fsync-batch files	14
+faults	sha256 others fsync-batch reftable	14
+faults	sha256 others fsync-object-files files	12
+faults	sha256 others fsync-object-files reftable	13
+faults	sha256 others gc files	6.0
+faults	sha256 others gc reftable	8.0
+faults	sha256 others gc-garbage files	6.0
+faults	sha256 others gc-garbage reftable	5.0
+faults	sha256 others hash-object files	3.0
+faults	sha256 others hash-object reftable	3.0
+faults	sha256 others history-fixup files	5.0
+faults	sha256 others history-fixup reftable	8.0
+faults	sha256 others history-reword files	3.0
+faults	sha256 others history-reword reftable	4.0
+faults	sha256 others index-pack files	4.0
+faults	sha256 others index-pack reftable	5.0
+faults	sha256 others init files	3.0
+faults	sha256 others init reftable	3.0
+faults	sha256 others init-worktree files	4.0
+faults	sha256 others init-worktree reftable	4.0
+faults	sha256 others log-output files	3.0
+faults	sha256 others log-output reftable	3.0
+faults	sha256 others mailinfo files	3.0
+faults	sha256 others mailinfo reftable	3.0
+faults	sha256 others mailsplit files	3.0
+faults	sha256 others mailsplit reftable	3.0
+faults	sha256 others merge files	29
+faults	sha256 others merge reftable	30
+faults	sha256 others merge-abort files	11
+faults	sha256 others merge-abort reftable	13
+faults	sha256 others merge-autostash files	249
+faults	sha256 others merge-autostash reftable	348
+faults	sha256 others merge-conflict files	25
+faults	sha256 others merge-conflict reftable	26
+faults	sha256 others merge-continue files	12
+faults	sha256 others merge-continue reftable	14
+faults	sha256 others merge-edit files	29
+faults	sha256 others merge-edit reftable	30
+faults	sha256 others merge-file files	3.0
+faults	sha256 others merge-file reftable	3.0
+faults	sha256 others merge-no-commit files	24
+faults	sha256 others merge-no-commit reftable	25
+faults	sha256 others merge-octopus files	47
+faults	sha256 others merge-octopus reftable	50
+faults	sha256 others merge-squash files	24
+faults	sha256 others merge-squash reftable	25
+faults	sha256 others merge-squash-commit files	12
+faults	sha256 others merge-squash-commit reftable	12
+faults	sha256 others midx files	13
+faults	sha256 others midx reftable	13
+faults	sha256 others midx-chain files	3.0
+faults	sha256 others midx-chain reftable	3.0
+faults	sha256 others midx-expire files	13
+faults	sha256 others midx-expire reftable	13
+faults	sha256 others midx-unchain files	13
+faults	sha256 others midx-unchain reftable	13
+faults	sha256 others migrate-refs files	4.0
+faults	sha256 others migrate-refs reftable	5.0
+faults	sha256 others mv files	11
+faults	sha256 others mv reftable	11
+faults	sha256 others notes files	3.0
+faults	sha256 others notes reftable	3.0
+faults	sha256 others notes-edit files	4.0
+faults	sha256 others notes-edit reftable	4.0
+faults	sha256 others notes-editor files	4.0
+faults	sha256 others notes-editor reftable	5.0
+faults	sha256 others notes-merge files	3.0
+faults	sha256 others notes-merge reftable	4.0
+faults	sha256 others pack-refs files	3.0
+faults	sha256 others pack-refs reftable	3.0
+faults	sha256 others prune files	3.0
+faults	sha256 others prune reftable	3.0
+faults	sha256 others prune-temporary files	4.0
+faults	sha256 others prune-temporary reftable	4.0
+faults	sha256 others pull-rebase files	47
+faults	sha256 others pull-rebase reftable	58
+faults	sha256 others push files	8.0
+faults	sha256 others push reftable	11
+faults	sha256 others push-keep files	5.0
+faults	sha256 others push-keep reftable	8.0
+faults	sha256 others rebase files	45
+faults	sha256 others rebase reftable	58
+faults	sha256 others rebase-abort files	12
+faults	sha256 others rebase-abort reftable	16
+faults	sha256 others rebase-apply files	49
+faults	sha256 others rebase-apply reftable	48
+faults	sha256 others rebase-autostash files	468
+faults	sha256 others rebase-autostash reftable	781
+faults	sha256 others rebase-conflict files	32
+faults	sha256 others rebase-conflict reftable	38
+faults	sha256 others rebase-continue files	30
+faults	sha256 others rebase-continue reftable	31
+faults	sha256 others rebase-edit-todo files	3.0
+faults	sha256 others rebase-edit-todo reftable	3.0
+faults	sha256 others rebase-i files	152
+faults	sha256 others rebase-i reftable	259
+faults	sha256 others rebase-i-conflict files	33
+faults	sha256 others rebase-i-conflict reftable	33
+faults	sha256 others rebase-i-edit files	35
+faults	sha256 others rebase-i-edit reftable	43
+faults	sha256 others rebase-i-reword files	48
+faults	sha256 others rebase-i-reword reftable	71
+faults	sha256 others rebase-i-squash files	48
+faults	sha256 others rebase-i-squash reftable	63
+faults	sha256 others rebase-merges files	78
+faults	sha256 others rebase-merges reftable	125
+faults	sha256 others reflog-delete files	3.0
+faults	sha256 others reflog-delete reftable	3.0
+faults	sha256 others reflog-expire files	3.0
+faults	sha256 others reflog-expire reftable	5.0
+faults	sha256 others remerge-diff files	7.0
+faults	sha256 others remerge-diff reftable	8.0
+faults	sha256 others remote-remove files	4.0
+faults	sha256 others remote-remove reftable	4.0
+faults	sha256 others remote-rename files	8.0
+faults	sha256 others remote-rename reftable	4.0
+faults	sha256 others rename-branch files	4.0
+faults	sha256 others rename-branch reftable	4.0
+faults	sha256 others rename-over-directories files	3.0
+faults	sha256 others rename-over-directories reftable	3.0
+faults	sha256 others repack files	4.0
+faults	sha256 others repack reftable	3.0
+faults	sha256 others repack-cruft files	5.0
+faults	sha256 others repack-cruft reftable	4.0
+faults	sha256 others repack-midx files	13
+faults	sha256 others repack-midx reftable	13
+faults	sha256 others repack-midx-chain files	4.0
+faults	sha256 others repack-midx-chain reftable	4.0
+faults	sha256 others rerere files	3.0
+faults	sha256 others rerere reftable	3.0
+faults	sha256 others reset files	12
+faults	sha256 others reset reftable	12
+faults	sha256 others reset-mixed files	12
+faults	sha256 others reset-mixed reftable	12
+faults	sha256 others restore files	11
+faults	sha256 others restore reftable	11
+faults	sha256 others revert files	34
+faults	sha256 others revert reftable	37
+faults	sha256 others rm files	11
+faults	sha256 others rm reftable	11
+faults	sha256 others server-info files	3.0
+faults	sha256 others server-info reftable	3.0
+faults	sha256 others shared files	14
+faults	sha256 others shared reftable	14
+faults	sha256 others sparse files	12
+faults	sha256 others sparse reftable	12
+faults	sha256 others sparse-disable files	11
+faults	sha256 others sparse-disable reftable	11
+faults	sha256 others sparse-init files	12
+faults	sha256 others sparse-init reftable	12
+faults	sha256 others stale-table files	3.0
+faults	sha256 others stale-table reftable	3.0
+faults	sha256 others stash files	25
+faults	sha256 others stash reftable	26
+faults	sha256 others stash-pop files	23
+faults	sha256 others stash-pop reftable	25
+faults	sha256 others submodule-add files	40
+faults	sha256 others submodule-add reftable	33
+faults	sha256 others submodule-deinit files	3.0
+faults	sha256 others submodule-deinit reftable	4.0
+faults	sha256 others submodule-update files	23
+faults	sha256 others submodule-update reftable	29
+faults	sha256 others symbolic-ref files	3.0
+faults	sha256 others symbolic-ref reftable	3.0
+faults	sha256 others symlink-ref files	3.0
+faults	sha256 others symlink-ref reftable	4.0
+faults	sha256 others tag files	3.0
+faults	sha256 others tag reftable	3.0
+faults	sha256 others tag-edit files	3.0
+faults	sha256 others tag-edit reftable	3.0
+faults	sha256 others tag-editor files	3.0
+faults	sha256 others tag-editor reftable	3.0
+faults	sha256 others update-index-split files	11
+faults	sha256 others update-index-split reftable	11
+faults	sha256 others update-refs files	3.0
+faults	sha256 others update-refs reftable	3.0
+faults	sha256 others worktree files	12
+faults	sha256 others worktree reftable	13
+faults	sha256 others worktree-lock files	3.0
+faults	sha256 others worktree-lock reftable	3.0
+faults	sha256 others worktree-move files	3.0
+faults	sha256 others worktree-move reftable	3.0
+faults	sha256 others worktree-prune files	3.0
+faults	sha256 others worktree-prune reftable	4.0
+faults	sha256 others worktree-remove files	11
+faults	sha256 others worktree-remove reftable	11
+faults	sha256 others worktree-repair files	3.0
+faults	sha256 others worktree-repair reftable	3.0
+faults	sha256 parallel	126
+faults	sha256 stale packed-refs	64
+diff	add	4.6
+diff	add_interactive	12
+diff	add_patch	61
+diff	am	31
+diff	apply	7.6
+diff	apply_3way	0.7
+diff	apply_sha256	0.3
+diff	archive	6.5
+diff	backfill	0.3
+diff	bisect	18
+diff	bisect_checkout	3.3
+diff	bitmap_twice	0.3
+diff	blame	9.1
+diff	branch	10
+diff	bundle	3.7
+diff	call_order	1.0
+diff	cat_file	2.2
+diff	check_attr	0.2
+diff	check_ignore	0.4
+diff	checkout	25
+diff	cherry_pick	44
+diff	clean	1.0
+diff	clone	15
+diff	commit	9.7
+diff	commit_walks	2.7
+diff	commits	1.4
+diff	config	4.8
+diff	credential_helpers	18
+diff	damaged	111
+diff	damaged_errors	6.7
+diff	damaged_order	1.7
+diff	describe	2.8
+diff	diagnose	4.0
+diff	diff_no_index	2.6
+diff	diff_pairs	1.9
+diff	diff_submodule	2.8
+diff	difftool	11
+diff	error_formats	18
+diff	fast_export	2.2
+diff	fast_import	59
+diff	fetch	97
+diff	file_places	125
+diff	fmt_merge_msg	22
+diff	for_each_ref	6.9
+diff	fsck	6.4
+diff	fsck_order	0.1
+diff	gc	16
+diff	grep	6.4
+diff	grep_index	0.4
+diff	grep_loop	30
+diff	grep_submodule	0.9
+diff	hash_order	3.8
+diff	help	0.1
+diff	history	0.4
+diff	history_rewrite	57
+diff	hook	1.3
+diff	index	45
+diff	index_sparse	18
+diff	init	0.5
+diff	last_modified	1.1
+diff	limits	71
+diff	ls_remote	1.3
+diff	merge	59
+diff	merge_file	0.2
+diff	merge_index	0.1
+diff	merge_recursive	2.1
+diff	merge_tree	0.6
+diff	message_texts	44
+diff	mv	2.1
+diff	names	3.8
+diff	notes	5.3
+diff	nul_lines	5.9
+diff	nul_objects	4.8
+diff	objects	0.5
+diff	other_side	10
+diff	pack_objects	10
+diff	packed_objects	0.2
+diff	packs	13
+diff	patch_id	0.1
+diff	plumbing	0.2
+diff	prune	3.2
+diff	pull	17
+diff	push	16
+diff	qsort_order	63
+diff	racy	87
+diff	range_diff	8.1
+diff	rebase	87
+diff	receive_pack	52
+diff	ref_sort_raw	0.4
+diff	refs	0.9
+diff	refs_verify	0.5
+diff	remerge_diff	2.7
+diff	remote	5.5
+diff	remote_helpers	0.2
+diff	repack	5.1
+diff	replace	2.0
+diff	replay	6.2
+diff	repo	1.3
+diff	rerere	5.1
+diff	reset	14
+diff	reset_partial	0.7
+diff	rev_list	6.7
+diff	rev_list_bitmaps	0.1
+diff	rev_list_layers	0.4
+diff	rev_list_missing	0.5
+diff	rev_parse	0.4
+diff	revert	13
+diff	rm	1.3
+diff	scalar	46
+diff	scalar_clone	28
+diff	scripts	150
+diff	servers	6.5
+diff	shell_scripts	11
+diff	show_branch	3.7
+diff	sparse_checkout	1.9
+diff	stash	127
+diff	status	6.6
+diff	statuses	88
+diff	stderr_writes	587
+diff	stdout_full	9.8
+diff	stdout_writes	63
+diff	submodule	21
+diff	tag	5.9
+diff	trace2	11
+diff	tracking	1.8
+diff	transfer	4.3
+diff	translations	4.0
+diff	translations_output	145
+diff	trees	0.9
+diff	untested	26
+diff	upload_pack	145
+diff	var_count	0.1
+diff	worktree	9.7
+state	t1517-outside-repo.sh	16
+state	t0000-basic.sh	131
+state	t0001-init.sh	54
+state	t0002-gitfile.sh	5.0
+state	t0003-attributes.sh	26
+state	t0004-unwritable.sh	4.0
+state	t0005-signals.sh	6.0
+state	t0006-date.sh	25
+state	t0007-git-var.sh	10
+state	t0008-ignores.sh	80
+state	t0009-git-dir-validation.sh	4.0
+state	t0010-racy-git.sh	18
+state	t0012-help.sh	30
+state	t0013-sha1dc.sh	4.0
+state	t0014-alias.sh	10
+state	t0017-env-helper.sh	4.0
+state	t0018-advice.sh	4.0
+state	t0019-json-writer.sh	4.0
+state	t0020-crlf.sh	149
+state	t0021-conversion.sh	119
+state	t0022-crlf-rename.sh	4.0
+state	t0023-crlf-am.sh	2.0
+state	t0024-crlf-archive.sh	4.0
+state	t0025-crlf-renormalize.sh	4.0
+state	t0026-eol-config.sh	7.0
+state	t0027-auto-crlf.sh	1002
+state	t0028-working-tree-encoding.sh	198
+state	t0029-core-unsetenvvars.sh	4.0
+state	t0030-stripspace.sh	11
+state	t0031-lockfile-pid.sh	6.0
+state	t0033-safe-directory.sh	11
+state	t0034-root-safe-directory.sh	2.0
+state	t0035-safe-bare-repository.sh	8.0
+state	t0040-parse-options.sh	18
+state	t0041-usage.sh	5.0
+state	t0050-filesystem.sh	61
+state	t0051-windows-named-pipe.sh	2.0
+state	t0052-simple-ipc.sh	39
+state	t0055-beyond-symlinks.sh	4.0
+state	t0056-git-C.sh	4.0
+state	t0060-path-utils.sh	50
+state	t0061-run-command.sh	6.0
+state	t0062-revision-walking.sh	2.0
+state	t0066-dir-iterator.sh	5.0
+state	t0067-parse_pathspec_file.sh	2.0
+state	t0068-for-each-repo.sh	5.0
+state	t0070-fundamental.sh	3.0
+state	t0071-sort.sh	4.0
+state	t0080-unit-test-output.sh	1.0
+state	t0081-find-pack.sh	3.0
+state	t0090-cache-tree.sh	171
+state	t0091-bugreport.sh	7.0
+state	t0092-diagnose.sh	7.0
+state	t0093-verify-cache-df-gap.sh	2.0
+state	t0095-bloom.sh	3.0
+state	t0100-previous.sh	4.0
+state	t0101-at-syntax.sh	3.0
+state	t0200-gettext-basic.sh	8.0
+state	t0201-gettext-fallbacks.sh	7.0
+state	t0202-gettext-perl.sh	8.0
+state	t0203-gettext-setlocale-sanity.sh	4.0
+state	t0204-gettext-reencode-sanity.sh	7.0
+state	t0210-trace2-normal.sh	5.0
+state	t0211-trace2-perf.sh	12
+state	t0212-trace2-event.sh	6.0
+state	t0213-trace2-ancestry.sh	3.0
+state	t0300-credentials.sh	20
+state	t0301-credential-cache.sh	24
+state	t0302-credential-store.sh	24
+state	t0303-credential-external.sh	9.0
+state	t0410-partial-clone.sh	1896
+state	t0411-clone-from-partial.sh	81
+state	t0450-txt-doc-vs-help.sh	166
+state	t0500-progress-display.sh	4.0
+state	t0600-reffiles-backend.sh	20
+state	t0601-reffiles-pack-refs.sh	19
+state	t0602-reffiles-fsck.sh	28
+state	t0610-reftable-basics.sh	447
+state	t0611-reftable-httpd.sh	10
+state	t0612-reftable-jgit-compatibility.sh	2.0
+state	t0613-reftable-write-options.sh	11
+state	t0614-reftable-fsck.sh	8.0
+state	t1000-read-tree-m-3way.sh	98
+state	t1001-read-tree-m-2way.sh	239
+state	t1002-read-tree-m-u-2way.sh	305
+state	t1003-read-tree-prefix.sh	2.0
+state	t1004-read-tree-m-u-wf.sh	58
+state	t1005-read-tree-reset.sh	4.0
+state	t1006-cat-file.sh	105
+state	t1007-hash-object.sh	4.0
+state	t1008-read-tree-overlay.sh	2.0
+state	t1009-read-tree-new-index.sh	2.0
+state	t1010-mktree.sh	3.0
+state	t1011-read-tree-sparse-checkout.sh	5.0
+state	t1012-read-tree-df.sh	8.0
+state	t1013-read-tree-submodule.sh	164
+state	t1014-read-tree-confusing.sh	6.0
+state	t1015-read-index-unmerged.sh	4.0
+state	t1016-compatObjectFormat.sh	44
+state	t1017-cat-file-remote-object-info.sh	97
+state	t1020-subdirectory.sh	6.0
+state	t1022-read-tree-partial-clone.sh	6.0
+state	t1050-large.sh	136
+state	t1051-large-conversion.sh	4.0
+state	t1060-object-corruption.sh	9.0
+state	t1090-sparse-checkout-scope.sh	7.0
+state	t1091-sparse-checkout-builtin.sh	80
+state	t1092-sparse-checkout-compatibility.sh	5098
+state	t1100-commit-tree-options.sh	4.0
+state	t1300-config.sh	219
+state	t1301-shared-repo.sh	43
+state	t1302-repo-version.sh	6.0
+state	t1303-wacky-config.sh	3.0
+state	t1304-default-acl.sh	6.0
+state	t1305-config-include.sh	14
+state	t1306-xdg-files.sh	5.0
+state	t1307-config-blob.sh	6.0
+state	t1308-config-set.sh	10
+state	t1309-early-config.sh	5.0
+state	t1310-config-default.sh	3.0
+state	t1311-config-optional.sh	3.0
+state	t1350-config-hooks-path.sh	4.0
+state	t1400-update-ref.sh	100
+state	t1401-symbolic-ref.sh	18
+state	t1402-check-ref-format.sh	14
+state	t1403-show-ref.sh	8.0
+state	t1404-update-ref-errors.sh	16
+state	t1405-main-ref-store.sh	7.0
+state	t1406-submodule-ref-store.sh	4.0
+state	t1407-worktree-ref-store.sh	3.0
+state	t1408-packed-refs.sh	3.0
+state	t1409-avoid-packing-refs.sh	6.0
+state	t1410-reflog.sh	60
+state	t1411-reflog-show.sh	6.0
+state	t1412-reflog-loop.sh	3.0
+state	t1413-reflog-detach.sh	9.0
+state	t1414-reflog-walk.sh	6.0
+state	t1415-worktree-refs.sh	7.0
+state	t1416-ref-transaction-hooks.sh	5.0
+state	t1417-reflog-updateref.sh	11
+state	t1418-reflog-exists.sh	3.0
+state	t1419-exclude-refs.sh	6.0
+state	t1420-lost-found.sh	3.0
+state	t1421-reflog-write.sh	7.0
+state	t1422-show-ref-exists.sh	5.0
+state	t1423-ref-backend.sh	61
+state	t1430-bad-ref-name.sh	32
+state	t1450-fsck.sh	213
+state	t1451-fsck-buffer.sh	19
+state	t1460-refs-migrate.sh	90
+state	t1461-refs-list.sh	279
+state	t1462-refs-exists.sh	7.0
+state	t1463-refs-optimize.sh	23
+state	t1464-refs-delete.sh	10
+state	t1465-refs-update.sh	17
+state	t1466-refs-create.sh	10
+state	t1467-refs-rename.sh	12
+state	t1500-rev-parse.sh	44
+state	t1501-work-tree.sh	20
+state	t1502-rev-parse-parseopt.sh	11
+state	t1503-rev-parse-verify.sh	9.0
+state	t1504-ceiling-dirs.sh	9.0
+state	t1505-rev-parse-last.sh	5.0
+state	t1506-rev-parse-diagnosis.sh	14
+state	t1507-rev-parse-upstream.sh	23
+state	t1508-at-combinations.sh	18
+state	t1509-root-work-tree.sh	3.0
+state	t1510-repo-setup.sh	144
+state	t1511-rev-parse-caret.sh	10
+state	t1512-rev-parse-disambiguation.sh	13
+state	t1513-rev-parse-prefix.sh	4.0
+state	t1514-rev-parse-push.sh	10
+state	t1515-rev-parse-outside-repo.sh	5.0
+state	t1600-index.sh	18
+state	t1601-index-bogus.sh	3.0
+state	t1700-split-index.sh	228
+state	t1701-racy-split-index.sh	56
+state	t1800-hook.sh	106
+state	t1900-repo-info.sh	39
+state	t1901-repo-structure.sh	18
+state	t2000-conflict-when-checking-files-out.sh	13
+state	t2002-checkout-cache-u.sh	6.0
+state	t2003-checkout-cache-mkdir.sh	9.0
+state	t2004-checkout-cache-temp.sh	16
+state	t2005-checkout-index-symlinks.sh	3.0
+state	t2006-checkout-index-basic.sh	8.0
+state	t2007-checkout-symlink.sh	4.0
+state	t2008-checkout-subdir.sh	6.0
+state	t2009-checkout-statinfo.sh	5.0
+state	t2010-checkout-ambiguous.sh	7.0
+state	t2011-checkout-invalid-head.sh	4.0
+state	t2012-checkout-last.sh	15
+state	t2013-checkout-submodule.sh	1226
+state	t2014-checkout-switch.sh	3.0
+state	t2015-checkout-unborn.sh	5.0
+state	t2016-checkout-patch.sh	18
+state	t2017-checkout-orphan.sh	9.0
+state	t2018-checkout-branch.sh	81
+state	t2019-checkout-ambiguous-ref.sh	5.0
+state	t2020-checkout-detach.sh	15
+state	t2021-checkout-overwrite.sh	5.0
+state	t2022-checkout-paths.sh	4.0
+state	t2023-checkout-m.sh	12
+state	t2024-checkout-dwim.sh	41
+state	t2025-checkout-no-overlay.sh	6.0
+state	t2026-checkout-pathspec-file.sh	6.0
+state	t2027-checkout-track.sh	7.0
+state	t2030-unresolve-info.sh	19
+state	t2050-git-dir-relative.sh	4.0
+state	t2060-switch.sh	11
+state	t2070-restore.sh	9.0
+state	t2071-restore-patch.sh	368
+state	t2072-restore-pathspec-file.sh	66
+state	t2080-parallel-checkout-basics.sh	488
+state	t2081-parallel-checkout-collisions.sh	6.0
+state	t2082-parallel-checkout-attributes.sh	158
+state	t2100-update-cache-badpath.sh	6.0
+state	t2101-update-index-reupdate.sh	4.0
+state	t2102-update-index-symlinks.sh	3.0
+state	t2103-update-index-ignore-missing.sh	8.0
+state	t2104-update-index-skip-worktree.sh	4.0
+state	t2105-update-index-gitfile.sh	5.0
+state	t2106-update-index-assume-unchanged.sh	36
+state	t2107-update-index-basic.sh	8.0
+state	t2108-update-index-refresh-racy.sh	6.0
+state	t2200-add-update.sh	122
+state	t2201-add-update-typechange.sh	23
+state	t2202-add-addremove.sh	3.0
+state	t2203-add-intent.sh	11
+state	t2204-add-ignored.sh	8.0
+state	t2205-add-worktree-config.sh	6.0
+state	t2206-add-submodule-ignored.sh	6.0
+state	t2207-add-resolved.sh	11
+state	t2300-cd-to-toplevel.sh	5.0
+state	t2400-worktree-add.sh	166
+state	t2401-worktree-prune.sh	5.0
+state	t2402-worktree-list.sh	14
+state	t2403-worktree-move.sh	21
+state	t2404-worktree-config.sh	5.0
+state	t2405-worktree-submodule.sh	11
+state	t2406-worktree-repair.sh	24
+state	t2407-worktree-heads.sh	12
+state	t2500-untracked-overwriting.sh	153
+state	t2501-cwd-empty.sh	26
+state	t3000-ls-files-others.sh	9.0
+state	t3001-ls-files-others-exclude.sh	6.0
+state	t3002-ls-files-dashpath.sh	4.0
+state	t3003-ls-files-exclude.sh	2.0
+state	t3004-ls-files-basic.sh	3.0
+state	t3005-ls-files-relative.sh	3.0
+state	t3006-ls-files-long.sh	3.0
+state	t3007-ls-files-recurse-submodules.sh	9.0
+state	t3008-ls-files-lazy-init-name-hash.sh	5.0
+state	t3009-ls-files-others-nonsubmodule.sh	3.0
+state	t3010-ls-files-killed-modified.sh	7.0
+state	t3011-common-prefixes-and-directory-traversal.sh	5.0
+state	t3012-ls-files-dedup.sh	3.0
+state	t3013-ls-files-format.sh	9.0
+state	t3020-ls-files-error-unmatch.sh	3.0
+state	t3040-subprojects-basic.sh	5.0
+state	t3050-subprojects-fetch.sh	5.0
+state	t3060-ls-files-with-tree.sh	4.0
+state	t3070-wildmatch.sh	209
+state	t3100-ls-tree-restrict.sh	5.0
+state	t3101-ls-tree-dirname.sh	4.0
+state	t3102-ls-tree-wildcards.sh	2.0
+state	t3103-ls-tree-misc.sh	3.0
+state	t3104-ls-tree-format.sh	6.0
+state	t3105-ls-tree-output.sh	10
+state	t3200-branch.sh	85
+state	t3201-branch-contains.sh	7.0
+state	t3202-show-branch.sh	14
+state	t3203-branch-output.sh	10
+state	t3204-branch-name-interpretation.sh	7.0
+state	t3205-branch-color.sh	2.0
+state	t3206-range-diff.sh	31
+state	t3207-branch-submodule.sh	33
+state	t3211-peel-ref.sh	3.0
+state	t3300-funny-names.sh	4.0
+state	t3301-notes.sh	38
+state	t3302-notes-index-expensive.sh	10
+state	t3303-notes-subtrees.sh	155
+state	t3304-notes-mixed.sh	3.0
+state	t3305-notes-fanout.sh	137
+state	t3306-notes-prune.sh	5.0
+state	t3307-notes-man.sh	2.0
+state	t3308-notes-merge.sh	7.0
+state	t3309-notes-merge-auto-resolve.sh	13
+state	t3310-notes-merge-manual-resolve.sh	13
+state	t3311-notes-merge-fanout.sh	84
+state	t3320-notes-merge-worktrees.sh	4.0
+state	t3321-notes-stripspace.sh	10
+state	t3400-rebase.sh	330
+state	t3401-rebase-and-am-rename.sh	7.0
+state	t3402-rebase-merge.sh	10
+state	t3403-rebase-skip.sh	10
+state	t3404-rebase-interactive.sh	191
+state	t3405-rebase-malformed.sh	4.0
+state	t3406-rebase-message.sh	18
+state	t3407-rebase-abort.sh	11
+state	t3408-rebase-multi-line.sh	4.0
+state	t3409-rebase-environ.sh	3.0
+state	t3412-rebase-root.sh	10
+state	t3413-rebase-hook.sh	8.0
+state	t3415-rebase-autosquash.sh	33
+state	t3416-rebase-onto-threedots.sh	12
+state	t3417-rebase-whitespace-fix.sh	4.0
+state	t3418-rebase-continue.sh	98
+state	t3419-rebase-patch-id.sh	4.0
+state	t3420-rebase-autostash.sh	135
+state	t3421-rebase-topology-linear.sh	22
+state	t3422-rebase-incompatible-options.sh	8.0
+state	t3423-rebase-reword.sh	3.0
+state	t3424-rebase-empty.sh	8.0
+state	t3425-rebase-topology-merges.sh	8.0
+state	t3426-rebase-submodule.sh	72
+state	t3427-rebase-subtree.sh	4.0
+state	t3428-rebase-signoff.sh	5.0
+state	t3429-rebase-edit-todo.sh	4.0
+state	t3430-rebase-merges.sh	29
+state	t3431-rebase-fork-point.sh	12
+state	t3432-rebase-fast-forward.sh	100
+state	t3433-rebase-across-mode-change.sh	13
+state	t3434-rebase-i18n.sh	16
+state	t3435-rebase-gpg-sign.sh	39
+state	t3436-rebase-more-options.sh	26
+state	t3437-rebase-fixup-options.sh	14
+state	t3438-rebase-broken-files.sh	6.0
+state	t3440-rebase-trailer.sh	7.0
+state	t3450-history.sh	2.0
+state	t3451-history-reword.sh	42
+state	t3452-history-split.sh	55
+state	t3453-history-fixup.sh	47
+state	t3454-history-drop.sh	52
+state	t3455-history-squash.sh	78
+state	t3500-cherry.sh	5.0
+state	t3501-revert-cherry-pick.sh	10
+state	t3502-cherry-pick-merge.sh	5.0
+state	t3503-cherry-pick-root.sh	4.0
+state	t3504-cherry-pick-rerere.sh	5.0
+state	t3505-cherry-pick-empty.sh	6.0
+state	t3506-cherry-pick-ff.sh	4.0
+state	t3507-cherry-pick-conflict.sh	16
+state	t3508-cherry-pick-many-commits.sh	9.0
+state	t3509-cherry-pick-merge-df.sh	5.0
+state	t3510-cherry-pick-sequence.sh	52
+state	t3511-cherry-pick-x.sh	20
+state	t3512-cherry-pick-submodule.sh	32
+state	t3513-revert-submodule.sh	828
+state	t3514-cherry-pick-revert-gpg.sh	31
+state	t3600-rm.sh	1383
+state	t3601-rm-pathspec-file.sh	2.0
+state	t3602-rm-sparse-checkout.sh	6.0
+state	t3650-replay-basics.sh	20
+state	t3700-add.sh	168
+state	t3701-add-interactive.sh	542
+state	t3702-add-edit.sh	3.0
+state	t3703-add-magic-pathspec.sh	2.0
+state	t3704-add-pathspec-file.sh	4.0
+state	t3705-add-sparse-checkout.sh	16
+state	t3800-mktag.sh	24
+state	t3900-i18n-commit.sh	23
+state	t3901-i18n-patch.sh	25
+state	t3902-quoted.sh	2.0
+state	t3903-stash.sh	92
+state	t3904-stash-patch.sh	69
+state	t3905-stash-include-untracked.sh	18
+state	t3906-stash-submodule.sh	43
+state	t3907-stash-show-config.sh	7.0
+state	t3908-stash-in-worktree.sh	5.0
+state	t3909-stash-pathspec-file.sh	5.0
+state	t3910-mac-os-precompose.sh	3.0
+state	t3920-crlf-messages.sh	13
+state	t4000-diff-format.sh	18
+state	t4001-diff-rename.sh	82
+state	t4002-diff-basic.sh	8.0
+state	t4003-diff-rename-1.sh	2.0
+state	t4004-diff-rename-symlink.sh	1.0
+state	t4005-diff-rename-2.sh	2.0
+state	t4006-diff-mode.sh	1.0
+state	t4007-rename-3.sh	2.0
+state	t4008-diff-break-rewrite.sh	2.0
+state	t4009-diff-rename-4.sh	1.0
+state	t4010-diff-pathspec.sh	3.0
+state	t4011-diff-symlink.sh	2.0
+state	t4012-diff-binary.sh	2.0
+state	t4013-diff-various.sh	32
+state	t4014-format-patch.sh	225
+state	t4015-diff-whitespace.sh	336
+state	t4016-diff-quote.sh	1.0
+state	t4017-diff-retval.sh	16
+state	t4018-diff-funcname.sh	247
+state	t4019-diff-wserror.sh	71
+state	t4020-diff-external.sh	99
+state	t4021-format-patch-numbered.sh	2.0
+state	t4022-diff-rewrite.sh	5.0
+state	t4023-diff-rename-typechange.sh	2.0
+state	t4024-diff-optimize-common.sh	3.0
+state	t4025-hunk-header.sh	1.0
+state	t4026-color.sh	2.0
+state	t4027-diff-submodule.sh	5.0
+state	t4028-format-patch-mime-headers.sh	2.0
+state	t4029-diff-trailing-space.sh	2.0
+state	t4030-diff-textconv.sh	4.0
+state	t4031-diff-rewrite-binary.sh	2.0
+state	t4032-diff-inter-hunk-context.sh	5.0
+state	t4033-diff-patience.sh	2.0
+state	t4034-diff-words.sh	12
+state	t4035-diff-quiet.sh	6.0
+state	t4036-format-patch-signer-mime.sh	2.0
+state	t4037-diff-r-t-dirs.sh	1.0
+state	t4038-diff-combined.sh	10
+state	t4039-diff-assume-unchanged.sh	1.0
+state	t4040-whitespace-status.sh	2.0
+state	t4041-diff-submodule-option.sh	25
+state	t4042-diff-textconv-caching.sh	3.0
+state	t4043-diff-rename-binary.sh	1.0
+state	t4044-diff-index-unique-abbrev.sh	1.0
+state	t4045-diff-relative.sh	6.0
+state	t4046-diff-unmerged.sh	2.0
+state	t4047-diff-dirstat.sh	6.0
+state	t4048-diff-combined-binary.sh	3.0
+state	t4049-diff-stat-count.sh	6.0
+state	t4050-diff-histogram.sh	2.0
+state	t4051-diff-function-context.sh	4.0
+state	t4052-stat-output.sh	9.0
+state	t4053-diff-no-index.sh	4.0
+state	t4054-diff-bogus-tree.sh	2.0
+state	t4055-diff-context.sh	2.0
+state	t4056-diff-order.sh	4.0
+state	t4057-diff-combined-paths.sh	3.0
+state	t4058-diff-duplicates.sh	13
+state	t4059-diff-submodule-not-initialized.sh	4.0
+state	t4060-diff-submodule-option-diff-format.sh	9.0
+state	t4061-diff-indent.sh	5.0
+state	t4062-diff-pickaxe.sh	1.0
+state	t4063-diff-blobs.sh	2.0
+state	t4064-diff-oidfind.sh	3.0
+state	t4065-diff-anchored.sh	2.0
+state	t4066-diff-emit-delay.sh	1.0
+state	t4067-diff-partial-clone.sh	32
+state	t4068-diff-symmetric-merge-base.sh	5.0
+state	t4069-remerge-diff.sh	5.0
+state	t4070-diff-pairs.sh	6.0
+state	t4071-diff-minimal.sh	1.0
+state	t4072-diff-max-depth.sh	6.0
+state	t4073-diff-stat-name-width.sh	2.0
+state	t4074-diff-shifted-matched-group.sh	2.0
+state	t4100-apply-stat.sh	2.0
+state	t4101-apply-nonl.sh	2.0
+state	t4102-apply-rename.sh	2.0
+state	t4103-apply-binary.sh	40
+state	t4104-apply-boundary.sh	4.0
+state	t4105-apply-fuzz.sh	27
+state	t4106-apply-stdin.sh	4.0
+state	t4107-apply-ignore-whitespace.sh	2.0
+state	t4108-apply-threeway.sh	11
+state	t4109-apply-multifrag.sh	1.0
+state	t4110-apply-scan.sh	1.0
+state	t4111-apply-subdir.sh	14
+state	t4112-apply-renames.sh	1.0
+state	t4113-apply-ending.sh	1.0
+state	t4114-apply-typechange.sh	2.0
+state	t4115-apply-symlink.sh	4.0
+state	t4116-apply-reverse.sh	3.0
+state	t4117-apply-reject.sh	8.0
+state	t4118-apply-empty-context.sh	1.0
+state	t4119-apply-config.sh	35
+state	t4120-apply-popt.sh	2.0
+state	t4121-apply-diffs.sh	2.0
+state	t4122-apply-symlink-inside.sh	3.0
+state	t4123-apply-shrink.sh	1.0
+state	t4124-apply-ws-rule.sh	339
+state	t4125-apply-ws-fuzz.sh	3.0
+state	t4126-apply-empty.sh	2.0
+state	t4127-apply-same-fn.sh	49
+state	t4128-apply-root.sh	3.0
+state	t4129-apply-samemode.sh	78
+state	t4130-apply-criss-cross-rename.sh	14
+state	t4131-apply-fake-ancestor.sh	2.0
+state	t4132-apply-removal.sh	2.0
+state	t4133-apply-filenames.sh	3.0
+state	t4134-apply-submodule.sh	2.0
+state	t4135-apply-weird-filenames.sh	4.0
+state	t4136-apply-check.sh	2.0
+state	t4137-apply-submodule.sh	48
+state	t4138-apply-ws-expansion.sh	2.0
+state	t4139-apply-escape.sh	2.0
+state	t4140-apply-ita.sh	4.0
+state	t4141-apply-too-large.sh	1.0
+state	t4150-am.sh	402
+state	t4151-am-abort.sh	8.0
+state	t4152-am-subjects.sh	4.0
+state	t4153-am-resume-override-opts.sh	3.0
+state	t4200-rerere.sh	138
+state	t4201-shortlog.sh	17
+state	t4202-log.sh	243
+state	t4203-mailmap.sh	62
+state	t4204-patch-id.sh	21
+state	t4205-log-pretty-formats.sh	46
+state	t4206-log-follow-harder-copies.sh	7.0
+state	t4207-log-decoration-colors.sh	16
+state	t4208-log-magic-pathspec.sh	11
+state	t4209-log-pickaxe.sh	17
+state	t4210-log-i18n.sh	9.0
+state	t4211-line-log.sh	36
+state	t4212-log-corrupt.sh	7.0
+state	t4213-log-tabexpand.sh	26
+state	t4214-log-graph-octopus.sh	14
+state	t4215-log-skewed-merges.sh	47
+state	t4216-log-bloom.sh	140
+state	t4217-log-limit.sh	7.0
+state	t4218-log-graph-indentation.sh	56
+state	t4219-log-follow-merge.sh	16
+state	t4252-am-options.sh	10
+state	t4253-am-keep-cr-dos.sh	12
+state	t4254-am-corrupt.sh	5.0
+state	t4255-am-submodule.sh	1141
+state	t4256-am-format-flowed.sh	6.0
+state	t4257-am-interactive.sh	7.0
+state	t4258-am-quoted-cr.sh	8.0
+state	t4300-merge-tree.sh	9.0
+state	t4301-merge-tree-write-tree.sh	64
+state	t5000-tar-tree.sh	148
+state	t5001-archive-attr.sh	102
+state	t5002-archive-attr-pattern.sh	2.0
+state	t5003-archive-zip.sh	269
+state	t5004-archive-corner-cases.sh	94
+state	t5100-mailinfo.sh	24
+state	t5150-request-pull.sh	12
+state	t5200-update-server-info.sh	5.0
+state	t5300-pack-object.sh	100
+state	t5301-sliding-window.sh	6.0
+state	t5302-pack-index.sh	55
+state	t5303-pack-corruption-resilience.sh	19
+state	t5304-prune.sh	22
+state	t5305-include-tag.sh	6.0
+state	t5306-pack-nobase.sh	4.0
+state	t5307-pack-missing-commit.sh	3.0
+state	t5308-pack-detect-duplicates.sh	2.0
+state	t5309-pack-delta-cycles.sh	8.0
+state	t5310-pack-bitmaps.sh	183
+state	t5311-pack-bitmaps-shallow.sh	6.0
+state	t5312-prune-corruption.sh	6.0
+state	t5313-pack-bounds-checks.sh	5.0
+state	t5314-pack-cycle-detection.sh	6.0
+state	t5315-pack-objects-compression.sh	8.0
+state	t5316-pack-delta-depth.sh	21
+state	t5317-pack-objects-filter-objects.sh	21
+state	t5318-commit-graph.sh	115
+state	t5319-multi-pack-index.sh	775
+state	t5320-delta-islands.sh	17
+state	t5321-pack-large-objects.sh	2.0
+state	t5322-pack-objects-sparse.sh	4.0
+state	t5323-pack-redundant.sh	4.0
+state	t5324-split-commit-graph.sh	89
+state	t5325-reverse-index.sh	4.0
+state	t5326-multi-pack-bitmaps.sh	508
+state	t5327-multi-pack-bitmaps-rev.sh	415
+state	t5328-commit-graph-64bit-time.sh	7.0
+state	t5329-pack-objects-cruft.sh	33
+state	t5330-no-lazy-fetch-with-commit-graph.sh	6.0
+state	t5331-pack-objects-stdin.sh	220
+state	t5332-multi-pack-reuse.sh	9.0
+state	t5333-pseudo-merge-bitmaps.sh	276
+state	t5334-incremental-multi-pack-index.sh	285
+state	t5335-compact-multi-pack-index.sh	20
+state	t5351-unpack-large-objects.sh	14
+state	t5400-send-pack.sh	54
+state	t5401-update-hooks.sh	6.0
+state	t5402-post-merge-hook.sh	3.0
+state	t5403-post-checkout-hook.sh	7.0
+state	t5404-tracking-branches.sh	3.0
+state	t5405-send-pack-rewind.sh	2.0
+state	t5406-remote-rejects.sh	2.0
+state	t5407-post-rewrite-hook.sh	18
+state	t5408-send-pack-stdin.sh	7.0
+state	t5409-colorize-remote-messages.sh	12
+state	t5410-receive-pack.sh	6.0
+state	t5411-proc-receive-hook.sh	2502
+state	t5412-receive-report-hook.sh	12
+state	t5413-connectivity-check.sh	152
+state	t5500-fetch-pack.sh	852
+state	t5501-fetch-push-alternates.sh	35
+state	t5502-quickfetch.sh	21
+state	t5503-tagfollow.sh	16
+state	t5504-fetch-receive-strict.sh	36
+state	t5505-remote.sh	135
+state	t5506-remote-groups.sh	20
+state	t5507-remote-environment.sh	7.0
+state	t5509-fetch-push-namespaces.sh	18
+state	t5510-fetch.sh	956
+state	t5511-refspec.sh	24
+state	t5512-ls-remote.sh	28
+state	t5513-fetch-track.sh	4.0
+state	t5514-fetch-multiple.sh	41
+state	t5515-fetch-merge-logic.sh	130
+state	t5516-fetch-push.sh	278
+state	t5517-push-mirror.sh	29
+state	t5518-fetch-exit-status.sh	5.0
+state	t5519-push-alternates.sh	11
+state	t5520-pull.sh	287
+state	t5521-pull-options.sh	31
+state	t5522-pull-symlink.sh	6.0
+state	t5523-push-upstream.sh	23
+state	t5524-pull-msg.sh	7.0
+state	t5525-fetch-tagopt.sh	9.0
+state	t5526-fetch-submodules.sh	1573
+state	t5527-fetch-odd-refs.sh	6.0
+state	t5528-push-default.sh	37
+state	t5529-push-errors.sh	4.0
+state	t5530-upload-pack-error.sh	5.0
+state	t5531-deep-submodule-push.sh	46
+state	t5532-fetch-proxy.sh	4.0
+state	t5533-push-cas.sh	62
+state	t5534-push-signed.sh	100
+state	t5535-fetch-push-symref.sh	5.0
+state	t5536-fetch-conflicts.sh	5.0
+state	t5537-fetch-shallow.sh	54
+state	t5538-push-shallow.sh	13
+state	t5539-fetch-http-shallow.sh	62
+state	t5540-http-push-webdav.sh	209
+state	t5541-http-push-smart.sh	218
+state	t5542-push-http-shallow.sh	24
+state	t5543-atomic-push.sh	15
+state	t5544-pack-objects-hook.sh	6.0
+state	t5545-push-options.sh	52
+state	t5546-receive-limits.sh	5.0
+state	t5547-push-quarantine.sh	8.0
+state	t5548-push-porcelain.sh	34
+state	t5549-fetch-push-http.sh	16
+state	t5550-http-fetch-dumb.sh	434
+state	t5551-http-fetch-smart.sh	511
+state	t5552-skipping-fetch-negotiator.sh	39
+state	t5553-set-upstream.sh	11
+state	t5554-noop-fetch-negotiator.sh	2.0
+state	t5555-http-smart-common.sh	3.0
+state	t5557-http-get.sh	4.0
+state	t5558-clone-bundle-uri.sh	58
+state	t5559-http-fetch-smart-http2.sh	692
+state	t5560-http-backend-noserver.sh	19
+state	t5561-http-backend.sh	90
+state	t5562-http-backend-content-length.sh	63
+state	t5563-simple-http-auth.sh	58
+state	t5564-http-proxy.sh	129
+state	t5565-push-multiple.sh	4.0
+state	t5566-push-group.sh	20
+state	t5567-one-time-script.sh	2.0
+state	t5570-git-daemon.sh	20
+state	t5571-pre-push-hook.sh	11
+state	t5572-pull-submodule.sh	130
+state	t5573-pull-verify-signatures.sh	491
+state	t5574-fetch-output.sh	11
+state	t5580-unc-paths.sh	3.0
+state	t5581-http-curl-verbose.sh	5.0
+state	t5582-fetch-negative-refspec.sh	5.0
+state	t5583-push-branches.sh	2.0
+state	t5584-http-429-retry.sh	551
+state	t5600-clone-fail-cleanup.sh	5.0
+state	t5601-clone.sh	325
+state	t5602-clone-remote-exec.sh	4.0
+state	t5603-clone-dirname.sh	13
+state	t5604-clone-reference.sh	27
+state	t5605-clone-local.sh	6.0
+state	t5606-clone-options.sh	7.0
+state	t5607-clone-bundle.sh	5.0
+state	t5608-clone-2gb.sh	1.0
+state	t5609-clone-branch.sh	2.0
+state	t5610-clone-detached.sh	2.0
+state	t5611-clone-config.sh	8.0
+state	t5612-clone-refspec.sh	5.0
+state	t5613-info-alternate.sh	4.0
+state	t5614-clone-submodules-shallow.sh	6.0
+state	t5615-alternate-env.sh	2.0
+state	t5616-partial-clone.sh	1032
+state	t5617-clone-submodules-remote.sh	7.0
+state	t5618-alternate-refs.sh	3.0
+state	t5619-clone-local-ambiguous-transport.sh	7.0
+state	t5620-backfill.sh	35
+state	t5621-clone-revision.sh	4.0
+state	t5700-protocol-v1.sh	120
+state	t5701-git-serve.sh	5.0
+state	t5702-protocol-v2.sh	634
+state	t5703-upload-pack-ref-in-want.sh	42
+state	t5704-protocol-violations.sh	1.0
+state	t5705-session-id-in-capabilities.sh	17
+state	t5710-promisor-remote-capability.sh	895
+state	t5730-protocol-v2-bundle-uri-file.sh	4.0
+state	t5731-protocol-v2-bundle-uri-git.sh	10
+state	t5732-protocol-v2-bundle-uri-http.sh	12
+state	t5750-bundle-uri-parse.sh	3.0
+state	t5801-remote-helpers.sh	37
+state	t5802-connect-helper.sh	4.0
+state	t5810-proto-disable-local.sh	6.0
+state	t5811-proto-disable-git.sh	14
+state	t5812-proto-disable-http.sh	15
+state	t5813-proto-disable-ssh.sh	9.0
+state	t5814-proto-disable-ext.sh	4.0
+state	t5815-submodule-protos.sh	4.0
+state	t5900-repo-selection.sh	16
+state	t6000-rev-list-misc.sh	13
+state	t6001-rev-list-graft.sh	8.0
+state	t6002-rev-list-bisect.sh	64
+state	t6003-rev-list-topo-order.sh	54
+state	t6004-rev-list-path-optim.sh	3.0
+state	t6005-rev-list-count.sh	2.0
+state	t6006-rev-list-format.sh	7.0
+state	t6007-rev-list-cherry-pick-file.sh	6.0
+state	t6008-rev-list-submodule.sh	3.0
+state	t6009-rev-list-parent.sh	18
+state	t6010-merge-base.sh	17
+state	t6011-rev-list-with-bad-commit.sh	4.0
+state	t6012-rev-list-simplify.sh	17
+state	t6013-rev-list-reverse-parents.sh	2.0
+state	t6014-rev-list-all.sh	5.0
+state	t6016-rev-list-graph-simplify-history.sh	8.0
+state	t6017-rev-list-stdin.sh	18
+state	t6018-rev-list-glob.sh	21
+state	t6019-rev-list-ancestry-path.sh	10
+state	t6020-bundle-misc.sh	50
+state	t6021-rev-list-exclude-hidden.sh	10
+state	t6022-rev-list-missing.sh	11
+state	t6030-bisect-porcelain.sh	40
+state	t6040-tracking-info.sh	26
+state	t6041-bisect-submodule.sh	88
+state	t6050-replace.sh	32
+state	t6060-merge-index.sh	5.0
+state	t6099-merge-base-side-exhaustion.sh	4.0
+state	t6100-rev-list-in-order.sh	2.0
+state	t6101-rev-parse-parents.sh	12
+state	t6102-rev-list-unexpected-objects.sh	3.0
+state	t6110-rev-list-sparse.sh	2.0
+state	t6111-rev-list-treesame.sh	147
+state	t6112-rev-list-filters-objects.sh	16
+state	t6113-rev-list-bitmap-filters.sh	7.0
+state	t6114-keep-packs.sh	8.0
+state	t6115-rev-list-du.sh	36
+state	t6120-describe.sh	96
+state	t6130-pathspec-noglob.sh	5.0
+state	t6131-pathspec-icase.sh	8.0
+state	t6132-pathspec-exclude.sh	16
+state	t6133-pathspec-rev-dwim.sh	3.0
+state	t6134-pathspec-in-submodule.sh	4.0
+state	t6135-pathspec-with-attrs.sh	96
+state	t6136-pathspec-in-bare.sh	2.0
+state	t6137-pathspec-wildcards-literal.sh	10
+state	t6200-fmt-merge-msg.sh	56
+state	t6300-for-each-ref.sh	98
+state	t6301-for-each-ref-errors.sh	2.0
+state	t6302-for-each-ref-filter.sh	8.0
+state	t6400-merge-df.sh	4.0
+state	t6401-merge-criss-cross.sh	2.0
+state	t6402-merge-rename.sh	46
+state	t6403-merge-file.sh	4.0
+state	t6404-recursive-merge.sh	3.0
+state	t6405-merge-symlinks.sh	3.0
+state	t6406-merge-attr.sh	14
+state	t6407-merge-binary.sh	4.0
+state	t6408-merge-up-to-date.sh	3.0
+state	t6409-merge-subtree.sh	5.0
+state	t6411-merge-filemode.sh	15
+state	t6412-merge-large-rename.sh	9.0
+state	t6413-merge-crlf.sh	5.0
+state	t6414-merge-rename-nocruft.sh	2.0
+state	t6415-merge-dir-to-symlink.sh	14
+state	t6416-recursive-corner-cases.sh	33
+state	t6417-merge-ours-theirs.sh	6.0
+state	t6418-merge-text-auto.sh	13
+state	t6419-merge-ignorecase.sh	4.0
+state	t6421-merge-partial-clone.sh	29
+state	t6422-merge-rename-corner-cases.sh	35
+state	t6423-merge-rename-directories.sh	891
+state	t6424-merge-unrelated-index-changes.sh	20
+state	t6425-merge-rename-delete.sh	2.0
+state	t6426-merge-skip-unneeded-updates.sh	35
+state	t6427-diff3-conflict-markers.sh	5.0
+state	t6428-merge-conflicts-sparse.sh	6.0
+state	t6429-merge-sequence-rename-caching.sh	13
+state	t6430-merge-recursive.sh	24
+state	t6431-merge-criscross.sh	3.0
+state	t6432-merge-recursive-space-options.sh	3.0
+state	t6433-merge-toplevel.sh	21
+state	t6434-merge-recursive-rename-options.sh	9.0
+state	t6435-merge-sparse.sh	2.0
+state	t6436-merge-overwrite.sh	11
+state	t6437-submodule-merge.sh	42
+state	t6438-submodule-directory-file-conflicts.sh	90
+state	t6439-merge-co-error-msgs.sh	2.0
+state	t6500-gc.sh	38
+state	t6501-freshen-objects.sh	6.0
+state	t6600-test-reach.sh	50
+state	t6601-path-walk.sh	13
+state	t6700-tree-depth.sh	4.0
+state	t7001-mv.sh	249
+state	t7002-mv-sparse-checkout.sh	8.0
+state	t7003-filter-branch.sh	2301
+state	t7004-tag.sh	386
+state	t7005-editor.sh	6.0
+state	t7006-pager.sh	369
+state	t7007-show.sh	6.0
+state	t7008-filter-branch-null-sha1.sh	6.0
+state	t7010-setup.sh	3.0
+state	t7011-skip-worktree-reading.sh	12
+state	t7012-skip-worktree-writing.sh	22
+state	t7030-verify-tag.sh	155
+state	t7031-verify-tag-signed-ssh.sh	37
+state	t7060-wtstatus.sh	15
+state	t7061-wtstatus-ignore.sh	15
+state	t7062-wtstatus-ignorecase.sh	6.0
+state	t7063-status-untracked-cache.sh	65
+state	t7064-wtstatus-pv2.sh	64
+state	t7101-reset-empty-subdirs.sh	2.0
+state	t7102-reset.sh	59
+state	t7103-reset-bare.sh	3.0
+state	t7104-reset-hard.sh	2.0
+state	t7105-reset-patch.sh	27
+state	t7106-reset-unborn-branch.sh	2.0
+state	t7107-reset-pathspec-file.sh	4.0
+state	t7110-reset-merge.sh	19
+state	t7111-reset-table.sh	22
+state	t7112-reset-submodule.sh	210
+state	t7113-post-index-change-hook.sh	4.0
+state	t7201-co.sh	55
+state	t7300-clean.sh	20
+state	t7301-clean-interactive.sh	5.0
+state	t7400-submodule-basic.sh	162
+state	t7401-submodule-summary.sh	148
+state	t7402-submodule-rebase.sh	11
+state	t7403-submodule-sync.sh	24
+state	t7406-submodule-update.sh	1581
+state	t7407-submodule-foreach.sh	61
+state	t7408-submodule-reference.sh	29
+state	t7409-submodule-detached-work-tree.sh	8.0
+state	t7411-submodule-config.sh	9.0
+state	t7412-submodule-absorbgitdirs.sh	11
+state	t7413-submodule-is-active.sh	6.0
+state	t7414-submodule-mistakes.sh	4.0
+state	t7416-submodule-dash-url.sh	11
+state	t7417-submodule-path-url.sh	3.0
+state	t7418-submodule-sparse-gitmodules.sh	8.0
+state	t7419-submodule-set-branch.sh	11
+state	t7420-submodule-set-url.sh	7.0
+state	t7421-submodule-summary-add.sh	312
+state	t7422-submodule-output.sh	263
+state	t7423-submodule-symlinks.sh	6.0
+state	t7424-submodule-mixed-ref-formats.sh	19
+state	t7425-submodule-gitdir-path-extension.sh	50
+state	t7426-submodule-get-default-remote.sh	12
+state	t7427-submodule-object-storage-format.sh	12
+state	t7450-bad-git-dotfiles.sh	365
+state	t7500-commit-template-squash-signoff.sh	31
+state	t7501-commit-basic-functionality.sh	164
+state	t7502-commit-porcelain.sh	24
+state	t7503-pre-commit-and-pre-merge-commit-hooks.sh	12
+state	t7504-commit-msg-hook.sh	24
+state	t7505-prepare-commit-msg-hook.sh	21
+state	t7506-status-submodule.sh	60
+state	t7507-commit-verbose.sh	5.0
+state	t7508-status.sh	292
+state	t7509-commit-authorship.sh	8.0
+state	t7510-signed-commit.sh	17
+state	t7511-status-index.sh	9.0
+state	t7512-status-help.sh	13
+state	t7513-interpret-trailers.sh	14
+state	t7514-commit-patch.sh	2.0
+state	t7515-status-symlinks.sh	5.0
+state	t7516-commit-races.sh	2.0
+state	t7517-per-repo-email.sh	4.0
+state	t7518-ident-corner-cases.sh	1.0
+state	t7519-status-fsmonitor.sh	342
+state	t7520-ignored-hook-warning.sh	3.0
+state	t7521-ignored-mode.sh	3.0
+state	t7524-commit-summary.sh	1.0
+state	t7525-status-rename.sh	2.0
+state	t7526-commit-pathspec-file.sh	3.0
+state	t7527-builtin-fsmonitor.sh	760
+state	t7528-signed-commit-ssh.sh	46
+state	t7600-merge.sh	75
+state	t7601-merge-pull-config.sh	21
+state	t7602-merge-octopus-many.sh	13
+state	t7603-merge-reduce-heads.sh	10
+state	t7604-merge-custom-message.sh	4.0
+state	t7605-merge-resolve.sh	4.0
+state	t7606-merge-custom.sh	3.0
+state	t7607-merge-state.sh	2.0
+state	t7608-merge-messages.sh	3.0
+state	t7609-mergetool--lib.sh	26
+state	t7610-mergetool.sh	211
+state	t7611-merge-abort.sh	10
+state	t7612-merge-verify-signatures.sh	157
+state	t7614-merge-signoff.sh	2.0
+state	t7615-diff-algo-with-mergy-operations.sh	2.0
+state	t7700-repack.sh	232
+state	t7701-repack-unpack-unreachable.sh	13
+state	t7702-repack-cyclic-alternate.sh	2.0
+state	t7703-repack-geometric.sh	250
+state	t7704-repack-cruft.sh	697
+state	t7705-repack-incremental-midx.sh	43
+state	t7706-repack-drop-filtered.sh	3.0
+state	t7800-difftool.sh	64
+state	t7810-grep.sh	32
+state	t7811-grep-open.sh	4.0
+state	t7812-grep-icase-non-ascii.sh	13
+state	t7813-grep-icase-iso.sh	4.0
+state	t7814-grep-recurse-submodules.sh	136
+state	t7815-grep-binary.sh	4.0
+state	t7816-grep-binary-pattern.sh	72
+state	t7817-grep-sparse-checkout.sh	44
+state	t7900-maintenance.sh	81
+state	t8001-annotate.sh	51
+state	t8002-blame.sh	158
+state	t8003-blame-corner-cases.sh	16
+state	t8004-blame-with-conflicts.sh	3.0
+state	t8005-blame-i18n.sh	5.0
+state	t8006-blame-textconv.sh	8.0
+state	t8007-cat-file-textconv.sh	4.0
+state	t8008-blame-formats.sh	2.0
+state	t8009-blame-vs-topicbranches.sh	3.0
+state	t8010-cat-file-filters.sh	2.0
+state	t8011-blame-split-file.sh	3.0
+state	t8012-blame-colors.sh	54
+state	t8013-blame-ignore-revs.sh	13
+state	t8014-blame-ignore-fuzzy.sh	18
+state	t8015-blame-diff-algorithm.sh	3.0
+state	t8020-last-modified.sh	11
+state	t9001-send-email.sh	959
+state	t9002-column.sh	3.0
+state	t9003-help-autocorrect.sh	5.0
+state	t9210-scalar.sh	74
+state	t9211-scalar-clone.sh	13
+state	t9300-fast-import.sh	491
+state	t9301-fast-import-notes.sh	40
+state	t9302-fast-import-unpack-limit.sh	6.0
+state	t9303-fast-import-compression.sh	11
+state	t9304-fast-import-marks.sh	7.0
+state	t9305-fast-import-signatures.sh	111
+state	t9306-fast-import-signed-tags.sh	33
+state	t9350-fast-export.sh	304
+state	t9351-fast-export-anonymize.sh	7.0
+state	t9700-perl-git.sh	8.0
+state	t9850-shell.sh	5.0
+state	t9901-git-web--browse.sh	5.0
+state	t9902-completion.sh	632
+state	t9903-bash-prompt.sh	50
+state	t9904-url-parse.sh	6.0
+wire	gpg-sha1-files\t--part gpg --lane sha1-files	53
+wire	cases-both\t--part cases --layout both	83
+wire	areas-server\t--part areas --layout server	252
+wire	areas-client\t--part areas --layout client	365
+wire	gpg-sha256-reftable\t--part gpg --lane sha256-reftable	62
+wire	versions-sha1-files\t--part versions --lane sha1-files	153
+wire	suite-client-sha1-reftable\t--part suite --layout client --lane sha1-reftable	162
+wire	gpg-sha256-files\t--part gpg --lane sha256-files	64
+wire	suite-server-sha256-reftable\t--part suite --layout server --lane sha256-reftable	155
+wire	suite-client-sha256-reftable\t--part suite --layout client --lane sha256-reftable	138
+wire	versions-sha1-reftable\t--part versions --lane sha1-reftable	164
+wire	versions-sha256-files\t--part versions --lane sha256-files	159
+wire	suite-server-sha1-files\t--part suite --layout server --lane sha1-files	141
+wire	gpg-sha1-reftable\t--part gpg --lane sha1-reftable	62
+wire	suite-client-sha256-files\t--part suite --layout client --lane sha256-files	171
+wire	suite-server-sha256-files\t--part suite --layout server --lane sha256-files	162
+wire	cases-server\t--part cases --layout server	274
+wire	suite-client-sha1-files\t--part suite --layout client --lane sha1-files	170
+wire	cases-client\t--part cases --layout client	314
+wire	suite-server-sha1-reftable\t--part suite --layout server --lane sha1-reftable	159
+wire	versions-sha256-reftable\t--part versions --lane sha256-reftable	153
