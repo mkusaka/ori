@@ -1442,7 +1442,7 @@ def rules(_):
                   ("t6300-x:301", "stdout", "git for-each-ref --format=%(contents:signature) refs/tags/signed-empty", ("t6300-x:300",)),
                   ("t5801-x:25", "stdin", "git push origin signed-tag-2 > git remote-testgit origin /t/server", ("t5801-x:24",)),
                   ("t6050-x:34", "state", "orig", ("t6050-x:33",)), ("t7510-x:12", "state", "forged1", ("t7510-x:14",)), ("t7030-x:9", "state", "forged1", ("t7030-x:8",)), ("t7030-x:9", "stdout", "git cat-file tag seventh-signed", ("t7030-x:10",)),
-                  ("t5573-x:1", "state", "bad/raw", ("t5573-x:2",)), ("t5573-x:1", "stdout", "git cat-file commit HEAD", ("t5573-x:2",)), ("t9305-x", "stdout", "git fast-export --signed-commits=verbatim openpgp-signing", ("t9304-x",))]),
+                  ("t5573-x:1", "state", "bad/raw", ("t5573-x:2",)), ("t7612-x:1", "state", "forged", ("t7612-x:2",)), ("t7612-x:1", "stdout", "git cat-file commit side-bad", ("t7612-x:2",)), ("t5573-x:1", "stdout", "git cat-file commit HEAD", ("t5573-x:2",)), ("t9305-x", "stdout", "git fast-export --signed-commits=verbatim openpgp-signing", ("t9304-x",))]),
               (one, two, [pgp(2, key=b"\2" * 20)], "# ", [("t6050-x:35", "state", "actual", ("t6050-x:36",)), ("t6200-x:6", "stdout", "git fmt-merge-msg", ("t6200-x:5",)),
                                                            ("t7600-x:77", "stdout", "git cat-file -p HEAD", ("t7600-x:76",))]))
           for script, kind, where, other in places),
