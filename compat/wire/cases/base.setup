@@ -40,11 +40,12 @@ left () {
 }
 ends () { s=$?; echo "status $s"; settle; }
 # <protocol version> in|out <edit> <other arguments>
-f () { v=$1 d=$2 e=$3; shift 3; git -c protocol.version=$v $o fetch --upload-pack="python3 -I '$W' pipe $d '$e' -- git upload-pack" ../srv "$@"; ends; }
-c () { v=$1 d=$2 e=$3; shift 3; git -c protocol.version=$v $o clone --no-local --upload-pack="python3 -I '$W' pipe $d '$e' -- git upload-pack" "$@" ../srv ../new; ends; }
-p () { v=$1 d=$2 e=$3; shift 3; git -c protocol.version=$v $o push --receive-pack="python3 -I '$W' pipe $d '$e' -- git receive-pack" ../srv "$@"; ends; git -C ../srv for-each-ref; }
-l () { v=$1 d=$2 e=$3; shift 3; git -c protocol.version=$v $o ls-remote --upload-pack="python3 -I '$W' pipe $d '$e' -- git upload-pack" ../srv "$@"; ends; }
-a () { d=$1 e=$2; shift 2; git archive --remote=../srv --exec="python3 -I '$W' pipe $d '$e' -- git upload-archive" "$@" >../out.tar; ends; }
+# exec: a shell that waits for the program (dash) would keep the pipe open when the program closes its end.
+f () { v=$1 d=$2 e=$3; shift 3; git -c protocol.version=$v $o fetch --upload-pack="exec python3 -I '$W' pipe $d '$e' -- git upload-pack" ../srv "$@"; ends; }
+c () { v=$1 d=$2 e=$3; shift 3; git -c protocol.version=$v $o clone --no-local --upload-pack="exec python3 -I '$W' pipe $d '$e' -- git upload-pack" "$@" ../srv ../new; ends; }
+p () { v=$1 d=$2 e=$3; shift 3; git -c protocol.version=$v $o push --receive-pack="exec python3 -I '$W' pipe $d '$e' -- git receive-pack" ../srv "$@"; ends; git -C ../srv for-each-ref; }
+l () { v=$1 d=$2 e=$3; shift 3; git -c protocol.version=$v $o ls-remote --upload-pack="exec python3 -I '$W' pipe $d '$e' -- git upload-pack" ../srv "$@"; ends; }
+a () { d=$1 e=$2; shift 2; git archive --remote=../srv --exec="exec python3 -I '$W' pipe $d '$e' -- git upload-archive" "$@" >../out.tar; ends; }
 # An HTTP server for the directory above, with its log at the end.
 port=$((20000 + $(pwd | cksum | cut -d' ' -f1) % 12000)) url=http://127.0.0.1:$port
 web () {
