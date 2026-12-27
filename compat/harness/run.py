@@ -28,7 +28,8 @@ import events
 from exhaustion import Recorder
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work"))
 UP = WORK / "upstream"
-TESTS = UP / "t"
+# Another directory with the tests than that of the build, see --with-tty.
+TESTS = None
 LANES = json.loads((Path(__file__).parent / "lanes.json").read_text())
 # Servers listen on the number of the script by default, so that lanes which run
 # at the same time would compete for them.
@@ -137,7 +138,7 @@ def run_one(script, impl_dir, lane, out, tmp, ports, timeout, verbose, trace=Fal
     start = time.time()
     timed_out = False
     with open(tap, "ab") as fh:
-        p = subprocess.Popen(args, cwd=TESTS, env=env, stdin=subprocess.DEVNULL,
+        p = subprocess.Popen(args, cwd=TESTS or UP / "t", env=env, stdin=subprocess.DEVNULL,
                              stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             rc = p.wait(timeout)
