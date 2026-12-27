@@ -145,7 +145,7 @@ def make_layout(name, top, ori, up):
     # The wrappers go to the exec path of the client, so the servers need a copy without them: a program that is
     # not a builtin (daemon, http-backend) is started from the exec path, and would be the wrapper again.
     for copy in real, d / "ori-server":
-        subprocess.run(["cp", "-Rpc" if sys.platform == "darwin" else "-Rp", str(ori), str(copy)], check=True)
+        subprocess.run(["cp", "-Rpc" if sys.platform == "darwin" else "-a", str(ori), str(copy)], check=True)
         # An install may be protected against changes; the wrappers only go to the copy.
         subprocess.run(["chmod", "-R", "u+w", str(copy)], check=True)
     upstream = f'exec "{up}/bin-wrappers/git"'
