@@ -1768,7 +1768,8 @@ impl ShowObjects for BoundaryWalk<'_> {
 struct BitmapTest<'a> {
     bitmap_git: &'a BitmapIndex,
     base: Bitmap,
-    types: [(ObjectType, Bitmap); 4],
+    /// Of each layer, the newest first: its first position, and what is of each type.
+    layers: Vec<(usize, [(ObjectType, Bitmap); 4])>,
     prg: Progress,
     seen: u64,
 }
@@ -1776,7 +1777,11 @@ struct BitmapTest<'a> {
 impl BitmapTest<'_> {
     fn check(&mut self, obj: ObjectRef) {
         let Some(pos) = self.bitmap_git.position(&obj.oid) else { die!("object not in bitmap: '{}'", obj.oid) };
-        let mut found = self.types.iter().filter(|(_, bitmap)| bitmap.get(pos)).map(|(ty, _)| *ty);
+        // Only the layer that has the object counts.
+        let Some((_, types)) = self.layers.iter().find(|(first, _)| pos >= *first) else {
+            BUG!("NULL base bitmap for object position: {}", pos)
+        };
+        let mut found = types.iter().filter(|(_, bitmap)| bitmap.get(pos)).map(|(ty, _)| *ty);
         let Some(bitmap_type) = found.next() else { die!("object '{}' not found in type bitmaps", obj.oid) };
         if found.next().is_some() {
             die!("object '{}' does not have a unique type", obj.oid);
@@ -1833,11 +1838,19 @@ pub fn test_bitmap_walk(revs: &mut RevInfo) {
         die!("revision walk setup failed");
     }
 
-    let types = [ObjectType::Commit, ObjectType::Tree, ObjectType::Blob, ObjectType::Tag];
+    let layers = bitmap_git.layers().map(|index| {
+        let first = match &index.of {
+            BitmapOf::Midx(m) => m.num_objects_in_base as usize,
+            BitmapOf::Pack(_) => 0,
+        };
+        let types = [ObjectType::Commit, ObjectType::Tree, ObjectType::Blob, ObjectType::Tag];
+        let bitmaps = index.types.get().unwrap_or_else(|| BUG!("the bitmap has not been loaded"));
+        (first, types.map(|ty| (ty, Bitmap::from_ewah(&bitmaps[type_index(ty)]))))
+    });
     let mut test = BitmapTest {
         bitmap_git: &bitmap_git,
         base: Bitmap::new(),
-        types: types.map(|ty| (ty, Bitmap { words: bitmap_git.type_iterator(ty).collect() })),
+        layers: layers.collect(),
         prg: start_progress(revs.repo, "Verifying bitmap entries", result.popcount() as u64),
         seen: 0,
     };

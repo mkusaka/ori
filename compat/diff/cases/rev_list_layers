@@ -1,0 +1,6 @@
+git -C layers.git rev-list --test-bitmap main
+git -C layers.git rev-list --use-bitmap-index --count --objects main
+../wide 1; git -C layers.git rev-list --test-bitmap main
+../wide 2; git -C layers.git rev-list --test-bitmap main
+../wide 2; git -C layers.git rev-list --test-bitmap main~2
+../wide 2; git -C layers.git rev-list --use-bitmap-index --count --objects main; git -C layers.git rev-list --use-bitmap-index --objects main | sort

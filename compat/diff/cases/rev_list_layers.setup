@@ -1,0 +1,35 @@
+. "$CASES/rev_list.setup"
+rm -rf graph.git
+# Three layers of a multi-pack-index with bitmaps
+git clone -q --template= --mirror --no-local . layers.git
+git -C layers.git config maintenance.auto false
+git -C layers.git repack -q -a -d --threads=1
+git -C layers.git multi-pack-index write --bitmap --incremental
+for i in 1 2; do
+	git -C layers.git update-ref refs/heads/main $(git -C layers.git commit-tree -p main -m "layer $i" main^{tree})
+	git -C layers.git repack -q -d --threads=1
+	git -C layers.git multi-pack-index write --bitmap --incremental
+done
+# wide COUNT: the blobs of the oldest layer also get the COUNT positions behind its last object, which are commits of the layers above.
+cat >../wide <<'X'
+#!/usr/bin/perl
+use strict;
+sub slurp { open(my $f, "<:raw", $_[0]) or die; local $/; <$f> }
+my $d = "layers.git/objects/pack/multi-pack-index.d";
+my ($h) = split(/\n/, slurp("$d/multi-pack-index-chain"));
+my ($m, $f) = map { "$d/multi-pack-index-$h.$_" } "midx", "bitmap";
+my ($midx, $x) = map { slurp($_) } $m, $f;
+my $fanout = unpack("Q>", substr($midx, index($midx, "OIDF") + 4, 8));
+my $objects = unpack("N", substr($midx, $fanout + 1020, 4));
+# The bitmaps of commits, trees and blobs follow the header: bits, words, the words, the last run
+my $at = 12 + length($h) / 2;
+$at += 12 + 8 * unpack("N", substr($x, $at + 4, 4)) for 1, 2;
+my $words = unpack("N", substr($x, $at + 4, 4));
+my $last = $at + 8 * $words;
+my $word = unpack("Q>", substr($x, $last, 8));
+$word |= 1 << ($_ % 64) for $objects .. $objects + $ARGV[0] - 1;
+substr($x, $last, 8) = pack("Q>", $word);
+chmod 0644, $f; open(my $o, ">:raw", $f) or die; print $o $x;
+print "$objects objects\n" if $objects % 64 < 1 || $objects % 64 > 60;
+X
+chmod +x ../wide
