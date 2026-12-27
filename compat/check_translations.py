@@ -14,8 +14,15 @@ compared with what the Rust code does:
              text, as it makes no difference otherwise.
   mixed      upstream has the text with and without a mark in one file, and ori
              only does one of them.
+  end of line  translated by ori with a "\\n" at the end that the msgid of upstream does not
+             have, or without one that it has, so that no translation is found.
+  plural     a Q_() of upstream whose two strings are no trn!() here.
+  script     a text that only one of both passes to gettext or eval_gettext: a shell script that is a
+             program here (PORTED_SCRIPTS), or the functions of sh_i18n.rs. What the programs use of
+             git-sh-setup.sh has to be there as well.
   outdated   a msgid that is, or should be, in gettext/outdated.rs.
-  untranslated  translated by upstream, but not by ori.
+  untranslated  translated by upstream, but not by ori, or not everywhere, although upstream
+             never has the text without a mark in that file.
   table      only marked by N_(), so that it is translated where it is printed;
              that place has to be checked by hand.
   missing    marked by upstream, and in no Rust file; or the message of an
@@ -52,6 +59,7 @@ RUST_REPORT = {"die", "report", "error", "warning", "die_errno", "error_errno", 
 # The second line has macros that are local to a module.
 RUST_TRANSLATED = RUST_REPORT | {"tr", "trn", "Q_", "gettext", "_"} \
     | {"die_usage", "graph_report", "midx_report", "print_verbose"}
+PORTED_SCRIPTS = ["git-merge-octopus.sh", "git-merge-one-file.sh", "git-merge-resolve.sh", "git-submodule.sh"]
 ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
 
 
@@ -91,7 +99,7 @@ def blank(m):
 
 
 def c_messages(path, key=key_of_c):
-    """Keys that are translated, those of N_(), and those of reports without a mark."""
+    """Keys that are translated, those of N_(), and those of strings without a mark."""
     text = path.read_text(errors="replace")
     text = re.sub(rf"{STRING}|'(?:[^'\\\n]|\\.)+'|/\*[\s\S]*?\*/|//[^\n]*", blank, text)
     marked, tables, plain = collections.Counter(), collections.Counter(), collections.Counter()
@@ -99,9 +107,26 @@ def c_messages(path, key=key_of_c):
         (tables if m[1] == "N_" else marked)[key(c_value(m[2]))] += 1
     for m in re.finditer(rf"\bQ_\(\s*({C_STRINGS})\s*,", text):
         marked[key(c_value(m[1]))] += 1
-    for m in re.finditer(rf"\b(?:{REPORT})\(\s*(?:[A-Z_]+,\s*)?({C_STRINGS})\s*[,)]", text):
-        plain[key(c_value(m[1]))] += 1
+    # Those of both kinds of marks, with the second string of Q_(), are no strings without one.
+    text = re.sub(rf"\b(?:N?_|Q_)\(\s*{C_STRINGS}(?:\s*,\s*{C_STRINGS})?", " ", text)
+    text = re.sub(r"'(?:[^'\\\n]|\\.)+'", "' '", text)
+    for m in re.finditer(C_STRINGS, text):
+        plain[key(c_value(m[0]))] += 1
     return marked, tables, plain
+
+
+def plurals(pattern, text, value):
+    return {(value(m[1]), value(m[2])) for m in re.finditer(pattern, text)}
+
+
+def c_plurals(path):
+    text = re.sub(r"/\*[\s\S]*?\*/", " ", path.read_text(errors="replace"))
+    return plurals(rf"\bQ_\(\s*({C_STRINGS})\s*,\s*({C_STRINGS})", text, lambda s: key_of_c(c_value(s)))
+
+
+def rust_plurals(path):
+    # The number comes first; it has no strings.
+    return plurals(rf"\b(?:trn!|Q_)\([^\"]+?,\s*({STRING}),\s*({STRING})", path.read_text(), lambda s: key_of_rust(unescape(s[1:-1])))
 
 
 def c_reports(path):
@@ -198,6 +223,25 @@ def outdated(source, msgids):
     return sorted(t for t in msgids if ARG in key_of_c(t) and t not in now.get(key_of_c(t), {t}))
 
 
+def scripts(source, rust):
+    """The texts of shell scripts, with their variables."""
+    def marked(name):
+        text = re.sub(r"^\s*#.*", "", (source / name).read_text(), flags=re.M)
+        return {re.sub(r'\\([$"\\`])', r"\1", m[1]) for m in re.finditer(rf'\b(?:eval_)?gettext(?:ln)?\s+"((?:[^"\\]|\\.)*)"', text)}
+
+    here = collections.defaultdict(list)
+    for file in rust:
+        text = file.read_text().split("#[cfg(test)]")[0]
+        for m in re.finditer(rf"\b(?:sh_gettext|eval_gettext)\(\s*({STRING})", text):
+            here[unescape(m[1][1:-1])].append((file, m.start()))
+    for name in PORTED_SCRIPTS:
+        for text in sorted(marked(name) - here.keys()):
+            yield "script", name, text, []
+    everywhere = set().union(*(marked(path.name) for path in source.glob("git-*.sh")))
+    for text in sorted(here.keys() - everywhere):
+        yield "script", "", text, here[text]
+
+
 def compare(source, po):
     msgids = catalogue_msgids(po)
     if not msgids:
@@ -216,9 +260,15 @@ def compare(source, po):
             everywhere[key][how].append((file, at))
     stripped = {key.rstrip("\n") for key in everywhere}
 
+    # Of all files, as a message can be in the one of a function that upstream calls.
+    msgids_now = {key for path in [*source.glob("*.[ch]"), *source.glob("*/*.[ch]"), *source.glob("*/*/*.c")]
+                  for keys in c_messages(path)[:2] for key in keys}
+    counted = {pair for file in rust for pair in rust_plurals(file)}
+    second = {many for _, many in counted}
+
     for c, files in sorted(modules.items()):
         path = source / c
-        if not c.endswith(".c") or not path.is_file() or not files:
+        if not c.endswith((".c", ".h")) or not path.is_file() or not files:
             continue
         compared += 1
         marked, tables, plain = c_messages(path)
@@ -234,7 +284,7 @@ def compare(source, po):
             translated, raw = here.get("translated", []), here.get("raw", [])
             if marked[key]:
                 # printf_ln() of C adds the end of the line.
-                line = places.get(key + "\n", {}).get("", [])
+                line = places.get(key + "\n", {}).get("", []) + places.get(key + "\n\n", {}).get("", [])
                 if not here and not line:
                     # In another file, or written without the end of the line.
                     other = everywhere.get(key, {})
@@ -244,16 +294,28 @@ def compare(source, po):
                         line = [place for how in places.get(key[:-1], {}).values() for place in how]
                 if line and not here:
                     yield "untranslated", c, key, line
+                raw = raw + [place for place in here.get("", []) if plain[key]]
                 if plain[key] and key in known and here and not (translated and raw):
                     yield "mixed", c, key, translated + raw
                 elif here and not translated:
                     yield "untranslated", c, key, raw + here.get("", [])
+                elif translated and not (plain[key] or plain[key + "\n"] or tables[key]):
+                    bare = [place for k in (key, key + "\n") for place in places.get(k, {}).get("", [])]
+                    if bare and key not in second:
+                        yield "untranslated", c, key, bare
             if (marked[key] or tables[key]) and not here and key.rstrip("\n") not in stripped:
                 yield "missing", c, key, []
             elif tables[key]:
                 yield "table", c, key, []
             elif not marked[key] and translated and key in known:
                 yield "wrong", c, key, translated
+        for key, hows in sorted(places.items()):
+            other = key[:-1] if key.endswith("\n") else key + "\n"
+            if hows.get("translated") and key not in msgids_now and other in marked:
+                yield "end of line", c, key, hows["translated"]
+        for one, many in sorted(c_plurals(path) - counted):
+            if one in everywhere:
+                yield "plural", c, one, [place for how in everywhere[one].values() for place in how]
         here = {key.rstrip("\n") for key in places}
         for key in sorted(c_reports(path)):
             if re.search("[A-Za-z]", key) and key.rstrip("\n") not in here:
@@ -262,6 +324,7 @@ def compare(source, po):
                     yield "missing", c, key, other
     if not compared:
         sys.exit(f"no source of upstream in {source}")
+    yield from scripts(source, rust)
     listed = [unescape(m[1:-1]) for m in re.findall(rf"(?<=b){STRING}", OUTDATED.read_text())]
     for text in sorted(set(outdated(source, msgids)) ^ set(listed)):
         yield "outdated", "", text, [(OUTDATED, 0)]
@@ -299,7 +362,7 @@ def main():
     for entry in sorted(listed.keys() - seen):
         failed = True
         print("no longer applies", *entry, sep="\t")
-    for kind in ("wrong", "mixed", "outdated", "untranslated", "table", "missing"):
+    for kind in ("wrong", "mixed", "end of line", "plural", "script", "outdated", "untranslated", "table", "missing"):
         print(f"{kind}: {count[kind]}, explained {explained[kind]}", file=sys.stderr)
     read = sum(evidence == "read" for evidence in listed.values())
     print(f"explained by a run: {len(listed) - read}, by reading only: {read}", file=sys.stderr)

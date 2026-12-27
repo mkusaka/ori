@@ -43,6 +43,26 @@ printf '1\n2\n3\n4\n6\n' >input; echo d >d; echo e >e; git clean -i <input; git 
 git help; git help -a | cat; git help -g; git help -c | sed -n 1,3p; git --help
 git; git -c; git -C; git --git-dir; git --namespace; git --work-tree; git --config-env; git --attr-source; git --shallow-file
 git repo structure; git repo info --all; git refs verify; git maintenance run
+# Words from tables that others are inserted into, and reports of git fsck and git bundle.
+echo c >a; git add a; git cherry-pick other; git revert HEAD; git rebase other; git pull --rebase . other
+git reset --merge a; git reset --keep a; git -C .git reset; git clone -q --bare . ../new; git -C ../new reset --mixed; git -C ../new reset HEAD
+git tag light other; git tag -a -m x full other; git describe --debug; git describe --debug --tags; git describe
+for i in 1 2 3 4 5 6 7; do git commit -q --allow-empty -m $i; done; git checkout -q --detach; for i in 1 2 3 4 5 6 7; do git commit -q --allow-empty -m $i; done; git checkout other
+git checkout a b -- c; git checkout a b c d e -- f; git checkout a b
+git for-each-ref --format="%(then)"; git for-each-ref --format="%(if)a%(end)"; git for-each-ref --format="%(if)%(else)"; git for-each-ref --format="%(else)"
+git bugreport -s x >/dev/null; sed '/^\[/,$d' git-bugreport-x.txt; rm git-bugreport-x.txt
+git bundle create -q x --all; git bundle verify x; git bundle create -q x main; git bundle verify x; git bundle create -q x main^..main; git bundle verify x
+git clone -q --bare . ../new; git commit -q --amend -m x; git push ../new main; git push ../new main:other; git push -q ../new main:refs/tags/x; git push ../new other:refs/tags/x; git push ../new HEAD^{tree}:refs/tags/x
+git clone -q --bare . ../new; git -C ../new fetch -q . main:refs/keep; git -C ../new update-ref refs/heads/main $(git -C ../new commit-tree -m z main^{tree}); git push ../new main; git push ../new main:other
+rm .git/objects/$(git rev-parse other: | sed "s,..,&/,"); git fsck; git fsck --verbose --name-objects
+printf 'tree %s\nauthor a <a> x\ncommitter a <a> 1 +0000\n\nx' $(git rev-parse main:) | git hash-object -t commit -w --stdin --literally; git fsck; git -c fsck.badDate=warn fsck
+git help -a --no-verbose | sed -n "1,2p;/PATH/p"
+git sh-i18n--envsubst a b c; echo y >y; chmod a-w .git/objects; git hash-object -w y
+# Programs that are shell scripts in upstream, with gettext.sh of GNU gettext, without it, and with another gettext.
+for d in /opt/homebrew/bin /usr/local/bin; do test ! -x $d/gettext.sh || PATH="$PATH:$d"; done; for c in merge-octopus merge-resolve merge-one-file submodule; do git $c -h; done; git submodule nothing; cd .git; { git submodule; git merge-octopus; git merge-one-file 1 2 3 4 5 6 7; } 2>&1 | sed 's,/.*/,,'
+for d in /opt/homebrew/bin /usr/local/bin; do test ! -x $d/gettext.sh || PATH="$PATH:$d"; done; for i in 1 2 3 4; do git checkout -q -b n$i other; echo $i >n$i; git add n$i; git commit -q -m $i; done; git merge n1 n2 n3; git merge-octopus HEAD -- HEAD n1 n2; echo c >a; git commit -qam c; git merge n3 n4 main other; git reset -q --hard; git checkout -q other; git merge n1 n2; echo x >a; git add a; git merge -s octopus n3 n4; git merge-resolve other -- HEAD n3; git -c alias.x="!cd /; git merge-resolve" x
+for d in /opt/homebrew/bin /usr/local/bin; do test ! -x $d/gettext.sh || PATH="$PATH:$d"; done; export GIT_INTERNAL_GETTEXT_TEST_FALLBACKS=1; git merge-octopus -h; git submodule -h
+mkdir ../bin; printf '#!/bin/sh\ntest "$GIT_INTERNAL_GETTEXT_SH_SCHEME" != gnu || exec /usr/bin/gettext "$@"\ntest "$1" = -h && echo -h || printf "<%%s \\$pretty_name \\$USAGE>" "$1"\n' >../bin/gettext; chmod +x ../bin/gettext; PATH="$PATH:$PWD/../bin"; git merge-octopus -h; git submodule nothing; git merge-resolve; git merge main other; git merge-octopus x -- HEAD main other; cd .git; git submodule 2>&1 | sed 's,/.*/,,'
 # The usage of every command, and what every option does.
 for c in $(git --list-cmds=builtins | grep "^a"); do git $c -h; done
 for c in $(git --list-cmds=builtins | grep "^b"); do git $c -h; done

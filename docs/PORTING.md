@@ -114,13 +114,17 @@ macros that take a format; `tr!("...", args)` where a text is needed, `trn!` for
 `Q_()`, and `gettext()` or `translated()` for text from tables that are marked
 with `N_()`. The literal has to be upstream's, with `{}` for each conversion: a
 message that is put together from parts has no translation. `printf_ln(_("x"))`
-adds the end of the line, so it is `printf!("{}\n", tr!("x"))` here.
+adds the end of the line, so it is `printf!("{}\n", tr!("x"))` here, and
+`eprintf_ln!(_("x"))` for standard error: `_("x\n")` finds nothing.
 `die!(Q_(n, "...", "..."), args)` reports one of two messages, and
 `die!(_(TEXT))` one from a constant.
 `compat/check_translations.py --source <upstream's source>` compares the marks. It
 also fails for every message of an error, a warning or advice that the Rust
 files of a C file do not have: port the check, or explain in
 `compat/translations.tsv` why it is not needed.
+It cannot see whether text from a table is translated where it is printed:
+`compat/diff/run.py --locale de_DE.UTF-8` compares the output of all cases in
+another language.
 
 trace2 records the C format of every error, "%d" and all. The macros only know
 the text around the arguments, so `gitmacros/src/formats.rs` has the formats

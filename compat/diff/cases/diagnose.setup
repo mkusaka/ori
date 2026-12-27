@@ -9,8 +9,8 @@ unzip -Z1 "$1" | sort; unzip -p "$1" -x .git/index 2>/dev/null | sed -E '/^(buil
 EOF
 cat >../report <<\EOF
 #!/bin/sh
-# The same for a report.
-sed -E '/^(built from|SHA-256|OpenSSL)/d;s/^(compiler info: ).*/\1/' "$1"; rm "$1"
+# The same for a report. The line after "uname" is about the compiler, in the language of the user.
+sed -E -e '/^(built from|SHA-256|OpenSSL)/d' -e '/^uname: /{' -e 'n;s/: .*/: /' -e '}' "$1"; rm "$1"
 EOF
 cat >../stdout <<\EOF
 #!/bin/sh

@@ -124,6 +124,7 @@ missing	bundle.c	need a repository to verify a bundle	Cannot happen: every calle
 missing	chunk-format.c	invalid hash version	Cannot happen: only for values that the program does not use itself	read
 missing	commit-graph.c	unable to open commit-graph chain file	Cannot happen: fdopen() of an open file only fails without memory; there is no such step here	read
 missing	compat/fsmonitor/fsm-path-utils-darwin.c	closedir('{}') failed	Cannot happen: closedir() of an open directory	read
+missing	compat/disk.h	could not get info for '{}'	Only on Windows	read
 missing	compat/terminal.c	Unexpected 0 read	Only on Windows	read
 missing	config.c	Support for '{}=auto' has been removed in Git 3.0	Another platform or build option	read
 missing	connect.c	unable to look up {} ({})	Another platform or build option	read
@@ -186,6 +187,7 @@ missing	pager.c	malformed build-time PAGER_ENV	PAGER_ENV is a constant here	read
 missing	path-walk.c	could not find tree {}	Cannot happen: a parsed commit has a tree object	read
 missing	path-walk.c	failed to find tag {}	Cannot happen: the object is known to be a tag	read
 missing	pseudo-merge.c	extended pseudo-merge lookup out-of-bounds ({} >= {})	Cannot happen: the only caller counts up to the number	read
+missing	read-cache-ll.h	overflow: -1 - {}	Cannot happen: an index has fewer entries, as their number has 32 bits and each takes memory	read
 missing	read-cache.c	failed to convert to a sparse-index	Cannot happen: convert_to_sparse() always returns 0	read
 missing	read-cache.c	index entry path is too long ({} bytes)	In cache_entry.rs; needs a path of more than 2 GiB, which update-index refuses before	read
 missing	read-cache.c	unable to join load_cache_entries thread: {}	The threads of Rust have no error code here; see error_formats.tsv	read
@@ -261,3 +263,4 @@ untranslated	usage.c	error: 	A prefix of messages, see freport()	message_texts
 untranslated	usage.c	fatal: 	A prefix of messages, see freport()	message_texts
 untranslated	usage.c	usage: 	A prefix of messages, see freport()	message_texts
 untranslated	usage.c	warning: 	A prefix of messages, see freport()	message_texts
+wrong	builtin/rebase.c	rebase	Marked in require_clean_work_tree() of upstream, by the caller here	translations_output
