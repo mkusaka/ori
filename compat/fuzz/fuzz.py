@@ -2,7 +2,7 @@
 """Damages files of repositories at random, but the same way every time, and compares what
 upstream and ori do with them.
 
-usage: fuzz.py [--upstream DIR] [--ori DIR] [--jobs N] [--seeds FROM-TO] [--stderr] [targets or cases...]
+usage: fuzz.py [--upstream DIR] [--ori DIR] [--jobs N] [--seeds FROM-TO] [--share K/N] [--results FILE] [--stderr] [targets or cases...]
 
 A case is <target>:<hash>:<seed>; the three together determine the damage. Both programs run the
 commands of the target one after the other on a copy of the damaged repository at the same path.
@@ -356,12 +356,18 @@ class Runner:
         return name, found, known, any(crashed(r[0]) for r in up)
 
 
+def all_cases(targets, first, last):
+    return [f"{t}:{algo}:{seed}" for t in targets for seed in range(first, last + 1) for algo in ("sha1", "sha256")]
+
+
 def main():
     ap = argparse.ArgumentParser(usage=__doc__.split("\n\n")[1].removeprefix("usage: "))
     ap.add_argument("--upstream", default=diff.WORK / "upstream", type=Path)
     ap.add_argument("--ori", default=diff.WORK / "ori-install", type=Path)
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--seeds", default="1-20")
+    ap.add_argument("--share", default="1/1", metavar="K/N", help="each N-th case, from the K-th")
+    ap.add_argument("--results", type=Path, metavar="FILE", help="one line for each case: its name, whether upstream crashed, known, and what was found")
     ap.add_argument("--stderr", action="store_true", help="also compare the messages")
     ap.add_argument("names", nargs="*")
     args = ap.parse_args()
@@ -373,12 +379,18 @@ def main():
     first, last = map(int, args.seeds.split("-"))
     single = [n for n in args.names if ":" in n]
     targets = [n for n in args.names if ":" not in n] or ([] if single else list(TARGETS))
-    cases = single + [f"{t}:{algo}:{seed}" for t in targets for seed in range(first, last + 1) for algo in ("sha1", "sha256")]
+    k, n = map(int, args.share.split("/"))
+    if not 1 <= k <= n:
+        ap.error(f"{args.share}: not a share")
+    cases = (single + all_cases(targets, first, last))[k - 1::n]
+    results = open(args.results, "w") if args.results else None
     counts = collections.Counter()
     with tempfile.TemporaryDirectory(prefix="ori-fuzz-") as scratch, cf.ThreadPoolExecutor(args.jobs) as pool:
         runner = Runner(args, Path(scratch).resolve())
         for name, found, known, upstream_crashed in pool.map(runner.case, cases):
             counts["cases"] += 1
+            if results:
+                print(name, int(upstream_crashed), int(known), *([f"{kind}: {command:.60} {what}" for kind, command, what, _, _ in found] or ["equal"]), sep="\t", file=results, flush=True)
             counts["upstream crashed or ran too long"] += upstream_crashed
             counts["with known differences"] += known
             for kind, command, what, a, b in found:

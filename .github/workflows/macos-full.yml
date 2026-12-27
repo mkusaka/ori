@@ -1,0 +1,69 @@
+# The whole comparison with upstream on macOS, started by hand and divided among machines.
+#
+# As linux-full.yml: a red job is a step whose harness did not end with 0, or a case without a result, and has to be looked at
+# with the records in its artifact. How many machines run at once is limited for macOS (max-parallel). The cases that are kept
+# outside of the repository are not part of this.
+name: macOS, whole comparison
+on:
+  workflow_dispatch:
+    inputs:
+      step:
+        description: Step to run
+        type: choice
+        options: [diff, processes, fuzz]
+      shares:
+        description: The shares to run, as a JSON list
+        default: '[1]'
+      of:
+        description: The number of all shares
+        default: '10'
+      seeds:
+        description: Seeds of the fuzzer
+        default: 1-200
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Upstream Git and ori
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - &packages
+        run: sh compat/macos/ci.sh packages
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/environment/upstream.tar.gz
+          key: macos-26-${{ hashFiles('compat/upstream/BASE', 'compat/upstream/build.sh') }}
+      - run: sh compat/macos/ci.sh environment /tmp/environment
+      - run: sh compat/macos/ci.sh build /tmp/build
+      # From here and not from the cache, so that all machines have the same programs.
+      - run: mv /tmp/environment/upstream.tar.gz /tmp/build/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: build, path: /tmp/build, retention-days: 90, compression-level: 0}
+  step:
+    name: ${{ inputs.step }}, ${{ matrix.share }} of ${{ inputs.of }}
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        share: ${{ fromJSON(inputs.shares) }}
+    env: {STEP: '${{ inputs.step }}', SHARE: '${{ matrix.share }}/${{ inputs.of }}', SEEDS: '${{ inputs.seeds }}'}
+    steps:
+      - *checkout
+      - *packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: build, path: /tmp/build}
+      - run: sh compat/macos/ci.sh environment /tmp/build
+      - run: sh compat/macos/ci.sh use-build /tmp/build
+      - run: sh compat/macos/ci.sh full "$STEP" "$SHARE"
+      - if: always()
+        run: sh compat/macos/ci.sh results /tmp/results
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: 'macos-${{ inputs.step }}-${{ matrix.share }}', path: /tmp/results/results.tar.gz, retention-days: 90, compression-level: 0}
