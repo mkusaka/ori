@@ -11,7 +11,8 @@ never panic, end by a signal that upstream does not get, or run for longer than 
 
 Upstream reads outside of its buffers for some of the files and may crash or run for ever; from that
 command on only the second rule holds. known.tsv has the differences that are wanted: expressions for
-the command and for a message of ori, and the reason; the commands that follow are still compared.
+the command and for a message of ori, and the reason; the commands that follow are still compared. A
+fourth column names the files that may differ afterwards, although the status and the output are equal.
 A build with debug assertions also finds arithmetic that overflows.
 """
 import argparse, collections, concurrent.futures as cf, difflib, glob, hashlib, os, random, re, shutil, signal, struct
@@ -336,7 +337,7 @@ class Runner:
                 found.append(("crash", command, f"{a[0]} {b[0]}", a, b))
             if crashed(a[0]):
                 compared = False
-            if a[:2] != b[:2] and any(re.search(c, command) and re.search(m.encode(), b[2], re.M) for c, m, _ in self.known):
+            if a[:2] != b[:2] and any(re.search(c, command) and re.search(m.encode(), b[2], re.M) for c, m, *_ in self.known):
                 known = True
             elif compared and a[:2] != b[:2] and b[0] != "timeout" and not crashed(b[0]):
                 found.append(("differs", command, f"status {a[0]} {b[0]}", a, b))
@@ -345,7 +346,13 @@ class Runner:
                 found.append(("message", command, "", a, b))
         if compared and up_files != ori_files:
             changed = sorted(k for k in up_files.keys() | ori_files.keys() if up_files.get(k) != ori_files.get(k))
-            found.append(("files", "", " ".join(changed[:4]), None, None))
+            # Only what a rule names, and only if a command had its message with ori and not with upstream.
+            wanted = [f for c, m, _, *files in self.known for f in files for command, a, b in zip(commands, up, ori)
+                      if re.search(c, command) and re.search(m.encode(), b[2], re.M) and not re.search(m.encode(), a[2], re.M)]
+            if all(any(re.fullmatch(f, k) for f in wanted) for k in changed):
+                known = True
+            else:
+                found.append(("files", "", " ".join(changed[:4]), None, None))
         return name, found, known, any(crashed(r[0]) for r in up)
 
 

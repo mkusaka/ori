@@ -1,6 +1,7 @@
-# command	message of ori	reason
+# command	message of ori	reason	files
 ^log .*--stat	unable to read [0-9a-f]+$	Upstream shows a blob as empty, or its size from uninitialised memory, if the data in a pack is damaged
 ^cat-file .*--batch-check|--disk-usage	delta data unpack-initial failed	Upstream takes the size of an object from uninitialised memory if the delta is too short
+^repack	delta data unpack-initial failed	The same: what upstream does with this size, and whether it leaves its new pack behind, is not defined	repo/pack\.git/objects/pack/tmp_pack_X
 .	offset beyond end of pack index for .* .truncated index\?.$	Upstream reads beyond the end of the pack index if a .rev file has a position outside of the pack
 ^refs verify	could not read record for worktree '	Upstream takes a reftable whose first record cannot be read for an empty one
 .	malformed name field in the index, near path	Upstream takes a path with a NUL within for shorter in some places than in others
