@@ -9,6 +9,7 @@
 #   ci.sh full STEP K/N       the K-th of N shares of a step of the whole comparison:
 #       diff                  compat/diff: output, status, files
 #       processes             the same with the programs that git starts
+#       german                compat/diff in the locale de_DE.UTF-8
 #       official              the official tests in all lanes, with upstream and with ori on this machine
 #       fuzz                  compat/fuzz with the seeds of $SEEDS
 #       faults                compat/faults: signals and failing calls at each step
@@ -84,8 +85,8 @@ full)
 	counted () { python3 compat/exhaustion.py "$out/processes" -- "$@"; }
 	rc=0
 	case $what in
-	diff | processes)
-		option=; test "$what" = diff || option=--processes
+	diff | processes | german)
+		case $what in diff) option= ;; processes) option=--processes ;; german) option='--locale de_DE.UTF-8' ;; esac
 		names=$(python3 compat/linux/share.py diff "$share")
 		counted python3 compat/diff/run.py --upstream "$up" --ori "$ori" --jobs "$jobs" --again 3 -v --results "$out/results" $option $names || rc=$?
 		;;

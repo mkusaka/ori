@@ -11,7 +11,7 @@ on:
         description: Step to run
         type: choice
         default: all
-        options: [all, official, diff, processes, fuzz, faults, listing, state, tty]
+        options: [all, official, diff, processes, german, fuzz, faults, listing, state, tty]
       machine:
         description: The machine; macos-26-intel has another processor
         type: choice
