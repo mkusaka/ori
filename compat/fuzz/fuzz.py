@@ -26,6 +26,8 @@ import local
 import run as diff
 
 LIMIT = 100
+# Some damage asks for billions of bytes. If Linux runs out of memory it ends the program that asked, and not this one or its container.
+GREEDY = "echo 1000 >/proc/self/oom_score_adj\n" if sys.platform == "linux" else ""
 TEMPORARY = re.compile(r"(tmp_[a-z]+_|\.tmp-)[A-Za-z0-9]+")
 INTERESTING = [0, 1, 2, 0x7f, 0x80, 0xff, 0xffff, 0x7fffffff, 0x80000000, 0x80000001, 0xfffffffe, 0xffffffff]
 
@@ -298,7 +300,7 @@ class Runner:
         results = []
         for command in commands:
             # The status of the first that fails: a filter fails as well if git crashes.
-            script = f'git {command}\nfor s in ${{PIPESTATUS[@]}}; do [ $s = 0 ] || exit $s; done'
+            script = GREEDY + f'git {command}\nfor s in ${{PIPESTATUS[@]}}; do [ $s = 0 ] || exit $s; done'
             done = subprocess.Popen(["/bin/bash", "-c", script], cwd=root / "repo" / directory, env=env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
             try:
