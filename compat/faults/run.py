@@ -108,6 +108,8 @@ HERE = Path(__file__).resolve().parent
 MACOS = sys.platform == "darwin"
 # What sees the steps, and how files are copied without their content where the file system can do that.
 OBSERVER = "interpose.c" if MACOS else "supervise.c"
+# Without System Integrity Protection the programs of macOS would load the library, too; they get a part that does nothing.
+UNPROTECTED = ["-arch", "arm64", "-arch", "arm64e"] if MACOS and os.uname().machine == "arm64" and b"enabled" not in subprocess.run(["csrutil", "status"], capture_output=True).stdout else []
 CLONE, CLONE_TREE = (["cp", "-c"], ["cp", "-Rpc"]) if MACOS else (["cp", "--reflink=auto"], ["cp", "-Rp", "--reflink=auto"])
 WORK = Path(os.environ.get("ORI_WORK", HERE.parents[1] / ".work"))
 ENV = {
@@ -632,7 +634,7 @@ class Harness:
         # and second are the same. ext4 gives a new file the inode of one just deleted, so that upstream alone loses
         # about one of 1000 updates of a reference there; tmpfs does not, and so each lost one is a finding.
         self.shared = self.tmp if MACOS else Path(tempfile.mkdtemp(prefix="ori-faults-", dir="/dev/shm"))
-        subprocess.run(["cc", "-O1", "-Wall", *(["-dynamiclib"] if MACOS else []), "-o", self.library, HERE / OBSERVER], check=True)
+        subprocess.run(["cc", "-O1", "-Wall", *(["-dynamiclib", *UNPROTECTED] if MACOS else []), "-o", self.library, HERE / OBSERVER], check=True)
         subprocess.run(["cc", "-O1", "-Wall", "-o", self.control, HERE / "control.c"], check=True)
         if not MACOS:
             subprocess.run(["cc", "-O1", "-Wall", "-static", "-DRAW", "-o", self.tmp / "control-raw", HERE / "control.c"], check=True)
@@ -730,6 +732,8 @@ class Harness:
         share, shares = map(int, (self.args.share or "1/1").split("/"))
         # They keep their numbers in the whole.
         selected = [p for p in list(enumerate(parts, 1))[share - 1::shares] if only in (None, p[1][1])]
+        # What there is to do, for who adds up the shares.
+        (Path(self.args.results) / "parts.json").write_text(json.dumps({"of": len(parts), "parts": [f"{algorithm} {part}" for _, (part, algorithm, _) in selected]}))
         for number, (part, algorithm, run) in selected:
             part = f"{algorithm} {part}"
             if part in self.done:

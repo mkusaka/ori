@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Whether each case of a share has one result, and whether the shares together are the whole.
 
-usage: count.py diff|processes|fuzz K/N DIR SEEDS     after a share, with its records in DIR; writes DIR/count.tsv
+usage: count.py STEP K/N DIR SEEDS                    after a share, with its records in DIR; writes DIR/count.tsv
        count.py --total DIR...                          the count.tsv of all shares of one step
 
-count.tsv has: step, K/N, cases of the share, cases of the whole, results. The numbers of cases come from the lists, not from the results.
+count.tsv has: step, K/N, cases of the share, cases of the whole, results. The numbers of cases come from the lists, not from the results. A case is
+a line of compat/diff with one variant, a case of the fuzzer, a part of compat/faults, or a script of compat/state.
 """
-import json, sys
+import json, os, sys
 from pathlib import Path
 
 COMPAT = Path(__file__).resolve().parents[1]
@@ -24,6 +25,17 @@ def count(step, part, out, seeds):
         mine, found = whole[k - 1::n], [line.split("\t")[0] for line in (out / "results.tsv").read_text().splitlines()]
         cases, total = len(mine), len(whole)
         right = sorted(found) == sorted(mine)
+    elif step in ("faults", "listing"):
+        plan = json.loads((out / "results/parts.json").read_text())
+        found = {r["part"] for r in map(json.loads, open(out / "results/results.jsonl")) if r["kind"] == "part"}
+        cases, total = len(plan["parts"]), plan["of"]
+        right = found == set(plan["parts"])
+    elif step == "state":
+        whole = list(share.state_macos())
+        mine, recorded = share.shares(whole, n)[k - 1], Path(os.environ["ORI_WORK"]) / "state"
+        found = [s for s in mine if any(d.is_dir() and (d / "done").exists() and not (d / "cut").exists() for d in recorded.glob(f"full*/sha1-files/{s[:-3]}"))]
+        cases, total = len(mine), len(whole)
+        right = found == mine
     else:
         sizes = dict(share.diff())
         cases, total = sum(sizes[name] for name in share.shares(share.diff(), n)[k - 1]), sum(sizes.values())

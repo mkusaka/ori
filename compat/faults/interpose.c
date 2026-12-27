@@ -5,12 +5,24 @@
  *
  * FAULT_ROOT   only paths below this directory count, and of these only the ones
  *              in a directory whose name ends with ".git"
- * FAULT_STATE  a file of 20 bytes, shared by all processes: struct state
+ * FAULT_STATE  a file of 24 bytes, shared by all processes: struct state
  * FAULT_READS  if set, reads of references are steps, too
  * FAULT_HELD   a file that a step that is held creates; it goes on when there is one
  *              with ".go" at the end of the name. Without it, it waits for the next second.
  * FAULT_LOG    gets a line "NUMBER PID OPERATION PATH [PATH]" for each step
  */
+#ifdef __arm64e__
+/*
+ * For the programs of macOS, where System Integrity Protection is off, as on the machines of GitHub Actions: where it is on, they take
+ * no inserted library and do not pass the variable on. Without this part they would end at the start; it does the same.
+ */
+#include <stdlib.h>
+
+__attribute__((constructor)) static void leave(void)
+{
+	unsetenv("DYLD_INSERT_LIBRARIES");
+}
+#else
 #include <errno.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -362,3 +374,4 @@ static int my_fcntl(int fd, int cmd, ...)
 	return fcntl(fd, cmd, arg);
 }
 INTERPOSE(fcntl)
+#endif
