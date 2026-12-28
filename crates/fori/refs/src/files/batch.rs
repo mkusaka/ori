@@ -57,9 +57,17 @@ impl<H: HashKind> Files<H> {
         Ok(Pending::Broken)
     }
     pub(super) fn batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
+        self.observe(query, page, || self.packed())
+    }
+    fn observe(
+        &self,
+        query: Query<'_>,
+        page: &mut RefPage<H>,
+        packed_image: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Next> {
         page.clear();
         let (prefix, after) = match query {
-            Query::Candidates(names) => return self.candidates(names, page),
+            Query::Candidates(names) => return self.candidates(names, page, packed_image),
             Query::Prefix { prefix, after } => (prefix, after),
         };
         let mut names = Vec::new();
@@ -76,7 +84,7 @@ impl<H: HashKind> Files<H> {
             self.visit(prefix, true, &mut add)?;
         }
         rows.sort_unstable_by(|a, b| names.get(a.0.clone()).cmp(&names.get(b.0.clone())));
-        let data = self.packed()?;
+        let data = packed_image()?;
         let records = PackedRefs::<H>::parse(&data)?;
         let mut packed = records
             .scan(prefix)
@@ -110,7 +118,12 @@ impl<H: HashKind> Files<H> {
         }
         Ok(Next::Done)
     }
-    fn candidates(&self, names: &[RefName<'_>], page: &mut RefPage<H>) -> Result<Next> {
+    fn candidates(
+        &self,
+        names: &[RefName<'_>],
+        page: &mut RefPage<H>,
+        packed_image: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Next> {
         let mut rows = Vec::with_capacity(names.len());
         let mut need_packed = false;
         for &name in names {
@@ -123,7 +136,7 @@ impl<H: HashKind> Files<H> {
             need_packed |= matches!(pending, Pending::Packed | Pending::Alias { value: None, .. });
             rows.push(pending);
         }
-        let data = if need_packed { self.packed()? } else { Vec::new() };
+        let data = if need_packed { packed_image()? } else { Vec::new() };
         let packed = PackedRefs::parse(&data)?;
         for (name, row) in names.iter().zip(rows) {
             if row.emit(name.as_bytes(), &packed, page)? == Next::More {
@@ -131,5 +144,43 @@ impl<H: HashKind> Files<H> {
             }
         }
         Ok(Next::Done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    fn migration<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("fori-ref-migration-{}-{}", std::process::id(), H::LEN));
+        fs::create_dir(&root)?;
+        let store = Files::<H>::new(&root, &root);
+        fs::create_dir_all(root.join("refs/heads"))?;
+        fs::write(root.join("refs/heads/alias"), b"ref: refs/heads/x\n")?;
+        let id = Id::<H>::parse("ab".repeat(H::LEN).as_bytes())?;
+        let candidates = [RefName::new(b"refs/heads/missing")?, RefName::new(b"refs/heads/x")?];
+        let mut page = RefPage::default();
+        for query in [Query::Candidates(&candidates), Query::Prefix { prefix: b"refs/heads/alias", after: None }] {
+            let x = root.join("refs/heads/x");
+            fs::write(&x, format!("{}\n", id.hex().as_str()))?;
+            let mut migrated = false;
+            store.observe(query, &mut page, || {
+                let old = store.packed()?;
+                store.pack_refs(|_| Ok(None))?;
+                migrated = true;
+                Ok(old)
+            })?;
+            assert!(migrated && !x.exists());
+            assert_eq!(page.rows().map(|r| r.id).collect::<Vec<_>>(), [id]);
+            fs::remove_file(root.join("packed-refs"))?;
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
+    fn pack_between_packed_snapshot_and_return_keeps_later_candidate_and_alias()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        migration::<fori_core::Sha1>()?;
+        migration::<fori_core::Sha256>()
     }
 }

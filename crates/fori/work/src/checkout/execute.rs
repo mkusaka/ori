@@ -22,6 +22,27 @@ pub struct Worktree {
 
 type WriteSet<'a, H> = [(RepoPath<'a>, Item<H>)];
 
+/// A command can lend a page of object data for exactly the duration of the
+/// scoped writes. Only a successful writer produces a completion token.
+pub struct BatchWriter<'a, H: HashKind> {
+    tree: &'a Worktree,
+    files: &'a WriteSet<'a, H>,
+    stats: &'a mut [StatData],
+    workers: usize,
+}
+
+pub struct Written(());
+
+impl<H: HashKind> BatchWriter<'_, H> {
+    pub fn write(self, bodies: &[impl AsRef<[u8]> + Sync]) -> Result<Written> {
+        if bodies.len() != self.files.len() {
+            return Err(Error::invalid("checkout batch length"));
+        }
+        self.tree.write_batch(self.files, bodies, self.stats, self.workers)?;
+        Ok(Written(()))
+    }
+}
+
 impl Worktree {
     pub fn open(root: &Path, config: &Config) -> Result<Self> {
         let root = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())
@@ -117,7 +138,7 @@ impl Worktree {
     fn write_batch<H: HashKind>(
         &self,
         files: &WriteSet<'_, H>,
-        bodies: &[Vec<u8>],
+        bodies: &[impl AsRef<[u8]> + Sync],
         stats: &mut [StatData],
         workers: usize,
     ) -> Result<()> {
@@ -132,7 +153,7 @@ impl Worktree {
             )?;
         } else {
             for (((name, item), body), stat) in files.iter().zip(bodies).zip(stats) {
-                *stat = self.write(name.as_bytes(), item.mode, body)?;
+                *stat = self.write(name.as_bytes(), item.mode, body.as_ref())?;
             }
         }
         Ok(())
@@ -144,6 +165,14 @@ impl Worktree {
         &self,
         plan: &Plan<'_, H>,
         mut load: impl FnMut(&WriteSet<'_, H>) -> Result<Vec<Vec<u8>>>,
+    ) -> Result<Vec<StatData>> {
+        self.execute_pages(plan, |files, writer| writer.write(&load(files)?))
+    }
+
+    pub fn execute_pages<H: HashKind>(
+        &self,
+        plan: &Plan<'_, H>,
+        mut load: impl FnMut(&WriteSet<'_, H>, BatchWriter<'_, H>) -> Result<Written>,
     ) -> Result<Vec<StatData>> {
         if plan.files.iter().any(|(_, item)| !matches!(item.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000)) {
             return Err(Error::unsupported("checkout file mode"));
@@ -159,11 +188,7 @@ impl Worktree {
         let workers =
             if plan.files.len() < self.threshold { 1 } else { fori_core::threads(plan.files.len()).min(self.workers) };
         for (files, out) in plan.files.chunks(128).zip(stats.chunks_mut(128)) {
-            let bodies = load(files)?;
-            if bodies.len() != files.len() {
-                return Err(Error::invalid("checkout batch length"));
-            }
-            self.write_batch(files, &bodies, out, workers)?;
+            load(files, BatchWriter { tree: self, files, stats: out, workers })?;
         }
         Ok(stats)
     }

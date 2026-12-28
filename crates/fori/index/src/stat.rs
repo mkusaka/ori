@@ -44,6 +44,7 @@ impl StatData {
         }
     }
 
+    #[inline]
     pub fn is_racy(&self, mode: u32, index: Timestamp, nanos: bool) -> bool {
         mode & 0o170000 != 0o160000
             && index.sec != 0

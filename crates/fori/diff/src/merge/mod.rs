@@ -9,6 +9,7 @@ mod parallel;
 mod recursive;
 pub use recursive::{Base, recursive};
 mod rename;
+mod scores;
 mod submodule;
 mod subtree;
 mod tree;

@@ -15,9 +15,11 @@ pub(super) struct Span {
     extra: u16,
 }
 impl Span {
+    #[inline]
     pub(super) fn stage(self) -> u8 {
         ((self.bits >> 12) & 3) as u8
     }
+    #[inline]
     pub(super) fn path(self, names: &[u8]) -> Result<&[u8]> {
         names.get(self.name as usize..).and_then(|s| s.get(..self.len as usize)).ok_or_else(bad)
     }
@@ -81,6 +83,7 @@ fn compressed(data: &mut &[u8], names: &mut Vec<u8>, previous: usize, limit: usi
 
 // The active stack contains just the ancestors of the previous path. Its
 // entries are created in prefix order, so no sort or path copies are needed.
+#[inline]
 fn directories(
     dirs: &mut Vec<Directory>,
     active: &mut Vec<usize>,
@@ -101,9 +104,16 @@ fn directories(
         active.pop();
     }
     let tail = path.get(start..).ok_or_else(bad)?;
-    for slash in tail.iter().enumerate().filter_map(|(i, &b)| (b == b'/').then_some(i)) {
-        active.push(dirs.len());
-        dirs.push(Directory { first: pos, end: count, len: (start + slash + 1) as u32 });
+    // The common prefix has already been checked for embedded NULs.
+    for (i, &b) in tail.iter().enumerate() {
+        match b {
+            0 => return Err(bad()),
+            b'/' => {
+                active.push(dirs.len());
+                dirs.push(Directory { first: pos, end: count, len: (start + i + 1) as u32 });
+            }
+            _ => (),
+        }
     }
     Ok(())
 }
@@ -156,8 +166,17 @@ impl Layout {
         let mut previous: Option<Span> = None;
         for i in 0..count as u32 {
             let offset = size - data.len();
-            let fields = take(data, fixed)?;
-            let bits = u16::from_be_bytes(*fields.last_chunk().ok_or_else(bad)?);
+            // Keep one bounds check for the fixed header, including the
+            // few stat fields needed to collect racy slots.
+            let Some((fields, rest)) = data.split_at_checked(fixed) else { return Err(bad()) };
+            *data = rest;
+            let Some([_, _, sec, nsec, _, _, mode]) = fields.as_chunks::<4>().0.first_chunk::<7>() else {
+                return Err(bad());
+            };
+            let mtime = Timestamp { sec: u32::from_be_bytes(*sec), nsec: u32::from_be_bytes(*nsec) };
+            let mode = u32::from_be_bytes(*mode);
+            let Some(flags) = fields.last_chunk() else { return Err(bad()) };
+            let bits = u16::from_be_bytes(*flags);
             let extra = if bits & 0x4000 != 0 {
                 let extra = u16::from_be_bytes(take(data, 2)?.try_into().map_err(|_| bad())?);
                 if extra & !0x6000 != 0 {
@@ -182,11 +201,13 @@ impl Layout {
                 } else {
                     expected
                 };
-                let path = take(data, len)?;
-                let pad = 8 - ((name + len - offset) % 8);
-                if path.contains(&0) || take(data, pad)?.iter().any(|&b| b != 0) {
+                let Some((_, tail)) = data.split_at_checked(len) else { return Err(bad()) };
+                let pad = 8 - ((size - tail.len() - offset) % 8);
+                let Some((padding, next)) = tail.split_at_checked(pad) else { return Err(bad()) };
+                if padding.iter().any(|&b| b != 0) {
                     return Err(bad());
                 }
+                *data = next;
                 (name, len, bytes)
             };
             let row = Span { offset: offset as u32, name: name as u32, len: len as u32, bits, extra };
@@ -200,21 +221,18 @@ impl Layout {
                     return Err(bad());
                 }
                 layout.unnamed = true;
-            } else if prev > path
-                || (prev == path && previous.is_some_and(|p| p.stage() == 0 || p.stage() >= row.stage()))
-            {
+            } else if match prev.cmp(path) {
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => previous.is_some_and(|p| p.stage() == 0 || p.stage() >= row.stage()),
+                std::cmp::Ordering::Greater => true,
+            } {
                 return Err(Error::corrupt("unordered index entries"));
             }
             directories(&mut layout.directories, &mut active, prev, path, i, count as u32)?;
             if row.stage() != 0 {
                 layout.conflicts.push(i);
             }
-            let mode = u32::from_be_bytes(fields.get(24..28).ok_or_else(bad)?.try_into().map_err(|_| bad())?);
             layout.sparse |= mode == 0o040000;
-            let mtime = Timestamp {
-                sec: u32::from_be_bytes(fields.get(8..12).ok_or_else(bad)?.try_into().map_err(|_| bad())?),
-                nsec: u32::from_be_bytes(fields.get(12..16).ok_or_else(bad)?.try_into().map_err(|_| bad())?),
-            };
             if (StatData { mtime, ..StatData::default() }).is_racy(mode, time, nanos) {
                 layout.racy.push(Slot(i));
             }

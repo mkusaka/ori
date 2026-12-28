@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Run each selected Git script against the reference, then against the test shim."""
+import argparse
+import collections
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+TAP = re.compile(r'^(not ok|ok) (\d+)(?: - (.*?))?(?: # (SKIP|skip|TODO)\b.*)?$')
+
+
+def prepare(root, build, binary, wrapper):
+    tests = root / 't'
+    shutil.copytree(build / 't', tests, symlinks=True,
+                    ignore=shutil.ignore_patterns('trash directory.*', 'test-results'))
+    (root / 'GIT-BUILD-DIR').write_text(str(build) + '\n')
+    lib = tests / 'test-lib.sh'
+    marker = 'test_count=$(($test_count+1))'
+    text = lib.read_text()
+    if text.count(marker) != 1:
+        raise ValueError('unexpected test-lib case counter')
+    lib.write_text(text.replace(marker, marker + '\n\texport FORI_CASE=$test_count'))
+    (root / 'upstream').symlink_to(build)
+    (root / 'fori').symlink_to(binary)
+    for name in ('baseline', 'candidate'):
+        dest = root / name
+        dest.mkdir()
+        for p in build.iterdir():
+            if p.name in ('git', 'scalar', 'mergetools') or p.name.startswith('git-'):
+                if not os.access(p, os.X_OK):
+                    continue
+                if name == 'candidate' and p.name.startswith('git') and p.is_file():
+                    if p.name == 'git':
+                        shutil.copy2(wrapper, dest / p.name)
+                    else:
+                        (dest / p.name).symlink_to('git')
+                else:
+                    (dest / p.name).symlink_to(p)
+
+
+def parse(text):
+    cases = {}
+    for line in text.splitlines():
+        m = TAP.match(line)
+        if m:
+            ok, n, title, directive = m.groups()
+            cases[n] = dict(title=title, status=directive or ('pass' if ok == 'ok' else 'fail'))
+    return cases
+
+
+def run(root, script, side, out, kind, timeout):
+    fixture = root / 'fixture'
+    fixture.mkdir()
+    env = {k: os.environ[k] for k in ('PATH', 'USER', 'LOGNAME', 'SHELL') if k in os.environ}
+    h, refs = kind.split('-')
+    env.update(HOME=str(fixture), GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
+               TEST_OUTPUT_DIRECTORY=str(root), LC_ALL='C', TEST_NO_MALLOC_CHECK='1',
+               GIT_TEST_CHAIN_LINT='0', GIT_TEST_EXT_CHAIN_LINT='0',
+               GIT_TEST_INSTALLED=str(root / side), GIT_TEST_EXEC_PATH=str(root / side),
+               GIT_TEST_DEFAULT_HASH=h, GIT_TEST_DEFAULT_REF_FORMAT=refs)
+    tap = out / f'{script}.{side}.tap'
+    start = time.monotonic()
+    expired = False
+    with tap.open('wb') as log:
+        p = subprocess.Popen(['/bin/sh', script, '--root=' + str(fixture), '--verbose-log'],
+                             cwd=root / 't', env=env, stdin=subprocess.DEVNULL,
+                             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            expired = True
+        finally:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+    elapsed = round(time.monotonic() - start, 2)
+    logs = root / 'test-results'
+    for path in logs.glob('*.out'):
+        shutil.copyfile(path, out / f'{script}.{side}.log')
+    shutil.rmtree(logs, ignore_errors=True)
+    subprocess.run(['chmod', '-R', 'u+rwx', fixture], check=False, stderr=subprocess.DEVNULL)
+    shutil.rmtree(fixture)
+    text = tap.read_text(errors='replace')
+    plan = re.search(r'^1\.\.(\d+)', text, re.M)
+    return dict(exit=p.returncode, seconds=elapsed, timeout=expired, cases=parse(text),
+                plan=int(plan[1]) if plan else None)
+
+
+def calls(path):
+    if path.exists():
+        for line in path.read_text().splitlines():
+            case, reason, cmd, rest = line.split('\t', 3)
+            yield case, cmd.strip('"'), reason, rest
+
+
+def compare(script, baseline, candidate, trace, expected):
+    counts = collections.defaultdict(collections.Counter)
+    used = collections.defaultdict(set)
+    alerts = collections.defaultdict(list)
+    for case, cmd, reason, detail in calls(trace):
+        counts[cmd][reason] += 1
+        used[case].add(cmd)
+        if reason in ('panic', 'signal', 'changed', 'unverified'):
+            alerts[case].append([cmd, reason, detail])
+    differences = []
+    passed = 0
+    for n, ref in baseline['cases'].items():
+        if ref['status'] != 'pass':
+            continue
+        got = candidate['cases'].get(n, {}).get('status', 'missing')
+        ok = got == 'pass'
+        passed += ok
+        for cmd in used[n]:
+            counts[cmd]['passed' if ok else 'failed'] += 1
+        if not ok:
+            why = expected.get((script, n, ref['title']))
+            flags = {row[1] for row in alerts[n]}
+            category = ('wrong state' if 'changed' in flags else
+                        'crash' if flags & {'panic', 'signal'} else
+                        'time limit' if got == 'missing' and candidate['timeout'] else
+                        'wording' if why and got == 'fail' and not flags else 'review')
+            differences.append(dict(case=n, title=ref['title'], status=got, category=category,
+                                    reason=why if category == 'wording' else None))
+    return dict(script=script, baseline=baseline, candidate=candidate, commands=counts,
+                passed=passed, failed=len(differences), findings=differences,
+                alerts={n: rows for n, rows in alerts.items() if rows})
+
+
+def table(results):
+    totals = collections.defaultdict(collections.Counter)
+    for row in results:
+        for cmd, values in row['commands'].items():
+            totals[cmd].update(values)
+    columns = 'fori unsupported server changed unverified panic signal passed failed'.split()
+    print(f'{"command":24}', *(f'{k:>11}' for k in columns))
+    for cmd, values in sorted(totals.items()):
+        print(f'{cmd:24}', *(f'{values[k]:11}' for k in columns))
+    print('Cases:', sum(r['passed'] for r in results), 'passed,', sum(r['failed'] for r in results), 'failed')
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('scripts', nargs='*')
+    ap.add_argument('--upstream', type=Path, default=Path('.work/upstream'))
+    ap.add_argument('--fori', type=Path, required=True)
+    ap.add_argument('--wrapper', type=Path, required=True)
+    ap.add_argument('--out', type=Path, required=True)
+    ap.add_argument('--timeout', type=int, default=180)
+    ap.add_argument('--share', default='1/1')
+    ap.add_argument('--kind', choices=[h+'-'+r for h in ('sha1','sha256') for r in ('files','reftable')],
+                    default=os.getenv('GIT_TEST_DEFAULT_HASH', 'sha1')+'-'+os.getenv('GIT_TEST_DEFAULT_REF_FORMAT', 'files'))
+    a = ap.parse_args()
+    k, total = map(int, a.share.split('/'))
+    if not 1 <= k <= total:
+        ap.error('need 1 <= K <= N')
+    build = a.upstream.resolve(strict=True)
+    scripts = sorted(p.name for p in (build / 't').glob('t[0-9][0-9][0-9][0-9]-*.sh'))
+    for prefix in a.scripts:
+        if not any(s.startswith(prefix) for s in scripts):
+            ap.error('unknown script: ' + prefix)
+    scripts = [s for s in scripts if not a.scripts or s.startswith(tuple(a.scripts))][k-1::total]
+    if sys.platform == 'darwin' and len(scripts) != 1:
+        ap.error('select one script on macOS')
+    expected = {}
+    for line in (HERE / 'expected.tsv').read_text().splitlines():
+        if line and not line.startswith('#'):
+            kind, script, n, title, why = line.split('\t')
+            if kind in ('*', a.kind) and why.strip():
+                expected[script, n, title] = why
+    a.out.mkdir(parents=True, exist_ok=True)
+    results = []
+    with tempfile.TemporaryDirectory(prefix='fo-', dir='/tmp') as tmp:
+        root = Path(tmp).resolve()
+        prepare(root, build, a.fori.resolve(strict=True), a.wrapper.resolve(strict=True))
+        for script in scripts:
+            print(a.kind, script, flush=True)
+            ref = run(root, script, 'baseline', a.out, a.kind, a.timeout)
+            got = run(root, script, 'candidate', a.out, a.kind, a.timeout)
+            trace = a.out / (script + '.calls')
+            if (root / 'calls').exists():
+                shutil.move(root / 'calls', trace)
+            row = compare(script, ref, got, trace, expected)
+            results.append(row)
+            (a.out / (script + '.json')).write_text(json.dumps(dict(kind=a.kind, **row))+'\n')
+            print(row['passed'], 'passed', row['failed'], 'failed', ref['seconds'], got['seconds'], flush=True)
+    table(results)
+    return int(any(r['alerts'] or any(f['category'] != 'wording' for f in r['findings']) or
+                   any(r[s]['timeout'] or r[s]['plan'] != len(r[s]['cases']) for s in ('baseline','candidate'))
+                   for r in results))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -3,14 +3,8 @@ use super::{
     Kind, Merger, Message, Objects, Options, Plan, Scan, Stages,
     directory::{self, DirectoryRenames},
 };
-use crate::{
-    DIRECTORY, Item,
-    text::{
-        is_binary,
-        rename::{self, File, Signature},
-    },
-};
-use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
+use crate::{DIRECTORY, Item, text::rename::File};
+use fori_core::{HashKind, ObjectKind, Result, hash_object};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,33 +75,18 @@ fn expand<H: HashKind>(scan: &mut Scan<H>, store: &impl Objects<H>, wanted: &dir
     Ok(())
 }
 
-fn signature<'a, H: HashKind>(
-    cache: &'a mut BTreeMap<Id<H>, Signature>,
-    store: &impl Objects<H>,
-    id: Id<H>,
-) -> Result<&'a Signature> {
-    Ok(match cache.entry(id) {
-        std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
-        std::collections::btree_map::Entry::Vacant(slot) => {
-            let mut data = Vec::new();
-            store.read_blob(id, &mut data)?;
-            slot.insert(Signature::new(&data, is_binary(&data)))
-        }
-    })
-}
-
 fn detect<H: HashKind>(
     scan: &Scan<H>,
     store: &impl Objects<H>,
     config: Renames,
+    workers: usize,
     plan: &mut Plan<H>,
     wanted: &directory::Wanted,
     mut reuse: Option<&mut super::cache::Reuse>,
 ) -> Result<Pairs> {
     let mut pairs = Pairs::new();
     let empty = hash_object(ObjectKind::Blob, b"")?;
-    let mut old = BTreeMap::new();
-    let mut new = BTreeMap::new();
+    let mut scores = super::scores::Scores::default();
     for side in [1, 2] {
         let mut sources = Vec::new();
         let mut targets = Vec::new();
@@ -162,24 +141,7 @@ fn detect<H: HashKind>(
             }
             false
         });
-        let mut failure = None;
-        let found = rename::select(&sources, &targets, config.minimum, config.limit, |i, j| {
-            if failure.is_some() {
-                return 0;
-            }
-            let mut score = || -> Result<u16> {
-                let from = sources.get(i).ok_or_else(crate::bad)?;
-                let to = targets.get(j).ok_or_else(crate::bad)?;
-                Ok(signature(&mut old, store, from.id)?.score(signature(&mut new, store, to.id)?))
-            };
-            score().unwrap_or_else(|err| {
-                failure = Some(err);
-                0
-            })
-        });
-        if let Some(err) = failure {
-            return Err(err);
-        }
+        let found = scores.choose(store, &sources, &targets, config, workers)?;
         plan.needed_rename_limit = plan.needed_rename_limit.max(found.needed_limit);
         for pair in found.pairs {
             let from = sources.get(pair.source).ok_or_else(crate::bad)?;
@@ -221,15 +183,12 @@ pub(super) fn apply<H: HashKind>(
 ) -> Result<Moves> {
     let mut moves = Moves::default();
     let config = options.renames.unwrap_or_default();
-    if config.minimum > rename::MAX_SCORE {
-        return Err(Error::invalid("rename similarity exceeds 100%"));
-    }
     let wanted = directory::wanted(scan);
     expand(scan, store, &wanted)?;
     if options.renames.is_none() {
         return Ok(moves);
     }
-    let mut pairs = detect(scan, store, config, plan, &wanted, reuse.as_deref_mut())?;
+    let mut pairs = detect(scan, store, config, options.workers, plan, &wanted, reuse.as_deref_mut())?;
     if config.directories != DirectoryRenames::Disabled {
         directory::apply(scan, &mut pairs, &wanted, config.directories, &mut moves, plan)?;
     }

@@ -2,7 +2,7 @@
 mod execute;
 mod plan;
 mod smudge;
-pub use execute::Worktree;
+pub use execute::{BatchWriter, Worktree, Written};
 use fori_core::{HashKind, RepoPath};
 use fori_diff::Item;
 pub use plan::{Decision, Plan, plan};

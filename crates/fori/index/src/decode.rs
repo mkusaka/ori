@@ -3,6 +3,7 @@ use fori_core::{Error, Result};
 pub(super) fn bad() -> Error {
     Error::corrupt("malformed index")
 }
+#[inline]
 pub(super) fn take<'a>(data: &mut &'a [u8], size: usize) -> Result<&'a [u8]> {
     let (part, rest) = data.split_at_checked(size).ok_or_else(bad)?;
     *data = rest;

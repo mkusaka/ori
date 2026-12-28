@@ -482,6 +482,17 @@ fn packed<H: HashKind>() -> Test {
         let hex = id.to_string();
         let loose = repo.objects().join(&hex[..2]);
         fs::create_dir(&loose)?;
+        // A second loose name shares exactly five digits with a packed object.
+        let mut other = hex.as_bytes().to_vec();
+        other[5] = if other[5] == b'0' { b'1' } else { b'0' };
+        let other = Id::<H>::parse(&other)?;
+        let collision = loose.join(&other.to_string()[2..]);
+        fs::write(&collision, [])?;
+        let mut widths = [0; 3];
+        store.abbreviations(&[id, Id::null(), other], 4, &mut widths)?;
+        assert_eq!(widths, [6, 4, 6]);
+        assert_eq!(repo.git(&["rev-parse", "--short=4", &hex], b""), format!("{}\n", &hex[..6]).as_bytes());
+        fs::remove_file(collision)?;
         fs::write(loose.join(&hex[2..]), [])?;
         store.read(&id, &mut out)?;
         assert_eq!(out, objects[0].1);

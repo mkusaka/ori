@@ -47,10 +47,10 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             }
             b"--no-optional-locks" => optional_locks = false,
             b"--no-pager" | b"-P" => (),
-            bytes if bytes.starts_with(b"-") => return Ok(ExitStatus::Usage),
+            bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("global option")),
             name => match COMMANDS.iter().find(|(key, _)| *key == name) {
                 Some((_, driver)) => break *driver,
-                None => return Ok(ExitStatus::Failure),
+                None => return Err(Error::unsupported("command")),
             },
         }
     };
