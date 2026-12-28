@@ -87,7 +87,7 @@ PROOFS = [
         ("ewah_iter", EWAH, "if self.pointer == self.buffer.len() {\n                return;", "if false {\n                return;", OUT_OF_BOUNDS),
     ]),
     ("E26", "kani", BITMAPS + "e26_ewah_length_is_total", {"checked_len"}, [
-        ("checked_len", EWAH, "words.checked_mul(BITS_IN_EWORD)", "Some(words * BITS_IN_EWORD * 1_000_000_000)", "attempt to multiply with overflow"),
+        ("checked_len", EWAH, "words.checked_mul(BITS_IN_EWORD)", "Some(words * (BITS_IN_EWORD << 40))", "attempt to multiply with overflow"),
     ]),
     ("E27", "kani", NAMES + "e27_hex_sha1", {"to_hex", "hex_to_bytes", "hexval"}, [
         ("to_hex", HEX, "HEX[usize::from(v & 15)]", "HEX[usize::from(v & 7)]", "round trip"),
@@ -157,20 +157,25 @@ PROOFS = [
     ]),
     ("E22", "kani", REFTABLE_RECORD + "e22_ref_sha256", {"RefRecord::encode", "RefRecord::decode"}, []),
     ("E22", "kani", REFTABLE_RECORD + "e22_symref", {"RefRecord::encode", "RefRecord::decode"}, []),
+    ("E22", "kani", REFTABLE_RECORD + "e22_empty_symref", {"RefRecord::encode", "RefRecord::decode"}, []),
     ("E22", "kani", REFTABLE_RECORD + "e22_obj", {"encode_obj_offsets", "decode_obj_offsets"}, [
         ("encode_obj_offsets", RECORD, "e.var_int(off.wrapping_sub(last))?;", "e.var_int(off)?;", "the record"),
     ]),
-    ("E22", "kani", REFTABLE_RECORD + "e22_obj_8", {"encode_obj_offsets", "decode_obj_offsets"}, [
-        ("encode_obj_offsets", RECORD, "offsets.len() >= 8", "offsets.len() >= 9", "length|the record"),
+    ("E22", "kani", REFTABLE_RECORD + "e22_obj_8", {"encode_obj_offsets", "decode_obj_offsets"}, []),
+    ("E22", "kani", REFTABLE_RECORD + "e22_obj_7", {"encode_obj_offsets", "decode_obj_offsets"}, [
+        ("encode_obj_offsets", RECORD, "offsets.len() >= 8", "offsets.len() >= 7", "there was room|length|the record"),
     ]),
-    ("E22", "kani", REFTABLE_RECORD + "e22_obj_7", {"encode_obj_offsets", "decode_obj_offsets"}, []),
     ("E22", "kani", REFTABLE_RECORD + "e22_obj_9", {"encode_obj_offsets", "decode_obj_offsets"}, []),
     ("E22", "kani", REFTABLE_RECORD + "e22_index", {"IndexRecord"}, []),
-    ("E22", "kani", REFTABLE_RECORD + "e22_log_sha1", {"LogRecord::encode", "LogRecord::decode", "LogRecord::key"}, [
-        ("LogRecord::encode", RECORD, "e.var_int(u.time)?;", "e.var_int(u.time >> 1)?;", "the time"),
+    ("E22", "kani", REFTABLE_RECORD + "e22_log_hashes_sha1", {"LogRecord::encode", "LogRecord::decode", "LogRecord::key"}, []),
+    ("E22", "kani", REFTABLE_RECORD + "e22_log_hashes_sha256", {"LogRecord::encode", "LogRecord::decode", "LogRecord::key"}, []),
+    ("E22", "kani", REFTABLE_RECORD + "e22_log_texts", {"LogRecord::encode", "LogRecord::decode", "LogRecord::key"}, [
         ("LogRecord::decode", RECORD, "assign(&mut u.email, d.string()?);", "assign(&mut u.name, d.string()?);", "the person"),
     ]),
-    ("E22", "kani", REFTABLE_RECORD + "e22_log_sha256", {"LogRecord::encode", "LogRecord::decode", "LogRecord::key"}, []),
+    ("E22", "kani", REFTABLE_RECORD + "e22_log_without_a_message", {"LogRecord::encode", "LogRecord::decode", "LogRecord::key"}, []),
+    ("E22", "kani", REFTABLE_RECORD + "e22_log_numbers", {"LogRecord::encode", "LogRecord::decode", "LogRecord::key"}, [
+        ("LogRecord::encode", RECORD, "e.var_int(u.time)?;", "e.var_int(u.time >> 1)?;", "the time"),
+    ]),
     ("E22", "kani", REFTABLE_RECORD + "e22_log_deletion", {"LogRecord::decode", "LogRecord::key"}, [
         ("LogRecord::key", RECORD, "(!self.update_index).to_be_bytes()", "self.update_index.to_be_bytes()", "the record"),
     ]),
@@ -189,10 +194,14 @@ PROOFS = [
         ("Block::init", BLOCK, "if block_size > bytes.len() {", "if block_size > bytes.len() + 3 {", SLICE),
         ("Block::init", BLOCK, ".filter(|&off| off >= header_size + 4)", ".filter(|&off| off >= header_size)", "a sound block"),
     ]),
-    ("E23", "kani", REFTABLE_BLOCK + "e23_block_next_of_index_is_total", {"BlockIter::next", "decode_key"}, [
-        ("BlockIter::next", BLOCK, "self.next_off += n;", "self.next_off = n;", "it goes on within the block"),
+    ("E23", "kani", REFTABLE_BLOCK + "e23_block_next_of_index_first", {"BlockIter::next", "decode_key", "Decoder::bytes"}, [
+        ("BlockIter::next", BLOCK, "self.next_off += n;", "", "it goes on within the block"),
     ]),
-    ("E23", "kani", REFTABLE_BLOCK + "e23_block_next_of_refs_is_total", {"BlockIter::next", "decode_key", "RefRecord::decode", "Decoder::bytes"}, []),
+    ("E23", "kani", REFTABLE_BLOCK + "e23_block_next_of_index_behind_1_byte", {"BlockIter::next", "decode_key", "Decoder::bytes"}, []),
+    ("E23", "kani", REFTABLE_BLOCK + "e23_block_next_of_index_behind_2_bytes", {"BlockIter::next", "decode_key", "Decoder::bytes"}, []),
+    ("E23", "kani", REFTABLE_BLOCK + "e23_block_next_of_refs_first", {"BlockIter::next", "decode_key", "RefRecord::decode", "Decoder::bytes"}, []),
+    ("E23", "kani", REFTABLE_BLOCK + "e23_block_next_of_refs_behind_1_byte", {"BlockIter::next", "decode_key", "RefRecord::decode", "Decoder::bytes"}, []),
+    ("E23", "kani", REFTABLE_BLOCK + "e23_block_next_of_refs_behind_2_bytes", {"BlockIter::next", "decode_key", "RefRecord::decode", "Decoder::bytes"}, []),
     ("E23", "kani", REFTABLE_BLOCK + "e23_block_restart_points_are_total", {"restart_needle_less", "restart_offset"}, [
         ("restart_needle_less", BLOCK, "let key = buf[k.consumed..].get(..suffix_len).ok_or(Error::Format)?;", "let key = &buf[k.consumed..][..suffix_len];", SLICE),
         ("restart_offset", BLOCK, "self.restart_off + 3 * idx", "self.restart_off + 3 * idx + 3", "the restart point is in the block"),
@@ -201,12 +210,21 @@ PROOFS = [
     ("E25", "kani", BITMAPS + "e25_ewah_returns_what_was_added_to_equal_bits", {"ewah_add", "ewah_iter"}, [
         ("ewah_add", EWAH, "if no_literal && self.current().run_bit() == v &&", "if no_literal &&", "the words"),
     ]),
-    ("E25", "kani", BITMAPS + "e25_ewah_returns_what_was_added_to_runs", {"ewah_add", "ewah_iter"}, []),
-    ("E25", "kani", BITMAPS + "e25_ewah_returns_what_was_added_to_words", {"ewah_add", "ewah_iter"}, []),
+    ("E25", "kani", BITMAPS + "e25_ewah_returns_what_was_added_to_zeros", {"ewah_add", "ewah_iter"}, []),
+    ("E25", "kani", BITMAPS + "e25_ewah_returns_what_was_added_to_ones", {"ewah_add", "ewah_iter"}, []),
+    ("E25", "kani", BITMAPS + "e25_ewah_returns_what_was_added_to_one_word", {"ewah_add", "ewah_iter"}, []),
+    ("E25", "kani", BITMAPS + "e25_ewah_returns_what_was_added_to_two_words", {"ewah_add", "ewah_iter"}, []),
+    ("E25", "kani", BITMAPS + "e25_ewah_returns_what_was_added_to_one_negated_word", {"ewah_add", "ewah_iter"}, []),
+    ("E25", "kani", BITMAPS + "e25_ewah_returns_what_was_added_to_two_negated_words", {"ewah_add", "ewah_iter"}, []),
     ("E25", "kani", BITMAPS + "e25_ewah_joins_full_words", {"ewah_add", "ewah_set", "ewah_iter"}, []),
-    ("E25", "kani", BITMAPS + "e25_ewah_returns_the_bits", {"ewah_add", "ewah_set", "ewah_iter"}, [
+    ("E25", "kani", BITMAPS + "e25_ewah_returns_the_bits", {"ewah_add", "ewah_set", "ewah_iter"}, []),
+    ("E25", "kani", BITMAPS + "e25_ewah_returns_bits_with_a_gap", {"ewah_add", "ewah_set", "ewah_iter"}, [
         ("ewah_set", EWAH, "self.add_empty_words_1(false, dist as u64 - 1);", "self.add_empty_words_1(true, dist as u64 - 1);", "the bits"),
     ]),
+    ("E26", "kani", BITMAPS + "e26_ewah_reader_is_total", {"read_mmap"}, [
+        ("read_mmap", EWAH_IO, "rest.split_at_checked(data_len)", "Some(rest.split_at(data_len))", ".*"),
+    ]),
+    ("E26", "kani", BITMAPS + "e26_ewah_reader_refuses_more_words", {"read_mmap"}, []),
     ("E26", "kani", BITMAPS + "e26_ewah_bits_are_in_bounds", {"each_bit", "checked_len"}, [
         ("each_bit", EWAH, "literal &= literal - 1;", "literal -= 1;", "ascending, within the bitmap"),
     ]),

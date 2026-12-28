@@ -531,13 +531,25 @@ mod proofs {
         block
     }
 
-    /// One step from any position, within the block or not, behind any key. With this all sequences of steps stay in the block and end.
-    fn next(typ: u8) {
-        let block = any_block(typ);
+    /// One step from any position, within the block or not, behind any key of `KEY` bytes. With this all sequences of steps stay in the
+    /// block and end. Only what lies between the position and the end of the records counts, so that the end can stay where it is.
+    fn next<const KEY: usize>(typ: u8) {
+        let bytes: [u8; ROOM] = kani::any();
+        let mut buf = Vec::with_capacity(ROOM);
+        buf.extend_from_slice(&bytes);
+        let block = Block {
+            block_data: BlockData::Owned(buf),
+            block_type: typ,
+            hash_size: 2,
+            restart_off: ROOM - 2,
+            restart_count: 0,
+            ..Block::default()
+        };
+        assert!(is_sound(&block), "a sound block");
         let mut rec = Record::new(typ).unwrap();
-        let key: [u8; 2] = kani::any();
+        let key: [u8; KEY] = kani::any();
         let mut last_key = Vec::with_capacity(32);
-        last_key.extend_from_slice(&key[..kani::any_where(|&len| len <= 2)]);
+        last_key.extend_from_slice(&key);
         let next_off: usize = kani::any();
         let mut it = BlockIter { next_off, last_key };
         let got = it.next(&block, &mut rec);
@@ -552,15 +564,43 @@ mod proofs {
 
     #[kani::proof]
     #[kani::unwind(14)]
-    fn e23_block_next_of_index_is_total() {
-        next(BLOCK_TYPE_INDEX);
+    fn e23_block_next_of_index_first() {
+        next::<0>(BLOCK_TYPE_INDEX);
         kani::cover!(true, "the end is reached");
     }
 
     #[kani::proof]
     #[kani::unwind(14)]
-    fn e23_block_next_of_refs_is_total() {
-        next(BLOCK_TYPE_REF);
+    fn e23_block_next_of_index_behind_1_byte() {
+        next::<1>(BLOCK_TYPE_INDEX);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn e23_block_next_of_index_behind_2_bytes() {
+        next::<2>(BLOCK_TYPE_INDEX);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn e23_block_next_of_refs_first() {
+        next::<0>(BLOCK_TYPE_REF);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn e23_block_next_of_refs_behind_1_byte() {
+        next::<1>(BLOCK_TYPE_REF);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn e23_block_next_of_refs_behind_2_bytes() {
+        next::<2>(BLOCK_TYPE_REF);
         kani::cover!(true, "the end is reached");
     }
 

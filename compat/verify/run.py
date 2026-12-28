@@ -46,7 +46,7 @@ LINUX = sys.platform == "linux"
 VERUS = TOOLS / f"verus/verus-{'arm64' if MACHINE == 'aarch64' else 'x86'}-{'linux' if LINUX else 'macos'}/verus"
 VERUS_TOOLCHAIN = f"1.100.1-{MACHINE}-{'unknown-linux-gnu' if LINUX else 'apple-darwin'}"
 # Time for an item that has none in costs.tsv.
-UNKNOWN = 600
+UNKNOWN = 180
 
 
 def table(source):

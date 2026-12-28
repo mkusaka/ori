@@ -7,16 +7,6 @@ use crate::proofs::reporting;
 const WORDS: usize = 3;
 const EWAH_ROOM: usize = 12 + 8 * WORDS;
 
-/// Every bitmap of at most `WORDS` words with any contents, as it is read from a file.
-fn any_ewah() -> Option<(EwahBitmap, [u8; EWAH_ROOM], usize)> {
-    let map: [u8; EWAH_ROOM] = kani::any();
-    let end: usize = kani::any_where(|&end| end <= EWAH_ROOM);
-    let mut ewah = EwahBitmap::new();
-    let used = ewah.read_mmap(&map[..end])?;
-    assert!(used <= end, "consumed length");
-    Some((ewah, map, used))
-}
-
 /// The serialized form of any bitmap with `N` words, which has `SIZE` bytes. Each number of words has a run of its own, so that the
 /// sizes of the buffers are known to the solver.
 fn ewah_with<const N: usize, const SIZE: usize>() -> (EwahBitmap, [u8; SIZE]) {
@@ -87,7 +77,7 @@ fn ewah_bits<const N: usize, const SIZE: usize>(literals: &[u64]) {
         assert!(next <= at && at < bits, "ascending, within the bitmap");
         next = at + 1;
     });
-    kani::cover!(N == 1 || next > 1 << 38, "a run and a literal word");
+    kani::cover!(literals.iter().all(|&n| n == 0) || next > 1 << 37, "a long run and a literal word");
 }
 
 reporting! {
@@ -153,9 +143,35 @@ reporting! {
     /// Any run lengths: the sum cannot overflow without being noticed.
     #[kani::unwind(6)]
     fn e26_ewah_length_is_total() {
-        if let Some((ewah, ..)) = any_ewah() {
-            let _ = ewah.checked_len();
+        let _ = ewah_with::<0, 12>().0.checked_len();
+        let _ = ewah_with::<1, 20>().0.checked_len();
+        let _ = ewah_with::<2, 28>().0.checked_len();
+        let _ = ewah_with::<3, 36>().0.checked_len();
+        kani::cover!(true, "the end is reached");
+    }
+
+    /// Up to `WORDS` words, and any end of the input. Each number and each end has a run of its own, so that the solver knows the sizes.
+    #[kani::unwind(38)]
+    fn e26_ewah_reader_is_total() {
+        let mut map: [u8; EWAH_ROOM] = kani::any();
+        for words in 0..=WORDS {
+            map[4..8].copy_from_slice(&(words as u32).to_be_bytes());
+            for end in 0..=EWAH_ROOM {
+                let used = EwahBitmap::new().read_mmap(&map[..end]);
+                let size = 12 + 8 * words;
+                assert!(used == if end < size { None } else { Some(size) }, "it reads all of the bitmap or refuses");
+            }
         }
+        kani::cover!(true, "the end is reached");
+    }
+
+    /// More words than there are.
+    #[kani::unwind(6)]
+    fn e26_ewah_reader_refuses_more_words() {
+        let map: [u8; EWAH_ROOM] = kani::any();
+        kani::assume(map[4] != 0 || map[5] != 0 || map[6] != 0 || usize::from(map[7]) > WORDS);
+        let end: usize = kani::any_where(|&end| end <= EWAH_ROOM);
+        assert!(EwahBitmap::new().read_mmap(&map[..end]).is_none(), "refused");
         kani::cover!(true, "the end is reached");
     }
 }
@@ -259,22 +275,38 @@ reporting! {
     }
 
     #[kani::unwind(12)]
-    fn e25_ewah_returns_what_was_added_to_runs() {
-        for first in &WAYS[3..7] {
-            for second in WAYS {
-                ewah_returns(*first, second);
-            }
-        }
+    fn e25_ewah_returns_what_was_added_to_zeros() {
+        ewah_returns_after(&WAYS[3..5]);
         kani::cover!(true, "the end is reached");
     }
 
     #[kani::unwind(12)]
-    fn e25_ewah_returns_what_was_added_to_words() {
-        for first in &WAYS[7..] {
-            for second in WAYS {
-                ewah_returns(*first, second);
-            }
-        }
+    fn e25_ewah_returns_what_was_added_to_ones() {
+        ewah_returns_after(&WAYS[5..7]);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::unwind(12)]
+    fn e25_ewah_returns_what_was_added_to_one_word() {
+        ewah_returns_after(&WAYS[7..8]);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::unwind(12)]
+    fn e25_ewah_returns_what_was_added_to_two_words() {
+        ewah_returns_after(&WAYS[8..9]);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::unwind(12)]
+    fn e25_ewah_returns_what_was_added_to_one_negated_word() {
+        ewah_returns_after(&WAYS[9..10]);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::unwind(12)]
+    fn e25_ewah_returns_what_was_added_to_two_negated_words() {
+        ewah_returns_after(&WAYS[10..]);
         kani::cover!(true, "the end is reached");
     }
 
@@ -294,6 +326,15 @@ reporting! {
         kani::cover!(true, "the end is reached");
     }
 
+    /// With at least one word between the two bits, which becomes a run.
+    #[kani::unwind(12)]
+    fn e25_ewah_returns_bits_with_a_gap() {
+        for bits in [[0, 128], [63, 128], [1, 191], [63, 191]] {
+            ewah_returns_bits(bits);
+        }
+        kani::cover!(true, "the end is reached");
+    }
+
     /// Bits at both sides of the ends of the words.
     #[kani::unwind(12)]
     fn e25_ewah_returns_the_bits() {
@@ -308,13 +349,21 @@ reporting! {
     }
 }
 
+fn ewah_returns_after(ways: &[Way]) {
+    for first in ways {
+        for second in WAYS {
+            ewah_returns(*first, second);
+        }
+    }
+}
+
 fn ewah_returns_bits(bits: [usize; 2]) {
     let mut ewah = EwahBitmap::new();
     for bit in bits {
         ewah.set(bit);
     }
     assert!(ewah.bit_size() == bits[1] + 1, "number of bits");
-    let at: usize = kani::any_where(|&at| at < 128);
+    let at: usize = kani::any_where(|&at| at < 192);
     let mut n = 0;
     for word in ewah.iter() {
         assert!(n != at / 64 || (word >> (at % 64) & 1 != 0) == bits.contains(&at), "the bits");

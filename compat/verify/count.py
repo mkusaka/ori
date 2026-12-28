@@ -38,7 +38,7 @@ def main():
             bad += [f"{name}: {a[name][:2]} and {b[name][:2]}" for name in both if a[name][:2] != b[name][:2]]
             print(f"{len(both)} items in both, {len(bad)} differences")
         case ["--costs", out, *files]:
-            found = {name: rest[2:] for file in files for name, rest in rows(file)}
+            found = {name: rest[2:] for file in files for name, rest in rows(file) if rest[0].startswith("ok ")}
             Path(out).write_text("item\tseconds\tGB\tfiles\n" + "".join("\t".join([name, *found[name]]) + "\n" for name in sorted(found)))
             return
         case _:

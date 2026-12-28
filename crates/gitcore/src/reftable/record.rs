@@ -804,8 +804,15 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(12)]
     fn e22_symref() {
-        let target = if kani::any() { Vec::new() } else { any_text::<3>() };
+        let target = any_text::<3>();
         round_trip::<16>(&ref_record(RefValue::Symref(target)), Record::Ref(RefRecord::default()), 20);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn e22_empty_symref() {
+        round_trip::<16>(&ref_record(RefValue::Symref(Vec::new())), Record::Ref(RefRecord::default()), 20);
         kani::cover!(true, "the end is reached");
     }
 
@@ -825,15 +832,31 @@ mod proofs {
         }
     }
 
+    /// The values that a harness does not vary. Each group of values has one of its own, since all at once take more memory than there is.
+    fn one_update() -> LogUpdate {
+        let text = |text: &[u8]| {
+            let mut v = Vec::with_capacity(16);
+            v.extend_from_slice(text);
+            v
+        };
+        LogUpdate {
+            new_hash: [1; 32],
+            old_hash: [2; 32],
+            name: text(b"n"),
+            email: text(b"e@"),
+            time: 1 << 40,
+            tz_offset: -90,
+            message: Some(text(b"m\n")),
+        }
+    }
+
     /// The longest record of `any_update()`: the hashes, two bytes for each of the lengths, the time and the time zone.
     const fn log_size(hash_size: usize) -> usize {
         2 * hash_size + 2 + 3 + 10 + 2 + 3
     }
 
     /// With enough room; each of the values is compared at any place instead of all places.
-    fn log<const SIZE: usize>(hash_size: usize) {
-        let update = any_update();
-        let message = update.message.is_some();
+    fn log<const SIZE: usize>(hash_size: usize, update: LogUpdate) {
         let rec = log_record(LogValue::Update(update));
         let mut key = Vec::with_capacity(32);
         rec.key(&mut key);
@@ -852,20 +875,42 @@ mod proofs {
             same(a.message.as_deref().unwrap_or_default(), b.message.as_deref().unwrap_or_default()),
             "the message"
         );
-        kani::cover!(message, "a message");
     }
 
     #[kani::proof]
     #[kani::unwind(12)]
-    fn e22_log_sha1() {
-        log::<{ log_size(20) }>(20);
+    fn e22_log_hashes_sha1() {
+        log::<{ log_size(20) }>(20, LogUpdate { new_hash: kani::any(), old_hash: kani::any(), ..one_update() });
         kani::cover!(true, "the end is reached");
     }
 
     #[kani::proof]
     #[kani::unwind(12)]
-    fn e22_log_sha256() {
-        log::<{ log_size(32) }>(32);
+    fn e22_log_hashes_sha256() {
+        log::<{ log_size(32) }>(32, LogUpdate { new_hash: kani::any(), old_hash: kani::any(), ..one_update() });
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn e22_log_texts() {
+        let update =
+            LogUpdate { name: any_text::<1>(), email: any_text::<2>(), message: Some(any_text::<2>()), ..one_update() };
+        log::<{ log_size(20) }>(20, update);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn e22_log_without_a_message() {
+        log::<{ log_size(20) }>(20, LogUpdate { message: None, ..one_update() });
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn e22_log_numbers() {
+        log::<{ log_size(20) }>(20, LogUpdate { time: kani::any(), tz_offset: kani::any(), ..one_update() });
         kani::cover!(true, "the end is reached");
     }
 
@@ -938,17 +983,38 @@ mod proofs {
         kani::cover!(true, "the end is reached");
     }
 
+    /// The same with the number in the record. The buffer has the size of the record, so that the solver knows the number.
+    fn obj_counted<const N: usize, const SIZE: usize>() {
+        let steps: [u8; N] = kani::any();
+        let (mut list, mut at) = (Vec::with_capacity(16), 0u64);
+        for step in steps {
+            kani::assume(step < 0x80);
+            at += u64::from(step);
+            list.push(at);
+        }
+        let mut buf = [0; SIZE];
+        let rec = Record::Obj(ObjRecord { hash_prefix: Vec::new(), offsets: list });
+        assert!(rec.val_type() == 0, "the number is in the record");
+        let Record::Obj(rec) = rec else { panic!("the type") };
+        assert!(matches!(encode_obj_offsets(&rec.offsets, &mut buf), Ok(n) if n == SIZE), "length");
+        assert!(usize::from(buf[0]) == N, "number");
+        let mut got = Vec::with_capacity(16);
+        assert!(matches!(decode_obj_offsets(&mut got, 0, &buf), Ok(n) if n == SIZE), "length");
+        let i: usize = kani::any_where(|&i| i < N);
+        assert!(got.len() == N && got[i] == rec.offsets[i], "the record");
+    }
+
     #[kani::proof]
     #[kani::unwind(12)]
     fn e22_obj_8() {
-        obj_many::<8, 9>();
+        obj_counted::<8, 9>();
         kani::cover!(true, "the end is reached");
     }
 
     #[kani::proof]
     #[kani::unwind(12)]
     fn e22_obj_9() {
-        obj_many::<9, 10>();
+        obj_counted::<9, 10>();
         kani::cover!(true, "the end is reached");
     }
 
