@@ -1,0 +1,50 @@
+# Measurements of prototypes on Linux, only on this branch.
+name: Prototypes on Linux
+on:
+  push:
+    branches: [proto/linux-measurements]
+permissions:
+  contents: read
+concurrency:
+  group: proto-linux
+  cancel-in-progress: true
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Git 2.98.0 and the prototypes
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy libcurl4-openssl-dev libexpat1-dev zlib1g-dev gettext time >/dev/null
+          git clone -q --depth 1 --branch v2.98.0 https://github.com/git/git /tmp/git-src
+          (make -s -C /tmp/git-src -j4 prefix=/tmp/git NO_TCLTK=1 all install >/tmp/make.log 2>&1 || (tail -30 /tmp/make.log; exit 1)) &
+          rustup toolchain install stable --profile minimal >/dev/null 2>&1; cargo +stable build --release --manifest-path proto/fast/Cargo.toml 2>&1 | tail -3
+          wait %1; /tmp/git/bin/git version --build-options; df -h /tmp | tail -1
+      - name: Get linux
+        run: |
+          mkdir /tmp/m && cd /tmp/m && G=/tmp/git/bin/git
+          $G clone -q --depth 1 https://github.com/torvalds/linux linux && cd linux
+          $G config core.untrackedCache true; $G config gc.auto 0
+          for i in 1 2 3; do $G -c checkout.workers=4 worktree add -q --detach ../w/$i; done
+          sleep 2; for d in . ../w/1 ../w/2 ../w/3; do $G -C $d status --porcelain; $G -C $d status --porcelain; done; df -h /tmp | tail -1; mount | grep -E ' (/|/tmp|/mnt) '
+      - name: Status and files
+        run: python3 proto/fast/linux.py /tmp/m/linux /tmp/git/bin/git $PWD/proto/fast/target/release
+      - name: Receiving
+        run: RUNS=4 python3 proto/fast/limit.py /tmp/m/linux/.git/objects/pack/*.pack $PWD/proto/fast/target/release/recv2 /tmp/git/bin/git 4000 512 128
+  start:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -qy libcurl4-openssl-dev libexpat1-dev zlib1g-dev libpcre2-dev gettext musl-tools >/dev/null
+          git clone -q --depth 1 --branch v2.98.0 https://github.com/git/git /tmp/git-src
+          make -s -C /tmp/git-src -j4 prefix=/tmp/git NO_TCLTK=1 USE_LIBPCRE=1 all install >/tmp/make.log 2>&1 || (tail -30 /tmp/make.log; exit 1)
+          rustup toolchain install stable --profile minimal >/dev/null 2>&1; cargo +stable build --release -p ori --bin git 2>&1 | tail -3
+          echo 'int main(void){return 0;}' > e.c; cc -O2 e.c -o empty; musl-gcc -static -O2 e.c -o empty-static
+          ldd target/release/git /tmp/git/bin/git; python3 proto/fast/start.py empty=$PWD/empty empty-static=$PWD/empty-static git=/tmp/git/bin/git ori=$PWD/target/release/git
