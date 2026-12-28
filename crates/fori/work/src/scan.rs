@@ -180,6 +180,10 @@ impl Walk {
         if mark < self.candidates.len()
             && (len == 0 || !self.ignore.check(&self.prefix[..len], true).is_some_and(|m| m.ignored))
         {
+            // Normal mode only needs proof that a wholly untracked directory
+            // is nonempty. Never stop at the root or in an indexed subtree.
+            let collapse = len != 0 && self.mode == Untracked::Normal && tracked.start == tracked.end;
+            let before = self.paths.len();
             for i in mark..self.candidates.len() {
                 let (range, directory, indexed) = &self.candidates[i];
                 self.prefix.extend_from_slice(&self.pending[range.clone()]);
@@ -192,7 +196,10 @@ impl Walk {
                         self.paths.push(&self.prefix, false)
                     }
                 }
-                self.prefix.truncate(base)
+                self.prefix.truncate(base);
+                if collapse && self.paths.len() != before {
+                    break;
+                }
             }
         }
         self.candidates.truncate(mark);

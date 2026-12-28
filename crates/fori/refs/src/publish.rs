@@ -20,7 +20,7 @@ struct Update {
 }
 enum Action {
     Publish,
-    Delete,
+    Delete(usize),
     Hold,
 }
 struct PackedDelete {
@@ -74,9 +74,13 @@ fn unlink(path: &Path) -> Result<()> {
         Err(e) => Err(Error::io("delete reference", path, e)),
     }
 }
-pub(crate) fn prune(path: &Path) {
-    for dir in path.ancestors().skip(1) {
-        if dir.file_name().is_none_or(|s| s == "refs" || s == "logs") || fs::remove_dir(dir).is_err() {
+// Git keeps the first two components (refs/<namespace>) even when empty.
+pub(crate) fn prune_depth(name: RefName<'_>) -> usize {
+    name.split_scope().1.as_bytes().split(|b| *b == b'/').count().saturating_sub(3)
+}
+pub(crate) fn prune(path: &Path, depth: usize) {
+    for dir in path.ancestors().skip(1).take(depth) {
+        if fs::remove_dir(dir).is_err() {
             break;
         }
     }
@@ -116,10 +120,10 @@ impl Prepared<'_> {
             }
         }
         for item in &self.updates {
-            if matches!(item.action, Action::Delete) {
+            if let Action::Delete(depth) = item.action {
                 unlink(&item.log)?;
                 crate::published();
-                prune(&item.log);
+                prune(&item.log, depth);
             }
         }
         if let Some(packed) = &mut self.packed
@@ -130,7 +134,7 @@ impl Prepared<'_> {
             let _ = notify(&mut hook, Phase::Committed, &packed.lines);
         }
         for item in &self.updates {
-            if matches!(item.action, Action::Delete) {
+            if matches!(item.action, Action::Delete(_)) {
                 unlink(&item.path)?;
                 crate::published();
             }
@@ -138,8 +142,8 @@ impl Prepared<'_> {
         self.packed = None;
         for item in self.updates.drain(..) {
             drop(item.lock);
-            if matches!(item.action, Action::Delete) {
-                prune(&item.path);
+            if let Action::Delete(depth) = item.action {
+                prune(&item.path, depth);
             }
         }
         let _ = notify(&mut hook, Phase::Committed, &self.lines);
@@ -229,7 +233,7 @@ impl<H: HashKind> Files<H> {
                     if !name.is_root() {
                         deletes.push(current.clone());
                     }
-                    (Action::Delete, Some(Id::null()))
+                    (Action::Delete(prune_depth(name)), Some(Id::null()))
                 }
                 Change::Set(id) if matches!(raw, Some(Target::Direct(prev, _)) if prev == id) => {
                     (Action::Hold, Some(id))

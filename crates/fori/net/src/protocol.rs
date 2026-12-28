@@ -175,6 +175,9 @@ impl Section {
         if let Some(err) = bytes.strip_prefix(b"ERR ") {
             return Ok(Event::RemoteError(err));
         }
+        if *self == Self::Pack {
+            return Ok(Event::Band(sideband(bytes)?));
+        }
         let text = line(bytes);
         let (a, b) = split(text, b' ');
         Ok(match self {
@@ -196,7 +199,6 @@ impl Section {
             Self::Shallow if a == b"unshallow" => Event::Unshallow(oid(b)?),
             Self::Wanted if !b.is_empty() => Event::Wanted(oid(a)?, b),
             Self::Uris if !b.is_empty() => Event::Uri(oid(a)?, b),
-            Self::Pack => Event::Band(sideband(bytes)?),
             _ => return Err(invalid("unexpected fetch data")),
         })
     }
@@ -232,24 +234,42 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn mutations() {
-        let mut seed = 42u32;
-        for _ in 0..6000 {
-            let mut b = *b"00350000000000000000000000000000000000000000 HEAD\0abc";
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            let i = seed as usize % b.len();
-            b[i] ^= (seed >> 16) as u8;
-            let input = &b[..(seed >> 8) as usize % (b.len() + 1)];
-            let _ = parse(input);
-            let bytes = input.get(4..).unwrap_or(input);
-            let _ = advertise::<Sha1>(bytes);
-            let _ = reference::<Sha256>(bytes);
-            let _ = capability(bytes);
-            for mut section in
-                [Section::Header, Section::Acks, Section::Shallow, Section::Wanted, Section::Uris, Section::Pack]
-            {
-                let _ = section.accept::<Sha1>(Packet::Data(bytes));
+    fn six_thousand_packet_and_answer_mutations() -> io::Result<()> {
+        let samples: &[&[u8]] = &[
+            b"1111111111111111111111111111111111111111 HEAD\0multi_ack object-format=sha1\n",
+            b"2222222222222222222222222222222222222222222222222222222222222222 HEAD symref-target:refs/heads/main\n",
+            b"ACK 1111111111111111111111111111111111111111\n",
+            b"shallow 1111111111111111111111111111111111111111\n",
+            b"fetch=shallow wait-for-done filter\n",
+            b"\x01PACK\0\0\0\x02\0\0\0\x01\xff\n",
+        ];
+        let mut tested = 0;
+        for sample in samples {
+            let mut wire = Vec::new();
+            Packet::Data(sample).encode(&mut wire)?;
+            assert_eq!(parse(&wire)?.0, Packet::Data(sample));
+            for i in 0..1000 {
+                // Change one header or payload byte, then exercise both complete and cut-off frames.
+                let at = i % wire.len();
+                let mask = (1 + i / wire.len()) as u8;
+                wire[at] ^= mask;
+                let _ = parse(&wire);
+                let _ = parse(&wire[..at]);
+                let bytes = &wire[4..];
+                let _ = advertise::<Sha1>(bytes);
+                let _ = reference::<Sha256>(bytes);
+                let _ = capability(bytes);
+                for mut section in
+                    [Section::Header, Section::Acks, Section::Shallow, Section::Wanted, Section::Uris, Section::Pack]
+                {
+                    let _ = section.accept::<Sha1>(Packet::Data(bytes));
+                }
+                wire[at] ^= mask;
+                tested += 1;
             }
         }
+        assert_eq!(tested, 6000);
+        eprintln!("{tested} packet/answer mutations and {tested} truncations completed");
+        Ok(())
     }
 }

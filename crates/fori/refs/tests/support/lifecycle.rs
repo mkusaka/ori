@@ -73,6 +73,46 @@ fn core_log_all_ref_updates_creation_policy_against_git() -> Test {
     Ok(())
 }
 
+#[test]
+fn deletion_keeps_namespace_and_prunes_nested_directories_like_git() -> Test {
+    for algo in ["sha1", "sha256"] {
+        let ours = fixture(algo, false, "prune")?;
+        let git = fixture(algo, false, "prune-control")?;
+        for name in ["refs/tags/test", "refs/tags/topic/refs/deep"] {
+            for repo in [&ours, &git] {
+                repo.git(&["update-ref", "--create-reflog", "-m", "tag", name, "HEAD"]);
+            }
+            git.git(&["update-ref", "-d", name, "HEAD"]);
+            if algo == "sha1" {
+                delete::<Sha1>(&ours, name)?;
+            } else {
+                delete::<Sha256>(&ours, name)?;
+            }
+            for root in [".git/refs/tags", ".git/logs/refs/tags"] {
+                for repo in [&ours, &git] {
+                    let dir = repo.0.join(root);
+                    assert!(dir.is_dir());
+                    assert!(fs::read_dir(dir)?.next().is_none());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn delete<H: HashKind>(repo: &Repo, name: &str) -> Test {
+    let store = open::<H>(repo, false);
+    let id = Id::parse(repo.git(&["rev-parse", "HEAD"]).trim_ascii())?;
+    let edits = [Edit {
+        name: RefName::new(name.as_bytes())?,
+        expected: Expected::Id(id),
+        change: Change::Delete,
+        follow: Follow::Dereference,
+        message: b"",
+    }];
+    store.prepare(Transaction { edits: &edits, committer: IDENT, logs: LogPolicy::Normal, hook: None })?.commit()?;
+    Ok(())
+}
+
 fn drop_prepared<H: HashKind>(algo: &str, tables: bool) -> Test {
     let ours = fixture(algo, tables, "drop")?;
     let git = fixture(algo, tables, "abort-control")?;

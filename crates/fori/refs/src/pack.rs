@@ -71,7 +71,7 @@ impl<H: HashKind> Files<H> {
                 }
                 crate::published();
                 drop(lock);
-                prune(&file);
+                prune(&file, crate::publish::prune_depth(name));
             }
         }
         Ok(())

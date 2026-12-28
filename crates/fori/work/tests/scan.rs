@@ -11,6 +11,41 @@ use std::{
     path::Path,
     process::Command,
 };
+fn random_ignores(repo: &Repository, index: &Index<Sha1>, run: impl Fn(&[&str]) -> Vec<u8>, mut seed: u32) {
+    let patterns = [
+        "*.txt",
+        "*.bin",
+        "!f1*",
+        "**/s1/",
+        "d[2-4]/",
+        "!d2/",
+        "**/f?0.*",
+        "/new/d0/",
+        "tracked/",
+        "!*.txt",
+        "!*.bin",
+        "s?/f[0-9].*",
+        "!**/s2/f*",
+        ".gitignore",
+    ];
+    for _ in 0..12 {
+        for file in [".gitignore", "tracked/.gitignore", ".git/info/exclude"] {
+            let mut rules = String::new();
+            for _ in 0..6 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                rules.push_str(patterns[(seed >> 8) as usize % patterns.len()]);
+                rules.push('\n')
+            }
+            fs::write(file, rules).expect("write generated ignore rules");
+        }
+        for (mode, flag) in [(Untracked::All, "-uall"), (Untracked::Normal, "-unormal")] {
+            let status = run(&["status", "--porcelain=v2", "-z", flag]);
+            let expected = status.split(|b| *b == 0).filter_map(|r| r.strip_prefix(b"? ")).collect::<Vec<_>>();
+            let result = scan(repo, index, mode).expect("scan generated tree");
+            assert_eq!(result.untracked.iter().collect::<Vec<_>>(), expected, "{flag} seed {seed}");
+        }
+    }
+}
 #[test]
 fn porcelain() {
     let git = env::var_os("FORI_GIT")
@@ -68,6 +103,7 @@ fn porcelain() {
         fs::create_dir_all(&folder).unwrap();
         fs::write(format!("{folder}/f{i}.{}", if seed.is_multiple_of(3) { "bin" } else { "txt" }), []).unwrap()
     }
+    random_ignores(&repo, &index, run, seed);
     fs::write(".gitignore", b"*.bin\n**/s2/\nnew/d1/\n").unwrap();
     fs::write("tracked/.gitignore", b"!*.bin\nd3/*\n").unwrap();
     fs::write(".git/info/exclude", b"**/f2*\n").unwrap();
