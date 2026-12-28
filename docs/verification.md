@@ -61,9 +61,10 @@ ln -s "$RUSTUP_HOME"/toolchains/beta-2026-12-22-* kani-home/kani-0.69.0/toolchai
 ```
 
 Kani compiles the whole of `gitcore` with `cfg(kani)`; the harnesses are in
-`crates/gitcore/src/proofs.rs`. The functions that report an error or die are
+`crates/gitcore/src/proofs.rs`, or in the module of the function if they need
+its private parts. The functions that report an error or die are
 replaced there: the first by one that returns -1 as documented, the second by a
-panic, so that reaching it fails the proof. Kani turns off the checks of CBMC
+panic, so that reaching it fails the proof. The texts of messages are not made. Kani turns off the checks of CBMC
 for the arithmetic of C, and checks the operations of Rust itself.
 
 For Verus a function has to be in a source file that does not need the rest of
@@ -107,7 +108,7 @@ out of bounds, does not overflow, and on success consumes no more than there is.
 | E06 | `packfile.rs` `parse_ofs_delta` | TOTAL; a returned base lies in the pack and strictly before the delta | K | proved | all inputs and all offsets below 2^63; at most 10 bytes are asked for; unwinding limit 12, asserted. Precondition: the offset of the delta is not negative | |
 | E07 | `reftable/record.rs` `put_var_int`, `get_var_int` | RT for all `u64`, or `EntryTooBig` and nothing written | K | proved | all values, a buffer of 0 to 24 bytes with any contents; unwinding limit 26, asserted | |
 | E08 | `reftable/record.rs` `get_var_int` | TOTAL | K | proved | all inputs of 0 to 24 bytes, of which at most 10 are consumed; unwinding limit 12, asserted | |
-| E09 | `tree_walk.rs` `TreeDesc::decode`, `object.rs` `parse_mode` | TOTAL for any buffer | K | unproved | | |
+| E09 | `tree_walk.rs` `TreeDesc::decode`, `object.rs` `parse_mode` | TOTAL for any buffer | K | proved | one entry, both hash sizes, all buffers of 0 to 48 bytes, with raw and canonical modes; unwinding limit 50, asserted | the text of the messages is not made; `memchr` of libc is replaced by a loop (T4) |
 | E10 | `builtin/mktree.rs` `write_tree`, `cache_tree.rs` (tree writer), `merge_ort.rs` `write_tree` with `tree_walk.rs` `TreeDesc` | RT of a list of entries | K | unproved | | |
 | E11 | `commit.rs` `commit_tree_extended` (header), `CommitRef::parse_buffer` | RT of tree, parents and committer date | K | unproved | | |
 | E12 | `commit.rs` `CommitRef::parse_buffer`, `parse_commit_date` | TOTAL for any buffer | K | unproved | | |
@@ -118,17 +119,17 @@ out of bounds, does not overflow, and on success consumes no more than there is.
 | E17 | `pkt_line.rs` `packet_header`, `packet_length` | RT for sizes up to 65535; `packet_length` accepts exactly four hex digits | K | proved | all sizes, all inputs of 4 bytes; unwinding limit 6, asserted | |
 | E18 | `pkt_line.rs` `packet_read_with_status` | TOTAL for any source buffer; lengths 0 to 2 have their special meaning, 3 and lengths above the buffer are refused | K | unproved | | |
 | E19 | `refs/packed_backend.rs` `merge_updates`, `next_record` | RT of a list of references with peeled values | K | unproved | | |
-| E20 | `refs/packed_backend.rs` `next_record`, `find_start_of_record`, `find_end_of_record` | TOTAL for any snapshot that ends in a newline | K | unproved | | |
+| E20 | `refs/packed_backend.rs` `next_record`, `find_start_of_record`, `find_end_of_record` | TOTAL for any snapshot that ends in a newline | K | partial | `find_start_of_record` and `find_end_of_record`: all contents of 0 to 14 bytes that end in a newline, any start after a line, any position. The search over them (`Snapshot::find_location`): contents of 0, 3, 5 and 7 bytes with object names of 2 digits, names of at most 2 bytes; unwinding limits 16 and 9, asserted. Open: `next_record` | |
 | E21 | `reftable/record.rs` `encode_key`, `decode_key`, `decode_keylen` | RT for all previous keys, keys and value types | K, V | unproved | | |
 | E22 | `reftable/record.rs` `encode` and `decode` of `RefRecord`, `LogRecord`, `ObjRecord`, `IndexRecord` | RT of each kind of record, both hash sizes | K | unproved | | |
 | E23 | `reftable/record.rs`, `reftable/block.rs` readers | TOTAL for any block | K | unproved | | |
-| E24 | `ewah/ewah_io.rs` `serialize_to`, `read_mmap` | RT of the words, the bit size and the position of the last run length word, below 2^32 bits and words | K | unproved | | |
+| E24 | `ewah/ewah_io.rs` `serialize_to`, `read_mmap` | RT of the words, the bit size and the position of the last run length word, below 2^32 bits and words | K | proved | all bitmaps of at most 2 words with any contents, size and position; unwinding limit 30, asserted | |
 | E25 | `ewah/ewah_bitmap.rs` `add`, `add_empty_words`, `add_dirty_words`, `set`, `iter` | the iterator returns the words that were added | K, V | unproved | | |
-| E26 | `ewah/ewah_bitmap.rs` `iter`, `each_bit`, `checked_len` | TOTAL for a bitmap read from any file: no access out of bounds | K | unproved | | |
-| E27 | `hex.rs` `to_hex`, `get_oid_hex` | RT for both hash sizes; anything else than hex digits is refused | K | unproved | | |
-| E28 | `object_file.rs` `format_object_header`, `parse_loose_header` | RT for the four types and all sizes; TOTAL | K | unproved | | |
+| E26 | `ewah/ewah_bitmap.rs` `iter`, `each_bit`, `checked_len` | TOTAL for a bitmap read from any file: no access out of bounds | K | partial | `checked_len`: all inputs of at most 36 bytes (3 words). `iter`: all bitmaps of at most 3 words with runs of at most 2 words; unwinding limits 6 and 9, asserted. Open: `each_bit` | |
+| E27 | `hex.rs` `to_hex`, `get_oid_hex` | RT for both hash sizes; anything else than hex digits is refused | K | proved | all hashes of both sizes, and all inputs of 0 to 64 bytes; unwinding limit 34, asserted | `str::from_utf8` is replaced by one that checks for ASCII |
+| E28 | `object_file.rs` `format_object_header`, `parse_loose_header` | RT for the four types and all sizes; TOTAL | K | partial | `parse_loose_header`: TOTAL for all inputs of 0 to 27 bytes; a size of 2^64 and more dies (also shown), as the C code does; unwinding limit 34, asserted. Open: RT with `format_object_header` | `die!` is shown to be reached for these sizes only |
 | E29 | `diff_delta.rs` `diff_delta`, `patch_delta.rs` `patch_delta` | RT: applying the delta to the source gives the target | K, V | unproved | | |
-| E30 | `patch_delta.rs` `patch_delta` | TOTAL for any source and delta; the result has the announced size | K | unproved | | |
+| E30 | `patch_delta.rs` `patch_delta` | TOTAL for any source and delta; the result has the announced size | K | proved | sources of 0 to 4 bytes and deltas of 0 to 9 bytes that start with two sizes below 128; unwinding limit 11, asserted | `xmallocz` is replaced by an allocation that does not fail |
 
 ### Order and uniqueness
 
@@ -265,4 +266,7 @@ No property was added, split or dropped.
   `parse_ofs_delta`, which all of them use. Before that, E06 did not hold: some
   offsets of 2^63 and more overflowed.
 * E18: said that the lengths 1 to 3 have a special meaning; 0 to 2 have.
+* E09, second control: it left out the check for a NUL before the last hash. That
+  changes nothing in ori, where the range of the hash is checked again, and the
+  proof held. The control breaks the end of the name now.
 * O02, O05, O06: the functions moved to files of their own, which Verus can read.

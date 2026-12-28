@@ -33,10 +33,15 @@ VARINT, RECORD, PKT = SRC + "varint.rs", SRC + "reftable/record.rs", SRC + "pkt_
 WRITE, PACK = SRC + "pack_write.rs", SRC + "packfile.rs"
 INDEX_ORDER, TREE_ORDER, MODE = SRC + "read_cache/order.rs", SRC + "tree/order.rs", SRC + "object/mode.rs"
 
+TREE, OBJECT, HEX, LOOSE = SRC + "tree_walk.rs", SRC + "object.rs", SRC + "hex.rs", SRC + "object_file.rs"
+EWAH, EWAH_IO, DELTA = SRC + "ewah/ewah_bitmap.rs", SRC + "ewah/ewah_io.rs", SRC + "patch_delta.rs"
+
+PACKED = SRC + "refs/packed_backend.rs"
+
 BAD_HEADER = 'if buf.len() <= used || usize::BITS - 7 < shift {\n            error!("bad object header")'
 OUT_OF_BOUNDS = "index out of bounds: .*"
 
-# ID, tool, harness or file, functions that are used,
+# ID, tool, harness or file, functions that are used (an ID can have several harnesses, and is proved if all of them are),
 # [(function to break, source file, text, its replacement, message)]
 PROOFS = [
     ("E01", "kani", "e01_varint_round_trip", {"encode_varint", "decode_varint"}, [
@@ -78,6 +83,51 @@ PROOFS = [
     ("E08", "kani", "e08_reftable_varint_is_total", {"get_var_int"}, [
         ("get_var_int", RECORD, "val == 0 || val & (!0 << (64 - 7)) != 0", "false", "consumed length"),
         ("get_var_int", RECORD, "c = *buf.get(n).ok_or(Error::General)?;", "c = buf[n];", OUT_OF_BOUNDS),
+    ]),
+    ("E09", "kani", "e09_tree_entry_sha1", {"decode_tree_entry", "parse_mode"}, [
+        ("decode_tree_entry", TREE, "if len == 0 {\n            return Err(tr!(\"empty filename", "if false {\n            return Err(tr!(\"empty filename", "a name"),
+        ("decode_tree_entry", TREE, "path: &rest[..len],", "path: &rest[..len + 1],", "the name ends with a NUL|no NUL within the name"),
+        ("parse_mode", OBJECT, "&s[i + 1..]", "&s[i..]", "the name follows the mode"),
+    ]),
+    ("E09", "kani", "e09_tree_entry_sha256", {"decode_tree_entry", "parse_mode"}, []),
+    ("E20", "kani", "refs::packed_backend::proofs::e20_records_have_bounds", {"find_start_of_record", "find_end_of_record"}, [
+        ("find_start_of_record", PACKED, "while p > start && (buf[p - 1]", "while (buf[p - 1]", "attempt to subtract with overflow|the record has the position"),
+        ("find_end_of_record", PACKED, "    p += 1;\n    while p < end", "    while p < end", "the record has the position"),
+    ]),
+    ("E20", "kani", "refs::packed_backend::proofs::e20_search_is_total", {"find_start_of_record", "find_end_of_record", "find_location"}, [
+        ("find_location", PACKED, "find_start_of_record(&self.buf, lo, mid)", "mid", "start of a record"),
+    ]),
+    ("E24", "kani", "e24_ewah_round_trip", {"serialize_to", "read_mmap"}, [
+        ("serialize_to", EWAH_IO, "word.to_be_bytes()", "word.to_ne_bytes()", "the same bytes"),
+        ("read_mmap", EWAH_IO, "self.rlw = get_be32(rlw) as usize;", "self.rlw = 0;", "the same bytes"),
+    ]),
+    ("E26", "kani", "e26_ewah_iterates_in_bounds", {"checked_len", "ewah_iter"}, [
+        ("checked_len", EWAH, "if pointer == self.buffer.len() { words.checked_mul", "if true { words.checked_mul",
+         "assertion failed: self.pointer < self.buffer.len\\(\\)"),
+        ("ewah_iter", EWAH, "if self.pointer == self.buffer.len() {\n                return;", "if false {\n                return;", OUT_OF_BOUNDS),
+    ]),
+    ("E26", "kani", "e26_ewah_length_is_total", {"checked_len"}, [
+        ("checked_len", EWAH, "words.checked_mul(BITS_IN_EWORD)", "Some(words * BITS_IN_EWORD * 1_000_000_000)", "attempt to multiply with overflow"),
+    ]),
+    ("E27", "kani", "e27_hex_sha1", {"to_hex", "hex_to_bytes", "hexval"}, [
+        ("to_hex", HEX, "HEX[usize::from(v & 15)]", "HEX[usize::from(v & 7)]", "round trip"),
+    ]),
+    ("E27", "kani", "e27_hex_sha256", {"to_hex", "hex_to_bytes", "hexval"}, []),
+    ("E27", "kani", "e27_not_hex_sha1", {"hex_to_bytes", "hexval"}, [
+        ("hex_to_bytes", HEX, ".is_some()) && enough", ".is_some())", "refuses anything else than hex digits"),
+    ]),
+    ("E27", "kani", "e27_not_hex_sha256", {"hex_to_bytes", "hexval"}, []),
+    ("E27", "kani", "e27_hexval", {"hexval"}, [
+        ("hexval", HEX, "b'A'..=b'F' => Some(c - b'A' + 10)", "b'A'..=b'F' => Some(c - b'A' + 9)", "value of a digit"),
+    ]),
+    ("E28", "kani", "e28_loose_header_is_total", {"parse_loose_header"}, [
+        ("parse_loose_header", LOOSE, "digits.is_empty() || !digits.iter()", "!digits.iter()", OUT_OF_BOUNDS),
+        ("parse_loose_header", LOOSE, "!digits.iter().all(u8::is_ascii_digit) || ", "", "attempt to subtract with overflow|the number is at the end"),
+    ]),
+    ("E28", "kani", "e28_loose_header_too_large", {"parse_loose_header"}, []),
+    ("E30", "kani", "e30_patch_delta_is_total", {"patch_delta"}, [
+        ("patch_delta", DELTA, "if pos != delta.len() || size != 0 {", "if pos != delta.len() {", "announced size"),
+        ("patch_delta", DELTA, "if cp_off + cp_size > src.len() || cp_size > size {", "if cp_size > size {", r"panic in core::slice::index::slice_index_fail\b.*"),
     ]),
     ("E17", "kani", "e17_packet_length", {"packet_header", "hexval"}, [
         ("packet_header", PKT, "[size >> shift & 15]", "[size >> shift & 7]", "round trip"),
@@ -143,16 +193,23 @@ def kani(tree, target, harnesses, log, timeout):
     """The results of the harnesses."""
     argv = ["cargo", "kani", "--manifest-path", str(tree / "crates/gitcore/Cargo.toml"), "--target-dir", str(target), "--lib",
             "-Z", "stubbing", "-Z", "unstable-options", "--harness-timeout", f"{timeout}s", "--exact"]
-    argv += [arg for harness in harnesses for arg in ("--harness", f"proofs::{harness}")]
+    argv += [arg for harness in harnesses for arg in ("--harness", harness if "::" in harness else f"proofs::{harness}")]
     _, text = finish(argv, {}, log, 3600 + timeout * len(harnesses))
-    parts = re.split(r"^Checking harness proofs::(\w+)\.\.\.$", text, flags=re.M)
+    parts = re.split(r"^Checking harness (?:proofs::)?([\w:]+)\.\.\.$", text, flags=re.M)
     parts = dict(zip(parts[1::2], parts[2::2]))
     results = {}
     for harness in harnesses:
         part = parts.get(harness, "")
-        found = [m.strip('"') for m in re.findall(r"^Failed Checks: (.*)", part, re.M)]
+        # A panic of the standard library may have no text; the function where it happens says what it is.
+        found = [f"panic in {place}" if m.startswith("This is a placeholder message") and place else m.strip('"')
+                 for m, place in re.findall(r"^Failed Checks: (.*)(?:\n File: .*, in (.*))?", part, re.M)]
         covered = re.search(r"\*\* (\d+) of (\d+) cover properties satisfied", part)
-        if re.search(r"^VERIFICATION:- SUCCESSFUL$", part, re.M) and re.search(r"^ \*\* 0 of \d+ failed", part, re.M):
+        # Harnesses with "should_panic": the function has to die for each of the inputs, shown by a cover property that cannot be met.
+        dies = re.search(r"^VERIFICATION:- SUCCESSFUL \(encountered one or more panics as expected\)$", part, re.M)
+        if dies:
+            alive = not covered or int(covered[1])
+            results[harness] = ("no result: it goes on, or that is not checked" if alive else "proved"), []
+        elif re.search(r"^VERIFICATION:- SUCCESSFUL$", part, re.M) and re.search(r"^ \*\* 0 of \d+ failed", part, re.M):
             good = not covered or covered[1] == covered[2]
             results[harness] = "proved" if good else "no result: a cover property is not satisfied", []
         elif re.search(r"^VERIFICATION:- FAILED$", part, re.M) and found:
@@ -207,7 +264,7 @@ def rounds(proofs):
             else:
                 others = []
                 result.append(others)
-            others.append((f"{ident}-control{i}", harness, uses, control))
+            others.append((f"{ident}-control{i} {harness}", harness, uses, control))
     return result
 
 
@@ -231,12 +288,12 @@ def main():
         status, found = result
         ok = status == "proved" if message is None else status == "failed" and any(re.fullmatch(message, m) for m in found)
         bad += not ok
-        print(f"{'ok ' if ok else 'BAD'} {name:14} {': '.join([status, *filter(None, ['; '.join(dict.fromkeys(found))])])}", flush=True)
+        print(f"{'ok ' if ok else 'BAD'} {name:46} {': '.join([status, *filter(None, ['; '.join(dict.fromkeys(found))])])}", flush=True)
 
     if of_kani := [p for p in proofs if p[1] == "kani"]:
         results = kani(ROOT, WORK / "verify/target", [p[2] for p in of_kani], LOGS / "kani.log", args.timeout)
         for ident, _, harness, *_ in of_kani:
-            report(ident, results[harness])
+            report(f"{ident} {harness}", results[harness])
         for i, controls in enumerate([] if args.no_controls else rounds(of_kani), 1):
             broken_copy(copy, [c[1:4] for *_, c in controls])
             log = LOGS / f"kani-controls{i}.log"

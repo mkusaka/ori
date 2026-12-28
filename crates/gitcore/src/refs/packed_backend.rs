@@ -1033,3 +1033,76 @@ fn fsck_content(o: &mut dyn FsckRefReporter, refs: Refs, buf: &[u8]) -> i32 {
     }
     ret
 }
+
+/// Harnesses for functions that are private here, see ../proofs.rs.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Short names of objects. The search only skips them.
+    const HEXSZ: usize = 2;
+
+    /// Any contents that end with a newline, as `verify_buffer_safe()` has seen to.
+    fn any_snapshot() -> Snapshot {
+        const ROOM: usize = 14;
+        let bytes: [u8; ROOM] = kani::any();
+        let len: usize = kani::any_where(|&len| len <= ROOM);
+        kani::assume(len == 0 || bytes[len - 1] == b'\n');
+        let start: usize = kani::any_where(|&start| start <= len);
+        // After the header line
+        kani::assume(start == 0 || bytes[start - 1] == b'\n');
+        Snapshot {
+            path: Vec::new(),
+            buf: Buffer::Heap(bytes[..len].to_vec()),
+            start,
+            peeled: Peeled::None,
+            hexsz: HEXSZ,
+            validity: StatValidity::default(),
+        }
+    }
+
+    crate::proofs::reporting! {
+        #[kani::unwind(16)]
+        fn e20_records_have_bounds() {
+            let snapshot = any_snapshot();
+            let (buf, end): (&[u8], usize) = (&snapshot.buf, snapshot.buf.len());
+            let p: usize = kani::any_where(|&p| snapshot.start <= p && p < end);
+            let first = find_start_of_record(buf, snapshot.start, p);
+            let last = find_end_of_record(buf, p, end);
+            assert!(snapshot.start <= first && first <= p && p < last && last <= end, "the record has the position");
+            assert!(first == snapshot.start || buf[first - 1] == b'\n' && buf[first] != b'^', "start of a record");
+            assert!(last == end || buf[last - 1] == b'\n' && buf[last] != b'^', "start of the next one");
+            kani::cover!(last < end && first > snapshot.start, "in the middle");
+        }
+
+        /// Each size of the file has a run of its own, so that the solver knows the size of the buffer.
+        #[kani::unwind(9)]
+        fn e20_search_is_total() {
+            for _ in [search::<0>(), search::<3>(), search::<5>()] {}
+            let found = search::<7>();
+            kani::cover!(found.is_ok(), "found");
+            kani::cover!(matches!(found, Err(1..=6)), "between two records");
+        }
+    }
+
+    fn search<const SIZE: usize>() -> Result<usize, usize> {
+        let bytes: [u8; SIZE] = kani::any();
+        kani::assume(SIZE == 0 || bytes[SIZE - 1] == b'\n');
+        let snapshot = Snapshot {
+            path: Vec::new(),
+            buf: Buffer::Heap(bytes.to_vec()),
+            start: 0,
+            peeled: Peeled::None,
+            hexsz: HEXSZ,
+            validity: StatValidity::default(),
+        };
+        let name: [u8; 2] = kani::any();
+        let len: usize = kani::any_where(|&len| len <= 2);
+        let found = snapshot.find_location(&name[..len], kani::any());
+        let (Ok(at) | Err(at)) = found;
+        assert!(at <= SIZE, "position in the file");
+        assert!(at == 0 || at == SIZE || bytes[at - 1] == b'\n', "start of a record");
+        assert!(found.is_err() || at < SIZE, "a record that was found is there");
+        found
+    }
+}
