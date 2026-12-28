@@ -93,7 +93,8 @@ impl Attributes {
     pub fn open(repo: &Repository) -> Result<Self> {
         let mut a = Self::new(repo.config.boolean("core.ignorecase", false)?);
         for file in [
-            std::env::var_os("GIT_ATTR_NOSYSTEM").is_none().then(|| Path::new("/etc/gitattributes").to_owned()),
+            (!crate::discover::env_bool("GIT_ATTR_NOSYSTEM", false)?)
+                .then(|| Path::new("/etc/gitattributes").to_owned()),
             rules::global(repo, "core.attributesfile", "attributes")?,
         ]
         .into_iter()
@@ -136,7 +137,13 @@ impl Attributes {
     }
     fn compile(&mut self, base: &[u8], data: &[u8]) -> Layer {
         let mut layer = Layer { base: base.into(), ..Layer::default() };
+        if data.len() >= 100 * 1024 * 1024 {
+            return layer;
+        }
         for (_, line) in rules::lines(data) {
+            if line.len() >= 2048 {
+                continue;
+            }
             let Some((pattern, rest)) = fields(line) else { continue };
             let Some(assignments) = rest
                 .split(u8::is_ascii_whitespace)

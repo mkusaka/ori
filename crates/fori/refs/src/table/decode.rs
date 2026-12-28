@@ -86,6 +86,9 @@ impl<H: HashKind> Snapshot<H> {
                 let target = match tag {
                     0 => {
                         self.refs.remove(key);
+                        if let Some(dead) = &mut self.tombstones {
+                            dead.refs.insert(key.to_vec(), (index, None));
+                        }
                         return Ok(());
                     }
                     1 => Target::Direct(data.id()?, Peel::Unknown),
@@ -107,6 +110,9 @@ impl<H: HashKind> Snapshot<H> {
                 match tag {
                     0 => {
                         entries.remove(&index);
+                        if let Some(dead) = &mut self.tombstones {
+                            dead.logs.insert((name.to_vec(), std::cmp::Reverse(index)), None);
+                        }
                     }
                     1 => {
                         entries.insert(index, log::<H>(data)?);
@@ -182,6 +188,7 @@ impl<H: HashKind> Snapshot<H> {
         if max < min {
             return Err(bad());
         }
+        self.min.get_or_insert(min);
         self.max = max;
         let header: usize = match version {
             1 if H::LEN == 20 => 24,
@@ -209,6 +216,10 @@ impl<H: HashKind> Snapshot<H> {
             let base = skip.checked_add(4).ok_or_else(bad)?;
             let n = len.checked_sub(base).ok_or_else(bad)?;
             if kind == b'g' {
+                // DEFLATE can produce at most 258 bytes from a two-bit match.
+                if n > blocks.0.len().saturating_mul(1032) {
+                    return Err(bad());
+                }
                 let mut z = Inflate::new(true, 15);
                 let mut out = vec![0; n.checked_add(1).ok_or_else(bad)?];
                 let status = z.decompress(blocks.0, &mut out, InflateFlush::Finish).map_err(|_| bad())?;

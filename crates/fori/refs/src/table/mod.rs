@@ -1,5 +1,8 @@
+mod compact;
 mod decode;
 mod encode;
+#[cfg(test)]
+mod mutations;
 mod write;
 use crate::{RefName, RefStore, References, Reflog, Target};
 use fori_core::{Error, HashKind, Result};
@@ -14,7 +17,9 @@ pub use write::TablePrepared;
 #[derive(Default)]
 struct Snapshot<H: HashKind> {
     list: Vec<u8>,
+    min: Option<u64>,
     max: u64,
+    tombstones: Option<encode::Delta<H>>,
     refs: BTreeMap<Vec<u8>, (u64, Target<H>)>,
     logs: BTreeMap<Vec<u8>, BTreeMap<u64, Vec<u8>>>,
 }

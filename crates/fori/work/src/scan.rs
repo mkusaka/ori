@@ -46,6 +46,50 @@ fn read_ignore(fd: &OwnedFd) -> Result<Option<Vec<u8>>> {
     }
     Ok(Some(data))
 }
+fn marker(fd: &OwnedFd, name: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+    let s = match fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(s) => s,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(Error::io("stat", name, e.into())),
+    };
+    if FileType::from_raw_mode(s.st_mode) != FileType::RegularFile {
+        return Ok(None);
+    }
+    let file = fs::openat(fd, name, flags() | OFlags::NONBLOCK, Mode::empty())
+        .map_err(|e| Error::io("open", name, e.into()))?;
+    let mut bytes = Vec::new();
+    File::from(file).take(limit).read_to_end(&mut bytes).map_err(|e| Error::io("read", name, e))?;
+    while matches!(bytes.last(), Some(b'\r' | b'\n')) {
+        bytes.pop();
+    }
+    Ok(Some(bytes))
+}
+fn nested_repo(fd: &OwnedFd) -> Result<bool> {
+    let git = if let Some(git) = child(fd, b".git")? {
+        git
+    } else {
+        let Some(data) = marker(fd, ".git", (1 << 20) + 1)? else { return Ok(false) };
+        let Some(target) = data.strip_prefix(b"gitdir: ").filter(|_| data.len() <= 1 << 20) else { return Ok(false) };
+        let Some(git) = child(fd, target)? else { return Ok(false) };
+        git
+    };
+    let valid = if let Some(head) = marker(&git, "HEAD", 255)? {
+        head.strip_prefix(b"ref:").is_some_and(|r| r.trim_ascii_start().starts_with(b"refs/"))
+            || matches!(head.len(), 40 | 64) && head.iter().all(u8::is_ascii_hexdigit)
+    } else {
+        fs::readlinkat(&git, "HEAD", Vec::new()).is_ok_and(|p| p.as_bytes().starts_with(b"refs/"))
+    };
+    if !valid {
+        return Ok(false);
+    }
+    let common = if let Some(name) = marker(&git, "commondir", 4096)? {
+        let Some(common) = child(&git, &name)? else { return Ok(false) };
+        common
+    } else {
+        git
+    };
+    Ok(child(&common, b"objects")?.is_some() && child(&common, b"refs")?.is_some())
+}
 struct Walk {
     output: Scan,
     ignore: Ignore,
@@ -131,8 +175,7 @@ impl Walk {
         Ok(())
     }
     fn untracked_dir(&mut self, fd: OwnedFd, depth: usize) -> Result<()> {
-        let nested = fs::statat(&fd, ".git", AtFlags::SYMLINK_NOFOLLOW)
-            .is_ok_and(|s| matches!(FileType::from_raw_mode(s.st_mode), FileType::Directory | FileType::RegularFile));
+        let nested = nested_repo(&fd)?;
         let before = self.output.untracked.len();
         if !nested {
             self.visit(fd, &mut Directory::default(), true, depth)?

@@ -1,2 +1,89 @@
 //! One module for each command; each owns the order of its effects.
 #![forbid(unsafe_code)]
+
+mod cat_file;
+mod diff;
+mod hooks;
+mod index_pack;
+mod options;
+mod rev_parse;
+mod revision;
+mod stage;
+mod status;
+mod working;
+
+use fori_core::{Error, HashKind, Reason, Result};
+use fori_odb::{ObjectStore, StoreOptions};
+use fori_repo::Repository;
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ExitStatus {
+    Success = 0,
+    Failure = 1,
+    Fatal = 128,
+    Usage = 129,
+}
+
+pub(crate) struct Context<'a> {
+    pub repo: Repository,
+    pub out: &'a mut dyn Write,
+    pub cwd: PathBuf,
+    pub optional_locks: bool,
+    pub overrides: Vec<OsString>,
+    pub git_dir: Option<OsString>,
+}
+
+impl Context<'_> {
+    fn objects<H: HashKind>(&self) -> Result<ObjectStore<H>> {
+        let layout = &self.repo.layout;
+        ObjectStore::open(
+            &layout.objects_dir,
+            &StoreOptions { alternates: layout.alternates.clone(), ..Default::default() },
+        )
+    }
+
+    fn line(&mut self, bytes: &[u8]) -> Result<()> {
+        self.out.write_all(bytes).and_then(|()| self.out.write_all(b"\n")).map_err(output_error)
+    }
+}
+
+fn output_error(e: io::Error) -> Error {
+    Error::io("write", "stdout", e)
+}
+
+type Driver = fn(&mut Context<'_>, &[OsString]) -> Result<ExitStatus>;
+
+const COMMANDS: &[(&[u8], Driver)] = &[
+    (b"rev-parse", rev_parse::run),
+    (b"status", status::run),
+    (b"add", pending),
+    (b"diff", diff::run),
+    (b"commit", pending),
+    (b"cat-file", cat_file::run),
+    (b"index-pack", index_pack::run),
+];
+
+fn pending(_: &mut Context<'_>, _: &[OsString]) -> Result<ExitStatus> {
+    Err(Error::unsupported("command"))
+}
+
+pub fn run(args: &[OsString]) -> ExitStatus {
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let result = options::dispatch(args, &mut out);
+    let flushed = out.flush().map_err(output_error);
+    match flushed.and(result) {
+        Ok(status) => status,
+        Err(e) => {
+            if matches!(e.reason(),Reason::Io{source,..} if source.kind()==io::ErrorKind::BrokenPipe) {
+                fori_core::broken_pipe()
+            }
+            let _ = writeln!(io::stderr().lock(), "fatal: {e}");
+            ExitStatus::Fatal
+        }
+    }
+}

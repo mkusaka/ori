@@ -4,6 +4,6 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    eprintln!("fori: no command is implemented yet");
-    ExitCode::from(129)
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    ExitCode::from(fori_commands::run(&args) as u8)
 }

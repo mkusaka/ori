@@ -44,7 +44,7 @@ pub fn parse_loose<H: HashKind>(data: &[u8]) -> Result<Target<H>> {
     Ok(Target::Direct(Id::from_hex(digits).ok_or_else(broken)?, Peel::Unknown))
 }
 
-fn loose<H: HashKind>(path: &Path) -> Result<Option<Target<H>>> {
+pub(crate) fn loose<H: HashKind>(path: &Path) -> Result<Option<Target<H>>> {
     let err = |e| Error::io("read loose reference", path, e);
     for _ in 0..3 {
         let meta = match fs::symlink_metadata(path) {
@@ -112,7 +112,7 @@ impl<H: HashKind> Files<H> {
         }
     }
 
-    fn overlay(
+    pub(crate) fn overlay(
         &self,
         prefix: &[u8],
         current: bool,

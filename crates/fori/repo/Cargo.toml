@@ -12,5 +12,6 @@ workspace = true
 
 [dependencies]
 fori-core.workspace = true
+fori-refs.workspace = true
 memchr.workspace = true
 rustix.workspace = true

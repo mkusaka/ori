@@ -14,18 +14,25 @@ use std::{
 
 #[must_use]
 pub struct TablePrepared<'a> {
-    publication: Option<Publication>,
+    publication: Option<Pending>,
+    auto_compact: fn(&Path) -> Result<()>,
     hook: Option<&'a mut dyn TransactionHook>,
     lines: Vec<u8>,
 }
-struct Publication {
+enum Pending {
+    Verify(Lock),
+    Write(Publication),
+}
+pub(super) struct Publication {
     table: TempFile,
     path: PathBuf,
-    list: Lock,
+    pub(super) list: Lock,
 }
 impl Publication {
-    fn publish(self) -> Result<()> {
+    pub(super) fn publish(self) -> Result<()> {
+        self.table.file().sync_all().map_err(|e| Error::io("sync reftable", &self.path, e))?;
         self.table.persist_new(&self.path)?;
+        self.list.file().sync_all().map_err(|e| Error::io("sync tables.list", self.list.path(), e))?;
         self.list.commit()
     }
 }
@@ -41,15 +48,24 @@ impl TablePrepared<'_> {
     }
     pub fn commit(mut self) -> Result<()> {
         let mut hook = self.hook.take();
-        if let Some(publication) = self.publication.take() {
-            publication.publish()?;
+        match self.publication.take() {
+            Some(Pending::Verify(lock)) => drop(lock),
+            Some(Pending::Write(publication)) => {
+                let dir = publication.path.parent().map(Path::to_owned);
+                publication.publish()?;
+                // Maintenance is best-effort once the new stack is visible.
+                if let Some(dir) = dir {
+                    let _ = (self.auto_compact)(&dir);
+                }
+            }
+            None => return Err(Error::invalid("missing reftable transaction")),
         }
         let _ = notify(&mut hook, Phase::Committed, &self.lines);
         Ok(())
     }
 }
 
-fn stage(dir: &Path, mut list: Lock, prefix: &[u8], min: u64, max: u64, data: &[u8]) -> Result<Publication> {
+pub(super) fn stage(dir: &Path, mut list: Lock, prefix: &[u8], min: u64, max: u64, data: &[u8]) -> Result<Publication> {
     let mut table = TempFile::new(dir, FileMode::Normal)?;
     let salt = crc32fast::hash(table.path().as_os_str().as_encoded_bytes());
     let name = format!("0x{min:012x}-0x{max:012x}-{salt:08x}.ref");
@@ -180,11 +196,11 @@ impl<H: HashKind> Reftable<H> {
         let index = snapshot.max.checked_add(1).ok_or_else(|| Error::corrupt("update index overflow"))?;
         let (delta, lines) = snapshot.plan(&tx, index)?;
         let publication = if delta.refs.is_empty() && delta.logs.is_empty() {
-            None
+            Some(Pending::Verify(list))
         } else {
-            Some(stage(&self.dir, list, &snapshot.list, index, index, &delta.encode(index, index)?)?)
+            Some(Pending::Write(stage(&self.dir, list, &snapshot.list, index, index, &delta.encode(index, index)?)?))
         };
-        let mut prepared = TablePrepared { publication, hook: tx.hook, lines };
+        let mut prepared = TablePrepared { publication, auto_compact: super::compact::auto::<H>, hook: tx.hook, lines };
         notify(&mut prepared.hook, Phase::Prepared, &prepared.lines)?;
         Ok(prepared)
     }

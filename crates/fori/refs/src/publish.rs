@@ -74,7 +74,7 @@ fn unlink(path: &Path) -> Result<()> {
         Err(e) => Err(Error::io("delete reference", path, e)),
     }
 }
-fn prune(path: &Path) {
+pub(crate) fn prune(path: &Path) {
     for dir in path.ancestors().skip(1) {
         if dir.file_name().is_none_or(|s| s == "refs" || s == "logs") || fs::remove_dir(dir).is_err() {
             break;

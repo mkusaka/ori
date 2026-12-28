@@ -2,9 +2,10 @@ use crate::{
     FileStat,
     scan::{child, flags, path},
 };
+use fori_core::Id;
 use fori_core::{Error, HashKind, RepoPath, Result};
 use fori_index::{Cursor, Index};
-use fori_repo::{Attribute, Attributes, Repository};
+use fori_repo::{Attributes, Repository};
 use rustix::{
     fd::OwnedFd,
     fs::{self, AtFlags, Mode, OFlags},
@@ -16,7 +17,10 @@ pub struct Cleaned {
     pub filter_ran: bool,
     pub stat: FileStat,
 }
-pub struct Cleaner<'a, H: HashKind> {
+type Reader<H> = fn(&Id<H>, &mut Vec<u8>) -> Result<()>;
+pub struct Cleaner<'a, H: HashKind, F = Reader<H>> {
+    blobs: F,
+    scratch: Vec<u8>,
     repo: &'a Repository,
     index: Cursor<'a, H>,
     attrs: Attributes,
@@ -25,11 +29,23 @@ pub struct Cleaner<'a, H: HashKind> {
 }
 impl<'a, H: HashKind> Cleaner<'a, H> {
     pub fn new(repo: &'a Repository, index: &'a Index<H>) -> Result<Self> {
+        Self::with_blobs(repo, index, |_, _| Err(Error::unsupported("index blob reader required")))
+    }
+}
+impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, H, F> {
+    pub fn with_blobs(repo: &'a Repository, index: &'a Index<H>, blobs: F) -> Result<Self> {
         let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
         let fd = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())
             .map_err(|e| Error::io("open worktree", root, e.into()))?;
-        let mut this =
-            Self { repo, index: index.cursor(), attrs: Attributes::open(repo)?, dirs: Vec::new(), base: Vec::new() };
+        let mut this = Self {
+            blobs,
+            scratch: Vec::new(),
+            repo,
+            index: index.cursor(),
+            attrs: Attributes::open(repo)?,
+            dirs: Vec::new(),
+            base: Vec::new(),
+        };
         this.enter(fd, b"")?;
         Ok(this)
     }
@@ -37,18 +53,16 @@ impl<'a, H: HashKind> Cleaner<'a, H> {
         let mut data = Vec::new();
         match fs::openat(&fd, ".gitattributes", flags() | OFlags::NONBLOCK, Mode::empty()) {
             Ok(file) => {
-                File::from(file)
-                    .take(100 * 1024 * 1024 + 1)
-                    .read_to_end(&mut data)
-                    .map_err(|e| Error::io("read", ".gitattributes", e))?;
-                if data.len() > 100 * 1024 * 1024 {
-                    return Err(Error::unsupported("oversized attributes"));
+                const LIMIT: u64 = 100 * 1024 * 1024;
+                let file = File::from(file);
+                if file.metadata().map_err(|e| Error::io("stat", ".gitattributes", e))?.len() < LIMIT {
+                    file.take(LIMIT).read_to_end(&mut data).map_err(|e| Error::io("read", ".gitattributes", e))?;
                 }
             }
             Err(Errno::NOENT | Errno::LOOP) => {
                 let file = path(base).join(".gitattributes");
-                if self.index.get(file.as_os_str().as_encoded_bytes(), 0)?.is_some() {
-                    return Err(Error::unsupported("attributes require index blob reader"));
+                if let Some(entry) = self.index.get(file.as_os_str().as_encoded_bytes(), 0)? {
+                    (self.blobs)(&entry.id, &mut data)?;
                 }
             }
             Err(e) => return Err(Error::io("open", ".gitattributes", e.into())),
@@ -82,6 +96,7 @@ impl<'a, H: HashKind> Cleaner<'a, H> {
         let leaf = self.parent(name)?;
         let fd = self.fd()?;
         out.clear();
+        let mut filter_ran = false;
         let kind = expected.mode & 0o170000;
         match kind {
             0o120000 => {
@@ -100,18 +115,18 @@ impl<'a, H: HashKind> Cleaner<'a, H> {
                 file.read_to_end(out).map_err(|e| Error::io("read", path(name), e))?;
                 verify(fs::fstat(&file), expected, name)?;
                 let attrs = self.attrs.query(name, false);
-                for attr in [b"working-tree-encoding".as_slice(), b"filter", b"text", b"crlf", b"eol", b"ident"] {
-                    if !matches!(attrs.get(attr), Attribute::Unset | Attribute::Unspecified) {
-                        return Err(Error::unsupported("worktree conversion"));
-                    }
-                }
-                if self.repo.config.boolean("core.autocrlf", false)? {
-                    return Err(Error::unsupported("core.autocrlf"));
-                }
+                filter_ran = crate::filter::clean(self.repo, attrs.get(b"filter"), name, out)?;
+                crate::filter::encode(attrs.get(b"working-tree-encoding"), out)?;
+                crate::convert::normalize(&self.repo.config, &attrs, out, || {
+                    let Some(entry) = self.index.get(name, 0)? else { return Ok(false) };
+                    self.scratch.clear();
+                    (self.blobs)(&entry.id, &mut self.scratch)?;
+                    Ok(crate::convert::contains_crlf(&self.scratch))
+                })?;
             }
             _ => return Err(Error::unsupported("non-blob worktree path")),
         }
-        Ok(Cleaned { filter_ran: false, stat: *expected })
+        Ok(Cleaned { filter_ran, stat: *expected })
     }
 }
 fn changed() -> Error {

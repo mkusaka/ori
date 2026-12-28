@@ -4,6 +4,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
+    io::Read,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
@@ -48,6 +49,27 @@ fn optional(p: &Path) -> Result<Option<Vec<u8>>> {
 fn setting(cwd: &Path, name: &str) -> Option<PathBuf> {
     env::var_os(name).map(|p| cwd.join(p))
 }
+pub(crate) fn env_bool(key: &str, default: bool) -> Result<bool> {
+    env::var_os(key).map_or(Ok(default), |v| crate::config::boolean(Some(v.as_bytes())))
+}
+fn bounded(file: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    fs::File::open(file).and_then(|f| f.take(limit).read_to_end(&mut data)).map_err(|e| Error::io("read", file, e))?;
+    Ok(data)
+}
+pub(crate) fn head_bytes(head: &Path) -> Result<Vec<u8>> {
+    if head.is_symlink() {
+        let target = fs::read_link(head).map_err(|e| Error::io("readlink", head, e))?;
+        let raw = target.as_os_str().as_bytes();
+        if raw.starts_with(b"refs/") {
+            return Ok([b"ref: ".as_slice(), raw].concat());
+        }
+    }
+    if !head.is_file() {
+        return Ok(Vec::new());
+    }
+    bounded(head, 255)
+}
 fn line(mut b: &[u8]) -> &[u8] {
     while let Some((b'\n' | b'\r', r)) = b.split_last() {
         b = r
@@ -63,7 +85,10 @@ struct Found {
 }
 fn probe(cwd: &Path, dir: &Path, root: Option<&Path>) -> Result<Option<Found>> {
     let (git, link) = if dir.is_file() {
-        let bytes = optional(dir)?.ok_or_else(|| Error::invalid("missing gitfile"))?;
+        let bytes = bounded(dir, (1 << 20) + 1)?;
+        if bytes.len() > 1 << 20 {
+            return Err(Error::invalid("oversized gitfile"));
+        }
         let dest = line(&bytes)
             .strip_prefix(b"gitdir: ")
             .filter(|v| !v.is_empty())
@@ -75,10 +100,7 @@ fn probe(cwd: &Path, dir: &Path, root: Option<&Path>) -> Result<Option<Found>> {
         return Ok(None);
     };
     let head = git.join("HEAD");
-    if !head.is_file() {
-        return Ok(None);
-    }
-    let data = optional(&head)?.unwrap_or_default();
+    let data = head_bytes(&head)?;
     let h = line(&data);
     if !h.strip_prefix(b"ref:").is_some_and(|v| v.trim_ascii_start().starts_with(b"refs/"))
         && !(matches!(h.len(), 40 | 64) && h.iter().all(u8::is_ascii_hexdigit))
@@ -189,7 +211,7 @@ impl Repository {
         let cwd = real(cwd)?;
         let (f, explicit) = find(&cwd, options.git_dir)?;
         let mut c = Config::default();
-        if env::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
+        if !env_bool("GIT_CONFIG_NOSYSTEM", false)? {
             load(
                 &mut c,
                 Scope::System,
@@ -270,7 +292,7 @@ impl Repository {
         } else if let Some(v) = c.get("core.worktree") {
             Some(real(&f.git.join(path(v)))?)
         } else if explicit {
-            Some(cwd.clone())
+            env_bool("GIT_IMPLICIT_WORK_TREE", true)?.then(|| cwd.clone())
         } else {
             f.root
         };

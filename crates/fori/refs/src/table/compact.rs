@@ -1,0 +1,105 @@
+use super::{Reftable, Snapshot, encode::Delta, write::stage};
+use fori_core::{Error, FileMode, HashKind, Lock, Result};
+use std::{cmp::Reverse, fs, io::Write, ops::Range, path::Path};
+
+// Git reftable/stack.c:suggest_compaction_segment, default factor two.
+fn segment(sizes: &[u64]) -> Option<Range<usize>> {
+    let last = sizes.windows(2).rposition(|pair| matches!(pair,[a,b] if *a < b.saturating_mul(2)))?.checked_add(1)?;
+    let mut sum = *sizes.get(last)?;
+    let mut start = last;
+    for (i, size) in sizes.get(..last)?.iter().enumerate().rev() {
+        if *size < sum.saturating_mul(2) {
+            start = i;
+        }
+        sum = sum.saturating_add(*size);
+    }
+    Some(start..last.checked_add(1)?)
+}
+
+impl<H: HashKind> Reftable<H> {
+    /// Merge all tables, discarding tombstones no longer hiding an older entry.
+    pub fn pack_refs(&self) -> Result<()> {
+        compact::<H>(&self.dir, false)
+    }
+}
+
+pub(super) fn auto<H: HashKind>(dir: &Path) -> Result<()> {
+    compact::<H>(dir, true)
+}
+
+fn compact<H: HashKind>(dir: &Path, geometric: bool) -> Result<()> {
+    let path = dir.join("tables.list");
+    let lock = Lock::take(&path, FileMode::Normal)?;
+    let list = fs::read_to_string(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
+    let invalid = || Error::corrupt("invalid reftable stack");
+    let names: Vec<_> = list.lines().collect();
+    if names.len() < 2 {
+        return Ok(());
+    }
+    let mut sizes = Vec::new();
+    for name in &names {
+        if !name.ends_with(".ref") || name.contains(['/', '\\', ':', '\0']) {
+            return Err(invalid());
+        }
+        let file = dir.join(name);
+        let meta = file.symlink_metadata().map_err(|e| Error::io("inspect reftable", &file, e))?;
+        if !meta.is_file() {
+            return Err(invalid());
+        }
+        sizes.push(meta.len().saturating_sub(if H::LEN == 20 { 23 } else { 27 }));
+    }
+    let range = if geometric {
+        let Some(range) = segment(&sizes) else {
+            return Ok(());
+        };
+        range
+    } else {
+        0..names.len()
+    };
+    let selected = names.get(range.clone()).ok_or_else(invalid)?;
+    let mut held = Vec::new();
+    let mut snapshot = Snapshot::<H>::default();
+    if range.start != 0 {
+        snapshot.tombstones = Some(Delta::default());
+    }
+    for name in selected {
+        let file = dir.join(name);
+        held.push(Lock::take(&file, FileMode::Normal)?);
+        let bytes = fs::read(&file).map_err(|e| Error::io("read reftable", &file, e))?;
+        snapshot.apply(&bytes)?;
+    }
+    let min = snapshot.min.ok_or_else(invalid)?;
+    let mut delta = snapshot.tombstones.unwrap_or_default();
+    for (key, (index, target)) in snapshot.refs {
+        delta.refs.insert(key, (index, Some(target)));
+    }
+    for (name, entries) in snapshot.logs {
+        for (index, line) in entries {
+            delta.logs.insert((name.clone(), Reverse(index)), Some(line));
+        }
+    }
+    let mut prefix = Vec::new();
+    for name in names.get(..range.start).ok_or_else(invalid)? {
+        writeln!(&mut prefix, "{name}").map_err(|_| invalid())?;
+    }
+    let mut publication = stage(dir, lock, &prefix, min, snapshot.max, &delta.encode(min, snapshot.max)?)?;
+    for name in names.get(range.end..).ok_or_else(invalid)? {
+        writeln!(publication.list, "{name}").map_err(|e| Error::io("write tables.list", &path, e))?;
+    }
+    publication.publish()?;
+    for name in selected {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::segment;
+    #[test]
+    fn geometric_segments() {
+        assert_eq!(segment(&[64, 32, 16, 8, 4, 2, 1]), None);
+        assert_eq!(segment(&[128, 32, 16, 8, 4, 3, 1]), Some(1..6));
+        assert_eq!(segment(&[64, 32, 16, 8, 4, 3, 1]), Some(0..6));
+    }
+}

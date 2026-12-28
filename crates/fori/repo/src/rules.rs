@@ -55,7 +55,7 @@ pub(crate) fn read(path: &Path, nofollow: bool) -> Result<Option<Vec<u8>>> {
     if nofollow {
         options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
-    let mut file = match options.open(path) {
+    let file = match options.open(path) {
         Ok(f) => f,
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
@@ -66,7 +66,14 @@ pub(crate) fn read(path: &Path, nofollow: bool) -> Result<Option<Vec<u8>>> {
         Err(e) => return Err(Error::io("open", path, e)),
     };
     let mut data = Vec::new();
-    file.read_to_end(&mut data).map_err(|e| Error::io("read", path, e))?;
+    const LIMIT: u64 = 100 * 1024 * 1024;
+    if file.metadata().map_err(|e| Error::io("stat", path, e))?.len() >= LIMIT {
+        return Ok(None);
+    }
+    file.take(LIMIT).read_to_end(&mut data).map_err(|e| Error::io("read", path, e))?;
+    if data.len() as u64 >= LIMIT {
+        return Ok(None);
+    }
     Ok(Some(data))
 }
 fn trim(mut line: &[u8]) -> &[u8] {

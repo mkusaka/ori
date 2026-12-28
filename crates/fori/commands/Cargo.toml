@@ -18,3 +18,7 @@ fori-odb.workspace = true
 fori-refs.workspace = true
 fori-repo.workspace = true
 fori-work.workspace = true
+
+[[test]]
+name = "line"
+harness = false

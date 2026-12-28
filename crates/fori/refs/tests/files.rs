@@ -77,6 +77,29 @@ fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
     let dir = ours.0.join(".git");
     let store = Files::<H>::new(&dir, &dir);
     let stack = fori_refs::Reftable::<H>::new(&dir);
+    if tables {
+        let edits = [Edit {
+            name: RefName::new(b"refs/heads/notyet")?,
+            change: Change::Verify,
+            expected: Expected::Missing,
+            follow: Follow::Dereference,
+            message: b"",
+        }];
+        let verify = || Transaction {
+            edits: &edits,
+            committer: b"Test <test@example.org> 1700000000 +0000",
+            logs: LogPolicy::Normal,
+            hook: None,
+        };
+        let lock = dir.join("reftable/tables.list.lock");
+        let held = stack.prepare(verify())?;
+        assert!(lock.is_file());
+        assert!(stack.prepare(verify()).is_err());
+        drop(held);
+        assert!(!lock.exists());
+        stack.prepare(verify())?.commit()?;
+        assert!(!lock.exists());
+    }
     if !tables {
         fs::create_dir_all(dir.join("refs/heads/topic/a/old"))?;
     }
@@ -139,8 +162,18 @@ fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
             assert_eq!(fs::read(dir.join(log))?, fs::read(git.0.join(".git").join(log))?);
         }
     }
-    ours.git(&["refs", "verify"]);
-    ours.git(&["fsck"]);
+    if tables {
+        stack.pack_refs()?;
+        assert_eq!(fs::read_to_string(dir.join("reftable/tables.list"))?.lines().count(), 1);
+    } else {
+        store.pack_refs(|_| Ok(None))?;
+        assert!(!dir.join("refs/heads/main").exists());
+    }
+    git.git(&["pack-refs", "--all"]);
+    for args in [&["for-each-ref"][..], &["reflog", "show", "--all", "--format=%H %gs"], &["refs", "verify"], &["fsck"]]
+    {
+        assert_eq!(ours.git(args), git.git(args));
+    }
     Ok(())
 }
 #[cfg(unix)]

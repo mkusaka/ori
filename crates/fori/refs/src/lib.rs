@@ -14,6 +14,7 @@ mod store;
 pub use files::{Files, parse_loose};
 pub use store::{PreparedUpdate, RefStore, References, Resolved, Target};
 mod name;
+mod pack;
 mod packed;
 pub use name::{RefName, Scope};
 pub use packed::{PackedRef, PackedRefs, Peel};

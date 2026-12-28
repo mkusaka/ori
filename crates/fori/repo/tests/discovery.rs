@@ -49,7 +49,10 @@ fn layouts() {
                 expected
             );
         }
-        for name in ["normal/sub", "bare", "linked", "separate/sub"] {
+        let bare = root.join("bare");
+        let repo = Repository::discover(&bare, &[]).unwrap();
+        assert_eq!(repo.config.get("probe.value"), Some(git(&bare, &["config", "probe.value"]).trim_ascii_end()));
+        for name in ["normal/sub", "bare", "linked", "separate/sub", "sym"] {
             let cwd = root.join(name);
             let l = Repository::discover(&cwd, &[]).unwrap().layout;
             for (flag, p) in [("--git-dir", &l.git_dir), ("--git-common-dir", &l.common_dir)] {
@@ -75,7 +78,12 @@ fn layouts() {
     let root = env::temp_dir().join(format!("fori-layout-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     git(&root, &["init", "normal"]);
-    git(&root, &["init", "--bare", "--object-format=sha256", "--ref-format=reftable", "bare"]);
+    git(&root, &["init", "-b", "main", "--bare", "--object-format=sha256", "--ref-format=reftable", "bare"]);
+    git(&root, &["-C", "bare", "config", "includeIf.onbranch:main.path", "branch.conf"]);
+    fs::write(root.join("bare/branch.conf"), b"[probe]\nvalue=branch\n").unwrap();
+    git(&root, &["init", "sym"]);
+    fs::remove_file(root.join("sym/.git/HEAD")).unwrap();
+    std::os::unix::fs::symlink("refs/heads/main", root.join("sym/.git/HEAD")).unwrap();
     git(&root, &["init", "--separate-git-dir=meta", "separate"]);
     git(&root, &["-C", "normal", "worktree", "add", "--orphan", "-b", "other", "../linked"]);
     for p in ["normal/sub", "separate/sub"] {

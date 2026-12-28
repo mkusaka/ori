@@ -1,0 +1,159 @@
+use crate::Context;
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_diff::TreeIter;
+use fori_odb::{ObjectStore, Prefix};
+use fori_refs::{Files, RefName, RefStore, Resolved};
+use fori_repo::{Layout, RefStorage};
+
+pub(super) fn refs<H: HashKind>(layout: &Layout) -> Result<Box<dyn RefStore<H>>> {
+    match layout.ref_storage {
+        RefStorage::Files => Ok(Box::new(Files::new(&layout.git_dir, &layout.common_dir))),
+        RefStorage::Reftable if layout.git_dir == layout.common_dir => {
+            Ok(Box::new(fori_refs::Reftable::new(&layout.git_dir)))
+        }
+        RefStorage::Reftable => Err(Error::unsupported("linked reftable worktree")),
+    }
+}
+
+pub(super) fn head<H: HashKind>(layout: &Layout) -> Result<Resolved<H>> {
+    refs(layout)?.resolve(RefName::new(b"HEAD")?)
+}
+
+pub(super) struct Revision<H: HashKind> {
+    pub id: Id<H>,
+    pub name: Option<Vec<u8>>,
+}
+
+fn missing() -> Error {
+    Error::invalid("Needed a single revision")
+}
+
+pub(super) fn number(digits: &[u8]) -> Result<usize> {
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return Err(missing());
+    }
+    std::str::from_utf8(digits).ok().and_then(|s| s.parse().ok()).ok_or_else(missing)
+}
+
+fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
+    if let Some(id) = Id::from_hex(name) {
+        return Ok(Revision { id, name: None });
+    }
+    let store = refs::<H>(&ctx.repo.layout)?;
+    let (name, log) = if let Some((branch, suffix)) = name.strip_suffix(b"}").and_then(|s| {
+        let mut parts = s.splitn(2, |c| *c == b'{');
+        Some((parts.next()?, parts.next()?))
+    }) {
+        let branch = branch.strip_suffix(b"@").ok_or_else(missing)?;
+        (branch, Some(number(suffix)?))
+    } else {
+        (name, None)
+    };
+    let key = match name {
+        b"" | b"@" => b"HEAD".as_slice(),
+        other => other,
+    };
+    for prefix in [b"".as_slice(), b"refs/", b"refs/tags/", b"refs/heads/", b"refs/remotes/"] {
+        let candidate = [prefix, key].concat();
+        let Ok(reference) = RefName::new(&candidate) else { continue };
+        let resolved = store.resolve(reference)?;
+        let Some(mut id) = resolved.id else { continue };
+        if let Some(n) = log {
+            let log_ref = if name.is_empty() { RefName::new(&resolved.name)? } else { reference };
+            id = store.reflog(log_ref)?.at_index(n).ok_or_else(missing)?;
+        }
+        return Ok(Revision { id, name: log.is_none().then_some(resolved.name) });
+    }
+    if log.is_none()
+        && key.iter().all(u8::is_ascii_hexdigit)
+        && let Prefix::One(id) = ctx.objects()?.find_prefix(key)?
+    {
+        return Ok(Revision { id, name: None });
+    }
+    Err(missing())
+}
+
+pub(super) fn tree<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<Id<H>> {
+    match objects.read(&id, buf)? {
+        ObjectKind::Tree => Ok(id),
+        ObjectKind::Commit => Id::parse(
+            buf.split(|b| *b == b'\n')
+                .next()
+                .and_then(|s| s.strip_prefix(b"tree "))
+                .ok_or_else(|| Error::corrupt("commit without tree"))?,
+        ),
+        _ => Err(Error::invalid("expected a tree or commit")),
+    }
+}
+
+fn parent<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, n: usize, buf: &mut Vec<u8>) -> Result<Id<H>> {
+    if objects.read(&id, buf)? != ObjectKind::Commit {
+        return Err(missing());
+    }
+    let Some(index) = n.checked_sub(1) else { return Ok(id) };
+    let mut lines = buf.split(|c| *c == b'\n');
+    lines.next();
+    let parent = lines.map_while(|l| l.strip_prefix(b"parent ")).nth(index).ok_or_else(missing)?;
+    Id::parse(parent)
+}
+
+pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revision<H>> {
+    let mut parts = arg.splitn(2, |b| *b == b':');
+    let spec = parts.next().ok_or_else(missing)?;
+    let path = parts.next();
+    if spec.is_empty() {
+        return Err(Error::unsupported("empty revision or index path"));
+    }
+    let boundary = spec.iter().position(|b| matches!(b, b'^' | b'~')).unwrap_or(spec.len());
+    let (name, mut suffix) = spec.split_at(boundary);
+    let mut rev = base(ctx, name)?;
+    if suffix.is_empty() && path.is_none() {
+        return Ok(rev);
+    }
+    rev.name = None;
+    let objects = ctx.objects()?;
+    let mut buf = Vec::new();
+    while let Some((&op, tail)) = suffix.split_first() {
+        let digits = tail.iter().take_while(|b| b.is_ascii_digit()).count();
+        let (count, rest) = tail.split_at(digits);
+        let n = if count.is_empty() { 1 } else { number(count)? };
+        match op {
+            b'^' => rev.id = parent(&objects, rev.id, n, &mut buf)?,
+            b'~' => {
+                for _ in 0..n {
+                    rev.id = parent(&objects, rev.id, 1, &mut buf)?;
+                }
+            }
+            _ => return Err(Error::unsupported("revision suffix")),
+        }
+        suffix = rest;
+    }
+    if let Some(path) = path {
+        rev.id = tree(&objects, rev.id, &mut buf)?;
+        let mut parts = path.split(|b| *b == b'/').peekable();
+        while let Some(part) = parts.next() {
+            if part.is_empty() {
+                if parts.peek().is_none() {
+                    break;
+                }
+                return Err(missing());
+            }
+            if objects.read(&rev.id, &mut buf)? != ObjectKind::Tree {
+                return Err(missing());
+            }
+            let mut found = None;
+            for entry in TreeIter::<H>::new(&buf) {
+                let entry = entry?;
+                if entry.name == part {
+                    if parts.peek().is_some() && entry.item.mode != fori_diff::DIRECTORY {
+                        return Err(missing());
+                    }
+                    found = Some(entry.item.id);
+                    break;
+                }
+            }
+            rev.id = found.ok_or_else(missing)?;
+        }
+    }
+    Ok(rev)
+}

@@ -1,0 +1,118 @@
+#![forbid(unsafe_code)]
+//! Re-exec this test binary as the driver so environment and signals stay local to each command.
+use std::{
+    env, fs,
+    path::PathBuf,
+    process::{Command, Output},
+};
+
+type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn main() -> Test {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--driver")) {
+        let args = env::args_os().skip(2).collect::<Vec<_>>();
+        std::process::exit(fori_commands::run(&args) as i32);
+    }
+    for hash in ["sha1", "sha256"] {
+        let repo = Fixture::new(hash)?;
+        repo.read_commands()?;
+        println!("{hash}: rev-parse, status, cached diff match upstream");
+    }
+    Ok(())
+}
+
+struct Fixture {
+    dir: PathBuf,
+    git: PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Fixture {
+    fn new(hash: &str) -> Test<Self> {
+        let git = env::var_os("FORI_GIT").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git")
+        });
+        let git = git.canonicalize().map_err(|_| "set FORI_GIT to a built upstream git")?;
+        let dir = env::temp_dir().join(format!("fori-line-{hash}-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let repo = Self { dir, git };
+        repo.setup(&["init", "-q", "-b", "main", &format!("--object-format={hash}"), "--ref-format=files"])?;
+        repo.write("a", b"one\n")?;
+        repo.setup(&["add", "a"])?;
+        repo.setup(&["commit", "-qm", "first"])?;
+        Ok(repo)
+    }
+
+    fn command(&self, driver: bool) -> Test<Command> {
+        let mut cmd = if driver {
+            let mut cmd = Command::new(env::current_exe()?);
+            cmd.arg("--driver");
+            cmd
+        } else {
+            Command::new(&self.git)
+        };
+        cmd.current_dir(&self.dir)
+            .env_clear()
+            .env("HOME", &self.dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .env("FORI_GIT", &self.git);
+        for role in ["AUTHOR", "COMMITTER"] {
+            cmd.env(format!("GIT_{role}_NAME"), "Test")
+                .env(format!("GIT_{role}_EMAIL"), "test@example.org")
+                .env(format!("GIT_{role}_DATE"), "1700000000 +0000");
+        }
+        Ok(cmd)
+    }
+
+    fn setup(&self, args: &[&str]) -> Test<Output> {
+        let out = self.command(false)?.args(args).output()?;
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        Ok(out)
+    }
+
+    fn compare(&self, args: &[&str]) -> Test {
+        let expected = self.command(false)?.args(args).output()?;
+        let actual = self.command(true)?.args(args).output()?;
+        assert_eq!(actual.status, expected.status, "{args:?} {actual:?}");
+        assert_eq!(actual.stdout, expected.stdout, "{args:?}");
+        Ok(())
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> Test {
+        fs::write(self.dir.join(name), bytes)?;
+        Ok(())
+    }
+
+    fn read_commands(&self) -> Test {
+        self.setup(&["tag", "main"])?;
+        for spec in ["HEAD", "HEAD:a", "HEAD:a/", "HEAD@{0}", "HEAD~0", "HEAD^"] {
+            self.compare(&["rev-parse", "--verify", spec])?;
+        }
+        self.compare(&["rev-parse", "--abbrev-ref", "HEAD"])?;
+        self.compare(&["rev-parse", "--short", "HEAD"])?;
+        self.compare(&["rev-parse", "--git-dir", "--show-toplevel", "--is-inside-work-tree"])?;
+        self.write("a", b"two\n")?;
+        self.write("odd\nname", b"untracked")?;
+        self.write(".git/index.lock", b"not ours")?;
+        for version in ["--porcelain=v2", "--porcelain"] {
+            self.compare(&["status", version, "--branch", "-z"])?;
+        }
+        assert_eq!(fs::read(self.dir.join(".git/index.lock"))?, b"not ours");
+        fs::remove_file(self.dir.join(".git/index.lock"))?;
+        self.setup(&["add", "a"])?;
+        for format in ["--no-abbrev", "--name-only", "--name-status", "--quiet", "--exit-code"] {
+            self.compare(&["diff", "--cached", "--raw", "-z", format])?;
+        }
+        self.compare(&["--no-optional-locks", "status", "--porcelain=v2", "--untracked-files=no"])?;
+        Ok(())
+    }
+}

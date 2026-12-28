@@ -1,0 +1,64 @@
+#![forbid(unsafe_code)]
+use fori_core::{ObjectKind, Sha1, hash_object};
+use fori_index::Index;
+use fori_repo::Repository;
+use fori_work::{Cleaner, FileStat};
+use std::{env, fs, os::unix::fs::MetadataExt, path::Path, process::Command};
+#[test]
+fn matrix() {
+    let git = env::var_os("FORI_GIT")
+        .map(Into::into)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git"));
+    if env::var_os("FORI_CLEAN_CHILD").is_none() {
+        let tmp = env::temp_dir().join(format!("fori-clean-{}", std::process::id()));
+        fs::create_dir(&tmp).unwrap();
+        let status = Command::new(env::current_exe().unwrap())
+            .current_dir(&tmp)
+            .env_clear()
+            .env("HOME", &tmp)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("FORI_GIT", git)
+            .env("FORI_CLEAN_CHILD", "1")
+            .args(["--exact", "matrix"])
+            .status()
+            .unwrap();
+        fs::remove_dir_all(tmp).unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert!(Command::new(&git).args(["init", "-q"]).status().expect("set FORI_GIT to upstream Git").success());
+    fs::write(".gitattributes",format!("forced text eol=lf ident\nauto text=auto\nraw binary\nfiltered filter=example ident text\nutf working-tree-encoding=UTF-16 text\nlong {}text\n"," ".repeat(2050))).unwrap();
+    let index = Index::<Sha1>::empty();
+    let mut data = Vec::new();
+    for mode in ["false", "input", "true"] {
+        let setting = format!("core.autocrlf={mode}");
+        let filter = "filter.example.clean=sed 's/abc/xyz/g'";
+        let repo = Repository::discover(Path::new("."), &[setting.clone().into(), filter.into()]).unwrap();
+        let mut cleaner = Cleaner::new(&repo, &index).unwrap();
+        for (name, input) in [
+            ("forced", b"$Id: here $\r\n$Id: \n$\r\n".as_slice()),
+            ("auto", b"a\r\nb\n"),
+            ("auto", b"\0\r\n"),
+            ("raw", b"a\r\n"),
+            ("long", b"abc\r\n"),
+            ("plain", b"hello\r\n"),
+            ("filtered", b"abc\r\n$Id: abc $\n"),
+            ("utf", b"\xff\xfeA\0\r\0\n\0"),
+        ] {
+            fs::write(name, input).unwrap();
+            let m = fs::symlink_metadata(name).unwrap();
+            let expected = FileStat { stat: (&m).into(), mode: m.mode() };
+            let cleaned = cleaner.read(name.as_bytes(), &expected, &mut data).unwrap();
+            assert_eq!(cleaned.filter_ran, name == "filtered");
+            let out = Command::new(&git)
+                .args(["-c", &setting, "-c", filter, "hash-object", &format!("--path={name}"), name])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let hash = hash_object::<Sha1>(ObjectKind::Blob, &data).unwrap();
+            assert_eq!(hash.hex().as_bytes(), out.stdout.trim_ascii_end(), "{name} {mode}");
+        }
+    }
+}

@@ -1,6 +1,8 @@
 //! The worktree: scan, filters, checkout.
 #![forbid(unsafe_code)]
 mod clean;
+mod convert;
+mod filter;
 mod paths;
 mod scan;
 pub use clean::{Cleaned, Cleaner};

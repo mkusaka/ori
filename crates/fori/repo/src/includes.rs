@@ -40,16 +40,34 @@ fn condition(k: &[u8]) -> Option<&[u8]> {
 fn base(src: &Source) -> Result<&Path> {
     src.file.as_deref().and_then(Path::parent).ok_or_else(|| Error::invalid("relative include without source file"))
 }
+fn branch(git: &Path) -> Result<Option<Vec<u8>>> {
+    use fori_refs::{RefName, RefStore, Reftable, Target};
+    fn table<H: fori_core::HashKind>(git: &Path) -> Result<Option<Vec<u8>>> {
+        match Reftable::<H>::new(git).read(RefName::new(b"HEAD")?)? {
+            Some(Target::Symbolic(target)) => Ok(Some(target)),
+            _ => Ok(None),
+        }
+    }
+    let bytes = crate::discover::head_bytes(&git.join("HEAD"))?;
+    let Some(target) = bytes.strip_prefix(b"ref:").map(<[u8]>::trim_ascii) else { return Ok(None) };
+    let target = if target == b"refs/heads/.invalid" {
+        let Some(name) = table::<fori_core::Sha1>(git).or_else(|_| table::<fori_core::Sha256>(git))? else {
+            return Ok(None);
+        };
+        name
+    } else {
+        target.to_vec()
+    };
+    Ok(target.strip_prefix(b"refs/heads/").map(Vec::from))
+}
 fn matches(cond: &[u8], src: &Source, git: &Path, urls: Option<&Config>) -> Result<bool> {
     if let Some(p) = cond.strip_prefix(b"hasconfig:remote.*.url:") {
         let pat = Pattern::new(p, true, false);
         return Ok(urls.is_some_and(|c| c.entries().any(|(_, k, v)| remote(k) && v.is_some_and(|v| pat.matches(v)))));
     }
     let (mut pattern, target, fold) = if let Some(p) = cond.strip_prefix(b"onbranch:") {
-        let head = git.join("HEAD");
-        let bytes = fs::read(&head).map_err(|e| Error::io("read", head, e))?;
-        let Some(branch) = bytes.strip_prefix(b"ref: refs/heads/") else { return Ok(false) };
-        (p.to_vec(), branch.trim_ascii_end().to_vec(), false)
+        let Some(branch) = branch(git)? else { return Ok(false) };
+        (p.to_vec(), branch, false)
     } else if let Some(p) = cond.strip_prefix(b"gitdir:").or_else(|| cond.strip_prefix(b"gitdir/i:")) {
         let mut prefix = Vec::new();
         if let Some(rest) = p.strip_prefix(b"./") {

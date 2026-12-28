@@ -49,6 +49,9 @@ fn porcelain() {
     run(&["add", "tracked", "moved"]);
     fs::rename("moved", ".git/hidden").unwrap();
     symlink(".git/hidden", "moved").unwrap();
+    fs::create_dir_all("dummy/.git").unwrap();
+    fs::create_dir_all("nothing/.git").unwrap();
+    fs::write("dummy/file", []).unwrap();
     run(&["init", "-q", "nested"]);
     fs::write("nested/child", []).unwrap();
     let repo = Repository::discover(Path::new("."), &[]).unwrap();

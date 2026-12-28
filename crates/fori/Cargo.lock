@@ -341,6 +341,7 @@ name = "fori-repo"
 version = "0.1.0"
 dependencies = [
  "fori-core",
+ "fori-refs",
  "memchr",
  "rustix",
 ]
