@@ -601,8 +601,12 @@ extern "C" fn read_function(ptr: *mut c_char, eltsize: usize, nmemb: usize, slot
     if eltsize * nmemb == 0 {
         return 0;
     }
-    // SAFETY: libcurl passes an initialized buffer of that size.
-    let buf = unsafe { std::slice::from_raw_parts_mut(ptr.cast(), eltsize * nmemb) };
+    // SAFETY: libcurl lends eltsize * nmemb writable bytes, not necessarily initialized.
+    // Initialize them before lending them to a safe Read implementation.
+    let buf = unsafe {
+        ptr.write_bytes(0, eltsize * nmemb);
+        std::slice::from_raw_parts_mut(ptr.cast(), eltsize * nmemb)
+    };
     body.borrow_mut().read(buf)
 }
 

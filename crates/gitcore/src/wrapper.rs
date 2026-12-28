@@ -1,5 +1,9 @@
 //! Thin wrappers around system calls. Ported from wrapper.c.
 
+#[cfg(kani)]
+mod proofs;
+#[cfg(kani)]
+use self::proofs::libc;
 use crate::parse::git_env_ulong;
 use crate::stdio::Stream;
 use crate::trace2;

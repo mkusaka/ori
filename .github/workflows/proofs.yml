@@ -16,6 +16,7 @@ on:
     branches: [main]
     paths:
       - 'crates/gitcore/**'
+      - 'crates/githttp/**'
       - 'Cargo.*'
       - 'compat/verify/**'
       - '.github/workflows/proofs.yml'
@@ -26,6 +27,22 @@ env:
   BEFORE: ${{ github.event.before }}
   ORI_WORK: ${{ github.workspace }}/.work
 jobs:
+  headers:
+    name: Unsafe review and system headers (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libssl-dev libexpat1-dev
+      - if: runner.os == 'macOS'
+        run: echo "OPENSSL_PREFIX=$(brew --prefix openssl@3)" >>"$GITHUB_ENV"
+      - run: python3 -B compat/verify/unsafe_headers.py
   plan:
     name: Shares
     runs-on: ubuntu-24.04-arm
@@ -41,6 +58,7 @@ jobs:
         run: |
           python3 -B compat/verify/signal_calls.py >/dev/null
           python3 -B compat/verify/unsafe_inventory.py
+          python3 -B compat/verify/unsafe_review.py
           git diff --exit-code docs/unsafe.tsv
       - id: plan
         run: |

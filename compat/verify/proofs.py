@@ -62,7 +62,47 @@ DECISION = SRC + "prune_packed/decision.rs"
 REPACK_ORDER = SRC + "builtin/repack/order.rs"
 ROOT_CALLS = SRC + "reachable/roots.rs"
 STACK = SRC + "reftable/stack.rs"
+WRAPPER = SRC + "wrapper.rs"
+WRAPPER_CONTROLS = {
+    "xread": [("xread", WRAPPER, "libc::read(fd, buf.as_mut_ptr().cast(), len)", "libc::read(fd, buf.as_mut_ptr().cast(), len + 1)", "within borrowed slice")],
+    "xwrite": [("xwrite", WRAPPER, "libc::write(fd, buf.as_ptr().cast(), len)", "libc::write(fd, buf.as_ptr().cast(), len + 1)", "within borrowed slice")],
+    "xpread": [("xpread", WRAPPER, "buf.as_mut_ptr().cast(), len, offset)", "buf.as_mut_ptr().cast(), len + 1, offset)", "within borrowed slice")],
+    "xwritev": [("xwritev", WRAPPER, "vec.len() as i32)", "vec.len() as i32 + 1)", "vector count")],
+    "csprng_bytes": [("csprng_bytes", WRAPPER, "buf.chunks_mut(256)", "buf.chunks_mut(257)", "entropy chunk limit")],
+    "gethostname": [("gethostname", WRAPPER, "libc::gethostname(buf.as_mut_ptr().cast(), buf.len())", "libc::gethostname(buf.as_mut_ptr().cast(), buf.len() + 1)", "hostname capacity")],
+    "sleep_millisec": [("sleep_millisec", WRAPPER, "std::ptr::null_mut(), 0, ms", "std::ptr::null_mut(), 2, ms", "one poll slot")],
+    "stat": [("stat_with", WRAPPER, "f(st.as_mut_ptr()) == 0", "f(st.as_mut_ptr()) != 0", "stat success only")],
+}
+
+
+def wrapper_proofs():
+    for ident, names in [("U08", "xread xwrite xpread xwritev csprng_bytes sleep_millisec gethostname"),
+                         ("U09", "open_once mkdir unlink rmdir rename link symlink chmod chdir access utime"),
+                         ("U10", "stat lstat fstat")]:
+        for name in names.split():
+            uses = {name}
+            if ident == "U10":
+                uses.add("stat_with")
+            if ident in ("U09", "U10") and name != "fstat":
+                uses.add("cstr")
+            if name in ("xread", "xwrite", "xwritev"):
+                uses.add("handle_nonblock")
+            if name == "xwritev":
+                uses.add("xwrite")
+            controls = WRAPPER_CONTROLS.get(name, [])
+            if ident == "U09":
+                call = "open" if name == "open_once" else name
+                arg = {"rename": "f", "link": "f", "symlink": "t", "utime": "cstr(path)"}.get(name, "p")
+                prefix = f"libc::{call}("
+                controls = [(name, WRAPPER, prefix + arg + ".as_ptr()", prefix + "std::ptr::null()", "live path")]
+            yield ident, "kani", f"wrapper::proofs::{ident.lower()}_{name}", uses, controls
+
+
 PROOFS = [
+    *wrapper_proofs(),
+    ("U11", "kani", "wrapper::proofs::u11_fd_drop", {"open_once", "cstr", "close", "Fd::drop"}, [
+        ("Fd::drop", WRAPPER, "if self.0 >= 0 {", "if self.0 > 0 {", "released descriptor"),
+    ]),
     ("S06", "verus", "compat/verify/files_order.rs", set(), [
         ("prepare", FILES_ORDER, "cleanup(tx);", "", "postcondition not satisfied"),
         ("cleanup", FILES_ORDER, "tx.close();", "", "postcondition not satisfied"),

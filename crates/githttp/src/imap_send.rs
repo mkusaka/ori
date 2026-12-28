@@ -877,9 +877,13 @@ fn setup_curl(srvc: &ImapServerConf, cred: &mut Credential) -> Easy {
 
 /// `CURLOPT_READFUNCTION`
 unsafe extern "C" fn fread_buffer(ptr: *mut c_char, eltsize: usize, nmemb: usize, buffer: *mut c_void) -> usize {
-    // SAFETY: libcurl passes a buffer of this size and CURLOPT_READDATA, which
-    // is a RefCell<Buffer> that is only used between the transfers otherwise.
+    if eltsize * nmemb == 0 {
+        return 0;
+    }
+    // SAFETY: libcurl lends eltsize * nmemb writable bytes, initialized here before
+    // borrowing. CURLOPT_READDATA is a RefCell<Buffer> used only between transfers otherwise.
     let (out, buffer) = unsafe {
+        ptr.write_bytes(0, eltsize * nmemb);
         (std::slice::from_raw_parts_mut(ptr.cast::<u8>(), eltsize * nmemb), &*buffer.cast::<RefCell<Buffer>>())
     };
     buffer.borrow_mut().read(out)

@@ -338,7 +338,7 @@ impl PackGenerator {
 
 static OBJ_READ_USE_LOCK: AtomicBool = AtomicBool::new(false);
 
-struct RecursiveMutex(std::cell::UnsafeCell<libc::pthread_mutex_t>);
+struct RecursiveMutex(std::cell::UnsafeCell<std::mem::MaybeUninit<libc::pthread_mutex_t>>);
 // SAFETY: a pthread mutex may be used by all threads.
 unsafe impl Sync for RecursiveMutex {}
 // SAFETY: it is only moved before its initialization.
@@ -348,21 +348,27 @@ fn obj_read_mutex() -> *mut libc::pthread_mutex_t {
     static MUTEX: OnceLock<&'static RecursiveMutex> = OnceLock::new();
     let m = MUTEX.get_or_init(|| {
         let m: &'static RecursiveMutex =
-            Box::leak(Box::new(RecursiveMutex(std::cell::UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER))));
+            Box::leak(Box::new(RecursiveMutex(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()))));
         let mut attr = std::mem::MaybeUninit::uninit();
-        // SAFETY: the attributes are initialized before they are used, and the
-        // mutex has its final address.
+        // SAFETY: the mutex is uninitialized at its final address. As in init_recursive_mutex(),
+        // only use and destroy the attributes after successful initialization.
         let ret = unsafe {
-            libc::pthread_mutexattr_init(attr.as_mut_ptr());
-            libc::pthread_mutexattr_settype(attr.as_mut_ptr(), libc::PTHREAD_MUTEX_RECURSIVE);
-            libc::pthread_mutex_init(m.0.get(), attr.as_ptr())
+            let mut ret = libc::pthread_mutexattr_init(attr.as_mut_ptr());
+            if ret == 0 {
+                ret = libc::pthread_mutexattr_settype(attr.as_mut_ptr(), libc::PTHREAD_MUTEX_RECURSIVE);
+                if ret == 0 {
+                    ret = libc::pthread_mutex_init(m.0.get().cast(), attr.as_ptr());
+                }
+                libc::pthread_mutexattr_destroy(attr.as_mut_ptr());
+            }
+            ret
         };
         if ret != 0 {
             die!("unable to initialize the object read lock");
         }
         m
     });
-    m.0.get()
+    m.0.get().cast()
 }
 
 /// `enable_obj_read_lock()`: call before starting threads that read objects.

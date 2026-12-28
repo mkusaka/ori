@@ -192,7 +192,7 @@ crates/gitcore/src/odb/source_files.rs	total_ram	block	sysctl	`physical_memory` 
 crates/gitcore/src/odb/streaming.rs	lseek_cur	block	lseek	plain system call.	U11
 crates/gitcore/src/odb.rs	unsafe impl Sync for RecursiveMutex	impl	-	a pthread mutex may be used by all threads.	U15
 crates/gitcore/src/odb.rs	unsafe impl Send for RecursiveMutex	impl	-	it is only moved before its initialization.	U15
-crates/gitcore/src/odb.rs	obj_read_mutex	block	pthread_mutex_init,pthread_mutexattr_init,pthread_mutexattr_settype	the attributes are initialized before they are used, and the mutex has its final address.	U11
+crates/gitcore/src/odb.rs	obj_read_mutex	block	pthread_mutex_init,pthread_mutexattr_destroy,pthread_mutexattr_init,pthread_mutexattr_settype	the mutex is uninitialized at its final address. As in init_recursive_mutex(), only use and destroy the attributes after successful initialization.	U11
 crates/gitcore/src/odb.rs	obj_read_lock	block	pthread_mutex_lock	the mutex is initialized.	U11
 crates/gitcore/src/odb.rs	obj_read_unlock	block	pthread_mutex_unlock	the mutex is initialized and held by this thread.	U11
 crates/gitcore/src/pack_write.rs	rewind	block	lseek	a plain system call.	U11
@@ -445,7 +445,7 @@ crates/githttp/src/http.rs	bytes	block	from_raw_parts	guaranteed by the caller.	
 crates/githttp/src/http.rs	write_function	block	-	see connect_handle().	U14
 crates/githttp/src/http.rs	write_function	block	-	libcurl passes that much data; `eltsize` is always 1.	U14
 crates/githttp/src/http.rs	read_function	block	-	see connect_handle().	U14
-crates/githttp/src/http.rs	read_function	block	from_raw_parts_mut	libcurl passes an initialized buffer of that size.	U14
+crates/githttp/src/http.rs	read_function	block	from_raw_parts_mut	libcurl lends eltsize * nmemb writable bytes, not necessarily initialized. Initialize them before lending them to a safe Read implementation.	U14
 crates/githttp/src/http.rs	seek_function	block	-	see connect_handle().	U14
 crates/githttp/src/http.rs	fwrite_wwwauth	block	-	libcurl passes that much data.	U14
 crates/githttp/src/http.rs	set_proxyauth_name_password	block	-	the option takes a list, which is never released.	U14
@@ -465,7 +465,7 @@ crates/githttp/src/http.rs	new	block	ftruncate,lseek	plain system calls on a des
 crates/githttp/src/http_push.rs	check_signal	block	raise	raise() has no preconditions.	U14
 crates/githttp/src/imap_send.rs	imap_open_store	block	dup	only duplicates a descriptor.	U14
 crates/githttp/src/imap_send.rs	unsafe extern fn fread_buffer(ptr: *mut c_char, eltsize: usize, nmemb: usize, buffer: *mut c_void) -> usize	extern	from_raw_parts_mut,read	only called by the library it was registered with.	U14
-crates/githttp/src/imap_send.rs	fread_buffer	block	from_raw_parts_mut	libcurl passes a buffer of this size and CURLOPT_READDATA, which is a RefCell<Buffer> that is only used between the transfers otherwise.	U14
+crates/githttp/src/imap_send.rs	fread_buffer	block	from_raw_parts_mut	libcurl lends eltsize * nmemb writable bytes, initialized here before borrowing. CURLOPT_READDATA is a RefCell<Buffer> used only between transfers otherwise.	U14
 crates/githttp/src/imap_send.rs	curl_append_msgs_to_imap	block	-	the options take a function of this type and its argument, which lives until the handle has been cleaned up.	U14
 crates/githttp/src/openssl.rs	unsafe extern	extern	-	the declarations match the C headers.	U16
 crates/githttp/src/openssl.rs	unsafe extern	extern	-	the declarations match the C headers.	U16

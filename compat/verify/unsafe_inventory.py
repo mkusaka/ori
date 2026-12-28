@@ -109,7 +109,7 @@ def comment_above(lines, at):
     return ""
 
 
-def entries(path):
+def entries(path, *, with_source=False):
     src = path.read_text()
     code, lines = blank(src), src.split("\n")
     code_lines = code.split("\n")
@@ -146,7 +146,8 @@ def entries(path):
         elif kind == "extern":
             why = why or "only called by the library it was registered with."
         prop = next((p for f, t, p in RULES if re.search(f, rel) and re.search(t, text + " " + why)), "U15")
-        yield rel, item, kind, ",".join(calls) or "-", why or "MISSING", prop
+        entry = rel, item, kind, ",".join(calls) or "-", why or "MISSING", prop
+        yield (*entry, src[m.start() : m.start() + len(text)]) if with_source else entry
 
 
 def main():
@@ -174,4 +175,5 @@ def main():
     sys.exit(bool(missing))
 
 
-main()
+if __name__ == "__main__":
+    main()
