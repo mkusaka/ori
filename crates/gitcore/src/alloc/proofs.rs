@@ -18,12 +18,22 @@ fn check(o: ObjectRef, t: ObjectType, mark: u32) {
     }
 }
 
+fn id() -> ObjectId {
+    ObjectId::from_raw(&[7; 20], HashAlgo::Sha1)
+}
+
+/// What a new node has, before the harness marks it.
+fn fresh(o: ObjectRef) {
+    let i: usize = kani::any_where(|&i| i < 20);
+    assert!(o.flags() == 0 && !o.parsed() && o.oid.raw()[i] == 7, "a new node");
+}
+
 fn kind() -> ObjectType {
     [Commit, Tree, Tag, Blob][usize::from(kani::any::<u8>() % 4)]
 }
 
 fn allocate(s: &AllocState, mark: u32) -> (ObjectRef, ObjectType) {
-    let id = HashAlgo::Sha1.null_oid();
+    let id = id();
     let t = if kani::any() { kind() } else { None };
     let o = match t {
         Commit => s.alloc_commit_node(&id).obj(),
@@ -32,6 +42,7 @@ fn allocate(s: &AllocState, mark: u32) -> (ObjectRef, ObjectType) {
         Blob => s.alloc_blob_node(&id).obj(),
         _ => s.alloc_object_node(&id),
     };
+    fresh(o);
     o.set_flags(mark);
     (o, t)
 }
@@ -77,7 +88,8 @@ macro_rules! boundary {
             let s = AllocState::default();
             let mut nodes = Vec::with_capacity(5);
             for i in 1..=5 {
-                let o = s.$alloc(&HashAlgo::Sha1.null_oid()).obj();
+                let o = s.$alloc(&id()).obj();
+                fresh(o);
                 o.set_flags(i);
                 nodes.push(o);
             }

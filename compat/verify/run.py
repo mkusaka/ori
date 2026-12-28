@@ -137,8 +137,10 @@ def environment():
 class Watch(threading.Thread):
     """Notes how much memory CBMC takes for each harness, and stops it above the limit."""
 
-    def __init__(self, target, limit):
+    def __init__(self, target, limit, harnesses):
         super().__init__(daemon=True)
+        # As the mangled name in the arguments ends. The hash of the crate in it can look like anything.
+        self.names = {f"{len(name)}{name}.out": name for name in (harness.rsplit("::", 1)[1] for harness in harnesses)}
         self.target, self.limit, self.peak, self.stopped, self.done = str(target), limit, {}, set(), threading.Event()
 
     def run(self):
@@ -152,12 +154,13 @@ class Watch(threading.Thread):
                 # Only our own: the program that is checked is below the target directory of this run.
                 if not re.match(r"\S*\bcbmc ", command) or f" {self.target}/" not in command:
                     continue
-                if not (m := re.search(r"\d([a-z]\d\d_\w+?)\.out\b", command)):
+                name = next((name for end, name in self.names.items() if end in command), None)
+                if not name:
                     continue
                 size = int(rss) / 1024 / 1024
-                self.peak[m[1]] = max(size, self.peak.get(m[1], 0))
+                self.peak[name] = max(size, self.peak.get(name, 0))
                 if self.limit and size > self.limit:
-                    self.stopped.add(m[1])
+                    self.stopped.add(name)
                     try:
                         os.kill(int(pid), signal.SIGKILL)
                     except ProcessLookupError:
@@ -219,7 +222,7 @@ def kani(tree, target, harnesses, log, args):
     argv += ["--cbmc-args", "--max-field-sensitivity-array-size", "1024"]
     if args.jobs > 1:
         argv[2:2] = ["-j", str(args.jobs), "--output-format=terse"]
-    watch = Watch(target, args.memory)
+    watch = Watch(target, args.memory, harnesses)
     watch.start()
     _, text = finish(argv, {}, log, 3600 + args.timeout * len(harnesses))
     watch.done.set()
