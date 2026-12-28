@@ -5,6 +5,7 @@ mod cached;
 pub use build::trees_from_index;
 pub use cached::tree_to_index;
 mod raw;
+pub mod text;
 mod walk;
 use fori_core::{Error, HashKind, Id, Result};
 pub use raw::{Raw, quote_path};
@@ -12,6 +13,10 @@ use std::cmp::Ordering;
 pub use walk::tree_to_tree;
 
 pub trait Trees<H: HashKind> {
+    /// Required only for materializing a tree, never for a read-only diff.
+    fn contains(&self, _id: Id<H>) -> Result<bool> {
+        Err(Error::unsupported("tree object presence check"))
+    }
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()>;
     fn write_tree(&self, data: &[u8]) -> Result<Id<H>>;
 }
@@ -29,6 +34,7 @@ pub struct TreeEntry<'a, H: HashKind> {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Change<'a, H: HashKind> {
+    pub unmerged: bool,
     pub path: &'a [u8],
     pub before: Option<Item<H>>,
     pub after: Option<Item<H>>,
@@ -84,12 +90,19 @@ impl<'a, H: HashKind> TreeIter<'a, H> {
         if !valid(name) {
             return Err(bad());
         }
-        let mode = match digits {
-            b"40000" => DIRECTORY,
-            b"100644" => 0o100644,
-            b"100755" => 0o100755,
-            b"120000" => 0o120000,
-            b"160000" => 0o160000,
+        let raw = digits
+            .iter()
+            .try_fold(0u32, |v, &c| match c {
+                b'0'..=b'7' => v.checked_mul(8)?.checked_add(u32::from(c - b'0')),
+                _ => None,
+            })
+            .ok_or_else(bad)?;
+        let mode = match raw & 0o170000 {
+            DIRECTORY => DIRECTORY,
+            0o120000 => 0o120000,
+            0o160000 => 0o160000,
+            0o100000 if raw & 0o100 != 0 => 0o100755,
+            0o100000 => 0o100644,
             _ => return Err(bad()),
         };
         if self.previous.is_some_and(|e| base_name_compare(e.name, e.item.mode, name, mode) != Ordering::Less) {

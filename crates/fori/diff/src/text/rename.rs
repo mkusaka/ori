@@ -1,0 +1,225 @@
+//! Rename detection (-M). Object equality and approximate similarity are
+//! separate: even a perfect span score is not necessarily an exact rename.
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
+pub const MAX_SCORE: u16 = 60_000;
+
+/// Sorted multiset of span fingerprints, weighted by bytes, not occurrences.
+#[derive(Debug)]
+pub struct Signature {
+    size: usize,
+    spans: Vec<(u32, u32)>,
+}
+
+impl Signature {
+    /// Span boundaries and hash constants from Git diffcore-delta.c.
+    pub fn new(data: &[u8], binary: bool) -> Self {
+        let mut counts = HashMap::<u32, u32>::new();
+        let mut input = data.iter().copied().take(data.len() as u32 as usize).peekable();
+        while input.peek().is_some() {
+            let (mut low, mut high) = (0u32, 0u32);
+            let mut len = 0;
+            while let Some(byte) = input.next() {
+                if !binary && byte == b'\r' && input.peek() == Some(&b'\n') {
+                    continue;
+                }
+                (low, high) = (((low << 7) | (high >> 25)).wrapping_add(byte.into()), (high << 7) | (low >> 25));
+                len += 1;
+                if len == 64 || byte == b'\n' {
+                    break;
+                }
+            }
+            let key = low.wrapping_add(high.wrapping_mul(97)) % 107_927;
+            *counts.entry(key).or_default() += len;
+        }
+        let mut spans: Vec<_> = counts.into_iter().collect();
+        spans.sort_unstable();
+        Self { size: data.len(), spans }
+    }
+
+    /// Counts also used for break detection. Unmatched CR bytes are not literals.
+    pub fn copied_and_added(&self, destination: &Self) -> (usize, usize) {
+        let mut source = self.spans.iter().peekable();
+        let (mut copied, mut added) = (0, 0);
+        for &(key, n) in &destination.spans {
+            while source.next_if(|s| s.0 < key).is_some() {}
+            let common = source.next_if(|s| s.0 == key).map_or(0, |s| s.1.min(n));
+            copied += common as usize;
+            added += (n - common) as usize;
+        }
+        (copied, added)
+    }
+
+    pub fn score(&self, destination: &Self) -> u16 {
+        let size = self.size.max(destination.size);
+        if size == 0 {
+            return 0;
+        }
+        let (common, _) = self.copied_and_added(destination);
+        ((common as u128 * u128::from(MAX_SCORE)) / size as u128) as u16
+    }
+}
+
+/// A deleted or added path; omit empty blobs when --no-rename-empty is set.
+#[derive(Clone, Copy)]
+pub struct File<'a, Id> {
+    pub path: &'a [u8],
+    pub id: Id,
+    pub mode: u32,
+}
+impl<Id> File<'_, Id> {
+    fn base(&self) -> &[u8] {
+        self.path.rsplit(|&c| c == b'/').next().unwrap_or_default()
+    }
+    fn regular(&self) -> bool {
+        self.mode & 0o170000 == 0o100000
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pair {
+    pub source: usize,
+    pub destination: usize,
+    pub score: u16,
+}
+
+#[derive(Default, Debug)]
+pub struct Matches {
+    /// Pairs in destination order.
+    pub pairs: Vec<Pair>,
+    /// Nonzero if exhaustive search was skipped.
+    pub needed_limit: usize,
+}
+
+struct Pool<'a, 'p, Id> {
+    files: &'a [File<'p, Id>],
+    used: Vec<bool>,
+}
+impl<'a, 'p, Id> Pool<'a, 'p, Id> {
+    fn new(files: &'a [File<'p, Id>]) -> Self {
+        Self { files, used: vec![false; files.len()] }
+    }
+    fn remaining(&self) -> impl Iterator<Item = (usize, &'a File<'p, Id>)> + '_ {
+        self.files.iter().enumerate().zip(&self.used).filter_map(|(item, used)| (!used).then_some(item))
+    }
+    fn names(&self) -> HashMap<&'a [u8], Option<usize>> {
+        let mut names = HashMap::new();
+        for (index, file) in self.remaining() {
+            names.entry(file.base()).and_modify(|entry| *entry = None).or_insert(Some(index));
+        }
+        names
+    }
+    fn take(&mut self, i: usize) {
+        if let Some(slot) = self.used.get_mut(i) {
+            *slot = true;
+        }
+    }
+}
+
+/// Pass files in diff queue order. `score` receives indices into the original
+/// lists and is called only for regular files. Limit zero means unlimited.
+/// Selection phases and tie rules follow Git diffcore-rename.c.
+pub fn select<Id: Ord>(
+    sources: &[File<'_, Id>],
+    destinations: &[File<'_, Id>],
+    minimum: u16,
+    limit: usize,
+    mut score: impl FnMut(usize, usize) -> u16,
+) -> Matches {
+    let minimum = if minimum == 0 { MAX_SCORE / 2 } else { minimum.min(MAX_SCORE) };
+    let mut src = Pool::new(sources);
+    let mut dst = Pool::new(destinations);
+    let mut result = Matches::default();
+    let mut exact: Vec<_> = sources.iter().enumerate().collect();
+    exact.sort_unstable_by_key(|(i, file)| (&file.id, *i));
+    for (j, to) in destinations.iter().enumerate() {
+        let start = exact.partition_point(|(_, file)| file.id < to.id);
+        let candidates = exact
+            .iter()
+            .skip(start)
+            .take_while(|(_, file)| file.id == to.id)
+            .filter(|(i, file)| {
+                src.used.get(*i) == Some(&false) && (file.mode == to.mode || file.regular() && to.regular())
+            })
+            .take(100);
+        if let Some(&(i, _)) = candidates.min_by_key(|(_, file)| file.base() != to.base()) {
+            src.take(i);
+            dst.take(j);
+            result.pairs.push(Pair { source: i, destination: j, score: MAX_SCORE });
+        }
+    }
+    if minimum == MAX_SCORE {
+        return result;
+    }
+    let old = src.names();
+    let new = dst.names();
+    let threshold = minimum + (MAX_SCORE - minimum) / 2;
+    for (i, file) in sources.iter().enumerate() {
+        if !file.regular() || old.get(file.base()) != Some(&Some(i)) {
+            continue;
+        }
+        if let Some(&Some(j)) = new.get(file.base())
+            && destinations.get(j).is_some_and(File::regular)
+        {
+            let value = score(i, j);
+            if value >= threshold {
+                src.take(i);
+                dst.take(j);
+                result.pairs.push(Pair { source: i, destination: j, score: value });
+            }
+        }
+    }
+    exhaustive(&mut src, &mut dst, minimum, limit, score, &mut result);
+    result.pairs.sort_unstable_by_key(|pair| pair.destination);
+    result
+}
+
+type Candidate = ((u16, bool), usize);
+
+fn exhaustive<Id>(
+    src: &mut Pool<'_, '_, Id>,
+    dst: &mut Pool<'_, '_, Id>,
+    minimum: u16,
+    limit: usize,
+    mut score: impl FnMut(usize, usize) -> u16,
+    result: &mut Matches,
+) {
+    let n = src.remaining().count();
+    let m = dst.remaining().count();
+    if limit != 0 && n as u128 * m as u128 > (limit as u128).pow(2) {
+        result.needed_limit = n.max(m);
+    } else if n != 0 && m != 0 {
+        let mut candidates = Vec::new();
+        for (j, to) in dst.remaining() {
+            if !to.regular() {
+                continue;
+            }
+            // Keep slot order: replacing the first worst candidate can
+            // change which of two later ties wins the stable global sort.
+            let mut slots: [Option<Candidate>; 4] = [None; 4];
+            for (i, from) in src.remaining() {
+                let value = if from.regular() { score(i, j) } else { 0 };
+                let rank = (value, from.base() == to.base());
+                if let Some(slot) = slots.iter_mut().min_by_key(|entry| entry.map(|e| e.0))
+                    && slot.is_none_or(|e| rank > e.0)
+                {
+                    *slot = Some((rank, i));
+                }
+            }
+            for ((value, same), i) in slots.into_iter().flatten() {
+                if value >= minimum {
+                    candidates.push((Reverse((value, same)), Pair { source: i, destination: j, score: value }));
+                }
+            }
+        }
+        candidates.sort_by_key(|entry| entry.0);
+        for (_, pair) in candidates {
+            if src.used.get(pair.source) == Some(&false) && dst.used.get(pair.destination) == Some(&false) {
+                src.take(pair.source);
+                dst.take(pair.destination);
+                result.pairs.push(pair);
+            }
+        }
+    }
+}

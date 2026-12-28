@@ -72,7 +72,7 @@ fn walk<H: HashKind>(
             path.push(b'/');
             walk(store, before.map(|e| e.item.id), after.map(|e| e.item.id), path, emit, depth + 1, pool)?;
         } else {
-            emit(Change { path, before: before.map(|e| e.item), after: after.map(|e| e.item) })?;
+            emit(Change { unmerged: false, path, before: before.map(|e| e.item), after: after.map(|e| e.item) })?;
         }
     }
     path.truncate(base);

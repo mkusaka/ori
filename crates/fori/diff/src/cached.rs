@@ -1,4 +1,4 @@
-use super::{Change, Trees, tree_to_tree, trees_from_index};
+use super::{Change, Trees, build::snapshot, tree_to_tree};
 use fori_core::{HashKind, Id, ObjectKind, Result, hash_object};
 use fori_index::Index;
 use std::{cell::RefCell, collections::BTreeMap};
@@ -28,9 +28,26 @@ pub fn tree_to_index<H: HashKind>(
     store: &impl Trees<H>,
     old: Option<Id<H>>,
     index: &Index<H>,
-    emit: impl FnMut(Change<'_, H>) -> Result<()>,
+    mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
 ) -> Result<()> {
     let view = Overlay { store, changed: RefCell::default() };
-    let staged = trees_from_index(&view, index)?;
-    tree_to_tree(&view, old, Some(staged), emit)
+    let mut conflicts = Vec::new();
+    let staged = snapshot(&view, index, Some(&mut conflicts))?;
+    let mut paths = conflicts.split(|&c| c == 0).filter(|p| !p.is_empty()).peekable();
+    tree_to_tree(&view, old, Some(staged), |change| {
+        while let Some(path) = paths.next_if(|&p| p <= change.path) {
+            while paths.next_if_eq(&path).is_some() {}
+            let same = path == change.path;
+            emit(Change { unmerged: true, path, before: if same { change.before } else { None }, after: None })?;
+            if same {
+                return Ok(());
+            }
+        }
+        emit(change)
+    })?;
+    while let Some(path) = paths.next() {
+        while paths.next_if_eq(&path).is_some() {}
+        emit(Change { unmerged: true, path, before: None, after: None })?;
+    }
+    Ok(())
 }

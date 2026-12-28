@@ -13,6 +13,7 @@ impl Raw {
         let a = change.before.unwrap_or(empty);
         let b = change.after.unwrap_or(empty);
         let status = match (change.before, change.after) {
+            _ if change.unmerged => b'U',
             (None, None) => b'U',
             (None, _) => b'A',
             (_, None) => b'D',

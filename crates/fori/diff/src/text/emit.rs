@@ -1,0 +1,143 @@
+//! Unified hunk bodies; the caller owns file headers, path quoting and color.
+use super::{Edit, Options, Side, Workspace, is_binary, lines::space};
+use std::{io::Write, ops::Range};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Unified {
+    pub diff: Options,
+    pub context: usize,
+    pub inter_hunk: usize,
+    pub force_text: bool,
+}
+impl Default for Unified {
+    fn default() -> Self {
+        Self { diff: Options::default(), context: 3, inter_hunk: 0, force_text: false }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stat {
+    Binary { old: usize, new: usize },
+    Text { added: usize, deleted: usize },
+}
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortStat {
+    pub files: usize,
+    pub added: usize,
+    pub deleted: usize,
+}
+impl ShortStat {
+    /// Call for each displayed file, including mode-only changes.
+    pub fn record(&mut self, stat: Stat) {
+        self.files = self.files.saturating_add(1);
+        if let Stat::Text { added, deleted } = stat {
+            self.added = self.added.saturating_add(added);
+            self.deleted = self.deleted.saturating_add(deleted);
+        }
+    }
+}
+
+// As in Git xemit.c, ignored changes can bridge two other edits but do
+// not extend the hunk unless they are inside its context.
+fn next_hunk(edits: &[Edit], mut first: usize, context: usize, inter: usize) -> Option<Range<usize>> {
+    let max = context.saturating_mul(2).saturating_add(inter);
+    for (i, e) in edits.iter().enumerate().skip(first).take_while(|(_, e)| e.ignorable) {
+        if edits.get(i + 1).is_none_or(|next| next.old.start - e.old.end >= context) {
+            first = i + 1;
+        }
+    }
+    if first >= edits.len() {
+        return None;
+    }
+    let mut last = first;
+    let mut ignored = 0;
+    for i in first + 1..edits.len() {
+        let e = &edits[i];
+        let gap = e.old.start - edits[i - 1].old.end;
+        if gap > max || (gap >= context && last != i - 1 && e.old.start - edits[last].old.end + ignored > max) {
+            break;
+        }
+        if !e.ignorable || (gap < context && last == i - 1) {
+            last = i;
+            ignored = 0;
+        } else {
+            ignored += e.new.len();
+        }
+    }
+    Some(first..last + 1)
+}
+fn coordinates(out: &mut Vec<u8>, span: Range<usize>) {
+    let _ = write!(out, "{}", span.start + usize::from(!span.is_empty()));
+    if span.len() != 1 {
+        let _ = write!(out, ",{}", span.len());
+    }
+}
+fn function(line: &[u8]) -> Option<&[u8]> {
+    if !line.first().is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_' || c == b'$') {
+        return None;
+    }
+    let mut s = line.get(..80).unwrap_or(line);
+    while let Some((&c, rest)) = s.split_last()
+        && space(c)
+    {
+        s = rest;
+    }
+    Some(s)
+}
+fn records(out: &mut Vec<u8>, side: &Side, bytes: &[u8], range: Range<usize>, prefix: u8) {
+    for i in range {
+        out.push(prefix);
+        let line = side.line(bytes, i);
+        out.extend_from_slice(line);
+        if !line.ends_with(b"\n") {
+            out.extend_from_slice(b"\n\\ No newline at end of file\n");
+        }
+    }
+}
+impl Workspace {
+    /// Append the patch starting at the first @@. Binary changes return
+    /// sizes without a body; the caller supplies the binary path message.
+    pub fn unified(&mut self, old: &[u8], new: &[u8], options: Unified, out: &mut Vec<u8>) -> Stat {
+        if old == new {
+            return Stat::Text { added: 0, deleted: 0 };
+        }
+        if !options.force_text && (is_binary(old) || is_binary(new)) {
+            return Stat::Binary { old: old.len(), new: new.len() };
+        }
+        self.diff(old, new, options.diff);
+        let (mut deleted, mut added) = (0, 0);
+        let (mut pos, mut scanned, mut name) = (0, 0, &[][..]);
+        while let Some(range) = next_hunk(&self.edits, pos, options.context, options.inter_hunk) {
+            pos = range.end;
+            let first = &self.edits[range.start];
+            let last = &self.edits[range.end - 1];
+            let x = first.old.start.saturating_sub(options.context);
+            let y = first.new.start.saturating_sub(options.context);
+            let tail = options.context.min(self.old.ids.len() - last.old.end).min(self.new.ids.len() - last.new.end);
+            if let Some(label) = (scanned..x).rev().find_map(|i| function(self.old.line(old, i))) {
+                name = label;
+            }
+            scanned = x;
+            out.extend_from_slice(b"@@ -");
+            coordinates(out, x..last.old.end + tail);
+            out.extend_from_slice(b" +");
+            coordinates(out, y..last.new.end + tail);
+            out.extend_from_slice(b" @@");
+            if !name.is_empty() {
+                out.push(b' ');
+                out.extend_from_slice(name);
+            }
+            out.push(b'\n');
+            let mut cursor = y;
+            for edit in &self.edits[range] {
+                records(out, &self.new, new, cursor..edit.new.start, b' ');
+                records(out, &self.old, old, edit.old.clone(), b'-');
+                records(out, &self.new, new, edit.new.clone(), b'+');
+                cursor = edit.new.end;
+                deleted += edit.old.len();
+                added += edit.new.len();
+            }
+            records(out, &self.new, new, cursor..cursor + tail, b' ');
+        }
+        Stat::Text { added, deleted }
+    }
+}

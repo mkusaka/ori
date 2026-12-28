@@ -21,7 +21,9 @@ fori-refs = { path = "refs" }
 fori-repo = { path = "repo" }
 fori-work = { path = "work" }
 crc32fast = "1.5.6"
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 memchr = "2.8.4"
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
 rustix = { version = "1.1.7", features = ["fs", "process"] }
 sha1 = { version = "0.11.0", default-features = false }
 sha1dc = "0.1.5"

@@ -30,6 +30,11 @@ impl Repo {
     }
 }
 impl<H: HashKind> Trees<H> for Repo {
+    fn contains(&self, id: Id<H>) -> Result<bool> {
+        let hex = id.hex();
+        let (dir, name) = hex.as_str().split_at(2);
+        Ok(self.path.join(".git/objects").join(dir).join(name).is_file())
+    }
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
         let bytes = self.git(&["cat-file", "tree", id.hex().as_str()]);
         for e in TreeIter::<H>::new(&bytes) {
@@ -91,6 +96,43 @@ fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>>
             assert_eq!(out, expected);
         }
     }
+    let hex = new.hex();
+    let (dir, name) = hex.as_str().split_at(2);
+    fs::remove_file(p.join(".git/objects").join(dir).join(name))?;
+    assert_eq!(trees_from_index(&repo, &cached)?, new);
+    assert_eq!(repo.writes.get(), 3);
+    let id = hash_object::<H>(ObjectKind::Blob, b"after")?;
+    let put = |path: &'static [u8], stage| {
+        fori_index::Edit::Put(fori_index::Entry {
+            path,
+            stage,
+            id,
+            mode: 0o100644,
+            flags: Default::default(),
+            stat: Default::default(),
+        })
+    };
+    let mut bytes = Vec::new();
+    let mut missing = put(b"missing", 0);
+    if let fori_index::Edit::Put(ref mut e) = missing {
+        e.id = hash_object(ObjectKind::Blob, b"not stored")?;
+    }
+    Index::<H>::empty().write(&[missing], &Default::default(), &mut bytes)?;
+    assert!(trees_from_index(&repo, &Index::<H>::parse(bytes)?).is_err());
+    let mut bytes = Vec::new();
+    cached.write(
+        &[put(b"a.txt", 1), put(b"a.txt", 2), put(b"a.txt", 3), put(b"z", 2)],
+        &Default::default(),
+        &mut bytes,
+    )?;
+    fs::write(p.join(".git/index"), &bytes)?;
+    let conflict = Index::<H>::parse(bytes)?;
+    let mut actual = Vec::new();
+    fori_diff::tree_to_index(&repo, Some(old), &conflict, |change| {
+        Raw { nul: true, quote_path: true }.append(&mut actual, change)
+    })?;
+    let expected = repo.git(&["diff-index", "--cached", "--raw", "-z", old.hex().as_str()]);
+    assert_eq!(String::from_utf8_lossy(&actual), String::from_utf8_lossy(&expected));
     Ok(())
 }
 #[test]
