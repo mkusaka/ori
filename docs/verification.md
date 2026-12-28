@@ -61,6 +61,14 @@ constants or types from are not in that list, so everything is run again for eac
 Each proof and each control is an item of its own, divided among machines by the times in the same file. A machine has 16 GB and runs one harness at a time, with
 limits of 14.5 GB and one hour. The last job checks that each item has exactly one result.
 
+**The result that counts is the one from Actions.** Elsewhere only proofs that are being written are tried. No proof is about code that exists on macOS only, and none
+has to run elsewhere because of its size.
+
+A run of everything on macOS, to be compared with the one in Actions, was stopped on Dec 28 2026 as not needed. Of the 193 items at commit
+103460f5 it had finished 119 (92 proofs, 27 controls). 118 of them have the same verdict in both. The other one, `e25_ewah_returns_what_was_added_to_ones`, was proved
+in Actions with 6.9 GB and stopped on macOS at the limit of 14.5 GB, so that it has no verdict there. Two of the 118, `e22_obj_8` and `e22_obj_9`, were
+stopped at this limit in both, and have been rewritten since. The other 74 items were not compared.
+
 Kani compiles the whole of `gitcore` with `cfg(kani)`; the harnesses are in
 `crates/gitcore/src/proofs`, or in the module of the function if they need
 its private parts. The functions that report an error or die are
@@ -265,7 +273,7 @@ steps of the protocol, invariants that are proved for any number of steps and pr
 and have to fail. `run.py` runs them like the proofs, as M01 to M05.
 
 **A model proves nothing about the code.** These are no properties of the list, and no status there changes by them. They are what the
-functions of the fast version will be tied to. Nor are the assumptions shown
+present functions will be tied to in the [second part](#second-part), and those of the fast version later. Nor are the assumptions shown
 for the code of upstream or ori. References in files (S05 to S09, O09) do not have a specification here yet.
 
 All rest on `fs.rs`: a change of a name is seen completely or not at all; what is written is safe after `fsync`; a process can stop
@@ -281,24 +289,24 @@ directories. So nothing here says that a change that was reported is still there
 | M04 `stack.rs` | S10, S11 | `tables.list` names only tables that exist; a reader that opens all of them has the state of one moment; a missing table means that the list has changed | A4: no name of a table is used twice; with `reference` in `core.fsync` |
 | M05 `gc.rs` | R06, R07 | every reachable object is in a pack or a loose file at every moment | A5: an object is referred to within `gc.pruneExpire` after it was written or made new, and a `gc` takes less than that; A6: nobody begins to use an object that was unreachable and old when `gc` marked; A7: one program at a time removes objects. Upstream's notes on `git gc` say the same: without this there is a risk |
 
-## Postponed
+## Second part
 
-Decided on Dec 28 2026. The fast version ([PLAN.md](PLAN.md), stage 5; its draft is `docs/FAST.md` on the branch `docs/fast-version`) replaces a large part of the code, and a proof about code that is
-replaced is lost with it. So only what the fast version needs as well goes on here: specifications, reading and writing of formats, and
-parts without I/O that both can use. **The list keeps its 87 properties.** What is postponed stays `unproved` or `partial`, and is counted
-as such.
+Decided on Dec 28 2026. The fast version ([PLAN.md](PLAN.md), stage 5; its draft is `docs/FAST.md` on the branch `docs/fast-version`) replaces a large part of the code. What it needs as well is proved
+first: specifications, reading and writing of formats, and parts without I/O that both can use. The 39 properties below, or the parts of
+them named here, are about code that it replaces. **They are proved on the present code too, after the others**: the faithful version is
+the reference, so its own guarantees count. Until its proof is there, each keeps its status, `unproved` or `partial`.
 
-| Properties | What is postponed | Reason |
+| Properties | What comes in the second part | What the fast version does with it |
 |------------|-------------------|--------|
 | E15 | storing the entry; the reader is shown | the pool of entries in memory is replaced |
 | O03, O04, I04 | all | the index in memory is replaced. That it is sorted without duplicates is the precondition of O02, which stays |
-| O09, S01 to S11, S13, R06, R07 | the proof on the present functions | locks, transactions, writers and `gc` are replaced. **What they have to guarantee is not**: it goes on as state machines over a model of the file system, to which the new functions will be tied. Until then no status changes, since a model alone proves nothing |
+| O09, S01 to S11, S13, R06, R07 | the proof on the present functions | locks, transactions, writers and `gc` are replaced. **What they have to guarantee is not**: the state machines above come first. In the second part the present functions are tied to them; until then no status changes, since a model alone proves nothing |
 | R01 to R05 | all | walks over objects with flags in memory; history is read in another way |
 | S14, U05, U13 | all | the list of temporary files, the signal handlers and the start of programs are written for the present structure |
 | I01 | all | windows on packs in memory are replaced |
 | U01 to U03 | all | memory of index entries and objects is replaced |
-| U04, U06, U07 | blocks outside of the wrappers of `mmap`, zlib and PCRE2 | the wrappers can be shared, their callers are replaced |
-| U08 to U12, U15, U16 | all | conditions of single blocks of the present code. Each block is still examined in stage 2 |
+| U04, U06, U07 | blocks outside of the wrappers of `mmap`, zlib and PCRE2 | the wrappers can be shared and belong to the first part; their callers are replaced |
+| U08 to U12, U15, U16 | all | conditions of single blocks of the present code. Each block is examined in stage 2 as well |
 | U14 | all | libcurl and expat are to be replaced |
 
 Until then these are covered by what phase 1 has: the comparison with upstream, fault injection and fuzzing.
@@ -318,7 +326,7 @@ No property was added, split or dropped.
 * O02, O05, O06: the functions moved to files of their own, which Verus can read.
 * E18: after an empty line, a harness chose a position within the line, which there is none of, and all that followed counted as shown.
   Found by a cover property before the result was recorded. Since then each harness shows that its end is reached.
-* Dec 28 2026: 39 properties are postponed in whole or in part, because the fast version replaces their code (see [Postponed](#postponed)).
-  They stay in the list with their status. U04, U06 and U07 go on for the wrappers only.
+* Dec 28 2026: 39 properties, in whole or in part, were postponed because the fast version replaces their code, and taken up again on
+  the same day. They come after the others (see [Second part](#second-part)). Their status did not change by this.
 * I05, I07, O10, O12, S12: the functions moved to files of their own, which Verus can read. `binsearch` takes an `Fn` now instead of an `FnMut`; no caller needs more.
 * E12, E19, E20: reading a line of a commit and of `packed-refs`, and writing a record, are functions of their own now.

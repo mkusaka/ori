@@ -81,7 +81,8 @@ def git(*argv):
 
 def affected(items, commit):
     """The items that the changes since a commit can affect. A file counts for an item if one of its functions is in the proof. What
-    only has constants or types may be missed, for which there are the runs of everything."""
+    only has constants or types may be missed, for which there are the runs of everything. Where no earlier run tells the files, the
+    item counts as affected."""
     changed = {name for name in git("diff", "--name-only", "-z", "--no-renames", commit).split("\0") if name}
     if changed & {"Cargo.lock", "Cargo.toml", "crates/gitcore/Cargo.toml", HERE + "tools.sh"}:
         return items
@@ -97,6 +98,9 @@ def affected(items, commit):
     for name, item in items.items():
         ident, tool, harness, _, control = item
         files = set(known.get(name, (0, []))[1]) | set(known.get(f"{ident} {harness}", (0, []))[1])
+        if name not in known and f"{ident} {harness}" not in known:
+            result[name] = item
+            continue
         files |= {harness} if tool == "verus" else set()
         files |= {control[1]} if control else set()
         # The runner itself is tried on the smallest proof.
