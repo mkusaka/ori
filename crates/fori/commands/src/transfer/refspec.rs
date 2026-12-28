@@ -41,6 +41,37 @@ fn check(name: &[u8]) -> Result<()> {
     }
 }
 
+/// A push source paired with an explicit destination can be a revision
+/// expression. Wildcards must instead map a reference pattern to a pattern.
+pub(crate) fn check_push(raw: &[u8]) -> Result<()> {
+    if raw.starts_with(b"^") {
+        return Spec::fetch(raw).map(|_| ());
+    }
+    let rest = raw.strip_prefix(b"+").unwrap_or(raw);
+    if rest == b":" {
+        return Ok(());
+    }
+    let mut parts = rest.rsplitn(2, |&b| b == b':');
+    let dst = parts.next().unwrap_or_default();
+    let src = parts.next();
+    if dst.is_empty() || rest == b"::" {
+        return Err(Error::invalid("invalid push destination"));
+    }
+    if src.is_none() && dst == b"@" {
+        return Ok(());
+    }
+    check(dst)?;
+    if let Some(src) = src {
+        if src.contains(&b'*') != dst.contains(&b'*') {
+            return Err(Error::invalid("unpaired push wildcard"));
+        }
+        if src.contains(&b'*') {
+            check(src)?;
+        }
+    }
+    Ok(())
+}
+
 impl<'a> Spec<'a> {
     pub(crate) fn fetch(raw: &'a [u8]) -> Result<Self> {
         let (mode, rest) = match raw {
@@ -61,7 +92,7 @@ impl<'a> Spec<'a> {
         } else if source.contains(&b'*') != destination.is_some_and(|d| d.contains(&b'*')) {
             return Err(Error::invalid("unpaired wildcard in fetch refspec"));
         }
-        let source = if source.is_empty() { b"HEAD" } else { source };
+        let source = if source.is_empty() || source == b"@" { b"HEAD" } else { source };
         let destination = destination.filter(|name| !name.is_empty());
         check(source)?;
         if let Some(name) = destination {

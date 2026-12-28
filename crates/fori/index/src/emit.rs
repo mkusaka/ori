@@ -44,7 +44,7 @@ impl<H: HashKind> Splice<'_, H> {
         for piece in &self.pieces {
             match &piece.source {
                 Source::Changed(e) => {
-                    if index.monitor.is_some() && !e.flags.fsmonitor_valid {
+                    if self.monitor.is_some() && !e.flags.fsmonitor_valid {
                         dirty.resize(piece.first / 64 + 1, 0);
                         *dirty.last_mut().ok_or_else(bad)? |= 1u64 << (piece.first % 64);
                     }
@@ -56,7 +56,7 @@ impl<H: HashKind> Splice<'_, H> {
                     previous = e.path;
                 }
                 Source::Raw(range) => {
-                    if let Some(m) = &index.monitor {
+                    if let Some(m) = self.monitor {
                         m.copy(&mut dirty, range.start, piece.first, range.len());
                     }
                     let mut cursor = range.start;
@@ -151,7 +151,7 @@ impl<H: HashKind> Splice<'_, H> {
             out.extend_from_slice(&u32::try_from(payload.len()).map_err(|_| bad())?.to_be_bytes());
             out.extend_from_slice(payload);
         }
-        if let Some(m) = &self.index.monitor {
+        if let Some(m) = self.monitor {
             m.write(out, dirty)?;
         }
         if self.index.extension(b"sdir").is_some() {

@@ -153,7 +153,7 @@ impl<H: HashKind> Index<H> {
         }
         self.offsets.map(|table| word(&self.bytes, table - 4 * (self.count - row))).transpose()
     }
-    fn offset(&self, i: usize) -> Result<u64> {
+    pub(super) fn offset(&self, i: usize) -> Result<u64> {
         if i >= self.count {
             return Err(invalid());
         }

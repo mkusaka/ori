@@ -91,6 +91,9 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         self.dirs.last().map(|(_, fd)| fd).ok_or_else(|| Error::invalid("missing worktree directory"))
     }
     fn parent<'b>(&mut self, name: &'b [u8]) -> Result<&'b [u8]> {
+        self.find_parent(name)?.ok_or_else(changed)
+    }
+    fn find_parent<'b>(&mut self, name: &'b [u8]) -> Result<Option<&'b [u8]>> {
         RepoPath::new(name)?;
         while !self.base.is_empty() && !name.strip_prefix(self.base.as_slice()).is_some_and(|r| r.starts_with(b"/")) {
             self.dirs.pop();
@@ -100,11 +103,25 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         let mut start = if self.base.is_empty() { 0 } else { self.base.len() + 1 };
         while let Some(i) = memchr::memchr(b'/', name.get(start..).ok_or_else(changed)?) {
             let end = start + i;
-            let fd = child(self.fd()?, name.get(start..end).ok_or_else(changed)?)?.ok_or_else(changed)?;
+            let Some(fd) = child(self.fd()?, name.get(start..end).ok_or_else(changed)?)? else { return Ok(None) };
             self.enter(fd, name.get(..end).ok_or_else(changed)?)?;
             start = end + 1
         }
-        name.get(start..).ok_or_else(changed)
+        Ok(Some(name.get(start..).ok_or_else(changed)?))
+    }
+    /// Read a regular worktree file without filters or normalization, retaining
+    /// the directory and attribute layers for subsequent queries. Missing paths,
+    /// symlinks and other nonregular files leave the output empty.
+    pub fn read_raw(&mut self, name: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+        out.clear();
+        let Some(leaf) = self.find_parent(name)? else { return Ok(false) };
+        let fd = self.fd()?;
+        let Some(stat) = crate::tracked::measure(fd, leaf)? else { return Ok(false) };
+        if stat.mode & 0o170000 != 0o100000 {
+            return Ok(false);
+        }
+        stable_read(fd, leaf, name, &stat, out, false)?;
+        Ok(true)
     }
     #[must_use]
     pub fn for_add(mut self) -> Self {
@@ -114,6 +131,12 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     pub fn attributes(&mut self, name: &[u8], directory: bool) -> Result<fori_repo::Resolved<'_>> {
         self.parent(name)?;
         Ok(self.attrs.query(name, directory))
+    }
+    /// A path being checked out may not have a parent yet. Retain the
+    /// attribute stack of its nearest existing ancestor without creating it.
+    pub fn checkout_attributes(&mut self, name: &[u8]) -> Result<fori_repo::Resolved<'_>> {
+        self.find_parent(name)?;
+        Ok(self.attrs.query(name, false))
     }
     pub fn preflight(&mut self, name: &[u8]) -> Result<()> {
         crate::encoding::Encoding::select(&self.attributes(name, false)?).map(|_| ())
@@ -165,7 +188,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             let attrs = self.attrs.query(name, false);
             let encoding = crate::encoding::Encoding::select(&attrs)?;
             filter_ran = crate::filter::clean(&mut self.filters, self.repo, attrs.get(b"filter"), name, out)?;
-            encoding.encode(out)?;
+            encoding.encode(out, name, self.writing.then_some(self.conversion))?;
             crate::convert::normalize(self.conversion, &attrs, out, self.writing.then_some(name), || {
                 let Some(entry) = self.index.get(name, 0)? else { return Ok(false) };
                 self.scratch.clear();
@@ -216,7 +239,7 @@ fn stable_read(
                 let file = fs::openat(fd, leaf, flags() | OFlags::NONBLOCK, Mode::empty())
                     .map_err(|e| Error::io("open", path(name), e.into()))?;
                 let raw = fs::fstat(&file).map_err(|e| Error::io("stat", path(name), e.into()))?;
-                let size = usize::try_from(raw.st_size).map_err(|_| Error::unsupported("worktree file too large"))?;
+                let size = usize::try_from(raw.st_size).map_err(|_| Error::invalid("invalid worktree file size"))?;
                 let before = FileStat::from(raw);
                 if before.mode & 0o170000 != 0o100000 || !writing && before.mode != expected.mode {
                     return Err(changed());
@@ -226,7 +249,7 @@ fn stable_read(
                 while out.len() < size {
                     if out.len() == out.capacity() {
                         out.try_reserve((size - out.len()).min(1024 * 1024))
-                            .map_err(|_| Error::unsupported("worktree file too large"))?;
+                            .map_err(|_| Error::invalid("cannot allocate worktree file buffer"))?;
                     }
                     match rustix::io::read(&file, rustix::buffer::spare_capacity(out)) {
                         Ok(0) => break,
@@ -241,7 +264,7 @@ fn stable_read(
                     return Ok(before);
                 }
             }
-            _ => return Err(Error::unsupported("non-blob worktree path")),
+            _ => return Err(Error::invalid("not a regular file or symlink")),
         }
     }
     Err(changed())

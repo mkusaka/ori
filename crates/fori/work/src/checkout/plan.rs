@@ -11,6 +11,21 @@ pub struct Plan<'a, H: HashKind> {
     pub edits: Vec<(RepoPath<'a>, Change<H>)>,
 }
 
+impl<'a, H: HashKind> Plan<'a, H> {
+    /// Include preflighted obstructions outside the tree/index union.
+    pub fn displace(&mut self, names: &'a [Vec<u8>]) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        for name in names {
+            self.removals.push(RepoPath::new(name)?);
+        }
+        self.removals.sort_by_cached_key(|p| (Reverse(p.as_bytes().iter().filter(|&&b| b == b'/').count()), *p));
+        self.removals.dedup();
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub enum Decision<'a, H: HashKind> {
     Ready(Plan<'a, H>),

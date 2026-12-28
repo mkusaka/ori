@@ -110,6 +110,95 @@ fn fixture(algo: &str, tables: bool, suffix: &str) -> std::io::Result<Repo> {
 }
 
 #[cfg(unix)]
+#[test]
+fn relocation_veto_preserves_only_existing_parents() -> Test {
+    struct Veto(bool);
+    impl TransactionHook for Veto {
+        fn run(&mut self, phase: Phase, _: &[u8]) -> fori_core::Result<()> {
+            if matches!(phase, Phase::Prepared) {
+                self.0 = true;
+                return Err(fori_core::Error::invalid("veto"));
+            }
+            Ok(())
+        }
+    }
+    let repo = fixture("sha1", false, "relocation-veto")?;
+    repo.git(&["update-ref", "refs/remotes/old/main", "HEAD"]);
+    let root = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&root, &root);
+    let source = RefName::new(b"refs/remotes/old/main")?;
+    let dest = RefName::new(b"refs/remotes/next/nested/main")?;
+    let parent = root.join("refs/remotes/next");
+    fs::create_dir(&parent)?;
+    let id = store.resolve(source)?.id.ok_or("missing test ref")?;
+    let edits = [
+        Edit {
+            name: source,
+            expected: Expected::Id(id),
+            change: Change::Delete,
+            follow: Follow::NoDeref,
+            message: b"",
+        },
+        Edit {
+            name: dest,
+            expected: Expected::Missing,
+            change: Change::Set(id),
+            follow: Follow::NoDeref,
+            message: b"rename",
+        },
+    ];
+    let mut veto = Veto(false);
+    let tx = Transaction {
+        edits: &edits,
+        committer: b"Test <test@example.org> 1700000000 +0000",
+        logs: LogPolicy::Normal,
+        hook: Some(&mut veto),
+    };
+    assert!(store.prepare_relocation(tx, fori_refs::Relocation::Transaction).is_err());
+    assert!(veto.0);
+    assert!(parent.is_dir());
+    assert!(!parent.join("nested").try_exists()?);
+    assert_eq!(store.resolve(source)?.id, Some(id));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn checked_log_roots() -> Test {
+    for tables in [false, true] {
+        let repo = fixture("sha1", tables, "log-roots")?;
+        let dir = repo.0.join(".git");
+        let refs: Box<dyn RefStore<Sha1>> = if tables {
+            Box::new(fori_refs::Reftable::new(&dir))
+        } else {
+            let logs = dir.join("logs/refs/heads");
+            fs::copy(logs.join("main"), logs.join("orphan"))?;
+            fs::write(logs.join("held.lock"), b"in progress")?;
+            Box::new(Files::new(&dir, &dir))
+        };
+        let names = refs.reflog_names()?;
+        assert_eq!([names.join(&b'\n'), vec![b'\n']].concat(), repo.git(&["reflog", "list"]));
+        for name in names {
+            let name = RefName::new(&name)?;
+            assert!(refs.reflog_exists(name)?);
+            let log = refs.reflog(name)?;
+            let entries = log.checked_entries().collect::<fori_core::Result<Vec<_>>>()?;
+            assert!(!entries.is_empty());
+            assert!(entries.into_iter().eq(log.entries()));
+        }
+        if !tables {
+            let path = dir.join("logs/refs/heads/orphan");
+            let mut bytes = fs::read(&path)?;
+            bytes.extend_from_slice(b"damaged\ntruncated");
+            fs::write(path, bytes)?;
+            let log = refs.reflog(RefName::new(b"refs/heads/orphan")?)?;
+            assert_eq!(log.checked_entries().filter(Result::is_err).count(), 2);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn recording_hook(git: &Repo) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let hook = git.0.join(".git/hooks/reference-transaction");

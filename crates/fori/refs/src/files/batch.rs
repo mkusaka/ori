@@ -29,7 +29,10 @@ impl<H: HashKind> Pending<H> {
                     None => Ok(Next::Done),
                 }
             }
-            Self::Broken => Ok(Next::Done),
+            Self::Broken => {
+                page.report_broken(key);
+                Ok(Next::Done)
+            }
         }
     }
 }
@@ -42,7 +45,8 @@ impl<H: HashKind> Files<H> {
         };
         let mut terminal: Option<Vec<u8>> = None;
         for _ in 0..4 {
-            let name = RefName::new(terminal.as_deref().unwrap_or(&first))?;
+            let name = RefName::new(terminal.as_deref().unwrap_or(&first))
+                .map_err(|_| Error::corrupt("broken symbolic reference"))?;
             match loose(&self.path(name, false)?)? {
                 Some(Target::Direct(id, peel)) => {
                     return Ok(Pending::Alias { first, terminal: None, value: Some((id, peel)) });

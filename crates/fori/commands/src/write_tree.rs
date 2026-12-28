@@ -32,10 +32,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 fn write<H: HashKind>(ctx: &mut Context<'_>, prefix: &[u8]) -> Result<ExitStatus> {
+    crate::effects::index::policy(ctx)?;
     let objects = ctx.objects::<H>()?;
     let store = Store(&objects);
     let path = &ctx.repo.layout.index_file;
-    let snapshot = Snapshot::read(path)?;
+    let snapshot = Snapshot::<H>::read(path)?;
+    verify(&snapshot.index)?;
     let id = if let Some(lock) = LockedIndex::optional(ctx, snapshot) {
         let updates = Updates::for_image(lock.base());
         let mut checked = lock.check(ctx, updates)?;
@@ -46,10 +48,48 @@ fn write<H: HashKind>(ctx: &mut Context<'_>, prefix: &[u8]) -> Result<ExitStatus
         id
     } else {
         let index = Snapshot::<H>::read(path)?;
+        verify(&index.index)?;
         subtree(&store, fori_diff::trees_from_index(&store, &index.index)?, prefix)?
     };
     ctx.line(id.hex().as_bytes())?;
     Ok(ExitStatus::Success)
+}
+
+// As in cache-tree.c, validate the entire image before emitting even the
+// first subtree. A name like docs-1 sorts between docs and docs/file.
+fn verify<H: HashKind>(image: &fori_index::Image<H>) -> Result<()> {
+    let mut errors = 0;
+    for slot in image.conflicts() {
+        let entry = image.entry(slot)?;
+        if errors == 10 {
+            eprintln!("...");
+            break;
+        }
+        eprintln!("{}: unmerged ({})", String::from_utf8_lossy(entry.path), entry.id.hex().as_str());
+        errors += 1;
+    }
+    if errors == 0 {
+        let mut previous: Option<&[u8]> = None;
+        for slot in image.slots() {
+            let next = image.path(slot)?;
+            let Some(name) = previous.replace(next) else { continue };
+            if !next.strip_prefix(name).and_then(|s| s.first()).is_some_and(|b| *b <= b'/') {
+                continue;
+            }
+            let Some(pos) = image.directory(name).next() else { continue };
+            let other = image.path(image.slot(pos).ok_or_else(|| Error::corrupt("index directory range"))?)?;
+            if errors == 10 {
+                eprintln!("...");
+                break;
+            }
+            eprintln!("You have both {} and {}", String::from_utf8_lossy(name), String::from_utf8_lossy(other));
+            errors += 1;
+        }
+    }
+    if errors != 0 {
+        return Err(Error::invalid("git-write-tree: error building trees"));
+    }
+    Ok(())
 }
 
 fn subtree<H: HashKind>(store: &impl ReadTrees<H>, mut root: Id<H>, prefix: &[u8]) -> Result<Id<H>> {

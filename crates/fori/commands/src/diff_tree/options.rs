@@ -14,7 +14,7 @@ pub(super) enum Names {
     Raw,
 }
 #[derive(Default, Clone, Copy, PartialEq)]
-pub(super) enum Detection {
+pub(crate) enum Detection {
     #[default]
     Off,
     Renames,
@@ -23,9 +23,11 @@ pub(super) enum Detection {
 
 #[derive(Default)]
 pub(super) struct Options {
+    pub colour: crate::colour::Palette,
     pub names: Names,
     pub patch: bool,
     pub stat: bool,
+    pub merge_summary: Option<bool>,
     pub numstat: bool,
     pub shortstat: bool,
     pub z: bool,
@@ -38,10 +40,23 @@ pub(super) struct Options {
     pub reverse: bool,
     pub abbrev: Option<usize>,
     pub full_index: bool,
+    pub ellipsis: bool,
     pub detection: Detection,
     pub threshold: u16,
     pub limit: usize,
     pub unified: Unified<'static>,
+}
+
+fn set_algorithm(options: &mut Options, name: &[u8]) -> Result<()> {
+    use fori_diff::text::Algorithm;
+    options.unified.diff.minimal = name.eq_ignore_ascii_case(b"minimal");
+    options.unified.diff.algorithm = match name.to_ascii_lowercase().as_slice() {
+        b"patience" => Algorithm::Patience(&[]),
+        b"histogram" => Algorithm::Histogram,
+        b"minimal" | b"default" | b"myers" => Algorithm::Myers,
+        _ => return Err(Error::invalid("unknown diff algorithm")),
+    };
+    Ok(())
 }
 
 fn score(bytes: &[u8]) -> Result<u16> {
@@ -79,10 +94,17 @@ impl Options {
         args: &'a [OsString],
         command: Command,
     ) -> Result<(Self, Vec<&'a [u8]>, Pathspec)> {
-        let porcelain = command == Command::Diff;
+        let mut external = command == Command::Diff;
+        let porcelain = matches!(command, Command::Diff | Command::Log);
+        let mut textconv = porcelain;
         let config = &ctx.repo.config;
         let mut options = Self {
+            colour: if porcelain { ctx.colour("diff")? } else { ctx.colour("diff")?.force(false) },
             recursive: command != Command::Tree,
+            ellipsis: std::env::var_os("GIT_PRINT_SHA1_ELLIPSIS")
+                .map(|v| fori_repo::config_boolean(Some(v.as_bytes())))
+                .transpose()?
+                .unwrap_or(false),
             limit: usize::try_from(config.integer("diff.renamelimit", 1000)?)
                 .map_err(|_| Error::invalid("rename limit"))?,
             ..Default::default()
@@ -95,10 +117,15 @@ impl Options {
             } else {
                 Detection::Off
             };
+            if let Some(algorithm) = config.get("diff.algorithm") {
+                set_algorithm(&mut options, algorithm)?;
+            }
             options.unified.context =
                 usize::try_from(config.integer("diff.context", 3)?).map_err(|_| Error::invalid("diff context"))?;
         }
         let mut revs = Vec::new();
+        let explicit = args.iter().any(|a| a == "--");
+        let mut implicit = None;
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             let arg = arg.as_bytes();
@@ -130,6 +157,8 @@ impl Options {
                 b"--root" => options.root = true,
                 b"--no-commit-id" => options.no_id = true,
                 b"--cached" | b"--staged" if matches!(command, Command::Diff | Command::Index) => options.cached = true,
+                b"--no-textconv" => textconv = false,
+                b"--textconv" => textconv = true,
                 b"--no-renames" => options.detection = Detection::Off,
                 b"--find-renames" => options.detection = Detection::Renames,
                 b"--find-copies" => options.detection = Detection::Copies,
@@ -148,14 +177,18 @@ impl Options {
                 b"--ignore-blank-lines" => options.unified.diff.ignore_blank_lines = true,
                 b"--no-indent-heuristic" => options.unified.diff.indent_heuristic = false,
                 b"--minimal" => options.unified.diff.minimal = true,
-                b"--no-color" | b"--color=never" | b"--no-ext-diff" => {}
+                b"--patience" => set_algorithm(&mut options, b"patience")?,
+                b"--histogram" => set_algorithm(&mut options, b"histogram")?,
+                b"--no-color" | b"--color=never" => options.colour = options.colour.force(false),
+                b"--color" | b"--color=always" => options.colour = options.colour.force(true),
+                b"--color=auto" => options.colour = options.colour.auto(),
+                b"--no-ext-diff" => external = false,
+                b"--ext-diff" => external = true,
                 [b'-', b'U', n @ ..] => {
                     options.patch = true;
-                    options.unified.context = number(if n.is_empty() {
-                        iter.next().ok_or_else(|| Error::invalid("missing context"))?.as_bytes()
-                    } else {
-                        n
-                    })?;
+                    if !n.is_empty() {
+                        options.unified.context = number(n)?;
+                    }
                 }
                 _ if arg.starts_with(b"--") => {
                     let mut pair = arg.splitn(2, |&b| b == b'=');
@@ -163,6 +196,7 @@ impl Options {
                     let value = pair.next().ok_or_else(|| Error::unsupported("diff option"))?;
                     match key {
                         b"--abbrev" => options.abbrev = Some(number(value)?.max(4)),
+                        b"--diff-algorithm" => set_algorithm(&mut options, value)?,
                         b"--unified" => {
                             options.patch = true;
                             options.unified.context = number(value)?;
@@ -176,6 +210,15 @@ impl Options {
                     }
                 }
                 _ if arg.starts_with(b"-") => return Err(Error::unsupported("diff option")),
+                _ if !explicit
+                    && (command == Command::Files
+                        || ctx.repo.layout.worktree.is_some()
+                            && ctx.cwd.join(std::ffi::OsStr::from_bytes(arg)).symlink_metadata().is_ok()) =>
+                {
+                    let start = args.len().saturating_sub(iter.len()).saturating_sub(1);
+                    implicit = args.get(start..);
+                    break;
+                }
                 _ => revs.push(arg),
             }
         }
@@ -186,11 +229,35 @@ impl Options {
                 options.names = Names::Raw;
             }
         }
+        if external
+            && options.patch
+            && !options.quiet
+            && (std::env::var_os("GIT_EXTERNAL_DIFF").is_some() || config.get("diff.external").is_some())
+        {
+            return Err(Error::unsupported("external diff command"));
+        }
+        if options.bodies()
+            && config.entries().any(|(_, key, _)| {
+                key.strip_prefix(b"diff.").is_some_and(|tail| {
+                    [b".algorithm".as_slice(), b".binary", b".funcname", b".xfuncname", b".command"]
+                        .iter()
+                        .any(|suffix| tail.ends_with(suffix))
+                })
+            })
+        {
+            return Err(Error::unsupported("custom diff driver"));
+        }
+        if textconv
+            && options.bodies()
+            && config.entries().any(|(_, key, _)| key.starts_with(b"diff.") && key.ends_with(b".textconv"))
+        {
+            return Err(Error::unsupported("textconv diff driver"));
+        }
         options.recursive |= options.patch || options.summary();
         if matches!(options.names, Names::Only | Names::Status) && (options.patch || options.summary()) {
             return Err(Error::invalid("incompatible diff output options"));
         }
-        let paths = Pathspec::parse(&ctx.repo.layout.prefix, iter.as_slice())?;
+        let paths = Pathspec::parse(&ctx.repo.layout.prefix, implicit.unwrap_or(iter.as_slice()))?;
         if paths.needs_attributes() {
             return Err(Error::unsupported("diff attribute pathspec"));
         }

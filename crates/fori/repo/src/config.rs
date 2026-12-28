@@ -124,7 +124,7 @@ fn canonical(key: &[u8]) -> Cow<'_, [u8]> {
     }
     normalized
 }
-pub(crate) fn boolean(value: Option<&[u8]>) -> Result<bool> {
+pub fn boolean(value: Option<&[u8]>) -> Result<bool> {
     let Some(v) = value else { return Ok(true) };
     for (word, b) in [
         (b"yes".as_slice(), true),
@@ -144,7 +144,7 @@ pub(crate) fn boolean(value: Option<&[u8]>) -> Result<bool> {
 fn number_error() -> Error {
     Error::invalid("invalid config number")
 }
-pub(crate) fn integer(v: &[u8]) -> Result<i64> {
+pub fn integer(v: &[u8]) -> Result<i64> {
     let (digits, scale) = match v.split_last() {
         Some((b'k' | b'K', r)) => (r, 1024),
         Some((b'm' | b'M', r)) => (r, 1 << 20),

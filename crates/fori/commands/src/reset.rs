@@ -96,6 +96,23 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
 }
 
 fn apply<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    checked::<H>(ctx, args, None)
+}
+
+pub(crate) fn replay<H: HashKind>(
+    ctx: &mut Context<'_>,
+    expected: Id<H>,
+    target: Id<H>,
+    operation: Option<&[u8]>,
+) -> Result<ExitStatus> {
+    checked(ctx, &["--merge".into(), target.to_string().into()], Some((expected, operation)))
+}
+
+fn checked<H: HashKind>(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    replay: Option<(Id<H>, Option<&[u8]>)>,
+) -> Result<ExitStatus> {
     let opts = parse::<H>(ctx, args)?;
     let git = &ctx.repo.layout.git_dir;
     if ctx.repo.config.boolean("core.sparsecheckout", false)? || ctx.repo.config.boolean("submodule.recurse", false)? {
@@ -104,14 +121,14 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
     let store = refs::store::<H>(ctx)?;
     let head = RefName::new(b"HEAD")?;
     let old = store.resolve(head)?.id;
+    if replay.is_some_and(|(expected, _)| old != Some(expected)) {
+        return Err(Error::invalid("HEAD changed during replay"));
+    }
     let objects = ctx.objects::<H>()?;
-    let next = if opts.rev == b"HEAD" { old } else { Some(revision::resolve::<H>(ctx, opts.rev)?.id) };
+    let mut next = if opts.rev == b"HEAD" { old } else { Some(revision::resolve::<H>(ctx, opts.rev)?.id) };
     let paths = !opts.paths.is_empty();
-    if !paths
-        && let Some(id) = next
-        && objects.header(&id)?.0 != ObjectKind::Commit
-    {
-        return Err(Error::invalid("not a commit"));
+    if !paths && let Some(id) = next {
+        next = Some(fori_history::peel(&objects, id, fori_history::Peel::To(ObjectKind::Commit), &mut Vec::new())?.0);
     }
     let tree = next.map(|id| revision::tree(&objects, id, &mut Vec::new())).transpose()?;
     let committer = if paths {
@@ -127,18 +144,10 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
         return Err(Error::invalid("Cannot reset in the middle of a merge."));
     }
     if !paths
-        && [
-            "MERGE_HEAD",
-            "MERGE_MSG",
-            "MERGE_MODE",
-            "MERGE_AUTOSTASH",
-            "SQUASH_MSG",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "sequencer",
-        ]
-        .iter()
-        .any(|file| git.join(file).exists())
+        && replay.is_none()
+        && ["MERGE_AUTOSTASH", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer"]
+            .iter()
+            .any(|file| git.join(file).exists())
     {
         return Err(Error::unsupported("reset during operation"));
     }
@@ -210,6 +219,9 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
             let short = revision::abbreviated(&objects, id, &hex, revision::minimum(&ctx.repo.config, &objects)?)?;
             ctx.line(&[b"HEAD is now at ".as_slice(), short, b" ", title].concat())?;
         }
+    }
+    if let Some((_, Some(name))) = replay {
+        crate::effects::sequence::operation_head(ctx, &*store, name, None)?;
     }
     switch::clear_state(ctx, &*store, &committer)?;
     Ok(status)

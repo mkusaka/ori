@@ -1,7 +1,11 @@
 pub(crate) mod config;
+pub(crate) mod local;
 pub(crate) mod map;
+mod negotiate;
 pub(crate) mod receive;
 pub(crate) mod refspec;
+pub(crate) mod send;
+pub(crate) mod shallow;
 pub(crate) mod updates;
 
 use fori_core::{Error, Result};
@@ -41,10 +45,35 @@ fn allowed(config: &Config, protocol: &str) -> Result<bool> {
             .is_none_or(|v| matches!(v.as_bytes(), b"1" | b"yes" | b"true" | b"on")))
 }
 
-pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negotiated> {
+fn connection(config: &Config, url: &[u8]) -> Result<(Endpoint, Ssh)> {
     let endpoint = Endpoint::parse(url)?;
     if !allowed(config, endpoint.protocol())? {
         return Err(Error::invalid(format!("transport '{}' not allowed", endpoint.protocol())));
+    }
+    let setting = |key| config.get(key).map(|bytes| OsStr::from_bytes(bytes).to_owned());
+    let ssh = Ssh { command: setting("core.sshCommand"), variant: setting("ssh.variant"), family: None };
+    Ok((endpoint, ssh))
+}
+
+pub(crate) fn open_push(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negotiated> {
+    let (endpoint, ssh) = connection(config, url)?;
+    endpoint.open_push(cwd, &ssh).map_err(transport_error)
+}
+
+pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negotiated> {
+    let (endpoint, ssh) = connection(config, url)?;
+    if let Endpoint::Local(path) = &endpoint {
+        let source = cwd.join(path);
+        if source.is_file() {
+            use std::io::Read;
+            let mut header = [0u8; 16];
+            if let Ok(mut file) = std::fs::File::open(&source)
+                && file.read_exact(&mut header).is_ok()
+                && matches!(&header, b"# v2 git bundle\n" | b"# v3 git bundle\n")
+            {
+                return Err(Error::unsupported("bundle transport"));
+            }
+        }
     }
     let version = match config.raw("protocol.version") {
         Some(Some(b"0")) => Version::V0,
@@ -52,7 +81,5 @@ pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negotiated
         Some(Some(b"2")) | None => Version::V2,
         _ => return Err(Error::invalid("invalid protocol version")),
     };
-    let setting = |key| config.get(key).map(|bytes| OsStr::from_bytes(bytes).to_owned());
-    let ssh = Ssh { command: setting("core.sshCommand"), variant: setting("ssh.variant"), family: None };
     endpoint.open(cwd, &ssh, version).map_err(transport_error)
 }

@@ -4,8 +4,11 @@ use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore, Target};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
+mod input;
+
 #[derive(Default)]
 struct Options<'a> {
+    stdin: bool,
     delete: bool,
     immediate: bool,
     create_log: bool,
@@ -40,7 +43,10 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], sym: bool) -> Result<ExitStat
             b"-q" | b"--quiet" if sym => opts.quiet = true,
             b"--no-deref" if !sym => opts.immediate = true,
             b"--create-reflog" if !sym => opts.create_log = true,
-            b"--stdin" | b"--batch-updates" | b"-z" if !sym => {
+            b"--no-create-reflog" if !sym => opts.create_log = false,
+            b"--no-no-deref" if !sym => opts.immediate = false,
+            b"--stdin" if !sym => opts.stdin = true,
+            b"--batch-updates" | b"-z" if !sym => {
                 return Err(Error::unsupported("update-ref batch input"));
             }
             b"-m" => {
@@ -50,7 +56,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], sym: bool) -> Result<ExitStat
                 }
                 opts.message = reason;
             }
-            _ if arg.starts_with(b"-") => return Ok(ExitStatus::Usage),
+            _ if arg.starts_with(b"-") => return Err(Error::unsupported("reference option")),
             _ => opts.args.push(arg),
         }
     }
@@ -63,12 +69,15 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], sym: bool) -> Result<ExitStat
 }
 
 fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
+    if opts.stdin {
+        return input::run::<H>(ctx, opts);
+    }
     let (name, value, old) = match (opts.delete, opts.args.as_slice()) {
         (true, [name, rest @ ..]) if rest.len() <= 1 => (*name, None, rest.first()),
         (false, [name, value, rest @ ..]) if rest.len() <= 1 => (*name, Some(*value), rest.first()),
         _ => return Ok(ExitStatus::Usage),
     };
-    let name = RefName::new(name)?;
+    let name = if opts.delete { RefName::for_deletion(name)? } else { RefName::new(name)? };
     let refs = crate::effects::refs::store::<H>(ctx)?;
     let follow = if opts.immediate { Follow::NoDeref } else { Follow::Dereference };
     let change = match value {

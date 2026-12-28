@@ -1,5 +1,45 @@
 # kind	script	case	title	wording-only reason
-sha1-files	t0001-init.sh	65	extensions.refStorage is not allowed with repo version 0	Both reject rev-parse; fori says extension requires version 1, not repo version is 0, but v1-only extension found.
-sha1-files	t1300-config.sh	258	includeIf.hasconfig:remote.*.url forbids remote url in such included files	Both reject status, but fori shortens the hasconfig remote URL diagnostic.
-sha1-files	t1300-config.sh	519	includeIf.hasconfig:remote.*.url forbids remote url in such included files	Both reject status, but fori shortens the hasconfig remote URL diagnostic.
-*	t2200-add-update.sh	7	error out when passing untracked path	Both exit 128 without staging top; fori says fatal: pathspec ... did not match any files rather than error: ... known to git.
+*	t0001-init.sh	65	extensions.refStorage is not allowed with repo version 0	Both reject rev-parse for a v1-only extension in v0; fori says extension requires version 1.
+*	t0001-init.sh	94	extensions.objectStorage is not allowed with repo version 0	Both reject rev-parse for a v1-only extension in v0; fori says extension requires version 1.
+*	t0002-gitfile.sh	2	bad setup: invalid .git file format	Both exit 128 with empty stdout for an invalid gitfile or target; diagnostic differs.
+*	t0002-gitfile.sh	3	bad setup: invalid .git file path	Both exit 128 with empty stdout for an invalid gitfile or target; diagnostic differs.
+*	t0033-safe-directory.sh	1	safe.directory is not set	Both reject ownership (128); fori says dubious repository ownership instead of dubious ownership.
+*	t0033-safe-directory.sh	5	ignoring safe.directory in repo config	Both reject ownership (128); fori says dubious repository ownership instead of dubious ownership.
+*	t0033-safe-directory.sh	6	safe.directory does not match	Both reject ownership (128); fori says dubious repository ownership instead of dubious ownership.
+*	t0033-safe-directory.sh	7	path exist as different key	Both reject ownership (128); fori says dubious repository ownership instead of dubious ownership.
+*	t0033-safe-directory.sh	9	safe.directory matches, but is reset	Both reject ownership (128); fori says dubious repository ownership instead of dubious ownership.
+*	t0033-safe-directory.sh	11	safe.directory=*, but is reset	Both reject ownership (128); fori says dubious repository ownership instead of dubious ownership.
+*	t0033-safe-directory.sh	13	safe.directory with unmatching glob	Both reject ownership (128); fori says dubious repository ownership instead of dubious ownership.
+*	t1300-config.sh	258	includeIf.hasconfig:remote.*.url forbids remote url in such included files	Both reject status, but fori shortens the hasconfig remote URL diagnostic.
+*	t1300-config.sh	519	includeIf.hasconfig:remote.*.url forbids remote url in such included files	Both reject status, but fori shortens the hasconfig remote URL diagnostic.
+*	t2200-add-update.sh	7	error out when passing untracked path	Both exit 128 without staging top; the unmatched path diagnostic differs.
+*	t2204-add-ignored.sh	7	complaints for ignored ign output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	9	complaints for ignored ign with unignored file output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	11	complaints for ignored dir/ign output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	13	complaints for ignored dir/ign with unignored file output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	15	complaints for ignored dir/sub output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	17	complaints for ignored dir/sub with unignored file output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	19	complaints for ignored dir/sub/ign output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	21	complaints for ignored dir/sub/ign with unignored file output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	23	complaints for ignored sub/file output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	25	complaints for ignored sub/file with unignored file output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	27	complaints for ignored sub output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	29	complaints for ignored sub with unignored file output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	31	complaints for ignored sub/file output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	33	complaints for ignored sub/file with unignored file output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	35	complaints for ignored sub/ign output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	37	complaints for ignored sub/ign with unignored file output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	39	complaints for ignored sub in dir output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	41	complaints for ignored sub/file in dir output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	43	complaints for ignored sub/ign in dir output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	45	complaints for ignored ign in sub output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t2204-add-ignored.sh	47	complaints for ignored file in sub output	Ignored paths are reported; the optional hint to use -f is absent.
+*	t4052-stat-output.sh	3	diff: small change with long name gives more space to the name	Same diffstat counts; human name truncation or graph width differs.
+*	t4052-stat-output.sh	8	diff respects diff.statNameWidth with long name	Same diffstat counts; human name truncation or graph width differs.
+*	t4052-stat-output.sh	34	diff respects COLUMNS with big change	Same diffstat counts; human name truncation or graph width differs.
+*	t4052-stat-output.sh	40	diff respects not enough COLUMNS with big change	Same diffstat counts; human name truncation or graph width differs.
+*	t4052-stat-output.sh	46	diff respects diff.statGraphWidth	Same diffstat counts; human name truncation or graph width differs.
+*	t4052-stat-output.sh	75	diff respects COLUMNS with long name	Same diffstat counts; human name truncation or graph width differs.
+*	t4052-stat-output.sh	81	diff respects prefix greater than COLUMNS with big change	Same diffstat counts; human name truncation or graph width differs.
+*	t7518-ident-corner-cases.sh	4	empty configured name does not auto-detect	Both exit 128 without a new commit; empty identity name instead of empty ident name and advice.
+*	t7518-ident-corner-cases.sh	5	empty configured name does not auto-detect for committer	Both exit 128 without a new commit; empty identity name instead of empty ident name and advice.

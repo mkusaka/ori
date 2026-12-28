@@ -1,0 +1,74 @@
+use crate::{Context, effects, stage};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_diff::{ReadTrees, merge::Plan};
+use fori_odb::ObjectStore;
+use fori_work::{SnapshotAttributes, checkout::Smudge};
+
+pub(crate) fn index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>) -> Result<()> {
+    effects::index::check_write_config(ctx)?;
+    let config = &ctx.repo.config;
+    if config.boolean("core.sparsecheckout", false)? || config.boolean("submodule.recurse", false)? {
+        return Err(Error::unsupported("sparse or recursive checkout"));
+    }
+    ctx.repo.policies()?;
+    ctx.root()?;
+    for slot in image.slots() {
+        let entry = image.entry(slot)?;
+        if entry.flags.skip_worktree || entry.flags.intent_to_add || entry.flags.assume_valid {
+            return Err(Error::unsupported("checkout special index flags"));
+        }
+    }
+    Ok(())
+}
+
+/// Look up attributes in the proposed tree without installing any objects.
+struct Proposed<'a, H: HashKind> {
+    objects: &'a ObjectStore<H>,
+    plan: Option<&'a Plan<H>>,
+}
+impl<H: HashKind> ReadTrees<H> for Proposed<'_, H> {
+    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        if let Some(bytes) = self.plan.and_then(|p| p.trees.get(&id)) {
+            out.clear();
+            out.extend_from_slice(bytes);
+            return Ok(());
+        }
+        stage::Store(self.objects).read_tree(id, out)
+    }
+}
+
+pub(crate) fn target<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    old: Id<H>,
+    new: Id<H>,
+    plan: Option<&Plan<H>>,
+) -> Result<()> {
+    let source = Proposed { objects, plan };
+    let mut attrs = SnapshotAttributes::from_tree(&ctx.repo, new, |id, buf| {
+        if let Some(plan) = plan {
+            for (kind, items) in [(ObjectKind::Tree, &plan.trees), (ObjectKind::Blob, &plan.blobs)] {
+                if let Some(bytes) = items.get(id) {
+                    buf.clear();
+                    buf.extend_from_slice(bytes);
+                    return Ok(kind);
+                }
+            }
+        }
+        objects.read(id, buf)
+    })?;
+    let conversion = &ctx.repo.policies()?.conversion;
+    fori_diff::tree_to_tree(&source, Some(old), Some(new), |change| {
+        if let Some(item) = change.after {
+            match item.mode & 0o170000 {
+                0o100000 => {
+                    Smudge::select(&attrs.query(change.path, false)?, conversion)?;
+                }
+                0o120000 | 0o160000 => (),
+                _ => return Err(Error::unsupported("checkout file mode")),
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}

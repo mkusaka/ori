@@ -24,18 +24,16 @@ fn gitlink<H: HashKind>(ctx: &Context<'_>, path: &[u8], id: Id<H>) -> Result<boo
     Ok(revision::head::<H>(&repo.layout)?.id.is_some_and(|head| head != id))
 }
 
-pub(super) fn observe<H: HashKind>(
+pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>(
     ctx: &Context<'_>,
     base: &Snapshot<H>,
-    output: &mut Output<'_, H>,
+    output: &mut Output<'_, H, F>,
 ) -> Result<Vec<Change>> {
     let opts = output.opts;
     let mut dirty = Vec::new();
     if opts.others {
-        if !opts.exclude {
-            return Err(Error::unsupported("ls-files --others without --exclude-standard"));
-        }
-        scan_pages(&ctx.repo, &base.index, Selection::All(Untracked::All), |page| {
+        let mode = if opts.exclude { Untracked::All } else { Untracked::Unfiltered };
+        scan_pages(&ctx.repo, &base.index, Selection::All(mode), |page| {
             for path in page.untracked() {
                 output.other(path)?;
             }

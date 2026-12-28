@@ -56,6 +56,25 @@ impl<'a> RefName<'a> {
         Ok(())
     }
 
+    /// Legacy table keys may be malformed but must never introduce a path
+    /// escape. Keep such keys as raw bytes for enumeration, not as RefName.
+    pub(crate) fn stored(name: &[u8]) -> Result<&[u8]> {
+        if Self::check(name, false).is_ok()
+            || (name.starts_with(b"refs/")
+                && !name.iter().any(|&b| matches!(b, 0..=31 | b'\\'))
+                && name.split(|&b| b == b'/').all(|p| !p.is_empty() && !p.starts_with(b".") && !p.ends_with(b".lock")))
+        {
+            return Ok(name);
+        }
+        Err(Error::corrupt("unsafe stored reference name"))
+    }
+
+    /// Permit repair of legacy names without allowing path traversal. A
+    /// transaction revalidates every non-deletion destination strictly.
+    pub fn for_deletion(name: &'a [u8]) -> Result<Self> {
+        Self::stored(name).map(Self)
+    }
+
     pub fn qualified(name: &'a [u8]) -> Result<Self> {
         if !name.contains(&b'/') {
             return Err(Error::invalid("expected multi-component reference"));

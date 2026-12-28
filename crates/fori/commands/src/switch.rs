@@ -1,7 +1,9 @@
-//! Branch transition: decide under index.lock, write files, publish index,
+//! Branch transition: plan then revalidate under index.lock, write files, publish index,
 //! create/reset a branch if needed, then move HEAD and finish branch state.
 use crate::{
-    Context, ExitStatus, checkout_index,
+    Context, ExitStatus,
+    branch::change::tracking,
+    checkout_index,
     effects::{
         index::{Action, LockedIndex, Updates},
         refs,
@@ -16,7 +18,10 @@ use fori_index::Comparison;
 use fori_odb::ObjectStore;
 use fori_refs::{Edit, Expected, Follow, RefName, RefStore, Resolved};
 use fori_work::checkout::{Change, Decision, Disk, Mode, PathState, Refusal, Trees, Worktree, plan};
-use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+use std::{
+    ffi::{OsStr, OsString},
+    os::unix::ffi::OsStrExt,
+};
 
 #[derive(Default)]
 struct Options<'a> {
@@ -24,7 +29,13 @@ struct Options<'a> {
     create: Option<&'a [u8]>,
     replace: bool,
     discard: bool,
+    force: bool,
+    preserve_ignored: bool,
+    merge: bool,
     detach: bool,
+    orphan: bool,
+    track: tracking::Mode,
+    guess: Option<bool>,
     quiet: bool,
     checkout: bool,
 }
@@ -42,7 +53,54 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
             return crate::restore::checkout_paths(ctx, before, paths);
         }
     }
+    if !args.iter().any(|arg| arg == "--") {
+        let n = args
+            .iter()
+            .take_while(|arg| {
+                matches!(arg.as_bytes(), b"-q" | b"--quiet" | b"--ours" | b"--theirs" | b"-2" | b"-3" | b"--no-overlay")
+            })
+            .count();
+        let (before, paths) = args.split_at(n);
+        if let Some(first) = paths.first()
+            && !first.as_bytes().starts_with(b"-")
+            && !paths.iter().any(|arg| arg.as_bytes().starts_with(b"-"))
+        {
+            return match ctx.repo.layout.format {
+                Format::Sha1 => implicit::<Sha1>(ctx, args, before, paths, first.as_bytes()),
+                Format::Sha256 => implicit::<Sha256>(ctx, args, before, paths, first.as_bytes()),
+            };
+        }
+    }
     parse(ctx, args, true)
+}
+
+fn implicit<H: HashKind>(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    before: &[OsString],
+    paths: &[OsString],
+    name: &[u8],
+) -> Result<ExitStatus> {
+    match revision::resolve::<H>(ctx, name) {
+        Ok(_) if paths.len() > 1 => {
+            let (source, rest) = args.split_at(before.len() + 1);
+            crate::restore::checkout_selected(ctx, source, rest, true)
+        }
+        Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) && name != b"HEAD" => {
+            if paths.len() == 1 {
+                let store = refs::store::<H>(ctx)?;
+                let opts = Options { name: Some(name), checkout: true, ..Default::default() };
+                if guess(ctx, &*store, &opts)?.is_some() {
+                    if ctx.cwd.join(OsStr::from_bytes(name)).symlink_metadata().is_ok() {
+                        return Err(Error::invalid("ambiguous file and remote tracking branch"));
+                    }
+                    return parse(ctx, args, true);
+                }
+            }
+            crate::restore::checkout_selected(ctx, before, paths, true)
+        }
+        _ => parse(ctx, args, true),
+    }
 }
 
 fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<ExitStatus> {
@@ -52,11 +110,28 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
         match arg.as_bytes() {
             b"--" if args.len() == 0 => break,
             b"--quiet" | b"-q" => opts.quiet = true,
+            b"--guess" => opts.guess = Some(true),
+            b"--no-guess" => opts.guess = Some(false),
+            b"--track" | b"--track=direct" | b"-t" => opts.track = tracking::Mode::Direct,
+            b"--no-track" => opts.track = tracking::Mode::None,
+            b"--track=inherit" => opts.track = tracking::Mode::Inherit,
             b"--detach" | b"-d" => opts.detach = true,
-            b"--force" | b"-f" | b"--discard-changes" => opts.discard = true,
-            b"-qf" | b"-fq" => {
+            b"--orphan" if opts.create.is_none() => {
+                let Some(branch) = args.next() else { return Ok(ExitStatus::Usage) };
+                opts.create = Some(branch.as_bytes());
+                opts.orphan = true;
+            }
+            b"--merge" | b"-m" | b"-qm" | b"-mq" => {
+                opts.merge = true;
+                opts.quiet |= matches!(arg.as_bytes(), b"-qm" | b"-mq");
+            }
+            b"--discard-changes" if !checkout => opts.discard = true,
+            b"--no-overwrite-ignore" => opts.preserve_ignored = true,
+            b"--overwrite-ignore" => opts.preserve_ignored = false,
+            b"--force" | b"-f" | b"-qf" | b"-fq" => {
                 opts.discard = true;
-                opts.quiet = true;
+                opts.force = true;
+                opts.quiet |= matches!(arg.as_bytes(), b"-qf" | b"-fq");
             }
             b"-c" | b"-C" | b"-qc" | b"-qC" | b"--create" | b"--force-create" if !checkout => {
                 if opts.create.is_some() {
@@ -81,10 +156,16 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
             _ => return Err(Error::unsupported("checkout paths")),
         }
     }
+    if opts.merge && (opts.discard || opts.orphan) {
+        return Err(Error::invalid("incompatible checkout merge options"));
+    }
+    if opts.orphan && !checkout && opts.name.is_some() {
+        return Err(Error::invalid("a start-point is not allowed with --orphan"));
+    }
     if opts.detach && opts.create.is_some() {
         return Err(Error::invalid("cannot create a branch in detached mode"));
     }
-    if opts.name.is_none() && opts.create.is_none() && !opts.detach {
+    if !checkout && opts.name.is_none() && opts.create.is_none() && !opts.detach {
         return Err(Error::invalid("missing branch or commit argument"));
     }
     let config = &ctx.repo.config;
@@ -108,16 +189,14 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
         }
     }
     let hooks = fori_repo::Hooks::new(&ctx.repo)?;
-    if hooks.find("post-checkout").is_some() || hooks.configured("post-checkout")?.next().is_some() {
-        return Err(Error::unsupported("post-checkout hook"));
-    }
+    let _ = hooks.configured("post-checkout")?;
     match ctx.repo.layout.format {
         Format::Sha1 => apply::<Sha1>(ctx, opts),
         Format::Sha256 => apply::<Sha256>(ctx, opts),
     }
 }
 
-fn previous<H: HashKind>(store: &dyn RefStore<H>) -> Result<Vec<u8>> {
+pub(super) fn previous<H: HashKind>(store: &dyn RefStore<H>) -> Result<Vec<u8>> {
     let log = store.reflog(RefName::new(b"HEAD")?)?;
     for item in log.entries().rev() {
         if let Some(tail) = item.message.strip_prefix(b"checkout: moving from ")
@@ -182,26 +261,160 @@ fn resolve<H: HashKind>(
     Ok(Destination { id, branch, label, start, existing })
 }
 
+fn guess<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts: &Options<'_>) -> Result<Option<Vec<u8>>> {
+    let Some(short) = opts.name else { return Ok(None) };
+    if opts.create.is_some()
+        || opts.detach
+        || matches!(short, b"HEAD" | b"-")
+        || opts.track != tracking::Mode::Auto
+        || !opts.guess.unwrap_or(ctx.repo.config.boolean("checkout.guess", true)?)
+    {
+        return Ok(None);
+    }
+    remote_for(ctx, store, short)
+}
+
+pub(super) fn remote_for<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn RefStore<H>,
+    short: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let full = [b"refs/heads/".as_slice(), short].concat();
+    if RefName::new(&full).is_err() || store.resolve(RefName::new(&full)?)?.id.is_some() {
+        return Ok(None);
+    }
+    let mut found = None;
+    let mut ambiguous = false;
+    for (_, key, value) in ctx.repo.config.entries() {
+        let Some(remote) = key.strip_prefix(b"remote.").and_then(|s| s.strip_suffix(b".fetch")) else { continue };
+        let spec = crate::transfer::refspec::Spec::fetch(value.unwrap_or_default())?;
+        if spec.destination.is_none() || !spec.matches(&full) {
+            continue;
+        }
+        let mut dest = Vec::new();
+        spec.expand(&full, &mut dest)?;
+        if store.resolve(RefName::new(&dest)?)?.id.is_none() {
+            continue;
+        }
+        if revision::resolve::<H>(ctx, short).is_ok() {
+            return Ok(None);
+        }
+        if ctx.repo.config.get("checkout.defaultremote") == Some(remote) {
+            return Ok(Some(dest));
+        }
+        ambiguous |= found.replace(dest).is_some();
+    }
+    if ambiguous {
+        return Err(Error::invalid("matched multiple remote tracking branches"));
+    }
+    Ok(found)
+}
+
 fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let store = refs::store::<H>(ctx)?;
     let old = store.resolve(RefName::new(b"HEAD")?)?;
-    let target = resolve(ctx, &*store, &opts, &old)?;
-    let objects = ctx.objects::<H>()?;
-    if objects.header(&target.id)?.0 != ObjectKind::Commit {
-        return Err(Error::invalid("not a commit"));
+    let remote = guess(ctx, &*store, &opts)?;
+    let opts = if let Some(start) = remote.as_deref() {
+        Options { create: opts.name, name: Some(start), ..opts }
+    } else if opts.track == tracking::Mode::Direct && opts.create.is_none() {
+        let short = opts
+            .name
+            .and_then(|s| s.splitn(2, |b| *b == b'/').nth(1))
+            .ok_or_else(|| Error::invalid("missing branch name"))?;
+        Options { create: Some(short), ..opts }
+    } else {
+        opts
+    };
+    if old.id.is_none() && opts.name.is_none() {
+        let Some(label) = opts.create else { return Err(Error::invalid("You are on a branch yet to be born")) };
+        if label.is_empty() || label.starts_with(b"-") || label == b"HEAD" {
+            return Err(Error::invalid("invalid branch name"));
+        }
+        let full = [b"refs/heads/".as_slice(), label].concat();
+        let branch = RefName::new(&full)?;
+        if store.resolve(branch)?.id.is_some() {
+            return Err(Error::invalid("branch already exists"));
+        }
+        crate::worktree::check_branch(ctx, &*store, &full)?;
+        let edit = Edit {
+            name: RefName::new(b"HEAD")?,
+            expected: Expected::Any,
+            follow: Follow::NoDeref,
+            change: fori_refs::Change::Symbolic(branch),
+            message: b"",
+        };
+        refs::publish(ctx, &*store, &[edit], false)?;
+        if !opts.quiet {
+            eprintln!("Switched to a new branch '{}'", String::from_utf8_lossy(label));
+        }
+        return Ok(ExitStatus::Success);
     }
+    let stay = opts.checkout && !opts.detach && opts.create.is_none() && matches!(opts.name, None | Some(b"HEAD"));
+    let mut target = if stay {
+        Destination {
+            id: old.id.ok_or_else(|| Error::invalid("You are on a branch yet to be born"))?,
+            branch: None,
+            label: b"HEAD".to_vec(),
+            start: b"HEAD".to_vec(),
+            existing: None,
+        }
+    } else {
+        resolve(ctx, &*store, &opts, &old)?
+    };
+    let objects = ctx.objects::<H>()?;
     let mut scratch = Vec::new();
+    target.id = fori_history::peel(&objects, target.id, fori_history::Peel::To(ObjectKind::Commit), &mut scratch)?.0;
     let from = old.id.map(|id| revision::tree(&objects, id, &mut scratch)).transpose()?;
-    let to = revision::tree(&objects, target.id, &mut scratch)?;
+    let to = if opts.orphan && !opts.checkout {
+        target.id = Id::null();
+        hash_object::<H>(ObjectKind::Tree, b"")?
+    } else {
+        revision::tree(&objects, target.id, &mut scratch)?
+    };
+    let tracking = if opts.create.is_some() && !opts.orphan {
+        tracking::plan::<H>(ctx, &target.label, &target.start, opts.track)?
+    } else {
+        None
+    };
     let committer = ctx.repo.config.committer()?;
     refs::log_policy(ctx)?;
-    let operation = if opts.discard { Operation::Discard } else { Operation::Switch };
-    if !transition(ctx, &objects, from, to, operation, opts.create.is_none())? {
-        return Ok(ExitStatus::Failure);
+    let operation = if opts.force {
+        Operation::Discard
+    } else if opts.discard {
+        Operation::DiscardTracked
+    } else {
+        Operation::Switch
+    };
+    let mut changes = Vec::new();
+    let report = !opts.quiet && !opts.discard && !opts.orphan && (opts.create.is_none() || from != Some(to));
+    let force = opts.create.is_none() || opts.orphan;
+    let mut retry = false;
+    let mut conflict = false;
+    let extra = Extras {
+        overlay: None,
+        changes: report.then_some(&mut changes),
+        destination: Some(&target),
+        retry: opts.merge.then_some(&mut retry),
+        preserve_ignored: opts.preserve_ignored,
+    };
+    if !install(ctx, &objects, from, to, operation, force, extra)? {
+        let Some(base) = from.filter(|_| retry) else { return Ok(ExitStatus::Failure) };
+        let label = old.name.strip_prefix(b"refs/heads/").unwrap_or(&old.name);
+        let labels = [label, target.label.as_slice(), b"local".as_slice()];
+        let Some(unmerged) = crate::stash::switch_with_local(ctx, &*store, &objects, base, to, labels)? else {
+            return Ok(ExitStatus::Failure);
+        };
+        conflict = unmerged;
+    } else {
+        ctx.out.write_all(&changes).map_err(crate::output_error)?;
+    }
+    if stay {
+        clear_state(ctx, &*store, &committer)?;
+        return post_checkout(ctx, old.id, target.id, true);
     }
     let old_hex = old.id.unwrap_or_else(Id::null).hex();
     let old_label = old.name.strip_prefix(b"refs/heads/").unwrap_or(old_hex.as_bytes());
-    if opts.create.is_some() {
+    if opts.create.is_some() && !opts.orphan {
         let name = RefName::new(target.branch.as_deref().ok_or_else(|| Error::invalid("missing branch name"))?)?;
         let reason = if target.existing.is_some() { b"branch: Reset to ".as_slice() } else { b"branch: Created from " };
         let message = [reason, &target.start].concat();
@@ -213,6 +426,9 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             message: &message,
         };
         refs::publish_as(ctx, &*store, &[edit], &committer)?;
+        if let Some(plan) = tracking {
+            plan.install(ctx, &target.label, opts.quiet)?;
+        }
     }
     let message = [b"checkout: moving from ".as_slice(), old_label, b" to ", &target.label].concat();
     let change = match &target.branch {
@@ -227,7 +443,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         message: &message,
     };
     refs::publish_as(ctx, &*store, &[edit], &committer)?;
-    clear_state(ctx, &*store, &committer)?;
+    clear_after_switch(ctx, &*store, &committer, conflict)?;
     if !opts.quiet {
         let label = String::from_utf8_lossy(&target.label);
         if target.branch.is_none() {
@@ -240,23 +456,48 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             eprintln!("Switched to branch '{label}'");
         }
     }
-    Ok(ExitStatus::Success)
+    post_checkout(ctx, old.id, target.id, true)
+}
+
+pub(super) fn post_checkout<H: HashKind>(
+    ctx: &Context<'_>,
+    old: Option<Id<H>>,
+    new: Id<H>,
+    branch: bool,
+) -> Result<ExitStatus> {
+    use crate::effects::hooks::{Hook, Outcome};
+    let old = old.unwrap_or_else(Id::null).hex();
+    let new = new.hex();
+    let outcome = ctx.hook(Hook::PostCheckout(old.as_str(), new.as_str(), branch))?;
+    Ok(if outcome == Outcome::Veto { ExitStatus::Failure } else { ExitStatus::Success })
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Operation {
     Switch,
     Discard,
+    DiscardTracked,
     Keep,
     Merge,
 }
 
 pub(super) fn clear_state<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, committer: &[u8]) -> Result<()> {
+    clear_after_switch(ctx, store, committer, false)
+}
+
+fn clear_after_switch<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn RefStore<H>,
+    committer: &[u8],
+    conflict: bool,
+) -> Result<()> {
     // sequencer_post_commit_cleanup and remove_merge_branch_state each
     // issue a deletion, even when AUTO_MERGE is missing.
     refs::cleanup_auto_merge(ctx, store, committer)?;
-    for file in ["MERGE_LABELS", "MERGE_RR"] {
-        let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join(file));
+    for file in ["SQUASH_MSG", "MERGE_HEAD", "MERGE_LABELS", "MERGE_RR", "MERGE_MSG", "MERGE_MODE"] {
+        if !conflict || file != "MERGE_LABELS" {
+            let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join(file));
+        }
     }
     refs::cleanup_auto_merge(ctx, store, committer)
 }
@@ -269,17 +510,70 @@ pub(super) fn transition<H: HashKind>(
     operation: Operation,
     force_write: bool,
 ) -> Result<bool> {
-    let discard = operation == Operation::Discard;
+    transition_with(ctx, objects, from, to, operation, force_write, None)
+}
+
+pub(super) fn transition_with<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    from: Option<Id<H>>,
+    to: Id<H>,
+    operation: Operation,
+    force_write: bool,
+    overlay: Option<crate::merge::Overlay<'_, H>>,
+) -> Result<bool> {
+    install(
+        ctx,
+        objects,
+        from,
+        to,
+        operation,
+        force_write,
+        Extras { overlay, changes: None, destination: None, retry: None, preserve_ignored: false },
+    )
+}
+
+struct Extras<'a, H: HashKind> {
+    overlay: Option<crate::merge::Overlay<'a, H>>,
+    changes: Option<&'a mut Vec<u8>>,
+    destination: Option<&'a Destination<H>>,
+    retry: Option<&'a mut bool>,
+    preserve_ignored: bool,
+}
+
+fn install<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    from: Option<Id<H>>,
+    to: Id<H>,
+    operation: Operation,
+    force_write: bool,
+    Extras { overlay, mut changes, destination: branch, retry, preserve_ignored }: Extras<'_, H>,
+) -> Result<bool> {
+    let high = ctx.repo.config.boolean("core.quotepath", true)?;
+    let force = operation == Operation::Discard;
+    let discard = force || operation == Operation::DiscardTracked;
     let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
-    let lock = LockedIndex::<H>::take(ctx)?;
-    let base = lock.base();
-    if base.index.conflicts().len() > 0 {
+    let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let base = &snapshot;
+    let unmerged = base.index.conflicts().len() > 0;
+    if unmerged && !discard && operation != Operation::Merge {
         return Err(Error::unsupported("unmerged checkout"));
     }
-    let old = Leaves::read(&Store(objects), from)?;
-    let target = Leaves::read(&Store(objects), Some(to))?;
-    let mode = if discard { Mode::Discard } else { Mode::Protect { overwrite_ignored: true } };
-    let policy = ctx.repo.policies()?.stat;
+    if let Some(overlay) = &overlay {
+        overlay.check(objects, &base.index)?;
+    }
+    let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
+    let ntfs = ctx.repo.config.boolean("core.protectntfs", true)?;
+    if (cfg!(target_os = "macos") && !hfs) || !ntfs {
+        return Err(Error::unsupported("checkout relaxed filesystem protection"));
+    }
+    let empty_tree = hash_object::<H>(ObjectKind::Tree, b"")?;
+    let destination = (to != empty_tree).then_some(to);
+    let old = Leaves::read(&Store(objects), from.filter(|id| *id != empty_tree))?;
+    let target = Leaves::read(&Store(objects), destination)?;
+    let mode = if discard { Mode::Discard } else { Mode::Protect { overwrite_ignored: !preserve_ignored } };
+    let policy = crate::effects::index::policy(ctx)?;
     let mut cleaner = fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
         if objects.read(id, buf)? != ObjectKind::Blob {
             return Err(Error::corrupt("expected blob"));
@@ -293,6 +587,7 @@ pub(super) fn transition<H: HashKind>(
     let mut cached = current.map(|slot| base.index.entry(slot)).transpose()?;
     let (mut left, mut right) = (0usize, 0usize);
     let mut paths = Vec::new();
+    let mut displaced = Vec::new();
     let mut prime = true;
     let mut rules = None;
     let mut updates = Updates::for_image(base);
@@ -317,17 +612,62 @@ pub(super) fn transition<H: HashKind>(
             if entry.flags.skip_worktree || entry.flags.intent_to_add || entry.flags.assume_valid {
                 return Err(Error::unsupported("checkout special index flags"));
             }
-            current = slots.next();
-            cached = current.map(|slot| base.index.entry(slot)).transpose()?;
+            // Discard all stages of a conflicted path together. Its stat
+            // cannot prove that the working file is the desired stage zero.
+            while cached.is_some_and(|e| e.path == path) {
+                current = slots.next();
+                cached = current.map(|slot| base.index.entry(slot)).transpose()?;
+            }
         }
         let trees = if discard || operation == Operation::Merge {
             Trees::One
         } else {
             Trees::Two { old: prior, initial: base.metadata.is_none() }
         };
-        let index = entry.map(|e| Item { id: e.id, mode: e.mode });
-        let mut state = PathState { path: RepoPath::new(path)?, trees, index, target: next, disk: Disk::Missing };
+        // repo_read_index_unmerged represents all stages by a stage-zero
+        // placeholder that can never match the requested blob.
+        let index = entry.map(|e| Item { id: if e.stage == 0 { e.id } else { Id::null() }, mode: e.mode });
+        let mut state =
+            PathState { path: RepoPath::checked(path, hfs, ntfs)?, trees, index, target: next, disk: Disk::Missing };
         if !discard && matches!(state.decide(Mode::IndexOnly), Ok(Change::Keep)) {
+            // Only paths left in place can differ after checkout. Compare
+            // these before locking so conversion failures are still harmless.
+            if let Some(out) = changes.as_deref_mut() {
+                let actual = if let Some(e) = entry {
+                    match work.stat(state.path)? {
+                        None => None,
+                        Some(f) if e.mode == 0o160000 && f.mode & 0o170000 == 0o040000 => index,
+                        Some(f) if f.mode & 0o170000 == 0o040000 => None,
+                        Some(f) => {
+                            let mode = crate::effects::index::mode(&f, Some(e.mode), policy)?;
+                            let clean = e.stat.compare(e.mode, &f.stat, f.mode, policy, e.id == empty, false)
+                                == Comparison::Clean
+                                && !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds);
+                            let id = if clean {
+                                e.id
+                            } else {
+                                data.clear();
+                                cleaner.read(path, &f, &mut data)?;
+                                hash_object::<H>(ObjectKind::Blob, &data)?
+                            };
+                            Some(Item { mode, id })
+                        }
+                    }
+                } else {
+                    None
+                };
+                if actual != next {
+                    out.push(match (next, actual) {
+                        (None, _) => b'A',
+                        (_, None) => b'D',
+                        (Some(a), Some(b)) if (a.mode ^ b.mode) & 0o170000 != 0 => b'T',
+                        _ => b'M',
+                    });
+                    out.push(b'\t');
+                    fori_diff::quote_path(out, path, high);
+                    out.push(b'\n');
+                }
+            }
             if operation == Operation::Keep && index != next {
                 // reset --keep follows the two-tree checkout with an index-only reset.
                 updates.push(
@@ -342,21 +682,68 @@ pub(super) fn transition<H: HashKind>(
             }
             continue;
         }
-        if !below_removal(path, &paths)
-            && let Some(file) = work.stat(state.path)?
-        {
-            state.disk = if entry.is_none() && next.is_some() && file.mode & 0o170000 == 0o040000 {
+        let actual = if below_removal(path, &paths) {
+            None
+        } else {
+            match work.stat(state.path) {
+                Ok(actual) => actual,
+                Err(error) => {
+                    let Some(parent) = work.blocker(state.path)? else { return Err(error) };
+                    if next.is_some() {
+                        let ignored = if force || preserve_ignored {
+                            false
+                        } else {
+                            let global = match &rules {
+                                Some(global) => global,
+                                None => rules.insert(fori_repo::Ignore::open(&ctx.repo)?),
+                            };
+                            work.ignored(global, parent, false)?
+                        };
+                        if force || ignored {
+                            displaced.push(parent.as_bytes().to_vec());
+                        } else if discard {
+                            return Err(untracked_reset(parent.as_bytes()));
+                        } else {
+                            state.disk = Disk::Untracked;
+                        }
+                    }
+                    None
+                }
+            }
+        };
+        if let Some(file) = actual {
+            state.disk = if file.mode & 0o170000 == 0o040000 && next.is_some_and(|item| item.mode == 0o160000) {
+                // The gitlink changes, not the nested worktree. The writer
+                // will recognize the existing directory and leave it intact.
+                Disk::Missing
+            } else if file.mode & 0o170000 == 0o040000 && entry.is_some_and(|e| e.mode == 0o160000) {
+                if work.vacant_after(state.path, |_| false)? {
+                    Disk::Clean
+                } else if next.is_none() {
+                    eprintln!("warning: unable to rmdir '{}': Directory not empty", String::from_utf8_lossy(path));
+                    Disk::Missing
+                } else {
+                    return Err(Error::unsupported("checkout over populated submodule"));
+                }
+            } else if force && next.is_some() && file.mode & 0o170000 == 0o040000 {
+                work.displace(state.path, &mut displaced)?;
+                Disk::VacatedDirectory
+            } else if entry.is_none() && next.is_some() && file.mode & 0o170000 == 0o040000 {
                 let mut cursor = base.index.cursor();
                 if work.vacant_after(state.path, |leaf| cursor.get(leaf, 0).is_ok_and(|e| e.is_some()))? {
                     Disk::VacatedDirectory
                 } else {
                     Disk::Untracked
                 }
+            } else if entry.is_some_and(|e| e.stage != 0) {
+                // reset --merge discards conflict markers without treating
+                // them as unstaged changes to a resolved file.
+                Disk::Clean
             } else if let Some(e) = entry {
                 let comparison = e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false);
                 match comparison {
                     Comparison::Clean if !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds) => Disk::Clean,
-                    Comparison::Clean | Comparison::CheckContent if !discard => {
+                    Comparison::Clean | Comparison::CheckContent if !discard || comparison == Comparison::Clean => {
                         data.clear();
                         cleaner.read(path, &file, &mut data)?;
                         updates.compared(position.ok_or_else(|| Error::corrupt("missing checkout slot"))?);
@@ -364,7 +751,7 @@ pub(super) fn transition<H: HashKind>(
                     }
                     _ => Disk::Modified,
                 }
-            } else if discard {
+            } else if force {
                 Disk::Untracked
             } else {
                 let global = match &rules {
@@ -378,21 +765,39 @@ pub(super) fn transition<H: HashKind>(
                 }
             };
         }
+        if operation == Operation::DiscardTracked
+            && (state.disk == Disk::Untracked || (preserve_ignored && state.disk == Disk::Ignored))
+        {
+            return Err(untracked_reset(path));
+        }
         paths.push(state);
     }
-    let plan = match plan(paths, mode)? {
+    let mut plan = match plan(paths, mode)? {
         Decision::Ready(plan) => plan,
         Decision::Refused(reasons) => {
-            report(&reasons);
+            if let Some(retry) = retry
+                && !reasons.iter().any(|(_, reason)| *reason == Refusal::Untracked)
+            {
+                *retry = true;
+            } else {
+                report(&reasons);
+            }
             return Ok(false);
         }
     };
-    let stats = checkout_index::materialize(ctx, objects, base, Some(to), &work, &plan)?;
+    plan.displace(&displaced)?;
+    let mut prepared = checkout_index::prepare(ctx, objects, base, destination, &plan)?;
+    if let Some(dest) = branch {
+        prepared.source = Some(dest.id);
+        prepared.reference = dest.branch.clone();
+    }
+    let lock = LockedIndex::reserve(ctx, base)?;
+    let stats = checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
     // Switching to an existing branch writes even an unchanged index. A
     // branch created from HEAD can instead keep the old image untouched.
     updates.force_write = force_write;
     updates.updated_workdir = true;
-    updates.discard_undo = base.index.extension(b"REUC").is_some();
+    updates.discard_undo = unmerged || base.index.extension(b"REUC").is_some();
     let mut stats = stats.into_iter();
     for (path, change) in plan.edits {
         let action = match change {
@@ -406,14 +811,26 @@ pub(super) fn transition<H: HashKind>(
             ),
             _ => return Err(Error::invalid("unexpected switch conflict")),
         };
-        updates.push(path.as_bytes(), action);
+        if !overlay.as_ref().is_some_and(|o| o.replaces(path.as_bytes())) {
+            updates.push(path.as_bytes(), action);
+        }
     }
-    let mut checked = lock.check(ctx, updates)?;
+    if let Some(overlay) = overlay {
+        prime &= overlay.stage(ctx, &mut updates)?;
+    }
+    let mut checked = lock.bind(snapshot)?.check(ctx, updates)?;
     if prime {
         checked.prime(ctx, &target.cache)?;
     }
     checked.publish(ctx)?;
     Ok(true)
+}
+
+fn untracked_reset(path: &[u8]) -> Error {
+    Error::invalid(format!(
+        "Untracked working tree file '{}' would be overwritten by merge.",
+        String::from_utf8_lossy(path)
+    ))
 }
 
 fn below_removal<H: HashKind>(name: &[u8], earlier: &[PathState<'_, H>]) -> bool {

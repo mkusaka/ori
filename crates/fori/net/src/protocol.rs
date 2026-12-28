@@ -110,12 +110,43 @@ pub enum Round {
     Done,
 }
 pub fn fetch<H: HashKind>(wants: &[Id<H>], haves: &[Id<H>], round: Round) -> io::Result<Vec<u8>> {
+    fetch_with(wants, haves, round, &[], None, false)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Depth {
+    Absolute(std::num::NonZeroU32),
+    Relative(std::num::NonZeroU32),
+    Unshallow,
+}
+
+pub(crate) fn fetch_with<H: HashKind>(
+    wants: &[Id<H>],
+    haves: &[Id<H>],
+    round: Round,
+    shallow: &[Id<H>],
+    depth: Option<Depth>,
+    blob_none: bool,
+) -> io::Result<Vec<u8>> {
     if wants.is_empty() {
         return Err(invalid("fetch needs a want"));
     }
     let mut out = begin::<H>(b"command=fetch\n")?;
     Packet::Data(b"ofs-delta\n").encode(&mut out)?;
-    for (prefix, ids) in [(b"want ", wants), (b"have ", haves)] {
+    if blob_none {
+        Packet::Data(b"filter blob:none\n").encode(&mut out)?;
+    }
+    if let Some(depth) = depth {
+        let n = match depth {
+            Depth::Absolute(n) | Depth::Relative(n) => n.get(),
+            Depth::Unshallow => i32::MAX as u32,
+        };
+        Packet::Data(format!("deepen {n}\n").as_bytes()).encode(&mut out)?;
+        if matches!(depth, Depth::Relative(_)) {
+            Packet::Data(b"deepen-relative\n").encode(&mut out)?;
+        }
+    }
+    for (prefix, ids) in [(b"shallow ".as_slice(), shallow), (b"want ", wants), (b"have ", haves)] {
         let mut buf = Vec::with_capacity(70);
         for id in ids {
             buf.clear();

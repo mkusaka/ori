@@ -24,6 +24,7 @@ struct Options {
     quiet: bool,
     exit_code: bool,
     descending: bool,
+    version: bool,
     patterns: Vec<Pattern>,
 }
 
@@ -40,6 +41,36 @@ impl Options {
         }
         self.patterns.is_empty() || self.patterns.iter().any(|pattern| pattern.matches(path))
     }
+}
+
+// Git versioncmp.c: integer runs compare by length before digits. Runs
+// starting in zero are fractional, with additional leading zeros first.
+fn version_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let common = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let (prefix, left) = a.split_at(common);
+    let (_, right) = b.split_at(common);
+    let run = prefix.iter().rev().take_while(|c| c.is_ascii_digit()).count();
+    let digits = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
+    let leading = |s: &[u8]| s.first().is_some_and(u8::is_ascii_digit);
+    if run == 0 {
+        if leading(left) && leading(right) && !left.starts_with(b"0") && !right.starts_with(b"0") {
+            return digits(left).cmp(&digits(right)).then_with(|| left.cmp(right));
+        }
+    } else {
+        let start = prefix.len() - run;
+        if prefix.get(start) != Some(&b'0') {
+            return digits(left).cmp(&digits(right)).then_with(|| left.cmp(right));
+        }
+        if prefix[start..].iter().all(|&c| c == b'0') {
+            match (leading(left), leading(right)) {
+                (true, false) => return Ordering::Less,
+                (false, true) => return Ordering::Greater,
+                _ => (),
+            }
+        }
+    }
+    left.cmp(right)
 }
 
 struct Row<H: HashKind> {
@@ -75,7 +106,8 @@ fn list<H: HashKind>(peer: Negotiated, opts: &Options, out: &mut dyn Write) -> i
     })?;
     session.finish()?;
     rows.sort_unstable_by(|a, b| {
-        let order = arena[a.name.clone()].cmp(&arena[b.name.clone()]);
+        let (left, right) = (&arena[a.name.clone()], &arena[b.name.clone()]);
+        let order = if opts.version { version_order(left, right) } else { left.cmp(right) };
         if opts.descending { order.reverse() } else { order }
     });
     if opts.format {
@@ -104,6 +136,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     execute(&ctx.repo.config, Some(&ctx.repo.layout), &ctx.cwd, ctx.out, args)
 }
 
+pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    execute(&ctx.config, None, &ctx.cwd, ctx.out, args)
+}
+
 fn execute(
     config: &Config,
     layout: Option<&Layout>,
@@ -124,8 +160,17 @@ fn execute(
             b"--get-url" => opts.get_url = true,
             b"--quiet" => opts.quiet = true,
             b"--exit-code" => opts.exit_code = true,
-            b"--sort=refname" => opts.descending = false,
-            b"--sort=-refname" => opts.descending = true,
+            _ if arg == b"--sort" || arg.starts_with(b"--sort=") => {
+                let Some(sort) = arg.strip_prefix(b"--sort=").or_else(|| args.next()) else {
+                    return Ok(ExitStatus::Usage);
+                };
+                opts.descending = sort.starts_with(b"-");
+                opts.version = match sort.strip_prefix(b"-").unwrap_or(sort) {
+                    b"refname" => false,
+                    b"version:refname" | b"v:refname" => true,
+                    _ => return Err(Error::unsupported("ls-remote sort key")),
+                };
+            }
             [b'-', flags @ ..] if !flags.starts_with(b"-") => {
                 for flag in flags {
                     match flag {
@@ -138,6 +183,11 @@ fn execute(
             }
             _ => return Err(Error::unsupported("ls-remote option")),
         }
+    }
+    if opts.version
+        && (config.raw("versionsort.suffix").is_some() || config.raw("versionsort.prereleasesuffix").is_some())
+    {
+        return Err(Error::unsupported("configured version sort suffixes"));
     }
     let requested = args.next();
     let url = fetch_url(config, layout, requested)?;

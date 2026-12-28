@@ -1,7 +1,9 @@
 //! Checkout decisions consume facts gathered by the driver under the index lock.
+mod delay;
 mod execute;
 mod plan;
 mod smudge;
+pub use delay::Delayed;
 pub use execute::{BatchWriter, Worktree, Written};
 use fori_core::{HashKind, RepoPath};
 use fori_diff::Item;

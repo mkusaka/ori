@@ -18,7 +18,7 @@ pub(super) struct Stats {
     pub numbers: Vec<u8>,
 }
 
-fn compact(out: &mut Vec<u8>, old: &[u8], new: &[u8], high: bool) {
+pub(crate) fn compact(out: &mut Vec<u8>, old: &[u8], new: &[u8], high: bool) {
     let quote = |p: &[u8]| p.iter().any(|&c| c < 32 || matches!(c, b'"' | b'\\' | 127) || high && c >= 128);
     if quote(old) || quote(new) {
         quote_path(out, old, high);
@@ -30,16 +30,22 @@ fn compact(out: &mut Vec<u8>, old: &[u8], new: &[u8], high: bool) {
     let left = old.get(..common).and_then(|p| p.iter().rposition(|&c| c == b'/')).map_or(0, |n| n.saturating_add(1));
     let (prefix, a) = old.split_at(left);
     let (_, b) = new.split_at(left);
-    let suffix = a
+    // A directory inserted between two shared components can use the
+    // prefix's last slash as the first byte of the common suffix too.
+    let start = left.saturating_sub(1);
+    let suffix = old
+        .get(start..)
+        .unwrap_or_default()
         .iter()
         .rev()
-        .zip(b.iter().rev())
+        .zip(new.get(start..).unwrap_or_default().iter().rev())
         .take_while(|(x, y)| x == y)
         .enumerate()
         .filter_map(|(i, (&c, _))| (c == b'/').then_some(i.saturating_add(1)))
         .last()
         .unwrap_or_default();
-    let (a, end) = a.split_at(a.len().saturating_sub(suffix));
+    let end = old.get(old.len().saturating_sub(suffix)..).unwrap_or_default();
+    let (a, _) = a.split_at(a.len().saturating_sub(suffix));
     let (b, _) = b.split_at(b.len().saturating_sub(suffix));
     let braces = left != 0 || suffix != 0;
     out.extend_from_slice(prefix);
@@ -113,9 +119,15 @@ impl Stats {
         if opts.stat {
             let digits = self.largest.checked_ilog10().unwrap_or_default() as usize + 1;
             let digits = digits.max(if self.binary { 3 } else { 1 });
-            let available = 80usize.saturating_sub(digits.saturating_add(5));
-            let longest = self.longest.min(available.saturating_sub(self.largest.min(40)));
+            // Reserve the separators and the right margin. Long paths can use
+            // five eighths of the line before the histogram has to shrink.
+            let available = 74usize.saturating_sub(digits);
+            let reserved = self.largest.min(24usize.saturating_sub(digits).max(6));
+            let longest = self.longest.min(available.saturating_sub(reserved));
             let bars = available.saturating_sub(longest);
+            let red = opts.colour.slot("old", b"\x1b[31m");
+            let green = opts.colour.slot("new", b"\x1b[32m");
+            let reset = opts.colour.reset();
             for (range, stat, width) in &self.rows {
                 let path = self.names.get(range.clone()).unwrap_or_default();
                 out.push(b' ');
@@ -130,7 +142,17 @@ impl Stats {
                 }
                 out.extend_from_slice(b" | ");
                 match *stat {
-                    Stat::Binary { old, new } => writeln!(out, "Bin {old} -> {new} bytes").map_err(output_error)?,
+                    Stat::Binary { old, new } => {
+                        write!(out, "{:>digits$} ", "Bin").map_err(output_error)?;
+                        out.extend_from_slice(red);
+                        write!(out, "{old}").map_err(output_error)?;
+                        out.extend_from_slice(reset);
+                        out.extend_from_slice(b" -> ");
+                        out.extend_from_slice(green);
+                        write!(out, "{new}").map_err(output_error)?;
+                        out.extend_from_slice(reset);
+                        out.extend_from_slice(b" bytes\n");
+                    }
                     Stat::Text { added, deleted } => {
                         let total = added.saturating_add(deleted);
                         write!(out, "{total:digits$}").map_err(output_error)?;
@@ -158,8 +180,13 @@ impl Stats {
                                 minus = length.saturating_sub(plus);
                             }
                         }
-                        out.extend(std::iter::repeat_n(b'+', plus));
-                        out.extend(std::iter::repeat_n(b'-', minus));
+                        for (count, sign, paint) in [(plus, b'+', green), (minus, b'-', red)] {
+                            if count != 0 {
+                                out.extend_from_slice(paint);
+                                out.extend(std::iter::repeat_n(sign, count));
+                                out.extend_from_slice(reset);
+                            }
+                        }
                         out.push(b'\n');
                     }
                 }

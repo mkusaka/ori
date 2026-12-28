@@ -83,6 +83,34 @@ pub(super) struct Monitor {
     dirty: Vec<u64>,
 }
 impl Monitor {
+    pub(super) fn baseline(token: &[u8], count: usize) -> Result<Self> {
+        if token.contains(&0) || token.len() > 65535 {
+            return Err(Error::invalid("invalid FSMN token"));
+        }
+        let mut dirty = vec![u64::MAX; count.div_ceil(64)];
+        if !count.is_multiple_of(64)
+            && let Some(last) = dirty.last_mut()
+        {
+            *last >>= 64 - count % 64;
+        }
+        Ok(Self { version: 2, token: token.to_vec(), dirty })
+    }
+    pub(super) fn inherit(&mut self, before: &Self) {
+        self.dirty.fill(0);
+        for (to, &from) in self.dirty.iter_mut().zip(&before.dirty) {
+            *to = from;
+        }
+    }
+    pub(super) fn invalidate(&mut self, pos: usize) -> Result<()> {
+        let word = self.dirty.get_mut(pos / 64).ok_or_else(bad)?;
+        *word |= 1u64 << (pos % 64);
+        Ok(())
+    }
+    pub(super) fn checked(&mut self, pos: usize) -> Result<()> {
+        let word = self.dirty.get_mut(pos / 64).ok_or_else(bad)?;
+        *word &= !(1u64 << (pos % 64));
+        Ok(())
+    }
     pub(super) fn parse(mut data: &[u8], count: usize) -> Result<Self> {
         let version = word(&mut data)?;
         let token = match version {

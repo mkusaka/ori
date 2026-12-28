@@ -1,0 +1,130 @@
+use crate::Context;
+use fori_core::{Error, Result};
+use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+
+#[derive(PartialEq, Eq)]
+pub(super) enum FastForward {
+    Allow,
+    Only,
+    Never,
+}
+
+pub(super) struct Options<'a> {
+    pub name: &'a [u8],
+    pub ff: FastForward,
+    pub commit: bool,
+    pub squash: bool,
+    pub edit: bool,
+    pub verify: bool,
+    pub quiet: bool,
+    pub stat: bool,
+    pub unrelated: bool,
+    pub into: Option<&'a [u8]>,
+    pub message: Option<Vec<u8>>,
+    pub strategy: fori_diff::merge::Options<'a>,
+}
+
+pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Options<'a>> {
+    let config = &ctx.repo.config;
+    let mut stat = config.boolean("merge.stat", true)?;
+    let mut quiet = false;
+    let mut ff = match config.get("merge.ff") {
+        None => FastForward::Allow,
+        Some(b"only") => FastForward::Only,
+        _ if config.boolean("merge.ff", true)? => FastForward::Allow,
+        _ => FastForward::Never,
+    };
+    if config.boolean("merge.autostash", false)? || config.get("pull.twohead").is_some() {
+        return Err(Error::unsupported("merge configuration"));
+    }
+    let mut strategy = super::settings(config)?;
+    let mut name = None;
+    let mut commit = None;
+    let mut squash = false;
+    let mut edit = None;
+    let mut verify = true;
+    let mut unrelated = false;
+    let mut into = None;
+    let mut message: Option<Vec<u8>> = None;
+    let mut options = true;
+    let mut args = args.iter().map(|arg| arg.as_bytes());
+    while let Some(arg) = args.next() {
+        if !options || !arg.starts_with(b"-") {
+            if name.replace(arg).is_some() {
+                return Err(Error::unsupported("octopus merge"));
+            }
+            continue;
+        }
+        let mut next = || args.next().ok_or_else(|| Error::invalid("missing option value"));
+        match arg {
+            b"--" => options = false,
+            b"--ff-only" => ff = FastForward::Only,
+            b"--ff" => ff = FastForward::Allow,
+            b"--no-ff" => ff = FastForward::Never,
+            b"-q" | b"--quiet" => quiet = true,
+            b"-n" | b"--no-stat" => stat = false,
+            b"--stat" => stat = true,
+            b"--allow-unrelated-histories" => unrelated = true,
+            b"--no-commit" => commit = Some(false),
+            b"--commit" => commit = Some(true),
+            b"--squash" => squash = true,
+            b"--no-squash" => squash = false,
+            b"--no-edit" => edit = Some(false),
+            b"--edit" | b"-e" => edit = Some(true),
+            b"--no-verify" => verify = false,
+            b"--verify" => verify = true,
+            b"--into-name" => into = Some(next()?),
+            b"-m" | b"--message" => {
+                let text = message.get_or_insert_with(Vec::new);
+                if !text.is_empty() {
+                    text.extend_from_slice(b"\n\n");
+                }
+                text.extend_from_slice(next()?);
+            }
+            b"-F" | b"--file" => {
+                if message.is_some() {
+                    return Err(Error::unsupported("combined merge message sources"));
+                }
+                let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(next()?));
+                let mut text = std::fs::read(&path).map_err(|e| Error::io("read", path, e))?;
+                if text.last() == Some(&b'\n') {
+                    text.pop();
+                }
+                message = Some(text);
+            }
+            b"-s" | b"--strategy" if next()? == b"ort" => (),
+            _ if arg.starts_with(b"--into-name=") => into = arg.strip_prefix(b"--into-name="),
+            _ if arg.starts_with(b"-X") => {
+                let value = match arg.strip_prefix(b"-X") {
+                    Some(b"") | None => next()?,
+                    Some(v) => v,
+                };
+                match value {
+                    b"ours" => strategy.favor = fori_diff::text::merge::Favor::Ours,
+                    b"theirs" => strategy.favor = fori_diff::text::merge::Favor::Theirs,
+                    b"no-renames" => strategy.renames = None,
+                    _ => return Err(Error::unsupported("merge strategy option")),
+                }
+            }
+            _ => return Err(Error::unsupported("merge option")),
+        }
+    }
+    let name = name.ok_or_else(|| Error::unsupported("implicit merge upstream"))?;
+    let edit = match edit {
+        Some(value) => value,
+        None if message.is_some() => false,
+        None => match std::env::var_os("GIT_MERGE_AUTOEDIT").as_deref().map(OsStrExt::as_bytes) {
+            Some(b"true" | b"on" | b"yes" | b"1") => true,
+            None | Some(b"false" | b"off" | b"no" | b"0") => false,
+            _ => return Err(Error::invalid("bad GIT_MERGE_AUTOEDIT value")),
+        },
+    };
+    if squash && ff == FastForward::Never {
+        return Err(Error::invalid("options '--squash' and '--no-ff.' cannot be used together"));
+    }
+    if squash && commit == Some(true) {
+        return Err(Error::invalid("options '--squash' and '--commit.' cannot be used together"));
+    }
+    let commit = commit.unwrap_or(!squash);
+    Ok(Options { name, ff, commit, squash, edit, verify, quiet, stat, unrelated, into, message, strategy })
+}

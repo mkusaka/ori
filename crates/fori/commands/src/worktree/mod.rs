@@ -11,15 +11,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-struct Registration {
-    dir: PathBuf,
-    root: PathBuf,
-    head: Vec<u8>,
+mod add;
+mod manage;
+
+pub(crate) struct Registration {
+    pub(crate) dir: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) head: Vec<u8>,
     main: bool,
-    bare: bool,
+    pub(crate) bare: bool,
 }
 
-fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -34,7 +37,7 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn registrations(ctx: &Context<'_>) -> Result<Vec<Registration>> {
+pub(crate) fn registrations(ctx: &Context<'_>) -> Result<Vec<Registration>> {
     let layout = &ctx.repo.layout;
     let dir = layout.common_dir.clone();
     let bare = ctx.repo.config.boolean("core.bare", layout.worktree.is_none())?;
@@ -103,6 +106,14 @@ pub(super) fn check_branch<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let Some((cmd, args)) = args.split_first() else { return Ok(ExitStatus::Usage) };
     match cmd.as_bytes() {
+        b"add" => match ctx.repo.layout.format {
+            Format::Sha1 => add::run::<Sha1>(ctx, args),
+            Format::Sha256 => add::run::<Sha256>(ctx, args),
+        },
+        cmd @ (b"prune" | b"remove" | b"move" | b"repair") => match ctx.repo.layout.format {
+            Format::Sha1 => manage::run::<Sha1>(ctx, cmd, args),
+            Format::Sha256 => manage::run::<Sha256>(ctx, cmd, args),
+        },
         b"list" => {
             let mut porcelain = false;
             let mut zero = false;
@@ -191,14 +202,8 @@ fn lock(ctx: &Context<'_>, args: &[OsString], acquire: bool) -> Result<ExitStatu
         _ => return Ok(ExitStatus::Usage),
     };
     let trees = registrations(ctx)?;
-    let mut matches = trees.iter().filter(|wt| wt.root.ends_with(name));
-    let mut selected = matches.next();
-    if selected.is_none() || matches.next().is_some() {
-        let full = ctx.cwd.join(name).canonicalize().ok();
-        selected = trees.iter().find(|wt| Some(&wt.root) == full.as_ref());
-    }
+    let wt = manage::lookup(ctx, &trees, name)?;
     let label = name.to_string_lossy();
-    let wt = selected.ok_or_else(|| Error::invalid(format!("'{label}' is not a working tree")))?;
     if wt.main {
         return Err(Error::invalid("The main working tree cannot be locked or unlocked"));
     }

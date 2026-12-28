@@ -1,0 +1,423 @@
+mod copies;
+mod ignore;
+mod render;
+mod spans;
+mod trace;
+
+use crate::{Context, ExitStatus, output_error, ranges, revision::number, stage::Snapshot};
+use fori_core::{Error, Format, HashKind, Id, ObjectKind, RepoPath, Result, Sha1, Sha256};
+use fori_odb::ObjectStore;
+use fori_work::Cleaner;
+use spans::Span;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Mode {
+    #[default]
+    Normal,
+    Porcelain,
+    Line,
+    Incremental,
+}
+
+#[derive(Default)]
+struct Options {
+    first: bool,
+    reverse: bool,
+    ignore: Vec<Vec<u8>>,
+    ignore_files: Vec<OsString>,
+    move_score: Option<usize>,
+    copy_score: Option<usize>,
+    copy_level: usize,
+    whitespace: bool,
+    email: bool,
+    filename: bool,
+    silent: bool,
+    long: bool,
+    raw: bool,
+    mode: Mode,
+    revision: Option<Vec<u8>>,
+    contents: Option<OsString>,
+    since: Option<u64>,
+    path: Vec<u8>,
+    ranges: Vec<Vec<u8>>,
+}
+
+impl Options {
+    fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Self> {
+        let mut opts = Self { email: ctx.repo.config.boolean("blame.showemail", false)?, ..Default::default() };
+        let mut args = args.iter();
+        let mut words = Vec::new();
+        while let Some(arg) = args.next() {
+            match arg.as_bytes() {
+                b"--" => {
+                    words.extend(args.map(|arg| arg.as_bytes()));
+                    break;
+                }
+                b"--first-parent" => opts.first = true,
+                b"--reverse" => opts.reverse = true,
+                b"--ignore-rev" => opts
+                    .ignore
+                    .push(args.next().ok_or_else(|| Error::invalid("missing ignored revision"))?.as_bytes().to_vec()),
+                b"--ignore-revs-file" => opts
+                    .ignore_files
+                    .push(args.next().ok_or_else(|| Error::invalid("missing ignored revisions file"))?.clone()),
+                bytes if bytes.starts_with(b"--ignore-rev=") => {
+                    opts.ignore.push(bytes.strip_prefix(b"--ignore-rev=").unwrap_or_default().to_vec())
+                }
+                bytes if bytes.starts_with(b"--ignore-revs-file=") => opts.ignore_files.push(
+                    std::ffi::OsStr::from_bytes(bytes.strip_prefix(b"--ignore-revs-file=").unwrap_or_default())
+                        .to_owned(),
+                ),
+                b"--contents" => {
+                    opts.contents = Some(args.next().ok_or_else(|| Error::invalid("missing contents path"))?.clone())
+                }
+                bytes if bytes.starts_with(b"--contents=") => {
+                    let value = bytes.strip_prefix(b"--contents=").unwrap_or_default();
+                    opts.contents = Some(std::ffi::OsStr::from_bytes(value).to_owned());
+                }
+                bytes if bytes.starts_with(b"--since=") => {
+                    let value = bytes.strip_prefix(b"--since=").unwrap_or_default();
+                    opts.since = Some(since(value)?);
+                }
+                b"--porcelain" => opts.mode = Mode::Porcelain,
+                b"--line-porcelain" => opts.mode = Mode::Line,
+                b"--incremental" => opts.mode = Mode::Incremental,
+                b"--show-email" => opts.email = true,
+                bytes if bytes.starts_with(b"-M") || bytes.starts_with(b"-C") => {
+                    let mut rest = bytes.strip_prefix(b"-").unwrap_or_default();
+                    while let Some((&key, tail)) = rest.split_first() {
+                        let threshold = if tail.is_empty() || matches!(tail.first(), Some(b'M' | b'C')) {
+                            None
+                        } else {
+                            Some(number(tail)?).filter(|&n| n != 0)
+                        };
+                        match key {
+                            b'M' => opts.move_score = Some(threshold.unwrap_or(20)),
+                            b'C' => {
+                                opts.move_score.get_or_insert(20);
+                                opts.copy_level = opts.copy_level.saturating_add(1);
+                                opts.copy_score = Some(threshold.unwrap_or(40));
+                            }
+                            _ => return Err(Error::unsupported("blame move option")),
+                        }
+                        if tail.first().is_some_and(u8::is_ascii_digit) {
+                            break;
+                        }
+                        rest = tail;
+                    }
+                }
+                b"-L" => opts
+                    .ranges
+                    .push(args.next().ok_or_else(|| Error::invalid("missing line range"))?.as_bytes().to_vec()),
+                bytes if bytes.starts_with(b"-L") => opts.ranges.push(bytes.get(2..).unwrap_or_default().to_vec()),
+                bytes if bytes.starts_with(b"-") => {
+                    for key in bytes.iter().skip(1) {
+                        match key {
+                            b'w' => opts.whitespace = true,
+                            b'e' => opts.email = true,
+                            b'f' => opts.filename = true,
+                            b's' => opts.silent = true,
+                            b't' => opts.raw = true,
+                            b'l' => opts.long = true,
+                            b'p' => opts.mode = Mode::Porcelain,
+                            _ => return Err(Error::unsupported("blame option")),
+                        }
+                    }
+                }
+                bytes => words.push(bytes),
+            }
+        }
+        let path = match words.as_slice() {
+            [revision, path] => {
+                opts.revision = Some(revision.to_vec());
+                *path
+            }
+            [path] => *path,
+            _ => return Err(Error::unsupported("blame revision range")),
+        };
+        if opts.contents.is_some() && opts.revision.is_some() {
+            return Err(Error::invalid("contents with final revision"));
+        }
+        opts.path.extend_from_slice(&ctx.repo.layout.prefix);
+        opts.path.extend_from_slice(path.strip_prefix(b"./").unwrap_or(path));
+        RepoPath::new(&opts.path)?;
+        Ok(opts)
+    }
+
+    fn diff(&self) -> fori_diff::text::Options<'static> {
+        use fori_diff::text::{Options, Whitespace};
+        Options {
+            whitespace: if self.whitespace { Whitespace::IgnoreAll } else { Whitespace::Exact },
+            ..Default::default()
+        }
+    }
+
+    fn selected(&self, data: &[u8], mut finder: Option<fori_diff::text::Finder<'_>>) -> Result<Vec<Span>> {
+        let total = memchr::memchr_iter(b'\n', data)
+            .count()
+            .saturating_add(usize::from(!data.is_empty() && !data.ends_with(b"\n")));
+        if self.ranges.is_empty() {
+            return Ok(vec![Span { final_line: 0, source: 0..total }]);
+        }
+        let mut spans = Vec::new();
+        let mut anchor = 0;
+        for range in &self.ranges {
+            let range = if let Some(rest) = range.strip_prefix(b"^") {
+                anchor = 0;
+                rest
+            } else {
+                range.as_slice()
+            };
+            if let Some(pattern) = range.strip_prefix(b":") {
+                let driver = finder.as_mut().ok_or_else(|| Error::invalid("missing blame function driver"))?;
+                let start = find_line(data, pattern, anchor, Some(driver))?;
+                let end = find_function_end(data, start, driver);
+                spans.push(Span { final_line: start, source: start..end });
+                anchor = end;
+                continue;
+            }
+            let (a, b) = fields(range)?;
+            let mut start = if a.is_empty() {
+                0
+            } else if let Some(p) = delimited(a) {
+                find_line(data, p, anchor, None)?
+            } else {
+                number(a)?.checked_sub(1).ok_or_else(|| Error::invalid("zero blame line"))?
+            };
+            let end = if b.is_empty() {
+                total
+            } else if let Some(p) = delimited(b) {
+                find_line(data, p, start.saturating_add(1), None)?.saturating_add(1)
+            } else if let Some(length) = b.strip_prefix(b"-") {
+                let end = start.saturating_add(1);
+                start = end.saturating_sub(number(length)?);
+                end
+            } else if let Some(length) = b.strip_prefix(b"+") {
+                start.saturating_add(number(length)?)
+            } else {
+                let last = number(b)?.checked_sub(1).ok_or_else(|| Error::invalid("zero blame line"))?;
+                let end = start.max(last).saturating_add(1);
+                start = start.min(last);
+                end
+            };
+            if start >= total || end <= start {
+                return Err(Error::invalid("blame range outside file"));
+            }
+            anchor = end.min(total);
+            spans.push(Span { final_line: start, source: start..anchor });
+        }
+        spans.sort_unstable_by_key(|span| span.final_line);
+        spans.dedup_by(|right, left| {
+            if right.source.start > left.source.end {
+                return false;
+            }
+            left.source.end = left.source.end.max(right.source.end);
+            true
+        });
+        Ok(spans)
+    }
+}
+
+fn since(value: &[u8]) -> Result<u64> {
+    let invalid = || Error::unsupported("blame date format");
+    let text = std::str::from_utf8(value).map_err(|_| invalid())?;
+    if let Some(seconds) = text.strip_prefix('@') {
+        return seconds.parse().map_err(|_| invalid());
+    }
+    if let Ok(seconds) = text.parse::<u64>() {
+        return (seconds >= 100_000_000).then_some(seconds).ok_or_else(invalid);
+    }
+    if let Ok(stamp) = text.parse::<jiff::Timestamp>() {
+        return stamp.as_second().try_into().map_err(|_| invalid());
+    }
+    let now = jiff::Timestamp::now();
+    if text == "now" {
+        return now.as_second().try_into().map_err(|_| invalid());
+    }
+    let mut words = text.split(['.', ' ']);
+    if let (Some(amount), Some(unit), Some("ago"), None) = (words.next(), words.next(), words.next(), words.next()) {
+        let seconds = match unit.trim_end_matches('s') {
+            "second" => 1,
+            "minute" => 60,
+            "hour" => 3600,
+            "day" => 86400,
+            "week" => 604800,
+            _ => return Err(invalid()),
+        };
+        let age = amount.parse::<u64>().ok().and_then(|n| n.checked_mul(seconds)).ok_or_else(invalid)?;
+        return u64::try_from(now.as_second()).ok().and_then(|n| n.checked_sub(age)).ok_or_else(invalid);
+    }
+    let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
+    let local = if let Ok(day) = text.parse::<jiff::civil::Date>()
+        && text.len() == 10
+    {
+        day.to_datetime(now.to_zoned_datetime(zone.clone()).time())
+    } else {
+        text.parse::<jiff::civil::DateTime>().map_err(|_| invalid())?
+    };
+    let stamp = local.to_zoned_datetime(zone).map_err(|_| invalid())?.timestamp();
+    stamp.as_second().try_into().map_err(|_| invalid())
+}
+
+fn fields(range: &[u8]) -> Result<(&[u8], &[u8])> {
+    // A comma inside the first /pattern/ is not a range separator.
+    let mut pattern = range.starts_with(b"/");
+    let mut escape = false;
+    for (i, &c) in range.iter().enumerate() {
+        if pattern {
+            if !escape && i != 0 && c == b'/' {
+                pattern = false;
+            }
+            escape = !escape && c == b'\\';
+        } else if c == b',' {
+            let (left, rest) = range.split_at(i);
+            return Ok((left, rest.strip_prefix(b",").unwrap_or_default()));
+        }
+    }
+    if pattern {
+        return Err(Error::invalid("unfinished range pattern"));
+    }
+    Ok((range, b""))
+}
+
+fn delimited(bytes: &[u8]) -> Option<&[u8]> {
+    bytes.strip_prefix(b"/")?.strip_suffix(b"/")
+}
+
+fn find_function_end(data: &[u8], start: usize, driver: &mut fori_diff::text::Finder<'_>) -> usize {
+    let mut end = start.saturating_add(1);
+    for line in data.split_inclusive(|&b| b == b'\n').skip(end) {
+        if driver.find(line).is_some() {
+            break;
+        }
+        end = end.saturating_add(1);
+    }
+    end
+}
+
+fn find_line(
+    data: &[u8],
+    pattern: &[u8],
+    anchor: usize,
+    mut header: Option<&mut fori_diff::text::Finder<'_>>,
+) -> Result<usize> {
+    let matches = crate::grep::basic(pattern)?;
+    for (i, line) in data.split_inclusive(|&b| b == b'\n').enumerate().skip(anchor) {
+        if matches(line.strip_suffix(b"\n").unwrap_or(line))? && header.as_mut().is_none_or(|f| f.find(line).is_some())
+        {
+            return Ok(i);
+        }
+    }
+    Err(Error::invalid("blame range pattern not found"))
+}
+
+fn worktree<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, path: &[u8]) -> Result<Vec<u8>> {
+    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id: &Id<H>, data| {
+        if store.read(id, data)? != ObjectKind::Blob {
+            return Err(Error::corrupt("expected attribute blob"));
+        }
+        Ok(())
+    })?;
+    let stat = cleaner.stat(path)?.ok_or_else(|| Error::invalid("missing blame file"))?;
+    // A clean filter can publish effects even in a read-only command. Do not
+    // run one until every later stage can finish without a refusal.
+    if matches!(cleaner.attributes(path, false)?.get(b"filter"), fori_repo::Attribute::Value(_)) {
+        return Err(Error::unsupported("blame worktree filter"));
+    }
+    let mut bytes = Vec::new();
+    cleaner.read(path, &stat, &mut bytes)?;
+    Ok(bytes)
+}
+
+fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
+    let store = ctx.objects::<H>()?;
+    let revision = opts.revision.as_deref().unwrap_or(b"HEAD");
+    let mut history = ranges::history(ctx, &store)?;
+    let (start, end) = if opts.reverse {
+        if opts.revision.is_none() {
+            return Err(Error::invalid("reverse blame needs a starting revision"));
+        }
+        let (start, end) = memchr::memmem::find(revision, b"..").map_or((revision, b"HEAD".as_slice()), |i| {
+            let (a, b) = revision.split_at(i);
+            (a, b.strip_prefix(b"..").filter(|v| !v.is_empty()).unwrap_or(b"HEAD"))
+        });
+        (start, Some(ranges::commit(ctx, &store, end)?))
+    } else {
+        (revision, None)
+    };
+    let id = ranges::commit(ctx, &store, start)?;
+    let position = history.position(id)?;
+    let reverse = end.map(|tip| trace::Reverse::build(&mut history, position, tip, opts.first)).transpose()?;
+    let tree = history.get(position)?.tree;
+    let mut reader = store.reader();
+    let (blob, data) = trace::start(&mut reader, tree, &opts.path)?;
+    let ignored = ignore::resolve(ctx, &store, &opts)?;
+    let modified = if let Some(source) = &opts.contents {
+        if source == "-" {
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut buf)
+                .map_err(|e| Error::io("read", "stdin", e))?;
+            Some(buf)
+        } else {
+            let path = ctx.cwd.join(source);
+            Some(std::fs::read(&path).map_err(|e| Error::io("read", path, e))?)
+        }
+    } else if opts.revision.is_none() {
+        Some(worktree(ctx, &store, &opts.path)?)
+    } else {
+        None
+    };
+    let final_data = modified.as_deref().unwrap_or(&data);
+    let mut drivers = fori_diff::text::Drivers::default();
+    let finder = if opts.ranges.iter().any(|r| r.starts_with(b":") || r.starts_with(b"^:")) {
+        let index = Snapshot::<H>::read_for_diff(&ctx.repo.layout.index_file)?.index;
+        let mut attrs = Cleaner::with_blobs(&ctx.repo, &index, |id: &Id<H>, data| {
+            if store.read(id, data)? != ObjectKind::Blob {
+                return Err(Error::corrupt("expected attribute blob"));
+            }
+            Ok(())
+        })?;
+        let driver = match attrs.attributes(&opts.path, false)?.get(b"diff") {
+            fori_repo::Attribute::Value(name) => name,
+            _ => b"default",
+        };
+        Some(crate::grep::functions(&ctx.repo.config, driver, &mut drivers)?)
+    } else {
+        None
+    };
+    let mut lines = opts.selected(final_data, finder)?;
+    let mut credits = Vec::new();
+    if final_data != data {
+        let mut workspace = fori_diff::text::Workspace::default();
+        let edits = workspace.diff(&data, final_data, opts.diff());
+        let passed = spans::pass(&mut lines, edits)?;
+        let path = std::rc::Rc::<[u8]>::from(opts.path.as_slice());
+        for span in lines {
+            credits.push(trace::Credit {
+                id: Id::null(),
+                span,
+                path: path.clone(),
+                previous: Some((id, path.clone())),
+                boundary: false,
+            });
+        }
+        lines = passed;
+    }
+    let image = opts.move_score.map(|_| copies::Lines::new(final_data));
+    let mut trace = trace::Trace { store: &store, reader, history, reverse, ignored, opts: &opts };
+    credits.extend(trace.run(position, &opts.path, blob, &data, lines, image.as_ref())?);
+    let output = render::render(ctx, &store, &opts, &opts.path, final_data, credits)?;
+    ctx.out.write_all(&output).map_err(output_error)?;
+    Ok(ExitStatus::Success)
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let opts = Options::parse(ctx, args)?;
+    match ctx.repo.layout.format {
+        Format::Sha1 => blame::<Sha1>(ctx, opts),
+        Format::Sha256 => blame::<Sha256>(ctx, opts),
+    }
+}

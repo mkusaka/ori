@@ -23,15 +23,19 @@ pub struct TablePrepared<'a> {
 }
 enum Pending {
     Verify(Lock),
-    Write { dir: PathBuf, list: Lock, prefix: Vec<u8>, index: u64, bytes: Vec<u8> },
+    Write { dir: PathBuf, list: Lock, prefix: Vec<u8>, min: u64, index: u64, bytes: Vec<u8> },
 }
 pub(super) struct Publication {
     table: TempFile,
     path: PathBuf,
     name: String,
 }
+use crate::publish::adjust;
 impl Publication {
-    pub(super) fn publish(self, mut list: Lock, prefix: &[u8], suffix: &[&str], sync: bool) -> Result<()> {
+    pub(super) fn publish(self, mut list: Lock, prefix: &[u8], suffix: &[&str], settings: Settings) -> Result<()> {
+        let sync = settings.sync;
+        adjust(self.table.file(), self.table.path(), settings.shared)?;
+        adjust(list.file(), list.path(), settings.shared)?;
         self.table.persist_new(&self.path)?;
         crate::published();
         list.write_all(prefix)
@@ -63,9 +67,9 @@ impl TablePrepared<'_> {
         for pending in self.publications.drain(..) {
             match pending {
                 Pending::Verify(lock) => drop(lock),
-                Pending::Write { dir, list, prefix, index, bytes } => {
-                    let publication = stage(&dir, index, index, &bytes, self.settings.sync)?;
-                    publication.publish(list, &prefix, &[], self.settings.sync)?;
+                Pending::Write { dir, list, prefix, min, index, bytes } => {
+                    let publication = stage(&dir, min, index, &bytes, self.settings.sync)?;
+                    publication.publish(list, &prefix, &[], self.settings)?;
                     // Maintenance is best-effort once the new stack is visible.
                     let _ = (self.auto_compact)(&dir, self.settings);
                 }
@@ -103,6 +107,9 @@ impl<H: HashKind> View<'_, H> {
         for _ in 0..5 {
             match self.stack(name).refs.get(name).map(|(_, t)| t) {
                 Some(Target::Symbolic(dest)) => {
+                    if dest == name {
+                        return Err(crate::transaction::duplicate_via(name, name));
+                    }
                     aliases.push(name);
                     name = dest;
                 }
@@ -113,20 +120,33 @@ impl<H: HashKind> View<'_, H> {
         Err(Error::corrupt("too many symbolic reference levels"))
     }
 
-    fn plan(&self, tx: &Transaction<'_, H>, index: u64) -> Result<(Delta<H>, Vec<u8>)> {
+    fn plan(&self, tx: &Transaction<'_, H>, index: u64, settings: Settings) -> Result<(Delta<H>, Vec<u8>)> {
         let mut delta = Delta::default();
         let mut lines = Vec::new();
         let mut redirected = Vec::new();
         let mut names = BTreeSet::new();
         for (slot, edit) in tx.edits.iter().enumerate() {
             let original = edit.name.as_bytes();
-            let (mut aliases, terminal, old) = self.follow(original)?;
+            let (mut aliases, terminal, old) = match self.follow(original) {
+                // A no-deref deletion of a symbolic cycle needs only the immediate target.
+                Err(_)
+                    if edit.follow == Follow::NoDeref
+                        && edit.change == Change::Delete
+                        && !matches!(edit.expected, Expected::Id(_)) =>
+                {
+                    (Vec::new(), original, None)
+                }
+                result => result?,
+            };
             let name = if edit.follow == Follow::NoDeref {
                 aliases.clear();
                 original
             } else {
                 terminal
             };
+            if edit.change != Change::Delete {
+                crate::RefName::new(name)?;
+            }
             if let Some(hook) = &tx.hook {
                 hook.check_target(slot, name)?;
             }
@@ -188,7 +208,14 @@ impl<H: HashKind> View<'_, H> {
                     if creates(tx.logs, n) || self.stack(n).logs.get(n).is_some_and(|entries| !entries.is_empty()) {
                         delta.logs.insert(
                             (n.to_vec(), Reverse(index)),
-                            Some(log_record(old.unwrap_or_else(Id::null), id, tx.committer, edit.message)),
+                            // Git refs/reftable-backend.c limits normalized messages to half a block.
+                            Some(crate::transaction::limited_record(
+                                old.unwrap_or_else(Id::null),
+                                id,
+                                tx.committer,
+                                edit.message,
+                                settings.block_size / 2,
+                            )),
                         );
                     }
                 }
@@ -200,16 +227,26 @@ impl<H: HashKind> View<'_, H> {
             }
             let mut prefix = name.clone();
             prefix.push(b'/');
-            if self.stack(name).refs.range(prefix.clone()..).next().is_some_and(|(n, _)| n.starts_with(&prefix))
-                || delta.refs.range(prefix.clone()..).next().is_some_and(|(n, _)| n.starts_with(&prefix))
+            let conflict = |other: &[u8]| {
+                Error::invalid(format!(
+                    "'{}' exists; cannot create '{}'",
+                    String::from_utf8_lossy(other),
+                    String::from_utf8_lossy(name)
+                ))
+            };
+            if let Some((child, _)) =
+                self.stack(name).refs.range(prefix.clone()..).next().filter(|(n, _)| n.starts_with(&prefix))
             {
+                return Err(conflict(child));
+            }
+            if delta.refs.range(prefix.clone()..).next().is_some_and(|(n, _)| n.starts_with(&prefix)) {
                 return Err(Error::invalid("reference has descendants"));
             }
             for pos in memchr::memchr_iter(b'/', name) {
                 if let Some(parent) = name.get(..pos)
                     && self.stack(name).refs.contains_key(parent)
                 {
-                    return Err(Error::invalid("conflicting reference ancestor"));
+                    return Err(conflict(parent));
                 }
             }
         }
@@ -219,7 +256,79 @@ impl<H: HashKind> View<'_, H> {
 }
 
 impl<H: HashKind> Reftable<H> {
-    fn pending(&self, list: Lock, snapshot: &Snapshot<H>, index: u64, delta: &Delta<H>) -> Result<Pending> {
+    pub(super) fn cut_log(
+        &self,
+        name: crate::RefName<'_>,
+        cut: crate::LogCut<H>,
+        rewrite: bool,
+        update: bool,
+    ) -> Result<()> {
+        crate::RefName::new(name.as_bytes())?;
+        let backend = match name.split_scope().0 {
+            crate::Scope::Current => self,
+            crate::Scope::Shared => self.common.as_deref().unwrap_or(self),
+            _ => return Err(Error::unsupported("cross-worktree reflog expiry")),
+        };
+        let list = self.settings.timeout.take(&backend.dir.join("tables.list"))?;
+        let snapshot = backend.snapshot()?;
+        let name = name.as_bytes();
+        let Some(records) = snapshot.logs.get(name) else { return Ok(()) };
+        let next = snapshot.max.checked_add(1).ok_or_else(|| Error::corrupt("reftable index overflow"))?;
+        let mut delta = Delta::<H>::default();
+        let mut position = 0usize;
+        for line in records.values() {
+            let entry = crate::log::parse::<H>(line).ok_or_else(|| Error::corrupt("invalid table log"))?;
+            if !entry.old.is_null() || !entry.new.is_null() {
+                position = position.saturating_add(1);
+            }
+        }
+        let mut previous: Option<Id<H>> = None;
+        for (&index, line) in records {
+            let entry = crate::log::parse::<H>(line).ok_or_else(|| Error::corrupt("invalid table log"))?;
+            if entry.old.is_null() && entry.new.is_null() {
+                continue;
+            }
+            position = position.checked_sub(1).ok_or_else(|| Error::corrupt("invalid table log count"))?;
+            let value = if cut.removes(position, &entry) {
+                None
+            } else {
+                let mut copy = line.clone();
+                if rewrite && let Some(id) = previous {
+                    let hex = id.hex();
+                    let old = copy.get_mut(..hex.as_bytes().len()).ok_or_else(|| Error::corrupt("short log line"))?;
+                    old.copy_from_slice(hex.as_bytes());
+                }
+                previous = Some(entry.new);
+                Some(copy)
+            };
+            delta.logs.insert((name.to_vec(), Reverse(index)), value);
+        }
+        if previous.is_none() {
+            // Null endpoints represent an existing but empty reflog in the table backend.
+            let marker = log_record::<H>(Id::null(), Id::null(), b" <> 0 +0000", b"");
+            delta.logs.insert((name.to_vec(), Reverse(next)), Some(marker));
+        }
+        if update
+            && let Some(id) = previous.filter(|id| !id.is_null())
+            && matches!(snapshot.refs.get(name), Some((_, Target::Direct(..))))
+        {
+            delta.refs.insert(name.to_vec(), (next, Some(Target::Direct(id, Peel::Unknown))));
+        }
+        let data = delta.encode(next, next, self.settings)?;
+        let publication = stage(&backend.dir, next, next, &data, self.settings.sync)?;
+        publication.publish(list, &snapshot.list, &[], self.settings)?;
+        let _ = super::compact::auto::<H>(&backend.dir, self.settings);
+        Ok(())
+    }
+
+    fn pending(
+        &self,
+        list: Lock,
+        snapshot: &Snapshot<H>,
+        index: u64,
+        delta: &Delta<H>,
+        settings: Settings,
+    ) -> Result<Pending> {
         if delta.refs.is_empty() && delta.logs.is_empty() {
             return Ok(Pending::Verify(list));
         }
@@ -227,9 +336,106 @@ impl<H: HashKind> Reftable<H> {
             dir: self.dir.clone(),
             list,
             prefix: snapshot.list.clone(),
+            min: index,
             index,
-            bytes: delta.encode(index, index)?,
+            bytes: delta.encode(index, index, settings)?,
         })
+    }
+
+    /// Unlike ordinary updates, a rename occupies two consecutive indices,
+    /// and the destination inherits log records at their original indices.
+    pub fn prepare_relocation<'a>(
+        &self,
+        mut tx: Transaction<'a, H>,
+        mode: crate::Relocation,
+    ) -> Result<TablePrepared<'a>> {
+        let pairs = tx.relocations(mode)?;
+        // A backend stack addition is not a reference-transaction hook event.
+        if mode == crate::Relocation::Branch {
+            tx.hook = None;
+        }
+        let mut input = Vec::new();
+        for edit in tx.edits {
+            hook_line(&mut input, edit, edit.name.as_bytes());
+        }
+        if let Err(e) = notify(&mut tx.hook, Phase::Preparing, &input) {
+            let _ = notify(&mut tx.hook, Phase::Aborted, &input);
+            return Err(e);
+        }
+        let backend = self.common.as_deref().unwrap_or(self);
+        let list = self.settings.timeout.take(&backend.dir.join("tables.list"))?;
+        let snapshot = backend.snapshot()?;
+        let overflow = || Error::corrupt("update index overflow");
+        let min = snapshot.max.checked_add(1).ok_or_else(overflow)?;
+        let view = View { current: &snapshot, shared: &snapshot };
+        let (mut delta, lines) = view.plan(&tx, min, self.settings)?;
+        let mut max = min;
+        let mut next = min;
+        for [source, dest] in pairs {
+            let old = source.name.as_bytes();
+            let new = dest.name.as_bytes();
+            let rename = source.change == Change::Delete;
+            if mode == crate::Relocation::Transaction {
+                delta.logs.remove(&(new.to_vec(), Reverse(min)));
+                let Some(records) = snapshot.logs.get(old).filter(|r| !r.is_empty()) else { continue };
+                for record in records.values() {
+                    let entry = crate::log::parse::<H>(record).ok_or_else(|| Error::corrupt("invalid log"))?;
+                    if entry.old.is_null() && entry.new.is_null() {
+                        continue;
+                    }
+                    delta.logs.insert((new.to_vec(), Reverse(next)), Some(record.clone()));
+                    next = next.checked_add(1).ok_or_else(overflow)?;
+                }
+                max = next;
+                if let Change::Set(id) = dest.change {
+                    let record = crate::transaction::limited_record(
+                        id,
+                        id,
+                        tx.committer,
+                        dest.message,
+                        self.settings.block_size / 2,
+                    );
+                    delta.logs.insert((new.to_vec(), Reverse(next)), Some(record));
+                }
+                next = next.checked_add(1).ok_or_else(overflow)?;
+                continue;
+            }
+            let Change::Set(id) = dest.change else { return Err(Error::invalid("expected direct branch")) };
+            max = min.checked_add(u64::from(rename)).ok_or_else(overflow)?;
+            let Some((_, target @ Target::Direct(_, _))) = snapshot.refs.get(old) else {
+                return Err(Error::invalid("cannot move symbolic branch"));
+            };
+            delta.refs.insert(new.to_vec(), (max, Some(target.clone())));
+            let line = |a, b| {
+                crate::transaction::limited_record(a, b, tx.committer, dest.message, self.settings.block_size / 2)
+            };
+            if rename {
+                delta.logs.insert((new.to_vec(), Reverse(min)), Some(line(id, Id::null())));
+            }
+            delta.logs.insert((new.to_vec(), Reverse(max)), Some(line(Id::null(), id)));
+            if let Some(log) = snapshot.logs.get(old) {
+                for (&index, record) in log {
+                    delta.logs.insert((new.to_vec(), Reverse(index)), Some(record.clone()));
+                }
+            }
+        }
+        let pending = Pending::Write {
+            dir: backend.dir.clone(),
+            list,
+            prefix: snapshot.list.clone(),
+            min,
+            index: max,
+            bytes: delta.encode(min, max, self.settings)?,
+        };
+        let mut prepared = TablePrepared {
+            publications: vec![pending],
+            settings: self.settings,
+            auto_compact: super::compact::auto::<H>,
+            hook: tx.hook,
+            lines,
+        };
+        notify(&mut prepared.hook, Phase::Prepared, &prepared.lines)?;
+        Ok(prepared)
     }
 
     pub fn prepare<'a>(&self, mut tx: Transaction<'a, H>) -> Result<TablePrepared<'a>> {
@@ -251,7 +457,7 @@ impl<H: HashKind> Reftable<H> {
         let overflow = || Error::corrupt("update index overflow");
         let index = snapshot.max.checked_add(1).ok_or_else(overflow)?;
         let view = View { current: &current, shared: &snapshot };
-        let (mut delta, lines) = view.plan(&tx, index)?;
+        let (mut delta, lines) = view.plan(&tx, index, self.settings)?;
         let mut publications = Vec::new();
         if let Some(lock) = current_lock {
             let local_index = current.max.checked_add(1).ok_or_else(overflow)?;
@@ -263,9 +469,9 @@ impl<H: HashKind> Reftable<H> {
                 let key = if line.is_some() { Reverse(local_index) } else { rev };
                 private.logs.insert((name, key), line);
             }
-            publications.push(self.pending(lock, &current, local_index, &private)?);
+            publications.push(self.pending(lock, &current, local_index, &private, self.settings)?);
         }
-        publications.push(shared.pending(list, &snapshot, index, &delta)?);
+        publications.push(shared.pending(list, &snapshot, index, &delta, self.settings)?);
         if tx.edits.first().is_some_and(|edit| !local(edit.name.as_bytes())) {
             publications.reverse();
         }

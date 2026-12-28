@@ -35,7 +35,10 @@ fn snapshots() {
     };
     run(&["init", "-q"]);
     fs::create_dir("dir").unwrap();
-    fs::write(".gitattributes", b"* origin=top\n").unwrap();
+    run(&["config", "core.attributesFile", "~/.git/global-attributes"]);
+    fs::write(".git/global-attributes", b"* origin=global external=home priority=low\n").unwrap();
+    fs::write(".git/info/attributes", b"dir/* priority=info\n").unwrap();
+    fs::write(".gitattributes", b"* origin=top priority=top\n").unwrap();
     fs::write("dir/.gitattributes", b"* origin=tree\n").unwrap();
     run(&["add", ".gitattributes", "dir/.gitattributes"]);
     let id = Id::<Sha1>::from_hex(run(&["write-tree"]).trim_ascii()).unwrap();
@@ -62,10 +65,14 @@ fn snapshots() {
         ] {
             let mut args = vec!["check-attr", "-z"];
             args.extend(flag);
-            args.extend(["origin", "--", name]);
+            args.extend(["origin", "external", "priority", "--", name]);
             let output = run(&args);
-            let value = output.split(|b| *b == 0).nth(2).unwrap();
-            assert_eq!(attr.get(b"origin"), Attribute::Value(value))
+            let mut fields = output.split(|b| *b == 0);
+            for key in [b"origin".as_slice(), b"external", b"priority"] {
+                assert_eq!(fields.next(), Some(name.as_bytes()));
+                assert_eq!(fields.next(), Some(key));
+                assert_eq!(attr.get(key), Attribute::Value(fields.next().unwrap()), "{name} {flag:?}");
+            }
         }
     }
     fs::remove_file("dir/.gitattributes").unwrap();

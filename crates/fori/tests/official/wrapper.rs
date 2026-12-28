@@ -78,7 +78,7 @@ fn forward(mut stream: impl Read) -> io::Result<bool> {
 }
 
 fn refused(first: &[u8]) -> bool {
-    let message = first.strip_prefix(b"fatal: ").unwrap_or(first);
+    let message = first.strip_prefix(b"fatal: ").or_else(|| first.strip_prefix(b"error: ")).unwrap_or(first);
     message
         .strip_prefix(b"not supported by fori yet")
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(b":") || rest.starts_with(b"\n"))

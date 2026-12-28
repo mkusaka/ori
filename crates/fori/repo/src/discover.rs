@@ -33,6 +33,7 @@ pub struct Repository {
     pub layout: Layout,
     pub config: Config,
     pub optional_locks: bool,
+    dot_git_here: bool,
     pub(crate) policies: std::sync::OnceLock<crate::Policies>,
     pub(crate) child_git_dir: Option<PathBuf>,
     pub(crate) child_worktree: bool,
@@ -43,6 +44,20 @@ fn path(bytes: &[u8]) -> &Path {
 }
 fn real(p: &Path) -> Result<PathBuf> {
     p.canonicalize().map_err(|e| Error::io("resolve", p, e))
+}
+// setup.c resolves the parent even if the worktree itself has not yet
+// been created. Existing paths, including symlinks, still resolve fully.
+fn worktree_path(p: &Path) -> Result<PathBuf> {
+    match p.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !p.is_symlink() => {
+            if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+                return Ok(real(parent)?.join(name));
+            }
+            Err(Error::io("resolve", p, e))
+        }
+        Err(e) => Err(Error::io("resolve", p, e)),
+    }
 }
 fn optional(p: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(p) {
@@ -89,8 +104,18 @@ struct Found {
     root: Option<PathBuf>,
     link: Option<PathBuf>,
 }
+fn invalid_destination(dir: &Path) -> Error {
+    Error::invalid(format!("gitfile does not point to a valid repository: {}", dir.display()))
+}
 fn probe(cwd: &Path, dir: &Path, root: Option<&Path>) -> Result<Option<Found>> {
-    let (git, link) = if dir.is_file() {
+    let meta = match dir.metadata() {
+        Ok(m) => m,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(Error::io("stat", dir, e)),
+    };
+    let (git, link) = if meta.is_file() {
         let bytes = bounded(dir, (1 << 20) + 1)?;
         if bytes.len() > 1 << 20 {
             return Err(Error::invalid("oversized gitfile"));
@@ -98,20 +123,21 @@ fn probe(cwd: &Path, dir: &Path, root: Option<&Path>) -> Result<Option<Found>> {
         let dest = line(&bytes)
             .strip_prefix(b"gitdir: ")
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| Error::invalid("invalid gitfile"))?;
-        (real(&dir.with_file_name(path(dest)))?, Some(dir.to_owned()))
-    } else if dir.is_dir() {
+            .ok_or_else(|| Error::invalid(format!("invalid gitfile format: {}", dir.display())))?;
+        (real(&dir.with_file_name(path(dest))).map_err(|_| invalid_destination(dir))?, Some(dir.to_owned()))
+    } else if meta.is_dir() {
         (real(dir)?, None)
     } else {
-        return Ok(None);
+        return Err(Error::invalid(format!("not a regular file: '{}'", dir.display())));
     };
+    let invalid = || if link.is_some() { Err(invalid_destination(dir)) } else { Ok(None) };
     let head = git.join("HEAD");
     let data = head_bytes(&head)?;
     let h = line(&data);
     if !h.strip_prefix(b"ref:").is_some_and(|v| v.trim_ascii_start().starts_with(b"refs/"))
         && !(matches!(h.len(), 40 | 64) && h.iter().all(u8::is_ascii_hexdigit))
     {
-        return Ok(None);
+        return invalid();
     }
     let (common, common_override) = if let Some(p) = setting(cwd, "GIT_COMMON_DIR") {
         (real(&p)?, true)
@@ -122,7 +148,7 @@ fn probe(cwd: &Path, dir: &Path, root: Option<&Path>) -> Result<Option<Found>> {
     };
     let objects = setting(cwd, "GIT_OBJECT_DIRECTORY").unwrap_or_else(|| common.join("objects"));
     if !objects.is_dir() || !common.join("refs").is_dir() {
-        return Ok(None);
+        return invalid();
     }
     Ok(Some(Found { git, head: data, common, common_override, root: root.map(Path::to_owned), link }))
 }
@@ -174,9 +200,6 @@ fn find(cwd: &Path, git_dir: Option<&Path>) -> Result<(Found, bool)> {
         if let Some(f) = probe(cwd, &candidate, Some(root))? {
             return Ok((f, false));
         }
-        if candidate.is_file() {
-            return Err(Error::invalid("invalid gitfile destination"));
-        }
         if let Some(f) = probe(cwd, root, None)? {
             return Ok((f, false));
         }
@@ -221,7 +244,11 @@ fn check_owner(cwd: &Path, f: &Found, c: &Config) -> Result<()> {
             }
         }
     }
-    if safe { Ok(()) } else { Err(Error::invalid("dubious repository ownership")) }
+    if safe {
+        Ok(())
+    } else {
+        Err(Error::invalid(format!("detected dubious ownership in repository at '{}'", target.display())))
+    }
 }
 fn alternates(base: &Path) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
@@ -254,7 +281,51 @@ fn load(c: &mut Config, scope: Scope, p: PathBuf) -> Result<()> {
     }
     Ok(())
 }
+impl Config {
+    /// Read system, global and command configuration without repository discovery.
+    pub fn standalone(cwd: &Path, overrides: &[OsString]) -> Result<Self> {
+        let (mut config, command) = Self::base(&real(cwd)?, overrides)?;
+        config.append(command);
+        let mut includes = crate::includes::Includes::default();
+        includes.expand(&mut config, None, false)?;
+        includes.expand(&mut config, None, true)?;
+        Ok(config)
+    }
+    fn base(cwd: &Path, args: &[OsString]) -> Result<(Self, Self)> {
+        let mut c = Config::default();
+        if !env_bool("GIT_CONFIG_NOSYSTEM", false)? {
+            let file = env::var_os("GIT_CONFIG_SYSTEM").unwrap_or_else(|| "/etc/gitconfig".into());
+            if !file.is_empty() {
+                load(&mut c, Scope::System, cwd.join(file))?
+            }
+        }
+        if let Some(p) = env::var_os("GIT_CONFIG_GLOBAL") {
+            // An explicitly empty override suppresses both default sources.
+            if !p.is_empty() {
+                load(&mut c, Scope::Global, cwd.join(p))?
+            }
+        } else {
+            let home = setting(cwd, "HOME");
+            if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|p| cwd.join(p))
+                .or_else(|| home.as_ref().map(|h| h.join(".config")))
+            {
+                load(&mut c, Scope::Global, xdg.join("git/config"))?;
+            }
+            if let Some(home) = home {
+                load(&mut c, Scope::Global, home.join(".gitconfig"))?
+            }
+        }
+        Ok((c, crate::parameters::command(args)?))
+    }
+}
 impl Repository {
+    /// The local .git directory retains its spelling for rev-parse, even
+    /// when the directory is reached through a symlink.
+    pub fn dot_git_here(&self) -> bool {
+        self.dot_git_here
+    }
     pub fn discover(cwd: &Path, args: &[OsString]) -> Result<Self> {
         Self::discover_with(cwd, &DiscoverOptions { overrides: args, ..Default::default() })
     }
@@ -262,25 +333,8 @@ impl Repository {
         let args = options.overrides;
         let cwd = real(cwd)?;
         let (f, explicit) = find(&cwd, options.git_dir)?;
-        let mut c = Config::default();
-        if !env_bool("GIT_CONFIG_NOSYSTEM", false)? {
-            load(
-                &mut c,
-                Scope::System,
-                setting(&cwd, "GIT_CONFIG_SYSTEM").unwrap_or_else(|| PathBuf::from("/etc/gitconfig")),
-            )?
-        }
-        if let Some(p) = setting(&cwd, "GIT_CONFIG_GLOBAL") {
-            load(&mut c, Scope::Global, p)?
-        } else if let Some(home) = setting(&cwd, "HOME") {
-            load(
-                &mut c,
-                Scope::Global,
-                setting(&cwd, "XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join("git/config"),
-            )?;
-            load(&mut c, Scope::Global, home.join(".gitconfig"))?
-        }
-        let command = crate::parameters::command(args)?;
+        let dot_git_here = f.root.as_ref() == Some(&cwd) && f.link.is_none();
+        let (mut c, command) = Config::base(&cwd, args)?;
         let mut includes = crate::includes::Includes::default();
         let trusted = explicit || owned(&f)?;
         if !trusted || (!explicit && f.root.is_none()) {
@@ -360,7 +414,7 @@ impl Repository {
         let use_local = !f.common_override || per_tree;
         let worktree = if let Some(p) = options.worktree.map(|p| cwd.join(p)).or_else(|| setting(&cwd, "GIT_WORK_TREE"))
         {
-            Some(real(&p)?)
+            Some(worktree_path(&p)?)
         } else if use_local && local.boolean("core.bare", false)? {
             None
         } else if use_local && let Some(v) = local.get("core.worktree") {
@@ -380,9 +434,16 @@ impl Repository {
         }
         c.append(local);
         c.append(command);
-        includes.set_head(f.head, (ref_storage == RefStorage::Reftable).then_some(format));
+        includes.set_head(f.head, (ref_storage == RefStorage::Reftable).then_some(format), dot_git_here);
         includes.expand(&mut c, Some(&f.git), false)?;
         includes.expand(&mut c, Some(&f.git), true)?;
+        #[cfg(target_os = "macos")]
+        if !prefix.is_ascii() {
+            let mut scratch = String::new();
+            if crate::Precompose::new(&c)?.name(&prefix, &mut scratch) != prefix {
+                prefix = scratch.into_bytes()
+            }
+        }
         // Command and global settings do not relocate the discovered root,
         // but Git still validates each core.bare assignment.
         for value in c.all("core.bare") {
@@ -405,6 +466,7 @@ impl Repository {
         };
         Ok(Self {
             optional_locks: true,
+            dot_git_here,
             policies: Default::default(),
             child_git_dir,
             child_worktree,

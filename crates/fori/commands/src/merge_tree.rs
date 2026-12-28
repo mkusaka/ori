@@ -1,0 +1,147 @@
+use crate::{Context, ExitStatus, merge, output_error};
+use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
+use fori_diff::{merge::Options, text::merge::Favor};
+use fori_odb::ObjectStore;
+use std::{
+    ffi::OsString,
+    io::{self, BufRead, Write},
+    os::unix::ffi::OsStrExt,
+};
+
+struct Request<'a> {
+    opts: Options<'a>,
+    stdin: bool,
+    nul: bool,
+    quote: bool,
+    names_only: bool,
+    messages: Option<bool>,
+    unrelated: bool,
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    match ctx.repo.layout.format {
+        Format::Sha1 => execute::<Sha1>(ctx, args),
+        Format::Sha256 => execute::<Sha256>(ctx, args),
+    }
+}
+
+fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut req = Request {
+        opts: merge::settings(&ctx.repo.config)?,
+        stdin: false,
+        nul: false,
+        quote: ctx.repo.config.boolean("core.quotepath", true)?,
+        names_only: false,
+        messages: None,
+        unrelated: false,
+    };
+    let mut args = args.iter().map(|s| s.as_bytes());
+    let mut base = None;
+    let mut names = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg {
+            b"--write-tree" => (),
+            b"--stdin" => {
+                req.stdin = true;
+                req.nul = true;
+            }
+            b"-z" => req.nul = true,
+            b"--messages" => req.messages = Some(true),
+            b"--no-messages" => req.messages = Some(false),
+            b"--name-only" => req.names_only = true,
+            b"--allow-unrelated-histories" => req.unrelated = true,
+            b"--merge-base" => base = Some(args.next().ok_or_else(|| Error::invalid("missing merge base"))?),
+            b"--" => {
+                names.extend(args);
+                break;
+            }
+            _ if arg.starts_with(b"--merge-base=") => base = arg.strip_prefix(b"--merge-base="),
+            _ if arg.starts_with(b"-X") => {
+                let value = arg.strip_prefix(b"-X").filter(|s| !s.is_empty()).or_else(|| args.next());
+                match value {
+                    Some(b"ours") => req.opts.favor = Favor::Ours,
+                    Some(b"theirs") => req.opts.favor = Favor::Theirs,
+                    Some(b"no-renames") => req.opts.renames = None,
+                    _ => return Err(Error::unsupported("merge strategy option")),
+                }
+            }
+            _ if arg.starts_with(b"-") => return Err(Error::unsupported("merge-tree option")),
+            _ => names.push(arg),
+        }
+    }
+    let objects = ctx.objects::<H>()?;
+    if !req.stdin {
+        let [left, right] = names.as_slice() else {
+            return Err(Error::unsupported("expected two merge-tree heads"));
+        };
+        return req.one(ctx, &objects, base, [left, right]);
+    }
+    if base.is_some() || !names.is_empty() {
+        return Ok(ExitStatus::Usage);
+    }
+    let mut input = io::stdin().lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if input.read_until(b'\n', &mut line).map_err(|e| Error::io("read", "stdin", e))? == 0 {
+            break;
+        }
+        let mut parts = line.trim_ascii().split(|b| *b == b' ');
+        let (base, names) = match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(a), Some(b), None, None, None) if b != b"--" => (None, [a, b]),
+            (Some(base), Some(b"--"), Some(a), Some(b), None) => (Some(base), [a, b]),
+            _ => return Err(Error::invalid("malformed merge-tree input")),
+        };
+        req.one(ctx, &objects, base, names)?;
+        ctx.out.flush().map_err(output_error)?;
+    }
+    Ok(ExitStatus::Success)
+}
+
+impl Request<'_> {
+    fn one<H: HashKind>(
+        &self,
+        ctx: &mut Context<'_>,
+        objects: &ObjectStore<H>,
+        base: Option<&[u8]>,
+        names: [&[u8]; 2],
+    ) -> Result<ExitStatus> {
+        let merged = merge::compute(ctx, objects, names, base, self.unrelated, &self.opts)?;
+        let clean = merged.plan.clean();
+        let end = if self.nul { 0 } else { b'\n' };
+        let mut out = Vec::new();
+        if self.stdin {
+            out.extend_from_slice(if clean { b"1\0" } else { b"0\0" });
+        }
+        out.extend_from_slice(merged.root.hex().as_bytes());
+        out.push(end);
+        for (path, stages) in &merged.plan.conflicts {
+            for (stage, item) in (1..=3).zip(stages) {
+                let Some(item) = item else { continue };
+                if !self.names_only {
+                    write!(out, "{:06o} {} {stage}\t", item.mode, item.id).map_err(output_error)?;
+                }
+                if self.nul {
+                    out.extend_from_slice(path);
+                } else {
+                    fori_diff::quote_path(&mut out, path, self.quote);
+                }
+                out.push(end);
+                if self.names_only {
+                    break;
+                }
+            }
+        }
+        if self.messages.unwrap_or(!clean) {
+            out.push(end);
+            merge::display(&mut out, &merged.plan, names, self.nul)?;
+            merge::submodule_advice(&merged.plan, &ctx.repo.config)?;
+        }
+        if self.stdin {
+            out.push(0);
+        }
+        merge::install(objects, &merged.plan)?;
+        ctx.out.write_all(&out).map_err(output_error)?;
+        Ok(if clean { ExitStatus::Success } else { ExitStatus::Failure })
+    }
+}

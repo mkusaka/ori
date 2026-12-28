@@ -1,3 +1,5 @@
+import os
+
 from . import seed, step
 
 
@@ -14,6 +16,51 @@ def count(r):
     r.write('.git/objects/pack/stray.keep', b'kept')
     r.write('.git/objects/pack/another.idx', b'index')
     yield step('count-objects', '--human-readable', '--verbose')
+
+
+def prune(r):
+    seed(r)
+    r.write('staged', b'protected by index\n')
+    r.setup('add', 'staged')
+    loose = r.setup('hash-object', '-w', '--stdin', data=b'orphan\n').strip().decode()
+    outside = r.setup('hash-object', '-w', '--stdin', data=b'extra tip\n').strip().decode()
+    # Recent objects protect all their dependencies, even an older loose blob.
+    dep = r.setup('hash-object', '-w', '--stdin', data=b'old dependency').strip()
+    dep_path = r.root / '.git/objects' / dep[:2].decode() / dep[2:].decode()
+    os.utime(dep_path, (1000000000, 1000000000))
+    tree = r.setup('mktree', data=b'100644 blob ' + dep + b'\tf\n').strip().decode()
+    tree_path = r.root / '.git/objects' / tree[:2] / tree[2:]
+    os.utime(tree_path, (1900000000, 1900000000))
+    yield step('prune', '--expire=2.weeks.ago', outside, loose)
+    assert dep_path.exists() and tree_path.exists()
+    yield step('prune', '-n', '--expire=never')
+    yield step('prune', '-n', '--expire=now', outside)
+    yield step('prune', '--verbose', '--expire=now', outside)
+    assert not (r.root / '.git/objects' / loose[:2] / loose[2:]).exists()
+    assert r.setup('cat-file', 'blob', outside) == b'extra tip\n'
+    r.setup('fsck', '--full')
+    yield step('prune')
+    yield step('fsck', '--full')
+
+
+def prune_packed(r):
+    seed(r)
+    yield step('prune-packed', '-n')
+    digest = r.setup('pack-objects', '--all', '.git/objects/pack/pack').strip().decode()
+    keep = r.write('.git/objects/pack/pack-' + digest + '.keep', b'other writer\n')
+    oid = r.setup('hash-object', '-w', '--stdin', data=b'not in pack').strip().decode()
+    loose = r.root / '.git/objects' / oid[:2] / oid[2:]
+    yield step('prune-packed', '-qn')
+    yield step('prune-packed', '--quiet')
+    assert loose.is_file() and keep.read_bytes() == b'other writer\n'
+    yield step('count-objects', '-v')
+    r.setup('fsck', '--full')
+    r.write('a', b'new content\n')
+    r.setup('commit', '-qam', 'second')
+    r.setup('pack-objects', '--all', '.git/objects/pack/pack')
+    yield step('prune-packed')
+    yield step('count-objects', '-v')
+    r.setup('fsck', '--full')
 
 
 def verify(r):
@@ -33,6 +80,20 @@ def verify(r):
     r.write(stem + '.idx', data[:-1] + bytes([data[-1] ^ 1]))
     yield step('verify-pack', '-v', stem)
     idx.write_bytes(data)
+    algo = r.setup('rev-parse', '--show-object-format').strip().decode()
+    r.cwd = r.base
+    r.env['GIT_CEILING_DIRECTORIES'] = str(r.base.parent)
+    try:
+        yield step('verify-pack', '-v', '--object-format=' + algo, idx.name)
+    finally:
+        r.cwd = r.root
+    rev = r.root / (stem + '.rev')
+    if rev.exists():
+        data = rev.read_bytes()
+        rev.unlink()
+        r.write(stem + '.rev', data[:-1] + bytes([data[-1] ^ 1]))
+        yield step('verify-pack', '-v', stem)
+        rev.write_bytes(data)
     pack = r.root / (stem + '.pack')
     data = pack.read_bytes()
     pack.unlink()
@@ -40,4 +101,178 @@ def verify(r):
     yield step('verify-pack', '--stat-only', stem + '.idx')
 
 
-cases = {'upkeep.count': count, 'upkeep.verify': verify}
+def fsck(r):
+    seed(r)
+    yield step('fsck', '--full', '--strict')
+    r.setup('tag', '-am', 'release', 'v1')
+    yield step('fsck', '--root', '--tags')
+    r.setup('repack', '-ad')
+    r.setup('multi-pack-index', 'write')
+    yield step('fsck', '--no-full')
+    yield step('fsck', '--connectivity-only')
+    r.write('staged', b'index only\n')
+    r.setup('add', 'staged')
+    body = b'lost\0blob\n'
+    oid = r.setup('hash-object', '-w', '--stdin', data=body).strip().decode()
+    yield step('fsck', '--unreachable')
+    yield step('fsck', '--full', '--no-dangling')
+    yield step('fsck', '--lost-found')
+    assert (r.root / '.git/lost-found/other' / oid).read_bytes() == body
+
+
+def missing(r):
+    seed(r)
+    oid = r.setup('rev-parse', 'HEAD:a').strip().decode()
+    (r.root / '.git/objects' / oid[:2] / oid[2:]).unlink()
+    yield step('fsck', '--full')
+    yield step('fsck', '--connectivity-only')
+
+
+def strict(r):
+    seed(r)
+    blob = bytes.fromhex(r.setup('rev-parse', 'HEAD:a').decode().strip())
+    tree = b'0100644 a\0' + blob
+    oid = r.setup('hash-object', '-t', 'tree', '--literally', '-w', '--stdin', data=tree).strip().decode()
+    yield step('fsck', '--full')
+    yield step('fsck', '--strict')
+    yield step('-c', 'fsck.zeroPaddedFilemode=ignore', 'fsck', '--strict')
+    (r.root / '.git/objects' / oid[:2] / oid[2:]).unlink()
+
+
+def worktree_roots(r):
+    seed(r)
+    r.setup('worktree', 'add', '--detach', '../linked')
+    r.write('../linked/side', b'staged in linked checkout\n')
+    r.setup('-C', '../linked', 'add', 'side')
+    yield step('fsck', '--full', '--unreachable')
+    r.setup('-C', '../linked', 'commit', '-qm', 'detached')
+    yield step('fsck', '--no-reflogs', '--unreachable')
+    r.setup('-C', '../linked', 'reset', '--hard', 'HEAD^')
+    yield step('fsck', '--full')
+    yield step('fsck', '--no-reflogs')
+
+
+def write_graph(r):
+    seed(r)
+    r.setup('tag', '-am', 'first', 'v1')
+    yield step('commit-graph', 'write', '--reachable')
+    r.setup('commit-graph', 'verify')
+    r.write('a', b'next\n')
+    r.setup('commit', '-qam', 'next')
+    oid = r.setup('rev-parse', 'HEAD')
+    yield step('commit-graph', 'write', '--stdin-commits', '--append', '--changed-paths', data=oid)
+    r.setup('commit-graph', 'verify')
+    r.setup('repack', '-ad')
+    yield step('-c', 'commitGraph.generationVersion=1', 'commit-graph', 'write')
+    r.setup('commit-graph', 'verify')
+    yield step('commit-graph', 'verify')
+
+
+def write_split(r):
+    seed(r)
+    for i in range(2):
+        yield step('commit-graph', 'write', '--reachable', '--split=no-merge', '--changed-paths')
+        r.setup('commit-graph', 'verify')
+        r.write('a', f'{i}\n'.encode())
+        r.setup('commit', '-qam', str(i))
+    yield step('commit-graph', 'write', '--reachable', '--split')
+    r.setup('commit-graph', 'verify')
+    yield step('commit-graph', 'verify')
+
+
+def write_layout(r):
+    seed(r)
+    r.setup('commit-graph', 'write', '--reachable')
+    r.write('a', b'graph tip\n')
+    r.setup('commit', '-qam', 'graph tip')
+    yield step('commit-graph', 'write', '--reachable', '--split=no-merge')
+    r.setup('commit-graph', 'verify')
+    yield step('commit-graph', 'write', '--reachable')
+    r.setup('commit-graph', 'verify')
+    path = r.write('.git/objects/info/commit-graph.lock', b'other writer\n')
+    yield step('commit-graph', 'write', '--reachable')
+    assert path.read_bytes() == b'other writer\n'
+
+
+def cruft(r):
+    seed(r)
+    oid = r.setup('hash-object', '-w', '--stdin', data=b'single unreachable blob').strip().decode()
+    path = r.root / '.git/objects' / oid[:2] / oid[2:]
+    os.utime(path, (1600000000, 1600000000))
+    yield step('repack', '--cruft', '-dn')
+    r.setup('fsck', '--full')
+    assert not path.exists()
+    assert r.setup('cat-file', 'blob', oid) == b'single unreachable blob'
+    yield step('repack', '--cruft', '-dn')
+    yield step('fsck', '--unreachable')
+
+
+def repack(r):
+    seed(r)
+    yield step('repack', '-adn')
+    r.setup('fsck', '--full')
+    r.write('a', b'new version\n')
+    r.setup('commit', '-qam', 'second')
+    yield step('repack', '-nd')
+    r.setup('fsck', '--full')
+    yield step('repack', '-Adln')
+    r.setup('fsck', '--full')
+    yield step('fsck', '--full')
+    oid = r.setup('hash-object', '-w', '--stdin', data=b'loosen from pack')
+    r.setup('pack-objects', '.git/objects/pack/pack', data=oid)
+    r.setup('prune-packed')
+    yield step('repack', '-Adn')
+    r.setup('fsck', '--full')
+    assert r.setup('cat-file', 'blob', oid.strip().decode()) == b'loosen from pack'
+    yield step('fsck', '--unreachable')
+
+
+def midx(r):
+    seed(r)
+    yield step('multi-pack-index', 'verify')
+    yield step('multi-pack-index', 'write')
+    stem = '.git/objects/pack/pack'
+    digest = r.setup('pack-objects', '--all', stem).strip().decode()
+    yield step('multi-pack-index', 'write')
+    r.setup('multi-pack-index', 'verify')
+    yield step('multi-pack-index', 'verify')
+    r.write('a', b'another commit\n')
+    r.setup('commit', '-qam', 'next')
+    r.setup('pack-objects', '--all', stem)
+    yield step('multi-pack-index', 'write', '--preferred-pack=pack-' + digest + '.idx')
+    r.setup('multi-pack-index', 'verify')
+    r.setup('prune-packed')
+    r.setup('fsck', '--full')
+    yield step('multi-pack-index', '--object-dir=.git/objects', 'verify')
+    yield step('fsck', '--full')
+
+
+def graph_check(r):
+    seed(r)
+    yield step('commit-graph', 'verify')
+    r.setup('commit-graph', 'write', '--reachable', '--changed-paths')
+    yield step('commit-graph', 'verify', '--object-dir=.git/objects')
+    yield step('fsck', '--full')
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'second')
+    r.setup('commit-graph', 'write', '--reachable', '--split=no-merge', '--changed-paths')
+    yield step('commit-graph', 'verify', '--shallow')
+    yield step('commit-graph', 'verify')
+    directory = r.root / '.git/objects/info/commit-graphs'
+    base = (directory / 'commit-graph-chain').read_text().splitlines()[0]
+    graph = directory / ('graph-' + base + '.graph')
+    data = graph.read_bytes()
+    graph.unlink()
+    graph.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    yield step('commit-graph', 'verify')
+    yield step('fsck', '--full')
+
+
+cases = {'upkeep.count': count, 'upkeep.verify': verify,
+         'upkeep.graph-check': graph_check, 'upkeep.strict': strict,
+         'upkeep.worktrees': worktree_roots,
+         'upkeep.write-whole': write_graph, 'upkeep.write-split': write_split,
+         'upkeep.write-layout': write_layout, 'upkeep.prune-packed': prune_packed,
+         'upkeep.midx': midx, 'upkeep.repack': repack, 'upkeep.prune': prune,
+         'upkeep.cruft': cruft,
+         'upkeep.fsck': fsck, 'upkeep.missing': missing}

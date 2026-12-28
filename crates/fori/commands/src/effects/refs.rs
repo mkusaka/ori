@@ -7,27 +7,112 @@ use fori_refs::{
 };
 
 pub(crate) fn files<H: HashKind>(ctx: &Context<'_>) -> Result<fori_refs::Files<H>> {
-    let layout = &ctx.repo.layout;
+    files_at(ctx, &ctx.repo.layout.git_dir)
+}
+
+fn files_at<H: HashKind>(ctx: &Context<'_>, dir: &std::path::Path) -> Result<fori_refs::Files<H>> {
     let policy = ctx.repo.policies()?;
-    Ok(fori_refs::Files::new(&layout.git_dir, &layout.common_dir)
+    Ok(fori_refs::Files::new(dir, &ctx.repo.layout.common_dir)
         .with_lock_timeouts(policy.loose_timeout, policy.packed_timeout)
+        .with_shared_repository(policy.storage.shared_repository)
         .with_fsync(policy.storage.fsync_reference))
 }
 
 pub(crate) fn tables<H: HashKind>(ctx: &Context<'_>) -> Result<fori_refs::Reftable<H>> {
-    let layout = &ctx.repo.layout;
+    tables_at(ctx, &ctx.repo.layout.git_dir)
+}
+
+fn tables_at<H: HashKind>(ctx: &Context<'_>, dir: &std::path::Path) -> Result<fori_refs::Reftable<H>> {
+    let config = &ctx.repo.config;
+    if config.integer("reftable.geometricfactor", 2)? > 255 {
+        return Err(Error::invalid("reftable geometric factor cannot exceed 255"));
+    }
+    if config.integer("reftable.locktimeout", 100)? < -1 {
+        return Err(Error::invalid("reftable lock timeout does not support negative values other than -1"));
+    }
     let policy = ctx.repo.policies()?;
-    Ok(fori_refs::Reftable::with_common_dir(&layout.git_dir, &layout.common_dir)
+    fori_refs::Reftable::with_common_dir(dir, &ctx.repo.layout.common_dir)
         .with_lock_timeout(policy.table_timeout)
         .with_geometric_factor(policy.geometric_factor)
-        .with_fsync(policy.storage.fsync_reference))
+        .with_fsync(policy.storage.fsync_reference)
+        .with_write_options(
+            policy.storage.shared_repository,
+            config.integer("reftable.blocksize", 0)?,
+            config.integer("reftable.restartinterval", 0)?,
+            config.boolean("reftable.indexobjects", true)?,
+        )
 }
 
 pub(crate) fn store<H: HashKind>(ctx: &Context<'_>) -> Result<Box<dyn RefStore<H>>> {
+    worktree_store(ctx, &ctx.repo.layout.git_dir)
+}
+
+pub(crate) fn worktree_store<H: HashKind>(ctx: &Context<'_>, dir: &std::path::Path) -> Result<Box<dyn RefStore<H>>> {
     Ok(match ctx.repo.layout.ref_storage {
-        fori_repo::RefStorage::Files => Box::new(files::<H>(ctx)?),
-        fori_repo::RefStorage::Reftable => Box::new(tables::<H>(ctx)?),
+        fori_repo::RefStorage::Files => Box::new(files_at::<H>(ctx, dir)?),
+        fori_repo::RefStorage::Reftable => Box::new(tables_at::<H>(ctx, dir)?),
     })
+}
+
+/// Bootstrap the unborn HEAD before discovery can construct a Context.
+/// No old reference or reflog may be replaced by this operation.
+pub(crate) fn initialize<H: HashKind>(
+    dir: &std::path::Path,
+    storage: fori_repo::RefStorage,
+    head: RefName<'_>,
+) -> Result<()> {
+    let store: Box<dyn RefStore<H>> = match storage {
+        fori_repo::RefStorage::Files => Box::new(fori_refs::Files::new(dir, dir)),
+        fori_repo::RefStorage::Reftable => Box::new(fori_refs::Reftable::new(dir)),
+    };
+    let name = RefName::new(b"HEAD")?;
+    let mut page = fori_refs::RefPage::default();
+    store.read_batch(fori_refs::Query::Prefix { prefix: b"refs/", after: None }, &mut page)?;
+    if page.rows().next().is_some() || store.read(name)?.is_some() {
+        return Err(Error::invalid("reference store is not empty"));
+    }
+    let edits = [Edit {
+        name,
+        change: Change::Symbolic(head),
+        expected: Expected::Missing,
+        follow: Follow::NoDeref,
+        message: b"",
+    }];
+    let prepared = store.prepare(Transaction {
+        edits: &edits,
+        committer: b"init <init> 0 +0000",
+        logs: LogPolicy::Existing,
+        hook: None,
+    })?;
+    prepared.commit()
+}
+
+/// Clone seeds a fresh store without creating tracking reflogs. Later HEAD
+/// and branch updates use the normal log policy.
+pub(crate) fn initialize_refs<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    edits: &[Edit<'_, H>],
+    objects: &fori_odb::ObjectStore<H>,
+) -> Result<()> {
+    if edits.iter().any(|e| !matches!(e.expected, Expected::Missing) || !matches!(e.change, Change::Set(_))) {
+        return Err(Error::invalid("initial references must be creations"));
+    }
+    let committer = ctx.repo.config.committer()?;
+    let remotes = ctx.repo.layout.common_dir.join("refs/remotes");
+    let existed = remotes.try_exists().map_err(|e| Error::io("inspect", &remotes, e))?;
+    Move::checked(ctx, edits, &committer, LogPolicy::Existing)?.apply(refs, || Ok(()), || Ok(()))?.finish()?;
+    let mut scratch = Vec::new();
+    files::<H>(ctx)?.pack_refs(|id| {
+        let (peeled, _) = fori_history::peel(objects, id, fori_history::Peel::Tags, &mut scratch)?;
+        Ok((id != peeled).then_some(peeled))
+    })?;
+    // Packing preserves namespace roots. A fresh clone did not have this
+    // one unless supplied by its template; remove only an empty directory.
+    if !existed {
+        let _ = std::fs::remove_dir(remotes);
+    }
+    Ok(())
 }
 
 struct RefHook<'a, 'b, H: HashKind> {
@@ -119,8 +204,18 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
         })
     }
 
-    fn apply<S: FnOnce() -> Result<()>>(mut self, refs: &dyn RefStore<H>, state: S) -> Result<Moved<S>> {
-        self.prepare(refs)?.commit()?;
+    fn apply<S: FnOnce() -> Result<()>>(
+        mut self,
+        refs: &dyn RefStore<H>,
+        between: impl FnOnce() -> Result<()>,
+        state: S,
+    ) -> Result<Moved<S>> {
+        let prepared = self.prepare(refs)?;
+        if let Err(error) = between() {
+            prepared.abort();
+            return Err(error);
+        }
+        prepared.commit()?;
         Ok(Moved(state))
     }
 }
@@ -134,17 +229,81 @@ impl<S: FnOnce() -> Result<()>> Moved<S> {
     }
 }
 
+/// Copy or transfer a direct branch together with its historical log records.
+pub(crate) fn relocate<H: HashKind>(ctx: &Context<'_>, edits: &[Edit<'_, H>]) -> Result<()> {
+    transfer(ctx, edits, fori_refs::Relocation::Branch, || Ok(()))
+}
+
+pub(crate) fn relocate_with<H: HashKind>(
+    ctx: &Context<'_>,
+    edits: &[Edit<'_, H>],
+    between: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    transfer(ctx, edits, fori_refs::Relocation::Transaction, between)
+}
+
+fn transfer<H: HashKind>(
+    ctx: &Context<'_>,
+    edits: &[Edit<'_, H>],
+    mode: fori_refs::Relocation,
+    between: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let committer = ctx.repo.config.committer()?;
+    let mut proposal = Move::checked(ctx, edits, &committer, log_policy(ctx)?)?;
+    let tx = Transaction {
+        edits: proposal.edits,
+        committer: proposal.committer,
+        logs: proposal.logs,
+        hook: Some(&mut proposal.hook),
+    };
+    let prepared = match ctx.repo.layout.ref_storage {
+        fori_repo::RefStorage::Files => PreparedUpdate::Files(files::<H>(ctx)?.prepare_relocation(tx, mode)?),
+        fori_repo::RefStorage::Reftable => PreparedUpdate::Table(tables::<H>(ctx)?.prepare_relocation(tx, mode)?),
+    };
+    if let Err(e) = between() {
+        prepared.abort();
+        return Err(e);
+    }
+    prepared.commit()
+}
+
+/// Porcelain names the ref whose lock failed. Batch callers need the
+/// structured lock error instead, to report individual rejected updates.
+pub(crate) fn publish_named<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    edit: Edit<'_, H>,
+    log: bool,
+) -> Result<()> {
+    publish(ctx,refs,&[edit],log).map_err(|error| {
+        let fori_core::Reason::Locked(path)=error.reason() else {return error};
+        if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {return Error::invalid("cannot lock references");}
+        // Git lockfile.c:unable_to_lock_message, with files-backend.c's context.
+        Error::invalid(format!("cannot lock ref '{}': Unable to create '{}': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale",String::from_utf8_lossy(edit.name.as_bytes()),path.display()))
+    })
+}
+
 pub(crate) fn publish<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
     edits: &[Edit<'_, H>],
     create_log: bool,
 ) -> Result<()> {
+    publish_with(ctx, refs, edits, create_log, || Ok(()))
+}
+
+/// Remote rename installs the new tracking configuration while refs are locked:
+/// the prepared hook must see the old mapping and the committed hook the new one.
+pub(crate) fn publish_with<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    edits: &[Edit<'_, H>],
+    create_log: bool,
+    between: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let committer = ctx.repo.config.committer()?;
-    if !create_log {
-        return publish_as(ctx, refs, edits, &committer);
-    }
-    Move::checked(ctx, edits, &committer, LogPolicy::Always)?.apply(refs, || Ok(()))?.finish()
+    let logs = if create_log { LogPolicy::Always } else { log_policy(ctx)? };
+    Move::checked(ctx, edits, &committer, logs)?.apply(refs, between, || Ok(()))?.finish()
 }
 
 /// Git refs.c:refs_delete_refs takes names, not the IDs observed for display or ancestry.
@@ -162,7 +321,7 @@ pub(crate) fn delete_names<H: HashKind>(
         .iter()
         .map(|UnconditionalDelete(name)| {
             Ok(Edit {
-                name: RefName::new(name)?,
+                name: RefName::for_deletion(name)?,
                 expected: Expected::Any,
                 change: Change::Delete,
                 follow: Follow::NoDeref,
@@ -189,7 +348,7 @@ pub(crate) fn publish_as_then<H: HashKind>(
     committer: &[u8],
     finish: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    Move::checked(ctx, edits, committer, log_policy(ctx)?)?.apply(refs, finish)?.finish()
+    Move::checked(ctx, edits, committer, log_policy(ctx)?)?.apply(refs, || Ok(()), finish)?.finish()
 }
 
 /// Only a backend write error may be treated as best effort. Validation and

@@ -57,7 +57,7 @@ pub fn literal<H: HashKind>(repo: &Repository, index: &Index<H>, name: &[u8], mo
     if range.is_none() && mode == Untracked::No {
         return Ok(Literal::Unmatched);
     }
-    let (stat, ignored) = match probe(repo, name, range.is_none())? {
+    let (stat, ignored) = match probe(repo, name, range.is_none(), mode != Untracked::Unfiltered)? {
         Probe::Nested => return Ok(Literal::Walk),
         Probe::Found(file, ignored) => (Some(file), ignored),
         Probe::Missing => (None, false),
@@ -79,18 +79,18 @@ pub fn ignored_directory(repo: &Repository, name: &[u8]) -> Result<bool> {
         return Ok(false);
     }
     RepoPath::new(name)?;
-    Ok(matches!(probe(repo,name,true)?,Probe::Found(file,true) if file.mode&0o170000==0o040000))
+    Ok(matches!(probe(repo,name,true,true)?,Probe::Found(file,true) if file.mode&0o170000==0o040000))
 }
 enum Probe {
     Nested,
     Missing,
     Found(FileStat, bool),
 }
-fn probe(repo: &Repository, name: &[u8], untracked: bool) -> Result<Probe> {
+fn probe(repo: &Repository, name: &[u8], untracked: bool, filtered: bool) -> Result<Probe> {
     let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
     let mut fd = open(root, flags() | rustix::fs::OFlags::DIRECTORY, Mode::empty())
         .map_err(|e| Error::io("open worktree", root, e.into()))?;
-    let mut rules = if untracked { Some(Ignore::open(repo)?) } else { None };
+    let mut rules = if untracked && filtered { Some(Ignore::open(repo)?) } else { None };
     let mut tail = name;
     loop {
         if let Some(ignore) = &mut rules
@@ -103,7 +103,7 @@ fn probe(repo: &Repository, name: &[u8], untracked: bool) -> Result<Probe> {
         let Some(next) = child(&fd, &tail[..i])? else {
             return Ok(Probe::Missing);
         };
-        if rules.is_some() && nested_repo(&next)? {
+        if untracked && nested_repo(&next)? {
             return Ok(Probe::Nested);
         }
         fd = next;

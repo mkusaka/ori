@@ -12,3 +12,11 @@ workspace = true
 
 [dependencies]
 fori-core.workspace = true
+rustix = { workspace = true, features = ["event"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { workspace = true, features = ["event", "fs"] }
+notify.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+inotify.workspace = true

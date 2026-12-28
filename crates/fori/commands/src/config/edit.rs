@@ -9,19 +9,47 @@ use std::{
     path::Path,
 };
 
-pub(super) enum Request<'a> {
+pub(crate) enum Request<'a> {
     Pair { key: &'a [u8], value: Option<&'a [u8]>, matcher: Matcher<'a>, all: bool, append: bool },
     Section { old: &'a [u8], new: Option<&'a [u8]> },
+    Copy { old: &'a [u8], new: &'a [u8] },
 }
 
 #[derive(PartialEq, Debug)]
-pub(super) enum Outcome {
+pub(crate) enum Outcome {
     Changed,
     Missing,
     Multiple,
 }
 
-pub(super) fn apply(path: &Path, request: Request<'_>) -> Result<Outcome> {
+/// Keep the format change invisible until the replacement store is in place.
+pub(crate) fn format_lock(path: &Path, tables: bool, version_one: bool) -> Result<fori_core::ClosedLock> {
+    let mut lock = Lock::take(path, FileMode::Normal)?;
+    let metadata = fs::symlink_metadata(path).map_err(|e| Error::io("stat config", path, e))?;
+    if !metadata.is_file() {
+        return Err(Error::invalid("migration needs a regular config file"));
+    }
+    lock.file().set_permissions(metadata.permissions()).map_err(|e| Error::io("chmod config", path, e))?;
+    let mut bytes = fs::read(path).map_err(|e| Error::io("read config", path, e))?;
+    let version = if version_one { b"1".as_slice() } else { b"0" };
+    for (key, value) in [
+        (b"core.repositoryformatversion".as_slice(), Some(version)),
+        (b"extensions.refstorage", tables.then_some(b"reftable".as_slice())),
+    ] {
+        let mut out = Vec::new();
+        let request = Request::Pair { key, value, matcher: Matcher::Any, all: true, append: false };
+        match rewrite(&bytes, request, &mut out)? {
+            Outcome::Changed => bytes = out,
+            Outcome::Missing if value.is_none() => (),
+            _ => return Err(Error::invalid("cannot update repository format")),
+        }
+    }
+    fori_repo::parse(&bytes, |_, _| Ok(()))?;
+    lock.write_all(&bytes).map_err(|e| Error::io("write config", path, e))?;
+    lock.close()
+}
+
+pub(crate) fn apply(path: &Path, request: Request<'_>) -> Result<Outcome> {
     let target = match fs::canonicalize(path) {
         Ok(p) => p,
         Err(e) if e.kind() == ErrorKind::NotFound && !path.is_symlink() => path.to_owned(),
@@ -146,7 +174,8 @@ fn continued(line: &[u8]) -> bool {
 
 fn rewrite(bytes: &[u8], request: Request<'_>, out: &mut Vec<u8>) -> Result<Outcome> {
     let (key, value, matcher, all, append) = match request {
-        Request::Section { old, new } => return rewrite_section(bytes, old, new, out),
+        Request::Section { old, new } => return rewrite_section(bytes, old, new, false, out),
+        Request::Copy { old, new } => return rewrite_section(bytes, old, Some(new), true, out),
         Request::Pair { key, value, matcher, all, append } => (key, value, matcher, all, append),
     };
     let normalized = canonical(key)?;
@@ -192,7 +221,7 @@ fn rewrite(bytes: &[u8], request: Request<'_>, out: &mut Vec<u8>) -> Result<Outc
     Ok(Outcome::Changed)
 }
 
-fn rewrite_section(bytes: &[u8], old: &[u8], new: Option<&[u8]>, out: &mut Vec<u8>) -> Result<Outcome> {
+fn rewrite_section(bytes: &[u8], old: &[u8], new: Option<&[u8]>, copy: bool, out: &mut Vec<u8>) -> Result<Outcome> {
     let name = section_name(old)?;
     if let Some(new) = new {
         section_name(new)?;
@@ -203,6 +232,10 @@ fn rewrite_section(bytes: &[u8], old: &[u8], new: Option<&[u8]>, out: &mut Vec<u
             continue;
         }
         out.extend_from_slice(bytes.get(cursor..span.header.start).ok_or_else(invalid)?);
+        if copy {
+            out.extend_from_slice(bytes.get(span.header.start..span.end).ok_or_else(invalid)?);
+            newline(out);
+        }
         if let Some(new) = new {
             header(new, out);
             cursor = span.header.end;

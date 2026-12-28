@@ -1,0 +1,497 @@
+//! Bootstrap a repository without assuming a discoverable HEAD or parent repository.
+use crate::{ExitStatus, config, effects};
+use fori_core::{Error, FileMode, Format, Result, Sha1, Sha256, TempFile};
+use fori_refs::RefName;
+use fori_repo::{Config, RefStorage, Scope, Source};
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fs,
+    io::{self, Write},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt, symlink},
+    },
+    path::{Path, PathBuf},
+};
+
+pub(crate) struct Origin<'a> {
+    pub name: &'a [u8],
+    pub url: &'a [u8],
+    pub fetch: Option<&'a [u8]>,
+    pub no_tags: bool,
+    pub mirror: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Options<'a> {
+    pub origin: Option<Origin<'a>>,
+    pub bare: bool,
+    pub quiet: bool,
+    pub branch: Option<&'a [u8]>,
+    pub hash: Option<Format>,
+    pub refs: Option<RefStorage>,
+    pub template: Option<&'a Path>,
+    pub separate: Option<&'a Path>,
+    pub shared: Option<&'a [u8]>,
+}
+
+fn path(value: &[u8]) -> &Path {
+    Path::new(OsStr::from_bytes(value))
+}
+fn hash(value: &[u8]) -> Result<Format> {
+    Format::from_name(value).ok_or_else(|| Error::invalid("unknown hash algorithm"))
+}
+pub(crate) fn storage(value: &[u8]) -> Result<RefStorage> {
+    match value {
+        b"files" => Ok(RefStorage::Files),
+        b"reftable" => Ok(RefStorage::Reftable),
+        _ => Err(Error::invalid("unknown ref storage format")),
+    }
+}
+
+pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let (cwd, config, out) = (&ctx.cwd, &ctx.config, &mut ctx.out);
+    let mut options = Options::default();
+    let mut args = args.iter().map(|s| s.as_bytes()).peekable();
+    while let Some(arg) = args.next_if(|s| s.starts_with(b"-")) {
+        let mut parts = arg.splitn(2, |b| *b == b'=');
+        let key = parts.next().unwrap_or_default();
+        let value = parts.next();
+        let mut required = || value.or_else(|| args.next()).ok_or_else(|| Error::invalid("option needs a value"));
+        match key {
+            b"--" if value.is_none() => break,
+            b"-q" | b"--quiet" if value.is_none() => options.quiet = true,
+            b"--bare" if value.is_none() => options.bare = true,
+            b"--shared" => options.shared = Some(value.unwrap_or(b"group")),
+            b"--initial-branch" | b"-b" => options.branch = Some(required()?),
+            b"--object-format" => options.hash = Some(hash(required()?)?),
+            b"--ref-format" => options.refs = Some(storage(required()?)?),
+            b"--template" => options.template = Some(path(required()?)),
+            b"--separate-git-dir" => options.separate = Some(path(required()?)),
+            _ => return Err(Error::unsupported("init option")),
+        }
+    }
+    let root = args.next().map_or_else(|| cwd.to_owned(), |name| cwd.join(path(name)));
+    if args.next().is_some() {
+        return Ok(ExitStatus::Usage);
+    }
+    let (git, existing, _) = options.create(cwd, &root, config)?;
+    if !options.quiet {
+        let description = if existing { "Reinitialized existing" } else { "Initialized empty" };
+        writeln!(out, "{description} Git repository in {}/", git.display()).map_err(crate::output_error)?;
+    }
+    Ok(ExitStatus::Success)
+}
+
+fn directory(dir: &Path) -> Result<()> {
+    if dir.is_symlink() {
+        return Err(Error::invalid("symbolic link in repository directory"));
+    }
+    fs::create_dir_all(dir).map_err(|e| Error::io("create directory", dir, e))
+}
+
+fn write_new(file: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = file.parent().ok_or_else(|| Error::invalid("missing parent directory"))?;
+    let mut temp = TempFile::new(parent, FileMode::Normal)?;
+    temp.write_all(bytes).map_err(|e| Error::io("write", file, e))?;
+    temp.persist_new(file)
+}
+
+fn copy_template(source: &Path, dest: &Path) -> Result<()> {
+    for entry in fs::read_dir(source).map_err(|e| Error::io("read template", source, e))? {
+        let entry = entry.map_err(|e| Error::io("read template", source, e))?;
+        let name = entry.file_name();
+        if name.as_bytes().starts_with(b".") {
+            continue;
+        }
+        let from = entry.path();
+        let to = dest.join(&name);
+        let kind = entry.file_type().map_err(|e| Error::io("stat", &from, e))?;
+        if kind.is_dir() {
+            directory(&to)?;
+            copy_template(&from, &to)?;
+        } else if !to.is_symlink() && !to.try_exists().map_err(|e| Error::io("stat", &to, e))? {
+            if kind.is_symlink() {
+                let link = fs::read_link(&from).map_err(|e| Error::io("read link", &from, e))?;
+                symlink(link, &to).map_err(|e| Error::io("create link", &to, e))?;
+            } else if kind.is_file() {
+                let mut file = fs::File::open(&from).map_err(|e| Error::io("open", &from, e))?;
+                let mut temp = TempFile::new(dest, FileMode::Normal)?;
+                io::copy(&mut file, &mut temp).map_err(|e| Error::io("copy template", &from, e))?;
+                let mode = file.metadata().map_err(|e| Error::io("stat", &from, e))?.permissions().mode() & 0o777;
+                temp.file()
+                    .set_permissions(fs::Permissions::from_mode(mode))
+                    .map_err(|e| Error::io("chmod", &to, e))?;
+                temp.persist_new(&to)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn shared(value: &[u8]) -> Result<u32> {
+    match value {
+        b"umask" | b"false" | b"0" => Ok(0),
+        b"group" | b"true" | b"1" => Ok(1),
+        b"all" | b"world" | b"everybody" | b"2" => Ok(2),
+        _ => std::str::from_utf8(value)
+            .ok()
+            .and_then(|s| u32::from_str_radix(s, 8).ok())
+            .filter(|m| m & 0o600 == 0o600)
+            .map(|m| m & 0o666)
+            .ok_or_else(|| Error::invalid("invalid shared mode")),
+    }
+}
+
+fn adjust(file: &Path, shared: u32) -> Result<()> {
+    if shared == 0 {
+        return Ok(());
+    }
+    let metadata = fs::symlink_metadata(file).map_err(|e| Error::io("stat", file, e))?;
+    if metadata.is_symlink() {
+        return Err(Error::invalid("symbolic link in shared repository"));
+    }
+    let mode = metadata.permissions().mode();
+    let mut bits = match shared {
+        1 => mode | 0o660,
+        2 => mode | 0o664,
+        m => m,
+    };
+    if metadata.is_dir() {
+        bits |= 0o2000 | (bits & 0o444) >> 2;
+    }
+    fs::set_permissions(file, fs::Permissions::from_mode(bits)).map_err(|e| Error::io("chmod", file, e))
+}
+
+// Git compat/precompose_utf8.c: probe_utf8_pathname_composition. The
+// destination volume, not the operating system, decides normalization.
+#[cfg(target_os = "macos")]
+fn probe_composition(git: &Path) -> Result<Option<bool>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let nfc = git.join("\u{e4}");
+    let Ok(file) = fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&nfc) else {
+        return Ok(None);
+    };
+    let accessible = fs::metadata(git.join("a\u{308}")).is_ok_and(|info| info.is_file());
+    let own = file.metadata().map_err(|e| Error::io("stat probe", &nfc, e))?;
+    let current = fs::symlink_metadata(&nfc).map_err(|e| Error::io("stat probe", &nfc, e))?;
+    if own.dev() != current.dev() || own.ino() != current.ino() {
+        return Err(Error::invalid("pathname probe replaced"));
+    }
+    fs::remove_file(&nfc).map_err(|e| Error::io("remove pathname probe", &nfc, e))?;
+    Ok(Some(accessible))
+}
+
+fn separate_existing(dot: &Path, git: &Path, target: &Path) -> Result<PathBuf> {
+    let parent = target.parent().ok_or_else(|| Error::invalid("missing git directory parent"))?;
+    let leaf = target.file_name().ok_or_else(|| Error::invalid("invalid separate git directory"))?;
+    directory(parent)?;
+    let target = parent.canonicalize().map_err(|e| Error::io("resolve", parent, e))?.join(leaf);
+    if target == git {
+        return Ok(target);
+    }
+    if target.is_symlink() || target.try_exists().map_err(|e| Error::io("stat", &target, e))? || target.starts_with(git)
+    {
+        return Err(Error::invalid("separate git directory already exists or overlaps source"));
+    }
+    let mut link = fori_core::Lock::take(dot, FileMode::Normal)?;
+    link.write_all(&[b"gitdir: ".as_slice(), target.as_os_str().as_bytes(), b"\n"].concat())
+        .map_err(|e| Error::io("write gitfile", dot, e))?;
+    let link = link.close()?;
+    fs::rename(git, &target).map_err(|e| Error::io("move git directory", &target, e))?;
+    if let Err(e) = link.commit() {
+        fs::rename(&target, git).map_err(|e| Error::io("restore git directory", git, e))?;
+        return Err(e);
+    }
+    Ok(target)
+}
+
+fn existing_config(git: &Path) -> Result<Config> {
+    let file = git.join("config");
+    let mut config = Config::default();
+    if file.is_symlink() {
+        return Err(Error::unsupported("symbolic config during init"));
+    }
+    match fs::read(&file) {
+        Ok(data) => config.parse(Source { scope: Scope::Local, file: Some(file) }, &data)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(Error::io("read", file, e)),
+    }
+    Ok(config)
+}
+
+/// Only clean up a directory we created exclusively. Never remove a
+/// pre-existing directory, or a replacement installed by another process.
+pub(crate) struct PendingClone {
+    path: PathBuf,
+    identity: fs::Metadata,
+}
+
+impl PendingClone {
+    fn create(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| Error::io("create parent", parent, e))?;
+        }
+        fs::create_dir(path).map_err(|e| Error::io("create clone directory", path, e))?;
+        let identity = fs::symlink_metadata(path).map_err(|e| Error::io("stat", path, e))?;
+        if !identity.is_dir() {
+            return Err(Error::invalid("clone directory replaced"));
+        }
+        Ok(Self { path: path.to_owned(), identity })
+    }
+
+    pub(crate) fn keep(mut self) {
+        self.path.clear();
+    }
+}
+
+impl Drop for PendingClone {
+    fn drop(&mut self) {
+        if !self.path.as_os_str().is_empty()
+            && let Ok(info) = fs::symlink_metadata(&self.path)
+            && info.dev() == self.identity.dev()
+            && info.ino() == self.identity.ino()
+            && info.is_dir()
+        {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+impl Options<'_> {
+    pub(crate) fn create(
+        &self,
+        cwd: &Path,
+        root: &Path,
+        config: &Config,
+    ) -> Result<(PathBuf, bool, Option<PendingClone>)> {
+        if self.bare && self.separate.is_some() {
+            return Err(Error::invalid("--bare and --separate-git-dir are incompatible"));
+        }
+        let branch = self.branch.or_else(|| config.get("init.defaultbranch")).unwrap_or(b"master");
+        let full = [b"refs/heads/".as_slice(), branch].concat();
+        let head = RefName::qualified(&full)?;
+        let dot = if self.bare { root.to_owned() } else { root.join(".git") };
+        let target = self.separate.map(|dir| cwd.join(dir));
+        let mut git = target.clone().unwrap_or_else(|| dot.clone());
+        let mut moving = None;
+        if dot.is_symlink() || git.is_symlink() {
+            return Err(Error::unsupported("init through a symbolic git directory"));
+        }
+        if self.origin.is_none() && !self.bare && (dot.is_file() || dot.join("HEAD").is_file()) {
+            let repo = fori_repo::Repository::discover(root, &[])?;
+            let worktree = root.canonicalize().map_err(|e| Error::io("resolve", root, e))?;
+            let layout = repo.layout;
+            if layout.common_dir != layout.git_dir
+                || layout.worktree.as_ref() != Some(&worktree)
+                || (target.is_some() && layout.git_dir.join("worktrees").exists())
+            {
+                return Err(Error::unsupported("reinitializing a linked worktree"));
+            }
+            git = layout.git_dir;
+            moving = target;
+        } else if target.is_some() && dot.exists() {
+            return Err(Error::invalid("invalid existing git directory"));
+        }
+        let existing = git.join("HEAD").try_exists().map_err(|e| Error::io("stat", &git, e))?;
+        let old = existing_config(&git)?;
+        let shared = self.shared.map(shared).transpose()?.unwrap_or(0);
+        let hash_env = env::var_os("GIT_DEFAULT_HASH");
+        let ref_env = env::var_os("GIT_DEFAULT_REF_STORAGE_FORMAT").or_else(|| env::var_os("GIT_DEFAULT_REF_FORMAT"));
+        let required = env::var_os("GIT_REF_STORAGE_FORMAT");
+        let requested = self.refs.or(required.as_deref().map(|v| storage(v.as_bytes())).transpose()?);
+        let format = if existing {
+            hash(old.get("extensions.objectformat").unwrap_or(b"sha1"))?
+        } else if let Some(format) = self.hash {
+            format
+        } else {
+            hash(
+                hash_env
+                    .as_deref()
+                    .map(OsStrExt::as_bytes)
+                    .or_else(|| config.get("init.defaultobjectformat"))
+                    .unwrap_or(b"sha1"),
+            )?
+        };
+        let refs = if existing {
+            storage(old.get("extensions.refstorage").unwrap_or(b"files"))?
+        } else if let Some(refs) = requested {
+            refs
+        } else {
+            storage(
+                ref_env
+                    .as_deref()
+                    .map(OsStrExt::as_bytes)
+                    .or_else(|| config.get("init.defaultrefstorageformat"))
+                    .or_else(|| config.get("init.defaultrefformat"))
+                    .unwrap_or(if config.boolean("feature.experimental", false)? { b"reftable" } else { b"files" }),
+            )?
+        };
+        if self.hash.is_some_and(|h| h != format) || requested.is_some_and(|r| r != refs) {
+            return Err(Error::invalid("cannot change the object or reference format when reinitializing"));
+        }
+        let template = self
+            .template
+            .map(Path::to_owned)
+            .or_else(|| env::var_os("GIT_TEMPLATE_DIR").map(PathBuf::from))
+            .or(config.path("init.templatedir")?);
+        if let Some(dir) = &template
+            && !dir.as_os_str().is_empty()
+            && let Ok(source) = cwd.join(dir).canonicalize()
+        {
+            if git.starts_with(&source) || source.starts_with(&git) {
+                return Err(Error::invalid("overlapping template and repository"));
+            }
+            if source.join("config").is_symlink() {
+                return Err(Error::unsupported("symbolic template config"));
+            }
+        }
+        let pending = if self.origin.is_none() {
+            None
+        } else if !root.try_exists().map_err(|e| Error::io("stat", root, e))? {
+            Some(PendingClone::create(root)?)
+        } else if !self.bare {
+            Some(PendingClone::create(&git)?)
+        } else {
+            if fs::read_dir(root).map_err(|e| Error::io("inspect", root, e))?.next().is_some() {
+                return Err(Error::invalid("clone destination no longer empty"));
+            }
+            None
+        };
+        directory(root)?;
+        directory(&git)?;
+        let git = git.canonicalize().map_err(|e| Error::io("resolve", &git, e))?;
+        if let Some(dir) = template
+            && !dir.as_os_str().is_empty()
+        {
+            let source = cwd.join(dir);
+            if source.is_dir() {
+                let source = source.canonicalize().map_err(|e| Error::io("resolve", &source, e))?;
+                if git.starts_with(&source) || source.starts_with(&git) {
+                    return Err(Error::invalid("overlapping template and repository"));
+                }
+                if source.join("config").is_symlink() {
+                    return Err(Error::invalid("template config changed during init"));
+                }
+                copy_template(&source, &git)?;
+            } else {
+                eprintln!("warning: templates not found in {}", source.display());
+            }
+        }
+        for dir in ["objects", "objects/pack", "objects/info", "refs"] {
+            let name = git.join(dir);
+            directory(&name)?;
+            adjust(&name, shared)?;
+        }
+        match refs {
+            RefStorage::Files => {
+                for dir in ["refs/heads", "refs/tags"] {
+                    let name = git.join(dir);
+                    directory(&name)?;
+                    adjust(&name, shared)?;
+                }
+            }
+            RefStorage::Reftable if !existing => {
+                directory(&git.join("reftable"))?;
+                write_new(&git.join("reftable/tables.list"), b"")?;
+                write_new(&git.join("refs/heads"), b"this repository uses the reftable format\n")?;
+                write_new(&git.join("HEAD"), b"ref: refs/heads/.invalid\n")?;
+            }
+            RefStorage::Reftable => (),
+        }
+        let file = git.join("config");
+        let set = |key: &[u8], value: &[u8]| {
+            config::edit::apply(
+                &file,
+                config::Request::Pair {
+                    key,
+                    value: Some(value),
+                    matcher: config::Matcher::Any,
+                    all: true,
+                    append: false,
+                },
+            )
+            .map(|_| ())
+        };
+        if !existing {
+            if format == Format::Sha256 && self.origin.is_none() {
+                set(b"extensions.objectformat", b"sha256")?;
+            }
+            if refs == RefStorage::Reftable {
+                set(b"extensions.refstorage", b"reftable")?;
+            }
+            set(
+                b"core.repositoryformatversion",
+                if format == Format::Sha1 && refs == RefStorage::Files { b"0" } else { b"1" },
+            )?;
+            set(b"core.filemode", b"true")?;
+            set(b"core.bare", if self.bare { b"true" } else { b"false" })?;
+            if !self.bare {
+                set(b"core.logallrefupdates", b"true")?;
+            }
+            if git.join("CoNfIg").exists() {
+                set(b"core.ignorecase", b"true")?;
+            }
+            #[cfg(target_os = "macos")]
+            if config.raw("core.precomposeunicode").is_none()
+                && old.raw("core.precomposeunicode").is_none()
+                && existing_config(&git)?.raw("core.precomposeunicode").is_none()
+                && let Some(precompose) = probe_composition(&git)?
+            {
+                set(b"core.precomposeunicode", if precompose { b"true" } else { b"false" })?;
+            }
+            // Clone writes the remote before recording the negotiated hash.
+            if let Some(origin) = &self.origin {
+                let field = |suffix: &[u8], value: &[u8]| set(&[b"remote.", origin.name, suffix].concat(), value);
+                field(b".url", origin.url)?;
+                if origin.no_tags {
+                    field(b".tagOpt", b"--no-tags")?;
+                }
+                if let Some(fetch) = origin.fetch {
+                    field(b".fetch", fetch)?;
+                }
+                if origin.mirror {
+                    field(b".mirror", b"true")?;
+                }
+                if format == Format::Sha256 {
+                    set(b"extensions.objectformat", b"sha256")?;
+                }
+            }
+        }
+        if shared != 0 {
+            let text = if shared <= 2 { shared.to_string() } else { format!("0{shared:o}") };
+            set(b"core.sharedrepository", text.as_bytes())?;
+            set(b"receive.denyNonFastforwards", b"true")?;
+            adjust(&file, shared)?;
+            adjust(&git, shared)?;
+        }
+        if !existing {
+            // A reftable clone has a discovery placeholder but no HEAD
+            // record until after the advertised refs and remote symref.
+            if self.origin.is_none() || refs == RefStorage::Files {
+                match format {
+                    Format::Sha1 => effects::refs::initialize::<Sha1>(&git, refs, head)?,
+                    Format::Sha256 => effects::refs::initialize::<Sha256>(&git, refs, head)?,
+                }
+            }
+            adjust(&git.join("HEAD"), shared)?;
+            if refs == RefStorage::Reftable && shared != 0 {
+                adjust(&git.join("refs/heads"), shared)?;
+                let tables = git.join("reftable");
+                adjust(&tables, shared)?;
+                for entry in fs::read_dir(&tables).map_err(|e| Error::io("read", &tables, e))? {
+                    let entry = entry.map_err(|e| Error::io("read", &tables, e))?;
+                    adjust(&entry.path(), shared)?;
+                }
+            }
+        }
+        if let Some(target) = moving {
+            return Ok((separate_existing(&dot, &git, &target)?, existing, pending));
+        }
+        if self.separate.is_some() {
+            write_new(&dot, &[b"gitdir: ".as_slice(), git.as_os_str().as_bytes(), b"\n"].concat())?;
+        }
+        Ok((git, existing, pending))
+    }
+}

@@ -1,0 +1,168 @@
+use crate::{Context, ranges};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_refs::{LogCut, RefName, RefStore};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub(super) struct Policy<'a> {
+    explicit: [Option<u64>; 2],
+    defaults: [u64; 2],
+    patterns: Vec<(&'a [u8], [u64; 2])>,
+}
+
+fn date(raw: &[u8], now: u64) -> Result<u64> {
+    match raw {
+        b"all" => return Ok(u64::MAX),
+        b"never" | b"false" => return Ok(0),
+        b"now" => return Ok(now),
+        _ => (),
+    }
+    let raw = raw.strip_prefix(b"@").unwrap_or(raw);
+    let mut it = raw.split(|c| matches!(c, b'.' | b' ')).filter(|s| !s.is_empty());
+    let unsupported = || Error::unsupported("reflog expiry date");
+    let n = it
+        .next()
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(unsupported)?;
+    let Some(unit) = it.next() else { return Ok(n) };
+    let seconds = match unit.strip_suffix(b"s").unwrap_or(unit) {
+        b"second" => 1,
+        b"minute" => 60,
+        b"hour" => 3600,
+        b"day" => 86400,
+        b"week" => 604800,
+        _ => return Err(unsupported()),
+    };
+    if !matches!(it.next(), None | Some(b"ago")) || it.next().is_some() {
+        return Err(unsupported());
+    }
+    Ok(now.saturating_sub(n.saturating_mul(seconds)))
+}
+
+impl<'a> Policy<'a> {
+    pub(super) fn new(ctx: &'a Context<'_>, args: [Option<&[u8]>; 2]) -> Result<Self> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("invalid clock"))?.as_secs();
+        let mut policy = Self {
+            explicit: [None; 2],
+            defaults: [now.saturating_sub(90 * 86400), now.saturating_sub(30 * 86400)],
+            patterns: Vec::new(),
+        };
+        for (out, value) in policy.explicit.iter_mut().zip(args) {
+            *out = value.map(|s| date(s, now)).transpose()?;
+        }
+        for (_, key, value) in ctx.repo.config.entries() {
+            let Some(key) = key.strip_prefix(b"gc.") else { continue };
+            let (pattern, field) = key
+                .iter()
+                .rposition(|b| *b == b'.')
+                .and_then(|p| key.split_at_checked(p))
+                .map_or((None, key), |(p, k)| (Some(p), k.strip_prefix(b".").unwrap_or(k)));
+            let field = match field {
+                b"reflogexpire" => 0,
+                b"reflogexpireunreachable" => 1,
+                _ => continue,
+            };
+            let limit = date(value.unwrap_or_default(), now)?;
+            if let Some(pattern) = pattern {
+                if let Some((_, values)) = policy.patterns.iter_mut().find(|(p, _)| *p == pattern) {
+                    values[field] = limit;
+                } else {
+                    let mut values = [0; 2];
+                    values[field] = limit;
+                    policy.patterns.push((pattern, values));
+                }
+            } else {
+                policy.defaults[field] = limit;
+            }
+        }
+        Ok(policy)
+    }
+
+    pub(super) fn cut<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        refs: &dyn RefStore<H>,
+        name: RefName<'_>,
+    ) -> Result<LogCut<H>> {
+        let [total, unreachable] = self
+            .patterns
+            .iter()
+            .find(|(p, _)| fori_repo::Pattern::new(p, false, false).matches(name.as_bytes()))
+            .map(|(_, v)| *v)
+            .unwrap_or(if name.as_bytes() == b"refs/stash" { [0; 2] } else { self.defaults });
+        let [a, b] = self.explicit;
+        let total = a.unwrap_or(total);
+        let unreachable = b.unwrap_or(unreachable);
+        if total == u64::MAX {
+            return Ok(LogCut::All);
+        }
+        if total >= unreachable || !refs.reflog_exists(name)? {
+            return Ok(LogCut::Before(total));
+        }
+        let log = refs.reflog(name)?;
+        let mut candidates = std::collections::BTreeSet::new();
+        for entry in log.checked_entries() {
+            let entry = entry?;
+            if (total..unreachable).contains(&entry.timestamp) {
+                candidates.extend([entry.old, entry.new]);
+            }
+        }
+        candidates.remove(&Id::null());
+        if candidates.is_empty() {
+            return Ok(LogCut::Before(total));
+        }
+        let objects = ctx.objects::<H>()?;
+        let mut data = Vec::new();
+        let mut commit = |id| match fori_history::peel(&objects, id, fori_history::Peel::Tags, &mut data) {
+            Ok((id, ObjectKind::Commit)) => Ok(Some(id)),
+            Ok(_) => Ok(None),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e),
+        };
+        let mut history = ranges::history(ctx, &objects)?;
+        let mut todo = Vec::new();
+        if name.as_bytes() == b"HEAD" {
+            ranges::ref_pages(refs, b"refs/", |page| {
+                for row in page.rows() {
+                    if row.symbolic.is_none()
+                        && let Some(id) = commit(row.id)?
+                    {
+                        todo.push(history.position(id)?);
+                    }
+                }
+                Ok(())
+            })?;
+        } else if let Some(id) = refs.resolve(name)?.id
+            && let Some(tip) = commit(id)?
+        {
+            todo.push(history.position(tip)?);
+        } else {
+            return Ok(LogCut::Before(unreachable));
+        }
+        let mut detached = HashSet::new();
+        let mut targets = BTreeMap::new();
+        for id in candidates {
+            if let Some(peeled) = commit(id)? {
+                targets.entry(peeled).or_insert_with(Vec::new).push(id);
+            }
+        }
+        let mut visited = HashSet::new();
+        while let Some(pos) = todo.pop() {
+            if targets.is_empty() {
+                break;
+            }
+            if visited.insert(pos) {
+                let row = history.get(pos)?;
+                targets.remove(&row.id);
+                todo.extend_from_slice(row.parents);
+            }
+        }
+        for ids in targets.into_values() {
+            detached.extend(ids);
+        }
+        Ok(LogCut::Expire { total, unreachable, detached })
+    }
+}

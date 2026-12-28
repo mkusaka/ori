@@ -1,0 +1,441 @@
+//! Recorded resolutions. The per-worktree list owns pending paths; the
+//! common cache is keyed by canonical conflict content, never by path.
+use crate::{Context, ExitStatus, revision, stage};
+use fori_core::{Error, FileMode, Format, HashKind, Id, Lock, RepoPath, Result, Sha1, Sha256, TempFile};
+use fori_diff::text::{
+    merge::{Merger, Settings},
+    rerere::Normalizer,
+};
+use fori_repo::Attribute;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
+    fs,
+    io::{ErrorKind, Write},
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    match ctx.repo.layout.format {
+        Format::Sha1 => execute::<Sha1>(ctx, args),
+        Format::Sha256 => execute::<Sha256>(ctx, args),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Key<H: HashKind> {
+    id: Id<H>,
+    variant: usize,
+}
+impl<H: HashKind> Key<H> {
+    fn file(self, cache: &Path, kind: &str) -> PathBuf {
+        let mut path = cache.join(self.id.hex().as_str());
+        if self.variant == 0 {
+            path.push(kind);
+        } else {
+            path.push(format!("{kind}.{}", self.variant));
+        }
+        path
+    }
+}
+type Pending<H> = BTreeMap<Vec<u8>, Key<H>>;
+
+fn regular(path: &Path, dir: bool) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(m) if if dir { m.is_dir() } else { m.is_file() } => Ok(true),
+        Ok(_) => Err(Error::invalid("invalid recorded resolution file type")),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::io("stat", path, e)),
+    }
+}
+fn read(path: &Path) -> Result<Vec<u8>> {
+    fs::read(path).map_err(|e| Error::io("read", path, e))
+}
+fn load<H: HashKind>(path: &Path) -> Result<Pending<H>> {
+    let mut entries = Pending::new();
+    if !regular(path, false)? {
+        return Ok(entries);
+    }
+    let raw = read(path)?;
+    for line in raw.split_inclusive(|b| *b == 0) {
+        let record = line.strip_suffix(&[0]).ok_or_else(corrupt)?;
+        let mut fields = record.splitn(2, |b| *b == b'\t');
+        let mut key = fields.next().ok_or_else(corrupt)?.splitn(2, |b| *b == b'.');
+        let id = Id::from_hex(key.next().ok_or_else(corrupt)?).ok_or_else(corrupt)?;
+        let variant = key.next().map(revision::number).transpose()?.unwrap_or(0);
+        let name = RepoPath::new(fields.next().ok_or_else(corrupt)?)?;
+        if entries.insert(name.as_bytes().to_vec(), Key { id, variant }).is_some() {
+            return Err(corrupt());
+        }
+    }
+    Ok(entries)
+}
+fn corrupt() -> Error {
+    Error::corrupt("corrupt MERGE_RR")
+}
+fn save<H: HashKind>(mut lock: Lock, entries: &Pending<H>) -> Result<()> {
+    let mut out = Vec::new();
+    for (name, key) in entries {
+        out.extend_from_slice(key.id.hex().as_bytes());
+        if key.variant != 0 {
+            write!(out, ".{}", key.variant).map_err(crate::output_error)?;
+        }
+        out.push(b'\t');
+        out.extend_from_slice(name);
+        out.push(0);
+    }
+    lock.file_mut().write_all(&out).map_err(|e| Error::io("write", lock.path(), e))?;
+    lock.commit()
+}
+
+fn conflicts<H: HashKind>(index: &fori_index::Image<H>) -> Result<BTreeMap<&[u8], u8>> {
+    let mut paths = BTreeMap::new();
+    for slot in index.conflicts() {
+        let entry = index.entry(slot)?;
+        if entry.stage == 0 {
+            continue;
+        }
+        let mask = paths.entry(entry.path).or_insert(0);
+        if entry.mode & 0o170000 == 0o100000 {
+            *mask |= match entry.stage {
+                2 => 1,
+                3 => 2,
+                _ => 0,
+            };
+        }
+    }
+    Ok(paths)
+}
+
+pub(crate) fn enabled(ctx: &Context<'_>) -> Result<bool> {
+    let cache = ctx.repo.layout.common_dir.join("rr-cache");
+    let enabled = ctx.repo.config.boolean("rerere.enabled", regular(&cache, true)?)?;
+    if enabled && ctx.repo.config.boolean("rerere.autoupdate", false)? {
+        return Err(Error::unsupported("rerere autoupdate"));
+    }
+    Ok(enabled)
+}
+fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let Some((arg, paths)) = args.split_first()
+        && arg == "forget"
+    {
+        if enabled(ctx)? {
+            forget::<H>(ctx, paths)?;
+        }
+        return Ok(ExitStatus::Success);
+    }
+    let command = match args {
+        [] => b"".as_slice(),
+        [arg] => arg.as_bytes(),
+        _ => return Err(Error::unsupported("rerere arguments")),
+    };
+    if !matches!(command, b"" | b"status" | b"remaining" | b"clear" | b"gc") {
+        return Err(Error::unsupported("rerere command"));
+    }
+    if !enabled(ctx)? {
+        return Ok(ExitStatus::Success);
+    }
+    let path = ctx.repo.layout.git_dir.join("MERGE_RR");
+    let entries = load::<H>(&path)?;
+    match command {
+        b"status" | b"remaining" => {
+            let mut names: BTreeSet<_> = entries.keys().map(Vec::as_slice).collect();
+            let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+            if command == b"remaining" {
+                let conflicts = conflicts(&image.index)?;
+                names.retain(|name| conflicts.contains_key(*name));
+                names.extend(conflicts.iter().filter_map(|(&name, &mask)| (mask != 3).then_some(name)));
+            }
+            for name in names {
+                ctx.line(name)?;
+            }
+        }
+        b"clear" | b"gc" => prune(ctx, &path, entries, command == b"clear")?,
+        _ => record::<H>(ctx)?,
+    }
+    Ok(ExitStatus::Success)
+}
+
+/// Recreate the old conflict from the index, even after `add` has moved
+/// its stages to REUC. Never overwrite the user's current resolution.
+fn forget<H: HashKind>(ctx: &Context<'_>, paths: &[OsString]) -> Result<()> {
+    let spec = fori_repo::Pathspec::parse(&ctx.repo.layout.prefix, paths)?;
+    if spec.needs_attributes() {
+        return Err(Error::unsupported("rerere attribute pathspec"));
+    }
+    let path = ctx.repo.layout.git_dir.join("MERGE_RR");
+    let cache = ctx.repo.layout.common_dir.join("rr-cache");
+    let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let mut stages = BTreeMap::new();
+    for item in image.index.resolve_undo() {
+        let item = item?;
+        stages.insert(item.path, item.stages);
+    }
+    for slot in image.index.conflicts() {
+        let entry = image.index.entry(slot)?;
+        if let Some(n) = entry.stage.checked_sub(1) {
+            let group = stages.entry(entry.path).or_insert([None; 3]);
+            *group.get_mut(usize::from(n)).ok_or_else(corrupt)? = Some((entry.mode, entry.id));
+        }
+    }
+    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &image.index)?;
+    let objects = ctx.objects::<H>()?;
+    let mut parser = Normalizer::default();
+    let mut merger = Merger::default();
+    let mut plans = Vec::new();
+    let mut blobs = [Vec::new(), Vec::new(), Vec::new()];
+    for (name, sides) in stages {
+        if !spec.matches(name, None)? {
+            continue;
+        }
+        let [_, Some((left, _)), Some((right, _))] = sides else { continue };
+        if [left, right].iter().any(|m| m & 0o170000 != 0o100000) {
+            continue;
+        }
+        let attrs = cleaner.attributes(name, false)?;
+        let width = match attrs.get(b"conflict-marker-size") {
+            Attribute::Value(v) => {
+                u16::try_from(revision::number(v)?).map_err(|_| Error::invalid("invalid marker size"))?
+            }
+            _ => 7,
+        };
+        for (side, blob) in sides.into_iter().zip(&mut blobs) {
+            blob.clear();
+            if let Some((_, id)) = side
+                && objects.read(&id, blob)? != fori_core::ObjectKind::Blob
+            {
+                return Err(Error::corrupt("expected conflict blob"));
+            }
+        }
+        let [base, ours, theirs] = &blobs;
+        let settings = Settings { ours: b"ours", theirs: b"theirs", marker_size: width, ..Settings::low_level() };
+        let merged = merger.merge(base, ours, theirs, settings);
+        let mut current = Vec::new();
+        let Some(id) = parser.image::<H>(&merged.data, width, &mut current)? else { continue };
+        let mut selected = None;
+        for variant in variants(&cache.join(id.hex().as_str()))? {
+            let key = Key { id, variant };
+            let pre = key.file(&cache, "preimage");
+            let post = key.file(&cache, "postimage");
+            if !regular(&pre, false)? || !regular(&post, false)? {
+                continue;
+            }
+            let result = merger.merge(&read(&pre)?, &current, &read(&post)?, Settings::low_level());
+            if result.conflicts == 0 && !result.binary {
+                selected = Some(key);
+                break;
+            }
+        }
+        plans.push((name, selected, current));
+    }
+    let lock = Lock::take(&path, FileMode::Normal)?;
+    let mut entries = load::<H>(&path)?;
+    for (name, selected, current) in plans {
+        let display = String::from_utf8_lossy(name);
+        let Some(key) = selected else {
+            eprintln!("error: no remembered resolution for '{display}'");
+            continue;
+        };
+        store(&key.file(&cache, "thisimage"), &current)?;
+        remove(&key.file(&cache, "postimage"))?;
+        store(&key.file(&cache, "preimage"), &current)?;
+        entries.insert(name.to_vec(), key);
+        eprintln!("Updated preimage for '{display}'\nForgot resolution for '{display}'");
+    }
+    save(lock, &entries)
+}
+
+fn remove(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", path, e)),
+        _ => Ok(()),
+    }
+}
+fn variants(dir: &Path) -> Result<BTreeSet<usize>> {
+    let mut found = BTreeSet::new();
+    if regular(dir, true)? {
+        for file in fs::read_dir(dir).map_err(|e| Error::io("read", dir, e))? {
+            let file = file.map_err(|e| Error::io("read", dir, e))?;
+            let name = file.file_name();
+            let mut parts = name.as_bytes().splitn(2, |b| *b == b'.');
+            if !matches!(parts.next(), Some(b"preimage" | b"postimage")) {
+                continue;
+            }
+            let variant = parts.next().map(revision::number).transpose()?.unwrap_or(0);
+            regular(&file.path(), false)?;
+            found.insert(variant);
+        }
+    }
+    Ok(found)
+}
+fn prune<H: HashKind>(ctx: &Context<'_>, path: &Path, entries: Pending<H>, clear: bool) -> Result<()> {
+    let cache = ctx.repo.layout.common_dir.join("rr-cache");
+    let mut delete = Vec::new();
+    if clear {
+        for key in entries.into_values() {
+            let dir = cache.join(key.id.hex().as_str());
+            if regular(&dir, true)? && !regular(&key.file(&cache, "postimage"), false)? {
+                delete.push(key);
+            }
+        }
+    } else if regular(&cache, true)? {
+        let days = |key, default| {
+            ctx.repo
+                .config
+                .integer(key, default)
+                .and_then(|n| u64::try_from(n).map_err(|_| Error::invalid("negative rerere expiry")))
+        };
+        let resolved = days("gc.rerereresolved", 60)?;
+        let unresolved = days("gc.rerereunresolved", 15)?;
+        for dir in fs::read_dir(&cache).map_err(|e| Error::io("read", &cache, e))? {
+            let dir = dir.map_err(|e| Error::io("read", &cache, e))?;
+            let Some(id) = Id::<H>::from_hex(dir.file_name().as_bytes()) else { continue };
+            for variant in variants(&dir.path())? {
+                let key = Key { id, variant };
+                let post = key.file(&cache, "postimage");
+                let (file, age) =
+                    if regular(&post, false)? { (post, resolved) } else { (key.file(&cache, "preimage"), unresolved) };
+                let modified = file.metadata().and_then(|m| m.modified()).map_err(|e| Error::io("stat", &file, e))?;
+                if modified.elapsed().is_ok_and(|t| t.as_secs() > age.saturating_mul(86400)) {
+                    delete.push(key);
+                }
+            }
+        }
+    }
+    let _lock = Lock::take(path, FileMode::Normal)?;
+    for key in delete {
+        for kind in ["preimage", "postimage", "thisimage"] {
+            remove(&key.file(&cache, kind))?;
+        }
+        let _ = fs::remove_dir(cache.join(key.id.hex().as_str()));
+    }
+    if clear {
+        remove(path)?;
+    }
+    Ok(())
+}
+
+fn store(path: &Path, data: &[u8]) -> Result<()> {
+    let mut tmp = TempFile::new(path.parent().ok_or_else(corrupt)?, FileMode::Normal)?;
+    tmp.file_mut().write_all(data).map_err(|e| Error::io("write", path, e))?;
+    tmp.persist(path)
+}
+
+/// Open each component relative to its checked parent; never follow a
+/// symlink or truncate a replacement path from an old MERGE_RR record.
+fn replace(root: &Path, name: RepoPath<'_>, expected: &[u8], data: &[u8]) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::io::Read;
+    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = flags | OFlags::DIRECTORY | OFlags::RDONLY;
+    let path = Path::new(OsStr::from_bytes(name.as_bytes()));
+    let change = || -> std::io::Result<()> {
+        let mut dir = open(root, directory, Mode::empty())?;
+        for part in path.parent().into_iter().flat_map(Path::iter) {
+            dir = openat(&dir, part, directory, Mode::empty())?;
+        }
+        let leaf = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+        let mut file = fs::File::from(openat(&dir, leaf, flags | OFlags::RDWR | OFlags::NONBLOCK, Mode::empty())?);
+        let meta = file.metadata()?;
+        if !meta.is_file() || std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut now = Vec::new();
+        file.read_to_end(&mut now)?;
+        if now != expected {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        std::io::Seek::rewind(&mut file)?;
+        file.write_all(data)?;
+        file.set_len(u64::try_from(data.len()).map_err(|_| ErrorKind::InvalidData)?)
+    };
+    change().map_err(|e| Error::io("write", path, e))
+}
+
+pub(crate) fn record<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
+    let path = ctx.repo.layout.git_dir.join("MERGE_RR");
+    let cache = ctx.repo.layout.common_dir.join("rr-cache");
+    let mut entries = load::<H>(&path)?;
+    let before = entries.clone();
+    let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let conflicts = conflicts(&image.index)?;
+    let mut names: BTreeSet<_> = before.keys().map(Vec::as_slice).collect();
+    names.extend(conflicts.into_iter().filter_map(|(name, mask)| (mask == 3).then_some(name)));
+    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &image.index)?;
+    let mut files = Vec::new();
+    for name in names {
+        let width = match cleaner.attributes(name, false)?.get(b"conflict-marker-size") {
+            Attribute::Value(v) => {
+                u16::try_from(revision::number(v)?).map_err(|_| Error::invalid("invalid marker size"))?
+            }
+            _ => 7,
+        };
+        files.push((RepoPath::new(name)?, width));
+    }
+    let lock = Lock::take(&path, FileMode::Normal)?;
+    if load::<H>(&path)? != before {
+        return Err(Error::invalid("MERGE_RR changed"));
+    }
+    if !regular(&cache, true)? {
+        fs::create_dir(&cache).map_err(|e| Error::io("mkdir", &cache, e))?;
+    }
+    let mut raw = Vec::new();
+    let mut canonical = Vec::new();
+    let mut normalizer = Normalizer::default();
+    let mut merger = Merger::default();
+    for (repo_path, width) in files {
+        let name = repo_path.as_bytes();
+        if !cleaner.read_raw(name, &mut raw)? {
+            continue;
+        }
+        let previous = entries.get(name).copied();
+        let Ok(current) = normalizer.image::<H>(&raw, width, &mut canonical) else { continue };
+        let Some(id) = previous.map(|k| k.id).or(current) else { continue };
+        let dir = cache.join(id.hex().as_str());
+        let used = variants(&dir)?;
+        if !regular(&dir, true)? {
+            fs::create_dir(&dir).map_err(|e| Error::io("mkdir", &dir, e))?;
+        }
+        let display = String::from_utf8_lossy(name);
+        if let Some(key) = previous
+            && current.is_none()
+        {
+            store(&key.file(&cache, "postimage"), &raw)?;
+            entries.remove(name);
+            eprintln!("Recorded resolution for '{display}'.");
+            continue;
+        }
+        let mut reused = false;
+        for &variant in &used {
+            let key = Key { id, variant };
+            let pre = key.file(&cache, "preimage");
+            let post = key.file(&cache, "postimage");
+            if !regular(&pre, false)? || !regular(&post, false)? {
+                continue;
+            }
+            store(&key.file(&cache, "thisimage"), &canonical)?;
+            let outcome = merger.merge(&read(&pre)?, &canonical, &read(&post)?, Settings::low_level());
+            if outcome.conflicts != 0 || outcome.binary {
+                continue;
+            }
+            replace(ctx.root()?, repo_path, &raw, &outcome.data)?;
+            fs::File::open(&post)
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+                .map_err(|e| Error::io("touch", &post, e))?;
+            entries.remove(name);
+            eprintln!("Resolved '{display}' using previous resolution.");
+            reused = true;
+            break;
+        }
+        if !reused {
+            let variant = used.iter().copied().enumerate().take_while(|(a, b)| a == b).count();
+            let key = previous.unwrap_or(Key { id, variant });
+            store(&key.file(&cache, "preimage"), &canonical)?;
+            remove(&key.file(&cache, "postimage"))?;
+            entries.insert(name.to_vec(), key);
+            eprintln!("Recorded preimage for '{display}'");
+        }
+    }
+    save(lock, &entries)
+}

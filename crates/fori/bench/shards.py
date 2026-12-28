@@ -1,0 +1,68 @@
+"""Emit only nonempty shards. No user-supplied string reaches a shell command."""
+
+import argparse
+import json
+import os
+import bench
+
+
+def panel(label):
+    if label == "status-20":
+        return "parallel"
+    if label.startswith("worktree-"):
+        return "linked"
+    if label.startswith("clone-"):
+        return "clone"
+    if label.startswith("fetch-"):
+        return "fetch"
+    if label.startswith("switch-") or label in (
+        "commit-a",
+        "restore",
+        "reset",
+        "stash",
+    ):
+        return "edits"
+    if label in ("pack-objects", "grep", "blame"):
+        return "contents"
+    if label in [op[1] for op in bench.cases.EXTRA]:
+        return "read"
+    return "original"
+
+
+def plan(mode, text):
+    labels = text.replace(",", " ").split() or bench.LABELS
+    unknown = set(labels) - set(bench.LABELS)
+    if unknown:
+        raise ValueError("unknown operations: " + ", ".join(sorted(unknown)))
+    groups = {}
+    for name in dict.fromkeys(labels):
+        group = panel(name)
+        if mode == "bench":
+            # 20 kernel checkouts exceed runner disk; transfer and checkout
+            # panels use the synthetic and Go fixtures instead.
+            sizes = ["small", "go", "linux"]
+            if group == "parallel" or name == "add-thousand-new":
+                sizes = ["small"]
+            elif group in ("linked", "clone", "fetch"):
+                sizes = ["small", "go"]
+            elif name == "pack":
+                sizes = ["go", "linux"]
+        else:
+            sizes = ["both"]
+        for size in sizes:
+            groups.setdefault((group, size), []).append(name)
+    return [
+        dict(id=group + "-" + size, size=size, ops=" ".join(names))
+        for (group, size), names in groups.items()
+    ]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=["bench", "counts", "profile"])
+    args = parser.parse_args()
+    selected = os.getenv("OPS", "")
+    selection = bench.HERE / "select.txt"
+    if not selected and selection.exists() and os.getenv("GITHUB_REF_NAME") != "main":
+        selected = selection.read_text()
+    print("shards=" + json.dumps(plan(args.mode, selected), separators=(",", ":")))

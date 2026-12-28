@@ -17,11 +17,30 @@ pub enum Untracked {
     No,
     Normal,
     All,
+    /// `ls-files --others` without any exclude sources.
+    Unfiltered,
 }
 #[derive(Debug, Default)]
 pub struct Scan {
     pub tracked: Vec<Option<FileStat>>,
     pub untracked: crate::Paths,
+}
+// Darwin sys/fcntl.h AT_SYMLINK_NOFOLLOW_ANY. Verify the running kernel
+// rejects a leading symlink before using two-component statat. Older systems
+// fall back to opening each directory with O_NOFOLLOW.
+#[cfg(target_os = "macos")]
+fn nofollow_any() -> Option<AtFlags> {
+    static CHECK: std::sync::OnceLock<Option<AtFlags>> = std::sync::OnceLock::new();
+    *CHECK.get_or_init(|| {
+        let flags = AtFlags::from_bits_retain(0x0800) | AtFlags::SYMLINK_NOFOLLOW;
+        if matches!(fs::statat(fs::CWD, "/var/.", flags), Err(Errno::LOOP))
+            && fs::statat(fs::CWD, "/var/.", AtFlags::SYMLINK_NOFOLLOW).is_ok()
+        {
+            Some(flags)
+        } else {
+            None
+        }
+    })
 }
 pub(crate) fn path(name: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(name))
@@ -37,11 +56,19 @@ pub(crate) fn child(fd: impl rustix::fd::AsFd, name: &[u8]) -> Result<Option<Own
     }
 }
 pub(crate) fn read_ignore(fd: BorrowedFd<'_>) -> Result<Option<Vec<u8>>> {
+    read_rules(fd, &mut None)
+}
+fn read_rules(fd: BorrowedFd<'_>, local: &mut Option<bool>) -> Result<Option<Vec<u8>>> {
     let file = match fs::openat(fd, ".gitignore", flags() | OFlags::NONBLOCK, Mode::empty()) {
         Ok(f) => File::from(f),
         Err(Errno::NOENT | Errno::LOOP) => return Ok(None),
         Err(e) => return Err(Error::io("open", ".gitignore", e.into())),
     };
+    if let Some(local) = local {
+        // Writes through another name may not generate a directory event.
+        use std::os::unix::fs::MetadataExt;
+        *local &= file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1);
+    }
     let mut data = Vec::with_capacity(1024);
     file.take(100 * 1024 * 1024 + 1).read_to_end(&mut data).map_err(|e| Error::io("read", ".gitignore", e))?;
     if data.len() > 100 * 1024 * 1024 {
@@ -115,8 +142,13 @@ struct Walk<'a, H: HashKind> {
     pending: Vec<u8>,
     candidates: Vec<(std::ops::Range<usize>, bool, bool)>,
     ignore: Ignore,
+    local_rules: Option<bool>,
     mode: Untracked,
     fold: bool,
+    #[cfg(target_os = "macos")]
+    unicode: fori_repo::Precompose,
+    #[cfg(target_os = "macos")]
+    composed: String,
     prefix: Vec<u8>,
     scratch: Vec<u8>,
     #[cfg(target_os = "linux")]
@@ -144,8 +176,13 @@ impl<H: HashKind> Walk<'_, H> {
                 pending: Vec::new(),
                 candidates: Vec::new(),
                 ignore: self.ignore.clone(),
+                local_rules: self.local_rules,
                 mode: self.mode,
                 fold: self.fold,
+                #[cfg(target_os = "macos")]
+                unicode: self.unicode,
+                #[cfg(target_os = "macos")]
+                composed: String::new(),
                 prefix: self.prefix.clone(),
                 scratch: Vec::new(),
                 #[cfg(target_os = "linux")]
@@ -158,11 +195,22 @@ impl<H: HashKind> Walk<'_, H> {
             if let (Some(a), Some(b)) = (&mut self.cache, other.cache) {
                 a.join(b)
             }
+            if other.local_rules == Some(false) {
+                self.local_rules = Some(false);
+            }
             self.paths.append(other.paths);
             return Ok(());
         }
         let len = self.prefix.len();
         for sub in dirs {
+            #[cfg(target_os = "macos")]
+            if sub.children.is_empty()
+                && let Some(cache) = &mut self.cache
+                && let Some(flags) = nofollow_any()
+                && cache.clean_leaf(fd, sub, &mut slots[sub.start - start..sub.end - start], &mut self.scratch, flags)
+            {
+                continue;
+            }
             if let Some(child) = child(fd, sub.name)? {
                 self.prefix.extend_from_slice(sub.name);
                 let range = sub.start - start..sub.end - start;
@@ -195,7 +243,7 @@ impl<H: HashKind> Walk<'_, H> {
         let rules = if let Some(v) = &mut visit {
             v.rules.take()
         } else if collapse {
-            read_ignore(rustix::fd::AsFd::as_fd(&fd))?
+            read_rules(fd.as_fd(), &mut self.local_rules)?
         } else {
             None
         };
@@ -240,7 +288,8 @@ impl<H: HashKind> Walk<'_, H> {
         if visit.is_none()
             && !collapse
             && has_rules
-            && let Some(data) = read_ignore(fd)?
+            && self.mode != Untracked::Unfiltered
+            && let Some(data) = read_rules(fd, &mut self.local_rules)?
         {
             self.ignore.push(&self.prefix, path(&self.prefix).join(".gitignore"), &data);
             pushed = true;
@@ -325,6 +374,8 @@ impl<H: HashKind> Walk<'_, H> {
             let fd = || entries.fd().map_err(|e| Error::io("dirfd", ".", e.into()));
             let entry = entry.map_err(|e| Error::io("readdir", path(&self.prefix), e.into()))?;
             let name = entry.file_name().to_bytes();
+            #[cfg(target_os = "macos")]
+            let name = self.unicode.name(name, &mut self.composed);
             if matches!(name, b"." | b".." | b".git") || self.fold && name.eq_ignore_ascii_case(b".git") {
                 continue;
             }
@@ -429,18 +480,46 @@ pub(crate) fn listing<H: HashKind>(
     fd: OwnedFd,
     mut tracked: Vec<Option<FileStat>>,
 ) -> Result<Scan> {
-    let mut walk = Walk::new(repo, index, untracked, Ignore::open(repo)?)?;
+    let rules = if untracked == Untracked::Unfiltered { Ignore::default() } else { Ignore::open(repo)? };
+    let mut walk = Walk::new(repo, index, untracked, rules)?;
     walk.visit(fd, &mut dirs, &mut tracked, 0, crate::tracked::workers(index.len()))?;
     walk.paths.sort();
     Ok(Scan { tracked, untracked: walk.paths })
 }
-pub(crate) fn cached_listing<'a, H: HashKind>(
+pub(crate) fn image_listing<'a, H: HashKind>(
     repo: &Repository,
     image: &'a fori_index::Image<H>,
     mode: Untracked,
     rules: Ignore,
-    cache: &mut crate::cache::Recorder<'a, H>,
+    cache: Option<&mut crate::cache::Recorder<'a, H>>,
 ) -> Result<Scan> {
+    image_walk(repo, image, mode, rules, cache, None).map(|(scan, _)| scan)
+}
+
+/// Scan with the exact external rules the caller observed, without UNTR.
+/// The flag excludes worktree rules with aliases outside the watched tree.
+pub fn scan_with_ignore<H: HashKind>(
+    repo: &Repository,
+    image: &fori_index::Image<H>,
+    mode: Untracked,
+    rules: Ignore,
+) -> Result<(Scan, bool)> {
+    match mode {
+        Untracked::No | Untracked::Unfiltered => Ok((scan(repo, image, mode)?, false)),
+        _ => image_walk(repo, image, mode, rules, None, Some(true)),
+    }
+}
+fn image_walk<'a, H: HashKind>(
+    repo: &Repository,
+    image: &'a fori_index::Image<H>,
+    mode: Untracked,
+    rules: Ignore,
+    cache: Option<&mut crate::cache::Recorder<'a, H>>,
+    local_rules: Option<bool>,
+) -> Result<(Scan, bool)> {
+    if image.extension(b"link").is_some() {
+        return Err(Error::unsupported("split worktree scan"));
+    }
     let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
     let fd = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())
         .map_err(|e| Error::io("open worktree", root, e.into()))?;
@@ -448,13 +527,14 @@ pub(crate) fn cached_listing<'a, H: HashKind>(
     let mut dirs = Directory::build(image.slots().map(|s| image.path(s)), sparse)?;
     let mut tracked = vec![None; image.len()];
     let mut walk = Walk::new(repo, image, mode, rules)?;
-    walk.cache = Some(cache.fork());
+    walk.local_rules = local_rules;
+    walk.cache = cache.as_ref().map(|c| c.fork());
     walk.visit(fd, &mut dirs, &mut tracked, 0, crate::tracked::workers(image.len()))?;
-    if let Some(next) = walk.cache {
+    if let (Some(cache), Some(next)) = (cache, walk.cache) {
         cache.join(next)
     }
     walk.paths.sort();
-    Ok(Scan { tracked, untracked: walk.paths })
+    Ok((Scan { tracked, untracked: walk.paths }, walk.local_rules == Some(true)))
 }
 impl<'a, H: HashKind> Walk<'a, H> {
     fn new(repo: &Repository, index: &'a Index<H>, untracked: Untracked, ignore: Ignore) -> Result<Self> {
@@ -465,8 +545,13 @@ impl<'a, H: HashKind> Walk<'a, H> {
             pending: Vec::new(),
             candidates: Vec::new(),
             ignore,
+            local_rules: None,
             mode: untracked,
             fold: repo.config.boolean("core.ignorecase", false)?,
+            #[cfg(target_os = "macos")]
+            unicode: fori_repo::Precompose::new(&repo.config)?,
+            #[cfg(target_os = "macos")]
+            composed: String::new(),
             prefix: Vec::new(),
             scratch: Vec::new(),
             #[cfg(target_os = "linux")]

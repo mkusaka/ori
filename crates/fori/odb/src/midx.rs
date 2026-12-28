@@ -1,3 +1,5 @@
+mod write;
+
 use super::index::Index;
 use fori_core::{Error, HashKind, Id, Result};
 use std::fs;

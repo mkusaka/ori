@@ -1,5 +1,7 @@
 //! Collect before locking (Git builtin/commit.c:1628). A stale optional refresh is discarded,
 //! never recomputed: a filter may already have observed the first scan.
+mod long;
+mod renames;
 use crate::{
     Context, ExitStatus, output_error, revision,
     stage::{self, Snapshot},
@@ -13,10 +15,17 @@ use std::{ffi::OsString, io::Write, ops::Range, os::unix::ffi::OsStrExt};
 
 struct Options {
     v2: bool,
+    long: bool,
+    hints: bool,
+    colours: crate::colour::Palette,
     nul: bool,
     branch: bool,
+    ahead_behind: bool,
+    stash: bool,
+    prefix: Vec<u8>,
     untracked: Untracked,
     quote: bool,
+    renames: renames::Renames,
 }
 
 fn untracked(value: &[u8]) -> Result<Untracked> {
@@ -37,18 +46,22 @@ fn untracked(value: &[u8]) -> Result<Untracked> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    if matches!(args,[arg] if arg=="-h") {
-        ctx.line(b"usage: git status [--porcelain[=<version>]] [-b] [-z] [-u[<mode>]]")?;
-        return Ok(ExitStatus::Success);
-    }
     let mut opts = Options {
         v2: false,
+        long: false,
+        hints: true,
+        colours: Default::default(),
         nul: false,
         branch: false,
+        ahead_behind: true,
+        stash: false,
+        prefix: Vec::new(),
         untracked: untracked(ctx.repo.config.get("status.showuntrackedfiles").unwrap_or(b"normal"))?,
         quote: ctx.repo.config.boolean("core.quotepath", true)?,
+        renames: renames::Renames::configured(&ctx.repo.config)?,
     };
     let mut porcelain = false;
+    let mut short = ctx.repo.config.boolean("status.short", false)?;
     for arg in args {
         match arg.as_bytes() {
             b"--porcelain" | b"--porcelain=v1" | b"--porcelain=1" => {
@@ -60,6 +73,27 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 opts.v2 = true;
             }
             b"-z" => opts.nul = true,
+            b"-s" | b"--short" => short = true,
+            b"--long" => {
+                short = false;
+                opts.long = true;
+            }
+            b"-sb" | b"-bs" => {
+                short = true;
+                opts.branch = true;
+            }
+            b"-sz" | b"-zs" => {
+                short = true;
+                opts.nul = true;
+            }
+            b"--show-stash" => opts.stash = true,
+            b"--no-show-stash" => opts.stash = false,
+            b"--ahead-behind" => opts.ahead_behind = true,
+            b"--no-ahead-behind" => opts.ahead_behind = false,
+            b"--no-renames" => opts.renames.mode = crate::diff_tree::options::Detection::Off,
+            b"--renames" | b"--find-renames" | b"-M" => {
+                opts.renames.mode = crate::diff_tree::options::Detection::Renames
+            }
             b"--branch" | b"-b" => opts.branch = true,
             b"--untracked-files" | b"-u" => opts.untracked = Untracked::All,
             bytes if bytes.starts_with(b"--untracked-files=") => {
@@ -72,8 +106,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => return Err(Error::unsupported("status option")),
         }
     }
+    if opts.long && (opts.nul || short || porcelain) {
+        return Err(Error::invalid("incompatible status formats"));
+    }
+    opts.long = !short && !porcelain && !opts.nul;
+    if opts.long {
+        opts.hints = ctx.repo.config.boolean("advice.statushints", true)?;
+        for state in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "BISECT_LOG"] {
+            let path = ctx.repo.layout.git_dir.join(state);
+            if path.try_exists().map_err(|e| Error::io("inspect status state", &path, e))? {
+                return Err(Error::unsupported("long status during operation"));
+            }
+        }
+    }
     if !porcelain && !opts.nul {
-        return Err(Error::unsupported("non-porcelain status"));
+        opts.colours = ctx.colour("status")?;
+    }
+    if !opts.nul && (opts.v2 || !porcelain) && ctx.repo.config.boolean("status.relativepaths", true)? {
+        opts.prefix.clone_from(&ctx.repo.layout.prefix);
     }
     match ctx.repo.layout.format {
         Format::Sha1 => collect::<Sha1>(ctx, &opts),
@@ -89,6 +139,7 @@ struct Record<H: HashKind> {
     index: Item<H>,
     disk: u32,
     stages: Option<[Item<H>; 3]>,
+    rename: Option<(Range<usize>, u8, u16)>,
     sub: [u8; 4],
 }
 
@@ -98,24 +149,39 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     let base = Snapshot::<H>::read(&layout.index_file)?;
     let store = ctx.objects()?;
     ctx.repo.config.boolean("index.skiphash", false)?;
-    let (mut observed, cache) = fori_work::status_scan(&ctx.repo, &base.index, opts.untracked, base.timestamp())?;
+    let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     let mut dirty = Vec::new();
-    let mut updates =
-        refresh(ctx, &base, &store, &observed, opts.untracked, |slot, y, disk, sub| dirty.push((slot, y, disk, sub)))?;
-    updates.cache = cache;
+    let (mut observed, mut updates) = if watch.reuse {
+        (fori_work::Scan::default(), Updates::for_image(&base))
+    } else {
+        let (observed, cache) = if watch.active {
+            (watch.scan(&ctx.repo, &base, opts.untracked)?, fori_work::CacheUpdate::Keep)
+        } else {
+            fori_work::status_scan(&ctx.repo, &base.index, opts.untracked, base.timestamp())?
+        };
+        let mut updates = refresh(ctx, &base, &store, &observed, opts.untracked, |slot, y, disk, sub| {
+            dirty.push((slot, y, disk, sub))
+        })?;
+        updates.cache = cache;
+        if dirty.is_empty() && !updates.filter_ran {
+            watch.remember(&base, &observed, opts.untracked);
+        }
+        watch.apply(&ctx.repo, &base, &observed, 0, &mut updates)?;
+        (observed, updates)
+    };
     // Filters may have moved HEAD. Git collects staged changes only after refresh.
     let head = revision::head::<H>(layout)?;
     let mut records = Vec::new();
     let mut names = Vec::new();
     let empty = Item { mode: 0, id: Id::null() };
-    let renames = ctx.repo.config.boolean("status.renames", ctx.repo.config.boolean("diff.renames", true)?)?;
     let mut conflicts = base.index.cursor();
-    stage::changes(&store, head.id, &base.index, renames, |change| {
+    stage::changes(&store, head.id, &base.index, false, |change| {
         let start = names.len();
         names.extend_from_slice(change.path);
         let index = change.after.unwrap_or(empty);
         records.push(Record {
             name: start..names.len(),
+            rename: None,
             x: stage::letter(change),
             y: b'.',
             head: change.before.unwrap_or(empty),
@@ -150,9 +216,20 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
             let index = if entry.flags.intent_to_add { empty } else { Item { mode: entry.mode, id: entry.id } };
             let start = names.len();
             names.extend_from_slice(entry.path);
-            records.push(Record { name: start..names.len(), x: b'.', y, head: index, index, disk, stages: None, sub });
+            records.push(Record {
+                name: start..names.len(),
+                x: b'.',
+                y,
+                head: index,
+                index,
+                disk,
+                stages: None,
+                sub,
+                rename: None,
+            });
         }
     }
+    updates.filter_ran |= opts.renames.detect(ctx, &base, &store, &mut records, &names)?;
     // Refresh filters can create files or stage paths. Collect untracked paths against
     // the original index after these effects, without replaying any conversion.
     if updates.filter_ran && opts.untracked != Untracked::No {
@@ -161,8 +238,20 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
         updates.cache = cache;
     }
     let mut header = Vec::new();
-    if opts.branch {
+    if opts.long {
+        long::heading(ctx, &store, opts, &head, &mut header)?;
+    } else if opts.branch {
         branch(ctx, &store, &mut header, opts, &head)?;
+    }
+    let stash = if opts.stash && (opts.v2 || opts.long) {
+        let refs = revision::refs::<H>(&ctx.repo.layout)?;
+        refs.reflog(fori_refs::RefName::new(b"refs/stash")?)?.entries().count()
+    } else {
+        0
+    };
+    if opts.v2 && stash > 0 {
+        write!(header, "# stash {stash}").map_err(output_error)?;
+        header.push(if opts.nul { 0 } else { b'\n' });
     }
     if !updates.is_empty()
         && let Some(locked) = working::LockedIndex::optional(ctx, base)
@@ -170,6 +259,11 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
         locked.check(ctx, updates)?.refresh(ctx)?;
     }
     ctx.out.write_all(&header).map_err(output_error)?;
+    if opts.long {
+        records.sort_unstable_by_key(|r| names.get(r.name.clone()));
+        long::display(ctx.out, opts, &observed, &records, &names, head.id.is_none(), stash)?;
+        return Ok(ExitStatus::Success);
+    }
     display(ctx, opts, &observed, records, &names)
 }
 
@@ -179,15 +273,29 @@ pub(super) fn refresh<H: HashKind>(
     store: &fori_odb::ObjectStore<H>,
     scan: &fori_work::Scan,
     untracked: Untracked,
-    mut changed: impl FnMut(fori_index::Slot, u8, u32, [u8; 4]),
+    changed: impl FnMut(fori_index::Slot, u8, u32, [u8; 4]),
 ) -> Result<Updates<H>> {
+    refresh_after(ctx, base, store, scan, Some(untracked), changed, || Ok(())).map(|(_, updates)| updates)
+}
+
+// Plain commit refreshes stat data only. It must not run a nested status
+// (or a submodule's filters) while holding the superproject index lock.
+pub(super) fn refresh_after<H: HashKind, T>(
+    ctx: &Context<'_>,
+    base: &Snapshot<H>,
+    store: &fori_odb::ObjectStore<H>,
+    scan: &fori_work::Scan,
+    untracked: Option<Untracked>,
+    mut changed: impl FnMut(fori_index::Slot, u8, u32, [u8; 4]),
+    reserve: impl FnOnce() -> Result<T>,
+) -> Result<(T, Updates<H>)> {
     let policy = working::policy(ctx)?;
     let mut updates = Updates::for_image(base);
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?;
     if scan.tracked.len() != base.index.len() {
         return Err(Error::corrupt("worktree scan length"));
     }
-    let mut data = Vec::new();
+    let mut checks = Vec::new();
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {
         let entry = base.index.entry(slot)?;
@@ -208,6 +316,7 @@ pub(super) fn refresh<H: HashKind>(
             && let Some(file) = actual
             && file.mode & 0o170000 == 0o040000
         {
+            let Some(untracked) = untracked else { continue };
             let ignore = ctx.repo.config.get("diff.ignoresubmodules");
             if ignore == Some(b"all") {
                 continue;
@@ -238,22 +347,11 @@ pub(super) fn refresh<H: HashKind>(
                         b'M'
                     }
                     _ => {
-                        data.clear();
-                        let read = cleaner.read(entry.path, file, &mut data)?;
-                        updates.filter_ran |= read.filter_ran;
-                        if racy {
-                            updates.compared(slot);
+                        if file.mode & 0o170000 == 0o100000 {
+                            cleaner.preflight(entry.path)?;
                         }
-                        if hash_object::<H>(ObjectKind::Blob, &data)? == entry.id {
-                            if cmp != Comparison::Clean {
-                                updates.push(entry.path, Action::Refresh(read.stat.stat));
-                            }
-                            continue;
-                        }
-                        if racy && cmp == Comparison::Clean {
-                            updates.push(entry.path, Action::Racy);
-                        }
-                        b'M'
+                        checks.push((slot, file, disk, cmp, racy));
+                        continue;
                     }
                 }
             }
@@ -261,7 +359,28 @@ pub(super) fn refresh<H: HashKind>(
         };
         changed(slot, y, disk, *b"N...");
     }
-    Ok(updates)
+    let held = reserve()?;
+    let mut data = Vec::new();
+    for (slot, file, disk, cmp, racy) in checks {
+        let entry = base.index.entry(slot)?;
+        data.clear();
+        let read = cleaner.read(entry.path, file, &mut data)?;
+        updates.filter_ran |= read.filter_ran;
+        if racy {
+            updates.compared(slot);
+        }
+        if hash_object::<H>(ObjectKind::Blob, &data)? == entry.id {
+            if cmp != Comparison::Clean {
+                updates.push(entry.path, Action::Refresh(read.stat.stat));
+            }
+            continue;
+        }
+        if racy && cmp == Comparison::Clean {
+            updates.push(entry.path, Action::Racy);
+        }
+        changed(slot, b'M', disk, *b"N...");
+    }
+    Ok((held, updates))
 }
 
 fn submodule<H: HashKind>(ctx: &Context<'_>, path: &[u8], id: Id<H>, listing: Untracked) -> Result<[u8; 4]> {
@@ -289,6 +408,7 @@ fn submodule<H: HashKind>(ctx: &Context<'_>, path: &[u8], id: Id<H>, listing: Un
         out: &mut output,
         storage: Default::default(),
         author_env: None,
+        paging: false,
     };
     let base = Snapshot::<H>::read(&child.repo.layout.index_file)?;
     let store = child.objects()?;
@@ -322,6 +442,11 @@ fn display<H: HashKind>(
     names: &[u8],
 ) -> Result<ExitStatus> {
     let mut buf = Vec::new();
+    let mut relative = Vec::new();
+    let staged = opts.colours.slot("added", b"\x1b[32m");
+    let changed = opts.colours.slot("changed", b"\x1b[31m");
+    let conflict = opts.colours.slot("unmerged", b"\x1b[31m");
+    let unknown = opts.colours.slot("untracked", b"\x1b[31m");
     records.sort_unstable_by_key(|r| (opts.v2 && r.stages.is_some(), names.get(r.name.clone())));
     for r in records {
         buf.clear();
@@ -345,13 +470,14 @@ fn display<H: HashKind>(
                 )
                 .map_err(output_error)?;
             } else {
-                buf.extend_from_slice(key.as_bytes());
+                paint(&mut buf, conflict, key.as_bytes());
                 buf.push(b' ');
             }
         } else if opts.v2 {
             write!(
                 buf,
-                "1 {}{} {} {:06o} {:06o} {:06o} {} {} ",
+                "{} {}{} {} {:06o} {:06o} {:06o} {} {} ",
+                if r.rename.is_some() { '2' } else { '1' },
                 char::from(r.x),
                 char::from(r.y),
                 std::str::from_utf8(&r.sub).map_err(|_| Error::corrupt("submodule status"))?,
@@ -363,29 +489,91 @@ fn display<H: HashKind>(
             )
             .map_err(output_error)?;
         } else {
-            for c in [r.x, r.y] {
-                buf.push(if c == b'.' { b' ' } else { c });
+            for (c, colour) in [(r.x, staged), (r.y, changed)] {
+                if c == b'.' {
+                    buf.push(b' ');
+                } else {
+                    paint(&mut buf, colour, &[c]);
+                }
             }
             buf.push(b' ');
         }
-        path(&mut buf, opts, names.get(r.name).ok_or_else(|| Error::invalid("status path"))?);
+        let name = names.get(r.name).ok_or_else(|| Error::invalid("status path"))?;
+        if let Some((source, kind, score)) = r.rename {
+            let old = names.get(source).ok_or_else(|| Error::invalid("status source"))?;
+            if opts.v2 {
+                write!(buf, "{}{score} ", char::from(kind)).map_err(output_error)?;
+            }
+            if opts.nul {
+                path(&mut buf, opts, name, &mut relative);
+                path(&mut buf, opts, old, &mut relative);
+            } else if opts.v2 {
+                quoted(&mut buf, opts, name, &mut relative);
+                buf.push(b'\t');
+                quoted(&mut buf, opts, old, &mut relative);
+                buf.push(b'\n');
+            } else {
+                quoted(&mut buf, opts, old, &mut relative);
+                buf.extend_from_slice(b" -> ");
+                quoted(&mut buf, opts, name, &mut relative);
+                buf.push(b'\n');
+            }
+        } else {
+            path(&mut buf, opts, name, &mut relative);
+        }
         ctx.out.write_all(&buf).map_err(output_error)?;
     }
     for name in scan.untracked.iter() {
         buf.clear();
-        buf.extend_from_slice(if opts.v2 { b"? " } else { b"?? " });
-        path(&mut buf, opts, name);
+        paint(&mut buf, unknown, if opts.v2 { b"?" } else { b"??" });
+        buf.push(b' ');
+        path(&mut buf, opts, name, &mut relative);
         ctx.out.write_all(&buf).map_err(output_error)?;
     }
     Ok(ExitStatus::Success)
 }
 
-fn path(out: &mut Vec<u8>, opts: &Options, name: &[u8]) {
+fn paint(out: &mut Vec<u8>, colour: &[u8], text: &[u8]) {
+    out.extend_from_slice(colour);
+    out.extend_from_slice(text);
+    if !colour.is_empty() {
+        out.extend_from_slice(b"\x1b[m");
+    }
+}
+
+fn quoted(out: &mut Vec<u8>, opts: &Options, name: &[u8], scratch: &mut Vec<u8>) {
+    let mut prefix = opts.prefix.as_slice();
+    let mut tail = name;
+    while let Some(i) = prefix.iter().position(|&b| b == b'/') {
+        let (dir, rest) = prefix.split_at(i + 1);
+        let Some(next) = tail.strip_prefix(dir) else { break };
+        prefix = rest;
+        tail = next;
+    }
+    let name = if prefix.is_empty() {
+        if tail.is_empty() { b"./".as_slice() } else { tail }
+    } else {
+        scratch.clear();
+        for _ in prefix.iter().filter(|&&b| b == b'/') {
+            scratch.extend_from_slice(b"../");
+        }
+        scratch.extend_from_slice(tail);
+        scratch.as_slice()
+    };
+    let start = out.len();
+    quote_path(out, name, opts.quote);
+    if !opts.v2 && !opts.long && name.contains(&b' ') && out.get(start) != Some(&b'"') {
+        out.insert(start, b'"');
+        out.push(b'"');
+    }
+}
+
+fn path(out: &mut Vec<u8>, opts: &Options, name: &[u8], scratch: &mut Vec<u8>) {
     if opts.nul {
         out.extend_from_slice(name);
         out.push(0);
     } else {
-        quote_path(out, name, opts.quote);
+        quoted(out, opts, name, scratch);
         out.push(b'\n');
     }
 }
@@ -414,7 +602,7 @@ fn branch<H: HashKind>(
         if head.id.is_none() {
             out.extend_from_slice(b"No commits yet on ");
         }
-        out.extend_from_slice(name.unwrap_or(b"HEAD (no branch)"));
+        paint(out, opts.colours.slot("localbranch", b"\x1b[32m"), name.unwrap_or(b"HEAD (no branch)"));
     }
     if let (Some(name), Some(tip)) = (name, head.id)
         && let Some(t) = crate::for_each_ref::tracking::read(&ctx.repo.config)?
@@ -432,9 +620,19 @@ fn branch<H: HashKind>(
         } else {
             out.extend_from_slice(b"...");
         }
-        out.extend_from_slice(short);
+        paint(out, opts.colours.slot("remotebranch", b"\x1b[31m"), short);
         let upstream = revision::refs::<H>(&ctx.repo.layout)?.resolve(fori_refs::RefName::new(&t.target)?)?.id;
         if let Some(id) = upstream {
+            if !opts.ahead_behind && id != tip {
+                if opts.v2 {
+                    out.push(end);
+                    out.extend_from_slice(b"# branch.ab +? -?");
+                } else {
+                    out.extend_from_slice(b" [different]");
+                }
+                out.push(end);
+                return Ok(());
+            }
             let (a, b) = if id == tip {
                 (0, 0)
             } else {

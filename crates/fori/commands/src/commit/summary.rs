@@ -8,7 +8,18 @@ use fori_diff::{
 use fori_odb::ObjectStore;
 use std::io::Write;
 
-pub(super) fn print<H: HashKind>(
+// Git renders a gitlink as one synthetic line. Its commit belongs to the
+// submodule, so looking it up in the superproject would fail after HEAD moved.
+fn content<H: HashKind>(objects: &ObjectStore<H>, item: fori_diff::Item<H>, out: &mut Vec<u8>) -> Result<()> {
+    if item.mode == 0o160000 {
+        writeln!(out, "Subproject commit {}", item.id).map_err(output_error)?;
+    } else {
+        objects.read(&item.id, out)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn print<H: HashKind>(
     out: &mut dyn Write,
     objects: &ObjectStore<H>,
     branch: &[u8],
@@ -37,10 +48,10 @@ pub(super) fn print<H: HashKind>(
         before.clear();
         after.clear();
         if let Some(a) = change.before {
-            objects.read(&a.id, &mut before)?;
+            content(objects, a, &mut before)?;
         }
         if let Some(b) = change.after {
-            objects.read(&b.id, &mut after)?;
+            content(objects, b, &mut after)?;
         }
         let mut added = 0usize;
         let mut deleted = 0usize;

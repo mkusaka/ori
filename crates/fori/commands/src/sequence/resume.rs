@@ -1,0 +1,184 @@
+use super::{Action, Options, Ready, Replay, todo};
+use crate::{Context, ExitStatus, effects::sequence as state, merge, revision, stage};
+use fori_core::{Error, HashKind, Id, Result};
+use fori_odb::ObjectStore;
+use fori_refs::{RefName, RefStore};
+use std::{io::ErrorKind, path::Path};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Control {
+    Abort,
+    Skip,
+    Continue,
+}
+
+fn read(dir: &Path, file: &str) -> Result<Option<Vec<u8>>> {
+    let path = dir.join(file);
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io("stat", path, e)),
+        Ok(meta) if !meta.is_file() || meta.len() > 64 * 1024 * 1024 => Err(Error::invalid("invalid sequencer file")),
+        Ok(_) => std::fs::read(&path).map(Some).map_err(|e| Error::io("read", path, e)),
+    }
+}
+
+fn options(dir: &Path) -> Result<Options> {
+    let mut opts = Options::default();
+    let Some(raw) = read(dir, "opts")? else { return Ok(opts) };
+    let mut section = false;
+    for line in raw.split(|b| *b == b'\n').map(<[u8]>::trim_ascii) {
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        if line == b"[options]" {
+            section = true;
+            continue;
+        }
+        if !section {
+            return Err(Error::invalid("invalid sequencer options"));
+        }
+        let mut parts = line.splitn(2, |b| *b == b'=');
+        let key = parts.next().unwrap_or_default().trim_ascii();
+        let value = parts.next().ok_or_else(|| Error::invalid("missing sequencer option value"))?.trim_ascii();
+        if key == b"mainline" {
+            opts.mainline = Some(revision::number(value)?);
+            continue;
+        }
+        let value = match value {
+            b"true" | b"1" => true,
+            b"false" | b"0" => false,
+            _ => return Err(Error::unsupported("sequencer option value")),
+        };
+        match key {
+            b"edit" => opts.edit = Some(value),
+            b"record-origin" => opts.origin = value,
+            b"no-commit" => opts.no_commit = value,
+            b"allow-empty" => opts.allow_empty = value,
+            b"allow-empty-message" => opts.empty_message = value,
+            b"drop-redundant-commits" if value => opts.redundant = super::Redundant::Drop,
+            b"keep-redundant-commits" if value => opts.redundant = super::Redundant::Keep,
+            _ => return Err(Error::unsupported("sequencer option")),
+        }
+    }
+    Ok(opts)
+}
+
+struct Stopped<H: HashKind> {
+    tip: Id<H>,
+    operation: Option<Id<H>>,
+    start: Option<Id<H>>,
+    safe: bool,
+}
+impl<H: HashKind> Stopped<H> {
+    fn observe(ctx: &Context<'_>, refs: &dyn RefStore<H>, action: Action) -> Result<Self> {
+        let git = &ctx.repo.layout.git_dir;
+        if git.join("rebase-merge").exists() || git.join("MERGE_HEAD").exists() || git.join("MERGE_AUTOSTASH").exists()
+        {
+            return Err(Error::unsupported("another operation in progress"));
+        }
+        let tip = refs.resolve(RefName::new(b"HEAD")?)?.id.ok_or_else(|| Error::invalid("cannot resolve HEAD"))?;
+        let operation = refs.resolve(RefName::new(action.head())?)?.id;
+        let dir = git.join("sequencer");
+        let (start, safe) = if dir.try_exists().map_err(|e| Error::io("stat", &dir, e))? {
+            if !dir.symlink_metadata().map_err(|e| Error::io("stat", &dir, e))?.is_dir() {
+                return Err(Error::invalid("invalid sequencer directory"));
+            }
+            let raw = read(&dir, "head")?.ok_or_else(|| Error::corrupt("missing sequencer head"))?;
+            let original = Id::<H>::parse(raw.trim_ascii_end())?;
+            if original.is_null() {
+                return Err(Error::invalid("cannot abort from an unborn branch"));
+            }
+            let expected = read(&dir, "abort-safety")?.map(|v| Id::<H>::parse(v.trim_ascii_end())).transpose()?;
+            (Some(original), expected == Some(tip))
+        } else {
+            (None, true)
+        };
+        Ok(Self { tip, operation, start, safe })
+    }
+
+    fn reset(self, ctx: &mut Context<'_>, machine: &Replay<'_, H>, target: Id<H>) -> Result<ExitStatus> {
+        let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        merge::preflight::index(ctx, &image.index)?;
+        let before = revision::tree(machine.objects, self.tip, &mut Vec::new())?;
+        let after = revision::tree(machine.objects, target, &mut Vec::new())?;
+        merge::preflight::target(ctx, machine.objects, before, after, None)?;
+        crate::reset::replay(ctx, self.tip, target, self.operation.map(|_| machine.action.head()))
+    }
+}
+
+pub(super) fn run<H: HashKind>(
+    ctx: &mut Context<'_>,
+    objects: &ObjectStore<H>,
+    refs: &dyn RefStore<H>,
+    action: Action,
+    control: Control,
+) -> Result<ExitStatus> {
+    let stopped = Stopped::observe(ctx, refs, action)?;
+    let tip = stopped.tip;
+    let multiple = stopped.start.is_some();
+    if !multiple && stopped.operation.is_none() {
+        return Err(Error::invalid("no cherry-pick or revert in progress"));
+    }
+    let dir = ctx.repo.layout.git_dir.join("sequencer");
+    let opts = if multiple && control != Control::Abort { options(&dir)? } else { Options::default() };
+    let machine = Replay {
+        objects,
+        refs,
+        action,
+        opts,
+        minimum: revision::minimum(&ctx.repo.config, objects)?,
+        strategy: merge::settings(&ctx.repo.config)?,
+        rerere: crate::rerere::enabled(ctx)?,
+    };
+    if control == Control::Abort {
+        if !stopped.safe {
+            eprintln!("warning: You seem to have moved HEAD. Not rewinding, check your HEAD!");
+        } else {
+            let target = stopped.start.unwrap_or(tip);
+            let status = stopped.reset(ctx, &machine, target)?;
+            if status != ExitStatus::Success {
+                return Ok(status);
+            }
+        }
+        if multiple {
+            state::forget(ctx)?;
+        }
+        return Ok(ExitStatus::Success);
+    }
+    if control == Control::Skip && stopped.operation.is_none() && !stopped.safe {
+        return Err(Error::invalid("there is nothing to skip"));
+    }
+    let resolution = stopped.operation.filter(|_| control == Control::Continue);
+    let (tree, pending) = if resolution.is_some() {
+        super::plan::preview(ctx, objects)?
+    } else {
+        (revision::tree(objects, tip, &mut Vec::new())?, Default::default())
+    };
+    let batch = if multiple {
+        let text = read(&dir, "todo")?.ok_or_else(|| Error::corrupt("missing sequencer todo"))?;
+        let remaining = todo::remaining(ctx, &machine, text)?;
+        Some(todo::Batch::prepare(ctx, &machine, tree, pending, remaining)?)
+    } else {
+        None
+    };
+    if control == Control::Skip {
+        let status = stopped.reset(ctx, &machine, tip)?;
+        if status != ExitStatus::Success {
+            return Ok(status);
+        }
+    }
+    let tip = if let Some(id) = resolution {
+        let kind = super::resolution::Kind::Replay(action, id);
+        let Some(next) = super::resolution::finish(ctx, objects, refs, kind, Ready { tip, tree })? else {
+            return Ok(ExitStatus::Failure);
+        };
+        next
+    } else {
+        tip
+    };
+    if let Some(batch) = batch {
+        batch.publish(ctx, &machine, Ready { tip, tree }, true)
+    } else {
+        Ok(ExitStatus::Success)
+    }
+}

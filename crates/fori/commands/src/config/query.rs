@@ -1,5 +1,5 @@
 use super::{Args, File, Matcher, canonical, convert};
-use crate::{Context, ExitStatus, output_error};
+use crate::{ExitStatus, output_error};
 use fori_core::{Error, Result};
 use fori_repo::{Config, Scope, Source};
 use std::{
@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(super) fn run(
-    ctx: &mut Context<'_>,
+    ctx: &mut super::Command<'_>,
     args: &Args<'_>,
     file: Option<File>,
     matcher: Matcher<'_>,
@@ -26,12 +26,29 @@ pub(super) fn run(
         local.parse(Source { scope: file.scope, file: Some(file.origin) }, &data)?;
         &local
     } else {
-        &ctx.repo.config
+        ctx.config
     };
     let key = args.operands.first().copied();
-    let pattern = if args.regexp { Matcher::new(key, false)? } else { Matcher::Any };
+    let pattern = if args.regexp {
+        let mut expression = key.unwrap_or_default().to_vec();
+        for b in expression.iter_mut().take_while(|c| **c != b'.') {
+            b.make_ascii_lowercase();
+        }
+        for b in expression.iter_mut().rev().take_while(|c| **c != b'.') {
+            b.make_ascii_lowercase();
+        }
+        match Matcher::pattern(&expression, false) {
+            Ok(matcher) => matcher,
+            Err(_) => {
+                eprintln!("error: invalid key pattern: {}", String::from_utf8_lossy(&expression));
+                return Ok(ExitStatus::ConfigPattern);
+            }
+        }
+    } else {
+        Matcher::Any
+    };
     let exact = if args.regexp { None } else { key.map(canonical).transpose()? };
-    let mut output = Output { args, out: ctx.out, cwd: &ctx.cwd, explicit, list: key.is_none() };
+    let mut output = Output { args, out: ctx.out, cwd: ctx.cwd, explicit, list: key.is_none() };
     let mut found = false;
     let mut last = None;
     for (source, name, value) in config.entries() {

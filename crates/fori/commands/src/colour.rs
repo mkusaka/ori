@@ -1,0 +1,173 @@
+//! Resolve colour once per group, before the renderer takes the output borrow.
+use crate::Context;
+use fori_core::{Error, Result};
+use std::{env, io::IsTerminal, sync::Arc};
+
+type Slot = (Vec<u8>, Vec<u8>);
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Palette {
+    enabled: bool,
+    automatic: bool,
+    slots: Option<Arc<[Slot]>>,
+}
+
+impl Context<'_> {
+    pub(crate) fn colour(&self, group: &str) -> Result<Palette> {
+        let config = &self.repo.config;
+        let key = format!("color.{group}");
+        let pager = env::var_os("GIT_PAGER_IN_USE")
+            .is_some_and(|v| fori_repo::config_boolean(Some(v.as_encoded_bytes())).unwrap_or(false));
+        let automatic = ((!self.paging && std::io::stdout().is_terminal())
+            || (self.paging || pager) && config.boolean("color.pager", true)?)
+            && env::var_os("TERM").is_some_and(|term| term != "dumb")
+            && env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+        let enabled = match config.raw(&key).or_else(|| config.raw("color.ui")) {
+            None => automatic,
+            Some(Some(v)) if v.eq_ignore_ascii_case(b"always") => true,
+            Some(Some(v)) if v.eq_ignore_ascii_case(b"never") => false,
+            Some(Some(v)) if v.eq_ignore_ascii_case(b"auto") => automatic,
+            Some(v) => fori_repo::config_boolean(v)? && automatic,
+        };
+        let mut slots = Vec::new();
+        for (_, name, value) in config.entries() {
+            let Some(slot) = name.strip_prefix(key.as_bytes()).and_then(|v| v.strip_prefix(b".")) else { continue };
+            slots.push((slot.to_vec(), parse(value.ok_or_else(invalid)?)?));
+        }
+        let slots = (!slots.is_empty()).then(|| Arc::from(slots));
+        Ok(Palette { enabled, automatic, slots })
+    }
+}
+
+impl Palette {
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+    pub(crate) fn force(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+    pub(crate) fn auto(mut self) -> Self {
+        self.enabled = self.automatic;
+        self
+    }
+    pub(crate) fn reset(&self) -> &'static [u8] {
+        if self.enabled { b"\x1b[m" } else { b"" }
+    }
+    pub(crate) fn slot<'a>(&'a self, name: &str, fallback: &'a [u8]) -> &'a [u8] {
+        if !self.enabled {
+            return b"";
+        }
+        self.slots
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name.as_bytes()))
+            .map_or(fallback, |(_, value)| value.as_slice())
+    }
+}
+
+fn invalid() -> Error {
+    Error::invalid("invalid color value")
+}
+
+// Attribute pairs from Git color.c:parse_attr. Git orders the SGR attributes
+// by their numeric codes, then emits foreground and background, in that order.
+fn attribute(word: &str) -> Option<u8> {
+    let negated = word.strip_prefix("no");
+    let name = negated.map_or(word, |s| s.strip_prefix('-').unwrap_or(s));
+    let (on, off) = match name {
+        "bold" => (1, 22),
+        "dim" => (2, 22),
+        "italic" => (3, 23),
+        "ul" => (4, 24),
+        "blink" => (5, 25),
+        "reverse" => (7, 27),
+        "strike" => (9, 29),
+        _ => return None,
+    };
+    Some(if negated.is_some() { off } else { on })
+}
+
+fn colour_code(word: &str, bg: bool) -> Result<Option<String>> {
+    let offset: u8 = if bg { 10 } else { 0 };
+    if matches!(word, "normal" | "-1") {
+        return Ok(None);
+    }
+    if word == "default" {
+        return Ok(Some((39 + offset).to_string()));
+    }
+    if let Some(hex) = word.strip_prefix('#') {
+        let width = match hex.len() {
+            3 => 1,
+            6 => 2,
+            _ => return Err(invalid()),
+        };
+        let mut code = format!("{};2", 38 + offset);
+        for chunk in hex.as_bytes().chunks_exact(width) {
+            let value =
+                u8::from_str_radix(std::str::from_utf8(chunk).map_err(|_| invalid())?, 16).map_err(|_| invalid())?;
+            let byte = if width == 1 { value.saturating_mul(17) } else { value };
+            code.push(';');
+            code.push_str(&byte.to_string());
+        }
+        return Ok(Some(code));
+    }
+    let number = if let Ok(n) = word.parse::<u8>() {
+        n
+    } else {
+        let name = word.strip_prefix("bright").unwrap_or(word);
+        let n = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+            .iter()
+            .position(|&s| s == name)
+            .ok_or_else(invalid)?;
+        u8::try_from(n).map_err(|_| invalid())? + if name == word { 0 } else { 8 }
+    };
+    Ok(Some(match number {
+        0..=7 => (30 + offset + number).to_string(),
+        8..=15 => (82 + offset + number).to_string(),
+        n => format!("{};5;{n}", 38 + offset),
+    }))
+}
+
+pub(crate) fn parse(value: &[u8]) -> Result<Vec<u8>> {
+    let mut reset = false;
+    let mut attrs = Vec::new();
+    let mut colours = Vec::new();
+    for word in std::str::from_utf8(value).map_err(|_| invalid())?.split_ascii_whitespace() {
+        if word.eq_ignore_ascii_case("reset") {
+            reset = true;
+        } else if let Some(n) = attribute(word) {
+            if !attrs.contains(&n) {
+                attrs.push(n);
+            }
+        } else if colours.len() < 2 {
+            colours.push(colour_code(&word.to_ascii_lowercase(), !colours.is_empty())?);
+        } else {
+            return Err(invalid());
+        }
+    }
+    attrs.sort_unstable();
+    let mut parts = Vec::new();
+    if reset {
+        parts.push(String::new());
+    }
+    parts.extend(attrs.into_iter().map(|a| a.to_string()));
+    parts.extend(colours.into_iter().flatten());
+    Ok(if parts.is_empty() { Vec::new() } else { format!("\x1b[{}m", parts.join(";")).into_bytes() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sgr_order_and_colours() -> Result<()> {
+        assert_eq!(parse(b"red brightblue ul bold")?, b"\x1b[1;4;31;104m");
+        assert_eq!(parse(b"reset #09f 200 no-bold")?, b"\x1b[;22;38;2;0;153;255;48;5;200m");
+        assert_eq!(parse(b"normal")?, b"");
+        assert!(parse(b"red blue green").is_err());
+        assert!(parse(b"256").is_err());
+        Ok(())
+    }
+}

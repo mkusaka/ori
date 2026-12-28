@@ -1,13 +1,86 @@
-use crate::{Context, ranges};
+use crate::{Context, ExitStatus, count_objects, ranges, revision, verify_pack};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_core::{FileMode, Format, Sha1, Sha256, TempFile};
 use fori_diff::TreeIter;
 use fori_history::{Commit, Tag};
 use fori_index::Image;
+use fori_odb::{Fsck, FsckScope, Inspection, ObjectStore, PackIndex};
 use fori_refs::{Files, RefName, RefStore, Reftable};
 use fori_repo::{Layout, RefStorage};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+
+#[derive(Default)]
+struct Options {
+    full: bool,
+    strict: bool,
+    connectivity: bool,
+    unreachable: bool,
+    dangling: bool,
+    lost_found: bool,
+    logs: bool,
+    cache: bool,
+    references: bool,
+    tags: bool,
+    root: bool,
+    verbose: bool,
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut opts = Options { full: true, logs: true, dangling: true, references: true, ..Options::default() };
+    let mut tips = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let raw = arg.as_bytes();
+        if raw == b"--" {
+            tips.extend(args.map(|arg| arg.as_bytes()));
+            break;
+        }
+        let Some(flag) = raw.strip_prefix(b"--") else {
+            if raw.starts_with(b"-") {
+                return Ok(ExitStatus::Usage);
+            }
+            tips.push(raw);
+            continue;
+        };
+        let (flag, on) = flag.strip_prefix(b"no-").map_or((flag, true), |f| (f, false));
+        match flag {
+            b"full" => opts.full = on,
+            b"strict" => opts.strict = on,
+            b"connectivity-only" => opts.connectivity = on,
+            b"unreachable" => opts.unreachable = on,
+            b"dangling" => opts.dangling = on,
+            b"lost-found" => opts.lost_found = on,
+            b"reflogs" => opts.logs = on,
+            b"cache" => opts.cache = on,
+            b"progress" => (),
+            b"references" => opts.references = on,
+            b"tags" => opts.tags = on,
+            b"root" => opts.root = on,
+            b"verbose" => opts.verbose = on,
+            b"name-objects" if on => return Err(Error::unsupported("fsck --name-objects")),
+            b"name-objects" => (),
+            _ => return Ok(ExitStatus::Usage),
+        }
+    }
+    if opts.lost_found {
+        opts.logs = false;
+        opts.full = true;
+    }
+    opts.cache |= tips.is_empty();
+    if ctx.repo.layout.partial_clone.is_some() {
+        return Err(Error::unsupported("fsck without a full local object database"));
+    }
+    match ctx.repo.layout.format {
+        Format::Sha1 => check::<Sha1>(ctx, opts, &tips),
+        Format::Sha256 => check::<Sha256>(ctx, opts, &tips),
+    }
+}
 
 fn stored_kind(mode: u32) -> Option<ObjectKind> {
     match mode & 0o170000 {
@@ -30,14 +103,18 @@ pub(super) fn links<H: HashKind>(
         ObjectKind::Tree => {
             for entry in TreeIter::<H>::new(bytes) {
                 let item = entry?.item;
-                if let Some(kind) = stored_kind(item.mode) { visit(item.id, kind); }
+                if let Some(kind) = stored_kind(item.mode) {
+                    visit(item.id, kind);
+                }
             }
         }
         ObjectKind::Commit => {
             let commit = Commit::<H>::parse(bytes)?;
             visit(commit.tree, ObjectKind::Tree);
             if !shallow {
-                for parent in commit.parents() { visit(parent, ObjectKind::Commit); }
+                for parent in commit.parents() {
+                    visit(parent, ObjectKind::Commit);
+                }
             }
         }
         ObjectKind::Tag => {
@@ -56,7 +133,18 @@ fn optional(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-pub(super) fn index_roots<H: HashKind>(dir: &Path, path: &Path, mut visit: impl FnMut(Id<H>, ObjectKind)) -> Result<()> {
+#[derive(Clone, Copy)]
+pub(super) enum IndexSource {
+    Entry,
+    Undo,
+    CacheTree,
+}
+
+pub(super) fn index_roots<H: HashKind>(
+    dir: &Path,
+    path: &Path,
+    mut visit: impl FnMut(Id<H>, ObjectKind, IndexSource),
+) -> Result<()> {
     let Some(bytes) = optional(path)? else { return Ok(()) };
     let image = Image::<H>::open_with(bytes, Default::default(), false, |id| {
         let base = dir.join(format!("sharedindex.{id}"));
@@ -65,17 +153,23 @@ pub(super) fn index_roots<H: HashKind>(dir: &Path, path: &Path, mut visit: impl 
     image.verify_checksum()?;
     for slot in image.slots() {
         let entry = image.entry(slot)?;
-        if let Some(kind) = stored_kind(entry.mode) { visit(entry.id, kind); }
+        if let Some(kind) = stored_kind(entry.mode) {
+            visit(entry.id, kind, IndexSource::Entry);
+        }
     }
     for row in image.resolve_undo() {
         for (mode, id) in row?.stages.into_iter().flatten() {
-            if let Some(kind) = stored_kind(mode) { visit(id, kind); }
+            if let Some(kind) = stored_kind(mode) {
+                visit(id, kind, IndexSource::Undo);
+            }
         }
     }
     let mut stack = Vec::new();
     stack.extend(image.cache_tree()?);
     while let Some(node) = stack.pop() {
-        if let Some((_, id)) = node.valid { visit(id, ObjectKind::Tree); }
+        if let Some((_, id)) = node.valid {
+            visit(id, ObjectKind::Tree, IndexSource::CacheTree);
+        }
         stack.extend(node.children);
     }
     Ok(())
@@ -93,12 +187,459 @@ pub(super) fn worktrees(layout: &Layout) -> Result<Vec<PathBuf>> {
         for entry in entries {
             let entry = entry.map_err(|e| Error::io("read directory", &worktrees, e))?;
             let kind = entry.file_type().map_err(|e| Error::io("stat", entry.path(), e))?;
-            if kind.is_symlink() { return Err(Error::unsupported("symlinked worktree registration")); }
-            if kind.is_dir() { dirs.push(entry.path()); }
+            if kind.is_symlink() {
+                return Err(Error::unsupported("symlinked worktree registration"));
+            }
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            }
         }
     }
-    if !dirs.contains(&layout.git_dir) { dirs.push(layout.git_dir.clone()); }
+    if !dirs.contains(&layout.git_dir) {
+        dirs.push(layout.git_dir.clone());
+    }
     Ok(dirs)
+}
+
+#[derive(Default)]
+struct Node {
+    kind: Option<ObjectKind>,
+    present: bool,
+    used: bool,
+    reachable: bool,
+}
+
+#[derive(Default)]
+struct Inventory<H: HashKind> {
+    nodes: HashMap<Id<H>, Node>,
+    inspect_order: Vec<Id<H>>,
+    errors: u8,
+}
+
+impl<H: HashKind> Inventory<H> {
+    fn corrupt(&mut self, err: Error) {
+        eprintln!("error: {err}");
+        self.errors |= 1;
+    }
+
+    fn found(&mut self, id: Id<H>, kind: Option<ObjectKind>) {
+        let node = self.nodes.entry(id).or_default();
+        if !node.present && kind != Some(ObjectKind::Blob) {
+            self.inspect_order.push(id);
+        }
+        node.present = true;
+        node.kind = kind.or(node.kind);
+    }
+
+    fn scan(&mut self, store: &ObjectStore<H>, opts: &Options) -> Result<()> {
+        let connectivity = opts.connectivity;
+        for dir in store.dirs().take(if opts.full || connectivity { usize::MAX } else { 1 }) {
+            count_objects::loose_files::<H>(dir, |path, id| {
+                let Some(id) = id else { return Ok(()) };
+                if connectivity {
+                    self.found(id, None);
+                } else {
+                    match Inspection::loose(path, &id, &mut std::io::sink()) {
+                        Ok(kind) => self.found(id, Some(kind)),
+                        Err(err) => self.corrupt(err),
+                    }
+                }
+                Ok(())
+            })?;
+            let packs = dir.join("pack");
+            let entries = match fs::read_dir(&packs) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(Error::io("read directory", packs, e)),
+            };
+            for entry in entries {
+                let path = entry.map_err(|e| Error::io("read directory", &packs, e))?.path();
+                if path.extension().is_none_or(|ext| ext != "idx") {
+                    continue;
+                }
+                let pack = path.with_extension("pack");
+                if !pack.try_exists().map_err(|e| Error::io("stat", &pack, e))? {
+                    continue;
+                }
+                if connectivity {
+                    let data = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
+                    let index = PackIndex::<H>::parse(pack, data)?;
+                    for row in 0..index.count() {
+                        self.found(index.id(row)?, None);
+                    }
+                } else {
+                    if let Err(err) = fori_odb::verify_bitmap_checksum::<H>(&pack.with_extension("bitmap")) {
+                        self.corrupt(err);
+                    }
+                    if !opts.full {
+                        if pack.with_extension("rev").try_exists().map_err(|e| Error::io("stat", &pack, e))? {
+                            let data = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
+                            if let Err(err) =
+                                PackIndex::<H>::parse(pack, data).and_then(|idx| idx.verify_reverse_index())
+                            {
+                                self.corrupt(err);
+                            }
+                        }
+                        continue;
+                    }
+                    match verify_pack::check(store, &pack, &mut None, false) {
+                        Ok(rows) => {
+                            for row in rows {
+                                self.found(row.id, Some(row.kind));
+                            }
+                        }
+                        Err(err) => self.corrupt(err),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn used(&mut self, child: Id<H>, expected: ObjectKind) {
+        let node = self.nodes.entry(child).or_default();
+        node.used = true;
+        if node.kind.is_some_and(|actual| actual != expected) {
+            self.errors |= 1;
+        }
+        node.kind.get_or_insert(expected);
+    }
+
+    fn inspect(
+        &mut self,
+        store: &ObjectStore<H>,
+        mut checker: Option<Inspection<H>>,
+        shallow: &HashSet<Id<H>>,
+        ctx: &mut Context<'_>,
+        opts: &Options,
+    ) -> Result<()> {
+        let mut reader = store.reader();
+        let mut bytes = Vec::new();
+        for id in std::mem::take(&mut self.inspect_order) {
+            if checker.is_none() {
+                if self.nodes.get(&id).is_some_and(|node| node.reachable) {
+                    continue;
+                }
+                match reader.header(&id) {
+                    Ok((ObjectKind::Blob, _)) => {
+                        self.found(id, Some(ObjectKind::Blob));
+                        continue;
+                    }
+                    Ok(_) => (),
+                    Err(err) => {
+                        self.corrupt(err);
+                        continue;
+                    }
+                }
+            }
+            let kind = match reader.read(&id, &mut bytes) {
+                Ok(kind) => kind,
+                Err(err) => {
+                    self.corrupt(err);
+                    continue;
+                }
+            };
+            self.found(id, Some(kind));
+            let boundary = shallow.contains(&id);
+            if let Some(policy) = checker.as_mut() {
+                if opts.verbose {
+                    eprintln!("Checking {} {id}", kind.name());
+                }
+                match policy.check(&id, kind, &bytes, |child, expected| {
+                    if !boundary || expected != ObjectKind::Commit {
+                        self.used(child, expected);
+                    }
+                    Ok(())
+                }) {
+                    Ok(()) => {
+                        if opts.root
+                            && kind == ObjectKind::Commit
+                            && (boundary || Commit::<H>::parse(&bytes)?.parents().next().is_none())
+                        {
+                            ctx.line(format!("root {id}").as_bytes())?;
+                        }
+                        if opts.tags && kind == ObjectKind::Tag {
+                            let tag = Tag::<H>::parse(&bytes)?;
+                            write!(ctx.out, "tagged {} {} (", tag.kind.name(), tag.target)
+                                .map_err(crate::output_error)?;
+                            ctx.out.write_all(tag.name).map_err(crate::output_error)?;
+                            writeln!(ctx.out, ") in {id}").map_err(crate::output_error)?;
+                        }
+                        continue;
+                    }
+                    Err(err) => self.corrupt(err),
+                }
+            }
+            // An invalid object can still name other objects. Do not report
+            // those as dangling merely because validation stopped early.
+            if let Err(err) = links(kind, &bytes, boundary, |child, expected| self.used(child, expected)) {
+                self.corrupt(err);
+            }
+        }
+        if let Some(policy) = checker
+            && let Err(err) = policy.finish(store)
+        {
+            self.corrupt(err);
+        }
+        Ok(())
+    }
+
+    fn walk(
+        &mut self,
+        ctx: &mut Context<'_>,
+        store: &ObjectStore<H>,
+        mut pending: Vec<Id<H>>,
+        shallow: &HashSet<Id<H>>,
+        lazy: bool,
+    ) -> Result<()> {
+        let mut reader = store.reader();
+        let mut data = Vec::new();
+        let mut children = Vec::new();
+        while let Some(id) = pending.pop() {
+            let node = self.nodes.entry(id).or_default();
+            if node.reachable {
+                continue;
+            }
+            node.reachable = true;
+            if !node.present {
+                self.errors |= 2;
+                continue;
+            }
+            if node.kind == Some(ObjectKind::Blob) {
+                continue;
+            }
+            let kind = match reader.read(&id, &mut data) {
+                Ok(kind) => kind,
+                Err(err) => {
+                    self.corrupt(err);
+                    continue;
+                }
+            };
+            if node.kind.is_some_and(|expected| expected != kind) {
+                self.errors |= 1;
+            }
+            node.kind = Some(kind);
+            children.clear();
+            if let Err(err) =
+                links(kind, &data, shallow.contains(&id), |child, expected| children.push((child, expected)))
+            {
+                self.corrupt(err);
+            }
+            for &(child, expected) in &children {
+                let node = self.nodes.entry(child).or_default();
+                if lazy && !node.present && !node.reachable {
+                    node.present = store.contains(&child)?;
+                }
+                if !node.present && !node.reachable {
+                    ctx.line(
+                        format!(
+                            "broken link from {:>7} {id}\n              to {:>7} {child}",
+                            kind.name(),
+                            expected.name()
+                        )
+                        .as_bytes(),
+                    )?;
+                    node.kind = Some(expected);
+                    node.reachable = true;
+                    self.errors |= 2;
+                } else if !node.reachable {
+                    node.kind.get_or_insert(expected);
+                    pending.push(child);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> Result<ExitStatus> {
+    let store = ctx.objects::<H>()?;
+    let mut policy = Fsck::default();
+    policy.modules = Some(crate::index_pack::modules);
+    policy.configure::<H>(FsckScope::Local, &ctx.cwd, ctx.repo.config.entries().map(|(_, key, value)| (key, value)))?;
+    let mut shallow = HashSet::new();
+    if let Some(data) = optional(&ctx.repo.layout.common_dir.join("shallow"))? {
+        for line in data.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
+            shallow.insert(Id::<H>::parse(line)?);
+        }
+    }
+    let dirs = worktrees(&ctx.repo.layout)?;
+    let mut snapshot = Vec::new();
+    let mut inventory = Inventory::default();
+    if opts.references
+        && let Err(err) = crate::refs::verify_stores::<H>(ctx, false)
+    {
+        eprintln!("error: {err}");
+        inventory.errors |= 8;
+    }
+    if tips.is_empty() {
+        reference_roots(ctx, &dirs, opts.logs, |id, source| snapshot.push((id, source)))?;
+    } else {
+        for arg in tips {
+            match revision::resolve::<H>(ctx, arg) {
+                Ok(tip) => snapshot.push((tip.id, Root::Reference)),
+                Err(err) => inventory.corrupt(err),
+            }
+        }
+    }
+    // --no-full still walks links into packs and alternates, but does not
+    // enumerate their objects for dangling/unreachable reports.
+    let lazy = !opts.full && !opts.connectivity;
+    inventory.scan(&store, &opts)?;
+    if !opts.connectivity {
+        let check_graph = ctx.repo.config.boolean("core.commitgraph", true)?;
+        let check_midx = ctx.repo.config.boolean("core.multipackindex", true)?;
+        for dir in store.dirs().take(if opts.full { usize::MAX } else { 1 }) {
+            if check_midx && let Err(err) = store.verify_multi_pack_index(dir) {
+                if matches!(err.reason(), fori_core::Reason::Unsupported(_)) {
+                    return Err(err);
+                }
+                inventory.corrupt(err);
+            }
+            if check_graph && crate::commit_graph::verify(&store, dir, false)? != ExitStatus::Success {
+                inventory.errors |= 1;
+            }
+        }
+    }
+    if !opts.connectivity {
+        inventory.inspect(&store, Some(policy.inspection(opts.strict)), &shallow, ctx, &opts)?;
+    }
+    if lazy {
+        // Reflogs require HAS_OBJ from the physical scan. Unlike ordinary
+        // refs they cannot be satisfied by a later lookup in an unscanned pack.
+        snapshot.retain(|(id, source)| {
+            if matches!(source, Root::Log) && !inventory.nodes.get(id).is_some_and(|node| node.present) {
+                eprintln!("error: invalid reflog entry {id}");
+                inventory.errors |= 2;
+                return false;
+            }
+            true
+        });
+    }
+    let mut have_refs = false;
+    let mut roots = Vec::with_capacity(snapshot.len());
+    let mut reader = store.reader();
+    for (id, source) in snapshot {
+        let node = inventory.nodes.entry(id).or_default();
+        if lazy && !node.present {
+            node.present = store.contains(&id)?;
+        }
+        if !node.present {
+            eprintln!("error: invalid reference to {id}");
+            inventory.errors |= 2;
+            continue;
+        };
+        if node.kind.is_none() {
+            match reader.header(&id) {
+                Ok((kind, _)) => node.kind = Some(kind),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    inventory.errors |= 2;
+                    continue;
+                }
+            }
+        }
+        if matches!(source, Root::Branch) && node.kind != Some(ObjectKind::Commit) {
+            eprintln!("error: branch points to non-commit {id}");
+            inventory.errors |= 8;
+        }
+        have_refs |= !matches!(source, Root::Log);
+        roots.push(id);
+    }
+    if opts.cache {
+        let layout = &ctx.repo.layout;
+        for dir in &dirs {
+            let index = if dir == &layout.git_dir { layout.index_file.clone() } else { dir.join("index") };
+            index_roots::<H>(dir, &index, |id, expected, source| {
+                let node = inventory.nodes.entry(id).or_default();
+                if lazy
+                    && !node.present
+                    && let Ok((kind, _)) = reader.header(&id)
+                {
+                    node.kind = Some(kind);
+                    node.present = true;
+                }
+                if !node.present && matches!(source, IndexSource::Entry) {
+                    // The index marks the blob reachable before any tree walks.
+                    node.reachable = true;
+                    node.kind = Some(expected);
+                    inventory.errors |= 2;
+                } else if !node.present || node.kind.is_some_and(|kind| kind != expected) {
+                    eprintln!("error: invalid {} {id} in index", expected.name());
+                    inventory.errors |= 8;
+                } else {
+                    node.kind = Some(expected);
+                    roots.push(id);
+                }
+            })?;
+        }
+    }
+    drop(reader);
+    inventory.walk(ctx, &store, roots, &shallow, lazy)?;
+    // Connectivity checks need only the links. A reachable blob is known
+    // by its incoming edge; never inflate it just to see that it exists.
+    if opts.connectivity && (opts.unreachable || opts.dangling || opts.lost_found) {
+        inventory.inspect(&store, None, &shallow, ctx, &opts)?;
+    }
+    let mut reports = Vec::new();
+    #[allow(clippy::iter_over_hash_type)] // Sorted below, before any output or recovery.
+    for (&id, node) in &inventory.nodes {
+        let Some(kind) = node.kind else { continue };
+        let label = if node.reachable && !node.present {
+            "missing"
+        } else if node.reachable || !node.present {
+            continue;
+        } else if opts.unreachable && have_refs {
+            "unreachable"
+        } else if !node.used && (opts.dangling || opts.lost_found) {
+            "dangling"
+        } else {
+            continue;
+        };
+        reports.push((id, kind, label));
+    }
+    // Git object.c:hash_obj scans buckets in native word order.
+    let buckets = inventory
+        .nodes
+        .len()
+        .saturating_mul(2)
+        .max(32)
+        .checked_next_power_of_two()
+        .ok_or_else(|| Error::invalid("too many objects"))?;
+    reports.sort_unstable_by_key(|(id, _, _)| {
+        let hash = id.as_bytes().first_chunk().map_or(0, |word| u32::from_ne_bytes(*word));
+        (hash as usize % buckets, *id)
+    });
+    for (id, kind, label) in reports {
+        if label != "dangling" || opts.dangling {
+            ctx.line(format!("{label} {} {id}", kind.name()).as_bytes())?;
+        }
+        if label == "dangling" && opts.lost_found {
+            recover(&ctx.repo.layout.git_dir, &store, id, kind)?;
+        }
+    }
+    Ok(if inventory.errors == 0 { ExitStatus::Success } else { ExitStatus::Code(inventory.errors) })
+}
+
+fn recover<H: HashKind>(dir: &Path, store: &ObjectStore<H>, id: Id<H>, kind: ObjectKind) -> Result<()> {
+    let mut dir = dir.to_owned();
+    for name in ["lost-found", if kind == ObjectKind::Commit { "commit" } else { "other" }] {
+        dir.push(name);
+        match fs::create_dir(&dir) {
+            Ok(()) => (),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.symlink_metadata().is_ok_and(|m| m.is_dir()) => (),
+            Err(e) => return Err(Error::io("create directory", &dir, e)),
+        }
+    }
+    let mut file = TempFile::new(&dir, FileMode::Normal)?;
+    if kind == ObjectKind::Blob {
+        if store.stream(&id, &mut file)? != ObjectKind::Blob {
+            return Err(Error::corrupt("wrong lost object type"));
+        }
+    } else {
+        writeln!(file, "{id}").map_err(|e| Error::io("write recovered object", file.path(), e))?;
+    }
+    file.persist(&dir.join(id.hex().as_str()))
 }
 
 fn worktree_refs<H: HashKind>(layout: &Layout, dir: &Path) -> Box<dyn RefStore<H>> {
@@ -108,14 +649,44 @@ fn worktree_refs<H: HashKind>(layout: &Layout, dir: &Path) -> Box<dyn RefStore<H
     }
 }
 
-fn reference_roots<H: HashKind>(ctx: &Context<'_>, dirs: &[PathBuf], mut visit: impl FnMut(Id<H>)) -> Result<()> {
+#[derive(Clone, Copy)]
+pub(super) enum Root {
+    Branch,
+    Reference,
+    Log,
+}
+
+pub(super) fn reference_roots<H: HashKind>(
+    ctx: &Context<'_>,
+    dirs: &[PathBuf],
+    logs: bool,
+    mut visit: impl FnMut(Id<H>, Root),
+) -> Result<()> {
     for (i, dir) in dirs.iter().enumerate() {
         let refs = worktree_refs::<H>(&ctx.repo.layout, dir);
-        if let Some(id) = refs.resolve(RefName::new(b"HEAD")?)?.id { visit(id); }
-        let prefixes: &[&[u8]] = if i == 0 { &[b"refs/"] } else { &[b"refs/bisect/", b"refs/worktree/", b"refs/rewritten/"] };
+        if let Some(id) = refs.resolve(RefName::new(b"HEAD")?)?.id {
+            visit(id, Root::Reference);
+        }
+        if logs {
+            for name in refs.reflog_names()? {
+                let log = refs.reflog(RefName::new(&name)?)?;
+                for row in log.checked_entries() {
+                    let row = row?;
+                    for id in [row.old, row.new] {
+                        if !id.is_null() {
+                            visit(id, Root::Log);
+                        }
+                    }
+                }
+            }
+        }
+        let prefixes: &[&[u8]] =
+            if i == 0 { &[b"refs/"] } else { &[b"refs/bisect/", b"refs/worktree/", b"refs/rewritten/"] };
         for prefix in prefixes {
             ranges::ref_pages(refs.as_ref(), prefix, |page| {
-                for row in page.rows() { visit(row.id); }
+                for row in page.rows() {
+                    visit(row.id, if row.name.starts_with(b"refs/heads/") { Root::Branch } else { Root::Reference });
+                }
                 Ok(())
             })?;
         }

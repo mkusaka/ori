@@ -1,0 +1,154 @@
+#![forbid(unsafe_code)]
+
+use fori_core::{HashKind, Id, Sha1, Sha256};
+use fori_history::{Graph, History, Options, Overrides};
+use fori_odb::ObjectStore;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+struct Fixture(PathBuf);
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+impl Fixture {
+    fn git(&self, args: &[&str], date: &str) -> Test<String> {
+        let git = std::env::var_os("FORI_GIT").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git")
+        });
+        let output = Command::new(git.canonicalize().map_err(|_| "set FORI_GIT to upstream Git")?)
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=f@example.com",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
+            ])
+            .args(args)
+            .current_dir(&self.0)
+            .env("HOME", &self.0)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .output()?;
+        if !output.status.success() {
+            return Err(format!("git {args:?}: {}", String::from_utf8_lossy(&output.stderr)).into());
+        }
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+}
+
+fn compare<H: HashKind>(backend: &str) -> Test {
+    let name = H::FORMAT.name();
+    let dir = std::env::temp_dir().join(format!("fori-graph-{name}-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let repo = Fixture(dir);
+    let early = "@1000000000 +0000";
+    let late = "@4000000000 +0000";
+    repo.git(
+        &["init", "-q", "-b", "main", &format!("--object-format={name}"), &format!("--ref-format={backend}")],
+        early,
+    )?;
+    let tree = repo.git(&["write-tree"], early)?;
+    let root = repo.git(&["commit-tree", &tree, "-m", "root"], late)?;
+    let left = repo.git(&["commit-tree", &tree, "-m", "left", "-p", &root], early)?;
+    let right = repo.git(&["commit-tree", &tree, "-m", "right", "-p", &root], late)?;
+    let third = repo.git(&["commit-tree", &tree, "-m", "third", "-p", &root], early)?;
+    let tip = repo.git(&["commit-tree", &tree, "-m", "octopus", "-p", &left, "-p", &right, "-p", &third], early)?;
+    repo.git(&["update-ref", "HEAD", &tip], early)?;
+    let objects = repo.0.join(".git/objects");
+    let store = ObjectStore::<H>::open(&objects, &Default::default())?;
+    let single = objects.join("info/commit-graph");
+    for (version, corrected) in [("commitGraph.generationVersion=1", false), ("commitGraph.generationVersion=2", true)]
+    {
+        repo.git(&["-c", version, "commit-graph", "write", "--reachable"], early)?;
+        let bytes = Graph::encode_layer(&store, &[Id::parse(tip.as_bytes())?], None, corrected, None)?
+            .ok_or("empty layer")?
+            .bytes;
+        assert_eq!(fs::read(&single)?, bytes);
+        fs::remove_file(&single)?;
+        fs::write(&single, bytes)?;
+        repo.git(&["commit-graph", "verify"], early)?;
+        let graph = Graph::<H>::open(&objects).ok_or("cannot open graph")?;
+        graph.verify_commits(&store, false)?;
+        fs::remove_file(&single)?;
+    }
+    fs::create_dir(repo.0.join("nested"))?;
+    fs::write(repo.0.join("nested/é-two"), b"two")?;
+    fs::write(repo.0.join("nested/one"), b"one")?;
+    fs::write(repo.0.join("nested/x中"), b"tail")?;
+    repo.git(&["add", "nested"], early)?;
+    repo.git(&["commit", "-qm", "paths"], early)?;
+    let paths = repo.git(&["rev-parse", "HEAD"], early)?;
+    for version in [1, 2] {
+        repo.git(
+            &[
+                "-c",
+                &format!("commitGraph.changedPathsVersion={version}"),
+                "commit-graph",
+                "write",
+                "--reachable",
+                "--changed-paths",
+            ],
+            early,
+        )?;
+        let image = Graph::encode_layer(&store, &[Id::parse(paths.as_bytes())?], None, true, Some(version))?
+            .ok_or("no filters")?;
+        let expected = fs::read(&single)?;
+        assert_eq!(expected.iter().zip(&image.bytes).position(|(a, b)| a != b), None, "Bloom version {version}");
+        assert_eq!(expected.len(), image.bytes.len());
+        fs::remove_file(&single)?;
+        fs::write(&single, image.bytes)?;
+        repo.git(&["commit-graph", "verify"], early)?;
+        let graph = Graph::<H>::open(&objects).ok_or("cannot open Bloom graph")?;
+        let mut history = History::with_graph(&store, Overrides::default(), Some(graph));
+        for name in ["nested", "nested/one", "nested/x中", "not-present"] {
+            let expected = repo.git(&["rev-list", "HEAD", "--", name], early)?;
+            let options = Options { paths: vec![name.as_bytes().to_vec()], ..Default::default() };
+            let actual =
+                history.walk(&[Id::parse(paths.as_bytes())?], options)?.collect::<fori_core::Result<Vec<_>>>()?;
+            assert_eq!(actual.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"), expected);
+        }
+        fs::remove_file(&single)?;
+    }
+    repo.git(&["update-ref", "HEAD", &root], early)?;
+    repo.git(&["commit-graph", "write", "--reachable", "--split=no-merge"], early)?;
+    let base = Graph::open(&objects).ok_or("missing base")?;
+    repo.git(&["update-ref", "HEAD", &tip], early)?;
+    repo.git(&["commit-graph", "write", "--reachable", "--split=no-merge"], early)?;
+    let bytes =
+        Graph::encode_layer(&store, &[Id::parse(tip.as_bytes())?], Some(&base), true, None)?.ok_or("empty tip")?.bytes;
+    let chain = Graph::<H>::open(&objects).ok_or("missing chain")?;
+    let id = chain.layer_ids().last().ok_or("no tip")?;
+    let path = objects.join(format!("info/commit-graphs/graph-{id}.graph"));
+    assert_eq!(fs::read(&path)?, bytes);
+    fs::remove_file(&path)?;
+    fs::write(path, bytes)?;
+    repo.git(&["commit-graph", "verify"], early)?;
+    let graph = Graph::<H>::open(&objects).ok_or("cannot reopen chain")?;
+    let mut history = History::with_graph(&store, Overrides::default(), Some(graph));
+    let actual =
+        history.walk(&[Id::parse(tip.as_bytes())?], Options::default())?.collect::<fori_core::Result<Vec<_>>>()?;
+    assert_eq!(
+        actual.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"),
+        repo.git(&["rev-list", "HEAD"], early)?
+    );
+    Ok(())
+}
+
+#[test]
+fn sha1() -> Test {
+    compare::<Sha1>("files")
+}
+#[test]
+fn sha256() -> Test {
+    compare::<Sha256>("reftable")
+}

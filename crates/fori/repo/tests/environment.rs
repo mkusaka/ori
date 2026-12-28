@@ -24,7 +24,17 @@ fn layouts() {
             .unwrap();
         assert_eq!(result.status.success(), expected != "error", "{}", String::from_utf8_lossy(&result.stderr));
         assert_eq!(repo.is_ok(), result.status.success(), "{repo:?}");
+        if let Err(err) = &repo
+            && let Ok(message) = env::var("FORI_GITFILE_ERROR")
+        {
+            assert!(err.to_string().contains(&message), "{err}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains(&message));
+        }
         let Ok(repo) = repo else { return };
+        if expected == "dot" {
+            assert!(repo.dot_git_here());
+            assert_eq!(Command::new(&git).args(["rev-parse", "--git-dir"]).output().unwrap().stdout, b".git\n");
+        }
         let l = repo.layout;
         let mut lines = result.stdout.split(|c| *c == b'\n');
         for actual in [
@@ -95,6 +105,28 @@ fn layouts() {
             expected,
         )
     };
+    std::os::unix::fs::symlink("../.git", root.join("normal/a/.git")).unwrap();
+    check("normal/a", &[], "dot");
+    let marker = root.join("normal/a/.git");
+    fs::remove_file(&marker).unwrap();
+    assert!(Command::new("mkfifo").arg(&marker).status().unwrap().success());
+    check("normal/a", &[("FORI_GITFILE_ERROR", "not a regular file")], "error");
+    fs::rename(&marker, root.join("normal/a/fifo")).unwrap();
+    std::os::unix::fs::symlink("fifo", &marker).unwrap();
+    check("normal/a", &[("FORI_GITFILE_ERROR", "not a regular file")], "error");
+    fs::remove_file(&marker).unwrap();
+    fs::write(&marker, b"garbage\n").unwrap();
+    check("normal/a", &[("FORI_GITFILE_ERROR", "invalid gitfile format")], "error");
+    for target in ["b", "missing"] {
+        fs::write(&marker, format!("gitdir: {target}\n")).unwrap();
+        check("normal/a", &[("FORI_GITFILE_ERROR", "gitfile does not point to a valid repository")], "error");
+    }
+    fs::remove_file(&marker).unwrap();
+    check("normal/a", &[("GIT_DIR", "../.git"), ("GIT_WORK_TREE", "absent")], "ok");
+    check("normal/a", &[("GIT_DIR", "../.git"), ("GIT_WORK_TREE", "absent/sub")], "error");
+    fs::write(root.join(".gitconfig"), b"[malformed").unwrap();
+    check("normal", &[("GIT_CONFIG_GLOBAL", ""), ("GIT_CONFIG_SYSTEM", ""), ("GIT_CONFIG_NOSYSTEM", "0")], "ok");
+    fs::remove_file(root.join(".gitconfig")).unwrap();
     check("normal/a/b", &[("GIT_INDEX_FILE", "other-index")], "ok");
     check("normal/a/b", &[("GIT_DIR", "../../.git"), ("GIT_WORK_TREE", "../..")], "ok");
     check("normal", &[("GIT_DIR", ".git"), ("GIT_IMPLICIT_WORK_TREE", "0")], "ok");
@@ -119,6 +151,17 @@ fn layouts() {
     run(&["-C", "normal", "config", "core.worktree", "../../separate"]);
     check("normal", &[], "ok");
     for (version, extension, expected) in [
+        (0, "noop", "ok"),
+        (1, "noop-v1", "ok"),
+        (1, "worktreeConfig=true", "ok"),
+        (1, "partialClone=origin", "ok"),
+        (1, "partialClone", "error"),
+        (1, "preciousObjects=true", "ok"),
+        (1, "preciousObjects=wrong", "error"),
+        (1, "objectFormat=sha256", "ok"),
+        (1, "objectFormat=other", "error"),
+        (1, "refStorage=files", "ok"),
+        (1, "refStorage=unknown", "error"),
         (0, "objectStorage=files", "error"),
         (1, "objectStorage=files", "ok"),
         (1, "objectStorage=unknown", "error"),

@@ -62,7 +62,7 @@ impl<H: HashKind> Listing<H> {
         for spec in specs {
             let Some(dst) = spec.destination else { continue };
             if !spec.source.starts_with(b"refs/")
-                || ![b"refs/remotes/".as_slice(), b"refs/tags/"].iter().any(|p| dst.starts_with(p))
+                || ![b"refs/remotes/".as_slice(), b"refs/tags/", b"refs/prefetch/"].iter().any(|p| dst.starts_with(p))
             {
                 return Err(Error::unsupported("prune outside tracking and tag namespaces"));
             }
@@ -91,6 +91,10 @@ impl<H: HashKind> Listing<H> {
             Ok(())
         })?;
         Ok(stale)
+    }
+
+    pub(crate) fn advertised(&self) -> impl Iterator<Item = (&[u8], Id<H>)> {
+        self.tips().map(|tip| (tip.name, tip.id))
     }
 
     fn tips(&self) -> impl Iterator<Item = Tip<&[u8], H>> {
@@ -138,10 +142,12 @@ fn excluded(specs: &[Spec<'_>], name: &[u8]) -> bool {
     specs.iter().any(|s| s.mode == Mode::Exclude && s.matches(name))
 }
 
-fn shorthand(name: &[u8], src: &[u8]) -> bool {
-    [b"refs/".as_slice(), b"refs/heads/", b"refs/tags/", b"refs/remotes/"]
+// Git refs.c: ref_rev_parse_rules. Advertisement order is not precedence.
+fn precedence(name: &[u8], src: &[u8]) -> Option<usize> {
+    [b"".as_slice(), b"refs/", b"refs/tags/", b"refs/heads/", b"refs/remotes/"]
         .iter()
-        .any(|p| name.strip_prefix(*p) == Some(src))
+        .position(|p| name.strip_prefix(*p) == Some(src))
+        .or_else(|| (name.strip_prefix(b"refs/remotes/")?.strip_suffix(b"/HEAD")? == src).then_some(5))
 }
 
 impl<'a, H: HashKind> Plan<'a, H> {
@@ -178,11 +184,37 @@ impl<'a, H: HashKind> Plan<'a, H> {
         Ok(())
     }
 
+    /// Recheck after installation: a tag may point at any newly reachable
+    /// object (including an interior tree or blob), not just a wanted commit.
+    pub(crate) fn backfill(
+        &self,
+        list: &'a Listing<H>,
+        specs: &[Spec<'_>],
+        store: &fori_odb::ObjectStore<H>,
+    ) -> Result<Self> {
+        let mut more = Self::default();
+        let tag = Spec::fetch(b"refs/tags/*:refs/tags/*")?;
+        let selected: HashSet<_> = self.rows.iter().filter_map(|r| r.destination(&self.destinations)).collect();
+        let candidates: Vec<_> = list
+            .tips()
+            .filter(|t| tag.matches(t.name) && !selected.contains(t.name) && !excluded(specs, t.name))
+            .collect();
+        let targets: Vec<_> = candidates.iter().map(|t| t.peeled.unwrap_or(t.id)).collect();
+        let mut present = Vec::new();
+        store.probe(&targets, &mut present)?;
+        for (tip, found) in candidates.into_iter().zip(present) {
+            if found {
+                more.add(tag, tip.name, tip.id, Entry::AutoTag)?;
+            }
+        }
+        Ok(more)
+    }
+
     pub(crate) fn select(
         list: &'a Listing<H>,
         remote: &Remote<'_>,
-        explicit: &[Spec<'_>],
-        configured: &[Spec<'_>],
+        explicit: &[Spec<'a>],
+        configured: &[Spec<'a>],
         tags: Tags,
     ) -> Result<Self> {
         let mut plan = Self::default();
@@ -198,12 +230,31 @@ impl<'a, H: HashKind> Plan<'a, H> {
             if spec.mode == Mode::Exclude {
                 continue;
             }
-            let mut found = false;
+            if let Some(id) = Id::<H>::from_hex(spec.source) {
+                if !excluded(specs, spec.source) {
+                    plan.add(
+                        spec,
+                        spec.source,
+                        id,
+                        if !explicit.is_empty() || i == 0 { Entry::Merge } else { Entry::Other },
+                    )?;
+                }
+                continue;
+            }
+            let selected = if spec.wildcard() {
+                None
+            } else {
+                let (_, name) = list
+                    .tips()
+                    .filter_map(|tip| Some((precedence(tip.name, spec.source)?, tip.name)))
+                    .min_by_key(|&(rank, _)| rank)
+                    .ok_or_else(|| Error::invalid("couldn't find remote ref"))?;
+                Some(name)
+            };
             for tip in list.tips() {
-                if !spec.matches(tip.name) && (spec.wildcard() || !shorthand(tip.name, spec.source)) {
+                if !selected.map_or_else(|| spec.matches(tip.name), |name| name == tip.name) {
                     continue;
                 }
-                found = true;
                 let merge = !explicit.is_empty()
                     || remote.merge.contains(&tip.name)
                     || (i == 0 && !spec.wildcard() && remote.merge.is_empty());
@@ -213,9 +264,6 @@ impl<'a, H: HashKind> Plan<'a, H> {
                 if !spec.wildcard() {
                     break;
                 }
-            }
-            if !found && !spec.wildcard() {
-                return Err(Error::invalid("couldn't find remote ref"));
             }
         }
         if explicit.is_empty() {

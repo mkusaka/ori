@@ -1,10 +1,15 @@
+mod migrate;
+mod verify;
 use crate::{Context, ExitStatus, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_refs::RefName;
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+pub(crate) use verify::verify as verify_stores;
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     match args.split_first() {
+        Some((cmd, tail)) if cmd == "verify" => verify::run(ctx, tail),
+        Some((cmd, tail)) if cmd == "migrate" => migrate::run(ctx, tail),
         Some((cmd, tail)) if cmd == "list" => crate::for_each_ref::run(ctx, tail),
         Some((cmd, tail)) if cmd == "optimize" => pack(ctx, tail),
         Some(_) => Err(Error::unsupported("refs subcommand")),
@@ -46,11 +51,18 @@ pub(crate) fn pack(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatu
             }
         }
     }
-    match ctx.repo.layout.format {
-        Format::Sha1 => options.apply::<Sha1>(ctx)?,
-        Format::Sha256 => options.apply::<Sha256>(ctx)?,
+    let result = match ctx.repo.layout.format {
+        Format::Sha1 => options.apply::<Sha1>(ctx),
+        Format::Sha256 => options.apply::<Sha256>(ctx),
+    };
+    match result {
+        Err(e) if matches!(e.reason(),fori_core::Reason::Invalid(s) if s == "entry too large") => {
+            eprintln!("error: unable to compact stack: entry too large");
+            Ok(ExitStatus::Negative)
+        }
+        Err(e) => Err(e),
+        Ok(()) => Ok(ExitStatus::Success),
     }
-    Ok(ExitStatus::Success)
 }
 
 impl Pack {
@@ -80,18 +92,7 @@ impl Pack {
     }
 }
 
-pub(crate) fn var(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let [key] = args else { return Ok(ExitStatus::Usage) };
-    let ident = match key.as_bytes() {
-        b"GIT_AUTHOR_IDENT" => ctx.repo.config.author()?,
-        b"GIT_COMMITTER_IDENT" => ctx.repo.config.committer()?,
-        _ => return Err(Error::unsupported("var name")),
-    };
-    ctx.line(&ident)?;
-    Ok(ExitStatus::Success)
-}
-
-fn previous<H: HashKind>(ctx: &Context<'_>, count: usize) -> Result<Option<Vec<u8>>> {
+pub(crate) fn previous<H: HashKind>(ctx: &Context<'_>, count: usize) -> Result<Option<Vec<u8>>> {
     let refs = revision::refs::<H>(&ctx.repo.layout)?;
     let log = refs.reflog(RefName::new(b"HEAD")?)?;
     let mut moves = log.entries().rev().filter_map(|entry| {
@@ -113,7 +114,10 @@ pub(crate) fn branch_name(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
     } else {
         None
     };
-    let name = expanded.as_deref().unwrap_or(input);
+    validate_branch(input, expanded.as_deref().unwrap_or(input))
+}
+
+fn validate_branch(input: &[u8], name: &[u8]) -> Result<Vec<u8>> {
     let full = [b"refs/heads/".as_slice(), name].concat();
     if input.starts_with(b"-") || name == b"HEAD" || RefName::new(&full).is_err() {
         return Err(Error::invalid(format!("'{}' is not a valid branch name", String::from_utf8_lossy(input))));
@@ -129,6 +133,21 @@ pub(crate) fn check(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStat
         ctx.line(full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("invalid branch"))?)?;
         return Ok(ExitStatus::Success);
     }
+    check_format(ctx.out, args)
+}
+
+pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let [flag, value] = args
+        && flag == "--branch"
+    {
+        validate_branch(value.as_bytes(), value.as_bytes())?;
+        ctx.out.write_all(value.as_bytes()).and_then(|()| ctx.out.write_all(b"\n")).map_err(crate::output_error)?;
+        return Ok(ExitStatus::Success);
+    }
+    check_format(ctx.out, args)
+}
+
+fn check_format(out: &mut dyn std::io::Write, args: &[OsString]) -> Result<ExitStatus> {
     let Some((value, options)) = args.split_last() else { return Ok(ExitStatus::Usage) };
     if value.as_bytes().starts_with(b"-") {
         return Ok(ExitStatus::Usage);
@@ -163,7 +182,7 @@ pub(crate) fn check(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStat
         return Ok(ExitStatus::Failure);
     }
     if normalize {
-        ctx.line(name)?;
+        out.write_all(name).and_then(|()| out.write_all(b"\n")).map_err(crate::output_error)?;
     }
     Ok(ExitStatus::Success)
 }

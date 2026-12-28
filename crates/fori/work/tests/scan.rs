@@ -93,8 +93,25 @@ fn porcelain() {
     fs::write("dummy/file", []).unwrap();
     run(&["init", "-q", "nested"]);
     fs::write("nested/child", []).unwrap();
-    let repo = Repository::discover(Path::new("."), &[]).unwrap();
     let index = Index::<Sha1>::parse(fs::read(".git/index").unwrap()).unwrap();
+    let folder = "か\u{3099}";
+    fs::create_dir(folder).unwrap();
+    for name in ["ハ\u{309a}", "ﾊﾟ", "\u{fa19}", "e\u{301}"] {
+        fs::write(format!("{folder}/{name}"), []).unwrap();
+    }
+    for setting in ["false", "true"] {
+        run(&["config", "core.precomposeUnicode", setting]);
+        let cwd = Repository::discover(Path::new(folder), &[]).unwrap();
+        let expected = run(&["-C", folder, "rev-parse", "--show-prefix"]);
+        assert_eq!(cwd.layout.prefix, expected.strip_suffix(b"\n").unwrap());
+        let scan = scan(&cwd, &index, Untracked::All).unwrap();
+        let porcelain = run(&["status", "--porcelain=v2", "-z", "-uall"]);
+        assert_eq!(
+            scan.untracked.iter().collect::<Vec<_>>(),
+            porcelain.split(|b| *b == 0).filter_map(|p| p.strip_prefix(b"? ")).collect::<Vec<_>>()
+        );
+    }
+    let repo = Repository::discover(Path::new("."), &[]).unwrap();
     let mut seed = 9382u32;
     for i in 0..75 {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -117,6 +134,23 @@ fn porcelain() {
     assert!(!fori_work::ignored_directory(&repo, b"dummy/file").unwrap());
     assert!(!fori_work::ignored_directory(&repo, b"moved/sub").unwrap());
     random_ignores(&repo, &index, run, seed);
+    // The same repository first appeared as an untracked directory. Once
+    // represented by a gitlink its untracked child belongs to the submodule.
+    run(&[
+        "-C",
+        "nested",
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "child",
+    ]);
+    let commit = run(&["-C", "nested", "rev-parse", "HEAD"]);
+    run(&["update-index", "--add", "--cacheinfo", "160000", std::str::from_utf8(&commit).unwrap().trim(), "nested"]);
+    let index = Index::<Sha1>::parse(fs::read(".git/index").unwrap()).unwrap();
     fs::write(".gitignore", b"*.bin\n**/s2/\nnew/d1/\n").unwrap();
     fs::write("tracked/.gitignore", b"!*.bin\nd3/*\n").unwrap();
     fs::write(".git/info/exclude", b"**/f2*\n").unwrap();

@@ -22,6 +22,11 @@ def fork(r):
 
 def revisions(r):
     fork(r)
+    for args in [('HEAD',), ('--all',), ('outer',), ('HEAD^..HEAD',), ('--count', 'HEAD'),
+                 ('--no-object-names', 'HEAD'), ('-1', 'HEAD'), ('--left-right', 'topic...main'),
+                 ('HEAD', '--', 'binary'), ('HEAD', '--', 'a'), ('HEAD', '--', 'odd\tfile'),
+                 ('HEAD^..HEAD', '--', 'binary'), ('--left-right', '--count', 'topic...main')]:
+        yield step('rev-list', '--objects', *args)
     for flag in ('--date-order', '--author-date-order', '--topo-order', '--first-parent',
                  '--reverse', '--merges', '--no-merges', '--max-parents=0', '--min-parents=2',
                  '--since=@1699999999', '--until=@1699999999'):
@@ -51,6 +56,9 @@ def implicit_paths(r):
     r.cwd = r.root/'subdir'
     yield step('rev-list', 'HEAD', '.')
     yield step('rev-list', 'HEAD', 'file')
+    yield step('rev-list', 'HEAD', '--', '../a')
+    yield step('log', '--oneline', '--', '../a')
+    yield step('rev-list', 'HEAD', '--', str(r.root/'a'))
 
 
 def empty(r):
@@ -112,7 +120,44 @@ def tree_diff(r):
                  ('-w',), ('-b',), ('--ignore-cr-at-eol',), ('--stat', '--numstat'), ('--quiet',)]:
         yield step('diff', *args, 'HEAD^', 'HEAD')
     yield step('diff', 'HEAD^', 'HEAD', '--', 'dir')
+    yield step('diff', 'HEAD^..HEAD', 'dir')
+    yield step('diff', 'topic...HEAD', '--', 'dir')
+    for args in [(), ('--raw',), ('-R',), ('--name-only',), ('--name-status', '-z'),
+                 ('--numstat', '--stat'), ('--quiet',), ('--exit-code',)]:
+        yield step('diff', *args, 'HEAD^:dir/z', 'HEAD:foo bar')
+    yield step('diff', '-p', 'HEAD^:dir/z', 'HEAD:dir/z')
+    yield step('diff', '-R', 'HEAD^', 'HEAD')
     yield step('diff-tree', '--name-only', 'HEAD^', 'HEAD')
+
+
+def gitlink_diff(r):
+    fork(r)
+    for rev in ['HEAD^', 'topic']:
+        tip = r.setup('rev-parse', rev).strip().decode()
+        r.setup('update-index', '--add', '--cacheinfo', '160000,'+tip+',sub')
+        r.setup('commit', '-qm', 'link')
+        yield step('diff', 'HEAD^', 'HEAD')
+        yield step('diff-tree', '-r', 'HEAD')
+        yield step('diff', '--stat', 'HEAD^', 'HEAD')
+        yield step('show', 'HEAD')
+
+
+def index_paths(r):
+    seed(r)
+    yield step('diff', 'HEAD:a', 'HEAD:a')
+    yield step('diff-index', '--patch', '--cached', 'HEAD', 'a')
+    r.write('a', b'modified\n')
+    r.setup('add', 'a')
+    yield step('diff-index', '--patch', '--cached', 'HEAD', 'a')
+    empty = r.setup('hash-object', '-t', 'tree', '--stdin').strip().decode()
+    # Split index link IDs include stat data unique to each checkout;
+    # compare that variant on one shared fixture instead of twin snapshots.
+    yield step('diff-index', empty)
+    r.write('a', b'worktree\n')
+    yield step('diff-index', '--patch', '--cached', empty, 'a')
+    yield step('diff-index', empty)
+    yield step('diff-index', '--patch', empty)
+    yield step('diff', empty, '--', 'a')
 
 
 def index_diff(r):
@@ -164,16 +209,33 @@ def files(r):
     r.write('dir/other', b'untracked\n')
     (r.root/'binary').unlink()
     for args in [(), ('-s',), ('-ct',), ('-v',), ('-dz',), ('-m',), ('-dmctv',),
-                 ('-s', '--abbrev=8'), ('-o', '--exclude-standard'),
+                 ('-s', '--abbrev=8'), ('-o',), ('-coz',), ('-o', '--exclude-standard'),
                  ('-coz', '--exclude-standard'), ('-c', '--', 'dir'),
                  ('--error-unmatch', '--', 'binary', 'missing'),
                  ('--format=%(objectmode) %(objecttype) %(objectname) %(stage)%x09%(path)',),
                  ('-z', '--format=%(objectsize:padded)%x00%(objectsize)%x00%(path)%%')]:
         yield step('ls-files', *args)
+    r.write('.gitattributes', b'dir/* label kind=text\nbinary -label\n')
+    r.write('dir/.gitattributes', b'crlf kind=windows\n')
+    yield step('ls-files', '-z', ':(attr:label)')
+    yield step('ls-files', '--error-unmatch', ':(attr:-label)', ':(attr:kind=windows)')
+    yield step('ls-files', '-oc', '--exclude-standard', ':(attr:label kind=text)')
+    yield step('ls-files', ':(attr:!label)')
     r.cwd = r.root/'dir'
     yield step('ls-files', '-s')
     yield step('ls-files', '--full-name')
     yield step('ls-files', '--', '../binary', '../odd\tfile', 'crlf')
+
+
+def sparse(r):
+    seed(r)
+    r.write('inside/f', b'present\n')
+    r.write('outside/nested/f', b'skipped\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'tree')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'inside')
+    for args in [(), ('-st',), ('-v', '--sparse'), ('-sz', '--sparse'), ('-m',), ('--', 'outside')]:
+        yield step('ls-files', *args)
 
 
 def unmerged(r):
@@ -183,11 +245,18 @@ def unmerged(r):
     records = ''.join(f'100644 {oid} {stage}\tconflict\n' for stage, oid in enumerate(ids, 1))
     r.setup('update-index', '--index-info', data=records.encode())
     r.write('conflict', b'ours\n')
+    yield step('diff-files')
+    yield step('diff-files', '--name-status')
+    yield step('diff', '--raw')
+    yield step('diff-index', '--cached', 'HEAD')
+    yield step('diff', '--cached', '-p')
     for args in [('-u',), ('-sz',), ('-tv',), ('-m',), ('--format=%(stage) %(path)',)]:
         yield step('ls-files', *args)
 
 
 def branches(r):
+    yield step('-c', 'branch.autoSetupRebase=bogus', 'branch')
+    yield step('-c', 'branch.sort=bad-sort', 'branch')
     yield step('branch', '--show-current')
     yield step('branch', '--list')
     tracking(r)
@@ -205,6 +274,13 @@ def branches(r):
     yield step('branch', '--list')
     r.setup('switch', '--detach', '-q', 'HEAD~1')
     yield step('branch', '-v')
+    r.write('.git/BISECT_LOG', b'git bisect start\n')
+    r.write('.git/BISECT_START', b'main\n')
+    yield step('branch')
+    r.write('.git/BISECT_START', r.setup('rev-parse', 'HEAD'))
+    yield step('branch', '-v')
+    r.write('.git/rebase-merge/head-name', b'refs/heads/topic\n')
+    yield step('branch')
 
 
 def ref_pages(r):
@@ -231,6 +307,7 @@ def references(r):
                 '%(upstream) %(upstream:short) %(upstream:track) %(upstream:trackshort)',
                 '%(upstream:remotename) %(upstream:remoteref) %(worktreepath)',
                 '%(tree) %(parent:short) %(subject) %(body) %(contents:size) %(contents)',
+                '%(numparent)|%(raw:size)|%(raw)',
                 '%(if)%(HEAD)%(then)current%(else)%(refname:short)%(end)%%',
                 '%(if:equals=tag)%(objecttype)%(then)%(tag)%(else)%(refname:strip=1)%(end)']:
         yield step('for-each-ref', '--format='+fmt)
@@ -242,6 +319,37 @@ def references(r):
         yield step('for-each-ref', *args)
     r.setup('switch', '--detach', '-q')
     yield step('for-each-ref', '--format=%(HEAD)%(refname)', 'refs/heads')
+    for i, body in enumerate([b'abc', b'abc\0tail', b'abc\n', b'']):
+        oid = r.setup('hash-object', '-w', '--stdin', data=body).strip().decode()
+        r.setup('update-ref', f'refs/myblobs/blob{i}', oid)
+    for test in ['equals', 'notequals']:
+        fmt = f'%(if:{test}=abc)%(raw)%(then)%(refname)%(else)no%(end)'
+        yield step('for-each-ref', '--format='+fmt, 'refs/myblobs/')
+    yield step('for-each-ref', '--sort=raw:size', '--format=%(refname)|%(raw)', 'refs/myblobs/')
+
+
+def colours(r):
+    tracking(r)
+    r.setup('tag', 'release')
+    for args in [('--oneline', '--decorate'), ('--format=reference',), ('--format=%C(auto)%h%d %s',),
+                 ('--format=%Cred%h%Creset %C(green)%s',), ('--pretty=medium',), ('-p', '--stat')]:
+        yield step('log', '--color=always', '-3', *args)
+    for opt in ['-v', '-a', '-avv']:
+        yield step('branch', '--color=always', opt)
+    yield step('-c', 'color.ui=always', 'log', '-1', '--no-color')
+    yield step('-c', 'color.diff.commit=blue', 'log', '--color', '--oneline', '-1')
+    yield step('diff', '--color=always', '--stat', 'HEAD^', 'HEAD')
+    r.write('odd\tfile', b'one\ntwo\nno newline')
+    yield step('diff', '--color', '--stat', '-p')
+    yield step('diff', '--color=auto')
+
+
+def log_dates(r):
+    fork(r)
+    for args in [(), ('--oneline',), ('--format=%s',), ('--stat',), ('--stat', '-p'), ('--name-only',)]:
+        yield step('show', *args, 'HEAD')
+    for date in ['short', 'rfc2822', 'iso-strict', 'relative', 'local', 'iso-local', 'format:%Y%m%d-%H:%M:%S']:
+        yield step('log', '--date='+date, '--format=%ar|%ad|%cr', '-1')
 
 
 def log_show(r):
@@ -258,10 +366,58 @@ def log_show(r):
     for args in [('HEAD^',), ('--stat', 'HEAD^'), ('--oneline', 'HEAD^'), ('-s', 'HEAD'),
                  ('outer',), ('HEAD:binary',), ('HEAD:',), ('--format=%h%x00%s', 'HEAD^')]:
         yield step('show', *args)
+    yield step('log', '--oneline', '--follow', '--', 'odd\tfile')
+    yield step('log', '--follow', '-p', '--', 'odd\tfile')
+    yield step('log', '--follow', '--name-status', '--', 'binary')
     r.setup('notes', 'add', '-m', 'one note', 'HEAD')
     yield step('log', '-2')
     yield step('log', '--format=%s%n%N', '-2')
     yield step('log', '--no-notes', '-2')
+    r.write('.mailmap', b'Other <x@e> Test <test@example.org>\n')
+    yield step('log', '-1')
+    yield step('log', '--no-mailmap', '-1')
+    yield step('log', '--format=%an %aN %ae %aE %cN %cE', '-1')
+    r.setup('-c', 'i18n.commitEncoding=ISO-8859-1', 'commit', '--allow-empty', '-q', '-F', '-',
+            data=b'caf\xe9\n\nbody\n')
+    for args in [(), ('--format=%e %s',), ('--pretty=raw',), ('--encoding=none', '--pretty=raw'),
+                 ('--encoding=ISO-8859-1', '--format=%e %s')]:
+        yield step('log', '-1', *args)
+
+
+def official_output(r):
+    seed(r)
+    yield step('for-each-ref', '--format=%(objectname:short=0)')
+    empty = r.setup('hash-object', '-t', 'tree', '--stdin').strip().decode()
+    yield step('diff-tree', empty, 'HEAD')
+    yield step('diff-tree', 'HEAD', empty)
+    r.setup('switch', '--detach', '-q', 'HEAD')
+    yield step('branch')
+    r.setup('switch', '-q', 'main')
+    r.setup('tag', 'main')
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'for-each-ref', '--format=%(refname:short)')
+    for i, msg in enumerate([b'', b'one\n', b'title\n\n  body\n']):
+        raw = (b'object '+r.setup('rev-parse', 'HEAD') + b'type commit\ntag demo\n'
+               b'tagger Test <test@example.org> 1700000000 +0000\n\n' + msg +
+               b'-----BEGIN PGP SIGNATURE-----\nmock\n-----END PGP SIGNATURE-----\n')
+        tag = r.setup('hash-object', '-t', 'tag', '-w', '--stdin', data=raw).strip().decode()
+        r.setup('update-ref', f'refs/tags/signed{i}', tag)
+    yield step('for-each-ref', '--format=%(subject)|%(body)|%(contents:body)|%(contents:signature)', 'refs/tags/signed*')
+    r.write('d/e', b'hello\n')
+    r.setup('add', 'd/e')
+    r.setup('commit', '-qm', 'add file')
+    # Re-add both paths so the index does not carry the pre-rename ctime.
+    (r.root / 'd/e').unlink()
+    r.write('d/f/e', b'hello\n')
+    r.setup('add', '-A', 'd')
+    r.setup('commit', '-qm', 'move file')
+    yield step('diff', '-M', '--stat', 'HEAD^', 'HEAD')
+    yield step('diff', '-U', 'HEAD^..HEAD')
+    r.env['GIT_PRINT_SHA1_ELLIPSIS'] = 'yes'
+    yield step('diff-tree', '--abbrev', '-r', 'HEAD')
+    r.write('binfilë', b'\1\0' + b' ' * 1024)
+    r.write('tëxtfilë', b'1\n' * 10000)
+    r.setup('add', 'binfilë', 'tëxtfilë')
+    yield step('-c', 'core.quotePath=false', 'diff', '--cached', '--stat', 'binfilë', 'tëxtfilë')
 
 
 def random_walk(r):
@@ -280,15 +436,29 @@ def random_walk(r):
                     stream.append(f'merge :{other}')
         stream.extend([f'M 100644 inline f{rng.randrange(3)}', 'data 1', chr(65+i%26), ''])
     r.setup('fast-import', '--quiet', data=('\n'.join(stream)+'\n').encode())
-    for _ in range(8):
+    # Four disjoint seeds, 50 comparisons per storage kind.
+    rng.seed(17302 + 2 * (r.algo == 'sha256') + (r.root / '.git/reftable').is_dir())
+    for i in range(50):
         a, b = rng.sample(range(10, 33), 2)
         order = rng.choice(['--date-order', '--topo-order', '--author-date-order', '--reverse'])
         select = rng.choice(['--first-parent', '--count', '--left-right', '--no-merges', '--merges'])
-        yield step('rev-list', order, select, f'-{rng.randrange(1, 15)}', f'r{a}...r{b}')
+        limit = f'-{rng.randrange(1, 15)}'
+        if i % 5 == 0:
+            yield step('rev-list', order, select, limit, f'r{a}...r{b}')
+        elif i % 5 == 1:
+            yield step('log', order, limit, rng.choice(['--oneline', '--format=%h %s', '--pretty=fuller']), f'r{a}')
+        elif i % 5 == 2:
+            yield step('diff-tree', '-r', rng.choice(['--name-status', '--raw', '-p', '--stat', '--numstat']),
+                       rng.choice(['-M', '-C', '--no-renames']), f'r{a}', f'r{b}')
+        elif i % 5 == 3:
+            yield step('merge-base', rng.choice(['--all', '--is-ancestor']), f'r{a}', f'r{b}')
+        else:
+            yield step('for-each-ref', f'--count={a}', rng.choice(['--sort=refname', '--sort=-committerdate']),
+                       rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+cases = {'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
-         'ls-files.list': files, 'ls-files.conflicts': unmerged,
-         'log.show.look': log_show, 'diff-tree.look': tree_diff, 'diff-index.look': index_diff, 'diff-files.look': work_diff}
+         'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,
+         'diff-tree.gitlink': gitlink_diff, 'log.dates.look': log_dates, 'log.show.look': log_show, 'diff-tree.look': tree_diff, 'diff-index.look': index_diff, 'diff-index.paths': index_paths, 'diff-files.look': work_diff}

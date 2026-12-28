@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod midx;
 mod produce;
 mod strict;
 use fori_core::{HashKind, Id, ObjectKind, Sha1, Sha256};
@@ -79,6 +80,114 @@ impl Repo {
     fn objects(&self) -> PathBuf {
         self.0.join(".git/objects")
     }
+}
+
+#[test]
+fn redundant_loose_base_recovers_pack() -> Test {
+    recover::<Sha1>()?;
+    recover::<Sha256>()
+}
+
+fn recover<H: HashKind>() -> Test {
+    for ofs in [true, false] {
+        let repo = Repo::new::<H>("recover")?;
+        let base = b"a shared prefix of the two test files\n".repeat(500);
+        let child = base.get(..base.len() - 100).ok_or("short fixture")?;
+        let first = repo.git(&["hash-object", "-w", "--stdin"], &base);
+        let second = repo.git(&["hash-object", "-w", "--stdin"], child);
+        let ids = [first.as_slice(), second.as_slice()].concat();
+        let option = if ofs { "--delta-base-offset" } else { "--no-delta-base-offset" };
+        let pack = repo.git(&["pack-objects", option, ".git/objects/pack/pack"], &ids);
+        let path = repo.objects().join(format!("pack/pack-{}.pack", std::str::from_utf8(&pack)?.trim()));
+        let original = fs::read(&path)?;
+        let hex = std::str::from_utf8(&second)?.trim();
+        let (dir, name) = hex.split_at(2);
+        fs::remove_file(repo.objects().join(dir).join(name))?;
+        let listing = repo.git(&["verify-pack", "-v", path.to_str().ok_or("invalid pack path")?], &[]);
+        let row = std::str::from_utf8(&listing)?.lines().find(|line| line.starts_with(hex)).ok_or("missing child")?;
+        assert_eq!(row.split_whitespace().last(), Some(std::str::from_utf8(&first)?.trim()));
+        for offset in [12, 16] {
+            let mut bytes = original.clone();
+            *bytes.get_mut(offset).ok_or("short pack")? ^= if offset == 12 { 0x30 } else { 0xff };
+            fs::remove_file(&path)?;
+            fs::write(&path, bytes)?;
+            let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+            for (line, expected) in [(&first, base.as_slice()), (&second, child)] {
+                let id = Id::parse(line.trim_ascii())?;
+                assert_eq!(store.header(&id)?, (ObjectKind::Blob, expected.len() as u64));
+                let mut actual = Vec::new();
+                store.stream(&id, &mut actual)?;
+                assert!(actual == expected);
+            }
+            let expected = repo.git(&["cat-file", "--batch"], &ids);
+            let mut actual = Vec::new();
+            let mut reader = store.reader();
+            for line in [&first, &second] {
+                let id = Id::parse(line.trim_ascii())?;
+                reader.display(&id, &mut actual, |out, kind, size| {
+                    writeln!(out, "{id} {} {size}", kind.name()).map_err(|e| fori_core::Error::io("write", "batch", e))
+                })?;
+                actual.push(b'\n');
+            }
+            assert!(expected == actual);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_base_breaks_ref_delta_cycle() -> Test {
+    cycle::<Sha1>()?;
+    cycle::<Sha256>()
+}
+
+fn cycle<H: HashKind>() -> Test {
+    use fori_core::{FileDigest, hash_object};
+    let source = Repo::new::<H>("cycle-source")?;
+    let a = hash_object::<H>(ObjectKind::Blob, b"A")?;
+    let b = hash_object::<H>(ObjectKind::Blob, b"B")?;
+    // Reuse Git's compressed payload for each small literal delta.
+    let payload = |bytes: &[u8]| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let id = source.git(&["hash-object", "-w", "--stdin"], bytes);
+        let pack = source.git(&["pack-objects", "--stdout"], &id);
+        Ok(pack.get(13..pack.len() - H::LEN).ok_or("short pack")?.to_vec())
+    };
+    for external in [true, false] {
+        let target = Repo::new::<H>("cycle-target")?;
+        let reference = Repo::new::<H>("cycle-reference")?;
+        let mut pack = b"PACK\0\0\0\x02\0\0\0".to_vec();
+        pack.push(if external { 2 } else { 3 });
+        for (parent, byte) in [(b, b'A'), (a, b'B')] {
+            pack.push(0x74);
+            pack.extend_from_slice(parent.as_bytes());
+            pack.extend(payload(&[1, 1, 1, byte])?);
+        }
+        if !external {
+            pack.push(0x31);
+            pack.extend(payload(b"A")?);
+        }
+        let mut digest = H::File::default();
+        digest.update(&pack);
+        pack.extend_from_slice(digest.finish().as_bytes());
+        let store = ObjectStore::<H>::open(target.objects(), &Default::default())?;
+        let opts = fori_odb::ReceiveOptions { fix_thin: true, ..Default::default() };
+        if external {
+            assert!(store.receive_pack(pack.as_slice(), &opts).is_err());
+            for repo in [&target, &reference] {
+                repo.git(&["hash-object", "-w", "--stdin"], b"A");
+            }
+        }
+        reference.git(&["index-pack", "--fix-thin", "--stdin"], &pack);
+        let strict = fori_odb::ReceiveOptions { strict: true, ..opts.clone() };
+        assert!(store.receive_pack(pack.as_slice(), &strict).is_err());
+        store.receive_pack(pack.as_slice(), &opts)?;
+        for (id, expected) in [(a, b"A"), (b, b"B")] {
+            let mut data = Vec::new();
+            assert_eq!(store.read(&id, &mut data)?, ObjectKind::Blob);
+            assert_eq!(&data, expected);
+        }
+    }
+    Ok(())
 }
 
 fn thin<H: HashKind>() -> Test {
@@ -281,6 +390,18 @@ impl std::io::Read for One<'_> {
 fn receive<H: HashKind>(pack: &[u8]) -> Test {
     let oracle = Repo::new::<H>("oracle")?;
     oracle.git(&["index-pack", "--stdin", "--rev-index"], pack);
+    let unpacked = Repo::new::<H>("unpacked")?;
+    let loose = ObjectStore::<H>::open(unpacked.objects(), &Default::default())?;
+    let stream = [pack, b"tail"].concat();
+    let options = fori_odb::ReceiveOptions { pipe: true, strict: true, ..Default::default() };
+    assert_eq!(ObjectStore::<H>::check_pack_stream(stream.as_slice())?, b"tail");
+    let verified = loose.receive(stream.as_slice(), &options)?.verify(&mut &loose)?;
+    assert_eq!(verified.install_loose()?, b"tail");
+    assert_eq!(fs::read_dir(unpacked.objects().join("pack"))?.count(), 0);
+    assert_eq!(
+        oracle.git(&["cat-file", "--batch-all-objects", "--batch-check"], &[]),
+        unpacked.git(&["cat-file", "--batch-all-objects", "--batch-check"], &[])
+    );
     let target = Repo::new::<H>("receive")?;
     let dir = target.objects().join("pack");
     let store =

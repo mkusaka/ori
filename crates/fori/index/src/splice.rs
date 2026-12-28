@@ -16,6 +16,7 @@ pub struct Splice<'a, H: HashKind> {
     pub(super) index: &'a Index<H>,
     pub(super) edits: &'a [Edit<'a, H>],
     pub(super) untracked: Option<Option<&'a [u8]>>,
+    pub(super) monitor: Option<&'a crate::bitmap::Monitor>,
     pub(super) pieces: Vec<Piece<'a, H>>,
     pub(super) undo: Option<Vec<usize>>,
     pub(super) skip_hash: bool,
@@ -25,6 +26,7 @@ pub struct Splice<'a, H: HashKind> {
     pub(super) old_blocks: Vec<usize>,
     pub(super) version: u32,
     count: usize,
+    discard_tree: bool,
 }
 impl<'a, H: HashKind> Splice<'a, H> {
     pub(super) fn compile(
@@ -40,6 +42,7 @@ impl<'a, H: HashKind> Splice<'a, H> {
             edits,
             pieces: Vec::new(),
             untracked: None,
+            monitor: index.monitor.as_ref(),
             undo: Some(undo),
             skip_hash,
             changed: !cuts.is_empty(),
@@ -48,6 +51,7 @@ impl<'a, H: HashKind> Splice<'a, H> {
             old_blocks,
             version: if index.version == 4 { 4 } else { 2 },
             count: 0,
+            discard_tree: false,
         };
         let mut next = 0;
         for cut in cuts {
@@ -114,6 +118,13 @@ impl<'a, H: HashKind> Splice<'a, H> {
         self.changed |= self.index.extension(b"REUC").is_some();
         self
     }
+    /// An unmerged read-tree result has no inherited cache tree.
+    #[must_use]
+    pub fn discard_tree(mut self) -> Self {
+        self.discard_tree = true;
+        self.changed |= self.index.extension(b"TREE").is_some();
+        self
+    }
     pub fn len(&self) -> usize {
         self.count
     }
@@ -143,6 +154,9 @@ impl<'a, H: HashKind> Splice<'a, H> {
     }
     /// Stat-only edits and smudges do not invalidate object names.
     pub fn cache_tree(&self) -> Result<Option<CacheTree<'a, H>>> {
+        if self.discard_tree {
+            return Ok(None);
+        }
         let mut cache = self.index.cache_tree()?;
         if let Some(root) = &mut cache {
             for edit in self.edits {

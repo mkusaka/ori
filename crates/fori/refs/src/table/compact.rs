@@ -97,7 +97,7 @@ fn compact<H: HashKind>(dir: &Path, geometric: bool, settings: Settings) -> Resu
             delta.logs.insert((name.clone(), Reverse(index)), Some(line));
         }
     }
-    let publication = stage(dir, min, snapshot.max, &delta.encode(min, snapshot.max)?, settings.sync)?;
+    let publication = stage(dir, min, snapshot.max, &delta.encode(min, snapshot.max, settings)?, settings.sync)?;
     let lock = settings.timeout.take(&path)?;
     let latest = fs::read_to_string(&path).map_err(|e| Error::io("reload tables.list", &path, e))?;
     let current: Vec<_> = latest.lines().collect();
@@ -113,7 +113,7 @@ fn compact<H: HashKind>(dir: &Path, geometric: bool, settings: Settings) -> Resu
     for name in current.get(..start).ok_or_else(invalid)? {
         writeln!(&mut prefix, "{name}").map_err(|_| invalid())?;
     }
-    publication.publish(lock, &prefix, current.get(end..).ok_or_else(invalid)?, settings.sync)?;
+    publication.publish(lock, &prefix, current.get(end..).ok_or_else(invalid)?, settings)?;
     for name in selected {
         let _ = fs::remove_file(dir.join(name));
         crate::published();

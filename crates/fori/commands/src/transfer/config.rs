@@ -111,6 +111,31 @@ pub(crate) fn fetch_remote<'a>(
         let remotes = names(config);
         if remotes.len() == 1 { remotes.first().copied().unwrap_or(b"origin") } else { b"origin" }
     });
+    if let Some(layout) = layout
+        && !names(config).contains(remote)
+        && !remote.contains(&b'/')
+        && !matches!(remote, b"." | b".." | b"")
+    {
+        use std::os::unix::ffi::OsStrExt;
+        for dir in ["branches", "remotes"] {
+            if layout.common_dir.join(dir).join(std::ffi::OsStr::from_bytes(remote)).is_file() {
+                return Err(Error::unsupported("legacy branches or remotes file"));
+            }
+        }
+    }
+    for (_, key, value) in config.entries() {
+        let Some(suffix) = key.strip_prefix(b"remote.").and_then(|k| k.strip_prefix(remote)) else { continue };
+        if suffix == b".vcs" {
+            return Err(Error::unsupported("remote helper configured via remote.*.vcs"));
+        }
+        let Some(raw) = value else { continue };
+        let result = match suffix {
+            b".push" => super::refspec::check_push(raw),
+            b".fetch" => super::refspec::Spec::fetch(raw).map(|_| ()),
+            _ => continue,
+        };
+        result.map_err(|_| Error::invalid(format!("invalid refspec '{}'", String::from_utf8_lossy(raw))))?;
+    }
     let url = urls(config, remote, false, name.is_some())?
         .into_iter()
         .next()

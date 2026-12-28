@@ -4,7 +4,7 @@ use fori_refs::{RefName, RefStore};
 use fori_repo::Config;
 
 #[derive(Default, Copy, Clone, PartialEq)]
-pub(super) enum Mode {
+pub(crate) enum Mode {
     #[default]
     Auto,
     None,
@@ -31,7 +31,7 @@ impl Mode {
     }
 }
 
-pub(super) struct Tracking {
+pub(crate) struct Tracking {
     remote: Vec<u8>,
     merge: Vec<u8>,
     rebase: bool,
@@ -67,7 +67,7 @@ fn mappings<'a>(config: &'a Config, remote: Option<&[u8]>, name: &[u8]) -> Resul
     Ok(found)
 }
 
-pub(super) fn plan<H: HashKind>(
+pub(crate) fn plan<H: HashKind>(
     ctx: &Context<'_>,
     name: &[u8],
     start: &[u8],
@@ -120,7 +120,7 @@ pub(super) fn plan<H: HashKind>(
 }
 
 impl Tracking {
-    pub(super) fn install(self, ctx: &mut Context<'_>, name: &[u8], quiet: bool) -> Result<()> {
+    pub(crate) fn install(self, ctx: &mut Context<'_>, name: &[u8], quiet: bool) -> Result<()> {
         let key = |suffix: &[u8]| [b"branch.".as_slice(), name, suffix].concat();
         config::set_local(ctx, &key(b".remote"), Some(&self.remote))?;
         config::set_local(ctx, &key(b".merge"), None)?;

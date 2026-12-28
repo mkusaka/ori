@@ -1,6 +1,6 @@
 use super::{Fsck, HashKind, Id, Item, ObjectKind, Resolver, Result, invalid};
 use crate::ObjectStore;
-use fori_core::Error;
+use fori_core::{Error, Reason};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
@@ -10,16 +10,19 @@ pub(super) enum Special {
 }
 
 impl Special {
-    pub(super) fn named(name: &[u8]) -> Option<Self> {
-        if name.eq_ignore_ascii_case(b".gitmodules") {
-            Some(Self::Modules)
-        } else if name.eq_ignore_ascii_case(b".gitattributes") {
-            Some(Self::Attributes)
-        } else {
-            None
-        }
+    fn wrong_kind(self, policy: &Fsck) -> Result<()> {
+        policy.issue(match self {
+            Self::Modules => "gitmodulesblob",
+            Self::Attributes => "gitattributesblob",
+        })
     }
-    fn check(self, policy: &Fsck, bytes: &[u8]) -> Result<()> {
+    fn missing(self, policy: &Fsck) -> Result<()> {
+        policy.issue(match self {
+            Self::Modules => "gitmodulesmissing",
+            Self::Attributes => "gitattributesmissing",
+        })
+    }
+    pub(super) fn check(self, policy: &Fsck, bytes: &[u8]) -> Result<()> {
         match self {
             Self::Attributes => {
                 // Limits in Git attr.h.
@@ -46,6 +49,7 @@ impl<H: HashKind> Resolver<'_, H> {
         items: &[Item<H>],
         files: BTreeSet<(Id<H>, Special)>,
         policy: &Fsck,
+        promisor: bool,
     ) -> Result<()> {
         let mut loose = Vec::new();
         for (id, special) in files {
@@ -54,14 +58,21 @@ impl<H: HashKind> Resolver<'_, H> {
             }
             if let Some(&key) = self.ids.get(&id) {
                 if items.get(key).and_then(|i| i.resolved).ok_or_else(invalid)?.1 != ObjectKind::Blob {
-                    return Err(invalid());
+                    special.wrong_kind(policy)?;
+                    continue;
                 }
                 special.check(policy, &self.reconstruct(items, key)?)?;
             } else {
-                if store.read(&id, &mut loose)? != ObjectKind::Blob {
-                    return Err(invalid());
+                match store.read(&id, &mut loose) {
+                    Ok(ObjectKind::Blob) => special.check(policy, &loose)?,
+                    Ok(_) => special.wrong_kind(policy)?,
+                    Err(e) if matches!(e.reason(), Reason::Missing(_)) => {
+                        if !promisor {
+                            special.missing(policy)?;
+                        }
+                    }
+                    Err(e) => return Err(e),
                 }
-                special.check(policy, &loose)?;
             }
         }
         Ok(())

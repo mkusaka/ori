@@ -1,0 +1,147 @@
+//! Keep the objects produced by each merge private until every reachable
+//! step has passed preflight. Conflicts are a boundary: the next tree is
+//! supplied by the user, so the rest of the todo must be planned on resume.
+use super::{Action, Replay, message};
+use crate::{Context, merge, revision, stage};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
+use fori_diff::{
+    PublishTrees, ReadTrees,
+    merge::{Merged, Plan},
+};
+use fori_history::Commit;
+use fori_odb::ObjectStore;
+use std::cell::RefCell;
+
+struct IndexTrees<'a, H: HashKind> {
+    objects: &'a ObjectStore<H>,
+    pending: RefCell<Plan<H>>,
+}
+impl<H: HashKind> ReadTrees<H> for IndexTrees<'_, H> {
+    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        stage::Store(self.objects).read_tree(id, out)
+    }
+}
+impl<H: HashKind> PublishTrees<H> for IndexTrees<'_, H> {
+    fn verify(&self, ids: &[Id<H>]) -> Result<()> {
+        stage::Store(self.objects).verify(ids)
+    }
+    fn store(&self, data: &[u8]) -> Result<Id<H>> {
+        let id = hash_object(ObjectKind::Tree, data)?;
+        self.pending.borrow_mut().trees.entry(id).or_insert_with(|| data.to_vec());
+        Ok(id)
+    }
+}
+
+pub(super) fn preview<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>) -> Result<(Id<H>, Plan<H>)> {
+    let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    merge::preflight::index(ctx, &image.index)?;
+    if image.index.conflicts().len() > 0 {
+        return Err(Error::invalid("unmerged files"));
+    }
+    let source = IndexTrees { objects, pending: RefCell::default() };
+    let tree = fori_diff::trees_from_index(&source, &image.index)?;
+    Ok((tree, source.pending.into_inner()))
+}
+
+pub(super) fn start<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>, tip: Id<H>) -> Result<(Id<H>, Plan<H>)> {
+    if machine.opts.no_commit {
+        return preview(ctx, machine.objects);
+    }
+    let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    merge::preflight::index(ctx, &image.index)?;
+    if image.index.conflicts().len() > 0 {
+        return Err(Error::invalid("unmerged files"));
+    }
+    let objects = machine.objects;
+    let tree = revision::tree(objects, tip, &mut Vec::new())?;
+    if !fori_diff::merge::staged_paths(&stage::Store(objects), tree, &image.index)?.is_empty() {
+        return Err(Error::invalid("local changes would be overwritten by replay"));
+    }
+    Ok((tree, Plan::default()))
+}
+
+pub(super) struct Prepared<H: HashKind> {
+    pub merged: Merged<H>,
+    pub base: Id<H>,
+    pub label: Vec<u8>,
+    pub ancestor: Vec<u8>,
+    pub output: Vec<u8>,
+    pub text: Vec<u8>,
+    objects: Vec<(ObjectKind, Id<H>)>,
+}
+impl<H: HashKind> Prepared<H> {
+    pub(super) fn install(&self, store: &ObjectStore<H>, pending: &Plan<H>) -> Result<()> {
+        for &(kind, id) in &self.objects {
+            let map = if kind == ObjectKind::Tree { &pending.trees } else { &pending.blobs };
+            let bytes = map.get(&id).ok_or_else(|| Error::corrupt("missing replay object"))?;
+            if store.write(kind, bytes)? != id {
+                return Err(Error::corrupt("invalid replay object"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn prepare<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    ours: Id<H>,
+    id: Id<H>,
+    pending: &mut Plan<H>,
+) -> Result<Prepared<H>> {
+    let store = machine.objects;
+    let mut raw = Vec::new();
+    if store.read(&id, &mut raw)? != ObjectKind::Commit {
+        return Err(Error::invalid("expected commit"));
+    }
+    let commit = Commit::<H>::parse(&raw)?;
+    let parent = match (machine.opts.mainline, commit.parents().count()) {
+        (Some(n), _) => Some(
+            n.checked_sub(1)
+                .and_then(|i| commit.parents().nth(i))
+                .ok_or_else(|| Error::invalid("invalid mainline parent"))?,
+        ),
+        (None, 0) => None,
+        (None, 1) => commit.parents().next(),
+        _ => return Err(Error::invalid("merge commit requires -m")),
+    };
+    let mut objects = Vec::new();
+    let base = if let Some(p) = parent {
+        revision::tree(store, p, &mut Vec::new())?
+    } else {
+        let empty = hash_object(ObjectKind::Tree, b"")?;
+        pending.trees.entry(empty).or_default();
+        objects.push((ObjectKind::Tree, empty));
+        empty
+    };
+    let hex = id.hex();
+    let short = revision::abbreviated(store, id, &hex, machine.minimum)?;
+    let label = [short, b" (", message::subject(commit.message()), b")"].concat();
+    let ancestor = [b"parent of ".as_slice(), &label].concat();
+    let (base_tree, target, base_label, next_label) = match machine.action {
+        Action::Pick => (base, commit.tree, ancestor, label),
+        Action::Revert => (commit.tree, base, label, ancestor),
+    };
+    let options = fori_diff::merge::Options { labels: [&base_label, b"HEAD", &next_label], ..machine.strategy };
+    let (mut merged, _) =
+        merge::integrate_over(ctx, store, merge::Input::Trees([base_tree, ours, target]), &options, Some(pending))?;
+    let mut text = message::prepare(machine, id, &commit, parent);
+    let mut output = Vec::new();
+    merge::display(&mut output, &merged.plan, [b"HEAD", &next_label], false)?;
+    if !merged.plan.clean() {
+        message::conflicts(&mut text, &merged.plan);
+    }
+    for (kind, new, all) in [
+        (ObjectKind::Blob, &mut merged.plan.blobs, &mut pending.blobs),
+        (ObjectKind::Tree, &mut merged.plan.trees, &mut pending.trees),
+    ] {
+        for (id, bytes) in std::mem::take(new) {
+            if let std::collections::btree_map::Entry::Vacant(entry) = all.entry(id) {
+                entry.insert(bytes);
+                objects.push((kind, id));
+            }
+        }
+    }
+    merge::preflight::target(ctx, store, ours, merged.root, Some(pending))?;
+    Ok(Prepared { merged, base, label: next_label, ancestor: base_label, output, text, objects })
+}

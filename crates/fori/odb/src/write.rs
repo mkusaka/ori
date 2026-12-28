@@ -268,6 +268,34 @@ impl<H: HashKind> ObjectStore<H> {
         let path = self.destination(&id)?;
         self.encode(kind, data.len() as u64, data, Some((id, path)))
     }
+    /// Materialize a packed object before retiring its pack. Normal writes
+    /// only freshen an existing pack, which would not leave a loose copy.
+    pub fn write_loose_copy(&self, id: Id<H>, kind: ObjectKind, data: &[u8]) -> Result<()> {
+        struct Compare<'a>(&'a [u8]);
+        impl Write for Compare<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 = self.0.strip_prefix(bytes).ok_or_else(|| io::Error::other("different loose object"))?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        if hash_object::<H>(kind, data)? != id {
+            return Err(Error::corrupt("object ID mismatch"));
+        }
+        let path = self.destination(&id)?;
+        if !path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
+            self.encode(kind, data.len() as u64, data, Some((id, path.clone())))?;
+        }
+        let mut compare = Compare(data);
+        let (actual, _) = super::loose::read(&path, &id, Some(&mut compare))?;
+        if actual != kind || !compare.0.is_empty() {
+            return Err(Error::corrupt("different loose object"));
+        }
+        Ok(())
+    }
+
     pub fn write_stream(&self, kind: ObjectKind, size: u64, input: impl Read) -> Result<Id<H>> {
         self.encode(kind, size, input, None)
     }

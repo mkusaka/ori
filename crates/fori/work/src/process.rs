@@ -71,6 +71,7 @@ enum Status {
     Success,
     Error,
     Abort,
+    Delayed,
     Unknown,
 }
 struct Process {
@@ -79,6 +80,7 @@ struct Process {
     output: BufReader<ChildStdout>,
     line: Vec<u8>,
     enabled: [bool; 2],
+    delay: bool,
 }
 impl Drop for Process {
     fn drop(&mut self) {
@@ -99,7 +101,7 @@ impl Process {
             .stdout(Stdio::piped())
             .spawn()?;
         let output = BufReader::new(child.stdout.take().ok_or_else(protocol)?);
-        let mut p = Self { child, input: Some(writer), output, line: Vec::new(), enabled: [false; 2] };
+        let mut p = Self { child, input: Some(writer), output, line: Vec::new(), enabled: [false; 2], delay: false };
         if let Err(e) = p.handshake() {
             let _ = p.child.kill();
             return Err(e);
@@ -139,6 +141,7 @@ impl Process {
             match line {
                 b"capability=clean" => self.enabled[0] = true,
                 b"capability=smudge" => self.enabled[1] = true,
+                b"capability=delay" => self.delay = true,
                 _ => (),
             }
         }
@@ -151,6 +154,7 @@ impl Process {
                     b"success" => Status::Success,
                     b"error" => Status::Error,
                     b"abort" => Status::Abort,
+                    b"delayed" => Status::Delayed,
                     _ => Status::Unknown,
                 }
             }
@@ -160,13 +164,34 @@ impl Process {
         }
         Ok(status)
     }
+    fn available(&mut self, limit: usize) -> io::Result<Vec<Vec<u8>>> {
+        {
+            let mut out = self.input()?;
+            send(&mut out, b"command=list_available_blobs\n")?;
+            out.write_all(b"0000")?;
+            out.flush()?;
+        }
+        let mut paths = Vec::new();
+        while let Some(line) = self.next()? {
+            if paths.len() >= limit {
+                return Err(protocol());
+            }
+            paths.push(line.strip_prefix(b"pathname=").ok_or_else(protocol)?.to_vec());
+        }
+        if self.status(Status::Unknown)? != Status::Success {
+            return Err(protocol());
+        }
+        Ok(paths)
+    }
     fn request(
         &mut self,
         direction: Direction<'_>,
         name: &[u8],
         data: &[u8],
         result: &mut Vec<u8>,
+        allow_delay: bool,
     ) -> io::Result<Status> {
+        let can_delay = allow_delay && self.delay && matches!(direction, Direction::Smudge(_));
         {
             let mut out = self.input()?;
             send(
@@ -186,6 +211,9 @@ impl Process {
                     }
                 }
             }
+            if can_delay {
+                send(&mut out, b"can-delay=1\n")?;
+            }
             out.write_all(b"0000")?;
             for chunk in data.chunks(PAYLOAD) {
                 send(&mut out, chunk)?
@@ -194,20 +222,39 @@ impl Process {
             out.flush()?
         }
         let status = self.status(Status::Unknown)?;
+        if status == Status::Delayed && !can_delay {
+            return Err(protocol());
+        }
         if status != Status::Success {
             return Ok(status);
         }
         result.clear();
         while packet(&mut self.output, result)? {}
-        self.status(status)
+        match self.status(status)? {
+            Status::Delayed => Err(protocol()),
+            other => Ok(other),
+        }
     }
 }
 #[derive(Default)]
 pub(crate) struct Filters {
     running: BTreeMap<Vec<u8>, Process>,
     result: Vec<u8>,
+    delay: bool,
+    delayed: bool,
 }
 impl Filters {
+    pub(crate) fn available(&mut self, cmd: &[u8], limit: usize) -> Result<Vec<Vec<u8>>> {
+        let process = self.running.get_mut(cmd).ok_or_else(|| Error::invalid("missing delayed filter"))?;
+        process.available(limit).map_err(|e| {
+            let _ = process.child.kill();
+            Error::io("list available blobs", "filter", e)
+        })
+    }
+    pub(crate) fn request_delay(&mut self, allow: bool) -> bool {
+        self.delay = allow;
+        std::mem::take(&mut self.delayed)
+    }
     pub(crate) fn apply(
         &mut self,
         direction: Direction<'_>,
@@ -232,7 +279,11 @@ impl Filters {
         if !p.enabled[direction.capability()] {
             return if required { Err(Error::invalid("filter lacks required capability")) } else { Ok(false) };
         }
-        match p.request(direction, name, data, &mut self.result) {
+        match p.request(direction, name, data, &mut self.result, self.delay) {
+            Ok(Status::Delayed) => {
+                self.delayed = true;
+                Ok(true)
+            }
             Ok(Status::Success) => {
                 std::mem::swap(data, &mut self.result);
                 Ok(true)

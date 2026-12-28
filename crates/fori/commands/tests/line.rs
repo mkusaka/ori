@@ -13,9 +13,14 @@ type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
 fn main() -> Test {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--driver")) {
         let args = env::args_os().skip(2).collect::<Vec<_>>();
-        std::process::exit(fori_commands::run(&args) as i32);
+        std::process::exit(i32::from(fori_commands::run(&args).code()));
     }
     for hash in ["sha1", "sha256"] {
+        Fixture::new(hash)?.preflight_and_gitlink(hash)?;
+        Fixture::new(hash)?.embedded(hash)?;
+        Fixture::new(hash)?.renames_and_vars()?;
+        Fixture::new(hash)?.commit_options()?;
+        println!("{hash}: pre-lock conversion refusal, relative revision and external gitlink passed");
         let repo = Fixture::new(hash)?;
         repo.read_commands()?;
         println!("{hash}: rev-parse, status, cached diff match upstream");
@@ -111,6 +116,110 @@ impl Fixture {
         Ok(out)
     }
 
+    fn preflight_and_gitlink(&self, hash: &str) -> Test {
+        self.setup(&["update-index", "--skip-worktree", "a"])?;
+        fs::remove_file(self.dir.join("a"))?;
+        let expected = self.command(false)?.args(["add", "a"]).output()?;
+        let actual = self.command(true)?.args(["add", "a"]).output()?;
+        assert_eq!(actual.status.code(), Some(1), "{actual:?}");
+        assert_eq!(actual.stderr, expected.stderr);
+        assert_eq!(self.setup(&["ls-files", "-v"])?.stdout, b"S a\n");
+        self.setup(&["update-index", "--no-skip-worktree", "a"])?;
+        self.write(".gitattributes", b"a text working-tree-encoding=SHIFT-JIS\n")?;
+        self.write("a", b"hi\n")?;
+        let gitdir = fs::File::open(self.dir.join(".git"))?;
+        gitdir.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))?;
+        let before = gitdir.metadata()?.modified()?;
+        for args in [["add", ".gitattributes", "a"], ["commit", "-am", "test"], ["commit", "-m", "test"]] {
+            let out = self.command(true)?.args(args).output()?;
+            assert_eq!(out.status.code(), Some(128), "{out:?}");
+            assert!(
+                out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains("not supported by fori yet"),
+                "{out:?}"
+            );
+            assert_eq!(gitdir.metadata()?.modified()?, before, "{args:?}");
+        }
+        fs::remove_file(self.dir.join(".gitattributes"))?;
+        self.write("a", b"one\n")?;
+        let oid = "1".repeat(if hash == "sha1" { 40 } else { 64 });
+        self.setup(&["update-index", "--add", "--cacheinfo", "160000", &oid, "sub"])?;
+        let expected = self.setup(&["commit", "-m", "link"])?;
+        let head = self.setup(&["rev-parse", "HEAD"])?.stdout;
+        self.setup(&["reset", "--soft", "HEAD^"])?;
+        let actual = self.driver(&["-c", "core.fsmonitor=true", "commit", "-m", "link"])?;
+        assert_eq!(actual.stdout, expected.stdout);
+        assert_eq!(self.setup(&["rev-parse", "HEAD"])?.stdout, head);
+        self.setup(&["update-index", "--force-remove", "sub"])?;
+        self.driver(&["commit", "-m", "remove external link"])?;
+        self.setup(&["fsck", "--no-dangling"])?;
+        Ok(())
+    }
+
+    fn embedded(&self, hash: &str) -> Test {
+        self.setup(&["init", "-q", &format!("--object-format={hash}"), "sub"])?;
+        self.setup(&["-C", "sub", "commit", "--allow-empty", "-qm", "one"])?;
+        self.driver(&["add", "sub"])?;
+        let sub_head = || self.setup(&["-C", "sub", "rev-parse", "HEAD"]).map(|o| o.stdout);
+        assert_eq!(self.setup(&["rev-parse", ":sub"])?.stdout, sub_head()?);
+        self.driver(&["-c", "core.fsmonitor=true", "commit", "-m", "add sub"])?;
+        self.setup(&["-C", "sub", "commit", "--allow-empty", "-qm", "two"])?;
+        self.driver(&["-c", "core.fsmonitor=true", "commit", "-am", "update sub"])?;
+        assert_eq!(self.setup(&["rev-parse", "HEAD:sub"])?.stdout, sub_head()?);
+        let id = sub_head()?;
+        fs::remove_file(self.dir.join("a"))?;
+        fs::rename(self.dir.join("sub"), self.dir.join("a"))?;
+        self.driver(&["add", "-u"])?;
+        assert_eq!(self.setup(&["rev-parse", ":a"])?.stdout, id);
+        assert!(self.setup(&["ls-files", "-s"])?.stdout.starts_with(b"160000 "));
+        self.setup(&["fsck", "--no-dangling"])?;
+        Ok(())
+    }
+
+    fn renames_and_vars(&self) -> Test {
+        self.compare(&["var", "-z", "GIT_AUTHOR_IDENT"])?;
+        self.compare(&["var", "-z", "GIT_AUTHOR_NAME", "GIT_COMMITTER_EMAIL", "GIT_AUTHOR_DATE", "GIT_CONFIG_GLOBAL"])?;
+        fs::rename(self.dir.join("a"), self.dir.join("b"))?;
+        self.driver(&["add", "-N", "b"])?;
+        for stage in [false, true] {
+            if stage {
+                self.driver(&["add", "-A"])?;
+            }
+            for mode in ["--porcelain", "--porcelain=v2"] {
+                self.compare(&["status", mode])?;
+                self.compare(&["status", mode, "-z"])?;
+                self.compare(&["status", mode, "--no-renames"])?;
+            }
+        }
+        fs::rename(self.dir.join("b"), self.dir.join("c"))?;
+        self.driver(&["add", "-N", "c"])?;
+        self.compare(&["status", "--porcelain=v2", "-z", "-uno"])?;
+        self.write("c", b"one\ntwo\n")?;
+        self.compare(&["status", "--porcelain=v2", "-z", "-uno"])?;
+        Ok(())
+    }
+
+    fn commit_options(&self) -> Test {
+        use std::os::unix::fs::PermissionsExt;
+        self.write("sign", b"#!/bin/sh\ncat >.git/input\nprintf '[GNUPG:] SIG_CREATED D 1 10 00 123 KEY\\n' >&2\nprintf 'signature\\ncontinued\\n'\n")?;
+        fs::set_permissions(self.dir.join("sign"), fs::Permissions::from_mode(0o755))?;
+        self.setup(&["config", "gpg.program", "./sign"])?;
+        for flags in [
+            &["--author=Other <other@example.org>", "--date=@1500000000 +0900", "-m", "override"][..],
+            &["-C", "HEAD"],
+            &["--allow-empty-message", "-m", ""],
+            &["-Stest", "-m", "signed"],
+        ] {
+            let mut args = vec!["commit", "--allow-empty", "-q"];
+            args.extend_from_slice(flags);
+            self.setup(&args)?;
+            let expected = self.setup(&["rev-parse", "HEAD"])?.stdout;
+            self.setup(&["reset", "--soft", "HEAD^"])?;
+            self.driver(&args)?;
+            assert_eq!(self.setup(&["rev-parse", "HEAD"])?.stdout, expected, "{flags:?}");
+        }
+        Ok(())
+    }
+
     fn add_cases(&self) -> Test {
         self.write(".git/index.lock", b"foreign")?;
         self.compare(&["add", "--", "a"])?;
@@ -178,6 +287,10 @@ impl Fixture {
     }
 
     fn read_commands(&self) -> Test {
+        self.compare(&["rev-parse", "HEAD:./a", "HEAD", ":a", ":0:./a"])?;
+        fs::create_dir(self.dir.join("inside"))?;
+        self.compare(&["-C", "inside", "rev-parse", "HEAD:../a", ":../a", ":0:../a"])?;
+        self.compare(&["rev-parse", "--verify", "HEAD:../a"])?;
         self.setup(&["tag", "main"])?;
         for spec in ["HEAD", "HEAD:a", "HEAD:a/", "HEAD@{0}", "HEAD~0", "HEAD^"] {
             self.compare(&["rev-parse", "--verify", spec])?;

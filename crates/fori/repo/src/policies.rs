@@ -29,8 +29,16 @@ pub struct Conversion {
     pub crlf: bool,
     pub safe: SafeCrlf,
     drivers: HashMap<Vec<u8>, Driver>,
+    roundtrip: Option<Vec<u8>>,
 }
 impl Conversion {
+    pub fn check_roundtrip(&self, name: &[u8]) -> bool {
+        self.roundtrip
+            .as_deref()
+            .unwrap_or(b"SHIFT-JIS")
+            .split(|b| *b == b',' || b.is_ascii_whitespace())
+            .any(|label| label.eq_ignore_ascii_case(name))
+    }
     pub fn driver(&self, name: &[u8]) -> Option<&Driver> {
         self.drivers.get(name)
     }
@@ -61,7 +69,11 @@ impl Conversion {
                 _ => (),
             }
         }
-        Ok(Self { input, auto, crlf, safe, drivers })
+        let roundtrip = match c.raw("core.checkroundtripencoding") {
+            Some(None) => return Err(Error::invalid("missing core.checkRoundtripEncoding value")),
+            v => v.flatten().map(Vec::from),
+        };
+        Ok(Self { input, auto, crlf, safe, drivers, roundtrip })
     }
 }
 #[derive(Debug)]

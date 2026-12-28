@@ -1,0 +1,244 @@
+use super::pattern::{Pattern, Settings, Syntax};
+use crate::revision::number;
+use fori_core::{Error, Result};
+use std::ffi::{OsStr, OsString};
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+#[derive(Default, PartialEq, Clone, Copy)]
+pub(super) enum Output {
+    #[default]
+    Lines,
+    Count,
+    Names(bool),
+}
+
+#[derive(Default, PartialEq, Clone, Copy)]
+pub(super) enum Source {
+    #[default]
+    Work,
+    Cached,
+    Untracked,
+    Directory,
+}
+
+#[derive(Default)]
+pub(super) struct Options {
+    pub source: Source,
+    pub output: Output,
+    pub invert: bool,
+    pub quiet: bool,
+    pub line: bool,
+    pub column: bool,
+    pub hide: bool,
+    pub only: bool,
+    pub heading: bool,
+    pub separate: bool,
+    pub zero: bool,
+    pub all: bool,
+    pub function: bool,
+    pub body: bool,
+    pub before: usize,
+    pub after: usize,
+    pub max: Option<usize>,
+    pub depth: Option<usize>,
+    pub threads: usize,
+    pub groups: Vec<Vec<(bool, Pattern)>>,
+    pub paths: Vec<OsString>,
+    pub revisions: Vec<OsString>,
+}
+
+#[derive(Default)]
+struct Parser {
+    opts: Options,
+    settings: Settings,
+    atoms: Vec<(bool, bool, Vec<u8>)>,
+    and: bool,
+    not: bool,
+    pending: bool,
+}
+
+impl Parser {
+    fn atom(&mut self, bytes: &[u8]) {
+        for part in bytes.split(|&b| b == b'\n') {
+            self.atoms.push((self.and, self.not, part.to_vec()));
+            self.and = false;
+            self.not = false;
+            self.pending = false;
+        }
+    }
+
+    fn file(&mut self, cwd: &Path, bytes: &[u8]) -> Result<()> {
+        let content = if bytes == b"-" {
+            let mut content = Vec::new();
+            std::io::stdin().lock().read_to_end(&mut content).map_err(|e| Error::io("read patterns", "stdin", e))?;
+            content
+        } else {
+            let path = cwd.join(OsStr::from_bytes(bytes));
+            std::fs::read(&path).map_err(|e| Error::io("read patterns", path, e))?
+        };
+        for line in content.split(|&b| b == b'\n').filter(|v| !v.is_empty()) {
+            self.atom(line);
+        }
+        Ok(())
+    }
+
+    fn source(&mut self, source: Source) -> Result<()> {
+        if self.opts.source != Source::Work && self.opts.source != source {
+            return Err(Error::invalid("conflicting grep sources"));
+        }
+        self.opts.source = source;
+        Ok(())
+    }
+
+    fn short(&mut self, key: u8) -> Result<()> {
+        let opts = &mut self.opts;
+        match key {
+            b'F' => self.settings.syntax = Syntax::Fixed,
+            b'E' => self.settings.syntax = Syntax::Extended,
+            b'G' => self.settings.syntax = Syntax::Basic,
+            b'P' => self.settings.syntax = Syntax::Perl,
+            b'w' => self.settings.word = true,
+            b'p' => opts.function = true,
+            b'W' => opts.body = true,
+            b'i' => self.settings.fold = true,
+            b'v' => opts.invert = true,
+            b'n' => opts.line = true,
+            b'h' => opts.hide = true,
+            b'H' => opts.hide = false,
+            b'o' => opts.only = true,
+            b'z' => opts.zero = true,
+            b'q' => opts.quiet = true,
+            b'L' => opts.output = Output::Names(false),
+            b'l' if opts.output != Output::Names(false) => opts.output = Output::Names(true),
+            b'c' if opts.output == Output::Lines => opts.output = Output::Count,
+            b'l' | b'c' => (),
+            _ => return Err(Error::unsupported("grep option")),
+        }
+        Ok(())
+    }
+
+    fn long(&mut self, key: &[u8]) -> Result<()> {
+        match key {
+            b"--cached" => self.source(Source::Cached)?,
+            b"--untracked" => self.source(Source::Untracked)?,
+            b"--no-index" => self.source(Source::Directory)?,
+            b"--column" => self.opts.column = true,
+            b"--heading" => self.opts.heading = true,
+            b"--break" => self.opts.separate = true,
+            b"--all-match" => self.opts.all = true,
+            b"--no-color" => (),
+            b"--not" => {
+                self.not = !self.not;
+                self.pending = true;
+            }
+            b"--and" | b"--or" => {
+                if self.atoms.is_empty() || self.pending {
+                    return Err(Error::invalid("missing grep operand"));
+                }
+                self.and = key == b"--and";
+                self.pending = true;
+            }
+            _ => return Err(Error::unsupported("grep option")),
+        }
+        Ok(())
+    }
+
+    fn value(&mut self, cwd: &Path, key: &[u8], value: &[u8]) -> Result<()> {
+        match key {
+            b"e" => self.atom(value),
+            b"f" => self.file(cwd, value)?,
+            b"A" => self.opts.after = number(value)?,
+            b"B" => self.opts.before = number(value)?,
+            b"C" => {
+                self.opts.after = number(value)?;
+                self.opts.before = self.opts.after;
+            }
+            b"m" | b"--max-count" if value == b"-1" => self.opts.max = None,
+            b"--max-depth" if value == b"-1" => self.opts.depth = None,
+            b"m" | b"--max-count" => self.opts.max = Some(number(value)?),
+            b"--max-depth" => self.opts.depth = Some(number(value)?),
+            b"--threads" => self.opts.threads = number(value)?,
+            _ => return Err(Error::unsupported("grep option with value")),
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, mut rest: &[OsString]) -> Result<Options> {
+        if self.atoms.is_empty()
+            && let Some((arg, tail)) = rest.split_first()
+        {
+            self.atom(arg.as_bytes());
+            rest = tail;
+        }
+        if self.atoms.is_empty() || self.pending {
+            return Err(Error::invalid("missing grep pattern"));
+        }
+        for (and, not, bytes) in self.atoms {
+            if !and {
+                self.opts.groups.push(Vec::new());
+            }
+            let group = self.opts.groups.last_mut().ok_or_else(|| Error::invalid("missing grep operand"))?;
+            group.push((not, Pattern::compile(&bytes, self.settings)?));
+        }
+        if let Some(i) = rest.iter().position(|a| a == "--") {
+            let (revs, paths) = rest.split_at(i);
+            self.opts.revisions.extend_from_slice(revs);
+            self.opts.paths.extend(paths.iter().skip(1).cloned());
+        } else {
+            self.opts.paths.extend_from_slice(rest);
+        }
+        Ok(self.opts)
+    }
+}
+
+pub(super) fn parse(config: &fori_repo::Config, cwd: &Path, args: &[OsString]) -> Result<Options> {
+    let mut p = Parser::default();
+    p.opts.threads = usize::try_from(config.integer("grep.threads", 0)?).map_err(|_| Error::invalid("grep.threads"))?;
+    p.opts.line = config.boolean("grep.linenumber", false)?;
+    p.opts.column = config.boolean("grep.column", false)?;
+    p.settings.utf = super::utf_locale();
+    p.settings.syntax = match config.get("grep.patterntype") {
+        None | Some(b"default") if config.boolean("grep.extendedregexp", false)? => Syntax::Extended,
+        None | Some(b"default" | b"basic") => Syntax::Basic,
+        Some(b"extended") => Syntax::Extended,
+        Some(b"fixed") => Syntax::Fixed,
+        Some(b"perl") => Syntax::Perl,
+        _ => return Err(Error::unsupported("grep.patternType")),
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.as_slice().first() {
+        let bytes = arg.as_bytes();
+        if bytes == b"--" {
+            if p.atoms.is_empty() {
+                args.next();
+            }
+            break;
+        }
+        let Some(flags) = bytes.strip_prefix(b"-") else { break };
+        args.next();
+        let mut next = || args.next().map(|s| s.as_bytes()).ok_or_else(|| Error::invalid("missing grep argument"));
+        if flags.starts_with(b"-") {
+            if let Some(i) = memchr::memchr(b'=', bytes) {
+                let (key, value) = bytes.split_at(i);
+                p.value(cwd, key, value.get(1..).unwrap_or_default())?;
+            } else if matches!(bytes, b"--threads" | b"--max-depth" | b"--max-count") {
+                p.value(cwd, bytes, next()?)?;
+            } else {
+                p.long(bytes)?;
+            }
+        } else {
+            let mut keys = flags.iter();
+            while let Some(&key) = keys.next() {
+                if b"efABCm".contains(&key) {
+                    let value = if keys.as_slice().is_empty() { next()? } else { keys.as_slice() };
+                    p.value(cwd, &[key], value)?;
+                    break;
+                }
+                p.short(key)?;
+            }
+        }
+    }
+    p.finish(args.as_slice())
+}

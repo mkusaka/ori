@@ -1,0 +1,198 @@
+use super::{Action, Progress, Ready, Replay, message};
+use crate::{
+    Context,
+    config::editor,
+    effects::{
+        hooks::{Hook, Outcome},
+        refs, sequence as state,
+    },
+    revision,
+};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_history::Commit;
+use fori_refs::{Change, Edit, Expected, Follow, RefName};
+
+fn prepare(ctx: &Context<'_>, text: &[u8], edit: bool) -> Result<Option<Vec<u8>>> {
+    let hooks = fori_repo::Hooks::new(&ctx.repo)?;
+    let event = "prepare-commit-msg";
+    let prepare = hooks.find(event).is_some() || hooks.configured(event)?.next().is_some();
+    if !prepare && !edit {
+        return Ok(Some(text.to_vec()));
+    }
+    state::state(ctx, "COMMIT_EDITMSG", text)?;
+    let file = ctx.repo.layout.git_dir.join("COMMIT_EDITMSG");
+    let arg = file.strip_prefix(ctx.root()?).unwrap_or(&file).as_os_str();
+    if ctx.hook(Hook::PrepareMessage(&ctx.repo.layout.index_file, arg))? == Outcome::Veto {
+        return Ok(None);
+    }
+    let mut prepared = std::fs::read(&file).map_err(|e| Error::io("read", &file, e))?;
+    if edit {
+        prepared = editor::edit(ctx, "COMMIT_EDITMSG", &prepared)?;
+    }
+    let mut cleaned = Vec::new();
+    editor::strip(&prepared, if edit { Some(editor::comment(ctx)?) } else { None }, &mut cleaned);
+    Ok(Some(cleaned))
+}
+
+pub(super) fn commit<H: HashKind>(
+    ctx: &mut Context<'_>,
+    machine: &Replay<'_, H>,
+    ready: Ready<H>,
+    tree: Id<H>,
+    source: &Commit<'_, H>,
+    text: &[u8],
+) -> Result<Progress<H>> {
+    let Some(text) = prepare(ctx, text, machine.opts.edit.unwrap_or(false))? else { return Ok(Progress::Stopped) };
+    if text.is_empty() && !machine.opts.empty_message {
+        return Ok(Progress::Stopped);
+    }
+    let author = match machine.action {
+        Action::Pick => {
+            source.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing author"))?.to_vec()
+        }
+        Action::Revert => ctx.repo.config.author()?,
+    };
+    let id = write(ctx, machine.objects, tree, &[ready.tip], &author, &text)?;
+    let committer = ctx.repo.config.committer()?;
+    let title = message::subject(&text);
+    let log = [machine.action.command().as_bytes(), b": ", title].concat();
+    let head = RefName::new(b"HEAD")?;
+    let edit = Edit {
+        name: head,
+        expected: Expected::Id(ready.tip),
+        change: Change::Set(id),
+        follow: Follow::Dereference,
+        message: &log,
+    };
+    refs::publish_as(ctx, machine.refs, &[edit], &committer)?;
+    ctx.hook(Hook::PostCommit)?;
+    summary(ctx, machine.objects, ready.tree, tree, id, &author, title)?;
+    state::operation_head(ctx, machine.refs, b"CHERRY_PICK_HEAD", None)?;
+    let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join("MERGE_MSG"));
+    Ok(Progress::Advanced(Ready { tip: id, tree }))
+}
+
+pub(super) fn empty<H: HashKind>(ctx: &mut Context<'_>, machine: &Replay<'_, H>, id: Id<H>, text: &[u8]) -> Result<()> {
+    let _candidate = crate::commit::prepare(ctx, machine.objects, false)?;
+    state::state(ctx, "COMMIT_EDITMSG", text)?;
+    let branch = machine.refs.resolve(RefName::new(b"HEAD")?)?.name;
+    if let Some(name) = branch.strip_prefix(b"refs/heads/") {
+        ctx.line(&[b"On branch ".as_slice(), name].concat())?;
+    } else {
+        ctx.line(b"HEAD detached")?;
+    }
+    if machine.action == Action::Pick {
+        let hex = id.hex();
+        let short = revision::abbreviated(machine.objects, id, &hex, machine.minimum)?;
+        // Advice and operation status from Git builtin/commit.c and wt-status.c.
+        ctx.line(&[b"You are currently cherry-picking commit ".as_slice(), short, b"."].concat())?;
+        ctx.line(b"  (all conflicts fixed: run \"git cherry-pick --continue\")\n  (use \"git cherry-pick --skip\" to skip this patch)\n  (use \"git cherry-pick --abort\" to cancel the cherry-pick operation)\n")?;
+        eprintln!(
+            "The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git cherry-pick --skip'"
+        );
+    }
+    let base = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::Normal)?;
+    let mut changed = Vec::new();
+    crate::status::refresh_after(
+        ctx,
+        &base,
+        machine.objects,
+        &scan,
+        None,
+        |slot, status, _, _| changed.push((slot, status)),
+        || Ok(()),
+    )?;
+    let dirty = !changed.is_empty();
+    let untracked = scan.untracked.iter().next().is_some();
+    let mut line = Vec::new();
+    if dirty {
+        ctx.line(b"Changes not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n  (use \"git restore <file>...\" to discard changes in working directory)")?;
+        for (slot, status) in changed {
+            line.clear();
+            line.extend_from_slice(if status == b'D' { b"\tdeleted:    " } else { b"\tmodified:   " });
+            fori_diff::quote_path(&mut line, base.index.entry(slot)?.path, true);
+            ctx.line(&line)?;
+        }
+        ctx.line(b"")?;
+    }
+    if untracked {
+        ctx.line(b"Untracked files:\n  (use \"git add <file>...\" to include in what will be committed)")?;
+        for name in scan.untracked.iter() {
+            line.clear();
+            line.push(b'\t');
+            fori_diff::quote_path(&mut line, name, true);
+            ctx.line(&line)?;
+        }
+        ctx.line(b"")?;
+    }
+    ctx.line(if dirty {
+        b"no changes added to commit (use \"git add\" and/or \"git commit -a\")"
+    } else if untracked {
+        b"nothing added to commit but untracked files present (use \"git add\" to track)"
+    } else {
+        b"nothing to commit, working tree clean"
+    })
+}
+
+pub(super) fn write<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+    tree: Id<H>,
+    parents: &[Id<H>],
+    author: &[u8],
+    text: &[u8],
+) -> Result<Id<H>> {
+    let committer = ctx.repo.config.committer()?;
+    let body = encode(tree, parents, author, &committer, text);
+    objects.write(ObjectKind::Commit, &body)
+}
+
+pub(super) fn encode<H: HashKind>(
+    tree: Id<H>,
+    parents: &[Id<H>],
+    author: &[u8],
+    committer: &[u8],
+    text: &[u8],
+) -> Vec<u8> {
+    let mut body = format!("tree {tree}\n").into_bytes();
+    for parent in parents {
+        body.extend_from_slice(b"parent ");
+        body.extend_from_slice(parent.hex().as_bytes());
+        body.push(b'\n');
+    }
+    body.extend_from_slice(b"author ");
+    body.extend_from_slice(author);
+    body.extend_from_slice(b"\ncommitter ");
+    body.extend_from_slice(committer);
+    body.extend_from_slice(b"\n\n");
+    body.extend_from_slice(text);
+    body
+}
+
+pub(super) fn summary<H: HashKind>(
+    ctx: &mut Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+    old: Id<H>,
+    tree: Id<H>,
+    id: Id<H>,
+    author: &[u8],
+    title: &[u8],
+) -> Result<()> {
+    let committer = ctx.repo.config.committer()?;
+    let branch = revision::head::<H>(&ctx.repo.layout)?.name;
+    let hex = id.hex();
+    let short = revision::abbreviated(objects, id, &hex, revision::minimum(&ctx.repo.config, objects)?)?;
+    let mut summary = Vec::new();
+    if let Some(end) = author.iter().rposition(|b| *b == b'>') {
+        let (who, date) = author.split_at(end.saturating_add(1));
+        if !committer.starts_with(who) {
+            summary.extend_from_slice(b"\n Author: ");
+            summary.extend_from_slice(who);
+        }
+        summary.extend_from_slice(b"\n Date: ");
+        crate::for_each_ref::object::date_value(date.trim_ascii(), b"default", &mut summary)?;
+    }
+    let title = [title, summary.as_slice()].concat();
+    crate::commit::summary::print(ctx.out, objects, &branch, short, &title, Some(old), tree)
+}

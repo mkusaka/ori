@@ -38,16 +38,12 @@ fn optional(path: &Path) -> Result<Vec<u8>> {
     }
 }
 
-pub(crate) fn history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore<H>) -> Result<History<'a, H>> {
+pub(crate) fn replacements<H: HashKind>(ctx: &Context<'_>) -> Result<Overrides<H>> {
     let layout = &ctx.repo.layout;
     let mut overrides = Overrides::default();
-    overrides.read_grafts(&optional(&layout.common_dir.join("info/grafts"))?, |_| eprintln!("error: bad graft data"));
-    let shallow = optional(&layout.common_dir.join("shallow"))?;
-    if !shallow.is_empty() {
-        overrides.read_shallow(&shallow)?;
-    }
     if ctx.repo.config.boolean("core.usereplacerefs", true)? && std::env::var_os("GIT_NO_REPLACE_OBJECTS").is_none() {
-        let prefix = b"refs/replace/";
+        let base = std::env::var_os("GIT_REPLACE_REF_BASE");
+        let prefix = base.as_deref().map(std::os::unix::ffi::OsStrExt::as_bytes).unwrap_or(b"refs/replace/");
         ref_pages(revision::refs::<H>(layout)?.as_ref(), prefix, |page| {
             for row in page.rows() {
                 if let Some(id) = row.name.strip_prefix(prefix).and_then(Id::from_hex) {
@@ -56,6 +52,17 @@ pub(crate) fn history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore
             }
             Ok(())
         })?;
+    }
+    Ok(overrides)
+}
+
+pub(crate) fn history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore<H>) -> Result<History<'a, H>> {
+    let layout = &ctx.repo.layout;
+    let mut overrides = replacements(ctx)?;
+    overrides.read_grafts(&optional(&layout.common_dir.join("info/grafts"))?, |_| eprintln!("error: bad graft data"));
+    let shallow = optional(&layout.common_dir.join("shallow"))?;
+    if !shallow.is_empty() {
+        overrides.read_shallow(&shallow)?;
     }
     let graph = if overrides.allows_graph() && ctx.repo.config.boolean("core.commitgraph", true)? {
         Graph::open(&layout.objects_dir)

@@ -1,0 +1,281 @@
+use fori_core::{Error, Result};
+use memchr::memmem::Finder;
+use regex::bytes::{Regex, RegexBuilder};
+use std::ops::Range;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Syntax {
+    #[default]
+    Basic,
+    Extended,
+    Fixed,
+    Perl,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Settings {
+    pub syntax: Syntax,
+    pub word: bool,
+    pub fold: bool,
+    pub utf: bool,
+}
+
+pub(super) struct Pattern {
+    engine: Engine,
+    word: bool,
+    ascii_only: bool,
+}
+
+enum Engine {
+    Literal(Finder<'static>),
+    Posix(Vec<Branch>),
+    #[cfg(feature = "pcre2")]
+    Perl(pcre2::bytes::Regex),
+}
+
+struct Branch {
+    required: Option<Finder<'static>>,
+    re: Regex,
+}
+
+fn word(byte: &u8) -> bool {
+    *byte == b'_' || byte.is_ascii_alphanumeric()
+}
+
+impl Pattern {
+    pub(super) fn compile(bytes: &[u8], settings: Settings) -> Result<Self> {
+        let literal = settings.syntax == Syntax::Fixed || !bytes.iter().any(|b| b".*+?()[]{}\\^$|".contains(b));
+        if bytes.contains(&0) && settings.syntax != Syntax::Perl {
+            return Err(Error::invalid("NUL in non-Perl grep pattern"));
+        }
+        let mut ascii_only = false;
+        let engine = if settings.syntax == Syntax::Perl {
+            perl(bytes, settings)?
+        } else if literal && !settings.fold {
+            Engine::Literal(Finder::new(bytes).into_owned())
+        } else {
+            let text = std::str::from_utf8(bytes).map_err(|_| Error::unsupported("non-UTF-8 regular expression"))?;
+            // Upstream compiles folded fixed strings with PCRE2 in a UTF-8
+            // locale. Without it we can still prove equivalence on ASCII.
+            if literal && settings.utf && settings.fold && cfg!(feature = "pcre2") {
+                perl(regex::escape(text).as_bytes(), settings)?
+            } else {
+                ascii_only = settings.utf && (settings.fold || !literal && text.contains(['.', '[']));
+                if ascii_only && !text.is_ascii() {
+                    return Err(Error::unsupported("locale-dependent regular expression"));
+                }
+                let translated = if literal { regex::escape(text) } else { translate(text, settings)? };
+                Engine::Posix(branches(&translated, settings.fold)?)
+            }
+        };
+        Ok(Self { engine, word: settings.word, ascii_only })
+    }
+
+    pub(super) fn possible(&self, data: &[u8]) -> bool {
+        match &self.engine {
+            Engine::Literal(finder) => finder.find(data).is_some(),
+            Engine::Posix(branches) => branches.iter().any(|b| b.possible(data)),
+            #[cfg(feature = "pcre2")]
+            Engine::Perl(_) => true,
+        }
+    }
+
+    pub(super) fn find(&self, line: &[u8], mut start: usize) -> Result<Option<Range<usize>>> {
+        if self.ascii_only && !line.is_ascii() {
+            return Err(Error::unsupported("locale-dependent pattern on non-ASCII input"));
+        }
+        while let Some(rest) = line.get(start..) {
+            let hit = match &self.engine {
+                Engine::Literal(finder) => finder.find(rest).map(|at| {
+                    let begin = start.saturating_add(at);
+                    begin..begin.saturating_add(finder.needle().len())
+                }),
+                Engine::Posix(branches) => branches
+                    .iter()
+                    .filter(|b| b.possible(rest))
+                    .filter_map(|b| b.re.find_at(line, start))
+                    .min_by_key(|m| (m.start(), std::cmp::Reverse(m.end())))
+                    .map(|m| m.range()),
+                #[cfg(feature = "pcre2")]
+                Engine::Perl(re) => re
+                    .find_at(line, start)
+                    .map_err(|_| Error::invalid("PCRE2 match failed"))?
+                    .map(|m| m.start()..m.end()),
+            };
+            let Some(span) = hit else { break };
+            if !self.word
+                || (!span.is_empty()
+                    && !line.get(..span.start).and_then(<[u8]>::last).is_some_and(word)
+                    && !line.get(span.end).is_some_and(word))
+            {
+                return Ok(Some(span));
+            }
+            if span.start >= line.len() {
+                break;
+            }
+            start = span.start.saturating_add(1);
+        }
+        Ok(None)
+    }
+}
+
+impl Branch {
+    fn possible(&self, bytes: &[u8]) -> bool {
+        self.required.as_ref().is_none_or(|f| f.find(bytes).is_some())
+    }
+}
+
+#[cfg(not(feature = "pcre2"))]
+fn perl(_: &[u8], _: Settings) -> Result<Engine> {
+    Err(Error::unsupported("Perl regular expressions without PCRE2"))
+}
+
+#[cfg(feature = "pcre2")]
+fn perl(bytes: &[u8], settings: Settings) -> Result<Engine> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Error::unsupported("non-UTF-8 Perl pattern"))?;
+    pcre2::bytes::RegexBuilder::new()
+        .multi_line(true)
+        .caseless(settings.fold)
+        .ucp(settings.utf)
+        .jit_if_available(!text.starts_with("(*NO_JIT)"))
+        .build(text)
+        .map(Engine::Perl)
+        .map_err(|_| Error::invalid("invalid Perl regular expression"))
+}
+
+// Keep only operators whose byte semantics agree. Escapes such as \d are
+// not interchangeable between POSIX, GNU BRE and Rust's regex syntax.
+fn translate(text: &str, settings: Settings) -> Result<String> {
+    if !text.is_ascii() {
+        return Err(Error::unsupported("locale-dependent regular expression"));
+    }
+    let basic = settings.syntax == Syntax::Basic;
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let next = chars.next().ok_or_else(|| Error::invalid("trailing backslash"))?;
+                if basic && "+?|(){}".contains(next) {
+                    out.push(next);
+                } else if ".*+?()[]{}\\^$|".contains(next) {
+                    out.push('\\');
+                    out.push(next);
+                } else {
+                    return Err(Error::unsupported("regular expression escape"));
+                }
+            }
+            '[' => {
+                out.push(c);
+                for inner in chars.by_ref() {
+                    if "[\\&~|".contains(inner) {
+                        return Err(Error::unsupported("complex bracket expression"));
+                    }
+                    out.push(inner);
+                    if inner == ']' {
+                        break;
+                    }
+                }
+            }
+            '^' if !out.is_empty() => return Err(Error::unsupported("embedded anchor")),
+            '$' if chars.peek().is_some() => return Err(Error::unsupported("embedded anchor")),
+            '+' | '?' | '(' | ')' | '{' | '}' | '|' if basic => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
+// With a single greedy repetition and no nested alternatives, every
+// successful path at a given start has fixed length except for that repeat.
+// Compare top-level alternatives ourselves, preferring the longest tie.
+fn branches(text: &str, fold: bool) -> Result<Vec<Branch>> {
+    let mut result = Vec::new();
+    let mut begin = 0;
+    let mut variable = false;
+    let mut escaped = false;
+    let mut class = false;
+    let mut depth = 0usize;
+    for (at, c) in text.char_indices().chain(std::iter::once((text.len(), '|'))) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if class {
+            class = c != ']';
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '[' => class = true,
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.checked_sub(1).ok_or_else(|| Error::invalid("unmatched parenthesis"))?,
+            '*' | '+' | '?' | '{' => {
+                if variable || text.get(..at).is_some_and(|p| p.ends_with('(')) {
+                    return Err(Error::unsupported("ambiguous regular expression"));
+                }
+                variable = true;
+            }
+            '|' if depth != 0 => return Err(Error::unsupported("nested alternatives")),
+            '|' => {
+                let part = text.get(begin..at).ok_or_else(|| Error::invalid("invalid regular expression"))?;
+                let re = RegexBuilder::new(part)
+                    .unicode(false)
+                    .case_insensitive(fold)
+                    .build()
+                    .map_err(|_| Error::invalid("invalid regular expression"))?;
+                result.push(Branch { required: required_literal(part, fold), re });
+                begin = at.saturating_add(1);
+                variable = false;
+            }
+            _ => (),
+        }
+    }
+    if escaped || class || depth != 0 {
+        return Err(Error::invalid("unfinished regular expression"));
+    }
+    Ok(result)
+}
+
+#[test]
+fn longest_at_first_position() -> Result<()> {
+    let settings = Settings { syntax: Syntax::Extended, ..Default::default() };
+    let pattern = Pattern::compile(b"a|ab|bcdef", settings)?;
+    assert_eq!(pattern.find(b"abcdef", 0)?, Some(0..2));
+    assert_eq!(pattern.find(b"abcdef", 1)?, Some(1..6));
+    let optional = Pattern::compile(b"abc?", settings)?;
+    assert!(optional.possible(b"ab"));
+    assert_eq!(optional.find(b"ab", 0)?, Some(0..2));
+    assert!(Pattern::compile(b"(a|ab)+", settings).is_err());
+    let suffix = Pattern::compile(b".*needle$", settings)?;
+    assert!(!suffix.possible(b"haystack"));
+    assert_eq!(suffix.find(b"the needle", 0)?, Some(0..10));
+    Ok(())
+}
+
+#[test]
+fn whole_word_retries() -> Result<()> {
+    let settings = Settings { syntax: Syntax::Fixed, word: true, ..Default::default() };
+    assert_eq!(Pattern::compile(b"ab", settings)?.find(b"ab_ ab ab", 0)?, Some(4..6));
+    assert_eq!(Pattern::compile(b"", settings)?.find(b"ab", 0)?, None);
+    Ok(())
+}
+
+fn required_literal(text: &str, fold: bool) -> Option<Finder<'static>> {
+    if fold {
+        return None;
+    }
+    let bytes = text.strip_prefix('^').unwrap_or(text).as_bytes();
+    let mut end = bytes.iter().position(|b| b".*+?()[]{}\\^$|".contains(b)).unwrap_or(bytes.len());
+    if matches!(bytes.get(end), Some(b'*' | b'?' | b'{')) {
+        end = end.saturating_sub(1);
+    }
+    let prefix = bytes.get(..end)?;
+    let tail = bytes.strip_suffix(b"$").unwrap_or(bytes);
+    let suffix = tail.rsplit(|b| b".*+?()[]{}\\^$|".contains(b)).next()?;
+    let required = if suffix.len() > prefix.len() { suffix } else { prefix };
+    (!required.is_empty()).then(|| Finder::new(required).into_owned())
+}

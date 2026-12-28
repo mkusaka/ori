@@ -1,10 +1,11 @@
 //! Shared tree and index comparison driver. Only rename selection and aggregate
 //! output require a complete queue; raw and patch output can drain by page.
 mod batch;
-mod options;
-mod queue;
+mod colour;
+pub(crate) mod options;
+pub(crate) mod queue;
 mod render;
-mod stats;
+pub(crate) mod stats;
 mod worktree;
 
 use crate::{Context, ExitStatus, output_error, revision, stage};
@@ -25,6 +26,7 @@ enum Command {
     Index,
     Files,
     Diff,
+    Log,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -87,7 +89,7 @@ impl<H: HashKind> Output<'_, H> {
         self.selected(c, false)
     }
     fn selected(&mut self, c: Change<'_, H>, unknown: bool) -> Result<()> {
-        if c.unmerged && self.opts.bodies() {
+        if c.unmerged && self.opts.bodies() && (!self.opts.cached || self.opts.summary()) {
             return Err(Error::unsupported("unmerged patch"));
         }
         self.queue.add(c, self.opts.reverse);
@@ -119,6 +121,9 @@ impl<H: HashKind> Output<'_, H> {
         if !opts.quiet {
             if opts.summary() {
                 self.render.stats.render(opts, &mut self.render.raw)?;
+                if let Some(quote) = opts.merge_summary {
+                    crate::merge::stat::summary(&self.queue, &mut self.render.raw, quote)?;
+                }
             }
             if !self.render.raw.is_empty() && !self.render.patch.is_empty() {
                 self.render.raw.push(opts.term());
@@ -147,8 +152,9 @@ fn compare<H: HashKind>(
     let resolve = |name: &[u8]| revision::resolve::<H>(ctx, name).map(|r| r.id);
     let mut tree = |id| peel(&store, id, Peel::To(ObjectKind::Tree), &mut buf).map(|r| r.0);
     let mut header = None;
+    let mut blobs = None;
     let (before, after) = match (command, revs, opts.cached) {
-        (Command::Tree, [name], _) => {
+        (Command::Tree, [name], _) if !name.windows(2).any(|p| p == b"..") => {
             let id = peel(&store, resolve(name)?, Peel::To(ObjectKind::Commit), &mut Vec::new())?.0;
             let mut data = Vec::new();
             store.read(&id, &mut data)?;
@@ -163,7 +169,47 @@ fn compare<H: HashKind>(
             }
             (parent.map(&mut tree).transpose()?, Some(commit.tree))
         }
-        (Command::Tree | Command::Diff, [old, new], false) => (Some(tree(resolve(old)?)?), Some(tree(resolve(new)?)?)),
+        (Command::Tree | Command::Diff, [old, new], false) => {
+            let empty = fori_core::hash_object::<H>(ObjectKind::Tree, b"")?;
+            let left = revision::resolve::<H>(ctx, old)?;
+            let right = revision::resolve::<H>(ctx, new)?;
+            if command == Command::Diff && left.id != empty && store.header(&left.id)?.0 == ObjectKind::Blob {
+                if right.id == empty || store.header(&right.id)?.0 != ObjectKind::Blob {
+                    return Err(Error::invalid("expected two blobs"));
+                }
+                let item =
+                    |rev: revision::Revision<H>| fori_diff::Item { id: rev.id, mode: rev.mode.unwrap_or(0o100644) };
+                let (a, b) = (item(left), item(right));
+                if a == b {
+                    return Ok(ExitStatus::Success);
+                }
+                blobs = Some(((*old, a), (*new, b)));
+                (None, None)
+            } else {
+                (
+                    (left.id != empty).then(|| tree(left.id)).transpose()?,
+                    (right.id != empty).then(|| tree(right.id)).transpose()?,
+                )
+            }
+        }
+        (Command::Diff | Command::Tree, [arg], false) if arg.windows(2).any(|p| p == b"..") => {
+            let mut range = crate::ranges::Range::default();
+            let mut history = crate::ranges::history(ctx, &store)?;
+            range.add(ctx, &store, &mut history, arg)?;
+            let (old, new) = match (range.negative.as_slice(), range.tips.as_slice()) {
+                ([a], [b]) | ([a], [_, b]) => (*a, *b),
+                _ => return Err(Error::unsupported("diff range without unique merge base")),
+            };
+            (Some(tree(old)?), Some(tree(new)?))
+        }
+        (Command::Index | Command::Diff, [old], cached)
+            if let Some(id) = Id::<H>::from_hex(old)
+                && id == fori_core::hash_object(ObjectKind::Tree, b"")? =>
+        {
+            // The worktree comparison distinguishes an empty tree from
+            // no tree (use the index). Neither requires a stored object.
+            ((!cached).then_some(id), None)
+        }
         (Command::Index | Command::Diff, [old], _) => (Some(tree(resolve(old)?)?), None),
         (Command::Diff, [], true) => (revision::head::<H>(&ctx.repo.layout)?.id.map(&mut tree).transpose()?, None),
         (Command::Files | Command::Diff, [], false) => (None, None),
@@ -175,7 +221,11 @@ fn compare<H: HashKind>(
         _ => revision::minimum(&ctx.repo.config, &store)?,
     };
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
-    let policy = if !opts.cached && after.is_none() { Some(crate::working::policy(ctx)?) } else { None };
+    let policy = if !opts.cached && after.is_none() && revs.len() < 2 && command != Command::Tree {
+        Some(crate::working::policy(ctx)?)
+    } else {
+        None
+    };
     let mut output = Output {
         store: &store,
         opts,
@@ -187,10 +237,13 @@ fn compare<H: HashKind>(
         header,
         changed: false,
     };
-    if let Some(policy) = policy {
+    if let Some((left, right)) = blobs {
+        let ((from, old), (to, new)) = if opts.reverse { (right, left) } else { (left, right) };
+        output.queue.blobs(from, old, to, new);
+    } else if let Some(policy) = policy {
         worktree::compare(&mut output, &ctx.repo, policy, command, before)?;
     } else if opts.cached {
-        let index = stage::Snapshot::read(&ctx.repo.layout.index_file)?;
+        let index = crate::ls_files::snapshot(&ctx.repo)?;
         let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
         staged(&stage::Store(&store), before, &index.index, intent, |c| output.push(c))?;
     } else if opts.recursive {
@@ -208,8 +261,16 @@ pub(crate) struct LogDiff {
     high: bool,
 }
 impl LogDiff {
+    pub(crate) fn stat_patch(&self) -> bool {
+        self.opts.stat && self.opts.patch
+    }
+
+    pub(crate) fn with_merge_summary(mut self) -> Self {
+        self.opts.merge_summary = Some(self.high);
+        self
+    }
     pub(crate) fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Self> {
-        let (opts, _, paths) = Options::parse(ctx, args, Command::Diff)?;
+        let (opts, _, paths) = Options::parse(ctx, args, Command::Log)?;
         Ok(Self { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? })
     }
     pub(crate) fn render<H: HashKind>(
@@ -220,6 +281,84 @@ impl LogDiff {
         tree: Id<H>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        self.render_follow(store, minimum, parent, tree, out, None).map(|_| ())
+    }
+    /// A combined diff includes only paths changed against every parent.
+    /// The stat, unlike the patch, is always relative to the first parent.
+    pub(crate) fn merge<H: HashKind>(
+        &self,
+        store: &ObjectStore<H>,
+        minimum: usize,
+        commit: &Commit<'_, H>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let mut candidates = Queue::default();
+        let mut data = Vec::new();
+        if self.opts.patch || self.opts.names != Names::None {
+            for (ordinal, parent) in commit.parents().enumerate() {
+                let base = revision::tree(store, parent, &mut data)?;
+                if ordinal == 0 {
+                    tree_to_tree(&stage::Store(store), Some(base), Some(commit.tree), |c| {
+                        if self.paths.matches(c.path, None)? {
+                            candidates.add(c, false);
+                        }
+                        Ok(())
+                    })?;
+                    candidates.pairs.sort_unstable_by(|a, b| {
+                        candidates.paths.get(a.path.clone()).cmp(&candidates.paths.get(b.path.clone()))
+                    });
+                } else {
+                    let mut common = vec![false; candidates.pairs.len()];
+                    tree_to_tree(&stage::Store(store), Some(base), Some(commit.tree), |c| {
+                        if let Ok(i) = candidates
+                            .pairs
+                            .binary_search_by(|p| candidates.paths.get(p.path.clone()).unwrap_or_default().cmp(c.path))
+                            && let Some(flag) = common.get_mut(i)
+                        {
+                            *flag = true;
+                        }
+                        Ok(())
+                    })?;
+                    let mut common = common.into_iter();
+                    candidates.pairs.retain(|_| common.next().unwrap_or(false));
+                }
+                if candidates.pairs.is_empty() {
+                    break;
+                }
+            }
+            if !candidates.pairs.is_empty() {
+                return Err(Error::unsupported("combined merge patch"));
+            }
+        }
+        if self.opts.summary() {
+            let opts = Options { patch: false, names: Names::None, colour: self.opts.colour.clone(), ..self.opts };
+            let base = commit.parents().next().map(|id| revision::tree(store, id, &mut data)).transpose()?;
+            candidates.clear();
+            let mut output = Output {
+                store,
+                opts: &opts,
+                paths: &self.paths,
+                batches: Batches::new(store, minimum, false, self.high),
+                queue: candidates,
+                render: Render::default(),
+                out,
+                header: None,
+                changed: false,
+            };
+            tree_to_tree(&stage::Store(store), base, Some(commit.tree), |c| output.push(c))?;
+            output.flush()?;
+        }
+        Ok(())
+    }
+    pub(crate) fn render_follow<H: HashKind>(
+        &self,
+        store: &ObjectStore<H>,
+        minimum: usize,
+        parent: Option<Id<H>>,
+        tree: Id<H>,
+        out: &mut Vec<u8>,
+        follow: Option<&mut Vec<u8>>,
+    ) -> Result<bool> {
         let before = parent.map(|p| revision::tree(store, p, &mut Vec::new())).transpose()?;
         let mut output = Output {
             store,
@@ -232,8 +371,30 @@ impl LogDiff {
             header: None,
             changed: false,
         };
-        tree_to_tree(&stage::Store(store), before, Some(tree), |c| output.push(c))?;
-        output.flush()
+        if let Some(path) = follow {
+            tree_to_tree(&stage::Store(store), before, Some(tree), |c| {
+                if c.path == path || c.after.is_none() {
+                    output.queue.add(c, false);
+                }
+                Ok(())
+            })?;
+            let q = &mut output.queue;
+            q.detect(store, Detection::Renames, self.opts.threshold, self.opts.limit)?;
+            let Some(i) = q.pairs.iter().position(|p| q.paths.get(p.path.clone()) == Some(path.as_slice())) else {
+                return Ok(false);
+            };
+            let selected = q.pairs.swap_remove(i);
+            if let Some(span) = &selected.from {
+                path.clear();
+                path.extend_from_slice(queue::name(&q.paths, span.clone())?);
+            }
+            q.pairs.clear();
+            q.pairs.push(selected);
+        } else {
+            tree_to_tree(&stage::Store(store), before, Some(tree), |c| output.push(c))?;
+        }
+        output.flush()?;
+        Ok(output.changed)
     }
 }
 

@@ -1,0 +1,87 @@
+use super::{Action, Replay};
+use crate::Context;
+use fori_core::{HashKind, Id, Result};
+use fori_history::Commit;
+
+pub(super) fn subject(message: &[u8]) -> &[u8] {
+    message.trim_ascii_start().split(|b| *b == b'\n').next().unwrap_or_default().trim_ascii_end()
+}
+
+pub(super) fn prepare<H: HashKind>(
+    machine: &Replay<'_, H>,
+    id: Id<H>,
+    commit: &Commit<'_, H>,
+    parent: Option<Id<H>>,
+) -> Vec<u8> {
+    match machine.action {
+        Action::Pick => {
+            let mut text = commit.message().to_vec();
+            if machine.opts.origin {
+                if !text.ends_with(b"\n") {
+                    text.push(b'\n');
+                }
+                text.extend_from_slice(b"\n(cherry picked from commit ");
+                text.extend_from_slice(id.hex().as_bytes());
+                text.extend_from_slice(b")\n");
+            }
+            text
+        }
+        Action::Revert => {
+            let mut text = [
+                b"Revert \"".as_slice(),
+                subject(commit.message()),
+                b"\"\n\nThis reverts commit ",
+                id.hex().as_bytes(),
+            ]
+            .concat();
+            if commit.parents().count() > 1
+                && let Some(parent) = parent
+            {
+                text.extend_from_slice(b", reversing\nchanges made to ");
+                text.extend_from_slice(parent.hex().as_bytes());
+            }
+            text.extend_from_slice(b".\n");
+            text
+        }
+    }
+}
+
+pub(super) fn conflicts<H: HashKind>(text: &mut Vec<u8>, plan: &fori_diff::merge::Plan<H>) {
+    if !text.ends_with(b"\n") {
+        text.push(b'\n');
+    }
+    text.extend_from_slice(b"\n# Conflicts:\n");
+    for path in plan.conflicts.keys() {
+        text.extend_from_slice(b"#\t");
+        text.extend_from_slice(path);
+        text.push(b'\n');
+    }
+}
+
+// Advice wording from Git sequencer.c:print_advice.
+pub(super) fn advice<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    short: &[u8],
+    title: &[u8],
+) -> Result<()> {
+    let verb = if machine.action == Action::Pick { "apply" } else { "revert" };
+    eprintln!("error: could not {verb} {}... {}", String::from_utf8_lossy(short), String::from_utf8_lossy(title));
+    let key = "advice.mergeconflict";
+    if ctx.repo.config.boolean(key, true)? {
+        let cmd = machine.action.command();
+        if machine.opts.no_commit {
+            eprintln!(
+                "hint: after resolving the conflicts, mark the corrected paths\nhint: with 'git add <paths>' or 'git rm <paths>'"
+            );
+        } else {
+            eprintln!(
+                "hint: After resolving the conflicts, mark them with\nhint: \"git add/rm <pathspec>\", then run\nhint: \"git {cmd} --continue\".\nhint: You can instead skip this commit with \"git {cmd} --skip\".\nhint: To abort and get back to the state before \"git {cmd}\",\nhint: run \"git {cmd} --abort\"."
+            );
+        }
+        if ctx.repo.config.get(key).is_none() {
+            eprintln!("hint: Disable this message with \"git config set --global advice.mergeConflict false\"");
+        }
+    }
+    Ok(())
+}

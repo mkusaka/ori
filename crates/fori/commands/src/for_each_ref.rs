@@ -31,6 +31,7 @@ struct Query<'a> {
     count: usize,
     tests: Vec<(Test, &'a [u8])>,
     patterns: Vec<(&'a [u8], Pattern)>,
+    tags: Option<crate::tag::Listing>,
     omit_empty: bool,
 }
 
@@ -63,8 +64,10 @@ impl<'a> Query<'a> {
                     let spec = required()?;
                     let reverse = spec.starts_with(b"-");
                     let mut atom = Atom::parse(spec.strip_prefix(b"-").unwrap_or(spec))?;
-                    let numeric = atom.key == b"objectsize" || atom.key.ends_with(b"date") && atom.arg.is_empty();
-                    if numeric && atom.key != b"objectsize" {
+                    let numeric = matches!(atom.key, b"objectsize" | b"numparent")
+                        || matches!(atom.key, b"contents" | b"raw") && atom.arg == b"size"
+                        || atom.key.ends_with(b"date") && atom.arg.is_empty();
+                    if numeric && atom.key.ends_with(b"date") {
                         atom.arg = b"unix";
                     }
                     sorts.push(Sort { atom, reverse, numeric });
@@ -84,12 +87,24 @@ impl<'a> Query<'a> {
             }
         }
         sorts.reverse();
-        Ok(Self { format: format::Format::parse(template)?, sorts, count, tests, patterns, omit_empty })
+        Ok(Self { format: format::Format::parse(template)?, sorts, count, tests, patterns, tags: None, omit_empty })
     }
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     dispatch(ctx, Query::parse(args)?, None)
+}
+
+pub(crate) fn tags(ctx: &mut Context<'_>, args: &[OsString], tags: crate::tag::Listing) -> Result<ExitStatus> {
+    let mut query = Query::parse(args)?;
+    query.tags = Some(tags);
+    dispatch(ctx, query, None)
+}
+
+pub(crate) fn validate_sort(spec: &[u8]) -> Result<()> {
+    Atom::parse(spec.strip_prefix(b"-").unwrap_or(spec))
+        .map(|_| ())
+        .map_err(|_| Error::invalid("unknown branch sorting field"))
 }
 
 pub(crate) fn branches(ctx: &mut Context<'_>, args: &[OsString], opts: &crate::branch::List) -> Result<ExitStatus> {
@@ -123,7 +138,8 @@ struct Reader<'a, H: HashKind> {
     scratch: Vec<u8>,
     tracking: &'a [tracking::Tracking<'a>],
     history: Option<fori_history::History<'a, H>>,
-    worktree: Option<&'a [u8]>,
+    worktrees: std::collections::BTreeMap<Vec<u8>, std::path::PathBuf>,
+    strict: bool,
 }
 
 impl<H: HashKind> Reader<'_, H> {
@@ -144,8 +160,10 @@ impl<H: HashKind> Reader<'_, H> {
                     } else {
                         candidate
                     };
-                    let conflict =
-                        [b"refs/".as_slice(), b"refs/heads/", b"refs/tags/", b"refs/remotes/"].iter().any(|prefix| {
+                    let conflict = [b"refs/".as_slice(), b"refs/tags/", b"refs/heads/", b"refs/remotes/"]
+                        .iter()
+                        .take_while(|&&p| self.strict || !name.starts_with(p) || p == b"refs/")
+                        .any(|prefix| {
                             self.scratch.clear();
                             self.scratch.extend_from_slice(prefix);
                             self.scratch.extend_from_slice(candidate);
@@ -200,10 +218,8 @@ impl<H: HashKind> Reader<'_, H> {
             }
             b"upstream" => self.upstream(row.name, row.id, atom.arg, out)?,
             b"worktreepath" => {
-                if row.name == self.head
-                    && let Some(path) = self.worktree
-                {
-                    out.extend_from_slice(path);
+                if let Some(path) = self.worktrees.get(row.name) {
+                    out.extend_from_slice(path.as_os_str().as_bytes());
                 }
             }
             b"push" => return Err(Error::unsupported("push destination")),
@@ -271,7 +287,18 @@ fn list<H: HashKind>(
         Objects { store: &store, minimum: revision::minimum(&ctx.repo.config, &store)?, raw: Vec::new(), loaded: None };
     let needs_tracking = q.format.has(b"upstream") || q.sorts.iter().any(|s| s.atom.key == b"upstream");
     let tracking = if needs_tracking { tracking::read(&ctx.repo.config)? } else { Vec::new() };
-    let worktree = ctx.repo.layout.worktree.as_ref().map(|p| p.as_os_str().as_bytes());
+    let mut worktrees = std::collections::BTreeMap::new();
+    if branches.is_some() || q.format.has(b"worktreepath") || q.sorts.iter().any(|s| s.atom.key == b"worktreepath") {
+        for wt in crate::worktree::registrations(ctx)? {
+            if wt.bare {
+                continue;
+            }
+            let name = refs.resolve(RefName::new(&wt.head)?)?.name;
+            if name.starts_with(b"refs/heads/") {
+                worktrees.insert(name, wt.root);
+            }
+        }
+    }
     let detached = if branches.is_some_and(|b| b.accepts(b"HEAD"))
         && head.name == b"HEAD"
         && let Some(id) = head.id
@@ -281,13 +308,14 @@ fn list<H: HashKind>(
         None
     };
     let mut reader = Reader {
+        strict: ctx.repo.config.boolean("core.warnambiguousrefs", true)?,
         refs: &names,
         head: detached.as_ref().map_or(head.name.as_slice(), |(_, label)| label.as_slice()),
         objects,
         scratch: Vec::new(),
         tracking: &tracking,
         history: None,
-        worktree,
+        worktrees,
     };
     let mut points = Vec::new();
     let mut tests = Vec::new();
@@ -307,6 +335,9 @@ fn list<H: HashKind>(
     for reference in extra.iter().chain(&names) {
         let name = reference.name;
         if branches.is_some_and(|b| !b.accepts(name)) && !name.starts_with(b"(") {
+            continue;
+        }
+        if q.tags.as_ref().is_some_and(|tags| !tags.accepts(name)) {
             continue;
         }
         if !q.patterns.is_empty()
@@ -356,6 +387,12 @@ fn list<H: HashKind>(
             }
         }
         rows.sort_unstable_by(|a, b| {
+            if detached.is_some() {
+                let order = (b.name == reader.head).cmp(&(a.name == reader.head));
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
             for (i, sort) in q.sorts.iter().enumerate() {
                 let get = |start: usize| {
                     keys.get(start.saturating_add(i)).and_then(|r| arena.get(r.clone())).unwrap_or_default()
@@ -375,8 +412,30 @@ fn list<H: HashKind>(
     let width = branches.and_then(|b| rows.iter().map(|r| b.width(r.name)).max()).unwrap_or_default();
     for mut row in rows {
         line.clear();
-        if branches.is_none_or(|b| b.prefix(row.name, row.symref, row.name == reader.head, width, &mut line)) {
-            q.format.render(&mut line, |atom, out| reader.field(&mut row, atom, out))?;
+        let marker = if row.name == reader.head {
+            b'*'
+        } else if reader.worktrees.contains_key(row.name) {
+            b'+'
+        } else {
+            b' '
+        };
+        if branches.is_none_or(|b| b.prefix(row.name, row.symref, marker, width, &mut line)) {
+            q.format.render(&mut line, |atom, out| {
+                if atom.key == b"upstream"
+                    && atom.arg == b"short"
+                    && let Some((paint, reset)) = branches.and_then(crate::branch::List::upstream_colour)
+                {
+                    out.extend_from_slice(paint);
+                    reader.field(&mut row, atom, out)?;
+                    out.extend_from_slice(reset);
+                    Ok(())
+                } else {
+                    reader.field(&mut row, atom, out)
+                }
+            })?;
+        }
+        if let Some(tags) = &mut q.tags {
+            tags.append(&store, row.id, &mut line)?;
         }
         if q.omit_empty && line.is_empty() {
             continue;

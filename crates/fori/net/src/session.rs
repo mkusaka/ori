@@ -12,13 +12,15 @@ use std::io::{BufReader, Read, Write};
 
 mod fetch;
 pub mod push;
-pub use fetch::Pack;
+pub use fetch::{Pack, Progress};
 
 #[derive(Default)]
 struct Capabilities {
     format: Option<Format>,
     list: bool,
     fetch: bool,
+    depth: bool,
+    filter: bool,
     sideband: bool,
     report: bool,
     atomic: bool,
@@ -38,7 +40,11 @@ impl Capabilities {
                     return Err(invalid("duplicate object format"));
                 }
             }
-            b"fetch" => self.fetch = true,
+            b"fetch" => {
+                self.fetch = true;
+                self.depth = value.split(|&b| b == b' ').any(|feature| feature == b"shallow");
+                self.filter = value.split(|&b| b == b' ').any(|feature| feature == b"filter");
+            }
             b"report-status" => self.report = true,
             b"atomic" => self.atomic = true,
             b"delete-refs" => self.delete = true,

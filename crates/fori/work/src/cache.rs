@@ -51,8 +51,21 @@ pub fn status_scan<H: HashKind>(
     mode: Untracked,
     time: Timestamp,
 ) -> Result<(Scan, CacheUpdate)> {
+    // UNTR only records paths that survived ignore processing.
+    if mode == Untracked::Unfiltered {
+        return Ok((scan(repo, image, mode)?, CacheUpdate::Keep));
+    }
     let policy = repo.untracked_policy()?;
-    let plain = |update| Ok((scan(repo, image, mode)?, update));
+    // Even without UNTR, the image already has the names needed to build
+    // the directory tree. Don't decode stat data and object IDs a second time.
+    let plain = |update| {
+        let result = if mode == Untracked::No {
+            scan(repo, image, mode)?
+        } else {
+            scan::image_listing(repo, image, mode, Ignore::open(repo)?, None)?
+        };
+        Ok((result, update))
+    };
     let present = image.extension(b"UNTR").is_some();
     if policy.setting == UntrackedPolicy::Remove {
         return plain(if present { CacheUpdate::Remove } else { CacheUpdate::Keep });
@@ -105,13 +118,13 @@ pub fn status_scan<H: HashKind>(
     });
     let initialize = stored.as_ref().is_none_or(|c| c.directories.is_empty() || c.header.dir_flags != header.dir_flags);
     let mut cache = Recorder::new(old, time, repo.policies()?.stat.nanoseconds);
-    let mut result = scan::cached_listing(repo, image, mode, rules.clone(), &mut cache)?;
+    let mut result = scan::image_listing(repo, image, mode, rules.clone(), Some(&mut cache))?;
     if cache.lost_witness {
         // A normal-mode directory may have stopped after one child supplied
         // proof of non-emptiness. If that proof disappeared, siblings that
         // were never visited may still contain files. Rebuild before output.
         cache = Recorder::new(None, time, repo.policies()?.stat.nanoseconds);
-        result = scan::cached_listing(repo, image, mode, rules, &mut cache)?;
+        result = scan::image_listing(repo, image, mode, rules, Some(&mut cache))?;
     }
     if !cache.changed && !initialize {
         return Ok((result, CacheUpdate::Keep));
@@ -185,6 +198,43 @@ impl<'a, H: HashKind> Recorder<'a, H> {
         self.changed |= other.changed;
         self.lost_witness |= other.lost_witness;
         self.rows.extend(other.rows)
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn clean_leaf(
+        &mut self,
+        fd: rustix::fd::BorrowedFd<'_>,
+        dir: &crate::tracked::Directory<'_>,
+        slots: &mut [Option<FileStat>],
+        scratch: &mut Vec<u8>,
+        flags: fs::AtFlags,
+    ) -> bool {
+        let Some((cache, parent)) = self.old.zip(self.parent) else { return false };
+        let Some(saved) = cache.child(parent, dir.name).and_then(|i| cache.directories.get(i)) else { return false };
+        let Some(stat) = saved.stat else { return false };
+        if saved.check_only
+            || saved.ignore.is_some()
+            || saved.children != 0
+            || !saved.untracked.is_empty()
+            || stat.is_racy(0o040000, self.time, self.nanos)
+        {
+            return false;
+        }
+        let Ok(s) = fs::statat(fd, dir.name, fs::AtFlags::SYMLINK_NOFOLLOW) else { return false };
+        if fs::FileType::from_raw_mode(s.st_mode) != fs::FileType::Directory
+            || FileStat::from(s).stat != stat
+            || !dir.cached_files(fd, slots, scratch, flags)
+        {
+            return false;
+        }
+        self.rows.push(Row {
+            name: dir.name.into(),
+            stat,
+            ignore: None,
+            check_only: false,
+            files: Vec::new(),
+            children: Vec::new(),
+        });
+        true
     }
     pub(crate) fn enter(&mut self, fd: &OwnedFd, path: &[u8], check_only: bool) -> Result<Visit<H>> {
         let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();

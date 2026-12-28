@@ -1,8 +1,9 @@
-mod tracking;
+mod relocate;
+pub(crate) mod tracking;
 use crate::{Context, ExitStatus, config, effects::refs, ranges, refs::branch_name, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore, Target};
-use std::{ffi::OsString, fs, io::ErrorKind, os::unix::ffi::OsStrExt, path::Path};
+use std::{ffi::OsString, os::unix::ffi::OsStrExt, path::PathBuf};
 use tracking::Mode;
 
 pub(super) fn handles(args: &[OsString]) -> bool {
@@ -37,6 +38,8 @@ pub(super) fn handles(args: &[OsString]) -> bool {
 #[derive(Default)]
 struct Options<'a> {
     delete: bool,
+    rename: bool,
+    copy: bool,
     force: bool,
     log: bool,
     quiet: bool,
@@ -57,6 +60,8 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 break;
             }
             b"--delete" => opts.delete = true,
+            b"--copy" => opts.copy = true,
+            b"--move" => opts.rename = true,
             b"--force" => opts.force = true,
             b"--create-reflog" => opts.log = true,
             b"--no-track" => opts.track = Mode::None,
@@ -70,10 +75,19 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             [b'-', b'u', target @ ..] => opts.upstream = Some(target),
             arg if arg.starts_with(b"--set-upstream-to=") => opts.upstream = arg.strip_prefix(b"--set-upstream-to="),
             b"--quiet" => opts.quiet = true,
+            b"--verbose" if opts.delete || opts.rename || opts.copy => (),
             [b'-', flags @ ..] if !flags.is_empty() => {
                 for &flag in flags {
                     match flag {
                         b'd' => opts.delete = true,
+                        b'm' | b'M' => {
+                            opts.rename = true;
+                            opts.force |= flag == b'M';
+                        }
+                        b'c' | b'C' => {
+                            opts.copy = true;
+                            opts.force |= flag == b'C';
+                        }
                         b'D' => {
                             opts.force = true;
                             opts.delete = true;
@@ -81,6 +95,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         b'f' => opts.force = true,
                         b't' => opts.track = Mode::Direct,
                         b'q' => opts.quiet = true,
+                        b'v' => (),
                         _ => return Err(Error::unsupported("branch option")),
                     }
                 }
@@ -96,6 +111,19 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitStatus> {
     let store = refs::store::<H>(ctx)?;
+    if opts.rename || opts.copy {
+        if opts.rename == opts.copy
+            || opts.describe
+            || opts.unset
+            || opts.upstream.is_some()
+            || opts.delete
+            || opts.track != Mode::Auto
+            || opts.log
+        {
+            return Ok(ExitStatus::Usage);
+        }
+        return relocate::run(ctx, &*store, opts);
+    }
     if opts.describe {
         return description(ctx, &*store, opts);
     }
@@ -118,14 +146,34 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
     if existing && !opts.force {
         return Err(Error::invalid("a branch with that name already exists"));
     }
-    if existing && in_use(ctx, &*store, &full)? {
-        return Err(Error::invalid("cannot force update a branch in use"));
+    if existing && let Some((path, _)) = in_use(ctx, &*store, &full)? {
+        return Err(Error::invalid(format!(
+            "cannot force update the branch '{}' used by worktree at '{}'",
+            String::from_utf8_lossy(short),
+            path.display()
+        )));
     }
     let head = store.resolve(RefName::new(b"HEAD")?)?;
     let start = rest.first().copied().unwrap_or_else(|| head.name.strip_prefix(b"refs/heads/").unwrap_or(b"HEAD"));
     let short = full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("invalid branch"))?;
-    let tracking = tracking::plan::<H>(ctx, short, start, opts.track)?;
-    let id = ranges::commit(ctx, &ctx.objects::<H>()?, start)?;
+    let objects = ctx.objects::<H>()?;
+    let (id, tracking) = if let Some(pos) = start.windows(3).position(|part| part == b"...") {
+        if matches!(opts.track, Mode::Direct | Mode::Inherit) {
+            return Err(Error::invalid("cannot track a merge base"));
+        }
+        let (left, suffix) = start.split_at(pos);
+        let right = suffix.strip_prefix(b"...").ok_or_else(|| Error::invalid("invalid merge base"))?;
+        let first = ranges::commit(ctx, &objects, left)?;
+        let second = ranges::commit(ctx, &objects, right)?;
+        let bases = ranges::history(ctx, &objects)?.merge_bases(first, &[second])?;
+        let [base] = bases.as_slice() else {
+            return Err(Error::invalid("no unique merge base"));
+        };
+        (*base, None)
+    } else {
+        let tracking = tracking::plan::<H>(ctx, short, start, opts.track)?;
+        (ranges::commit(ctx, &objects, start)?, tracking)
+    };
     let prefix = if existing { b"branch: Reset to ".as_slice() } else { b"branch: Created from " };
     let edit = Edit {
         name,
@@ -134,7 +182,7 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
         follow: Follow::Dereference,
         message: &[prefix, start].concat(),
     };
-    refs::publish(ctx, &*store, &[edit], opts.log)?;
+    refs::publish_named(ctx, &*store, edit, opts.log)?;
     if let Some(plan) = tracking {
         plan.install(ctx, short, opts.quiet)?;
     }
@@ -153,16 +201,24 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let mut messages = Vec::new();
     let mut sections = Vec::new();
     for &short in &opts.names {
-        let full = branch_name(ctx, short)?;
-        let name = RefName::new(&full)?;
-        if in_use(ctx, store, &full)? {
-            eprintln!("error: cannot delete branch '{}' in use", String::from_utf8_lossy(short));
+        let full = if short.starts_with(b"@{-") {
+            branch_name(ctx, short)?
+        } else {
+            [b"refs/heads/".as_slice(), short].concat()
+        };
+        let name = RefName::for_deletion(&full)?;
+        if let Some((path, bisect)) = in_use(ctx, store, &full)? {
+            let reason = if bisect { " for bisect" } else { "" };
+            eprintln!(
+                "error: cannot delete branch '{}' used by worktree at '{}'{reason}",
+                String::from_utf8_lossy(short),
+                path.display()
+            );
             result = ExitStatus::Failure;
             continue;
         }
-        let id = match store.read(name)? {
-            Some(Target::Direct(id, _)) => id,
-            Some(Target::Symbolic(_)) => return Err(Error::unsupported("delete symbolic branch")),
+        let target = match store.read(name)? {
+            Some(target) => target,
             None => {
                 eprintln!("error: branch '{}' not found", String::from_utf8_lossy(short));
                 result = ExitStatus::Failure;
@@ -170,22 +226,40 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             }
         };
         let short = full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("invalid branch"))?;
-        if !opts.force
-            && !ranges::history(ctx, &objects)?.is_ancestor(
-                id,
-                tracking::upstream(&ctx.repo.config, store, short)?
-                    .or(head.id)
-                    .ok_or_else(|| Error::invalid("missing HEAD"))?,
-            )?
+        let broken = RefName::new(&full).is_err();
+        if let Target::Direct(id, _) = target
+            && !broken
+            && !opts.force
+            && !tracking::upstream(&ctx.repo.config, store, short)?
+                .or(head.id)
+                .map(|tip| ranges::history(ctx, &objects)?.is_ancestor(id, tip))
+                .transpose()?
+                .unwrap_or(false)
         {
-            eprintln!("error: the branch '{}' is not fully merged", String::from_utf8_lossy(short));
+            let label = String::from_utf8_lossy(short);
+            eprintln!("error: the branch '{label}' is not fully merged");
+            if ctx.repo.config.boolean("advice.forcedeletebranch", true)? {
+                eprintln!("hint: If you are sure you want to delete it, run 'git branch -D {label}'");
+                if ctx.repo.config.raw("advice.forcedeletebranch").is_none() {
+                    eprintln!(
+                        "hint: Disable this message with \"git config set --global advice.forceDeleteBranch false\""
+                    );
+                }
+            }
             result = ExitStatus::Failure;
             continue;
         }
         if !opts.quiet {
-            let hex = id.hex();
-            let abbrev = revision::abbreviated(&objects, id, &hex, minimum)?;
-            messages.push([b"Deleted branch ".as_slice(), short, b" (was ", abbrev, b")."].concat());
+            let hex;
+            let previous = match &target {
+                Target::Symbolic(s) => s.as_slice(),
+                Target::Direct(..) if broken => b"broken",
+                Target::Direct(id, _) => {
+                    hex = id.hex();
+                    revision::abbreviated(&objects, *id, &hex, minimum)?
+                }
+            };
+            messages.push([b"Deleted branch ".as_slice(), short, b" (was ", previous, b")."].concat());
         }
         let section = [b"branch.".as_slice(), short].concat();
         if ctx.repo.config.entries().any(|(_, k, _)| k.rsplitn(2, |&c| c == b'.').nth(1) == Some(&section)) {
@@ -256,42 +330,32 @@ fn description<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts: &O
     Ok(ExitStatus::Success)
 }
 
-fn in_use<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, branch: &[u8]) -> Result<bool> {
-    let common = &ctx.repo.layout.common_dir;
-    let main = if common == &ctx.repo.layout.git_dir { b"HEAD".as_slice() } else { b"main-worktree/HEAD" };
-    if store.resolve(RefName::new(main)?)?.name == branch || operation(common, branch)? {
-        return Ok(true);
-    }
-    let path = common.join("worktrees");
-    let entries = match fs::read_dir(&path) {
-        Ok(iter) => iter,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(Error::io("read", path, e)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| Error::io("read", &path, e))?;
-        if !entry.file_type().map_err(|e| Error::io("stat", entry.path(), e))?.is_dir() {
+pub(crate) fn in_use<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn RefStore<H>,
+    branch: &[u8],
+) -> Result<Option<(PathBuf, bool)>> {
+    use crate::worktree::{read, registrations};
+    let short = branch.strip_prefix(b"refs/heads/").unwrap_or(branch);
+    for wt in registrations(ctx)? {
+        if wt.bare {
             continue;
         }
-        let head = [b"worktrees/".as_slice(), entry.file_name().as_bytes(), b"/HEAD"].concat();
-        if store.resolve(RefName::new(&head)?)?.name == branch || operation(&entry.path(), branch)? {
-            return Ok(true);
+        let bisect = wt.dir.join("BISECT_LOG");
+        if bisect.try_exists().map_err(|e| Error::io("stat", &bisect, e))?
+            && read(&wt.dir.join("BISECT_START"))?.is_some_and(|s| s == short || s == branch)
+        {
+            return Ok(Some((wt.root, true)));
+        }
+        if store.resolve(RefName::new(&wt.head)?)?.name == branch {
+            return Ok(Some((wt.root, false)));
+        }
+        for file in ["rebase-merge/head-name", "rebase-apply/head-name", "rebase-merge/update-refs"] {
+            let Some(data) = read(&wt.dir.join(file))? else { continue };
+            if data.split(|&b| b == b'\n').any(|line| line == branch || line == short) {
+                return Ok(Some((wt.root, false)));
+            }
         }
     }
-    Ok(false)
-}
-
-fn operation(dir: &Path, branch: &[u8]) -> Result<bool> {
-    for file in ["rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START", "rebase-merge/update-refs"] {
-        let path = dir.join(file);
-        let data = match fs::read(&path) {
-            Ok(data) => data,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(Error::io("read", path, e)),
-        };
-        if data.split(|&b| b == b'\n').any(|line| line == branch || Some(line) == branch.strip_prefix(b"refs/heads/")) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(None)
 }

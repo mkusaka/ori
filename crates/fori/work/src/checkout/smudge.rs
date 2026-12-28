@@ -6,6 +6,7 @@ enum Encoding {
     Utf8,
     Latin1,
     Utf16 { little: bool, bom: bool },
+    Utf32 { little: bool, bom: bool },
 }
 
 /// Conversion before the external driver. Keep the layout independent of
@@ -31,16 +32,29 @@ impl Smudge {
             Attribute::Set => return Err(Error::invalid("missing working-tree-encoding value")),
         };
         let matches = |a, b| name.eq_ignore_ascii_case(a) || name.eq_ignore_ascii_case(b);
+        // Generic UTF-16/32 use the platform converter's BOM convention.
+        // Darwin iconv emits big endian even on little-endian hardware.
+        let native = cfg!(all(target_os = "linux", target_endian = "little"));
         let encoding = if name.is_empty() || matches(b"UTF8", b"UTF-8") {
             Encoding::Utf8
         } else if matches(b"LATIN1", b"ISO-8859-1") {
             Encoding::Latin1
         } else if matches(b"UTF-16", b"UTF16") {
-            Encoding::Utf16 { little: cfg!(target_endian = "little"), bom: true }
+            Encoding::Utf16 { little: native, bom: true }
         } else if matches(b"UTF-16LE", b"UTF16LE") {
             Encoding::Utf16 { little: true, bom: false }
         } else if matches(b"UTF-16BE", b"UTF16BE") {
             Encoding::Utf16 { little: false, bom: false }
+        } else if matches(b"UTF-16LE-BOM", b"UTF16LE-BOM") {
+            Encoding::Utf16 { little: true, bom: true }
+        } else if matches(b"UTF-16BE-BOM", b"UTF16BE-BOM") {
+            Encoding::Utf16 { little: false, bom: true }
+        } else if matches(b"UTF-32", b"UTF32") {
+            Encoding::Utf32 { little: native, bom: true }
+        } else if matches(b"UTF-32LE", b"UTF32LE") {
+            Encoding::Utf32 { little: true, bom: false }
+        } else if matches(b"UTF-32BE", b"UTF32BE") {
+            Encoding::Utf32 { little: false, bom: false }
         } else {
             return Err(Error::unsupported("working-tree-encoding"));
         };
@@ -80,6 +94,12 @@ impl Smudge {
             Encoding::Latin1 => {
                 for c in text.chars() {
                     scratch.push(u8::try_from(c).map_err(|_| Error::invalid("character outside Latin-1"))?);
+                }
+            }
+            Encoding::Utf32 { little, bom } => {
+                for word in bom.then_some(0xfeff).into_iter().chain(text.chars().map(u32::from)) {
+                    let bytes = if little { word.to_le_bytes() } else { word.to_be_bytes() };
+                    scratch.extend_from_slice(&bytes);
                 }
             }
             Encoding::Utf16 { little, bom } => {

@@ -4,6 +4,7 @@
 mod bitmap;
 mod cache;
 pub use cache::CacheTree;
+pub mod changes;
 mod decode;
 mod emit;
 mod encode;

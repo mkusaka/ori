@@ -1,0 +1,94 @@
+use super::*;
+use fori_core::watch::{Cursor, response};
+use std::{
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+};
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new(case: &str) -> io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("fw-{case}-{}", std::process::id()));
+        fs::create_dir(&path)?;
+        Ok(Self(path.canonicalize()?))
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn ask(roots: &mut Roots, root: &Path, since: Option<Cursor>) -> io::Result<(Cursor, Option<Vec<u8>>)> {
+    let mut out = Vec::new();
+    if let Err(e) = roots.answer(Query { root: root.to_owned(), git_dir: root.join(".git"), since }, &mut out) {
+        assert!(out.is_empty(), "a gap must not issue a cursor");
+        return Err(e);
+    }
+    response(&mut out.as_slice())
+}
+
+#[test]
+fn cookie_and_two_readers_on_one_stream() -> io::Result<()> {
+    // On macOS a newly subscribed stream can receive delayed root events
+    // from creating the fixture. A gap gives the client no answer. As in
+    // serve(), discard that entire subscription, never an individual event.
+    // Require a complete uninterrupted run; never retry a wrong answer,
+    // a timeout, a missing path, or any other I/O error.
+    let dir = Scratch::new("cookie")?;
+    for _ in 0..4 {
+        match two_readers(&dir) {
+            Err(e) if e.get_ref().is_some_and(|e| e.is::<roots::Gap>()) => (),
+            other => return other,
+        }
+    }
+    two_readers(&dir)
+}
+
+fn two_readers(dir: &Scratch) -> io::Result<()> {
+    let a = dir.0.join("a");
+    let b = dir.0.join("b");
+    for path in [&a, &b] {
+        fs::create_dir_all(path.join(".git"))?;
+        fs::create_dir_all(path.join("sub"))?;
+    }
+    let mut roots = Roots::new()?;
+    let (first, paths) = ask(&mut roots, &a, None)?;
+    assert!(paths.is_none());
+    fs::write(a.join(".gitignore"), b"ignored")?;
+    let (other, paths) = ask(&mut roots, &b, Some(first))?;
+    assert!(paths.is_none());
+    let (middle, paths) = ask(&mut roots, &a, Some(first))?;
+    assert!(paths.unwrap().split(|&c| c == 0).any(|p| p == b".gitignore"));
+    fs::write(a.join("sub/f"), b"changed")?;
+    for reader in [first, middle] {
+        let (_, paths) = ask(&mut roots, &a, Some(reader))?;
+        let paths = paths.unwrap();
+        assert!(paths.split(|&c| c == 0).any(|p| p == b"sub/f"));
+        if reader == first {
+            assert!(paths.split(|&c| c == 0).any(|p| p == b".gitignore"));
+        }
+    }
+    assert_eq!(ask(&mut roots, &b, Some(other))?, (other, Some(Vec::new())));
+    // Test restart with a stable root. A pending rename notice is itself
+    // a valid gap, even when delivered to the replacement subscription.
+    drop(roots);
+    let mut roots = Roots::new()?;
+    let (new, paths) = ask(&mut roots, &a, Some(middle))?;
+    assert!(paths.is_none());
+    assert_ne!(new.epoch, middle.epoch);
+    fs::rename(&a, dir.0.join("old"))?;
+    fs::create_dir_all(a.join(".git"))?;
+    let failure = ask(&mut roots, &a, Some(new)).unwrap_err();
+    assert!(failure.get_ref().is_some_and(|e| e.is::<roots::Gap>()));
+    Ok(())
+}
+
+#[test]
+fn idle_exit_after_bad_request() -> io::Result<()> {
+    let dir = Scratch::new("idle")?;
+    let socket = dir.0.join("sock");
+    let listener = UnixListener::bind(&socket)?;
+    drop(UnixStream::connect(&socket)?);
+    serve(&listener, Duration::from_millis(10))
+}

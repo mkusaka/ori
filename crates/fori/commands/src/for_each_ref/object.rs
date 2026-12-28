@@ -53,7 +53,7 @@ impl<H: HashKind> Objects<'_, H> {
         if key == b"objectname" {
             return self.oid(id, arg, out);
         }
-        if key == b"objecttype" || key == b"objectsize" {
+        if key == b"objecttype" || key == b"objectsize" || (key == b"raw" && arg == b"size") {
             let (kind, size) = self.store.header(&id)?;
             if key == b"objecttype" {
                 out.extend_from_slice(kind.name().as_bytes());
@@ -63,11 +63,17 @@ impl<H: HashKind> Objects<'_, H> {
             return Ok(());
         }
         let kind = self.read(id)?;
+        if key == b"raw" {
+            out.extend_from_slice(&self.raw);
+            return Ok(());
+        }
+        let mut signature = b"".as_slice();
         let message = match kind {
             ObjectKind::Commit => {
                 let c = Commit::<H>::parse(&self.raw)?;
                 match key {
                     b"tree" => return self.oid(c.tree, arg, out),
+                    b"numparent" => return write!(out, "{}", c.parents().count()).map_err(output_error),
                     b"parent" => {
                         for (i, parent) in c.parents().enumerate() {
                             if i != 0 {
@@ -88,21 +94,47 @@ impl<H: HashKind> Objects<'_, H> {
                     b"tag" => out.extend_from_slice(t.name),
                     _ => {}
                 }
-                t.message()
+                let message = t.message();
+                let start = self.raw.len().saturating_sub(message.len());
+                if let Some((_, range)) = t.signatures().find(|(_, range)| range.start >= start) {
+                    signature = self.raw.get(range).unwrap_or_default();
+                }
+                message
             }
             _ => return Ok(()),
         };
         match (key, arg) {
             (b"contents", b"") => out.extend_from_slice(message),
             (b"contents", b"size") => write!(out, "{}", message.len()).map_err(output_error)?,
+            (b"contents", b"signature") => out.extend_from_slice(signature),
             (b"subject" | b"body" | b"contents", _) => {
-                let msg = message.trim_ascii_start();
-                let end = msg.windows(2).position(|w| w == b"\n\n").unwrap_or(msg.len());
-                let (subject, body) = msg.split_at(end);
+                let msg = message.strip_suffix(signature).unwrap_or(message);
+                let mut rest = msg;
+                let mut found = false;
+                for line in msg.split_inclusive(|&b| b == b'\n') {
+                    let line_text = line.strip_suffix(b"\n").unwrap_or(line);
+                    let line_text = line_text.strip_suffix(b"\r").unwrap_or(line_text);
+                    if line_text.is_empty() {
+                        if found {
+                            break;
+                        }
+                    } else if key != b"body" && arg != b"body" {
+                        if found {
+                            out.push(b' ');
+                        }
+                        out.extend_from_slice(line_text);
+                    }
+                    found |= !line_text.is_empty();
+                    rest = rest.get(line.len()..).unwrap_or_default();
+                }
                 if key == b"body" || arg == b"body" {
-                    out.extend_from_slice(body.trim_ascii_start());
-                } else {
-                    out.extend(subject.trim_ascii_end().iter().map(|&b| if b == b'\n' { b' ' } else { b }));
+                    while let Some(next) = rest.strip_prefix(b"\n").or_else(|| rest.strip_prefix(b"\r\n")) {
+                        rest = next;
+                    }
+                    out.extend_from_slice(rest);
+                    if key == b"body" {
+                        out.extend_from_slice(signature);
+                    }
                 }
             }
             _ => identity(&self.raw, kind, key, arg, out)?,
@@ -148,6 +180,39 @@ fn identity(raw: &[u8], kind: ObjectKind, key: &[u8], arg: &[u8], out: &mut Vec<
     Ok(())
 }
 
+fn relative(stamp: i64, out: &mut Vec<u8>) -> Result<()> {
+    let age = jiff::Timestamp::now().as_second().saturating_sub(stamp);
+    if age < 0 {
+        out.extend_from_slice(b"in the future");
+        return Ok(());
+    }
+    let plural = |n| if n == 1 { "" } else { "s" };
+    let mut n = age;
+    for (unit, cut, divisor) in [("second", 90, 60), ("minute", 90, 60), ("hour", 36, 24)] {
+        if n < cut {
+            return write!(out, "{n} {unit}{} ago", plural(n)).map_err(output_error);
+        }
+        n = n.saturating_add(divisor / 2) / divisor;
+    }
+    let (n, unit) = match n {
+        0..14 => (n, "day"),
+        14..70 => ((n + 3) / 7, "week"),
+        70..365 => ((n + 15) / 30, "month"),
+        365..1825 => {
+            let months = (n * 12 + 182) / 365;
+            let years = months / 12;
+            let rest = months % 12;
+            if rest != 0 {
+                return write!(out, "{years} year{}, {rest} month{} ago", plural(years), plural(rest))
+                    .map_err(output_error);
+            }
+            (years, "year")
+        }
+        _ => ((n.saturating_add(183)) / 365, "year"),
+    };
+    write!(out, "{n} {unit}{} ago", plural(n)).map_err(output_error)
+}
+
 pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let mut parts = raw.split(|&b| b == b' ');
     let seconds = parts.next().unwrap_or_default();
@@ -157,6 +222,9 @@ pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()
         _ => {
             let invalid = || Error::invalid("invalid reference date");
             let stamp = std::str::from_utf8(seconds).ok().and_then(|s| s.parse::<i64>().ok()).ok_or_else(invalid)?;
+            if arg == b"relative" {
+                return relative(stamp, out);
+            }
             let zone = parts.next().ok_or_else(invalid)?;
             let [sign @ (b'+' | b'-'), a, b, c, d] = zone else { return Err(invalid()) };
             let hours = revision::number(&[*a, *b])? as i64;
@@ -164,12 +232,36 @@ pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()
             let offset = (hours * 60 + minutes) * if *sign == b'-' { -60 } else { 60 };
             let local =
                 jiff::Timestamp::new(stamp.checked_add(offset).ok_or_else(invalid)?, 0).map_err(|_| invalid())?;
+            if let Some(pattern) = arg.strip_prefix(b"format:") {
+                let tz = jiff::tz::Offset::from_seconds(i32::try_from(offset).map_err(|_| invalid())?)
+                    .map_err(|_| invalid())?;
+                let time = jiff::Timestamp::new(stamp, 0)
+                    .map_err(|_| invalid())?
+                    .to_zoned_datetime(jiff::tz::TimeZone::fixed(tz));
+                let value =
+                    jiff::fmt::strtime::format(pattern, &time).map_err(|_| Error::unsupported("date format"))?;
+                out.extend_from_slice(value.as_bytes());
+                return Ok(());
+            }
+            if arg == b"local" || arg.ends_with(b"-local") {
+                let time = jiff::Timestamp::new(stamp, 0)
+                    .map_err(|_| invalid())?
+                    .to_zoned_datetime(jiff::tz::TimeZone::system());
+                let pattern = match arg {
+                    b"short-local" => "%Y-%m-%d",
+                    b"iso-local" | b"iso8601-local" => "%Y-%m-%d %H:%M:%S %z",
+                    b"local" | b"default-local" => "%a %b %-d %H:%M:%S %Y",
+                    _ => return Err(Error::unsupported("local date format")),
+                };
+                return write!(out, "{}", time.strftime(pattern)).map_err(output_error);
+            }
             let pattern = match arg {
                 b"short" => "%Y-%m-%d",
                 b"rfc" | b"rfc2822" => "%a, %-d %b %Y %H:%M:%S",
                 b"iso" | b"iso8601" => "%Y-%m-%d %H:%M:%S",
                 b"iso-strict" | b"iso8601-strict" => "%Y-%m-%dT%H:%M:%S",
-                _ => "%a %b %-d %H:%M:%S %Y",
+                b"" | b"default" | b"normal" => "%a %b %-d %H:%M:%S %Y",
+                _ => return Err(Error::unsupported("date format")),
             };
             write!(out, "{}", local.strftime(pattern)).map_err(output_error)?;
             match arg {

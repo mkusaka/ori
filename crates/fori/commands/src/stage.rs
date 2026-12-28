@@ -61,7 +61,7 @@ impl<H: HashKind> Snapshot<H> {
         Self::read_with(path, |bytes, _| Image::open_for_diff(bytes))
     }
 
-    fn read_with(path: &Path, open: impl FnOnce(Vec<u8>, &Metadata) -> Result<Image<H>>) -> Result<Self> {
+    pub(super) fn read_with(path: &Path, open: impl FnOnce(Vec<u8>, &Metadata) -> Result<Image<H>>) -> Result<Self> {
         let err = |e| Error::io("read index", path, e);
         for _ in 0..3 {
             let mut file = match File::open(path) {

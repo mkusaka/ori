@@ -5,10 +5,6 @@ use fori_work::FileStat;
 use std::{io::Write, ops::Range};
 
 pub(crate) fn policy(ctx: &Context<'_>) -> Result<StatOptions> {
-    let config = &ctx.repo.config;
-    if config.get("core.fsmonitor").is_some() {
-        return Err(Error::unsupported("fsmonitor"));
-    }
     Ok(ctx.repo.policies()?.stat)
 }
 
@@ -38,7 +34,9 @@ pub(crate) struct Updates<H: HashKind> {
     pub(crate) filter_ran: bool,
     pub(crate) force_write: bool,
     pub(crate) discard_undo: bool,
+    pub(crate) discard_tree: bool,
     pub(crate) cache: fori_work::CacheUpdate,
+    pub(crate) monitor: Option<fori_index::changes::MonitorUpdate>,
     pub(crate) updated_workdir: bool,
     pub(crate) updated_skipworktree: bool,
 }
@@ -57,12 +55,17 @@ impl<H: HashKind> Updates<H> {
         self.items.is_empty()
             && !self.force_write
             && !self.discard_undo
+            && !self.discard_tree
             && matches!(self.cache, fori_work::CacheUpdate::Keep | fori_work::CacheUpdate::IfWriting(_))
     }
 
     // Preserve already observed content comparisons: a filter must never be replayed.
     pub(crate) fn compared(&mut self, slot: fori_index::Slot) {
         self.compared.push(slot);
+    }
+
+    pub(crate) fn has_compared(&self, slot: fori_index::Slot) -> bool {
+        self.compared.binary_search(&slot).is_ok()
     }
 
     fn check_racy(&mut self, ctx: &Context<'_>, base: &Snapshot<H>) -> Result<()> {
@@ -77,7 +80,7 @@ impl<H: HashKind> Updates<H> {
             {
                 continue;
             }
-            let compared = self.compared.binary_search(&slot).is_ok();
+            let compared = self.has_compared(slot);
             if self.filter_ran && compared {
                 // A filter can rewrite an earlier path without changing stat data.
                 // Do not run it twice; force a content check on the next observation.
@@ -146,7 +149,9 @@ impl<H: HashKind> Updates<H> {
             racily_dirty: &dirty,
         };
         let plan = base.index.splice(&edits, &options)?;
+        let plan = if let Some(update) = &self.monitor { plan.with_monitor(update)? } else { plan };
         let plan = if self.discard_undo { plan.discard_undo() } else { plan };
+        let plan = if self.discard_tree { plan.discard_tree() } else { plan };
         use fori_work::CacheUpdate;
         let plan = match &self.cache {
             CacheUpdate::Keep => plan,
@@ -191,8 +196,7 @@ fn acceleration(c: &fori_repo::Config, entries: usize) -> Result<Option<(bool, u
     Ok(Some((eoie, blocks)))
 }
 
-fn lock_index(ctx: &Context<'_>) -> Result<Lock> {
-    use std::os::unix::fs::PermissionsExt;
+pub(crate) fn check_write_config(ctx: &Context<'_>) -> Result<()> {
     let config = &ctx.repo.config;
     config.boolean("index.skiphash", false)?;
     acceleration(config, 0)?;
@@ -204,6 +208,12 @@ fn lock_index(ctx: &Context<'_>) -> Result<Lock> {
     {
         return Err(Error::unsupported("index write configuration"));
     }
+    Ok(())
+}
+
+fn lock_index(ctx: &Context<'_>) -> Result<Lock> {
+    use std::os::unix::fs::PermissionsExt;
+    check_write_config(ctx)?;
     let shared = ctx.storage()?.shared_repository;
     let lock = Lock::take_index(&ctx.repo.layout.index_file, fori_core::FileMode::Normal)?;
     if shared != 0 {
@@ -229,6 +239,22 @@ pub(crate) struct LockedIndex<H: HashKind> {
     base: Snapshot<H>,
 }
 
+/// Checkout plans borrow path names from the snapshot through execution.
+/// Keep the reservation tied to that image until the last borrow ends.
+pub(crate) struct Reservation {
+    lock: Lock,
+    image: std::rc::Rc<()>,
+}
+
+impl Reservation {
+    pub(crate) fn bind<H: HashKind>(self, base: Snapshot<H>) -> Result<LockedIndex<H>> {
+        if !std::rc::Rc::ptr_eq(&self.image, &base.identity()) {
+            return Err(Error::invalid("different index image after preflight"));
+        }
+        Ok(LockedIndex { lock: self.lock, base })
+    }
+}
+
 impl<H: HashKind> LockedIndex<H> {
     pub(crate) fn take(ctx: &Context<'_>) -> Result<Self> {
         let lock = lock_index(ctx)?;
@@ -236,12 +262,16 @@ impl<H: HashKind> LockedIndex<H> {
         Ok(Self { lock, base })
     }
 
-    pub(crate) fn after_preflight(ctx: &Context<'_>, base: Snapshot<H>) -> Result<Self> {
+    pub(crate) fn reserve(ctx: &Context<'_>, base: &Snapshot<H>) -> Result<Reservation> {
         let lock = lock_index(ctx)?;
         if !base.unchanged(&ctx.repo.layout.index_file) {
             return Err(Error::invalid("index changed during add preflight"));
         }
-        Ok(Self { lock, base })
+        Ok(Reservation { lock, image: base.identity() })
+    }
+
+    pub(crate) fn after_preflight(ctx: &Context<'_>, base: Snapshot<H>) -> Result<Self> {
+        Self::reserve(ctx, &base)?.bind(base)
     }
 
     pub(crate) fn optional(ctx: &Context<'_>, base: Snapshot<H>) -> Option<Self> {

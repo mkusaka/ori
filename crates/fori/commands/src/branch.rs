@@ -1,5 +1,5 @@
 //! A bare name without --list goes to the branch mutation driver.
-mod change;
+pub(super) mod change;
 use crate::{Context, ExitStatus, for_each_ref, revision};
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_odb::ObjectStore;
@@ -17,6 +17,7 @@ enum Scope {
 
 #[derive(Default)]
 pub(crate) struct List {
+    colour: crate::colour::Palette,
     scope: Scope,
     patterns: Vec<Pattern>,
     verbose: u8,
@@ -50,7 +51,7 @@ impl List {
         Some(match self.verbose {
             0=>b"",
             1=>b"%(objectname:short) %(if)%(upstream:track)%(then)%(upstream:track) %(end)%(subject)",
-            _=>b"%(objectname:short) %(if)%(upstream)%(then)[%(upstream:short)%(if)%(upstream:track)%(then): %(upstream:track,nobracket)%(end)] %(end)%(subject)",
+            _=>b"%(objectname:short) %(if)%(HEAD)%(then)%(else)%(if)%(worktreepath)%(then)(%(worktreepath)) %(end)%(end)%(if)%(upstream)%(then)[%(upstream:short)%(if)%(upstream:track)%(then): %(upstream:track,nobracket)%(end)] %(end)%(subject)",
         })
     }
 
@@ -70,16 +71,30 @@ impl List {
         std::str::from_utf8(bytes).map_or(bytes.len(), |s| s.chars().count())
     }
 
-    pub(crate) fn prefix(&self, name: &[u8], symref: &[u8], current: bool, width: usize, out: &mut Vec<u8>) -> bool {
+    pub(crate) fn upstream_colour(&self) -> Option<(&[u8], &[u8])> {
+        (!self.custom && self.colour.enabled())
+            .then(|| (self.colour.slot("upstream", b"\x1b[34m"), self.colour.reset()))
+    }
+
+    pub(crate) fn prefix(&self, name: &[u8], symref: &[u8], marker: u8, width: usize, out: &mut Vec<u8>) -> bool {
         if self.custom {
             return true;
         }
-        out.extend_from_slice(if current { b"* " } else { b"  " });
+        out.extend_from_slice(&[marker, b' ']);
+        if self.colour.enabled() {
+            out.extend_from_slice(match marker {
+                b'*' => self.colour.slot("current", b"\x1b[32m"),
+                b'+' => self.colour.slot("worktree", b"\x1b[36m"),
+                _ if name.starts_with(b"refs/remotes/") => self.colour.slot("remote", b"\x1b[31m"),
+                _ => self.colour.slot("local", b""),
+            });
+        }
         out.extend_from_slice(self.display(name));
         if self.verbose != 0 {
             out.extend(std::iter::repeat_n(b' ', width.saturating_sub(self.width(name))));
         }
-        if !symref.is_empty() {
+        out.extend_from_slice(self.colour.reset());
+        if !symref.is_empty() && (self.verbose == 0 || name.starts_with(b"refs/remotes/")) {
             out.extend_from_slice(b" -> ");
             out.extend_from_slice(
                 symref.strip_prefix(b"refs/remotes/").or_else(|| symref.strip_prefix(b"refs/heads/")).unwrap_or(symref),
@@ -94,13 +109,24 @@ impl List {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    for value in ctx.repo.config.all("branch.autosetuprebase") {
+        if !matches!(value, Some(b"never" | b"local" | b"remote" | b"always")) {
+            return Err(Error::invalid("malformed value for branch.autosetuprebase"));
+        }
+    }
     if change::handles(args) {
         return change::run(ctx, args);
     }
-    let mut opts = List::default();
+    let mut opts = List { colour: ctx.colour("branch")?, ..Default::default() };
     let mut list = false;
     let mut current = false;
     let mut forwarded = Vec::new();
+    for value in ctx.repo.config.all("branch.sort") {
+        let value = value.ok_or_else(|| Error::invalid("missing branch.sort"))?;
+        for_each_ref::validate_sort(value)?;
+        forwarded.push(OsString::from("--sort"));
+        forwarded.push(std::ffi::OsStr::from_bytes(value).to_owned());
+    }
     let mut args = args.iter().peekable();
     let mut options = true;
     while let Some(arg) = args.next() {
@@ -116,7 +142,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--all" => opts.scope = Scope::Both,
             b"--remotes" => opts.scope = Scope::Remote,
             b"--verbose" => opts.verbose = opts.verbose.saturating_add(1),
-            b"--no-color" | b"--color=never" => {}
+            b"--no-color" | b"--color=never" => opts.colour = opts.colour.force(false),
+            b"--color" | b"--color=always" => opts.colour = opts.colour.force(true),
+            b"--color=auto" => opts.colour = opts.colour.auto(),
             _ if bytes.starts_with(b"--") => {
                 let key = bytes.split(|&b| b == b'=').next().unwrap_or_default();
                 let required = match key {
@@ -169,6 +197,39 @@ pub(crate) fn detached<H: HashKind>(
     store: &ObjectStore<H>,
     head: Id<H>,
 ) -> Result<Vec<u8>> {
+    let git = &ctx.repo.layout.git_dir;
+    for (marker, source, action) in [
+        ("rebase-apply", "rebase-apply/head-name", b"rebasing ".as_slice()),
+        ("rebase-merge", "rebase-merge/head-name", b"rebasing "),
+        ("BISECT_LOG", "BISECT_START", b"bisect started on "),
+    ] {
+        if !git.join(marker).exists() {
+            continue;
+        }
+        let path = git.join(source);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io("read branch state", path, e)),
+        };
+        let name = bytes.trim_ascii_end();
+        let mut label = b"(no branch, ".to_vec();
+        label.extend_from_slice(action);
+        if let Some(id) = Id::<H>::from_hex(name) {
+            label.extend_from_slice(revision::abbreviated(
+                store,
+                id,
+                &id.hex(),
+                revision::minimum(&ctx.repo.config, store)?,
+            )?);
+        } else if name.is_empty() {
+            label.extend_from_slice(b"(null)");
+        } else {
+            label.extend_from_slice(name.strip_prefix(b"refs/heads/").unwrap_or(name));
+        }
+        label.push(b')');
+        return Ok(label);
+    }
     let log = refs.reflog(RefName::new(b"HEAD")?)?;
     for entry in log.entries().rev() {
         let Some(movement) = entry.message.strip_prefix(b"checkout: moving from ") else { continue };
@@ -179,6 +240,7 @@ pub(crate) fn detached<H: HashKind>(
         let mut named = false;
         if let Ok(rev) = revision::resolve::<H>(ctx, to)
             && let Some(name) = rev.name
+            && name != b"HEAD"
             && (rev.id == entry.new
                 || fori_history::peel(store, rev.id, fori_history::Peel::Tags, &mut Vec::new())?.0 == entry.new)
         {

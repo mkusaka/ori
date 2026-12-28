@@ -7,11 +7,18 @@ use std::{ffi::OsStr, path::Path, process::Command};
 
 pub(crate) enum Hook<'a> {
     PreCommit(&'a Path),
+    PrePush(&'a OsStr, &'a OsStr, &'a [u8]),
     PrepareMessage(&'a Path, &'a OsStr),
+    ReuseMessage(&'a Path, &'a OsStr, &'a OsStr),
     CommitMessage(&'a Path, &'a OsStr),
     Reference(Phase, &'a [u8]),
     PostIndex(bool, bool),
+    PostCheckout(&'a str, &'a str, bool),
     PostCommit,
+    PostMerge(bool),
+    PreMergeCommit(bool),
+    PrepareMergeMessage(&'a OsStr, bool),
+    MergeMessage(&'a OsStr, bool),
     Rewrite(&'a [u8]),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,13 +30,31 @@ pub(crate) enum Outcome {
 impl Context<'_> {
     pub(crate) fn hook(&self, event: Hook<'_>) -> Result<Outcome> {
         let flag = |b| OsStr::new(if b { "1" } else { "0" });
+        let editing = matches!(
+            event,
+            Hook::PreMergeCommit(true) | Hook::PrepareMergeMessage(_, true) | Hook::MergeMessage(_, true)
+        );
+        let merge_index = Some(self.repo.layout.index_file.as_path());
         let (name, args, index, input, veto): (&str, &[&OsStr], Option<&Path>, Option<&[u8]>, bool) = match event {
             Hook::PreCommit(p) => ("pre-commit", &[], Some(p), None, true),
+            Hook::PrePush(name, url, data) => ("pre-push", &[name, url], None, Some(data), true),
             Hook::PrepareMessage(p, m) => ("prepare-commit-msg", &[m, OsStr::new("message")], Some(p), None, true),
+            Hook::ReuseMessage(p, m, rev) => {
+                ("prepare-commit-msg", &[m, OsStr::new("commit"), rev], Some(p), None, true)
+            }
             Hook::CommitMessage(p, m) => ("commit-msg", &[m], Some(p), None, true),
             Hook::PostCommit => ("post-commit", &[], Some(&self.repo.layout.index_file), None, false),
+            Hook::PostMerge(squash) => ("post-merge", &[flag(squash)], None, None, false),
+            Hook::PreMergeCommit(_) => ("pre-merge-commit", &[], merge_index, None, true),
+            Hook::PrepareMergeMessage(m, _) => {
+                ("prepare-commit-msg", &[m, OsStr::new("merge")], merge_index, None, true)
+            }
+            Hook::MergeMessage(m, _) => ("commit-msg", &[m], merge_index, None, true),
             Hook::Rewrite(data) => ("post-rewrite", &[OsStr::new("amend")], None, Some(data), false),
             Hook::PostIndex(work, skip) => ("post-index-change", &[flag(work), flag(skip)], None, None, false),
+            Hook::PostCheckout(old, new, branch) => {
+                ("post-checkout", &[OsStr::new(old), OsStr::new(new), flag(branch)], None, None, true)
+            }
             Hook::Reference(phase, data) => (
                 "reference-transaction",
                 &[OsStr::new(match phase {
@@ -55,7 +80,10 @@ impl Context<'_> {
             cmd.args(args).current_dir(root);
             if let Some(index) = index {
                 let file = if index == layout.index_file { index.strip_prefix(root).unwrap_or(index) } else { index };
-                cmd.env("GIT_INDEX_FILE", file).env("GIT_EDITOR", ":");
+                cmd.env("GIT_INDEX_FILE", file);
+                if !editing {
+                    cmd.env("GIT_EDITOR", ":");
+                }
             }
             if child::hook(cmd, input)? != 0 && veto {
                 outcome = Outcome::Veto;

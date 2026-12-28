@@ -13,6 +13,12 @@ impl<'a> Atom<'a> {
         let mut pair = spec.strip_prefix(b"*").unwrap_or(spec).splitn(2, |&c| c == b':');
         let key = pair.next().unwrap_or_default();
         let arg = pair.next().unwrap_or_default();
+        if matches!(key, b"objectname" | b"tree" | b"parent")
+            && let Some(n) = arg.strip_prefix(b"short=")
+            && crate::revision::number(n)? == 0
+        {
+            return Err(Error::invalid("object abbreviation must be positive"));
+        }
         let valid = match key {
             b"refname" | b"symref" | b"upstream" | b"push" => {
                 matches!(
@@ -22,16 +28,30 @@ impl<'a> Atom<'a> {
             }
             b"objectname" | b"tree" | b"parent" => matches!(arg, b"" | b"short") || arg.starts_with(b"short="),
             b"objecttype" | b"objectsize" | b"HEAD" | b"tag" | b"type" | b"object" | b"subject" | b"body"
-            | b"worktreepath" => arg.is_empty(),
-            b"contents" => matches!(arg, b"" | b"subject" | b"body" | b"size"),
+            | b"worktreepath" | b"numparent" => arg.is_empty(),
+            b"raw" => matches!(arg, b"" | b"size"),
+            b"contents" => matches!(arg, b"" | b"subject" | b"body" | b"size" | b"signature"),
             b"author" | b"authorname" | b"committer" | b"committername" | b"tagger" | b"taggername" | b"creator" => {
                 arg.is_empty()
             }
             b"authoremail" | b"committeremail" | b"taggeremail" => matches!(arg, b"" | b"trim" | b"localpart"),
-            b"authordate" | b"committerdate" | b"taggerdate" | b"creatordate" => matches!(
-                arg,
-                b"unix" | b"raw" | b"" | b"iso" | b"iso8601" | b"iso-strict" | b"iso8601-strict" | b"short"
-            ),
+            b"authordate" | b"committerdate" | b"taggerdate" | b"creatordate" => {
+                matches!(
+                    arg,
+                    b"unix"
+                        | b"raw"
+                        | b""
+                        | b"iso"
+                        | b"iso8601"
+                        | b"iso-strict"
+                        | b"iso8601-strict"
+                        | b"short"
+                        | b"relative"
+                        | b"rfc"
+                        | b"rfc2822"
+                        | b"local"
+                ) || arg.starts_with(b"format:")
+            }
             _ => false,
         };
         if !valid {

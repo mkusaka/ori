@@ -123,20 +123,33 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitSt
     };
     for prefix in prefixes {
         ranges::ref_pages(&*refs, prefix, |page| {
-            for row in page.rows() {
-                if opts.patterns.is_empty()
+            let matches = |name: &[u8]| {
+                opts.patterns.is_empty()
                     || opts
                         .patterns
                         .iter()
-                        .any(|&p| row.name.strip_suffix(p).is_some_and(|s| s.is_empty() || s.ends_with(b"/")))
-                {
+                        .any(|&p| name.strip_suffix(p).is_some_and(|s| s.is_empty() || s.ends_with(b"/")))
+            };
+            let broken = page.broken().find(|name| matches(name));
+            for row in page.rows() {
+                if broken.is_some_and(|key| key <= row.name) {
+                    break;
+                }
+                if matches(row.name) {
                     printer.show(row.name, row.id, row.peel)?;
                 }
+            }
+            if let Some(name) = broken {
+                return Err(bad_ref(name, Id::<H>::null()));
             }
             Ok(())
         })?;
     }
     Ok(if printer.found { ExitStatus::Success } else { ExitStatus::Failure })
+}
+
+fn bad_ref<H: HashKind>(name: &[u8], id: Id<H>) -> Error {
+    Error::invalid(format!("git show-ref: bad ref {} ({id})", String::from_utf8_lossy(name)))
 }
 
 struct Printer<'a, H: HashKind> {
@@ -151,7 +164,11 @@ struct Printer<'a, H: HashKind> {
 impl<H: HashKind> Printer<'_, H> {
     fn show(&mut self, name: &[u8], id: Id<H>, peel: Peel<H>) -> Result<()> {
         self.found = true;
-        let kind = self.objects.header(&id)?.0;
+        let kind = self
+            .objects
+            .header(&id)
+            .map_err(|e| if matches!(e.reason(), fori_core::Reason::Missing(_)) { bad_ref(name, id) } else { e })?
+            .0;
         if self.opts.quiet {
             return Ok(());
         }

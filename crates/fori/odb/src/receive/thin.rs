@@ -41,9 +41,11 @@ impl<H: HashKind> Resolver<'_, H> {
                 start: offset + len as u64,
                 end,
                 size: data.len() as u64,
+                work: data.len() as u64,
                 crc: crc32fast::hash(&encoded),
                 entry: Entry::Whole(kind),
                 resolved: Some((id, kind)),
+                redundant: false,
             });
             return Ok(true);
         }

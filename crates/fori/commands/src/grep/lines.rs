@@ -1,0 +1,281 @@
+use super::options::{Options, Output};
+use crate::output_error;
+use fori_core::Result;
+use memchr::{memchr, memrchr};
+use std::io::Write;
+use std::ops::Range;
+
+#[derive(Default)]
+pub(super) struct Matches {
+    pub bytes: Vec<u8>,
+    pub hit: bool,
+    pub shown: bool,
+}
+
+impl Options {
+    fn next(&self, line: &[u8], start: usize) -> Result<Option<Range<usize>>> {
+        let mut best: Option<Range<usize>> = None;
+        for (_, pattern) in self.groups.iter().flatten() {
+            if let Some(span) = pattern.find(line, start)?
+                && best
+                    .as_ref()
+                    .is_none_or(|prev| span.start < prev.start || (span.start == prev.start && span.end > prev.end))
+            {
+                best = Some(span);
+            }
+        }
+        Ok(best)
+    }
+
+    fn select(&self, line: &[u8], mut seen: Option<&mut [bool]>) -> Result<Option<usize>> {
+        let mut any = false;
+        let mut col = usize::MAX;
+        for (i, group) in self.groups.iter().enumerate() {
+            let mut all = true;
+            for (not, pattern) in group {
+                let found = pattern.find(line, 0)?;
+                if found.is_some() == *not {
+                    all = false;
+                    break;
+                }
+                if let Some(span) = found {
+                    col = col.min(span.start);
+                }
+            }
+            any |= all;
+            if all && let Some(slot) = seen.as_deref_mut().and_then(|s| s.get_mut(i)) {
+                *slot = true;
+            }
+            if any && !self.column && seen.is_none() {
+                break;
+            }
+        }
+        Ok((any != self.invert).then_some(if col == usize::MAX { 1 } else { col.saturating_add(1) }))
+    }
+
+    fn all_groups(&self, data: &[u8]) -> Result<bool> {
+        let mut seen = vec![false; self.groups.len()];
+        for (_, line) in lines(data) {
+            self.select(line, Some(&mut seen))?;
+            if seen.iter().all(|&b| b) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn separator(&self) -> &'static [u8] {
+        if self.separate {
+            b"\n"
+        } else if self.before != 0 || self.after != 0 || self.body {
+            b"--\n"
+        } else {
+            b""
+        }
+    }
+
+    pub(super) fn search(&self, data: &[u8], name: &[u8], kind: super::FileKind<'_>, out: &mut Matches) -> Result<()> {
+        let possible = self.invert || self.groups.iter().any(|g| g.iter().all(|(neg, p)| *neg || p.possible(data)));
+        if self.all && (!possible || !self.all_groups(data)?) {
+            return Ok(());
+        }
+        let binary = kind.binary.unwrap_or_else(|| memchr(0, data.get(..8000).unwrap_or(data)).is_some());
+        let mut count = 0usize;
+        let mut last = 0;
+        let mut until = 0;
+        let mut display = Display { options: self, name, out, started: false, signature: None, finder: kind.finder };
+        let mut in_body = false;
+        if possible {
+            for (index, (offset, line)) in lines(data).enumerate() {
+                let n = index.saturating_add(1);
+                let limited = self.max.is_some_and(|max| count >= max);
+                if in_body && (display.function(line) || line.trim_ascii().is_empty()) {
+                    let next = lines(data.get(offset..).unwrap_or_default())
+                        .map(|(_, s)| s)
+                        .find(|s| !s.trim_ascii().is_empty());
+                    in_body = next.is_some_and(|s| !display.function(s));
+                }
+                if limited && n > until && !in_body {
+                    break;
+                }
+                let col = if limited { None } else { self.select(line, None)? };
+                if let Some(column) = col {
+                    count = count.saturating_add(1);
+                    match self.output {
+                        _ if self.quiet => break,
+                        Output::Names(_) => break,
+                        Output::Count => continue,
+                        Output::Lines if binary => {
+                            display.out.bytes.extend_from_slice(b"Binary file ");
+                            display.out.bytes.extend_from_slice(name);
+                            display.out.bytes.extend_from_slice(b" matches\n");
+                            break;
+                        }
+                        Output::Lines => (),
+                    }
+                    display.before(data.get(..offset).unwrap_or_default(), n, last, line)?;
+                    in_body = self.body;
+                    display.line(n, column, line, true)?;
+                    last = n;
+                    until = n.saturating_add(self.after);
+                } else if in_body || n <= until {
+                    // A match beyond -m remains context, but --column
+                    // still reports the position when the line matches.
+                    let column = if limited && self.column { self.select(line, None)?.unwrap_or(0) } else { 0 };
+                    display.line(n, column, line, false)?;
+                    last = n;
+                }
+            }
+        }
+        let hit = count != 0;
+        if self.quiet {
+            out.hit |= hit != (self.output == Output::Names(false));
+            return Ok(());
+        }
+        match self.output {
+            Output::Names(want) => {
+                if want != hit {
+                    return Ok(());
+                }
+                out.bytes.extend_from_slice(name);
+                out.bytes.push(if self.zero { 0 } else { b'\n' });
+            }
+            Output::Count if hit => {
+                if !self.hide {
+                    out.bytes.extend_from_slice(name);
+                    out.bytes.push(if self.zero { 0 } else { b':' });
+                }
+                writeln!(&mut out.bytes, "{count}").map_err(output_error)?;
+            }
+            _ if !hit => return Ok(()),
+            _ => (),
+        }
+        out.hit = true;
+        Ok(())
+    }
+}
+
+fn lines(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    data.split_inclusive(|&b| b == b'\n').scan(0usize, |at, line| {
+        let begin = *at;
+        *at = begin.saturating_add(line.len());
+        Some((begin, line.strip_suffix(b"\n").unwrap_or(line)))
+    })
+}
+
+struct Display<'a> {
+    finder: Option<super::Finder<'a>>,
+    options: &'a Options,
+    name: &'a [u8],
+    out: &'a mut Matches,
+    started: bool,
+    signature: Option<usize>,
+}
+
+impl Display<'_> {
+    fn function(&mut self, line: &[u8]) -> bool {
+        if let Some(finder) = &mut self.finder {
+            return finder.find(line).is_some();
+        }
+        line.first().is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'))
+    }
+
+    fn before(&mut self, prefix: &[u8], n: usize, last: usize, hit: &[u8]) -> Result<()> {
+        let mut first = n.saturating_sub(self.options.before).max(last.saturating_add(1));
+        self.signature = None;
+        if self.options.function || self.options.body {
+            let mut comments = self.options.body && self.function(hit);
+            let previous = prefix.strip_suffix(b"\n").unwrap_or(prefix).rsplit(|&b| b == b'\n');
+            for (number, line) in (last.saturating_add(1)..n).rev().zip(previous) {
+                if comments && (self.function(line) || line.trim_ascii().is_empty()) {
+                    break;
+                }
+                if self.options.body {
+                    first = first.min(number);
+                }
+                if !comments && self.function(line) {
+                    self.signature = Some(number);
+                    if !self.options.body {
+                        if number < first {
+                            self.line(number, 0, line, false)?;
+                        }
+                        break;
+                    }
+                    comments = true;
+                }
+            }
+        }
+        if last > 0
+            && first > last.saturating_add(1)
+            && (self.options.before > 0 || self.options.after > 0 || self.options.body)
+        {
+            self.out.bytes.extend_from_slice(b"--\n");
+        }
+        let mut pos = prefix.len();
+        for _ in first..n {
+            let Some(bytes) = prefix.get(..pos.saturating_sub(1)) else { break };
+            pos = memrchr(b'\n', bytes).map_or(0, |i| i.saturating_add(1));
+        }
+        for (number, (_, line)) in (first..n).zip(lines(prefix.get(pos..).unwrap_or_default())) {
+            self.line(number, 0, line, false)?;
+        }
+        Ok(())
+    }
+
+    fn line(&mut self, number: usize, column: usize, bytes: &[u8], selected: bool) -> Result<()> {
+        if !self.options.only {
+            return self.print(number, column, bytes, selected);
+        }
+        let mut start = 0;
+        while start < bytes.len() {
+            let Some(span) = self.options.next(bytes, start)? else { break };
+            if span.is_empty() {
+                break;
+            }
+            start = span.end;
+            let pos = span.start.saturating_add(1);
+            self.print(number, pos, bytes.get(span).unwrap_or_default(), selected)?;
+        }
+        Ok(())
+    }
+
+    fn print(&mut self, number: usize, column: usize, bytes: &[u8], selected: bool) -> Result<()> {
+        let opts = self.options;
+        let out = &mut self.out.bytes;
+        if !self.started {
+            if self.out.shown {
+                out.extend_from_slice(opts.separator());
+            }
+            self.started = true;
+            self.out.shown = true;
+            if opts.heading {
+                out.extend_from_slice(self.name);
+                out.push(b'\n');
+            }
+        }
+        let sep = if opts.zero {
+            0
+        } else if self.signature == Some(number) {
+            b'='
+        } else if !selected {
+            b'-'
+        } else {
+            b':'
+        };
+        if !opts.heading && !opts.hide {
+            out.extend_from_slice(self.name);
+            out.push(sep);
+        }
+        if opts.line {
+            write!(out, "{number}").map_err(output_error)?;
+            out.push(sep);
+        }
+        if opts.column && column != 0 {
+            write!(out, "{column}").map_err(output_error)?;
+            out.push(sep);
+        }
+        out.extend_from_slice(bytes);
+        out.push(b'\n');
+        Ok(())
+    }
+}

@@ -1,6 +1,9 @@
 """Comparable repository state.
 Normalize fixture roots (absolute paths), reftable filename salts (random),
 reftable blocking and compression (compare every ref/log record instead),
+fixture paths inside decoded reflog messages (clone records the absolute source),
+nested index stat correspondence against its own worktree (distinct clone inodes),
+nested loose objects by verified uncompressed bytes (zlib encoders differ),
 temporary object/pack/index suffixes (mkstemp; run.py also allows only
 upstream to leave extra temporary object files on error, not published data),
 object placement/compression (storage choice), and index timestamps/device/
@@ -29,6 +32,20 @@ def object_path(algo):
     size = hashlib.new(algo).digest_size*2
     return re.compile(rf'repo/\.git/objects/(?:[0-9a-f]{{2}}/[0-9a-f]{{{size-2}}}|'
                       rf'pack/pack-[0-9a-f]{{{size}}}\.(?:pack|idx|rev))')
+
+
+def loose_object(data, oid, algo):
+    # Nested repositories are not covered by the primary cat-file scan.
+    # Keep corrupt, trailing and oversize encodings as raw bytes.
+    inflater = zlib.decompressobj()
+    try:
+        raw = inflater.decompress(data, 128 << 20)
+    except zlib.error:
+        return data
+    if (inflater.eof and not inflater.unused_data and not inflater.unconsumed_tail
+            and hashlib.new(algo, raw).hexdigest() == oid):
+        return 'loose', raw
+    return data
 
 
 def cache_tree(data, oid_size):
@@ -140,6 +157,8 @@ def references(git, root, env):
 def snapshot(git, base, env, algo, raw=False, held=None):
     root = base / 'repo'
     storage = object_path(algo)
+    suffix = hashlib.new(algo).digest_size*2-2
+    nested_loose = re.compile(rf'.+/\.git/objects/([0-9a-f]{{2}})/([0-9a-f]{{{suffix}}})')
     links = {}
     result = {}
     if not raw:
@@ -188,11 +207,18 @@ def snapshot(git, base, env, algo, raw=False, held=None):
                 if path.parent.name != 'pack' or (path.with_suffix('.idx').is_file()
                                                    and path.with_suffix('.pack').is_file()):
                     continue
+            if not rel.startswith('repo/.git/objects/') and (loose := nested_loose.fullmatch(rel)):
+                result[rel] = mode, loose_object(data, ''.join(loose.groups()), algo)
+                continue
             if '/reftable/' in rel:
                 rel = TABLE.sub(rb'\1SALT.ref', rel.encode()).decode()
                 if TABLE.fullmatch(os.fsencode(path.name)):
                     try:
                         data = table(data)
+                        for key, value in data.items():
+                            if key[0] == 'log' and value is not None:
+                                message = value[-1].replace(os.fsencode(base), b'<ROOT>')
+                                data[key] = (*value[:-1], message)
                     except (ValueError, IndexError, KeyError, struct.error, zlib.error):
                         # Preserve malformed tables byte for byte.
                         pass
@@ -200,7 +226,9 @@ def snapshot(git, base, env, algo, raw=False, held=None):
                     data = TABLE.sub(rb'\1SALT.ref', data)
             if path.name == 'index' and data.startswith(b'DIRC'):
                 tree = base / path.parent.name if path.parent.parent.name == 'worktrees' else root
-                if path.parent.parent.name == 'modules':
+                if path.parent.name == '.git':
+                    tree = path.parent.parent
+                elif path.parent.parent.name == 'modules':
                     tree = root / path.parent.name
                 data = index(data, tree, algo)
             elif not rel.endswith('.ref'):

@@ -1,0 +1,208 @@
+use super::{Action, Progress, Ready, Replay, message};
+use crate::{Context, ExitStatus, effects::sequence as state, ranges, revision};
+use fori_core::{Error, HashKind, Id, Result};
+use fori_history::{Commit, Need, Page};
+use fori_refs::{RefName, RefStore};
+use std::io::Write;
+
+pub(super) struct Todo<H: HashKind> {
+    steps: Vec<(Id<H>, usize)>,
+    text: Vec<u8>,
+    persist: bool,
+}
+
+pub(super) fn plan<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>, names: &[&[u8]]) -> Result<Todo<H>> {
+    let range = names.iter().any(|name| name.windows(2).any(|s| s == b"..") || name.starts_with(b"^"));
+    let mut ids = Vec::new();
+    let objects = machine.objects;
+    if range {
+        let mut graph = ranges::history(ctx, objects)?;
+        let mut range = ranges::Range::default();
+        for arg in names {
+            range.add(ctx, objects, &mut graph, arg)?;
+        }
+        let mut walk = graph.excluding(&range.tips, &range.negative, Default::default())?;
+        let mut page = Page::default();
+        while walk.read_page(Need::Ids, 256, &mut page)? {
+            ids.extend_from_slice(page.ids());
+        }
+        if machine.action == Action::Pick {
+            ids.reverse();
+        }
+    } else {
+        for name in names {
+            ids.push(ranges::commit(ctx, objects, name)?);
+        }
+    }
+    if ids.is_empty() {
+        return Err(Error::invalid("empty commit set passed"));
+    }
+    let persist = range || ids.len() > 1;
+    let mut steps = Vec::with_capacity(ids.len());
+    let mut text = Vec::new();
+    let mut buf = Vec::new();
+    for id in ids {
+        steps.push((id, text.len()));
+        if persist {
+            objects.read(&id, &mut buf)?;
+            let commit = Commit::<H>::parse(&buf)?;
+            let hex = id.hex();
+            let short = revision::abbreviated(objects, id, &hex, machine.minimum)?;
+            text.extend_from_slice(machine.action.verb().as_bytes());
+            text.push(b' ');
+            text.extend_from_slice(short);
+            text.push(b' ');
+            text.extend_from_slice(message::subject(commit.message()));
+            text.push(b'\n');
+        }
+    }
+    Ok(Todo { steps, text, persist })
+}
+
+fn options<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>) -> Result<()> {
+    let opts = &machine.opts;
+    let mut body = Vec::new();
+    for (key, value) in [
+        ("no-commit", opts.no_commit.then_some(true)),
+        ("edit", opts.edit),
+        ("allow-empty", opts.allow_empty.then_some(true)),
+        ("allow-empty-message", opts.empty_message.then_some(true)),
+        ("drop-redundant-commits", (opts.redundant == super::Redundant::Drop).then_some(true)),
+        ("keep-redundant-commits", (opts.redundant == super::Redundant::Keep).then_some(true)),
+        ("record-origin", opts.origin.then_some(true)),
+    ] {
+        if let Some(v) = value {
+            writeln!(body, "\t{key} = {v}").map_err(crate::output_error)?;
+        }
+    }
+    if let Some(n) = opts.mainline {
+        writeln!(body, "\tmainline = {n}").map_err(crate::output_error)?;
+    }
+    if !body.is_empty() {
+        state::state(ctx, "sequencer/opts", &[b"[options]\n".as_slice(), &body].concat())?;
+    }
+    Ok(())
+}
+
+pub(super) fn execute<H: HashKind>(
+    ctx: &mut Context<'_>,
+    machine: &Replay<'_, H>,
+    tip: Id<H>,
+    todo: Todo<H>,
+) -> Result<ExitStatus> {
+    let (tree, pending) = super::plan::start(ctx, machine, tip)?;
+    let batch = Batch::prepare(ctx, machine, tree, pending, todo)?;
+    state::refresh_replay(ctx, machine.objects)?;
+    batch.publish(ctx, machine, Ready { tip, tree }, false)
+}
+
+pub(super) struct Batch<H: HashKind> {
+    initial: Vec<Id<H>>,
+    pending: fori_diff::merge::Plan<H>,
+    plans: Vec<super::plan::Prepared<H>>,
+    todo: Todo<H>,
+}
+impl<H: HashKind> Batch<H> {
+    pub(super) fn prepare(
+        ctx: &Context<'_>,
+        machine: &Replay<'_, H>,
+        tree: Id<H>,
+        mut pending: fori_diff::merge::Plan<H>,
+        todo: Todo<H>,
+    ) -> Result<Self> {
+        let initial: Vec<_> = pending.trees.keys().copied().collect();
+        let mut ours = tree;
+        let mut plans = Vec::new();
+        for &(id, _) in &todo.steps {
+            let plan = super::plan::prepare(ctx, machine, ours, id, &mut pending)?;
+            ours = plan.merged.root;
+            let clean = plan.merged.plan.clean();
+            plans.push(plan);
+            if !clean {
+                break;
+            }
+        }
+        Ok(Self { initial, pending, plans, todo })
+    }
+    pub(super) fn publish(
+        self,
+        ctx: &mut Context<'_>,
+        machine: &Replay<'_, H>,
+        mut ready: Ready<H>,
+        resuming: bool,
+    ) -> Result<ExitStatus> {
+        let Self { initial, pending, plans, todo } = self;
+        for id in initial {
+            let bytes = pending.trees.get(&id).ok_or_else(|| Error::corrupt("missing index tree"))?;
+            if machine.objects.write(fori_core::ObjectKind::Tree, bytes)? != id {
+                return Err(Error::corrupt("invalid index tree"));
+            }
+        }
+        if todo.persist && !resuming {
+            state::begin(ctx)?;
+            state::state(ctx, "sequencer/head", &[ready.tip.hex().as_bytes(), b"\n"].concat())?;
+            options(ctx, machine)?;
+        }
+        for ((id, offset), plan) in todo.steps.into_iter().zip(plans) {
+            if todo.persist {
+                state::state(
+                    ctx,
+                    "sequencer/todo",
+                    todo.text.get(offset..).ok_or_else(|| Error::corrupt("invalid todo position"))?,
+                )?;
+            }
+            plan.install(machine.objects, &pending)?;
+            let progress = ready.step(ctx, machine, id, plan)?;
+            if todo.persist {
+                let head =
+                    machine.refs.resolve(RefName::new(b"HEAD")?)?.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
+                state::state(ctx, "sequencer/abort-safety", &[head.hex().as_bytes(), b"\n"].concat())?;
+            }
+            match progress {
+                Progress::Advanced(next) => ready = next,
+                Progress::Stopped => return Ok(ExitStatus::Failure),
+            }
+        }
+        if todo.persist {
+            state::forget(ctx)?;
+        }
+        Ok(ExitStatus::Success)
+    }
+}
+
+pub(super) fn remaining<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>, text: Vec<u8>) -> Result<Todo<H>> {
+    let mut steps = Vec::new();
+    let mut offset = 0usize;
+    for line in text.split_inclusive(|b| *b == b'\n') {
+        let mut fields = line.split(|b| b.is_ascii_whitespace()).filter(|part| !part.is_empty());
+        if let Some(verb) = fields.next()
+            && !verb.starts_with(b"#")
+        {
+            if verb != machine.action.verb().as_bytes() {
+                return Err(Error::invalid("unexpected sequencer command"));
+            }
+            let name = fields.next().ok_or_else(|| Error::invalid("missing commit in todo"))?;
+            let id = ranges::commit(ctx, machine.objects, name)?;
+            steps.push((id, offset));
+        }
+        offset = offset.saturating_add(line.len());
+    }
+    if !steps.is_empty() {
+        steps.remove(0);
+    }
+    Ok(Todo { steps, text, persist: true })
+}
+
+pub(super) fn quit<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>) -> Result<ExitStatus> {
+    if ctx.repo.layout.git_dir.join("rebase-merge").exists() {
+        return Err(Error::unsupported("rebase in progress"));
+    }
+    for action in [Action::Pick, Action::Revert] {
+        if refs.resolve(RefName::new(action.head())?)?.id.is_some() {
+            state::operation_head(ctx, refs, action.head(), None)?;
+        }
+    }
+    state::forget(ctx)?;
+    state::finish_merge(ctx, refs)?;
+    Ok(ExitStatus::Success)
+}

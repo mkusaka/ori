@@ -129,16 +129,19 @@ pub(crate) fn normalize(
             let checkout = checkout != CheckoutEol::Off;
             let unsafe_change = convert && !checkout || s.lf && checkout && (!detect || !s.crlf || convert);
             if unsafe_change && let Some(name) = writing {
+                let (old, new) = if checkout { ("LF", "CRLF") } else { ("CRLF", "LF") };
                 if config.safe == SafeCrlf::Warn {
                     use std::io::Write;
-                    let (old, new) = if checkout { ("LF", "CRLF") } else { ("CRLF", "LF") };
                     let _ = writeln!(
                         std::io::stderr().lock(),
                         "warning: in the working copy of '{}', {old} will be replaced by {new} the next time Git touches it",
                         String::from_utf8_lossy(name)
                     );
                 } else if config.safe == SafeCrlf::Reject {
-                    return Err(Error::invalid("irreversible line ending conversion"));
+                    return Err(Error::invalid(format!(
+                        "{old} would be replaced by {new} in {}",
+                        String::from_utf8_lossy(name)
+                    )));
                 }
             }
             if convert {

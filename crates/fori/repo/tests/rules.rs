@@ -33,6 +33,18 @@ fn random_rules() {
             paths.push(path)
         }
     }
+    let dirs = ["d/", "x/", "ab/", "nested/", "src/"];
+    let names = ["x.txt", "file", "a1.bin", "keep.TXT", "b9", "X.rs", "a5", "A2.BIN"];
+    for i in 0..64 {
+        let mut base = format!("{}tree{i}/", ["", "a/", "b/d/", "x/"][choose(4)]);
+        for _ in 0..choose(5) {
+            base.push_str(dirs[choose(dirs.len())])
+        }
+        fs::create_dir_all(root.join(&base)).unwrap();
+        let path = format!("{base}{}", names[choose(names.len())]);
+        fs::write(root.join(&path), []).unwrap();
+        paths.push(path);
+    }
     let patterns = [
         "*.txt",
         "/file",

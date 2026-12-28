@@ -1,0 +1,233 @@
+use super::{Mode, Options, trace::Credit};
+use crate::{for_each_ref::object::date_value, output_error, pretty::Person, revision};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_history::Commit;
+use fori_odb::ObjectStore;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+
+struct Info {
+    who: Vec<u8>,
+    when: Vec<u8>,
+    details: Vec<u8>,
+}
+
+fn identity(out: &mut Vec<u8>, role: &str, p: &Person<'_>) -> Result<()> {
+    let mut date = p.date.split(|&b| b == b' ');
+    write!(out, "{role} ").map_err(output_error)?;
+    out.extend_from_slice(p.name);
+    write!(out, "\n{role}-mail <").map_err(output_error)?;
+    out.extend_from_slice(p.email);
+    write!(out, ">\n{role}-time ").map_err(output_error)?;
+    out.extend_from_slice(date.next().unwrap_or(b"0"));
+    write!(out, "\n{role}-tz ").map_err(output_error)?;
+    out.extend_from_slice(date.next().unwrap_or(b"+0000"));
+    out.push(b'\n');
+    Ok(())
+}
+
+fn info<H: HashKind>(
+    store: &mut fori_odb::Reader<'_, H>,
+    id: Id<H>,
+    raw: &mut Vec<u8>,
+    opts: &Options,
+) -> Result<Info> {
+    raw.clear();
+    if id.is_null() {
+        let now = jiff::Timestamp::now();
+        let zone = jiff::tz::TimeZone::try_system().map_err(|_| Error::unsupported("system time zone"))?;
+        let offset = zone.to_offset(now).seconds() / 60;
+        let sign = if offset < 0 { '-' } else { '+' };
+        let minutes = offset.unsigned_abs();
+        let identity = if opts.contents.is_some() {
+            "External file (--contents) <external.file>"
+        } else {
+            "Not Committed Yet <not.committed.yet>"
+        };
+        writeln!(raw, "tree {}", id.hex().as_str()).map_err(output_error)?;
+        for role in ["author", "committer"] {
+            writeln!(raw, "{role} {identity} {} {sign}{:02}{:02}", now.as_second(), minutes / 60, minutes % 60)
+                .map_err(output_error)?;
+        }
+        raw.extend_from_slice(b"\nVersion of ");
+        raw.extend_from_slice(&opts.path);
+        raw.extend_from_slice(b" from ");
+        raw.extend_from_slice(match &opts.contents {
+            None => &opts.path,
+            Some(arg) if arg == "-" => b"standard input",
+            Some(arg) => arg.as_bytes(),
+        });
+        raw.push(b'\n');
+    } else if store.read(&id, raw)? != ObjectKind::Commit {
+        return Err(Error::corrupt("expected blame commit"));
+    }
+    let author = Person::parse(raw, b"author ");
+    let mut result = Info { who: Vec::new(), when: Vec::new(), details: Vec::new() };
+    if opts.mode == Mode::Normal {
+        if opts.email {
+            result.who.push(b'<');
+            result.who.extend_from_slice(author.email);
+            result.who.push(b'>');
+        } else {
+            result.who.extend_from_slice(author.name);
+        }
+        date_value(author.date, if opts.raw { b"raw" } else { b"iso" }, &mut result.when)?;
+    } else {
+        let details = &mut result.details;
+        identity(details, "author", &author)?;
+        identity(details, "committer", &Person::parse(raw, b"committer "))?;
+        details.extend_from_slice(b"summary ");
+        let message = Commit::<H>::parse(raw)?.message().trim_ascii_start();
+        details.extend_from_slice(message.split(|&b| b == b'\n').next().unwrap_or_default());
+        details.push(b'\n');
+    }
+    Ok(result)
+}
+
+#[derive(Default)]
+struct Widths {
+    digits: usize,
+    name: usize,
+    path: usize,
+    hash: usize,
+    filename: bool,
+}
+
+fn padded(out: &mut Vec<u8>, value: &[u8], width: usize) {
+    out.extend_from_slice(value);
+    out.extend(std::iter::repeat_n(b' ', width.saturating_sub(value.len())));
+}
+
+impl Widths {
+    fn line<H: HashKind>(
+        &self,
+        out: &mut Vec<u8>,
+        credit: &Credit<H>,
+        meta: &Info,
+        opts: &Options,
+        number: usize,
+    ) -> Result<()> {
+        let mut width = self.hash;
+        if credit.boundary {
+            out.push(b'^');
+            width = width.saturating_sub(1);
+        }
+        let hash = credit.id.hex();
+        out.extend_from_slice(hash.as_bytes().get(..width).unwrap_or(hash.as_bytes()));
+        if self.filename {
+            out.push(b' ');
+            padded(out, &credit.path, self.path);
+        }
+        if !opts.silent {
+            out.extend_from_slice(b" (");
+            padded(out, &meta.who, self.name);
+            out.push(b' ');
+            out.extend_from_slice(&meta.when);
+        }
+        write!(out, " {number:>width$}) ", width = self.digits).map_err(output_error)
+    }
+}
+
+fn header<H: HashKind>(out: &mut Vec<u8>, c: &Credit<H>, meta: &Info, first: bool, quote: bool) -> Result<()> {
+    if first {
+        out.extend_from_slice(&meta.details);
+        if c.boundary {
+            out.extend_from_slice(b"boundary\n");
+        }
+        if let Some((id, path)) = &c.previous {
+            write!(out, "previous {} ", id.hex().as_str()).map_err(output_error)?;
+            fori_diff::quote_path(out, path, quote);
+            out.push(b'\n');
+        }
+    }
+    out.extend_from_slice(b"filename ");
+    fori_diff::quote_path(out, &c.path, quote);
+    out.push(b'\n');
+    Ok(())
+}
+
+pub(super) fn render<H: HashKind>(
+    ctx: &crate::Context<'_>,
+    store: &ObjectStore<H>,
+    opts: &Options,
+    path: &[u8],
+    data: &[u8],
+    mut credits: Vec<Credit<H>>,
+) -> Result<Vec<u8>> {
+    if opts.mode != Mode::Incremental {
+        credits.sort_unstable_by_key(|c| c.span.final_line);
+        credits.dedup_by(|right, left| {
+            if left.id != right.id
+                || left.path != right.path
+                || left.span.source.end != right.span.source.start
+                || left.span.final_line.saturating_add(left.span.source.len()) != right.span.final_line
+            {
+                return false;
+            }
+            left.span.source.end = right.span.source.end;
+            true
+        });
+    }
+    let mut widths = Widths { filename: opts.filename, ..Default::default() };
+    let mut authors = HashMap::new();
+    let mut reader = store.reader();
+    let mut raw = Vec::new();
+    let mut last = 0;
+    for c in &credits {
+        if let std::collections::hash_map::Entry::Vacant(slot) = authors.entry(c.id) {
+            let meta = info(&mut reader, c.id, &mut raw, opts)?;
+            widths.name = widths.name.max(meta.who.len());
+            slot.insert(meta);
+        }
+        last = last.max(c.span.final_line.saturating_add(c.span.source.len()));
+        widths.path = widths.path.max(c.path.len());
+        widths.filename |= c.path.as_ref() != path;
+    }
+    widths.digits = last.to_string().len();
+    if opts.mode == Mode::Normal {
+        let ids: Vec<_> = authors.keys().copied().collect();
+        let mut lengths = vec![0; ids.len()];
+        store.abbreviations(&ids, revision::minimum(&ctx.repo.config, store)?, &mut lengths)?;
+        let full = Id::<H>::null().hex().as_bytes().len();
+        let extra = usize::from(credits.iter().any(|c| c.boundary));
+        widths.hash =
+            if opts.long { full } else { lengths.into_iter().max().unwrap_or(0).saturating_add(extra).min(full) };
+    }
+    let quote = ctx.repo.config.boolean("core.quotepath", true)?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut lines = data.split_inclusive(|&b| b == b'\n').enumerate().peekable();
+    for c in credits {
+        let meta = authors.get(&c.id).ok_or_else(|| Error::corrupt("missing blame author"))?;
+        for (offset, source) in c.span.source.clone().enumerate() {
+            let dest = c.span.final_line.saturating_add(offset);
+            let number = dest.saturating_add(1);
+            if opts.mode == Mode::Normal {
+                widths.line(&mut out, &c, meta, opts, number)?;
+            } else {
+                write!(out, "{} {} {number}", c.id.hex().as_str(), source.saturating_add(1)).map_err(output_error)?;
+                if offset == 0 {
+                    write!(out, " {}", c.span.source.len()).map_err(output_error)?;
+                }
+                out.push(b'\n');
+                let first = opts.mode == Mode::Line || seen.insert(c.id);
+                if first || opts.mode == Mode::Incremental {
+                    header(&mut out, &c, meta, first, quote)?;
+                }
+                if opts.mode == Mode::Incremental {
+                    break;
+                }
+                out.push(b'\t');
+            }
+            while lines.next_if(|(i, _)| *i < dest).is_some() {}
+            let (_, line) =
+                lines.next_if(|(i, _)| *i == dest).ok_or_else(|| Error::corrupt("blame line outside file"))?;
+            out.extend_from_slice(line);
+            if !line.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+        }
+    }
+    Ok(out)
+}

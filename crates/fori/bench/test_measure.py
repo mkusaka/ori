@@ -12,9 +12,25 @@ import tempfile
 import unittest
 import bench
 import count
+import shards
 
 
 class Measurement(unittest.TestCase):
+    def test_selection(self):
+        for mode in ("bench", "profile", "counts"):
+            all_rows = shards.plan(mode, "")
+            keys = [
+                (row["size"], name) for row in all_rows for name in row["ops"].split()
+            ]
+            self.assertEqual(len(keys), len(set(keys)))
+            self.assertEqual(set(bench.LABELS), {name for _, name in keys})
+            subset = shards.plan(mode, "grep, log\ngrep")
+            self.assertEqual(
+                {"grep", "log"}, {name for row in subset for name in row["ops"].split()}
+            )
+            with self.assertRaises(ValueError):
+                shards.plan(mode, "bad")
+
     def test_peak(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = bench.launcher(Path(tmp))
@@ -147,7 +163,13 @@ def repeat(first, second):
     worst = 0
     for name in a:
         for side in ("git", "fori"):
-            x, y = [rows[name][side]["instructions"] for rows in (a, b)]
+            items = [rows[name][side] for rows in (a, b)]
+            if all(
+                "not supported by fori yet" in item.get("error", "") for item in items
+            ):
+                print(f"|{name}|{side}|unsupported|unsupported|—|")
+                continue
+            x, y = [item["instructions"] for item in items]
             change = 100 * (y - x) / x
             print(f"|{name}|{side}|{x}|{y}|{change:+.3f}%|")
             worst = max(worst, abs(change))

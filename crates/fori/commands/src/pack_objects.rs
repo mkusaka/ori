@@ -160,7 +160,7 @@ fn select<H: HashKind>(
     Ok(selection)
 }
 
-fn closure<H: HashKind>(
+pub(crate) fn closure<H: HashKind>(
     store: &ObjectStore<H>,
     history: &mut History<'_, H>,
     roots: &[Id<H>],

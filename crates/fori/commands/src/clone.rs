@@ -1,0 +1,416 @@
+//! Choose object format from the advertisement, install objects, then publish
+//! names. Checkout is separate so a failed checkout leaves a usable repository.
+use crate::{
+    Context, ExitStatus, config,
+    effects::refs,
+    init, pack_objects, switch,
+    transfer::{
+        self,
+        config::Remote,
+        local,
+        map::{Listing, Plan, Tags},
+        receive,
+        refspec::Spec,
+    },
+};
+use fori_core::{Error, Format, HashKind, ObjectKind, Result, Sha1, Sha256};
+use fori_net::{endpoint::Endpoint, session::Negotiated};
+use fori_refs::{Change, Edit, Expected, Follow, RefName};
+use fori_repo::{Config, Repository};
+use std::{
+    collections::HashSet,
+    ffi::{OsStr, OsString},
+    fs,
+    io::Write,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
+
+#[derive(Default)]
+struct Options<'a> {
+    init: init::Options<'a>,
+    origin: Option<&'a [u8]>,
+    branch: Option<&'a [u8]>,
+    mirror: bool,
+    filter: bool,
+    single: bool,
+    depth: Option<fori_net::protocol::Depth>,
+    no_checkout: bool,
+    no_tags: bool,
+    local: Option<bool>,
+    copy: bool,
+}
+
+fn path(bytes: &[u8]) -> &Path {
+    Path::new(OsStr::from_bytes(bytes))
+}
+fn guess(url: &[u8], bare: bool) -> Result<PathBuf> {
+    let mut url = url;
+    while let Some(short) = url.strip_suffix(b"/") {
+        url = short;
+    }
+    let url = url.strip_suffix(b"/.git").unwrap_or(url);
+    let name = url.rsplit(|&b| b == b'/' || b == b':').next().unwrap_or_default();
+    let name = name.strip_suffix(b".git").unwrap_or(name);
+    if matches!(name, b"" | b"." | b"..") {
+        return Err(Error::invalid("cannot guess clone directory"));
+    }
+    let mut dir = OsString::from(OsStr::from_bytes(name));
+    if bare {
+        dir.push(".git");
+    }
+    Ok(dir.into())
+}
+
+pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let (cwd, config, out, overrides) = (ctx.cwd.as_path(), &ctx.config, &mut *ctx.out, ctx.overrides.as_slice());
+    let mut opts = Options::default();
+    let mut single = None;
+    let mut args = args.iter().map(|s| s.as_bytes()).peekable();
+    while let Some(arg) = args.next_if(|s| s.starts_with(b"-")) {
+        let mut split = arg.splitn(2, |&b| b == b'=');
+        let key = split.next().unwrap_or_default();
+        let value = split.next();
+        let mut required = || value.or_else(|| args.next()).ok_or_else(|| Error::invalid("missing clone option value"));
+        match key {
+            b"-o" | b"--origin" => opts.origin = Some(required()?),
+            b"-b" | b"--branch" => opts.branch = Some(required()?),
+            b"--template" => opts.init.template = Some(path(required()?)),
+            b"--filter" => {
+                if required()? != b"blob:none" {
+                    return Err(Error::unsupported("clone filter"));
+                }
+                opts.filter = true;
+            }
+            b"--depth" => {
+                opts.depth = Some(fori_net::protocol::Depth::Absolute(transfer::shallow::number(required()?)?))
+            }
+            b"--ref-format" => opts.init.refs = Some(init::storage(required()?)?),
+            _ if value.is_some() => return Err(Error::unsupported("clone option value")),
+            b"--" => break,
+            b"--bare" => opts.init.bare = true,
+            b"--mirror" => {
+                opts.mirror = true;
+                opts.init.bare = true;
+                opts.no_tags = true;
+            }
+            b"-q" | b"--quiet" => opts.init.quiet = true,
+            b"-n" | b"--no-checkout" => opts.no_checkout = true,
+            b"--single-branch" => single = Some(true),
+            b"--no-single-branch" => single = Some(false),
+            b"--no-tags" => opts.no_tags = true,
+            b"-l" | b"--local" => opts.local = Some(true),
+            b"--no-local" => opts.local = Some(false),
+            b"--no-hardlinks" => opts.copy = true,
+            _ => return Err(Error::unsupported("clone option")),
+        }
+    }
+    let Some(raw) = args.next() else { return Ok(ExitStatus::Usage) };
+    let dest = match args.next() {
+        Some(value) => cwd.join(path(value)),
+        None => cwd.join(guess(raw, opts.init.bare)?),
+    };
+    if args.next().is_some() {
+        return Ok(ExitStatus::Usage);
+    }
+    opts.single = single.unwrap_or(opts.depth.is_some());
+    if opts.mirror && opts.single {
+        return Err(Error::unsupported("single branch mirror"));
+    }
+    if dest.is_symlink()
+        || dest.exists()
+            && (!dest.is_dir() || fs::read_dir(&dest).map_err(|e| Error::io("inspect", &dest, e))?.next().is_some())
+    {
+        return Err(Error::invalid("destination already exists and is not an empty directory"));
+    }
+    let name = opts.origin.or_else(|| config.get("clone.defaultremotename")).unwrap_or(b"origin");
+    RefName::qualified(&[b"refs/remotes/", name, b"/HEAD"].concat())?;
+    let mut url = transfer::config::fetch_url(config, None, Some(raw))?;
+    let mut local = None;
+    if let Endpoint::Local(dir) = Endpoint::parse(&url)? {
+        let dir = cwd.join(dir);
+        url = dir.as_os_str().as_bytes().to_vec();
+        if opts.local != Some(false) && !raw.starts_with(b"file://") {
+            if opts.filter {
+                eprintln!("warning: --filter is ignored in local clones; use file:// instead.");
+            }
+            if opts.depth.take().is_some() {
+                eprintln!("warning: --depth is ignored in local clones; use file:// instead.");
+            }
+            let repo = Repository::discover(&dir, &[])?;
+            let layout = &repo.layout;
+            let root = dir.canonicalize().map_err(|e| Error::io("resolve", &dir, e))?;
+            if layout.worktree.as_ref() != Some(&root) && layout.git_dir != root {
+                return Err(Error::invalid("not a local repository"));
+            }
+            if layout.partial_clone.is_some()
+                || !layout.alternates.is_empty()
+                || layout.objects_dir.join("info/alternates").exists()
+                || layout.common_dir.join("shallow").exists()
+            {
+                return Err(Error::unsupported("local clone of partial, alternate or shallow database"));
+            }
+            local = Some(layout.objects_dir.clone());
+        }
+    }
+    let remote = Remote { name, url, merge: Vec::new() };
+    let peer = transfer::open(config, cwd, &remote.url)?;
+    let request = Request { cwd, config, dest, local, opts, remote, overrides };
+    match peer.format() {
+        Format::Sha1 => create::<Sha1>(request, peer, out),
+        Format::Sha256 => create::<Sha256>(request, peer, out),
+    }
+}
+
+struct Request<'a> {
+    cwd: &'a Path,
+    config: &'a Config,
+    dest: PathBuf,
+    local: Option<PathBuf>,
+    opts: Options<'a>,
+    remote: Remote<'a>,
+    overrides: &'a [OsString],
+}
+
+fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Write) -> Result<ExitStatus> {
+    let Request { cwd, config, dest, local, opts, remote, overrides } = request;
+    let (listing, session) = Listing::<H>::read(peer)?;
+    if opts.depth.is_some() && !session.supports_depth() {
+        return Err(Error::unsupported("server lacks v2 shallow support"));
+    }
+    if !session.shallow.is_empty() {
+        return Err(Error::unsupported("shallow clone source"));
+    }
+    let find = |name: &[u8]| listing.advertised().find_map(|(key, id)| (key == name).then_some(id));
+    let mut branch = listing.head.clone();
+    let mut tag = None;
+    if let Some(short) = opts.branch {
+        let full = [b"refs/heads/", short].concat();
+        if find(&full).is_some() {
+            branch = Some(full);
+        } else {
+            let full = [b"refs/tags/", short].concat();
+            if find(&full).is_none() {
+                return Err(Error::invalid("remote branch not found"));
+            }
+            tag = Some(full);
+            branch = None;
+        }
+    }
+    let head = branch.as_deref().or(tag.as_deref()).map_or_else(|| find(b"HEAD"), find);
+    let short = branch.as_deref().and_then(|n| n.strip_prefix(b"refs/heads/"));
+    if branch.is_some() && short.is_none() {
+        return Err(Error::invalid("invalid remote HEAD"));
+    }
+    let bare = opts.init.bare;
+    let prefix = if bare { b"refs/heads/".to_vec() } else { [b"refs/remotes/", remote.name, b"/"].concat() };
+    let mapping = if opts.mirror {
+        b"+refs/*:refs/*".to_vec()
+    } else if opts.single
+        && let Some(tag) = tag.as_deref()
+    {
+        [b"+".as_slice(), tag, b":", tag].concat()
+    } else {
+        let suffix = if opts.single { short.unwrap_or(b"*") } else { b"*" };
+        [b"+refs/heads/".as_slice(), suffix, b":", &prefix, suffix].concat()
+    };
+    let tags = if opts.no_tags || opts.single { Tags::None } else { Tags::All };
+    let plan = if listing.advertised().next().is_none() {
+        Plan::default()
+    } else {
+        Plan::select(&listing, &remote, &[], &[Spec::fetch(&mapping)?], tags)?
+    };
+    let origin = init::Origin {
+        name: remote.name,
+        url: &remote.url,
+        fetch: (!bare || opts.mirror).then_some(mapping.as_slice()),
+        mirror: opts.mirror,
+        no_tags: opts.no_tags,
+    };
+    let init = init::Options { hash: Some(H::FORMAT), branch: short, origin: Some(origin), ..opts.init };
+    if !init.quiet {
+        eprintln!("Cloning into {}'{}'...", if bare { "bare repository " } else { "" }, dest.display());
+    }
+    let (git, _, pending) = init.create(cwd, &dest, config)?;
+    let ctx = Context {
+        repo: Repository::discover(&dest, overrides)?,
+        cwd: dest.clone(),
+        out,
+        optional_locks: true,
+        overrides: overrides.to_vec(),
+        git_dir: None,
+        storage: Default::default(),
+        author_env: None,
+        paging: false,
+    };
+    if ctx.repo.layout.git_dir != git {
+        return Err(Error::invalid("unexpected clone repository"));
+    }
+    let refs = refs::store::<H>(&ctx)?;
+    let store = ctx.objects::<H>()?;
+    let mut tips: Vec<_> = plan.rows.iter().map(|row| row.id).chain(head).collect();
+    let mut options = receive::options::<H>(&ctx, true)?;
+    if opts.filter {
+        receive::register(&ctx, remote.name)?;
+        if local.is_none() && !session.supports_filter() {
+            eprintln!("warning: filtering not recognized by server, ignoring");
+        }
+        let mut marker = Vec::new();
+        for (name, id) in listing.advertised() {
+            marker.extend_from_slice(id.hex().as_bytes());
+            marker.push(b' ');
+            marker.extend_from_slice(name);
+            marker.push(b'\n');
+        }
+        options.promisor(marker);
+    }
+    let _installed;
+    if let Some(src) = local.as_deref() {
+        session.finish().map_err(transfer::transport_error)?;
+        local::clone_objects(src, &ctx.repo.layout.objects_dir, !opts.copy, opts.local == Some(true))?;
+        let mut history = fori_history::History::new(&store, Default::default());
+        let ids = pack_objects::closure(&store, &mut history, &tips, &mut HashSet::new())?;
+        let mut present = Vec::new();
+        store.probe(&ids, &mut present)?;
+        if present.contains(&false) {
+            return Err(Error::corrupt("incomplete local clone"));
+        }
+    } else {
+        _installed = receive::fetch(&options, session, opts.depth, &*refs, &store, tips.drain(..))?;
+    }
+    if opts.filter {
+        options.promisor(Vec::new());
+    }
+    let extra = if opts.single && !opts.no_tags { plan.backfill(&listing, &[], &store)? } else { Plan::default() };
+    let _extra_pack;
+    if !extra.rows.is_empty() && local.is_none() {
+        let peer = transfer::open(config, cwd, &remote.url)?;
+        let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
+        _extra_pack = receive::fetch(&options, session, None, &*refs, &store, extra.rows.iter().map(|r| r.id))?;
+    }
+    let mut edits = Vec::new();
+    for selections in [&plan, &extra] {
+        for row in &selections.rows {
+            let dst =
+                row.destination(&selections.destinations).ok_or_else(|| Error::invalid("missing clone destination"))?;
+            edits.push(Edit {
+                name: RefName::qualified(dst)?,
+                change: Change::Set(row.id),
+                expected: Expected::Missing,
+                follow: Follow::NoDeref,
+                message: b"",
+            });
+        }
+    }
+    let checkout = if let Some(id) = head {
+        let (id, kind) = fori_history::peel(&store, id, fori_history::Peel::Tags, &mut Vec::new())?;
+        if kind != ObjectKind::Commit {
+            return Err(Error::invalid("clone HEAD is not a commit"));
+        }
+        Some(id)
+    } else {
+        None
+    };
+    // Walk only the checkout tree. A single request fills missing blobs
+    // before publishing refs or letting worktree code touch the destination.
+    let _checkout_pack;
+    if opts.filter
+        && !bare
+        && !opts.no_checkout
+        && let Some(id) = checkout
+    {
+        let tree = crate::revision::tree(&store, id, &mut Vec::new())?;
+        let mut history = fori_history::History::new(&store, Default::default());
+        let mut ids = pack_objects::closure(&store, &mut history, &[tree], &mut HashSet::new())?;
+        let mut present = Vec::new();
+        store.probe(&ids, &mut present)?;
+        let mut present = present.into_iter();
+        ids.retain(|_| !present.next().unwrap_or(false));
+        if !ids.is_empty() {
+            let peer = transfer::open(config, cwd, &remote.url)?;
+            let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
+            _checkout_pack = receive::fetch(&options, session, None, &*refs, &store, ids.into_iter())?;
+        }
+    }
+    let (initial, followed) =
+        edits.split_at_checked(plan.rows.len()).ok_or_else(|| Error::invalid("incomplete clone mapping"))?;
+    if !initial.is_empty() {
+        // Git's initial transaction packs only the advertised direct refs;
+        // the tracking symref and the local branch are created afterwards.
+        if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
+            refs::initialize_refs(&ctx, &*refs, initial, &store)?;
+        } else {
+            refs::publish(&ctx, &*refs, initial, false)?;
+        }
+    }
+    let message = [b"clone: from ".as_slice(), &remote.url].concat();
+    for edit in followed {
+        refs::publish(
+            &ctx,
+            &*refs,
+            &[Edit { message: &message, expected: Expected::Any, follow: Follow::Dereference, ..*edit }],
+            false,
+        )?;
+    }
+    if !bare && let Some(target) = listing.head.as_deref().and_then(|n| n.strip_prefix(b"refs/heads/")) {
+        let name = [prefix.as_slice(), b"HEAD"].concat();
+        let target = [prefix.as_slice(), target].concat();
+        let target = RefName::qualified(&target)?;
+        if refs.read(target)?.is_some() {
+            let edit = Edit {
+                name: RefName::qualified(&name)?,
+                change: Change::Symbolic(target),
+                expected: Expected::Missing,
+                follow: Follow::NoDeref,
+                message: &message,
+            };
+            refs::publish(&ctx, &*refs, &[edit], false)?;
+        }
+    }
+    if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable
+        && let Some(branch) = branch.as_deref()
+    {
+        let edit = Edit {
+            name: RefName::new(b"HEAD")?,
+            change: Change::Symbolic(RefName::qualified(branch)?),
+            expected: Expected::Missing,
+            follow: Follow::NoDeref,
+            message: b"",
+        };
+        refs::publish(&ctx, &*refs, &[edit], false)?;
+    }
+    if let Some(id) = checkout
+        && (!bare || branch.is_none())
+    {
+        let edit = Edit {
+            name: RefName::new(b"HEAD")?,
+            change: Change::Set(id),
+            expected: Expected::Any,
+            follow: if branch.is_some() { Follow::Dereference } else { Follow::NoDeref },
+            message: &message,
+        };
+        refs::publish(&ctx, &*refs, &[edit], false)?;
+    }
+    if !bare
+        && let Some(short) = short
+        && let Some(full) = branch.as_deref()
+    {
+        config::set_local(&ctx, &[b"branch.", short, b".remote"].concat(), Some(remote.name))?;
+        config::set_local(&ctx, &[b"branch.", short, b".merge"].concat(), Some(full))?;
+    }
+    // A checkout failure must leave a usable repository for recovery.
+    if let Some(pending) = pending {
+        pending.keep();
+    }
+    if !bare
+        && !opts.no_checkout
+        && let Some(id) = checkout
+    {
+        let tree = crate::revision::tree(&store, id, &mut Vec::new())?;
+        if !switch::transition(&ctx, &store, None, tree, switch::Operation::Switch, true)? {
+            return Ok(ExitStatus::Failure);
+        }
+        return switch::post_checkout(&ctx, None, id, true);
+    }
+    Ok(ExitStatus::Success)
+}

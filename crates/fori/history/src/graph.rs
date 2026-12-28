@@ -3,10 +3,12 @@ use std::fs;
 use std::ops::Range;
 use std::path::Path;
 
-use fori_core::{FileDigest, Format, HashKind, Id};
+use fori_core::{Format, HashKind, Id};
 
 mod bloom;
+mod write;
 pub use bloom::Filter;
+pub use write::{GraphCheck, GraphImage};
 
 const NONE: u32 = 0x7000_0000;
 const HIGH: u32 = 1 << 31;
@@ -287,13 +289,7 @@ impl<H: HashKind> Graph<H> {
     /// Opening checks the layout and chain identities. Only explicit verification
     /// needs to hash the full contents of every layer.
     pub fn verify_checksums(&self) -> bool {
-        self.layers.iter().all(|layer| {
-            let Some(len) = layer.bytes.len().checked_sub(H::LEN) else { return false };
-            let Some(body) = layer.bytes.get(..len) else { return false };
-            let mut digest = H::File::default();
-            digest.update(body);
-            digest.finish() == layer.checksum
-        })
+        self.verify_layer_checksums(false)
     }
 
     pub fn layer_count(&self) -> usize {

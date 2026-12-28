@@ -31,10 +31,11 @@ struct Slot<H: HashKind> {
 pub struct RefPage<H: HashKind> {
     bytes: Vec<u8>,
     slots: Vec<Slot<H>>,
+    broken: Vec<Range<usize>>,
 }
 impl<H: HashKind> Default for RefPage<H> {
     fn default() -> Self {
-        Self { bytes: Vec::new(), slots: Vec::new() }
+        Self { bytes: Vec::new(), slots: Vec::new(), broken: Vec::new() }
     }
 }
 impl<H: HashKind> RefPage<H> {
@@ -48,7 +49,16 @@ impl<H: HashKind> RefPage<H> {
             })
         })
     }
+    /// Diagnostic names only. These are not validated paths or write targets.
+    pub fn broken(&self) -> impl Iterator<Item = &[u8]> {
+        self.broken.iter().filter_map(|span| self.bytes.get(span.clone()))
+    }
+    pub(crate) fn report_broken(&mut self, key: &[u8]) {
+        let saved = self.save(key);
+        self.broken.push(saved);
+    }
     pub(crate) fn clear(&mut self) {
+        self.broken.clear();
         self.bytes.clear();
         self.slots.clear();
     }
@@ -79,6 +89,7 @@ impl<H: HashKind> RefPage<H> {
     }
     pub(crate) fn resolved(&mut self, name: &[u8], symbolic: Option<&[u8]>, id: Id<H>, peel: Peel<H>) -> Result<Next> {
         if id.is_null() {
+            self.report_broken(name);
             return Ok(Next::Done);
         }
         if self.slots.len() >= 512 {

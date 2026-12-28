@@ -1,6 +1,7 @@
 """Paired process measurements. Run in a disposable directory, never the checkout."""
 
 import argparse, json, os, random, shutil, subprocess as sp, sys, tempfile
+import cases
 from itertools import islice
 from statistics import median
 from pathlib import Path
@@ -29,7 +30,9 @@ OPS = [
     ("Recording", "commit", "commit -m record", "stage", 1),
     ("Asked by tools", "batch", "cat-file --batch", "batch", 1),
     ("Upkeep", "pack", "index-pack --stdin", "pack", 1),
+    *cases.EXTRA,
 ]
+LABELS = [op[1] for op in OPS]
 
 
 def machine():
@@ -63,6 +66,8 @@ def files(folder, n, prefix=""):
 def environment(root):
     os.environ.update(
         HOME=str(root),
+        PATH=str(A.parent) + os.pathsep + os.environ["PATH"],
+        FORI_SERVER=str(A),
         GIT_CONFIG_NOSYSTEM="1",
         GIT_CONFIG_GLOBAL=os.devnull,
         LC_ALL="C",
@@ -169,6 +174,42 @@ def snapshot(root, ref):
     return restore
 
 
+def workloads(repo, root, selected):
+    tracked = tracked_paths()
+    made_history = False
+    for group, label, argv, change, count in sorted(
+        OPS, key=lambda op: op[3] == "history"
+    ):
+        if selected and label not in selected:
+            continue
+        os.chdir(repo)
+        git("reset", "--hard", "-q", "HEAD")
+        git("clean", "-qfdx")
+        if change == "history" and not made_history:
+            cases.history(git, TINY)
+            made_history = True
+        data = prepare(change, root, tracked)
+        words = argv.split()
+        with cases.setup(git, label, change, tracked, root, words) as (
+            reset,
+            directory,
+        ):
+
+            def command(binary):
+                return cases.command(binary, words, label, directory)
+
+            def save(ref):
+                restore = snapshot(root, ref)
+
+                def rewind():
+                    restore()
+                    reset()
+
+                return rewind
+
+            yield group, label, count, data, command, save
+
+
 def launcher(root):
     exe = root / "run"
     sp.run(["cc", "-O2", HERE / "run.c", "-o", exe], check=True)
@@ -202,12 +243,30 @@ def measure(exe, cmd, data, count, cold):
     return dict(wall_ns=wall / count, cpu_s=cpu / count, rss_bytes=peak)
 
 
+def pack_members(result):
+    # Different compression and delta choices are legal. Verify each pack and
+    # compare the objects in it, not its compressed representation.
+    with tempfile.TemporaryDirectory() as tmp:
+        pack = Path(tmp) / "probe.pack"
+        pack.write_bytes(result.stdout)
+        checked = sp.run([A, "index-pack", pack], capture_output=True)
+        if checked.returncode:
+            return checked
+        with pack.with_suffix(".idx").open("rb") as index:
+            rows = sp.check_output([A, "show-index"], stdin=index).splitlines()
+        result.stdout = b"".join(row.split()[1] + b"\n" for row in rows)
+        return result
+
+
 def run(row, commands, data, restore, args):
     outputs = []
     for cmd, reset in zip(commands, restore):
         reset()
         with data.open("rb") as f:
-            outputs.append(sp.run(cmd, stdin=f, capture_output=True))
+            result = sp.run(cmd, stdin=f, capture_output=True)
+            if not result.returncode and "/pack-objects/" in row["name"]:
+                result = pack_members(result)
+            outputs.append(result)
     a, b = outputs
     if a.returncode or b.returncode or a.stdout != b.stdout:
         row["state"] = (
@@ -260,6 +319,7 @@ def main():
     parser.add_argument("--pairs", type=int, default=2 if TINY else 20)
     parser.add_argument("--cache", type=Path, default=Path.home() / ".cache/fori-packs")
     parser.add_argument("--cold", action="store_true")
+    parser.add_argument("--ops", nargs="+", choices=LABELS)
     parser.add_argument("--sizes", nargs="+", choices=["small", *SOURCES])
     args = parser.parse_args()
     if args.pairs < (1 if TINY else 20):
@@ -278,18 +338,22 @@ def main():
         environment(root)
         for size in sizes:
             repo = fixture(size, root, cache)
-            tracked = tracked_paths()
-            for group, label, argv, change, count in OPS:
-                if label == "pack" and size == "small" and not TINY:
-                    continue
-                # Only small has a known all-packed counterpart in the timing panel.
-                if change == "thousand-new" and size != "small":
-                    continue
-                os.chdir(repo)
-                git("reset", "--hard", "HEAD")
-                git("clean", "-fdx")
-                data = prepare(change, root, tracked)
-                cacheable = label.startswith("status-") or label == "add-all"
+            selected = args.ops or LABELS
+            if not TINY and not args.ops:
+                skip = (
+                    {"pack"} if size == "small" else {"add-thousand-new", "status-20"}
+                )
+                selected = [label for label in selected if label not in skip]
+            for group, label, count, data, command, save in workloads(
+                repo, root, selected
+            ):
+                cacheable = label in (
+                    "status-clean",
+                    "status-one",
+                    "status-hundred",
+                    "status-untracked",
+                    "add-all",
+                )
                 for ref in (
                     ["plain", "untrackedCache"]
                     if cacheable and not CONTROL
@@ -299,7 +363,7 @@ def main():
                     if ref != "plain":
                         git("config", "core.untrackedCache", "true")
                         git("status", "--porcelain=v2", "-z")
-                    restore = snapshot(root, ref)
+                    restore = save(ref)
                     if ref == "plain":
                         plain = restore
                     for cold in (
@@ -319,7 +383,7 @@ def main():
                         )
                         run(
                             row,
-                            [[p, *argv.split()] for p in (A, B)],
+                            [command(p) for p in (A, B)],
                             data,
                             (restore, plain),
                             args,

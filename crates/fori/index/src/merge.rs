@@ -176,6 +176,9 @@ impl<H: HashKind> Index<H> {
                     }
                     let mut e = self.row(first)?;
                     e.stat = stat;
+                    // Replacing a stat entry invalidates the old FSMN bit,
+                    // even if refresh found the same contents.
+                    e.flags.fsmonitor_valid = false;
                     opts.smudge(&mut e);
                     cuts.push(Cut::put(first..first + 1, e));
                 }
@@ -204,6 +207,7 @@ impl<H: HashKind> Index<H> {
                 let mut e = self.row(n)?;
                 if !e.flags.skip_worktree && e.stat.is_racy(e.mode, opts.timestamp, opts.nanoseconds) {
                     e.stat.size = 0;
+                    e.flags.fsmonitor_valid = false;
                     cuts.push(Cut { range: n..n + 1, entry: Some(e), smudge: true });
                 }
             }

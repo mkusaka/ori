@@ -1,3 +1,6 @@
+mod inspect;
+pub use inspect::Inspection;
+mod names;
 mod settings;
 mod special;
 use super::{Connectivity, Item, ReceiveOptions, Resolver, invalid};
@@ -21,6 +24,7 @@ pub struct Fsck {
     max_path: Option<usize>,
     skip: HashSet<Vec<u8>>,
     suppress: bool,
+    allow_legacy_mode: bool,
     pub modules: Option<CheckModules>,
 }
 
@@ -91,6 +95,23 @@ impl Fsck {
 }
 // Object messages from Git fsck.h, FOREACH_FSCK_MSG_ID.
 const MESSAGES: &[&str] = &[
+    // The shared Git setting parser recognizes reference messages even on packs.
+    "badheadtarget",
+    "badpackedrefentry",
+    "badpackedrefheader",
+    "badreferentname",
+    "badrefcontent",
+    "badreffiletype",
+    "badrefname",
+    "badrefoid",
+    "packedrefentrynotterminated",
+    "packedrefunsorted",
+    "badreftabletablename",
+    "emptypackedrefsfile",
+    "refmissingnewline",
+    "symlinkref",
+    "symreftargetisnotaref",
+    "trailingrefcontent",
     "largepathname",
     "nulinheader",
     "unterminatedheader",
@@ -238,7 +259,7 @@ fn commit<H: HashKind>(
     Ok(())
 }
 fn tag<H: HashKind>(data: &[u8], policy: &Fsck, mut link: impl FnMut(Id<H>, ObjectKind) -> Result<()>) -> Result<()> {
-    let mut lines = headers(data)?;
+    let mut lines = headers(data)?.peekable();
     let id = Id::parse(field(lines.next(), b"object ")?)?;
     let kind = ObjectKind::from_name(field(lines.next(), b"type ")?).ok_or_else(invalid)?;
     let name = field(lines.next(), b"tag ")?;
@@ -249,15 +270,16 @@ fn tag<H: HashKind>(data: &[u8], policy: &Fsck, mut link: impl FnMut(Id<H>, Obje
     {
         policy.issue("badtagname")?;
     }
-    if let Ok(who) = field(lines.next(), b"tagger ") {
-        ident(who, policy)?;
+    if let Some(tagger) = lines.next_if(|line| line.starts_with(b"tagger ")) {
+        ident(field(Some(tagger), b"tagger ")?, policy)?;
     } else {
         policy.issue("missingtaggerentry")?;
     }
-    for line in lines {
-        if !line.starts_with(b"gpgsig ") && !line.starts_with(b"gpgsig-sha256 ") && !line.starts_with(b" ") {
-            policy.issue("extraheaderentry")?;
-        }
+    if lines.next_if(|line| line.starts_with(b"gpgsig ") || line.starts_with(b"gpgsig-sha256 ")).is_some() {
+        while lines.next_if(|line| line.starts_with(b" ")).is_some() {}
+    }
+    if lines.next().is_some() {
+        policy.issue("extraheaderentry")?;
     }
     link(id, kind)
 }
@@ -286,7 +308,9 @@ fn tree<H: HashKind>(
         if raw.starts_with(b"0") {
             policy.issue("zeropaddedfilemode")?;
         }
-        if !matches!(mode, 0o100644 | 0o100755 | 0o100664 | 0o120000 | 0o160000 | 0o40000) {
+        if !(matches!(mode, 0o100644 | 0o100755 | 0o120000 | 0o160000 | 0o40000)
+            || policy.allow_legacy_mode && mode == 0o100664)
+        {
             policy.issue("badfilemode")?;
         }
         if id.is_null() {
@@ -302,24 +326,9 @@ fn tree<H: HashKind>(
             b"" => policy.issue("emptyname")?,
             b"." => policy.issue("hasdot")?,
             b".." => policy.issue("hasdotdot")?,
-            _ if name.eq_ignore_ascii_case(b".git") => policy.issue("hasdotgit")?,
             _ => (),
         }
-        if mode == 0o120000 {
-            for (special, msg) in [
-                (b".gitmodules".as_slice(), "gitmodulessymlink"),
-                (b".gitattributes", "gitattributessymlink"),
-                (b".gitignore", "gitignoresymlink"),
-                (b".mailmap", "mailmapsymlink"),
-            ] {
-                if name.eq_ignore_ascii_case(special) {
-                    policy.issue(msg)?;
-                }
-            }
-        }
-        if mode != 0o120000
-            && let Some(file) = Special::named(name)
-        {
+        if let Some(file) = names::classify(name, mode & 0o170000 == 0o120000, policy)? {
             special.insert((id, file));
         }
         let dir = mode & 0o170000 == 0o40000;
@@ -353,7 +362,7 @@ impl<H: HashKind> Resolver<'_, H> {
         let fsck = options.strict || options.fsck_objects;
         let mut special = BTreeSet::new();
         let suppressed = Fsck { suppress: true, ..Default::default() };
-        let mut link = |id, expected| {
+        let mut check = |source: Option<&Id<H>>, id, expected| {
             if !options.strict && !fetch {
                 return Ok(());
             }
@@ -362,8 +371,21 @@ impl<H: HashKind> Resolver<'_, H> {
                     return Err(Error::corrupt("object link type mismatch"));
                 }
                 Ok(())
+            } else if let Some(commit) = source
+                && expected == ObjectKind::Commit
+            {
+                links.check_parent(commit, &id)
             } else {
-                links.check(&id, expected)
+                match links.check(&id, expected) {
+                    Err(e)
+                        if options.promisor.is_some()
+                            && expected == ObjectKind::Blob
+                            && matches!(e.reason(), fori_core::Reason::Missing(_)) =>
+                    {
+                        Ok(())
+                    }
+                    result => result,
+                }
             }
         };
         for (key, item) in items.iter().enumerate() {
@@ -373,6 +395,8 @@ impl<H: HashKind> Resolver<'_, H> {
                 continue;
             }
             let data = self.reconstruct(items, key)?;
+            let source = (kind == ObjectKind::Commit).then_some(&id);
+            let mut link = |target, expected| check(source, target, expected);
             match kind {
                 ObjectKind::Tree => tree(&data, policy, &mut special, &mut link)?,
                 ObjectKind::Commit => commit(&data, policy, &mut link)?,
@@ -381,7 +405,7 @@ impl<H: HashKind> Resolver<'_, H> {
             }
         }
         if fsck {
-            self.check_special(store, items, special, &options.fsck)?;
+            self.check_special(store, items, special, &options.fsck, options.promisor.is_some())?;
         }
         Ok(())
     }

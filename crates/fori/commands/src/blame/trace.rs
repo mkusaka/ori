@@ -1,0 +1,298 @@
+use super::{
+    Options,
+    spans::{self, Span},
+};
+use crate::stage::Store;
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_diff::{
+    DIRECTORY, TreeIter,
+    text::{self, Workspace, rename},
+    tree_to_tree,
+};
+use fori_history::{History, Position};
+use fori_odb::{ObjectStore, Reader};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+#[derive(Clone)]
+pub(super) struct Origin<H: HashKind> {
+    pub position: Position,
+    pub blob: Id<H>,
+    pub path: Rc<[u8]>,
+}
+
+struct Job<H: HashKind> {
+    origin: Origin<H>,
+    lines: Vec<Span>,
+    data: Option<Vec<u8>>,
+    time: u64,
+}
+
+pub(super) struct Credit<H: HashKind> {
+    pub id: Id<H>,
+    pub path: Rc<[u8]>,
+    pub boundary: bool,
+    pub previous: Option<(Id<H>, Rc<[u8]>)>,
+    pub span: Span,
+}
+
+fn read<H: HashKind>(store: &mut Reader<'_, H>, id: Id<H>, kind: ObjectKind, data: &mut Vec<u8>) -> Result<()> {
+    data.clear();
+    if store.read(&id, data)? != kind {
+        return Err(Error::corrupt("wrong blame object type"));
+    }
+    Ok(())
+}
+
+fn lookup<H: HashKind>(
+    store: &mut Reader<'_, H>,
+    mut tree: Id<H>,
+    path: &[u8],
+    data: &mut Vec<u8>,
+) -> Result<Option<Id<H>>> {
+    let mut parts = path.split(|&b| b == b'/').peekable();
+    while let Some(part) = parts.next() {
+        read(store, tree, ObjectKind::Tree, data)?;
+        let mut matched = None;
+        for entry in TreeIter::<H>::new(data) {
+            let entry = entry?;
+            if entry.name == part {
+                matched = Some(entry.item);
+                break;
+            }
+        }
+        let Some(item) = matched else { return Ok(None) };
+        if parts.peek().is_none() {
+            return Ok((item.mode & 0o170000 == 0o100000).then_some(item.id));
+        }
+        if item.mode != DIRECTORY {
+            return Ok(None);
+        }
+        tree = item.id;
+    }
+    Ok(None)
+}
+
+pub(super) fn start<H: HashKind>(store: &mut Reader<'_, H>, tree: Id<H>, path: &[u8]) -> Result<(Id<H>, Vec<u8>)> {
+    let mut bytes = Vec::new();
+    let blob = lookup(store, tree, path, &mut bytes)?.ok_or_else(|| Error::invalid("missing blame path"))?;
+    read(store, blob, ObjectKind::Blob, &mut bytes)?;
+    Ok((blob, bytes))
+}
+
+type Renamed<H> = (Rc<[u8]>, Id<H>);
+
+fn renamed<H: HashKind>(
+    store: &ObjectStore<H>,
+    old: Id<H>,
+    new: Id<H>,
+    target: &Origin<H>,
+    data: &[u8],
+) -> Result<Option<Renamed<H>>> {
+    let mut deleted = Vec::new();
+    tree_to_tree(&Store(store), Some(old), Some(new), |change| {
+        if let (Some(file), None) = (change.before, change.after)
+            && file.mode & 0o170000 == 0o100000
+        {
+            deleted.push((change.path.to_vec(), file));
+        }
+        Ok(())
+    })?;
+    if deleted.is_empty() {
+        return Ok(None);
+    }
+    let sources: Vec<_> =
+        deleted.iter().map(|(path, file)| rename::File { path, id: file.id, mode: file.mode }).collect();
+    let dest = [rename::File { path: &target.path, id: target.blob, mode: 0o100644 }];
+    let mut scratch = Vec::new();
+    let mut reader = store.reader();
+    let mut signature = None;
+    let mut error = None;
+    let matches = rename::select(&sources, &dest, 0, 1000, |i, _| {
+        let Some(file) = sources.get(i) else { return 0 };
+        if let Err(e) = read(&mut reader, file.id, ObjectKind::Blob, &mut scratch) {
+            error = Some(e);
+            return 0;
+        }
+        let target = signature.get_or_insert_with(|| rename::Signature::new(data, text::is_binary(data)));
+        rename::Signature::new(&scratch, text::is_binary(&scratch)).score(target)
+    });
+    if let Some(e) = error {
+        return Err(e);
+    }
+    Ok(matches.pairs.first().and_then(|pair| sources.get(pair.source)).map(|src| (Rc::from(src.path), src.id)))
+}
+
+pub(super) struct Reverse {
+    start: Position,
+    children: HashMap<Position, Vec<Position>>,
+}
+
+impl Reverse {
+    pub(super) fn next(&self, position: Position) -> &[Position] {
+        self.children.get(&position).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn build<H: HashKind>(
+        history: &mut History<'_, H>,
+        start: Position,
+        tip: Id<H>,
+        first: bool,
+    ) -> Result<Self> {
+        let mut children = HashMap::<Position, Vec<Position>>::new();
+        let mut seen = HashSet::new();
+        let mut todo = vec![history.position(tip)?];
+        while let Some(pos) = todo.pop() {
+            if !seen.insert(pos) || pos == start {
+                continue;
+            }
+            let parents = history.get(pos)?.parents;
+            for &parent in parents.iter().take(if first { 1 } else { parents.len() }) {
+                children.entry(parent).or_default().push(pos);
+                todo.push(parent);
+            }
+        }
+        if !seen.contains(&start) {
+            return Err(Error::invalid("reverse blame range is disconnected"));
+        }
+        Ok(Self { start, children })
+    }
+}
+
+pub(super) struct Trace<'a, H: HashKind> {
+    pub store: &'a ObjectStore<H>,
+    pub reader: Reader<'a, H>,
+    pub history: History<'a, H>,
+    pub reverse: Option<Reverse>,
+    pub ignored: HashSet<Id<H>>,
+    pub opts: &'a Options,
+}
+
+impl<H: HashKind> Trace<'_, H> {
+    fn parents(&mut self, origin: &Origin<H>, data: &[u8], scratch: &mut Vec<u8>) -> Result<(bool, Vec<Origin<H>>)> {
+        let commit = self.history.get(origin.position)?;
+        if self.reverse.is_none() && (commit.parents.is_empty() || self.opts.since.is_some_and(|cut| commit.time < cut))
+        {
+            return Ok((true, Vec::new()));
+        }
+        let tree = commit.tree;
+        let id = commit.id;
+        let boundary = self.reverse.as_ref().is_some_and(|range| range.start == origin.position);
+        let parents = if let Some(range) = &self.reverse {
+            range.next(origin.position).to_vec()
+        } else if self.opts.first {
+            commit.parents.first().copied().into_iter().collect()
+        } else {
+            commit.parents.to_vec()
+        };
+        if self.reverse.is_none()
+            && let Some(&position) = parents.first()
+            && self.history.graph().and_then(|graph| graph.filter(id)).is_some_and(|b| !b.maybe_changed(&origin.path))
+        {
+            return Ok((false, vec![Origin { position, blob: origin.blob, path: origin.path.clone() }]));
+        }
+        let mut candidates = Vec::new();
+        let mut missing = Vec::new();
+        for position in parents {
+            let old = self.history.get(position)?.tree;
+            let blob =
+                if old == tree { Some(origin.blob) } else { lookup(&mut self.reader, old, &origin.path, scratch)? };
+            if let Some(blob) = blob {
+                let next = Origin { position, blob, path: origin.path.clone() };
+                if blob == origin.blob {
+                    return Ok((false, vec![next]));
+                }
+                candidates.push(next);
+            } else {
+                missing.push((position, old));
+            }
+        }
+        for (position, old) in missing {
+            if let Some((path, blob)) = renamed(self.store, old, tree, origin, data)? {
+                let next = Origin { position, path, blob };
+                if blob == origin.blob {
+                    return Ok((false, vec![next]));
+                }
+                candidates.push(next);
+            }
+        }
+        Ok((boundary, candidates))
+    }
+
+    pub(super) fn run(
+        &mut self,
+        position: Position,
+        path: &[u8],
+        blob: Id<H>,
+        data: &[u8],
+        lines: Vec<Span>,
+        image: Option<&super::copies::Lines<'_>>,
+    ) -> Result<Vec<Credit<H>>> {
+        let mut result = Vec::new();
+        let mut queue =
+            vec![Job { origin: Origin { position, blob, path: Rc::from(path) }, lines, data: None, time: 0 }];
+        let mut workspace = Workspace::default();
+        let mut scratch = Vec::new();
+        let diff = self.opts.diff();
+        while let Some(mut job) = queue.pop() {
+            if job.lines.is_empty() {
+                continue;
+            }
+            let id = self.history.id(job.origin.position)?;
+            let current = job.data.as_deref().unwrap_or(data);
+            let (boundary, parents) = self.parents(&job.origin, current, &mut scratch)?;
+            let previous =
+                parents.first().map(|p| self.history.id(p.position).map(|id| (id, p.path.clone()))).transpose()?;
+            let ordinary = parents.iter().map(|p| (p, false));
+            let fuzzy = parents.iter().filter(|_| self.ignored.contains(&id)).map(|p| (p, true));
+            for (parent, ignored) in ordinary.chain(fuzzy) {
+                if job.lines.is_empty() {
+                    break;
+                }
+                let (passed, body) = if parent.blob == job.origin.blob {
+                    (std::mem::take(&mut job.lines), job.data.take())
+                } else {
+                    let mut body = Vec::new();
+                    read(&mut self.reader, parent.blob, ObjectKind::Blob, &mut body)?;
+                    let current = job.data.as_deref().unwrap_or(data);
+                    let edits = workspace.diff(&body, current, diff);
+                    let passed = if ignored {
+                        super::ignore::pass(&mut job.lines, &body, current, edits)?
+                    } else {
+                        spans::pass(&mut job.lines, edits)?
+                    };
+                    (passed, Some(body))
+                };
+                if passed.is_empty() {
+                    continue;
+                }
+                let time = self.history.get(parent.position)?.time;
+                let at = queue.partition_point(|j| j.time < time);
+                queue.insert(at, Job { origin: parent.clone(), lines: passed, data: body, time });
+            }
+            if (!boundary || self.reverse.is_some())
+                && !job.lines.is_empty()
+                && let Some(image) = image
+            {
+                for (i, sources) in self.sources(&job.origin, &parents)?.iter().enumerate() {
+                    if job.lines.is_empty() {
+                        break;
+                    }
+                    let threshold = if i < parents.len() { self.opts.move_score } else { self.opts.copy_score };
+                    let Some(threshold) = threshold else { continue };
+                    for (origin, span) in self.copies(&mut job.lines, sources, image, threshold, &mut workspace)? {
+                        let time = self.history.get(origin.position)?.time;
+                        let mut bytes = Vec::new();
+                        read(&mut self.reader, origin.blob, ObjectKind::Blob, &mut bytes)?;
+                        let at = queue.partition_point(|j| j.time < time);
+                        queue.insert(at, Job { origin, lines: vec![span], data: Some(bytes), time });
+                    }
+                }
+            }
+            for span in job.lines {
+                result.push(Credit { id, span, previous: previous.clone(), path: job.origin.path.clone(), boundary });
+            }
+        }
+        Ok(result)
+    }
+}

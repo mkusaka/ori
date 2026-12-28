@@ -121,11 +121,11 @@ struct Rule {
     slots: CaptureLocations,
 }
 #[derive(Default)]
-pub(super) struct Drivers {
+pub struct Drivers {
     cache: Vec<(&'static str, Vec<Rule>)>,
 }
 impl Drivers {
-    pub(super) fn get(&mut self, name: &str) -> Result<Finder<'_>> {
+    pub fn get(&mut self, name: &str) -> Result<Finder<'_>> {
         if name == "default" {
             return Ok(Finder(None));
         }
@@ -148,9 +148,9 @@ impl Drivers {
         Ok(Finder(self.cache.last_mut().map(|(_, rules)| rules.as_mut_slice())))
     }
 }
-pub(super) struct Finder<'a>(Option<&'a mut [Rule]>);
+pub struct Finder<'a>(Option<&'a mut [Rule]>);
 impl Finder<'_> {
-    pub(super) fn find<'a>(&mut self, line: &'a [u8]) -> Option<&'a [u8]> {
+    pub fn find<'a>(&mut self, line: &'a [u8]) -> Option<&'a [u8]> {
         let found = if let Some(rules) = self.0.as_deref_mut() {
             let text = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
             let matched = rules.iter_mut().find_map(|rule| {

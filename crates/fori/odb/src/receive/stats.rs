@@ -1,6 +1,7 @@
-use super::{Entry, Verified, invalid};
+use super::{Batch, Entry, Resolver, Verified, invalid, scan};
 use crate::PackIndex;
-use fori_core::{HashKind, Id, ObjectKind, Result};
+use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
+use std::collections::HashMap;
 
 #[derive(Debug)]
 pub struct PackStat<H: HashKind> {
@@ -13,19 +14,56 @@ pub struct PackStat<H: HashKind> {
     pub base: Option<Id<H>>,
     pub depth: usize,
 }
+impl<H: HashKind> PackStat<H> {
+    /// Standalone verification has no local object database for collision checks.
+    /// Never treat the caller's working directory as an object store.
+    pub fn verify_file(index: &PackIndex<H>, diagnostic: Option<&mut Option<Vec<Self>>>) -> Result<Vec<Self>> {
+        let file = std::fs::File::open(&index.path).map_err(|e| Error::io("open", &index.path, e))?;
+        let mut batch = scan::<H>(&file, std::io::sink(), false)?;
+        let mut resolver = Resolver {
+            file: &file,
+            offsets: Default::default(),
+            ids: Default::default(),
+            cache: Default::default(),
+            limit: 8 << 20,
+        };
+        if !resolver.resolve(&mut batch.items, 4)? {
+            return Err(Error::corrupt("unresolved pack delta"));
+        }
+        drop(resolver);
+        let result = batch.verify_index(index);
+        if result.is_err()
+            && let Some(out) = diagnostic
+        {
+            *out = batch.stats().ok();
+        }
+        result
+    }
+}
+
 impl<H: HashKind> Verified<'_, H> {
     /// Compare independently scanned objects to the supplied index, in pack order.
     pub fn verify_index(&self, index: &PackIndex<H>) -> Result<Vec<PackStat<H>>> {
+        self.0.batch.verify_index(index)
+    }
+
+    /// Statistics without trusting the sidecars, for diagnostics only.
+    pub fn stats(&self) -> Result<Vec<PackStat<H>>> {
+        self.0.batch.stats()
+    }
+}
+
+impl<H: HashKind> Batch<H> {
+    fn verify_index(&self, index: &PackIndex<H>) -> Result<Vec<PackStat<H>>> {
         index.verify_checksum()?;
-        let batch = &self.0.batch;
+        let batch = self;
         if batch.checksum != index.checksum() || batch.items.len() != index.count() {
             return Err(invalid());
         }
         let order = index.reverse()?;
-        let mut rows = Vec::with_capacity(order.len());
-        let mut parents = Vec::with_capacity(order.len());
+        verify_reverse(index)?;
         for (item, &(offset, row)) in batch.items.iter().zip(order) {
-            let (id, kind) = item.resolved.ok_or_else(invalid)?;
+            let (id, _) = item.resolved.ok_or_else(invalid)?;
             if item.offset != offset
                 || index.id(row)? != id
                 || index.find(&id)? != Some(offset)
@@ -33,14 +71,40 @@ impl<H: HashKind> Verified<'_, H> {
             {
                 return Err(invalid());
             }
+        }
+        self.with_offsets(|base| index.find(base)?.ok_or_else(invalid))
+    }
+
+    /// Print statistics even when the sidecars cannot be trusted. Never
+    /// use these rows as evidence that a pack can be found by its index.
+    fn stats(&self) -> Result<Vec<PackStat<H>>> {
+        let items = &self.items;
+        let mut offsets = HashMap::new();
+        if items.iter().any(|item| matches!(item.entry, Entry::Ref(_))) {
+            offsets.reserve(items.len());
+            for item in items {
+                offsets.insert(item.resolved.ok_or_else(invalid)?.0, item.offset);
+            }
+        }
+        self.with_offsets(|base| offsets.get(base).copied().ok_or_else(invalid))
+    }
+
+    fn with_offsets(&self, lookup: impl Fn(&Id<H>) -> Result<u64>) -> Result<Vec<PackStat<H>>> {
+        let items = &self.items;
+        let mut rows = Vec::with_capacity(items.len());
+        let mut parents = Vec::with_capacity(items.len());
+        for item in items {
+            let (id, kind) = item.resolved.ok_or_else(invalid)?;
+            let offset = item.offset;
             let parent = match item.entry {
                 Entry::Whole(_) => None,
                 Entry::Ofs(pos) => Some(pos),
-                Entry::Ref(base) => Some(index.find(&base)?.ok_or_else(invalid)?),
+                Entry::Ref(base) => Some(lookup(&base)?),
             };
             let parent =
-                parent.map(|pos| order.binary_search_by_key(&pos, |r| r.0).map_err(|_| invalid())).transpose()?;
-            let base = parent.map(|i| order.get(i).ok_or_else(invalid).and_then(|r| index.id(r.1))).transpose()?;
+                parent.map(|pos| items.binary_search_by_key(&pos, |r| r.offset).map_err(|_| invalid())).transpose()?;
+            let base =
+                parent.map(|i| items.get(i).and_then(|r| r.resolved).map(|r| r.0).ok_or_else(invalid)).transpose()?;
             parents.push(parent);
             rows.push(PackStat {
                 id,
@@ -67,4 +131,30 @@ impl<H: HashKind> Verified<'_, H> {
         }
         Ok(rows)
     }
+}
+
+impl<H: HashKind> PackIndex<H> {
+    /// Check the optional reverse sidecar without inflating the pack.
+    pub fn verify_reverse_index(&self) -> Result<()> {
+        self.reverse()?;
+        verify_reverse(self)
+    }
+}
+
+// Ordinary catalog lookups check the reverse order, not its file digest.
+fn verify_reverse<H: HashKind>(index: &PackIndex<H>) -> Result<()> {
+    let path = index.path.with_extension("rev");
+    let data = match std::fs::read(&path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io("read", path, e)),
+    };
+    let end = data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
+    let (body, trailer) = data.split_at(end);
+    let mut digest = H::File::default();
+    digest.update(body);
+    if digest.finish().as_bytes() != trailer {
+        return Err(Error::corrupt("reverse index checksum"));
+    }
+    Ok(())
 }

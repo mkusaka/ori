@@ -2,6 +2,8 @@ mod batch;
 mod compact;
 mod decode;
 mod encode;
+mod migrate;
+pub use migrate::Migration;
 #[cfg(test)]
 mod mutations;
 mod write;
@@ -27,13 +29,25 @@ struct Snapshot<H: HashKind> {
 
 #[derive(Clone, Copy)]
 struct Settings {
+    shared: i32,
+    block_size: usize,
+    restart_interval: usize,
+    index_objects: bool,
     sync: bool,
     timeout: crate::LockTimeout,
     factor: u8,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { sync: false, timeout: crate::LockTimeout::REFERENCE, factor: 2 }
+        Self {
+            shared: 0,
+            block_size: 4096,
+            restart_interval: 16,
+            index_objects: true,
+            sync: false,
+            timeout: crate::LockTimeout::REFERENCE,
+            factor: 2,
+        }
     }
 }
 
@@ -93,6 +107,20 @@ impl<H: HashKind> Reftable<H> {
         self
     }
 
+    pub fn with_write_options(mut self, shared: i32, size: i64, restart: i64, index: bool) -> Result<Self> {
+        if !(0..=0xff_ffff).contains(&size) {
+            return Err(Error::invalid("reftable block size cannot exceed 16MB"));
+        }
+        if !(0..=65535).contains(&restart) {
+            return Err(Error::invalid("reftable block size cannot exceed 65535"));
+        }
+        self.settings.shared = shared;
+        self.settings.block_size = if size == 0 { 4096 } else { size as usize };
+        self.settings.restart_interval = if restart == 0 { 16 } else { restart as usize };
+        self.settings.index_objects = index;
+        Ok(self)
+    }
+
     fn snapshot(&self) -> Result<Arc<Snapshot<H>>> {
         let path = self.dir.join("tables.list");
         let mut cache = self.cache.lock().map_err(|_| Error::invalid("reftable cache unavailable"))?;
@@ -125,12 +153,37 @@ impl<H: HashKind> Reftable<H> {
         Err(Error::invalid("reftable stack changed repeatedly"))
     }
 
+    /// Decode the full stack, including log blocks normally skipped by reference pages.
+    pub fn verify(&self, mut member: impl FnMut(&[u8])) -> Result<()> {
+        let snapshot = self.snapshot()?;
+        for table in snapshot.list.split(|&b| b == b'\n').filter(|s| !s.is_empty()) {
+            member(table);
+        }
+        for (name, (_, target)) in &snapshot.refs {
+            RefName::new(name)?;
+            match target {
+                Target::Direct(id, _) if id.is_null() => return Err(Error::corrupt("null reference id")),
+                Target::Symbolic(dest) => {
+                    RefName::new(dest)?;
+                    if name == b"HEAD" && !dest.starts_with(b"refs/heads/") {
+                        return Err(Error::corrupt("HEAD points to non-branch"));
+                    }
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+
     pub fn reflog(&self, name: RefName<'_>) -> Result<Reflog<H>> {
         let (scope, name) = name.split_scope();
         let snapshot = self.scoped(scope)?;
         let mut data = Vec::new();
         if let Some(entries) = snapshot.logs.get(name.as_bytes()) {
             for line in entries.values() {
+                if crate::log::parse::<H>(line).is_some_and(|e| e.old.is_null() && e.new.is_null()) {
+                    continue;
+                }
                 data.extend_from_slice(line);
             }
         }
@@ -139,6 +192,35 @@ impl<H: HashKind> Reftable<H> {
 }
 
 impl<H: HashKind> RefStore<H> for Reftable<H> {
+    fn prune_log(&self, name: RefName<'_>, cut: crate::LogCut<H>, rewrite: bool) -> Result<()> {
+        self.cut_log(name, cut, rewrite, false)
+    }
+    fn prune_log_update(&self, name: RefName<'_>, cut: crate::LogCut<H>, rewrite: bool) -> Result<()> {
+        self.cut_log(name, cut, rewrite, true)
+    }
+
+    fn reflog_names(&self) -> Result<Vec<Vec<u8>>> {
+        let mut names = Vec::new();
+        let mut collect = |snapshot: &Snapshot<H>, private: Option<bool>| -> Result<()> {
+            for (name, entries) in &snapshot.logs {
+                if !entries.is_empty() && private.is_none_or(|scope| crate::name::local(name) == scope) {
+                    names.push(RefName::new(name)?.as_bytes().to_vec());
+                }
+            }
+            Ok(())
+        };
+        collect(&*self.snapshot()?, self.common.as_ref().map(|_| true))?;
+        if let Some(common) = &self.common {
+            collect(&*common.snapshot()?, Some(false))?;
+            names.sort_unstable();
+        }
+        Ok(names)
+    }
+
+    fn reflog_exists(&self, name: RefName<'_>) -> Result<bool> {
+        let (scope, bare) = name.split_scope();
+        Ok(self.scoped(scope)?.logs.get(bare.as_bytes()).is_some_and(|entries| !entries.is_empty()))
+    }
     fn read_batch(&self, query: crate::Query<'_>, page: &mut crate::RefPage<H>) -> Result<crate::Next> {
         self.batch(query, page)
     }

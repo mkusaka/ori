@@ -47,6 +47,26 @@ fn check_ref_format() -> std::io::Result<()> {
 }
 
 #[test]
+fn repair_names_stay_inside_the_reference_namespace() -> fori_core::Result<()> {
+    let broken = b"refs/heads/broken...name";
+    assert!(RefName::new(broken).is_err());
+    assert_eq!(RefName::for_deletion(broken)?.as_bytes(), broken);
+    for path in [
+        "refs/../config",
+        "refs/heads/../../HEAD",
+        "refs//heads/a",
+        "refs/heads/.",
+        "refs/heads/a.lock",
+        "refs/heads/a\nb",
+        "refs/heads/a\\b",
+        "/refs/heads/name",
+    ] {
+        assert!(RefName::for_deletion(path.as_bytes()).is_err(), "{path}");
+    }
+    Ok(())
+}
+
+#[test]
 fn worktree_names() -> fori_core::Result<()> {
     for (name, scope, bare) in [
         ("worktrees/id/HEAD", Scope::Linked(b"id"), "HEAD"),

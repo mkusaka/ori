@@ -1,6 +1,6 @@
 use super::options::Detection;
 use crate::stage;
-use fori_core::{Error, HashKind, Id, Result};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::{
     Change, Item,
     text::{
@@ -8,11 +8,11 @@ use fori_diff::{
         rename::{self, File, MAX_SCORE, Signature},
     },
 };
-use fori_odb::ObjectStore;
+use fori_odb::{Batch, Body, ObjectStore};
 use std::ops::Range;
 
 #[derive(Clone)]
-pub(super) struct Pair<H: HashKind> {
+pub(crate) struct Pair<H: HashKind> {
     pub path: Range<usize>,
     pub from: Option<Range<usize>>,
     pub old: Item<H>,
@@ -23,7 +23,7 @@ pub(super) struct Pair<H: HashKind> {
 }
 
 #[derive(Default)]
-pub(super) struct Queue<H: HashKind> {
+pub(crate) struct Queue<H: HashKind> {
     pub paths: Vec<u8>,
     pub pairs: Vec<Pair<H>>,
     bodies: Vec<u8>,
@@ -35,7 +35,7 @@ pub(super) fn name(bytes: &[u8], span: Range<usize>) -> Result<&[u8]> {
 }
 
 impl<H: HashKind> Queue<H> {
-    pub(super) fn add(&mut self, mut change: Change<'_, H>, reverse: bool) {
+    pub(crate) fn add(&mut self, mut change: Change<'_, H>, reverse: bool) {
         if reverse {
             std::mem::swap(&mut change.before, &mut change.after);
         }
@@ -53,6 +53,21 @@ impl<H: HashKind> Queue<H> {
         });
     }
 
+    pub(super) fn blobs(&mut self, from: &[u8], old: Item<H>, to: &[u8], new: Item<H>) {
+        fn label(rev: &[u8]) -> &[u8] {
+            rev.splitn(2, |&c| c == b':').nth(1).unwrap_or(rev)
+        }
+        let (from, path) = (label(from), label(to));
+        self.add(Change { path, before: Some(old), after: Some(new), unmerged: false }, false);
+        if from != path
+            && let Some(pair) = self.pairs.last_mut()
+        {
+            let start = self.paths.len();
+            self.paths.extend_from_slice(from);
+            pair.from = Some(start..self.paths.len());
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.pairs.clear();
         self.paths.clear();
@@ -60,7 +75,7 @@ impl<H: HashKind> Queue<H> {
         self.bodies.clear();
     }
 
-    pub(super) fn remember(&mut self, id: Id<H>, data: &[u8]) {
+    pub(crate) fn remember(&mut self, id: Id<H>, data: &[u8]) {
         if let std::collections::hash_map::Entry::Vacant(e) = self.spans.entry(id) {
             let start = self.bodies.len();
             self.bodies.extend_from_slice(data);
@@ -72,7 +87,7 @@ impl<H: HashKind> Queue<H> {
         self.spans.get(&id).and_then(|s| self.bodies.get(s.clone()))
     }
 
-    pub(super) fn detect(&mut self, store: &ObjectStore<H>, mode: Detection, minimum: u16, limit: usize) -> Result<()> {
+    pub(crate) fn detect(&mut self, store: &ObjectStore<H>, mode: Detection, minimum: u16, limit: usize) -> Result<()> {
         if mode == Detection::Off {
             return Ok(());
         }
@@ -93,33 +108,51 @@ impl<H: HashKind> Queue<H> {
         if src.is_empty() || dst.is_empty() {
             return Ok(());
         }
+        // Select exact moves without opening any blobs. The score callback
+        // discovers candidates after exact matches and rename limits, so a
+        // large exact-only rename never populates a signature cache.
+        let mut needed = std::collections::HashSet::new();
+        let mut ids = Vec::new();
         let mut signatures = std::collections::HashMap::<Id<H>, Signature>::new();
-        let mut reader = store.reader();
-        let mut buf = Vec::new();
-        let mut failure = None;
-        let matches = rename::select(&src, &dst, minimum, limit, |a, b| {
-            let (Some(old), Some(new)) = (src.get(a), dst.get(b)) else { return 0 };
-            if failure.is_some() {
-                return 0;
+        let matches = loop {
+            ids.clear();
+            let matches = rename::select(&src, &dst, minimum, limit, |a, b| {
+                let (Some(old), Some(new)) = (src.get(a), dst.get(b)) else { return 0 };
+                if let (Some(x), Some(y)) = (signatures.get(&old.id), signatures.get(&new.id)) {
+                    return x.score(y);
+                }
+                for id in [old.id, new.id] {
+                    if needed.insert(id) {
+                        ids.push(id);
+                    }
+                }
+                0
+            });
+            if ids.is_empty() {
+                break matches;
             }
-            for id in [old.id, new.id] {
-                if let std::collections::hash_map::Entry::Vacant(entry) = signatures.entry(id) {
-                    if let Some(bytes) = self.content(id) {
-                        entry.insert(Signature::new(bytes, is_binary(bytes)));
-                        continue;
-                    }
-                    if let Err(e) = reader.read(&id, &mut buf) {
-                        failure = Some(e);
-                        return 0;
-                    }
-                    entry.insert(Signature::new(&buf, is_binary(&buf)));
+            ids.retain(|&id| {
+                if let Some(bytes) = self.content(id) {
+                    signatures.insert(id, Signature::new(bytes, is_binary(bytes)));
+                    false
+                } else {
+                    true
+                }
+            });
+            let mut reader = store.reader();
+            let mut page = Batch::new(4 * 1024 * 1024);
+            let mut buf = Vec::new();
+            for group in ids.chunks(64) {
+                for (&id, result) in group.iter().zip(reader.read_into(group, &mut page)) {
+                    let data = match result? {
+                        Body::Bytes(ObjectKind::Blob, bytes) => bytes,
+                        Body::Stream(key) if reader.read(&key, &mut buf)? == ObjectKind::Blob => &buf,
+                        _ => return Err(Error::corrupt("expected rename blob")),
+                    };
+                    signatures.insert(id, Signature::new(data, is_binary(data)));
                 }
             }
-            signatures.get(&old.id).zip(signatures.get(&new.id)).map_or(0, |(x, y)| x.score(y))
-        });
-        if let Some(error) = failure {
-            return Err(error);
-        }
+        };
         let bad = || Error::corrupt("invalid rename ordinal");
         for m in matches.pairs {
             let i = *sources.get(m.source).ok_or_else(bad)?;

@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 mod batch;
+mod bitmap;
+pub use bitmap::verify_checksum as verify_bitmap_checksum;
 mod delta;
 mod index;
 pub use index::Index as PackIndex;
@@ -16,7 +18,7 @@ pub use page::{Batch, Body};
 pub use produce::PackOptions;
 mod receive;
 pub use receive::{
-    Connectivity, Fsck, FsckScope, KeepGuard, PackStat, ReceiveOptions, Received, ReceivedPack, Verified,
+    Connectivity, Fsck, FsckScope, Inspection, KeepGuard, PackStat, ReceiveOptions, Received, ReceivedPack, Verified,
 };
 mod write;
 pub use write::Transaction;
@@ -147,9 +149,18 @@ impl<H: HashKind> Reader<'_, H> {
         mut prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
     ) -> Result<(ObjectKind, u64)> {
         for refresh in [false, true] {
-            if let Some(info) = self.packed::<VERIFY, _>(id, refresh, output.as_deref_mut(), &mut prefix)? {
-                return Ok(info);
-            }
+            // Once the caller has seen a prefix or any bytes, retrying would
+            // splice two answers into one (or repeat a failed output write).
+            let mut started = false;
+            let failure = match self.packed::<VERIFY, _>(id, refresh, output.as_deref_mut(), |out, kind, size| {
+                started = true;
+                prefix(out, kind, size)
+            }) {
+                Ok(Some(info)) => return Ok(info),
+                Ok(None) => None,
+                Err(e) if !started && matches!(e.reason(), Reason::Corrupt(_) | Reason::Io { .. }) => Some(e),
+                Err(e) => return Err(e),
+            };
             for dir in self.store.dirs() {
                 let path = loose_path(dir, id);
                 let file = match fs::File::open(&path) {
@@ -158,6 +169,9 @@ impl<H: HashKind> Reader<'_, H> {
                     Err(e) => return Err(Error::io("open loose object", path, e)),
                 };
                 return loose::decode_with(io::BufReader::new(file), &path, id, output, prefix);
+            }
+            if let Some(err) = failure {
+                return Err(err);
             }
         }
         Err(Reason::Missing(id.to_string()).into())

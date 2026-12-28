@@ -86,9 +86,14 @@ impl<H: HashKind> Reftable<H> {
                 && let Some((_, row)) =
                     active.iter().rev().find(|(m, r)| r.key == key && m.local.is_none_or(|here| here == local(key)))
                 && let Some(target) = &row.target
-                && page.push(key, target, &mut lookup)? == Next::More
             {
-                return Ok(Next::More);
+                if RefName::new(key).is_err() {
+                    page.report_broken(key);
+                } else if !matches!(target,crate::Target::Symbolic(s) if RefName::new(s).is_err())
+                    && page.push(key, target, &mut lookup)? == Next::More
+                {
+                    return Ok(Next::More);
+                }
             }
             advance.clear();
             advance.extend(active.iter().map(|(_, row)| row.key == key));

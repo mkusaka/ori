@@ -23,6 +23,39 @@ enum Action {
     Delete(usize),
     Hold,
 }
+// During a files rename the source log is hidden from deletion hooks. Keep
+// its inode recoverable until the destination has been published.
+struct SavedLog {
+    original: PathBuf,
+    saved: PathBuf,
+    published: bool,
+}
+impl SavedLog {
+    fn hide(original: &Path, saved: PathBuf) -> Result<Option<Self>> {
+        match fs::hard_link(original, &saved) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io("save reflog", original, e)),
+        }
+        if let Err(e) = fs::remove_file(original) {
+            let _ = fs::remove_file(&saved);
+            return Err(Error::io("move reflog", original, e));
+        }
+        Ok(Some(Self { original: original.to_owned(), saved, published: false }))
+    }
+}
+impl Drop for SavedLog {
+    fn drop(&mut self) {
+        if self.published || (parents(&self.original).is_ok() && fs::hard_link(&self.saved, &self.original).is_ok()) {
+            let _ = fs::remove_file(&self.saved);
+        }
+    }
+}
+struct Destination {
+    saved: Option<SavedLog>,
+    log: Option<ClosedLock>,
+    reference: Option<ClosedLock>,
+}
 struct PackedDelete {
     _lock: Lock,
     replacement: Option<TempFile>,
@@ -30,12 +63,39 @@ struct PackedDelete {
     lines: Vec<u8>,
 }
 
+// Relocation stages locks under names which may not exist yet. Drop this
+// after all lock files, never pruning a pre-existing directory on abort.
+#[derive(Default)]
+struct NewParents(Vec<PathBuf>);
+impl NewParents {
+    fn remember(&mut self, path: &Path, name: RefName<'_>) -> Result<()> {
+        for dir in path.ancestors().skip(1).take(prune_depth(name)) {
+            if dir.try_exists().map_err(|e| Error::io("inspect relocation directory", dir, e))? {
+                break;
+            }
+            self.0.push(dir.to_owned());
+        }
+        Ok(())
+    }
+}
+impl Drop for NewParents {
+    fn drop(&mut self) {
+        self.0.sort_unstable();
+        for dir in self.0.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
 #[must_use = "dropping a prepared transaction aborts it"]
 pub struct Prepared<'a> {
     updates: Vec<Update>,
     packed: Option<PackedDelete>,
+    destination: Option<Box<Destination>>,
+    replay: Vec<ClosedLock>,
     hook: Option<&'a mut dyn TransactionHook>,
     lines: Vec<u8>,
+    created: NewParents,
 }
 
 impl Drop for Prepared<'_> {
@@ -50,7 +110,22 @@ impl Drop for Prepared<'_> {
     }
 }
 
-fn check_path(path: &Path, name: RefName<'_>, log: bool) -> Result<()> {
+pub(crate) fn adjust(file: &fs::File, path: &Path, shared: i32) -> Result<()> {
+    if shared == 0 {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = file.metadata().map_err(|e| Error::io("stat reference", path, e))?.permissions();
+        let mode = if shared < 0 { shared.unsigned_abs() } else { perms.mode() | shared.unsigned_abs() };
+        perms.set_mode(mode & 0o666);
+        file.set_permissions(perms).map_err(|e| Error::io("set reference permissions", path, e))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_path(path: &Path, name: RefName<'_>, log: bool) -> Result<()> {
     let depth = name.as_bytes().split(|b| *b == b'/').count().saturating_add(usize::from(log));
     for component in path.ancestors().take(depth).skip(usize::from(!log)) {
         match fs::symlink_metadata(component) {
@@ -63,7 +138,7 @@ fn check_path(path: &Path, name: RefName<'_>, log: bool) -> Result<()> {
     Ok(())
 }
 
-fn parents(path: &Path) -> Result<()> {
+pub(crate) fn parents(path: &Path) -> Result<()> {
     let parent = path.parent().ok_or_else(|| Error::invalid("missing reference parent"))?;
     fs::create_dir_all(parent).map_err(|e| Error::io("create reference directory", parent, e))
 }
@@ -109,6 +184,10 @@ impl Prepared<'_> {
     }
     pub fn commit(mut self) -> Result<()> {
         let mut hook = self.hook.take();
+        for log in self.replay.drain(..) {
+            log.commit()?;
+            crate::published();
+        }
         for item in &mut self.updates {
             if let Some((create, line)) = &item.record {
                 append(&item.log, *create, line)?;
@@ -147,6 +226,20 @@ impl Prepared<'_> {
             }
         }
         let _ = notify(&mut hook, Phase::Committed, &self.lines);
+        if let Some(dest) = self.destination.take() {
+            if let Some(log) = dest.log {
+                log.commit()?;
+                crate::published();
+            }
+            if let Some(reference) = dest.reference {
+                reference.commit()?;
+                crate::published();
+            }
+            if let Some(mut saved) = dest.saved {
+                saved.published = true;
+            }
+        }
+        self.created.0.clear();
         Ok(())
     }
 }
@@ -165,17 +258,123 @@ pub(crate) fn creates(policy: LogPolicy, name: &[u8]) -> bool {
 }
 
 impl<H: HashKind> Files<H> {
-    pub fn prepare<'a>(&self, mut tx: Transaction<'a, H>) -> Result<Prepared<'a>> {
+    /// Transfer the log under both reference locks. A copy uses a verification
+    /// edit for the source; it must not synthesize a HEAD log entry.
+    pub fn prepare_relocation<'a>(&self, tx: Transaction<'a, H>, mode: crate::Relocation) -> Result<Prepared<'a>> {
+        let pairs = tx.relocations(mode)?;
+        let mut created = NewParents::default();
+        for [_, dest] in pairs {
+            for log in [false, true] {
+                let path = self.path(dest.name, log)?;
+                check_path(&path, dest.name, log)?;
+                created.remember(&path, dest.name)?;
+            }
+        }
+        let committer = tx.committer;
+        if mode == crate::Relocation::Transaction {
+            let mut prepared = self.prepare(tx)?;
+            prepared.created = created;
+            let mut destinations = BTreeSet::new();
+            for [source, dest] in pairs {
+                let src = self.path(source.name, true)?;
+                let dst = self.path(dest.name, true)?;
+                let id = match dest.change {
+                    Change::Set(id) => id,
+                    _ => Id::null(),
+                };
+                if let Some(log) = self.transfer_log(&src, &dst, false, &log_record(id, id, committer, dest.message))? {
+                    prepared.replay.push(log);
+                }
+                destinations.insert(dst);
+            }
+            for item in &mut prepared.updates {
+                if destinations.contains(&item.log) {
+                    item.record = None;
+                }
+            }
+            return Ok(prepared);
+        }
+        let &[[source, dest]] = pairs else { return Err(Error::invalid("expected one branch")) };
+        let Change::Set(id) = dest.change else { return Err(Error::invalid("expected direct branch")) };
+        let create = creates(tx.logs, dest.name.as_bytes());
+        let src = self.path(source.name, true)?;
+        let dst = self.path(dest.name, true)?;
+        check_path(&src, source.name, true)?;
+        check_path(&dst, dest.name, true)?;
+        let rename = source.change == Change::Delete;
+        let saved = if rename { SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"))? } else { None };
+        // Only the old branch deletion is a transaction in the files backend.
+        let mut prepared = self.prepare_inner(tx, usize::from(rename))?;
+        prepared.created = created;
+        if !matches!(self.read(source.name)?, Some(Target::Direct(old, _)) if old == id) {
+            return Err(Error::invalid("cannot move symbolic branch"));
+        }
+        let mut destination = Destination { saved, log: None, reference: None };
+        for item in &mut prepared.updates {
+            if item.log == dst && matches!(item.action, Action::Publish) {
+                destination.reference = item.lock.take();
+                item.action = Action::Hold;
+            }
+            if item.log == dst || !rename {
+                item.record = None;
+            }
+        }
+        destination.log = self.transfer_log(
+            destination.saved.as_ref().map_or(&src, |s| &s.saved),
+            &dst,
+            create,
+            &log_record(id, id, committer, dest.message),
+        )?;
+        prepared.destination = Some(Box::new(destination));
+        Ok(prepared)
+    }
+
+    fn transfer_log(&self, src: &Path, dst: &Path, create: bool, record: &[u8]) -> Result<Option<ClosedLock>> {
+        let input = match fs::File::open(src) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::io("read reflog", src, e)),
+        };
+        if input.is_some() || create {
+            parents(dst)?;
+            let mut log = self.loose_timeout.take(dst)?;
+            adjust(log.file(), dst, self.shared)?;
+            if let Some(mut input) = input {
+                io::copy(&mut input, &mut log).map_err(|e| Error::io("copy reflog", dst, e))?;
+            }
+            log.write_all(record).map_err(|e| Error::io("write reflog", dst, e))?;
+            return Ok(Some(log.close()?));
+        }
+        Ok(None)
+    }
+
+    pub fn prepare<'a>(&self, tx: Transaction<'a, H>) -> Result<Prepared<'a>> {
+        let count = tx.edits.len();
+        self.prepare_inner(tx, count)
+    }
+
+    fn prepare_inner<'a>(&self, mut tx: Transaction<'a, H>, hook_count: usize) -> Result<Prepared<'a>> {
         tx.validate()?;
+        if hook_count == 0 && !tx.edits.is_empty() {
+            tx.hook = None;
+        }
         let mut lines = Vec::new();
-        for edit in tx.edits {
+        for edit in tx.edits.iter().take(hook_count) {
             hook_line(&mut lines, edit, edit.name.as_bytes());
         }
         if let Err(e) = notify(&mut tx.hook, Phase::Preparing, &lines) {
             let _ = notify(&mut tx.hook, Phase::Aborted, &lines);
             return Err(e);
         }
-        let mut prepared = Prepared { updates: Vec::new(), packed: None, hook: None, lines: Vec::new() };
+        let mut prepared = Prepared {
+            updates: Vec::new(),
+            packed: None,
+            destination: None,
+            replay: Vec::new(),
+            created: NewParents::default(),
+            hook: None,
+            lines: Vec::new(),
+        };
         let mut names = BTreeSet::new();
         let mut deletes = Vec::new();
         let head = RefName::new(b"HEAD")?;
@@ -188,13 +387,20 @@ impl<H: HashKind> Files<H> {
                 if chain.len() >= 5 {
                     return Err(Error::invalid("symbolic reference depth"));
                 }
-                let name = RefName::new(&current)?;
+                let name = if edit.change == Change::Delete {
+                    RefName::for_deletion(&current)?
+                } else {
+                    RefName::new(&current)?
+                };
                 if !(name.is_root() || current.starts_with(b"refs/")) {
                     return Err(Error::invalid("invalid symbolic reference destination"));
                 }
                 check_path(&self.path(name, false)?, name, false)?;
                 check_path(&self.path(name, true)?, name, true)?;
                 if !names.insert(current.clone()) {
+                    if !chain.is_empty() {
+                        return Err(crate::transaction::duplicate_via(&current, edit.name.as_bytes()));
+                    }
                     return Err(Error::invalid("duplicate reference target"));
                 }
                 let path = self.path(name, false)?;
@@ -210,12 +416,13 @@ impl<H: HashKind> Files<H> {
                 }
                 break (lock, raw);
             };
-            let name = RefName::new(&current)?;
+            let name = RefName::for_deletion(&current)?;
             if let Some(hook) = &tx.hook {
                 hook.check_target(slot, &current)?;
             }
             let old = match &raw {
                 Some(Target::Direct(id, _)) => Some(*id),
+                Some(Target::Symbolic(_)) if edit.change == Change::Delete && edit.expected == Expected::Any => None,
                 Some(Target::Symbolic(_)) => self.resolve(name)?.id,
                 None => None,
             };
@@ -257,6 +464,7 @@ impl<H: HashKind> Files<H> {
                 }
             };
             if matches!(action, Action::Publish) {
+                adjust(lock.file(), &path, self.shared)?;
                 self.check_conflicts(name, &names)?;
             }
             let record = |n: &[u8]| {
@@ -265,14 +473,12 @@ impl<H: HashKind> Files<H> {
                     (creates(tx.logs, n), log_record(old.unwrap_or_else(Id::null), id, tx.committer, msg))
                 })
             };
-            if chain.is_empty() {
-                hook_line(&mut prepared.lines, edit, &current);
-            } else {
-                hook_line(&mut redirected, edit, &current);
+            if slot < hook_count {
+                hook_line(if chain.is_empty() { &mut prepared.lines } else { &mut redirected }, edit, &current);
             }
             let via_head = chain.iter().any(|(n, _)| n == b"HEAD");
             for (n, held) in chain {
-                let alias = RefName::new(&n)?;
+                let alias = RefName::for_deletion(&n)?;
                 prepared.updates.push(Update {
                     path: self.path(alias, false)?,
                     log: self.path(alias, true)?,
@@ -364,7 +570,7 @@ impl<H: HashKind> Files<H> {
         let mut lines = Vec::new();
         let mut needed = false;
         for n in deletes {
-            let name = RefName::new(n)?;
+            let name = RefName::for_deletion(n)?;
             needed |= packed.get(name).is_some();
             hook_line(
                 &mut lines,
@@ -385,8 +591,13 @@ impl<H: HashKind> Files<H> {
             }
             let deletes: BTreeSet<&[u8]> = deletes.iter().map(Vec::as_slice).collect();
             let mut tmp = TempFile::new(&self.common, FileMode::Normal)?;
+            adjust(tmp.file(), &path, self.shared)?;
+            tmp.write_all(crate::pack::HEADER).map_err(|e| Error::io("write packed header", &path, e))?;
             let mut skip = false;
             for line in bytes.split_inclusive(|b| *b == b'\n') {
+                if line.starts_with(b"#") {
+                    continue;
+                }
                 if !line.starts_with(b"^") {
                     skip = line
                         .trim_ascii_end()

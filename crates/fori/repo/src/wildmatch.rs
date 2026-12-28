@@ -4,7 +4,7 @@ enum Token {
     Any,
     Class(Box<[u64; 4]>),
     Star,
-    Directories,
+    Directories { required: bool },
     Rest,
     Never,
 }
@@ -59,21 +59,27 @@ fn bracket(input: &mut &[u8], fold: bool) -> Option<Token> {
             None
         } else {
             let a = literal(input)?;
-            let b = if matches!(input,[b'-',c,..] if *c!=b']') {
+            let end = if matches!(input,[b'-',c,..] if *c!=b']') {
                 byte(input)?;
-                literal(input)?
+                Some(literal(input)?)
             } else {
-                a
+                None
             };
-            Some(a..=b)
+            Some((a, end))
         };
         for c in 0..=255u8 {
             let t = if fold { c.to_ascii_lowercase() } else { c };
             let yes = if let Some((name, _)) = named {
                 class(name, t, fold)?
             } else {
-                let r = range.as_ref()?;
-                r.contains(&t) || fold && r.contains(&t.to_ascii_uppercase())
+                // A literal in a set compares against folded text directly.
+                // Only a range also tests the upper-case candidate.
+                let (a, end) = range?;
+                a == t
+                    || end.is_some_and(|b| {
+                        let r = a..=b;
+                        r.contains(&t) || fold && r.contains(&t.to_ascii_uppercase())
+                    })
             };
             if yes {
                 bits[usize::from(c / 64)] |= 1u64 << (c % 64)
@@ -94,7 +100,10 @@ impl Pattern {
         let mut p = pattern;
         while let Some(c) = byte(&mut p) {
             let token = match c {
-                b'\\' => byte(&mut p).map_or(Token::Never, Token::Byte),
+                b'\\' => match byte(&mut p) {
+                    Some(b) if !fold || !b.is_ascii_uppercase() => Token::Byte(b),
+                    _ => Token::Never,
+                },
                 b'?' => Token::Any,
                 b'[' => bracket(&mut p, fold).unwrap_or(Token::Never),
                 b'*' => {
@@ -102,10 +111,16 @@ impl Pattern {
                     while let Some(r) = p.strip_prefix(b"*") {
                         p = r
                     }
-                    if pathname && double && matches!(tokens.last(), None | Some(Token::Byte(b'/'))) {
+                    if pathname
+                        && double
+                        && matches!(tokens.last(), None | Some(Token::Byte(b'/') | Token::Directories { .. }))
+                    {
                         if let Some(rest) = p.strip_prefix(b"/") {
                             p = rest;
-                            Token::Directories
+                            Token::Directories { required: false }
+                        } else if let Some(rest) = p.strip_prefix(b"\\/") {
+                            p = rest;
+                            Token::Directories { required: true }
                         } else if p.is_empty() {
                             Token::Rest
                         } else {
@@ -132,7 +147,11 @@ impl Pattern {
             match tokens.split_first() {
                 None if input.is_empty() => return true,
                 Some((Token::Rest, _)) => return true,
-                Some((Token::Directories, r)) => {
+                Some((Token::Directories { required }, r)) => {
+                    if *required {
+                        let Some(i) = memchr::memchr(b'/', input) else { return false };
+                        input = input.split_at(i + 1).1;
+                    }
                     dirs = Some((r, input));
                     star = None;
                     tokens = r;

@@ -3,7 +3,7 @@
 //! moves we must not roll it back, even if final index publication fails.
 mod maintenance;
 mod message;
-mod summary;
+pub(crate) mod summary;
 
 use crate::effects::refs;
 use crate::effects::{index::Held, state};
@@ -28,17 +28,14 @@ use std::{
 };
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    if matches!(args,[arg] if arg=="-h") {
-        ctx.line(b"usage: git commit [-a] [-m <message> | -F <file>]")?;
-        return Ok(ExitStatus::Success);
-    }
     let Some(opts) = Options::parse(args)? else { return Ok(ExitStatus::Usage) };
     ctx.root()?;
     working::policy(ctx)?;
     let config = &ctx.repo.config;
-    if config.boolean("commit.gpgsign", false)?
-        || config.raw("i18n.commitencoding").is_some()
-        || config.raw("commit.cleanup").is_some()
+    if config.raw("core.fsmonitor").is_some() {
+        crate::effects::index::check_write_config(ctx)?;
+    }
+    if config.raw("commit.cleanup").is_some()
         || config.boolean("rerere.enabled", false)?
         || (opts.amend
             && (config.raw("notes.rewriteref").is_some() || std::env::var_os("GIT_NOTES_REWRITE_REF").is_some()))
@@ -66,15 +63,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
-struct Candidate<H: HashKind> {
-    tree: Id<H>,
+pub(crate) struct Candidate<H: HashKind> {
+    pub(crate) tree: Id<H>,
     lock: Option<Held>,
 }
 
-fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bool) -> Result<Candidate<H>> {
-    let locked = working::LockedIndex::<H>::take(ctx)?;
-    let base = locked.base();
-    if !all {
+pub(crate) fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bool) -> Result<Candidate<H>> {
+    let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let (locked, updates) = if all {
+        add::tracked(ctx, snapshot)?
+    } else {
+        let base = &snapshot;
         let mut previous = None;
         let mut line = Vec::new();
         for slot in base.index.conflicts() {
@@ -92,14 +91,20 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bo
             let _ = writeln!(std::io::stderr(), "error: Committing is not possible because you have unmerged files.");
             return Err(Error::invalid("Exiting because of an unresolved conflict."));
         }
-    }
-    let updates = if all {
-        add::tracked(ctx, base)?
-    } else {
+        let watch = crate::monitor::query(&ctx.repo, base)?;
         let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;
-        let mut updates = status::refresh(ctx, base, objects, &scan, fori_work::Untracked::No, |_, _, _, _| {})?;
+        let (reservation, mut updates) = status::refresh_after(
+            ctx,
+            base,
+            objects,
+            &scan,
+            None,
+            |_, _, _, _| {},
+            || working::LockedIndex::reserve(ctx, base),
+        )?;
         updates.force_write = false;
-        updates
+        watch.apply(&ctx.repo, base, &scan, 0, &mut updates)?;
+        (reservation.bind(snapshot)?, updates)
     };
     let mut checked = locked.check(ctx, updates)?;
     let tree = checked.tree(ctx, objects)?;
@@ -113,6 +118,20 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bo
 }
 
 fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
+    let signing = match &opts.signing {
+        message::Signing::Config => ctx.repo.config.boolean("commit.gpgsign", false)?.then_some(&[][..]),
+        message::Signing::Disabled => None,
+        message::Signing::Key(key) => Some(key.as_slice()),
+    };
+    let encoding = ctx
+        .repo
+        .config
+        .get("i18n.commitencoding")
+        .filter(|e| !e.eq_ignore_ascii_case(b"utf-8") && !e.eq_ignore_ascii_case(b"utf8"));
+    if encoding.is_some_and(|e| e.is_empty() || e.contains(&b'\n')) {
+        return Err(Error::invalid("invalid commit encoding"));
+    }
+    let encoding = encoding.map(<[u8]>::to_vec);
     let upkeep = maintenance::Auto::settings(ctx)?;
     let refs = refs::store::<H>(ctx)?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
@@ -135,9 +154,12 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     if opts.amend {
         let commit = current.as_ref().ok_or_else(|| Error::invalid("You have nothing to amend."))?;
         parents.extend(commit.parents());
-        author = commit.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("author"))?.to_vec();
+        if !opts.reset_author {
+            author =
+                commit.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("author"))?.to_vec();
+        }
         for header in commit.headers() {
-            if ![b"tree".as_slice(), b"parent", b"author", b"committer", b"gpgsig", b"gpgsig-sha256"]
+            if ![b"tree".as_slice(), b"parent", b"author", b"committer", b"encoding", b"gpgsig", b"gpgsig-sha256"]
                 .iter()
                 .any(|key| header.value(key).is_some())
             {
@@ -147,6 +169,27 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     } else {
         parents.extend(head.id);
     }
+    let mut reused = None;
+    if let Some(rev) = &opts.reuse {
+        let spec = [rev.as_bytes(), b"^{commit}"].concat();
+        let source = revision::resolve::<H>(ctx, &spec)?;
+        let mut bytes = Vec::new();
+        if objects.read(&source.id, &mut bytes)? != ObjectKind::Commit {
+            return Err(Error::invalid("expected a commit for -C"));
+        }
+        let commit = Commit::<H>::parse(&bytes)?;
+        if commit.headers().any(|h| h.value(b"encoding").is_some()) {
+            return Err(Error::unsupported("reuse of encoded commit message"));
+        }
+        if !opts.reset_author {
+            author =
+                commit.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("author"))?.to_vec();
+        }
+        let mut text = commit.message().to_vec();
+        message::clean(&mut text)?;
+        reused = Some(text);
+    }
+    opts.override_author(&mut author)?;
     let old_tree = if opts.amend {
         parents.first().map(|p| revision::tree(&objects, *p, &mut Vec::new())).transpose()?
     } else {
@@ -161,7 +204,10 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         return Ok(ExitStatus::Failure);
     }
     let path = layout.git_dir.join("COMMIT_EDITMSG");
-    let message = opts.read(ctx)?;
+    let message = match reused {
+        Some(text) => text,
+        None => opts.read(ctx)?,
+    };
     fs::write(&path, &message).map_err(|e| Error::io("write", &path, e))?;
     // Git decides emptiness from the original candidate, even when pre-commit replaced it.
     let empty = fori_core::hash_object::<H>(ObjectKind::Tree, b"")?;
@@ -184,7 +230,11 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         candidate.tree = trees_from_index(&Store(&objects), &after.index)?;
     }
     let message_arg = path.strip_prefix(ctx.root()?).unwrap_or(&path).as_os_str();
-    if ctx.hook(Hook::PrepareMessage(index, message_arg))? == Outcome::Veto
+    let prepare_message = match &opts.reuse {
+        Some(rev) => Hook::ReuseMessage(index, message_arg, rev),
+        None => Hook::PrepareMessage(index, message_arg),
+    };
+    if ctx.hook(prepare_message)? == Outcome::Veto
         || opts.verify && ctx.hook(Hook::CommitMessage(index, message_arg))? == Outcome::Veto
     {
         return Ok(ExitStatus::Failure);
@@ -192,7 +242,11 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     let mut message = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
     message::clean(&mut message)?;
     // Git sequencer.c:rest_is_empty ignores blank lines and sign-off trailers.
-    if message.split(|b| *b == b'\n').all(|line| line.trim_ascii().is_empty() || line.starts_with(b"Signed-off-by: ")) {
+    if !opts.allow_empty_message
+        && message
+            .split(|b| *b == b'\n')
+            .all(|line| line.trim_ascii().is_empty() || line.starts_with(b"Signed-off-by: "))
+    {
         let _ = writeln!(std::io::stderr(), "Aborting commit due to empty commit message.");
         return Ok(ExitStatus::Failure);
     }
@@ -206,10 +260,21 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         body.extend_from_slice(&value);
         body.push(b'\n');
     }
+    if let Some(encoding) = &encoding {
+        body.extend_from_slice(b"encoding ");
+        body.extend_from_slice(encoding);
+        body.push(b'\n');
+    }
     body.extend_from_slice(&extra);
     body.push(b'\n');
     body.extend_from_slice(&message);
-    message::repair_utf8(&mut body);
+    if encoding.is_none() {
+        message::repair_utf8(&mut body);
+    }
+    if let Some(key) = signing {
+        let signature = crate::signature::sign(ctx, &body, Some(key))?;
+        insert_signature(&mut body, &signature, H::FORMAT)?;
+    }
     let id = objects.write(ObjectKind::Commit, &body)?;
     let mut stored = Vec::new();
     if objects.read(&id, &mut stored)? != ObjectKind::Commit || stored != body {
@@ -253,7 +318,22 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     Ok(ExitStatus::Success)
 }
 
-fn author_environment(ident: &[u8]) -> Result<[OsString; 3]> {
+fn insert_signature(body: &mut Vec<u8>, signature: &[u8], format: Format) -> Result<()> {
+    let separator = body.windows(2).position(|w| w == b"\n\n").ok_or_else(|| Error::corrupt("commit headers"))?;
+    let text = body.split_off(separator.saturating_add(1));
+    body.extend_from_slice(match format {
+        Format::Sha1 => b"gpgsig",
+        Format::Sha256 => b"gpgsig-sha256",
+    });
+    for line in signature.split_inclusive(|&c| c == b'\n') {
+        body.push(b' ');
+        body.extend_from_slice(line);
+    }
+    body.extend_from_slice(&text);
+    Ok(())
+}
+
+pub(super) fn author_environment(ident: &[u8]) -> Result<[OsString; 3]> {
     let invalid = || Error::corrupt("author identity");
     let mut fields = ident.splitn(2, |b| *b == b'<');
     let name = fields.next().ok_or_else(invalid)?.trim_ascii_end();

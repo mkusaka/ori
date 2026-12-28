@@ -21,6 +21,7 @@ struct Options {
     zero: bool,
     error_unmatch: bool,
     full: bool,
+    sparse: bool,
     format: Option<Vec<format::Field>>,
     abbrev: Option<Option<usize>>,
     paths: Vec<OsString>,
@@ -46,6 +47,7 @@ impl Options {
                 b"--exclude-standard" => opts.exclude = true,
                 b"--error-unmatch" => opts.error_unmatch = true,
                 b"--full-name" => opts.full = true,
+                b"--sparse" => opts.sparse = true,
                 b"--abbrev" => opts.abbrev = Some(None),
                 b"--no-abbrev" => opts.abbrev = None,
                 b"--format" => {
@@ -94,7 +96,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
-struct Output<'a, H: HashKind> {
+struct Output<'a, H: HashKind, F> {
+    attributes: Option<fori_work::Cleaner<'a, H, F>>,
     opts: &'a Options,
     store: &'a ObjectStore<H>,
     prefix: &'a [u8],
@@ -106,17 +109,23 @@ struct Output<'a, H: HashKind> {
     bytes: Vec<u8>,
 }
 
-impl<H: HashKind> Output<'_, H> {
-    fn selected(&self, path: &[u8]) -> Result<bool> {
+impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Output<'_, H, F> {
+    fn selected(&mut self, path: &[u8]) -> Result<bool> {
         if self.opts.paths.is_empty() {
             return Ok(path.starts_with(self.prefix));
         }
-        self.paths.matches(path, None)
+        let attrs = self.attributes.as_mut().map(|source| source.checkout_attributes(path)).transpose()?;
+        self.paths.matches(path, attrs.as_ref())
     }
 
     fn path(&mut self, path: &[u8]) -> Result<()> {
+        let attrs = if self.required.is_empty() {
+            None
+        } else {
+            self.attributes.as_mut().map(|source| source.checkout_attributes(path)).transpose()?
+        };
         for (spec, matched) in &mut self.required {
-            if !*matched && spec.matches(path, None)? {
+            if !*matched && spec.matches(path, attrs.as_ref())? {
                 *matched = true;
             }
         }
@@ -215,24 +224,71 @@ impl<H: HashKind> Output<'_, H> {
     }
 }
 
+pub(crate) fn snapshot<H: HashKind>(repo: &fori_repo::Repository) -> Result<Snapshot<H>> {
+    Snapshot::read_with(&repo.layout.index_file, |bytes, meta| {
+        fori_index::Image::open_with(bytes, fori_index::StatData::from(meta).mtime, false, |id| {
+            let path = repo.layout.git_dir.join(format!("sharedindex.{id}"));
+            std::fs::read(&path).map_err(|e| Error::io("read shared index", path, e))
+        })
+    })
+}
+
 fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
-    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    if base.index.extension(b"sdir").is_some() {
-        return Err(Error::unsupported("ls-files sparse index"));
+    let base = snapshot::<H>(&ctx.repo)?;
+    if !opts.sparse
+        && base.index.extension(b"sdir").is_some()
+        && ctx.repo.config.boolean("advice.sparseindexexpanded", true)?
+    {
+        writeln!(
+            std::io::stderr().lock(),
+            "hint: Expanding sparse index for ls-files. Use --sparse to list collapsed directories."
+        )
+        .map_err(output_error)?;
     }
     let store = ctx.objects::<H>()?;
     let prefix = &ctx.repo.layout.prefix;
-    let paths = Pathspec::parse(prefix, &opts.paths)?;
-    if paths.needs_attributes() {
-        return Err(Error::unsupported("ls-files attribute pathspec"));
+    let mut normalized = Vec::new();
+    let path_args = if opts.paths.iter().any(|arg| arg.as_bytes().starts_with(b"/")) {
+        let root = ctx.root()?;
+        for arg in &opts.paths {
+            let path = std::path::Path::new(arg);
+            if path.is_absolute() {
+                let rel = path.strip_prefix(root).map_err(|_| Error::invalid("path outside worktree"))?;
+                let mut local = OsString::new();
+                for _ in prefix.iter().filter(|&&c| c == b'/') {
+                    local.push("../");
+                }
+                local.push("./");
+                local.push(rel);
+                normalized.push(local);
+            } else {
+                normalized.push(arg.clone());
+            }
+        }
+        &normalized
+    } else {
+        &opts.paths
+    };
+    if prefix.is_empty() && path_args.iter().any(|arg| arg == ".." || arg.as_bytes().starts_with(b"../")) {
+        return Err(Error::invalid("path outside repository"));
     }
+    let paths = Pathspec::parse(prefix, path_args)?;
+    let attributes = if paths.needs_attributes() {
+        if ctx.repo.layout.worktree.is_none() {
+            return Err(Error::unsupported("bare ls-files attribute pathspec"));
+        }
+        Some(fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, data| store.read(id, data).map(|_| ()))?)
+    } else {
+        None
+    };
     let mut required = Vec::new();
     if opts.error_unmatch {
-        for arg in &opts.paths {
+        for arg in path_args {
             required.push((Pathspec::parse(prefix, std::slice::from_ref(arg))?, false));
         }
     }
     let mut output = Output {
+        attributes,
         opts: &opts,
         store: &store,
         prefix,
@@ -246,6 +302,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     let dirty = worktree::observe(ctx, &base, &mut output)?;
     output.flush(ctx.out)?;
     let mut widths = Vec::new();
+    let mut sparse_minimum = None;
     if let Some(abbrev) = opts.abbrev
         && (opts.stage || opts.format.is_some())
     {
@@ -253,6 +310,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
             Some(n) => n,
             None => revision::minimum(&ctx.repo.config, &store)?,
         };
+        sparse_minimum = Some(minimum);
         let ids = base.index.slots().map(|s| base.index.entry(s).map(|e| e.id)).collect::<Result<Vec<_>>>()?;
         widths.resize(ids.len(), 0);
         store.abbreviations(&ids, minimum, &mut widths)?;
@@ -260,6 +318,36 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     if opts.cached || opts.modified || opts.deleted {
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
+            if entry.mode == 0o040000 && !opts.sparse {
+                if opts.cached && !opts.unmerged {
+                    let mut path = entry.path.to_vec();
+                    if !path.ends_with(b"/") {
+                        path.push(b'/');
+                    }
+                    let prefix = path.len();
+                    fori_diff::tree_to_tree(&crate::stage::Store(&store), None, Some(entry.id), |c| {
+                        let item = c.after.ok_or_else(|| Error::corrupt("missing sparse tree entry"))?;
+                        path.truncate(prefix);
+                        path.extend_from_slice(c.path);
+                        if output.selected(&path)? {
+                            let mut width = usize::MAX;
+                            if let Some(n) = sparse_minimum {
+                                store.abbreviations(&[item.id], n, std::slice::from_mut(&mut width))?;
+                            }
+                            output.tracked(
+                                &Entry { path: &path, mode: item.mode, id: item.id, ..entry },
+                                b'S',
+                                width,
+                            )?;
+                            if output.bytes.len() >= 65536 {
+                                output.flush(ctx.out)?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+                continue;
+            }
             if !output.selected(entry.path)? {
                 continue;
             }

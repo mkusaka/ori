@@ -1,0 +1,228 @@
+use super::{MultiIndex, bytes, invalid, wide, word};
+use crate::{ObjectStore, PackIndex};
+use fori_core::{Error, FileDigest, HashKind, Id, Result};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+impl<H: HashKind> ObjectStore<H> {
+    /// Verify the on-disk MIDX against its constituent pack indexes, not
+    /// against global object lookups (which might hit another copy).
+    pub fn verify_multi_pack_index(&self, object_dir: &Path) -> Result<()> {
+        self.visit_multi_pack_index(object_dir, |_, _| ()).map(|_| ())
+    }
+
+    /// Return pack checksums in MIDX order and report each selected object
+    /// with the checksum of its pack. Callers must discard partial results
+    /// on error; these rows do not authorize retiring any pack by themselves.
+    pub fn visit_multi_pack_index(&self, object_dir: &Path, mut visit: impl FnMut(Id<H>, Id<H>)) -> Result<Vec<Id<H>>> {
+        // Catalog paths are canonical even if the caller opened the repository
+        // via a symlink (for example a system temporary directory).
+        let root = object_dir.canonicalize().map_err(|e| Error::io("open object directory", object_dir, e))?;
+        let dir = root.join("pack");
+        let exists = |name: &str| {
+            let path = dir.join(name);
+            path.try_exists().map_err(|e| Error::io("stat", &path, e))
+        };
+        if !exists("multi-pack-index")? {
+            if exists("multi-pack-index.d/multi-pack-index-chain")? {
+                return Err(Error::unsupported("incremental multi-pack-index verification"));
+            }
+            return Ok(Vec::new());
+        }
+        let catalog = self.indexes(false)?;
+        let indexes = catalog.iter().as_slice();
+        let midx = MultiIndex::load(&dir, indexes)?.ok_or_else(invalid)?;
+        let end = midx.data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
+        let (body, checksum) = midx.data.split_at(end);
+        let mut digest = H::File::default();
+        digest.update(body);
+        let sum = digest.finish();
+        if checksum != sum.as_bytes() || midx.packs.iter().any(Option::is_none) {
+            return Err(invalid());
+        }
+        crate::bitmap::verify_checksum::<H>(&dir.join(format!("multi-pack-index-{sum}.bitmap")))?;
+        let fan = midx.fanout()?;
+        let names = body.get(midx.names.clone()).ok_or_else(invalid)?;
+        let mut last = None;
+        let mut cursor = 0;
+        for bucket in 0..256 {
+            let stop = word(fan, bucket * 4)?;
+            if stop < cursor || stop > midx.count {
+                return Err(invalid());
+            }
+            while cursor < stop {
+                let at = cursor.checked_mul(H::LEN).ok_or_else(invalid)?;
+                let digits = names.get(at..).and_then(|s| s.get(..H::LEN)).ok_or_else(invalid)?;
+                let id = Id::<H>::from_bytes(digits).ok_or_else(invalid)?;
+                if digits.first().copied().map(usize::from) != Some(bucket) || last.is_some_and(|old| old >= id) {
+                    return Err(invalid());
+                }
+                let (pack, offset) = midx.find(&id)?.ok_or_else(invalid)?;
+                let index = indexes.get(pack).ok_or_else(invalid)?;
+                if index.find(&id)? != Some(offset) {
+                    return Err(invalid());
+                }
+                visit(id, index.checksum());
+                last = Some(id);
+                cursor += 1;
+            }
+        }
+        midx.packs
+            .iter()
+            .map(|slot| {
+                let index = indexes.get(slot.ok_or_else(invalid)?).ok_or_else(invalid)?;
+                index.verify_checksum()?;
+                Ok(index.checksum())
+            })
+            .collect()
+    }
+}
+
+fn put(out: &mut Vec<u8>, value: usize) -> Result<()> {
+    out.extend_from_slice(&u32::try_from(value).map_err(|_| invalid())?.to_be_bytes());
+    Ok(())
+}
+
+impl<H: HashKind> PackIndex<H> {
+    /// Merge sorted pack indexes. The heap holds just one cursor per pack;
+    /// copies of the same object are resolved before appending a row.
+    pub fn encode_multi_pack_index<'a>(
+        indexes: impl Iterator<Item = &'a Self>,
+        version: u8,
+        preferred: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        if !matches!(version, 1 | 2) {
+            return Err(Error::invalid("unknown MIDX version"));
+        }
+        let mut packs = indexes.collect::<Vec<_>>();
+        if packs.is_empty() {
+            return Err(Error::invalid("no pack files to index"));
+        }
+        packs.sort_unstable_by_key(|p| p.path.file_name());
+        let mut queue = BinaryHeap::new();
+        let mut filenames = Vec::new();
+        let mut found = preferred.is_none();
+        let mut previous = None;
+        for (slot, pack) in packs.iter().enumerate() {
+            pack.verify_checksum()?;
+            let path = &pack.path;
+            let name = path.file_name().ok_or_else(invalid)?.as_bytes();
+            let stem = name.strip_suffix(b".pack").ok_or_else(invalid)?;
+            if previous == Some(stem) {
+                return Err(invalid());
+            }
+            previous = Some(stem);
+            filenames.extend_from_slice(stem);
+            filenames.extend_from_slice(b".idx\0");
+            let chosen = preferred == Some(stem);
+            found |= chosen;
+            if pack.count() != 0 {
+                let mtime = path.metadata().map_err(|e| Error::io("stat", path, e))?.mtime();
+                queue.push(Reverse((pack.id(0)?, !chosen, Reverse(mtime), slot, 0usize)));
+            } else if chosen {
+                return Err(Error::invalid("preferred pack is empty"));
+            }
+        }
+        if !found {
+            return Err(Error::invalid("preferred pack not found"));
+        }
+        while !filenames.len().is_multiple_of(4) {
+            filenames.push(0);
+        }
+        let mut names = Vec::new();
+        let mut fan = [0usize; 256];
+        let mut offsets = Vec::new();
+        let mut high = Vec::new();
+        let mut high_positions = Vec::new();
+        let mut need_high = false;
+        let mut last = None;
+        while let Some(Reverse((id, secondary, time, slot, row))) = queue.pop() {
+            let pack = packs.get(slot).ok_or_else(invalid)?;
+            if last != Some(id) {
+                let bucket = usize::from(*id.as_bytes().first().ok_or_else(invalid)?);
+                *fan.get_mut(bucket).ok_or_else(invalid)? += 1;
+                names.extend_from_slice(id.as_bytes());
+                put(&mut offsets, slot)?;
+                let offset = pack.offset(row)?;
+                if offset >= 1 << 31 {
+                    need_high |= offset > u64::from(u32::MAX);
+                    high_positions.push(offsets.len());
+                    high.extend_from_slice(&offset.to_be_bytes());
+                }
+                offsets.extend_from_slice(&(offset as u32).to_be_bytes());
+                last = Some(id);
+            }
+            let next = row.checked_add(1).ok_or_else(invalid)?;
+            if next < pack.count() {
+                let following = pack.id(next)?;
+                if following <= id {
+                    return Err(invalid());
+                }
+                queue.push(Reverse((following, secondary, time, slot, next)));
+            }
+        }
+        let mut fanout = Vec::with_capacity(1024);
+        let mut total = 0usize;
+        for n in fan {
+            total = total.checked_add(n).ok_or_else(invalid)?;
+            put(&mut fanout, total)?;
+        }
+        if need_high {
+            // LOFF changes the meaning of every offset with bit 31 set.
+            for (j, pos) in high_positions.into_iter().enumerate() {
+                let index = u32::try_from(j).map_err(|_| invalid())?;
+                if index >= 1 << 31 {
+                    return Err(invalid());
+                }
+                let dest = offsets.get_mut(pos..).and_then(|tail| tail.first_chunk_mut::<4>()).ok_or_else(invalid)?;
+                *dest = (index | 1 << 31).to_be_bytes();
+            }
+        }
+        let mut chunks = vec![(*b"PNAM", filenames), (*b"OIDF", fanout), (*b"OIDL", names), (*b"OOFF", offsets)];
+        if need_high {
+            chunks.push((*b"LOFF", high));
+        }
+        let mut out = b"MIDX".to_vec();
+        out.extend_from_slice(&[version, if H::LEN == 20 { 1 } else { 2 }, chunks.len() as u8, 0]);
+        put(&mut out, packs.len())?;
+        let mut cursor = 24 + chunks.len() * 12;
+        for (key, data) in &chunks {
+            out.extend_from_slice(key);
+            out.extend_from_slice(&(cursor as u64).to_be_bytes());
+            cursor = cursor.checked_add(data.len()).ok_or_else(invalid)?;
+        }
+        put(&mut out, 0)?;
+        out.extend_from_slice(&(cursor as u64).to_be_bytes());
+        out.try_reserve_exact(cursor.checked_sub(out.len()).and_then(|n| n.checked_add(H::LEN)).ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+        for (_, bytes) in chunks {
+            out.extend_from_slice(&bytes);
+        }
+        let mut digest = H::File::default();
+        digest.update(&out);
+        out.extend_from_slice(digest.finish().as_bytes());
+        Ok(out)
+    }
+}
+
+impl MultiIndex {
+    fn fanout(&self) -> Result<&[u8]> {
+        let mut fan = None;
+        let count = usize::from(*self.data.get(6).ok_or_else(invalid)?);
+        for i in 0..count {
+            let at = 12 + 12 * i;
+            if bytes::<4>(&self.data, at)? == *b"OIDF" {
+                let start = usize::try_from(wide(&self.data, at + 4)?).map_err(|_| invalid())?;
+                let end = usize::try_from(wide(&self.data, at + 16)?).map_err(|_| invalid())?;
+                if end.checked_sub(start) != Some(1024) || fan.is_some() {
+                    return Err(invalid());
+                }
+                fan = self.data.get(start..end);
+            }
+        }
+        fan.ok_or_else(invalid)
+    }
+}

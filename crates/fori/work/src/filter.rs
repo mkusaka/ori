@@ -36,7 +36,7 @@ fn command(cmd: &[u8], path: &[u8]) -> Vec<u8> {
 }
 use crate::process::{Direction, FilterMeta, Filters};
 #[derive(Default)]
-pub struct SmudgeFilters(Filters);
+pub struct SmudgeFilters(pub(crate) Filters);
 impl SmudgeFilters {
     /// Synchronous checkout does not grant can-delay to a process driver.
     pub fn apply(
@@ -68,10 +68,20 @@ fn apply(
     direction: Direction<'_>,
     data: &mut Vec<u8>,
 ) -> Result<bool> {
+    let failure = || {
+        let path = String::from_utf8_lossy(name);
+        let label = String::from_utf8_lossy(driver);
+        Error::invalid(match direction {
+            Direction::Clean => format!("{path}: clean filter '{label}' failed"),
+            Direction::Smudge(_) => format!("{path}: smudge filter {label} failed"),
+        })
+    };
     let Some(driver) = repo.policies()?.conversion.driver(driver) else { return Ok(false) };
     let required = driver.required;
     if let Some(cmd) = driver.process.as_deref().filter(|p| !p.is_empty()) {
-        return filters.apply(direction, repo, cmd, name, data, required);
+        return filters
+            .apply(direction, repo, cmd, name, data, required)
+            .map_err(|e| if required { failure() } else { e });
     }
     let command_line = match direction {
         Direction::Clean => &driver.clean,
@@ -79,7 +89,7 @@ fn apply(
     };
     let Some(cmd) = command_line.as_deref().filter(|s| !s.is_empty()) else {
         if required {
-            return Err(Error::invalid("missing required filter"));
+            return Err(failure());
         }
         return Ok(false);
     };
@@ -93,8 +103,16 @@ fn apply(
     std::io::stderr().write_all(&output.stderr).map_err(|e| Error::io("filter stderr", "stderr", e))?;
     if output.status.success() {
         *data = output.stdout
-    } else if required {
-        return Err(Error::invalid("required filter failed"));
+    } else {
+        let cmd = String::from_utf8_lossy(cmd);
+        let mut stderr = std::io::stderr().lock();
+        if let Some(code) = output.status.code() {
+            let _ = writeln!(stderr, "error: external filter '{cmd}' failed {code}");
+        }
+        let _ = writeln!(stderr, "error: external filter '{cmd}' failed");
+        if required {
+            return Err(failure());
+        }
     }
     Ok(true)
 }

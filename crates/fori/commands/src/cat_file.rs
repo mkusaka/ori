@@ -62,6 +62,40 @@ fn parse_format(mut fmt: &[u8]) -> Result<Vec<Field<'_>>> {
 }
 const DEFAULT: &[u8] = b"%(objectname) %(objecttype) %(objectsize)";
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut mode = None;
+    for arg in args.iter().take_while(|arg| arg.as_bytes() != b"--") {
+        let option = arg.as_bytes();
+        if matches!(option, b"-e" | b"-p" | b"-s" | b"-t" | b"--textconv" | b"--filters" | b"--batch-all-objects")
+            && let Some(first) = mode.replace(option)
+            && first != option
+        {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "error: {} and {} cannot be used together",
+                String::from_utf8_lossy(first),
+                arg.to_string_lossy()
+            );
+            return Ok(ExitStatus::Usage);
+        }
+    }
+    for arg in args.iter().take_while(|arg| arg.as_bytes() != b"--") {
+        if matches!(
+            arg.as_bytes().split(|&b| b == b'=').next(),
+            Some(
+                b"--use-mailmap"
+                    | b"--mailmap"
+                    | b"--allow-unknown-type"
+                    | b"--textconv"
+                    | b"--filters"
+                    | b"--filter"
+                    | b"--follow-symlinks"
+                    | b"--unordered"
+                    | b"--path"
+            )
+        ) {
+            return Err(Error::unsupported(format!("cat-file {}", arg.to_string_lossy())));
+        }
+    }
     match ctx.repo.layout.format {
         Format::Sha1 => execute::<Sha1>(ctx, args),
         Format::Sha256 => execute::<Sha256>(ctx, args),
@@ -71,7 +105,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     let store = ctx.objects::<H>()?;
     if let [op, name] = args
         && !op.as_bytes().starts_with(b"--")
-        && !name.as_bytes().starts_with(b"--")
+        && !name.as_bytes().starts_with(b"-")
     {
         return single(ctx, &store, op.as_bytes(), name.as_bytes());
     }
@@ -114,9 +148,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     Ok(ExitStatus::Success)
 }
 fn single<H: HashKind>(ctx: &mut Context<'_>, store: &ObjectStore<H>, op: &[u8], name: &[u8]) -> Result<ExitStatus> {
-    let mut id = revision::resolve::<H>(ctx, name)?.id;
+    let logical = revision::resolve::<H>(ctx, name)?.id;
+    if op == b"-e" {
+        return Ok(if store.contains(&logical)? { ExitStatus::Success } else { ExitStatus::Failure });
+    }
+    let replacements = crate::ranges::replacements(ctx)?;
+    let mut id = replacements.resolve(logical)?;
     match op {
-        b"-e" => return Ok(if store.contains(&id)? { ExitStatus::Success } else { ExitStatus::Failure }),
         b"-t" => ctx.line(store.header(&id)?.0.name().as_bytes())?,
         b"-s" => ctx.line(store.header(&id)?.1.to_string().as_bytes())?,
         b"-p" if store.header(&id)?.0 == ObjectKind::Tree => {
@@ -144,7 +182,11 @@ fn single<H: HashKind>(ctx: &mut Context<'_>, store: &ObjectStore<H>, op: &[u8],
         _ => {
             let Some(want) = ObjectKind::from_name(op) else { return Ok(ExitStatus::Usage) };
             let mut data = Vec::new();
+            let mut visited = std::collections::HashSet::new();
             loop {
+                if !visited.insert(id) {
+                    return Err(Error::corrupt("cyclic object replacement"));
+                }
                 let kind = store.header(&id)?.0;
                 if kind == want {
                     break;
@@ -162,6 +204,7 @@ fn single<H: HashKind>(ctx: &mut Context<'_>, store: &ObjectStore<H>, op: &[u8],
                 } else {
                     return Err(Error::invalid("unexpected object type"));
                 }
+                id = replacements.resolve(id)?;
             }
             store.stream(&id, &mut ctx.out)?;
         }
@@ -170,6 +213,7 @@ fn single<H: HashKind>(ctx: &mut Context<'_>, store: &ObjectStore<H>, op: &[u8],
 }
 struct Answers<'a, H: HashKind> {
     reader: fori_odb::Reader<'a, H>,
+    replacements: fori_history::Overrides<H>,
     bytes: Vec<u8>,
 }
 
@@ -195,7 +239,8 @@ impl Write for Answer<'_> {
 }
 impl Batch<'_> {
     fn process<H: HashKind>(&self, ctx: &mut Context<'_>, store: &ObjectStore<H>) -> Result<()> {
-        let mut answers = Answers { reader: store.reader(), bytes: Vec::new() };
+        let replacements = if self.all { Default::default() } else { crate::ranges::replacements(ctx)? };
+        let mut answers = Answers { reader: store.reader(), replacements, bytes: Vec::new() };
         if self.all {
             for id in store.all_ids()? {
                 self.emit(ctx, store, (id, None), b"", self.mode == Mode::Contents, &mut answers)?;
@@ -312,13 +357,14 @@ impl Batch<'_> {
         contents: bool,
         answers: &mut Answers<'_, H>,
     ) -> Result<()> {
-        let Answers { reader, bytes } = answers;
+        let Answers { reader, replacements, bytes } = answers;
+        let actual = replacements.resolve(id)?;
         bytes.clear();
         let mut answer = Answer { bytes, out: ctx.out };
         let prefix = |out: &mut Answer<'_>, kind: ObjectKind, size: u64| -> Result<()> {
             let line = &mut *out.bytes;
             let storage = if self.format.contains(&Field::Disk) || self.format.contains(&Field::Base) {
-                store.storage(&id)?
+                store.storage(&actual)?
             } else {
                 (0, Id::null())
             };
@@ -342,10 +388,10 @@ impl Batch<'_> {
             Ok(())
         };
         if contents {
-            reader.display(&id, &mut answer, prefix)?;
+            reader.display(&actual, &mut answer, prefix)?;
             answer.bytes.push(self.output);
         } else {
-            let (kind, size) = reader.header(&id)?;
+            let (kind, size) = reader.header(&actual)?;
             prefix(&mut answer, kind, size)?;
         }
         answer.flush().map_err(output_error)

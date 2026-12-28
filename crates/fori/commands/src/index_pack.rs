@@ -113,7 +113,18 @@ pub(crate) fn modules(bytes: &[u8], policy: &fori_odb::Fsck) -> Result<()> {
     Ok(())
 }
 fn invalid_url(mut url: &[u8]) -> bool {
-    if url.starts_with(b"-") || url.contains(&b'\n') || url.windows(3).any(|w| w.eq_ignore_ascii_case(b"%0a")) {
+    if url.starts_with(b"-") {
+        return true;
+    }
+    let curl = [b"http:".as_slice(), b"https:", b"ftp:", b"ftps:"].into_iter().find_map(|scheme| {
+        let tail = url.strip_prefix(scheme)?;
+        tail.strip_prefix(b":").or_else(|| tail.starts_with(b"//").then_some(url))
+    });
+    let newline = || url.contains(&b'\n') || url.windows(3).any(|w| w.eq_ignore_ascii_case(b"%0a"));
+    if let Some(curl) = curl {
+        return newline() || !valid_curl_url(curl);
+    }
+    if (url.starts_with(b"./") || url.starts_with(b"../") || url.starts_with(b"git://")) && newline() {
         return true;
     }
     let mut parent = false;
@@ -122,6 +133,66 @@ fn invalid_url(mut url: &[u8]) -> bool {
         url = tail;
     }
     parent && matches!(url.first(), Some(b':' | b'/'))
+}
+// Structural checks in Git urlmatch.c:url_normalize, used only by curl transports.
+fn valid_curl_url(url: &[u8]) -> bool {
+    let Some(n) = url.iter().position(|&c| c == b':') else { return false };
+    let (scheme, tail) = url.split_at(n);
+    let Some(rest) = tail.strip_prefix(b"://") else { return false };
+    if !scheme.first().is_some_and(u8::is_ascii_alphabetic)
+        || !scheme.iter().all(|c| c.is_ascii_alphanumeric() || b"+.-".contains(c))
+    {
+        return false;
+    }
+    if rest.split(|&c| c == b'%').skip(1).any(|s| !s.get(..2).is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)))
+    {
+        return false;
+    }
+    let end = rest.iter().position(|c| b"/?#".contains(c)).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    let host = authority.splitn(2, |&c| c == b'@').last().unwrap_or_default();
+    let empty = host.is_empty() || host.starts_with(b":");
+    if empty && !scheme.eq_ignore_ascii_case(b"file") {
+        return false;
+    }
+    if !host.iter().all(|c| c.is_ascii_alphanumeric() || b".-_[:]".contains(c)) {
+        return false;
+    }
+    if let Some(n) = host.iter().rposition(|&c| matches!(c, b':' | b']'))
+        && let Some(port) = host.split_at(n).1.strip_prefix(b":")
+        && !port.is_empty()
+        && (empty
+            || !port.iter().all(u8::is_ascii_digit)
+            || std::str::from_utf8(port).ok().and_then(|s| s.parse::<u16>().ok()).unwrap_or_default() == 0)
+    {
+        return false;
+    }
+    let path = path.split(|c| matches!(c, b'?' | b'#')).next().unwrap_or_default();
+    let mut depth = 0usize;
+    for mut component in path.strip_prefix(b"/").unwrap_or(path).split(|&c| c == b'/') {
+        let mut dots = 0;
+        while !component.is_empty() && dots < 3 {
+            if let Some(tail) = component
+                .strip_prefix(b".")
+                .or_else(|| component.strip_prefix(b"%2e"))
+                .or_else(|| component.strip_prefix(b"%2E"))
+            {
+                component = tail;
+                dots += 1;
+            } else {
+                break;
+            }
+        }
+        match (component.is_empty(), dots) {
+            (true, 1) => (),
+            (true, 2) => {
+                let Some(parent) = depth.checked_sub(1) else { return false };
+                depth = parent;
+            }
+            _ => depth += 1,
+        }
+    }
+    true
 }
 fn receive<H: HashKind>(ctx: &mut Context<'_>, mut opts: ReceiveOptions, stdin: bool) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;

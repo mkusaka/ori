@@ -1,0 +1,313 @@
+//! Stored reachability, independent of revision display, grafts or replace refs.
+use crate::prune_packed::Stamp;
+use crate::{Context, ExitStatus, count_objects, fsck, prune_packed, revision};
+use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
+use fori_odb::{Inspection, ObjectStore};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, BufRead, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+// These are not all visible in a refs/ iteration, even with reftable.
+const SPECIAL: &[&str] = &[
+    "ORIG_HEAD",
+    "FETCH_HEAD",
+    "MERGE_HEAD",
+    "AUTO_MERGE",
+    "MERGE_AUTOSTASH",
+    "REBASE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_HEAD",
+    "BISECT_EXPECTED_REV",
+    "BISECT_START",
+    "REBASE_AUTOSTASH",
+    "sequencer/head",
+    "sequencer/abort-safety",
+    "sequencer/autostash",
+    "rebase-apply/orig-head",
+    "rebase-apply/onto",
+    "rebase-apply/original-commit",
+    "rebase-apply/autostash",
+    "rebase-merge/orig-head",
+    "rebase-merge/onto",
+    "rebase-merge/stopped-sha",
+    "rebase-merge/autostash",
+    "rebase-merge/rewritten-list",
+    "rebase-merge/rewritten-pending",
+    "rebase-merge/update-refs",
+];
+
+fn operation_ids<H: HashKind>(dir: &Path, roots: &mut Vec<Id<H>>) -> Result<()> {
+    for name in SPECIAL {
+        let path = dir.join(name);
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io("read operation state", path, e)),
+        };
+        if !file.metadata().map_err(|e| Error::io("stat", &path, e))?.is_file() {
+            return Err(Error::invalid("invalid operation file"));
+        }
+        let mut input = io::BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if input.by_ref().take(1 << 20).read_until(b'\n', &mut line).map_err(|e| Error::io("read", &path, e))? == 0
+            {
+                break;
+            }
+            if line.len() == 1 << 20 {
+                return Err(Error::invalid("oversized operation record"));
+            }
+            for value in line.split(u8::is_ascii_whitespace) {
+                if value.len() == H::LEN * 2
+                    && let Some(id) = Id::<H>::from_hex(value)
+                    && !id.is_null()
+                {
+                    roots.push(id);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn roots<H: HashKind>(ctx: &Context<'_>) -> Result<Vec<Id<H>>> {
+    let mut roots = Vec::new();
+    let layout = &ctx.repo.layout;
+    let dirs = fsck::worktrees(layout)?;
+    fsck::reference_roots(ctx, &dirs, true, |id, _| roots.push(id))?;
+    for dir in dirs {
+        operation_ids(&dir, &mut roots)?;
+        let index = dir.join("index");
+        fsck::index_roots(&dir, &index, |id, _, _| roots.push(id))?;
+        if dir == layout.git_dir && layout.index_file != index {
+            fsck::index_roots(&dir, &layout.index_file, |id, _, _| roots.push(id))?;
+        }
+    }
+    Ok(roots)
+}
+
+/// Expand additional roots into an existing closure, so marking recent objects
+/// can share work with marking refs. Missing or unreadable links stop the plan.
+pub(super) fn mark<H: HashKind>(
+    store: &ObjectStore<H>,
+    mut pending: Vec<Id<H>>,
+    seen: &mut HashSet<Id<H>>,
+) -> Result<Vec<Id<H>>> {
+    let mut reader = store.reader();
+    let mut bytes = Vec::new();
+    let mut order = Vec::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        order.push(id);
+        let (kind, _) = reader.header(&id)?;
+        if kind != ObjectKind::Blob {
+            let actual = reader.read(&id, &mut bytes)?;
+            if kind != actual {
+                return Err(Error::corrupt("object type changed while marking"));
+            }
+            fsck::links(kind, &bytes, false, |child, _| pending.push(child))?;
+        }
+    }
+    Ok(order)
+}
+
+struct Options<'a> {
+    expiry: u64,
+    dry: bool,
+    verbose: bool,
+    tips: Vec<&'a [u8]>,
+}
+
+fn expiry(value: &[u8]) -> Result<u64> {
+    match value {
+        b"now" | b"all" => return Ok(u64::MAX),
+        b"never" | b"false" => return Ok(0),
+        _ => (),
+    }
+    let value = std::str::from_utf8(value).map_err(|_| Error::invalid("invalid expiry date"))?;
+    if let Some(epoch) = value.strip_prefix('@') {
+        return epoch.parse().map_err(|_| Error::invalid("invalid expiry date"));
+    }
+    let mut words = value.split(['.', ' ']).filter(|w| !w.is_empty());
+    let n = words.next().and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| Error::unsupported("expiry date"))?;
+    let scale = match words.next() {
+        Some("second" | "seconds") => 1,
+        Some("minute" | "minutes") => 60,
+        Some("hour" | "hours") => 3600,
+        Some("day" | "days") => 86400,
+        Some("week" | "weeks") => 604800,
+        _ => return Err(Error::unsupported("expiry date")),
+    };
+    if words.next() != Some("ago") || words.next().is_some() {
+        return Err(Error::unsupported("expiry date"));
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("system time"))?;
+    Ok(now.as_secs().saturating_sub(n.saturating_mul(scale)))
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut opts = Options { expiry: u64::MAX, dry: false, verbose: false, tips: Vec::new() };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_bytes() {
+            b"--" => {
+                opts.tips.extend(args.map(|s| s.as_bytes()));
+                break;
+            }
+            b"--dry-run" => opts.dry = true,
+            b"--no-dry-run" => opts.dry = false,
+            b"--verbose" => opts.verbose = true,
+            b"--no-verbose" => opts.verbose = false,
+            b"--progress" | b"--no-progress" => (),
+            b"--expire" => {
+                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                opts.expiry = expiry(value.as_bytes())?;
+            }
+            value if value.starts_with(b"--expire=") => {
+                opts.expiry = expiry(value.strip_prefix(b"--expire=").unwrap_or_default())?
+            }
+            b"-" => return Ok(ExitStatus::Usage),
+            [b'-', flags @ ..] => {
+                for flag in flags {
+                    match flag {
+                        b'n' => opts.dry = true,
+                        b'v' => opts.verbose = true,
+                        _ => return Ok(ExitStatus::Usage),
+                    }
+                }
+            }
+            value => opts.tips.push(value),
+        }
+    }
+    let layout = &ctx.repo.layout;
+    if layout.precious_objects {
+        return Err(Error::invalid("cannot prune in a precious-objects repo"));
+    }
+    if layout.partial_clone.is_some()
+        || ctx.repo.config.get("gc.recentobjectshook").is_some()
+        || Stamp::get(&layout.common_dir.join("shallow"))?.is_some()
+    {
+        return Err(Error::unsupported("prune with special reachability"));
+    }
+    match layout.format {
+        Format::Sha1 => execute::<Sha1>(ctx, opts),
+        Format::Sha256 => execute::<Sha256>(ctx, opts),
+    }
+}
+
+fn available(path: &Path) -> bool {
+    path.parent().is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        && Stamp::get(&path.with_extension("keep")).is_ok_and(|stamp| stamp.is_none())
+}
+
+fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
+    let store = ctx.objects::<H>()?;
+    let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
+    crate::refs::verify_stores::<H>(ctx, false)?;
+    let mut pending = roots::<H>(ctx)?;
+    if opts.expiry == 0 && opts.tips.is_empty() {
+        return prune_packed::duplicates::<H>(ctx, opts.dry);
+    }
+    for tip in opts.tips {
+        pending.push(revision::resolve::<H>(ctx, tip)?.id);
+    }
+    // A sequencer todo may contain abbreviated IDs. Do not prune based on
+    // an incomplete reconstruction of those operations.
+    for dir in fsck::worktrees(&ctx.repo.layout)? {
+        for name in ["rebase-merge", "rebase-apply", "sequencer"] {
+            if dir.join(name).try_exists().map_err(|e| Error::io("stat operation", &dir, e))? {
+                return Err(Error::unsupported("prune during sequenced operation"));
+            }
+        }
+    }
+    let mut possible = HashMap::new();
+    let mut ordered = Vec::new();
+    count_objects::loose_files::<H>(root, |path, id| {
+        let Some(id) = id else { return Ok(()) };
+        let Some(stamp) = Stamp::get(path)? else { return Ok(()) };
+        if stamp.older_than_or_equal(opts.expiry)
+            && available(path)
+            && path.file_name().is_some_and(|n| !n.as_bytes().iter().any(u8::is_ascii_uppercase))
+        {
+            possible.insert(id, stamp);
+            ordered.push(id);
+        } else {
+            pending.push(id);
+        }
+        Ok(())
+    })?;
+    // Include dependencies of borrowed and packed objects. A pack is not
+    // retired by prune, so a loose object it depends on must survive too.
+    for dir in store.dirs() {
+        for pack in prune_packed::catalogs::<H>(&dir.join("pack"))? {
+            for row in 0..pack.catalog.count() {
+                pending.push(pack.catalog.id(row)?);
+            }
+        }
+        count_objects::loose_files::<H>(dir, |path, id| {
+            if let Some(id) = id
+                && (dir != root || !possible.get(&id).is_some_and(|stamp| stamp.matches(path)))
+            {
+                pending.push(id);
+            }
+            Ok(())
+        })?;
+    }
+    let mut live = HashSet::new();
+    mark(&store, pending, &mut live)?;
+    let mut path = PathBuf::new();
+    let mut victims = Vec::new();
+    for id in ordered {
+        if live.contains(&id) {
+            continue;
+        }
+        let Some(stamp) = possible.remove(&id) else { continue };
+        loose_path(root, id, &mut path)?;
+        if !stamp.matches(&path) {
+            continue;
+        }
+        let kind = Inspection::loose(&path, &id, &mut io::sink())?;
+        victims.push((id, stamp, kind));
+    }
+    // Catch references, reflogs and staged entries that appeared during the
+    // physical scan before making the first change.
+    mark(&store, roots::<H>(ctx)?, &mut live)?;
+    for (id, stamp, kind) in victims {
+        if live.contains(&id) {
+            continue;
+        }
+        loose_path(root, id, &mut path)?;
+        if !available(&path) || !stamp.matches(&path) {
+            continue;
+        }
+        if opts.verbose || opts.dry {
+            ctx.line(format!("{id} {}", kind.name()).as_bytes())?;
+        }
+        if !opts.dry
+            && available(&path)
+            && stamp.matches(&path)
+            && let Err(e) = fs::remove_file(&path)
+        {
+            eprintln!("warning: cannot remove {}: {e}", path.display());
+        }
+    }
+    prune_packed::duplicates::<H>(ctx, opts.dry)
+}
+
+pub(super) fn loose_path<H: HashKind>(root: &Path, id: Id<H>, out: &mut PathBuf) -> Result<()> {
+    let hex = id.hex();
+    let (prefix, file) = hex.as_str().split_at_checked(2).ok_or_else(|| Error::invalid("object name"))?;
+    out.clear();
+    out.push(root);
+    out.push(prefix);
+    out.push(file);
+    Ok(())
+}

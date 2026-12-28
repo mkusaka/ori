@@ -18,9 +18,14 @@ pub(super) fn compare<H: HashKind>(
     command: Command,
     tree: Option<Id<H>>,
 ) -> Result<()> {
-    let base = stage::Snapshot::read(&repo.layout.index_file)?;
+    let base = crate::ls_files::snapshot(repo)?;
+    let watch = crate::monitor::query(repo, &base)?;
+    if watch.reuse && tree.is_none() {
+        return Ok(());
+    }
     let mut delta = Queue::default();
-    if tree.is_some() {
+    let empty_tree = tree.is_some() && tree == Some(hash_object(ObjectKind::Tree, b"")?);
+    if tree.is_some() && !empty_tree {
         staged(&stage::Store(output.store), tree, &base.index, Intent::Show, |c| {
             delta.add(c, false);
             Ok(())
@@ -41,7 +46,7 @@ pub(super) fn compare<H: HashKind>(
         for (slot, obs) in page.tracked() {
             let e = base.index.entry(slot)?;
             let path = e.path;
-            let mut before = (!e.flags.intent_to_add).then_some(Item { mode: e.mode, id: e.id });
+            let mut before = (!empty_tree && !e.flags.intent_to_add).then_some(Item { mode: e.mode, id: e.id });
             while let Some(p) = changes.peek() {
                 let key = name(&delta.paths, p.path.clone())?;
                 if key > path {
@@ -99,6 +104,19 @@ pub(super) fn compare<H: HashKind>(
                     None
                 } else {
                     let mode = working::mode(&f, Some(e.mode), policy)?;
+                    if !output.opts.bodies()
+                        && (e.stage != 0
+                            || (before.is_some_and(|old| old.id == e.id)
+                                && !e.flags.intent_to_add
+                                && (matches!(cmp, Comparison::ModeChanged | Comparison::TypeChanged)
+                                    || cmp == Comparison::DataChanged && e.stat.size != 0)))
+                    {
+                        output.selected(
+                            Change { path, before, after: Some(Item { mode, id: Id::null() }), unmerged: false },
+                            true,
+                        )?;
+                        continue;
+                    }
                     bytes.clear();
                     cleaner.read(path, &f, &mut bytes)?;
                     let id = hash_object::<H>(ObjectKind::Blob, &bytes)?;

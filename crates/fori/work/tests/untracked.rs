@@ -37,7 +37,23 @@ fn check<H: HashKind>(mode: Untracked, setting: &str, expected_action: &str) {
     let image = Image::<H>::open(fs::read(".git/index").expect("index"), time, false).expect("parse");
     let plain = scan(&repo, &image, mode).expect("plain");
     let (result, update) = status_scan(&repo, &image, mode, time).expect("cached");
+    if expected_action == "keep" && setting == "true" {
+        let cache = image.untracked().expect("parse UNTR").expect("populated");
+        let racy = cache.directories[0].stat.expect("root stat").mtime;
+        let (rescanned, refresh) = status_scan(&repo, &image, mode, racy).expect("racy scan");
+        assert!(matches!(refresh, CacheUpdate::Replace(_)));
+        assert_eq!(rescanned.untracked.iter().collect::<Vec<_>>(), want);
+    }
     assert_eq!(plain.tracked, result.tracked);
+    if expected_action == "keep" && setting == "true" && Path::new("a/b/hidden").exists() {
+        let (all, update) = status_scan(&repo, &image, Untracked::Unfiltered, time).expect("unfiltered listing");
+        assert!(matches!(update, CacheUpdate::Keep));
+        let others = run(&["ls-files", "--others", "-z"]);
+        assert_eq!(
+            all.untracked.iter().collect::<Vec<_>>(),
+            others.split(|&c| c == 0).filter(|n| !n.is_empty()).collect::<Vec<_>>()
+        );
+    }
     assert_eq!(plain.untracked.iter().collect::<Vec<_>>(), want);
     assert_eq!(result.untracked.iter().collect::<Vec<_>>(), want);
     let (action, payload) = match &update {
@@ -69,10 +85,14 @@ fn alternate<H: HashKind>(format: &str, mode: Untracked) {
         fs::create_dir_all(dir).expect("mkdir");
     }
     fs::write("a/b/file", []).expect("tracked");
-    run(&["add", "a/b/file"]);
+    std::os::unix::fs::symlink("file", "a/b/link").expect("symlink");
+    run(&["add", "a/b/file", "a/b/link"]);
     run(&["config", "core.untrackedCache", "true"]);
     run(&["status"]);
     run(&["status"]);
+    // A cache hit skips listing, not file observations. Include a final
+    // symlink and a size change that doesn't touch the directory mtime.
+    fs::write("a/b/file", b"changed").expect("edit");
     check::<H>(mode, "true", "keep");
     check::<H>(mode, "false", "remove");
     run(&["config", "--unset", "core.untrackedCache"]);
@@ -81,6 +101,14 @@ fn alternate<H: HashKind>(format: &str, mode: Untracked) {
     fs::write(".gitignore", b"*.tmp\n").expect("rules");
     fs::write("a/b/.gitignore", b"hidden\n").expect("rules");
     fs::write("a/b/hidden", []).expect("hidden");
+    // The keep-policy step deliberately leaves the old payload in place.
+    // Give the directory a distinct whole-second mtime before caching it:
+    // adding one file need not change st_size, and the test moves the index
+    // timestamp forward so the usual racy-directory guard is not active.
+    fs::File::open("empty")
+        .expect("empty directory")
+        .set_modified(SystemTime::now() - Duration::from_secs(30))
+        .expect("age directory");
     check::<H>(mode, "keep", "keep");
     check::<H>(mode, "true", "replace");
     check::<H>(mode, "true", "keep");
@@ -92,6 +120,11 @@ fn alternate<H: HashKind>(format: &str, mode: Untracked) {
     fs::write("a/b/.gitignore", b"otherx\n").expect("rule edit");
     check::<H>(mode, "true", "replace");
     fs::remove_file("new/deep/file").expect("remove");
+    check::<H>(mode, "true", "replace");
+    run(&["config", "core.excludesFile", "~/.git/global-ignore"]);
+    fs::write(".git/global-ignore", b"empty/\n").expect("global ignore");
+    check::<H>(mode, "true", "replace");
+    fs::write(".git/global-ignore", b"other/\n").expect("global change");
     check::<H>(mode, "true", "replace");
     fs::write(".git/info/exclude", b"empty/\n").expect("global edit");
     check::<H>(mode, "true", "replace");

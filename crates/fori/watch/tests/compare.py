@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""Check a shared worktree, with an independent full-scan oracle after each step."""
+import argparse
+import collections
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import os
+from pathlib import Path
+import random
+import secrets
+import shutil
+import signal
+import socket
+import struct
+import subprocess as sp
+import tempfile
+import time
+
+STATUS = ['status', '--porcelain=v2', '-z']
+PRIVATE = ['-c', 'fori.watch=true']
+BUILTIN = ['-c', 'core.fsmonitor=true']
+FULL = ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false']
+
+
+class Fixture:
+    def __init__(self, args, home):
+        self.git = args.git.resolve()
+        self.fori = args.fori.resolve()
+        self.root = home / 'r'
+        self.root.mkdir()
+        session = secrets.token_hex(8)
+        self.socket_dir = Path(f'/tmp/fori-watch-{os.geteuid()}-test-{session}')
+        self.socket_dir.mkdir(mode=0o700)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        self.env.update(HOME=str(home), XDG_CONFIG_HOME=str(home), GIT_CONFIG_NOSYSTEM='1',
+                        GIT_CONFIG_GLOBAL='/dev/null', FORI_TRACE_WATCH='1', FORI_TEST_WATCH_ID=session,
+                        PATH=str(self.git.parent) + os.pathsep + self.env['PATH'])
+        self.traces = collections.Counter()
+        self.daemon = None
+        self.previous = None
+
+    def run(self, exe, *argv, index=None, ok=(0,)):
+        env = self.env if index is None else dict(self.env, GIT_INDEX_FILE=str(index))
+        p = sp.run([exe, *argv], cwd=self.root, env=env, capture_output=True, timeout=60)
+        if p.returncode not in ok:
+            raise AssertionError((str(exe), argv, p.returncode, p.stdout[:500], p.stderr[:500]))
+        self.traces.update(s.decode() for s in p.stderr.splitlines() if s.startswith(b'watch '))
+        return p.stdout
+
+    def g(self, *argv, **kwargs):
+        return self.run(self.git, *argv, **kwargs)
+
+    def f(self, *argv, **kwargs):
+        return self.run(self.fori, *argv, **kwargs)
+
+    def start(self):
+        self.stop()
+        sock = self.socket_dir / 'socket'
+        sock.unlink(missing_ok=True)
+        self.daemon = sp.Popen([self.fori.with_name('fori-watch')], cwd='/', env=self.env,
+                               stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        deadline = time.monotonic() + 60
+        while not sock.is_socket():
+            if self.daemon.poll() is not None or time.monotonic() > deadline:
+                raise AssertionError('test daemon did not start')
+            time.sleep(.01)
+
+    def stop(self):
+        if self.daemon is not None:
+            self.daemon.kill()
+            self.daemon.wait(timeout=60)
+            self.daemon = None
+
+    def setup(self, seed):
+        algo = 'sha256' if seed & 1 else 'sha1'
+        refs = 'reftable' if seed & 2 else 'files'
+        self.g('init', '-q', '-b', 'main', '--object-format=' + algo, '--ref-format=' + refs)
+        for key, value in [('user.name', 'Watch'), ('user.email', 'watch@example.org'),
+                           ('maintenance.auto', 'false'), ('gc.auto', '0')]:
+            self.g('config', key, value)
+        (self.root / 'd').mkdir()
+        for name in ['base', 'd/x', 'd/y', 'tracked']:
+            path = self.root / name
+            path.write_text(name + '\n')
+            os.utime(path, (1000000000, 1000000000))
+        self.g('add', '-A')
+        self.g('commit', '-qm', 'first')
+        self.g('branch', 'side')
+        self.initial = self.g('rev-parse', 'HEAD').strip().decode('ascii')
+        hook = self.root / '.git' / 'monitor'
+        hook.write_text('''#!/bin/sh
+printf '%s %s\\n' "$1" "$2" >>.git/queries
+case "$1" in
+1) ;;
+2) printf 'hook-token\\000' ;;
+*) exit 1 ;;
+esac
+cat .git/reported
+''')
+        hook.chmod(0o755)
+        (self.root / '.git/reported').write_bytes(b'')
+        self.start()
+        self.g(*BUILTIN, 'fsmonitor--daemon', 'start')
+
+    def close(self):
+        self.stop()
+        try:
+            self.g(*BUILTIN, 'fsmonitor--daemon', 'stop', ok=(0, 1, 128))
+        finally:
+            shutil.rmtree(self.socket_dir)
+
+    def compare(self, step, names):
+        want = self.g(*FULL, *STATUS)
+        (self.root / '.git/reported').write_bytes(b''.join(os.fsencode(s) + b'\0' for s in names))
+        original = (self.root / '.git/index').read_bytes()
+        # Keep the providers' FSMN tokens separate. On an index replacement,
+        # start each provider from the new image, never from another tree.
+        for label, options in [('private', PRIVATE), ('builtin', BUILTIN), *[
+            (f'hook{v}', ['-c', 'core.fsmonitor=.git/monitor', '-c', f'core.fsmonitorHookVersion={v}'])
+            for v in (1, 2)
+        ]]:
+            index = self.root / '.git' / ('index-' + label)
+            if original != self.previous or not index.exists():
+                index.write_bytes(original)
+            got = self.f(*options, *STATUS, index=index)
+            if got != want:
+                raise AssertionError((step, label, names, 'expected', want[:1800], 'observed', got[:1800]))
+        self.previous = original
+
+    def control(self, fault):
+        # Inject faults only in an isolated test peer. The executable under
+        # comparison is the same binary used by the non-mutated runs.
+        self.stop()
+        sock = self.socket_dir / 'socket'
+        sock.unlink(missing_ok=True)
+        index = self.root / '.git/index-private'
+        pending = [b'tracked\0']
+        (self.root / 'tracked').write_bytes(b'proof of a missed change\n')
+        want = self.g(*FULL, *STATUS)
+        with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(max_workers=1) as pool:
+            listener.bind(str(sock))
+            listener.listen()
+            listener.settimeout(60)
+            task = pool.submit(self.f, *PRIVATE, *STATUS, index=index)
+            conn, _ = listener.accept()
+            with conn, conn.makefile('rb') as req:
+                conn.settimeout(60)
+                assert req.read(4) == b'FW01'
+                for _ in range(2):
+                    size, = struct.unpack('>I', req.read(4))
+                    req.read(size)
+                assert req.read(1) == b'\1', 'missing baseline for control'
+                token = req.read(24)
+                journal = []
+                if fault == 'omit-path':
+                    journal.extend(pending)
+                    journal.pop()
+                elif fault == 'no-cookie':
+                    # The change is still queued when the answer is sent.
+                    assert pending
+                elif fault == 'stale-token':
+                    # A new journal wrongly accepts the previous epoch.
+                    pending.clear()
+                else:
+                    raise AssertionError(fault)
+                conn.sendall(b'FW01' + token + b'\1' + struct.pack('>I', len(b''.join(journal))) + b''.join(journal))
+            got = task.result()
+            if not want or got == want:
+                raise AssertionError(('control not caught', fault, want, got))
+            print('control caught:', fault, flush=True)
+        sock.unlink()
+        (self.root / 'tracked').write_text('tracked\n')
+        old = 1000000000 + ['omit-path', 'no-cookie', 'stale-token'].index(fault) + 1
+        os.utime(self.root / 'tracked', (old, old))
+        self.start()
+        self.g('update-index', '--refresh')
+        self.compare('recover', ['/'])
+        self.compare('clean', [])
+
+    def smoke(self):
+        self.compare('cold', [])
+        self.compare('warm', [])
+        self.compare('hot', [])
+        if not self.traces['watch private empty reuse=true']:
+            raise AssertionError(('no private reuse', self.traces))
+        if not self.traces['watch git empty reuse=true']:
+            raise AssertionError(('no Git reuse', self.traces))
+        builtin = (self.root / '.git/index-builtin').read_bytes()
+        if b'builtin:' not in builtin or b'builtin:fake' in builtin:
+            raise AssertionError('missing live builtin cursor')
+        queries = (self.root / '.git/queries').read_bytes().splitlines()
+        if [q.split()[0] for q in queries] != [b'1', b'2'] * 3:
+            raise AssertionError(('expected one query per command', queries))
+        for fault in ['omit-path', 'no-cookie', 'stale-token']:
+            self.control(fault)
+        (self.root / 'tracked').write_text('modified and longer\n')
+        self.compare('write', ['tracked'])
+        self.f(*PRIVATE, 'add', '-u')
+        self.g('commit', '-qm', 'upstream after fori')
+        self.compare('commit', ['/'])
+        (self.root / 'fresh').write_text('new file\n')
+        self.f(*BUILTIN, 'add', '-A')
+        self.g(*BUILTIN, 'commit', '-qm', 'shared index')
+        (self.root / 'fresh').write_text('new body\n')
+        if not self.f(*PRIVATE, 'diff', '--raw', '-z'):
+            raise AssertionError('worktree diff missed change')
+        self.f(*PRIVATE, 'commit', '-a', '-m', 'changed')
+        self.compare('commit -a', ['/'])
+        self.start()
+        self.compare('restart', [])
+        self.daemon.send_signal(signal.SIGSTOP)
+        try:
+            (self.root / 'fresh').write_text('after daemon stop\n')
+            self.compare('stopped', ['fresh'])
+        finally:
+            self.daemon.send_signal(signal.SIGCONT)
+        self.compare('resumed', ['fresh'])
+        self.g('reset', '--hard', 'HEAD')
+
+    def edges(self):
+        # Same index, alternating clients. Neither the status output nor the
+        # new FSMN bitmap is allowed to hide a change from the next command.
+        self.g(*BUILTIN, *STATUS)
+        for n, (first, second) in enumerate(((self.g, self.f), (self.f, self.g))):
+            (self.root / 'tracked').write_text(f'other reader {n}\n')
+            expected = self.g(*FULL, *STATUS)
+            assert first(*BUILTIN, *STATUS) == expected
+            assert second(*BUILTIN, *STATUS) == expected
+        self.g('reset', '--hard', 'HEAD')
+        self.g('init', '-q', 'nested')
+        self.compare('nested repository', ['nested/'])
+        shutil.rmtree(self.root / 'nested')
+        (self.root / 'd').rename(self.root / 'elsewhere')
+        (self.root / 'd').symlink_to('elsewhere', target_is_directory=True)
+        self.compare('directory replaced by link', ['nested/', 'd/', 'elsewhere/'])
+        (self.root / 'd').unlink()
+        (self.root / 'elsewhere').rename(self.root / 'd')
+        self.compare('directory restored', ['d/', 'elsewhere/'])
+        # The worktree has not changed between the last two observations.
+        # The externally supplied exclusion rule has.
+        (self.root / 'exclude-me').write_text('untracked')
+        exclude = self.root / '.git/info/exclude'
+        previous = exclude.read_bytes() if exclude.exists() else b''
+        exclude.write_bytes(b'exclude-me\n')
+        self.compare('ignored', ['exclude-me'])
+        self.compare('ignored warm', [])
+        assert b'exclude-me' not in self.g(*FULL, *STATUS)
+        exclude.write_bytes(previous)
+        self.compare('external ignore rule', [])
+        (self.root / 'exclude-me').unlink()
+        self.compare('removed', ['exclude-me'])
+        # A rule reached through a second link can change without an event
+        # on the directory containing its worktree name.
+        rules = self.root.parent / 'outside'
+        rules.write_text('hidden\n.gitignore\n')
+        os.link(rules, self.root / '.gitignore')
+        (self.root / 'hidden').touch()
+        self.compare('linked rules', ['hidden', '.gitignore'])
+        self.compare('linked rules warm', [])
+        rules.write_text('.gitignore\n')
+        self.compare('external writer', [])
+        (self.root / 'hidden').unlink()
+        (self.root / '.gitignore').unlink()
+        self.compare('rules removed', ['hidden', '.gitignore'])
+
+    def bitmap(self):
+        # Hold the hook cursor constant so the entire extension, including
+        # dirty ordinals and EWAH framing, can be compared byte for byte.
+        def pair(args, names):
+            (self.root / '.git/reported').write_bytes(names)
+            observations = []
+            for tool in [self.g, self.f]:
+                index = self.root / '.git' / ('bitmap-' + tool.__name__)
+                if not index.exists():
+                    shutil.copyfile(self.root / '.git/index', index)
+                out = tool('-c', 'core.fsmonitor=.git/monitor', '-c', 'core.fsmonitorhookversion=2',
+                           *args, index=index)
+                data = index.read_bytes()
+                start = data.index(b'FSMN') + 8
+                size = int.from_bytes(data[start-4:start], 'big')
+                observations.append((out, data[start:start+size]))
+            assert observations[0] == observations[1], (args, observations)
+        pair(STATUS, b'')
+        pair(STATUS, b'')
+        (self.root / 'base').write_text('changed once\n')
+        pair(STATUS, b'base\0')
+        pair(['add', '-u'], b'base\0')
+        pair(STATUS, b'')
+        (self.root / 'new').write_text('new\n')
+        pair(['add', '-A'], b'new\0')
+        pair(STATUS, b'')
+        (self.root / 'new').unlink()
+        self.g('reset', '--hard', 'HEAD')
+        self.compare('bitmap cleanup', ['/'])
+        print('hook v2 shared FSMN bytes equal', flush=True)
+
+    def barrier(self, root, since=None):
+        # The public command must fall back on a gap. Also ask directly to
+        # prove this stress run retained all the subscriptions concurrently.
+        gitfile = (root / '.git').read_bytes().rstrip(b'\n')
+        assert gitfile.startswith(b'gitdir: ')
+        gitdir = (root / os.fsdecode(gitfile[8:])).resolve()
+        query = bytearray(b'FW01')
+        for name in (root, gitdir):
+            raw = os.fsencode(name)
+            query.extend(struct.pack('>I', len(raw)) + raw)
+        query.extend(b'\0' if since is None else b'\1' + since)
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(60)
+            conn.connect(str(self.socket_dir / 'socket'))
+            conn.sendall(query)
+            with conn.makefile('rb') as reply:
+                assert reply.read(4) == b'FW01', ('missing delivery barrier', root)
+                token = reply.read(24)
+                assert len(token) == 24
+                if since is None:
+                    assert reply.read(1) == b'\0'
+                    return token, set()
+                assert reply.read(1) == b'\1', ('lost subscription', root)
+                assert since[:16] == token[:16]
+                size, = struct.unpack('>I', reply.read(4))
+                assert size <= 256 * 1024
+                paths = reply.read(size)
+                assert size == len(paths) == int.from_bytes(token[16:], 'big') - int.from_bytes(since[16:], 'big')
+                return token, set(paths.split(b'\0'))
+
+    def stress(self, trees, changes):
+        roots = [self.root.parent / f'wt-{i}' for i in range(trees)]
+        for root in roots:
+            self.g('worktree', 'add', '-q', '--detach', str(root), self.initial)
+        self.start()
+        try:
+            tokens = {root: self.barrier(root)[0] for root in roots}
+            assert len({token[:16] for token in tokens.values()}) == trees
+            for root in roots:
+                self.f('-C', str(root), *PRIVATE, *STATUS)
+            expected = {root: {b'base'} for root in roots}
+            for n in range(changes):
+                root = roots[n % trees]
+                name = f'd/name-{n}'
+                (root / name).write_text(f'event {n}')
+                expected[root].add(os.fsencode(name))
+            for root in roots:
+                (root / 'base').write_text('tracked in linked worktree\n')
+            for root in roots:
+                _, events = self.barrier(root, tokens[root])
+                assert expected[root] <= events, (root, expected[root] - events)
+            print('verified subscriptions', trees, 'delivered paths', changes + trees, flush=True)
+            def pair(root):
+                cwd = ['-C', str(root)]
+                self.g(*cwd, *BUILTIN, 'fsmonitor--daemon', 'start')
+                want = self.g(*cwd, *FULL, *STATUS)
+                with ThreadPoolExecutor(max_workers=2) as clients:
+                    replies = [clients.submit(self.f, *cwd, *provider, *STATUS)
+                               for provider in (PRIVATE, BUILTIN)]
+                    for reply in replies:
+                        if reply.result() != want:
+                            raise AssertionError(('linked worktree', root))
+                if self.g(*cwd, *BUILTIN, *STATUS) != want:
+                    raise AssertionError(('upstream after fori', root))
+                self.g(*cwd, *BUILTIN, 'fsmonitor--daemon', 'stop')
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                list(pool.map(pair, roots))
+            print('linked worktrees', trees, 'changes', changes, 'concurrent clients and upstream equal', flush=True)
+        finally:
+            for root in roots:
+                if (self.root / '.git/worktrees' / root.name / 'fsmonitor--daemon.ipc').is_socket():
+                    self.g('-C', str(root), *BUILTIN, 'fsmonitor--daemon', 'stop', ok=(0, 1, 128))
+
+    def random_steps(self, seed, steps):
+        rng = random.Random(seed)
+        files = ['base', 'tracked', 'd/x', 'd/y', 'Case', 'case', 'é', 'e\u0301', 'ignored.tmp']
+        order = ['write', 'delete', 'rename', 'symlink', 'chmod', 'ignore', 'add', 'commit', 'switch', 'reset',
+                 'kill', 'stop', 'link', 'exclude', 'unchanged']
+        branch = 'main'
+        counts = collections.Counter()
+        for n in range(steps):
+            op = order[n] if n < len(order) else rng.choice(order + ['write'] * 6 + ['add', 'delete', 'rename'])
+            if n >= len(order) and op in ('stop', 'kill') and rng.randrange(10):
+                op = 'write'
+            name, other = rng.sample(files, 2)
+            a, b = self.root / name, self.root / other
+            # A commit deleting both tracked children can remove d on switch.
+            if op in ('write', 'symlink', 'link', 'stop', 'rename'):
+                a.parent.mkdir(exist_ok=True)
+                if op == 'rename':
+                    b.parent.mkdir(exist_ok=True)
+            tool = rng.choice([self.git, self.fori])
+            names = [name]
+            counts[op] += 1
+            if op == 'write':
+                a.unlink(missing_ok=True)
+                a.write_text(f'{seed} changed {n}\n')
+            elif op == 'delete':
+                a.unlink(missing_ok=True)
+            elif op == 'rename':
+                if os.path.lexists(a):
+                    a.replace(b)
+                names.append(other)
+            elif op == 'symlink':
+                a.unlink(missing_ok=True)
+                a.symlink_to('base')
+            elif op == 'link':
+                a.unlink(missing_ok=True)
+                (self.root / 'fresh').touch(exist_ok=True)
+                os.link(self.root / 'fresh', a)
+                names.append('fresh')
+            elif op == 'chmod':
+                if a.is_file() and not a.is_symlink():
+                    a.chmod(a.stat().st_mode ^ 0o100)
+                names = ['/']
+            elif op in ('ignore', 'exclude'):
+                name = '.gitignore' if op == 'ignore' else '.git/info/exclude'
+                (self.root / name).write_text(rng.choice(['*.tmp\n', 'case\n', '!case\n', '']))
+                names = [name] if op == 'ignore' else []
+            elif op in ('add', 'commit', 'switch', 'reset'):
+                args = list(PRIVATE if tool == self.fori else BUILTIN)
+                if op == 'add':
+                    args += ['add', rng.choice(['-u', '-A'])]
+                elif op == 'commit':
+                    args += ['commit', '-a', '-m', f'seed {seed} step {n}']
+                elif op == 'switch':
+                    branch = 'side' if branch == 'main' else 'main'
+                    args += ['switch', '-f', branch]
+                else:
+                    args += ['reset', '--hard', 'HEAD']
+                self.run(tool, *args, ok=(0, 1) if op == 'commit' else (0,))
+                counts[tool.name + ':' + op] += 1
+                names = ['/']
+            elif op == 'kill':
+                self.start()
+            elif op == 'stop':
+                self.daemon.send_signal(signal.SIGSTOP)
+                a.unlink(missing_ok=True)
+                a.write_text('during stop\n')
+            else:
+                names = []
+            try:
+                self.compare((seed, n, op), names)
+            finally:
+                if op == 'stop':
+                    self.daemon.send_signal(signal.SIGCONT)
+        self.g('fsck', '--no-dangling')
+        print('seed', seed, 'steps', steps, 'comparisons', steps * 4, dict(counts), dict(self.traces), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--git', required=True, type=Path)
+    parser.add_argument('--fori', required=True, type=Path)
+    parser.add_argument('--first', type=int, default=0)
+    parser.add_argument('--seeds', type=int, default=20)
+    parser.add_argument('--steps', type=int, default=500)
+    parser.add_argument('--linked', type=int)
+    args = parser.parse_args()
+    for seed in range(args.first, args.first + args.seeds):
+        with tempfile.TemporaryDirectory(prefix='fw-', dir='/tmp') as tmp:
+            with contextlib.closing(Fixture(args, Path(tmp).resolve())) as test:
+                test.setup(seed)
+                test.smoke()
+                test.edges()
+                test.bitmap()
+                test.random_steps(seed, args.steps)
+                if seed == args.first:
+                    count = args.linked if args.linked is not None else (150 if args.steps >= 500 else 0)
+                    if count:
+                        test.stress(count, 2048 if count >= 150 else 8)
+
+
+if __name__ == '__main__':
+    main()

@@ -30,6 +30,7 @@ case "$MODE" in
     replace) cp .hidden other && mv other .hidden ;;
     output) echo visible ;;
     fail) exit 1 ;;
+    error) echo 'error: not supported by fori yet: control' >&2; exit 1 ;;
     server) exit 42 ;;
     wait) printf ready; read line; exit 0 ;;
 esac
@@ -41,6 +42,7 @@ exit 128
                    GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_EXEC_PATH=str(dest))
         for mode, argv, reason, code in [
                 ('clean', ['git', 'version'], 'unsupported', 0),
+                ('error', ['git', 'version'], 'unsupported', 0),
                 ('change', ['git', 'version'], 'changed', 128),
                 ('replace', ['git', 'version'], 'changed', 128),
                 ('output', ['git', 'version'], 'changed', 128),

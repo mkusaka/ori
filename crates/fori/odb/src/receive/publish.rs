@@ -11,6 +11,7 @@ struct Row<H: HashKind> {
     offset: u64,
     crc: u32,
     order: usize,
+    redundant: bool,
 }
 fn sidecar<H: HashKind>(path: &Path, mut data: Vec<u8>, checksum: Id<H>) -> Result<TempFile> {
     data.extend_from_slice(checksum.as_bytes());
@@ -29,12 +30,10 @@ fn indexes<H: HashKind>(batch: Batch<H>, v1: bool) -> Result<(Vec<u8>, Vec<u8>)>
         let bucket = usize::from(*id.as_bytes().first().ok_or_else(invalid)?);
         let count = fanout.get_mut(bucket).ok_or_else(invalid)?;
         *count = count.checked_add(1).ok_or_else(invalid)?;
-        rows.push(Row { id, order, offset: item.offset, crc: item.crc });
+        rows.push(Row { id, order, offset: item.offset, crc: item.crc, redundant: item.redundant });
     }
-    rows.sort_unstable_by_key(|r| r.id);
-    if rows.windows(2).any(|w| matches!(w,[a,b] if a.id==b.id)) {
-        return Err(Error::corrupt("duplicate pack object"));
-    }
+    // lower_bound must pick the base that broke a REF_DELTA cycle.
+    rows.sort_unstable_by(|a, b| a.id.cmp(&b.id).then_with(|| a.redundant.cmp(&b.redundant)));
     let v1 = v1 && rows.iter().all(|row| row.offset < 0x8000_0000);
     let mut index = if v1 { Vec::new() } else { b"\xfftOc\0\0\0\x02".to_vec() };
     let mut total = 0u32;
@@ -192,6 +191,26 @@ pub(super) fn install<H: HashKind>(
             compare(file.file(), path)?;
         }
     }
+    let marker = if let Some(contents) = &opts.promisor {
+        let path = pack.with_extension("promisor");
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => return Err(Error::invalid("invalid promisor marker")),
+            Ok(_) => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut file = TempFile::new(dir, FileMode::Private)?;
+                file.write_all(contents).map_err(io_error)?;
+                shared(file.path(), mode)?;
+                if opts.fsync_index {
+                    fori_core::fsync(file.file()).map_err(io_error)?;
+                }
+                close_writer(&mut file)?;
+                Some((file, path))
+            }
+            Err(e) => return Err(Error::io("stat", &path, e)),
+        }
+    } else {
+        None
+    };
     let mut guard = None;
     if let Some(message) = &opts.keep {
         let mut keep = TempFile::new(pack.parent().ok_or_else(invalid)?, FileMode::Private)?;
@@ -206,6 +225,11 @@ pub(super) fn install<H: HashKind>(
         if link(keep, &path, true)? {
             guard = Some(KeepGuard { path: Some(path), file });
         }
+    }
+    if let Some((file, path)) = marker {
+        // Another fetch can adopt this promise as soon as the link is visible.
+        // Preserve an existing marker even when the requested tips differ.
+        link(file, &path, true)?;
     }
     for (file, path) in files {
         if !installing && path.try_exists().map_err(io_error)? {

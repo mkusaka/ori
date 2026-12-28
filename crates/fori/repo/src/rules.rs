@@ -39,7 +39,7 @@ pub(crate) fn relative<'a>(base: &[u8], path: &'a [u8], fold: bool) -> Option<&'
     let (prefix, rest) = path.split_at_checked(base.len())?;
     if prefix == base || fold && prefix.eq_ignore_ascii_case(base) { rest.strip_prefix(b"/") } else { None }
 }
-pub(crate) fn global(repo: &Repository, key: &str, default: &str) -> Result<Option<PathBuf>> {
+pub fn global(repo: &Repository, key: &str, default: &str) -> Result<Option<PathBuf>> {
     if let Some(p) = repo.config.path(key)? {
         return Ok(Some(repo.layout.worktree.as_ref().unwrap_or(&repo.layout.git_dir).join(p)));
     }

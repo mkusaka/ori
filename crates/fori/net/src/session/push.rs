@@ -50,6 +50,23 @@ fn report<H: HashKind>(input: impl Read, changes: &[Update<'_, H>]) -> io::Resul
 }
 
 impl<H: HashKind> Session<H> {
+    /// Validate the peer before running a possibly effectful pre-push hook.
+    pub fn check_push(&self, atomic: bool, deleting: bool) -> io::Result<()> {
+        if !self.legacy || !self.caps.report {
+            return Err(unsupported("receive-pack without report-status"));
+        }
+        if atomic && !self.caps.atomic {
+            return Err(unsupported("server does not support atomic push"));
+        }
+        if !self.caps.delete && deleting {
+            return Err(unsupported("server does not support deletion"));
+        }
+        if !self.shallow.is_empty() {
+            return Err(unsupported("push into a shallow repository"));
+        }
+        Ok(())
+    }
+
     /// Once writing begins the child owns the outcome. A failure here may
     /// mean that the peer committed, so callers must not retry this request.
     pub fn push(
@@ -62,18 +79,7 @@ impl<H: HashKind> Session<H> {
             self.finish()?;
             return Ok(Vec::new());
         }
-        if !self.legacy || !self.caps.report {
-            return Err(unsupported("receive-pack without report-status"));
-        }
-        if atomic && !self.caps.atomic {
-            return Err(unsupported("server does not support atomic push"));
-        }
-        if !self.caps.delete && changes.iter().any(|c| c.new.is_null()) {
-            return Err(unsupported("server does not support deletion"));
-        }
-        if !self.shallow.is_empty() {
-            return Err(unsupported("push into a shallow repository"));
-        }
+        self.check_push(atomic, changes.iter().any(|c| c.new.is_null()))?;
         let mut commands = Vec::new();
         let mut buf = Vec::new();
         let mut names = std::collections::HashSet::new();

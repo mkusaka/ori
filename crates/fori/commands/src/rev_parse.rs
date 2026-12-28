@@ -25,7 +25,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--git-dir" => {
                 let path = if let Some(dir) = &ctx.git_dir {
                     dir.as_bytes()
-                } else if layout.git_dir == ctx.cwd.join(".git") {
+                } else if ctx.repo.dot_git_here() {
                     b".git"
                 } else if layout.git_dir == ctx.cwd {
                     b"."
@@ -42,6 +42,35 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     .clone();
                 line(path.as_os_str().as_bytes());
             }
+            b"--absolute-git-dir" => line(layout.git_dir.as_os_str().as_bytes()),
+            b"--show-prefix" => line(&layout.prefix),
+            b"--show-cdup" => {
+                if let Some(root) = &layout.worktree
+                    && !ctx.cwd.starts_with(root)
+                {
+                    line(root.as_os_str().as_bytes());
+                } else {
+                    line(&b"../".repeat(layout.prefix.iter().filter(|&&c| c == b'/').count()));
+                }
+            }
+            b"--is-inside-git-dir" => line(if ctx.cwd.starts_with(&layout.git_dir) { b"true" } else { b"false" }),
+            b"--is-bare-repository" => {
+                let bare = layout.worktree.is_none() && ctx.repo.config.boolean("core.bare", true)?;
+                line(if bare { b"true" } else { b"false" });
+            }
+            b"--show-object-format"
+            | b"--show-object-format=storage"
+            | b"--show-object-format=input"
+            | b"--show-object-format=output" => {
+                line(match layout.format {
+                    Format::Sha1 => b"sha1",
+                    Format::Sha256 => b"sha256",
+                });
+            }
+            b"--show-ref-format" => line(match layout.ref_storage {
+                fori_repo::RefStorage::Files => b"files",
+                fori_repo::RefStorage::Reftable => b"reftable",
+            }),
             b"--is-inside-work-tree" => {
                 let inside = layout.worktree.as_ref().is_some_and(|p| ctx.cwd.starts_with(p));
                 line(if inside { b"true" } else { b"false" });

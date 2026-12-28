@@ -98,50 +98,76 @@ fn set_option(settings: &mut Settings<'_>, key: &[u8], value: &[u8]) -> Result<(
 
 fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let opts = parse(args, ctx.repo.config.get("merge.conflictstyle"))?;
-    let store = opts.objects.then(|| ctx.objects::<H>()).transpose()?;
+    if !opts.objects {
+        return files(&ctx.cwd, ctx.out, opts);
+    }
+    let store = ctx.objects::<H>()?;
     let mut inputs = [Vec::new(), Vec::new(), Vec::new()];
     for (name, buf) in opts.names.into_iter().zip(&mut inputs) {
-        if let Some(store) = &store {
-            let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
-            if Id::<H>::from_hex(name.as_bytes()) == Some(empty) {
-                continue;
-            }
-            let id = revision::resolve::<H>(ctx, name.as_bytes())?.id;
-            if store.read(&id, buf)? != ObjectKind::Blob {
-                return Err(Error::invalid("not a blob"));
-            }
-        } else {
-            let path = ctx.cwd.join(name);
-            *buf = std::fs::read(&path).map_err(|e| Error::io("read", path, e))?;
+        let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
+        if Id::<H>::from_hex(name.as_bytes()) == Some(empty) {
+            continue;
         }
+        let id = revision::resolve::<H>(ctx, name.as_bytes())?.id;
+        if store.read(&id, buf)? != ObjectKind::Blob {
+            return Err(Error::invalid("not a blob"));
+        }
+    }
+    finish(ctx.out, opts, inputs, |_, bytes| {
+        let id = if bytes.is_empty() {
+            hash_object::<H>(ObjectKind::Blob, b"")?
+        } else {
+            store.write(ObjectKind::Blob, bytes)?
+        };
+        Ok(Some(id.hex()))
+    })
+}
+
+pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let opts = parse(args, ctx.config.get("merge.conflictstyle"))?;
+    if opts.objects {
+        return Err(Error::invalid("not a git repository (or any of the parent directories): .git"));
+    }
+    files(&ctx.cwd, ctx.out, opts)
+}
+
+fn files(cwd: &std::path::Path, out: &mut dyn std::io::Write, opts: Options<'_>) -> Result<ExitStatus> {
+    let mut inputs = [Vec::new(), Vec::new(), Vec::new()];
+    for (name, buf) in opts.names.into_iter().zip(&mut inputs) {
+        let path = cwd.join(name);
+        *buf = std::fs::read(&path).map_err(|e| Error::io("read", path, e))?;
+    }
+    finish(out, opts, inputs, |dest, bytes| {
+        let path = cwd.join(dest);
+        std::fs::write(&path, bytes).map_err(|e| Error::io("write", path, e))?;
+        Ok(None)
+    })
+}
+
+fn finish(
+    out: &mut dyn std::io::Write,
+    opts: Options<'_>,
+    inputs: [Vec<u8>; 3],
+    save: impl FnOnce(&OsString, &[u8]) -> Result<Option<fori_core::Hex>>,
+) -> Result<ExitStatus> {
+    for (name, buf) in opts.names.into_iter().zip(&inputs) {
         if fori_diff::text::is_binary(buf) {
             if !opts.quiet {
                 eprintln!("error: Cannot merge binary files: {}", name.to_string_lossy());
             }
-            return Ok(ExitStatus::Fatal);
+            return Ok(ExitStatus::Negative);
         }
     }
     let [ours, base, theirs] = inputs;
     let outcome = Merger::default().merge_file(&base, &ours, &theirs, opts.settings)?;
-    let status = match outcome.conflicts {
-        0 => ExitStatus::Success,
-        1 => ExitStatus::Failure,
-        2 => ExitStatus::NoMatch,
-        _ => return Err(Error::unsupported("merge-file exit code above two")),
-    };
+    let status = ExitStatus::Code(u8::try_from(outcome.conflicts).unwrap_or(127).min(127));
     if opts.stdout {
-        ctx.out.write_all(&outcome.data).map_err(output_error)?;
-    } else if let Some(store) = store {
-        let id = if outcome.data.is_empty() {
-            hash_object::<H>(ObjectKind::Blob, b"")?
-        } else {
-            store.write(ObjectKind::Blob, &outcome.data)?
-        };
-        ctx.line(id.hex().as_bytes())?;
+        out.write_all(&outcome.data).map_err(output_error)?;
     } else {
         let [dest, ..] = opts.names;
-        let path = ctx.cwd.join(dest);
-        std::fs::write(&path, outcome.data).map_err(|e| Error::io("write", path, e))?;
+        if let Some(hex) = save(dest, &outcome.data)? {
+            writeln!(out, "{}", hex.as_str()).map_err(output_error)?;
+        }
     }
     Ok(status)
 }

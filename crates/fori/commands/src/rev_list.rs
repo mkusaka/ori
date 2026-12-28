@@ -1,3 +1,4 @@
+mod objects;
 use crate::{
     Context, ExitStatus, output_error, ranges,
     revision::{self, number},
@@ -16,6 +17,8 @@ pub(crate) struct Listing<'a> {
     pub(crate) revs: Vec<&'a [u8]>,
     pub(crate) count: bool,
     pub(crate) sides: bool,
+    pub(crate) objects: bool,
+    no_names: bool,
 }
 
 fn time(value: &[u8]) -> Result<u64> {
@@ -35,6 +38,8 @@ impl<'a> Listing<'a> {
             match arg {
                 b"--" => break,
                 b"--count" => list.count = true,
+                b"--objects" => list.objects = true,
+                b"--no-object-names" => list.no_names = true,
                 b"--left-right" => list.sides = true,
                 b"--reverse" => opts.reverse = true,
                 b"--topo-order" => opts.order = Order::Topo,
@@ -70,6 +75,7 @@ impl<'a> Listing<'a> {
                     }
                 }
                 _ if !explicit
+                    && ctx.repo.layout.worktree.is_some()
                     && !arg.starts_with(b"-")
                     && ctx.cwd.join(OsStr::from_bytes(arg)).symlink_metadata().is_ok() =>
                 {
@@ -98,12 +104,7 @@ impl<'a> Listing<'a> {
             if path.starts_with(b":") || path.iter().any(|b| b"*?[\\".contains(b)) {
                 return Err(Error::unsupported("non-literal pathspec"));
             }
-            let path = path.strip_prefix(b"./").unwrap_or(path);
-            let path = if path == b"." { b"" } else { path };
-            let mut full = [prefix.as_slice(), path].concat();
-            if full.ends_with(b"/") {
-                full.pop();
-            }
+            let full = crate::check_ignore::relative(ctx.repo.layout.worktree.as_deref(), prefix, path)?;
             if !full.is_empty() {
                 RepoPath::new(&full)?;
             }
@@ -128,7 +129,7 @@ fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>) -> Result<ExitSta
     let store = ctx.objects::<H>()?;
     let mut history = ranges::history(ctx, &store)?;
     let mut range = ranges::Range::default();
-    for arg in list.revs {
+    for &arg in &list.revs {
         range.add(ctx, &store, &mut history, arg)?;
     }
     let mut left = HashSet::new();
@@ -141,13 +142,24 @@ fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>) -> Result<ExitSta
             left.insert(id?);
         }
     }
+    let mut objects = if list.objects {
+        Some(objects::Objects::prepare(ctx, &store, &list, &range.negative, &mut history)?)
+    } else {
+        None
+    };
     let mut total = 0usize;
     let mut left_count = 0usize;
     let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
     let mut page = fori_history::Page::default();
     let mut bytes = Vec::new();
     let mut limit = if list.count { 256 } else { 1 };
-    while walk.read_page(fori_history::Need::Ids, limit, &mut page)? {
+    let need = if list.objects { fori_history::Need::Bodies } else { fori_history::Need::Ids };
+    while walk.read_page(need, limit, &mut page)? {
+        if let Some(o) = &mut objects {
+            for (_, raw) in page.bodies() {
+                o.roots.push(fori_history::Commit::<H>::parse(raw)?.tree);
+            }
+        }
         limit = 256;
         if list.count {
             total = total.saturating_add(page.ids().len());
@@ -165,6 +177,9 @@ fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>) -> Result<ExitSta
             bytes.push(b'\n');
         }
         ctx.out.write_all(&bytes).map_err(output_error)?;
+    }
+    if let Some(o) = objects {
+        total = total.saturating_add(o.finish(&store, ctx)?);
     }
     if list.count {
         if list.sides {

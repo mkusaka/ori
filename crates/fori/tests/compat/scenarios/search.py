@@ -1,0 +1,231 @@
+"""Search in dirty files, the index, and packed history."""
+
+import os
+import random
+from . import step
+
+
+def sample(r):
+    r.write('a', b'one\nneedle two\nend\nmiss\nneedle needle\n')
+    r.write('d/b', b'Needle!\ntwo\nneedle\n')
+    r.write('d/odd\tname', b'no newline: needle')
+    r.write('bin', b'\0needle\n')
+    r.write('empty', b'')
+    r.write('plain', b'no match\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('repack', '-ad')
+    r.write('a', b'first\nneedle foo\nlast\nmiss\nmiss\nfoo needle needle\n')
+    r.write('new', b'needle')
+
+
+def sources(r):
+    sample(r)
+    for args in [('needle',), ('--cached', 'needle'), ('needle', 'HEAD'),
+                 ('--untracked', 'needle'), ('--no-index', 'needle'),
+                 ('-n', 'needle', 'HEAD', '--', 'd'),
+                 ('--threads=3', '--column', '-n', 'needle'),
+                 ('--threads=3', '--cached', '-nC1', 'needle', '--', 'a', 'd'),
+                 ('--threads=2', '--heading', '--break', 'needle', 'HEAD'),
+                 ('--max-depth=0', 'needle'), ('--max-count=1', 'needle'),
+                 ('--max-depth=0', 'needle', '--', 'd'),
+                 ('--max-depth=0', 'needle', '--', 'd/*'),
+                 ('--cached', '-lz', 'needle'), ('-q', 'absent')]:
+        yield step('grep', *args)
+    r.setup('update-index', '--assume-unchanged', 'a')
+    r.setup('update-index', '--skip-worktree', 'd/b')
+    yield step('grep', 'needle')
+    yield step('grep', '--cached', 'needle')
+
+
+def directory(r):
+    r.cwd = r.base / 'outside'
+    r.write('file', b'needle\nmiss\nneedle\n')
+    r.write('dir/file', b'prefix needle\n')
+    r.write('dir-other', b'needle\n')
+    r.write('dir/sub/odd\tname', b'needle')
+    (r.cwd / 'link').symlink_to('dir')
+    (r.cwd / 'alias').symlink_to('file')
+    yield step('grep', '--no-index', '--threads=2', '-nC1', 'needle')
+    yield step('grep', '--no-index', '--max-depth=0', 'needle', '--', 'dir')
+    yield step('grep', '--no-index', '-lz', 'needle')
+    r.cwd = r.root
+
+
+def patterns(r):
+    sample(r)
+    r.write('patterns', b'needle\nlast\n')
+    yield step('grep', '-f', '-', data=b'needle\nlast\n')
+    for args in [('-Fwi', 'needle'), ('-G', r'ne\+dle'), ('-Eo', 'need|needle'),
+                 ('-n', '-e', 'needle', '--and', '--not', '-e', 'foo'),
+                 ('-e', 'needle', '--or', '-e', 'first'),
+                 ('--all-match', '-e', 'needle', '-e', 'two'),
+                 ('-f', 'patterns'), ('-E', 'n[ae]+dle'), ('-G', '^foo'),
+                 ('-nv', 'needle'), ('-Lo', 'needle'), ('-c', 'needle')]:
+        yield step('grep', *args)
+
+
+def display(r):
+    sample(r)
+    for args in [('-h',), ('-H',), ('-n', '--heading', '--break'), ('-no', '--column'),
+                 ('-C1',), ('-n', '-A', '1', '-B2'), ('-nz', '--column')]:
+        yield step('grep', *args, 'needle', '--', 'a', 'd')
+
+
+def functions(r):
+    r.write('file', b'first()\n{\n  needle;\n}\n\nsecond()\n{\n  other;\n}\n')
+    r.write('.gitattributes', b'file text\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'functions')
+    yield step('grep', '-np', 'needle')
+    yield step('grep', '--column', '-A1', '-m1', '-e', 'first', '-e', '{')
+    yield step('grep', '-nW', 'needle')
+    yield step('blame', '-L', ':first', '--', 'file')
+    yield step('blame', '-L', '/needle/,/second/', '--', 'file')
+    yield step('blame', '-s', '--contents', '-', '--', 'file', data=b'new\nfirst()\n{\n')
+    r.write('file', b'first()\n{\n  another;\n}\n')
+    yield step('blame', '-s', 'file')
+
+
+def drivers(r):
+    r.write('file.py', b'class X:\n    def method(self):\n        return "needle"\n\n    def other(self):\n        pass\n')
+    r.write('.gitattributes', b'*.py diff=python\n*.data diff=opaque\n')
+    r.write('file.data', b'needle\n')
+    r.setup('config', 'diff.opaque.binary', 'true')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'drivers')
+    yield step('grep', 'needle')
+    yield step('grep', '-np', 'needle', '--', '*.py')
+    yield step('grep', '--cached', '-nW', 'needle', '--', '*.py')
+    yield step('grep', '-np', 'needle', 'HEAD', '--', '*.py')
+    yield step('blame', '-L', ':method', '--', 'file.py')
+
+
+def perl(r):
+    sample(r)
+    yield step('grep', '-Po', 'nee(?=dle)')
+    yield step('grep', '-Pi', '(*NO_JIT)needle')
+    r.write('utf', 'CAFÉ café 漢字\nCafé.\n'.encode())
+    r.setup('add', 'utf')
+    r.env['LC_ALL'] = 'en_US.UTF-8' if os.uname().sysname == 'Darwin' else 'C.UTF-8'
+    yield step('grep', '-Fio', 'café', '--', 'utf')
+    yield step('grep', '-Fio', 'café.', '--', 'utf')
+    yield step('grep', '-Po', r'\p{Han}+', '--', 'utf')
+    r.env['LC_ALL'] = 'C'
+
+
+def random_grep(r):
+    rng = random.Random(72391)
+    words = ['foo', 'bar', 'foo_bar', 'foobar', 'alpha', 'beta', 'AB', 'ab', 'abc', 'x123']
+    for i in range(12):
+        body = ''.join(' '.join(rng.choices(words, k=rng.randrange(6))) + '\n' for _ in range(12))
+        r.write(f'd{i % 3}/f{i}', body.encode())
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'random')
+    r.setup('repack', '-ad')
+    for _ in range(300):
+        syntax, pattern = rng.choice([('-F', rng.choice(words)), ('-E', 'ab|abc'),
+                                      ('-G', 'a.*b'), ('-E', 'x[0-9]+'),
+                                      ('-G', '^foo'), ('-E', 'bar$')])
+        args = [syntax, rng.choice(['-n', '-l', '-L', '-c', '-q', '-o', '-h', '-C1'])]
+        args += rng.sample(['-i', '-w', '--column', '-z', '--max-count=2'], rng.randrange(4))
+        source = rng.randrange(3)
+        if source == 1:
+            args.append('--cached')
+        args.append(pattern)
+        if source == 2:
+            args.append('HEAD')
+        yield step('grep', *args)
+
+
+def history(r):
+    r.write('old', b'one\ntwo\nthree\nfour\nfive\nsix\nseven\n')
+    r.setup('add', 'old')
+    r.setup('commit', '-qm', 'base')
+    r.setup('mv', 'old', 'file')
+    r.setup('commit', '-qm', 'renamed')
+    r.setup('branch', 'other')
+    r.write('file', b'ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n')
+    r.setup('commit', '-qam', 'first')
+    r.setup('switch', '-q', 'other')
+    r.write('file', b'one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\n')
+    r.setup('commit', '-qam', 'second')
+    r.setup('switch', '-q', 'main')
+    r.setup('merge', '--no-ff', 'other', '-qm', 'both')
+    r.setup('repack', '-ad')
+    r.setup('commit-graph', 'write', '--reachable', '--changed-paths')
+    for args in [(), ('-e',), ('-l', '-t', '-f'), ('-s',), ('-L2,5',), ('-L5,2',), ('-L', '1,+2'),
+                 ('--first-parent',), ('--porcelain',), ('--line-porcelain',),
+                 ('--incremental',), ('-w', 'HEAD^')]:
+        yield step('blame', *args, '--', 'file')
+
+
+def attribution(r):
+    first = b'First original line with more than forty interesting letters\n'
+    second = b'Second original line with more than forty interesting letters\n'
+    third = b'Third original line with more than forty interesting letters\n'
+    r.write('file', first + second + third)
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'base')
+    r.write('file', third + first + second)
+    r.setup('commit', '-qam', 'move')
+    yield step('blame', '-M', 'file')
+    r.write('file', third + second)
+    r.write('copy', first + b'new line\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'copy')
+    yield step('blame', '-C', 'copy')
+    yield step('blame', '--reverse', 'HEAD~2..HEAD', '--', 'file')
+    r.write('file', third + second.replace(b'original', b'updated'))
+    r.setup('commit', '-qam', 'mechanical edit')
+    r.write('ignore', b'# current revision\n' + r.setup('rev-parse', 'HEAD'))
+    yield step('blame', '--ignore-rev', 'HEAD', '--', 'file')
+    yield step('blame', '--ignore-revs-file', 'ignore', '--', 'file')
+    yield step('blame', '--since=@1699999999', 'HEAD', '--', 'file')
+    yield step('blame', '--since=2001-02-03T04:05:06Z', 'HEAD', '--', 'file')
+
+
+def random_blame(r):
+    rng = random.Random(7361)
+    values = [str(i) for i in range(25)]
+
+    def record(name, lines, message):
+        r.write(name, ('\n'.join(lines) + '\n').encode())
+        r.setup('add', name)
+        r.setup('commit', '-qm', message)
+
+    path = 'file'
+    record(path, values, 'base')
+    for i in range(20):
+        new = f'file-{i}'
+        r.setup('mv', path, new)
+        path = new
+        r.setup('commit', '-qm', 'rename')
+        r.setup('branch', f'side-{i}')
+        side = list(values)
+        a, b = rng.randrange(10), rng.randrange(15, 25)
+        values[a] = f'{i} left {rng.randrange(500)}'
+        record(path, values, 'left')
+        r.setup('switch', '-q', f'side-{i}')
+        side[b] = f'{i} right {rng.randrange(500)}'
+        record(path, side, 'right')
+        values[b] = side[b]
+        r.setup('switch', '-q', 'main')
+        r.setup('merge', '--no-ff', f'side-{i}', '-qm', 'both')
+        for _ in range(10):
+            start = rng.randrange(1, 25)
+            end = rng.randrange(start, 26)
+            args = rng.choice([[], ['-e'], ['-s'], ['-lt'], ['-w'], ['--porcelain'], ['--line-porcelain']])
+            yield step('blame', *args, '-L', f'{start},{end}', rng.choice(['HEAD', 'HEAD^1', 'HEAD^2']), '--', path)
+
+
+cases = {'search.sources': sources, 'search.patterns': patterns, 'search.display': display, 'search.history': history}
+cases['search.directory'] = directory
+cases['search.drivers'] = drivers
+cases['search.functions'] = functions
+cases['search.attribution'] = attribution
+if os.getenv('FORI_SEARCH_PCRE'):
+    cases['search.perl'] = perl
+if os.getenv('FORI_SEARCH_STRESS'):
+    cases['search.grep-random'] = random_grep
+    cases['search.blame-random'] = random_blame

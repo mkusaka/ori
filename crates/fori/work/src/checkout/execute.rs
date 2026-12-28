@@ -15,19 +15,29 @@ use std::{fs::File, io::Write, path::Path};
 /// A component replaced by a link can never redirect a later unlink or create.
 pub struct Worktree {
     root: OwnedFd,
+    cwd: fs::Stat,
     symlinks: bool,
+    ignore_case: bool,
+    precompose: fori_repo::Precompose,
     workers: usize,
     threshold: usize,
 }
 
 type WriteSet<'a, H> = [(RepoPath<'a>, Item<H>)];
 
-fn inspect(fd: OwnedFd, name: &mut Vec<u8>, removing: &mut impl FnMut(&[u8]) -> bool, depth: u8) -> Result<bool> {
+fn inspect(
+    fd: OwnedFd,
+    name: &mut Vec<u8>,
+    removing: &mut impl FnMut(&[u8], bool) -> bool,
+    depth: u8,
+    precompose: fori_repo::Precompose,
+) -> Result<bool> {
     if depth >= 128 {
         return Err(Error::unsupported("checkout directory nesting"));
     }
     let mut dir = fs::Dir::read_from(&fd).map_err(|e| Error::io("inspect directory", path(name), e.into()))?;
     let prefix = name.len();
+    let mut scratch = String::new();
     while let Some(entry) = dir.read() {
         let entry = entry.map_err(|e| Error::io("read directory", path(name), e.into()))?;
         let child = entry.file_name().to_bytes();
@@ -39,15 +49,20 @@ fn inspect(fd: OwnedFd, name: &mut Vec<u8>, removing: &mut impl FnMut(&[u8]) -> 
         }
         name.truncate(prefix);
         name.push(b'/');
-        name.extend_from_slice(child);
+        name.extend_from_slice(precompose.name(child, &mut scratch));
         let st =
             fs::statat(&fd, child, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| Error::io("stat", path(name), e.into()))?;
         if fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Directory {
             let Some(next) = crate::scan::child(&fd, child)? else { return Ok(false) };
-            if !inspect(next, name, removing, depth + 1)? {
+            let size = name.len();
+            if !inspect(next, name, removing, depth + 1, precompose)? {
                 return Ok(false);
             }
-        } else if !removing(name) {
+            name.truncate(size);
+            if !removing(name, true) {
+                return Ok(false);
+            }
+        } else if !removing(name, false) {
             return Ok(false);
         }
     }
@@ -66,11 +81,33 @@ pub struct BatchWriter<'a, H: HashKind> {
 pub struct Written(Option<Error>);
 
 impl<H: HashKind> BatchWriter<'_, H> {
+    /// Keep delayed slots empty until the process reports them available.
+    pub fn write_ready(self, bodies: &[impl AsRef<[u8]> + Sync], delayed: &[usize]) -> Result<Written> {
+        if delayed.is_empty() {
+            return self.write(bodies);
+        }
+        if bodies.len() != self.files.len() {
+            return Err(Error::invalid("checkout batch length"));
+        }
+        let mut start = 0;
+        let mut failure = None;
+        for end in delayed.iter().copied().chain(std::iter::once(bodies.len())) {
+            let range = start..end;
+            let bad = || Error::invalid("delayed checkout slot");
+            let files = self.files.get(range.clone()).ok_or_else(bad)?;
+            let data = bodies.get(range.clone()).ok_or_else(bad)?;
+            let stats = self.stats.get_mut(range).ok_or_else(bad)?;
+            let error = self.tree.write_batch(files, data, stats, self.workers, self.workers > 1)?;
+            failure = failure.or(error);
+            start = end.saturating_add(1);
+        }
+        Ok(Written(failure))
+    }
     pub fn write(self, bodies: &[impl AsRef<[u8]> + Sync]) -> Result<Written> {
         if bodies.len() != self.files.len() {
             return Err(Error::invalid("checkout batch length"));
         }
-        self.tree.write_batch(self.files, bodies, self.stats, self.workers).map(Written)
+        self.tree.write_batch(self.files, bodies, self.stats, self.workers, self.workers > 1).map(Written)
     }
 }
 
@@ -81,7 +118,16 @@ impl Worktree {
         let count = config.integer("checkout.workers", 1)?;
         let workers = if count < 1 { usize::MAX } else { usize::try_from(count).unwrap_or(usize::MAX) };
         let threshold = usize::try_from(config.integer("checkout.thresholdforparallelism", 100)?).unwrap_or(0);
-        Ok(Self { root, symlinks: config.boolean("core.symlinks", true)?, workers, threshold })
+        let cwd = fs::stat(".").map_err(|e| Error::io("stat current directory", ".", e.into()))?;
+        Ok(Self {
+            root,
+            cwd,
+            symlinks: config.boolean("core.symlinks", true)?,
+            ignore_case: config.boolean("core.ignorecase", false)?,
+            precompose: fori_repo::Precompose::new(config)?,
+            workers,
+            threshold,
+        })
     }
 
     fn at<T>(
@@ -108,6 +154,22 @@ impl Worktree {
             Err(Errno::NOENT) => Ok(None),
             Err(e) => Err(Error::io("inspect checkout path", path(bytes), e.into())),
         }
+    }
+
+    /// Locate the first non-directory parent without following it. Only a
+    /// forced checkout may replace such a component with a directory.
+    pub fn blocker<'a>(&self, name: RepoPath<'a>) -> Result<Option<RepoPath<'a>>> {
+        let bytes = name.as_bytes();
+        for (i, _) in bytes.iter().enumerate().filter(|(_, b)| **b == b'/') {
+            let (prefix, _) = bytes.split_at_checked(i).ok_or_else(|| Error::invalid("checkout prefix"))?;
+            let parent = RepoPath::new(prefix)?;
+            match self.stat(parent)? {
+                Some(file) if file.mode & 0o170000 != 0o040000 => return Ok(Some(parent)),
+                None => break,
+                _ => (),
+            }
+        }
+        Ok(None)
     }
 
     /// Consult ignore files only for an actual obstruction. A directory
@@ -146,12 +208,42 @@ impl Worktree {
         let fd = self
             .at(bytes, |dir, leaf| fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()))
             .map_err(|e| Error::io("inspect directory", path(bytes), e.into()))?;
-        inspect(fd, &mut bytes.to_vec(), &mut removing, 0)
+        inspect(fd, &mut bytes.to_vec(), &mut |p, dir| dir || removing(p), 0, self.precompose)
+    }
+
+    /// Enumerate forced D/F replacements before taking the index lock. A
+    /// newly appeared file at execution time must not be deleted recursively.
+    pub fn displace(&self, name: RepoPath<'_>, out: &mut Vec<Vec<u8>>) -> Result<()> {
+        let bytes = name.as_bytes();
+        let fd = self
+            .at(bytes, |dir, leaf| fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()))
+            .map_err(|e| Error::io("inspect directory", path(bytes), e.into()))?;
+        let mut collect = |child: &[u8], _: bool| {
+            if RepoPath::new(child).is_err() {
+                return false;
+            }
+            out.push(child.to_vec());
+            true
+        };
+        if !inspect(fd, &mut bytes.to_vec(), &mut collect, 0, self.precompose)? {
+            return Err(Error::unsupported("nested repository or nonportable checkout obstruction"));
+        }
+        Ok(())
+    }
+
+    // Git preserves the caller's real cwd, not the effective -C prefix.
+    // Compare identities so linked paths and case aliases work, too.
+    fn rmdir(&self, dir: BorrowedFd<'_>, leaf: &[u8]) -> rustix::io::Result<()> {
+        let candidate = fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+        if (candidate.st_dev, candidate.st_ino) == (self.cwd.st_dev, self.cwd.st_ino) {
+            return Err(Errno::BUSY);
+        }
+        fs::unlinkat(dir, leaf, AtFlags::REMOVEDIR)
     }
 
     fn remove(&self, name: &[u8], prune: bool) -> Result<()> {
         let result = self.at(name, |dir, leaf| match fs::unlinkat(dir, leaf, AtFlags::empty()) {
-            Err(Errno::ISDIR | Errno::PERM) => fs::unlinkat(dir, leaf, AtFlags::REMOVEDIR),
+            Err(Errno::ISDIR | Errno::PERM) => self.rmdir(dir, leaf),
             other => other,
         });
         match result {
@@ -165,7 +257,7 @@ impl Worktree {
         let mut parent = name;
         while let Some(i) = parent.iter().rposition(|&b| b == b'/') {
             let Some(prefix) = parent.get(..i) else { break };
-            if self.at(prefix, |dir, leaf| fs::unlinkat(dir, leaf, AtFlags::REMOVEDIR)).is_err() {
+            if self.at(prefix, |dir, leaf| self.rmdir(dir, leaf)).is_err() {
                 break;
             }
             parent = prefix;
@@ -181,10 +273,48 @@ impl Worktree {
         .map_err(|e| Error::io("create directory", path(name), e.into()))
     }
 
-    fn write(&self, name: &[u8], mode: u32, data: &[u8]) -> Result<StatData> {
+    pub fn write_delayed<H: HashKind>(
+        &self,
+        plan: &Plan<'_, H>,
+        slot: usize,
+        stats: &[StatData],
+        data: &[u8],
+    ) -> Result<StatData> {
+        let &(path, item) = plan.files.get(slot).ok_or_else(|| Error::invalid("delayed checkout slot"))?;
+        let mode = item.mode;
+        if self.ignore_case
+            && let Some(parent) = self.blocker(path)?
+        {
+            let key = self.fold(parent);
+            let Some(((prior, _), stat)) = plan.files.iter().zip(stats).find(|((p, _), _)| self.fold(*p) == key) else {
+                return Err(Error::invalid("delayed checkout parent changed"));
+            };
+            self.replace_alias(*prior, parent, *stat)?;
+            self.mkdir(parent.as_bytes())?;
+        }
+        if !matches!(mode, 0o100644 | 0o100755) {
+            return Err(Error::invalid("delayed checkout mode"));
+        }
+        self.write(path.as_bytes(), mode, data, false)
+    }
+
+    fn write(&self, name: &[u8], mode: u32, data: &[u8], parallel: bool) -> Result<StatData> {
         if mode == 0o160000 {
-            self.mkdir(name)?;
-            return Ok(StatData::default());
+            // Without recursion an existing submodule directory is opaque.
+            // Only refresh the stat of directories we created ourselves.
+            return self
+                .at(name, |dir, leaf| match fs::mkdirat(dir, leaf, Mode::from_raw_mode(0o777)) {
+                    Ok(()) => {
+                        let fd = fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty())?;
+                        Ok(crate::FileStat::from(fs::fstat(&fd)?).stat)
+                    }
+                    Err(Errno::EXIST) => {
+                        fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty())?;
+                        Ok(StatData::default())
+                    }
+                    Err(e) => Err(e),
+                })
+                .map_err(|e| Error::io("create submodule directory", path(name), e.into()));
         }
         if self.symlinks && mode == 0o120000 {
             // A link has no portable open descriptor. Validate both the target
@@ -212,7 +342,20 @@ impl Worktree {
             .at(name, |dir, leaf| fs::openat(dir, leaf, create, perms))
             .map_err(|e| Error::io("create file", path(name), e.into()))?;
         let mut file = File::from(fd);
-        file.write_all(data).map_err(|e| Error::io("write file", path(name), e))?;
+        if let Err(error) = file.write_all(data) {
+            // parallel-checkout.c unlinks a worker's partial output; entry.c
+            // leaves serial partials. Don't unlink a replacement inode.
+            if parallel && let Ok(open) = fs::fstat(&file) {
+                let _ = self.at(name, |dir, leaf| {
+                    let current = fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+                    if (open.st_dev, open.st_ino) == (current.st_dev, current.st_ino) {
+                        fs::unlinkat(dir, leaf, AtFlags::empty())?;
+                    }
+                    Ok(())
+                });
+            }
+            return Err(Error::io("write file", path(name), error));
+        }
         let metadata = file.metadata().map_err(|e| Error::io("stat file", path(name), e))?;
         fori_core::close(file).map_err(|e| Error::io("close file", path(name), e))?;
         Ok(StatData::from(&metadata))
@@ -224,6 +367,7 @@ impl Worktree {
         bodies: &[impl AsRef<[u8]> + Sync],
         stats: &mut [StatData],
         workers: usize,
+        parallel: bool,
     ) -> Result<Option<Error>> {
         if workers > 1 && files.len() > 1 {
             let mid = files.len() / 2;
@@ -231,8 +375,8 @@ impl Worktree {
             let (left, right) = bodies.split_at(mid);
             let (x, y) = stats.split_at_mut(mid);
             let (first, second) = crate::tracked::split(
-                || self.write_batch(a, left, x, workers / 2),
-                || self.write_batch(b, right, y, workers.div_ceil(2)),
+                || self.write_batch(a, left, x, workers / 2, parallel),
+                || self.write_batch(b, right, y, workers.div_ceil(2), parallel),
             )?;
             return Ok(first.or(second));
         }
@@ -240,7 +384,7 @@ impl Worktree {
         // Keep the earliest failure in input order regardless of worker count.
         let mut failure = None;
         for (((name, item), body), stat) in files.iter().zip(bodies).zip(stats) {
-            match self.write(name.as_bytes(), item.mode, body.as_ref()) {
+            match self.write(name.as_bytes(), item.mode, body.as_ref(), parallel) {
                 Ok(written) => *stat = written,
                 Err(error) => {
                     failure.get_or_insert(error);
@@ -248,6 +392,63 @@ impl Worktree {
             }
         }
         Ok(failure)
+    }
+
+    fn fold(&self, name: RepoPath<'_>) -> Vec<u8> {
+        let mut scratch = String::new();
+        self.precompose.name(name.as_bytes(), &mut scratch).to_ascii_lowercase()
+    }
+
+    // Only remove children we have already written. In particular, never
+    // traverse a symlink provided in place of the colliding directory.
+    fn replace_directory<H: HashKind>(
+        &self,
+        current: RepoPath<'_>,
+        plan: &Plan<'_, H>,
+        stats: &[StatData],
+    ) -> Result<()> {
+        let Some(dir) = self.stat(current)? else { return Ok(()) };
+        if dir.mode & 0o170000 != 0o040000 {
+            return Ok(());
+        }
+        let mut prefix = self.fold(current);
+        prefix.push(b'/');
+        for ((path, _), &stat) in plan.files.iter().zip(stats) {
+            if stat == StatData::default() || !self.fold(*path).starts_with(&prefix) {
+                continue;
+            }
+            if self.stat(*path)?.is_some_and(|f| f.stat == stat) {
+                self.remove(path.as_bytes(), true)?;
+            }
+        }
+        self.remove(current.as_bytes(), false)
+    }
+
+    /// An earlier worker may have created the same disk name under another
+    /// spelling. The config is a hint, not authority to unlink: verify the
+    /// open-file stat and both names on disk, under nofollow parents.
+    fn replace_alias(&self, prior: RepoPath<'_>, current: RepoPath<'_>, written: StatData) -> Result<()> {
+        if written == StatData::default() {
+            return Ok(());
+        }
+        let Some(old) = self.stat(prior)? else { return Ok(()) };
+        if old.stat != written {
+            return Err(Error::invalid("checkout alias changed"));
+        }
+        self.at(current.as_bytes(), |dir, leaf| {
+            let found = match fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => return Ok(()),
+                result => result?,
+            };
+            let previous = self.at(prior.as_bytes(), |fd, name| fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW))?;
+            if (found.st_dev, found.st_ino) != (previous.st_dev, previous.st_ino)
+                || crate::FileStat::from(found).stat != written
+            {
+                return Err(Errno::EXIST);
+            }
+            fs::unlinkat(dir, leaf, AtFlags::empty())
+        })
+        .map_err(|e| Error::io("replace checkout alias", path(current.as_bytes()), e.into()))
     }
 
     /// `load` reads by pack and converts in request order, never on writer threads.
@@ -279,7 +480,34 @@ impl Worktree {
         let workers =
             if plan.files.len() < self.threshold { 1 } else { fori_core::threads(plan.files.len()).min(self.workers) };
         let mut failure = None;
-        for (files, out) in plan.files.chunks(128).zip(stats.chunks_mut(128)) {
+        let mut folded = std::collections::HashMap::new();
+        let mut directories = std::collections::HashSet::new();
+        if self.ignore_case {
+            directories.extend(plan.directories.iter().map(|p| self.fold(*p)));
+        }
+        let mut begin = 0;
+        for (i, (name, _)) in plan.files.iter().enumerate() {
+            let key = self.ignore_case.then(|| self.fold(*name));
+            let directory = key.as_ref().is_some_and(|k| directories.contains(k));
+            let prior = key.and_then(|k| folded.insert(k, i));
+            if begin < i && (i - begin == 128 || prior.is_some() || directory) {
+                let files = plan.files.get(begin..i).ok_or_else(|| Error::invalid("checkout batch"))?;
+                let out = stats.get_mut(begin..i).ok_or_else(|| Error::invalid("checkout stats"))?;
+                let Written(error) = load(files, BatchWriter { tree: self, files, stats: out, workers })?;
+                failure = failure.or(error);
+                begin = i;
+            }
+            if directory {
+                self.replace_directory(*name, plan, stats.get(..i).ok_or_else(|| Error::invalid("checkout stats"))?)?;
+            }
+            if let Some(previous) = prior {
+                let (old, _) = plan.files.get(previous).ok_or_else(|| Error::invalid("checkout alias"))?;
+                self.replace_alias(*old, *name, *stats.get(previous).ok_or_else(|| Error::invalid("checkout stat"))?)?;
+            }
+        }
+        if begin < plan.files.len() {
+            let files = plan.files.get(begin..).ok_or_else(|| Error::invalid("checkout batch"))?;
+            let out = stats.get_mut(begin..).ok_or_else(|| Error::invalid("checkout stats"))?;
             let Written(error) = load(files, BatchWriter { tree: self, files, stats: out, workers })?;
             failure = failure.or(error);
         }

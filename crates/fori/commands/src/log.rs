@@ -1,3 +1,4 @@
+mod encoding;
 use crate::{
     Context, ExitStatus,
     diff_tree::LogDiff,
@@ -7,6 +8,7 @@ use crate::{
     rev_list::Listing,
     revision,
 };
+use encoding::Encoding;
 use fori_core::{Error, HashKind, Id, Result, Sha1, Sha256};
 use fori_history::{Commit, Need, Page, Peel, peel};
 use fori_odb::ObjectStore;
@@ -21,10 +23,28 @@ pub(crate) fn show(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatu
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<ExitStatus> {
     let mut walk = Vec::new();
     let mut diff = Vec::new();
-    let mut fmt = Format::default();
+    let colour = ctx.colour("diff")?;
+    let auto = colour.clone().auto().enabled();
+    let mut fmt =
+        Format { colour, decorate: auto, use_map: ctx.repo.config.boolean("log.mailmap", true)?, ..Default::default() };
+    if let Some(value) = ctx.repo.config.get("log.decorate") {
+        fmt.decorate = match value {
+            b"auto" => auto,
+            b"short" | b"full" => true,
+            _ => fori_repo::config_boolean(Some(value))?,
+        };
+        fmt.full = value == b"full";
+    }
+    let mut encoding = ctx
+        .repo
+        .config
+        .get("i18n.logoutputencoding")
+        .or_else(|| ctx.repo.config.get("i18n.commitencoding"))
+        .unwrap_or(b"UTF-8");
     let mut minimum = None;
     let mut notes = None;
     let mut no_patch = false;
+    let mut follow = false;
     let mut output = false;
     let mut zero = false;
     let mut iter = args.iter();
@@ -44,14 +64,25 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             }
             b"--abbrev-commit" => fmt.abbrev = true,
             b"--no-abbrev-commit" => fmt.abbrev = false,
-            b"--no-decorate" | b"--decorate=no" | b"--decorate=auto" => fmt.decorate = false,
+            b"--no-decorate" | b"--decorate=no" => fmt.decorate = false,
+            b"--decorate=auto" => fmt.decorate = auto,
             b"--decorate" | b"--decorate=short" | b"--decorate=full" => {
                 fmt.decorate = true;
                 fmt.full = arg == b"--decorate=full";
             }
+            _ if arg.starts_with(b"--encoding=") => encoding = arg.strip_prefix(b"--encoding=").unwrap_or_default(),
+            b"--follow" if !show => follow = true,
             b"--notes" => notes = Some(true),
             b"--no-notes" => notes = Some(false),
-            b"--no-color" | b"--color=never" | b"--color=auto" => {}
+            b"--mailmap" | b"--use-mailmap" => fmt.use_map = true,
+            b"--no-mailmap" | b"--no-use-mailmap" => fmt.use_map = false,
+            b"--no-color" | b"--color=never" | b"--color=auto" | b"--color" | b"--color=always" => {
+                fmt.colour = match arg {
+                    b"--color=auto" => fmt.colour.auto(),
+                    _ => fmt.colour.force(matches!(arg, b"--color" | b"--color=always")),
+                };
+                diff.push(a.clone());
+            }
             b"-z" => {
                 zero = true;
                 diff.push(a.clone());
@@ -69,7 +100,13 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                 output = true;
                 diff.push(a.clone());
             }
-            b"-w" | b"-b" | b"--no-renames" | b"--full-index" | [b'-', b'M' | b'C', ..] => diff.push(a.clone()),
+            b"-w"
+            | b"-b"
+            | b"--textconv"
+            | b"--no-textconv"
+            | b"--no-renames"
+            | b"--full-index"
+            | [b'-', b'M' | b'C', ..] => diff.push(a.clone()),
             _ if arg.starts_with(b"--abbrev=") => {
                 minimum = Some(revision::number(arg.strip_prefix(b"--abbrev=").unwrap_or_default())?.max(4))
             }
@@ -94,11 +131,25 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         }
     }
     let list = Listing::parse(ctx, &walk)?;
-    if list.count || list.sides {
+    if fmt.use_map || fmt.custom().is_some() {
+        fmt.map.load(ctx)?;
+    }
+    if list.count || list.sides || list.objects {
         return Err(Error::unsupported("log count or sides"));
     }
-    let diff = if !no_patch && (output || show) { Some(LogDiff::parse(ctx, &diff)?) } else { None };
+    if follow && (list.walk.paths.len() != 1 || list.walk.reverse) {
+        return Err(Error::unsupported("follow requires one path in forward order"));
+    }
+    let diff = if !no_patch && (output || show) {
+        Some(LogDiff::parse(ctx, &diff)?)
+    } else if follow {
+        Some(LogDiff::parse(ctx, &["--name-only".into(), "--quiet".into()])?)
+    } else {
+        None
+    };
     let opts = Options {
+        follow,
+        encoding: Encoding::parse(encoding)?,
         show,
         minimum,
         diff,
@@ -112,6 +163,8 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     }
 }
 struct Options {
+    follow: bool,
+    encoding: Encoding,
     show: bool,
     minimum: Option<usize>,
     diff: Option<LogDiff>,
@@ -131,6 +184,12 @@ fn decorations<H: HashKind>(
     }
     let refs = revision::refs::<H>(&ctx.repo.layout)?;
     let head = revision::head::<H>(&ctx.repo.layout)?;
+    let paint = fmt.colour.enabled() && fmt.custom().is_none_or(|s| s.windows(8).any(|w| w == b"%C(auto)"));
+    let colours = ctx.colour("decorate")?.force(paint);
+    let punctuation = if paint { fmt.colour.slot("commit", b"\x1b[33m") } else { b"" };
+    let reset = colours.reset();
+    let separator = [punctuation, b", ", reset].concat();
+    let mut current = Vec::new();
     let mut buf = Vec::new();
     ranges::ref_pages(&*refs, b"refs/", |page| {
         for row in page.rows() {
@@ -145,17 +204,29 @@ fn decorations<H: HashKind>(
                     .unwrap_or(row.name)
             };
             let id = if tag { peel(store, row.id, Peel::Tags, &mut buf)?.0 } else { row.id };
-            let names = map.entry(id).or_default();
+            let colour = if tag {
+                colours.slot("tag", b"\x1b[1;33m")
+            } else if row.name.starts_with(b"refs/remotes/") {
+                colours.slot("remotebranch", b"\x1b[1;31m")
+            } else {
+                colours.slot("branch", b"\x1b[1;32m")
+            };
             let mut label = Vec::new();
             if tag {
+                label.extend_from_slice(colour);
                 label.extend_from_slice(b"tag: ");
+                label.extend_from_slice(reset);
             }
-            if head.name == row.name {
-                label.extend_from_slice(b"HEAD -> ");
-            }
+            label.extend_from_slice(colour);
             label.extend_from_slice(short);
+            label.extend_from_slice(reset);
+            if head.name == row.name {
+                current = label;
+                continue;
+            }
+            let names = map.entry(id).or_default();
             if !names.is_empty() {
-                label.extend_from_slice(b", ");
+                label.extend_from_slice(&separator);
                 label.extend_from_slice(names);
             }
             *names = label;
@@ -164,27 +235,18 @@ fn decorations<H: HashKind>(
     })?;
     if let Some(id) = head.id {
         let names = map.entry(id).or_default();
-        if let Some(i) = names.windows(8).position(|w| w == b"HEAD -> ") {
-            if i > 0 {
-                let (left, right) = names.split_at(i);
-                let mut parts = right.splitn(2, |&b| b == b',');
-                let mut new = parts.next().unwrap_or_default().to_vec();
-                new.extend_from_slice(b", ");
-                new.extend_from_slice(left.strip_suffix(b", ").unwrap_or(left));
-                if let Some(tail) = parts.next() {
-                    new.push(b',');
-                    new.extend_from_slice(tail);
-                }
-                *names = new;
-            }
-        } else {
-            let mut new = b"HEAD".to_vec();
-            if !names.is_empty() {
-                new.extend_from_slice(b", ");
-                new.extend_from_slice(names);
-            }
-            *names = new;
+        let mut new = [colours.slot("head", b"\x1b[1;36m"), b"HEAD", reset].concat();
+        if !current.is_empty() {
+            new.extend_from_slice(punctuation);
+            new.extend_from_slice(b" -> ");
+            new.extend_from_slice(reset);
+            new.extend_from_slice(&current);
         }
+        if !names.is_empty() {
+            new.extend_from_slice(&separator);
+            new.extend_from_slice(names);
+        }
+        *names = new;
     }
     Ok(map)
 }
@@ -220,6 +282,11 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
             range.add(ctx, &store, &mut history, arg)?;
         }
     }
+    let (mut follow, mut skip, mut remaining) = if opts.follow {
+        (list.walk.paths.pop(), std::mem::take(&mut list.walk.skip), list.walk.max_count.take().unwrap_or(usize::MAX))
+    } else {
+        (None, 0, usize::MAX)
+    };
     let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
     let mut page = Page::default();
     let mut limit = 1;
@@ -227,23 +294,50 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
     let mut out = Vec::new();
     let mut patch = Vec::new();
     let mut note = Vec::new();
-    while walk.read_page(Need::Bodies, limit, &mut page)? {
+    let mut converted = Vec::new();
+    let mut widths = Vec::new();
+    let abbreviate = opts.fmt.abbrev
+        || opts.fmt.style == b"reference"
+        || opts.fmt.custom().is_some_and(|s| s.windows(2).any(|p| p == b"%h"));
+    while remaining != 0 && walk.read_page(Need::Bodies, limit, &mut page)? {
         let initial = first;
         limit = 32;
         out.clear();
-        for (id, raw) in page.bodies() {
-            let commit = Commit::<H>::parse(raw)?;
-            if !first && (opts.fmt.multiline() || opts.fmt.separator) {
-                out.push(opts.term);
-            }
+        if abbreviate {
+            widths.resize(page.ids().len(), 0);
+            store.abbreviations(page.ids(), minimum, &mut widths)?;
+        }
+        for (ordinal, (id, raw)) in page.bodies().enumerate() {
+            let original = Commit::<H>::parse(raw)?;
+            let encoding = original.encoding();
+            let bytes = opts.encoding.convert(encoding, raw, &mut converted)?;
+            let commit = if std::ptr::eq(raw, bytes) { original } else { Commit::<H>::parse(bytes)? };
+            let raw = bytes;
             let mut parents = commit.parents();
             let parent = parents.next();
             let merge = parents.next().is_some();
+            if let Some(path) = &mut follow
+                && let Some(diff) = &opts.diff
+            {
+                patch.clear();
+                if merge || !diff.render_follow(&store, minimum, parent, commit.tree, &mut patch, Some(path))? {
+                    continue;
+                }
+                if skip > 0 {
+                    skip = skip.saturating_sub(1);
+                    continue;
+                }
+            }
+            if !first && (opts.fmt.multiline() || opts.fmt.separator) {
+                out.push(opts.term);
+            }
             note.clear();
             if let Some(root) = notes {
                 crate::show::note(&store, root, id, &mut note)?;
             }
             let entry = Entry {
+                encoding,
+                width: widths.get(ordinal).copied(),
                 id,
                 commit,
                 raw,
@@ -259,19 +353,27 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
             if let Some(diff) = &opts.diff
                 && (!merge || opts.show)
             {
-                patch.clear();
-                diff.render(&store, minimum, parent, entry.commit.tree, &mut patch)?;
-                if opts.show && merge && patch.starts_with(b"diff --git ") {
-                    return Err(Error::unsupported("combined merge patch"));
+                if opts.show && merge {
+                    patch.clear();
+                    diff.merge(&store, minimum, &entry.commit, &mut patch)?;
+                } else if follow.is_none() {
+                    patch.clear();
+                    diff.render(&store, minimum, parent, entry.commit.tree, &mut patch)?;
                 }
-                if !patch.is_empty() {
-                    if opts.fmt.style != b"oneline" {
+                if !patch.is_empty() || opts.show && merge {
+                    if !merge && opts.fmt.style != b"oneline" && diff.stat_patch() {
+                        out.extend_from_slice(b"---\n");
+                    } else if opts.fmt.style != b"oneline" || merge {
                         out.push(b'\n');
                     }
                     out.extend_from_slice(&patch);
                 }
             }
             first = false;
+            remaining = remaining.saturating_sub(1);
+            if remaining == 0 {
+                break;
+            }
         }
         ctx.out.write_all(&out).map_err(output_error)?;
         if initial {

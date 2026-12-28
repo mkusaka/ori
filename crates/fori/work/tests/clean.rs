@@ -36,12 +36,23 @@ fn matrix() {
     fs::write(".git/info/attributes", b"process* filter=upper\nreject filter=upper\n").unwrap();
     let proc = "filter.upper.process=python3 filter.py";
     let required = "filter.upper.required=true";
+    fs::write("process-required", b"raw").unwrap();
+    for setting in ["filter.upper.smudge=cat", "filter.upper.clean=false", "filter.upper.process=false"] {
+        let failed = Repository::discover(Path::new("."), &[required.into(), setting.into()]).unwrap();
+        let mut cleaner = Cleaner::new(&failed, &index).unwrap().for_add();
+        let stat = cleaner.stat(b"process-required").unwrap().unwrap();
+        let error = cleaner.read(b"process-required", &stat, &mut Vec::new()).err().unwrap();
+        let upstream =
+            Command::new(&git).args(["-c", required, "-c", setting, "add", "process-required"]).output().unwrap();
+        assert!(!upstream.status.success());
+        assert!(upstream.stderr.ends_with(format!("fatal: {error}\n").as_bytes()), "{setting}: {error}");
+    }
     let config = Repository::discover(Path::new("."), &[proc.into(), required.into()]).unwrap();
     let mut worker = Cleaner::new(&config, &index).unwrap();
     for name in ["process1", "reject", "process2"] {
         fs::write(name, b"abc\0".repeat(40000)).unwrap();
         let m = fs::symlink_metadata(name).unwrap();
-        let stat = FileStat { stat: (&m).into(), mode: m.mode() };
+        let stat = FileStat { stat: (&m).into(), mode: m.mode(), nlink: m.nlink() };
         let result = worker.read(name.as_bytes(), &stat, &mut data);
         if name == "reject" {
             assert!(result.is_err());
@@ -84,7 +95,7 @@ fn matrix() {
     let mut early = Cleaner::new(&optional, &index).unwrap();
     fs::write("process-early", vec![42; 1024 * 1024]).unwrap();
     let m = fs::symlink_metadata("process-early").unwrap();
-    early.read(b"process-early", &FileStat { stat: (&m).into(), mode: m.mode() }, &mut data).unwrap();
+    early.read(b"process-early", &FileStat { stat: (&m).into(), mode: m.mode(), nlink: m.nlink() }, &mut data).unwrap();
     assert_eq!(data, vec![42; 1024 * 1024]);
     let check = "filter.example.clean=env | grep -E '^GIT_(CONFIG_PARAMETERS|OPTIONAL_LOCKS|PREFIX|DIR|WORK_TREE)=' | sort >seen; cat";
     let config = [check.into(), "foo.bar=baz'!".into()];
@@ -101,7 +112,19 @@ fn matrix() {
     fs::write("filtered", b"raw").unwrap();
     let m = fs::symlink_metadata("filtered").unwrap();
     let mut checker = Cleaner::new(&configured, &index).unwrap();
-    checker.read(b"filtered", &FileStat { stat: (&m).into(), mode: m.mode() }, &mut data).unwrap();
+    assert!(checker.read_raw(b"filtered", &mut data).unwrap());
+    assert_eq!(data, b"raw");
+    assert!(!Path::new("seen").exists());
+    fs::create_dir("raw-dir").unwrap();
+    fs::write("raw-dir/body", b"bytes\r\n").unwrap();
+    std::os::unix::fs::symlink("raw-dir", "raw-link").unwrap();
+    assert!(checker.read_raw(b"raw-dir/body", &mut data).unwrap());
+    assert_eq!(data, b"bytes\r\n");
+    for name in ["raw-dir/missing", "raw-dir", "raw-link", "raw-link/body", "absent/x"] {
+        assert!(!checker.read_raw(name.as_bytes(), &mut data).unwrap());
+        assert!(data.is_empty());
+    }
+    checker.read(b"filtered", &FileStat { stat: (&m).into(), mode: m.mode(), nlink: m.nlink() }, &mut data).unwrap();
     let actual = fs::read_to_string("seen").unwrap();
     fs::remove_file("seen").unwrap();
     let result = Command::new(&git)
@@ -134,7 +157,81 @@ fn matrix() {
     assert_eq!(data, b"abc");
     assert_eq!(fs::read("filtered").unwrap(), b"xyz");
     assert_eq!(read.stat.stat.size, 0);
-    fs::write(".git/info/attributes",b"utf32 working-tree-encoding=UTF-32 text\nutf32be working-tree-encoding=UTF-32BE\nutf32le working-tree-encoding=UTF-32LE\nutfbom working-tree-encoding=UTF-16LE-BOM\nlatin working-tree-encoding=ISO-8859-1\nnoencoding -working-tree-encoding\nunsupported working-tree-encoding=UNKNOWN-TEST\n").unwrap();
+    fs::write(".git/info/attributes",b"eolprobe text\nutf32 working-tree-encoding=UTF-32 text\nutf32be working-tree-encoding=UTF-32BE\nutf32le working-tree-encoding=UTF-32LE\nutfbom working-tree-encoding=UTF-16LE-BOM\nlatin working-tree-encoding=ISO-8859-1\nnoencoding -working-tree-encoding\nunsupported working-tree-encoding=UNKNOWN-TEST\n").unwrap();
+    for (name, encoding, input, reason) in [
+        ("utf", "UTF-16", b"A\0".as_slice(), "required"),
+        ("utf32", "UTF-32", b"A\0\0\0", "required"),
+        ("utf32be", "UTF-32BE", b"\xff\xfe\0\0A\0\0\0", "prohibited"),
+        ("utf32le", "UTF-32LE", b"\0\0\xfe\xff\0\0\0A", "prohibited"),
+    ] {
+        fs::write(name, input).unwrap();
+        let mut checker = Cleaner::new(&configured, &index).unwrap().for_add();
+        let expected = checker.stat(name.as_bytes()).unwrap().unwrap();
+        let error = checker.read(name.as_bytes(), &expected, &mut data).err().unwrap().to_string();
+        let git_error = Command::new(&git).args(["add", "--", name]).output().unwrap();
+        assert!(!git_error.status.success());
+        let message = format!("BOM is {reason} in '{name}' if encoded as {encoding}");
+        assert!(error.contains(&message), "{error}");
+        assert!(
+            String::from_utf8_lossy(&git_error.stderr).contains(&message),
+            "{}",
+            String::from_utf8_lossy(&git_error.stderr)
+        );
+    }
+    let roundtrip = "core.checkRoundtripEncoding=utf-16, UTF-32 UTF-16LE-BOM";
+    let strict = Repository::discover(Path::new("."), &[roundtrip.into()]).unwrap();
+    let mut checker = Cleaner::new(&strict, &index).unwrap().for_add();
+    for (name, input) in [
+        ("utf", b"\xfe\xff\0A".as_slice()),
+        ("utf", b"\xff\xfeA\0"),
+        ("utfbom", b"\xfe\xff\0A"),
+        ("utf32", b"\xff\xfe\0\0A\0\0\0"),
+        ("utf32", b"\0\0\xfe\xff\0\0\0A"),
+    ] {
+        fs::write(name, input).unwrap();
+        let expected = checker.stat(name.as_bytes()).unwrap().unwrap();
+        let actual = checker.read(name.as_bytes(), &expected, &mut data);
+        let upstream = Command::new(&git)
+            .args(["-c", roundtrip, "hash-object", "-w", &format!("--path={name}"), name])
+            .output()
+            .unwrap();
+        assert_eq!(
+            actual.is_ok(),
+            upstream.status.success(),
+            "{name} {input:?}: {}",
+            String::from_utf8_lossy(&upstream.stderr)
+        );
+    }
+    for eol in ["lf", "crlf"] {
+        let setting = format!("core.eol={eol}");
+        let safe = "core.safecrlf=true";
+        let repo = Repository::discover(Path::new("."), &[setting.clone().into(), safe.into()]).unwrap();
+        let mut cleaner = Cleaner::new(&repo, &index).unwrap().for_add();
+        for (name, input) in [
+            ("eolprobe", b"abc\n".as_slice()),
+            ("eolprobe", b"abc\r\n"),
+            ("eolprobe", b"a\nb\r\n"),
+            ("forced", b"abc\r\n"),
+            ("raw", b"abc\r\n"),
+            ("auto", b"a\0b\r\n"),
+        ] {
+            fs::write(name, input).unwrap();
+            let stat = cleaner.stat(name.as_bytes()).unwrap().unwrap();
+            let result = cleaner.read(name.as_bytes(), &stat, &mut data);
+            let reference = Command::new(&git)
+                .args(["-c", &setting, "-c", safe, "hash-object", "-w", &format!("--path={name}"), name])
+                .output()
+                .unwrap();
+            assert_eq!(reference.status.success(), result.is_ok(), "{name}, {eol}, {input:?}");
+            match result {
+                Ok(_) => assert_eq!(
+                    hash_object::<Sha1>(ObjectKind::Blob, &data).unwrap().hex().as_bytes(),
+                    reference.stdout.trim_ascii_end()
+                ),
+                Err(error) => assert!(reference.stderr.ends_with(format!("fatal: {error}\n").as_bytes())),
+            }
+        }
+    }
     for mode in ["false", "input", "true"] {
         let setting = format!("core.autocrlf={mode}");
         let filter = "filter.example.clean=sed 's/abc/xyz/g'";
@@ -159,7 +256,7 @@ fn matrix() {
         ] {
             fs::write(name, input).unwrap();
             let m = fs::symlink_metadata(name).unwrap();
-            let expected = FileStat { stat: (&m).into(), mode: m.mode() };
+            let expected = FileStat { stat: (&m).into(), mode: m.mode(), nlink: m.nlink() };
             let cleaned = cleaner.read(name.as_bytes(), &expected, &mut data).unwrap();
             assert_eq!(cleaned.filter_ran, name == "filtered");
             let out = Command::new(&git)

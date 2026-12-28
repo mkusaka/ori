@@ -1,0 +1,456 @@
+use crate::{
+    Context, ExitStatus,
+    effects::{
+        hooks::{Hook, Outcome},
+        refs,
+    },
+    ranges, revision,
+    transfer::{
+        self, config,
+        map::Listing,
+        refspec::{Mode, Spec},
+        send::{self, Decision, Leases, Plan},
+    },
+};
+use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
+use fori_net::session::push::{Status, Update};
+use fori_odb::{ObjectStore, PackOptions};
+use fori_refs::{Change, Edit, Expected, Follow, RefName};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::{OsStr, OsString},
+    io::{self, Write},
+    os::unix::ffi::OsStrExt,
+};
+
+#[derive(Default)]
+struct Options<'a> {
+    atomic: bool,
+    dry: bool,
+    force: bool,
+    tags: bool,
+    all: bool,
+    delete: bool,
+    porcelain: bool,
+    quiet: bool,
+    no_verify: bool,
+    lease_all: bool,
+    leases: Vec<&'a [u8]>,
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut opts = Options::default();
+    let mut positional = Vec::new();
+    let mut options = true;
+    for arg in args.iter().map(|a| a.as_bytes()) {
+        if !options || !arg.starts_with(b"-") {
+            positional.push(arg);
+            continue;
+        }
+        match arg {
+            b"--" => options = false,
+            b"--all" | b"--branches" => opts.all = true,
+            b"--atomic" => opts.atomic = true,
+            b"--force" | b"-f" => opts.force = true,
+            b"--force-with-lease" => opts.lease_all = true,
+            b"--dry-run" | b"-n" => opts.dry = true,
+            b"--tags" => opts.tags = true,
+            b"--delete" | b"-d" => opts.delete = true,
+            b"--porcelain" => opts.porcelain = true,
+            b"--quiet" | b"-q" => opts.quiet = true,
+            b"--no-verify" => opts.no_verify = true,
+            _ if let Some(lease) = arg.strip_prefix(b"--force-with-lease=") => opts.leases.push(lease),
+            _ => return Err(Error::unsupported("push option")),
+        }
+    }
+    let mut rest = positional.into_iter();
+    let requested = rest.next();
+    let specs = rest.collect::<Vec<_>>();
+    if opts.delete && (opts.tags || specs.is_empty()) || opts.all && (opts.tags || !specs.is_empty()) {
+        return Ok(ExitStatus::Usage);
+    }
+    let mut output = Vec::new();
+    let status = match ctx.repo.layout.format {
+        Format::Sha1 => push::<Sha1>(ctx, opts, requested, specs, &mut output),
+        Format::Sha256 => push::<Sha256>(ctx, opts, requested, specs, &mut output),
+    }?;
+    ctx.out.write_all(&output).map_err(crate::output_error)?;
+    Ok(status)
+}
+
+struct Row<'a, H: HashKind> {
+    source: &'a [u8],
+    change: Update<'a, H>,
+    tracking: Option<RefName<'a>>,
+    decision: Decision,
+    refusal: Option<Vec<u8>>,
+}
+
+fn push<'a, H: HashKind>(
+    ctx: &'a Context<'_>,
+    opts: Options<'_>,
+    requested: Option<&'a [u8]>,
+    mut specs: Vec<&'a [u8]>,
+    out: &mut Vec<u8>,
+) -> Result<ExitStatus> {
+    let layout = &ctx.repo.layout;
+    if layout.partial_clone.is_some()
+        || layout.common_dir.join("shallow").try_exists().map_err(|e| Error::io("stat", "shallow", e))?
+    {
+        return Err(Error::unsupported("shallow or partial push"));
+    }
+    let config = &ctx.repo.config;
+    let store = ctx.objects::<H>()?;
+    let refs = refs::store::<H>(ctx)?;
+    let head = revision::head::<H>(layout)?;
+    let branch = head.name.strip_prefix(b"refs/heads/");
+    let push_key = [b"branch.", branch.unwrap_or_default(), b".pushremote"].concat();
+    let override_name = config
+        .entries()
+        .rev()
+        .find(|(_, k, _)| *k == push_key)
+        .and_then(|(_, _, v)| v)
+        .or_else(|| config.get("remote.pushdefault"));
+    let remote = config::fetch_remote(config, Some(layout), requested.or(override_name))?;
+    let urls = config::urls(config, remote.name, true, true)?;
+    let [url] = urls.as_slice() else {
+        return Err(Error::unsupported("multiple push URLs"));
+    };
+    if !remote.field(config, b".receivepack")?.is_empty()
+        || !remote.field(config, b".mirror")?.is_empty()
+        || config.get("push.gpgsign").is_some()
+        || config.get("push.pushoption").is_some()
+        || config.boolean("push.negotiate", false)?
+        || config.boolean("push.followtags", false)?
+    {
+        return Err(Error::unsupported("push configuration"));
+    }
+    if opts.all {
+        specs.push(b"refs/heads/*:refs/heads/*");
+    }
+    if specs.is_empty() && !opts.tags {
+        specs = remote.field(config, b".push")?;
+    }
+    let mut plan = Plan::default();
+    let fetch = remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
+    let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;
+    let (listing, session) = Listing::<H>::read(transfer::open_push(config, &ctx.cwd, url)?)?;
+    let advertised: HashMap<_, _> = listing.advertised().collect();
+    if specs.is_empty() && !opts.tags {
+        let default = config.get("push.default").unwrap_or(b"simple");
+        let upstream;
+        let spec = match default {
+            b"matching" => b":".as_slice(),
+            b"current" if branch.is_some() => &head.name,
+            b"simple"
+                if branch.is_some()
+                    && (remote.merge.as_slice() == [head.name.as_slice()]
+                        || config::fetch_remote(config, Some(layout), None).is_ok_and(|r| r.name != remote.name)) =>
+            {
+                &head.name
+            }
+            b"upstream" | b"tracking" if branch.is_some() && remote.merge.len() == 1 => {
+                let target = remote.merge.first().ok_or_else(|| Error::invalid("missing upstream"))?;
+                upstream = [head.name.as_slice(), b":", *target].concat();
+                &upstream
+            }
+            b"nothing" => return Err(Error::invalid("push.default is nothing")),
+            _ => return Err(Error::unsupported("push default or missing upstream")),
+        };
+        plan.expand(ctx, &*refs, &advertised, spec, false)?;
+    }
+    for spec in specs {
+        plan.expand(ctx, &*refs, &advertised, spec, opts.delete)?;
+    }
+    if opts.tags {
+        plan.expand(ctx, &*refs, &advertised, b"refs/tags/*:refs/tags/*", false)?;
+    }
+    let mut bases: Vec<_> = listing.advertised().map(|(_, id)| id).collect();
+    bases.sort_unstable();
+    bases.dedup();
+    let mut present = Vec::new();
+    store.probe(&bases, &mut present)?;
+    let mut present = present.into_iter();
+    bases.retain(|_| present.next() == Some(true));
+    let mut history = ranges::history(ctx, &store)?;
+    let mut tracking = Vec::new();
+    let mut ranges = Vec::new();
+    let mut scratch = Vec::new();
+    let mut seen = HashSet::new();
+    for candidate in &plan.rows {
+        let name = plan.name(&candidate.dest)?;
+        if !seen.insert(name) {
+            return Err(Error::invalid("duplicate push destination"));
+        }
+        let start = tracking.len();
+        if !fetch.iter().any(|s| s.mode == Mode::Exclude && s.matches(name))
+            && let Some(spec) = fetch.iter().find(|s| s.destination.is_some() && s.matches(name))
+        {
+            spec.expand(name, &mut scratch)?;
+            tracking.extend_from_slice(&scratch);
+        }
+        ranges.push(start..tracking.len());
+    }
+    let mut rows = Vec::new();
+    for (candidate, range) in plan.rows.iter().zip(ranges) {
+        let local = tracking.get(range).filter(|r| !r.is_empty()).map(RefName::qualified).transpose()?;
+        let name = plan.name(&candidate.dest)?;
+        let old = advertised.get(name).copied().unwrap_or_else(Id::null);
+        let change = Update { old, new: candidate.id, name };
+        let expected = leases.expected(&*refs, name, local)?;
+        let decision = send::decide(
+            &mut history,
+            &store,
+            &change,
+            bases.binary_search(&old).is_ok(),
+            opts.force || candidate.force,
+            expected,
+        )?;
+        rows.push(Row { source: plan.name(&candidate.source)?, change, tracking: local, decision, refusal: None });
+    }
+    let storage = ctx.storage()?;
+    let minimum = revision::minimum(&ctx.repo.config, &store)?;
+    if rows.iter().any(|r| r.decision.send()) {
+        session
+            .check_push(opts.atomic, rows.iter().any(|r| r.decision.send() && r.change.new.is_null()))
+            .map_err(transfer::transport_error)?;
+    }
+    if !opts.no_verify {
+        let mut input = Vec::new();
+        for row in rows.iter().filter(|r| r.decision.send()) {
+            let src = if row.source.is_empty() { b"(delete)" } else { row.source };
+            for part in [
+                src,
+                b" ",
+                row.change.new.hex().as_bytes(),
+                b" ",
+                row.change.name,
+                b" ",
+                row.change.old.hex().as_bytes(),
+                b"\n",
+            ] {
+                input.extend_from_slice(part);
+            }
+        }
+        if ctx.hook(Hook::PrePush(OsStr::from_bytes(remote.name), OsStr::from_bytes(url), &input))? == Outcome::Veto {
+            session.finish().map_err(transfer::transport_error)?;
+            eprintln!("error: failed to push some refs to '{}'", String::from_utf8_lossy(url));
+            return Ok(ExitStatus::Failure);
+        }
+    }
+    if opts.atomic
+        && let Some(rejection) = rows.iter().find(|r| matches!(r.decision, Decision::Reject(_)))
+    {
+        // Git send-pack.c prints the remote.h status number before aborting.
+        let code = match rejection.decision {
+            Decision::Reject(b"non-fast-forward") => 2,
+            Decision::Reject(b"already exists") => 3,
+            Decision::Reject(b"fetch first") => 5,
+            Decision::Reject(b"needs force") => 6,
+            Decision::Reject(b"stale info") => 7,
+            _ => return Err(Error::invalid("unknown push rejection")),
+        };
+        eprintln!(
+            "error: atomic push failed for ref {}. status: {code}",
+            String::from_utf8_lossy(rejection.change.name)
+        );
+        for row in rows.iter_mut().filter(|r| r.decision.send()) {
+            row.decision = Decision::Reject(b"atomic push failed");
+        }
+    }
+    let changes: Vec<_> = rows
+        .iter()
+        .filter(|r| r.decision.send())
+        .map(|r| Update { old: r.change.old, new: r.change.new, name: r.change.name })
+        .collect();
+    if opts.dry || changes.is_empty() {
+        session.finish().map_err(transfer::transport_error)?;
+    } else {
+        let tips: Vec<_> = changes.iter().map(|c| c.new).filter(|id| !id.is_null()).collect();
+        let mut visited = HashSet::new();
+        let bases = crate::pack_objects::closure(&store, &mut history, &bases, &mut visited)?;
+        let ids = crate::pack_objects::closure(&store, &mut history, &tips, &mut visited)?;
+        let options = PackOptions {
+            thin: true,
+            compression: storage.pack_compression,
+            threads: storage.pack_threads.unwrap_or_default(),
+            ..Default::default()
+        };
+        let statuses = session
+            .push(&changes, opts.atomic, |stdin| {
+                let mut writer = io::BufWriter::new(stdin);
+                store.write_pack(&ids, &bases, &options, &mut writer).map_err(io::Error::other)?;
+                writer.flush()
+            })
+            .map_err(transfer::transport_error)?;
+        for (row, status) in rows.iter_mut().filter(|r| r.decision.send()).zip(statuses) {
+            if let Status::Rejected(reason) = status {
+                row.refusal = Some(reason);
+            }
+        }
+    }
+    if !opts.dry {
+        // --atomic applies to receive-pack. Each local tracking update has
+        // its own reference transaction, including hook and reflog effects.
+        for row in &rows {
+            if let Some(name) = row.tracking
+                && row.refusal.is_none()
+                && !matches!(row.decision, Decision::Reject(_))
+            {
+                let change = if row.change.new.is_null() { Change::Delete } else { Change::Set(row.change.new) };
+                let edit = Edit {
+                    name,
+                    change,
+                    expected: Expected::Any,
+                    follow: Follow::Dereference,
+                    message: b"update by push",
+                };
+                refs::publish(ctx, &*refs, &[edit], false)?;
+            }
+        }
+    }
+    let result = report(minimum, &store, url, &rows, &opts, out)?;
+    if let Some(row) = rows.iter().find(|r| r.decision == Decision::Reject(b"non-fast-forward")) {
+        let current = row.change.name == head.name;
+        let key = if current { "advice.pushnonffcurrent" } else { "advice.pushnonffmatching" };
+        if config.boolean(key, true)?
+            && config.boolean("advice.pushupdaterejected", true)?
+            && config.boolean("advice.pushnonfastforward", true)?
+        {
+            // Git builtin/push.c: rejected non-fast-forward advice.
+            if current {
+                eprintln!(
+                    "hint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart. If you want to integrate the remote changes,\nhint: use 'git pull' before pushing again."
+                );
+            } else {
+                eprintln!(
+                    "hint: Updates were rejected because a pushed branch tip is behind its remote\nhint: counterpart. If you want to integrate the remote changes, use 'git pull'\nhint: before pushing again."
+                );
+            }
+            eprintln!("hint: See the 'Note about fast-forwards' in 'git push --help' for details.");
+        }
+    }
+    Ok(result)
+}
+
+fn pretty(name: &[u8]) -> &[u8] {
+    [b"refs/heads/".as_slice(), b"refs/tags/", b"refs/remotes/"]
+        .iter()
+        .find_map(|p| name.strip_prefix(*p))
+        .unwrap_or(name)
+}
+
+fn report<H: HashKind>(
+    minimum: usize,
+    store: &ObjectStore<H>,
+    url: &[u8],
+    rows: &[Row<'_, H>],
+    opts: &Options<'_>,
+    out: &mut Vec<u8>,
+) -> Result<ExitStatus> {
+    let failed = |row: &Row<'_, H>| row.refusal.is_some() || matches!(row.decision, Decision::Reject(_));
+    let failure = rows.iter().any(failed);
+    let width = 2 * minimum.min(2 * H::LEN) + 3;
+    let mut header = false;
+    let mut data = Vec::new();
+    for group in 0..3 {
+        for row in rows {
+            let category = if failed(row) {
+                2
+            } else if row.decision == Decision::Same {
+                0
+            } else {
+                1
+            };
+            if group != category || !opts.porcelain && (category == 0 || opts.quiet && category == 1) {
+                continue;
+            }
+            if !header {
+                data.extend_from_slice(b"To ");
+                data.extend_from_slice(url);
+                data.push(b'\n');
+                header = true;
+            }
+            let flag = if failed(row) {
+                b'!'
+            } else {
+                match row.decision {
+                    Decision::Same => b'=',
+                    Decision::Create => b'*',
+                    Decision::Delete => b'-',
+                    Decision::Force => b'+',
+                    _ => b' ',
+                }
+            };
+            if opts.porcelain {
+                data.push(flag);
+                data.push(b'\t');
+                data.extend_from_slice(row.source);
+                data.push(b':');
+                data.extend_from_slice(row.change.name);
+                data.push(b'\t');
+            } else {
+                data.extend_from_slice(&[b' ', flag, b' ']);
+            }
+            let start = data.len();
+            let mut detail = None;
+            if let Some(reason) = &row.refusal {
+                data.extend_from_slice(b"[remote rejected]");
+                detail = Some(reason.as_slice());
+            } else {
+                match row.decision {
+                    Decision::Same => data.extend_from_slice(b"[up to date]"),
+                    Decision::Create if row.change.name.starts_with(b"refs/tags/") => {
+                        data.extend_from_slice(b"[new tag]")
+                    }
+                    Decision::Create if row.change.name.starts_with(b"refs/heads/") => {
+                        data.extend_from_slice(b"[new branch]")
+                    }
+                    Decision::Create => data.extend_from_slice(b"[new reference]"),
+                    Decision::Delete => data.extend_from_slice(b"[deleted]"),
+                    Decision::Reject(reason) => {
+                        data.extend_from_slice(b"[rejected]");
+                        detail = Some(reason);
+                    }
+                    Decision::Advance | Decision::Force => {
+                        let force = row.decision == Decision::Force;
+                        let (old, new) = (row.change.old, row.change.new);
+                        data.extend_from_slice(revision::abbreviated(store, old, &old.hex(), minimum)?);
+                        data.extend_from_slice(if force { b"..." } else { b".." });
+                        data.extend_from_slice(revision::abbreviated(store, new, &new.hex(), minimum)?);
+                        if force {
+                            detail = Some(b"forced update");
+                        }
+                    }
+                }
+            }
+            if !opts.porcelain {
+                data.extend(std::iter::repeat_n(b' ', width.saturating_sub(data.len() - start) + 1));
+                if !row.source.is_empty() {
+                    data.extend_from_slice(pretty(row.source));
+                    data.extend_from_slice(b" -> ");
+                }
+                data.extend_from_slice(pretty(row.change.name));
+            }
+            if let Some(detail) = detail {
+                data.extend_from_slice(b" (");
+                data.extend_from_slice(detail);
+                data.push(b')');
+            }
+            data.push(b'\n');
+        }
+    }
+    if opts.porcelain {
+        out.extend_from_slice(&data);
+        out.extend_from_slice(b"Done\n");
+    } else {
+        if !header && !opts.quiet {
+            data.extend_from_slice(b"Everything up-to-date\n");
+        }
+        io::stderr().lock().write_all(&data).map_err(crate::output_error)?;
+    }
+    if failure {
+        eprintln!("error: failed to push some refs to '{}'", String::from_utf8_lossy(url));
+    }
+    Ok(if failure { ExitStatus::Failure } else { ExitStatus::Success })
+}

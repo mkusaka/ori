@@ -19,6 +19,7 @@ struct Options<'a> {
     work: bool,
     stage: u8,
     overlay: bool,
+    count: bool,
     paths: Vec<OsString>,
 }
 
@@ -53,12 +54,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 pub(super) fn checkout_paths(ctx: &Context<'_>, before: &[OsString], paths: &[OsString]) -> Result<ExitStatus> {
-    let mut opts = Options { work: true, overlay: true, paths: paths.to_vec(), ..Options::default() };
+    checkout_selected(ctx, before, paths, false)
+}
+
+pub(super) fn checkout_selected(
+    ctx: &Context<'_>,
+    before: &[OsString],
+    paths: &[OsString],
+    count: bool,
+) -> Result<ExitStatus> {
+    let mut opts = Options { work: true, overlay: true, count, paths: paths.to_vec(), ..Options::default() };
     for arg in before {
         match arg.as_bytes() {
             b"--ours" | b"-2" => opts.stage = 2,
             b"--theirs" | b"-3" => opts.stage = 3,
-            b"--quiet" | b"-q" => (),
+            b"--quiet" | b"-q" => opts.count = false,
             b"--no-overlay" => opts.overlay = false,
             name if !name.starts_with(b"-") && opts.source.is_none() => {
                 opts.source = Some(name);
@@ -78,13 +88,14 @@ fn dispatch(ctx: &Context<'_>, mut opts: Options<'_>) -> Result<ExitStatus> {
     if opts.paths.is_empty() {
         return Err(Error::invalid("you must specify path(s) to restore"));
     }
+    if ctx.repo.config.raw("core.fsmonitor").is_some() {
+        return Err(Error::unsupported("restore with fsmonitor"));
+    }
     if ctx.repo.config.boolean("core.sparsecheckout", false)? {
         return Err(Error::unsupported("sparse restore"));
     }
     let hooks = Hooks::new(&ctx.repo)?;
-    if hooks.find("post-checkout").is_some() || hooks.configured("post-checkout")?.next().is_some() {
-        return Err(Error::unsupported("post-checkout hook"));
-    }
+    let _ = hooks.configured("post-checkout")?;
     match ctx.repo.layout.format {
         Format::Sha1 => apply::<Sha1>(ctx, opts),
         Format::Sha256 => apply::<Sha256>(ctx, opts),
@@ -202,40 +213,72 @@ fn select<'a, H: HashKind>(
 }
 
 fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
+    let policy = crate::effects::index::policy(ctx)?;
+    let head = revision::head::<H>(&ctx.repo.layout)?.id;
     let objects = ctx.objects::<H>()?;
     let from = opts.source.or_else(|| opts.staged.then_some(b"HEAD".as_slice()));
     let root = from
         .map(|name| revision::tree(&objects, revision::resolve::<H>(ctx, name)?.id, &mut Vec::new()))
         .transpose()?;
     let source = Leaves::read(&Store(&objects), root)?;
-    let lock = LockedIndex::<H>::take(ctx)?;
-    let base = lock.base();
+    let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let base = &snapshot;
     let Some(mut paths) = select(ctx, &opts, &base.index, &source)? else { return Ok(ExitStatus::Failure) };
     let tree = opts.work.then(|| Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
     if let Some(tree) = &tree {
-        let policy = ctx.repo.policies()?.stat;
         let mut cursor = base.index.cursor();
+        let mut cleaner =
+            fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
+        let mut data = Vec::new();
         let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
         for state in &mut paths {
             let Some(file) = tree.stat(state.path)? else { continue };
             let entry = cursor.get(state.path.as_bytes(), 0)?;
-            state.disk = if entry.is_some_and(|e| {
-                e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false) == Comparison::Clean
-                    && !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds)
-            }) {
-                Disk::Clean
-            } else {
-                Disk::Modified
-            };
+            state.disk = Disk::Modified;
+            if let Some(e) = entry
+                && e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false) == Comparison::Clean
+            {
+                if e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds) && e.mode != 0o160000 {
+                    data.clear();
+                    cleaner.read(e.path, &file, &mut data)?;
+                    if hash_object::<H>(ObjectKind::Blob, &data)? != e.id {
+                        continue;
+                    }
+                }
+                state.disk = Disk::Clean;
+            }
         }
     }
     let mode = if opts.work { Mode::Discard } else { Mode::IndexOnly };
     let Decision::Ready(plan) = plan(paths, mode)? else { return Err(Error::invalid("restore refused")) };
-    let stats = if let Some(tree) = tree {
-        checkout_index::materialize(ctx, &objects, base, root, &tree, &plan)?
+    let summary = if opts.count {
+        let n = plan.files.len();
+        let source = if let Some(id) = root {
+            let hex = id.hex();
+            String::from_utf8_lossy(revision::abbreviated(
+                &objects,
+                id,
+                &hex,
+                revision::minimum(&ctx.repo.config, &objects)?,
+            )?)
+            .into_owned()
+        } else {
+            "the index".to_owned()
+        };
+        Some(format!("Updated {n} path{} from {source}", if n == 1 { "" } else { "s" }))
     } else {
-        Vec::new()
+        None
     };
+    let (lock, stats) = if let Some(tree) = tree {
+        let prepared = checkout_index::prepare_paths(ctx, &objects, base, root, &plan, true)?;
+        let lock = LockedIndex::reserve(ctx, base)?;
+        (lock, checkout_index::materialize(ctx, &objects, prepared, &tree, &plan)?)
+    } else {
+        (LockedIndex::reserve(ctx, base)?, Vec::new())
+    };
+    if let Some(message) = summary {
+        eprintln!("{message}");
+    }
     if opts.staged || root.is_none() {
         let mut updates = Updates::for_image(base);
         updates.force_write = true;
@@ -263,7 +306,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             };
             updates.push(path.as_bytes(), action);
         }
-        lock.check(ctx, updates)?.publish(ctx)?;
+        lock.bind(snapshot)?.check(ctx, updates)?.publish(ctx)?;
+    } else {
+        drop(lock);
     }
-    Ok(ExitStatus::Success)
+    crate::switch::post_checkout(ctx, head, head.unwrap_or_else(Id::null), false)
 }

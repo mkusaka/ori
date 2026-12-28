@@ -213,6 +213,22 @@ pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
     let peer = Negotiated::start(Upload::local(helper, &repo.0)?)?;
     peer.list::<H>(|_| Ok(()))?.finish()?;
     let tip = Id::<H>::from_hex(expected.trim_ascii()).unwrap();
+    use fori_net::session::Progress;
+    let mut helper = repo.command();
+    helper.arg("upload-pack");
+    let peer = Negotiated::start(Upload::local_version(helper, &repo.0, Version::V2)?)?;
+    let session = peer.list::<H>(|_| Ok(()))?;
+    let mut common = Vec::new();
+    let Progress::Continue(session) = session.negotiate(&[tip], &[Id::null()], &mut common)? else {
+        panic!("server found unexpected common commit")
+    };
+    assert!(common.is_empty());
+    let Progress::Ready(mut pack) = session.negotiate(&[tip], &[tip], &mut common)? else {
+        panic!("server did not recognize its own tip")
+    };
+    assert_eq!(common, [tip]);
+    io::copy(&mut pack, &mut io::sink())?;
+    pack.finish()?;
     push(&repo, tip).await
 }
 

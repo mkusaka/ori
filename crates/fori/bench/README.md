@@ -13,11 +13,27 @@ python3 count.py --sizes small --a "$FORI_GIT" --b "$FORI" --json counts.json
 ```
 
 Unset `FORI_BENCH` for real runs. `fori-ci/bench**` runs five independent
-replicates per OS. The regular (small, Go) and kernel shards of a replicate
-run separately. Immutable fetched packs are cached by shard, OS and Git base;
+replicates per OS. Each size and operation panel is scheduled separately,
+with a 25-minute timeout. Immutable packs are cached by size, OS and Git base;
 bump the workflow cache version when changing fixture revisions. Use a
 case-sensitive volume for the kernel. `--cold` also drops Linux file caches
 on a disposable runner. It requires sudo; don't use it on a shared machine.
+
+All three scripts accept `--ops` followed by operation names, e.g.
+`--ops diff log-20 fetch-ssh-little`. See `python3 shards.py bench` for the
+panels, or `python3 shards.py counts` for the complete label set. For bench,
+profile and work-count (`fori`) dispatches use the `operations` input. On branches put labels in
+`select.txt` here (spaces, commas or newlines). Unknown names fail planning.
+An empty selection means all. Nonempty panels alone enter the matrix.
+
+History panels add 128 linear revisions (24 for tiny) above each fixture,
+including a bulk addition 24 commits before the tip. Near and far switches
+start from the same tip. Fetch clients start zero, one or 24 revisions
+behind. SSH uses a local transport script and the pinned upload-pack, not an
+SSH daemon. `status-20` launches all children before waiting; its timing
+panel uses small to limit disk space. Network and linked checkout timing
+panels omit the kernel for the same reason. Pack output is checked by indexing
+and comparing object IDs, not by requiring identical compression.
 
 `run.c` times spawn through wait4 from a small parent. Each pair randomizes
 which arm starts first, reversing the order in the next pair. Setup, restoration,
@@ -42,6 +58,23 @@ and a separate DYLD probe for malloc/calloc/realloc, read/pread bytes, Unix and
 Mach totals and selected libc file calls; named calls are not additive with
 kernel totals. Use non-protected binaries. Neither backend counts mmap as reads.
 Darwin counters include system work and can vary across individual invocations.
+`--verify-threads` creates four threads in every control process and assigns a
+fixed amount of work to zero, one or four of them. After subtracting the idle
+cost, the four-worker count must be within 12.5% of four times the one-worker
+count. The search workflow saves these controls in `counts.json`.
+For grep and blame an additional, untimed invocation measures system libz
+output on the Git side (including delta programs). Use `--probe PATH` with a
+second fori built with `-p fori -p fori-odb --features fori-odb/inflate-count`.
+This build appends decoder output sizes to `FORI_INFLATE_LOG` in the separate
+pass. The ordinary binary supplied with `--b` is used for all other metrics.
+A dash means no counter event was recorded; it does not mean zero.
+
+For a separate scripted SSH tail-latency check, run `python3 fetch_tail.py
+--a "$FORI_GIT" --b "$FORI" --size middle --mib 32 --rate 10485760`.
+This adds unique 64 KiB blobs, paces upload-pack stdout in bytes per second,
+checks the fetched tip and reports elapsed milliseconds from the last relay
+write to process exit. This includes pipe drain, SSH wrapper exit and cleanup;
+it is not a timer around just the delta resolver.
 
 Dispatch **fori profile** with space-separated labels from `bench.py` (or push
 `fori-ci/profile**` for the defaults). Linux records user CPU call stacks with

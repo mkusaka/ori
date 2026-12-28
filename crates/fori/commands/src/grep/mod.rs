@@ -1,0 +1,317 @@
+mod directory;
+mod lines;
+pub(crate) use directory::standalone;
+mod options;
+mod pattern;
+mod trees;
+
+use crate::{Context, ExitStatus, output_error, revision, stage::Snapshot};
+use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
+use fori_diff::text::{Drivers, Finder};
+use fori_index::Image;
+use fori_odb::ObjectStore;
+use fori_repo::{Attribute, Pathspec, Repository, Resolved};
+use fori_work::{Cleaner, Untracked};
+use lines::Matches;
+use options::{Options, Source};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
+
+fn utf_locale() -> bool {
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.is_empty())
+        .unwrap_or_default();
+    locale.to_ascii_lowercase().replace('-', "").contains("utf8")
+}
+
+pub(crate) fn basic(bytes: &[u8]) -> Result<impl Fn(&[u8]) -> Result<bool>> {
+    let pattern = pattern::Pattern::compile(bytes, pattern::Settings { utf: utf_locale(), ..Default::default() })?;
+    Ok(move |line: &[u8]| Ok(pattern.find(line, 0)?.is_some()))
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let options = options::parse(&ctx.repo.config, &ctx.cwd, args)?;
+    if options.max == Some(0) {
+        return Ok(ExitStatus::Failure);
+    }
+    match ctx.repo.layout.format {
+        Format::Sha1 => search::<Sha1>(ctx, options),
+        Format::Sha256 => search::<Sha256>(ctx, options),
+    }
+}
+
+struct Search<'a, H: HashKind> {
+    repo: &'a Repository,
+    store: ObjectStore<H>,
+    opts: Options,
+    paths: Pathspec,
+    quote: bool,
+}
+
+fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitStatus> {
+    if opts.source == Source::Work && opts.revisions.is_empty() {
+        let count = opts
+            .paths
+            .iter()
+            .take_while(|a| !ctx.cwd.join(a).exists() && revision::resolve::<H>(ctx, a.as_bytes()).is_ok())
+            .count();
+        opts.revisions.extend(opts.paths.drain(..count));
+    }
+    if opts.source != Source::Work && !opts.revisions.is_empty() {
+        return Err(Error::invalid("conflicting grep sources"));
+    }
+    let repo = &ctx.repo;
+    let paths = Pathspec::parse(&repo.layout.prefix, &opts.paths)?;
+    if paths.needs_attributes() {
+        return Err(Error::unsupported("grep attribute pathspec"));
+    }
+    let search =
+        Search::<H> { repo, store: ctx.objects()?, opts, paths, quote: repo.config.boolean("core.quotepath", true)? };
+    let mut matches = Matches::default();
+    if search.opts.revisions.is_empty() {
+        let image = if search.opts.source == Source::Directory {
+            Image::empty()
+        } else {
+            Snapshot::read_for_diff(&repo.layout.index_file)?.index
+        };
+        search.index(&image, &mut matches)?;
+    } else {
+        for name in &search.opts.revisions {
+            let id = revision::resolve::<H>(ctx, name.as_bytes())?.id;
+            let tree = revision::tree(&search.store, id, &mut Vec::new())?;
+            search.tree(tree, name.as_bytes(), &mut matches)?;
+        }
+    }
+    ctx.out.write_all(&matches.bytes).map_err(output_error)?;
+    Ok(if matches.hit { ExitStatus::Success } else { ExitStatus::Failure })
+}
+
+#[derive(Default)]
+struct FileKind<'a> {
+    binary: Option<bool>,
+    finder: Option<Finder<'a>>,
+}
+
+pub(crate) fn functions<'a>(config: &fori_repo::Config, driver: &[u8], cache: &'a mut Drivers) -> Result<Finder<'a>> {
+    for (_, key, _) in config.entries() {
+        if let Some(field) = key.strip_prefix(b"diff.").and_then(|s| s.strip_prefix(driver))
+            && matches!(field, b".funcname" | b".xfuncname")
+        {
+            return Err(Error::unsupported("custom function driver"));
+        }
+    }
+    cache.get(std::str::from_utf8(driver).map_err(|_| Error::unsupported("non-UTF-8 driver"))?)
+}
+
+impl<H: HashKind> Search<'_, H> {
+    fn kind<'a>(&self, attrs: Resolved<'_>, cache: &'a mut Drivers) -> Result<FileKind<'a>> {
+        let mut kind = FileKind::default();
+        match attrs.get(b"diff") {
+            Attribute::Set => kind.binary = Some(false),
+            Attribute::Unset => kind.binary = Some(true),
+            Attribute::Unspecified => (),
+            Attribute::Value(driver) => {
+                let config = &self.repo.config;
+                if self.opts.function || self.opts.body {
+                    kind.finder = Some(functions(config, driver, cache)?);
+                }
+                for (_, key, value) in config.entries().rev() {
+                    if key.strip_prefix(b"diff.").and_then(|s| s.strip_suffix(b".binary")) == Some(driver) {
+                        kind.binary = Some(fori_repo::config_boolean(value)?);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(kind)
+    }
+
+    fn selected(&self, path: &[u8]) -> Result<bool> {
+        let relative = path.strip_prefix(self.repo.layout.prefix.as_slice());
+        if self.opts.paths.is_empty() && relative.is_none() {
+            return Ok(false);
+        }
+        Ok(self.paths.matches(path, None)? && self.opts.within_depth(relative.unwrap_or(path))?)
+    }
+
+    fn name(&self, path: &[u8], tree: &[u8], buffer: &mut Vec<u8>) -> Result<()> {
+        buffer.clear();
+        if !tree.is_empty() {
+            buffer.extend_from_slice(tree);
+            buffer.push(b':');
+        }
+        let relative = path
+            .strip_prefix(self.repo.layout.prefix.as_slice())
+            .ok_or_else(|| Error::unsupported("grep outside subdirectory"))?;
+        if self.opts.zero {
+            buffer.extend_from_slice(relative);
+        } else {
+            fori_diff::quote_path(buffer, relative, self.quote);
+        }
+        Ok(())
+    }
+
+    fn index(&self, image: &Image<H>, out: &mut Matches) -> Result<()> {
+        let mut paths = Vec::new();
+        let mut ids = Vec::new();
+        let cached = self.opts.source == Source::Cached;
+        let mut assumed = Vec::new();
+        for slot in image.slots() {
+            let entry = image.entry(slot)?;
+            if self.opts.source == Source::Work && entry.flags.skip_worktree {
+                continue;
+            }
+            if entry.mode == fori_diff::DIRECTORY && cached {
+                return Err(Error::unsupported("grep sparse directory"));
+            }
+            if !self.selected(entry.path)? {
+                continue;
+            }
+            if entry.mode == 0o160000 {
+                return Err(Error::unsupported("grep submodules"));
+            }
+            if entry.mode & 0o170000 != 0o100000 {
+                continue;
+            }
+            if cached || (self.opts.source == Source::Work && entry.flags.assume_valid) {
+                if entry.stage != 0 || entry.flags.intent_to_add {
+                    continue;
+                }
+                if !cached {
+                    assumed.push(paths.len());
+                }
+                ids.push(entry.id);
+            } else if paths.last() == Some(&entry.path) {
+                continue;
+            }
+            paths.push(entry.path);
+        }
+        if cached {
+            return self.cached(image, &paths, &ids, out);
+        }
+        let scan;
+        if matches!(self.opts.source, Source::Untracked | Source::Directory) {
+            let how = if self.opts.source == Source::Directory { Untracked::Unfiltered } else { Untracked::All };
+            scan = fori_work::scan(self.repo, image, how)?;
+            for path in scan.untracked.iter() {
+                if self.selected(path)? {
+                    paths.push(path);
+                }
+            }
+            paths.sort_unstable();
+            paths.dedup();
+        }
+        // CE_VALID entries use the index blob, not the potentially dirty
+        // worktree. Keep the ordinary path list free of per-entry tags.
+        let mut start = 0;
+        for (at, id) in assumed.into_iter().zip(ids.iter()) {
+            let run = paths.get(start..at).ok_or_else(|| Error::corrupt("invalid grep run"))?;
+            self.opts.parallel(run, out, |_, chunk, result| self.files(image, chunk, result))?;
+            let path = paths.get(at).ok_or_else(|| Error::corrupt("missing grep path"))?;
+            self.cached(image, std::slice::from_ref(path), std::slice::from_ref(id), out)?;
+            start = at.saturating_add(1);
+        }
+        let rest = paths.get(start..).ok_or_else(|| Error::corrupt("invalid grep run"))?;
+        self.opts.parallel(rest, out, |_, chunk, result| self.files(image, chunk, result))
+    }
+}
+
+impl Options {
+    fn within_depth(&self, path: &[u8]) -> Result<bool> {
+        let Some(depth) = self.depth else { return Ok(true) };
+        let shallow = |p: &[u8]| memchr::memchr_iter(b'/', p).count() <= depth;
+        if self.paths.is_empty() {
+            return Ok(shallow(path));
+        }
+        for spec in &self.paths {
+            let raw = spec.as_bytes();
+            if raw.starts_with(b":") || raw.split(|&b| b == b'/').any(|s| s == b"..") {
+                return Err(Error::unsupported("grep depth with magic or parent pathspec"));
+            }
+            if raw.iter().any(|c| b"*?[\\".contains(c)) {
+                if self.paths.len() == 1 {
+                    return Ok(true);
+                }
+                return Err(Error::unsupported("grep depth with mixed wildcard paths"));
+            }
+            let raw = raw.strip_prefix(b"./").unwrap_or(raw);
+            let base = raw.strip_suffix(b"/").unwrap_or(raw);
+            if base.is_empty() || base == b"." {
+                if shallow(path) {
+                    return Ok(true);
+                }
+            } else if base == path || path.strip_prefix(base).and_then(|s| s.strip_prefix(b"/")).is_some_and(shallow) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn parallel<T: Sync>(
+        &self,
+        paths: &[T],
+        out: &mut Matches,
+        files: impl Fn(usize, &[T], &mut Matches) -> Result<()> + Sync,
+    ) -> Result<()> {
+        let n = if self.threads == 0 { fori_core::file_threads(paths.len()) } else { self.threads.min(32) };
+        if n <= 1 || paths.len() < 2 {
+            return files(0, paths, out);
+        }
+        let files = &files;
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            let size = paths.len().div_ceil(n);
+            for (i, chunk) in paths.chunks(size).enumerate() {
+                let start = i.saturating_mul(size);
+                workers.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            let mut page = Matches::default();
+                            files(start, chunk, &mut page)?;
+                            Ok::<_, Error>(page)
+                        })
+                        .map_err(|e| Error::io("start grep worker", "grep", e))?,
+                );
+            }
+            for worker in workers {
+                let page = worker.join().map_err(|_| Error::invalid("grep worker failed"))??;
+                if out.shown && page.shown {
+                    out.bytes.extend_from_slice(self.separator());
+                }
+                out.shown |= page.shown;
+                out.hit |= page.hit;
+                out.bytes.extend_from_slice(&page.bytes);
+            }
+            Ok(())
+        })
+    }
+}
+
+impl<H: HashKind> Search<'_, H> {
+    fn files(&self, image: &Image<H>, paths: &[&[u8]], out: &mut Matches) -> Result<()> {
+        let mut reader = self.store.reader();
+        let mut files = Cleaner::with_blobs(self.repo, image, |id: &Id<H>, bytes| {
+            if reader.read(id, bytes)? != ObjectKind::Blob {
+                return Err(Error::corrupt("expected attribute blob"));
+            }
+            Ok(())
+        })?;
+        let mut drivers = Drivers::default();
+        let mut body = Vec::new();
+        let mut name = Vec::new();
+        for path in paths {
+            if !files.read_raw(path, &mut body)? {
+                continue;
+            }
+            let kind = self.kind(files.attributes(path, false)?, &mut drivers)?;
+            self.name(path, b"", &mut name)?;
+            self.opts.search(&body, &name, kind, out)?;
+            if out.hit && self.opts.quiet {
+                break;
+            }
+        }
+        Ok(())
+    }
+}

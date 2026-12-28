@@ -14,6 +14,7 @@ pub struct Files<H: HashKind> {
     git: PathBuf,
     pub(crate) common: PathBuf,
     pub(crate) sync: bool,
+    pub(crate) shared: i32,
     pub(crate) loose_timeout: LockTimeout,
     pub(crate) packed_timeout: LockTimeout,
     hash: PhantomData<H>,
@@ -101,6 +102,9 @@ fn read_loose<H: HashKind>(file: impl Read, path: &Path) -> Result<Target<H>> {
     }
     let bytes = buf.get(..used).ok_or_else(|| Error::corrupt("invalid loose reference size"))?;
     if used < buf.len() || !bytes.starts_with(b"ref:") {
+        if let Some(name) = bytes.strip_prefix(b"ref:") {
+            return Ok(Target::Symbolic(RefName::stored(name.trim_ascii())?.to_vec()));
+        }
         return parse_loose(bytes);
     }
     let mut data = bytes.to_vec();
@@ -117,6 +121,7 @@ impl<H: HashKind> Files<H> {
             git: git_dir.into(),
             common: common_dir.into(),
             sync: false,
+            shared: 0,
             loose_timeout: LockTimeout::REFERENCE,
             packed_timeout: LockTimeout::PACKED,
             hash: PhantomData,
@@ -127,6 +132,12 @@ impl<H: HashKind> Files<H> {
     pub fn with_lock_timeouts(mut self, loose: LockTimeout, packed: LockTimeout) -> Self {
         self.loose_timeout = loose;
         self.packed_timeout = packed;
+        self
+    }
+
+    #[must_use]
+    pub fn with_shared_repository(mut self, shared: i32) -> Self {
+        self.shared = shared;
         self
     }
 
@@ -208,6 +219,9 @@ impl<H: HashKind> Files<H> {
                     continue;
                 }
                 let Ok(name) = RefName::qualified(bytes) else {
+                    if !bytes.ends_with(b".lock") && kind.is_file() {
+                        emit(bytes, None);
+                    }
                     continue;
                 };
                 if self.git != self.common && (name.split_scope().0 == Scope::Current) != current {
@@ -230,7 +244,67 @@ impl<H: HashKind> Files<H> {
 }
 
 mod batch;
+fn log_files(root: &Path, private: Option<bool>, out: &mut Vec<Vec<u8>>) -> Result<()> {
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if dir == root && e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io("read log directory", &dir, e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::io("read log directory", &dir, e))?;
+            let leaf = entry.file_name();
+            let leaf = leaf.as_encoded_bytes();
+            if leaf.starts_with(b".") || leaf.ends_with(b".lock") {
+                continue;
+            }
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|e| Error::io("stat reflog", &path, e))?;
+            if kind.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !kind.is_file() {
+                return Err(Error::corrupt("non-regular reflog"));
+            }
+            let relative = path.strip_prefix(root).map_err(|_| Error::corrupt("invalid reflog path"))?;
+            let name = relative.as_os_str().as_encoded_bytes();
+            if private.is_none_or(|scope| crate::name::local(name) == scope) {
+                out.push(RefName::new(name)?.as_bytes().to_vec());
+            }
+        }
+    }
+    Ok(())
+}
+
 impl<H: HashKind> RefStore<H> for Files<H> {
+    fn prune_log(&self, name: RefName<'_>, cut: crate::LogCut<H>, rewrite: bool) -> Result<()> {
+        self.cut_log(name, cut, rewrite, false)
+    }
+    fn prune_log_update(&self, name: RefName<'_>, cut: crate::LogCut<H>, rewrite: bool) -> Result<()> {
+        self.cut_log(name, cut, rewrite, true)
+    }
+
+    fn reflog_names(&self) -> Result<Vec<Vec<u8>>> {
+        let mut names = Vec::new();
+        let linked = self.git != self.common;
+        log_files(&self.common.join("logs"), linked.then_some(false), &mut names)?;
+        if linked {
+            log_files(&self.git.join("logs"), Some(true), &mut names)?;
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    fn reflog_exists(&self, name: RefName<'_>) -> Result<bool> {
+        let path = self.path(name, true)?;
+        match fs::metadata(&path) {
+            Ok(meta) => Ok(meta.is_file()),
+            Err(e) if missing(&e) => Ok(false),
+            Err(e) => Err(Error::io("stat reflog", path, e)),
+        }
+    }
     fn read_batch(&self, query: crate::Query<'_>, page: &mut crate::RefPage<H>) -> Result<crate::Next> {
         self.batch(query, page)
     }

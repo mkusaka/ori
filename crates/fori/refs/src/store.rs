@@ -35,6 +35,13 @@ impl PreparedUpdate<'_> {
 pub trait RefStore<H: HashKind> {
     fn read_batch(&self, query: crate::Query<'_>, page: &mut crate::RefPage<H>) -> Result<crate::Next>;
     fn prepare<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<PreparedUpdate<'a>>;
+    /// Sorted log names for this worktree and the shared store, independent of live refs.
+    fn reflog_names(&self) -> Result<Vec<Vec<u8>>>;
+    fn reflog_exists(&self, name: RefName<'_>) -> Result<bool>;
+    fn prune_log(&self, name: RefName<'_>, cut: crate::LogCut<H>, rewrite: bool) -> Result<()>;
+    /// Also install the last retained log entry as the direct ref under the same lock.
+    /// Empty logs and symbolic references leave the ref unchanged.
+    fn prune_log_update(&self, name: RefName<'_>, cut: crate::LogCut<H>, rewrite: bool) -> Result<()>;
     fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>>;
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>>;
 

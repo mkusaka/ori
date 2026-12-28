@@ -72,12 +72,38 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
     if let Some(id) = Id::from_hex(name) {
         return Ok(Revision { id, name: None, mode: None });
     }
+    let previous;
+    let name = if let Some(count) = name.strip_prefix(b"@{-").and_then(|s| s.strip_suffix(b"}")) {
+        let n = number(count)?.checked_sub(1).ok_or_else(missing)?;
+        previous = crate::refs::previous::<H>(ctx, n)?.ok_or_else(missing)?;
+        if let Some(id) = Id::from_hex(&previous) {
+            return Ok(Revision { id, name: None, mode: None });
+        }
+        previous.as_slice()
+    } else {
+        name
+    };
     let store = refs::<H>(&ctx.repo.layout)?;
     let (name, log) = if let Some((branch, suffix)) = name.strip_suffix(b"}").and_then(|s| {
         let mut parts = s.splitn(2, |c| *c == b'{');
         Some((parts.next()?, parts.next()?))
     }) {
         let branch = branch.strip_suffix(b"@").ok_or_else(missing)?;
+        if suffix.eq_ignore_ascii_case(b"u") || suffix.eq_ignore_ascii_case(b"upstream") {
+            let current;
+            let branch = if matches!(branch, b"" | b"HEAD") {
+                current = store.resolve(RefName::new(b"HEAD")?)?;
+                current.name.strip_prefix(b"refs/heads/").ok_or_else(missing)?
+            } else {
+                branch.strip_prefix(b"refs/heads/").unwrap_or(branch)
+            };
+            let tracking = crate::for_each_ref::tracking::read(&ctx.repo.config)?
+                .into_iter()
+                .find(|t| t.branch == branch && !t.target.is_empty())
+                .ok_or_else(missing)?;
+            let target = store.resolve(RefName::new(&tracking.target)?)?;
+            return Ok(Revision { id: target.id.ok_or_else(missing)?, name: Some(target.name), mode: None });
+        }
         if !suffix.iter().all(u8::is_ascii_digit) {
             return Err(Error::unsupported("reflog date or selector"));
         }
@@ -157,12 +183,59 @@ fn parent<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, n: usize, buf: &mut 
     Id::parse(parent)
 }
 
+pub(super) fn prefix_path(prefix: &[u8], path: &[u8]) -> Result<Vec<u8>> {
+    let mut name = prefix.strip_suffix(b"/").unwrap_or(prefix).to_vec();
+    for part in path.split(|b| *b == b'/') {
+        match part {
+            b"" | b"." => continue,
+            b".." if name.is_empty() => return Err(Error::invalid("path is outside repository")),
+            b".." => name.truncate(name.iter().rposition(|b| *b == b'/').unwrap_or_default()),
+            _ => {
+                if !name.is_empty() {
+                    name.push(b'/');
+                }
+                name.extend_from_slice(part);
+            }
+        }
+    }
+    Ok(name)
+}
+
+fn revision_path<'a>(ctx: &Context<'_>, path: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>> {
+    if !path.starts_with(b"./") && !path.starts_with(b"../") {
+        return Ok(path.into());
+    }
+    if !ctx.cwd.starts_with(ctx.root()?) {
+        return Err(Error::invalid("relative path syntax can't be used outside working tree"));
+    }
+    let mut name = prefix_path(&ctx.repo.layout.prefix, path)?;
+    if !name.is_empty() && path.ends_with(b"/") {
+        name.push(b'/');
+    }
+    Ok(name.into())
+}
+
+fn index_path<H: HashKind>(ctx: &Context<'_>, path: &[u8]) -> Result<Revision<H>> {
+    let (stage, path) = match path {
+        [digit @ b'0'..=b'3', b':', rest @ ..] => (digit - b'0', rest),
+        [b'/', ..] => return Err(Error::unsupported("commit message search")),
+        _ => (0, path),
+    };
+    let path = revision_path(ctx, path)?;
+    let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let entry = image.index.cursor().get(&path, stage)?.ok_or_else(missing)?;
+    if entry.mode == fori_diff::DIRECTORY {
+        return Err(missing());
+    }
+    Ok(Revision { id: entry.id, mode: Some(entry.mode), name: None })
+}
+
 pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revision<H>> {
     let mut parts = arg.splitn(2, |b| *b == b':');
     let spec = parts.next().ok_or_else(missing)?;
     let path = parts.next();
     if spec.is_empty() {
-        return Err(Error::unsupported("empty revision or index path"));
+        return index_path(ctx, path.ok_or_else(missing)?);
     }
     let boundary = spec.iter().position(|b| matches!(b, b'^' | b'~')).unwrap_or(spec.len());
     let (name, mut suffix) = spec.split_at(boundary);
@@ -198,6 +271,7 @@ pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revi
         suffix = rest;
     }
     if let Some(path) = path {
+        let path = revision_path(ctx, path)?;
         rev.id = tree(&objects, rev.id, &mut buf)?;
         let mut parts = path.split(|b| *b == b'/').peekable();
         while let Some(part) = parts.next() {

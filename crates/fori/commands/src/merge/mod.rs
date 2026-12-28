@@ -1,0 +1,211 @@
+use crate::{Context, ranges, revision, stage};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_diff::{
+    ReadTrees,
+    merge::{self, Attributes, Base, DirectoryRenames, MergeDriver, Merged, Options, Renames},
+    text::merge::Style,
+};
+use fori_odb::ObjectStore;
+use fori_repo::{Attribute, Config};
+use std::cell::RefCell;
+
+pub(super) mod checkout;
+mod commit;
+mod squash;
+pub(crate) mod stat;
+pub(crate) use checkout::Overlay;
+mod forward;
+mod options;
+pub(crate) mod preflight;
+pub(crate) use forward::run;
+mod messages;
+pub(super) use messages::{display, submodule_advice};
+
+pub(super) fn settings(config: &Config) -> Result<Options<'static>> {
+    let style = match config.get("merge.conflictstyle") {
+        None | Some(b"merge") => Style::Merge,
+        Some(b"diff3") => Style::Diff3,
+        Some(b"zdiff3") => Style::ZDiff3,
+        _ => return Err(Error::invalid("unknown conflict style")),
+    };
+    let enabled = if config.get("merge.renames").is_some() {
+        config.boolean("merge.renames", true)?
+    } else {
+        config.get("diff.renames") == Some(b"copies") || config.boolean("diff.renames", true)?
+    };
+    let renames = if enabled {
+        let directories = match config.get("merge.directoryrenames") {
+            None | Some(b"conflict") => DirectoryRenames::Conflict,
+            _ if config.boolean("merge.directoryrenames", false)? => DirectoryRenames::Apply,
+            _ => DirectoryRenames::Disabled,
+        };
+        let limit = config.integer("merge.renamelimit", config.integer("diff.renamelimit", 7000)?)?;
+        Some(Renames { directories, limit: usize::try_from(limit).unwrap_or(7000), ..Renames::default() })
+    } else {
+        None
+    };
+    if config.boolean("merge.renormalize", false)? {
+        return Err(Error::unsupported("merge renormalization"));
+    }
+    Ok(Options { style, renames, ..Options::default() })
+}
+
+struct Source<'a, H: HashKind, F> {
+    objects: &'a ObjectStore<H>,
+    pending: Option<&'a merge::Plan<H>>,
+    attrs: RefCell<F>,
+}
+impl<H: HashKind, F> ReadTrees<H> for Source<'_, H, F> {
+    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        if let Some(data) = self.pending.and_then(|p| p.trees.get(&id)) {
+            out.clear();
+            out.extend_from_slice(data);
+            return Ok(());
+        }
+        stage::Store(self.objects).read_tree(id, out)
+    }
+}
+impl<H: HashKind, F: FnMut(&[u8]) -> Result<Attributes<'static>>> merge::Objects<H> for Source<'_, H, F> {
+    fn read_blob(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        if let Some(data) = self.pending.and_then(|p| p.blobs.get(&id)) {
+            out.clear();
+            out.extend_from_slice(data);
+            return Ok(());
+        }
+        if self.objects.read(&id, out)? != ObjectKind::Blob {
+            return Err(Error::corrupt("expected blob"));
+        }
+        Ok(())
+    }
+    fn attributes(&self, path: &[u8], _: bool) -> Result<Attributes<'_>> {
+        self.attrs.borrow_mut()(path)
+    }
+}
+
+fn select(resolved: &fori_repo::Resolved<'_>, config: &Config) -> Result<Attributes<'static>> {
+    let driver = match resolved.get(b"merge") {
+        Attribute::Unset => MergeDriver::Binary,
+        Attribute::Set => MergeDriver::Text,
+        attr => match if let Attribute::Value(name) = attr { Some(name) } else { config.get("merge.default") } {
+            None | Some(b"text") => MergeDriver::Text,
+            Some(b"union") => MergeDriver::Union,
+            Some(b"binary") => MergeDriver::Binary,
+            _ => return Err(Error::unsupported("custom merge driver")),
+        },
+    };
+    let marker_size = match resolved.get(b"conflict-marker-size") {
+        Attribute::Value(v) => {
+            u16::try_from(revision::number(v)?).map_err(|_| Error::unsupported("large conflict marker"))?
+        }
+        _ => 7,
+    };
+    Ok(Attributes { driver, marker_size })
+}
+
+pub(super) fn compute<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    names: [&[u8]; 2],
+    base: Option<&[u8]>,
+    unrelated: bool,
+    options: &Options<'_>,
+) -> Result<Merged<H>> {
+    let [left, right] = names;
+    let options = Options { labels: [base.unwrap_or_default(), left, right], ..*options };
+    let input = if let Some(base) = base {
+        let mut buf = Vec::new();
+        let mut tree = |name| revision::tree(objects, revision::resolve::<H>(ctx, name)?.id, &mut buf);
+        Input::Trees([tree(base)?, tree(left)?, tree(right)?])
+    } else {
+        Input::Heads([ranges::commit(ctx, objects, left)?, ranges::commit(ctx, objects, right)?], unrelated)
+    };
+    integrate(ctx, objects, input, &options).map(|(merged, _)| merged)
+}
+
+pub(super) enum Input<H: HashKind> {
+    Trees([Id<H>; 3]),
+    Heads([Id<H>; 2], bool),
+}
+
+pub(super) fn integrate<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    input: Input<H>,
+    options: &Options<'_>,
+) -> Result<(Merged<H>, Vec<u8>)> {
+    integrate_over(ctx, objects, input, options, None)
+}
+
+pub(crate) fn integrate_over<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    input: Input<H>,
+    options: &Options<'_>,
+    pending: Option<&merge::Plan<H>>,
+) -> Result<(Merged<H>, Vec<u8>)> {
+    let index = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let mut cleaner = ctx
+        .repo
+        .layout
+        .worktree
+        .as_ref()
+        .map(|_| fori_work::Cleaner::with_blobs(&ctx.repo, &index.index, |id, buf| objects.read(id, buf).map(|_| ())))
+        .transpose()?;
+    let mut bare = if cleaner.is_none() { Some(fori_repo::Attributes::open(&ctx.repo)?) } else { None };
+    let source = Source {
+        objects,
+        pending,
+        attrs: RefCell::new(|path: &[u8]| {
+            let attrs = match (&mut cleaner, &mut bare) {
+                (Some(c), _) => c.attributes(path, false)?,
+                (_, Some(a)) => a.query(path, false),
+                _ => return Err(Error::invalid("missing attribute source")),
+            };
+            select(&attrs, &ctx.repo.config)
+        }),
+    };
+    let ([a, b], unrelated) = match input {
+        Input::Trees(trees) => return Ok((merge::trees(&source, trees, options)?, Vec::new())),
+        Input::Heads(heads, unrelated) => (heads, unrelated),
+    };
+    let mut buf = Vec::new();
+    let heads = [revision::tree(objects, a, &mut buf)?, revision::tree(objects, b, &mut buf)?];
+    let history = RefCell::new(ranges::history(ctx, objects)?);
+    let minimum = revision::minimum(&ctx.repo.config, objects)?;
+    let common = |others: &[Id<H>], first| -> Result<Vec<Base<H>>> {
+        let mut scratch = Vec::new();
+        history
+            .borrow_mut()
+            .merge_bases(first, others)?
+            .into_iter()
+            .rev()
+            .map(|commit| {
+                let tree = revision::tree(objects, commit, &mut scratch)?;
+                let label = revision::abbreviated(objects, commit, &commit.hex(), minimum)?.to_vec();
+                Ok(Base { commit, tree, label })
+            })
+            .collect()
+    };
+    let bases = common(&[b], a)?;
+    if !unrelated && bases.is_empty() {
+        return Err(Error::invalid("refusing to merge unrelated histories"));
+    }
+    let merged = merge::recursive(&source, heads, &bases, options, common)?;
+    let label = match bases.as_slice() {
+        [] => b"empty tree".to_vec(),
+        [base] => base.label.clone(),
+        _ => b"merged common ancestors".to_vec(),
+    };
+    Ok((merged, label))
+}
+
+pub(super) fn install<H: HashKind>(objects: &ObjectStore<H>, plan: &merge::Plan<H>) -> Result<()> {
+    for (kind, items) in [(ObjectKind::Blob, &plan.blobs), (ObjectKind::Tree, &plan.trees)] {
+        for (id, bytes) in items {
+            if objects.write(kind, bytes)? != *id {
+                return Err(Error::corrupt("merge object id mismatch"));
+            }
+        }
+    }
+    Ok(())
+}

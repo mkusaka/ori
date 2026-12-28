@@ -1,0 +1,142 @@
+use fori_core::{Error, HashKind, Result};
+use fori_diff::merge::{Kind, Plan};
+use std::io::Write;
+
+// Advice text from Git merge-ort.c:print_submodule_conflict_suggestion.
+pub(crate) fn submodule_advice<H: HashKind>(plan: &Plan<H>, config: &fori_repo::Config) -> Result<()> {
+    let mut paths = plan
+        .messages
+        .iter()
+        .filter(|m| m.kind == Kind::SubmoduleNotInitialized)
+        .filter_map(|m| m.paths.first())
+        .peekable();
+    if paths.peek().is_none() || !config.boolean("advice.submodulemergeconflict", true)? {
+        return Ok(());
+    }
+    let mut text=b"hint: Recursive merging with submodules currently only supports trivial cases.\nhint: Please manually handle the merging of each conflicted submodule.\nhint: This can be accomplished with the following steps:\nhint:  - come back to superproject and run:\nhint:\nhint:       git add".to_vec();
+    for path in paths {
+        text.push(b' ');
+        text.extend_from_slice(path);
+    }
+    text.extend_from_slice(b"\nhint:\nhint:    to record the above merge or update\nhint:  - resolve any other conflicts in the superproject\nhint:  - commit the resulting index in the superproject\nhint:\n");
+    if config.get("advice.submodulemergeconflict").is_none() {
+        text.extend_from_slice(
+            b"hint: Disable this message with \"git config set --global advice.submoduleMergeConflict false\"\n",
+        );
+    }
+    std::io::stderr().write_all(&text).map_err(|e| Error::io("write", "stderr", e))
+}
+
+// Message vocabulary and punctuation from Git merge-ort.c.
+pub(crate) fn display<H: HashKind>(
+    out: &mut Vec<u8>,
+    plan: &Plan<H>,
+    [ours, theirs]: [&[u8]; 2],
+    nul: bool,
+) -> Result<()> {
+    for msg in &plan.messages {
+        let Some((path, rest)) = msg.paths.split_first() else { return Err(Error::invalid("empty merge message")) };
+        let stages = plan.conflicts.get(path);
+        let [present, missing] = if matches!(stages, Some([_, None, _])) { [theirs, ours] } else { [ours, theirs] };
+        let kind = match msg.kind {
+            Kind::AutoMerging => "Auto-merging",
+            Kind::Binary => "CONFLICT (binary)",
+            Kind::Contents => "CONFLICT (contents)",
+            Kind::ModifyDelete => "CONFLICT (modify/delete)",
+            Kind::RenameDelete => "CONFLICT (rename/delete)",
+            Kind::RenameRename => "CONFLICT (rename/rename)",
+            Kind::FileDirectory => "CONFLICT (file/directory)",
+            Kind::DistinctModes => "CONFLICT (distinct modes)",
+            Kind::SubmoduleNotInitialized => "CONFLICT (submodule not initialized)",
+            _ => return Err(Error::unsupported("merge message kind")),
+        };
+        if nul {
+            write!(out, "{}\0", msg.paths.len()).map_err(crate::output_error)?;
+            for path in &msg.paths {
+                out.extend_from_slice(path);
+                out.push(0);
+            }
+            out.extend_from_slice(kind.as_bytes());
+            out.push(0);
+        }
+        let pieces: &[&[u8]] = match (msg.kind, rest) {
+            (Kind::AutoMerging, _) => &[b"Auto-merging ", path],
+            (Kind::Binary, _) => &[b"warning: Cannot merge binary files: ", path, b" (", ours, b" vs. ", theirs, b")"],
+            (Kind::SubmoduleNotInitialized, _) => &[b"Failed to merge submodule ", path, b" (not checked out)"],
+            (Kind::Contents, _) => &[
+                b"CONFLICT (",
+                if stages.is_some_and(|s| s.iter().flatten().any(|item| item.mode == 0o160000)) {
+                    b"submodule"
+                } else if matches!(stages, Some([None, _, _])) {
+                    b"add/add"
+                } else {
+                    b"content"
+                },
+                b"): Merge conflict in ",
+                path,
+            ],
+            (Kind::ModifyDelete, _) => &[
+                b"CONFLICT (modify/delete): ",
+                path,
+                b" deleted in ",
+                missing,
+                b" and modified in ",
+                present,
+                b".  Version ",
+                present,
+                b" of ",
+                path,
+                b" left in tree.",
+            ],
+            (Kind::RenameDelete, [source]) => &[
+                b"CONFLICT (rename/delete): ",
+                source,
+                b" renamed to ",
+                path,
+                b" in ",
+                present,
+                b", but deleted in ",
+                missing,
+                b".",
+            ],
+            (Kind::RenameRename, [a, b]) => &[
+                b"CONFLICT (rename/rename): ",
+                path,
+                b" renamed to ",
+                a,
+                b" in ",
+                ours,
+                b" and to ",
+                b,
+                b" in ",
+                theirs,
+                b".",
+            ],
+            (Kind::FileDirectory, [source]) => &[
+                b"CONFLICT (file/directory): directory in the way of ",
+                source,
+                b" from ",
+                present,
+                b"; moving it to ",
+                path,
+                b" instead.",
+            ],
+            (Kind::DistinctModes, _) => &[
+                b"CONFLICT (distinct types): ",
+                path,
+                b" had different types on each side; renamed ",
+                if rest.len() == 2 { b"both" } else { b"one" },
+                b" of them so each can be recorded somewhere.",
+            ],
+            _ => return Err(Error::invalid("invalid merge message paths")),
+        };
+        for part in pieces {
+            out.extend_from_slice(part);
+        }
+        out.push(b'\n');
+        if nul {
+            out.push(0);
+        }
+    }
+    Ok(())
+}

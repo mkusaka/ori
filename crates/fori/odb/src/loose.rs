@@ -39,6 +39,8 @@ impl<R: BufRead> Read for Decoder<R> {
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid compressed object"))?;
             let consumed = (self.z.total_in() - before.0) as usize;
             let written = (self.z.total_out() - before.1) as usize;
+            #[cfg(feature = "inflate-count")]
+            count_inflated(written);
             self.input.consume(consumed);
             self.finished = status == Status::StreamEnd;
             if written != 0 || self.finished {
@@ -49,6 +51,23 @@ impl<R: BufRead> Read for Decoder<R> {
             }
         }
         Ok(0)
+    }
+}
+
+// Only the separate instrumentation pass sets this variable. Emit one
+// record per chunk so worker and main-thread totals survive process::exit.
+#[cfg(feature = "inflate-count")]
+fn count_inflated(bytes: usize) {
+    use std::sync::{Mutex, OnceLock};
+    static SINK: OnceLock<Option<Mutex<File>>> = OnceLock::new();
+    let sink = SINK.get_or_init(|| {
+        let path = std::env::var_os("FORI_INFLATE_LOG")?;
+        File::options().create(true).append(true).open(path).ok().map(Mutex::new)
+    });
+    if let Some(sink) = sink
+        && let Ok(mut file) = sink.lock()
+    {
+        let _ = writeln!(file, "{bytes}");
     }
 }
 

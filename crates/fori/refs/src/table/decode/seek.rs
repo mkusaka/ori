@@ -126,7 +126,7 @@ impl<H: HashKind> Cursor<H> {
                 return Err(bad());
             }
         } else {
-            RefName::new(&self.key)?;
+            RefName::stored(&self.key)?;
             if t.min.checked_add(delta).ok_or_else(bad)? > t.max {
                 return Err(bad());
             }
@@ -134,7 +134,7 @@ impl<H: HashKind> Cursor<H> {
                 0 => None,
                 1 => Some(Target::Direct(input.id()?, Peel::Unknown)),
                 2 => Some(Target::Direct(input.id()?, Peel::Peeled(input.id()?))),
-                3 => Some(Target::Symbolic(RefName::new(input.string()?)?.as_bytes().to_vec())),
+                3 => Some(Target::Symbolic(RefName::stored(input.string()?)?.to_vec())),
                 _ => return Err(bad()),
             };
         }

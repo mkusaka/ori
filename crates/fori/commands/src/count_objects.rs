@@ -60,6 +60,39 @@ impl Counts {
         eprintln!("warning: {why}: {}", path.display());
     }
 
+    fn linked_garbage(&mut self, dir: &Path) {
+        // Entries without ignore_garbage in Git path.c:common_list.
+        const NAMES: &[&str] = &[
+            "branches",
+            "common",
+            "hooks",
+            "info",
+            "info/sparse-checkout",
+            "logs/refs/bisect",
+            "logs/refs/rewritten",
+            "logs/refs/worktree",
+            "lost-found",
+            "objects",
+            "refs",
+            "refs/bisect",
+            "refs/rewritten",
+            "refs/worktree",
+            "remotes",
+            "worktrees",
+            "rr-cache",
+            "svn",
+            "config",
+            "packed-refs",
+            "shallow",
+        ];
+        for name in NAMES {
+            let path = dir.join(name);
+            if path.exists() {
+                self.garbage(&path, "garbage found");
+            }
+        }
+    }
+
     fn packs<H: HashKind>(&mut self, root: &Path, local: bool, indexes: &mut Vec<PackIndex<H>>) -> Result<()> {
         let dir = root.join("pack");
         let Some(entries) = directory(&dir)? else { return Ok(()) };
@@ -166,6 +199,10 @@ fn count<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     let mut indexes = Vec::new();
     let store = ctx.objects::<H>()?;
     if opts.verbose {
+        let layout = &ctx.repo.layout;
+        if layout.git_dir != layout.common_dir {
+            counts.linked_garbage(&layout.git_dir);
+        }
         for (i, dir) in store.dirs().enumerate() {
             counts.packs::<H>(dir, i == 0, &mut indexes)?;
         }

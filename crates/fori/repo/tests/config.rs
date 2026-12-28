@@ -16,6 +16,12 @@ fn list() {
         let result =
             git().args(["-c", arg, "config", "--list", "-z", "--show-origin", "--show-scope"]).output().unwrap();
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let standalone = fori_repo::Config::standalone(&cwd, &[arg.into()]).unwrap();
+        assert_eq!(
+            standalone.all("demo.v").flatten().collect::<Vec<_>>(),
+            [b"system".as_slice(), b"xdg", b"global", b"count", b"old", b"new", b"last"]
+        );
+        assert!(standalone.entries().all(|(src, _, _)| !matches!(src.scope, Scope::Local | Scope::Worktree)));
         let repo = Repository::discover(&cwd, &[arg.into()]).unwrap();
         let mut out = Vec::new();
         for (src, key, v) in repo.config.entries() {
@@ -82,7 +88,7 @@ fn list() {
         assert!(!git().args(["config", "--list"]).output().unwrap().status.success());
         return;
     }
-    let root = env::temp_dir().join(format!("fori-list-{}", std::process::id()));
+    let root = env::temp_dir().join(format!("fori-list-[{}]", std::process::id()));
     fs::create_dir(&root).unwrap();
     let root = root.canonicalize().unwrap();
     let init = git()
@@ -111,6 +117,10 @@ fn list() {
  path = more
 [includeIf "gitdir/i:**/.GIT"]
  path = more
+[includeIf "gitdir:alias/"]
+ path = more
+[includeIf "gitdir/i:ALIAS/"]
+ path = more
 [includeIf "onbranch:ma*"]
  path = more
 [includeIf "hasconfig:remote.*.url:https://example.org/**"]
@@ -128,9 +138,11 @@ fn list() {
     fs::write(root.join("xdg/git/config"), b"[demo]\nv=xdg\npath=~/folder\n").unwrap();
     fs::write(root.join(".gitconfig"), b"[demo]\nv=global\n[includeIf \"gitdir:./.git\"]\npath=~/extra\n").unwrap();
     fs::write(root.join("extra"), b"[demo]\nv=included\n").unwrap();
+    std::os::unix::fs::symlink(".", root.join("alias")).unwrap();
     let status = Command::new(env::current_exe().unwrap())
         .env_clear()
         .current_dir(&root)
+        .env("PWD", root.join("alias"))
         .env("HOME", &root)
         .env("GIT_CONFIG_NOSYSTEM", "0")
         .env("GIT_CONFIG_SYSTEM", root.join("system"))

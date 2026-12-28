@@ -92,7 +92,7 @@ impl<H: HashKind> Snapshot<H> {
     fn record(&mut self, kind: u8, tag: usize, key: &[u8], data: &mut Input<'_>, layout: &Layout) -> Result<()> {
         match kind {
             b'r' => {
-                RefName::new(key)?;
+                RefName::stored(key)?;
                 let index = layout.min.checked_add(data.var()?).ok_or_else(bad)?;
                 if index > self.max {
                     return Err(bad());
@@ -107,14 +107,14 @@ impl<H: HashKind> Snapshot<H> {
                     }
                     1 => Target::Direct(data.id()?, Peel::Unknown),
                     2 => Target::Direct(data.id()?, Peel::Peeled(data.id()?)),
-                    3 => Target::Symbolic(RefName::new(data.string()?)?.as_bytes().to_vec()),
+                    3 => Target::Symbolic(RefName::stored(data.string()?)?.to_vec()),
                     _ => return Err(bad()),
                 };
                 self.refs.insert(key.to_vec(), (index, target));
             }
             b'g' => {
                 let (name, suffix) = key.split_at_checked(key.len().checked_sub(9).ok_or_else(bad)?).ok_or_else(bad)?;
-                RefName::new(name)?;
+                RefName::stored(name)?;
                 let mut suffix = Input(suffix);
                 if suffix.byte()? != 0 {
                     return Err(bad());

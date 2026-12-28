@@ -28,7 +28,6 @@ hyper = { version = "1.13", default-features = false, features = ["client", "htt
 inotify = { version = "0.11.5", default-features = false }
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 memchr = "2.8.4"
-libproc = "0.15.0"
 nix = { version = "0.32", default-features = false }
 notify = "9.0.1"
 pcre2 = "0.2"
@@ -41,6 +40,7 @@ sha1dc = "0.1.5"
 sha2 = { version = "0.11.3", default-features = false }
 signal-hook = { version = "0.4.7", default-features = false, features = ["iterator"] }
 smol = "2.0.2"
+unicode-normalization = { version = "0.1", default-features = false }
 smol-hyper = "0.1.1"
 zlib-rs = { version = "0.6.10", default-features = false, features = ["std", "rust-allocator"] }
 

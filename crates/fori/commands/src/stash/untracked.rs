@@ -1,0 +1,115 @@
+//! The third stash parent is a standalone tree of non-index paths. Never
+//! remove paths absent from it, even if new files turn up during a hook.
+use crate::{
+    Context, checkout_index,
+    effects::index,
+    restore::Leaves,
+    stage::{Snapshot, Store},
+};
+use fori_core::{Error, HashKind, Id, ObjectKind, RepoPath, Result};
+use fori_index::{Edit, Entry, Image, Index};
+use fori_odb::ObjectStore;
+use fori_work::{
+    Cleaner, FileStat, Paths, Untracked,
+    checkout::{Decision, Disk, Mode, PathState, Plan, Trees, Worktree, plan},
+};
+
+pub(super) struct Extras {
+    paths: Paths,
+    stats: Vec<FileStat>,
+}
+impl Extras {
+    pub(super) fn scan<H: HashKind>(ctx: &Context<'_>, image: &Image<H>, mode: Option<Untracked>) -> Result<Self> {
+        let paths = match mode {
+            Some(mode) => fori_work::scan(&ctx.repo, image, mode)?.untracked,
+            None => Paths::default(),
+        };
+        let mut stats = Vec::with_capacity(paths.len());
+        if !paths.is_empty() {
+            let mut cleaner = Cleaner::<H>::new(&ctx.repo, image)?;
+            for path in paths.iter() {
+                if path.ends_with(b"/") {
+                    return Err(Error::unsupported("stash nested repository"));
+                }
+                cleaner.preflight(path)?;
+                let file = cleaner.stat(path)?.ok_or_else(|| Error::invalid("untracked path vanished"))?;
+                index::mode(&file, None, index::policy(ctx)?)?;
+                stats.push(file);
+            }
+        }
+        Ok(Self { paths, stats })
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+    pub(super) fn tree<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        objects: &ObjectStore<H>,
+        image: &Image<H>,
+    ) -> Result<Id<H>> {
+        let mut cleaner = Cleaner::with_blobs(&ctx.repo, image, |id, data| objects.read(id, data).map(|_| ()))?;
+        let mut edits = Vec::with_capacity(self.paths.len());
+        let mut data = Vec::new();
+        let policy = index::policy(ctx)?;
+        for (path, file) in self.paths.iter().zip(&self.stats) {
+            data.clear();
+            let read = cleaner.read(path, file, &mut data)?;
+            if &read.stat != file {
+                return Err(Error::invalid("untracked file changed while stashing"));
+            }
+            let id = objects.write(ObjectKind::Blob, &data)?;
+            edits.push(Edit::Put(Entry {
+                path,
+                stage: 0,
+                id,
+                mode: index::mode(file, None, policy)?,
+                stat: Default::default(),
+                flags: Default::default(),
+            }));
+        }
+        let empty = Index::<H>::empty();
+        Ok(fori_diff::trees_for_splice(&Store(objects), &empty.splice(&edits, &Default::default())?)?.0)
+    }
+    pub(super) fn remove<H: HashKind>(&self, ctx: &Context<'_>) -> Result<()> {
+        if self.paths.is_empty() {
+            return Ok(());
+        }
+        let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
+        let mut removals = Vec::with_capacity(self.paths.len());
+        for (name, expected) in self.paths.iter().zip(&self.stats) {
+            let path = RepoPath::new(name)?;
+            if work.stat(path)?.as_ref() != Some(expected) {
+                return Err(Error::invalid("untracked file changed after saving stash"));
+            }
+            removals.push(path);
+        }
+        removals.sort_by_cached_key(|path| std::cmp::Reverse(path.as_bytes().iter().filter(|b| **b == b'/').count()));
+        let plan = Plan::<H> { removals, directories: Vec::new(), files: Vec::new(), edits: Vec::new() };
+        work.execute(&plan, |_| Ok(Vec::new()))?;
+        Ok(())
+    }
+}
+
+pub(super) fn restore<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, tree: Id<H>) -> Result<bool> {
+    let source = Leaves::read(&Store(objects), Some(tree))?;
+    let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
+    let mut n = 0;
+    let mut paths = Vec::new();
+    let mut success = true;
+    while let Some((name, item)) = source.get(n)? {
+        n = n.saturating_add(1);
+        let path = RepoPath::new(name)?;
+        if work.stat(path)?.is_some() {
+            eprintln!("{} already exists, no checkout", String::from_utf8_lossy(name));
+            success = false;
+            continue;
+        }
+        paths.push(PathState { path, index: None, target: Some(item), disk: Disk::Missing, trees: Trees::One });
+    }
+    let Decision::Ready(plan) = plan(paths, Mode::Protect { overwrite_ignored: false })? else { return Ok(false) };
+    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let prepared = checkout_index::prepare(ctx, objects, &base, Some(tree), &plan)?;
+    checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
+    Ok(success)
+}

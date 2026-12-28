@@ -45,8 +45,14 @@ impl<H: HashKind> File<'_, H> {
             let [left, right] = if full { [usize::MAX; 2] } else { self.widths };
             write!(out, ":{:06o} {:06o} ", p.old.mode, p.new.mode).map_err(output_error)?;
             oid(out, if p.unknown && opts.reverse { Id::null() } else { p.old.id }, left);
+            if opts.ellipsis && left < H::LEN * 2 {
+                out.extend_from_slice(b"...");
+            }
             out.push(b' ');
             oid(out, if p.unknown && !opts.reverse { Id::null() } else { p.new.id }, right);
+            if opts.ellipsis && right < H::LEN * 2 {
+                out.extend_from_slice(b"...");
+            }
             out.push(b' ');
         }
         let path = |out: &mut Vec<u8>, name: &[u8]| {
@@ -60,6 +66,12 @@ impl<H: HashKind> File<'_, H> {
             out.push(p.status);
             let sep = if opts.z { 0 } else { b'\t' };
             if let Some(from) = self.from {
+                if !matches!(p.status, b'C' | b'R') {
+                    out.push(sep);
+                    path(out, from);
+                    out.push(opts.term());
+                    return Ok(());
+                }
                 write!(out, "{:03}", p.score).map_err(output_error)?;
                 out.push(sep);
                 path(out, from);
@@ -83,6 +95,15 @@ fn label(out: &mut Vec<u8>, scratch: &mut Vec<u8>, prefix: &[u8], name: &[u8], h
 impl Render {
     pub(super) fn file<H: HashKind>(&mut self, opts: &Options, file: File<'_, H>, full_raw: bool) -> Result<bool> {
         let p = file.pair;
+        if p.status == b'U' && opts.cached && opts.patch && !opts.quiet {
+            self.patch.extend_from_slice(b"* Unmerged path ");
+            self.patch.extend_from_slice(file.path);
+            self.patch.push(b'\n');
+            if opts.names != Names::None {
+                file.names(opts, &mut self.raw, full_raw)?;
+            }
+            return Ok(true);
+        }
         self.hunks.clear();
         let stat = if opts.patch {
             self.text.unified(file.old, file.new, opts.unified, &mut self.hunks)?
@@ -103,7 +124,14 @@ impl Render {
                 self.stats.record(opts, stat, file.from, file.path, file.high)?;
             }
             if opts.patch {
+                let start = self.patch.len();
                 self.patch(&file, opts, stat)?;
+                if opts.colour.enabled() {
+                    self.scratch.clear();
+                    self.scratch.extend_from_slice(self.patch.get(start..).unwrap_or_default());
+                    self.patch.truncate(start);
+                    super::colour::patch(&opts.colour, &self.scratch, &mut self.patch);
+                }
             }
         }
         Ok(true)
@@ -112,8 +140,9 @@ impl Render {
     fn patch<H: HashKind>(&mut self, file: &File<'_, H>, opts: &Options, stat: Stat) -> Result<()> {
         let p = file.pair;
         let out = &mut self.patch;
-        label(&mut self.a, &mut self.scratch, b"a/", file.from.unwrap_or(file.path), file.high);
-        label(&mut self.b, &mut self.scratch, b"b/", file.path, file.high);
+        let (a, b) = if opts.reverse { (b"b/", b"a/") } else { (b"a/", b"b/") };
+        label(&mut self.a, &mut self.scratch, a, file.from.unwrap_or(file.path), file.high);
+        label(&mut self.b, &mut self.scratch, b, file.path, file.high);
         out.extend_from_slice(b"diff --git ");
         out.extend_from_slice(&self.a);
         out.push(b' ');
@@ -126,7 +155,9 @@ impl Render {
         } else if p.old.mode != p.new.mode {
             writeln!(out, "old mode {:06o}\nnew mode {:06o}", p.old.mode, p.new.mode).map_err(output_error)?;
         }
-        if let Some(from) = file.from {
+        if let Some(from) = file.from
+            && matches!(p.status, b'C' | b'R')
+        {
             let what = if p.status == b'C' { "copy" } else { "rename" };
             write!(out, "similarity index {}%\n{what} from ", p.score).map_err(output_error)?;
             quote_path(out, from, file.high);

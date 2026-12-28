@@ -79,9 +79,12 @@ pub(crate) struct Includes {
     branch: Option<Option<Vec<u8>>>,
     head: Vec<u8>,
     table: Option<fori_core::Format>,
+    local_dot_git: bool,
+    logical: Option<Option<PathBuf>>,
 }
 impl Includes {
-    pub(crate) fn set_head(&mut self, head: Vec<u8>, table: Option<fori_core::Format>) {
+    pub(crate) fn set_head(&mut self, head: Vec<u8>, table: Option<fori_core::Format>, local_dot_git: bool) {
+        self.local_dot_git = local_dot_git;
         self.head = head;
         self.table = table;
     }
@@ -93,6 +96,7 @@ impl Includes {
             );
         }
         let Some(git) = git else { return Ok(false) };
+        let mut literal = 0;
         let (mut pattern, target, fold) = if let Some(p) = cond.strip_prefix(b"onbranch:") {
             if self.branch.is_none() {
                 self.branch = Some(branch(git, &self.head, self.table)?)
@@ -102,11 +106,16 @@ impl Includes {
         } else if let Some(p) = cond.strip_prefix(b"gitdir:").or_else(|| cond.strip_prefix(b"gitdir/i:")) {
             let mut prefix = Vec::new();
             if let Some(rest) = p.strip_prefix(b"./") {
-                let dir = base(src)?;
-                prefix.extend_from_slice(
-                    dir.canonicalize().map_err(|e| Error::io("resolve", dir, e))?.as_os_str().as_bytes(),
-                );
-                prefix.push(b'/');
+                // The config's own directory is literal, even when it
+                // contains wildcard characters or the file is a symlink.
+                let Some(file) = src.file.as_deref() else { return Ok(false) };
+                let resolved = file.canonicalize().map_err(|e| Error::io("resolve", file, e))?;
+                let Some(dir) = resolved.parent() else { return Ok(false) };
+                prefix.extend_from_slice(dir.as_os_str().as_bytes());
+                if !prefix.ends_with(b"/") {
+                    prefix.push(b'/')
+                }
+                literal = prefix.len();
                 prefix.extend_from_slice(rest)
             } else {
                 let expanded = expand_path(p, true)?;
@@ -122,7 +131,31 @@ impl Includes {
         if pattern.ends_with(b"/") {
             pattern.extend_from_slice(b"**")
         }
-        Ok(Pattern::new(&pattern, true, fold).matches(target))
+        let (prefix, tail) = pattern.split_at(literal);
+        let compiled = Pattern::new(tail, true, fold);
+        let matches = |candidate: &[u8]| {
+            candidate.split_at_checked(literal).is_some_and(|(head, rest)| {
+                (head == prefix || fold && head.eq_ignore_ascii_case(prefix)) && compiled.matches(rest)
+            })
+        };
+        if matches(target) {
+            return Ok(true);
+        }
+        if !self.local_dot_git || !cond.starts_with(b"gitdir") {
+            return Ok(false);
+        }
+        // Git retries a relative .git under the shell's logical PWD, but
+        // only when PWD really denotes the directory in which Git ran.
+        let logical = self.logical.get_or_insert_with(|| {
+            let cwd = env::current_dir().ok()?;
+            let pwd = env::var_os("PWD")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute() && p.canonicalize().ok().as_ref() == Some(&cwd))
+                .unwrap_or(cwd);
+            let name = pwd.join(".git");
+            (name.canonicalize().ok().as_deref() == Some(git)).then_some(name)
+        });
+        Ok(logical.as_ref().is_some_and(|p| matches(p.as_os_str().as_bytes())))
     }
     // A URL condition can depend on a later file. Insert those subtrees only after
     // all unconditional sources have been read; never reread the earlier files.
@@ -155,7 +188,7 @@ impl Includes {
         scope: Option<crate::Scope>,
     ) -> Result<()> {
         if depth > 10 {
-            return Err(Error::invalid("too many nested config includes"));
+            return Err(Error::invalid("exceeded maximum include depth (10) while including config"));
         }
         let mut previous = None;
         let mut id = 0;

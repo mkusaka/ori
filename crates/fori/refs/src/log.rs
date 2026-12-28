@@ -1,6 +1,29 @@
-use crate::{Files, RefName};
+use crate::{Files, RefName, RefStore, Target};
 use fori_core::{Error, HashKind, Id, Result};
-use std::{fs, marker::PhantomData};
+use std::{fs, io::Write, marker::PhantomData};
+
+#[derive(Debug)]
+pub enum LogCut<H: HashKind> {
+    Index(usize),
+    Before(u64),
+    All,
+    Expire { total: u64, unreachable: u64, detached: std::collections::HashSet<Id<H>> },
+}
+
+impl<H: HashKind> LogCut<H> {
+    pub fn removes(&self, position: usize, entry: &LogEntry<'_, H>) -> bool {
+        match self {
+            Self::Index(index) => position == *index,
+            Self::Before(cutoff) => entry.timestamp < *cutoff,
+            Self::All => true,
+            Self::Expire { total, unreachable, detached } => {
+                entry.timestamp < *total
+                    || entry.timestamp < *unreachable
+                        && (detached.contains(&entry.old) || detached.contains(&entry.new))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LogEntry<'a, H: HashKind> {
@@ -37,6 +60,20 @@ impl<H: HashKind> Reflog<H> {
         Self(data, PhantomData)
     }
 
+    /// Reachability callers must not mistake a damaged or incomplete line for
+    /// the absence of a root. Ordinary display retains Git's tolerant reader.
+    pub fn checked_entries(&self) -> impl DoubleEndedIterator<Item = Result<LogEntry<'_, H>>> {
+        self.0.split_inclusive(|&b| b == b'\n').map(|raw| {
+            let invalid = || Error::corrupt("invalid reflog line");
+            let line = raw.strip_suffix(b"\n").ok_or_else(invalid)?;
+            let entry = parse(line).ok_or_else(invalid)?;
+            if line.contains(&0) || !entry.committer.contains(&b'<') {
+                return Err(invalid());
+            }
+            Ok(entry)
+        })
+    }
+
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = LogEntry<'_, H>> {
         // A concurrent append may leave a partial final line.
         let complete = memchr::memrchr(b'\n', &self.0).and_then(|i| self.0.get(..i)).unwrap_or_default();
@@ -67,6 +104,63 @@ impl<H: HashKind> Reflog<H> {
 }
 
 impl<H: HashKind> Files<H> {
+    pub(crate) fn cut_log(&self, name: RefName<'_>, cut: LogCut<H>, rewrite: bool, update: bool) -> Result<()> {
+        RefName::new(name.as_bytes())?;
+        if !name.is_root() && !name.as_bytes().starts_with(b"refs/") {
+            return Err(Error::unsupported("special reflog"));
+        }
+        let reference = self.path(name, false)?;
+        let path = self.path(name, true)?;
+        crate::publish::check_path(&reference, name, false)?;
+        crate::publish::check_path(&path, name, true)?;
+        crate::publish::parents(&reference)?;
+        let mut hold = self.loose_timeout.take(&reference)?;
+        let log = match self.reflog(name) {
+            Ok(log) => log,
+            Err(e) if e.is_not_found() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let mut output = fori_core::Lock::take(&path, fori_core::FileMode::Normal)?;
+        let mut previous = Id::<H>::null();
+        let mut position = log.0.split_inclusive(|b| *b == b'\n').count();
+        for (entry, line) in log.checked_entries().zip(log.0.split_inclusive(|b| *b == b'\n')) {
+            position = position.checked_sub(1).ok_or_else(|| Error::corrupt("invalid reflog count"))?;
+            let entry = entry?;
+            if cut.removes(position, &entry) {
+                continue;
+            }
+            let err = |e| Error::io("rewrite reflog", &path, e);
+            if rewrite {
+                let old = previous.hex();
+                let rest = line.get(old.as_bytes().len()..).ok_or_else(|| Error::corrupt("short reflog line"))?;
+                output.write_all(old.as_bytes()).and_then(|()| output.write_all(rest)).map_err(err)?;
+            } else {
+                output.write_all(line).map_err(err)?;
+            }
+            previous = entry.new;
+        }
+        crate::publish::adjust(output.file(), &path, self.shared)?;
+        let advance = update && !previous.is_null() && matches!(self.read(name)?, Some(Target::Direct(..)));
+        if advance {
+            writeln!(hold, "{}", previous.hex().as_str()).map_err(|e| Error::io("write reference", &reference, e))?;
+            crate::publish::adjust(hold.file(), &reference, self.shared)?;
+            if self.sync {
+                fori_core::fsync(hold.file()).map_err(|e| Error::io("sync reference", &reference, e))?;
+            }
+        }
+        let hold = hold.close()?;
+        if self.sync {
+            fori_core::fsync(output.file()).map_err(|e| Error::io("sync reflog", &path, e))?;
+        }
+        output.commit()?;
+        crate::published();
+        if advance {
+            hold.commit()?;
+            crate::published();
+        }
+        Ok(())
+    }
+
     pub fn reflog(&self, name: RefName<'_>) -> Result<Reflog<H>> {
         let path = self.path(name, true)?;
         fs::read(&path).map(Reflog::from_bytes).map_err(|e| Error::io("read reflog", path, e))

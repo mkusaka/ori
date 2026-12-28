@@ -1,12 +1,54 @@
-use super::transport_error;
+use super::shallow::Boundary;
+use super::{
+    negotiate::{self, Algorithm},
+    transport_error,
+};
 use crate::{Context, ranges};
 use fori_core::{Error, HashKind, Id, Result};
-use fori_history::History;
-use fori_net::session::Session;
+use fori_net::{protocol::Depth, session::Session};
 use fori_odb::{FsckScope, ObjectStore, ReceiveOptions, ReceivedPack};
 use fori_refs::RefStore;
 
-fn options<H: HashKind>(ctx: &Context<'_>) -> Result<ReceiveOptions> {
+pub(crate) struct Options<'a> {
+    dir: &'a std::path::Path,
+    receive: ReceiveOptions,
+    algorithm: Algorithm,
+    keep: Keep,
+}
+
+#[derive(Clone, Copy)]
+enum Keep {
+    Always,
+    Threshold(u32),
+}
+
+impl Keep {
+    fn required(self, count: u32) -> bool {
+        // Git fetch-pack.c:get_pack: zero bypasses threshold selection,
+        // unlike --keep. Strict and promisor force index-pack, not a lock.
+        match self {
+            Self::Always => true,
+            Self::Threshold(limit) => limit != 0 && count >= limit,
+        }
+    }
+}
+
+impl Options<'_> {
+    pub(crate) fn promisor(&mut self, marker: Vec<u8>) {
+        self.receive.promisor = Some(marker);
+    }
+}
+
+pub(crate) fn register(ctx: &Context<'_>, name: &[u8]) -> Result<()> {
+    use crate::config::set_local;
+    if ctx.repo.config.integer("core.repositoryformatversion", 0)? == 0 {
+        set_local(ctx, b"core.repositoryformatversion", Some(b"1"))?;
+    }
+    set_local(ctx, &[b"remote.", name, b".promisor"].concat(), Some(b"true"))?;
+    set_local(ctx, &[b"remote.", name, b".partialclonefilter"].concat(), Some(b"blob:none"))
+}
+
+pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Result<Options<'a>> {
     let storage = ctx.storage()?;
     let config = &ctx.repo.config;
     let mut options = ReceiveOptions {
@@ -29,12 +71,16 @@ fn options<H: HashKind>(ctx: &Context<'_>) -> Result<ReceiveOptions> {
     if options.strict {
         options.fsck.configure::<H>(FsckScope::Fetch, &ctx.cwd, config.entries().map(|(_, k, v)| (k, v)))?;
     }
-    Ok(options)
+    let limit = config.integer("fetch.unpacklimit", -1)?;
+    let limit = if limit < 0 { config.integer("transfer.unpacklimit", 100)? } else { limit };
+    let keep = if keep { Keep::Always } else { Keep::Threshold(u32::try_from(limit).unwrap_or(100)) };
+    Ok(Options { dir: &ctx.repo.layout.common_dir, receive: options, algorithm: Algorithm::parse(config)?, keep })
 }
 
 pub(crate) fn fetch<H: HashKind>(
-    ctx: &Context<'_>,
+    options: &Options<'_>,
     session: Session<H>,
+    depth: Option<Depth>,
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
     tips: impl Iterator<Item = Id<H>>,
@@ -42,15 +88,17 @@ pub(crate) fn fetch<H: HashKind>(
     let mut wants: Vec<_> = tips.collect();
     wants.sort_unstable();
     wants.dedup();
-    let mut present = Vec::new();
-    store.probe(&wants, &mut present)?;
-    let mut present = present.into_iter();
-    wants.retain(|_| !present.next().unwrap_or(false));
+    let mut boundary = Boundary::<H>::open(options.dir, depth)?;
+    if depth.is_none() {
+        let mut present = Vec::new();
+        store.probe(&wants, &mut present)?;
+        let mut present = present.into_iter();
+        wants.retain(|_| !present.next().unwrap_or(false));
+    }
     if wants.is_empty() {
         session.finish().map_err(transport_error)?;
         return Ok(None);
     }
-    let options = options::<H>(ctx)?;
     let mut haves = Vec::new();
     for prefix in [b"refs/heads/".as_slice(), b"refs/remotes/"] {
         ranges::ref_pages(refs, prefix, |page| {
@@ -60,9 +108,45 @@ pub(crate) fn fetch<H: HashKind>(
     }
     haves.sort_unstable();
     haves.dedup();
-    let mut stream = session.fetch(&wants, &haves).map_err(transport_error)?;
-    let incoming = store.receive(&mut stream, &options)?;
+    let filtered = options.receive.promisor.is_some() && session.supports_filter();
+    let mut stream = if filtered || depth.is_some() || !boundary.original.is_empty() {
+        let original = std::mem::take(&mut boundary.original);
+        let stream = session
+            .fetch_with(&wants, &haves, &original, depth, filtered, |id, add| boundary.change(id, add))
+            .map_err(transport_error)?;
+        boundary.original = original;
+        if depth.is_some() || !boundary.original.is_empty() {
+            boundary.prepare()?;
+        }
+        stream
+    } else {
+        negotiate::start(session, store, options.algorithm, &wants, &haves)?
+    };
+    // Choose the installation mode from the transmitted count, before
+    // resolving thin bases. The receiver still checks the entire header.
+    use std::io::Read;
+    let mut header = [0u8; 12];
+    stream.read_exact(&mut header).map_err(transport_error)?;
+    let count = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    let keep = options.keep.required(count);
+    let loose = !keep && !options.receive.strict && options.receive.promisor.is_none();
+    let mut unpack;
+    let receive = if !keep {
+        unpack = options.receive.clone();
+        unpack.keep = None;
+        &unpack
+    } else {
+        &options.receive
+    };
+    let incoming = store.receive(header.as_slice().chain(&mut stream), receive)?;
     stream.finish().map_err(transport_error)?;
-    let verified = incoming.verify_tips(&mut History::new(store, Default::default()), &wants)?;
-    verified.install().map(Some)
+    let verified = incoming.verify_tips(&mut boundary.links(store), &wants)?;
+    let installed = if loose {
+        verified.install_loose()?;
+        None
+    } else {
+        Some(verified.install()?)
+    };
+    boundary.commit(store)?;
+    Ok(installed)
 }

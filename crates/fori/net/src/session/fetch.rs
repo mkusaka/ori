@@ -5,7 +5,7 @@ use crate::{
     invalid,
     packet::{self, Band, Packet, Reader},
     process::Upload,
-    protocol::{self, Round},
+    protocol::{self, Event, Round, Section},
     unsupported,
 };
 use fori_core::{HashKind, Id};
@@ -42,7 +42,98 @@ fn legacy<H: HashKind>(wants: &[Id<H>], haves: &[Id<H>]) -> io::Result<Vec<u8>> 
     Ok(request)
 }
 
+/// A ready upload-pack has already started sending its pack. It must
+/// never be asked for another round, including a final `done` request.
+pub enum Progress<H: HashKind> {
+    Continue(Session<H>),
+    Ready(Pack),
+}
+
 impl<H: HashKind> Session<H> {
+    pub fn supports_depth(&self) -> bool {
+        !self.legacy && self.caps.depth
+    }
+
+    pub fn supports_filter(&self) -> bool {
+        !self.legacy && self.caps.filter
+    }
+
+    pub fn fetch_with(
+        mut self,
+        wants: &[Id<H>],
+        haves: &[Id<H>],
+        shallow: &[Id<H>],
+        depth: Option<protocol::Depth>,
+        blob_none: bool,
+        mut change: impl FnMut(Id<H>, bool) -> io::Result<()>,
+    ) -> io::Result<Pack> {
+        if blob_none && !self.supports_filter() {
+            return Err(unsupported("server lacks filter support"));
+        }
+        if (depth.is_some() || !shallow.is_empty()) && !self.supports_depth() {
+            return Err(unsupported("server lacks v2 shallow support"));
+        }
+        let request = protocol::fetch_with(wants, haves, Round::Done, shallow, depth, blob_none)?;
+        self.upload.input.write_all(&request)?;
+        let mut reader = Reader::new(&mut self.upload.output);
+        let mut section = Section::Header;
+        if matches!(section.accept::<H>(reader.read()?)?, Event::Section(Section::Shallow)) {
+            if depth.is_none() && shallow.is_empty() {
+                return Err(invalid("unexpected shallow boundary"));
+            }
+            loop {
+                match section.accept::<H>(reader.read()?)? {
+                    Event::Shallow(id) => change(id, true)?,
+                    Event::Unshallow(id) => change(id, false)?,
+                    Event::Section(Section::Header) => break,
+                    _ => return Err(invalid("malformed shallow-info")),
+                }
+            }
+            section.accept::<H>(reader.read()?)?;
+        }
+        if section != Section::Pack {
+            return Err(invalid("missing shallow packfile"));
+        }
+        Ok(Pack::new(self.upload))
+    }
+
+    pub fn supports_rounds(&self) -> bool {
+        !self.legacy && self.caps.fetch && self.shallow.is_empty()
+    }
+
+    pub fn negotiate(mut self, wants: &[Id<H>], haves: &[Id<H>], common: &mut Vec<Id<H>>) -> io::Result<Progress<H>> {
+        if !self.supports_rounds() {
+            return Err(unsupported("protocol v2 fetch round"));
+        }
+        self.upload.input.write_all(&protocol::fetch(wants, haves, Round::Negotiate)?)?;
+        let mut reader = Reader::new(&mut self.upload.output);
+        let mut section = Section::Header;
+        if !matches!(section.accept::<H>(reader.read()?)?, Event::Section(Section::Acks)) {
+            return Err(invalid("expected acknowledgments"));
+        }
+        common.clear();
+        let mut nak = false;
+        let mut ready = false;
+        loop {
+            match section.accept::<H>(reader.read()?)? {
+                Event::Ack(id) if !ready && !nak && common.len() < haves.len() && haves.contains(&id) => {
+                    common.push(id)
+                }
+                Event::Nak if !ready && !nak && common.is_empty() => nak = true,
+                Event::Ready if !ready && !nak => ready = true,
+                Event::Section(Section::End) if !ready && (nak || !common.is_empty()) => {
+                    return Ok(Progress::Continue(self));
+                }
+                Event::Section(Section::Header) if ready => break,
+                _ => return Err(invalid("unexpected acknowledgment")),
+            }
+        }
+        if !matches!(section.accept::<H>(reader.read()?)?, Event::Section(Section::Pack)) {
+            return Err(invalid("expected negotiated pack"));
+        }
+        Ok(Progress::Ready(Pack::new(self.upload)))
+    }
+
     pub fn fetch(mut self, wants: &[Id<H>], haves: &[Id<H>]) -> io::Result<Pack> {
         if !self.shallow.is_empty() {
             return Err(unsupported("fetch from a shallow server"));

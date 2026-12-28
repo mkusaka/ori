@@ -4,8 +4,12 @@ mod attributes;
 mod child;
 mod config;
 mod date;
+pub use date::parse as parse_date;
 mod hooks;
 mod identity;
+pub fn hostname() -> Option<std::ffi::OsString> {
+    nix::unistd::gethostname().ok()
+}
 mod policies;
 mod storage;
 pub use hooks::Hooks;
@@ -13,7 +17,7 @@ pub use policies::{Abbrev, CachePolicy, Conversion, Driver, Policies, SafeCrlf, 
 pub use storage::Storage;
 mod rules;
 pub use attributes::{Attribute, Attributes, Resolved};
-pub use rules::{Ignore, IgnoreMatch};
+pub use rules::{Ignore, IgnoreMatch, global};
 mod includes;
 mod wildmatch;
 pub use wildmatch::Pattern;
@@ -22,6 +26,8 @@ mod parameters;
 pub use discover::{DiscoverOptions, Layout, RefStorage, Repository};
 mod parse;
 mod pathspec;
-pub use config::{Config, Scope, Source};
+mod precompose;
+pub use config::{Config, Scope, Source, boolean as config_boolean, integer as config_integer};
 pub use parse::parse;
 pub use pathspec::Pathspec;
+pub use precompose::{Precompose, precompose_args};

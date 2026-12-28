@@ -1,6 +1,26 @@
 import os
+from contextlib import ExitStack
+from functools import wraps
 
 from . import seed, step
+
+
+def write_conflicts(r):
+    import hashlib
+    import struct
+    seed(r)
+    head = bytes.fromhex(r.setup('rev-parse', 'HEAD').strip().decode())
+    blob = bytes.fromhex(r.setup('rev-parse', 'HEAD:a').strip().decode())
+    for intervening in ([], [(0o100644, blob, b'docs-1')]):
+        entries = [(0o160000, head, b'docs'), *intervening, (0o100644, blob, b'docs/file')]
+        body = b'DIRC' + struct.pack('>II', 2, len(entries))
+        for mode, oid, name in entries:
+            row = struct.pack('>24xI12x', mode)
+            row += oid + struct.pack('>H', len(name)) + name + b'\0'
+            body += row + bytes(-len(row) % 8)
+        checksum = (hashlib.sha1 if len(head) == 20 else hashlib.sha256)(body).digest()
+        r.write('.git/index', body + checksum)
+        yield step('write-tree')
 
 
 def trees(r):
@@ -30,6 +50,14 @@ def refs(r):
     yield step('update-ref', '-m', 'tag', '--create-reflog', 'refs/tags/test', 'HEAD')
     yield step('update-ref', '-d', 'refs/tags/test', 'HEAD')
     yield step('update-ref', '-d', 'refs/heads/side', 'HEAD')
+
+
+def ref_batch(r):
+    seed(r)
+    yield step('update-ref', '--stdin', data=b'create refs/heads/one HEAD\ncreate refs/heads/two HEAD\n')
+    yield step('update-ref', '--stdin', data=b'verify refs/heads/one HEAD\ndelete refs/heads/two HEAD\n')
+    yield step('update-ref', '--stdin', data=b'create refs/heads/new HEAD\ncreate refs/heads/one HEAD\n')
+    yield step('update-ref', '--stdin', data=b'symref-create refs/heads/alias refs/heads/one\n')
 
 
 def ref_hooks(r):
@@ -68,6 +96,22 @@ def read_tree(r):
     yield step('read-tree', '--empty')
 
 
+def pin_replaced(fn):
+    # A stale index entry must not accidentally match the new inode after
+    # unlink/recreate. Keep the old inodes alive on both sides until the
+    # scenario ends; still compare every index stat field in state.py.
+    @wraps(fn)
+    def run(r):
+        with ExitStack() as held:
+            for instruction in fn(r):
+                path = r.root / 'a'
+                if path.is_file():
+                    held.enter_context(path.open('rb'))
+                yield instruction
+    return run
+
+
+@pin_replaced
 def checkout_index(r):
     seed(r)
     r.write('a', b'changed')
@@ -99,11 +143,12 @@ def index_refresh(r):
     yield step('checkout-index', '--ignore-skip-worktree-bits', 'a')
 
 
+@pin_replaced
 def restore(r):
     seed(r)
     r.write('a', b'local')
     yield step('restore', '--', 'a')
-    r.write('a', b'staged')
+    r.write('a', b'staged content')
     r.setup('add', 'a')
     r.write('a', b'modified')
     yield step('restore', '--source=HEAD', '--worktree', 'a')
@@ -207,11 +252,296 @@ def read_undo(r):
     yield step('read-tree', 'HEAD')
 
 
+@pin_replaced
 def restore_sides(r):
     conflict(r)
     yield step('restore', '--ours', 'a')
     yield step('restore', '--theirs', 'a')
     yield step('restore', 'a')
+
+
+def checkout_head(r):
+    r.setup('commit', '--allow-empty', '-qm', 'one')
+    yield step('checkout', '-f', 'HEAD')
+    yield step('symbolic-ref', 'HEAD')
+    yield step('checkout', '-f', '-q')
+    yield step('symbolic-ref', 'HEAD')
+    r.setup('branch', '-M', 'second')
+
+
+def unborn(r):
+    yield step('checkout', '-b', 'upstream')
+    yield step('symbolic-ref', 'HEAD')
+
+
+def remote(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', 'nowhere')
+    r.setup('update-ref', 'refs/remotes/origin/topic', 'HEAD')
+    yield step('switch', 'topic')
+    yield step('checkout', '-q', 'main')
+    yield step('switch', '-c', 'second', '--track', 'origin/topic')
+
+
+def orphan(r):
+    seed(r)
+    yield step('switch', '--orphan', 'clean')
+    yield step('symbolic-ref', 'HEAD')
+    yield step('switch', '-q', 'main')
+    yield step('checkout', '--orphan', 'keep')
+    yield step('symbolic-ref', 'HEAD')
+
+
+def checkout_tag(r):
+    seed(r)
+    r.setup('tag', '-am', 'tag', 'v')
+    yield step('checkout', '-q', 'v')
+    yield step('symbolic-ref', '-q', 'HEAD')
+
+
+def no_create_log(r):
+    seed(r)
+    yield step('update-ref', '--no-create-reflog', 'refs/foo', 'HEAD')
+
+
+def monitor(r):
+    seed(r)
+    r.setup('config', 'core.fsmonitor', '.git/test-hook')
+    yield step('restore', '-S', 'a')
+
+
+def checkout_special(r):
+    seed(r)
+    r.setup('update-index', '--skip-worktree', 'a')
+    yield step('checkout', '-f', 'HEAD')
+
+
+def checkout_unmerged(r):
+    conflict(r)
+    yield step('checkout', '-f', 'HEAD')
+
+
+def stash_empty_index(r):
+    seed(r)
+    r.setup('rm', '-q', 'a')
+    yield step('stash', 'push', '--keep-index')
+
+
+def post_checkout(r):
+    branches(r)
+    hook = r.write('.git/hooks/post-checkout', b'#!/bin/sh\necho "$@" >> seen\n')
+    hook.chmod(0o755)
+    yield step('switch', '-q', 'topic')
+    yield step('restore', '--staged', 'a')
+    yield step('checkout', '--', 'a')
+    hook.write_bytes(b'#!/bin/sh\necho "$@" >> seen\nexit 13\n')
+    yield step('checkout', '-q', 'main')
+
+
+def stash_push(r):
+    seed(r)
+    r.write('a', b'staged')
+    r.setup('add', 'a')
+    r.write('a', b'changed')
+    yield step('stash', 'push', '-m', 'test')
+    yield step('stash', 'list')
+    yield step('stash', 'show')
+    yield step('stash', 'clear')
+
+
+def stash_branch(r):
+    seed(r)
+    r.write('a', b'staged')
+    r.setup('add', 'a')
+    r.write('a', b'working')
+    r.setup('stash', 'push', '-qm', 'saved')
+    r.write('b', b'another commit')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'second')
+    with (r.root / 'a').open('rb'):
+        yield step('stash', 'branch', 'recovered')
+    yield step('stash', 'list')
+
+
+def stash_status(r):
+    seed(r)
+    r.write('a', b'uncommitted')
+    r.setup('stash', 'push', '-qm', 'save')
+    with (r.root / 'a').open('rb'):
+        yield step('stash', 'pop')
+
+
+def stash_paths(r):
+    seed(r)
+    r.write('b', b'original')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'second')
+    r.write('a', b'new a')
+    r.write('b', b'local b')
+    with (r.root / 'a').open('rb'):
+        yield step('stash', 'push', '-m', 'one path', '--', 'a')
+    yield step('stash', 'list')
+
+
+def stash_multiple(r):
+    seed(r)
+    for i in range(3):
+        r.write('a', f'stash {i}'.encode())
+        r.setup('stash', 'push', '-qm', f'saved {i}')
+    yield step('stash', 'drop', 'stash@{1}')
+    yield step('stash', 'list')
+    yield step('stash', 'pop', '-q')
+    yield step('stash', 'list')
+
+
+def stash_staged(r):
+    seed(r)
+    r.write('b', b'unchanged')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'two')
+    r.write('b', b'unrelated change')
+    r.write('a', b'staged')
+    r.write('new', b'added')
+    r.setup('add', 'a', 'new')
+    with (r.root / 'a').open('rb'):
+        yield step('stash', 'push', '--staged', '-m', 'staged only')
+    yield step('stash', 'list')
+
+
+def stash_extras(r):
+    seed(r)
+    r.write('.git/info/exclude', b'ignored\n')
+    r.write('ignored', b'ignored')
+    r.write('sub/other', b'other')
+    yield step('stash', 'push', '-u')
+    yield step('stash', 'pop', '-q')
+    yield step('stash', 'push', '-a')
+    yield step('stash', 'apply', '-q')
+
+
+def mixed_clients(r):
+    import random
+    rng = random.Random(0x51a7c4)
+    seed(r)
+    r.setup('branch', 'side')
+    for n in range(8):
+        branch = rng.choice(('main', 'side'))
+        switcher = rng.choice(('switch', 'checkout'))
+        if n % 2:
+            r.setup(switcher, '-q', branch)
+        else:
+            yield step(switcher, '-q', branch)
+        path = rng.choice(('a', 'dir/file', 'later'))
+        r.write(path, ('round %d ' % n).encode() + rng.randbytes(n + 1))
+        if n % 2:
+            yield step('add', path)
+            yield step('commit', '-qm', f'commit {n}')
+        else:
+            r.setup('add', path)
+            r.setup('commit', '-qm', f'commit {n}')
+        r.write(path, b'local edit')
+        if rng.randrange(2):
+            yield step('restore', '--', path)
+        else:
+            yield step('reset', '--hard', '-q')
+
+
+def local_merge(r, conflict=False):
+    r.write('a', b'1\n2\n3\n4\n5\n6\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('switch', '-qc', 'other')
+    r.write('a', b'x\n2\n3\n4\n5\n6\n')
+    r.setup('commit', '-qam', 'topic')
+    r.setup('switch', '-q', 'main')
+    r.write('a', b'y\n2\n3\n4\n5\n6\n' if conflict else b'1\n2\n3\n4\n5\ny\n')
+    with (r.root / 'a').open('rb'):
+        yield step('checkout' if conflict else 'switch', '-qm', 'other')
+    yield step('stash', 'list')
+
+
+def checkout_implicit(r):
+    seed(r)
+    r.write('a', b'dirty')
+    with (r.root / 'a').open('rb'):
+        yield step('checkout', 'a')
+    r.write('a', b'new index')
+    r.setup('add', 'a')
+    with (r.root / 'a').open('rb'):
+        yield step('checkout', 'HEAD', 'a')
+
+
+def checkout_dirty(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.write('a', b'local changes\n')
+    r.write('staged', b'added')
+    r.setup('add', 'staged')
+    yield step('checkout', 'side')
+    yield step('checkout', 'HEAD')
+    (r.root / 'a').unlink()
+    yield step('switch', 'main')
+
+
+def checkout_blocker(r):
+    for name in ('x/a', 'x/b', 'symlink/c'):
+        r.write(name, b'content')
+    r.setup('add', '.')
+    for name in ('x/a', 'x/b', 'symlink/c'):
+        (r.root / name).unlink()
+    for name in ('x', 'symlink'):
+        (r.root / name).rmdir()
+    r.write('x', b'obstruction')
+    r.write('target/c', b'must not change')
+    os.symlink('target', r.root / 'symlink')
+    yield step('checkout-index', '-f', '-a')
+
+
+def checkout_cwd(r):
+    seed(r)
+    r.setup('branch', 'prev')
+    r.write('dir/file', b'keep cwd')
+    r.setup('add', 'dir')
+    r.setup('commit', '-qm', 'two')
+    r.cwd = r.root / 'dir'
+    yield step('checkout', 'prev')
+    yield step('symbolic-ref', 'HEAD')
+
+
+def abort_merge(r):
+    conflict(r)
+    r.write('.git/MERGE_HEAD', r.setup('rev-parse', 'HEAD'))
+    r.write('.git/MERGE_MSG', b'conflict')
+    r.write('a', b'markers')
+    yield step('reset', '--merge')
+
+
+def stash_apply(r):
+    seed(r)
+    r.write('a', b'staged')
+    r.setup('add', 'a')
+    r.write('a', b'changed')
+    r.setup('stash', 'push', '-m', 'save')
+    yield step('stash', 'apply', '-q')
+    r.setup('reset', '--hard', '-q')
+    yield step('stash', 'pop', '-q', '--index')
+
+
+def stash_drop(r):
+    seed(r)
+    r.write('a', b'local')
+    r.setup('stash', 'push')
+    yield step('stash', 'drop')
+
+
+def stash_create(r):
+    seed(r)
+    r.write('a', b'local')
+    yield step('stash', 'create', 'draft')
+    item = r.setup('stash', 'create', 'draft').strip().decode()
+    yield step('stash', 'store', '-m', 'again', item)
+    yield step('stash', 'list')
+    yield step('stash', 'clear')
 
 
 def read_multi(r):
@@ -274,6 +604,123 @@ def reset_hooks(r):
     yield step('reset', '--hard', 'topic')
 
 
+def force_obstructions(r):
+    seed(r)
+    r.setup('branch', 'prev')
+    r.write('file', b'target')
+    r.write('dir/nested', b'nested')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'new')
+    r.setup('switch', '-q', 'prev')
+    r.write('file/extra/untracked', b'overwritten')
+    r.write('dir', b'blocker')
+    yield step('switch', '--discard-changes', 'main')
+    yield step('switch', '-f', 'main')
+
+
+def gitlinks(r):
+    seed(r)
+    r.setup('branch', 'empty')
+    oid = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('update-index', '--add', '--cacheinfo', '160000', oid, 'module')
+    r.setup('commit', '-qm', 'module')
+    r.setup('switch', '-q', 'empty')
+    yield step('switch', 'main')
+    r.write('module/nested', b'must survive')
+    yield step('switch', 'empty')
+    yield step('switch', 'main')
+
+
+def collisions(r):
+    seed(r)
+    r.setup('branch', 'single')
+    for name in ('Case', 'case'):
+        oid = r.setup('hash-object', '-w', '--stdin', data=name.encode()).strip().decode()
+        r.setup('-c', 'core.ignorecase=false', 'update-index', '--add', '--cacheinfo', '100644', oid, name)
+    r.setup('commit', '-qm', 'two spellings')
+    r.setup('switch', '-q', 'single')
+    # Parallel Git workers can race each other for the first spelling.
+    # Test the deterministic last-spelling-wins contract in index order.
+    r.setup('config', 'checkout.workers', '1')
+    yield step('switch', '-q', 'main')
+
+
+def fallback_rules(r):
+    seed(r)
+    r.write('dir/two', b'two\n')
+    r.setup('add', 'dir')
+    r.setup('commit', '-qm', 'two')
+    r.write('.gitattributes', b'two -crlf\n')
+    r.setup('config', 'core.autocrlf', 'true')
+    with (r.root / 'dir/two').open('rb'):
+        (r.root / 'dir/two').unlink()
+        yield step('read-tree', '--reset', '-u', 'HEAD')
+
+
+def delayed(r):
+    seed(r)
+    r.write('.gitattributes', b'*.delayed filter=test\n')
+    for name in ('one.delayed', 'two.delayed', 'three.delayed'):
+        r.write(name, name.encode() + b'\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'filtered')
+    r.setup('branch', 'filtered')
+    r.setup('reset', '--hard', 'HEAD^')
+    r.write('.git/delay.py', br'''import sys
+src, dst = sys.stdin.buffer, sys.stdout.buffer
+
+def receive():
+    while True:
+        head = src.read(4)
+        if not head:
+            sys.exit(0)
+        size = int(head, 16)
+        if not size:
+            return
+        yield src.read(size-4)
+
+def send(*lines):
+    for line in lines:
+        dst.write(b'%04x' % (4+len(line)) + line)
+    dst.write(b'0000')
+    dst.flush()
+
+assert list(receive()) == [b'git-filter-client\n', b'version=2\n']
+send(b'git-filter-server\n', b'version=2\n')
+assert b'capability=delay\n' in list(receive())
+send(b'capability=smudge\n', b'capability=clean\n', b'capability=delay\n')
+pending = {}
+while True:
+    header = list(receive())
+    if header == [b'command=list_available_blobs\n']:
+        with open('protocol', 'ab') as out:
+            out.writelines(header)
+        send(*(b'pathname='+p+b'\n' for p in reversed(pending)))
+        send(b'status=success\n')
+        continue
+    fields = dict(line.rstrip(b'\n').split(b'=', 1) for line in header)
+    path = fields[b'pathname']
+    body = b''.join(receive())
+    if fields[b'command'] == b'smudge':
+        with open('protocol', 'ab') as out:
+            out.writelines(header)
+        if b'can-delay' in fields and path != b'three.delayed':
+            pending[path] = body
+            send(b'status=delayed\n')
+            continue
+        if path in pending:
+            assert not body
+            body = pending.pop(path)
+    send(b'status=success\n')
+    send(body)
+    send()
+''')
+    r.setup('config', 'filter.test.process', 'python3 .git/delay.py')
+    r.setup('config', 'filter.test.required', 'true')
+    yield step('switch', '-q', 'filtered')
+    assert (r.root / 'protocol').read_bytes().count(b'command=list_available_blobs') == 2
+
+
 def filters(r):
     seed(r)
     r.setup('config', 'filter.demo.smudge', 'echo %f >> seen; tr a-z A-Z')
@@ -283,9 +730,79 @@ def filters(r):
     for name in ('plain.txt', 'other.txt', 'binary.txt'):
         r.write(name, b'ab\0cd\n' if name == 'binary.txt' else b'text\n')
     r.setup('add', '.')
-    for name in ('plain.txt', 'other.txt', 'binary.txt'):
-        (r.root / name).unlink()
-    yield step('checkout-index', '-au')
+    with ExitStack() as held:
+        for name in ('plain.txt', 'other.txt', 'binary.txt'):
+            path = r.root / name
+            held.enter_context(path.open('rb'))
+            path.unlink()
+        yield step('checkout-index', '-au')
+
+
+def worktree_manage(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '../linked')
+    yield step('worktree', 'move', '../linked', '../moved')
+    (r.base / 'moved').rename(r.base / 'renamed')
+    yield step('worktree', 'repair', '../renamed')
+    yield step('worktree', 'list', '--porcelain')
+    (r.base / 'renamed' / 'a').write_bytes(b'dirty')
+    yield step('worktree', 'remove', '../renamed')
+    yield step('worktree', 'remove', '-f', '../renamed')
+
+
+def worktree_prune(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '../linked')
+    (r.base / 'linked').rename(r.base / 'gone')
+    yield step('worktree', 'prune', '--dry-run')
+    yield step('worktree', 'prune')
+    yield step('worktree', 'list', '--porcelain')
+
+
+def sparse(r):
+    branches(r)
+    r.setup('sparse-checkout', 'set', '--cone', 'other')
+    yield step('switch', 'topic')
+
+
+def worktree_remote(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', 'nowhere')
+    for name in ('topic', 'byname', 'third'):
+        r.setup('update-ref', 'refs/remotes/origin/' + name, 'HEAD')
+    yield step('worktree', 'add', '-q', '../remote', 'topic')
+    yield step('worktree', 'add', '-q', '--guess-remote', '../byname')
+    yield step('worktree', 'add', '-q', '-b', 'new', '--track', '../third', 'origin/third')
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
+def worktree_orphan(r):
+    seed(r)
+    yield step('worktree', 'add', '--orphan', '-q', '../blank')
+    yield step('worktree', 'list', '--porcelain')
+    yield step('worktree', 'add', '--force', '-q', '../same', 'main')
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
+def worktree_options(r):
+    branches(r)
+    r.setup('tag', '-am', 'tagged', 'version', 'topic')
+    (r.base / 'empty').mkdir()
+    yield step('worktree', 'add', '-q', '--lock', '--reason', 'held', '../empty', 'version')
+    yield step('worktree', 'list', '--porcelain', '-z')
+    r.setup('switch', '-q', 'topic')
+    yield step('worktree', 'add', '-q', '--lock', '../previous', '-')
+    yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_add(r):
+    branches(r)
+    yield step('worktree', 'add', '-q', '../linked')
+    yield step('worktree', 'add', '-q', '--detach', '../other', 'topic')
+    yield step('worktree', 'add', '-q', '../busy', 'topic')
+    yield step('worktree', 'list', '--porcelain')
+    r.cwd = r.base / 'linked'
+    yield step('status', '--porcelain')
 
 
 def worktrees(r):
@@ -322,14 +839,33 @@ def index_attrs(r):
     yield step('checkout-index', '-af')
 
 
-cases = {'write-tree.cache': trees, 'read-tree.index': read_tree, 'read-tree.head': read_head,
+cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree.index': read_tree, 'read-tree.head': read_head,
          'checkout-index.files': checkout_index, 'checkout-index.attrs': index_attrs,
          'checkout-index.refresh': index_refresh, 'restore.paths': restore,
          'read-tree.undo': read_undo, 'restore.sides': restore_sides,
          'read-tree.multi': read_multi, 'read-tree.three': read_three,
-         'checkout.paths': checkout_paths,
+         'checkout.head': checkout_head, 'checkout.unborn': unborn,
+         'checkout.orphan': orphan, 'switch.remote': remote,
+         'checkout.tag': checkout_tag, 'update-ref.no-log': no_create_log, 'restore.monitor': monitor,
+         'checkout.special': checkout_special, 'checkout.unmerged': checkout_unmerged,
+         'stash.empty-index': stash_empty_index,
+         'checkout.paths': checkout_paths, 'checkout.post': post_checkout,
+         'switch.mixed-clients': mixed_clients,
+         'stash.staged': stash_staged, 'stash.paths': stash_paths, 'stash.multiple': stash_multiple,
+         'stash.branch': stash_branch, 'stash.status': stash_status,
+         'checkout.dirty': checkout_dirty, 'checkout-index.blocker': checkout_blocker,
+         'checkout.implicit': checkout_implicit,
+         'checkout.cwd': checkout_cwd, 'reset.abort': abort_merge, 'stash.extras': stash_extras,
+         'stash.apply': stash_apply, 'stash.drop': stash_drop,
+         'stash.push': stash_push, 'stash.create': stash_create,
+         'switch.delay': delayed, 'switch.gitlinks': gitlinks, 'switch.case': collisions,
+         'read-tree.fallback': fallback_rules, 'switch.force': force_obstructions,
+         'switch.merge': local_merge, 'checkout.merge': lambda r: local_merge(r, True),
          'reset.hooks': reset_hooks, 'checkout-index.filters': filters,
-         'worktree.linked': worktrees, 'reset.modes': resets, 'reset.mixed': mixed,
+         'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
+         'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan,
+         'worktree.remote': worktree_remote, 'switch.sparse': sparse,
+         'worktree.add': worktree_add, 'worktree.linked': worktrees, 'reset.modes': resets, 'reset.mixed': mixed,
          'switch.same': same, 'switch.directory': directory_change,
          'switch.branches': switch, 'switch.blocks': blocks, 'switch.hooks': branch_hooks, 'switch.ignored': ignored,
-         'update-ref.direct': refs, 'symbolic-ref.hooks': ref_hooks}
+         'update-ref.batch': ref_batch, 'update-ref.direct': refs, 'symbolic-ref.hooks': ref_hooks}

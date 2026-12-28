@@ -34,7 +34,7 @@ fn check<H: HashKind>() -> Result<usize> {
         (name.to_vec(), Reverse(1)),
         Some(log_record(Id::null(), id, b"Test <test@example.org> 1700000000 +0000", b"commit: first")),
     );
-    let table = delta.encode(1, 1)?;
+    let table = delta.encode(1, 1, super::Settings::default())?;
     Snapshot::<H>::default().apply(&table)?;
     let tables = mutate(91, &table, |bytes| {
         let _ = Snapshot::<H>::default().apply(bytes);
@@ -76,7 +76,7 @@ fn indexed_object_and_ref_blocks_validate_pointers() -> Result<()> {
         let id = Id::parse(format!("{i:08x}{}", "ab".repeat(16)).as_bytes())?;
         delta.refs.insert(name.into_bytes(), (1, Some(Target::Direct(id, Peel::Unknown))));
     }
-    let bytes = delta.encode(1, 1)?;
+    let bytes = delta.encode(1, 1, super::Settings::default())?;
     let mut loaded = Snapshot::<Sha1>::default();
     loaded.apply(&bytes)?;
     assert_eq!(loaded.refs.len(), 800);

@@ -1,0 +1,215 @@
+//! The configured program owns keys and cryptographic operations. Git signs
+//! the exact unsigned object payload, without its object-store header.
+use crate::Context;
+use fori_core::{Error, FileMode, Result, TempFile, child};
+use std::{
+    env,
+    ffi::OsStr,
+    fs,
+    io::{self, Write},
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Provider {
+    OpenPgp,
+    X509,
+    Ssh,
+}
+
+impl Provider {
+    fn configured(ctx: &Context<'_>) -> Result<Self> {
+        match ctx.repo.config.get("gpg.format") {
+            None | Some(b"openpgp") => Ok(Self::OpenPgp),
+            Some(b"x509") => Ok(Self::X509),
+            Some(b"ssh") => Ok(Self::Ssh),
+            _ => Err(Error::invalid("invalid signing format")),
+        }
+    }
+
+    fn command(self, ctx: &Context<'_>) -> Command {
+        let config = &ctx.repo.config;
+        let program = match self {
+            Self::OpenPgp => config
+                .entries()
+                .rev()
+                .find_map(|(_, k, v)| matches!(k, b"gpg.openpgp.program" | b"gpg.program").then_some(v).flatten())
+                .unwrap_or(b"gpg"),
+            Self::X509 => config.get("gpg.x509.program").unwrap_or(b"gpgsm"),
+            Self::Ssh => config.get("gpg.ssh.program").unwrap_or(b"ssh-keygen"),
+        };
+        let mut command = Command::new(OsStr::from_bytes(program));
+        command.current_dir(ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir));
+        ctx.repo.child_env(&mut command);
+        command
+    }
+}
+
+fn temporary(ctx: &Context<'_>, bytes: &[u8]) -> Result<TempFile> {
+    let mut temp = TempFile::new(&ctx.repo.layout.git_dir, FileMode::Private)?;
+    temp.write_all(bytes).map_err(|e| Error::io("write signature data", temp.path(), e))?;
+    Ok(temp)
+}
+
+fn interpolate(path: &[u8]) -> Result<PathBuf> {
+    if let Some(suffix) = path.strip_prefix(b"~/") {
+        let home = env::var_os("HOME").ok_or_else(|| Error::invalid("HOME not set"))?;
+        let mut path = home;
+        path.push("/");
+        path.push(OsStr::from_bytes(suffix));
+        return Ok(PathBuf::from(path));
+    }
+    Ok(PathBuf::from(OsStr::from_bytes(path)))
+}
+
+pub(crate) fn sign(ctx: &Context<'_>, payload: &[u8], key: Option<&[u8]>) -> Result<Vec<u8>> {
+    let provider = Provider::configured(ctx)?;
+    let key = key.filter(|s| !s.is_empty()).or_else(|| ctx.repo.config.get("user.signingkey"));
+    let signature = if provider == Provider::Ssh {
+        let key = key.ok_or_else(|| Error::invalid("user.signingKey needs to be set for ssh signing"))?;
+        ssh_sign(ctx, payload, key)?
+    } else {
+        let identity;
+        let key = if let Some(key) = key {
+            key
+        } else {
+            identity = ctx.repo.config.committer()?;
+            let end =
+                identity.iter().rposition(|&b| b == b'>').ok_or_else(|| Error::invalid("invalid signing identity"))?;
+            identity.get(..=end).ok_or_else(|| Error::invalid("invalid signing identity"))?
+        };
+        let mut command = provider.command(ctx);
+        command.args(["--status-fd=2", "-bsau"]).arg(OsStr::from_bytes(key));
+        let output = child::capture(command, payload)?;
+        if !output.status.success()
+            || !output.stderr.split(|&b| b == b'\n').any(|s| s.starts_with(b"[GNUPG:] SIG_CREATED "))
+        {
+            return Err(Error::invalid(format!(
+                "gpg failed to sign the data:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        output.stdout
+    };
+    if signature.is_empty() || signature.contains(&0) {
+        return Err(Error::invalid("empty or invalid signature"));
+    }
+    let mut normalized = Vec::with_capacity(signature.len());
+    for line in signature.split_inclusive(|&b| b == b'\n') {
+        if let Some(text) = line.strip_suffix(b"\r\n") {
+            normalized.extend_from_slice(text);
+            normalized.push(b'\n');
+        } else {
+            normalized.extend_from_slice(line);
+        }
+    }
+    Ok(normalized)
+}
+
+fn ssh_sign(ctx: &Context<'_>, payload: &[u8], key: &[u8]) -> Result<Vec<u8>> {
+    let mut command = Provider::Ssh.command(ctx);
+    command.args(["-Y", "sign", "-n", "git", "-f"]);
+    let literal = key.strip_prefix(b"key::").or_else(|| key.starts_with(b"ssh-").then_some(key));
+    let file;
+    if let Some(public) = literal {
+        file = temporary(ctx, public)?;
+        command.arg(file.path()).arg("-U");
+    } else {
+        command.arg(interpolate(key)?);
+    }
+    let input = temporary(ctx, payload)?;
+    command.arg(input.path());
+    let mut path = input.path().as_os_str().to_owned();
+    path.push(".sig");
+    let path = Path::new(&path);
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(Error::invalid("signature output already exists"));
+    }
+    let result = child::capture(command, b"");
+    let data = fs::read(path);
+    let _ = fs::remove_file(path);
+    let output = result?;
+    if !output.status.success() {
+        return Err(Error::invalid(String::from_utf8_lossy(&output.stderr).into_owned()));
+    }
+    data.map_err(|e| Error::io("read signature", path, e))
+}
+
+pub(crate) fn check_verification(ctx: &Context<'_>) -> Result<()> {
+    if ctx.repo.config.raw("gpg.mintrustlevel").is_some() {
+        return Err(Error::unsupported("signature trust threshold"));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify(ctx: &Context<'_>, payload: &[u8], armor: &[u8], time: u64) -> Result<bool> {
+    check_verification(ctx)?;
+    let signature = temporary(ctx, armor)?;
+    if armor.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
+        return ssh_verify(ctx, payload, signature.path(), time);
+    }
+    let provider =
+        if armor.starts_with(b"-----BEGIN SIGNED MESSAGE-----") { Provider::X509 } else { Provider::OpenPgp };
+    let mut command = provider.command(ctx);
+    if provider == Provider::OpenPgp {
+        command.arg("--keyid-format=long");
+    }
+    command.args(["--status-fd=1", "--verify"]).arg(signature.path()).arg("-");
+    let output = child::capture(command, payload)?;
+    io::stderr().write_all(&output.stderr).map_err(|e| Error::io("write", "stderr", e))?;
+    let mut good = false;
+    for line in output.stdout.split(|&b| b == b'\n') {
+        let Some(status) = line.strip_prefix(b"[GNUPG:] ") else { continue };
+        match status.split(|&b| b == b' ').next() {
+            Some(b"GOODSIG") if !good => good = true,
+            Some(b"GOODSIG" | b"BADSIG" | b"ERRSIG" | b"EXPSIG" | b"EXPKEYSIG" | b"REVKEYSIG" | b"TRUST_NEVER") => {
+                return Ok(false);
+            }
+            _ => (),
+        }
+    }
+    Ok(good && output.status.success())
+}
+
+fn ssh_verify(ctx: &Context<'_>, payload: &[u8], signature: &Path, time: u64) -> Result<bool> {
+    let config = &ctx.repo.config;
+    let allowed = interpolate(
+        config
+            .get("gpg.ssh.allowedsignersfile")
+            .ok_or_else(|| Error::invalid("gpg.ssh.allowedSignersFile needs to be configured"))?,
+    )?;
+    let time = i64::try_from(time)
+        .ok()
+        .and_then(|t| jiff::Timestamp::from_second(t).ok())
+        .ok_or_else(|| Error::invalid("invalid signature time"))?;
+    let option = format!("verify-time={}", time.strftime("%Y%m%d%H%M%SZ"));
+    let mut find = Provider::Ssh.command(ctx);
+    find.args(["-Y", "find-principals", "-f"]).arg(&allowed).arg("-s").arg(signature).arg("-O").arg(&option);
+    let output = child::capture(find, b"")?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    for principal in output.stdout.split(|&b| b == b'\n').filter(|s| !s.is_empty()) {
+        let mut command = Provider::Ssh.command(ctx);
+        command
+            .args(["-Y", "verify", "-n", "git", "-f"])
+            .arg(&allowed)
+            .arg("-I")
+            .arg(OsStr::from_bytes(principal))
+            .arg("-s")
+            .arg(signature)
+            .arg("-O")
+            .arg(&option);
+        if let Some(revoked) = config.get("gpg.ssh.revocationfile") {
+            command.arg("-r").arg(interpolate(revoked)?);
+        }
+        let result = child::capture(command, payload)?;
+        if result.status.success() && result.stdout.starts_with(b"Good \"git\" signature for ") {
+            io::stderr().write_all(&result.stdout).map_err(|e| Error::io("write", "stderr", e))?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}

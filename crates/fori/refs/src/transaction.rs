@@ -81,13 +81,54 @@ pub struct Transaction<'a, H: HashKind> {
     pub hook: Option<&'a mut dyn TransactionHook>,
 }
 
-impl<H: HashKind> Transaction<'_, H> {
+/// A branch rename invokes backend copy/rename, whereas explicit transaction
+/// moves replay the old log under a new name within the ordinary hook phases.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Relocation {
+    Branch,
+    Transaction,
+}
+
+impl<'a, H: HashKind> Transaction<'a, H> {
+    pub(crate) fn relocations(&self, mode: Relocation) -> Result<&'a [[Edit<'a, H>; 2]]> {
+        self.validate()?;
+        let (pairs, tail) = self.edits.as_chunks::<2>();
+        let invalid = || Error::invalid("invalid reference relocation");
+        if !tail.is_empty()
+            || pairs.is_empty()
+            || (mode == Relocation::Branch && pairs.len() != 1)
+            || self.edits.iter().any(|e| {
+                e.follow != Follow::NoDeref
+                    || !e.name.as_bytes().starts_with(b"refs/")
+                    || e.name.split_scope().0 != crate::Scope::Shared
+            })
+        {
+            return Err(invalid());
+        }
+        for [source, dest] in pairs {
+            if source.change != Change::Delete && !(mode == Relocation::Branch && source.change == Change::Verify) {
+                return Err(invalid());
+            }
+            match (source.expected, dest.change) {
+                (Expected::Id(a), Change::Set(b)) if a == b => (),
+                (Expected::Symbolic(_), Change::Symbolic(_)) if mode == Relocation::Transaction => (),
+                _ => return Err(invalid()),
+            }
+        }
+        Ok(pairs)
+    }
     pub(crate) fn validate(&self) -> Result<()> {
         if self.committer.is_empty() || self.committer.iter().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
             return Err(Error::invalid("invalid committer"));
         }
         let mut seen = BTreeSet::new();
         for edit in self.edits {
+            if edit.change != Change::Delete {
+                RefName::new(edit.name.as_bytes())?;
+            }
+            if let Change::Symbolic(dest) = edit.change {
+                RefName::new(dest.as_bytes())?;
+            }
             if !seen.insert(edit.name) {
                 return Err(Error::invalid("duplicate reference update"));
             }
@@ -103,6 +144,14 @@ impl<H: HashKind> Transaction<'_, H> {
         }
         Ok(())
     }
+}
+
+pub(crate) fn duplicate_via(name: &[u8], alias: &[u8]) -> Error {
+    Error::invalid(format!(
+        "multiple updates for '{}' (including one via symref '{}') are not allowed",
+        String::from_utf8_lossy(name),
+        String::from_utf8_lossy(alias)
+    ))
 }
 
 pub(crate) fn hook_line<H: HashKind>(out: &mut Vec<u8>, edit: &Edit<'_, H>, name: &[u8]) {
@@ -137,16 +186,25 @@ pub(crate) fn notify(hook: &mut Option<&mut dyn TransactionHook>, phase: Phase, 
 }
 
 pub(crate) fn log_record<H: HashKind>(old: Id<H>, new: Id<H>, who: &[u8], message: &[u8]) -> Vec<u8> {
+    limited_record(old, new, who, message, usize::MAX)
+}
+
+pub(crate) fn limited_record<H: HashKind>(old: Id<H>, new: Id<H>, who: &[u8], message: &[u8], limit: usize) -> Vec<u8> {
     let mut line = Vec::new();
     line.extend_from_slice(old.hex().as_bytes());
     line.push(b' ');
     line.extend_from_slice(new.hex().as_bytes());
     line.push(b' ');
     line.extend_from_slice(who);
+    let end = line.len().saturating_add(1).saturating_add(limit);
     let mut separator = b'\t';
     for word in message.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()) {
+        if line.len() >= end {
+            break;
+        }
         line.push(separator);
-        line.extend_from_slice(word);
+        let remaining = end.saturating_sub(line.len());
+        line.extend_from_slice(word.get(..remaining).unwrap_or(word));
         separator = b' ';
     }
     line.push(b'\n');

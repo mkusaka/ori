@@ -106,14 +106,8 @@ fn normalize(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
 
 fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
-    let lock = opts.update.then(|| LockedIndex::<H>::take(ctx)).transpose()?;
-    let snapshot;
-    let base = if let Some(held) = &lock {
-        held.base()
-    } else {
-        snapshot = Snapshot::read(&ctx.repo.layout.index_file)?;
-        &snapshot
-    };
+    let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let base = &snapshot;
     let mut entries = Vec::new();
     let mut status = ExitStatus::Success;
     let prefix = ctx.repo.layout.prefix.as_slice();
@@ -158,7 +152,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         }
         entries.sort_unstable_by_key(|entry| entry.path);
     }
-    let policy = ctx.repo.policies()?.stat;
+    let policy = if opts.update { crate::effects::index::policy(ctx)? } else { ctx.repo.policies()?.stat };
     let store = ctx.objects::<H>()?;
     let mut cleaner =
         fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, data| match store.read(id, data)? {
@@ -168,6 +162,8 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     let empty = fori_core::hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut data = Vec::new();
     let mut paths = Vec::<PathState<'_, H>>::new();
+    let mut blockers = std::collections::BTreeSet::new();
+    let mut displaced = Vec::new();
     for entry in entries {
         let path = RepoPath::new(entry.path)?;
         // An earlier occurrence creates the leaf. Only -u refreshes the cached
@@ -181,7 +177,17 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
             }
             continue;
         }
-        let disk = match tree.stat(path)? {
+        let actual = match tree.stat(path) {
+            Err(error) if opts.force => {
+                let Some(parent) = tree.blocker(path)? else { return Err(error) };
+                if !opts.existing {
+                    blockers.insert(parent);
+                }
+                None
+            }
+            result => result?,
+        };
+        let disk = match actual {
             None if opts.existing => continue,
             None => Disk::Missing,
             Some(actual) => {
@@ -204,16 +210,27 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
                     status = ExitStatus::Failure;
                     continue;
                 }
+                if actual.mode & 0o170000 == 0o040000 {
+                    if entry.mode == 0o160000 {
+                        continue;
+                    }
+                    tree.displace(path, &mut displaced)?;
+                }
                 Disk::Modified
             }
         };
         let target = Some(Item { id: entry.id, mode: entry.mode });
         paths.push(PathState { path, trees: Trees::One, index: target, target, disk });
     }
-    let Decision::Ready(plan) = plan(paths, Mode::Discard)? else {
+    let Decision::Ready(mut plan) = plan(paths, Mode::Discard)? else {
         return Err(Error::invalid("checkout-index refused"));
     };
-    let stats = match materialize(ctx, &store, base, None, &tree, &plan) {
+    displaced.extend(blockers.into_iter().map(|p| p.as_bytes().to_vec()));
+    plan.displace(&displaced)?;
+    let mut prepared = prepare(ctx, &store, base, None, &plan)?;
+    prepared.delay = false;
+    let lock = opts.update.then(|| LockedIndex::reserve(ctx, base)).transpose()?;
+    let stats = match materialize(ctx, &store, prepared, &tree, &plan) {
         Err(error) if matches!(error.reason(), fori_core::Reason::Io { .. }) => {
             eprintln!("error: {error}");
             return Ok(ExitStatus::Failure);
@@ -227,20 +244,84 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
             updates.push(path.as_bytes(), Action::Refresh(stat));
         }
         if let Some(held) = lock {
-            held.check(ctx, updates)?.publish(ctx)?;
+            held.bind(snapshot)?.check(ctx, updates)?.publish(ctx)?;
         }
     }
     Ok(status)
 }
 
-pub(super) fn materialize<H: HashKind>(
+/// Commands that must first create a branch, registration or stash commit
+/// cannot wait until the index reservation to validate conversion policy.
+pub(super) fn preflight_tree<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+    tree: fori_core::Id<H>,
+) -> Result<()> {
+    crate::effects::index::check_write_config(ctx)?;
+    let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
+    let ntfs = ctx.repo.config.boolean("core.protectntfs", true)?;
+    if (cfg!(target_os = "macos") && !hfs) || !ntfs {
+        return Err(Error::unsupported("checkout relaxed filesystem protection"));
+    }
+    let mut reader = objects.reader();
+    let mut attrs = SnapshotAttributes::from_tree(&ctx.repo, tree, |id, buf| reader.read(id, buf))?;
+    let config = &ctx.repo.policies()?.conversion;
+    crate::read_tree::unpack(&crate::stage::Store(objects), Some(tree), |path, item| {
+        RepoPath::checked(path, hfs, ntfs)?;
+        if item.mode & 0o170000 == 0o100000 {
+            Smudge::select(&attrs.query(path, false)?, config)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+type Recipe = (Option<(Smudge, fori_work::CheckoutEol)>, Option<Vec<u8>>);
+pub(super) struct Prepared<H: HashKind> {
+    pub(super) source: Option<fori_core::Id<H>>,
+    pub(super) reference: Option<Vec<u8>>,
+    delay: bool,
+    recipes: Vec<Recipe>,
+}
+
+pub(super) fn prepare<H: HashKind>(
     ctx: &Context<'_>,
     store: &fori_odb::ObjectStore<H>,
     base: &Snapshot<H>,
     source: Option<fori_core::Id<H>>,
-    tree: &Worktree,
     plan: &Plan<'_, H>,
-) -> Result<Vec<StatData>> {
+) -> Result<Prepared<H>> {
+    // In checkout direction an installed attributes file wins. When none
+    // is tracked, consult per-directory worktree rules (e.g. read-tree -u
+    // with an untracked .gitattributes). Never reuse a deleted rule file.
+    let changes_rules = plan
+        .edits
+        .iter()
+        .any(|(path, _)| path.as_bytes() == b".gitattributes" || path.as_bytes().ends_with(b"/.gitattributes"));
+    let fallback = !changes_rules && base.index.cursor().get(b".gitattributes", 0)?.is_none();
+    prepare_paths(ctx, store, base, source, plan, fallback)
+}
+
+pub(super) fn prepare_paths<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &fori_odb::ObjectStore<H>,
+    base: &Snapshot<H>,
+    source: Option<fori_core::Id<H>>,
+    plan: &Plan<'_, H>,
+    worktree_attributes: bool,
+) -> Result<Prepared<H>> {
+    // A path checkout reads local attributes, unlike a branch transition
+    // which must take attributes from the incoming tree.
+    let mut local = worktree_attributes
+        .then(|| {
+            fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
+                if store.read(id, buf)? != ObjectKind::Blob {
+                    return Err(Error::corrupt("expected attribute blob"));
+                }
+                Ok(())
+            })
+        })
+        .transpose()?;
     let mut reader = store.reader();
     let config = &ctx.repo.policies()?.conversion;
     let read = |id: &fori_core::Id<H>, buf: &mut Vec<u8>| reader.read(id, buf);
@@ -248,10 +329,19 @@ pub(super) fn materialize<H: HashKind>(
         Some(id) => SnapshotAttributes::from_tree(&ctx.repo, id, read)?,
         None => SnapshotAttributes::from_index(&ctx.repo, &base.index, read)?,
     };
+    let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
+    let ntfs = ctx.repo.config.boolean("core.protectntfs", true)?;
     let mut recipes = Vec::with_capacity(plan.files.len());
     for (path, item) in &plan.files {
+        RepoPath::checked(path.as_bytes(), hfs, ntfs)?;
+        if !matches!(item.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000) {
+            return Err(Error::unsupported("checkout file mode"));
+        }
         let recipe = if item.mode & 0o170000 == 0o100000 {
-            let resolved = attrs.query(path.as_bytes(), false)?;
+            let resolved = match &mut local {
+                Some(cleaner) => cleaner.checkout_attributes(path.as_bytes())?,
+                None => attrs.query(path.as_bytes(), false)?,
+            };
             let driver = match resolved.get(b"filter") {
                 fori_repo::Attribute::Value(name) if config.driver(name).is_some() => Some(name.to_owned()),
                 _ => None,
@@ -262,12 +352,27 @@ pub(super) fn materialize<H: HashKind>(
         };
         recipes.push(recipe);
     }
+    Ok(Prepared { source, recipes, reference: None, delay: true })
+}
+
+pub(super) fn materialize<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &fori_odb::ObjectStore<H>,
+    prepared: Prepared<H>,
+    tree: &Worktree,
+    plan: &Plan<'_, H>,
+) -> Result<Vec<StatData>> {
+    let Prepared { source, recipes, reference, delay } = prepared;
+    let mut reader = store.reader();
     let mut filters = fori_work::SmudgeFilters::default();
-    let mut recipes = recipes.into_iter();
+    let mut pending = fori_work::checkout::Delayed::default();
+    let mut slot = 0;
+    let treeish = source.map(|id| id.hex());
     let mut page = Batch::new(8 * 1024 * 1024);
     let mut ids = Vec::new();
     let mut scratch = Vec::new();
-    tree.execute_pages(plan, |files, writer| {
+    let mut stats = tree.execute_pages(plan, |files, writer| {
+        let mut delayed = Vec::new();
         ids.clear();
         ids.extend(files.iter().filter(|(_, item)| item.mode != 0o160000).map(|(_, item)| item.id));
         let mut objects = reader.read_into(&ids, &mut page);
@@ -288,23 +393,45 @@ pub(super) fn materialize<H: HashKind>(
                     _ => return Err(Error::corrupt("expected blob")),
                 }
             };
-            let (recipe, driver) = recipes.next().ok_or_else(|| Error::invalid("missing checkout recipe"))?;
+            let (recipe, driver) = recipes.get(slot).ok_or_else(|| Error::invalid("missing checkout recipe"))?;
             if let Some((recipe, eol)) = recipe {
                 let crlf = eol.convert(&data);
                 recipe.apply(item.id, data.to_mut(), &mut scratch, crlf)?;
             }
             if let Some(driver) = driver {
-                let treeish = source.map(|id| id.hex());
                 let blob = item.id.hex();
                 let meta = fori_work::FilterMeta {
-                    reference: None,
+                    reference: reference.as_deref(),
                     treeish: treeish.as_ref().map(|id| id.as_bytes()),
                     blob: Some(blob.as_bytes()),
                 };
-                filters.apply(&ctx.repo, &driver, path.as_bytes(), meta, data.to_mut())?;
+                if delay {
+                    if pending.submit(&ctx.repo, driver, path.as_bytes(), meta, data.to_mut(), slot)? {
+                        delayed.push(bodies.len());
+                    }
+                } else {
+                    filters.apply(&ctx.repo, driver, path.as_bytes(), meta, data.to_mut())?;
+                }
             }
+            slot += 1;
             bodies.push(data);
         }
-        writer.write(&bodies)
-    })
+        writer.write_ready(&bodies, &delayed)
+    })?;
+    pending.finish(|filters, slot| {
+        let invalid = || Error::invalid("invalid delayed filter slot");
+        let &(path, item) = plan.files.get(slot).ok_or_else(invalid)?;
+        let driver = recipes.get(slot).and_then(|r| r.1.as_deref()).ok_or_else(invalid)?;
+        let blob = item.id.hex();
+        let meta = fori_work::FilterMeta {
+            reference: reference.as_deref(),
+            treeish: treeish.as_ref().map(|id| id.as_bytes()),
+            blob: Some(blob.as_bytes()),
+        };
+        let mut data = Vec::new();
+        filters.apply(&ctx.repo, driver, path.as_bytes(), meta, &mut data)?;
+        *stats.get_mut(slot).ok_or_else(invalid)? = tree.write_delayed(plan, slot, &stats, &data)?;
+        Ok(())
+    })?;
+    Ok(stats)
 }

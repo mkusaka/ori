@@ -1,12 +1,14 @@
 //! Content comparisons. Paths and file contents are bytes, not Unicode.
 mod compact;
 mod driver;
+pub use driver::{Drivers, Finder};
 mod emit;
 pub use emit::{ShortStat, Stat, Unified};
 mod lines;
 pub mod merge;
 mod myers;
 pub mod rename;
+pub mod rerere;
 mod sequence;
 pub use lines::Whitespace;
 use std::ops::Range;

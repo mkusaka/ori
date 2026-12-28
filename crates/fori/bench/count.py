@@ -106,7 +106,51 @@ def linux(cmd, data, reset, root):
     return counts
 
 
-def generate(args, root):
+def inflated(cmd, data, reset, root, side):
+    log = root / "inflated"
+    log.unlink(missing_ok=True)
+    env = {"FORI_INFLATE_LOG": str(log)}
+    if side == "git":
+        library = root / ("inflate.so" if bench.LINUX else "inflate.dylib")
+        if not library.exists():
+            flags = (
+                ["-shared", "-fPIC", "-ldl"] if bench.LINUX else ["-dynamiclib", "-lz"]
+            )
+            sp.run(
+                ["cc", "-O2", bench.HERE / "inflate.c", *flags, "-o", library],
+                check=True,
+            )
+        env["LD_PRELOAD" if bench.LINUX else "DYLD_INSERT_LIBRARIES"] = str(library)
+    invoke(cmd, data, reset, **env).check_returncode()
+    # No event means either no inflation or no instrumented reader. It is not
+    # evidence of zero work (in particular for an ordinary release of fori).
+    if not log.exists():
+        return {}
+    return dict(bytes_inflated=sum(map(int, log.read_text().splitlines())))
+
+
+def thread_control(root):
+    # Equal thread creation and join overhead; vary only worker instructions.
+    exe = root / "thread-probe"
+    sp.run(
+        ["cc", "-O2", "-pthread", bench.HERE / "thread_probe.c", "-o", exe], check=True
+    )
+    measure = linux if bench.LINUX else darwin
+    counts = {}
+    for active in (0, 1, 4):
+        row = measure([exe, str(active)], Path(os.devnull), lambda: None, root)
+        counts[active] = row["instructions"]
+    one = counts[1] - counts[0]
+    four = counts[4] - counts[0]
+    print(
+        f"Worker instruction control (idle / one / four): {counts[0]} / {counts[1]} / {counts[4]}\n"
+    )
+    if one < 10_000_000 or not 3.5 * one <= four <= 4.5 * one:
+        raise RuntimeError(f"worker thread instruction control failed: {counts}")
+    return counts
+
+
+def generate(args, root, current):
     bench.environment(root)
     if not bench.LINUX:
         sp.run(
@@ -120,28 +164,28 @@ def generate(args, root):
             ],
             check=True,
         )
+    if args.verify_threads:
+        current["worker_instructions"] = thread_control(root)
     for size in args.sizes:
         repo = bench.fixture(size, root)
-        tracked = bench.tracked_paths()
-        for _, label, argv, change, _ in bench.OPS:
-            if args.ops and label not in args.ops:
-                continue
-            os.chdir(repo)
-            bench.git("reset", "--hard", "-q", "HEAD")
-            bench.git("clean", "-qfdx")
-            data = bench.prepare(change, root, tracked)
+        for _, label, _, data, command, save in bench.workloads(repo, root, args.ops):
             # Keep second-resolution index checks away from the racy boundary.
             # Only this disposable index changes; worktree timestamps stay real.
             if Path(".git/index").exists():
                 future = time.time() + 2
                 os.utime(".git/index", (future, future))
-            restore = bench.snapshot(root, "base")
+            restore = save("base")
             arms = {}
             for side, binary in [("git", bench.A), ("fori", args.b)]:
-                cmd = [binary, *argv.split()]
+                cmd = command(binary)
                 arms[side] = (linux if bench.LINUX else darwin)(
                     cmd, data, restore, root
                 )
+                if label in ("grep", "blame") and "error" not in arms[side]:
+                    probe = (
+                        command(args.probe) if side == "fori" and args.probe else cmd
+                    )
+                    arms[side].update(inflated(probe, data, restore, root, side))
             restore()
             yield size + "/" + label, arms
 
@@ -167,14 +211,14 @@ def report(current, previous, limits):
         + "\n"
     )
     print(
-        "|operation|binary|instructions|allocations|bytes read|calls by kind (Δ vs parent)|\n|---|---|---:|---:|---:|---|"
+        "|operation|binary|instructions|allocations|bytes read|bytes inflated|calls by kind (Δ vs parent)|\n|---|---|---:|---:|---:|---:|---|"
     )
     for name, arms in current["rows"].items():
         for side, row in arms.items():
             old = previous.get("rows", {}).get(name, {}).get(side, {})
             prefix = f"|{name}|{side}|"
             if "error" in row:
-                print(prefix + "—|—|—|" + cell(row["error"]) + "|")
+                print(prefix + "—|—|—|—|" + cell(row["error"]) + "|")
                 if enforce and "instructions" in old:
                     failures.append(name + " " + side + " missing")
                 continue
@@ -205,6 +249,11 @@ def report(current, previous, limits):
                         values["instructions"],
                         values["allocations"],
                         values["bytes_read"],
+                        (
+                            values.get("bytes_inflated", "—")
+                            if "bytes_inflated" in row
+                            else "—"
+                        ),
                         calls,
                     ]
                 )
@@ -221,12 +270,24 @@ def main():
     p.add_argument("--json", type=Path, default=Path("counts.json"))
     p.add_argument("--previous", type=Path)
     p.add_argument(
+        "--verify-threads",
+        action="store_true",
+        help="verify that counters include worker threads",
+    )
+    p.add_argument(
+        "--probe",
+        type=Path,
+        help="fori built with fori-odb/inflate-count; inflation pass only",
+    )
+    p.add_argument(
         "--sizes", nargs="+", choices=["small", "middle"], default=["small", "middle"]
     )
-    p.add_argument("--ops", nargs="+", choices=[x[1] for x in bench.OPS])
+    p.add_argument("--ops", nargs="+", choices=bench.LABELS)
     args = p.parse_args()
     bench.A = args.a.resolve()
     args.b = args.b.resolve()
+    if args.probe:
+        args.probe = args.probe.resolve()
     limits = (bench.HERE / "limits.json").read_bytes()
     current = dict(
         limits=hashlib.sha256(limits).hexdigest(),
@@ -236,7 +297,7 @@ def main():
     original = Path.cwd()
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            current["rows"] = dict(generate(args, Path(tmp).resolve()))
+            current["rows"] = dict(generate(args, Path(tmp).resolve(), current))
         finally:
             os.chdir(original)
     args.json.write_text(json.dumps(current, indent=2) + "\n")

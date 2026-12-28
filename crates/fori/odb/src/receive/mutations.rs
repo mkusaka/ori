@@ -107,6 +107,59 @@ fn collision_errors_propagate_from_both_received_pack_and_object_digest() -> Res
     );
     Ok(())
 }
+#[test]
+fn deltas_finish_while_the_sender_is_paused() -> Result<()> {
+    use fori_core::{Error, FileMode, TempFile};
+    use std::io::Read;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct Gate<'a> {
+        ready: &'a mpsc::Receiver<usize>,
+        expected: usize,
+        data: &'a [u8],
+    }
+    impl Read for Gate<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.expected != 0 {
+                let done = self.ready.recv_timeout(Duration::from_secs(30)).map_err(io::Error::other)?;
+                assert_eq!(done, self.expected);
+                self.expected = 0;
+            }
+            self.data.read(out)
+        }
+    }
+    let mut file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let mut sender = super::flight::Producer::<Sha1>::new(file.file(), 3, 512)?;
+    let (signal, ready) = mpsc::channel();
+    sender.observed = Some(signal);
+    let mut pack = b"PACK\0\0\0\x02\0\0\0\x81\x31".to_vec();
+    pack.extend(compressed(&[0])?);
+    // One forward REF waits for the second page. Its siblings must not wait.
+    for byte in 1..=127u8 {
+        let base = if byte == 1 { 128 } else { 0 };
+        let id = hash_object::<Sha1>(ObjectKind::Blob, &[base])?;
+        pack.push(0x74);
+        pack.extend_from_slice(id.as_bytes());
+        pack.extend(compressed(&[1, 1, 1, byte])?);
+    }
+    let first = pack.len();
+    pack.push(0x31);
+    pack.extend(compressed(&[128])?);
+    let second = pack.len();
+    checksum::<Sha1>(&mut pack);
+    let input = pack[..first].chain(Gate { ready: &ready, expected: 127, data: &pack[first..second] }).chain(Gate {
+        ready: &ready,
+        expected: 129,
+        data: &pack[second..],
+    });
+    super::scan_pages(input, &mut file, false, Some(&mut sender))?;
+    let work = sender.close().finish()?.ok_or_else(|| Error::invalid("missing resolver"))?;
+    assert!(work.items.iter().all(|item| item.resolved.is_some()));
+    assert!(work.cache.into_inner().map_err(|_| super::invalid())?.bytes <= 512);
+    Ok(())
+}
+
 fn exercise<H: HashKind>() -> Result<()> {
     let data = b"hello world";
     let id = hash_object::<H>(ObjectKind::Blob, data)?;

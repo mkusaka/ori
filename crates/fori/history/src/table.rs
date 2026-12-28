@@ -74,7 +74,8 @@ impl<H: HashKind> Overrides<H> {
         !self.shallow_file && self.replacements.is_empty() && self.grafts.is_empty()
     }
 
-    pub(crate) fn resolve(&self, mut id: Id<H>) -> Result<Id<H>> {
+    /// Resolve a replacement chain, preserving the caller's logical name separately.
+    pub fn resolve(&self, mut id: Id<H>) -> Result<Id<H>> {
         for _ in 0..5 {
             let Some(next) = self.replacements.get(&id) else { return Ok(id) };
             id = *next;

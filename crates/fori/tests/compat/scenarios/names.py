@@ -20,6 +20,19 @@ def configuration(r):
     yield step('config', '--remove-section', 'demo.Sub')
 
 
+def config_failures(r):
+    yield step('config', '--unset', 'example.absent')
+    yield step('config', '--add', 'example.choice', 'one')
+    yield step('config', '--add', 'example.choice', 'two')
+    yield step('config', 'set', 'example.choice', 'three')
+    yield step('config', '--get-regexp', r'^EXAMPLE\.', 'o|t')
+    yield step('config', '--get', 'example.choice', '[')
+    yield step('config', 'unset', '--all', '--value=^t.*', 'example.choice')
+    r.write('.git/config.lock', b'held')
+    yield step('config', 'example.choice', 'blocked')
+    yield step('config', 'get', 'example.choice')
+
+
 def config_file(r):
     r.write('cfg', b'# retained\n[sec "Case"]\n a = left # right\n b = value\n\n[unchanged]\n k = v\n')
     yield step('config', 'set', '--file', 'cfg', 'sec.Case.a', 'one\ntwo\t"quoted"')
@@ -33,7 +46,7 @@ def config_file(r):
 
 def config_edits(r):
     # A separate image for each seed. The runner compares every file after each step.
-    for index in range(500 if os.environ.get('FORI_NAMES_STRESS') else 1):
+    for index in range(500 if os.environ.get('FORI_NAMES_STRESS') == '1' else 1):
         rng = random.Random(170031 + index)
         r.write('cfg', b'# retained\n[example]\n\tvalue = a\n[remote "Up"]\n url = origin\n')
         values = ['ab', '', ' a ', 'a;b', '#note', 'new\nline', 'x\ty', '"x"', 'a\\b']
@@ -62,6 +75,31 @@ def alternating(r):
         yield step('branch', '-d', branch)
         r.setup('tag', '-d', tag)
         yield step('show-ref', '--head')
+        r.setup('branch', branch)
+        moved = 'moved-' + str(rng.randrange(10000))
+        yield step('branch', rng.choice(['-c', '-m']), branch, moved)
+        r.setup('commit', '-qm', moved, '--allow-empty')
+        yield step('branch', '-f', moved, rng.choice(['HEAD', 'HEAD~']))
+        r.setup('config', 'branch.' + moved + '.description', 'random')
+        yield step('config', 'get', 'branch.' + moved + '.description')
+        r.setup('pack-refs', '--all')
+        yield step('branch', '-D', moved)
+
+
+def held_locks(r):
+    seed(r)
+    r.setup('config', 'core.filesRefLockTimeout', '0')
+    r.setup('config', 'reftable.lockTimeout', '0')
+    table = (r.cwd / '.git/reftable').is_dir()
+    lock = r.write('.git/reftable/tables.list.lock' if table else '.git/refs/heads/topic.lock', b'held')
+    yield step('branch', 'topic')
+    lock.unlink()
+    yield step('branch', 'topic')
+    lock = r.write('.git/reftable/tables.list.lock' if table else '.git/refs/tags/v.lock', b'held')
+    yield step('tag', 'v')
+    lock.unlink()
+    yield step('tag', 'v')
+    yield step('show-ref')
 
 
 def validation(r):
@@ -104,6 +142,146 @@ def branches(r):
     yield step('branch', '-D', 'nested/branch')
 
 
+def relocation_hooks(r):
+    seed(r)
+    hook = r.write('.git/hooks/reference-transaction',
+                   b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\ntest "$1" != prepared\n')
+    hook.chmod(0o755)
+    yield step('branch', '-c', 'main', 'backup')
+    hook.write_bytes(b'''#!/bin/sh
+echo "$1" >>trace
+cat >>trace
+for f in .git/refs/heads/main .git/refs/heads/moved .git/logs/refs/heads/main .git/logs/refs/heads/moved
+do
+    if test -f "$f"; then echo "$f" >>trace; fi
+done
+''')
+    yield step('branch', '-m', 'main', 'moved')
+
+
+def tag_lines(r):
+    seed(r)
+    r.setup('tag', 'light')
+    r.setup('tag', '-m', 'a\nb\n\nc', 'path/name')
+    r.setup('tag', '-m', 'long', 'very-very-very-long')
+    yield step('tag', '-n')
+    yield step('tag', '-n4')
+    yield step('tag', '-l', 'p*')
+    yield step('tag', '-l', 'path')
+    yield step('tag', '-n2', '*/*')
+    yield step('tag', '--points-at')
+    yield step('tag', '--points-at', 'HEAD')
+    yield step('tag', '--contains', 'HEAD')
+    yield step('tag', '--sort=-refname', '--format=%(refname:short)')
+
+
+def invalid_tags(r):
+    seed(r)
+    yield step('tag', 'HEAD')
+    yield step('tag', '-m', 'invalid', 'HEAD')
+    yield step('tag', '--', '-bad')
+    yield step('tag', 'invalid..tag')
+    yield step('show-ref')
+
+
+def relocate(r):
+    seed(r)
+    r.setup('config', 'branch.main.description', 'preserve me')
+    r.setup('config', 'other.key', 'after')
+    yield step('branch', '-c', 'copied')
+    yield step('branch', '-m', 'renamed')
+    r.setup('pack-refs', '--all')
+    yield step('branch', '-m', 'copied', 'nested/name')
+    yield step('branch', '-C', 'renamed', 'nested/name')
+    yield step('branch', '-M', 'renamed', 'nested/name')
+    yield step('reflog', 'show', 'HEAD')
+    yield step('reflog', 'show', 'nested/name')
+
+
+def signatures(r):
+    seed(r)
+    r.write('sign', b'''#!/bin/sh
+case "$1" in
+--status-fd=2)
+    test "$2" = -bsau || exit 1
+    echo "$3" >>keys
+    cat >>payloads
+    echo '[GNUPG:] SIG_CREATED D 1 10 00 1700000000 ABC' >&2
+    echo '-----BEGIN PGP SIGNATURE-----'
+    echo 'fixture'
+    echo '-----END PGP SIGNATURE-----';;
+--keyid-format=long)
+    cat >>verified
+    echo '[GNUPG:] NEWSIG'
+    echo '[GNUPG:] GOODSIG ABC Test <test@example.org>'
+    echo '[GNUPG:] VALIDSIG ABC 2023-11-14 1700000000 0 4 0 1 10 00 ABC';;
+*) exit 1;;
+esac
+''').chmod(0o755)
+    r.setup('config', 'gpg.program', './sign')
+    r.setup('config', 'user.signingKey', 'selected')
+    yield step('tag', '-s', '-m', 'signed', 'one')
+    yield step('tag', '-u', 'override', '-m', 'signed again', 'two')
+    yield step('tag', '-v', 'one')
+    r.setup('tag', '-m', 'unsigned', 'three')
+    yield step('tag', '-v', 'three')
+
+
+def ssh_signatures(r):
+    seed(r)
+    r.write('allowed', b'test@example.org ssh-ed25519 fixture\n')
+    r.write('sign-ssh', b'''#!/bin/sh
+test "$1" = -Y || exit 1
+case "$2" in
+sign)
+    test "$3" = -n && test "$4" = git && test "$5" = -f || exit 1
+    cat "$7" >>payloads
+    echo '-----BEGIN SSH SIGNATURE-----' >"$7.sig"
+    echo fixture >>"$7.sig"
+    echo '-----END SSH SIGNATURE-----' >>"$7.sig";;
+find-principals) echo test@example.org;;
+verify)
+    cat >>verified
+    echo 'Good "git" signature for test@example.org with ED25519 key SHA256:fixture';;
+*) exit 1;;
+esac
+''').chmod(0o755)
+    r.setup('config', 'gpg.format', 'ssh')
+    r.setup('config', 'gpg.ssh.program', './sign-ssh')
+    r.setup('config', 'gpg.ssh.allowedSignersFile', 'allowed')
+    r.setup('config', 'user.signingKey', 'key-file')
+    yield step('tag', '-s', '-m', 'signed', 'ssh')
+    yield step('tag', '-v', 'ssh')
+
+
+def x509(r):
+    seed(r)
+    r.write('sm', b'''#!/bin/sh
+case "$1" in
+--status-fd=2)
+    test "$2" = -bsau && test "$3" = selected || exit 1
+    cat >>payloads
+    echo '[GNUPG:] SIG_CREATED D 1 10 00 1700000000 ABC' >&2
+    echo '-----BEGIN SIGNED MESSAGE-----'
+    echo 'fixture'
+    echo '-----END SIGNED MESSAGE-----';;
+--status-fd=1)
+    test "$2" = --verify || exit 1
+    cat >>verified
+    echo '[GNUPG:] NEWSIG'
+    echo '[GNUPG:] GOODSIG ABC Test <test@example.org>'
+    echo '[GNUPG:] VALIDSIG ABC 2023-11-14 1700000000 0 4 0 1 10 00 ABC';;
+*) exit 1;;
+esac
+''').chmod(0o755)
+    r.setup('config', 'gpg.format', 'x509')
+    r.setup('config', 'gpg.x509.program', './sm')
+    r.setup('config', 'user.signingKey', 'selected')
+    yield step('tag', '-s', '-m', 'signed', 'cert')
+    yield step('tag', '-v', 'cert')
+    yield step('commit', '-S', '-m', 'signed commit', '--allow-empty')
+
+
 def descriptions(r):
     seed(r)
     r.setup('branch', 'topic')
@@ -143,6 +321,68 @@ def auto_tracking(r):
     yield step('branch', '-D', 'side', 'other')
 
 
+def linked(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '../linked', '-b', 'busy')
+    yield step('branch', '-D', 'busy')
+    yield step('branch', '-f', 'busy', 'HEAD')
+    yield step('refs', 'verify', '--strict')
+    r.cwd = r.base / 'linked'
+    yield step('branch', '-D', 'main')
+    yield step('branch', 'free')
+    yield step('reflog', 'list')
+    yield step('branch', '-D', 'free')
+
+
+def long_log(r):
+    r.write('msg', b'a' * 70000 + b'\n')
+    yield step('commit', '--allow-empty', '-F', 'msg')
+    yield step('reflog', 'show', '--format=%gs')
+
+
+def merge_start(r):
+    seed(r)
+    yield step('branch', 'base', 'main...')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    yield step('branch', 'fork', '...base')
+    yield step('branch', 'another', 'base...main')
+    yield step('show-ref', '--branches')
+
+
+def operations(r):
+    seed(r)
+    r.setup('branch', 'busy')
+    r.setup('checkout', '-q', '--detach')
+    r.write('.git/rebase-merge/head-name', b'refs/heads/busy\n')
+    yield step('branch', '-D', 'busy')
+    (r.root / '.git/rebase-merge/head-name').unlink()
+    (r.root / '.git/rebase-merge').rmdir()
+    r.write('.git/BISECT_LOG', b'# bisect\n')
+    r.write('.git/BISECT_START', b'busy\n')
+    yield step('branch', '-D', 'busy')
+    (r.root / '.git/BISECT_START').unlink()
+    (r.root / '.git/BISECT_LOG').unlink()
+    yield step('branch', '-D', 'busy')
+
+
+def reflogs(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('branch', '-f', 'side', 'HEAD')
+    yield step('reflog', 'exists', 'HEAD')
+    yield step('reflog', 'exists', 'side')
+    yield step('reflog', 'list')
+    yield step('reflog', 'show', 'HEAD')
+    yield step('reflog', 'show', '--format=%H %gD %gs', 'side')
+    yield step('reflog', 'delete', 'side@{0}')
+    yield step('reflog', 'show', 'side')
+    yield step('reflog', 'expire', '--expire=all', '--all')
+    yield step('reflog', 'exists', 'HEAD')
+    yield step('reflog', 'list')
+    yield step('reflog', 'show')
+
+
 def batch_delete(r):
     seed(r)
     for name in ['x', 'y']:
@@ -163,6 +403,134 @@ def veto(r):
     yield step('branch', '-D', 'x', 'y')
     yield step('branch', 'rejected')
     yield step('tag', 'rejected')
+    yield step('show-ref')
+
+
+def notes(r):
+    seed(r)
+    yield step('notes', 'get-ref')
+    yield step('notes', 'list')
+    yield step('notes', 'show')
+    yield step('notes', 'add', '-m', 'top', '-m', '#text')
+    yield step('notes', 'add', '-m', 'duplicate')
+    yield step('notes', 'show')
+    yield step('notes', 'append', '-m', 'more')
+    yield step('notes', 'list', 'HEAD')
+    r.setup('commit', '-qm', 'next', '--allow-empty')
+    yield step('notes', 'copy', 'HEAD~', 'HEAD')
+    yield step('notes')
+    yield step('notes', 'add', '-f', '-m', 'new')
+    yield step('notes', 'remove', 'HEAD~')
+    yield step('notes', 'remove')
+    yield step('notes', 'remove', '--ignore-missing')
+    r.write('message', b'file note\n')
+    yield step('notes', '--ref=other', 'add', '-F', 'message')
+    yield step('notes', '--ref=notes/other', 'show')
+
+
+def migration(r):
+    before, after = ('reftable', 'files') if (r.cwd / '.git/reftable').is_dir() else ('files', 'reftable')
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('tag', '-m', 'annotated', 'ann')
+    r.setup('pack-refs', '--all')
+    r.setup('commit', '-qm', 'second', '--allow-empty')
+    yield step('refs', 'migrate', '--ref-format=' + before)
+    yield step('refs', 'migrate', '--ref-format=' + after)
+    yield step('refs', 'verify')
+    yield step('show-ref', '--head')
+    yield step('reflog', 'show', 'main')
+    yield step('refs', 'migrate', '--ref-storage-format=' + before)
+    yield step('refs', 'verify')
+    yield step('refs', 'migrate', '--no-reflog', '--ref-format=' + after)
+    yield step('reflog', 'list')
+
+
+def expiry(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('commit', '--allow-empty', '-qm', 'two')
+    r.setup('branch', '-f', 'side', 'HEAD')
+    r.setup('branch', '-f', 'side', 'HEAD~')
+    yield step('reflog', 'expire', '--dry-run', '--verbose', '--expire=never',
+               '--expire-unreachable=all', 'side')
+    yield step('reflog', 'expire', '--rewrite', '--expire=never',
+               '--expire-unreachable=all', 'side')
+    yield step('reflog', 'show', 'side')
+    r.setup('config', 'gc.reflogExpire', 'never')
+    r.setup('config', 'gc.refs/heads/*.reflogExpire', 'all')
+    yield step('reflog', 'expire', '--all')
+    yield step('reflog', 'list')
+    yield step('reflog', 'show', 'main')
+    yield step('reflog', 'show', 'HEAD')
+
+
+def update_log(r):
+    seed(r)
+    r.setup('branch', 'side')
+    for message in ['two', 'three']:
+        r.setup('commit', '--allow-empty', '-qm', message)
+        r.setup('branch', '-f', 'side', 'HEAD')
+    yield step('reflog', 'delete', '--updateref', '--rewrite', 'side@{1}')
+    yield step('reflog', 'delete', '--updateref', '--rewrite', 'side@{0}')
+    yield step('show-ref', '--verify', 'refs/heads/side')
+    yield step('reflog', 'show', 'side')
+    yield step('reflog', 'delete', '--updateref', '--rewrite', 'side@{0}')
+    yield step('show-ref', '--verify', 'refs/heads/side')
+
+
+def orphan(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('checkout', '-q', '--orphan', 'empty')
+    yield step('branch', '-d', 'side')
+    yield step('branch', '-D', 'empty')
+    yield step('branch', '--track', 'tracking', 'main')
+    yield step('branch', '-d', 'tracking')
+    yield step('branch', '-m', 'renamed')
+    yield step('symbolic-ref', 'HEAD')
+
+
+def repairs(r):
+    seed(r)
+    if not (r.cwd / '.git/reftable').is_dir():
+        bad = r.write('.git/refs/heads/bad', b'broken\n')
+        yield step('show-ref')
+        yield step('show-ref', 'main')
+        bad.unlink()
+        r.write('.git/refs/heads/broken...ref', (r.cwd / '.git/refs/heads/main').read_bytes())
+        r.write('.git/refs/heads/alias', b'ref: refs/heads/broken...ref\n')
+        yield step('branch', '-d', 'alias')
+        yield step('branch', '-d', 'broken...ref')
+    r.setup('symbolic-ref', 'refs/heads/self', 'refs/heads/self')
+    yield step('symbolic-ref', '-d', 'refs/heads/self')
+    r.setup('symbolic-ref', 'refs/heads/self', 'refs/heads/self')
+    yield step('update-ref', '-d', 'refs/heads/self')
+    yield step('update-ref', '-d', '--no-deref', 'refs/heads/self')
+    yield step('show-ref')
+
+
+def packed_header(r):
+    seed(r)
+    r.setup('branch', 'extra')
+    r.setup('pack-refs', '--all')
+    path = r.cwd / '.git/packed-refs'
+    if path.exists():
+        path.write_bytes(path.read_bytes().replace(b'\n', b' t1409 \n', 1))
+    yield step('update-ref', '-d', 'refs/heads/extra')
+
+
+def table_options(r):
+    seed(r)
+    if (r.cwd / '.git/reftable').is_dir():
+        r.setup('tag', 'v')
+        yield step('-c', 'reftable.blockSize=16777216', 'pack-refs')
+        yield step('-c', 'reftable.restartInterval=65536', 'pack-refs')
+        yield step('-c', 'reftable.geometricFactor=256', 'pack-refs')
+        yield step('-c', 'reftable.lockTimeout=-2', 'pack-refs')
+        yield step('-c', 'reftable.blockSize=50', 'pack-refs')
+        yield step('-c', 'reftable.restartInterval=1', 'pack-refs')
+        yield step('-c', 'reftable.blockSize=512', 'pack-refs')
     yield step('show-ref')
 
 
@@ -192,7 +560,11 @@ def tags(r):
     yield step('tag', '-d', 'v1', 'v2')
 
 
-cases = {'names.descriptions': descriptions, 'names.config-edits': config_edits, 'names.alternating': alternating,
+cases = {'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.migration': migration, 'names.update-log': update_log,
+         'names.orphan': orphan, 'names.repairs': repairs, 'names.packed-header': packed_header, 'names.table-options': table_options,
+         'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,
+         'names.relocate': relocate, 'names.long-log': long_log, 'names.merge-start': merge_start,
+         'names.signatures': signatures, 'names.linked': linked, 'names.operations': operations, 'names.reflogs': reflogs, 'names.config-failures': config_failures, 'names.descriptions': descriptions, 'names.config-edits': config_edits, 'names.alternating': alternating,
          'names.tracking': tracking, 'names.auto-tracking': auto_tracking,
          'names.config': configuration, 'names.config-file': config_file, 'names.tags': tags, 'names.validation': validation, 'names.listing': listing, 'names.branches': branches,
          'names.packing': packing, 'names.batch-delete': batch_delete, 'names.veto': veto}

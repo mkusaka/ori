@@ -20,10 +20,11 @@ pub struct Batch<H: HashKind> {
     limit: usize,
     bytes: Vec<u8>,
     slots: Vec<Result<Slot<H>>>,
+    order: Vec<(usize, u64, usize)>,
 }
 impl<H: HashKind> Batch<H> {
     pub fn new(byte_limit: usize) -> Self {
-        Self { limit: byte_limit, bytes: Vec::new(), slots: Vec::new() }
+        Self { limit: byte_limit, bytes: Vec::new(), slots: Vec::new(), order: Vec::new() }
     }
 }
 
@@ -46,7 +47,37 @@ impl<H: HashKind> Reader<'_, H> {
     ) -> impl ExactSizeIterator<Item = Result<Body<'a, H>>> + use<'a, H> {
         batch.slots.clear();
         batch.bytes.clear();
-        for id in ids {
+        batch.order.clear();
+        // Locations are hints only. A miss can refresh the reader snapshot,
+        // so never move a request across one. The ordinary read still handles
+        // loose copies, replacement packs and corrupt deltas.
+        let catalog = self.store.indexes(false).ok();
+        let mut run = 0;
+        for (ordinal, id) in ids.iter().enumerate() {
+            batch.slots.push(Ok(Slot::Stream(*id)));
+            let location = catalog.as_ref().and_then(|packs| {
+                packs.preferred(id).ok().flatten().or_else(|| {
+                    packs
+                        .iter()
+                        .enumerate()
+                        .find_map(|(pack, index)| index.find(id).ok().flatten().map(|off| (pack, off)))
+                })
+            });
+            if let Some((pack, offset)) = location {
+                batch.order.push((pack, offset, ordinal));
+            } else {
+                if let Some(packed) = batch.order.get_mut(run..) {
+                    packed.sort_unstable();
+                }
+                batch.order.push((usize::MAX, 0, ordinal));
+                run = batch.order.len();
+            }
+        }
+        if let Some(packed) = batch.order.get_mut(run..) {
+            packed.sort_unstable();
+        }
+        for &(_, _, ordinal) in &batch.order {
+            let Some(id) = ids.get(ordinal) else { continue };
             let start = batch.bytes.len();
             let available = batch.limit.saturating_sub(start);
             let mut stream = false;
@@ -65,7 +96,9 @@ impl<H: HashKind> Reader<'_, H> {
                     Err(e)
                 }
             };
-            batch.slots.push(slot);
+            if let Some(result) = batch.slots.get_mut(ordinal) {
+                *result = slot;
+            }
         }
         let bytes = &batch.bytes;
         batch.slots.drain(..).map(move |slot| match slot? {

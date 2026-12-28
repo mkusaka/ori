@@ -1,0 +1,119 @@
+//! A cruft pack records one age per index position, not per pack offset.
+use crate::count_objects;
+use crate::prune_packed::{Pack, Stamp};
+use fori_core::{Error, FileDigest, FileMode, HashKind, Id, Result, TempFile};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+fn invalid() -> Error {
+    Error::corrupt("invalid pack mtimes")
+}
+fn header<H: HashKind>() -> [u8; 12] {
+    let mut bytes = *b"MTME\0\0\0\x01\0\0\0\x01";
+    if H::LEN == 32
+        && let Some(last) = bytes.last_mut()
+    {
+        *last = 2;
+    }
+    bytes
+}
+fn checksum<H: HashKind>(data: &[u8]) -> Id<H> {
+    let mut hash = H::File::default();
+    hash.update(data);
+    hash.finish()
+}
+fn seconds(value: i64) -> Result<u32> {
+    u32::try_from(value).map_err(|_| Error::invalid("mtime outside cruft format"))
+}
+
+#[derive(Default)]
+pub(super) struct Ages<H: HashKind>(HashMap<Id<H>, u32>);
+impl<H: HashKind> Ages<H> {
+    fn record(&mut self, id: Id<H>, time: u32) {
+        self.0.entry(id).and_modify(|age| *age = (*age).max(time)).or_insert(time);
+    }
+    pub(super) fn packed(&mut self, pack: &Pack<H>, stamp: Option<Stamp>) -> Result<()> {
+        let count = pack.catalog.count();
+        if let Some(stamp) = stamp {
+            let path = pack.path.with_extension("mtimes");
+            let size = count.checked_mul(4).and_then(|n| n.checked_add(12 + 2 * H::LEN)).ok_or_else(invalid)?;
+            if stamp.len != size as u64 {
+                return Err(invalid());
+            }
+            let data = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
+            if !stamp.matches(&path) || data.len() != size {
+                return Err(invalid());
+            }
+            let (body, trailer) = data.split_at(size - H::LEN);
+            let body = body
+                .strip_prefix(&header::<H>())
+                .and_then(|b| b.strip_suffix(pack.catalog.checksum().as_bytes()))
+                .ok_or_else(invalid)?;
+            if checksum::<H>(data.get(..size - H::LEN).ok_or_else(invalid)?).as_bytes() != trailer {
+                return Err(invalid());
+            }
+            for (pos, time) in body.as_chunks::<4>().0.iter().enumerate() {
+                self.record(pack.catalog.id(pos)?, u32::from_be_bytes(*time));
+            }
+        } else {
+            let time = seconds(pack.seconds())?;
+            for pos in 0..count {
+                self.record(pack.catalog.id(pos)?, time);
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn collect(mut self, root: &Path, live: &HashSet<Id<H>>, skipped: &HashSet<Id<H>>) -> Result<Cruft<H>> {
+        count_objects::loose_files::<H>(root, |path, id| {
+            if let Some(id) = id
+                && !live.contains(&id)
+                && !skipped.contains(&id)
+                && let Some(stamp) = Stamp::get(path)?
+            {
+                self.record(id, seconds(stamp.seconds())?);
+            }
+            Ok(())
+        })?;
+        self.0.retain(|id, _| !live.contains(id) && !skipped.contains(id));
+        if u32::try_from(self.0.len()).is_err() {
+            return Err(Error::unsupported("too many objects for a cruft pack"));
+        }
+        let mut ids = self.0.keys().copied().collect::<Vec<_>>();
+        ids.sort_unstable();
+        let mut data = header::<H>().to_vec();
+        for id in &ids {
+            data.extend_from_slice(&self.0.get(id).ok_or_else(invalid)?.to_be_bytes());
+        }
+        Ok(Cruft { ids, data })
+    }
+}
+
+pub(super) struct Cruft<H: HashKind> {
+    pub(super) ids: Vec<Id<H>>,
+    data: Vec<u8>,
+}
+impl<H: HashKind> Cruft<H> {
+    pub(super) fn publish(&mut self, dir: &Path, id: Id<H>, sync: bool) -> Result<Stamp> {
+        let path = dir.join(format!("pack-{id}.mtimes"));
+        self.data.extend_from_slice(id.as_bytes());
+        self.data.extend_from_slice(checksum::<H>(&self.data).as_bytes());
+        if let Some(stamp) = Stamp::get(&path)? {
+            if stamp.len != self.data.len() as u64
+                || fs::read(&path).map_err(|e| Error::io("read", &path, e))? != self.data
+                || !stamp.matches(&path)
+            {
+                return Err(Error::invalid("existing cruft ages differ"));
+            }
+            return Ok(stamp);
+        }
+        let mut temp = TempFile::new(dir, FileMode::ReadOnly)?;
+        temp.write_all(&self.data).map_err(|e| Error::io("write", &path, e))?;
+        if sync {
+            fori_core::fsync(temp.file()).map_err(|e| Error::io("sync", &path, e))?;
+        }
+        temp.persist_new(&path)?;
+        Stamp::get(&path)?.ok_or_else(invalid)
+    }
+}

@@ -1,4 +1,5 @@
-//! Git builtin/add.c:536: hold index.lock even while resolving paths and running clean filters.
+//! Preflight the scan before taking index.lock; revalidate the image under it.
+//! As in Git builtin/add.c:536, clean filters observe the held lock.
 //! Only completed loose objects can remain after a failure before index publication.
 use crate::{
     Context, ExitStatus, output_error,
@@ -19,7 +20,21 @@ struct Options<'a> {
     update: bool,
     all: bool,
     dry: bool,
+    force: bool,
+    intent: bool,
     paths: Vec<&'a [u8]>,
+}
+
+impl Options<'_> {
+    fn listing(&self) -> Untracked {
+        if self.update {
+            Untracked::No
+        } else if self.force {
+            Untracked::Unfiltered
+        } else {
+            Untracked::All
+        }
+    }
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -32,6 +47,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"-A" | b"--all" => opts.all = true,
             b"-u" | b"--update" => opts.update = true,
             b"-n" | b"--dry-run" => opts.dry = true,
+            b"-N" | b"--intent-to-add" => opts.intent = true,
+            b"-f" | b"--force" => opts.force = true,
             option if option.starts_with(b"-") => return Err(Error::unsupported("add option")),
             path => opts.paths.push(path),
         }
@@ -67,25 +84,49 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             }));
     // Discover nested repositories before even touching index.lock. No content
     // reads or filters precede the lock, and it protects the exact scanned image.
-    let (locked, preview) = if recursive {
-        let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-        let listing = scan(&ctx.repo, &base.index, Untracked::All)?;
-        if listing
-            .untracked
-            .iter()
-            .any(|p| p.ends_with(b"/") && (specs.is_empty() || specs.iter().any(|s| matches(s, p))))
+    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if ctx.repo.config.raw("core.fsmonitor").is_some() {
+        crate::effects::index::check_write_config(ctx)?;
+    }
+    let sparse = base.index.extension(b"sdir").is_some();
+    let mut watch = crate::monitor::query(&ctx.repo, &base)?;
+    // An ordinary status never proves the absence of ignored files.
+    watch.reuse &= opts.listing() != Untracked::Unfiltered;
+    let preview = if (recursive || sparse) && !(watch.reuse && specs.is_empty()) {
+        let listing = scan(&ctx.repo, &base.index, opts.listing())?;
+        if sparse
+            && !opts.update
+            && listing.untracked.iter().any(|p| specs.is_empty() || specs.iter().any(|s| matches(s, p)))
         {
-            return Err(Error::unsupported("nested repository"));
+            return Err(Error::unsupported("sparse index edit needs expansion"));
         }
-        (working::LockedIndex::after_preflight(ctx, base)?, Some(listing))
+        Some(listing)
     } else {
-        (working::LockedIndex::<H>::take(ctx)?, None)
+        None
     };
-    let (updates, status) = plan(ctx, locked.base(), &opts, &specs, preview)?;
+    let (reservation, updates, status) = plan(ctx, &base, &opts, &specs, preview, watch)?;
+    let locked = reservation.bind(base)?;
     if !opts.dry && !updates.is_empty() {
         locked.check(ctx, updates)?.publish(ctx)?;
     }
     Ok(status)
+}
+
+// Never discover upwards from an unpopulated submodule: its parent's HEAD
+// is not a candidate for this gitlink.
+fn gitlink<H: HashKind>(ctx: &Context<'_>, path: &[u8]) -> Result<Option<fori_core::Id<H>>> {
+    let root = ctx.root()?.join(OsStr::from_bytes(path));
+    let git_dir = root.join(".git");
+    if !git_dir.try_exists().map_err(|e| Error::io("inspect gitlink", &git_dir, e))? {
+        return Ok(None);
+    }
+    let options =
+        fori_repo::DiscoverOptions { git_dir: Some(&git_dir), worktree: Some(&root), overrides: &ctx.overrides };
+    let repo = fori_repo::Repository::discover_with(&root, &options)?;
+    if repo.layout.format != ctx.repo.layout.format {
+        return Err(Error::unsupported("different gitlink object format"));
+    }
+    Ok(crate::revision::head::<H>(&repo.layout)?.id)
 }
 
 fn normalize(prefix: &[u8], path: &[u8]) -> Result<Vec<u8>> {
@@ -96,20 +137,7 @@ fn normalize(prefix: &[u8], path: &[u8]) -> Result<Vec<u8>> {
     {
         return Err(Error::unsupported("non-literal pathspec"));
     }
-    let mut name = prefix.strip_suffix(b"/").unwrap_or(prefix).to_vec();
-    for part in path.split(|b| *b == b'/') {
-        match part {
-            b"" | b"." => continue,
-            b".." if name.is_empty() => return Err(Error::invalid("path is outside repository")),
-            b".." => name.truncate(name.iter().rposition(|b| *b == b'/').unwrap_or_default()),
-            _ => {
-                if !name.is_empty() {
-                    name.push(b'/');
-                }
-                name.extend_from_slice(part);
-            }
-        }
-    }
+    let name = crate::revision::prefix_path(prefix, path)?;
     if !name.is_empty() {
         RepoPath::new(&name)?;
     }
@@ -127,8 +155,14 @@ fn show(out: &mut dyn std::io::Write, path: &[u8], remove: bool) -> Result<()> {
         .map_err(output_error)
 }
 
-pub(super) fn tracked<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>) -> Result<Updates<H>> {
-    plan(ctx, base, &Options { update: true, ..Options::default() }, &[], None).map(|(updates, _)| updates)
+pub(super) fn tracked<H: HashKind>(
+    ctx: &mut Context<'_>,
+    base: Snapshot<H>,
+) -> Result<(working::LockedIndex<H>, Updates<H>)> {
+    let watch = crate::monitor::query(&ctx.repo, &base)?;
+    let opts = Options { update: true, ..Options::default() };
+    let (reservation, updates, _) = plan(ctx, &base, &opts, &[], None, watch)?;
+    Ok((reservation.bind(base)?, updates))
 }
 
 fn plan<H: HashKind>(
@@ -137,12 +171,16 @@ fn plan<H: HashKind>(
     opts: &Options<'_>,
     specs: &[Vec<u8>],
     preview: Option<fori_work::Scan>,
-) -> Result<(Updates<H>, ExitStatus)> {
+    watch: crate::monitor::Observation,
+) -> Result<(working::Reservation, Updates<H>, ExitStatus)> {
+    if watch.reuse && specs.is_empty() {
+        return Ok((working::LockedIndex::reserve(ctx, base)?, Updates::for_image(base), ExitStatus::Success));
+    }
     let mut status = ExitStatus::Success;
     let selected = |name: &[u8]| specs.is_empty() || specs.iter().any(|s| matches(s, name));
     let policy = working::policy(ctx)?;
     use fori_work::{Literal, Scan};
-    let listing = if opts.update { Untracked::No } else { Untracked::All };
+    let listing = opts.listing();
     let observation = match specs {
         [name] if preview.is_none() => fori_work::literal(&ctx.repo, &base.index, name, listing)?,
         _ => Literal::Walk,
@@ -165,18 +203,31 @@ fn plan<H: HashKind>(
     let untracked = || scan.untracked.iter().chain(single.and_then(|_| specs.first().map(Vec::as_slice)));
     let mut cursor = base.index.cursor();
     cursor.seek(start)?;
-    let mut seen = vec![false; specs.len()];
-    for _ in &scan.tracked {
-        let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
-        if entry.mode == 0o160000 && selected(entry.path) {
-            return Err(Error::unsupported("gitlink update"));
-        }
-        for (spec, found) in specs.iter().zip(&mut seen) {
-            *found |= matches(spec, entry.path);
+    let mut seen = vec![(false, false); specs.len()];
+    if !specs.is_empty() {
+        for _ in &scan.tracked {
+            let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
+            for (spec, (normal, skipped)) in specs.iter().zip(&mut seen) {
+                if matches(spec, entry.path) {
+                    if entry.flags.skip_worktree {
+                        *skipped = true;
+                    } else {
+                        *normal = true;
+                    }
+                }
+            }
         }
     }
-    for (spec, found) in specs.iter().zip(seen) {
-        if !found && !spec.is_empty() && !untracked().any(|path| matches(spec, path)) {
+    let mut sparse = Vec::new();
+    for (spec, (found, skipped)) in specs.iter().zip(seen) {
+        if found || untracked().any(|path| matches(spec, path)) {
+            continue;
+        }
+        if skipped {
+            sparse.push(spec.as_slice());
+            continue;
+        }
+        if !spec.is_empty() {
             let name = String::from_utf8_lossy(spec);
             if !opts.update
                 && let Ok(meta) = fs::symlink_metadata(ctx.root()?.join(OsStr::from_bytes(spec)))
@@ -200,33 +251,109 @@ fn plan<H: HashKind>(
             return Err(Error::invalid(format!("pathspec '{name}' did not match any files")));
         }
     }
-    if scan.untracked.iter().any(|p| selected(p) && p.ends_with(b"/")) {
-        return Err(Error::unsupported("nested repository"));
+    if !sparse.is_empty() {
+        use std::io::Write;
+        let mut err = std::io::stderr().lock();
+        let _ = writeln!(
+            err,
+            "The following paths and/or pathspecs matched paths that exist\noutside of your sparse-checkout definition, so will not be\nupdated in the index:"
+        );
+        for path in sparse {
+            let _ = err.write_all(if path.is_empty() { b"." } else { path });
+            let _ = err.write_all(b"\n");
+        }
+        if ctx.repo.config.boolean("advice.updatesparsepath", true)? {
+            let _ = writeln!(
+                err,
+                "hint: If you intend to update such entries, try one of the following:\nhint: * Use the --sparse option.\nhint: * Disable or modify the sparsity rules.\nhint: Disable this message with \"git config set --global advice.updateSparsePath false\""
+            );
+        }
+        status = ExitStatus::Failure;
     }
+    let mut links = Vec::new();
+    let mut tracked_links = Vec::new();
     let store = ctx.objects::<H>()?;
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?.for_add();
     let mut preflight = base.index.cursor();
     preflight.seek(start)?;
     for file in &scan.tracked {
         let entry = preflight.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
-        if selected(entry.path)
+        if !selected(entry.path) || entry.flags.skip_worktree || entry.flags.assume_valid {
+            continue;
+        }
+        if opts.intent && entry.stage != 0 {
+            return Err(Error::unsupported("intent to add unmerged entry"));
+        }
+        if let Some(file) = file {
+            match file.mode & 0o170000 {
+                0o100000 if opts.intent => (),
+                0o100000 => cleaner.preflight(entry.path)?,
+                0o040000 => {
+                    if entry.stage != 0 {
+                        return Err(Error::unsupported("unmerged directory replacement"));
+                    }
+                    if let Some(id) = gitlink::<H>(ctx, entry.path)? {
+                        tracked_links.push((entry.path, id));
+                    }
+                }
+                0o120000 => (),
+                _ => return Err(Error::unsupported("non-regular worktree entry")),
+            }
+        }
+    }
+    for path in untracked().filter(|p| selected(p)) {
+        if let Some(name) = path.strip_suffix(b"/") {
+            if opts.intent {
+                return Err(Error::unsupported("intent to add embedded repository"));
+            }
+            let file = cleaner
+                .stat(name)?
+                .filter(|f| f.mode & 0o170000 == 0o040000)
+                .ok_or_else(|| Error::invalid("embedded repository changed during add"))?;
+            let id =
+                gitlink(ctx, name)?.ok_or_else(|| Error::invalid("embedded repository has no commit checked out"))?;
+            links.push((name, id, file.stat));
+        } else if !opts.intent {
+            cleaner.preflight(path)?;
+        }
+    }
+    // A partial add also revisits racy survivors outside its pathspec at publication.
+    for &slot in base.index.racy() {
+        let entry = base.index.entry(slot)?;
+        if entry.stage == 0
+            && entry.mode & 0o170000 == 0o100000
             && !entry.flags.skip_worktree
             && !entry.flags.assume_valid
-            && file.is_some_and(|f| f.mode & 0o170000 == 0o100000)
+            && (!selected(entry.path) || opts.intent)
+            && entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds)
+            && cleaner.stat(entry.path)?.is_some_and(|s| {
+                entry.stat.compare(entry.mode, &s.stat, s.mode, policy, true, false) == Comparison::Clean
+            })
         {
             cleaner.preflight(entry.path)?;
         }
     }
-    for path in untracked().filter(|p| selected(p)) {
-        cleaner.preflight(path)?;
-    }
+    // Unsupported conversions must not even change the directory timestamp.
+    // Reserve only after every selected path passes, before the first clean filter.
+    let reservation = working::LockedIndex::reserve(ctx, base)?;
     let mut transaction = store.transaction();
     let mut updates = Updates::for_image(base);
+    for (path, id, stat) in links {
+        if opts.dry {
+            show(ctx.out, path, false)?;
+        } else {
+            updates.push(path, Action::Stage(0, id, 0o160000, stat, Default::default()));
+        }
+        use std::io::Write;
+        let _ =
+            writeln!(std::io::stderr(), "warning: adding embedded git repository: {}", String::from_utf8_lossy(path));
+    }
     let mut data = Vec::new();
     let mut cursor = base.index.cursor();
     cursor.seek(start)?;
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut previous_conflict = Vec::new();
+    let mut tracked_links = tracked_links.into_iter().peekable();
     for actual in &scan.tracked {
         let position = cursor.position();
         let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
@@ -240,6 +367,22 @@ fn plan<H: HashKind>(
             previous_conflict.clear();
             previous_conflict.extend_from_slice(entry.path);
         }
+        if let Some(dir) = actual.as_ref().filter(|f| f.mode & 0o170000 == 0o040000) {
+            if let Some((_, id)) = tracked_links.next_if(|(path, _)| *path == entry.path) {
+                if entry.mode != 0o160000 || id != entry.id {
+                    if opts.dry {
+                        show(ctx.out, entry.path, false)?;
+                    } else {
+                        updates.push(entry.path, Action::Stage(0, id, 0o160000, dir.stat, Default::default()));
+                    }
+                }
+                continue;
+            }
+            // An unpopulated submodule still has its directory, but no local HEAD.
+            if entry.mode == 0o160000 {
+                continue;
+            }
+        }
         let Some(file) = actual.as_ref().filter(|f| f.mode & 0o170000 != 0o040000) else {
             if opts.dry {
                 show(ctx.out, entry.path, true)?;
@@ -248,6 +391,9 @@ fn plan<H: HashKind>(
             }
             continue;
         };
+        if opts.intent {
+            continue;
+        }
         if entry.stage == 0
             && !entry.flags.intent_to_add
             && entry.stat.compare(entry.mode, &file.stat, file.mode, policy, entry.id == empty_blob, false)
@@ -282,14 +428,25 @@ fn plan<H: HashKind>(
             updates.push(entry.path, Action::Stage(0, id, mode, read.stat.stat, Default::default()));
         }
     }
-    for path in untracked().filter(|p| selected(p)) {
+    for path in untracked().filter(|p| selected(p) && !p.ends_with(b"/")) {
         let file = if let Some(file) = single {
             file
         } else {
             let full = ctx.root()?.join(OsStr::from_bytes(path));
             let meta = fs::symlink_metadata(&full).map_err(|e| Error::io("stat", &full, e))?;
-            FileStat { mode: meta.mode(), stat: StatData::from(&meta) }
+            FileStat { mode: meta.mode(), stat: StatData::from(&meta), nlink: meta.nlink() }
         };
+        if opts.intent {
+            if opts.dry {
+                show(ctx.out, path, false)?;
+            } else {
+                let id = transaction.write(ObjectKind::Blob, b"")?;
+                let mode = working::mode(&file, None, policy)?;
+                let flags = fori_index::Flags { intent_to_add: true, ..Default::default() };
+                updates.push(path, Action::Stage(0, id, mode, StatData::default(), flags));
+            }
+            continue;
+        }
         let read = cleaner.read(path, &file, &mut data)?;
         let mode = working::mode(&read.stat, None, policy)?;
         updates.filter_ran |= read.filter_ran;
@@ -297,9 +454,11 @@ fn plan<H: HashKind>(
             show(ctx.out, path, false)?;
         } else {
             let id = transaction.write(ObjectKind::Blob, &data)?;
-            updates.push(path, Action::Stage(0, id, mode, read.stat.stat, Default::default()));
+            let flags = fori_index::Flags { fsmonitor_valid: mode & 0o170000 == 0o100000, ..Default::default() };
+            updates.push(path, Action::Stage(0, id, mode, read.stat.stat, flags));
         }
     }
+    watch.apply(&ctx.repo, base, &scan, start, &mut updates)?;
     transaction.commit()?;
-    Ok((updates, status))
+    Ok((reservation, updates, status))
 }

@@ -61,10 +61,15 @@ pub(crate) fn prepare<'a, H: HashKind>(
                         return Err(Error::invalid("refusing to fetch into checked out branch"));
                     }
                 }
-                if layout.common_dir.join("worktrees").try_exists().map_err(|e| Error::io("stat", "worktrees", e))? {
-                    return Err(Error::unsupported("fetch into local branch with linked worktrees"));
+                if layout.common_dir.join("worktrees").try_exists().map_err(|e| Error::io("stat", "worktrees", e))?
+                    && crate::branch::change::in_use(ctx, refs, bytes)?.is_some()
+                {
+                    return Err(Error::invalid("refusing to fetch into checked out branch"));
                 }
-            } else if !bytes.starts_with(b"refs/remotes/") && !bytes.starts_with(b"refs/tags/") {
+            } else if !bytes.starts_with(b"refs/remotes/")
+                && !bytes.starts_with(b"refs/tags/")
+                && !bytes.starts_with(b"refs/prefetch/")
+            {
                 return Err(Error::unsupported("fetch destination namespace"));
             }
             targets.push(name);
@@ -83,7 +88,11 @@ pub(crate) fn prepare<'a, H: HashKind>(
     refs.read_batch(Query::Candidates(&targets), &mut page)?;
     let mut old = HashMap::new();
     for row in page.rows() {
-        if row.symbolic.is_some() {
+        if row.symbolic.is_some()
+            && rows.iter().any(|update| {
+                update.entry != Entry::AutoTag && update.dest.is_some_and(|dest| dest.as_bytes() == row.name)
+            })
+        {
             return Err(Error::unsupported("symbolic fetch destination"));
         }
         old.insert(row.name, row.id);
@@ -100,6 +109,16 @@ impl<H: HashKind> Update<'_, H> {
         let kind = store.header(&self.new)?.0;
         if self.source.starts_with(b"refs/heads/") && kind != ObjectKind::Commit {
             return Err(Error::corrupt("remote branch does not point to a commit"));
+        }
+        if kind != ObjectKind::Commit
+            && let Some(dest) = self.dest.filter(|n| n.as_bytes().starts_with(b"refs/heads/"))
+        {
+            eprintln!(
+                "error: trying to write non-commit object {} to branch '{}'",
+                self.new,
+                String::from_utf8_lossy(dest.as_bytes())
+            );
+            return Ok(Action::Reject);
         }
         let (Some(old), Some(dest)) = (self.old, self.dest) else { return Ok(Action::New) };
         if old == self.new {
@@ -125,8 +144,15 @@ pub(crate) fn decide<H: HashKind>(
 ) -> Result<bool> {
     let mut history = ranges::history(ctx, store)?;
     let mut rejected = false;
+    let mut scratch = Vec::new();
     for row in rows {
         row.action = row.decide(&mut history, store)?;
+        if row.entry == Entry::Merge
+            && !row.source.starts_with(b"refs/heads/")
+            && fori_history::peel(store, row.new, fori_history::Peel::Tags, &mut scratch)?.1 != ObjectKind::Commit
+        {
+            row.entry = Entry::Other;
+        }
         rejected |= row.action == Action::Reject;
     }
     Ok(rejected)
@@ -184,11 +210,36 @@ pub(crate) fn publish<H: HashKind>(
     effects::refs::publish(ctx, refs, &edits, false)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowHead<'a> {
+    Never,
+    Create,
+    Always,
+    Warn(Option<&'a [u8]>),
+}
+
+impl<'a> FollowHead<'a> {
+    pub(crate) fn parse(value: &'a [u8]) -> Result<Self> {
+        match value {
+            b"never" => Ok(Self::Never),
+            b"create" => Ok(Self::Create),
+            b"always" => Ok(Self::Always),
+            b"warn" => Ok(Self::Warn(None)),
+            _ => value
+                .strip_prefix(b"warn-if-not-")
+                .map(|name| Self::Warn(Some(name)))
+                .ok_or_else(|| Error::invalid("invalid followRemoteHEAD setting")),
+        }
+    }
+}
+
 pub(crate) fn remote_head<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
     remote: &[u8],
     head: &[u8],
+    policy: FollowHead<'_>,
+    out: &mut Vec<u8>,
 ) -> Result<()> {
     let Some(branch) = head.strip_prefix(b"refs/heads/") else { return Ok(()) };
     let prefix = [b"refs/remotes/", remote, b"/"].concat();
@@ -196,9 +247,16 @@ pub(crate) fn remote_head<H: HashKind>(
     let name = [prefix.as_slice(), b"HEAD"].concat();
     let (name, target) = (RefName::qualified(&name)?, RefName::qualified(&target)?);
     if refs.read(target)?.is_some() {
+        let previous = if let FollowHead::Warn(skip) = policy
+            && skip != Some(branch)
+        {
+            refs.read(name)?
+        } else {
+            None
+        };
         let edit = Edit {
             name,
-            expected: Expected::Missing,
+            expected: if policy == FollowHead::Always { Expected::Any } else { Expected::Missing },
             change: Change::Symbolic(target),
             follow: Follow::NoDeref,
             message: b"fetch",
@@ -206,6 +264,29 @@ pub(crate) fn remote_head<H: HashKind>(
         // Even a create-only attempt that finds an existing HEAD runs preparing.
         let committer = ctx.repo.config.committer()?;
         let _ = effects::refs::try_publish_as(ctx, refs, &[edit], &committer)?;
+        if let Some(old) = previous {
+            let (description, old_name): (&[u8], Vec<u8>) = match old {
+                fori_refs::Target::Symbolic(old) if old != target.as_bytes() => {
+                    (b"", old.strip_prefix(prefix.as_slice()).unwrap_or(&old).to_vec())
+                }
+                fori_refs::Target::Direct(id, _) => (b"a detached HEAD pointing to ", id.hex().as_bytes().to_vec()),
+                _ => return Ok(()),
+            };
+            // Git builtin/fetch.c:warn_set_head.
+            for part in [
+                b"'HEAD' at '".as_slice(),
+                remote,
+                b"' is '",
+                branch,
+                b"', but we have ",
+                description,
+                b"'",
+                &old_name,
+                b"' locally.\n",
+            ] {
+                out.extend_from_slice(part);
+            }
+        }
     }
     Ok(())
 }

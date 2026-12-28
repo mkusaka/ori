@@ -17,10 +17,14 @@ struct Options<'a> {
     cleanup: Option<&'a [u8]>,
     annotate: bool,
     edit: bool,
+    sign: Option<bool>,
+    signing_key: Option<&'a [u8]>,
+    verify: bool,
     force: bool,
     log: bool,
     delete: bool,
     list: bool,
+    lines: usize,
     filters: Vec<OsString>,
 }
 
@@ -44,25 +48,46 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"-m" | b"--message" => opt.messages.push(required()?),
             b"-F" | b"--file" => opt.file = Some(required()?),
             b"--cleanup" => opt.cleanup = Some(required()?),
-            b"--format" | b"--sort" | b"--points-at" => {
+            b"-u" | b"--local-user" => {
+                opt.signing_key = Some(required()?);
+                opt.sign = Some(true);
+            }
+            b"--format" | b"--sort" => {
                 opt.filters.push(OsStr::from_bytes(key).to_owned());
                 opt.filters.push(OsStr::from_bytes(required()?).to_owned());
             }
-            b"--contains" | b"--no-contains" | b"--merged" | b"--no-merged" => {
+            b"--points-at" | b"--contains" | b"--no-contains" | b"--merged" | b"--no-merged" => {
+                opt.list = true;
                 let target = value.or_else(|| args.next_if(|v| !v.starts_with(b"-"))).unwrap_or(b"HEAD");
                 opt.filters.push(OsString::from_vec([key, b"=", target].concat()));
             }
             _ if value.is_some() => return Ok(ExitStatus::Usage),
             b"-a" | b"--annotate" => opt.annotate = true,
+            b"-s" | b"--sign" => opt.sign = Some(true),
+            b"--no-sign" => opt.sign = Some(false),
+            b"-v" | b"--verify" => opt.verify = true,
             b"-e" | b"--edit" => opt.edit = true,
             b"-d" | b"--delete" => opt.delete = true,
             b"-l" | b"--list" => opt.list = true,
+            [b'-', b'n', count @ ..] => {
+                opt.list = true;
+                opt.lines = if count.is_empty() { 1 } else { revision::number(count)? };
+            }
             b"-f" | b"--force" => opt.force = true,
             b"--create-reflog" => opt.log = true,
             _ => return Err(Error::unsupported("tag option")),
         }
     }
-    opt.annotate |= opt.edit || opt.file.is_some() || !opt.messages.is_empty();
+    opt.annotate |= opt.edit || opt.file.is_some() || !opt.messages.is_empty() || opt.sign == Some(true);
+    if opt.verify {
+        if opt.names.is_empty() || opt.delete || opt.list || opt.annotate || opt.force || !opt.filters.is_empty() {
+            return Ok(ExitStatus::Usage);
+        }
+        return match ctx.repo.layout.format {
+            Format::Sha1 => verify::<Sha1>(ctx, &opt.names),
+            Format::Sha256 => verify::<Sha256>(ctx, &opt.names),
+        };
+    }
     if !matches!(opt.cleanup, None | Some(b"strip" | b"verbatim" | b"whitespace")) {
         return Err(Error::invalid("invalid cleanup mode"));
     }
@@ -78,26 +103,140 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if !opt.filters.is_empty() || (opt.delete && (opt.force || opt.annotate || opt.log || opt.cleanup.is_some())) {
         return Ok(ExitStatus::Usage);
     }
+    if !opt.delete && opt.sign.is_none() {
+        opt.sign = Some(
+            ctx.repo.config.boolean("tag.gpgsign", false)?
+                || (opt.annotate && ctx.repo.config.boolean("tag.forcesignannotated", false)?),
+        );
+        opt.annotate |= opt.sign == Some(true);
+    }
     match ctx.repo.layout.format {
         Format::Sha1 => change::<Sha1>(ctx, &opt),
         Format::Sha256 => change::<Sha256>(ctx, &opt),
     }
 }
 
+fn verify<H: HashKind>(ctx: &mut Context<'_>, names: &[&[u8]]) -> Result<ExitStatus> {
+    crate::signature::check_verification(ctx)?;
+    let store = revision::refs::<H>(&ctx.repo.layout)?;
+    let objects = ctx.objects::<H>()?;
+    let mut result = ExitStatus::Success;
+    let mut raw = Vec::new();
+    for &name in names {
+        let full = [b"refs/tags/".as_slice(), name].concat();
+        let Some(id) = store.resolve(RefName::new(&full)?)?.id else {
+            eprintln!("error: tag '{}' not found.", String::from_utf8_lossy(name));
+            result = ExitStatus::Failure;
+            continue;
+        };
+        let kind = objects.read(&id, &mut raw)?;
+        if kind != ObjectKind::Tag {
+            eprintln!(
+                "error: {}: cannot verify a non-tag object of type {}.",
+                String::from_utf8_lossy(name),
+                kind.name()
+            );
+            result = ExitStatus::Failure;
+            continue;
+        }
+        let tag = fori_history::Tag::<H>::parse(&raw)?;
+        let offset =
+            tag.signatures().find(|(format, _)| *format == H::FORMAT).map_or(raw.len(), |(_, span)| span.start);
+        let (payload, armor) = raw.split_at_checked(offset).ok_or_else(|| Error::corrupt("tag signature range"))?;
+        ctx.out.write_all(payload).map_err(crate::output_error)?;
+        if armor.is_empty() {
+            eprintln!("error: no signature found");
+            result = ExitStatus::Failure;
+        } else if !crate::signature::verify(ctx, payload, armor, tag.time)? {
+            result = ExitStatus::Failure;
+        }
+    }
+    Ok(result)
+}
+
 fn list(ctx: &mut Context<'_>, opt: Options<'_>) -> Result<ExitStatus> {
+    if opt.filters.is_empty() && ctx.repo.config.get("tag.sort").is_none() {
+        return match ctx.repo.layout.format {
+            Format::Sha1 => plain::<Sha1>(ctx, &opt),
+            Format::Sha256 => plain::<Sha256>(ctx, &opt),
+        };
+    }
+    let listing = Listing::new(&opt);
     let mut args = vec![OsString::from("--format=%(refname:strip=2)")];
     for sort in ctx.repo.config.all("tag.sort").flatten() {
         args.push(OsString::from_vec([b"--sort=".as_slice(), sort].concat()));
     }
     args.extend(opt.filters);
-    args.push("--".into());
-    if opt.names.is_empty() {
-        args.push("refs/tags/".into());
+    for_each_ref::tags(ctx, &args, listing)
+}
+
+// A tag glob matches the whole short name, including slashes. Unlike
+// for-each-ref a literal does not also select the subtree below it.
+pub(crate) struct Listing {
+    patterns: Vec<fori_repo::Pattern>,
+    lines: usize,
+    raw: Vec<u8>,
+}
+impl Listing {
+    fn new(opt: &Options<'_>) -> Self {
+        Self {
+            patterns: opt.names.iter().map(|p| fori_repo::Pattern::new(p, false, false)).collect(),
+            lines: if opt.filters.iter().any(|a| a == "--format") { 0 } else { opt.lines },
+            raw: Vec::new(),
+        }
     }
-    for pattern in opt.names {
-        args.push(OsString::from_vec([b"refs/tags/".as_slice(), pattern].concat()));
+    pub(crate) fn accepts(&self, full: &[u8]) -> bool {
+        full.strip_prefix(b"refs/tags/")
+            .is_some_and(|name| self.patterns.is_empty() || self.patterns.iter().any(|p| p.matches(name)))
     }
-    for_each_ref::run(ctx, &args)
+    pub(crate) fn append<H: HashKind>(
+        &mut self,
+        objects: &ObjectStore<H>,
+        id: Id<H>,
+        line: &mut Vec<u8>,
+    ) -> Result<()> {
+        if self.lines == 0 {
+            return Ok(());
+        }
+        let width = std::str::from_utf8(line).map_or(line.len(), |s| s.chars().count());
+        line.extend(std::iter::repeat_n(b' ', 15usize.saturating_sub(width) + 1));
+        let msg = match objects.read(&id, &mut self.raw)? {
+            ObjectKind::Commit => fori_history::Commit::<H>::parse(&self.raw)?.message(),
+            ObjectKind::Tag => fori_history::Tag::<H>::parse(&self.raw)?.message(),
+            _ => b"".as_slice(),
+        };
+        for (i, part) in msg.split_inclusive(|&b| b == b'\n').take(self.lines).enumerate() {
+            if i != 0 {
+                line.extend_from_slice(b"\n    ");
+            }
+            line.extend_from_slice(part.strip_suffix(b"\n").unwrap_or(part));
+        }
+        Ok(())
+    }
+}
+
+fn plain<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitStatus> {
+    let store = revision::refs::<H>(&ctx.repo.layout)?;
+    let objects = (opt.lines != 0).then(|| ctx.objects::<H>()).transpose()?;
+    let mut listing = Listing::new(opt);
+    let mut line = Vec::new();
+    crate::ranges::ref_pages(&*store, b"refs/tags/", |page| {
+        for row in page.rows() {
+            let Some(name) = row.name.strip_prefix(b"refs/tags/") else { continue };
+            if !listing.accepts(row.name) {
+                continue;
+            }
+            line.clear();
+            line.extend_from_slice(name);
+            if let Some(objects) = &objects {
+                listing.append(objects, row.id, &mut line)?;
+            }
+            line.push(b'\n');
+            ctx.out.write_all(&line).map_err(crate::output_error)?;
+        }
+        Ok(())
+    })?;
+    Ok(ExitStatus::Success)
 }
 
 fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitStatus> {
@@ -109,9 +248,15 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
     if !opt.delete && opt.names.len() > 2 {
         return Ok(ExitStatus::Usage);
     }
+    refs::log_policy(ctx)?;
+    let minimum = revision::minimum(&ctx.repo.config, &objects)?;
     for &tag in &opt.names {
         let full = [b"refs/tags/".as_slice(), tag].concat();
-        let name = RefName::new(&full)?;
+        let invalid = || Error::invalid(format!("'{}' is not a valid tag name.", String::from_utf8_lossy(tag)));
+        if !opt.delete && (tag == b"HEAD" || tag.starts_with(b"-")) {
+            return Err(invalid());
+        }
+        let name = RefName::new(&full).map_err(|_| invalid())?;
         let old = match store.read(name)? {
             Some(Target::Direct(id, _)) => Some(id),
             Some(Target::Symbolic(_)) => return Err(Error::unsupported("symbolic tag")),
@@ -126,9 +271,6 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
             deletes.push(refs::UnconditionalDelete(full));
             (None, b"Deleted tag '".as_slice())
         } else {
-            if tag.starts_with(b"-") {
-                return Err(Error::invalid("invalid tag name"));
-            }
             if old.is_some() && !opt.force {
                 return Err(Error::invalid(format!("tag '{}' already exists", String::from_utf8_lossy(tag))));
             }
@@ -136,11 +278,7 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
             let id = revision::resolve::<H>(ctx, target)?.id;
             let kind = objects.header(&id)?.0;
             let log = log_message(ctx, &objects, id, kind)?;
-            let new = if opt.annotate || ctx.repo.config.boolean("tag.gpgsign", false)? {
-                annotated(ctx, opt, &objects, tag, id, kind, old)?
-            } else {
-                id
-            };
+            let new = if opt.annotate { annotated(ctx, opt, &objects, tag, id, kind, old)? } else { id };
             let edit = Edit {
                 name,
                 expected: old.map_or(Expected::Missing, Expected::Id),
@@ -148,7 +286,7 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
                 follow: Follow::NoDeref,
                 message: &log,
             };
-            refs::publish(ctx, &*store, &[edit], opt.log)?;
+            refs::publish_named(ctx, &*store, edit, opt.log)?;
             if opt.edit || (opt.annotate && opt.messages.is_empty() && opt.file.is_none()) {
                 let _ = fs::remove_file(ctx.repo.layout.git_dir.join("TAG_EDITMSG"));
             }
@@ -158,7 +296,7 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
             && new != Some(id)
         {
             let hex = id.hex();
-            let short = revision::abbreviated(&objects, id, &hex, revision::minimum(&ctx.repo.config, &objects)?)?;
+            let short = revision::abbreviated(&objects, id, &hex, minimum)?;
             output.push([action, tag, b"' (was ", short, b")"].concat());
         }
         if !opt.delete {
@@ -182,9 +320,6 @@ fn annotated<H: HashKind>(
     old: Option<Id<H>>,
 ) -> Result<Id<H>> {
     let config = &ctx.repo.config;
-    if config.boolean("tag.gpgsign", false)? || config.boolean("tag.forcesignannotated", false)? {
-        return Err(Error::unsupported("tag signing"));
-    }
     let mut raw = match opt.file {
         Some(b"-") => {
             let mut buf = Vec::new();
@@ -253,6 +388,10 @@ fn annotated<H: HashKind>(
     }
     if !given && body.len() == start {
         return Err(Error::invalid("no tag message?"));
+    }
+    if opt.sign == Some(true) {
+        let signature = crate::signature::sign(ctx, &body, opt.signing_key)?;
+        body.extend_from_slice(&signature);
     }
     objects.write(ObjectKind::Tag, &body)
 }

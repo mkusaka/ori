@@ -89,6 +89,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
+    crate::effects::index::policy(ctx)?;
+    let config = &ctx.repo.config;
+    let hfs = config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
+    let ntfs = config.boolean("core.protectntfs", true)?;
+    // Index splicing and the worktree executor enforce at least the host
+    // defaults. Never silently override an explicit relaxation of them.
+    if (cfg!(target_os = "macos") && !hfs) || !ntfs {
+        return Err(Error::unsupported("read-tree relaxed filesystem protection"));
+    }
     let objects = ctx.objects::<H>()?;
     let root = opts
         .tree
@@ -115,7 +124,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         } else {
             Operation::Switch
         };
-        let to = root.filter(|id| *id != empty).ok_or_else(|| Error::unsupported("empty tree checkout"))?;
+        let to = root.ok_or_else(|| Error::invalid("missing checkout tree"))?;
         return if transition(ctx, &objects, earlier.pop().flatten(), to, op, true)? {
             Ok(ExitStatus::Success)
         } else {
@@ -127,8 +136,8 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         let ours = earlier.pop().flatten();
         return multi(ctx, &Store(&objects), earlier.pop(), ours, root, &opts);
     }
-    let lock = LockedIndex::<H>::take(ctx)?;
-    let base = lock.base();
+    let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let base = &snapshot;
     let mut updates = Updates::for_image(base);
     updates.force_write = true;
     updates.discard_undo = true;
@@ -137,6 +146,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let mut cursor = base.index.cursor();
     let mut current = cursor.advance()?;
     let payload = unpack(&Store(&objects), root, |path, item| {
+        RepoPath::checked(path, hfs, ntfs)?;
         remove_until(&mut cursor, &mut current, Some(path), &mut updates, opts.merge)?;
         let matching = current.filter(|e| e.path == path);
         if matching.is_some_and(|e| e.stage != 0) && opts.merge {
@@ -155,7 +165,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     })?;
     remove_until(&mut cursor, &mut current, None, &mut updates, opts.merge)?;
     if !opts.dry_run {
-        let mut checked = lock.check(ctx, updates)?;
+        let mut checked = LockedIndex::after_preflight(ctx, snapshot)?.check(ctx, updates)?;
         checked.prime(ctx, &payload)?;
         checked.publish(ctx)?;
     }
@@ -182,6 +192,8 @@ fn multi<H: HashKind>(
     updates.discard_undo = true;
     let mut cursor = snapshot.index.cursor();
     let mut entry = cursor.advance()?;
+    let mut exact = true;
+    let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
     let common = Leaves::read(store, ancestor.flatten())?;
     let left = Leaves::read(store, ours)?;
     let right = Leaves::read(store, theirs)?;
@@ -224,15 +236,20 @@ fn multi<H: HashKind>(
         } else {
             Trees::Two { old, initial: snapshot.metadata.is_none() }
         };
-        let state = PathState { path: RepoPath::new(path)?, trees, index, target, disk: Disk::Missing };
+        let state = PathState { path: RepoPath::checked(path, hfs, true)?, trees, index, target, disk: Disk::Missing };
         let stage = |n, item: Item<H>| Action::Stage(n, item.id, item.mode, StatData::default(), Default::default());
         match state.decide(Mode::IndexOnly).map_err(|_| {
             Error::invalid(format!("Entry '{}' would be overwritten by merge", String::from_utf8_lossy(path)))
         })? {
-            Change::Keep => (),
+            Change::Keep => exact &= index == target,
             Change::Replace(None) => updates.push(path, Action::Remove),
-            Change::Replace(Some(item)) => updates.push(path, stage(0, item)),
+            Change::Replace(Some(item)) => {
+                exact &= Some(item) == target;
+                updates.push(path, stage(0, item));
+            }
             Change::Conflict { base, ours, theirs } => {
+                exact = false;
+                updates.discard_tree = true;
                 for (n, item) in [(1, base), (2, ours), (3, theirs)] {
                     if let Some(item) = item {
                         updates.push(path, stage(n, item));
@@ -242,7 +259,11 @@ fn multi<H: HashKind>(
         }
     }
     if !opts.dry_run {
-        LockedIndex::after_preflight(ctx, snapshot)?.check(ctx, updates)?.publish(ctx)?;
+        let mut checked = LockedIndex::after_preflight(ctx, snapshot)?.check(ctx, updates)?;
+        if exact {
+            checked.prime(ctx, &right.cache)?;
+        }
+        checked.publish(ctx)?;
     }
     Ok(ExitStatus::Success)
 }
@@ -334,6 +355,11 @@ fn remove_until<'a, H: HashKind>(
     while let Some(entry) = current.filter(|entry| end.is_none_or(|path| entry.path < path)) {
         if entry.stage != 0 && merge {
             return Err(Error::invalid("you need to resolve your current index first"));
+        }
+        // A previous client may have populated the index with a relaxed
+        // path policy. The index splicer checks even deletion names.
+        if RepoPath::new(entry.path).is_err() {
+            return Err(Error::unsupported("read-tree removing nonportable index path"));
         }
         updates.push(entry.path, Action::Remove);
         while current.is_some_and(|e| e.path == entry.path) {

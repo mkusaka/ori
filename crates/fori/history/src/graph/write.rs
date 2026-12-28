@@ -1,0 +1,589 @@
+//! Verification reads commits directly. Using a History backed by the graph
+//! under test would make the comparison circular.
+use super::{Graph, HIGH, Layer, NONE};
+use crate::Commit;
+use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
+use fori_odb::ObjectStore;
+use std::collections::HashMap;
+use std::fs;
+use std::ops::Range;
+use std::path::Path;
+
+const MAX_LEVEL: u32 = (1 << 30) - 1;
+const DATE_MASK: u64 = (1 << 34) - 1;
+
+#[derive(Clone, Copy, Default)]
+struct Generation {
+    level: u32,
+    date: u64,
+}
+
+struct Row<H: HashKind> {
+    id: Id<H>,
+    tree: Id<H>,
+    time: u64,
+    parents: Range<usize>,
+    generation: Generation,
+    position: u32,
+}
+
+// Existing positions come first. New positions refer to discovery order
+// until serialization, when each row translates to its sorted position.
+struct Plan<'a, H: HashKind> {
+    base: Option<&'a Graph<H>>,
+    start: usize,
+    rows: Vec<Row<H>>,
+    edges: Vec<u32>,
+    order: Vec<usize>,
+}
+
+fn too_large() -> Error {
+    Error::unsupported("commit-graph size limit")
+}
+
+impl<H: HashKind> Graph<H> {
+    fn position(&self, id: Id<H>) -> Option<usize> {
+        self.layers.iter().rev().find_map(|layer| layer.start.checked_add(layer.locate(id)?))
+    }
+
+    fn generation_at(&self, pos: usize) -> Result<Generation> {
+        let layer = self.layers.get(self.layers.partition_point(|l| l.end <= pos)).ok_or_else(invalid)?;
+        let index = pos.checked_sub(layer.start).ok_or_else(invalid)?;
+        let raw = layer.entry(index, false).ok_or_else(invalid)?;
+        let date = if self.corrected { layer.entry(index, true).ok_or_else(invalid)?.generation } else { raw.time };
+        Ok(Generation { level: u32::try_from(raw.generation).map_err(|_| invalid())?, date })
+    }
+
+    pub fn has_changed_paths(&self) -> bool {
+        self.layers.iter().any(|layer| !layer.chunks.filters.is_empty())
+    }
+
+    pub fn tip_count(&self) -> usize {
+        self.layers.last().map_or(0, |layer| layer.end - layer.start)
+    }
+
+    /// Consume a top layer into the next write's input, retaining the
+    /// remaining prefix with its original global positions.
+    pub fn absorb_tip(mut self, tips: &mut Vec<Id<H>>) -> Option<Self> {
+        let layer = self.layers.pop()?;
+        tips.extend(
+            (layer.start..layer.end).filter_map(|pos| Id::from_bytes(layer.id(pos.checked_sub(layer.start)?)?)),
+        );
+        Self::from_layers(self.layers)
+    }
+
+    pub fn layer_ids(&self) -> impl ExactSizeIterator<Item = Id<H>> + '_ {
+        self.layers.iter().map(|layer| layer.checksum)
+    }
+
+    pub fn commit_ids(&self) -> impl Iterator<Item = Id<H>> + '_ {
+        self.layers.iter().flat_map(|layer| {
+            (layer.start..layer.end).filter_map(|pos| Id::from_bytes(layer.id(pos.checked_sub(layer.start)?)?))
+        })
+    }
+}
+
+impl<'a, H: HashKind> Plan<'a, H> {
+    fn intern(&mut self, slots: &mut HashMap<Id<H>, u32>, id: Id<H>) -> Result<u32> {
+        if let Some(&pos) = slots.get(&id) {
+            return Ok(pos);
+        }
+        if let Some(pos) = self.base.and_then(|base| base.position(id)) {
+            return u32::try_from(pos).map_err(|_| too_large());
+        }
+        let pos = self.start.checked_add(self.rows.len()).filter(|&n| n < NONE as usize).ok_or_else(too_large)? as u32;
+        slots.insert(id, pos);
+        self.rows.push(Row {
+            id,
+            tree: Id::null(),
+            time: 0,
+            parents: 0..0,
+            generation: Generation::default(),
+            position: pos,
+        });
+        Ok(pos)
+    }
+
+    fn collect(store: &ObjectStore<H>, tips: &[Id<H>], base: Option<&'a Graph<H>>) -> Result<Self> {
+        let start = base.and_then(|graph| graph.layers.last()).map_or(0, |layer| layer.end);
+        let mut plan = Self { base, start, rows: Vec::new(), edges: Vec::new(), order: Vec::new() };
+        let mut slots = HashMap::new();
+        for &tip in tips {
+            plan.intern(&mut slots, tip)?;
+        }
+        let mut reader = store.reader();
+        let mut buf = Vec::new();
+        let mut cursor = 0;
+        while let Some(row) = plan.rows.get(cursor) {
+            if reader.read(&row.id, &mut buf)? != ObjectKind::Commit {
+                return Err(invalid());
+            }
+            let first = plan.edges.len();
+            let commit = Commit::<H>::collect(&buf, |parent| {
+                let slot = plan.intern(&mut slots, parent)?;
+                plan.edges.push(slot);
+                Ok(())
+            })?;
+            let row = plan.rows.get_mut(cursor).ok_or_else(invalid)?;
+            row.tree = commit.tree;
+            row.time = commit.time;
+            row.parents = first..plan.edges.len();
+            cursor += 1;
+        }
+        drop(slots);
+        plan.order = (0..plan.rows.len()).collect();
+        plan.order.sort_unstable_by_key(|&i| plan.rows.get(i).map(|row| row.id));
+        for (rank, &i) in plan.order.iter().enumerate() {
+            plan.rows.get_mut(i).ok_or_else(invalid)?.position = (start + rank) as u32;
+        }
+        plan.generations()?;
+        Ok(plan)
+    }
+
+    fn generations(&mut self) -> Result<()> {
+        // level == 0 is unseen; HIGH is on the current path. Resume each
+        // parent range where it stopped, even for very wide merges.
+        let mut stack = Vec::new();
+        for i in 0..self.rows.len() {
+            let row = self.rows.get_mut(i).ok_or_else(invalid)?;
+            if row.generation.level != 0 {
+                continue;
+            }
+            row.generation.level = HIGH;
+            stack.push((i, row.parents.clone(), Generation::default()));
+            while let Some((index, range, maximum)) = stack.last_mut() {
+                let Some(edge) = range.clone().next() else {
+                    let row = self.rows.get_mut(*index).ok_or_else(invalid)?;
+                    row.generation.level = maximum.level.saturating_add(1).min(MAX_LEVEL);
+                    row.generation.date = row.time.max(maximum.date.checked_add(1).ok_or_else(too_large)?);
+                    stack.pop();
+                    continue;
+                };
+                let pos = *self.edges.get(edge).ok_or_else(invalid)? as usize;
+                let parent = if let Some(local) = pos.checked_sub(self.start) {
+                    let row = self.rows.get_mut(local).ok_or_else(invalid)?;
+                    match row.generation.level {
+                        HIGH => return Err(Error::corrupt("cycle in commit ancestry")),
+                        0 => {
+                            row.generation.level = HIGH;
+                            stack.push((local, row.parents.clone(), Generation::default()));
+                            continue;
+                        }
+                        _ => row.generation,
+                    }
+                } else {
+                    self.base.ok_or_else(invalid)?.generation_at(pos)?
+                };
+                maximum.level = maximum.level.max(parent.level);
+                maximum.date = maximum.date.max(parent.date);
+                range.next();
+            }
+        }
+        Ok(())
+    }
+
+    fn position(&self, pos: u32) -> Result<u32> {
+        match (pos as usize).checked_sub(self.start) {
+            Some(local) => self.rows.get(local).map(|r| r.position).ok_or_else(invalid),
+            None => Ok(pos),
+        }
+    }
+}
+
+struct Trees<'a, H: HashKind>(&'a ObjectStore<H>);
+
+impl<H: HashKind> fori_diff::ReadTrees<H> for Trees<'_, H> {
+    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        if self.0.read(&id, out)? != ObjectKind::Tree {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Filters {
+    ends: Vec<u8>,
+    data: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Paths {
+    bytes: Vec<u8>,
+    ranges: Vec<Range<usize>>,
+}
+
+impl Paths {
+    fn append<H: HashKind>(
+        &mut self,
+        trees: &Trees<'_, H>,
+        old: Option<Id<H>>,
+        new: Id<H>,
+        version: u32,
+        data: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.bytes.clear();
+        self.ranges.clear();
+        // Each path and each of its directory prefixes contributes once.
+        // Store ranges into one slab instead of a heap string per prefix.
+        let mut large = false;
+        let result = fori_diff::tree_to_tree(trees, old, Some(new), |change| {
+            let start = self.bytes.len();
+            self.bytes.extend_from_slice(change.path);
+            for (i, &byte) in change.path.iter().enumerate() {
+                if byte == b'/' {
+                    self.ranges.push(start..start + i);
+                }
+            }
+            self.ranges.push(start..self.bytes.len());
+            if self.ranges.len() > 512 {
+                self.dedup();
+                if self.ranges.len() > 512 {
+                    large = true;
+                    return Err(too_large());
+                }
+            }
+            Ok(())
+        });
+        if large {
+            data.push(0xff);
+            return Ok(());
+        }
+        result?;
+        self.dedup();
+        let start = data.len();
+        let length = (self.ranges.len() * 10).div_ceil(8).max(1);
+        data.resize(start.checked_add(length).ok_or_else(too_large)?, 0);
+        let bits = data.get_mut(start..).ok_or_else(invalid)?;
+        for range in &self.ranges {
+            let path = self.bytes.get(range.clone()).ok_or_else(invalid)?;
+            let (a, b) = super::bloom::hashes(path, version);
+            for i in 0..7 {
+                let bit = a.wrapping_add(b.wrapping_mul(i)) as usize % (length * 8);
+                *bits.get_mut(bit / 8).ok_or_else(invalid)? |= 1 << (bit % 8);
+            }
+        }
+        Ok(())
+    }
+
+    fn dedup(&mut self) {
+        let key = |r: &Range<usize>| self.bytes.get(r.clone());
+        self.ranges.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
+        self.ranges.dedup_by(|a, b| key(a) == key(b));
+    }
+}
+
+fn put(output: &mut Vec<u8>, n: u32) {
+    output.extend_from_slice(&n.to_be_bytes());
+}
+
+impl<H: HashKind> Plan<'_, H> {
+    fn sorted(&self) -> impl Iterator<Item = &Row<H>> {
+        self.order.iter().filter_map(|&i| self.rows.get(i))
+    }
+
+    fn filters(&self, store: &ObjectStore<H>, version: u32) -> Result<Filters> {
+        if !matches!(version, 1 | 2) {
+            return Err(Error::unsupported("Bloom filter version"));
+        }
+        let mut filters = Filters::default();
+        for value in [version, 7, 10] {
+            put(&mut filters.data, value);
+        }
+        let mut paths = Paths::default();
+        let trees = Trees(store);
+        for row in self.sorted() {
+            let first = self.edges.get(row.parents.clone()).ok_or_else(invalid)?.first();
+            let old = if let Some(&position) = first {
+                let pos = position as usize;
+                Some(if let Some(i) = pos.checked_sub(self.start) {
+                    self.rows.get(i).ok_or_else(invalid)?.tree
+                } else {
+                    let base = self.base.ok_or_else(invalid)?;
+                    let layer = base.layers.get(base.layers.partition_point(|l| l.end <= pos)).ok_or_else(invalid)?;
+                    layer.entry(pos.checked_sub(layer.start).ok_or_else(invalid)?, false).ok_or_else(invalid)?.tree
+                })
+            } else {
+                None
+            };
+            paths.append(&trees, old, row.tree, version, &mut filters.data)?;
+            put(&mut filters.ends, u32::try_from(filters.data.len() - 12).map_err(|_| too_large())?);
+        }
+        Ok(filters)
+    }
+
+    fn encode(&self, corrected: bool, filters: Option<Filters>) -> Result<GraphImage<H>> {
+        let count = self.rows.len();
+        let depth = self.base.map_or(0, Graph::layer_count);
+        let mut extra = 0usize;
+        let mut overflow = 0usize;
+        let mut fan = [0u32; 256];
+        for row in &self.rows {
+            let byte = *row.id.as_bytes().first().ok_or_else(invalid)?;
+            let bucket = fan.get_mut(usize::from(byte)).ok_or_else(invalid)?;
+            *bucket += 1;
+            if row.parents.len() > 2 {
+                extra = extra.checked_add(row.parents.len() - 1).ok_or_else(too_large)?;
+            }
+            if corrected && row.offset()? >= u64::from(HIGH) {
+                overflow += 1;
+            }
+        }
+        if extra >= HIGH as usize {
+            return Err(too_large());
+        }
+        let mut chunks = vec![
+            (*b"OIDF", 1024),
+            (*b"OIDL", count.checked_mul(H::LEN).ok_or_else(too_large)?),
+            (*b"CDAT", count.checked_mul(H::LEN + 16).ok_or_else(too_large)?),
+        ];
+        if corrected {
+            chunks.push((*b"GDA2", count.checked_mul(4).ok_or_else(too_large)?));
+        }
+        if overflow > 0 {
+            chunks.push((*b"GDO2", overflow.checked_mul(8).ok_or_else(too_large)?));
+        }
+        if extra > 0 {
+            chunks.push((*b"EDGE", extra.checked_mul(4).ok_or_else(too_large)?));
+        }
+        if let Some(filters) = &filters {
+            chunks.push((*b"BIDX", filters.ends.len()));
+            chunks.push((*b"BDAT", filters.data.len()));
+        }
+        if depth > 0 {
+            chunks.push((*b"BASE", depth.checked_mul(H::LEN).ok_or_else(too_large)?));
+        }
+        let mut out = b"CGPH\x01".to_vec();
+        out.push(if H::LEN == 20 { 1 } else { 2 });
+        out.push(u8::try_from(chunks.len()).map_err(|_| too_large())?);
+        out.push(u8::try_from(depth).map_err(|_| too_large())?);
+        let mut cursor = 8 + 12 * (chunks.len() + 1);
+        for (key, len) in chunks.into_iter().chain([([0; 4], 0)]) {
+            out.extend_from_slice(&key);
+            out.extend_from_slice(&(cursor as u64).to_be_bytes());
+            cursor = cursor.checked_add(len).ok_or_else(too_large)?;
+        }
+        out.try_reserve_exact(cursor.checked_add(H::LEN).and_then(|n| n.checked_sub(out.len())).ok_or_else(too_large)?)
+            .map_err(|_| too_large())?;
+        let mut total = 0;
+        for bucket in fan {
+            total += bucket;
+            put(&mut out, total);
+        }
+        for row in self.sorted() {
+            out.extend_from_slice(row.id.as_bytes());
+        }
+        let mut next_edge = 0;
+        for row in self.sorted() {
+            out.extend_from_slice(row.tree.as_bytes());
+            let parents = self.edges.get(row.parents.clone()).ok_or_else(invalid)?;
+            put(&mut out, parents.first().map(|&p| self.position(p)).transpose()?.unwrap_or(NONE));
+            let second = match parents {
+                [] | [_] => NONE,
+                [_, p] => self.position(*p)?,
+                [_, rest @ ..] => {
+                    let start = next_edge;
+                    next_edge += rest.len() as u32;
+                    start | HIGH
+                }
+            };
+            put(&mut out, second);
+            let packed = u64::from(row.generation.level) << 34 | (row.time & DATE_MASK);
+            out.extend_from_slice(&packed.to_be_bytes());
+        }
+        if corrected {
+            let mut next = 0;
+            for row in self.sorted() {
+                let delta = row.offset()?;
+                if delta < u64::from(HIGH) {
+                    put(&mut out, delta as u32);
+                } else {
+                    put(&mut out, HIGH | next);
+                    next += 1;
+                }
+            }
+            if overflow != 0 {
+                for row in self.sorted() {
+                    let delta = row.offset()?;
+                    if delta >= u64::from(HIGH) {
+                        out.extend_from_slice(&delta.to_be_bytes());
+                    }
+                }
+            }
+        }
+        if extra > 0 {
+            for row in self.sorted().filter(|row| row.parents.len() > 2) {
+                let parents = self.edges.get(row.parents.clone()).ok_or_else(invalid)?;
+                let (_, rest) = parents.split_first().ok_or_else(invalid)?;
+                let (last, rest) = rest.split_last().ok_or_else(invalid)?;
+                for &p in rest {
+                    put(&mut out, self.position(p)?);
+                }
+                put(&mut out, self.position(*last)? | HIGH);
+            }
+        }
+        if let Some(filters) = filters {
+            out.extend_from_slice(&filters.ends);
+            out.extend_from_slice(&filters.data);
+        }
+        if let Some(base) = self.base {
+            for id in base.layer_ids() {
+                out.extend_from_slice(id.as_bytes());
+            }
+        }
+        if out.len() != cursor {
+            return Err(invalid());
+        }
+        let mut digest = H::File::default();
+        digest.update(&out);
+        let checksum = digest.finish();
+        out.extend_from_slice(checksum.as_bytes());
+        Ok(GraphImage { bytes: out, checksum, count })
+    }
+}
+
+impl<H: HashKind> Row<H> {
+    fn offset(&self) -> Result<u64> {
+        self.generation.date.checked_sub(self.time & DATE_MASK).ok_or_else(invalid)
+    }
+}
+
+impl<H: HashKind> Graph<H> {
+    /// Build a complete candidate, leaving publication to the command driver.
+    pub fn encode_layer(
+        store: &ObjectStore<H>,
+        tips: &[Id<H>],
+        base: Option<&Self>,
+        corrected: bool,
+        changed_paths: Option<u32>,
+    ) -> Result<Option<GraphImage<H>>> {
+        if let Some(graph) = base
+            && !graph.verify_checksums()
+        {
+            return Err(invalid());
+        }
+        let plan = Plan::collect(store, tips, base)?;
+        if plan.rows.is_empty() {
+            return Ok(None);
+        }
+        let filters = changed_paths.map(|version| plan.filters(store, version)).transpose()?;
+        plan.encode(corrected && base.is_none_or(Graph::corrected_dates), filters).map(Some)
+    }
+}
+
+pub struct GraphImage<H: HashKind> {
+    pub bytes: Vec<u8>,
+    pub checksum: Id<H>,
+    pub count: usize,
+}
+
+pub struct GraphCheck {
+    pub complete: bool,
+    pub checksums_match: bool,
+}
+
+fn invalid() -> Error {
+    Error::corrupt("invalid commit-graph")
+}
+
+impl<H: HashKind> Layer<H> {
+    pub(super) fn checksum_matches(&self) -> bool {
+        let Some(len) = self.bytes.len().checked_sub(H::LEN) else { return false };
+        let Some(body) = self.bytes.get(..len) else { return false };
+        let mut digest = H::File::default();
+        digest.update(body);
+        digest.finish() == self.checksum
+    }
+}
+
+impl<H: HashKind> Graph<H> {
+    /// Only the verifier may examine an incomplete prefix. Neither a walk
+    /// nor a writer gets a Graph value for a broken chain.
+    pub fn check_files(store: &ObjectStore<H>, objects: &Path, shallow: bool) -> Result<GraphCheck> {
+        let info = objects.join("info");
+        let single = info.join("commit-graph");
+        let mut complete = true;
+        let graph = if single.try_exists().map_err(|e| Error::io("stat", &single, e))? {
+            Self::parse(fs::read(&single).map_err(|e| Error::io("read", &single, e))?).ok_or_else(invalid)?
+        } else {
+            let chain = info.join("commit-graphs/commit-graph-chain");
+            let absent = GraphCheck { complete: true, checksums_match: true };
+            match fs::metadata(&chain) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(absent),
+                Err(e) => return Err(Error::io("stat", &chain, e)),
+                Ok(meta) if meta.len() == 0 => return Ok(absent),
+                Ok(meta) if meta.len() > 256 * 66 => return Err(invalid()),
+                Ok(_) => (),
+            }
+            let data = fs::read(&chain).map_err(|e| Error::io("read", &chain, e))?;
+            let mut layers = Vec::new();
+            let mut lines = data.strip_suffix(b"\n").unwrap_or(&data).split(|&b| b == b'\n');
+            while let Some(line) = lines.next() {
+                let id = Id::<H>::from_hex(line).ok_or_else(invalid)?;
+                let name = format!("info/commit-graphs/graph-{id}.graph");
+                let Some(layer) = store.dirs().find_map(|dir| Layer::parse(fs::read(dir.join(&name)).ok()?, &layers))
+                else {
+                    complete = false;
+                    break;
+                };
+                let matches = layer.checksum == id;
+                layers.push(layer);
+                if !matches {
+                    complete = lines.next().is_none() && !layers.last().is_some_and(Layer::checksum_matches);
+                    break;
+                }
+            }
+            Self::from_layers(layers).ok_or_else(invalid)?
+        };
+        let checksums_match = graph.verify_layer_checksums(shallow);
+        graph.verify_commits(store, shallow)?;
+        Ok(GraphCheck { complete, checksums_match })
+    }
+
+    pub fn verify_layer_checksums(&self, shallow: bool) -> bool {
+        self.layers.iter().rev().take(if shallow { 1 } else { self.layers.len() }).all(Layer::checksum_matches)
+    }
+
+    /// Verify parents, generation constraints, dates and trees against the ODB.
+    /// A shallow check still follows parent positions into the base layers.
+    pub fn verify_commits(&self, store: &ObjectStore<H>, shallow: bool) -> Result<()> {
+        let mut reader = store.reader();
+        let mut buf = Vec::new();
+        for layer in self.layers.iter().rev().take(if shallow { 1 } else { self.layers.len() }) {
+            let mut zero = None;
+            for i in 0..layer.end.checked_sub(layer.start).ok_or_else(invalid)? {
+                let id = layer.id(i).and_then(Id::<H>::from_bytes).ok_or_else(invalid)?;
+                let entry = layer.entry(i, self.corrected).ok_or_else(invalid)?;
+                if reader.read(&id, &mut buf)? != ObjectKind::Commit {
+                    return Err(invalid());
+                }
+                let commit = Commit::<H>::parse(&buf)?;
+                if entry.tree != commit.tree || entry.time != commit.time {
+                    return Err(Error::corrupt(format!("commit-graph tree or date differs for {id}")));
+                }
+                if zero.get_or_insert(entry.generation == 0) != &(entry.generation == 0) {
+                    return Err(Error::corrupt("mixed zero and nonzero generations"));
+                }
+                let mut expected = commit.parents();
+                let mut maximum = 0;
+                for pos in entry.parents() {
+                    let base = self.layers.get(self.layers.partition_point(|l| l.end <= pos)).ok_or_else(invalid)?;
+                    let local = pos.checked_sub(base.start).ok_or_else(invalid)?;
+                    let parent = expected.next().ok_or_else(invalid)?;
+                    if base.id(local) != Some(parent.as_bytes()) {
+                        return Err(invalid());
+                    }
+                    maximum = maximum.max(base.entry(local, self.corrected).ok_or_else(invalid)?.generation);
+                }
+                if expected.next().is_some() {
+                    return Err(invalid());
+                }
+                let saturated = !self.corrected && maximum == (1 << 30) - 1 && entry.generation == maximum;
+                if entry.generation != 0 && !saturated && entry.generation <= maximum {
+                    return Err(Error::corrupt(format!("invalid commit-graph generation for {id}")));
+                }
+            }
+        }
+        Ok(())
+    }
+}

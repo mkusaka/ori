@@ -11,10 +11,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 mod existing;
+mod flight;
 mod fsck;
 mod stages;
 mod stats;
-pub use fsck::{Fsck, FsckScope};
+pub use fsck::{Fsck, FsckScope, Inspection};
 pub use stages::{Received, Verified};
 pub use stats::PackStat;
 #[cfg(test)]
@@ -26,6 +27,11 @@ mod thin;
 /// Answers links that are not satisfied inside a received pack.
 pub trait Connectivity<H: HashKind> {
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()>;
+
+    /// A shallow boundary may omit parents, never the tree or a tag target.
+    fn check_parent(&mut self, _commit: &Id<H>, parent: &Id<H>) -> Result<()> {
+        self.check(parent, ObjectKind::Commit)
+    }
 }
 impl<H: HashKind> Connectivity<H> for &ObjectStore<H> {
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
@@ -45,6 +51,8 @@ pub struct ReceiveOptions {
     pub fsck_objects: bool,
     pub fsck: Fsck,
     pub keep: Option<Vec<u8>>,
+    /// Raw marker contents for a blob:none transfer. No other link may be missing.
+    pub promisor: Option<Vec<u8>>,
     pub output: Option<PathBuf>,
     pub pack_path: Option<PathBuf>,
     pub no_reverse_index: bool,
@@ -110,9 +118,12 @@ struct Item<H: HashKind> {
     start: u64,
     end: u64,
     size: u64,
+    /// Scheduling estimate only. Never reserve memory from a delta header.
+    work: u64,
     crc: u32,
     entry: Entry<H>,
     resolved: Option<(Id<H>, ObjectKind)>,
+    redundant: bool,
 }
 struct Batch<H: HashKind> {
     tail: Vec<u8>,
@@ -120,6 +131,14 @@ struct Batch<H: HashKind> {
     checksum: Id<H>,
 }
 fn scan<H: HashKind>(input: impl Read, temp: impl Write, pipe: bool) -> Result<Batch<H>> {
+    scan_pages(input, temp, pipe, None)
+}
+fn scan_pages<H: HashKind>(
+    input: impl Read,
+    temp: impl Write,
+    pipe: bool,
+    mut flight: Option<&mut flight::Producer<H>>,
+) -> Result<Batch<H>> {
     let mut stream = Incoming::<H, _, _> {
         input: BufReader::with_capacity(65536, input),
         file: BufWriter::with_capacity(65536, temp),
@@ -137,7 +156,10 @@ fn scan<H: HashKind>(input: impl Read, temp: impl Write, pipe: bool) -> Result<B
     let mut items = Vec::new();
     let mut buf = [0; 32768];
     let mut state = None;
-    for _ in 0..u32::from_be_bytes([i, j, k, l]) {
+    let count = u32::from_be_bytes([i, j, k, l]);
+    let mut page_start = stream.pos;
+    let mut deltas = false;
+    for remaining in (0..count).rev() {
         stream.crc.reset();
         let offset = stream.pos;
         let (entry, size) = pack::header(&mut stream, offset)?;
@@ -151,10 +173,15 @@ fn scan<H: HashKind>(input: impl Read, temp: impl Write, pipe: bool) -> Result<B
             None => Decoder::new(&mut stream),
         };
         let mut left = size;
+        let mut work = size;
         loop {
             let n = decoder.read(&mut buf).map_err(io_error)?;
             if n == 0 {
                 break;
+            }
+            if hash.is_none() && left == size {
+                work = delta::sizes(&mut &buf[..n])
+                    .map_or(u64::MAX, |(base, result)| base.saturating_add(size).saturating_add(result));
             }
             left = left.checked_sub(n as u64).ok_or_else(invalid)?;
             if let Some((h, _)) = &mut hash {
@@ -169,15 +196,28 @@ fn scan<H: HashKind>(input: impl Read, temp: impl Write, pipe: bool) -> Result<B
             Some((h, kind)) => Some((h.finish()?, kind)),
             None => None,
         };
+        deltas |= resolved.is_none();
         items.push(Item {
             offset,
             start,
             end: stream.pos,
             size,
+            work,
             crc: std::mem::take(&mut stream.crc).finalize(),
             entry,
             resolved,
+            redundant: false,
         });
+        // A positional read by the resolver must never race the buffered
+        // writer. Only hand off complete records from a flushed prefix.
+        if deltas
+            && let Some(sender) = flight.as_deref_mut()
+            && (remaining == 0 || items.len() >= 128 || stream.pos.saturating_sub(page_start) >= 128 * 1024)
+        {
+            stream.file.flush().map_err(io_error)?;
+            sender.send(std::mem::take(&mut items))?;
+            page_start = stream.pos;
+        }
     }
     if let Some(e) = stream.error {
         return Err(io_error(e));
@@ -212,6 +252,13 @@ impl Bases {
         self.queue.push_back((key, data));
     }
 }
+#[derive(Default)]
+struct Waiting<H: HashKind> {
+    registered: usize,
+    offsets: HashMap<u64, Vec<usize>>,
+    refs: HashMap<Id<H>, Vec<usize>>,
+}
+
 struct Resolver<'a, H: HashKind> {
     file: &'a File,
     offsets: HashMap<u64, usize>,
@@ -276,13 +323,19 @@ impl<H: HashKind> Resolver<'_, H> {
         Ok((key, id, kind))
     }
     fn resolve(&mut self, items: &mut [Item<H>], workers: usize) -> Result<bool> {
-        let mut offsets = HashMap::<u64, Vec<usize>>::new();
-        let mut refs = HashMap::<Id<H>, Vec<usize>>::new();
+        self.advance(items, workers, &mut Waiting::default())
+    }
+    fn advance(&mut self, items: &mut [Item<H>], workers: usize, waiting: &mut Waiting<H>) -> Result<bool> {
+        let Waiting { registered, offsets, refs } = waiting;
         let mut ready = Vec::new();
-        for (key, item) in items.iter().enumerate() {
+        for (key, item) in items.iter().enumerate().skip(*registered) {
             self.offsets.insert(item.offset, key);
             if let Some((id, _)) = item.resolved {
-                self.ids.insert(id, key);
+                self.ids.entry(id).or_insert(key);
+                ready.extend(offsets.remove(&item.offset).unwrap_or_default());
+                ready.extend(refs.remove(&id).unwrap_or_default());
+            } else if self.parent(item).and_then(|i| items.get(i)).is_some_and(|base| base.resolved.is_some()) {
+                ready.push(key);
             } else {
                 match item.entry {
                     Entry::Ofs(off) => offsets.entry(off).or_default().push(key),
@@ -291,16 +344,22 @@ impl<H: HashKind> Resolver<'_, H> {
                 }
             }
         }
-        for item in items.iter() {
-            if let Some((id, _)) = item.resolved {
-                ready.extend(offsets.remove(&item.offset).unwrap_or_default());
-                ready.extend(refs.remove(&id).unwrap_or_default());
-            }
-        }
+        *registered = items.len();
         while !ready.is_empty() {
-            let n = workers.max(1).min(fori_core::threads(ready.len()));
+            // The coordinator handles small waves itself. Bound concurrent
+            // base + delta + result work; one oversized job runs alone.
+            let mut largest = 1usize;
+            let mut work = 0usize;
+            for &key in &ready {
+                let item = items.get(key).ok_or_else(invalid)?;
+                let cost = usize::try_from(item.work).unwrap_or(usize::MAX);
+                largest = largest.max(cost);
+                work = work.saturating_add(cost);
+            }
+            let jobs = workers.min(self.limit / largest).min(ready.len()).min(work.div_ceil(2 << 20));
+            let n = fori_core::threads(jobs);
             let run = |keys: &[usize]| {
-                keys.iter().map(|&key| self.solve(items, key, &offsets, &refs)).collect::<Result<Vec<_>>>()
+                keys.iter().map(|&key| self.solve(items, key, offsets, refs)).collect::<Result<Vec<_>>>()
             };
             let results = if n == 1 {
                 run(&ready)?
@@ -325,7 +384,9 @@ impl<H: HashKind> Resolver<'_, H> {
                 item.resolved = Some((id, kind));
                 ready.extend(offsets.remove(&item.offset).unwrap_or_default());
                 ready.extend(refs.remove(&id).unwrap_or_default());
-                self.ids.insert(id, key);
+                // A later delta with the same ID can depend on this very
+                // base. Never redirect an already resolved edge to it.
+                self.ids.entry(id).or_insert(key);
             }
         }
         Ok(offsets.is_empty() && refs.is_empty())

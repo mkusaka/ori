@@ -12,7 +12,7 @@ pub(super) struct Delta<H: HashKind> {
 }
 
 fn too_large() -> Error {
-    Error::unsupported("oversized reftable block")
+    Error::invalid("entry too large")
 }
 fn u24(out: &mut Vec<u8>, n: usize) -> Result<()> {
     let [0, a, b, c] = u32::try_from(n).map_err(|_| too_large())?.to_be_bytes() else {
@@ -54,7 +54,7 @@ fn compress(input: &[u8], dst: &mut Vec<u8>) -> Result<()> {
     }
 }
 
-const BLOCK_SIZE: usize = 4096;
+use super::Settings;
 
 #[derive(Default)]
 struct Block {
@@ -69,10 +69,11 @@ impl Block {
         key: &[u8],
         tag: u64,
         base: usize,
+        settings: Settings,
         value: &impl Fn(&mut Vec<u8>) -> Result<()>,
     ) -> Result<bool> {
         let start = self.data.len();
-        let prefix = if self.count.is_multiple_of(16) {
+        let prefix = if self.count.is_multiple_of(settings.restart_interval) {
             0
         } else {
             key.iter().zip(&self.last).take_while(|(a, b)| a == b).count()
@@ -88,7 +89,7 @@ impl Block {
             .saturating_add(base)
             .saturating_add(self.offsets.len())
             .saturating_add(if prefix == 0 { 5 } else { 2 });
-        if total > BLOCK_SIZE {
+        if total > settings.block_size || (prefix == 0 && self.offsets.len() / 3 >= usize::from(u16::MAX)) {
             self.data.truncate(start);
             return Ok(false);
         }
@@ -117,21 +118,22 @@ impl Block {
 
 // Padding is only emitted when another block follows in the same section.
 struct Section {
+    settings: Settings,
     kind: u8,
     base: usize,
     block: Block,
     index: Vec<(Vec<u8>, u64)>,
 }
 impl Section {
-    fn new(kind: u8, base: usize) -> Self {
-        Self { kind, base, block: Block::default(), index: Vec::new() }
+    fn new(kind: u8, base: usize, settings: Settings) -> Self {
+        Self { settings, kind, base, block: Block::default(), index: Vec::new() }
     }
     fn flush(&mut self, out: &mut Vec<u8>, pad: bool) -> Result<()> {
         let pos = if self.base > 4 { 0 } else { out.len() };
         self.index.push((std::mem::take(&mut self.block.last), pos as u64));
         std::mem::take(&mut self.block).finish(out, self.kind, self.base)?;
         if pad && self.kind != b'g' {
-            out.resize(pos.checked_add(BLOCK_SIZE).ok_or_else(too_large)?, 0);
+            out.resize(pos.checked_add(self.settings.block_size).ok_or_else(too_large)?, 0);
         }
         self.base = 4;
         Ok(())
@@ -143,12 +145,12 @@ impl Section {
         tag: u64,
         value: impl Fn(&mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
-        if !self.block.try_record(key, tag, self.base, &value)? {
+        if !self.block.try_record(key, tag, self.base, self.settings, &value)? {
             if self.block.count == 0 {
                 return Err(too_large());
             }
             self.flush(out, true)?;
-            if !self.block.try_record(key, tag, self.base, &value)? {
+            if !self.block.try_record(key, tag, self.base, self.settings, &value)? {
                 return Err(too_large());
             }
         }
@@ -190,13 +192,24 @@ fn log_value<H: HashKind>(out: &mut Vec<u8>, line: &[u8]) -> Result<()> {
     string(out, email);
     var(out, entry.timestamp);
     out.extend_from_slice(&minutes.to_be_bytes());
+    // Expiry creates a marker with a null message (no separator). Compaction
+    // reads it back as an empty string and writes the usual terminating LF.
+    if entry.old.is_null()
+        && entry.new.is_null()
+        && entry.timestamp == 0
+        && entry.committer == b" <>"
+        && !line.contains(&b'\t')
+    {
+        var(out, 0);
+        return Ok(());
+    }
     var(out, (entry.message.len() as u64).checked_add(1).ok_or_else(too_large)?);
     out.extend_from_slice(entry.message);
     out.push(b'\n');
     Ok(())
 }
 
-fn object_blocks(out: &mut Vec<u8>, mut objects: Vec<(&[u8], u64)>) -> Result<(u64, u64)> {
+fn object_blocks(out: &mut Vec<u8>, mut objects: Vec<(&[u8], u64)>, settings: Settings) -> Result<(u64, u64)> {
     if objects.is_empty() {
         return Ok((0, 0));
     }
@@ -214,10 +227,10 @@ fn object_blocks(out: &mut Vec<u8>, mut objects: Vec<(&[u8], u64)>) -> Result<(u
     if width > 31 {
         return Ok((0, 0));
     }
-    let start = out.len().checked_next_multiple_of(BLOCK_SIZE).ok_or_else(too_large)?;
+    let start = out.len().checked_next_multiple_of(settings.block_size).ok_or_else(too_large)?;
     out.resize(start, 0);
     let position = (start as u64).checked_mul(32).ok_or_else(too_large)? | width as u64;
-    let mut section = Section::new(b'o', 4);
+    let mut section = Section::new(b'o', 4, settings);
     let mut offsets = Vec::new();
     for group in objects.chunk_by(|a, b| a.0 == b.0) {
         let key = group.first().and_then(|(id, _)| id.get(..width)).ok_or_else(too_large)?;
@@ -228,7 +241,7 @@ fn object_blocks(out: &mut Vec<u8>, mut objects: Vec<(&[u8], u64)>) -> Result<(u
             previous = *pos;
         }
         // Zero count tells readers to scan if the posting list cannot fit.
-        let count = if offsets.len() > BLOCK_SIZE - 64 {
+        let count = if offsets.len() > settings.block_size.saturating_sub(64) {
             offsets.clear();
             0
         } else {
@@ -247,10 +260,10 @@ fn object_blocks(out: &mut Vec<u8>, mut objects: Vec<(&[u8], u64)>) -> Result<(u
 }
 
 impl<H: HashKind> Delta<H> {
-    pub(super) fn encode(&self, min: u64, max: u64) -> Result<Vec<u8>> {
+    pub(super) fn encode(&self, min: u64, max: u64, settings: Settings) -> Result<Vec<u8>> {
         let mut out = b"REFT".to_vec();
         out.push(if H::LEN == 20 { 1 } else { 2 });
-        u24(&mut out, BLOCK_SIZE)?;
+        u24(&mut out, settings.block_size)?;
         out.extend_from_slice(&min.to_be_bytes());
         out.extend_from_slice(&max.to_be_bytes());
         if H::LEN != 20 {
@@ -264,7 +277,7 @@ impl<H: HashKind> Delta<H> {
         let mut object_index = 0u64;
         let mut log_index = 0u64;
         if !self.refs.is_empty() {
-            let mut section = Section::new(b'r', base);
+            let mut section = Section::new(b'r', base, settings);
             for (key, (index, value)) in &self.refs {
                 let tag = match value {
                     None => 0,
@@ -286,7 +299,9 @@ impl<H: HashKind> Delta<H> {
                     }
                     Ok(())
                 })?;
-                if let Some(Target::Direct(id, peel)) = value {
+                if settings.index_objects
+                    && let Some(Target::Direct(id, peel)) = value
+                {
                     let pos = if section.base > 4 { 0 } else { out.len() as u64 };
                     objects.push((id.as_bytes(), pos));
                     if let Peel::Peeled(target) = peel {
@@ -296,7 +311,7 @@ impl<H: HashKind> Delta<H> {
             }
             ref_index = section.finish(&mut out)?;
             if ref_index != 0 {
-                (object_pos, object_index) = object_blocks(&mut out, objects)?;
+                (object_pos, object_index) = object_blocks(&mut out, objects, settings)?;
             }
             base = 4;
         }
@@ -305,7 +320,7 @@ impl<H: HashKind> Delta<H> {
             if base == 4 {
                 log_pos = out.len() as u64;
             }
-            let mut section = Section::new(b'g', base);
+            let mut section = Section::new(b'g', base, settings);
             let mut key = Vec::new();
             for ((name, Reverse(index)), line) in &self.logs {
                 key.clear();

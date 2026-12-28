@@ -1,0 +1,160 @@
+//! One observation per driver. Only the client combines the provider's
+//! interval with evidence from a previous whole-worktree scan.
+mod git;
+mod private;
+mod state;
+
+use crate::{stage::Snapshot, working::Updates};
+use fori_core::{Error, HashKind, ObjectKind, Result, hash_object, watch::Cursor};
+use fori_index::{
+    Comparison,
+    changes::{Changes, Coverage, MonitorUpdate},
+};
+use fori_repo::Repository;
+use fori_work::{Scan, Untracked};
+use state::State;
+
+#[derive(Default)]
+pub(crate) struct Observation {
+    pub(crate) reuse: bool,
+    pub(crate) active: bool,
+    baseline: Option<(State, Cursor)>,
+    update: Option<MonitorUpdate>,
+    force: bool,
+}
+
+pub(crate) fn query<H: HashKind>(repo: &Repository, base: &Snapshot<H>) -> Result<Observation> {
+    let old = base.index.monitor();
+    let git = git::Git::configured(repo)?;
+    let private = git.is_none() && repo.config.boolean("fori.watch", false)?;
+    if git.is_none() && !private {
+        return Ok(if old.is_some() {
+            Observation { update: Some(base.index.monitor_update(None)?), force: true, ..Observation::default() }
+        } else {
+            Observation::default()
+        });
+    }
+    let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
+    if let Some(provider) = git {
+        let coverage = provider.since(root, old.map(|m| m.token()));
+        let state = State::bind(repo, base, true);
+        let saved = state.as_ref().and_then(State::read);
+        // The Git cursor is always the one in this exact DIRC. The private
+        // witness stores only a marker for this provider, not a second FSMN.
+        let marker = Cursor { epoch: 0, position: 0 };
+        let reuse = old.is_some_and(|m| !m.token().is_empty())
+            && saved == Some(marker)
+            && matches!(&coverage, Coverage::Delta { events, .. } if events.is_empty());
+        if !reuse
+            && saved.is_some()
+            && let Some(state) = &state
+        {
+            state.retire();
+        }
+        trace("git", &coverage, reuse);
+        let force = old.is_none()
+            || match &coverage {
+                Coverage::Full(_) => old.is_some_and(|m| base.index.slots().any(|s| m.valid(s))),
+                Coverage::Delta { events, .. } => events.iter().take(101).count() > 100,
+            };
+        let baseline =
+            if old.is_some() && matches!(coverage, Coverage::Delta { .. }) { state.map(|s| (s, marker)) } else { None };
+        let update = if reuse {
+            None
+        } else {
+            Some(base.index.after_monitor(&coverage, repo.config.boolean("core.ignorecase", false)?)?)
+        };
+        Ok(Observation { reuse, active: true, baseline, update, force })
+    } else {
+        let state = State::bind(repo, base, false);
+        let saved = state.as_ref().and_then(State::read);
+        let coverage = private::Client(&repo.layout.git_dir).since(root, saved.as_ref());
+        let reuse = saved.is_some() && matches!(&coverage, Coverage::Delta { events, .. } if events.is_empty());
+        if !reuse
+            && saved.is_some()
+            && let Some(state) = &state
+        {
+            state.retire();
+        }
+        trace("private", &coverage, reuse);
+        let baseline = state.zip(coverage.through().copied());
+        let update = if old.is_some() { Some(base.index.monitor_update(None)?) } else { None };
+        Ok(Observation { reuse, active: true, baseline, update, force: old.is_some() })
+    }
+}
+
+fn trace<T>(provider: &str, coverage: &Coverage<T>, reuse: bool) {
+    if std::env::var_os("FORI_TRACE_WATCH").is_some() {
+        let interval = match coverage {
+            Coverage::Full(None) => "unavailable",
+            Coverage::Full(Some(_)) => "full",
+            Coverage::Delta { events, .. } if events.is_empty() => "empty",
+            Coverage::Delta { .. } => "changed",
+        };
+        eprintln!("watch {provider} {interval} reuse={reuse}");
+    }
+}
+
+impl Observation {
+    pub(crate) fn scan<H: HashKind>(&mut self, repo: &Repository, base: &Snapshot<H>, mode: Untracked) -> Result<Scan> {
+        match self.baseline.as_mut().and_then(|(state, _)| state.rules.take()) {
+            Some(rules) => {
+                let (scan, local_rules) = fori_work::scan_with_ignore(repo, &base.index, mode, rules)?;
+                if !local_rules {
+                    self.baseline = None;
+                }
+                Ok(scan)
+            }
+            None => fori_work::scan(repo, &base.index, mode),
+        }
+    }
+
+    pub(crate) fn remember<H: HashKind>(&self, base: &Snapshot<H>, scan: &Scan, mode: Untracked) {
+        if mode != Untracked::No
+            && let Some((state, cursor)) = &self.baseline
+            && state::ordinary(base, scan)
+        {
+            let _ = state.save(*cursor);
+        }
+    }
+
+    /// A failed optional lock leaves both the token and its bits untouched.
+    /// A partial observation cannot clear any unexamined dirty slot.
+    pub(crate) fn apply<H: HashKind>(
+        self,
+        repo: &Repository,
+        base: &Snapshot<H>,
+        scan: &Scan,
+        start: usize,
+        updates: &mut Updates<H>,
+    ) -> Result<()> {
+        let Some(mut update) = self.update else { return Ok(()) };
+        updates.force_write |= self.force;
+        if update.enabled() {
+            let policy = repo.policies()?.stat;
+            let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
+            for (slot, actual) in base.index.slots().skip(start).zip(&scan.tracked) {
+                let Some(file) = actual else {
+                    update.invalidate(slot)?;
+                    continue;
+                };
+                let e = base.index.entry(slot)?;
+                if e.stage == 0
+                    && e.mode != 0o160000
+                    && !e.flags.intent_to_add
+                    && !e.flags.skip_worktree
+                    && !e.flags.assume_valid
+                    && (!e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds) || updates.has_compared(slot))
+                    && e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false) == Comparison::Clean
+                {
+                    updates.force_write |= !update.valid(slot);
+                    update.checked(slot)?;
+                } else {
+                    update.invalidate(slot)?;
+                }
+            }
+        }
+        updates.monitor = Some(update);
+        Ok(())
+    }
+}

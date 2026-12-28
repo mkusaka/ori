@@ -2,43 +2,75 @@
 #![forbid(unsafe_code)]
 
 mod add;
+mod alias;
+mod blame;
 mod branch;
 mod cat_file;
+mod check_attr;
+mod check_ignore;
 mod checkout_index;
+mod clone;
+pub(crate) mod colour;
 mod commit;
+mod commit_graph;
 mod config;
 mod count_objects;
+mod describe;
 mod diff;
 mod diff_tree;
 mod effects;
 mod fetch;
 mod for_each_ref;
+mod fsck;
+mod grep;
+mod hash_object;
 mod index_pack;
+mod init;
 mod log;
 mod ls_files;
 mod ls_remote;
+mod merge;
 mod merge_base;
 mod merge_file;
+mod merge_tree;
+mod mktree;
+mod monitor;
+mod multi_pack_index;
+mod name_rev;
+mod notes;
 mod options;
 mod pack_objects;
+mod pager;
 mod pretty;
+mod prune;
+mod prune_packed;
+mod push;
 mod ranges;
 mod read_tree;
+mod reflog;
 mod refs;
 mod remote;
+mod repack;
+mod rerere;
 mod reset;
 mod restore;
 mod rev_list;
 mod rev_parse;
 mod revision;
+mod sequence;
 mod show;
 mod show_ref;
+mod signature;
 mod stage;
+mod stash;
 mod status;
+mod stripspace;
 mod switch;
 mod tag;
 mod transfer;
+mod unpack_objects;
 mod update_ref;
+mod var;
 mod verify_pack;
 mod working;
 mod worktree;
@@ -52,17 +84,36 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 pub enum ExitStatus {
-    Success = 0,
-    Failure = 1,
-    NoMatch = 2,
-    AlreadyExists = 3,
-    ConfigWrite = 4,
-    ConfigNothing = 5,
-    ConfigPattern = 6,
-    Fatal = 128,
-    Usage = 129,
+    Success,
+    Failure,
+    NoMatch,
+    AlreadyExists,
+    ConfigWrite,
+    ConfigNothing,
+    ConfigPattern,
+    Fatal,
+    Usage,
+    Negative,
+    Code(u8),
+}
+
+impl ExitStatus {
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Success => 0,
+            Self::Failure => 1,
+            Self::NoMatch => 2,
+            Self::AlreadyExists => 3,
+            Self::ConfigWrite => 4,
+            Self::ConfigNothing => 5,
+            Self::ConfigPattern => 6,
+            Self::Fatal => 128,
+            Self::Usage => 129,
+            Self::Negative => 255,
+            Self::Code(code) => code,
+        }
+    }
 }
 
 pub(crate) struct Context<'a> {
@@ -74,6 +125,7 @@ pub(crate) struct Context<'a> {
     pub git_dir: Option<OsString>,
     storage: std::cell::OnceCell<fori_repo::Storage>,
     author_env: Option<[OsString; 3]>,
+    paging: bool,
 }
 
 impl Context<'_> {
@@ -115,18 +167,63 @@ fn output_error(e: io::Error) -> Error {
 
 type Driver = fn(&mut Context<'_>, &[OsString]) -> Result<ExitStatus>;
 
-const COMMANDS: &[(&[u8], Driver)] = &[
-    (b"check-ref-format", refs::check),
-    (b"var", refs::var),
+pub(crate) struct Standalone<'a> {
+    pub config: fori_repo::Config,
+    pub cwd: PathBuf,
+    pub overrides: Vec<OsString>,
+    pub out: &'a mut dyn Write,
+}
+
+type StandaloneDriver = fn(&mut Standalone<'_>, &[OsString]) -> Result<ExitStatus>;
+
+#[derive(Clone, Copy)]
+enum Needs {
+    Repository(Driver),
+    RepositoryIfThere(Driver, StandaloneDriver),
+    Nothing(StandaloneDriver),
+}
+
+// Rows with no setup column require a repository. Carry the appropriate
+// driver in each variant so that a missing repository cannot reach Context.
+macro_rules! commands {
+    (@row $driver:path) => { Needs::Repository($driver) };
+    (@row $driver:path, Nothing) => { Needs::Nothing($driver) };
+    (@row $driver:path, RepositoryIfThere($fallback:path)) => { Needs::RepositoryIfThere($driver, $fallback) };
+    ($(($name:literal, $driver:path $(, $setup:ident $(($fallback:path))?)?)),* $(,)?) => {
+        &[$(($name,commands!(@row $driver $(, $setup $(($fallback))?)?))),*]
+    };
+}
+
+fn unsupported_standalone(_: &mut Standalone<'_>, _: &[OsString]) -> Result<ExitStatus> {
+    Err(Error::unsupported("command outside repository"))
+}
+
+const COMMANDS: &[(&[u8], Needs)] = commands![
+    (b"init", init::run, Nothing),
+    (b"clone", clone::run, Nothing),
+    (b"check-ref-format", refs::check, RepositoryIfThere(refs::standalone)),
+    (b"var", var::run, RepositoryIfThere(var::standalone)),
     (b"rev-parse", rev_parse::run),
     (b"rev-list", rev_list::run),
     (b"merge-base", merge_base::run),
-    (b"merge-file", merge_file::run),
+    (b"merge-file", merge_file::run, RepositoryIfThere(merge_file::standalone)),
+    (b"merge-tree", merge_tree::run),
+    (b"merge", merge::run),
+    (b"cherry-pick", sequence::cherry_pick),
+    (b"revert", sequence::revert),
+    (b"rebase", sequence::rebase::run),
+    (b"rerere", rerere::run),
     (b"for-each-ref", for_each_ref::run),
+    (b"grep", grep::run, RepositoryIfThere(grep::standalone)),
+    (b"fsck", fsck::run),
+    (b"blame", blame::run),
     (b"branch", branch::run),
     (b"pack-refs", refs::pack),
+    (b"notes", notes::run),
+    (b"reflog", reflog::run),
     (b"refs", refs::run),
     (b"show-ref", show_ref::run),
+    (b"stash", stash::run),
     (b"status", status::run),
     (b"add", add::run),
     (b"read-tree", read_tree::run),
@@ -136,26 +233,40 @@ const COMMANDS: &[(&[u8], Driver)] = &[
     (b"checkout", switch::checkout),
     (b"worktree", worktree::run),
     (b"write-tree", write_tree::run),
+    (b"mktree", mktree::run),
+    (b"stripspace", stripspace::run, RepositoryIfThere(stripspace::standalone)),
     (b"tag", tag::run),
     (b"update-ref", update_ref::run),
     (b"symbolic-ref", update_ref::symbolic),
-    (b"diff", diff_tree::diff),
+    (b"diff", diff_tree::diff, RepositoryIfThere(unsupported_standalone)),
+    (b"describe", describe::run),
+    (b"name-rev", name_rev::run),
     (b"diff-tree", diff_tree::run),
     (b"diff-index", diff_tree::index),
     (b"diff-files", diff_tree::files),
     (b"commit", commit::run),
+    (b"commit-graph", commit_graph::run),
     (b"count-objects", count_objects::run),
-    (b"verify-pack", verify_pack::run),
-    (b"config", config::run),
+    (b"verify-pack", verify_pack::run, RepositoryIfThere(verify_pack::standalone)),
+    (b"config", config::run, RepositoryIfThere(config::standalone)),
     (b"cat-file", cat_file::run),
+    (b"check-attr", check_attr::run),
+    (b"check-ignore", check_ignore::run),
+    (b"hash-object", hash_object::run, RepositoryIfThere(hash_object::standalone)),
     (b"checkout-index", checkout_index::run),
-    (b"index-pack", index_pack::run),
+    (b"index-pack", index_pack::run, RepositoryIfThere(unsupported_standalone)),
+    (b"unpack-objects", unpack_objects::run),
+    (b"multi-pack-index", multi_pack_index::run),
     (b"pack-objects", pack_objects::run),
+    (b"prune", prune::run),
+    (b"prune-packed", prune_packed::run),
+    (b"repack", repack::run),
     (b"ls-files", ls_files::run),
     (b"log", log::run),
     (b"show", log::show),
     (b"fetch", fetch::run),
-    (b"ls-remote", ls_remote::run),
+    (b"push", push::run),
+    (b"ls-remote", ls_remote::run, RepositoryIfThere(ls_remote::standalone)),
     (b"remote", remote::run),
 ];
 

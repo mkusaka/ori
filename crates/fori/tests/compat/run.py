@@ -95,7 +95,9 @@ class Repo:
         return path
 
     def state(self, raw=False):
-        return snapshot(self.git, self.base, self.env, self.algo, raw, self.held)
+        # Trace requests concern the client, not the Git subprocesses observing it.
+        env = {k: v for k, v in self.env.items() if not k.startswith('GIT_TRACE')}
+        return snapshot(self.git, self.base, env, self.algo, raw, self.held)
 
     def normalize(self, value):
         return tuple(v.replace(os.fsencode(self.base), b'<ROOT>') if isinstance(v,bytes) else v for v in value)
@@ -175,14 +177,21 @@ def run_steps(base, repos, candidate, scenario):
         initial = [r.state() for r in repos]
         allow_error_temps(*initial,allowed)
         before = difference(*initial,'fixture')
-        if before or steps[0] != steps[1]:
-            return 'failed', before or 'different scenario instructions'
+        if before:
+            return 'failed', before
+        if steps[0] != steps[1]:
+            # Absolute pathspecs must point into the corresponding fixture.
+            if None in steps or steps[0][1] != steps[1][1]:
+                return 'failed', 'different scenario instructions'
+            paths = [r.normalize(map(os.fsencode, s[0])) for r, s in zip(repos, steps)]
+            if paths[0] != paths[1]:
+                return 'failed', 'different scenario instructions'
         if steps[0] is None:
             break
         args,data = steps[0]
         label = f'{number} {args}'
         original = right.state(raw=True)
-        outputs = [r.call(t,args,data) for r,t in zip(repos,(git,candidate))]
+        outputs = [r.call(t, s[0], data) for r,t,s in zip(repos,(git,candidate),steps)]
         for side, output in zip(('upstream','candidate'),outputs):
             for field,value in zip(('exit','stdout','stderr'), output):
                 (base/f'{number}.{side}.{field}').write_bytes(value if isinstance(value,bytes) else str(value).encode())

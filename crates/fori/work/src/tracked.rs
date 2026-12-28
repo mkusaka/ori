@@ -12,6 +12,7 @@ use std::thread;
 pub struct FileStat {
     pub stat: StatData,
     pub mode: u32,
+    pub nlink: u64,
 }
 impl From<rustix::fs::Stat> for FileStat {
     // stat field widths differ between macOS and Linux.
@@ -19,6 +20,7 @@ impl From<rustix::fs::Stat> for FileStat {
     fn from(s: rustix::fs::Stat) -> Self {
         Self {
             mode: u32::from(s.st_mode),
+            nlink: u64::from(s.st_nlink),
             stat: StatData {
                 ctime: Timestamp { sec: s.st_ctime as u32, nsec: s.st_ctime_nsec as u32 },
                 mtime: Timestamp { sec: s.st_mtime as u32, nsec: s.st_mtime_nsec as u32 },
@@ -206,6 +208,29 @@ impl<'a> Directory<'a> {
             Some(table) => table.get(name).copied(),
             None => self.tracked(name),
         }
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn cached_files(
+        &self,
+        parent: rustix::fd::BorrowedFd<'_>,
+        out: &mut [Option<FileStat>],
+        scratch: &mut Vec<u8>,
+        flags: AtFlags,
+    ) -> bool {
+        scratch.clear();
+        scratch.extend_from_slice(self.name);
+        scratch.push(b'/');
+        let base = scratch.len();
+        for file in &self.files {
+            scratch.truncate(base);
+            scratch.extend_from_slice(file.name);
+            out[file.position - self.start] = match statat(parent, scratch.as_slice(), flags) {
+                Ok(st) => Some(st.into()),
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => None,
+                Err(_) => return false,
+            };
+        }
+        true
     }
     fn tracked(&self, name: &[u8]) -> Option<usize> {
         self.files

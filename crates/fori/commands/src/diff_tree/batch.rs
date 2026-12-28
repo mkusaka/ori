@@ -82,11 +82,17 @@ impl<'a, H: HashKind> Batches<'a, H> {
             }
             if opts.bodies() {
                 for p in group {
-                    if p.old.id != p.new.id {
-                        for item in [p.old, p.new] {
-                            if blob(item) && q.content(item.id).is_none() {
-                                self.ids.push(item.id);
-                            }
+                    for item in [p.old, p.new] {
+                        if !blob(item) {
+                            continue;
+                        }
+                        // Raw output preserves invalid tree entries, but a present
+                        // file with a null id is not the empty side of a patch.
+                        if item.id.is_null() {
+                            return Err(Error::corrupt("null blob id"));
+                        }
+                        if p.old.id != p.new.id && q.content(item.id).is_none() {
+                            self.ids.push(item.id);
                         }
                     }
                 }

@@ -1,0 +1,141 @@
+//! `grep --no-index` without a repository has neither an index nor a
+//! repository attribute stack. Open each component relative to its parent.
+use super::{ExitStatus, Matches, Options, Pathspec, Source, options, output_error};
+use crate::Standalone;
+use fori_core::{Error, Result};
+use rustix::fd::OwnedFd;
+use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
+use rustix::io::Errno;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::Read;
+use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
+
+fn flags() -> OFlags {
+    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK
+}
+
+fn open(fd: &OwnedFd, leaf: &[u8], directory: bool) -> Result<Option<OwnedFd>> {
+    let extra = if directory { OFlags::DIRECTORY } else { OFlags::empty() };
+    match fs::openat(fd, leaf, flags() | extra, Mode::empty()) {
+        Ok(file) => Ok(Some(file)),
+        Err(Errno::LOOP | Errno::NOENT | Errno::NOTDIR) => Ok(None),
+        Err(e) => Err(Error::io("open", OsStr::from_bytes(leaf), e.into())),
+    }
+}
+
+#[derive(Default)]
+struct Listing {
+    names: Vec<u8>,
+    spans: Vec<Range<usize>>,
+}
+
+impl Listing {
+    fn walk(&mut self, fd: &OwnedFd, path: &mut Vec<u8>, opts: &Options, paths: &Pathspec, depth: usize) -> Result<()> {
+        if depth > 256 {
+            return Err(Error::unsupported("deep grep directory"));
+        }
+        let base = path.len();
+        let entries = Dir::read_from(fd).map_err(|e| Error::io("opendir", OsStr::from_bytes(path), e.into()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::io("readdir", OsStr::from_bytes(path), e.into()))?;
+            let name = entry.file_name().to_bytes();
+            if matches!(name, b"." | b".." | b".git") {
+                continue;
+            }
+            path.truncate(base);
+            path.extend_from_slice(name);
+            let kind = match entry.file_type() {
+                FileType::Unknown => match fs::statat(fd, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                    Err(Errno::NOENT) => continue,
+                    Err(e) => return Err(Error::io("stat", OsStr::from_bytes(path), e.into())),
+                },
+                kind => kind,
+            };
+            match kind {
+                FileType::Directory => {
+                    if opts.paths.is_empty() && opts.depth.is_some_and(|max| depth >= max) {
+                        continue;
+                    }
+                    let Some(child) = open(fd, name, true)? else { continue };
+                    path.push(b'/');
+                    self.walk(&child, path, opts, paths, depth.saturating_add(1))?;
+                }
+                FileType::RegularFile if paths.matches(path, None)? && opts.within_depth(path)? => {
+                    let start = self.names.len();
+                    self.names.extend_from_slice(path);
+                    self.spans.push(start..self.names.len());
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read(root: &OwnedFd, path: &[u8], data: &mut Vec<u8>) -> Result<bool> {
+    let mut parent = None;
+    let mut parts = path.split(|&b| b == b'/').peekable();
+    while let Some(name) = parts.next() {
+        let directory = parts.peek().is_some();
+        let Some(fd) = open(parent.as_ref().unwrap_or(root), name, directory)? else { return Ok(false) };
+        if directory {
+            parent = Some(fd);
+            continue;
+        }
+        let mut file = File::from(fd);
+        if !file.metadata().map_err(|e| Error::io("stat", OsStr::from_bytes(path), e))?.is_file() {
+            return Ok(false);
+        }
+        data.clear();
+        file.read_to_end(data).map_err(|e| Error::io("read", OsStr::from_bytes(path), e))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let opts = options::parse(&ctx.config, &ctx.cwd, args)?;
+    if opts.source != Source::Directory || !opts.revisions.is_empty() {
+        return Err(Error::invalid("not a git repository"));
+    }
+    if opts.max == Some(0) {
+        return Ok(ExitStatus::Failure);
+    }
+    let paths = Pathspec::parse(b"", &opts.paths)?;
+    if paths.needs_attributes() {
+        return Err(Error::unsupported("grep attribute pathspec"));
+    }
+    let quote = ctx.config.boolean("core.quotepath", true)?;
+    let root = fs::open(&ctx.cwd, flags() | OFlags::DIRECTORY, Mode::empty())
+        .map_err(|e| Error::io("open", &ctx.cwd, e.into()))?;
+    let mut listing = Listing::default();
+    listing.walk(&root, &mut Vec::new(), &opts, &paths, 0)?;
+    let mut paths: Vec<_> = listing.spans.into_iter().filter_map(|r| listing.names.get(r)).collect();
+    paths.sort_unstable();
+    let mut result = Matches::default();
+    opts.parallel(&paths, &mut result, |_, chunk, out| {
+        let mut bytes = Vec::new();
+        let mut name = Vec::new();
+        for path in chunk {
+            if !read(&root, path, &mut bytes)? {
+                continue;
+            }
+            name.clear();
+            if opts.zero {
+                name.extend_from_slice(path);
+            } else {
+                fori_diff::quote_path(&mut name, path, quote);
+            }
+            opts.search(&bytes, &name, super::FileKind::default(), out)?;
+            if opts.quiet && out.hit {
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    ctx.out.write_all(&result.bytes).map_err(output_error)?;
+    Ok(if result.hit { ExitStatus::Success } else { ExitStatus::Failure })
+}

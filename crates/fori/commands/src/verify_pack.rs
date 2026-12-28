@@ -1,4 +1,4 @@
-use crate::{Context, ExitStatus, output_error};
+use crate::{Context, ExitStatus, Standalone, output_error};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_odb::{ObjectStore, PackIndex, PackStat, ReceiveOptions};
 use std::collections::BTreeMap;
@@ -15,8 +15,24 @@ struct Options {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    dispatch(Location::Repository(ctx), args)
+}
+
+pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    dispatch(Location::Standalone(ctx), args)
+}
+
+enum Location<'a, 'b> {
+    Repository(&'a mut Context<'b>),
+    Standalone(&'a mut Standalone<'b>),
+}
+
+fn dispatch(location: Location<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut options = Options::default();
-    let mut format = Some(ctx.repo.layout.format);
+    let mut format = Some(match &location {
+        Location::Repository(ctx) => ctx.repo.layout.format,
+        Location::Standalone(_) => Format::Sha1,
+    });
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
@@ -51,14 +67,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Ok(ExitStatus::Usage);
     }
     match format {
-        Some(Format::Sha1) => verify::<Sha1>(ctx, options, true),
-        Some(Format::Sha256) => verify::<Sha256>(ctx, options, true),
-        None => verify::<Sha1>(ctx, options, false),
+        Some(Format::Sha256) => verify::<Sha256>(location, options, true),
+        _ => verify::<Sha1>(location, options, format.is_some()),
     }
 }
 
-fn verify<H: HashKind>(ctx: &mut Context<'_>, options: Options, known_format: bool) -> Result<ExitStatus> {
-    let store = ctx.objects::<H>()?;
+fn verify<H: HashKind>(location: Location<'_, '_>, options: Options, known_format: bool) -> Result<ExitStatus> {
+    let (store, cwd, out) = match location {
+        Location::Repository(ctx) => (Some(ctx.objects::<H>()?), &ctx.cwd, &mut *ctx.out),
+        Location::Standalone(ctx) => (None, &ctx.cwd, &mut *ctx.out),
+    };
     let mut status = ExitStatus::Success;
     for name in &options.paths {
         let bytes = name.as_bytes();
@@ -66,17 +84,26 @@ fn verify<H: HashKind>(ctx: &mut Context<'_>, options: Options, known_format: bo
         if !bytes.ends_with(b".pack") {
             pack.push(".pack");
         }
+        let mut diagnostic = None;
         let result = if known_format {
-            check(&store, &ctx.cwd.join(&pack))
+            let path = cwd.join(&pack);
+            let show = options.verbose || options.stats;
+            if let Some(store) = &store {
+                check(store, &path, &mut diagnostic, show)
+            } else {
+                index(&path).and_then(|idx| PackStat::<H>::verify_file(&idx, show.then_some(&mut diagnostic)))
+            }
         } else {
             Err(Error::invalid("unknown hash algorithm"))
         };
+        if (options.verbose || options.stats)
+            && let Some(stats) = result.as_ref().ok().or(diagnostic.as_ref())
+        {
+            let mut out = std::io::BufWriter::new(&mut *out);
+            report(&mut out, stats, options.stats).and_then(|()| out.flush()).map_err(output_error)?;
+        }
         let suffix = match result {
-            Ok(stats) => {
-                if options.verbose || options.stats {
-                    let mut out = std::io::BufWriter::new(&mut ctx.out);
-                    report(&mut out, &stats, options.stats).and_then(|()| out.flush()).map_err(output_error)?;
-                }
+            Ok(_) => {
                 if options.stats || !options.verbose {
                     continue;
                 }
@@ -91,19 +118,35 @@ fn verify<H: HashKind>(ctx: &mut Context<'_>, options: Options, known_format: bo
                 b": bad".as_slice()
             }
         };
-        ctx.out.write_all(pack.as_bytes()).map_err(output_error)?;
-        ctx.line(suffix)?;
+        out.write_all(pack.as_bytes())
+            .and_then(|()| out.write_all(suffix))
+            .and_then(|()| out.write_all(b"\n"))
+            .map_err(output_error)?;
     }
     Ok(status)
 }
 
-pub(super) fn check<H: HashKind>(store: &ObjectStore<H>, pack: &Path) -> Result<Vec<PackStat<H>>> {
+fn index<H: HashKind>(pack: &Path) -> Result<PackIndex<H>> {
     let idx = pack.with_extension("idx");
     let bytes = std::fs::read(&idx).map_err(|e| Error::io("read", &idx, e))?;
-    let index = PackIndex::parse(pack.to_owned(), bytes)?;
+    PackIndex::parse(pack.to_owned(), bytes)
+}
+
+pub(super) fn check<H: HashKind>(
+    store: &ObjectStore<H>,
+    pack: &Path,
+    diagnostic: &mut Option<Vec<PackStat<H>>>,
+    show_stats: bool,
+) -> Result<Vec<PackStat<H>>> {
+    let index = index(pack)?;
     let options = ReceiveOptions { pack_path: Some(pack.to_owned()), ..Default::default() };
     let mut links = store;
-    store.receive_file(&options)?.verify(&mut links)?.verify_index(&index)
+    let verified = store.receive_file(&options)?.verify(&mut links)?;
+    let result = verified.verify_index(&index);
+    if show_stats && result.is_err() {
+        *diagnostic = verified.stats().ok();
+    }
+    result
 }
 
 fn report<H: HashKind>(out: &mut impl Write, stats: &[PackStat<H>], only: bool) -> std::io::Result<()> {

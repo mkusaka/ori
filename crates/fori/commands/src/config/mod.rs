@@ -1,12 +1,12 @@
 //! Git configuration query and mutation commands. Only the target file is read under the writer lock.
 mod args;
-mod edit;
+pub(crate) mod edit;
 pub(crate) mod editor;
 mod query;
 
 use crate::{Context, ExitStatus};
 use args::{Action, Args, Location};
-use edit::{Outcome, Request};
+pub(crate) use edit::{Outcome, Request};
 use fori_core::{Error, Result};
 use fori_repo::Scope;
 use std::{
@@ -17,14 +17,51 @@ use std::{
     path::PathBuf,
 };
 
+struct Command<'a> {
+    config: &'a fori_repo::Config,
+    layout: Option<&'a fori_repo::Layout>,
+    cwd: &'a std::path::Path,
+    out: &'a mut dyn std::io::Write,
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    execute(
+        &mut Command { config: &ctx.repo.config, layout: Some(&ctx.repo.layout), cwd: &ctx.cwd, out: ctx.out },
+        args,
+    )
+}
+
+pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    execute(&mut Command { config: &ctx.config, layout: None, cwd: &ctx.cwd, out: ctx.out }, args)
+}
+
+fn execute(ctx: &mut Command<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let (action, args) = Args::parse(args)?;
     let explicit = location(ctx, args.location)?;
-    let matcher = Matcher::new(args.pattern, args.fixed)?;
+    let matcher = match Matcher::new(args.pattern, args.fixed) {
+        Ok(matcher) => matcher,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return Ok(ExitStatus::ConfigPattern);
+        }
+    };
+    if matches!(action, Action::Get | Action::Set | Action::Unset)
+        && !args.regexp
+        && let Some(key) = args.operands.first()
+        && canonical(key).is_err()
+    {
+        let missing = !key.contains(&b'.');
+        let reason = if missing { "key does not contain a section" } else { "invalid key" };
+        eprintln!("error: {reason}: {}", String::from_utf8_lossy(key));
+        return Ok(if missing && action != Action::Get { ExitStatus::NoMatch } else { ExitStatus::Failure });
+    }
     if matches!(action, Action::List | Action::Get) {
         return query::run(ctx, &args, explicit, matcher);
     }
-    let path = explicit.map_or_else(|| ctx.repo.layout.common_dir.join("config"), |file| file.path);
+    let path = match explicit {
+        Some(file) => file.path,
+        None => ctx.layout.ok_or_else(|| Error::invalid("not in a git directory"))?.common_dir.join("config"),
+    };
     let Some(&key) = args.operands.first() else { return Ok(ExitStatus::Usage) };
     let other = args.operands.get(1).copied();
     let value;
@@ -35,27 +72,51 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Request::Pair { key, value: value.as_deref(), matcher, all: args.all, append: args.append }
         }
     };
-    match edit::apply(&path, request)? {
+    let outcome = match edit::apply(&path, request) {
+        Ok(outcome) => outcome,
+        Err(e) if matches!(e.reason(), fori_core::Reason::Locked(_)) => {
+            let display = path.strip_prefix(ctx.cwd).unwrap_or(&path);
+            eprintln!("error: could not lock config file {}: File exists", display.display());
+            return Ok(ExitStatus::Negative);
+        }
+        Err(e) if matches!(e.reason(), fori_core::Reason::Io { .. }) => {
+            eprintln!("error: {e}");
+            return Ok(ExitStatus::ConfigWrite);
+        }
+        Err(e) => return Err(e),
+    };
+    match outcome {
         Outcome::Changed => Ok(ExitStatus::Success),
         Outcome::Missing if matches!(action, Action::Rename | Action::Remove) => {
             Err(Error::invalid(format!("no such section: {}", String::from_utf8_lossy(key))))
         }
-        Outcome::Missing => Ok(ExitStatus::Failure),
+        Outcome::Missing => Ok(ExitStatus::ConfigNothing),
         Outcome::Multiple => {
-            eprintln!("warning: {} has multiple values", String::from_utf8_lossy(key));
-            Ok(ExitStatus::Failure)
+            let key = String::from_utf8_lossy(key);
+            eprintln!("warning: {key} has multiple values");
+            if action == Action::Set {
+                // Git builtin/config.c: single-value overwrite refusal.
+                eprintln!(
+                    "error: cannot overwrite multiple values with a single value\n       Use --value=<pattern>, --append or --all to change {key}."
+                );
+            }
+            Ok(ExitStatus::ConfigNothing)
         }
     }
 }
 
+pub(crate) fn edit_local(ctx: &Context<'_>, request: Request<'_>) -> Result<Outcome> {
+    edit::apply(&ctx.repo.layout.common_dir.join("config"), request)
+}
+
 pub(crate) fn set_local(ctx: &Context<'_>, key: &[u8], value: Option<&[u8]>) -> Result<()> {
     let request = Request::Pair { key, value, matcher: Matcher::Any, all: true, append: false };
-    edit::apply(&ctx.repo.layout.common_dir.join("config"), request)?;
+    edit_local(ctx, request)?;
     Ok(())
 }
 
 pub(crate) fn remove_local(ctx: &Context<'_>, section: &[u8]) -> Result<()> {
-    edit::apply(&ctx.repo.layout.common_dir.join("config"), Request::Section { old: section, new: None })?;
+    edit_local(ctx, Request::Section { old: section, new: None })?;
     Ok(())
 }
 
@@ -65,8 +126,7 @@ struct File {
     scope: Scope,
 }
 
-fn location(ctx: &Context<'_>, select: Location<'_>) -> Result<Option<File>> {
-    let layout = &ctx.repo.layout;
+fn location(ctx: &Command<'_>, select: Location<'_>) -> Result<Option<File>> {
     let (path, scope) = match select {
         Location::Default => match env::var_os("GIT_CONFIG") {
             None => return Ok(None),
@@ -91,13 +151,23 @@ fn location(ctx: &Context<'_>, select: Location<'_>) -> Result<Option<File>> {
             };
             (path, Scope::Global)
         }
-        Location::Worktree if ctx.repo.config.boolean("extensions.worktreeconfig", false)? => {
-            (layout.git_dir.join("config.worktree"), Scope::Worktree)
+        Location::Worktree | Location::Local => {
+            let layout = ctx.layout.ok_or_else(|| {
+                Error::invalid(if matches!(select, Location::Worktree) {
+                    "--worktree can only be used inside a git repository"
+                } else {
+                    "--local can only be used inside a git repository"
+                })
+            })?;
+            if matches!(select, Location::Worktree) && ctx.config.boolean("extensions.worktreeconfig", false)? {
+                (layout.git_dir.join("config.worktree"), Scope::Worktree)
+            } else {
+                (layout.common_dir.join("config"), Scope::Local)
+            }
         }
-        Location::Worktree | Location::Local => (layout.common_dir.join("config"), Scope::Local),
     };
     let origin = if matches!(select, Location::Local | Location::Worktree) {
-        path.strip_prefix(&ctx.cwd).unwrap_or(&path).to_owned()
+        path.strip_prefix(ctx.cwd).unwrap_or(&path).to_owned()
     } else {
         path.clone()
     };
@@ -133,28 +203,32 @@ fn canonical(key: &[u8]) -> Result<Vec<u8>> {
     Ok(result)
 }
 
-enum Matcher<'a> {
+pub(crate) enum Matcher<'a> {
     Any,
     Fixed(&'a [u8]),
-    Literal { text: &'a [u8], start: bool, end: bool, negate: bool },
+    Pattern { regex: regex::bytes::Regex, negate: bool },
 }
 
 impl<'a> Matcher<'a> {
-    fn new(value: Option<&'a [u8]>, fixed: bool) -> Result<Self> {
+    pub(crate) fn new(value: Option<&'a [u8]>, fixed: bool) -> Result<Self> {
         let Some(value) = value else { return Ok(Self::Any) };
         if fixed {
             return Ok(Self::Fixed(value));
         }
         let negate = value.starts_with(b"!");
         let value = value.strip_prefix(b"!").unwrap_or(value);
-        let start = value.starts_with(b"^");
-        let end = value.ends_with(b"$");
-        let value = value.strip_prefix(b"^").unwrap_or(value);
-        let text = value.strip_suffix(b"$").unwrap_or(value);
-        if text.iter().any(|b| b".^$*?+()[]{}|\\".contains(b)) {
-            return Err(Error::unsupported("config regular expression"));
-        }
-        Ok(Self::Literal { text, start, end, negate })
+        Self::pattern(value, negate)
+    }
+
+    fn pattern(value: &[u8], negate: bool) -> Result<Self> {
+        let invalid = || Error::invalid(format!("invalid pattern: {}", String::from_utf8_lossy(value)));
+        let text = std::str::from_utf8(value).map_err(|_| invalid())?;
+        let regex = regex::bytes::RegexBuilder::new(text)
+            .unicode(false)
+            .dot_matches_new_line(true)
+            .build()
+            .map_err(|_| invalid())?;
+        Ok(Self::Pattern { regex, negate })
     }
 
     fn accepts(&self, value: Option<&[u8]>) -> bool {
@@ -162,15 +236,7 @@ impl<'a> Matcher<'a> {
         match *self {
             Self::Any => true,
             Self::Fixed(text) => value == text,
-            Self::Literal { text, start, end, negate } => {
-                negate
-                    != match (start, end) {
-                        (true, true) => value == text,
-                        (true, false) => value.starts_with(text),
-                        (false, true) => value.ends_with(text),
-                        _ => text.is_empty() || value.windows(text.len()).any(|part| part == text),
-                    }
-            }
+            Self::Pattern { ref regex, negate } => negate != regex.is_match(value),
         }
     }
 }
@@ -192,17 +258,13 @@ fn convert<'a>(kind: Option<&[u8]>, input: Option<&'a [u8]>, write: bool) -> Res
     if input.is_none() && kind != Some(b"int") {
         return Ok(Cow::Borrowed(b"true"));
     }
-    let mut config = fori_repo::Config::default();
-    let mut bytes = b"[input]\n".to_vec();
-    edit::pair(b"v", value, &mut bytes);
-    config.parse(fori_repo::Source { scope: Scope::Command, file: None }, &bytes)?;
     let word =
         [b"true".as_slice(), b"false", b"yes", b"no", b"on", b"off", b""].iter().any(|v| value.eq_ignore_ascii_case(v));
     if kind == Some(b"bool") || kind != Some(b"int") && word {
-        return Ok(Cow::Borrowed(if config.boolean("input.v", false)? { b"true" } else { b"false" }));
+        return Ok(Cow::Borrowed(if fori_repo::config_boolean(input)? { b"true" } else { b"false" }));
     }
     if kind == Some(b"bool-or-str") {
         return Ok(Cow::Borrowed(value));
     }
-    Ok(Cow::Owned(config.integer("input.v", 0)?.to_string().into_bytes()))
+    Ok(Cow::Owned(fori_repo::config_integer(value)?.to_string().into_bytes()))
 }

@@ -1,0 +1,434 @@
+use crate::prune_packed::Stamp;
+use crate::{Context, ExitStatus};
+use fori_core::{Error, FileMode, Format, HashKind, Id, Lock, ObjectKind, Result, Sha1, Sha256, TempFile};
+use fori_history::{Graph, Peel, peel};
+use fori_odb::{ObjectStore, PackIndex};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let Some((action, args)) = args.split_first() else { return Ok(ExitStatus::Usage) };
+    match action.as_bytes() {
+        b"write" => return write(ctx, args),
+        b"verify" => (),
+        _ => return Ok(ExitStatus::Usage),
+    }
+    let mut dir = None;
+    let mut shallow = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_bytes() {
+            b"--shallow" => shallow = true,
+            b"--no-shallow" => shallow = false,
+            b"--progress" | b"--no-progress" => (),
+            b"--object-dir" => {
+                let Some(path) = args.next() else { return Ok(ExitStatus::Usage) };
+                dir = Some(path.as_os_str());
+            }
+            b"--" if args.len() == 0 => break,
+            raw => {
+                let Some(value) = raw.strip_prefix(b"--object-dir=") else { return Ok(ExitStatus::Usage) };
+                dir = Some(OsStr::from_bytes(value));
+            }
+        }
+    }
+    let path = dir.map_or_else(|| ctx.repo.layout.objects_dir.clone(), |d| ctx.cwd.join(d));
+    let path = path.canonicalize().map_err(|e| Error::io("resolve object directory", &path, e))?;
+    match ctx.repo.layout.format {
+        Format::Sha1 => verify(&ctx.objects::<Sha1>()?, &path, shallow),
+        Format::Sha256 => verify(&ctx.objects::<Sha256>()?, &path, shallow),
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Shape {
+    Whole,
+    Split,
+    KeepLayers,
+    Replace,
+}
+
+struct Options {
+    shape: Shape,
+    append: bool,
+    reachable: bool,
+    stdin_commits: bool,
+    stdin_packs: bool,
+    changed_paths: Option<bool>,
+    multiple: usize,
+    max_commits: usize,
+}
+
+fn write(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut opts = Options {
+        shape: Shape::Whole,
+        append: false,
+        reachable: false,
+        stdin_commits: false,
+        stdin_packs: false,
+        changed_paths: None,
+        multiple: 2,
+        max_commits: 0,
+    };
+    let mut dir = ctx.repo.layout.objects_dir.clone();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_bytes() {
+            b"--reachable" => opts.reachable = true,
+            b"--no-reachable" => opts.reachable = false,
+            b"--stdin-commits" => opts.stdin_commits = true,
+            b"--stdin-packs" => opts.stdin_packs = true,
+            b"--append" => opts.append = true,
+            b"--no-append" => opts.append = false,
+            b"--changed-paths" => opts.changed_paths = Some(true),
+            b"--no-changed-paths" => opts.changed_paths = Some(false),
+            b"--split" => opts.shape = Shape::Split,
+            b"--split=no-merge" => opts.shape = Shape::KeepLayers,
+            b"--split=replace" => opts.shape = Shape::Replace,
+            b"--progress" | b"--no-progress" => (),
+            b"--" if args.len() == 0 => break,
+            raw => {
+                let mut parts = raw.splitn(2, |&c| c == b'=');
+                let key = parts.next().unwrap_or_default();
+                let Some(value) = parts.next().or_else(|| args.next().map(|s| s.as_bytes())) else {
+                    return Ok(ExitStatus::Usage);
+                };
+                let number = || {
+                    std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .ok_or_else(|| Error::invalid("invalid graph option value"))
+                };
+                match key {
+                    b"--object-dir" => dir = ctx.cwd.join(OsStr::from_bytes(value)),
+                    b"--size-multiple" => {
+                        opts.multiple = match number()? {
+                            0 => 2,
+                            n => n,
+                        }
+                    }
+                    b"--max-commits" => opts.max_commits = number()?,
+                    b"--expire-time" | b"--max-new-filters" => return Err(Error::unsupported("commit-graph option")),
+                    _ => return Ok(ExitStatus::Usage),
+                }
+            }
+        }
+    }
+    if [opts.stdin_commits, opts.stdin_packs, opts.reachable].into_iter().filter(|v| *v).count() > 1 {
+        return Err(Error::invalid("conflicting commit-graph input options"));
+    }
+    let dir = dir.canonicalize().map_err(|e| Error::io("resolve object directory", &dir, e))?;
+    match ctx.repo.layout.format {
+        Format::Sha1 => generate::<Sha1>(ctx, opts, &dir),
+        Format::Sha256 => generate::<Sha256>(ctx, opts, &dir),
+    }
+}
+
+fn pack_tips<H: HashKind>(store: &ObjectStore<H>, path: &Path, tips: &mut Vec<Id<H>>) -> Result<()> {
+    let bytes = fs::read(path).map_err(|e| Error::io("read pack index", path, e))?;
+    let index = PackIndex::<H>::parse(path.with_extension("pack"), bytes)?;
+    index.verify_checksum()?;
+    let mut reader = store.reader();
+    for row in 0..index.count() {
+        let id = index.id(row)?;
+        if reader.header(&id)?.0 == ObjectKind::Commit {
+            tips.push(id);
+        }
+    }
+    Ok(())
+}
+
+fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result<ExitStatus> {
+    let store = ctx.objects::<H>()?;
+    if !store.dirs().any(|d| d == dir) {
+        return Err(Error::invalid("unknown object directory"));
+    }
+    let storage = ctx.storage()?;
+    if storage.shared_repository != 0 {
+        return Err(Error::unsupported("shared commit-graph permissions"));
+    }
+    let cfg = &ctx.repo.config;
+    let corrected = cfg.integer("commitgraph.generationversion", 2)? >= 2;
+    let layout = &ctx.repo.layout;
+    let refs = crate::revision::refs::<H>(layout)?;
+    if !cfg.boolean("core.commitgraph", true)? {
+        return Ok(ExitStatus::Success);
+    }
+    for name in ["shallow", "info/grafts"] {
+        let path = layout.common_dir.join(name);
+        if path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
+            return Ok(ExitStatus::Success);
+        }
+    }
+    if cfg.boolean("core.usereplacerefs", true)? && std::env::var_os("GIT_NO_REPLACE_OBJECTS").is_none() {
+        let mut replacements = false;
+        crate::ranges::ref_pages(refs.as_ref(), b"refs/replace/", |page| {
+            replacements |= page.rows().next().is_some();
+            Ok(())
+        })?;
+        if replacements {
+            return Ok(ExitStatus::Success);
+        }
+    }
+    let mut tips = Vec::new();
+    let mut scratch = Vec::new();
+    let packs = dir.join("pack");
+    if opts.reachable {
+        crate::ranges::ref_pages(refs.as_ref(), b"refs/", |page| {
+            for row in page.rows() {
+                let (id, kind) = peel(&store, row.id, Peel::Tags, &mut scratch)?;
+                if kind == ObjectKind::Commit {
+                    tips.push(id);
+                }
+            }
+            Ok(())
+        })?;
+    } else if opts.stdin_commits || opts.stdin_packs {
+        let mut input = io::stdin().lock();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if input.read_until(b'\n', &mut line).map_err(|e| Error::io("read", "stdin", e))? == 0 {
+                break;
+            }
+            let line = line.strip_suffix(b"\n").unwrap_or(&line);
+            if opts.stdin_commits {
+                let Some(id) = line.get(..2 * H::LEN).and_then(Id::from_hex) else { return Ok(ExitStatus::Failure) };
+                match peel(&store, id, Peel::Tags, &mut scratch) {
+                    Ok((commit, ObjectKind::Commit)) => tips.push(commit),
+                    Ok(_) => (),
+                    Err(_) => return Ok(ExitStatus::Failure),
+                }
+            } else {
+                if line.contains(&b'/') || !line.ends_with(b".idx") {
+                    return Err(Error::invalid("invalid pack name"));
+                }
+                pack_tips(&store, &packs.join(OsStr::from_bytes(line)), &mut tips)?;
+            }
+        }
+    } else if packs.try_exists().map_err(|e| Error::io("stat", &packs, e))? {
+        for item in fs::read_dir(&packs).map_err(|e| Error::io("read directory", &packs, e))? {
+            let path = item.map_err(|e| Error::io("read directory", &packs, e))?.path();
+            if path.extension().is_some_and(|ext| ext == "idx") && path.with_extension("pack").is_file() {
+                pack_tips(&store, &path, &mut tips)?;
+            }
+        }
+    }
+    let info = dir.join("info");
+    let single = info.join("commit-graph");
+    let split_dir = info.join("commit-graphs");
+    let chain = split_dir.join("commit-graph-chain");
+    let split = opts.shape != Shape::Whole;
+    for path in [&info, &split_dir] {
+        match path.symlink_metadata() {
+            Ok(m) if m.is_dir() => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err(Error::unsupported("unexpected commit-graph directory")),
+        }
+    }
+    let old_single = Stamp::get(&single)?;
+    let old_chain = Stamp::get(&chain)?;
+    if old_single.is_some() && old_chain.is_some() {
+        return Err(Error::unsupported("overlapping commit-graph layouts"));
+    }
+    let target = if split { &chain } else { &single };
+    let mut base = if old_single.is_some() || old_chain.is_some() {
+        Some(Graph::<H>::open(dir).ok_or_else(|| Error::corrupt("invalid commit-graph"))?)
+    } else {
+        None
+    };
+    let read = cfg.boolean("commitgraph.readchangedpaths", true)?;
+    let version = cfg.integer("commitgraph.changedpathsversion", if read { -1 } else { 0 })?;
+    if !(-1..=2).contains(&version) {
+        eprintln!("warning: commitGraph.changedPathsVersion ({version}) is not supported");
+        return Ok(ExitStatus::Success);
+    }
+    // Config false leaves existing filters alone. Only --no-changed-paths drops them.
+    let changed = cfg.boolean("commitgraph.changedpaths", false)?
+        || (version != 0 && base.as_ref().is_some_and(Graph::has_changed_paths));
+    let filters = if opts.changed_paths.unwrap_or(changed) {
+        Some(match version {
+            2 => 2,
+            0 | 1 => 1,
+            -1 => base
+                .as_ref()
+                .and_then(|graph| graph.commit_ids().find_map(|id| graph.filter(id).map(|f| f.version())))
+                .unwrap_or(1),
+            _ => return Err(Error::invalid("unsupported Bloom filter version")),
+        })
+    } else {
+        None
+    };
+    if opts.append
+        && let Some(graph) = &base
+    {
+        tips.extend(graph.commit_ids());
+    }
+    let mut previous = Vec::new();
+    if let Some(graph) = &base {
+        if !graph.verify_checksums() {
+            return Err(Error::corrupt("invalid prior commit-graph checksum"));
+        }
+        if old_chain.is_some() {
+            for id in graph.layer_ids() {
+                let path = layer_path(&split_dir, id);
+                let stamp = Stamp::get(&path)?.ok_or_else(changed_graph)?;
+                previous.push((id, path, stamp));
+            }
+        }
+    }
+    if matches!(opts.shape, Shape::Replace | Shape::Whole) {
+        base = None;
+    }
+    let Some(mut layer) = Graph::encode_layer(&store, &tips, base.as_ref(), corrected, filters)? else {
+        return Ok(ExitStatus::Success);
+    };
+    if opts.shape == Shape::Split {
+        let mut count = layer.count;
+        while let Some(graph) = base.as_ref() {
+            let prior = graph.tip_count();
+            if prior > count.saturating_mul(opts.multiple) && (opts.max_commits == 0 || count <= opts.max_commits) {
+                break;
+            }
+            count = count.checked_add(prior).ok_or_else(|| Error::invalid("too many commits"))?;
+            base = base.take().and_then(|graph| graph.absorb_tip(&mut tips));
+        }
+        if count != layer.count {
+            drop(layer);
+            layer = Graph::encode_layer(&store, &tips, base.as_ref(), corrected, filters)?
+                .ok_or_else(|| Error::corrupt("empty merged graph"))?;
+        }
+    }
+    let sync = storage.fsync_commit_graph;
+    let parent = if split { &split_dir } else { &info };
+    fs::create_dir_all(parent).map_err(|e| Error::io("create directory", parent, e))?;
+    let mut lock = Lock::take(target, FileMode::ReadOnly)?;
+    // The old layout remains the active one until the replacement is
+    // completely published. Hold its own writer lock across the switch.
+    let retiring =
+        if split { old_single.map(|stamp| (&single, stamp)) } else { old_chain.map(|stamp| (&chain, stamp)) };
+    let _old_lock = retiring.map(|(path, _)| Lock::take(path, FileMode::ReadOnly)).transpose()?;
+    if old_single != Stamp::get(&single)?
+        || old_chain != Stamp::get(&chain)?
+        || retiring.is_some_and(|(path, _)| marked(path))
+    {
+        return Err(changed_graph());
+    }
+    for (_, path, stamp) in &previous {
+        if Stamp::get(path)? != Some(*stamp) {
+            return Err(changed_graph());
+        }
+    }
+    if split {
+        if old_single.is_some()
+            && let Some(graph) = &base
+        {
+            let id = graph.layer_ids().next().ok_or_else(changed_graph)?;
+            let data = fs::read(&single).map_err(|e| Error::io("read graph", &single, e))?;
+            if old_single != Stamp::get(&single)? {
+                return Err(changed_graph());
+            }
+            install_layer(&split_dir, id, &data, sync)?;
+        }
+        install_layer(&split_dir, layer.checksum, &layer.bytes, sync)?;
+        if let Some(base) = &base {
+            for id in base.layer_ids() {
+                writeln!(lock, "{id}").map_err(|e| Error::io("write graph chain", target, e))?;
+            }
+        }
+        writeln!(lock, "{}", layer.checksum).map_err(|e| Error::io("write graph chain", target, e))?;
+    } else {
+        lock.write_all(&layer.bytes).map_err(|e| Error::io("write graph", target, e))?;
+    }
+    if sync {
+        fori_core::fsync(lock.file()).map_err(|e| Error::io("sync graph", target, e))?;
+    }
+    let installed = lock.file().metadata().map_err(|e| Error::io("stat graph lock", target, e))?;
+    lock.commit()?;
+    if let Some((path, stamp)) = retiring {
+        let _replacement = Lock::take(target, FileMode::ReadOnly)?;
+        let current = Stamp::get(target)?.ok_or_else(changed_graph)?;
+        if current.device != installed.dev()
+            || current.inode != installed.ino()
+            || current.len != installed.len()
+            || marked(path)
+            || Stamp::get(path)? != Some(stamp)
+        {
+            return Err(changed_graph());
+        }
+        fs::remove_file(path).map_err(|e| Error::io("retire old graph layout", path, e))?;
+    }
+    // Do not race a writer starting just after commit(). Losing this lock
+    // only postpones collection of unreferenced, immutable graph layers.
+    if !previous.is_empty()
+        && let Ok(_guard) = Lock::take(target, FileMode::ReadOnly)
+    {
+        let expected = base.iter().flat_map(Graph::layer_ids).chain([layer.checksum]);
+        if Graph::<H>::open(dir).is_some_and(|g| g.layer_ids().eq(expected) && g.verify_checksums()) {
+            for (id, path, stamp) in previous {
+                if (split && id == layer.checksum)
+                    || base.as_ref().is_some_and(|g| g.layer_ids().any(|base| base == id))
+                {
+                    continue;
+                }
+                if stamp.expired() && !marked(&path) && Stamp::get(&path).is_ok_and(|now| now == Some(stamp)) {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+    Ok(ExitStatus::Success)
+}
+
+fn marked(path: &Path) -> bool {
+    !matches!(path.with_extension("keep").symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+fn changed_graph() -> Error {
+    Error::invalid("commit-graph changed while preparing update")
+}
+
+fn layer_path<H: HashKind>(dir: &Path, id: Id<H>) -> PathBuf {
+    dir.join(format!("graph-{id}.graph"))
+}
+
+fn install_layer<H: HashKind>(dir: &Path, id: Id<H>, data: &[u8], sync: bool) -> Result<()> {
+    let path = layer_path(dir, id);
+    if Stamp::get(&path)?.is_some() {
+        if fs::read(&path).map_err(|e| Error::io("read graph", &path, e))? != data {
+            return Err(Error::corrupt("existing graph differs"));
+        }
+        return Ok(());
+    }
+    let mut temp = TempFile::new(dir, FileMode::ReadOnly)?;
+    temp.write_all(data).map_err(|e| Error::io("write graph", &path, e))?;
+    if sync {
+        fori_core::fsync(temp.file()).map_err(|e| Error::io("sync graph", &path, e))?;
+    }
+    temp.persist_new(&path)
+}
+
+pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, shallow: bool) -> Result<ExitStatus> {
+    if !store.dirs().any(|d| d == dir) {
+        return Err(Error::invalid("unknown object directory"));
+    }
+    let report = match Graph::<H>::check_files(store, dir, shallow) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return Ok(ExitStatus::Failure);
+        }
+    };
+    if !report.checksums_match {
+        eprintln!("error: incorrect commit-graph checksum");
+    }
+    if !report.complete {
+        eprintln!("error: incomplete commit-graph chain");
+    }
+    let code = u8::from(!report.complete) | (u8::from(!report.checksums_match) << 1);
+    Ok(if code == 0 { ExitStatus::Success } else { ExitStatus::Code(code) })
+}

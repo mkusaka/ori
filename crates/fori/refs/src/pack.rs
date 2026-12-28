@@ -6,6 +6,8 @@ use std::{
     io::{self, Write},
 };
 
+pub(crate) const HEADER: &[u8] = b"# pack-refs with: peeled fully-peeled sorted \n";
+
 impl<H: HashKind> Files<H> {
     /// Pack all direct shared references. The caller supplies object peeling;
     /// None means the object was checked and is not an annotated tag.
@@ -70,8 +72,9 @@ impl<H: HashKind> Files<H> {
             }
         }
         let mut tmp = TempFile::new(&self.common, FileMode::Normal)?;
+        crate::publish::adjust(tmp.file(), &path, self.shared)?;
         let err = |e| Error::io("write packed references", &path, e);
-        tmp.write_all(b"# pack-refs with: peeled fully-peeled sorted \n").map_err(err)?;
+        tmp.write_all(HEADER).map_err(err)?;
         for (name, (id, state)) in records {
             let peeled = match state {
                 Peel::Unknown => peel(id)?,

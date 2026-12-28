@@ -4,7 +4,7 @@ use crate::{
 };
 use fori_core::{Error, Result};
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     io::{self, Write},
     os::unix::ffi::OsStrExt,
 };
@@ -72,35 +72,92 @@ fn validate(name: &[u8]) -> Result<()> {
 }
 
 fn add(ctx: &Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
-    let (tags, args) = match args {
-        [opt @ (b"--no-tags" | b"--tags"), rest @ ..] => (Some(*opt), rest),
-        _ => (None, args),
-    };
-    let [name, url] = args else { return Ok(ExitStatus::Usage) };
-    if name.starts_with(b"-") {
-        return Err(Error::unsupported("remote add option"));
+    use fori_refs::RefName;
+    let mut tags = None;
+    let mut tracking = Vec::new();
+    let mut head = None;
+    let mut positional = Vec::new();
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            b"--" => {
+                positional.extend(args);
+                break;
+            }
+            b"--no-tags" | b"--tags" => tags = Some(arg),
+            b"-t" | b"--track" => tracking.push(args.next().ok_or_else(|| Error::invalid("missing branch to track"))?),
+            b"-m" | b"--master" => head = Some(args.next().ok_or_else(|| Error::invalid("missing remote branch"))?),
+            _ if let Some(branch) = arg.strip_prefix(b"--track=") => tracking.push(branch),
+            _ if let Some(branch) = arg.strip_prefix(b"--master=") => head = Some(branch),
+            [b'-', ..] => return Err(Error::unsupported("remote add option")),
+            _ => positional.push(arg),
+        }
     }
+    let &[name, url] = positional.as_slice() else { return Ok(ExitStatus::Usage) };
     validate(name)?;
-    if names(&ctx.repo.config).contains(*name) {
+    if names(&ctx.repo.config).contains(name) {
         return Ok(exists(name));
     }
-    let set = |field: &[u8], value: &[u8]| config::set_local(ctx, &[b"remote.", *name, field].concat(), Some(value));
+    let prefix = [b"refs/remotes/", name, b"/"].concat();
+    let symbolic = [prefix.as_slice(), b"HEAD"].concat();
+    let target = head.map(|branch| [prefix.as_slice(), branch].concat());
+    let target = target.as_deref().map(RefName::qualified).transpose()?;
+    let symbolic = RefName::qualified(&symbolic)?;
+    if tracking.is_empty() {
+        tracking.push(b"*");
+    }
+    let mut mappings = Vec::new();
+    for branch in tracking {
+        let spec = [b"+refs/heads/", branch, b":", &prefix, branch].concat();
+        crate::transfer::refspec::Spec::fetch(&spec)?;
+        mappings.push(spec);
+    }
+    let set = |field: &[u8], value: &[u8]| config::set_local(ctx, &[b"remote.", name, field].concat(), Some(value));
     set(b".url", url)?;
-    set(b".fetch", &[b"+refs/heads/*:refs/remotes/", *name, b"/*"].concat())?;
+    let key = [b"remote.", name, b".fetch"].concat();
+    for spec in &mappings {
+        config::edit_local(
+            ctx,
+            config::Request::Pair {
+                key: &key,
+                value: Some(spec),
+                matcher: config::Matcher::Any,
+                all: false,
+                append: true,
+            },
+        )?;
+    }
     if let Some(tags) = tags {
         set(b".tagOpt", tags)?;
+    }
+    if let Some(target) = target {
+        match ctx.repo.layout.format {
+            fori_core::Format::Sha1 => set_head::<fori_core::Sha1>(ctx, symbolic, target)?,
+            fori_core::Format::Sha256 => set_head::<fori_core::Sha256>(ctx, symbolic, target)?,
+        }
     }
     Ok(ExitStatus::Success)
 }
 
-fn local(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
-    let args = std::iter::once(OsString::from("--local"))
-        .chain(args.iter().map(|a| OsStr::from_bytes(a).to_owned()))
-        .collect::<Vec<_>>();
-    config::run(ctx, &args)
+fn set_head<H: fori_core::HashKind>(
+    ctx: &Context<'_>,
+    name: fori_refs::RefName<'_>,
+    target: fori_refs::RefName<'_>,
+) -> Result<()> {
+    use crate::effects::refs;
+    use fori_refs::{Change, Edit, Expected, Follow};
+    let refs = refs::store::<H>(ctx)?;
+    let edit = Edit {
+        name,
+        change: Change::Symbolic(target),
+        expected: Expected::Any,
+        follow: Follow::NoDeref,
+        message: b"remote add",
+    };
+    refs::publish(ctx, &*refs, &[edit], false)
 }
 
-fn set_url(ctx: &mut Context<'_>, mut args: &[&[u8]]) -> Result<ExitStatus> {
+fn set_url(ctx: &Context<'_>, mut args: &[&[u8]]) -> Result<ExitStatus> {
     let (mut push, mut append, mut delete) = (false, false, false);
     while let [opt, rest @ ..] = args {
         match *opt {
@@ -120,44 +177,37 @@ fn set_url(ctx: &mut Context<'_>, mut args: &[&[u8]]) -> Result<ExitStatus> {
     }
     let field: &[u8] = if push { b".pushurl" } else { b".url" };
     let key = [b"remote.", *name, field].concat();
-    if append {
-        return local(ctx, &[b"--add", &key, url]);
-    }
-    if let Some(pattern) = if delete { Some(*url) } else { tail.first().copied() } {
-        let raw = pattern.strip_prefix(b"^").unwrap_or(pattern);
-        let raw = raw.strip_suffix(b"$").unwrap_or(raw);
-        if raw.iter().any(|b| b".^$*?+()[]{}|\\".contains(b)) || pattern.starts_with(b"!") {
-            return Err(Error::unsupported("remote URL expression"));
-        }
-        let matches = |v: &&[u8]| match (pattern.starts_with(b"^"), pattern.ends_with(b"$")) {
-            (true, true) => *v == raw,
-            (true, false) => v.starts_with(raw),
-            (false, true) => v.ends_with(raw),
-            _ => raw.is_empty() || v.windows(raw.len()).any(|w| w == raw),
-        };
-        let values =
-            ctx.repo.config.entries().filter_map(|(_, k, v)| (k == key).then_some(v).flatten()).collect::<Vec<_>>();
-        if !delete {
-            if !values.iter().any(matches) {
-                return Err(Error::invalid(format!("No such URL found: {}", String::from_utf8_lossy(pattern))));
-            }
-            return local(ctx, &[&key, url, pattern]);
-        }
-        if !push && values.iter().all(matches) {
+    let matcher = if let Some(pattern) = if delete { Some(*url) } else { tail.first().copied() } {
+        let invalid = || Error::invalid(format!("Invalid old URL pattern: {}", String::from_utf8_lossy(pattern)));
+        let text = std::str::from_utf8(pattern).map_err(|_| invalid())?;
+        let regex = regex::bytes::RegexBuilder::new(text)
+            .unicode(false)
+            .dot_matches_new_line(true)
+            .build()
+            .map_err(|_| invalid())?;
+        let mut values = ctx.repo.config.entries().filter_map(|(_, k, v)| (k == key).then_some(v).flatten());
+        if delete && !push && values.all(|v| regex.is_match(v)) {
             return Err(Error::invalid("Will not delete all non-push URLs"));
         }
-        if !values.iter().any(matches) {
-            return Ok(ExitStatus::Success);
+        if !delete && !values.any(|v| regex.is_match(v)) {
+            return Err(Error::invalid(format!("No such URL found: {}", String::from_utf8_lossy(pattern))));
         }
-        return local(ctx, &[b"--unset-all", &key, url]);
+        config::Matcher::Pattern { regex, negate: false }
+    } else {
+        config::Matcher::Any
+    };
+    let request = config::Request::Pair { key: &key, value: (!delete).then_some(*url), matcher, all: delete, append };
+    match config::edit_local(ctx, request)? {
+        config::Outcome::Multiple => Err(Error::invalid("multiple remote URLs match")),
+        _ => Ok(ExitStatus::Success),
     }
-    local(ctx, &[&key, url])
 }
 
-fn change(ctx: &mut Context<'_>, old: &[u8], new: Option<&[u8]>) -> Result<ExitStatus> {
+fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>) -> Result<ExitStatus> {
     let remotes = names(&ctx.repo.config);
     if !remotes.contains(old) {
-        return Ok(missing(old));
+        eprintln!("error: No such remote: '{}'", String::from_utf8_lossy(old));
+        return Ok(ExitStatus::NoMatch);
     }
     validate(old)?;
     if let Some(new) = new {
@@ -171,6 +221,7 @@ fn change(ctx: &mut Context<'_>, old: &[u8], new: Option<&[u8]>) -> Result<ExitS
     let default = |name: &[u8]| [b"+refs/heads/*:refs/remotes/", name, b"/*"].concat();
     let prefix = [b"refs/remotes/", old, b"/"].concat();
     let mut tracking = false;
+    let mut push_default = false;
     let mut settings = Vec::new();
     for (_, key, value) in ctx.repo.config.entries() {
         if key == fetch {
@@ -193,8 +244,12 @@ fn change(ctx: &mut Context<'_>, old: &[u8], new: Option<&[u8]>) -> Result<ExitS
         if value != Some(old) {
             continue;
         }
-        if key == b"remote.pushdefault" || key.starts_with(b"branch.") && key.ends_with(b".pushremote") {
-            settings.push(key.to_vec());
+        if key == b"remote.pushdefault" {
+            push_default = true;
+        } else if key.starts_with(b"branch.")
+            && let Some(branch) = key.strip_suffix(b".pushremote")
+        {
+            settings.push([branch, if new.is_some() { b".pushRemote" } else { b".pushremote" }].concat());
         } else if key.starts_with(b"branch.")
             && let Some(branch) = key.strip_suffix(b".remote")
         {
@@ -204,32 +259,64 @@ fn change(ctx: &mut Context<'_>, old: &[u8], new: Option<&[u8]>) -> Result<ExitS
             }
         }
     }
+    let before = || -> Result<()> {
+        if let Some(new) = new {
+            let renamed = [b"remote.", new].concat();
+            let request = config::Request::Section { old: &section, new: Some(&renamed) };
+            if config::edit_local(ctx, request)? != config::Outcome::Changed {
+                return Err(Error::invalid("remote section changed during rename"));
+            }
+        } else {
+            for key in &settings {
+                config::set_local(ctx, key, None)?;
+            }
+        }
+        Ok(())
+    };
+    let rewrite = || -> Result<()> {
+        if let Some(new) = new {
+            if tracking {
+                let key = [b"remote.", new, b".fetch"].concat();
+                // Upstream removes the old multivar then appends its replacements.
+                config::set_local(ctx, &key, None)?;
+                config::set_local(ctx, &key, Some(&default(new)))?;
+            }
+            for key in &settings {
+                config::set_local(ctx, key, Some(new))?;
+            }
+        }
+        Ok(())
+    };
     if tracking {
         let target = new.map(|name| [b"refs/remotes/", name, b"/"].concat());
         match ctx.repo.layout.format {
-            fori_core::Format::Sha1 => move_tracking::<fori_core::Sha1>(ctx, &prefix, target.as_deref())?,
-            fori_core::Format::Sha256 => move_tracking::<fori_core::Sha256>(ctx, &prefix, target.as_deref())?,
-        }
-    }
-    if let Some(new) = new {
-        let renamed = [b"remote.", new].concat();
-        let status = local(ctx, &[b"--rename-section", &section, &renamed])?;
-        if !matches!(status, ExitStatus::Success) {
-            return Ok(status);
-        }
-        if tracking {
-            config::set_local(ctx, &[&renamed[..], b".fetch"].concat(), Some(&default(new)))?;
+            fori_core::Format::Sha1 => {
+                move_tracking::<fori_core::Sha1>(ctx, &prefix, target.as_deref(), before, rewrite)?
+            }
+            fori_core::Format::Sha256 => {
+                move_tracking::<fori_core::Sha256>(ctx, &prefix, target.as_deref(), before, rewrite)?
+            }
         }
     } else {
+        before()?;
+        rewrite()?;
+    }
+    if new.is_none() {
         config::remove_local(ctx, &section)?;
     }
-    for key in settings {
-        config::set_local(ctx, &key, new)?;
+    if push_default && (tracking || new.is_none()) {
+        config::set_local(ctx, b"remote.pushDefault", new)?;
     }
     Ok(ExitStatus::Success)
 }
 
-fn move_tracking<H: fori_core::HashKind>(ctx: &Context<'_>, prefix: &[u8], target: Option<&[u8]>) -> Result<()> {
+fn move_tracking<H: fori_core::HashKind>(
+    ctx: &Context<'_>,
+    prefix: &[u8],
+    target: Option<&[u8]>,
+    before: impl FnOnce() -> Result<()>,
+    rewrite: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     use crate::effects::refs;
     use fori_refs::{Change, Edit, Expected, Follow, RefName};
     let store = refs::store::<H>(ctx)?;
@@ -249,18 +336,35 @@ fn move_tracking<H: fori_core::HashKind>(ctx: &Context<'_>, prefix: &[u8], targe
                 }
                 Ok((start..end, end..arena.len()))
             };
-            rows.push((save(row.name)?, row.symbolic.map(save).transpose()?, row.id));
+            let symbolic = if target.is_some() { row.symbolic.map(&mut save).transpose()? } else { None };
+            let (old, new) = save(row.name)?;
+            let start = arena.len();
+            if target.is_some() {
+                arena.extend_from_slice(b"remote: renamed ");
+                arena.extend_from_within(old.clone());
+                arena.extend_from_slice(b" to ");
+                arena.extend_from_within(new.clone());
+            }
+            rows.push(((old, new), symbolic, row.id, start..arena.len()));
         }
         Ok(())
     })?;
     let name = |range| RefName::qualified(arena.get(range).ok_or_else(|| Error::invalid("invalid tracking name"))?);
     let mut edits = Vec::new();
-    for ((old, new), symbolic, id) in rows {
+    for ((old, new), symbolic, id, message) in rows {
         let expected = match &symbolic {
             Some((old, _)) => Expected::Symbolic(name(old.clone())?),
+            None if target.is_none() => Expected::Any,
             None => Expected::Id(id),
         };
-        edits.push(Edit { name: name(old)?, change: Change::Delete, expected, follow: Follow::NoDeref, message: b"" });
+        let message_delete: &[u8] = if target.is_none() { b"remote: remove" } else { b"" };
+        edits.push(Edit {
+            name: name(old)?,
+            change: Change::Delete,
+            expected,
+            follow: Follow::NoDeref,
+            message: message_delete,
+        });
         if target.is_some() {
             let change = match symbolic {
                 Some((_, new)) => Change::Symbolic(name(new)?),
@@ -271,14 +375,20 @@ fn move_tracking<H: fori_core::HashKind>(ctx: &Context<'_>, prefix: &[u8], targe
                 change,
                 expected: Expected::Missing,
                 follow: Follow::NoDeref,
-                message: b"remote rename",
+                message: arena.get(message).ok_or_else(|| Error::invalid("invalid relocation message"))?,
             });
         }
     }
-    if !edits.is_empty() {
-        refs::publish(ctx, &*store, &edits, false)?;
+    before()?;
+    if target.is_some() && !edits.is_empty() {
+        return refs::relocate_with(ctx, &edits, rewrite);
     }
-    Ok(())
+    if target.is_none() && edits.is_empty() {
+        return Ok(());
+    }
+    // The prepared hook sees the renamed section with the original mapping.
+    // The committed hook must already see the replacement and branch settings.
+    refs::publish_with(ctx, &*store, &edits, false, rewrite)
 }
 
 fn show(ctx: &mut Context<'_>, verbose: bool) -> Result<ExitStatus> {

@@ -1,0 +1,218 @@
+use super::{Options, Record, quoted};
+use crate::{Context, output_error, revision};
+use fori_core::{Error, HashKind, Result};
+use fori_odb::ObjectStore;
+use fori_refs::{RefName, Resolved};
+use fori_work::{Scan, Untracked};
+use std::io::Write;
+
+pub(super) fn heading<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    opts: &Options,
+    head: &Resolved<H>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let Some(name) = head.name.strip_prefix(b"refs/heads/") else {
+        out.extend_from_slice(b"HEAD detached at ");
+        if let Some(id) = head.id {
+            let minimum = revision::minimum(&ctx.repo.config, store)?;
+            out.extend_from_slice(revision::abbreviated(store, id, &id.hex(), minimum)?);
+        }
+        out.push(b'\n');
+        return Ok(());
+    };
+    out.extend_from_slice(b"On branch ");
+    out.extend_from_slice(name);
+    out.push(b'\n');
+    let Some(tip) = head.id else {
+        out.extend_from_slice(b"\nNo commits yet\n\n");
+        return Ok(());
+    };
+    let Some(t) = crate::for_each_ref::tracking::read(&ctx.repo.config)?
+        .into_iter()
+        .find(|t| t.branch == name && !t.target.is_empty())
+    else {
+        return Ok(());
+    };
+    let short =
+        t.target.strip_prefix(b"refs/heads/").or_else(|| t.target.strip_prefix(b"refs/remotes/")).unwrap_or(&t.target);
+    let reference = RefName::new(&t.target)?;
+    let upstream = revision::refs::<H>(&ctx.repo.layout)?.resolve(reference)?.id;
+    let short = String::from_utf8_lossy(short);
+    match upstream {
+        None => writeln!(out, "Your branch is based on '{short}', but the upstream is gone."),
+        Some(id) if id == tip => writeln!(out, "Your branch is up to date with '{short}'."),
+        Some(_) if !opts.ahead_behind => writeln!(out, "Your branch and '{short}' refer to different commits."),
+        Some(id) => {
+            let counts = crate::ranges::history(ctx, store)?.ahead_behind(tip, id)?;
+            match (counts.ahead, counts.behind) {
+                (n, 0) => writeln!(out, "Your branch is ahead of '{short}' by {n} commit{}.", if n == 1 { "" } else { "s" }),
+                (0, n) => writeln!(out, "Your branch is behind '{short}' by {n} commit{}, and can be fast-forwarded.", if n == 1 { "" } else { "s" }),
+                (a, b) => writeln!(out, "Your branch and '{short}' have diverged,\nand have {a} and {b} different commits each, respectively."),
+            }
+        }
+    }.map_err(output_error)?;
+    out.push(b'\n');
+    Ok(())
+}
+
+fn label(status: u8) -> &'static [u8] {
+    match status {
+        b'A' => b"new file:   ",
+        b'D' => b"deleted:    ",
+        b'T' => b"typechange: ",
+        b'R' => b"renamed:    ",
+        b'C' => b"copied:     ",
+        _ => b"modified:   ",
+    }
+}
+
+fn conflict<H: HashKind>(stages: &[fori_diff::Item<H>; 3]) -> &'static [u8] {
+    let [base, ours, theirs] = stages;
+    match (base.mode != 0, ours.mode != 0, theirs.mode != 0) {
+        (true, false, false) => b"both deleted:   ",
+        (false, true, false) => b"added by us:    ",
+        (true, true, false) => b"deleted by them:",
+        (false, false, true) => b"added by them:  ",
+        (true, false, true) => b"deleted by us:  ",
+        (false, true, true) => b"both added:     ",
+        _ => b"both modified:  ",
+    }
+}
+
+pub(super) fn display<H: HashKind>(
+    out: &mut dyn Write,
+    opts: &Options,
+    scan: &Scan,
+    records: &[Record<H>],
+    names: &[u8],
+    initial: bool,
+    stash: usize,
+) -> Result<()> {
+    let mut buf = Vec::new();
+    let mut scratch = Vec::new();
+    let staged = records.iter().any(|r| r.x != b'.' && r.stages.is_none());
+    let dirty = records.iter().any(|r| r.y != b'.' || r.stages.is_some());
+    let get = |range| names.get(range).ok_or_else(|| Error::corrupt("status path"));
+    for section in *b"XUY" {
+        let mut first = true;
+        let colour = match section {
+            b'X' => opts.colours.slot("added", b"\x1b[32m"),
+            b'U' => opts.colours.slot("unmerged", b"\x1b[31m"),
+            _ => opts.colours.slot("changed", b"\x1b[31m"),
+        };
+        for r in records {
+            let status = match section {
+                b'X' if r.stages.is_none() => r.x,
+                b'U' if r.stages.is_some() => b'U',
+                b'Y' if r.stages.is_none() => r.y,
+                _ => continue,
+            };
+            if status == b'.' {
+                continue;
+            }
+            buf.clear();
+            if first {
+                first = false;
+                buf.extend_from_slice(match section {
+                    b'X' => b"Changes to be committed:\n",
+                    b'U' => b"Unmerged paths:\n",
+                    _ => b"Changes not staged for commit:\n",
+                });
+                if opts.hints {
+                    if section != b'Y' {
+                        buf.extend_from_slice(if initial {
+                            b"  (use \"git rm --cached <file>...\" to unstage)\n"
+                        } else {
+                            b"  (use \"git restore --staged <file>...\" to unstage)\n"
+                        });
+                    }
+                    if section == b'Y' {
+                        let add = if records.iter().any(|r| r.y == b'D') { "add/rm" } else { "add" };
+                        writeln!(buf, "  (use \"git {add} <file>...\" to update what will be committed)")
+                            .map_err(output_error)?;
+                        buf.extend_from_slice(
+                            b"  (use \"git restore <file>...\" to discard changes in working directory)\n",
+                        );
+                    } else if section == b'U' {
+                        buf.extend_from_slice(b"  (use \"git add <file>...\" to mark resolution)\n");
+                    }
+                }
+            }
+            buf.push(b'\t');
+            buf.extend_from_slice(colour);
+            buf.extend_from_slice(r.stages.as_ref().map_or_else(|| label(status), conflict));
+            if let Some((from, kind, _)) = &r.rename
+                && status == *kind
+            {
+                quoted(&mut buf, opts, get(from.clone())?, &mut scratch);
+                buf.extend_from_slice(b" -> ");
+            }
+            quoted(&mut buf, opts, get(r.name.clone())?, &mut scratch);
+            if !colour.is_empty() {
+                buf.extend_from_slice(opts.colours.reset());
+            }
+            if section == b'Y'
+                && let [b'S', commit, modified, untracked] = r.sub
+            {
+                let mut sep = " (";
+                for (flag, text) in
+                    [(commit, "new commits"), (modified, "modified content"), (untracked, "untracked content")]
+                {
+                    if flag != b'.' {
+                        write!(buf, "{sep}{text}").map_err(output_error)?;
+                        sep = ", ";
+                    }
+                }
+                if sep == ", " {
+                    buf.push(b')');
+                }
+            }
+            buf.push(b'\n');
+            out.write_all(&buf).map_err(output_error)?;
+        }
+        if !first {
+            out.write_all(b"\n").map_err(output_error)?;
+        }
+    }
+    let untracked = scan.untracked.iter().next().is_some();
+    if untracked {
+        out.write_all(b"Untracked files:\n").map_err(output_error)?;
+        if opts.hints {
+            out.write_all(b"  (use \"git add <file>...\" to include in what will be committed)\n")
+                .map_err(output_error)?;
+        }
+        let colour = opts.colours.slot("untracked", b"\x1b[31m");
+        for name in scan.untracked.iter() {
+            buf.clear();
+            buf.push(b'\t');
+            buf.extend_from_slice(colour);
+            quoted(&mut buf, opts, name, &mut scratch);
+            if !colour.is_empty() {
+                buf.extend_from_slice(opts.colours.reset());
+            }
+            buf.push(b'\n');
+            out.write_all(&buf).map_err(output_error)?;
+        }
+        out.write_all(b"\n").map_err(output_error)?;
+    }
+    let summary: &[u8] = match (staged, dirty, untracked, initial, opts.untracked) {
+        (true, _, _, _, Untracked::No) if opts.hints => {
+            b"Untracked files not listed (use -u option to show untracked files)\n"
+        }
+        (true, ..) => b"",
+        (_, true, ..) if opts.hints => b"no changes added to commit (use \"git add\" and/or \"git commit -a\")\n",
+        (_, true, ..) => b"no changes added to commit\n",
+        (_, _, true, ..) => b"nothing added to commit but untracked files present (use \"git add\" to track)\n",
+        (_, _, _, true, _) => b"nothing to commit (create/copy files and use \"git add\" to track)\n",
+        (_, _, _, _, Untracked::No) => b"nothing to commit (use -u to show untracked files)\n",
+        _ => b"nothing to commit, working tree clean\n",
+    };
+    out.write_all(summary).map_err(output_error)?;
+    if stash > 0 {
+        writeln!(out, "Your stash currently has {stash} {}", if stash == 1 { "entry" } else { "entries" })
+            .map_err(output_error)?;
+    }
+    Ok(())
+}

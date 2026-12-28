@@ -11,15 +11,8 @@ def collect(args):
         root = Path(tmp).resolve()
         bench.environment(root)
         repo = bench.fixture("middle", root)
-        tracked = bench.tracked_paths()
-        for _, name, argv, change, _ in bench.OPS:
-            if name not in args.ops:
-                continue
-            os.chdir(repo)
-            bench.git("reset", "--hard", "-q", "HEAD")
-            bench.git("clean", "-qfdx")
-            data = bench.prepare(change, root, tracked)
-            restore = bench.snapshot(root, "base")
+        for _, name, _, data, command, save in bench.workloads(repo, root, args.ops):
+            restore = save("base")
             # Aim for hundreds of samples even on sub-millisecond commands.
             starts = {"head": 400, "staged": 40, "add-single": 20, "batch": 20}.get(
                 name, 5
@@ -27,9 +20,16 @@ def collect(args):
             for _ in range(1 if bench.TINY else starts):
                 restore()
                 with data.open("rb") as f:
-                    sp.run(
-                        [args.b, *argv.split()], stdin=f, stdout=sp.DEVNULL, check=True
+                    result = sp.run(
+                        command(args.b), stdin=f, stdout=sp.DEVNULL, stderr=sp.PIPE
                     )
+                    if result.returncode:
+                        reason = result.stderr.decode(errors="replace")[:240]
+                        if "not supported by fori yet" not in reason:
+                            result.check_returncode()
+                        print(name, reason, file=sys.stderr)
+                        (args.out / (name + ".unsupported")).write_text(reason)
+                        break
             restore()
         os.chdir(args.out)
 
@@ -38,9 +38,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--a", type=Path, required=True)
     parser.add_argument("--b", type=Path, required=True)
-    parser.add_argument(
-        "--ops", nargs="+", choices=[x[1] for x in bench.OPS], required=True
-    )
+    parser.add_argument("--ops", nargs="+", choices=bench.LABELS, default=bench.LABELS)
     parser.add_argument("--out", type=Path, default=Path("profiles"))
     parser.add_argument("--collect", action="store_true")
     args = parser.parse_args()
@@ -53,6 +51,7 @@ def main():
         return
     for name in args.ops:
         data = args.out / (name + ".data")
+        (args.out / (name + ".unsupported")).unlink(missing_ok=True)
         sp.run(
             [
                 "perf",
@@ -79,6 +78,10 @@ def main():
             ],
             check=True,
         )
+        unsupported = args.out / (name + ".unsupported")
+        if unsupported.exists():
+            print(f"### {name} — {unsupported.read_text()}")
+            continue
         result = sp.check_output(
             [
                 "perf",

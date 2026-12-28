@@ -171,7 +171,7 @@ impl<H: HashKind> Snapshot<H> {
     pub(super) fn iter(&self) -> std::slice::Iter<'_, Index<H>> {
         self.indexes.iter()
     }
-    fn preferred(&self, id: &Id<H>) -> Result<Option<(usize, u64)>> {
+    pub(super) fn preferred(&self, id: &Id<H>) -> Result<Option<(usize, u64)>> {
         for m in &self.multi {
             if let Some(hit) = m.find(id)? {
                 return Ok(Some(hit));
@@ -250,8 +250,8 @@ impl<H: HashKind> Reader<'_, H> {
         &mut self,
         id: &Id<H>,
         refresh: bool,
-        output: Option<&mut W>,
-        prefix: impl FnOnce(&mut W, ObjectKind, u64) -> Result<()>,
+        mut output: Option<&mut W>,
+        mut prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
     ) -> Result<Option<(ObjectKind, u64)>> {
         if refresh || self.catalog.is_none() {
             self.catalog = Some(self.store.indexes(refresh)?);
@@ -260,6 +260,7 @@ impl<H: HashKind> Reader<'_, H> {
         let preferred = catalog.preferred(id)?;
         let first = preferred.into_iter().map(|(i, off)| (i, Some(off)));
         let rest = (0..catalog.indexes.len()).filter(|&i| preferred.is_none_or(|p| p.0 != i)).map(|i| (i, None));
+        let mut failure = None;
         for (i, known) in first.chain(rest) {
             let idx = catalog.indexes.get(i).ok_or_else(invalid)?;
             let offset = match known {
@@ -300,16 +301,48 @@ impl<H: HashKind> Reader<'_, H> {
                     &local
                 }
             };
-            return self
-                .store
-                .resolve::<VERIFY, _>((idx, opened), offset, id, output, prefix, &mut self.scratch)
-                .map(Some);
+            let mut started = false;
+            let mut emit = |out: &mut W, kind, size| {
+                started = true;
+                prefix(out, kind, size)
+            };
+            let result = self.store.resolve::<VERIFY, false, _>(
+                (idx, opened),
+                offset,
+                id,
+                output.as_deref_mut(),
+                &mut emit,
+                &mut self.scratch,
+            );
+            match result {
+                Ok(info) => return Ok(Some(info)),
+                Err(e) if !started && matches!(e.reason(), fori_core::Reason::Corrupt(_)) => failure = Some(e),
+                Err(e) => return Err(e),
+            }
+            if !self.scratch.seen.is_empty() {
+                let result = self.store.resolve::<true, true, _>(
+                    (idx, opened),
+                    offset,
+                    id,
+                    output.as_deref_mut(),
+                    |out, kind, size| {
+                        started = true;
+                        prefix(out, kind, size)
+                    },
+                    &mut self.scratch,
+                );
+                match result {
+                    Ok(info) => return Ok(Some(info)),
+                    Err(e) if started => return Err(e),
+                    Err(_) => (),
+                }
+            }
         }
-        Ok(None)
+        failure.map_or(Ok(None), Err)
     }
 }
 impl<H: HashKind> ObjectStore<H> {
-    fn resolve<const VERIFY: bool, W: Write>(
+    fn resolve<const VERIFY: bool, const RECOVER: bool, W: Write>(
         &self,
         (idx, opened): (&Index<H>, &(File, u64)),
         mut pos: u64,
@@ -325,12 +358,31 @@ impl<H: HashKind> ObjectStore<H> {
         let stack = &mut scratch.chain;
         seen.clear();
         stack.clear();
-        let (kind, mut data) = loop {
+        let (kind, mut data) = 'chain: loop {
             if pos < 12 || pos >= end || seen.len() >= idx.count {
                 return Err(invalid());
             }
+            // Only after a failed chain walk, try replacing a damaged ancestor
+            // by its verified loose copy. OFS deltas need the reverse index.
+            if RECOVER && !seen.is_empty() {
+                let order = idx.reverse()?;
+                let row = order.binary_search_by_key(&pos, |&(offset, _)| offset).map_err(|_| invalid())?;
+                let base = idx.id(order.get(row).ok_or_else(invalid)?.1)?;
+                let mut bytes = Vec::new();
+                for dir in self.dirs() {
+                    bytes.clear();
+                    let path = super::loose_path(dir, &base);
+                    if let Ok((kind, size)) = super::loose::read(&path, &base, Some(&mut bytes)) {
+                        if output.is_none() {
+                            return Ok((kind, target.unwrap_or(size)));
+                        }
+                        break 'chain (kind, Arc::new(bytes));
+                    }
+                }
+            }
             // Only ancestors are retained. Don't serialize unrelated whole-object reads.
-            if !stack.is_empty()
+            if !RECOVER
+                && !stack.is_empty()
                 && let Some(base) = self.packs.cache.lock().map_err(|_| invalid())?.entries.get(&(idx.checksum, pos))
             {
                 break (base.kind, base.data.clone());
@@ -354,6 +406,19 @@ impl<H: HashKind> ObjectStore<H> {
                         }
                         let mut remaining = size;
                         let sink = output.ok_or_else(invalid)?;
+                        if size <= buf.len() as u64 {
+                            let bytes = buf.get_mut(..size as usize).ok_or_else(invalid)?;
+                            decoder.read_exact(bytes).map_err(|_| invalid())?;
+                            if decoder.read(&mut [0]).map_err(|_| invalid())? != 0
+                                || VERIFY && hash_object::<H>(kind, bytes)? != *id
+                            {
+                                return Err(invalid());
+                            }
+                            scratch.state = Some(decoder.state());
+                            prefix(sink, kind, size)?;
+                            sink.write_all(bytes).map_err(|e| Error::io("write object", &idx.path, e))?;
+                            return Ok((kind, size));
+                        }
                         prefix(sink, kind, size)?;
                         loop {
                             let n = decoder.read(buf).map_err(|_| invalid())?;
@@ -407,12 +472,14 @@ impl<H: HashKind> ObjectStore<H> {
                 &mut scratch.delta,
             )?;
             delta::apply(&data, &scratch.delta, &mut scratch.result)?;
-            let base = Base { pack: idx.checksum, offset: pos, kind, data };
-            self.packs
-                .cache
-                .lock()
-                .map_err(|_| invalid())?
-                .insert(base, self.options.delta_cache_bytes.unwrap_or(96 * 1024 * 1024));
+            if !RECOVER {
+                let base = Base { pack: idx.checksum, offset: pos, kind, data };
+                self.packs
+                    .cache
+                    .lock()
+                    .map_err(|_| invalid())?
+                    .insert(base, self.options.delta_cache_bytes.unwrap_or(96 * 1024 * 1024));
+            }
             pos = offset;
             if stack.is_empty() {
                 break;

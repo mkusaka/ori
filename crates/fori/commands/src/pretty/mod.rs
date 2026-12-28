@@ -1,3 +1,4 @@
+mod mailmap;
 use crate::{for_each_ref::object::date_value, revision};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::Commit;
@@ -6,6 +7,9 @@ use fori_odb::ObjectStore;
 #[derive(Default)]
 pub(crate) struct Format {
     pub(crate) style: Vec<u8>,
+    pub(crate) colour: crate::colour::Palette,
+    pub(crate) map: mailmap::Map,
+    pub(crate) use_map: bool,
     pub(crate) date: Vec<u8>,
     pub(crate) abbrev: bool,
     pub(crate) decorate: bool,
@@ -17,20 +21,21 @@ impl Format {
         self.style.strip_prefix(b"format:").or_else(|| self.style.strip_prefix(b"tformat:"))
     }
     pub(crate) fn decorations(&self) -> bool {
-        self.decorate || self.custom().is_some_and(|s| s.windows(2).any(|p| matches!(p, b"%d" | b"%D")))
+        self.decorate || self.custom().is_some_and(|s| s.windows(2).any(|p| matches!(p, b"%d" | b"%D" | b"%(")))
     }
     pub(crate) fn multiline(&self) -> bool {
         self.custom().is_none() && !matches!(self.style.as_slice(), b"oneline" | b"reference")
     }
 }
 
-struct Person<'a> {
-    name: &'a [u8],
-    email: &'a [u8],
-    date: &'a [u8],
+#[derive(Clone, Copy)]
+pub(crate) struct Person<'a> {
+    pub(crate) name: &'a [u8],
+    pub(crate) email: &'a [u8],
+    pub(crate) date: &'a [u8],
 }
 impl<'a> Person<'a> {
-    fn parse(raw: &'a [u8], key: &[u8]) -> Self {
+    pub(crate) fn parse(raw: &'a [u8], key: &[u8]) -> Self {
         let value = raw
             .split(|&b| b == b'\n')
             .take_while(|s| !s.is_empty())
@@ -48,7 +53,7 @@ impl<'a> Person<'a> {
         out.extend_from_slice(b">\n");
     }
     fn field(&self, c: u8, date: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        let fmt = match c {
+        let fmt: &[u8] = match c {
             b'n' | b'N' => {
                 out.extend_from_slice(self.name);
                 return Ok(());
@@ -62,6 +67,7 @@ impl<'a> Person<'a> {
                 return Ok(());
             }
             b't' => b"unix",
+            b'r' => b"relative",
             b'd' => date,
             b'D' => b"rfc",
             b'i' => b"iso",
@@ -83,9 +89,32 @@ fn message(raw: &[u8]) -> (&[u8], &[u8]) {
     }
     if let Some(i) = msg.windows(2).position(|p| p == b"\n\n") {
         let (subject, body) = msg.split_at(i);
-        (subject, body.trim_ascii_start())
+        let first = body.iter().position(|&b| b != b'\n').unwrap_or(body.len());
+        (subject, body.get(first..).unwrap_or_default())
     } else {
         (msg.trim_ascii_end(), b"")
+    }
+}
+fn filename(s: &[u8], out: &mut Vec<u8>) {
+    let start = out.len();
+    let mut gap = false;
+    for &c in s.iter().take_while(|&&b| b != b'\n') {
+        if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_') {
+            if gap && out.len() > start {
+                out.push(b'-');
+            }
+            out.push(c);
+            gap = false;
+        } else if c == b'.' {
+            if out.len() == start || out.last() != Some(&b'.') {
+                out.push(c);
+            }
+        } else {
+            gap = true;
+        }
+    }
+    while out.len() > start && matches!(out.last(), Some(b'.' | b'-')) {
+        out.pop();
     }
 }
 fn subject(s: &[u8], out: &mut Vec<u8>) {
@@ -99,10 +128,8 @@ fn subject(s: &[u8], out: &mut Vec<u8>) {
 fn indent(msg: &[u8], out: &mut Vec<u8>) {
     for line in msg.trim_ascii_end().split(|&b| b == b'\n') {
         let line = line.trim_ascii_end();
-        if !line.is_empty() {
-            out.extend_from_slice(b"    ");
-            out.extend_from_slice(line);
-        }
+        out.extend_from_slice(b"    ");
+        out.extend_from_slice(line);
         out.push(b'\n');
     }
 }
@@ -111,19 +138,26 @@ pub(crate) struct Entry<'a, H: HashKind> {
     pub(crate) id: Id<H>,
     pub(crate) commit: Commit<'a, H>,
     pub(crate) raw: &'a [u8],
+    pub(crate) encoding: Option<&'a [u8]>,
     pub(crate) store: &'a ObjectStore<H>,
     pub(crate) minimum: usize,
+    pub(crate) width: Option<usize>,
     pub(crate) refs: &'a [u8],
     pub(crate) notes: &'a [u8],
 }
 impl<H: HashKind> Entry<'_, H> {
     fn oid(&self, id: Id<H>, short: bool, out: &mut Vec<u8>) -> Result<()> {
         let hex = id.hex();
-        out.extend_from_slice(if short {
-            revision::abbreviated(self.store, id, &hex, self.minimum)?
-        } else {
+        let bytes = if !short {
             hex.as_bytes()
-        });
+        } else if id == self.id
+            && let Some(width) = self.width
+        {
+            hex.as_bytes().get(..width).ok_or_else(|| Error::invalid("invalid abbreviation length"))?
+        } else {
+            revision::abbreviated(self.store, id, &hex, self.minimum)?
+        };
+        out.extend_from_slice(bytes);
         Ok(())
     }
     fn parents(&self, short: bool, out: &mut Vec<u8>) -> Result<()> {
@@ -135,11 +169,17 @@ impl<H: HashKind> Entry<'_, H> {
         }
         Ok(())
     }
-    fn decorate(&self, out: &mut Vec<u8>) {
+    fn decorate(&self, colour: Option<&crate::colour::Palette>, out: &mut Vec<u8>) {
         if !self.refs.is_empty() {
+            let paint = colour.map_or(b"".as_slice(), |c| c.slot("commit", b"\x1b[33m"));
+            let reset = colour.map_or(b"".as_slice(), |c| c.reset());
+            out.extend_from_slice(paint);
             out.extend_from_slice(b" (");
+            out.extend_from_slice(reset);
             out.extend_from_slice(self.refs);
+            out.extend_from_slice(paint);
             out.push(b')');
+            out.extend_from_slice(reset);
         }
     }
     pub(crate) fn render(&self, fmt: &Format, out: &mut Vec<u8>) -> Result<()> {
@@ -147,7 +187,9 @@ impl<H: HashKind> Entry<'_, H> {
         let committer = Person::parse(self.raw, b"committer ");
         let msg = self.commit.message();
         let (title, body) = message(msg);
+        let commit_colour = fmt.colour.slot("commit", b"\x1b[33m");
         if let Some(mut pattern) = fmt.custom() {
+            let mut auto = false;
             while let Some(i) = pattern.iter().position(|&b| b == b'%') {
                 let (literal, rest) = pattern.split_at(i);
                 out.extend_from_slice(literal);
@@ -168,21 +210,75 @@ impl<H: HashKind> Entry<'_, H> {
                 match c {
                     b'%' => out.push(b'%'),
                     b'n' => out.push(b'\n'),
-                    b'H' | b'h' => self.oid(self.id, c == b'h', out)?,
+                    b'H' | b'h' => {
+                        if auto {
+                            out.extend_from_slice(commit_colour);
+                        }
+                        self.oid(self.id, c == b'h', out)?;
+                        if auto {
+                            out.extend_from_slice(fmt.colour.reset());
+                        }
+                    }
                     b'T' | b't' => self.oid(self.commit.tree, c == b't', out)?,
                     b'P' | b'p' => self.parents(c == b'p', out)?,
                     b'a' | b'c' => {
                         let (&code, next) = tail.split_first().ok_or_else(|| Error::unsupported("pretty field"))?;
                         pattern = next;
-                        let person = if c == b'a' { &author } else { &committer };
+                        let person = if c == b'a' { author } else { committer };
+                        let person = if matches!(code, b'N' | b'E' | b'L') { fmt.map.apply(person) } else { person };
                         person.field(code, &fmt.date, out)?;
                     }
-                    b'd' => self.decorate(out),
+                    b'm' => out.push(b'>'),
+                    b'f' => filename(title, out),
+                    b'(' if tail.starts_with(b"decorate)") => {
+                        self.decorate(auto.then_some(&fmt.colour), out);
+                        pattern = tail.strip_prefix(b"decorate)").unwrap_or_default();
+                    }
+                    b'C' => {
+                        if let Some(rest) = tail.strip_prefix(b"(") {
+                            let end = rest
+                                .iter()
+                                .position(|&b| b == b')')
+                                .ok_or_else(|| Error::invalid("color placeholder"))?;
+                            let (spec, next) = rest.split_at(end);
+                            auto = spec == b"auto";
+                            if !auto && (fmt.colour.enabled() || spec.starts_with(b"always,")) {
+                                let name = spec
+                                    .strip_prefix(b"always,")
+                                    .or_else(|| spec.strip_prefix(b"auto,"))
+                                    .unwrap_or(spec);
+                                out.extend_from_slice(&crate::colour::parse(name)?);
+                            }
+                            pattern = next.strip_prefix(b")").unwrap_or_default();
+                        } else {
+                            auto = false;
+                            let (name, next) = [b"red".as_slice(), b"blue", b"green", b"reset"]
+                                .iter()
+                                .find_map(|&word| tail.strip_prefix(word).map(|next| (word, next)))
+                                .ok_or_else(|| Error::unsupported("color placeholder"))?;
+                            if fmt.colour.enabled() {
+                                out.extend_from_slice(&crate::colour::parse(name)?);
+                            }
+                            pattern = next;
+                        }
+                    }
+                    b'G' if self.commit.signatures().next().is_none() => {
+                        let (&code, next) =
+                            tail.split_first().ok_or_else(|| Error::invalid("signature placeholder"))?;
+                        pattern = next;
+                        match code {
+                            b'?' => out.push(b'N'),
+                            b'T' => out.extend_from_slice(b"undefined"),
+                            b'G' | b'S' | b'K' | b'F' | b'P' => {}
+                            _ => return Err(Error::unsupported("signature placeholder")),
+                        }
+                    }
+                    b'd' => self.decorate(auto.then_some(&fmt.colour), out),
                     b'D' => out.extend_from_slice(self.refs),
                     b's' => subject(title, out),
                     b'b' => out.extend_from_slice(body),
                     b'B' => out.extend_from_slice(msg),
-                    b'e' => out.extend_from_slice(self.commit.encoding().unwrap_or_default()),
+                    b'e' => out.extend_from_slice(self.encoding.unwrap_or_default()),
                     b'N' => out.extend_from_slice(self.notes),
                     b'x' => {
                         let (hex, next) = tail.split_at_checked(2).ok_or_else(|| Error::invalid("hex escape"))?;
@@ -209,9 +305,13 @@ impl<H: HashKind> Entry<'_, H> {
             out.extend_from_slice(pattern);
             return Ok(());
         }
+        let (author, committer) =
+            if fmt.use_map { (fmt.map.apply(author), fmt.map.apply(committer)) } else { (author, committer) };
         let style = fmt.style.as_slice();
         if style == b"reference" {
+            out.extend_from_slice(commit_colour);
             self.oid(self.id, true, out)?;
+            out.extend_from_slice(fmt.colour.reset());
             out.extend_from_slice(b" (");
             subject(title, out);
             out.extend_from_slice(b", ");
@@ -232,12 +332,14 @@ impl<H: HashKind> Entry<'_, H> {
             out.extend_from_slice(body);
             return Ok(());
         }
+        out.extend_from_slice(commit_colour);
         if style != b"oneline" {
             out.extend_from_slice(b"commit ");
         }
         self.oid(self.id, fmt.abbrev, out)?;
+        out.extend_from_slice(fmt.colour.reset());
         if fmt.decorate {
-            self.decorate(out);
+            self.decorate(Some(&fmt.colour), out);
         }
         if style == b"oneline" {
             out.push(b' ');

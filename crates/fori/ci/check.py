@@ -13,6 +13,8 @@ ALLOWED = {
     "GPL-2.0-or-later",
     "Unlicense",
     "CC0-1.0",
+    "BSL-1.0",
+    "Unicode-3.0",  # The terms of MIT with the names of data files; the notice has to be kept.
 }
 
 

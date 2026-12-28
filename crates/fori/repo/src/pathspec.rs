@@ -173,6 +173,11 @@ impl Item {
                 exact = text.len()
             }
         }
+        // A final separator requires a descendant, not a file of the
+        // same name. Preserve it for wildcard matching as well.
+        if !text.is_empty() && (raw.ends_with(b"/") || raw.ends_with(b"/.") || raw.ends_with(b"/..")) {
+            text.push(b'/')
+        }
         if let Some(n) = magic.prefix {
             if n > text.len() {
                 return Err(invalid());
@@ -194,7 +199,7 @@ impl Item {
         }
         if let Some((candidate, after)) = path.split_at_checked(self.text.len())
             && (candidate == self.text || self.magic.icase && candidate.eq_ignore_ascii_case(&self.text))
-            && (after.is_empty() || after.starts_with(b"/"))
+            && (after.is_empty() || after.starts_with(b"/") || self.text.ends_with(b"/"))
         {
             return true;
         }

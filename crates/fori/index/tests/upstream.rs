@@ -382,6 +382,26 @@ fn special<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
     for s in image.slots() {
         assert_eq!(view.valid(s), image.entry(s)?.flags.fsmonitor_valid);
     }
+    // A new answer, no ordinary edits. Existing dirty slots remain dirty
+    // unless separately checked; the names span several bitmap words.
+    let mut update = image.monitor_update(Some(b"second"))?;
+    assert!(update.checked(other.slot(0).ok_or("missing slot")?).is_err());
+    assert!(other.splice(&[], &Default::default())?.with_monitor(&update).is_err());
+    for slot in image.slots() {
+        if view.valid(slot) && !matches!(image.path(slot)?, b"prefix-0063" | b"prefix-0129") {
+            update.checked(slot)?;
+        }
+    }
+    let mut observed = Vec::new();
+    image.splice(&[], &Default::default())?.with_monitor(&update)?.write(None, &mut observed)?;
+    fs::write(repo.0.join(".git/monitor"), b"#!/bin/sh\nprintf 'second\\000prefix-0063\\000prefix-0129\\000'\n")?;
+    repo.git(&["update-index", "--force-write-index"]);
+    let git = Index::<H>::parse(fs::read(repo.0.join(".git/index"))?)?;
+    let ours = Image::<H>::open(observed, Timestamp::default(), false)?;
+    assert_eq!(ours.extension(b"FSMN"), git.extension(b"FSMN"));
+    let mut disabled = Vec::new();
+    ours.splice(&[], &Default::default())?.with_monitor(&ours.monitor_update(None)?)?.write(None, &mut disabled)?;
+    assert!(Index::<H>::parse(disabled)?.extension(b"FSMN").is_none());
     let mut out = Vec::new();
     let mut cursor = index.cursor();
     let mut dirty = cursor.get(b"prefix-0005", 0)?.ok_or("missing tracked file")?;
