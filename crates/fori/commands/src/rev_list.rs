@@ -1,0 +1,134 @@
+pub(crate) mod ranges;
+
+use crate::{Context, ExitStatus, output_error, revision::number};
+use fori_core::{Error, Format, HashKind, RepoPath, Result, Sha1, Sha256};
+use fori_history::{Options, Order};
+use std::{collections::HashSet, ffi::OsString, os::unix::ffi::OsStrExt};
+
+#[derive(Default)]
+struct Listing<'a> {
+    walk: Options,
+    revs: Vec<&'a [u8]>,
+    count: bool,
+    sides: bool,
+}
+
+fn time(value: &[u8]) -> Result<u64> {
+    let seconds = value.strip_prefix(b"@").ok_or_else(|| Error::unsupported("non-epoch date"))?;
+    Ok(number(seconds)? as u64)
+}
+
+impl<'a> Listing<'a> {
+    fn parse(prefix: &[u8], args: &'a [OsString]) -> Result<Self> {
+        let mut list = Self::default();
+        let opts = &mut list.walk;
+        let mut args = args.iter().map(|s| s.as_bytes());
+        while let Some(arg) = args.next() {
+            match arg {
+                b"--" => break,
+                b"--count" => list.count = true,
+                b"--left-right" => list.sides = true,
+                b"--reverse" => opts.reverse = true,
+                b"--topo-order" => opts.order = Order::Topo,
+                b"--date-order" => opts.order = Order::Date,
+                b"--author-date-order" => opts.order = Order::AuthorDate,
+                b"--first-parent" => opts.first_parent = true,
+                b"--full-history" => opts.full_history = true,
+                b"--simplify-merges" => opts.simplify_merges = true,
+                b"--ancestry-path" => opts.ancestry_path = true,
+                b"--merges" => opts.parents.min = 2,
+                b"--no-merges" => opts.parents.max = Some(1),
+                b"--no-min-parents" => opts.parents.min = 0,
+                b"--no-max-parents" | b"--max-parents=-1" => opts.parents.max = None,
+                b"-n" => opts.max_count = Some(number(args.next().ok_or_else(|| Error::invalid("missing count"))?)?),
+                [b'-', b'n', n @ ..] | [b'-', n @ ..] if n.first().is_some_and(u8::is_ascii_digit) => {
+                    opts.max_count = Some(number(n)?)
+                }
+                _ if arg.starts_with(b"--") && arg.contains(&b'=') => {
+                    let mut pair = arg.splitn(2, |&b| b == b'=');
+                    let key = pair.next().unwrap_or_default();
+                    let value = pair.next().unwrap_or_default();
+                    match key {
+                        b"--branches" | b"--tags" | b"--remotes" => list.revs.push(arg),
+                        b"--max-count" => opts.max_count = Some(number(value)?),
+                        b"--skip" => opts.skip = number(value)?,
+                        b"--min-parents" => opts.parents.min = number(value)?,
+                        b"--max-parents" => opts.parents.max = Some(number(value)?),
+                        b"--since" | b"--after" => opts.since = Some(time(value)?),
+                        b"--until" | b"--before" => opts.until = Some(time(value)?),
+                        b"--max-age" => opts.since = Some(number(value)? as u64),
+                        b"--min-age" => opts.until = Some(number(value)? as u64),
+                        _ => return Err(Error::unsupported("rev-list option")),
+                    }
+                }
+                _ => list.revs.push(arg),
+            }
+        }
+        for path in args {
+            if path.starts_with(b":") || path.iter().any(|b| b"*?[\\".contains(b)) {
+                return Err(Error::unsupported("non-literal pathspec"));
+            }
+            let path = path.strip_prefix(b"./").unwrap_or(path);
+            let path = if path == b"." { b"" } else { path };
+            let full = [prefix, path].concat();
+            let path = full.strip_suffix(b"/").unwrap_or(&full);
+            if path.is_empty() {
+                return Err(Error::unsupported("root pathspec"));
+            }
+            opts.paths.push(RepoPath::new(path)?.as_bytes().to_vec());
+        }
+        Ok(list)
+    }
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let list = Listing::parse(&ctx.repo.layout.prefix, args)?;
+    if list.revs.is_empty() {
+        return Ok(ExitStatus::Usage);
+    }
+    match ctx.repo.layout.format {
+        Format::Sha1 => show::<Sha1>(ctx, list),
+        Format::Sha256 => show::<Sha256>(ctx, list),
+    }
+}
+
+fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>) -> Result<ExitStatus> {
+    let store = ctx.objects::<H>()?;
+    let mut history = ranges::history(ctx, &store)?;
+    let mut range = ranges::Range::default();
+    for arg in list.revs {
+        range.add(ctx, &store, &mut history, arg)?;
+    }
+    let mut left = HashSet::new();
+    if list.sides && !range.left.is_empty() {
+        for id in history.excluding(
+            &range.left,
+            &range.negative,
+            Options { first_parent: list.walk.first_parent, ..Default::default() },
+        )? {
+            left.insert(id?);
+        }
+    }
+    let mut total = 0usize;
+    let mut left_count = 0usize;
+    for id in history.excluding(&range.tips, &range.negative, list.walk)? {
+        let id = id?;
+        let is_left = list.sides && left.contains(&id);
+        if list.count {
+            total = total.saturating_add(1);
+            left_count = left_count.saturating_add(usize::from(is_left));
+        } else {
+            if list.sides {
+                ctx.out.write_all(if is_left { b"<" } else { b">" }).map_err(output_error)?;
+            }
+            ctx.line(id.hex().as_bytes())?;
+        }
+    }
+    if list.count {
+        if list.sides {
+            write!(ctx.out, "{left_count}\t").map_err(output_error)?;
+        }
+        writeln!(ctx.out, "{}", total.saturating_sub(left_count)).map_err(output_error)?;
+    }
+    Ok(ExitStatus::Success)
+}

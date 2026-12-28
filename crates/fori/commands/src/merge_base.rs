@@ -1,0 +1,100 @@
+use crate::{Context, ExitStatus, rev_list::ranges, revision};
+use fori_core::{Error, Format, HashKind, ObjectKind, Result, Sha1, Sha256};
+use fori_refs::RefName;
+use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Many,
+    Octopus,
+    Ancestor,
+    Fork,
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut mode = Mode::Many;
+    let mut all = false;
+    let mut names = Vec::new();
+    let mut args = args.iter().map(|s| s.as_bytes());
+    while let Some(arg) = args.next() {
+        let next = match arg {
+            b"--" => {
+                names.extend(args);
+                break;
+            }
+            b"--all" | b"-a" => {
+                all = true;
+                continue;
+            }
+            b"--no-all" => {
+                all = false;
+                continue;
+            }
+            b"--octopus" => Mode::Octopus,
+            b"--is-ancestor" => Mode::Ancestor,
+            b"--fork-point" => Mode::Fork,
+            _ if arg.starts_with(b"-") => return Err(Error::unsupported("merge-base option")),
+            _ => {
+                names.push(arg);
+                continue;
+            }
+        };
+        if mode != Mode::Many && next != mode {
+            return Ok(ExitStatus::Usage);
+        }
+        mode = next;
+    }
+    match (mode, names.len()) {
+        (Mode::Many | Mode::Ancestor, 0..=1) | (Mode::Fork, 0 | 3..) => return Ok(ExitStatus::Usage),
+        (Mode::Ancestor, n) if n != 2 || all => return Err(Error::invalid("expected two commits without --all")),
+        (Mode::Octopus, 0) => return Ok(ExitStatus::Failure),
+        _ => {}
+    }
+    match ctx.repo.layout.format {
+        Format::Sha1 => find::<Sha1>(ctx, mode, all, &names),
+        Format::Sha256 => find::<Sha256>(ctx, mode, all, &names),
+    }
+}
+
+fn find<H: HashKind>(ctx: &mut Context<'_>, mode: Mode, all: bool, names: &[&[u8]]) -> Result<ExitStatus> {
+    let store = ctx.objects::<H>()?;
+    let mut history = ranges::history(ctx, &store)?;
+    if mode == Mode::Fork {
+        let Some((&name, rest)) = names.split_first() else { return Ok(ExitStatus::Usage) };
+        let reference = revision::resolve::<H>(ctx, name)?;
+        let full = reference.name.ok_or_else(|| Error::invalid("expected a ref"))?;
+        let log = revision::refs::<H>(&ctx.repo.layout)?.reflog(RefName::new(&full)?)?;
+        let mut candidates = Vec::new();
+        for (i, entry) in log.entries().enumerate() {
+            for id in (i == 0).then_some(entry.old).into_iter().chain([entry.new]) {
+                if !id.is_null() && matches!(store.header(&id), Ok((ObjectKind::Commit, _))) {
+                    candidates.push(id);
+                }
+            }
+        }
+        let tip = ranges::commit(ctx, &store, rest.first().copied().unwrap_or(b"HEAD"))?;
+        let Some(id) = history.fork_point(tip, reference.id, &candidates)? else { return Ok(ExitStatus::Failure) };
+        ctx.line(id.hex().as_bytes())?;
+        return Ok(ExitStatus::Success);
+    }
+    let tips = names.iter().map(|name| ranges::commit(ctx, &store, name)).collect::<Result<Vec<_>>>()?;
+    let Some((&first, rest)) = tips.split_first() else { return Ok(ExitStatus::Usage) };
+    let bases = match mode {
+        Mode::Octopus => history.octopus(&tips)?,
+        Mode::Ancestor => {
+            let Some(&tip) = rest.first() else { return Ok(ExitStatus::Usage) };
+            return Ok(if history.is_ancestor(first, tip)? { ExitStatus::Success } else { ExitStatus::Failure });
+        }
+        _ => history.merge_bases(first, rest)?,
+    };
+    if bases.is_empty() {
+        return Ok(ExitStatus::Failure);
+    }
+    for id in bases {
+        ctx.line(id.hex().as_bytes())?;
+        if !all {
+            break;
+        }
+    }
+    Ok(ExitStatus::Success)
+}

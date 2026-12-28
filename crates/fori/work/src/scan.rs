@@ -26,7 +26,7 @@ pub(crate) fn path(name: &[u8]) -> &Path {
 pub(crate) fn flags() -> OFlags {
     OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW
 }
-pub(crate) fn child(fd: &OwnedFd, name: &[u8]) -> Result<Option<OwnedFd>> {
+pub(crate) fn child(fd: impl rustix::fd::AsFd, name: &[u8]) -> Result<Option<OwnedFd>> {
     match fs::openat(fd, name, flags() | OFlags::DIRECTORY, Mode::empty()) {
         Ok(child) => Ok(Some(child)),
         Err(Errno::LOOP | Errno::NOTDIR | Errno::NOENT) => Ok(None),
@@ -90,8 +90,13 @@ fn nested_repo(fd: &OwnedFd) -> Result<bool> {
     };
     Ok(child(&common, b"objects")?.is_some() && child(&common, b"refs")?.is_some())
 }
+struct Group<'a> {
+    dirs: &'a mut [Directory],
+    slots: &'a mut [Option<FileStat>],
+    start: usize,
+}
 struct Walk {
-    output: Scan,
+    paths: crate::Paths,
     ignore: Ignore,
     mode: Untracked,
     fold: bool,
@@ -99,11 +104,60 @@ struct Walk {
     scratch: Vec<u8>,
 }
 impl Walk {
-    fn visit(&mut self, fd: OwnedFd, tracked: &mut Directory, list: bool, depth: usize) -> Result<()> {
+    fn children(&mut self, fd: &OwnedFd, group: Group<'_>, list: bool, depth: usize, budget: usize) -> Result<()> {
+        let Group { dirs, slots, start } = group;
+        let (Some(first), Some(last)) = (dirs.first(), dirs.last()) else { return Ok(()) };
+        let size = last.end - first.start;
+        let budget = budget.min(crate::tracked::workers(size));
+        if budget > 1 && dirs.len() > 1 {
+            // Split only between sibling directories. A dominant subtree keeps
+            // its share of the worker budget to split again further down.
+            let mid = first.start + size / 2;
+            let pivot = dirs.partition_point(|d| d.start + (d.end - d.start) / 2 < mid).clamp(1, dirs.len() - 1);
+            let boundary = dirs[pivot].start;
+            let n = ((boundary - first.start) * budget / size).clamp(1, budget - 1);
+            let (a, b) = dirs.split_at_mut(pivot);
+            let (left, right) = slots.split_at_mut(boundary - start);
+            let mut other = Self {
+                paths: Default::default(),
+                ignore: self.ignore.clone(),
+                mode: self.mode,
+                fold: self.fold,
+                prefix: self.prefix.clone(),
+                scratch: Vec::new(),
+            };
+            crate::tracked::split(
+                || self.children(fd, Group { dirs: a, slots: left, start }, list, depth, n),
+                || other.children(fd, Group { dirs: b, slots: right, start: boundary }, list, depth, budget - n),
+            )?;
+            self.paths.append(other.paths);
+            return Ok(());
+        }
+        let len = self.prefix.len();
+        for sub in dirs {
+            if let Some(child) = child(fd, &sub.name)? {
+                self.prefix.extend_from_slice(&sub.name);
+                let descend = list && !self.ignore.direct(&self.prefix, true).is_some_and(|m| m.ignored);
+                let range = sub.start - start..sub.end - start;
+                self.visit(child, sub, &mut slots[range], descend, depth, budget)?;
+                self.prefix.truncate(len)
+            }
+        }
+        Ok(())
+    }
+    fn visit(
+        &mut self,
+        fd: OwnedFd,
+        tracked: &mut Directory,
+        slots: &mut [Option<FileStat>],
+        list: bool,
+        depth: usize,
+        budget: usize,
+    ) -> Result<()> {
         if depth > 256 {
             return Err(Error::unsupported("deep worktree"));
         }
-        tracked.stat(&fd, &mut self.output.tracked, self.fold)?;
+        tracked.stat(&fd, slots, list && self.fold, budget)?;
         let len = self.prefix.len();
         let data = if list { read_ignore(&fd)? } else { None };
         if let Some(data) = &data {
@@ -113,23 +167,23 @@ impl Walk {
             self.prefix.push(b'/')
         }
         let base = self.prefix.len();
-        for (name, sub) in &mut tracked.children {
-            if let Some(child) = child(&fd, name)? {
-                self.prefix.extend_from_slice(name);
-                let descend = list && !self.ignore.direct(&self.prefix, true).is_some_and(|m| m.ignored);
-                self.visit(child, sub, descend, depth + 1)?;
-                self.prefix.truncate(base)
-            }
-        }
+        self.children(
+            &fd,
+            Group { dirs: &mut tracked.children, slots, start: tracked.start },
+            list,
+            depth + 1,
+            budget,
+        )?;
         if list {
-            let entries = Dir::read_from(&fd).map_err(|e| Error::io("opendir", path(&self.prefix), e.into()))?;
-            for entry in entries {
+            let mut entries = Dir::new(fd).map_err(|e| Error::io("opendir", path(&self.prefix), e.into()))?;
+            while let Some(entry) = entries.read() {
+                let fd = || entries.fd().map_err(|e| Error::io("dirfd", ".", e.into()));
                 let entry = entry.map_err(|e| Error::io("readdir", path(&self.prefix), e.into()))?;
                 let name = entry.file_name().to_bytes();
                 if matches!(name, b"." | b".." | b".git") || self.fold && name.eq_ignore_ascii_case(b".git") {
                     continue;
                 }
-                let key = if self.fold {
+                let key = if self.fold && name.iter().any(u8::is_ascii_uppercase) {
                     self.scratch.clear();
                     self.scratch.extend_from_slice(name);
                     self.scratch.make_ascii_lowercase();
@@ -138,7 +192,7 @@ impl Walk {
                     name
                 };
                 let kind = match entry.file_type() {
-                    FileType::Unknown => match fs::statat(&fd, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
+                    FileType::Unknown => match fs::statat(fd()?, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
                         Ok(s) => FileType::from_raw_mode(s.st_mode),
                         Err(Errno::NOENT) => continue,
                         Err(e) => return Err(Error::io("lstat", path(name), e.into())),
@@ -150,20 +204,17 @@ impl Walk {
                 if indexed.is_some_and(|link| link || !directory || self.mode == Untracked::Normal) {
                     continue;
                 }
-                if directory
-                    && (tracked.children.contains_key(name)
-                        || self.fold && tracked.children.keys().any(|k| k.eq_ignore_ascii_case(name)))
-                {
+                if directory && tracked.has_child(name, self.fold) {
                     continue;
                 }
                 self.prefix.extend_from_slice(name);
                 if !self.ignore.direct(&self.prefix, directory).is_some_and(|m| m.ignored) {
                     if directory {
-                        if let Some(dir) = child(&fd, name)? {
+                        if let Some(dir) = child(fd()?, name)? {
                             self.untracked_dir(dir, depth + 1, indexed.is_some())?
                         }
                     } else if matches!(kind, FileType::RegularFile | FileType::Symlink) {
-                        self.output.untracked.push(&self.prefix, false)
+                        self.paths.push(&self.prefix, false)
                     }
                 }
                 self.prefix.truncate(base)
@@ -180,13 +231,13 @@ impl Walk {
         if nested && indexed {
             return Ok(());
         }
-        let before = self.output.untracked.len();
+        let before = self.paths.len();
         if !nested {
-            self.visit(fd, &mut Directory::default(), true, depth)?
+            self.visit(fd, &mut Directory::default(), &mut [], true, depth, 1)?
         }
-        if nested || self.mode == Untracked::Normal && before != self.output.untracked.len() {
-            self.output.untracked.truncate(before);
-            self.output.untracked.push(&self.prefix, true)
+        if nested || self.mode == Untracked::Normal && before != self.paths.len() {
+            self.paths.truncate(before);
+            self.paths.push(&self.prefix, true)
         }
         Ok(())
     }
@@ -195,16 +246,24 @@ pub fn scan<H: HashKind>(repo: &Repository, index: &Index<H>, untracked: Untrack
     let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
     let fd = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())
         .map_err(|e| Error::io("open worktree", root, e.into()))?;
-    let list = untracked != Untracked::No;
+    if index.extension(b"link").is_some() || index.extension(b"sdir").is_some() {
+        return Err(Error::unsupported("split or sparse worktree scan"));
+    }
+    let mut tracked = vec![None; index.len()];
+    let jobs = crate::tracked::workers(index.len());
+    if untracked == Untracked::No {
+        crate::tracked::tracked_only(index, &fd, 0, &mut tracked, jobs)?;
+        return Ok(Scan { tracked, untracked: Default::default() });
+    }
     let mut walk = Walk {
-        output: Scan { tracked: vec![None; index.len()], untracked: crate::Paths::default() },
-        ignore: if list { Ignore::open(repo)? } else { Ignore::default() },
+        paths: Default::default(),
+        ignore: Ignore::open(repo)?,
         mode: untracked,
         fold: repo.config.boolean("core.ignorecase", false)?,
         prefix: Vec::new(),
         scratch: Vec::new(),
     };
-    walk.visit(fd, &mut Directory::build(index)?, list, 0)?;
-    walk.output.untracked.sort();
-    Ok(walk.output)
+    walk.visit(fd, &mut Directory::build(index)?, &mut tracked, true, 0, jobs)?;
+    walk.paths.sort();
+    Ok(Scan { tracked, untracked: walk.paths })
 }

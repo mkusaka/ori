@@ -30,6 +30,8 @@ assert receive() == [b'git-filter-client\n', b'version=2\n']
 send(b'git-filter-server\n', b'version=2\n')
 assert b'capability=clean\n' in receive()
 send(b'capability=clean\n')
+if 'exit' in sys.argv:
+    sys.exit(0)
 while True:
     headers = receive()
     assert headers[0] == b'command=clean\n'

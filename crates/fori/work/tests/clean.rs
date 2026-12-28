@@ -58,6 +58,49 @@ fn matrix() {
         .unwrap();
     assert!(output.status.success());
     assert_eq!(hash_object::<Sha1>(ObjectKind::Blob, &data).unwrap().hex().as_bytes(), output.stdout.trim_ascii_end());
+    let mut optional =
+        Repository::discover(Path::new("."), &["filter.upper.process=python3 filter.py exit".into()]).unwrap();
+    optional.optional_locks = false;
+    let mut early = Cleaner::new(&optional, &index).unwrap();
+    fs::write("process-early", vec![42; 1024 * 1024]).unwrap();
+    let m = fs::symlink_metadata("process-early").unwrap();
+    early.read(b"process-early", &FileStat { stat: (&m).into(), mode: m.mode() }, &mut data).unwrap();
+    assert_eq!(data, vec![42; 1024 * 1024]);
+    let check = "filter.example.clean=env | grep -E '^GIT_(CONFIG_PARAMETERS|OPTIONAL_LOCKS|PREFIX|DIR|WORK_TREE)=' | sort >seen; cat";
+    let config = [check.into(), "foo.bar=baz'!".into()];
+    let mut configured = Repository::discover_with(
+        Path::new("."),
+        &fori_repo::DiscoverOptions {
+            git_dir: Some(Path::new(".git")),
+            worktree: Some(Path::new(".")),
+            overrides: &config,
+        },
+    )
+    .unwrap();
+    configured.optional_locks = false;
+    fs::write("filtered", b"raw").unwrap();
+    let m = fs::symlink_metadata("filtered").unwrap();
+    let mut checker = Cleaner::new(&configured, &index).unwrap();
+    checker.read(b"filtered", &FileStat { stat: (&m).into(), mode: m.mode() }, &mut data).unwrap();
+    let actual = fs::read_to_string("seen").unwrap();
+    fs::remove_file("seen").unwrap();
+    let result = Command::new(&git)
+        .args([
+            "--no-optional-locks",
+            "--git-dir=.git",
+            "--work-tree=.",
+            "-c",
+            check,
+            "-c",
+            "foo.bar=baz'!",
+            "hash-object",
+            "--path=filtered",
+            "filtered",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert_eq!(actual, fs::read_to_string("seen").unwrap());
     for mode in ["false", "input", "true"] {
         let setting = format!("core.autocrlf={mode}");
         let filter = "filter.example.clean=sed 's/abc/xyz/g'";

@@ -29,7 +29,12 @@ fn list() {
             out.push(0);
             if let Some(p) = &src.file {
                 out.extend_from_slice(b"file:");
-                out.extend_from_slice(p.strip_prefix(&cwd).unwrap_or(p).as_os_str().as_bytes())
+                let origin = if matches!(src.scope, Scope::Local | Scope::Worktree) {
+                    p.strip_prefix(&cwd).unwrap_or(p)
+                } else {
+                    p
+                };
+                out.extend_from_slice(origin.as_os_str().as_bytes())
             } else {
                 out.extend_from_slice(b"command line:")
             }
@@ -41,7 +46,30 @@ fn list() {
             }
             out.push(0)
         }
-        assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(&result.stdout));
+        assert_eq!(out, result.stdout);
+        assert_eq!(
+            repo.config.all("DEMO.v").flatten().collect::<Vec<_>>(),
+            [
+                b"system".as_slice(),
+                b"xdg",
+                b"global",
+                b"included",
+                b"before",
+                b"tree",
+                b"count",
+                b"old",
+                b"new",
+                b"last"
+            ]
+        );
+        assert_eq!(repo.config.get("Demo.V"), Some(b"last".as_slice()));
+        assert_eq!(repo.config.integer("demo.size", 0).unwrap(), -2 * 1024 * 1024);
+        assert!(repo.config.boolean("demo.flag", false).unwrap());
+        assert!(!repo.config.boolean("demo.empty", true).unwrap());
+        assert_eq!(repo.config.path("demo.path").unwrap(), Some(cwd.join("folder")));
+        fs::write(".git/more", b"[remote \"bad\"]\nurl=bad\n").unwrap();
+        assert!(Repository::discover(&cwd, &[]).is_err());
+        assert!(!git().args(["config", "--list"]).output().unwrap().status.success());
         return;
     }
     let root = env::temp_dir().join(format!("fori-list-{}", std::process::id()));
@@ -85,12 +113,18 @@ fn list() {
     fs::write(root.join(".git/more"), b"[Demo \"Case\"]\r\n V = a  b \"#;\" \\n \\t \\b \\\n continued ; comment\n")
         .unwrap();
     fs::write(root.join(".git/config.worktree"), b"[demo]\nv=tree\n").unwrap();
+    fs::create_dir_all(root.join("xdg/git")).unwrap();
+    fs::write(root.join("system"), b"[demo]\nv=system\nsize=-2M\n").unwrap();
+    fs::write(root.join("xdg/git/config"), b"[demo]\nv=xdg\npath=~/folder\n").unwrap();
+    fs::write(root.join(".gitconfig"), b"[demo]\nv=global\n[includeIf \"gitdir:./.git\"]\npath=~/extra\n").unwrap();
+    fs::write(root.join("extra"), b"[demo]\nv=included\n").unwrap();
     let status = Command::new(env::current_exe().unwrap())
         .env_clear()
         .current_dir(&root)
         .env("HOME", &root)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "0")
+        .env("GIT_CONFIG_SYSTEM", root.join("system"))
+        .env("XDG_CONFIG_HOME", root.join("xdg"))
         .env("FORI_GIT", git().get_program())
         .env("FORI_LIST_CHILD", "1")
         .env("GIT_CONFIG_COUNT", "1")

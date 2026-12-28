@@ -175,7 +175,7 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
         } else if opts.dry {
             show(ctx.out, entry.path, false)?;
         } else {
-            updates.push(entry.path, Action::Put(id, mode, read.stat.stat));
+            updates.push(entry.path, Action::Stage(0, id, mode, read.stat.stat, Default::default()));
         }
     }
     for path in scan.untracked.iter().filter(|p| selected(p)) {
@@ -188,7 +188,7 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
             show(ctx.out, path, false)?;
         } else {
             let id = store.write(ObjectKind::Blob, &data)?;
-            updates.push(path, Action::Put(id, mode, read.stat.stat));
+            updates.push(path, Action::Stage(0, id, mode, read.stat.stat, Default::default()));
         }
     }
     Ok(updates)

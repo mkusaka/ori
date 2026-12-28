@@ -5,7 +5,7 @@ use std::{
     io::{self, BufReader, BufWriter, Read, Write},
     os::unix::ffi::OsStrExt,
     path::Path,
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStdout, Command, Stdio},
 };
 
 const PAYLOAD: usize = 65516;
@@ -45,38 +45,39 @@ enum Status {
 }
 struct Process {
     child: Child,
+    input: Option<fori_core::child::ChildInput>,
     output: BufReader<ChildStdout>,
     line: Vec<u8>,
     enabled: bool,
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        self.child.stdin.take();
+        self.input.take();
         let _ = self.child.wait();
     }
 }
 impl Process {
-    fn start(root: &Path, prefix: &[u8], cmd: &[u8]) -> io::Result<Self> {
+    fn start(root: &Path, repo: &fori_repo::Repository, cmd: &[u8]) -> io::Result<Self> {
         let mut command = Command::new("/bin/sh");
-        fori_core::child::prepare_path(&mut command);
+        repo.child_env(&mut command);
+        let (reader, writer) = fori_core::child::socket_input()?;
         let mut child = command
             .arg("-c")
             .arg(OsStr::from_bytes(cmd))
             .current_dir(root)
-            .env("GIT_PREFIX", OsStr::from_bytes(prefix))
-            .stdin(Stdio::piped())
+            .stdin(reader)
             .stdout(Stdio::piped())
             .spawn()?;
         let output = BufReader::new(child.stdout.take().ok_or_else(protocol)?);
-        let mut p = Self { child, output, line: Vec::new(), enabled: false };
+        let mut p = Self { child, input: Some(writer), output, line: Vec::new(), enabled: false };
         if let Err(e) = p.handshake() {
             let _ = p.child.kill();
             return Err(e);
         }
         Ok(p)
     }
-    fn input(&mut self) -> io::Result<BufWriter<&mut ChildStdin>> {
-        Ok(BufWriter::new(self.child.stdin.as_mut().ok_or_else(protocol)?))
+    fn input(&mut self) -> io::Result<BufWriter<&mut fori_core::child::ChildInput>> {
+        Ok(BufWriter::new(self.input.as_mut().ok_or_else(protocol)?))
     }
     fn next(&mut self) -> io::Result<Option<&[u8]>> {
         self.line.clear();
@@ -133,7 +134,7 @@ impl Process {
         self.line.extend_from_slice(name);
         self.line.push(b'\n');
         {
-            let mut out = BufWriter::new(self.child.stdin.as_mut().ok_or_else(protocol)?);
+            let mut out = BufWriter::new(self.input.as_mut().ok_or_else(protocol)?);
             send(&mut out, b"command=clean\n")?;
             send(&mut out, &self.line)?;
             out.write_all(b"0000")?;
@@ -161,7 +162,7 @@ impl Filters {
     pub(crate) fn clean(
         &mut self,
         root: &Path,
-        prefix: &[u8],
+        repo: &fori_repo::Repository,
         cmd: &[u8],
         name: &[u8],
         data: &mut Vec<u8>,
@@ -170,7 +171,7 @@ impl Filters {
         let failure =
             |e: io::Error| if required { Err(Error::io("required process filter", root, e)) } else { Ok(true) };
         if !self.running.contains_key(cmd) {
-            match Process::start(root, prefix, cmd) {
+            match Process::start(root, repo, cmd) {
                 Ok(p) => {
                     self.running.insert(cmd.into(), p);
                 }

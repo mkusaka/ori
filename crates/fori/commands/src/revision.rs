@@ -25,6 +25,7 @@ pub(super) fn head<H: HashKind>(layout: &Layout) -> Result<Resolved<H>> {
 pub(super) struct Revision<H: HashKind> {
     pub id: Id<H>,
     pub name: Option<Vec<u8>>,
+    pub mode: Option<u32>,
 }
 
 fn missing() -> Error {
@@ -40,7 +41,7 @@ pub(super) fn number(digits: &[u8]) -> Result<usize> {
 
 fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
     if let Some(id) = Id::from_hex(name) {
-        return Ok(Revision { id, name: None });
+        return Ok(Revision { id, name: None, mode: None });
     }
     let store = refs::<H>(&ctx.repo.layout)?;
     let (name, log) = if let Some((branch, suffix)) = name.strip_suffix(b"}").and_then(|s| {
@@ -65,13 +66,13 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
             let log_ref = if name.is_empty() { RefName::new(&resolved.name)? } else { reference };
             id = store.reflog(log_ref)?.at_index(n).ok_or_else(missing)?;
         }
-        return Ok(Revision { id, name: log.is_none().then_some(resolved.name) });
+        return Ok(Revision { id, name: log.is_none().then_some(resolved.name), mode: None });
     }
     if log.is_none()
         && key.iter().all(u8::is_ascii_hexdigit)
         && let Prefix::One(id) = ctx.objects()?.find_prefix(key)?
     {
-        return Ok(Revision { id, name: None });
+        return Ok(Revision { id, name: None, mode: None });
     }
     Err(missing())
 }
@@ -181,7 +182,8 @@ pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revi
             for entry in TreeIter::<H>::new(&buf) {
                 let entry = entry?;
                 if entry.name == part {
-                    if parts.peek().is_some() && entry.item.mode != fori_diff::DIRECTORY {
+                    rev.mode = Some(entry.item.mode);
+                    if parts.peek().is_some() && rev.mode != Some(fori_diff::DIRECTORY) {
                         return Err(missing());
                     }
                     found = Some(entry.item.id);

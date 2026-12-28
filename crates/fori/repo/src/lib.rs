@@ -1,6 +1,7 @@
 //! Discovery, configuration, attributes, ignore rules.
 #![forbid(unsafe_code)]
 mod attributes;
+mod child;
 mod config;
 mod date;
 mod hooks;

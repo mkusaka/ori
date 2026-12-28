@@ -47,7 +47,7 @@ pub(crate) fn clean(
     let required = cfg.boolean(&format!("filter.{driver}.required"), false)?;
     if let Some(cmd) = cfg.get(&format!("filter.{driver}.process")).filter(|p| !p.is_empty()) {
         let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
-        return filters.clean(root, &repo.layout.prefix, cmd, name, data, required);
+        return filters.clean(root, repo, cmd, name, data, required);
     }
     let Some(cmd) = cfg.get(&format!("filter.{driver}.clean")).filter(|s| !s.is_empty()) else {
         if required {
@@ -56,9 +56,8 @@ pub(crate) fn clean(
         return Ok(false);
     };
     let mut process = Command::new("/bin/sh");
-    child::prepare_path(&mut process);
+    repo.child_env(&mut process);
     process
-        .env("GIT_PREFIX", OsStr::from_bytes(&repo.layout.prefix))
         .arg("-c")
         .arg(OsStr::from_bytes(&command(cmd, name)))
         .current_dir(repo.layout.worktree.as_ref().ok_or_else(|| Error::invalid("missing worktree"))?);
@@ -70,6 +69,34 @@ pub(crate) fn clean(
         return Err(Error::invalid("required clean filter failed"));
     }
     Ok(true)
+}
+pub(crate) fn preflight(attrs: &fori_repo::Resolved<'_>) -> Result<()> {
+    if let Attribute::Value(driver) = attrs.get(b"filter")
+        && std::str::from_utf8(driver).is_err()
+    {
+        return Err(Error::unsupported("non-UTF8 filter name"));
+    }
+    match attrs.get(b"working-tree-encoding") {
+        Attribute::Unspecified => Ok(()),
+        Attribute::Value(v)
+            if matches!(
+                v.to_ascii_uppercase().as_slice(),
+                b"UTF8"
+                    | b"UTF-8"
+                    | b"UTF16"
+                    | b"UTF-16"
+                    | b"UTF16LE"
+                    | b"UTF-16LE"
+                    | b"UTF16BE"
+                    | b"UTF-16BE"
+                    | b"ISO-8859-1"
+                    | b"LATIN1"
+            ) =>
+        {
+            Ok(())
+        }
+        _ => Err(Error::unsupported("working-tree-encoding")),
+    }
 }
 pub(crate) fn encode(attr: Attribute<'_>, data: &mut Vec<u8>) -> Result<()> {
     let encoding = match attr {

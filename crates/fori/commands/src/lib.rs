@@ -7,7 +7,9 @@ mod commit;
 mod diff;
 mod hooks;
 mod index_pack;
+mod merge_base;
 mod options;
+mod rev_list;
 mod rev_parse;
 mod revision;
 mod stage;
@@ -78,6 +80,8 @@ type Driver = fn(&mut Context<'_>, &[OsString]) -> Result<ExitStatus>;
 
 const COMMANDS: &[(&[u8], Driver)] = &[
     (b"rev-parse", rev_parse::run),
+    (b"rev-list", rev_list::run),
+    (b"merge-base", merge_base::run),
     (b"status", status::run),
     (b"add", add::run),
     (b"diff", diff::run),

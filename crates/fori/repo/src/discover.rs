@@ -32,6 +32,10 @@ pub struct Layout {
 pub struct Repository {
     pub layout: Layout,
     pub config: Config,
+    pub optional_locks: bool,
+    pub(crate) child_git_dir: Option<PathBuf>,
+    pub(crate) child_worktree: bool,
+    pub(crate) child_parameters: Option<OsString>,
 }
 fn path(bytes: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(bytes))
@@ -365,7 +369,22 @@ impl Repository {
         let index_file = setting(base, "GIT_INDEX_FILE").unwrap_or_else(|| f.git.join("index"));
         let objects_dir = setting(base, "GIT_OBJECT_DIRECTORY").unwrap_or_else(|| f.common.join("objects"));
         let alternates = alternates(base)?;
+        let child_worktree = options.worktree.is_some() || env::var_os("GIT_WORK_TREE").is_some();
+        let child_git_dir = if explicit || child_worktree || f.link.is_some() || f.git != base.join(".git") {
+            let original = options.git_dir.map(Path::to_path_buf).or_else(|| env::var_os("GIT_DIR").map(PathBuf::from));
+            if base == cwd && f.link.is_none() {
+                Some(original.unwrap_or_else(|| f.git.strip_prefix(base).unwrap_or(&f.git).to_owned()))
+            } else {
+                Some(f.git.clone())
+            }
+        } else {
+            None
+        };
         Ok(Self {
+            optional_locks: true,
+            child_git_dir,
+            child_worktree,
+            child_parameters: crate::child::parameters(args),
             layout: Layout {
                 git_dir: f.git,
                 common_dir: f.common,

@@ -62,7 +62,22 @@ impl Input<'_> {
         key.push(b'.');
         Ok(())
     }
-    fn value(&mut self, out: &mut Vec<u8>) -> Result<()> {
+    // Most values can be handed straight to the callback. Only quoted or
+    // escaped input needs to pass through the decoding buffer.
+    fn value<'a>(&'a mut self, out: &'a mut Vec<u8>) -> Result<&'a [u8]> {
+        self.spaces();
+        let stop = memchr::memchr3(b'\n', b'"', b'\\', self.0).unwrap_or(self.0.len());
+        let (line, rest) = self.0.split_at(stop);
+        if rest.is_empty() || rest.starts_with(b"\n") {
+            self.0 = rest.strip_prefix(b"\n").unwrap_or(rest);
+            let value = line.split_at(memchr::memchr2(b'#', b';', line).unwrap_or(line.len())).0;
+            let end = value.iter().rposition(|b| !space(*b)).map_or(0, |i| i + 1);
+            return Ok(value.split_at(end).0);
+        }
+        self.decoded(out)?;
+        Ok(out)
+    }
+    fn decoded(&mut self, out: &mut Vec<u8>) -> Result<()> {
         out.clear();
         let mut end = 0;
         let mut quoted = false;
@@ -111,7 +126,11 @@ impl Input<'_> {
     }
 }
 
-/// The callback borrows two reusable buffers, even when escapes require decoding.
+fn visible(bytes: &[u8]) -> &[u8] {
+    bytes.split_at(memchr::memchr(0, bytes).unwrap_or(bytes.len())).0
+}
+
+/// Plain values borrow the input. Reusable buffers hold keys and decoded values.
 pub fn parse(bytes: &[u8], mut entry: impl FnMut(&[u8], Option<&[u8]>) -> Result<()>) -> Result<()> {
     let mut input = Input(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes));
     let mut key = Vec::new();
@@ -135,11 +154,8 @@ pub fn parse(bytes: &[u8], mut entry: impl FnMut(&[u8], Option<&[u8]>) -> Result
                     input.pop();
                 }
                 match input.pop() {
-                    None | Some(b'\n') => entry(&key, None)?,
-                    Some(b'=') => {
-                        input.value(&mut value)?;
-                        entry(&key, Some(&value))?
-                    }
+                    None | Some(b'\n') => entry(visible(&key), None)?,
+                    Some(b'=') => entry(visible(&key), Some(visible(input.value(&mut value)?)))?,
                     _ => return Err(syntax()),
                 }
             }

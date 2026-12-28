@@ -1,0 +1,85 @@
+#![forbid(unsafe_code)]
+use fori_core::Sha1;
+use fori_index::{Index, StatData};
+use fori_repo::Repository;
+use fori_work::{Untracked, scan};
+use std::{env, fs, os::unix::ffi::OsStrExt, path::Path, process::Command};
+#[test]
+fn ranges() {
+    if env::var_os("FORI_RANGES_CHILD").is_some() {
+        let repo = Repository::discover(Path::new("."), &[]).unwrap();
+        let index = Index::<Sha1>::parse(fs::read(".git/index").unwrap()).unwrap();
+        let mode = if env::var_os("FORI_RANGES_TRACKED").is_some() { Untracked::No } else { Untracked::All };
+        let out = scan(&repo, &index, mode).unwrap();
+        assert_eq!(out.tracked.len(), index.len());
+        assert!(out.tracked.iter().all(Option::is_some));
+        if env::var_os("FORI_RANGES_VERIFY").is_some() {
+            let mut cursor = index.cursor();
+            for item in out.tracked {
+                let name = cursor.advance().unwrap().unwrap().path;
+                let file = Path::new(std::ffi::OsStr::from_bytes(name));
+                let stat = fs::symlink_metadata(file).unwrap();
+                assert_eq!(item.unwrap().stat, StatData::from(&stat))
+            }
+            if mode == Untracked::All {
+                assert_eq!(
+                    out.untracked.iter().collect::<Vec<_>>(),
+                    [b"root/m/d09/untracked".as_slice(), b"root/z/d02/untracked"]
+                )
+            }
+        }
+        return;
+    }
+    let git = env::var_os("FORI_GIT")
+        .map(Into::into)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git"));
+    let tmp = env::temp_dir().join(format!("fori-ranges-{}", std::process::id()));
+    fs::create_dir(&tmp).unwrap();
+    let isolate = |cmd: &mut Command| {
+        cmd.current_dir(&tmp)
+            .env_clear()
+            .env("HOME", &tmp)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    };
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(&git);
+        isolate(&mut cmd);
+        assert!(cmd.args(args).status().expect("set FORI_GIT to upstream git").success())
+    };
+    run(&["init", "-q"]);
+    fs::write(tmp.join(".gitignore"), b"*.log\n").unwrap();
+    for branch in ["a", "b", "m", "z"] {
+        for n in 0..12 {
+            let dir = tmp.join(format!("root/{branch}/d{n:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            for k in 0..24 {
+                fs::write(dir.join(format!("file{k}")), []).unwrap()
+            }
+            fs::write(dir.join("junk.log"), []).unwrap()
+        }
+    }
+    fs::write(tmp.join("root/m/.gitignore"), b"ignore*\n").unwrap();
+    fs::write(tmp.join("root/z/file"), []).unwrap();
+    fs::write(tmp.join("root/a.c"), []).unwrap();
+    run(&["add", "."]);
+    for p in ["root/m/d09/untracked", "root/z/d02/untracked", "root/m/d01/ignore-me"] {
+        fs::write(tmp.join(p), []).unwrap()
+    }
+    for tracked in [false, true] {
+        let mut c = Command::new(env::current_exe().unwrap());
+        isolate(&mut c);
+        if tracked {
+            c.env("FORI_RANGES_TRACKED", "1");
+        }
+        assert!(
+            c.env("FORI_RANGES_CHILD", "1")
+                .env("FORI_RANGES_VERIFY", "1")
+                .args(["--exact", "ranges"])
+                .status()
+                .unwrap()
+                .success()
+        )
+    }
+    fs::remove_dir_all(tmp).unwrap();
+}

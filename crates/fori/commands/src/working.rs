@@ -31,7 +31,7 @@ pub(super) fn mode(file: &FileStat, prior: Option<u32>, opts: StatOptions) -> Re
 
 pub(super) enum Action<H: HashKind> {
     Remove,
-    Put(Id<H>, u32, StatData),
+    Stage(u8, Id<H>, u32, StatData, Flags),
     Refresh(StatData),
     Racy,
 }
@@ -41,6 +41,8 @@ pub(super) struct Updates<H: HashKind> {
     names: Vec<u8>,
     items: Vec<(Range<usize>, Action<H>)>,
     compared: Vec<usize>,
+    pub(super) updated_workdir: bool,
+    pub(super) updated_skipworktree: bool,
 }
 
 impl<H: HashKind> Updates<H> {
@@ -107,9 +109,7 @@ impl<H: HashKind> Updates<H> {
         for (range, action) in &self.items {
             let path = self.names.get(range.clone()).ok_or_else(|| Error::invalid("index edit path"))?;
             edits.push(match *action {
-                Action::Put(id, mode, stat) => {
-                    Edit::Put(Entry { path, mode, id, stage: 0, stat, flags: Flags::default() })
-                }
+                Action::Stage(stage, id, mode, stat, flags) => Edit::Put(Entry { path, mode, id, stage, stat, flags }),
                 Action::Remove => Edit::Remove(path),
                 Action::Refresh(stat) => Edit::Stat(path, stat),
                 Action::Racy => {
@@ -119,8 +119,8 @@ impl<H: HashKind> Updates<H> {
             });
         }
         edits.sort_unstable_by_key(|e| match e {
-            Edit::Put(e) => e.path,
-            Edit::Remove(p) | Edit::Stat(p, _) => *p,
+            Edit::Put(e) => (e.path, e.stage),
+            Edit::Remove(p) | Edit::Stat(p, _) => (*p, 0),
         });
         dirty.sort_unstable();
         let options = WriteOptions {
@@ -191,7 +191,13 @@ impl<H: HashKind> LockedIndex<H> {
         updates.check_racy(ctx, &self.base)?;
         let changed = !updates.is_empty();
         let index = if changed { fori_index::Index::parse(updates.encode(ctx, &self.base)?)? } else { self.base.index };
-        Ok(CheckedIndex { lock: self.lock, index, changed })
+        Ok(CheckedIndex {
+            lock: self.lock,
+            index,
+            changed,
+            workdir: updates.updated_workdir,
+            skip: updates.updated_skipworktree,
+        })
     }
 }
 
@@ -199,6 +205,8 @@ pub(super) struct CheckedIndex<H: HashKind> {
     lock: Lock,
     index: fori_index::Index<H>,
     changed: bool,
+    workdir: bool,
+    skip: bool,
 }
 
 impl<H: HashKind> CheckedIndex<H> {
@@ -218,13 +226,13 @@ impl<H: HashKind> CheckedIndex<H> {
         }
         write(ctx, &mut self.lock, self.index.as_bytes())?;
         self.lock.commit()?;
-        ctx.post_index_change()
+        ctx.post_index_change(self.workdir, self.skip)
     }
 
     pub(super) fn close(mut self, ctx: &Context<'_>) -> Result<fori_core::ClosedLock> {
         write(ctx, &mut self.lock, self.index.as_bytes())?;
         let held = self.lock.close()?;
-        ctx.post_index_change()?;
+        ctx.post_index_change(self.workdir, self.skip)?;
         Ok(held)
     }
 }

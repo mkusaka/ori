@@ -105,10 +105,10 @@ pub struct IgnoreMatch<'a> {
     pub pattern: &'a [u8],
     pub ignored: bool,
 }
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Ignore {
     fold: bool,
-    layers: Vec<Layer>,
+    layers: Vec<std::sync::Arc<Layer>>,
 }
 impl Ignore {
     pub fn new(fold: bool) -> Self {
@@ -139,7 +139,7 @@ impl Ignore {
                 Some(Rule { matcher: Matcher::new(pattern, self.fold), negative, line, text: text.into() })
             })
             .collect();
-        self.layers.push(Layer { base: base.into(), origin, rules })
+        self.layers.push(std::sync::Arc::new(Layer { base: base.into(), origin, rules }))
     }
     pub fn pop(&mut self) {
         self.layers.pop();

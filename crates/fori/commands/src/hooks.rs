@@ -72,8 +72,12 @@ impl Context<'_> {
         child::hook(cmd, input).map(Some)
     }
 
-    pub(super) fn post_index_change(&self) -> Result<()> {
-        self.hook("post-index-change", &[OsStr::new("0"), OsStr::new("0")], None, None)?;
+    pub(super) fn post_index_change(&self, workdir: bool, skip: bool) -> Result<()> {
+        let flag = |set| OsStr::new(if set { "1" } else { "0" });
+        if let Err(e) = self.hook("post-index-change", &[flag(workdir), flag(skip)], None, None) {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "error: {e}");
+        }
         Ok(())
     }
 

@@ -158,6 +158,10 @@ impl<H: HashKind> ObjectStore<H> {
     pub fn header(&self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
         self.get::<false>(id, None::<&mut io::Sink>)
     }
+    /// Packed entries, including alternates. Deliberately does not walk loose fanout directories.
+    pub fn approximate_count(&self) -> Result<usize> {
+        Ok(self.indexes(false)?.iter().fold(0usize, |n, index| n.saturating_add(index.count)))
+    }
     pub fn contains(&self, id: &Id<H>) -> Result<bool> {
         for dir in self.dirs() {
             let path = loose_path(dir, id);

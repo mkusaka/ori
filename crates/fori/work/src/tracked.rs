@@ -1,108 +1,17 @@
-use fori_core::{Error, HashKind, RepoPath, Result, threads};
+use crate::scan::{child, path};
+use fori_core::{Error, HashKind, RepoPath, Result};
 use fori_index::{Index, StatData, Timestamp};
 use rustix::{
     fd::OwnedFd,
     fs::{AtFlags, statat},
     io::Errno,
 };
-use std::{collections::BTreeMap, ffi::OsStr, ops::Range, os::unix::ffi::OsStrExt, path::Path, thread};
+use std::{ops::Range, thread};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStat {
     pub stat: StatData,
     pub mode: u32,
-}
-struct File {
-    name: Range<usize>,
-    position: usize,
-    actual: Option<FileStat>,
-    gitlink: bool,
-}
-#[derive(Default)]
-pub(crate) struct Directory {
-    names: Vec<u8>,
-    files: Vec<File>,
-    pub(crate) children: BTreeMap<Vec<u8>, Directory>,
-}
-impl Directory {
-    pub(crate) fn build<H: HashKind>(index: &Index<H>) -> Result<Self> {
-        if index.extension(b"link").is_some() || index.extension(b"sdir").is_some() {
-            return Err(Error::unsupported("split or sparse worktree scan"));
-        }
-        let mut root = Self::default();
-        let mut cursor = index.cursor();
-        for position in 0..index.len() {
-            let e = cursor.advance()?.ok_or_else(|| Error::corrupt("index cursor"))?;
-            let mut path = RepoPath::new(e.path)?.as_bytes();
-            let mut dir = &mut root;
-            let mut depth = 0;
-            while let Some(i) = memchr::memchr(b'/', path) {
-                depth += 1;
-                if depth > 256 {
-                    return Err(Error::unsupported("deep worktree"));
-                }
-                let (name, rest) = path.split_at(i);
-                path = rest.strip_prefix(b"/").ok_or_else(|| Error::invalid("directory"))?;
-                let key = name;
-                if !dir.children.contains_key(key) {
-                    dir.children.insert(key.to_owned(), Self::default());
-                }
-                dir = dir.children.get_mut(key).ok_or_else(|| Error::corrupt("directory index"))?;
-            }
-            let start = dir.names.len();
-            dir.names.extend_from_slice(path);
-            let name = start..dir.names.len();
-            dir.files.push(File { name, position, actual: None, gitlink: e.mode == 0o160000 });
-        }
-        Ok(root)
-    }
-    pub(crate) fn tracked(&self, name: &[u8]) -> Option<bool> {
-        self.files.binary_search_by(|f| self.names[f.name.clone()].cmp(name)).ok().map(|i| self.files[i].gitlink)
-    }
-    pub(crate) fn stat(&mut self, fd: &OwnedFd, out: &mut [Option<FileStat>], fold: bool) -> Result<()> {
-        let names = &self.names;
-        let workers = threads(self.files.len() / 512);
-        if workers <= 1 {
-            measure(fd, names, &mut self.files)?
-        } else {
-            let chunk = self.files.len().div_ceil(workers);
-            thread::scope(|scope| -> Result<()> {
-                let mut jobs = Vec::new();
-                for files in self.files.chunks_mut(chunk) {
-                    jobs.push(
-                        thread::Builder::new()
-                            .spawn_scoped(scope, move || measure(fd, names, files))
-                            .map_err(|e| Error::io("start stat worker", ".", e))?,
-                    )
-                }
-                for job in jobs {
-                    job.join().map_err(|_| Error::invalid("stat worker failed"))??
-                }
-                Ok(())
-            })?
-        }
-        for f in &self.files {
-            out[f.position] = f.actual
-        }
-        if fold {
-            self.names.make_ascii_lowercase();
-            let names = &self.names;
-            self.files.sort_unstable_by(|a, b| names[a.name.clone()].cmp(&names[b.name.clone()]))
-        }
-        Ok(())
-    }
-}
-fn measure(fd: &OwnedFd, names: &[u8], files: &mut [File]) -> Result<()> {
-    for file in files {
-        let name = &names[file.name.clone()];
-        let s = match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(s) => s,
-            Err(Errno::NOENT | Errno::NOTDIR) => continue,
-            Err(e) => return Err(Error::io("lstat", Path::new(OsStr::from_bytes(name)), e.into())),
-        };
-        file.actual = Some(FileStat::from(s));
-    }
-    Ok(())
 }
 impl From<rustix::fs::Stat> for FileStat {
     // stat field widths differ between macOS and Linux.
@@ -121,4 +30,182 @@ impl From<rustix::fs::Stat> for FileStat {
             },
         }
     }
+}
+pub(crate) use fori_core::file_threads as workers;
+fn measure(fd: &OwnedFd, name: &[u8]) -> Result<Option<FileStat>> {
+    match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(s) => Ok(Some(s.into())),
+        Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
+        Err(e) => Err(Error::io("lstat", path(name), e.into())),
+    }
+}
+
+/// Divide the output itself, so workers never contend on a result queue and
+/// failures are observed in index order. The caller takes the left half.
+pub(crate) fn split<L: Send, R: Send>(
+    left: impl FnOnce() -> Result<L>,
+    right: impl FnOnce() -> Result<R> + Send,
+) -> Result<(L, R)> {
+    thread::scope(|scope| {
+        let job =
+            thread::Builder::new().spawn_scoped(scope, right).map_err(|e| Error::io("start stat worker", ".", e))?;
+        let first = left();
+        let second = job.join().map_err(|_| Error::invalid("stat worker failed"))?;
+        Ok((first?, second?))
+    })
+}
+/// No directory listings requested: decode contiguous ranges directly. Keep
+/// missing parents on the stack too, including a symlink in place of a dir.
+pub(crate) fn tracked_only<H: HashKind>(
+    index: &Index<H>,
+    root: &OwnedFd,
+    start: usize,
+    out: &mut [Option<FileStat>],
+    jobs: usize,
+) -> Result<()> {
+    if jobs > 1 {
+        let n = jobs / 2;
+        let mid = out.len() / jobs * n;
+        let (a, b) = out.split_at_mut(mid);
+        split(|| tracked_only(index, root, start, a, n), || tracked_only(index, root, start + mid, b, jobs - n))?;
+        return Ok(());
+    }
+    let mut cursor = index.cursor();
+    cursor.seek(start)?;
+    let mut prefix = Vec::new();
+    let mut parents: Vec<(usize, Option<OwnedFd>)> = Vec::new();
+    for slot in out {
+        let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("short index"))?;
+        while !entry.path.starts_with(&prefix) {
+            let (len, _) = parents.pop().ok_or_else(bad)?;
+            prefix.truncate(len)
+        }
+        let mut tail = entry.path.strip_prefix(prefix.as_slice()).ok_or_else(bad)?;
+        while let Some(i) = memchr::memchr(b'/', tail) {
+            let (name, rest) = tail.split_at(i);
+            RepoPath::new(name)?;
+            let parent = parents.last().map_or(Some(root), |(_, fd)| fd.as_ref());
+            let fd = match parent {
+                Some(fd) => child(fd, name)?,
+                None => None,
+            };
+            parents.push((prefix.len(), fd));
+            prefix.extend_from_slice(name);
+            prefix.push(b'/');
+            tail = rest.strip_prefix(b"/").ok_or_else(bad)?
+        }
+        RepoPath::new(tail)?;
+        if let Some(fd) = parents.last().map_or(Some(root), |(_, fd)| fd.as_ref()) {
+            *slot = measure(fd, tail)?
+        }
+    }
+    Ok(())
+}
+fn bad() -> Error {
+    Error::corrupt("invalid index path")
+}
+struct File {
+    name: Range<usize>,
+    position: usize,
+    gitlink: bool,
+}
+#[derive(Default)]
+pub(crate) struct Directory {
+    pub(crate) name: Vec<u8>,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    names: Vec<u8>,
+    files: Vec<File>,
+    pub(crate) children: Vec<Directory>,
+}
+impl Directory {
+    /// An index is ordered by complete path. Finish a subtree on the first
+    /// nonmatching prefix rather than looking up every component for every file.
+    pub(crate) fn build<H: HashKind>(index: &Index<H>) -> Result<Self> {
+        let mut cursor = index.cursor();
+        let mut prefix = Vec::new();
+        let mut stack = Vec::new();
+        let mut dir = Self::default();
+        for position in 0..index.len() {
+            let e = cursor.advance()?.ok_or_else(bad)?;
+            while !e.path.starts_with(&prefix) {
+                dir = dir.finish(&mut stack, &mut prefix, position)?
+            }
+            let mut rest = e.path.strip_prefix(prefix.as_slice()).ok_or_else(bad)?;
+            while let Some(i) = memchr::memchr(b'/', rest) {
+                if stack.len() >= 256 {
+                    return Err(Error::unsupported("deep worktree"));
+                }
+                let (name, tail) = rest.split_at(i);
+                RepoPath::new(name)?;
+                stack.push((prefix.len(), dir));
+                dir = Self { name: name.to_vec(), start: position, ..Self::default() };
+                prefix.extend_from_slice(name);
+                prefix.push(b'/');
+                rest = tail.strip_prefix(b"/").ok_or_else(bad)?
+            }
+            RepoPath::new(rest)?;
+            let start = dir.names.len();
+            dir.names.extend_from_slice(rest);
+            dir.files.push(File { name: start..dir.names.len(), position, gitlink: e.mode == 0o160000 });
+        }
+        while !stack.is_empty() {
+            dir = dir.finish(&mut stack, &mut prefix, index.len())?
+        }
+        dir.end = index.len();
+        Ok(dir)
+    }
+    fn finish(mut self, stack: &mut Vec<(usize, Self)>, prefix: &mut Vec<u8>, end: usize) -> Result<Self> {
+        let (len, mut parent) = stack.pop().ok_or_else(bad)?;
+        prefix.truncate(len);
+        self.end = end;
+        parent.children.push(self);
+        Ok(parent)
+    }
+    pub(crate) fn tracked(&self, name: &[u8]) -> Option<bool> {
+        self.files.binary_search_by(|f| self.names[f.name.clone()].cmp(name)).ok().map(|i| self.files[i].gitlink)
+    }
+    pub(crate) fn has_child(&self, name: &[u8], fold: bool) -> bool {
+        if fold {
+            self.children.iter().any(|d| d.name.eq_ignore_ascii_case(name))
+        } else {
+            self.children
+                .binary_search_by(|d| {
+                    fori_diff::base_name_compare(&d.name, fori_diff::DIRECTORY, name, fori_diff::DIRECTORY)
+                })
+                .is_ok()
+        }
+    }
+    pub(crate) fn stat(&mut self, fd: &OwnedFd, out: &mut [Option<FileStat>], fold: bool, budget: usize) -> Result<()> {
+        let names = &self.names;
+        let jobs = budget.min(workers(self.files.len()));
+        measure_files(fd, names, &self.files, self.start, out, jobs)?;
+        if fold && self.names.iter().any(u8::is_ascii_uppercase) {
+            self.names.make_ascii_lowercase();
+            let names = &self.names;
+            self.files.sort_unstable_by(|a, b| names[a.name.clone()].cmp(&names[b.name.clone()]))
+        }
+        Ok(())
+    }
+}
+fn measure_files(
+    fd: &OwnedFd,
+    names: &[u8],
+    files: &[File],
+    base: usize,
+    out: &mut [Option<FileStat>],
+    jobs: usize,
+) -> Result<()> {
+    if jobs > 1 {
+        let n = jobs / 2;
+        let (a, b) = files.split_at(files.len() / jobs * n);
+        let mid = b.first().ok_or_else(bad)?.position;
+        let (l, r) = out.split_at_mut(mid - base);
+        split(|| measure_files(fd, names, a, base, l, n), || measure_files(fd, names, b, mid, r, jobs - n))?;
+    } else {
+        for f in files {
+            out[f.position - base] = measure(fd, &names[f.name.clone()])?
+        }
+    }
+    Ok(())
 }

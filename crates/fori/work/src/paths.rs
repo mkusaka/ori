@@ -28,6 +28,15 @@ impl Paths {
             self.offsets.truncate(len)
         }
     }
+    pub(crate) fn append(&mut self, other: Self) {
+        if self.is_empty() {
+            *self = other;
+            return;
+        }
+        let offset = self.bytes.len();
+        self.bytes.extend_from_slice(&other.bytes);
+        self.offsets.extend(other.offsets.into_iter().map(|r| r.start + offset..r.end + offset))
+    }
     pub(crate) fn sort(&mut self) {
         self.offsets.sort_unstable_by(|a, b| self.bytes[a.clone()].cmp(&self.bytes[b.clone()]))
     }

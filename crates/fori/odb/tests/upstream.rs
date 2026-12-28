@@ -213,6 +213,12 @@ fn loose<H: HashKind>() -> Test {
     }
     let id = store.write(ObjectKind::Blob, b"new blob")?;
     assert_eq!(repo.git(&["cat-file", "blob", &id.to_string()], &[]), b"new blob");
+    let occupied = fori_core::hash_object::<H>(ObjectKind::Commit, b"not a directory")?.to_string();
+    let path = repo.objects().join(&occupied[..2]).join(&occupied[2..]);
+    fs::create_dir_all(&path)?;
+    assert!(store.write(ObjectKind::Commit, b"not a directory").is_err());
+    assert!(path.is_dir());
+    fs::remove_dir(path)?;
     repo.compare_all(&store, "loose")?;
     other.compare_all(&alt, "alternate")?;
     Ok(())
@@ -273,6 +279,29 @@ fn receive<H: HashKind>(pack: &[u8]) -> Test {
     }
     eprintln!("{}: late pack, rev, idx link failures rolled back; no temp files, keep or sidecars", H::FORMAT.name());
     let result = store.receive_pack(One(pack), &opts)?;
+    let explicit = fori_odb::ReceiveOptions { pack_path: Some(existing.clone()), ..Default::default() };
+    assert!(store.receive_pack(pack, &explicit).is_err());
+    let stale = target.0.join("old.idx");
+    fs::write(&stale, b"stale")?;
+    let v1 = fori_odb::ReceiveOptions { output: Some(stale.clone()), index_v1: true, ..explicit };
+    store.index_file(&v1)?;
+    let upstream_v1 = oracle.0.join("expected.idx");
+    oracle.git(
+        &[
+            "-c",
+            "pack.indexVersion=1",
+            "index-pack",
+            "-o",
+            "expected.idx",
+            &format!(".git/objects/pack/pack-{checksum}.pack"),
+        ],
+        &[],
+    );
+    assert_eq!(fs::read(stale)?, fs::read(upstream_v1)?);
+    eprintln!(
+        "{} stale explicit .idx replaced byte-identically to Git v1; --stdin existing pack refused",
+        H::FORMAT.name()
+    );
     eprintln!(
         "{} one-byte input: {} objects, delta cache disabled; truncated/flipped/extra rejected, no residue",
         H::FORMAT.name(),
@@ -386,6 +415,8 @@ fn packed<H: HashKind>() -> Test {
         let alternate = Repo::new::<H>("pack-alt")?;
         fs::write(alternate.objects().join("info/alternates"), repo.objects().as_os_str().as_encoded_bytes())?;
         let alt = ObjectStore::<H>::open(alternate.objects(), &Default::default())?;
+        assert_eq!(store.approximate_count()?, objects.len());
+        assert_eq!(alt.approximate_count()?, objects.len());
         alternate.compare_all(&alt, "packed alternate + MIDX")?;
         let pack_path = repo.objects().join(format!("pack/pack-{checksum}.pack"));
         fs::File::open(&pack_path)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
