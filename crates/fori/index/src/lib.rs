@@ -1,6 +1,7 @@
 //! The index, its extensions and edits.
 #![forbid(unsafe_code)]
 
+mod bitmap;
 mod cache;
 pub use cache::CacheTree;
 mod decode;
@@ -49,6 +50,7 @@ pub struct Index<H: HashKind> {
     points: Vec<Restart>,
     prefixes: Vec<u8>,
     extensions: Vec<Extension>,
+    monitor: Option<bitmap::Monitor>,
 }
 impl<H: HashKind> Index<H> {
     pub fn empty() -> Self {
@@ -66,6 +68,7 @@ impl<H: HashKind> Index<H> {
             points: Vec::new(),
             prefixes: Vec::new(),
             extensions: Vec::new(),
+            monitor: None,
         }
     }
     pub fn as_bytes(&self) -> &[u8] {
@@ -120,7 +123,13 @@ impl<H: HashKind> Index<H> {
                 _ => return Err(Error::unsupported("mandatory index extension")),
             }
         }
-        Ok(Self { bytes, version, count, end, checksum, points, prefixes, extensions })
+        let mut index = Self { bytes, version, count, end, checksum, points, prefixes, extensions, monitor: None };
+        if index.extension(b"link").is_none()
+            && let Some(data) = index.extension(b"FSMN")
+        {
+            index.monitor = Some(bitmap::Monitor::parse(data, count)?);
+        }
+        Ok(index)
     }
     pub fn len(&self) -> usize {
         self.count
@@ -159,7 +168,8 @@ impl<H: HashKind> Cursor<'_, H> {
             return Ok(None);
         }
         let mut data = self.index.bytes.get(self.offset..self.index.end).ok_or_else(bad)?;
-        let e = decode::entry(&mut data, self.index.version, &mut self.scratch)?;
+        let mut e = decode::entry(&mut data, self.index.version, &mut self.scratch)?;
+        e.flags.fsmonitor_valid = self.index.monitor.as_ref().is_some_and(|m| m.valid(self.position));
         self.offset = self.index.end - data.len();
         self.position += 1;
         Ok(Some(e))

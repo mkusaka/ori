@@ -11,17 +11,26 @@ impl Drop for Repo {
 }
 impl Repo {
     fn git(&self, args: &[&str]) -> Vec<u8> {
+        self.input(args, &[])
+    }
+    fn input(&self, args: &[&str], input: &[u8]) -> Vec<u8> {
+        use std::{io::Write, process::Stdio};
         let git = std::env::var_os("FORI_GIT").map(PathBuf::from).unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git")
         });
-        let output = Command::new(git)
+        let mut child = Command::new(git)
             .current_dir(&self.0)
             .env("HOME", &self.0)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args(args)
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .expect("set FORI_GIT to upstream git");
+        child.stdin.take().expect("pipe").write_all(input).expect("git stdin");
+        let output = child.wait_with_output().expect("git output");
         assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
         output.stdout
     }
@@ -62,6 +71,134 @@ fn check<H: HashKind>() -> Result<(), Box<dyn std::error::Error>> {
         edits::<H>(&repo, &file)?;
         fs::write(&file, original)?;
     }
+    special::<H>(&repo)?;
+    repo.git(&["sparse-checkout", "disable"]);
+    large::<H>(&repo)?;
+    conflicts::<H>(&repo)?;
+    Ok(())
+}
+fn large<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    repo.git(&["read-tree", "--empty"]);
+    let id = fori_core::hash_object::<H>(fori_core::ObjectKind::Blob, b"data")?;
+    let mut input = Vec::new();
+    let prefix = "long-common-component/".repeat(12);
+    for i in 0..10000 {
+        writeln!(input, "100644 {}\t{prefix}{i:05}", id.hex().as_str())?;
+    }
+    repo.input(&["-c", "index.version=4", "update-index", "--index-info"], &input);
+    repo.git(&["-c", "index.threads=2", "update-index", "--index-version=4", "--force-write-index"]);
+    let index = roundtrip::<H>(repo, None)?;
+    assert_eq!(index.len(), 10000);
+    assert_eq!(index.version(), 4);
+    let mut c = index.cursor();
+    for pos in [0, 63, 64, 9999] {
+        assert!(c.get(format!("{prefix}{pos:05}").as_bytes(), 0)?.is_some());
+    }
+    Ok(())
+}
+fn conflicts<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
+    use fori_index::{Edit, Entry};
+    repo.git(&["read-tree", "--empty"]);
+    let id = fori_core::hash_object::<H>(fori_core::ObjectKind::Blob, b"data")?;
+    let line = |name: &str, stage: u8| format!("100644 {} {stage}\t{name}\n", id.hex().as_str());
+    repo.input(&["update-index", "--index-info"], line("a", 2).as_bytes());
+    let file = repo.0.join(".git/index");
+    let base = Index::<H>::parse(fs::read(&file)?)?;
+    let put = |path: &'static [u8], stage| {
+        Edit::Put(Entry { path, stage, id, mode: 0o100644, flags: Default::default(), stat: Default::default() })
+    };
+    let mut out = Vec::new();
+    assert!(Index::<H>::empty().write(&[put(b"a", 0), put(b"a/b", 0)], &Default::default(), &mut out).is_err());
+    assert!(out.is_empty());
+    base.write(
+        &[put(b"a/b", 3), put(b"conflict", 1), put(b"conflict", 2), put(b"conflict", 3)],
+        &Default::default(),
+        &mut out,
+    )?;
+    repo.input(
+        &["update-index", "--index-info"],
+        [line("a/b", 3), line("conflict", 1), line("conflict", 2), line("conflict", 3)].concat().as_bytes(),
+    );
+    let actual = Index::<H>::parse(fs::read(&file)?)?;
+    let mut copy = Vec::new();
+    actual.rewrite(false, &mut copy)?;
+    assert_eq!(copy, actual.as_bytes());
+    let list = ["ls-files", "--stage", "--debug", "-v"];
+    let expected = repo.git(&list);
+    fs::write(&file, out)?;
+    assert_eq!(expected, repo.git(&list));
+    repo.git(&["fsck"]);
+    Ok(())
+}
+fn roundtrip<H: HashKind>(repo: &Repo, tag: Option<&[u8; 4]>) -> Result<Index<H>, Box<dyn std::error::Error>> {
+    let path = repo.0.join(".git/index");
+    let index = Index::<H>::parse(fs::read(&path)?)?;
+    if let Some(t) = tag {
+        assert!(index.extension(t).is_some(), "{t:?}");
+    }
+    let list = ["ls-files", "--stage", "--debug", "-v"];
+    let before = repo.git(&list);
+    let mut out = Vec::new();
+    index.write(
+        &[],
+        &fori_index::WriteOptions { skip_hash: index.checksum().is_null(), ..Default::default() },
+        &mut out,
+    )?;
+    assert_eq!(out, index.as_bytes());
+    fs::write(&path, out)?;
+    assert_eq!(before, repo.git(&list));
+    repo.git(&["fsck"]);
+    repo.git(&["write-tree"]);
+    Ok(index)
+}
+fn special<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
+    repo.git(&["update-index", "--assume-unchanged", "prefix-0002"]);
+    fs::write(repo.0.join("intent"), b"later")?;
+    repo.git(&["add", "-N", "intent"]);
+    let index = roundtrip::<H>(repo, None)?;
+    assert!(index.cursor().get(b"intent", 0)?.is_some_and(|e| e.flags.intent_to_add));
+    assert!(index.cursor().get(b"prefix-0002", 0)?.is_some_and(|e| e.flags.assume_valid));
+    repo.git(&["update-index", "--force-remove", "intent"]);
+    repo.git(&["update-index", "--split-index"]);
+    roundtrip::<H>(repo, Some(b"link"))?;
+    repo.git(&["update-index", "--no-split-index"]);
+    repo.git(&["update-index", "--force-untracked-cache"]);
+    roundtrip::<H>(repo, Some(b"UNTR"))?;
+    repo.git(&["update-index", "--no-untracked-cache"]);
+    repo.git(&["config", "core.fsmonitor", ".git/monitor"]);
+    fs::write(repo.0.join(".git/monitor"), b"#!/bin/sh\nprintf 'token\\000prefix-0004\\000'\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(repo.0.join(".git/monitor"), fs::Permissions::from_mode(0o755))?;
+    }
+    repo.git(&["update-index", "--fsmonitor"]);
+    repo.git(&["status", "--porcelain"]);
+    let index = roundtrip::<H>(repo, Some(b"FSMN"))?;
+    let mut out = Vec::new();
+    index.write(&[fori_index::Edit::Remove(b"prefix-0000")], &Default::default(), &mut out)?;
+    let next = Index::<H>::parse(out)?;
+    assert_eq!(
+        next.cursor().get(b"prefix-0004", 0)?.map(|e| e.flags),
+        index.cursor().get(b"prefix-0004", 0)?.map(|e| e.flags)
+    );
+    fs::write(repo.0.join(".git/index"), next.as_bytes())?;
+    repo.git(&["ls-files", "-f"]);
+    repo.git(&["config", "--unset", "core.fsmonitor"]);
+    repo.git(&["update-index", "--no-fsmonitor"]);
+    repo.git(&["config", "index.skipHash", "true"]);
+    repo.git(&["update-index", "--force-write-index"]);
+    assert!(roundtrip::<H>(repo, None)?.checksum().is_null());
+    repo.git(&["config", "index.skipHash", "false"]);
+    for dir in ["kept", "excluded"] {
+        fs::create_dir(repo.0.join(dir))?;
+        fs::write(repo.0.join(dir).join("file"), b"data")?;
+    }
+    repo.git(&["add", "kept", "excluded"]);
+    repo.git(&["-c", "user.name=Tester", "-c", "user.email=test@example.org", "commit", "-qm", "initial"]);
+    repo.git(&["sparse-checkout", "set", "--sparse-index", "--cone", "kept"]);
+    roundtrip::<H>(repo, Some(b"sdir"))?;
     Ok(())
 }
 fn edits<H: HashKind>(repo: &Repo, file: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {

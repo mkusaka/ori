@@ -1,0 +1,99 @@
+//! Bounded EWAH decoding for index bitmaps. Never allocate from a run length.
+use super::decode::{bad, take, word};
+use fori_core::{Error, Result};
+
+fn long(data: &mut &[u8]) -> Result<u64> {
+    Ok(u64::from_be_bytes(take(data, 8)?.try_into().map_err(|_| bad())?))
+}
+
+pub(super) fn bitmap(data: &mut &[u8], limit: usize) -> Result<Vec<u64>> {
+    let bits = word(data)? as usize;
+    let words = word(data)? as usize;
+    if bits > limit || words == 0 {
+        return Err(bad());
+    }
+    let mut encoded = take(data, words.checked_mul(8).ok_or_else(bad)?)?;
+    let last = word(data)? as usize;
+    let mut result = Vec::new();
+    let mut marker = 0;
+    while !encoded.is_empty() {
+        marker = words - encoded.len() / 8;
+        let control = long(&mut encoded)?;
+        let run = ((control >> 1) & 0xffff_ffff) as usize;
+        let literals = (control >> 33) as usize;
+        let end = result.len().checked_add(run).ok_or_else(bad)?;
+        if end.checked_add(literals).ok_or_else(bad)? > bits.div_ceil(64) {
+            return Err(bad());
+        }
+        result.resize(end, if control & 1 == 0 { 0 } else { u64::MAX });
+        for _ in 0..literals {
+            result.push(long(&mut encoded)?);
+        }
+    }
+    if marker != last || result.len() != bits.div_ceil(64) {
+        return Err(bad());
+    }
+    Ok(result)
+}
+pub(super) fn set(words: &[u64], pos: usize) -> bool {
+    words.get(pos / 64).is_some_and(|word| word & (1u64 << (pos % 64)) != 0)
+}
+
+pub(super) struct Monitor {
+    token: Vec<u8>,
+    dirty: Vec<u64>,
+}
+impl Monitor {
+    pub(super) fn parse(mut data: &[u8], count: usize) -> Result<Self> {
+        let token = match word(&mut data)? {
+            1 => long(&mut data)?.to_string().into_bytes(),
+            2 => {
+                let n = memchr::memchr(0, data).ok_or_else(bad)?;
+                let token = take(&mut data, n)?.to_vec();
+                take(&mut data, 1)?;
+                token
+            }
+            _ => return Err(Error::unsupported("fsmonitor version")),
+        };
+        if word(&mut data)? as usize != data.len() {
+            return Err(bad());
+        }
+        let dirty = bitmap(&mut data, count)?;
+        if !data.is_empty() {
+            return Err(bad());
+        }
+        Ok(Self { token, dirty })
+    }
+    pub(super) fn valid(&self, pos: usize) -> bool {
+        !set(&self.dirty, pos)
+    }
+    pub(super) fn write(&self, out: &mut Vec<u8>, dirty: &[u64]) -> Result<()> {
+        let n = u32::try_from(dirty.len()).map_err(|_| bad())?;
+        let bits = if let Some(last) = dirty.last() {
+            n.checked_mul(64).and_then(|v| v.checked_sub(last.leading_zeros())).ok_or_else(bad)?
+        } else {
+            0
+        };
+        let size = n.checked_mul(8).and_then(|v| v.checked_add(20)).ok_or_else(bad)?;
+        let payload = u32::try_from(self.token.len())
+            .ok()
+            .and_then(|v| v.checked_add(9))
+            .and_then(|v| v.checked_add(size))
+            .ok_or_else(bad)?;
+        out.extend_from_slice(b"FSMN");
+        out.extend_from_slice(&payload.to_be_bytes());
+        out.extend_from_slice(&2u32.to_be_bytes());
+        out.extend_from_slice(&self.token);
+        out.push(0);
+        for v in [size, bits, n + 1] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        // One marker and literal words; no compression is needed for correctness.
+        out.extend_from_slice(&(u64::from(n) << 33).to_be_bytes());
+        for word in dirty {
+            out.extend_from_slice(&word.to_be_bytes());
+        }
+        out.extend_from_slice(&0u32.to_be_bytes());
+        Ok(())
+    }
+}

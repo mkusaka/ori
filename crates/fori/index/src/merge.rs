@@ -47,14 +47,16 @@ fn validate<H: HashKind>(edits: &[Edit<'_, H>]) -> Result<()> {
     }
     Ok(())
 }
-fn displaced<H: HashKind>(path: &[u8], edits: &[Edit<'_, H>]) -> bool {
+fn displaced<H: HashKind>(path: &[u8], stage: u8, edits: &[Edit<'_, H>]) -> bool {
     for slash in memchr::memchr_iter(b'/', path) {
         let Some(prefix) = path.get(..slash) else { continue };
+        let start = edits.partition_point(|e| e.path() < prefix);
         if edits
-            .binary_search_by_key(&prefix, Edit::path)
-            .ok()
-            .and_then(|i| edits.get(i))
-            .is_some_and(|e| matches!(e, Edit::Put(_)))
+            .get(start..)
+            .into_iter()
+            .flatten()
+            .take_while(|e| e.path() == prefix)
+            .any(|e| matches!(e,Edit::Put(p) if p.stage==stage))
         {
             return true;
         }
@@ -65,7 +67,7 @@ fn displaced<H: HashKind>(path: &[u8], edits: &[Edit<'_, H>]) -> bool {
         .into_iter()
         .flatten()
         .take_while(|e| e.path().strip_prefix(path).is_some_and(|s| s.starts_with(b"/")))
-        .any(|e| matches!(e, Edit::Put(_)))
+        .any(|e| matches!(e, Edit::Put(p) if p.stage==stage))
 }
 struct Writer<'a> {
     out: &'a mut Vec<u8>,
@@ -76,6 +78,7 @@ struct Writer<'a> {
     extended: bool,
     count: u32,
     restart: bool,
+    dirty: Option<Vec<u64>>,
 }
 impl Writer<'_> {
     fn flush(&mut self) -> Result<()> {
@@ -85,6 +88,12 @@ impl Writer<'_> {
         Ok(())
     }
     fn push<H: HashKind>(&mut self, e: Entry<'_, H>, raw: Option<std::ops::Range<usize>>) -> Result<()> {
+        if let Some(words) = &mut self.dirty
+            && !e.flags.fsmonitor_valid
+        {
+            words.resize((self.count / 64) as usize + 1, 0);
+            *words.last_mut().ok_or_else(bad)? |= 1u64 << (self.count % 64);
+        }
         self.count = self.count.checked_add(1).ok_or_else(bad)?;
         self.extended |= e.flags.skip_worktree || e.flags.intent_to_add;
         if let Some(range) = raw.filter(|_| !self.restart || !self.compressed) {
@@ -125,6 +134,16 @@ impl<H: HashKind> Index<H> {
             return self.rewrite(opts.skip_hash, out);
         }
         validate(edits)?;
+        for edit in edits {
+            let stage = match edit {
+                Edit::Put(e) => e.stage,
+                Edit::Stat(..) => 0,
+                Edit::Remove(_) => continue,
+            };
+            if displaced(edit.path(), stage, edits) {
+                return Err(Error::invalid("file/directory conflict in edits"));
+            }
+        }
         if !opts.racily_dirty.is_sorted() {
             return Err(Error::invalid("unsorted racy paths"));
         }
@@ -173,14 +192,16 @@ impl<H: HashKind> Index<H> {
             extended: false,
             count: 0,
             restart: false,
+            dirty: self.monitor.as_ref().map(|_| Vec::new()),
         };
         let mut remaining = edits.iter().copied().peekable();
         let mut scratch = Vec::new();
         let mut data = self.bytes.get(12..self.end).ok_or_else(bad)?;
         let mut replaced: Option<&[u8]> = None;
-        while !data.is_empty() {
+        for position in 0..self.count {
             let from = self.end - data.len();
             let mut e = decode::entry::<H>(&mut data, self.version, &mut scratch)?;
+            e.flags.fsmonitor_valid = self.monitor.as_ref().is_some_and(|m| m.valid(position));
             let to = self.end - data.len();
             if replaced == Some(e.path) {
                 continue;
@@ -202,7 +223,7 @@ impl<H: HashKind> Index<H> {
                     w.restart = true;
                     continue;
                 }
-            } else if displaced(e.path, edits) {
+            } else if displaced(e.path, e.stage, edits) {
                 w.restart = true;
                 continue;
             }
@@ -226,10 +247,14 @@ impl<H: HashKind> Index<H> {
             2
         };
         let count = w.count;
+        let dirty = w.dirty;
         let (v, n) = out.get_mut(header..).and_then(|s| s.first_chunk_mut::<8>()).ok_or_else(bad)?.split_at_mut(4);
         v.copy_from_slice(&version.to_be_bytes());
         n.copy_from_slice(&count.to_be_bytes());
         self.write_extensions(edits, out)?;
+        if let (Some(m), Some(words)) = (&self.monitor, dirty) {
+            m.write(out, &words)?;
+        }
         encode::finish::<H>(out, start, opts.skip_hash)
     }
 }
