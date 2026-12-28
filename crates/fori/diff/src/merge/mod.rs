@@ -1,5 +1,8 @@
 //! Three-way integration. Objects are returned to the caller for publication;
 //! even a conflicted result has a complete tree, including conflict markers.
+mod collision;
+mod rename;
+pub use rename::Renames;
 mod tree;
 use crate::{
     Item, Trees,
@@ -24,6 +27,11 @@ pub enum Kind {
     Binary,
     Contents,
     ModifyDelete,
+    FileDirectory,
+    DistinctModes,
+    RenameDelete,
+    RenameRename,
+    RenameCollision,
 }
 
 #[derive(Debug)]
@@ -38,6 +46,7 @@ pub struct Plan<H: HashKind> {
     pub blobs: BTreeMap<Id<H>, Vec<u8>>,
     pub conflicts: BTreeMap<Vec<u8>, Stages<H>>,
     pub messages: Vec<Message>,
+    pub needed_rename_limit: usize,
     /// Relative to ours. A directory item replaces the entire subtree;
     /// None removes a file or subtree. The empty path denotes the root.
     /// Apply removals before additions.
@@ -49,7 +58,9 @@ pub struct Merged<H: HashKind> {
     pub plan: Plan<H>,
 }
 
+#[derive(Clone, Copy)]
 pub struct Options<'a> {
+    pub renames: Option<Renames>,
     pub labels: [&'a [u8]; 3],
     pub favor: Favor,
     pub style: Style,
@@ -58,6 +69,7 @@ pub struct Options<'a> {
 impl Default for Options<'_> {
     fn default() -> Self {
         Self {
+            renames: Some(Renames::default()),
             labels: [b"base", b"ours", b"theirs"],
             favor: Favor::Conflict,
             style: Style::Merge,
@@ -71,6 +83,15 @@ impl<H: HashKind> Plan<H> {
         self.messages.push(Message { kind, paths: vec![path.to_vec()] });
     }
 
+    fn load(&self, store: &impl Objects<H>, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        if let Some(bytes) = self.blobs.get(&id) {
+            out.extend_from_slice(bytes);
+            Ok(())
+        } else {
+            store.read_blob(id, out)
+        }
+    }
+
     fn resolve(
         &mut self,
         store: &impl Objects<H>,
@@ -78,6 +99,7 @@ impl<H: HashKind> Plan<H> {
         merger: &mut Merger,
         path: &[u8],
         stages: Stages<H>,
+        nested: bool,
     ) -> Result<Option<Item<H>>> {
         if let Some(selected) = trivial(stages) {
             return Ok(selected);
@@ -105,13 +127,14 @@ impl<H: HashKind> Plan<H> {
             let mut left = Vec::new();
             let mut right = Vec::new();
             if let Some(old) = base.filter(|v| v.mode & 0o170000 == 0o100000) {
-                store.read_blob(old.id, &mut ancestor)?;
+                self.load(store, old.id, &mut ancestor)?;
             }
-            store.read_blob(a.id, &mut left)?;
-            store.read_blob(b.id, &mut right)?;
+            self.load(store, a.id, &mut left)?;
+            self.load(store, b.id, &mut right)?;
             let [base, ours, theirs] = options.labels;
             let mut settings =
                 Settings { base, ours, theirs, style: options.style, favor: options.favor, ..Settings::low_level() };
+            settings.marker_size += u16::from(nested);
             settings.diff.algorithm = Algorithm::Histogram;
             settings.diff.whitespace = options.whitespace;
             let result = merger.merge(&ancestor, &left, &right, settings);
@@ -135,6 +158,11 @@ impl<H: HashKind> Plan<H> {
 /// Merge by path, without rename detection. Roots and labels are in index
 /// stage order (ancestor, ours, theirs).
 pub fn by_path<H: HashKind>(store: &impl Objects<H>, roots: [Id<H>; 3], options: &Options<'_>) -> Result<Merged<H>> {
+    trees(store, roots, &Options { renames: None, ..*options })
+}
+
+/// Three-way merge in stage order. The object source is never written to.
+pub fn trees<H: HashKind>(store: &impl Objects<H>, roots: [Id<H>; 3], options: &Options<'_>) -> Result<Merged<H>> {
     if options.favor == Favor::Union {
         return Err(Error::unsupported("union strategy option"));
     }
@@ -149,11 +177,46 @@ pub fn by_path<H: HashKind>(store: &impl Objects<H>, roots: [Id<H>; 3], options:
     scan.open(store, &mut Vec::new(), roots.map(Some))?;
     let mut entries = Entries::new();
     let mut merger = Merger::default();
-    for (path, stages) in std::mem::take(&mut scan.pending) {
-        if let Some(item) = plan.resolve(store, options, &mut merger, &path, stages)? {
-            entries.insert(path, item);
+    let moves = rename::apply(&mut scan, store, options, &mut merger, &mut plan)?;
+    for (path, &stages) in scan.pending.iter().rev() {
+        if let [_, Some(a), Some(b)] = stages
+            && a.mode & 0o170000 != b.mode & 0o170000
+            && trivial(stages).is_none()
+        {
+            scan.separate(&mut entries, &mut plan, path, options, stages)?;
+            continue;
+        }
+        let forced = moves.conflicts.contains(path);
+        if !forced && stages[1].is_none() && stages[2].is_none() {
+            continue;
+        }
+        let displaced = scan.directory_survives(&entries, path);
+        let target = if displaced {
+            let branch = if stages[1].is_some() { options.labels[1] } else { options.labels[2] };
+            scan.displace(&entries, &mut plan, path, branch)?
+        } else {
+            path.clone()
+        };
+        let labels = moves.names.get(path).map(|names| rename::labels(options, names.each_ref().map(Vec::as_slice)));
+        let opts =
+            Options { labels: labels.as_ref().map_or(options.labels, |v| v.each_ref().map(Vec::as_slice)), ..*options };
+        let selected = if forced && stages[0].is_some() && (stages[1].is_none() || stages[2].is_none()) {
+            let item = stages[1].or(stages[2]);
+            if item.is_some() && item.map(|v| v.id) != stages[0].map(|v| v.id) {
+                plan.message(&target, Kind::ModifyDelete);
+            }
+            item
+        } else {
+            plan.resolve(store, &opts, &mut merger, &target, stages, false)?
+        };
+        if let Some(item) = selected {
+            if displaced || forced {
+                plan.conflicts.entry(target.clone()).or_insert(stages);
+            }
+            entries.insert(target, item);
         }
     }
+    plan.messages.sort_by(|a, b| a.paths.first().cmp(&b.paths.first()));
     let root = scan.finish(entries, &mut plan)?;
     Ok(Merged { root, plan })
 }

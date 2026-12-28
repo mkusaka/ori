@@ -13,7 +13,7 @@ pub(super) type Entries<H> = BTreeMap<Vec<u8>, Item<H>>;
 pub(super) struct Scan<H: HashKind> {
     pub pending: Paths<H>,
     pub ours: Entries<H>,
-    common: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub(super) common: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 pub(super) fn trivial<T: Eq + Copy>([base, ours, theirs]: [T; 3]) -> Option<T> {
@@ -26,7 +26,7 @@ pub(super) fn trivial<T: Eq + Copy>([base, ours, theirs]: [T; 3]) -> Option<T> {
     }
 }
 
-fn split(path: &[u8]) -> (&[u8], &[u8]) {
+pub(super) fn split(path: &[u8]) -> (&[u8], &[u8]) {
     let mut parts = path.rsplitn(2, |&c| c == b'/');
     let name = parts.next().unwrap_or_default();
     (parts.next().unwrap_or_default(), name)

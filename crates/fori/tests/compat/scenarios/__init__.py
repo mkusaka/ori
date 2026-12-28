@@ -63,8 +63,11 @@ def first(r):
 
 def odd(r):
     seed(r)
-    (r.root/'a').unlink()
-    r.write('a/sub',b'\0binary').chmod(0o755)
+    # Hold the old inode until the replacement directory exists. Otherwise
+    # only one fixture may recycle it, changing the cached stat comparison.
+    with (r.root/'a').open('rb'):
+        (r.root/'a').unlink()
+        r.write('a/sub',b'\0binary').chmod(0o755)
     r.write('é"\n',b'odd')
     os.symlink('missing',r.root/'link')
     r.write('.gitignore',b'ignore\n')

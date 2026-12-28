@@ -27,21 +27,39 @@ impl Repo {
     }
 }
 
-fn make<H: HashKind>(db: &mut Memory<H>, stream: &mut Vec<u8>, seed: &mut u64) -> Result<Id<H>> {
+fn make<H: HashKind>(
+    db: &mut Memory<H>,
+    stream: &mut Vec<u8>,
+    seed: &mut u64,
+    moves: &[(char, char, u8)],
+) -> Result<Id<H>> {
     let mut tree = Vec::new();
     stream.extend_from_slice(
         b"commit refs/heads/triples\ncommitter T <t@example.org> 1000000000 +0000\ndata 1\nx\ndeleteall\n",
     );
-    for (name, mode) in [("f", 0o100644), ("g", 0o100755), ("link", 0o120000), ("raw", 0o100644)] {
+    for (name, mode) in [("d", 0o100644), ("f", 0o100644), ("g", 0o100755), ("link", 0o120000), ("raw", 0o100644)] {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         let choice = *seed >> 61;
         if choice == 0 {
             continue;
         }
         let mode = if name == "g" && choice.is_multiple_of(2) { 0o100644 } else { mode };
+        let mode = if name == "link" && choice > 4 { 0o100644 } else { mode };
+        let nested = name == "d" && choice > 3;
+        let file = if nested { "d/child" } else { name };
         let data = format!("{name}{}{}\n", if name == "raw" { "\0" } else { " " }, choice);
-        stream.extend_from_slice(format!("M {mode:o} inline {name}\ndata {}\n{data}\n", data.len()).as_bytes());
+        stream.extend_from_slice(format!("M {mode:o} inline {file}\ndata {}\n{data}\n", data.len()).as_bytes());
         let item = db.add(mode, data.into_bytes())?;
+        let item = if nested { Item { mode: DIRECTORY, id: db.tree(&[(b"child", item)])? } } else { item };
+        append_entry(&mut tree, TreeEntry { name: name.as_bytes(), item })?;
+    }
+    for (path, origin, edit) in moves {
+        let name = format!("z{path}");
+        let data = format!(
+            "{origin} alpha original\n{origin} beta original\nedit: {edit}\n{origin} gamma original\n{origin} end\n"
+        );
+        stream.extend_from_slice(format!("M 100644 inline {name}\ndata {}\n{data}\n", data.len()).as_bytes());
+        let item = db.add(0o100644, data.into_bytes())?;
         append_entry(&mut tree, TreeEntry { name: name.as_bytes(), item })?;
     }
     stream.push(b'\n');
@@ -58,74 +76,102 @@ fn compare<H: HashKind>(count: usize) -> Result<()> {
     let mut stream = Vec::new();
     let mut requests = String::new();
     let mut cases = Vec::<[Id<H>; 3]>::new();
-    for _ in 0..count {
-        let mut next = || make(&mut db, &mut stream, &mut seed);
-        let roots = [next()?, next()?, next()?];
+    for n in 0..count {
+        let base = ('a', 'a', 0);
+        let changed = ('a', 'a', 2);
+        let moved = ('b', 'a', 1);
+        let mut scenario: [&[(char, char, u8)]; 3] = match n % 8 {
+            0 => [&[base], &[moved], &[changed]],
+            1 => [&[base], &[moved], &[]],
+            2 => [&[base], &[('b', 'a', 0)], &[]],
+            3 => [&[base], &[moved], &[('c', 'a', 2)]],
+            4 => [&[base], &[moved], &[('b', 'a', 2)]],
+            5 => [&[base], &[moved], &[changed, ('b', 'x', 3)]],
+            6 => [&[base, ('c', 'c', 0)], &[moved, ('c', 'c', 0)], &[base, ('b', 'c', 2)]],
+            _ => [&[base], &[('b', 'a', 0)], &[changed]],
+        };
+        if seed & 256 != 0 {
+            scenario.swap(1, 2);
+        }
+        let [base, left, right] = scenario;
+        let mut next = |moves: &[(char, char, u8)]| make(&mut db, &mut stream, &mut seed, moves);
+        let roots = [next(base)?, next(left)?, next(right)?];
         let [base, a, b] = roots;
         writeln!(requests, "{base} -- {a} {b}").map_err(|_| Error::invalid("request"))?;
         cases.push(roots);
     }
     repo.run(&["fast-import", "--quiet"], &stream)?;
-    let bytes =
-        repo.run(&["merge-tree", "--stdin", "-z", "--write-tree", "--messages", "-Xno-renames"], requests.as_bytes())?;
-    let mut fields = bytes.split(|&b| b == 0);
-    for (n, roots) in cases.into_iter().enumerate() {
-        let hex = roots.map(|id| id.hex());
-        let options = Options { labels: hex.each_ref().map(|v| v.as_bytes()), ..Options::default() };
-        let result = by_path(&db, roots, &options)?;
-        let clean = fields.next();
-        let tree = fields.next();
-        let stages: Vec<_> = fields.by_ref().take_while(|s| !s.is_empty()).collect();
-        let mut messages = vec![];
-        while let Some(size) = fields.next().filter(|s| !s.is_empty()) {
-            let paths = match size {
-                b"1" => 1,
-                b"2" => 2,
-                b"3" => 3,
-                _ => return Err(Error::invalid("unexpected message path count")),
-            };
-            let paths: Vec<_> = fields.by_ref().take(paths).map(<[u8]>::to_vec).collect();
-            messages.push((fields.next(), paths));
-            fields.next();
+    for renames in [false, true] {
+        let mut args = vec!["merge-tree", "--stdin", "-z", "--write-tree", "--messages"];
+        if !renames {
+            args.push("-Xno-renames");
         }
-        let plan = result.plan;
-        let mut actual = vec![];
-        for (path, items) in plan.conflicts {
-            for (i, slot) in items.iter().enumerate() {
-                if let Some(item) = slot {
-                    let mut line = format!("{:06o} {} {}\t", item.mode, item.id, i + 1).into_bytes();
-                    line.extend_from_slice(&path);
-                    actual.push(line);
-                }
-            }
-        }
-        let kinds: Vec<_> = plan
-            .messages
-            .into_iter()
-            .map(|msg| {
-                let kind: &[u8] = match msg.kind {
-                    Kind::AutoMerging => b"Auto-merging",
-                    Kind::Contents => b"CONFLICT (contents)",
-                    Kind::Binary => b"CONFLICT (binary)",
-                    Kind::ModifyDelete => b"CONFLICT (modify/delete)",
+        let bytes = repo.run(&args, requests.as_bytes())?;
+        let mut fields = bytes.split(|&b| b == 0);
+        for (n, roots) in cases.iter().copied().enumerate() {
+            let hex = roots.map(|id| id.hex());
+            let options = Options { labels: hex.each_ref().map(|v| v.as_bytes()), ..Options::default() };
+            let result =
+                if renames { fori_diff::merge::trees(&db, roots, &options)? } else { by_path(&db, roots, &options)? };
+            let clean = fields.next();
+            let tree = fields.next();
+            let stages: Vec<_> = fields.by_ref().take_while(|s| !s.is_empty()).collect();
+            let mut messages = vec![];
+            while let Some(size) = fields.next().filter(|s| !s.is_empty()) {
+                let paths = match size {
+                    b"1" => 1,
+                    b"2" => 2,
+                    b"3" => 3,
+                    _ => return Err(Error::invalid("unexpected message path count")),
                 };
-                (Some(kind), msg.paths)
-            })
-            .collect();
-        assert_eq!(clean, Some(if actual.is_empty() { b"1".as_slice() } else { b"0".as_slice() }), "case {n}");
-        assert_eq!(actual, stages, "case {n}");
-        assert_eq!(kinds, messages, "case {n}");
-        if tree != Some(result.root.hex().as_bytes()) {
-            for id in roots {
-                if let Some(data) = db.objects.get(&id) {
-                    eprintln!("{:?}", TreeIter::<H>::new(data).collect::<Vec<_>>());
+                let paths: Vec<_> = fields.by_ref().take(paths).map(<[u8]>::to_vec).collect();
+                messages.push((fields.next(), paths));
+                fields.next();
+            }
+            let plan = result.plan;
+            let mut actual = vec![];
+            for (path, items) in plan.conflicts {
+                for (i, slot) in items.iter().enumerate() {
+                    if let Some(item) = slot {
+                        let mut line = format!("{:06o} {} {}\t", item.mode, item.id, i + 1).into_bytes();
+                        line.extend_from_slice(&path);
+                        actual.push(line);
+                    }
                 }
             }
-            return Err(Error::invalid(format!("tree mismatch at case {n}: {}", result.root)));
+            let kinds: Vec<_> = plan
+                .messages
+                .into_iter()
+                .map(|msg| {
+                    let kind: &[u8] = match msg.kind {
+                        Kind::AutoMerging => b"Auto-merging",
+                        Kind::Contents => b"CONFLICT (contents)",
+                        Kind::Binary => b"CONFLICT (binary)",
+                        Kind::ModifyDelete => b"CONFLICT (modify/delete)",
+                        Kind::FileDirectory => b"CONFLICT (file/directory)",
+                        Kind::DistinctModes => b"CONFLICT (distinct modes)",
+                        Kind::RenameRename => b"CONFLICT (rename/rename)",
+                        Kind::RenameCollision => b"CONFLICT (rename involved in collision)",
+                        Kind::RenameDelete => b"CONFLICT (rename/delete)",
+                    };
+                    (Some(kind), msg.paths)
+                })
+                .collect();
+            assert_eq!(clean, Some(if actual.is_empty() { b"1".as_slice() } else { b"0".as_slice() }), "case {n}");
+            assert_eq!(actual, stages, "case {n}");
+            assert_eq!(kinds, messages, "case {n}");
+            if tree != Some(result.root.hex().as_bytes()) {
+                for id in roots {
+                    if let Some(data) = db.objects.get(&id) {
+                        eprintln!("{:?}", TreeIter::<H>::new(data).collect::<Vec<_>>());
+                    }
+                }
+                return Err(Error::invalid(format!("tree mismatch at case {n}: {}", result.root)));
+            }
         }
+        assert_eq!(fields.collect::<Vec<_>>(), [b"".as_slice()]);
+        eprintln!("{count} {} triples (renames={renames}) matched git merge-tree", H::FORMAT.name());
     }
-    assert_eq!(fields.collect::<Vec<_>>(), [b"".as_slice()]);
-    eprintln!("{count} {} by-path triples matched git merge-tree", H::FORMAT.name());
     Ok(())
 }
 

@@ -244,8 +244,15 @@ def main():
     with ThreadPoolExecutor(opts.jobs) as pool:
         rows = list(pool.map(run,tasks))
     for kind in kinds:
-        counts = Counter(row['result'] for row in rows if row['kind']==kind)
-        print(kind,dict(counts),f'kept: {keep/kind}' if keep else '')
+        results = [row for row in rows if row['kind']==kind]
+        counts = Counter(row['result'] for row in results)
+        unsupported = [row['scenario'] for row in results if row['result']=='not supported']
+        parts = [kind, str(dict(counts))]
+        if unsupported:
+            parts.append('not supported: '+', '.join(unsupported))
+        if keep:
+            parts.append(f'kept: {keep/kind}')
+        print(' '.join(parts))
     if opts.json:
         opts.json.write_text(json.dumps(rows,indent=2)+'\n')
     return int(any(r['result'] in ('different','failed') for r in rows))
