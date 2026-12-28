@@ -168,12 +168,37 @@ fn single<H: HashKind>(ctx: &mut Context<'_>, store: &ObjectStore<H>, op: &[u8],
     }
     Ok(ExitStatus::Success)
 }
+struct Answers<'a, H: HashKind> {
+    reader: fori_odb::Reader<'a, H>,
+    bytes: Vec<u8>,
+}
+
+// Keep a normal answer together, but stream large blobs.
+struct Answer<'a> {
+    bytes: &'a mut Vec<u8>,
+    out: &'a mut dyn Write,
+}
+impl Write for Answer<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.bytes.len().saturating_add(buf.len()) > 128 * 1024 {
+            self.flush()?;
+            return self.out.write(buf);
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.write_all(self.bytes)?;
+        self.bytes.clear();
+        Ok(())
+    }
+}
 impl Batch<'_> {
     fn process<H: HashKind>(&self, ctx: &mut Context<'_>, store: &ObjectStore<H>) -> Result<()> {
-        let mut line = Vec::new();
+        let mut answers = Answers { reader: store.reader(), bytes: Vec::new() };
         if self.all {
             for id in store.all_ids()? {
-                self.emit(ctx, store, (id, None), b"", self.mode == Mode::Contents, &mut line)?;
+                self.emit(ctx, store, (id, None), b"", self.mode == Mode::Contents, &mut answers)?;
             }
             return Ok(());
         }
@@ -194,7 +219,7 @@ impl Batch<'_> {
             if eof || (self.mode == Mode::Command && self.buffer && input == b"flush") {
                 for (contents, range) in queued.drain(..) {
                     let spec = specs.get(range).ok_or_else(|| Error::invalid("invalid batch request"))?;
-                    self.request(ctx, store, spec, contents, &mut line)?;
+                    self.request(ctx, store, spec, contents, &mut answers)?;
                 }
                 specs.clear();
                 if eof {
@@ -221,7 +246,7 @@ impl Batch<'_> {
                 specs.extend_from_slice(spec);
                 queued.push((contents, start..specs.len()));
             } else {
-                self.request(ctx, store, spec, contents, &mut line)?;
+                self.request(ctx, store, spec, contents, &mut answers)?;
                 if !self.buffer {
                     ctx.out.flush().map_err(output_error)?;
                 }
@@ -235,7 +260,7 @@ impl Batch<'_> {
         store: &ObjectStore<H>,
         spec: &[u8],
         contents: bool,
-        line: &mut Vec<u8>,
+        answers: &mut Answers<'_, H>,
     ) -> Result<()> {
         let (spec, rest) = if self.mode != Mode::Command && self.format.contains(&Field::Rest) {
             let n = spec.iter().position(|b| matches!(b, b' ' | b'\t')).unwrap_or(spec.len());
@@ -265,7 +290,7 @@ impl Batch<'_> {
         };
         let missing = match id {
             None => true,
-            Some(id) => match self.emit(ctx, store, (id, mode), rest, contents, line) {
+            Some(id) => match self.emit(ctx, store, (id, mode), rest, contents, answers) {
                 Ok(()) => false,
                 Err(e) if matches!(e.reason(), Reason::Missing(_)) => true,
                 Err(e) => return Err(e),
@@ -285,10 +310,13 @@ impl Batch<'_> {
         (id, mode): (Id<H>, Option<u32>),
         rest: &[u8],
         contents: bool,
-        line: &mut Vec<u8>,
+        answers: &mut Answers<'_, H>,
     ) -> Result<()> {
-        let mut prefix = |out: &mut &mut dyn Write, kind: ObjectKind, size: u64| -> Result<()> {
-            line.clear();
+        let Answers { reader, bytes } = answers;
+        bytes.clear();
+        let mut answer = Answer { bytes, out: ctx.out };
+        let prefix = |out: &mut Answer<'_>, kind: ObjectKind, size: u64| -> Result<()> {
+            let line = &mut *out.bytes;
             let storage = if self.format.contains(&Field::Disk) || self.format.contains(&Field::Base) {
                 store.storage(&id)?
             } else {
@@ -311,15 +339,15 @@ impl Batch<'_> {
                 }
             }
             line.push(self.output);
-            out.write_all(line).map_err(output_error)
+            Ok(())
         };
         if contents {
-            store.display(&id, &mut ctx.out, prefix)?;
-            ctx.out.write_all(&[self.output]).map_err(output_error)?;
+            reader.display(&id, &mut answer, prefix)?;
+            answer.bytes.push(self.output);
         } else {
-            let (kind, size) = store.header(&id)?;
-            prefix(&mut ctx.out, kind, size)?;
+            let (kind, size) = reader.header(&id)?;
+            prefix(&mut answer, kind, size)?;
         }
-        Ok(())
+        answer.flush().map_err(output_error)
     }
 }

@@ -1,9 +1,9 @@
-use super::{Change, DIRECTORY, TreeIter, Trees, base_name_compare};
+use super::{Change, DIRECTORY, ReadTrees, TreeIter, base_name_compare};
 use fori_core::{Error, HashKind, Id, Result};
 use std::cmp::Ordering;
 
 pub fn tree_to_tree<H: HashKind>(
-    store: &impl Trees<H>,
+    store: &impl ReadTrees<H>,
     old: Option<Id<H>>,
     new: Option<Id<H>>,
     mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
@@ -11,9 +11,9 @@ pub fn tree_to_tree<H: HashKind>(
     walk(store, old, new, &mut Vec::new(), &mut emit, 0, &mut Vec::new())
 }
 
-type Buffers = (Vec<u8>, Vec<u8>);
-fn walk<H: HashKind>(
-    store: &impl Trees<H>,
+pub(super) type Buffers = (Vec<u8>, Vec<u8>);
+pub(super) fn walk<H: HashKind>(
+    store: &impl ReadTrees<H>,
     old: Option<Id<H>>,
     new: Option<Id<H>>,
     path: &mut Vec<u8>,

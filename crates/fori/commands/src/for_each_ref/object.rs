@@ -24,18 +24,14 @@ impl<H: HashKind> Objects<'_, H> {
         Ok(kind)
     }
 
-    pub(super) fn peel(&mut self, mut id: Id<H>, points: &[Id<H>]) -> Result<(Id<H>, ObjectKind, bool)> {
-        let mut hit = points.contains(&id);
-        for _ in 0..64 {
-            let kind = self.store.header(&id)?.0;
-            if kind != ObjectKind::Tag {
-                return Ok((id, kind, hit));
-            }
-            self.read(id)?;
-            id = Tag::parse(&self.raw)?.target;
-            hit |= points.contains(&id);
-        }
-        Err(Error::corrupt("too many nested tags"))
+    pub(super) fn peel(&mut self, id: Id<H>, points: &[Id<H>]) -> Result<(Id<H>, ObjectKind, bool)> {
+        self.loaded = None;
+        let mut hit = false;
+        let (id, kind) =
+            fori_history::peel_with(self.store, id, fori_history::Peel::Tags, &mut self.raw, |candidate| {
+                hit |= points.contains(&candidate)
+            })?;
+        Ok((id, kind, hit))
     }
 
     fn oid(&self, id: Id<H>, arg: &[u8], out: &mut Vec<u8>) -> Result<()> {

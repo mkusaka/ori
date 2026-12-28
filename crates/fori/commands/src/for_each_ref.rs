@@ -2,7 +2,7 @@ mod format;
 mod object;
 mod tracking;
 
-use crate::{Context, ExitStatus, rev_list::ranges, revision};
+use crate::{Context, ExitStatus, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_refs::{RefName, References, Target};
 use fori_repo::Pattern;

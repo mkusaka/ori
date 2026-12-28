@@ -154,6 +154,21 @@ fn first_page() -> Test {
     assert_eq!(page, expected);
     println!("--max-count=10 / 20,000: {} object reads", history.object_reads());
     assert_eq!(history.object_reads(), 11);
+    let mut history = History::new(&store, Overrides::default());
+    let mut walk = history.walk(tips, Options { max_count: Some(10), ..Default::default() })?;
+    let mut page = fori_history::Page::default();
+    let mut ids = Vec::new();
+    while walk.read_page(fori_history::Need::Bodies, 3, &mut page)? {
+        assert!(page.ids().len() <= 3);
+        for (id, body) in page.bodies() {
+            assert_eq!(Commit::<Sha1>::parse(body)?.message(), b"x");
+            assert_eq!(fori_core::hash_object(fori_core::ObjectKind::Commit, body)?, id);
+            ids.push(id);
+        }
+    }
+    assert_eq!(ids, expected);
+    assert_eq!(history.object_reads(), 11);
+    println!("10 bodies in four pages / 20,000: {} object reads", history.object_reads());
     Ok(())
 }
 

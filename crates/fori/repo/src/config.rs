@@ -144,7 +144,7 @@ pub(crate) fn boolean(value: Option<&[u8]>) -> Result<bool> {
 fn number_error() -> Error {
     Error::invalid("invalid config number")
 }
-fn integer(v: &[u8]) -> Result<i64> {
+pub(crate) fn integer(v: &[u8]) -> Result<i64> {
     let (digits, scale) = match v.split_last() {
         Some((b'k' | b'K', r)) => (r, 1024),
         Some((b'm' | b'M', r)) => (r, 1 << 20),

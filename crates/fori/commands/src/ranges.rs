@@ -1,6 +1,6 @@
 use crate::{Context, revision};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
-use fori_history::{Commit, Graph, History, Overrides, Tag};
+use fori_history::{Commit, Graph, History, Overrides, Peel};
 use fori_odb::ObjectStore;
 use fori_refs::{RefName, Target};
 use std::{io::ErrorKind, path::Path};
@@ -40,18 +40,9 @@ pub(crate) fn history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore
     Ok(History::with_graph(store, overrides, graph))
 }
 
-fn peel<H: HashKind>(store: &ObjectStore<H>, mut id: Id<H>, buf: &mut Vec<u8>) -> Result<Option<Id<H>>> {
-    for _ in 0..64 {
-        match store.header(&id)?.0 {
-            ObjectKind::Commit => return Ok(Some(id)),
-            ObjectKind::Tag => {
-                store.read(&id, buf)?;
-                id = Tag::parse(buf)?.target;
-            }
-            _ => return Ok(None),
-        }
-    }
-    Err(Error::corrupt("too many nested tags"))
+fn peel<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<Option<Id<H>>> {
+    let (id, kind) = fori_history::peel(store, id, Peel::Tags, buf)?;
+    Ok((kind == ObjectKind::Commit).then_some(id))
 }
 
 fn refs<H: HashKind>(
@@ -104,12 +95,16 @@ pub(crate) fn commit<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg
         }
         let tips = refs(ctx, store, b"refs/", None)?;
         let mut history = history(ctx, store)?;
-        for id in history.walk(&tips, Default::default())? {
-            let id = id?;
-            store.read(&id, &mut buf)?;
-            if text.is_empty() || Commit::<H>::parse(&buf)?.message().windows(text.len()).any(|w| w == text) {
-                return Ok(id);
+        let mut walk = history.walk(&tips, Default::default())?;
+        let mut page = fori_history::Page::default();
+        let mut limit = 1;
+        while walk.read_page(fori_history::Need::Bodies, limit, &mut page)? {
+            for (id, body) in page.bodies() {
+                if text.is_empty() || Commit::<H>::parse(body)?.message().windows(text.len()).any(|w| w == text) {
+                    return Ok(id);
+                }
             }
+            limit = 32;
         }
         return Err(Error::invalid("no matching commit"));
     }

@@ -1,0 +1,66 @@
+use super::Walk;
+use fori_core::{HashKind, Id, Result};
+use std::ops::Range;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Need {
+    Ids,
+    Bodies,
+}
+
+/// Storage belongs to the caller and can be reused across walks. Body spans are
+/// in walk order, not the order in which the commits were discovered.
+#[derive(Default)]
+pub struct Page<H: HashKind> {
+    ids: Vec<Id<H>>,
+    spans: Vec<Range<usize>>,
+    bytes: Vec<u8>,
+}
+
+impl<H: HashKind> Page<H> {
+    pub fn ids(&self) -> &[Id<H>] {
+        &self.ids
+    }
+
+    pub fn bodies(&self) -> impl Iterator<Item = (Id<H>, &[u8])> {
+        self.ids.iter().copied().zip(self.spans.iter().map(|r| self.bytes.get(r.clone()).unwrap_or_default()))
+    }
+}
+
+impl<H: HashKind> Walk<'_, '_, H> {
+    /// No lookahead beyond `limit`. A failure following a valid prefix belongs
+    /// to the next call, so the caller can publish that prefix first.
+    pub fn read_page(&mut self, need: Need, limit: usize, page: &mut Page<H>) -> Result<bool> {
+        page.ids.clear();
+        page.spans.clear();
+        page.bytes.clear();
+        self.retain = need == Need::Bodies && !self.options.reverse;
+        while page.ids.len() < limit.min(256) && page.bytes.len() < 1024 * 1024 {
+            let Some(next) = self.next() else { break };
+            let result = next.and_then(|id| {
+                if need == Need::Bodies {
+                    if self.saved_id.take() != Some(id) {
+                        self.history.load_body(id, &mut self.saved)?;
+                    }
+                    let start = page.bytes.len();
+                    page.bytes.extend_from_slice(&self.saved);
+                    page.spans.push(start..page.bytes.len());
+                }
+                page.ids.push(id);
+                Ok(())
+            });
+            if let Err(error) = result {
+                self.finished = true;
+                self.backwards.clear();
+                self.retain = false;
+                if page.ids.is_empty() {
+                    return Err(error);
+                }
+                self.deferred = Some(error);
+                break;
+            }
+        }
+        self.retain = false;
+        Ok(!page.ids.is_empty())
+    }
+}

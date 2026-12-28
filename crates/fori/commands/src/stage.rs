@@ -1,7 +1,7 @@
 use crate::revision;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
-use fori_diff::{Change, Trees, tree_to_index};
-use fori_index::Index;
+use fori_diff::{Change, PublishTrees, ReadTrees, tree_to_index};
+use fori_index::{Image, Index, StatData};
 use fori_odb::ObjectStore;
 use std::{
     fs::{File, Metadata},
@@ -11,8 +11,9 @@ use std::{
 };
 
 pub(super) struct Snapshot<H: HashKind> {
-    pub index: Index<H>,
+    pub index: Image<H>,
     pub metadata: Option<Metadata>,
+    identity: std::rc::Rc<()>,
 }
 
 fn same(a: &Metadata, b: &Metadata) -> bool {
@@ -26,6 +27,9 @@ fn same(a: &Metadata, b: &Metadata) -> bool {
 }
 
 impl<H: HashKind> Snapshot<H> {
+    pub(crate) fn identity(&self) -> std::rc::Rc<()> {
+        self.identity.clone()
+    }
     pub(super) fn unchanged(&self, path: &Path) -> bool {
         Self::read(path).is_ok_and(|current| match (&self.metadata, &current.metadata) {
             (Some(a), Some(b)) => same(a, b) && self.index.as_bytes() == current.index.as_bytes(),
@@ -40,7 +44,7 @@ impl<H: HashKind> Snapshot<H> {
             let mut file = match File::open(path) {
                 Ok(f) => f,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Ok(Self { index: Index::empty(), metadata: None });
+                    return Ok(Self { index: Image::empty(), metadata: None, identity: Default::default() });
                 }
                 Err(e) => return Err(err(e)),
             };
@@ -53,11 +57,12 @@ impl<H: HashKind> Snapshot<H> {
             if !same(&before, &file.metadata().map_err(err)?) {
                 continue;
             }
-            let index = Index::parse(bytes)?;
+            // Coarse racy slots form a superset; refine under the configured stat policy.
+            let index = Image::open(bytes, StatData::from(&before).mtime, false)?;
             if index.extension(b"link").is_some() || index.extension(b"sdir").is_some() {
                 return Err(Error::unsupported("split or sparse index"));
             }
-            return Ok(Self { index, metadata: Some(before) });
+            return Ok(Self { index, metadata: Some(before), identity: Default::default() });
         }
         Err(Error::invalid("index changed while reading"))
     }
@@ -65,19 +70,26 @@ impl<H: HashKind> Snapshot<H> {
 
 pub(super) struct Store<'a, H: HashKind>(pub &'a ObjectStore<H>);
 
-impl<H: HashKind> Trees<H> for Store<'_, H> {
-    fn contains(&self, id: Id<H>) -> Result<bool> {
-        self.0.contains(&id)
-    }
-
+impl<H: HashKind> ReadTrees<H> for Store<'_, H> {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
         if self.0.read(&id, out)? != ObjectKind::Tree {
             return Err(Error::corrupt("expected tree"));
         }
         Ok(())
     }
+}
 
-    fn write_tree(&self, data: &[u8]) -> Result<Id<H>> {
+impl<H: HashKind> PublishTrees<H> for Store<'_, H> {
+    fn verify(&self, ids: &[Id<H>]) -> Result<()> {
+        for id in ids {
+            if !self.0.contains(id)? {
+                return Err(id.missing());
+            }
+        }
+        Ok(())
+    }
+
+    fn store(&self, data: &[u8]) -> Result<Id<H>> {
         self.0.write(ObjectKind::Tree, data)
     }
 }

@@ -14,6 +14,38 @@ fn ranges() {
         assert_eq!(out.tracked.len(), index.len());
         assert!(out.tracked.iter().all(Option::is_some));
         if env::var_os("FORI_RANGES_VERIFY").is_some() {
+            use fori_work::{Observation, Selection, scan_pages};
+            let image =
+                fori_index::Image::<Sha1>::open(fs::read(".git/index").unwrap(), Default::default(), false).unwrap();
+            let mut expected = out.untracked.iter();
+            let mut n = 0;
+            scan_pages(&repo, &image, Selection::All(mode), |page| {
+                for (slot, observed) in page.tracked() {
+                    assert_eq!(slot.index(), n);
+                    assert_eq!(observed, Observation::Present(out.tracked[n].unwrap()));
+                    n += 1;
+                }
+                for p in page.untracked() {
+                    assert_eq!(Some(p), expected.next());
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(n, image.len());
+            assert!(expected.next().is_none());
+            let mut selected = image.slots().step_by(47).collect::<Vec<_>>();
+            let mut seen = Vec::new();
+            scan_pages(&repo, &image, Selection::Slots(&selected), |page| {
+                for (slot, observed) in page.tracked() {
+                    assert_eq!(observed, Observation::Present(out.tracked[slot.index()].unwrap()));
+                    seen.push(slot)
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(seen, selected);
+            selected.reverse();
+            assert!(scan_pages(&repo, &image, Selection::Slots(&selected), |_| unreachable!()).is_err());
             let mut cursor = index.cursor();
             for item in out.tracked {
                 let name = cursor.advance().unwrap().unwrap().path;

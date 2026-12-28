@@ -48,7 +48,14 @@ fn make<H: HashKind>(
         let mode = if name == "link" && choice > 4 { 0o100644 } else { mode };
         let nested = name == "d" && choice > 3;
         let file = if nested { "d/child" } else { name };
-        let data = format!("{name}{}{}\n", if name == "raw" { "\0" } else { " " }, choice);
+        let data = match (name, choice) {
+            ("g", 1) => "a b\n".to_owned(),
+            ("g", 2) => "a\tb\n".to_owned(),
+            ("g", 3) => "a b\r\n".to_owned(),
+            ("g", 4) => "a b  \n".to_owned(),
+            ("g", 5) => "ab\n".to_owned(),
+            _ => format!("{name}{}{}\n", if name == "raw" { "\0" } else { " " }, choice),
+        };
         stream.extend_from_slice(format!("M {mode:o} inline {file}\ndata {}\n{data}\n", data.len()).as_bytes());
         let item = db.add(mode, data.into_bytes())?;
         let item = if nested { Item { mode: DIRECTORY, id: db.tree(&[(b"child", item)])? } } else { item };
@@ -118,6 +125,8 @@ fn compare<H: HashKind>(count: usize) -> Result<()> {
         merge::{Favor, Style},
     };
     let default = Options::default();
+    let filter = std::env::var("FORI_MERGE_CASE").unwrap_or_default();
+    let mut checked = false;
     for (config, setting) in [
         ("", default),
         ("-Xno-renames", Options { renames: None, ..default }),
@@ -139,7 +148,13 @@ fn compare<H: HashKind>(count: usize) -> Result<()> {
         ("-Xignore-all-space", Options { whitespace: Whitespace::IgnoreAll, ..default }),
         ("-Xignore-space-at-eol", Options { whitespace: Whitespace::IgnoreSpaceAtEol, ..default }),
         ("-Xignore-cr-at-eol", Options { whitespace: Whitespace::IgnoreCrAtEol, ..default }),
+        ("-Xsubtree", Options { subtree: Some(b""), ..default }),
+        ("-Xsubtree=src", Options { subtree: Some(b"src"), ..default }),
     ] {
+        if !config.contains(&filter) {
+            continue;
+        }
+        checked = true;
         let mut args = vec![];
         if config.starts_with("merge.") {
             args.extend(["-c", config]);
@@ -159,6 +174,7 @@ fn compare<H: HashKind>(count: usize) -> Result<()> {
         assert_eq!(fields.collect::<Vec<_>>(), [b"".as_slice()]);
         eprintln!("{count} {} triples ({config}) matched git merge-tree", H::FORMAT.name());
     }
+    assert!(checked && count > 0, "no matching merge cases");
     Ok(())
 }
 
@@ -225,9 +241,32 @@ fn check<'a, H: HashKind>(
             (Some(kind), msg.paths)
         })
         .collect();
-    assert_eq!(clean, Some(if is_clean { b"1".as_slice() } else { b"0".as_slice() }), "case {n}");
-    assert_eq!(actual, stages, "case {n}");
-    assert_eq!(kinds, messages, "case {n}");
+    if actual != stages || kinds != messages || clean != Some(if is_clean { b"1".as_slice() } else { b"0".as_slice() })
+    {
+        eprintln!("case {n} expected {:?} actual {}", tree.map(String::from_utf8_lossy), result.root);
+        for line in &stages {
+            eprintln!("git {}", String::from_utf8_lossy(line));
+        }
+        for line in &actual {
+            eprintln!("fori {}", String::from_utf8_lossy(line));
+        }
+        for (kind, paths) in &messages {
+            eprintln!(
+                "git {:?} {:?}",
+                kind.map(String::from_utf8_lossy),
+                paths.iter().map(|v| String::from_utf8_lossy(v)).collect::<Vec<_>>()
+            );
+        }
+        for (kind, paths) in &kinds {
+            eprintln!(
+                "fori {:?} {:?}",
+                kind.map(String::from_utf8_lossy),
+                paths.iter().map(|v| String::from_utf8_lossy(v)).collect::<Vec<_>>()
+            );
+        }
+        return Err(Error::invalid("merge records mismatch"));
+    }
+
     if tree != Some(result.root.hex().as_bytes()) {
         return Err(Error::invalid(format!(
             "tree mismatch at case {n}: {} vs {:?}",

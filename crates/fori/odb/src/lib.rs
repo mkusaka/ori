@@ -7,6 +7,7 @@ mod index;
 mod loose;
 mod midx;
 mod pack;
+pub use pack::Reader;
 mod receive;
 pub use receive::{ReceiveOptions, ReceivedPack};
 mod write;
@@ -129,46 +130,54 @@ impl<H: HashKind> ObjectStore<H> {
     fn dirs(&self) -> impl Iterator<Item = &Path> {
         std::iter::once(self.root.as_path()).chain(self.alternates.iter().map(PathBuf::as_path))
     }
-
-    fn get<const VERIFY: bool>(&self, id: &Id<H>, mut output: Option<&mut impl Write>) -> Result<(ObjectKind, u64)> {
+}
+impl<H: HashKind> Reader<'_, H> {
+    fn get<const VERIFY: bool, W: Write>(
+        &mut self,
+        id: &Id<H>,
+        mut output: Option<&mut W>,
+        mut prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
+    ) -> Result<(ObjectKind, u64)> {
         for refresh in [false, true] {
-            if let Some(info) = self.packed::<VERIFY, _>(id, refresh, output.as_deref_mut(), |_, _, _| Ok(()))? {
+            if let Some(info) = self.packed::<VERIFY, _>(id, refresh, output.as_deref_mut(), &mut prefix)? {
                 return Ok(info);
             }
-            for dir in self.dirs() {
-                match loose::read(&loose_path(dir, id), id, output.as_deref_mut()) {
-                    Err(e) if e.is_not_found() => continue,
-                    other => return other,
-                }
+            for dir in self.store.dirs() {
+                let path = loose_path(dir, id);
+                let file = match fs::File::open(&path) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(Error::io("open loose object", path, e)),
+                };
+                return loose::decode_with(io::BufReader::new(file), &path, id, output, prefix);
             }
         }
         Err(Reason::Missing(id.to_string()).into())
     }
 
+    pub fn header(&mut self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
+        self.get::<false, _>(id, None::<&mut io::Sink>, |_, _, _| Ok(()))
+    }
+    /// Installed pack contents for display, without a second hash pass.
+    pub fn display<W: Write>(
+        &mut self,
+        id: &Id<H>,
+        out: &mut W,
+        prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
+    ) -> Result<()> {
+        self.get::<false, _>(id, Some(out), prefix).map(|_| ())
+    }
+}
+impl<H: HashKind> ObjectStore<H> {
     pub fn read(&self, id: &Id<H>, into: &mut Vec<u8>) -> Result<ObjectKind> {
         into.clear();
         self.stream(id, into)
     }
     pub fn stream(&self, id: &Id<H>, out: &mut impl Write) -> Result<ObjectKind> {
-        self.get::<true>(id, Some(out)).map(|(kind, _)| kind)
-    }
-    /// For display only. Installed packs have already been hashed on reception.
-    pub fn display<W: Write>(
-        &self,
-        id: &Id<H>,
-        out: &mut W,
-        mut prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
-    ) -> Result<()> {
-        if self.packed::<false, _>(id, false, Some(out), &mut prefix)?.is_some() {
-            return Ok(());
-        }
-        let (kind, size) = self.header(id)?;
-        prefix(out, kind, size)?;
-        self.get::<false>(id, Some(out))?;
-        Ok(())
+        self.with_reader(|reader| reader.get::<true, _>(id, Some(out), |_, _, _| Ok(()))).map(|(kind, _)| kind)
     }
     pub fn header(&self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
-        self.get::<false>(id, None::<&mut io::Sink>)
+        self.with_reader(|reader| reader.header(id))
     }
     /// Packed entries, including alternates. Deliberately does not walk loose fanout directories.
     pub fn approximate_count(&self) -> Result<usize> {

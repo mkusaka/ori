@@ -7,9 +7,10 @@ mod recursive;
 pub use recursive::{Base, recursive};
 mod rename;
 mod submodule;
+mod subtree;
 mod tree;
 use crate::{
-    Item, Trees,
+    Item, ReadTrees,
     text::{
         Whitespace,
         merge::{Favor, Merger, Outcome, Style},
@@ -23,7 +24,7 @@ use std::collections::BTreeMap;
 pub use submodule::Submodule;
 use tree::{Entries, Scan, trivial};
 
-pub trait Objects<H: HashKind>: Trees<H> {
+pub trait Objects<H: HashKind>: ReadTrees<H> {
     fn read_blob(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()>;
     /// Select the recursive driver when building a virtual ancestor.
     fn attributes(&self, _path: &[u8], _virtual_base: bool) -> Result<Attributes<'_>> {
@@ -117,6 +118,8 @@ pub struct Options<'a> {
     pub style: Style,
     pub whitespace: Whitespace,
     pub renormalize: bool,
+    /// Some(empty) searches both directions; Some(prefix) restricts the match.
+    pub subtree: Option<&'a [u8]>,
 }
 impl Default for Options<'_> {
     fn default() -> Self {
@@ -127,6 +130,7 @@ impl Default for Options<'_> {
             style: Style::Merge,
             whitespace: Whitespace::Exact,
             renormalize: false,
+            subtree: None,
         }
     }
 }
@@ -145,6 +149,13 @@ pub fn trees<H: HashKind>(store: &impl Objects<H>, roots: [Id<H>; 3], options: &
     if options.renames.is_some_and(|r| r.minimum > crate::text::rename::MAX_SCORE) {
         return Err(Error::invalid("rename similarity exceeds 100%"));
     }
+    match options.subtree {
+        Some(prefix) => subtree::shifted(store, roots, prefix, options),
+        None => integrate(store, roots, options),
+    }
+}
+
+fn integrate<H: HashKind>(store: &impl Objects<H>, roots: [Id<H>; 3], options: &Options<'_>) -> Result<Merged<H>> {
     let mut plan = Plan::default();
     if let Some(root) = trivial(roots) {
         if root != roots[1] {
@@ -185,7 +196,9 @@ pub fn trees<H: HashKind>(store: &impl Objects<H>, roots: [Id<H>; 3], options: &
         let labels = moves.names.get(path).map(|names| rename::labels(options, names.each_ref().map(Vec::as_slice)));
         let opts =
             Options { labels: labels.as_ref().map_or(options.labels, |v| v.each_ref().map(Vec::as_slice)), ..*options };
-        let selected = if forced && stages[0].is_some() && (stages[1].is_none() || stages[2].is_none()) {
+        let selected = if moves.shared_targets.contains(path) {
+            stages[1]
+        } else if forced && stages[0].is_some() && (stages[1].is_none() || stages[2].is_none()) {
             let item = stages[1].or(stages[2]);
             if item.is_some() && item.map(|v| v.id) != stages[0].map(|v| v.id) {
                 plan.message(&target, Kind::ModifyDelete);

@@ -139,9 +139,27 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             || self.conversion.input
             || self.conversion.auto)
     }
+    /// Filters can replace later files. Reopen ancestors rather than trusting
+    /// the descriptor cached before the child ran.
+    pub fn stat(&mut self, name: &[u8]) -> Result<Option<FileStat>> {
+        RepoPath::new(name)?;
+        while self.dirs.len() > 1 {
+            self.dirs.pop();
+            self.attrs.pop();
+        }
+        self.base.clear();
+        let mut tail = name;
+        while let Some(i) = memchr::memchr(b'/', tail) {
+            let Some(next) = child(self.fd()?, &tail[..i])? else { return Ok(None) };
+            let end = name.len() - tail.len() + i;
+            self.enter(next, &name[..end])?;
+            tail = &tail[i + 1..];
+        }
+        crate::tracked::measure(self.fd()?, tail)
+    }
     pub fn read(&mut self, name: &[u8], expected: &FileStat, out: &mut Vec<u8>) -> Result<Cleaned> {
         let leaf = self.parent(name)?;
-        let stat = stable_read(self.fd()?, leaf, name, expected, out)?;
+        let stat = stable_read(self.fd()?, leaf, name, expected, out, self.writing)?;
         let mut filter_ran = false;
         if stat.mode & 0o170000 == 0o100000 {
             let attrs = self.attrs.query(name, false);
@@ -161,9 +179,16 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
 fn changed() -> Error {
     Error::invalid("worktree file changed during read")
 }
-// Retry only before a filter can observe the input. A mode change invalidates
-// the driver's decision, so that case has to go back to the caller.
-fn stable_read(fd: &OwnedFd, leaf: &[u8], name: &[u8], expected: &FileStat, out: &mut Vec<u8>) -> Result<FileStat> {
+// Retry only before a filter can observe the input. Add takes executable
+// permissions from the stable descriptor, not the earlier scan.
+fn stable_read(
+    fd: &OwnedFd,
+    leaf: &[u8],
+    name: &[u8],
+    expected: &FileStat,
+    out: &mut Vec<u8>,
+    writing: bool,
+) -> Result<FileStat> {
     let stat =
         |s: rustix::io::Result<fs::Stat>| s.map(FileStat::from).map_err(|e| Error::io("stat", path(name), e.into()));
     let current = || stat(fs::statat(fd, leaf, AtFlags::SYMLINK_NOFOLLOW));
@@ -186,7 +211,7 @@ fn stable_read(fd: &OwnedFd, leaf: &[u8], name: &[u8], expected: &FileStat, out:
                 let raw = fs::fstat(&file).map_err(|e| Error::io("stat", path(name), e.into()))?;
                 let size = usize::try_from(raw.st_size).map_err(|_| Error::unsupported("worktree file too large"))?;
                 let before = FileStat::from(raw);
-                if before.mode != expected.mode {
+                if before.mode & 0o170000 != 0o100000 || !writing && before.mode != expected.mode {
                     return Err(changed());
                 }
                 // File::read_to_end queries metadata again. The descriptor's

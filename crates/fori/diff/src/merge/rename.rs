@@ -29,6 +29,7 @@ impl Default for Renames {
 #[derive(Default)]
 pub(super) struct Moves {
     pub(super) conflicts: BTreeSet<Vec<u8>>,
+    pub(super) shared_targets: BTreeSet<Vec<u8>>,
     pub(super) names: BTreeMap<Vec<u8>, [Vec<u8>; 3]>,
 }
 
@@ -65,6 +66,9 @@ fn expand<H: HashKind>(scan: &mut Scan<H>, store: &impl Objects<H>, wanted: &dir
             break;
         }
         for (mut path, stages) in dirs {
+            if stages[1] != stages[2] {
+                scan.deferred.insert(path.clone());
+            }
             scan.pending.remove(&path);
             scan.ours.remove(&path);
             scan.open(store, &mut path, stages.map(|v| v.filter(|item| item.mode == DIRECTORY).map(|item| item.id)))?;
@@ -121,6 +125,18 @@ fn detect<H: HashKind>(
         if sources.is_empty() || targets.is_empty() {
             continue;
         }
+        // The first traversal queues shared targets. One-sided directory
+        // additions follow in the deferred pass; exact ties keep this order.
+        targets.sort_by_key(|file| {
+            let mut parent = super::tree::split(file.path).0;
+            while !parent.is_empty() {
+                if scan.deferred.contains(parent) {
+                    return true;
+                }
+                parent = super::tree::split(parent).0;
+            }
+            false
+        });
         let mut failure = None;
         let found = rename::select(&sources, &targets, config.minimum, config.limit, |i, j| {
             if failure.is_some() {
@@ -197,6 +213,14 @@ pub(super) fn apply<H: HashKind>(
                 continue;
             }
             [Some(a), Some(b)] => {
+                // A shared addition was resolved by the initial walk. Keep
+                // that decision even if the split updates one of its stages.
+                for path in [&a, &b] {
+                    let stages = scan.pending.get(path).ok_or_else(crate::bad)?;
+                    if stages[1] == stages[2] {
+                        moves.shared_targets.insert(path.clone());
+                    }
+                }
                 let left = scan.pending.get(&a).ok_or_else(crate::bad)?[1];
                 let right = scan.pending.get(&b).ok_or_else(crate::bad)?[2];
                 let (item, conflict) = plan.nested(store, options, merger, [&source, &a, &b], [old[0], left, right])?;

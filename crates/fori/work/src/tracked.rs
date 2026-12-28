@@ -6,7 +6,7 @@ use rustix::{
     fs::{AtFlags, statat},
     io::Errno,
 };
-use std::{ops::Range, thread};
+use std::thread;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStat {
@@ -32,7 +32,7 @@ impl From<rustix::fs::Stat> for FileStat {
     }
 }
 pub(crate) use fori_core::file_threads as workers;
-fn measure(fd: &OwnedFd, name: &[u8]) -> Result<Option<FileStat>> {
+pub(crate) fn measure(fd: &OwnedFd, name: &[u8]) -> Result<Option<FileStat>> {
     match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(s) => Ok(Some(s.into())),
         Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
@@ -72,15 +72,26 @@ pub(crate) fn tracked_only<H: HashKind>(
     }
     let mut cursor = index.cursor();
     cursor.seek(start)?;
-    let mut prefix = Vec::new();
-    let mut parents: Vec<(usize, Option<OwnedFd>)> = Vec::new();
+    let mut stack = Parents::default();
     for slot in out {
         let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("short index"))?;
-        while !entry.path.starts_with(&prefix) {
+        *slot = stack.stat(root, entry.path)?;
+    }
+    Ok(())
+}
+#[derive(Default)]
+pub(crate) struct Parents {
+    prefix: Vec<u8>,
+    parents: Vec<(usize, Option<OwnedFd>)>,
+}
+impl Parents {
+    pub(crate) fn stat(&mut self, root: &OwnedFd, path: &[u8]) -> Result<Option<FileStat>> {
+        let Self { prefix, parents } = self;
+        while !path.starts_with(prefix) {
             let (len, _) = parents.pop().ok_or_else(bad)?;
             prefix.truncate(len)
         }
-        let mut tail = entry.path.strip_prefix(prefix.as_slice()).ok_or_else(bad)?;
+        let mut tail = path.strip_prefix(prefix.as_slice()).ok_or_else(bad)?;
         while let Some(i) = memchr::memchr(b'/', tail) {
             let (name, rest) = tail.split_at(i);
             RepoPath::new(name)?;
@@ -96,32 +107,32 @@ pub(crate) fn tracked_only<H: HashKind>(
         }
         RepoPath::new(tail)?;
         if let Some(fd) = parents.last().map_or(Some(root), |(_, fd)| fd.as_ref()) {
-            *slot = measure(fd, tail)?
+            return measure(fd, tail);
         }
+        Ok(None)
     }
-    Ok(())
 }
 fn bad() -> Error {
     Error::corrupt("invalid index path")
 }
-struct File {
-    name: Range<usize>,
+struct File<'a> {
+    name: &'a [u8],
     position: usize,
     gitlink: bool,
 }
 #[derive(Default)]
-pub(crate) struct Directory {
-    pub(crate) name: Vec<u8>,
+pub(crate) struct Directory<'a> {
+    pub(crate) name: &'a [u8],
     pub(crate) start: usize,
     pub(crate) end: usize,
-    names: Vec<u8>,
-    files: Vec<File>,
-    pub(crate) children: Vec<Directory>,
+    folded: bool,
+    files: Vec<File<'a>>,
+    pub(crate) children: Vec<Directory<'a>>,
 }
-impl Directory {
+impl<'a> Directory<'a> {
     /// An index is ordered by complete path. Finish a subtree on the first
     /// nonmatching prefix rather than looking up every component for every file.
-    pub(crate) fn build<H: HashKind>(index: &Index<H>) -> Result<Self> {
+    pub(crate) fn build<H: HashKind>(index: &'a Index<H>) -> Result<Self> {
         let mut cursor = index.cursor();
         let mut prefix = Vec::new();
         let mut stack = Vec::new();
@@ -139,15 +150,13 @@ impl Directory {
                 let (name, tail) = rest.split_at(i);
                 RepoPath::new(name)?;
                 stack.push((prefix.len(), dir));
-                dir = Self { name: name.to_vec(), start: position, ..Self::default() };
+                dir = Self { name, start: position, ..Self::default() };
                 prefix.extend_from_slice(name);
                 prefix.push(b'/');
                 rest = tail.strip_prefix(b"/").ok_or_else(bad)?
             }
             RepoPath::new(rest)?;
-            let start = dir.names.len();
-            dir.names.extend_from_slice(rest);
-            dir.files.push(File { name: start..dir.names.len(), position, gitlink: e.mode == 0o160000 });
+            dir.files.push(File { name: rest, position, gitlink: e.mode == 0o160000 });
         }
         while !stack.is_empty() {
             dir = dir.finish(&mut stack, &mut prefix, index.len())?
@@ -163,7 +172,16 @@ impl Directory {
         Ok(parent)
     }
     pub(crate) fn tracked(&self, name: &[u8]) -> Option<bool> {
-        self.files.binary_search_by(|f| self.names[f.name.clone()].cmp(name)).ok().map(|i| self.files[i].gitlink)
+        self.files
+            .binary_search_by(|f| {
+                if self.folded {
+                    f.name.iter().map(u8::to_ascii_lowercase).cmp(name.iter().copied())
+                } else {
+                    f.name.cmp(name)
+                }
+            })
+            .ok()
+            .map(|i| self.files[i].gitlink)
     }
     pub(crate) fn has_child(&self, name: &[u8], fold: bool) -> bool {
         if fold {
@@ -171,27 +189,26 @@ impl Directory {
         } else {
             self.children
                 .binary_search_by(|d| {
-                    fori_diff::base_name_compare(&d.name, fori_diff::DIRECTORY, name, fori_diff::DIRECTORY)
+                    fori_diff::base_name_compare(d.name, fori_diff::DIRECTORY, name, fori_diff::DIRECTORY)
                 })
                 .is_ok()
         }
     }
     pub(crate) fn stat(&mut self, fd: &OwnedFd, out: &mut [Option<FileStat>], fold: bool, budget: usize) -> Result<()> {
-        let names = &self.names;
         let jobs = budget.min(workers(self.files.len()));
-        measure_files(fd, names, &self.files, self.start, out, jobs)?;
-        if fold && self.names.iter().any(u8::is_ascii_uppercase) {
-            self.names.make_ascii_lowercase();
-            let names = &self.names;
-            self.files.sort_unstable_by(|a, b| names[a.name.clone()].cmp(&names[b.name.clone()]))
+        measure_files(fd, &self.files, self.start, out, jobs)?;
+        if fold && self.files.iter().any(|f| f.name.iter().any(u8::is_ascii_uppercase)) {
+            self.folded = true;
+            self.files.sort_unstable_by(|a, b| {
+                a.name.iter().map(u8::to_ascii_lowercase).cmp(b.name.iter().map(u8::to_ascii_lowercase))
+            })
         }
         Ok(())
     }
 }
 fn measure_files(
     fd: &OwnedFd,
-    names: &[u8],
-    files: &[File],
+    files: &[File<'_>],
     base: usize,
     out: &mut [Option<FileStat>],
     jobs: usize,
@@ -201,10 +218,10 @@ fn measure_files(
         let (a, b) = files.split_at(files.len() / jobs * n);
         let mid = b.first().ok_or_else(bad)?.position;
         let (l, r) = out.split_at_mut(mid - base);
-        split(|| measure_files(fd, names, a, base, l, n), || measure_files(fd, names, b, mid, r, jobs - n))?;
+        split(|| measure_files(fd, a, base, l, n), || measure_files(fd, b, mid, r, jobs - n))?;
     } else {
         for f in files {
-            out[f.position - base] = measure(fd, &names[f.name.clone()])?
+            out[f.position - base] = measure(fd, f.name)?
         }
     }
     Ok(())

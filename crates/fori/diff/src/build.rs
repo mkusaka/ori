@@ -1,49 +1,41 @@
-use super::{DIRECTORY, Item, TreeEntry, Trees, append_entry, bad};
-use fori_core::{Error, HashKind, Id, Result};
+use super::{DIRECTORY, Item, PublishTrees, TreeEntry, append_entry, bad};
+use fori_core::{Error, HashKind, Id, Reason, Result};
 use fori_index::{CacheTree, Cursor, Index};
 use std::io::Write;
 
-/// Store only directories without a valid cached object. No index is published here.
-pub fn trees_from_index<H: HashKind>(store: &impl Trees<H>, index: &Index<H>) -> Result<Id<H>> {
-    snapshot::<H, false>(store, index, None)
+/// Store only directories without a valid, present cached object.
+pub fn trees_from_index<H: HashKind>(store: &impl PublishTrees<H>, index: &Index<H>) -> Result<Id<H>> {
+    build_root(store, index, None)
 }
-/// The second result is the payload for `Index::with_cache_tree`.
-pub fn trees_with_cache<H: HashKind>(store: &impl Trees<H>, index: &Index<H>) -> Result<(Id<H>, Vec<u8>)> {
+/// The second result is the TREE payload for the index writer.
+pub fn trees_with_cache<H: HashKind>(store: &impl PublishTrees<H>, index: &Index<H>) -> Result<(Id<H>, Vec<u8>)> {
     let mut payload = Vec::new();
-    let id = build_root::<H, false>(store, index, None, Some(&mut payload))?;
+    let id = build_root(store, index, Some(&mut payload))?;
     Ok((id, payload))
 }
-pub(super) fn snapshot<H: HashKind, const INTENT: bool>(
-    store: &impl Trees<H>,
-    index: &Index<H>,
-    conflicts: Option<&mut Vec<u8>>,
-) -> Result<Id<H>> {
-    build_root::<H, INTENT>(store, index, conflicts, None)
-}
-struct State<'a> {
+struct State<'a, H: HashKind> {
+    cursor: Cursor<'a, H>,
     path: Vec<u8>,
     pool: Vec<Vec<u8>>,
-    conflicts: Option<&'a mut Vec<u8>>,
+    leaves: Vec<Id<H>>,
 }
 struct Built<H: HashKind> {
     id: Id<H>,
     valid: bool,
     empty: bool,
 }
-fn build_root<H: HashKind, const INTENT: bool>(
-    store: &impl Trees<H>,
+fn build_root<H: HashKind>(
+    store: &impl PublishTrees<H>,
     index: &Index<H>,
-    conflicts: Option<&mut Vec<u8>>,
     payload: Option<&mut Vec<u8>>,
 ) -> Result<Id<H>> {
     if index.extension(b"link").is_some() {
         return Err(Error::unsupported("building trees requires shared index"));
     }
     let cache = index.cache_tree()?;
-    let mut cursor = index.cursor();
-    let mut state = State { path: Vec::new(), pool: Vec::new(), conflicts };
-    let tree = build::<H, INTENT>(store, &mut cursor, cache.as_ref(), &mut state, 0, payload)?;
-    if cursor.position() != index.len() {
+    let mut state = State { cursor: index.cursor(), path: Vec::new(), pool: Vec::new(), leaves: Vec::new() };
+    let tree = state.build(store, cache.as_ref(), 0, payload)?;
+    if state.cursor.position() != index.len() {
         return Err(bad());
     }
     Ok(tree.id)
@@ -72,99 +64,119 @@ fn record<H: HashKind>(
     }
     Ok(())
 }
-fn build<H: HashKind, const INTENT: bool>(
-    store: &impl Trees<H>,
-    cursor: &mut Cursor<'_, H>,
-    cache: Option<&CacheTree<'_, H>>,
-    state: &mut State<'_>,
-    depth: usize,
-    payload: Option<&mut Vec<u8>>,
-) -> Result<Built<H>> {
-    if depth >= 128 {
-        return Err(Error::unsupported("tree nesting exceeds 128 levels"));
-    }
-    let first = cursor.position();
-    if let Some(c) = cache
-        && let Some((n, id)) = c.valid
-        && (n > 0 || depth == 0)
-        && (state.conflicts.is_some() || store.contains(id)?)
-    {
-        cursor.seek(first.checked_add(n).ok_or_else(bad)?)?;
-        if let Some(payload) = payload {
-            c.encode(payload)?;
+
+impl<H: HashKind> State<'_, H> {
+    fn verify(&mut self, store: &impl PublishTrees<H>) -> Result<()> {
+        if !self.leaves.is_empty() {
+            store.verify(&self.leaves)?;
+            self.leaves.clear();
         }
-        return Ok(Built { id, valid: true, empty: n == 0 });
+        Ok(())
     }
-    let mut out = state.pool.pop().unwrap_or_default();
-    out.clear();
-    let mut children = Vec::new();
-    let mut valid = true;
-    let base = state.path.len();
-    loop {
-        let pos = cursor.position();
-        let Some(e) = cursor.advance()? else { break };
-        let Some(rest) = e.path.strip_prefix(state.path.as_slice()) else {
-            cursor.seek(pos)?;
-            break;
-        };
-        if e.stage != 0 {
-            let paths = state.conflicts.as_mut().ok_or_else(|| Error::invalid("unmerged index"))?;
-            paths.extend_from_slice(e.path);
-            paths.push(0);
-            continue;
+    fn reuse(&mut self, store: &impl PublishTrees<H>, cache: &CacheTree<'_, H>) -> Result<Option<Built<H>>> {
+        let Some((n, id)) = cache.valid else { return Ok(None) };
+        let first = self.cursor.position();
+        if !self.path.is_empty()
+            && (n == 0 || self.cursor.directory(&self.path)? != (first..first.checked_add(n).ok_or_else(bad)?))
+        {
+            return Ok(None);
         }
-        if let Some(end) = memchr::memchr(b'/', rest) {
-            let name = rest.get(..end).ok_or_else(bad)?;
-            if !super::valid(name) {
-                return Err(bad());
+        match store.verify(&[id]) {
+            Ok(()) => {
+                self.cursor.seek(first.checked_add(n).ok_or_else(bad)?)?;
+                Ok(Some(Built { id, valid: true, empty: n == 0 }))
             }
-            let mut child_payload = payload.as_ref().map(|_| Vec::new());
-            let child = if e.mode == DIRECTORY && rest.len() == end + 1 && e.flags.skip_worktree {
-                if state.conflicts.is_none() && !store.contains(e.id)? {
-                    return Err(e.id.missing());
-                }
-                if let Some(bytes) = &mut child_payload {
-                    record(bytes, name, Some((1, e.id)), Vec::new())?;
-                }
-                state.path.extend_from_slice(name);
-                Built { id: e.id, valid: true, empty: false }
-            } else {
-                let child = cache.and_then(|c| c.child(name));
-                state.path.extend_from_slice(name);
-                state.path.push(b'/');
-                cursor.seek(pos)?;
-                let result = build::<H, INTENT>(store, cursor, child, state, depth + 1, child_payload.as_mut())?;
-                if cursor.position() <= pos {
+            // Missing cache entries can be reconstructed from the index.
+            Err(e) if matches!(e.reason(), Reason::Missing(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn build(
+        &mut self,
+        store: &impl PublishTrees<H>,
+        cache: Option<&CacheTree<'_, H>>,
+        depth: usize,
+        payload: Option<&mut Vec<u8>>,
+    ) -> Result<Built<H>> {
+        if depth >= 128 {
+            return Err(Error::unsupported("tree nesting exceeds 128 levels"));
+        }
+        let first = self.cursor.position();
+        if let Some(c) = cache
+            && let Some(tree) = self.reuse(store, c)?
+        {
+            if let Some(payload) = payload {
+                c.encode(payload)?;
+            }
+            return Ok(tree);
+        }
+        let mut out = self.pool.pop().unwrap_or_default();
+        out.clear();
+        let mut children = Vec::new();
+        let mut valid = true;
+        let base = self.path.len();
+        loop {
+            let pos = self.cursor.position();
+            let Some(e) = self.cursor.advance()? else { break };
+            let Some(rest) = e.path.strip_prefix(self.path.as_slice()) else {
+                self.cursor.seek(pos)?;
+                break;
+            };
+            if e.stage != 0 {
+                return Err(Error::invalid("unmerged index"));
+            }
+            if let Some(end) = memchr::memchr(b'/', rest) {
+                let name = rest.get(..end).ok_or_else(bad)?;
+                if !super::valid(name) {
                     return Err(bad());
                 }
-                state.path.pop();
-                result
-            };
-            if let Some(bytes) = child_payload {
-                children.push(bytes);
+                let mut child_payload = payload.as_ref().map(|_| Vec::new());
+                let child = if e.mode == DIRECTORY && rest.len() == end + 1 && e.flags.skip_worktree {
+                    self.leaves.push(e.id);
+                    if let Some(bytes) = &mut child_payload {
+                        record(bytes, name, Some((1, e.id)), Vec::new())?;
+                    }
+                    Built { id: e.id, valid: true, empty: false }
+                } else {
+                    self.path.extend_from_slice(name);
+                    self.path.push(b'/');
+                    self.cursor.seek(pos)?;
+                    let result =
+                        self.build(store, cache.and_then(|c| c.child(name)), depth + 1, child_payload.as_mut())?;
+                    if self.cursor.position() <= pos {
+                        return Err(bad());
+                    }
+                    self.path.truncate(base);
+                    result
+                };
+                if let Some(bytes) = child_payload {
+                    children.push(bytes);
+                }
+                valid &= child.valid;
+                if child.valid || !child.empty {
+                    append_entry(&mut out, TreeEntry { name, item: Item { mode: DIRECTORY, id: child.id } })?;
+                }
+            } else if e.flags.intent_to_add {
+                valid = false;
+            } else {
+                if e.mode != 0o160000 {
+                    self.leaves.push(e.id);
+                }
+                append_entry(&mut out, TreeEntry { name: rest, item: Item { mode: e.mode, id: e.id } })?;
             }
-            valid &= child.valid;
-            if child.valid || !child.empty {
-                let name = state.path.get(base..).ok_or_else(bad)?;
-                append_entry(&mut out, TreeEntry { name, item: Item { mode: DIRECTORY, id: child.id } })?;
+            if self.leaves.len() >= 4096 {
+                self.verify(store)?;
             }
-            state.path.truncate(base);
-        } else if e.flags.intent_to_add && !INTENT {
-            valid = false;
-        } else {
-            if state.conflicts.is_none() && e.mode != 0o160000 && !store.contains(e.id)? {
-                return Err(e.id.missing());
-            }
-            append_entry(&mut out, TreeEntry { name: rest, item: Item { mode: e.mode, id: e.id } })?;
         }
+        self.verify(store)?;
+        let id = store.store(&out)?;
+        if let Some(payload) = payload {
+            let path = self.path.strip_suffix(b"/").unwrap_or(&self.path);
+            let name = path.rsplit(|&c| c == b'/').next().unwrap_or_default();
+            record(payload, name, valid.then_some((self.cursor.position() - first, id)), children)?;
+        }
+        let empty = out.is_empty();
+        self.pool.push(out);
+        Ok(Built { id, valid, empty })
     }
-    let id = store.write_tree(&out)?;
-    if let Some(payload) = payload {
-        let path = state.path.strip_suffix(b"/").unwrap_or(&state.path);
-        let name = path.rsplit(|&c| c == b'/').next().unwrap_or_default();
-        record(payload, name, valid.then_some((cursor.position() - first, id)), children)?;
-    }
-    let empty = out.is_empty();
-    state.pool.push(out);
-    Ok(Built { id, valid, empty })
 }

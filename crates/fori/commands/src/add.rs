@@ -106,10 +106,26 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
     let specs = opts.paths.iter().map(|path| normalize(&ctx.repo.layout.prefix, path)).collect::<Result<Vec<_>>>()?;
     let selected = |name: &[u8]| specs.is_empty() || specs.iter().any(|s| matches(s, name));
     let policy = working::policy(ctx)?;
-    let scan = scan(&ctx.repo, &base.index, if opts.update { Untracked::No } else { Untracked::All })?;
+    use fori_work::{Literal, Scan};
+    let listing = if opts.update { Untracked::No } else { Untracked::All };
+    let observation = match specs.as_slice() {
+        [name] => fori_work::literal(&ctx.repo, &base.index, name, listing)?,
+        _ => Literal::Walk,
+    };
+    let (scan, start, single) = match observation {
+        Literal::Walk => (scan(&ctx.repo, &base.index, listing)?, 0, None),
+        Literal::Tracked { range, stat } => {
+            (Scan { tracked: vec![stat; range.len()], ..Default::default() }, range.start, None)
+        }
+        Literal::Untracked(stat) => (Scan::default(), 0, Some(stat)),
+        Literal::Unmatched => (Scan::default(), 0, None),
+    };
+    let untracked = || scan.untracked.iter().chain(single.and_then(|_| specs.first().map(Vec::as_slice)));
     let mut cursor = base.index.cursor();
+    cursor.seek(start)?;
     let mut seen = vec![false; specs.len()];
-    while let Some(entry) = cursor.advance()? {
+    for _ in &scan.tracked {
+        let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
         if entry.mode == 0o160000 && selected(entry.path) {
             return Err(Error::unsupported("gitlink update"));
         }
@@ -118,7 +134,7 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
         }
     }
     for (spec, found) in specs.iter().zip(seen) {
-        if !found && !spec.is_empty() && !scan.untracked.iter().any(|path| matches(spec, path)) {
+        if !found && !spec.is_empty() && !untracked().any(|path| matches(spec, path)) {
             let name = String::from_utf8_lossy(spec);
             return Err(Error::invalid(format!("pathspec '{name}' did not match any files")));
         }
@@ -129,6 +145,7 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
     let store = ctx.objects::<H>()?;
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?.for_add();
     let mut preflight = base.index.cursor();
+    preflight.seek(start)?;
     for file in &scan.tracked {
         let entry = preflight.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
         if selected(entry.path)
@@ -139,12 +156,14 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
             cleaner.preflight(entry.path)?;
         }
     }
-    for path in scan.untracked.iter().filter(|p| selected(p)) {
+    for path in untracked().filter(|p| selected(p)) {
         cleaner.preflight(path)?;
     }
-    let mut updates = Updates::default();
+    let mut transaction = store.transaction();
+    let mut updates = Updates::for_image(base);
     let mut data = Vec::new();
     let mut cursor = base.index.cursor();
+    cursor.seek(start)?;
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut previous_conflict = Vec::new();
     for actual in &scan.tracked {
@@ -176,13 +195,17 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
         {
             continue;
         }
-        let mode = working::mode(file, Some(entry.mode), policy)?;
         let read = cleaner.read(entry.path, file, &mut data)?;
+        let mode = working::mode(&read.stat, Some(entry.mode), policy)?;
         updates.filter_ran |= read.filter_ran;
         if entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds) {
             updates.compared(position);
         }
-        let id = if opts.dry { hash_object(ObjectKind::Blob, &data)? } else { store.write(ObjectKind::Blob, &data)? };
+        let id = if opts.dry {
+            hash_object(ObjectKind::Blob, &data)?
+        } else {
+            transaction.write(ObjectKind::Blob, &data)?
+        };
         if id == entry.id && mode == entry.mode && entry.stage == 0 && !entry.flags.intent_to_add {
             if entry.stat != read.stat.stat {
                 updates.push(entry.path, Action::Refresh(read.stat.stat));
@@ -193,19 +216,24 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
             updates.push(entry.path, Action::Stage(0, id, mode, read.stat.stat, Default::default()));
         }
     }
-    for path in scan.untracked.iter().filter(|p| selected(p)) {
-        let full = ctx.root()?.join(OsStr::from_bytes(path));
-        let meta = fs::symlink_metadata(&full).map_err(|e| Error::io("stat", &full, e))?;
-        let file = FileStat { mode: meta.mode(), stat: StatData::from(&meta) };
-        let mode = working::mode(&file, None, policy)?;
+    for path in untracked().filter(|p| selected(p)) {
+        let file = if let Some(file) = single {
+            file
+        } else {
+            let full = ctx.root()?.join(OsStr::from_bytes(path));
+            let meta = fs::symlink_metadata(&full).map_err(|e| Error::io("stat", &full, e))?;
+            FileStat { mode: meta.mode(), stat: StatData::from(&meta) }
+        };
         let read = cleaner.read(path, &file, &mut data)?;
+        let mode = working::mode(&read.stat, None, policy)?;
         updates.filter_ran |= read.filter_ran;
         if opts.dry {
             show(ctx.out, path, false)?;
         } else {
-            let id = store.write(ObjectKind::Blob, &data)?;
+            let id = transaction.write(ObjectKind::Blob, &data)?;
             updates.push(path, Action::Stage(0, id, mode, read.stat.stat, Default::default()));
         }
     }
+    transaction.commit()?;
     Ok(updates)
 }

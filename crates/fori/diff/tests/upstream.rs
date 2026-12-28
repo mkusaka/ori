@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use fori_core::{HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
-use fori_diff::{Raw, TreeIter, Trees, append_entry, tree_to_tree, trees_from_index};
+use fori_diff::{PublishTrees, Raw, ReadTrees, TreeIter, append_entry, tree_to_tree, trees_from_index};
 use fori_index::Index;
 use std::{cell::Cell, fs, path::PathBuf, process::Command};
 struct Repo {
@@ -30,12 +30,7 @@ impl Repo {
         output.stdout
     }
 }
-impl<H: HashKind> Trees<H> for Repo {
-    fn contains(&self, id: Id<H>) -> Result<bool> {
-        let hex = id.hex();
-        let (dir, name) = hex.as_str().split_at(2);
-        Ok(self.path.join(".git/objects").join(dir).join(name).is_file())
-    }
+impl<H: HashKind> ReadTrees<H> for Repo {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
         self.reads.set(self.reads.get() + 1);
         let bytes = self.git(&["cat-file", "tree", id.hex().as_str()]);
@@ -45,7 +40,19 @@ impl<H: HashKind> Trees<H> for Repo {
         assert_eq!(*out, bytes);
         Ok(())
     }
-    fn write_tree(&self, data: &[u8]) -> Result<Id<H>> {
+}
+impl<H: HashKind> PublishTrees<H> for Repo {
+    fn verify(&self, ids: &[Id<H>]) -> Result<()> {
+        for id in ids {
+            let hex = id.hex();
+            let (dir, name) = hex.as_str().split_at(2);
+            if !self.path.join(".git/objects").join(dir).join(name).is_file() {
+                return Err(id.missing());
+            }
+        }
+        Ok(())
+    }
+    fn store(&self, data: &[u8]) -> Result<Id<H>> {
         self.writes.set(self.writes.get() + 1);
         hash_object(ObjectKind::Tree, data)
     }

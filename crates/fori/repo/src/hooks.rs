@@ -12,6 +12,7 @@ pub struct Hooks<'a> {
     directory: PathBuf,
     disabled: HashSet<&'a [u8]>,
     commands: Vec<(&'a [u8], &'a OsStr)>,
+    jobs: HashMap<&'a [u8], usize>,
 }
 // Event names from Git Documentation/githooks.adoc.
 fn event_name(name: &[u8]) -> bool {
@@ -61,8 +62,25 @@ impl<'a> Hooks<'a> {
         let mut events = Vec::new();
         let mut commands = HashMap::new();
         let mut disabled = HashSet::new();
+        let mut jobs = HashMap::new();
+        let mut parallel = HashSet::new();
         for (_, key, v) in config.entries() {
             let Some(key) = key.strip_prefix(b"hook.") else { continue };
+            if key == b"jobs" || key.ends_with(b".jobs") {
+                let event = key.strip_suffix(b".jobs").unwrap_or_default();
+                if let Some(n) = v.and_then(|s| crate::config::integer(s).ok()).and_then(|n| i32::try_from(n).ok()) {
+                    match n {
+                        -1 => {
+                            jobs.insert(event, std::thread::available_parallelism().map_or(1, usize::from));
+                        }
+                        1.. => {
+                            jobs.insert(event, n as usize);
+                        }
+                        _ => (),
+                    }
+                }
+                continue;
+            }
             let Some(dot) = memchr::memrchr(b'.', key) else { continue };
             let (name, field) = key.split_at(dot);
             match field {
@@ -90,14 +108,23 @@ impl<'a> Hooks<'a> {
                     }
                     Err(_) => (),
                 },
-                b".parallel" if crate::config::boolean(v).unwrap_or(false) => {
-                    return Err(Error::unsupported("parallel hook execution"));
-                }
+                b".parallel" => match crate::config::boolean(v) {
+                    Ok(true) => {
+                        parallel.insert(name);
+                    }
+                    Ok(false) => {
+                        parallel.remove(name);
+                    }
+                    Err(_) => (),
+                },
                 _ => (),
             }
         }
-        let mut hooks = Self { directory, disabled, commands: Vec::new() };
+        let mut hooks = Self { directory, disabled, commands: Vec::new(), jobs };
         for (name, event) in events {
+            if !parallel.contains(name) {
+                hooks.jobs.insert(event, 1);
+            }
             if hooks.disabled.contains(name) {
                 continue;
             }
@@ -108,8 +135,14 @@ impl<'a> Hooks<'a> {
         }
         Ok(hooks)
     }
+    pub fn jobs(&self, event: &str) -> usize {
+        self.jobs.get(event.as_bytes()).or_else(|| self.jobs.get(b"".as_slice())).copied().unwrap_or(1)
+    }
     /// Run these in order before the traditional executable, passing the same arguments and stdin.
     pub fn configured<'s>(&'s self, event: &'s str) -> Result<impl Iterator<Item = &'a OsStr> + 's> {
+        if self.jobs(event) > 1 && self.commands.iter().any(|(e, _)| *e == event.as_bytes()) {
+            return Err(Error::unsupported("parallel hook execution"));
+        }
         Ok(self.commands.iter().filter_map(move |&(e, cmd)| (e == event.as_bytes()).then_some(cmd)))
     }
     pub fn find(&self, name: &str) -> Option<PathBuf> {

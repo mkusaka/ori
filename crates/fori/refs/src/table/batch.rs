@@ -1,0 +1,104 @@
+use super::{
+    Reftable,
+    decode::seek::{Cursor, Table},
+};
+use crate::{Next, Query, RefName, RefPage, RefStore, Scope, name::local};
+use fori_core::{Error, HashKind, Result};
+use std::{fs, path::Path};
+
+struct Member {
+    table: Table,
+    local: Option<bool>,
+}
+fn pin<H: HashKind>(dir: &Path, local: Option<bool>, tables: &mut Vec<Member>) -> Result<()> {
+    let start = tables.len();
+    let path = dir.join("tables.list");
+    'reload: for _ in 0..4 {
+        tables.truncate(start);
+        let list = fs::read(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
+        for line in list.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
+            let name = std::str::from_utf8(line).map_err(|_| Error::corrupt("invalid table name"))?;
+            if !name.ends_with(".ref") || name.contains(['/', '\\', ':', '\0']) {
+                return Err(Error::corrupt("invalid table name"));
+            }
+            let file = dir.join(name);
+            let fd = match fs::File::open(&file) {
+                Ok(fd) => fd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && fs::read(&path).is_ok_and(|new| new != list) => {
+                    continue 'reload;
+                }
+                Err(e) => return Err(Error::io("open reftable", file, e)),
+            };
+            tables.push(Member { table: Table::open::<H>(file, fd)?, local });
+        }
+        return Ok(());
+    }
+    Err(Error::invalid("reftable stack changed repeatedly"))
+}
+
+impl<H: HashKind> Reftable<H> {
+    pub(super) fn batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
+        page.clear();
+        let mut tables = Vec::new();
+        if let Some(shared) = &self.common {
+            pin::<H>(&shared.dir, Some(false), &mut tables)?;
+            pin::<H>(&self.dir, Some(true), &mut tables)?;
+        } else {
+            pin::<H>(&self.dir, None, &mut tables)?;
+        }
+        let mut scratch = Cursor::<H>::default();
+        let mut lookup = |name: RefName<'_>| {
+            let (scope, bare) = name.split_scope();
+            if name.is_pseudo() || matches!(scope, Scope::Linked(_)) {
+                return self.read(name);
+            }
+            for member in tables.iter().rev() {
+                if member.local.is_some_and(|here| here != (scope == Scope::Current)) {
+                    continue;
+                }
+                if scratch.seek(&member.table, bare.as_bytes())? && scratch.key == bare.as_bytes() {
+                    return Ok(scratch.target.take());
+                }
+            }
+            Ok(None)
+        };
+        let (prefix, after) = match query {
+            Query::Candidates(names) => return page.candidates(names, lookup),
+            Query::Prefix { prefix, after } => (prefix, after),
+        };
+        let start = after.map_or(prefix, |a| a.max(prefix));
+        let mut active = Vec::new();
+        for member in &tables {
+            let mut row = Cursor::<H>::default();
+            if row.seek(&member.table, start)? {
+                active.push((member, row));
+            }
+        }
+        // The most recent record wins, even when it is a tombstone.
+        let mut advance = Vec::with_capacity(active.len());
+        while let Some((_, first)) = active.iter().min_by(|a, b| a.1.key.cmp(&b.1.key)) {
+            if !first.key.starts_with(prefix) {
+                break;
+            }
+            let key = first.key.as_slice();
+            if key.starts_with(b"refs/")
+                && after != Some(key)
+                && let Some((_, row)) =
+                    active.iter().rev().find(|(m, r)| r.key == key && m.local.is_none_or(|here| here == local(key)))
+                && let Some(target) = &row.target
+                && page.push(key, target, &mut lookup)? == Next::More
+            {
+                return Ok(Next::More);
+            }
+            advance.clear();
+            advance.extend(active.iter().map(|(_, row)| row.key == key));
+            for ((member, row), &consume) in active.iter_mut().zip(&advance) {
+                if consume && !row.advance(&member.table)? {
+                    row.key.clear();
+                }
+            }
+            active.retain(|(_, row)| !row.key.is_empty());
+        }
+        Ok(Next::Done)
+    }
+}

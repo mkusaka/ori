@@ -1,4 +1,4 @@
-use crate::{Context, ExitStatus, rev_list::ranges, revision};
+use crate::{Context, ExitStatus, ranges, revision};
 use fori_core::{Error, Format, HashKind, ObjectKind, Result, Sha1, Sha256};
 use fori_refs::RefName;
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};

@@ -1,0 +1,124 @@
+use crate::{
+    FileStat, Paths, Untracked, scan,
+    tracked::{Parents, split, workers},
+};
+use fori_core::{Error, HashKind, Result};
+use fori_index::{Image, Slot};
+use fori_repo::Repository;
+use rustix::{
+    fd::OwnedFd,
+    fs::{Mode, OFlags, open},
+};
+use std::ops::Range;
+
+const PAGE: usize = 8192;
+#[derive(Clone, Copy)]
+pub enum Selection<'a> {
+    All(Untracked),
+    Slots(&'a [Slot]),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Observation {
+    Missing,
+    Present(FileStat),
+}
+/// Each stream is ordered independently. A slot outside the selection has
+/// no observation; Missing always means a probe found no reachable file.
+pub struct FactsPage<'a> {
+    slots: &'a [Slot],
+    stats: &'a [Option<FileStat>],
+    paths: &'a Paths,
+    range: Range<usize>,
+}
+impl FactsPage<'_> {
+    pub fn tracked(&self) -> impl ExactSizeIterator<Item = (Slot, Observation)> + '_ {
+        self.slots.iter().copied().zip(self.stats.iter().map(|v| v.map_or(Observation::Missing, Observation::Present)))
+    }
+    pub fn untracked(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        self.paths.page(self.range.clone())
+    }
+}
+fn probe<H: HashKind>(
+    image: &Image<H>,
+    root: &OwnedFd,
+    slots: &[Slot],
+    stats: &mut [Option<FileStat>],
+    jobs: usize,
+) -> Result<()> {
+    if jobs > 1 {
+        let left = jobs / 2;
+        let mid = slots.len() / jobs * left;
+        let (a, b) = slots.split_at(mid);
+        let (x, y) = stats.split_at_mut(mid);
+        split(|| probe(image, root, a, x, left), || probe(image, root, b, y, jobs - left))?;
+        return Ok(());
+    }
+    let mut parents = Parents::default();
+    for (&slot, dst) in slots.iter().zip(stats) {
+        *dst = parents.stat(root, image.path(slot)?)?
+    }
+    Ok(())
+}
+pub fn scan_pages<H: HashKind>(
+    repo: &Repository,
+    image: &Image<H>,
+    selection: Selection<'_>,
+    mut consume: impl FnMut(FactsPage<'_>) -> Result<()>,
+) -> Result<()> {
+    if image.extension(b"sdir").is_some() {
+        return Err(Error::unsupported("sparse worktree scan"));
+    }
+    let mut slots = Vec::new();
+    // Listing needs the full set of tracked names to suppress index entries.
+    // Keep the existing directory walk during migration of the listing side.
+    if let Selection::All(mode) = selection
+        && mode != Untracked::No
+    {
+        let result = scan(repo, image, mode)?;
+        let paths = &result.untracked;
+        let mut ordinals = image.slots();
+        for stats in result.tracked.chunks(PAGE) {
+            slots.clear();
+            slots.extend(ordinals.by_ref().take(stats.len()));
+            consume(FactsPage { slots: &slots, stats, paths, range: 0..0 })?;
+        }
+        for start in (0..paths.len()).step_by(PAGE) {
+            consume(FactsPage { slots: &[], stats: &[], paths, range: start..(start + PAGE).min(paths.len()) })?;
+        }
+        return Ok(());
+    }
+    if let Selection::Slots(s) = selection {
+        if s.windows(2).any(|w| w[0] >= w[1]) || s.last().is_some_and(|slot| slot.index() >= image.len()) {
+            return Err(Error::invalid("unordered or out of range scan slots"));
+        }
+        if s.is_empty() {
+            return Ok(());
+        }
+    }
+    let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
+    let fd = open(root, crate::scan::flags() | OFlags::DIRECTORY, Mode::empty())
+        .map_err(|e| Error::io("open worktree", root, e.into()))?;
+    let mut stats = Vec::new();
+    let paths = Paths::default();
+    let mut emit = |part: &[Slot]| {
+        stats.resize(part.len(), None);
+        probe(image, &fd, part, &mut stats, workers(part.len()))?;
+        consume(FactsPage { slots: part, stats: &stats, paths: &paths, range: 0..0 })
+    };
+    match selection {
+        Selection::Slots(selected) => {
+            for part in selected.chunks(PAGE) {
+                emit(part)?
+            }
+        }
+        Selection::All(_) => {
+            let mut iter = image.slots();
+            while iter.len() != 0 {
+                slots.clear();
+                slots.extend(iter.by_ref().take(PAGE));
+                emit(&slots)?
+            }
+        }
+    }
+    Ok(())
+}

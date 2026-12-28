@@ -103,6 +103,16 @@ fn porcelain() {
         fs::create_dir_all(&folder).unwrap();
         fs::write(format!("{folder}/f{i}.{}", if seed.is_multiple_of(3) { "bin" } else { "txt" }), []).unwrap()
     }
+    use fori_work::{Literal, literal};
+    let probe = |p: &[u8]| literal(&repo, &index, p, Untracked::All).unwrap();
+    assert!(matches!(probe(b"tracked/a"), Literal::Tracked { stat: Some(_), .. }));
+    assert!(matches!(probe(b"moved/sub/secret"), Literal::Tracked { stat: None, .. }));
+    assert!(matches!(probe(b"tracked"), Literal::Walk));
+    assert!(matches!(probe(b"dummy/file"), Literal::Untracked(_)));
+    assert!(matches!(probe(b"missing"), Literal::Unmatched));
+    assert!(matches!(probe(b"nested/child"), Literal::Walk));
+    fs::write(".gitignore", b"dummy/\n").unwrap();
+    assert!(matches!(probe(b"dummy/file"), Literal::Unmatched));
     random_ignores(&repo, &index, run, seed);
     fs::write(".gitignore", b"*.bin\n**/s2/\nnew/d1/\n").unwrap();
     fs::write("tracked/.gitignore", b"!*.bin\nd3/*\n").unwrap();

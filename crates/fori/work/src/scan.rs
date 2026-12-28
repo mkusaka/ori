@@ -33,7 +33,7 @@ pub(crate) fn child(fd: impl rustix::fd::AsFd, name: &[u8]) -> Result<Option<Own
         Err(e) => Err(Error::io("open directory", path(name), e.into())),
     }
 }
-fn read_ignore(fd: BorrowedFd<'_>) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_ignore(fd: BorrowedFd<'_>) -> Result<Option<Vec<u8>>> {
     let file = match fs::openat(fd, ".gitignore", flags() | OFlags::NONBLOCK, Mode::empty()) {
         Ok(f) => File::from(f),
         Err(Errno::NOENT | Errno::LOOP) => return Ok(None),
@@ -64,7 +64,7 @@ fn marker(fd: &OwnedFd, name: &str, limit: u64) -> Result<Option<Vec<u8>>> {
     }
     Ok(Some(bytes))
 }
-fn nested_repo(fd: &OwnedFd) -> Result<bool> {
+pub(crate) fn nested_repo(fd: &OwnedFd) -> Result<bool> {
     let git = if let Some(git) = child(fd, b".git")? {
         git
     } else {
@@ -90,8 +90,8 @@ fn nested_repo(fd: &OwnedFd) -> Result<bool> {
     };
     Ok(child(&common, b"objects")?.is_some() && child(&common, b"refs")?.is_some())
 }
-struct Group<'a> {
-    dirs: &'a mut [Directory],
+struct Group<'a, 'image> {
+    dirs: &'a mut [Directory<'image>],
     slots: &'a mut [Option<FileStat>],
     start: usize,
 }
@@ -106,7 +106,7 @@ struct Walk {
     scratch: Vec<u8>,
 }
 impl Walk {
-    fn children(&mut self, fd: BorrowedFd<'_>, group: Group<'_>, depth: usize, budget: usize) -> Result<()> {
+    fn children(&mut self, fd: BorrowedFd<'_>, group: Group<'_, '_>, depth: usize, budget: usize) -> Result<()> {
         let Group { dirs, slots, start } = group;
         let (Some(first), Some(last)) = (dirs.first(), dirs.last()) else { return Ok(()) };
         let size = last.end - first.start;
@@ -139,8 +139,8 @@ impl Walk {
         }
         let len = self.prefix.len();
         for sub in dirs {
-            if let Some(child) = child(fd, &sub.name)? {
-                self.prefix.extend_from_slice(&sub.name);
+            if let Some(child) = child(fd, sub.name)? {
+                self.prefix.extend_from_slice(sub.name);
                 let range = sub.start - start..sub.end - start;
                 self.visit(child, sub, &mut slots[range], depth, budget)?;
                 self.prefix.truncate(len)

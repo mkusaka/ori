@@ -79,6 +79,16 @@ pub(super) fn decode<H: HashKind>(
     id: &Id<H>,
     output: Option<&mut impl Write>,
 ) -> Result<(ObjectKind, u64)> {
+    decode_with(input, path, id, output, |_, _, _| Ok(()))
+}
+
+pub(super) fn decode_with<H: HashKind, W: Write>(
+    input: impl BufRead,
+    path: &Path,
+    id: &Id<H>,
+    output: Option<&mut W>,
+    prefix: impl FnOnce(&mut W, ObjectKind, u64) -> Result<()>,
+) -> Result<(ObjectKind, u64)> {
     let io = |e| Error::io("read loose object", path, e);
     let mut decoder = Decoder::new(input);
     let mut buf = [0; 32768];
@@ -98,6 +108,7 @@ pub(super) fn decode<H: HashKind>(
     let Some(output) = output else {
         return Ok((kind, size));
     };
+    prefix(output, kind, size)?;
     let mut hash = ObjectHasher::<H>::new(kind, size);
     let mut remaining = size;
     let mut chunk = buf.get(end + 1..used).ok_or_else(invalid)?;

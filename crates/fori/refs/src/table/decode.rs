@@ -1,3 +1,4 @@
+pub(super) mod seek;
 use super::Snapshot;
 use crate::{Peel, RefName, Target};
 use fori_core::{Error, HashKind, Id, Result};

@@ -14,6 +14,9 @@ impl Paths {
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &[u8]> + DoubleEndedIterator {
         self.offsets.iter().map(|r| &self.bytes[r.clone()])
     }
+    pub(crate) fn page(&self, range: Range<usize>) -> impl ExactSizeIterator<Item = &[u8]> {
+        self.offsets[range].iter().map(|r| &self.bytes[r.clone()])
+    }
     pub(crate) fn push(&mut self, path: &[u8], directory: bool) {
         let start = self.bytes.len();
         self.bytes.extend_from_slice(path);

@@ -2,7 +2,7 @@
 //! supplies reachability, including the parents of a virtual commit; no
 //! synthetic commit or intermediate index is published.
 use super::{Attributes, DriverInput, Merged, Objects, Options, Plan, Submodule, trees};
-use crate::{Trees, text::merge::Outcome};
+use crate::{ReadTrees, text::merge::Outcome};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 
 #[derive(Clone, Debug)]
@@ -31,10 +31,10 @@ pub fn recursive<H: HashKind>(
     Ok(result)
 }
 
-struct Layer<'a, H: HashKind, S> {
-    store: &'a S,
-    objects: Plan<H>,
-    depth: u8,
+pub(super) struct Layer<'a, H: HashKind, S> {
+    pub(super) store: &'a S,
+    pub(super) objects: Plan<H>,
+    pub(super) depth: u8,
 }
 impl<H: HashKind, S: Objects<H>> Layer<'_, H, S> {
     fn integrate(
@@ -78,7 +78,7 @@ impl<H: HashKind, S: Objects<H>> Layer<'_, H, S> {
         trees(self, [ancestor, heads[0], heads[1]], &Options { labels, ..*options })
     }
 }
-impl<H: HashKind, S: Objects<H>> Trees<H> for Layer<'_, H, S> {
+impl<H: HashKind, S: Objects<H>> ReadTrees<H> for Layer<'_, H, S> {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
         if let Some(bytes) = self.objects.trees.get(&id) {
             out.extend_from_slice(bytes);
@@ -86,9 +86,6 @@ impl<H: HashKind, S: Objects<H>> Trees<H> for Layer<'_, H, S> {
         } else {
             self.store.read_tree(id, out)
         }
-    }
-    fn write_tree(&self, _data: &[u8]) -> Result<Id<H>> {
-        Err(Error::unsupported("write during recursive merge"))
     }
 }
 impl<H: HashKind, S: Objects<H>> Objects<H> for Layer<'_, H, S> {

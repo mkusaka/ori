@@ -1,4 +1,4 @@
-pub(crate) mod ranges;
+use crate::ranges;
 
 use crate::{Context, ExitStatus, output_error, revision::number};
 use fori_core::{Error, Format, HashKind, RepoPath, Result, Sha1, Sha256};
@@ -111,18 +111,28 @@ fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>) -> Result<ExitSta
     }
     let mut total = 0usize;
     let mut left_count = 0usize;
-    for id in history.excluding(&range.tips, &range.negative, list.walk)? {
-        let id = id?;
-        let is_left = list.sides && left.contains(&id);
+    let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
+    let mut page = fori_history::Page::default();
+    let mut bytes = Vec::new();
+    let mut limit = if list.count { 256 } else { 1 };
+    while walk.read_page(fori_history::Need::Ids, limit, &mut page)? {
+        limit = 256;
         if list.count {
-            total = total.saturating_add(1);
-            left_count = left_count.saturating_add(usize::from(is_left));
-        } else {
+            total = total.saturating_add(page.ids().len());
             if list.sides {
-                ctx.out.write_all(if is_left { b"<" } else { b">" }).map_err(output_error)?;
+                left_count = left_count.saturating_add(page.ids().iter().filter(|&id| left.contains(id)).count());
             }
-            ctx.line(id.hex().as_bytes())?;
+            continue;
         }
+        bytes.clear();
+        for id in page.ids() {
+            if list.sides {
+                bytes.push(if left.contains(id) { b'<' } else { b'>' });
+            }
+            bytes.extend_from_slice(id.hex().as_bytes());
+            bytes.push(b'\n');
+        }
+        ctx.out.write_all(&bytes).map_err(output_error)?;
     }
     if list.count {
         if list.sides {

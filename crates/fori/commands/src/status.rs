@@ -117,6 +117,7 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
         Ok(())
     })?;
     let staged = records.len();
+    ctx.repo.config.boolean("index.skiphash", false)?;
     let mut observed = scan(&ctx.repo, &base.index, opts.untracked)?;
     let updates = refresh(ctx, &base, &store, &observed, |entry, y, disk, sub| {
         let existing = records
@@ -142,7 +143,7 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
         && base.index.extension(b"sdir").is_none()
         && let Some(locked) = working::LockedIndex::optional(ctx, base)
     {
-        let _ = locked.check(ctx, updates)?.publish(ctx);
+        locked.check(ctx, updates)?.refresh(ctx)?;
     }
     display(ctx, opts, &head, &observed, records, &names)
 }
@@ -155,7 +156,7 @@ pub(super) fn refresh<H: HashKind>(
     mut changed: impl FnMut(fori_index::Entry<'_, H>, u8, u32, [u8; 4]),
 ) -> Result<Updates<H>> {
     let policy = working::policy(ctx)?;
-    let mut updates = Updates::default();
+    let mut updates = Updates::for_image(base);
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?;
     let mut cursor = base.index.cursor();
     let mut data = Vec::new();

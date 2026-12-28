@@ -64,20 +64,23 @@ struct Candidate<H: HashKind> {
     lock: Option<ClosedLock>,
 }
 
-fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bool) -> Result<Candidate<H>> {
+fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bool) -> Result<Option<Candidate<H>>> {
     let locked = working::LockedIndex::<H>::take(ctx)?;
     let base = locked.base();
     let mut cursor = base.index.cursor();
     while let Some(entry) = cursor.advance()? {
-        if entry.stage != 0 || entry.mode == 0o160000 {
-            return Err(Error::unsupported("unmerged or gitlink commit"));
+        if entry.stage != 0 && !all {
+            let _ = writeln!(std::io::stderr(), "error: Committing is not possible because you have unmerged files.");
+            return Ok(None);
         }
     }
     let updates = if all {
         add::tracked(ctx, base)?
     } else {
         let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;
-        status::refresh(ctx, base, objects, &scan, |_, _, _, _| {})?
+        let mut updates = status::refresh(ctx, base, objects, &scan, |_, _, _, _| {})?;
+        updates.force_write = false;
+        updates
     };
     let mut checked = locked.check(ctx, updates)?;
     let tree = checked.tree(ctx, objects)?;
@@ -87,7 +90,7 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bo
         checked.publish(ctx)?;
         None
     };
-    Ok(Candidate { tree, lock: held })
+    Ok(Some(Candidate { tree, lock: held }))
 }
 
 fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
@@ -129,7 +132,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     } else {
         current.as_ref().map(|c| c.tree)
     };
-    let mut candidate = prepare(ctx, &objects, opts.all)?;
+    let Some(mut candidate) = prepare(ctx, &objects, opts.all)? else { return Ok(ExitStatus::Failure) };
     ctx.author_env = Some(author_environment(&author)?);
     let layout = &ctx.repo.layout;
     let index = candidate.lock.as_ref().map_or(layout.index_file.as_path(), ClosedLock::path);

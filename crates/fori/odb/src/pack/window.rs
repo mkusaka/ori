@@ -21,6 +21,10 @@ pub(super) struct Scratch<H: HashKind> {
     pub(super) window: Window<H>,
     pub(super) state: Option<Inflate>,
     pub(super) output: Vec<u8>,
+    pub(super) delta: Vec<u8>,
+    pub(super) result: Vec<u8>,
+    pub(super) chain: Vec<(u64, u64, u64)>,
+    pub(super) seen: std::collections::HashSet<u64>,
 }
 impl<H: HashKind> Window<H> {
     pub(super) fn cursor<'a>(&'a mut self, pack: Id<H>, region: Region<'a>) -> Cursor<'a, H> {

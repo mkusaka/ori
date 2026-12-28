@@ -54,6 +54,28 @@ fn pages<H: HashKind>(algo: &str, tables: bool) -> Test {
         assert_eq!(row.id.hex().as_bytes(), repo.git(&["rev-parse", name]).trim_ascii());
     }
     assert!(rows.next().is_none());
+    if tables {
+        // Unrelated blocks need not be readable to seek the last branch.
+        repo.git(&["pack-refs", "--all"]);
+        let dir = repo.0.join(".git/reftable");
+        let list = fs::read_to_string(dir.join("tables.list"))?;
+        let path = dir.join(list.lines().next().ok_or("no table")?);
+        let mut data = fs::read(&path)?;
+        let fields = data.last_chunk::<44>().ok_or("no footer")?;
+        let index = u64::from_be_bytes(fields.get(..8).ok_or("missing index")?.try_into()?);
+        let logs = u64::from_be_bytes(fields.get(24..32).ok_or("missing logs")?.try_into()?);
+        assert!(logs > 0 && index > 0);
+        *data.get_mut(usize::try_from(logs)?.checked_add(4).ok_or("offset")?).ok_or("log block")? = 0;
+        *data.get_mut(if H::LEN == 20 { 24 } else { 28 }).ok_or("first block")? = b'x';
+        fs::write(&path, data)?;
+        let fresh = open::<H>(&repo, true);
+        let last = RefName::new(b"refs/heads/p0519")?;
+        let mut selected = RefPage::default();
+        fresh.read_batch(Query::Candidates(&[last]), &mut selected)?;
+        assert_eq!(selected.rows().next().ok_or("last branch")?.name, last.as_bytes());
+        assert!(fresh.reflog(last).is_err());
+        eprintln!("{algo}: selected indexed final branch without decoding damaged first reference or log block");
+    }
     Ok(())
 }
 fn log_creation<H: HashKind>(algo: &str, tables: bool) -> Test {

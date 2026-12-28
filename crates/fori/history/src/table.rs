@@ -132,6 +132,7 @@ pub struct History<'a, H: HashKind> {
     rows: Vec<Option<Row<H>>>,
     edges: Vec<Position>,
     buffer: Vec<u8>,
+    buffered_commit: Option<Id<H>>,
     reads: usize,
 }
 
@@ -145,6 +146,7 @@ impl<'a, H: HashKind> History<'a, H> {
             rows: Vec::new(),
             edges: Vec::new(),
             buffer: Vec::new(),
+            buffered_commit: None,
             reads: 0,
         }
     }
@@ -172,9 +174,11 @@ impl<'a, H: HashKind> History<'a, H> {
             return Ok(time);
         }
         self.reads = self.reads.saturating_add(1);
+        self.buffered_commit = None;
         if self.store.read(&id, &mut self.buffer)? != ObjectKind::Commit {
             return Err(Error::invalid("expected commit"));
         }
+        self.buffered_commit = Some(id);
         let time = Commit::<H>::parse(&self.buffer)?.author_time();
         row.author = Some(time);
         Ok(time)
@@ -184,6 +188,7 @@ impl<'a, H: HashKind> History<'a, H> {
         let mut components = path.split(|&b| b == b'/').peekable();
         while let Some(name) = components.next() {
             self.reads = self.reads.saturating_add(1);
+            self.buffered_commit = None;
             if self.store.read(&self.overrides.resolve(tree)?, &mut self.buffer)? != ObjectKind::Tree {
                 return Err(Error::corrupt("expected tree"));
             }
@@ -205,6 +210,27 @@ impl<'a, H: HashKind> History<'a, H> {
             tree = item.id;
         }
         Ok(None)
+    }
+
+    // A linear walk reads the parent before returning the child. Keep the child's
+    // bytes across that lookup without retaining a body per queued commit.
+    pub(crate) fn take_body(&mut self, id: Id<H>, into: &mut Vec<u8>) -> bool {
+        if self.buffered_commit != Some(id) {
+            return false;
+        }
+        self.buffered_commit = None;
+        std::mem::swap(&mut self.buffer, into);
+        true
+    }
+
+    pub(crate) fn load_body(&mut self, id: Id<H>, into: &mut Vec<u8>) -> Result<()> {
+        if !self.take_body(id, into) {
+            self.reads = self.reads.saturating_add(1);
+            if self.store.read(&self.overrides.resolve(id)?, into)? != ObjectKind::Commit {
+                return Err(Error::invalid("expected commit"));
+            }
+        }
+        Ok(())
     }
 
     pub fn object_reads(&self) -> usize {
@@ -238,9 +264,11 @@ impl<'a, H: HashKind> History<'a, H> {
         }
         let original = self.overrides.resolve(id)?;
         self.reads = self.reads.saturating_add(1);
+        self.buffered_commit = None;
         if self.store.read(&original, &mut self.buffer)? != ObjectKind::Commit {
             return Err(Error::invalid("expected commit"));
         }
+        self.buffered_commit = Some(id);
         let graft = self.overrides.grafts.get(&id);
         let keep = graft.is_none() || (self.overrides.keep_true_parents && matches!(graft, Some(Some(_))));
         let start = narrow(self.edges.len())?;

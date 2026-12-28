@@ -3,7 +3,11 @@
 mod clean;
 mod convert;
 mod filter;
+mod literal;
+mod pages;
 mod paths;
+pub use literal::{Literal, literal};
+pub use pages::{FactsPage, Observation, Selection, scan_pages};
 mod process;
 mod scan;
 mod snapshot;

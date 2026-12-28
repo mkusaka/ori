@@ -62,6 +62,41 @@ def bases(r):
     yield step('merge-base', 'main', root)
 
 
+def tracking(r):
+    fork(r)
+    r.setup('update-ref', 'refs/remotes/origin/main', 'topic')
+    r.setup('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
+    r.setup('config', 'remote.origin.url', '.')
+    r.setup('config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
+    r.setup('branch', '--set-upstream-to=origin/main', 'main')
+
+
+def references(r):
+    yield step('for-each-ref')
+    tracking(r)
+    yield step('for-each-ref')
+    for fmt in ['%(refname)%00%(symref)%00%(objectname)%00%(*objectname)',
+                '%(HEAD) %(refname:short) %(symref:short) %(objectname:short) %(*objectname:short=9)',
+                '%(refname:lstrip=2) %(refname:rstrip=-2) %(objecttype) %(objectsize) %(*objecttype)',
+                '%(authorname) %(authoremail:trim) %(committeremail) %(authordate:unix) %(creator)',
+                '%(taggername) %(taggerdate:raw) %(tag) %(type) %(object) %(*subject)',
+                '%(creatordate) %(committerdate:short) %(authordate:iso) %(taggerdate:iso-strict)',
+                '%(upstream) %(upstream:short) %(upstream:track) %(upstream:trackshort)',
+                '%(upstream:remotename) %(upstream:remoteref) %(worktreepath)',
+                '%(tree) %(parent:short) %(subject) %(body) %(contents:size) %(contents)',
+                '%(if)%(HEAD)%(then)current%(else)%(refname:short)%(end)%%',
+                '%(if:equals=tag)%(objecttype)%(then)%(tag)%(else)%(refname:strip=1)%(end)']:
+        yield step('for-each-ref', '--format='+fmt)
+    for args in [('--sort=-refname', '--count=3'), ('--sort=objectsize', 'refs/heads/'),
+                 ('--sort=-refname', '--sort=-committerdate'), ('--sort=creatordate', 'refs/tags'),
+                 ('--points-at', 'HEAD^1'), ('--points-at=inner',), ('--merged=topic',),
+                 ('--contains', 'topic'), ('--no-contains=HEAD',), ('--no-merged', 'topic'),
+                 ('--contains=HEAD', 'refs/heads/*'), ('--omit-empty', '--format=%(symref)')]:
+        yield step('for-each-ref', *args)
+    r.setup('switch', '--detach', '-q')
+    yield step('for-each-ref', '--format=%(HEAD)%(refname)', 'refs/heads')
+
+
 def random_walk(r):
     rng = random.Random(17301)
     stream = []
@@ -86,4 +121,4 @@ def random_walk(r):
 
 
 cases = {'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
-         'merge-base.bases': bases}
+         'merge-base.bases': bases, 'for-each-ref.list': references}

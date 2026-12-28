@@ -5,10 +5,14 @@ mod add;
 mod cat_file;
 mod commit;
 mod diff;
+mod effects;
+mod for_each_ref;
 mod hooks;
 mod index_pack;
 mod merge_base;
 mod options;
+mod ranges;
+mod read_tree;
 mod rev_list;
 mod rev_parse;
 mod revision;
@@ -83,8 +87,10 @@ const COMMANDS: &[(&[u8], Driver)] = &[
     (b"rev-parse", rev_parse::run),
     (b"rev-list", rev_list::run),
     (b"merge-base", merge_base::run),
+    (b"for-each-ref", for_each_ref::run),
     (b"status", status::run),
     (b"add", add::run),
+    (b"read-tree", read_tree::run),
     (b"write-tree", write_tree::run),
     (b"diff", diff::run),
     (b"commit", commit::run),

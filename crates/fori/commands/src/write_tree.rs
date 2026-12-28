@@ -5,7 +5,7 @@ use crate::{
     working::{LockedIndex, Updates},
 };
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
-use fori_diff::{DIRECTORY, TreeIter, Trees};
+use fori_diff::{DIRECTORY, ReadTrees, TreeIter};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -51,7 +51,7 @@ fn write<H: HashKind>(ctx: &mut Context<'_>, prefix: &[u8]) -> Result<ExitStatus
     Ok(ExitStatus::Success)
 }
 
-fn subtree<H: HashKind>(store: &impl Trees<H>, mut root: Id<H>, prefix: &[u8]) -> Result<Id<H>> {
+fn subtree<H: HashKind>(store: &impl ReadTrees<H>, mut root: Id<H>, prefix: &[u8]) -> Result<Id<H>> {
     let mut data = Vec::new();
     for part in prefix.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
         store.read_tree(root, &mut data)?;

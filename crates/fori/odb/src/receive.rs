@@ -113,6 +113,7 @@ fn scan<H: HashKind>(input: impl Read, temp: impl Write, pipe: bool) -> Result<B
     }
     let mut items = Vec::new();
     let mut buf = [0; 32768];
+    let mut state = None;
     for _ in 0..u32::from_be_bytes([i, j, k, l]) {
         stream.crc.reset();
         let offset = stream.pos;
@@ -122,7 +123,10 @@ fn scan<H: HashKind>(input: impl Read, temp: impl Write, pipe: bool) -> Result<B
             Entry::Whole(kind) => Some((ObjectHasher::<H>::new(kind, size), kind)),
             _ => None,
         };
-        let mut decoder = Decoder::new(&mut stream);
+        let mut decoder = match state.take() {
+            Some(z) => Decoder::reuse(&mut stream, z),
+            None => Decoder::new(&mut stream),
+        };
         let mut left = size;
         loop {
             let n = decoder.read(&mut buf).map_err(io_error)?;
@@ -134,6 +138,7 @@ fn scan<H: HashKind>(input: impl Read, temp: impl Write, pipe: bool) -> Result<B
                 h.update(&buf[..n]);
             }
         }
+        state = Some(decoder.state());
         if left != 0 {
             return Err(invalid());
         }
@@ -230,12 +235,21 @@ impl<H: HashKind> Resolver<'_, H> {
         }
         Ok(data)
     }
-    fn solve(&self, items: &[Item<H>], key: usize) -> Result<(usize, Id<H>, ObjectKind)> {
+    fn solve(
+        &self,
+        items: &[Item<H>],
+        key: usize,
+        offsets: &HashMap<u64, Vec<usize>>,
+        refs: &HashMap<Id<H>, Vec<usize>>,
+    ) -> Result<(usize, Id<H>, ObjectKind)> {
         let parent = self.parent(items.get(key).ok_or_else(invalid)?).ok_or_else(invalid)?;
         let (_, kind) = items.get(parent).and_then(|item| item.resolved).ok_or_else(invalid)?;
         let data = self.reconstruct(items, key)?;
         let id = hash_object(kind, &data)?;
-        self.cache.lock().map_err(|_| invalid())?.remember(key, data, self.limit);
+        // Only a base for a later wave is worth keeping. Leaves can dwarf the pack.
+        if offsets.contains_key(&items.get(key).ok_or_else(invalid)?.offset) || refs.contains_key(&id) {
+            self.cache.lock().map_err(|_| invalid())?.remember(key, data, self.limit);
+        }
         Ok((key, id, kind))
     }
     fn resolve(&mut self, items: &mut [Item<H>], workers: usize) -> Result<bool> {
@@ -262,7 +276,9 @@ impl<H: HashKind> Resolver<'_, H> {
         }
         while !ready.is_empty() {
             let n = workers.max(1).min(fori_core::threads(ready.len()));
-            let run = |keys: &[usize]| keys.iter().map(|&key| self.solve(items, key)).collect::<Result<Vec<_>>>();
+            let run = |keys: &[usize]| {
+                keys.iter().map(|&key| self.solve(items, key, &offsets, &refs)).collect::<Result<Vec<_>>>()
+            };
             let results = if n == 1 {
                 run(&ready)?
             } else {
@@ -315,6 +331,7 @@ impl<H: HashKind> ObjectStore<H> {
             return Err(Error::corrupt("unresolved pack delta"));
         }
         resolver.check_existing(self, &batch.items)?;
+        drop(resolver);
         publish::install(None, batch, &self.root.join("pack"), options, self.options.shared_repository)
     }
     pub fn receive_pack(&self, input: impl Read, options: &ReceiveOptions) -> Result<ReceivedPack<H>> {
@@ -349,6 +366,7 @@ impl<H: HashKind> ObjectStore<H> {
             }
         }
         resolver.check_existing(self, &batch.items)?;
+        drop(resolver);
         if original != batch.items.len() {
             batch.checksum = thin::finish(temp.file(), &batch.items)?;
         }

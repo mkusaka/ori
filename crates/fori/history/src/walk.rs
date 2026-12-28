@@ -4,6 +4,8 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use fori_core::{HashKind, Id, Result};
 
 use crate::{History, Position};
+mod page;
+pub use page::{Need, Page};
 mod paths;
 use paths::Paths;
 
@@ -50,6 +52,10 @@ pub struct Walk<'h, 'a, H: HashKind> {
     serial: usize,
     backwards: Vec<Id<H>>,
     finished: bool,
+    deferred: Option<fori_core::Error>,
+    retain: bool,
+    saved: Vec<u8>,
+    saved_id: Option<Id<H>>,
 }
 
 impl<'a, H: HashKind> History<'a, H> {
@@ -84,6 +90,10 @@ impl<'a, H: HashKind> History<'a, H> {
             serial: 0,
             backwards: Vec::new(),
             finished: false,
+            deferred: None,
+            retain: false,
+            saved: Vec::new(),
+            saved_id: None,
         };
         for &id in tips {
             let pos = walk.history.position(id)?;
@@ -177,6 +187,10 @@ impl<H: HashKind> Walk<'_, '_, H> {
             if self.options.since.is_some_and(|min| time < min) {
                 continue;
             }
+            if self.retain {
+                let id = self.history.id(pos)?;
+                self.saved_id = self.history.take_body(id, &mut self.saved).then_some(id);
+            }
             let count = self.history.get(pos)?.parents.len();
             let choice = self.paths.choose(self.history, &self.options, pos)?;
             for i in choice.follow {
@@ -220,6 +234,9 @@ impl<H: HashKind> Iterator for Walk<'_, '_, H> {
     type Item = Result<Id<H>>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(error) = self.deferred.take() {
+            return Some(Err(error));
+        }
         while !self.finished {
             match self.advance() {
                 Ok(Some(id)) if self.options.reverse => self.backwards.push(id),

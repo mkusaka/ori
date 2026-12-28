@@ -4,7 +4,7 @@ mod build;
 mod cached;
 mod direct;
 pub use build::{trees_from_index, trees_with_cache};
-pub use cached::{diff_index, tree_to_index};
+pub use cached::{Intent, diff_index, staged, tree_to_index};
 pub mod merge;
 mod raw;
 pub mod text;
@@ -14,13 +14,16 @@ pub use raw::{Raw, quote_path};
 use std::cmp::Ordering;
 pub use walk::tree_to_tree;
 
-pub trait Trees<H: HashKind> {
-    /// Required only for materializing a tree, never for a read-only diff.
-    fn contains(&self, _id: Id<H>) -> Result<bool> {
-        Err(Error::unsupported("tree object presence check"))
-    }
+/// A read-only comparison has no way to write tree objects.
+pub trait ReadTrees<H: HashKind> {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()>;
-    fn write_tree(&self, data: &[u8]) -> Result<Id<H>>;
+}
+
+/// Publication checks non-gitlink leaves in batches before storing a tree.
+pub trait PublishTrees<H: HashKind>: ReadTrees<H> {
+    /// Return the first missing ID as `Reason::Missing`, in request order.
+    fn verify(&self, ids: &[Id<H>]) -> Result<()>;
+    fn store(&self, data: &[u8]) -> Result<Id<H>>;
 }
 
 pub const DIRECTORY: u32 = 0o040000;

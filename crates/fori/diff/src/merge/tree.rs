@@ -14,6 +14,7 @@ pub(super) struct Scan<H: HashKind> {
     pub pending: Paths<H>,
     pub ours: Entries<H>,
     pub(super) dirs: BTreeMap<Vec<u8>, [bool; 3]>,
+    pub(super) deferred: std::collections::BTreeSet<Vec<u8>>,
     pub(super) common: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
@@ -76,8 +77,14 @@ impl<H: HashKind> Scan<H> {
             path.extend_from_slice(name);
             let dirs = stages.map(|s| s.filter(|v| v.mode == DIRECTORY).map(|v| v.id));
             let files = stages.map(|s| s.filter(|v| v.mode != DIRECTORY));
-            let replaces_file = files[0].is_some() && trivial(stages).flatten().is_some_and(|v| v.mode == DIRECTORY);
-            if dirs != [None; 3] && !replaces_file && (files != [None; 3] || trivial(dirs).is_none()) {
+            let replaces_file = files[0].is_some() && (files[0] == files[1] || files[0] == files[2]);
+            // Even identical sides can hide a source deleted on both sides
+            // and renamed to different destinations elsewhere.
+            let shared_deletions = dirs[0].is_some() && dirs[1] == dirs[2];
+            if dirs != [None; 3]
+                && !replaces_file
+                && (files != [None; 3] || shared_deletions || trivial(dirs).is_none())
+            {
                 self.open(store, path, dirs)?;
                 if files != [None; 3] {
                     self.add(path, files);

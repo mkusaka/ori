@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use fori_diff::merge::{Kind, Objects, Options, by_path};
-use fori_diff::{DIRECTORY, Item, TreeEntry, Trees, append_entry};
+use fori_diff::{DIRECTORY, Item, ReadTrees, TreeEntry, append_entry};
 use std::collections::BTreeMap;
 mod batch;
 mod drivers;
@@ -37,13 +37,10 @@ impl<H: HashKind> Memory<H> {
         Ok(())
     }
 }
-impl<H: HashKind> Trees<H> for Memory<H> {
+impl<H: HashKind> ReadTrees<H> for Memory<H> {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
         self.trees.fetch_add(1, Relaxed);
         self.read(id, out)
-    }
-    fn write_tree(&self, _: &[u8]) -> Result<Id<H>> {
-        Err(Error::unsupported("write in merge"))
     }
 }
 impl<H: HashKind> Objects<H> for Memory<H> {

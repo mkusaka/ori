@@ -1,14 +1,14 @@
-//! Compare two ordered streams, without hashing or encoding a synthetic
-//! staged root. The only paths kept across cursor advances are a tree
-//! prefix and the last unmerged name (one U record for up to three stages).
-use crate::{Change, DIRECTORY, Item, TreeIter, Trees, bad};
+//! HEAD emits leaves in index path order. A directory sorts at its `dir/`
+//! boundary, after `dir.c` but before all its children.
+use crate::{Change, DIRECTORY, Intent, Item, ReadTrees, TreeIter, bad, walk};
 use fori_core::{Error, HashKind, Id, Result};
-use fori_index::{CacheTree, Cursor, Index};
+use fori_index::{CacheTree, Cursor, Entry, Index};
 
-pub(super) fn compare<H: HashKind, const INTENT: bool>(
-    store: &impl Trees<H>,
+pub(super) fn compare<H: HashKind>(
+    store: &impl ReadTrees<H>,
     old: Option<Id<H>>,
     index: &Index<H>,
+    intent: Intent,
     emit: impl FnMut(Change<'_, H>) -> Result<()>,
 ) -> Result<()> {
     if index.extension(b"link").is_some() {
@@ -20,25 +20,35 @@ pub(super) fn compare<H: HashKind, const INTENT: bool>(
     {
         return Ok(());
     }
-    let mut state =
-        Comparison { cursor: index.cursor(), emit, path: Vec::new(), last_conflict: Vec::new(), pool: Vec::new() };
+    let mut cursor = index.cursor();
+    let mut state = Comparison {
+        next: cursor.advance()?,
+        cursor,
+        emit,
+        intent,
+        path: Vec::new(),
+        pool: Vec::new(),
+        sparse: Vec::new(),
+    };
     if let Some(id) = old {
-        state.walk::<INTENT>(store, id, cache.as_ref(), 0)?;
+        state.walk(store, id, cache.as_ref(), 0)?;
     }
-    state.drain::<INTENT>(None)
+    state.drain(store, None, 0)
 }
 
 struct Comparison<'a, H: HashKind, F> {
     cursor: Cursor<'a, H>,
+    next: Option<Entry<'a, H>>,
     emit: F,
+    intent: Intent,
     path: Vec<u8>,
-    last_conflict: Vec<u8>,
     pool: Vec<Vec<u8>>,
+    sparse: Vec<walk::Buffers>,
 }
 impl<H: HashKind, F: FnMut(Change<'_, H>) -> Result<()>> Comparison<'_, H, F> {
-    fn walk<const INTENT: bool>(
+    fn walk(
         &mut self,
-        store: &impl Trees<H>,
+        store: &impl ReadTrees<H>,
         id: Id<H>,
         cache: Option<&CacheTree<'_, H>>,
         depth: usize,
@@ -55,18 +65,11 @@ impl<H: HashKind, F: FnMut(Change<'_, H>) -> Result<()>> Comparison<'_, H, F> {
             self.path.extend_from_slice(entry.name);
             if entry.item.mode == DIRECTORY {
                 self.path.push(b'/');
+            }
+            self.drain(store, Some(entry.item), depth)?;
+            if entry.item.mode == DIRECTORY {
                 let child = cache.and_then(|c| c.child(entry.name));
-                if let Some((count, cached)) = child.and_then(|c| c.valid)
-                    && cached == entry.item.id
-                    && count > 0
-                {
-                    self.drain::<INTENT>(Some(entry.item))?;
-                    self.cursor.seek(self.cursor.position().checked_add(count).ok_or_else(bad)?)?;
-                } else {
-                    self.walk::<INTENT>(store, entry.item.id, child, depth + 1)?;
-                }
-            } else {
-                self.drain::<INTENT>(Some(entry.item))?;
+                self.directory(store, entry.item.id, child, depth + 1)?;
             }
             self.path.truncate(prefix);
         }
@@ -74,30 +77,69 @@ impl<H: HashKind, F: FnMut(Change<'_, H>) -> Result<()>> Comparison<'_, H, F> {
         Ok(())
     }
 
-    // Emit staged additions before the next HEAD path. A directory boundary
-    // ends in slash, which sorts before every child but after e.g. `dir.c`.
-    fn drain<const INTENT: bool>(&mut self, old: Option<Item<H>>) -> Result<()> {
-        loop {
-            let position = self.cursor.position();
-            let Some(entry) = self.cursor.advance()? else {
-                break;
-            };
-            if old.is_some() && entry.path > self.path.as_slice() {
-                self.cursor.seek(position)?;
+    fn directory(
+        &mut self,
+        store: &impl ReadTrees<H>,
+        id: Id<H>,
+        child: Option<&CacheTree<'_, H>>,
+        depth: usize,
+    ) -> Result<()> {
+        if let Some(entry) = self.next
+            && entry.path == self.path
+        {
+            if entry.mode != DIRECTORY || !entry.flags.skip_worktree {
+                return Err(bad());
+            }
+            self.next = self.cursor.advance()?;
+            return walk::walk(
+                store,
+                Some(id),
+                Some(entry.id),
+                &mut self.path,
+                &mut self.emit,
+                depth,
+                &mut self.sparse,
+            );
+        }
+        if let Some((count, cached)) = child.and_then(|c| c.valid)
+            && cached == id
+            && count > 0
+        {
+            let range = self.cursor.directory(&self.path)?;
+            if range.len() == count && range.start.checked_add(1) == Some(self.cursor.position()) {
+                self.cursor.seek(range.end)?;
+                self.next = self.cursor.advance()?;
+                return Ok(());
+            }
+        }
+        self.walk(store, id, child, depth)
+    }
+
+    fn drain(&mut self, store: &impl ReadTrees<H>, old: Option<Item<H>>, depth: usize) -> Result<()> {
+        let dir = old.is_some_and(|v| v.mode == DIRECTORY);
+        while let Some(entry) = self.next {
+            let same = old.is_some() && entry.path == self.path;
+            if old.is_some() && (entry.path > self.path.as_slice() || (dir && same)) {
                 break;
             }
-            if entry.stage == 0 && entry.flags.intent_to_add && !INTENT {
+            self.next = self.cursor.advance()?;
+            if entry.mode == DIRECTORY {
+                if !entry.flags.skip_worktree || !entry.path.ends_with(b"/") {
+                    return Err(bad());
+                }
+                let mut prefix = entry.path.to_vec();
+                walk::walk(store, None, Some(entry.id), &mut prefix, &mut self.emit, depth + 1, &mut self.sparse)?;
                 continue;
             }
-            let same = old.is_some() && entry.path == self.path;
+            if entry.stage == 0 && entry.flags.intent_to_add && self.intent == Intent::Hide {
+                continue;
+            }
             let before = if same { old } else { None };
             let unmerged = entry.stage != 0;
             if unmerged {
-                if self.last_conflict == entry.path {
-                    continue;
+                while self.next.is_some_and(|e| e.path == entry.path) {
+                    self.next = self.cursor.advance()?;
                 }
-                self.last_conflict.clear();
-                self.last_conflict.extend_from_slice(entry.path);
             }
             let after = (!unmerged).then_some(Item { id: entry.id, mode: entry.mode });
             if unmerged || before != after {
@@ -107,7 +149,7 @@ impl<H: HashKind, F: FnMut(Change<'_, H>) -> Result<()>> Comparison<'_, H, F> {
                 return Ok(());
             }
         }
-        if old.is_some_and(|v| v.mode != DIRECTORY) {
+        if old.is_some() && !dir {
             (self.emit)(Change { unmerged: false, path: &self.path, before: old, after: None })?;
         }
         Ok(())
