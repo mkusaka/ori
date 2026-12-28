@@ -19,6 +19,9 @@ pub(super) fn space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\r' | b'\n')
 }
 impl Whitespace {
+    pub(super) fn equivalent(self, a: &[u8], b: &[u8]) -> bool {
+        self.same(self.trim(a), self.trim(b))
+    }
     fn trim(self, mut s: &[u8]) -> &[u8] {
         match self {
             Self::Exact => s,

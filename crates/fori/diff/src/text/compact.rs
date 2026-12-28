@@ -116,11 +116,25 @@ fn settle(side: &mut Side, g: &mut Range<usize>, other: &Side, peer: &mut Range<
         aligned.unwrap_or_else(|| if heuristic && first < g.end { preferred(side, bytes, g, first) } else { g.end });
     while g.end > target && up(side, g, other, peer) {}
 }
-pub(super) fn compact(side: &mut Side, other: &mut Side, bytes: &[u8], heuristic: bool) {
+pub(super) fn compact(
+    side: &mut Side,
+    other: &mut Side,
+    bytes: &[u8],
+    options: super::Options<'_>,
+    search: &mut super::myers::Search,
+) {
     let (mut g, mut peer) = (group(side, 0), group(other, 0));
     loop {
         if !g.is_empty() {
-            settle(side, &mut g, other, &mut peer, bytes, heuristic);
+            let initial = g.clone();
+            settle(side, &mut g, other, &mut peer, bytes, options.indent_heuristic);
+            // Histogram can slide a previously rejected common block into
+            // the replacement. Recover it before advancing both cursors.
+            if matches!(options.algorithm, super::Algorithm::Histogram) && g != initial && !peer.is_empty() {
+                side.changed[g.clone()].fill(false);
+                other.changed[peer.clone()].fill(false);
+                search.compare(side, other, g.clone(), peer.clone(), options.minimal);
+            }
         }
         if g.end == side.ids.len() {
             break;

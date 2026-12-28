@@ -96,6 +96,7 @@ fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>>
             assert_eq!(out, expected);
         }
     }
+    random_trees(&repo, new)?;
     let hex = new.hex();
     let (dir, name) = hex.as_str().split_at(2);
     fs::remove_file(p.join(".git/objects").join(dir).join(name))?;
@@ -133,6 +134,45 @@ fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>>
     })?;
     let expected = repo.git(&["diff-index", "--cached", "--raw", "-z", old.hex().as_str()]);
     assert_eq!(String::from_utf8_lossy(&actual), String::from_utf8_lossy(&expected));
+    Ok(())
+}
+fn random_trees<H: HashKind>(repo: &Repo, mut old: Id<H>) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut seed = 0x7138_279au32;
+    let raw = Raw { nul: true, quote_path: true };
+    for _ in 0..6 {
+        for name in ["d", "d.txt", "d0", "e"] {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let p = repo.path.join(name);
+            if p.is_dir() {
+                fs::remove_dir_all(&p)?;
+            } else if p.exists() {
+                fs::remove_file(&p)?;
+            }
+            match seed >> 30 {
+                0 => (),
+                1 => fs::write(p, seed.to_be_bytes())?,
+                _ => {
+                    fs::create_dir(&p)?;
+                    for i in 0..(seed % 5 + 1) {
+                        fs::write(p.join(format!("file-{i}")), (seed ^ i).to_be_bytes())?;
+                    }
+                }
+            }
+        }
+        repo.git(&["add", "-A"]);
+        let intent = format!("intent-{seed}");
+        fs::write(repo.path.join(&intent), b"later")?;
+        repo.git(&["add", "-N", &intent]);
+        let index = Index::<H>::parse(fs::read(repo.path.join(".git/index"))?)?;
+        let mut staged = Vec::new();
+        fori_diff::diff_index(repo, Some(old), &index, |e| raw.append(&mut staged, e))?;
+        assert_eq!(staged, repo.git(&["diff-index", "--cached", "--raw", "-z", old.hex().as_str()]));
+        let new = Id::<H>::parse(repo.git(&["write-tree"]).trim_ascii())?;
+        let mut trees = Vec::new();
+        tree_to_tree(repo, Some(old), Some(new), |e| raw.append(&mut trees, e))?;
+        assert_eq!(trees, repo.git(&["diff-tree", "-r", "--raw", "-z", old.hex().as_str(), new.hex().as_str()]));
+        old = new;
+    }
     Ok(())
 }
 #[test]

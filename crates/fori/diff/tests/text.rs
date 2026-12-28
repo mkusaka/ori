@@ -132,6 +132,9 @@ fn patches(count: usize) -> Test {
     let mut workspace = Workspace::default();
     for arg in [
         "--diff-algorithm=myers",
+        "--patience",
+        "--histogram",
+        "--anchored=a",
         "--minimal",
         "-w",
         "-b",
@@ -144,6 +147,9 @@ fn patches(count: usize) -> Test {
     ] {
         let mut options = Unified::default();
         match arg {
+            "--patience" => options.diff.algorithm = fori_diff::text::Algorithm::Patience(&[]),
+            "--anchored=a" => options.diff.algorithm = fori_diff::text::Algorithm::Patience(&[b"a"]),
+            "--histogram" => options.diff.algorithm = fori_diff::text::Algorithm::Histogram,
             "--minimal" => options.diff.minimal = true,
             "-w" => options.diff.whitespace = Whitespace::IgnoreAll,
             "-b" => options.diff.whitespace = Whitespace::IgnoreChange,
@@ -186,6 +192,84 @@ fn patches(count: usize) -> Test {
 #[test]
 fn random_patches() -> Test {
     patches(64)
+}
+
+#[test]
+fn random_merges() -> Test {
+    use fori_diff::text::merge::{Favor, Merger, Settings, Style};
+    let f = Fixture::new("merge")?;
+    let mut rng = Random(98);
+    let mut merger = Merger::default();
+    for index in 0..16 {
+        let mut base = rng.text(24);
+        let mut ours = rng.text(22);
+        let mut theirs = rng.text(23);
+        if index % 2 == 0 {
+            ours.clear();
+            theirs.clear();
+            for line in base.split_inclusive(|&c| c == b'\n') {
+                for side in [&mut ours, &mut theirs] {
+                    match rng.draw(6) {
+                        0 => (),
+                        1 => side.extend(rng.text(2)),
+                        _ => side.extend_from_slice(line),
+                    }
+                }
+            }
+        }
+        if index == 1 {
+            base = b"a\r\nb\r\n".to_vec();
+            ours = b"x\r\ny".to_vec();
+            theirs = b"x\r\nz".to_vec();
+        }
+        for (name, bytes) in [("base", &base), ("ours", &ours), ("theirs", &theirs)] {
+            fs::write(f.root.join(name), bytes)?;
+        }
+        for arg in ["--diff-algorithm=myers", "--diff3", "--zdiff3", "--ours", "--theirs", "--union"] {
+            let mut settings = Settings { ours: b"O", base: b"B", theirs: b"T", marker_size: 9, ..Settings::default() };
+            match arg {
+                "--diff3" => settings.style = Style::Diff3,
+                "--zdiff3" => settings.style = Style::ZDiff3,
+                "--ours" => settings.favor = Favor::Ours,
+                "--theirs" => settings.favor = Favor::Theirs,
+                "--union" => settings.favor = Favor::Union,
+                _ => (),
+            }
+            let expected = f
+                .command()
+                .args([
+                    "merge-file",
+                    "-p",
+                    arg,
+                    "--marker-size=9",
+                    "-L",
+                    "O",
+                    "-L",
+                    "B",
+                    "-L",
+                    "T",
+                    "ours",
+                    "base",
+                    "theirs",
+                ])
+                .output()?;
+            let actual = merger.merge(&base, &ours, &theirs, settings);
+            assert_eq!(
+                expected.status.code(),
+                Some(actual.conflicts.min(127) as i32),
+                "{arg} {index}: {}",
+                String::from_utf8_lossy(&expected.stderr)
+            );
+            if actual.data != expected.stdout {
+                panic!(
+                    "{arg} {index}: actual {:?} expected {:?}",
+                    String::from_utf8_lossy(&actual.data),
+                    String::from_utf8_lossy(&expected.stdout)
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

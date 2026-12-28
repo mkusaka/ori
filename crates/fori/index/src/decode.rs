@@ -18,7 +18,7 @@ fn short(data: &mut &[u8]) -> Result<u16> {
 fn time(data: &mut &[u8]) -> Result<Timestamp> {
     Ok(Timestamp { sec: word(data)?, nsec: word(data)? })
 }
-fn strip(data: &mut &[u8]) -> Result<usize> {
+pub(super) fn varint(data: &mut &[u8]) -> Result<usize> {
     let mut n = 0usize;
     loop {
         let (&byte, rest) = data.split_first().ok_or_else(bad)?;
@@ -55,7 +55,7 @@ pub(super) fn entry<'a, 'bytes: 'a, H: HashKind>(
         intent_to_add: extra & 0x2000 != 0,
         fsmonitor_valid: false,
     };
-    let remove = if version == 4 { strip(data)? } else { 0 };
+    let remove = if version == 4 { varint(data)? } else { 0 };
     let suffix = take(data, memchr::memchr(0, data).ok_or_else(bad)?)?;
     let path = if version == 4 {
         take(data, 1)?;

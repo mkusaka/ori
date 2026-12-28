@@ -4,9 +4,9 @@ use fori_index::{CacheTree, Cursor, Index};
 
 /// Store only directories without a valid cached object. No index is published here.
 pub fn trees_from_index<H: HashKind>(store: &impl Trees<H>, index: &Index<H>) -> Result<Id<H>> {
-    snapshot(store, index, None)
+    snapshot::<H, false>(store, index, None)
 }
-pub(super) fn snapshot<H: HashKind>(
+pub(super) fn snapshot<H: HashKind, const INTENT: bool>(
     store: &impl Trees<H>,
     index: &Index<H>,
     mut conflicts: Option<&mut Vec<u8>>,
@@ -16,13 +16,14 @@ pub(super) fn snapshot<H: HashKind>(
     }
     let cache = index.cache_tree()?;
     let mut cursor = index.cursor();
-    let id = build(store, &mut cursor, cache.as_ref(), &mut Vec::new(), &mut Vec::new(), 0, &mut conflicts)?;
+    let id =
+        build::<H, INTENT>(store, &mut cursor, cache.as_ref(), &mut Vec::new(), &mut Vec::new(), 0, &mut conflicts)?;
     if cursor.position() != index.len() {
         return Err(bad());
     }
     Ok(id)
 }
-fn build<H: HashKind>(
+fn build<H: HashKind, const INTENT: bool>(
     store: &impl Trees<H>,
     cursor: &mut Cursor<'_, H>,
     cache: Option<&CacheTree<'_, H>>,
@@ -57,7 +58,7 @@ fn build<H: HashKind>(
             paths.push(0);
             continue;
         }
-        if e.flags.intent_to_add {
+        if e.flags.intent_to_add && !INTENT {
             continue;
         }
         if conflicts.is_none()
@@ -80,7 +81,7 @@ fn build<H: HashKind>(
             path.extend_from_slice(name);
             path.push(b'/');
             cursor.seek(pos)?;
-            let id = build(store, cursor, child, path, pool, depth + 1, conflicts)?;
+            let id = build::<H, INTENT>(store, cursor, child, path, pool, depth + 1, conflicts)?;
             if cursor.position() <= pos {
                 return Err(bad());
             }

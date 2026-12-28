@@ -14,6 +14,11 @@ impl Repo {
         self.input(args, &[])
     }
     fn input(&self, args: &[&str], input: &[u8]) -> Vec<u8> {
+        let output = self.run(args, input);
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    }
+    fn run(&self, args: &[&str], input: &[u8]) -> std::process::Output {
         use std::{io::Write, process::Stdio};
         let git = std::env::var_os("FORI_GIT").map(PathBuf::from).unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git")
@@ -30,9 +35,7 @@ impl Repo {
             .spawn()
             .expect("set FORI_GIT to upstream git");
         child.stdin.take().expect("pipe").write_all(input).expect("git stdin");
-        let output = child.wait_with_output().expect("git output");
-        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
-        output.stdout
+        child.wait_with_output().expect("git output")
     }
 }
 fn check<H: HashKind>() -> Result<(), Box<dyn std::error::Error>> {
@@ -90,6 +93,8 @@ fn large<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
     repo.git(&["-c", "index.threads=2", "update-index", "--index-version=4", "--force-write-index"]);
     let index = roundtrip::<H>(repo, None)?;
     assert_eq!(index.len(), 10000);
+    assert!(index.extension(b"IEOT").is_some());
+    assert!(index.extension(b"EOIE").is_some());
     assert_eq!(index.version(), 4);
     let mut c = index.cursor();
     for pos in [0, 63, 64, 9999] {
@@ -126,6 +131,12 @@ fn conflicts<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>>
     assert_eq!(copy, actual.as_bytes());
     let list = ["ls-files", "--stage", "--debug", "-v"];
     let expected = repo.git(&list);
+    let status = repo.run(&["write-tree"], &[]).status;
+    assert!(!status.success());
+    fs::write(&file, copy)?;
+    assert_eq!(expected, repo.git(&list));
+    repo.git(&["fsck"]);
+    assert_eq!(repo.run(&["write-tree"], &[]).status, status);
     fs::write(&file, out)?;
     assert_eq!(expected, repo.git(&list));
     repo.git(&["fsck"]);
@@ -153,10 +164,11 @@ fn roundtrip<H: HashKind>(repo: &Repo, tag: Option<&[u8; 4]>) -> Result<Index<H>
         &mut out,
     )?;
     assert_eq!(out, index.as_bytes());
+    let tree = repo.git(&["write-tree"]);
     fs::write(&path, out)?;
     assert_eq!(before, repo.git(&list));
     repo.git(&["fsck"]);
-    repo.git(&["write-tree"]);
+    assert_eq!(tree, repo.git(&["write-tree"]));
     Ok(index)
 }
 fn special<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
@@ -168,9 +180,29 @@ fn special<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
     assert!(index.cursor().get(b"prefix-0002", 0)?.is_some_and(|e| e.flags.assume_valid));
     repo.git(&["update-index", "--force-remove", "intent"]);
     repo.git(&["update-index", "--split-index"]);
-    roundtrip::<H>(repo, Some(b"link"))?;
+    repo.git(&["update-index", "--force-remove", "prefix-0012"]);
+    repo.git(&["update-index", "--chmod=+x", "prefix-0033"]);
+    fs::write(repo.0.join("extra"), b"added")?;
+    repo.git(&["add", "extra"]);
+    let split = roundtrip::<H>(repo, Some(b"link"))?;
+    let base_id = split.shared_id()?.ok_or("missing base")?;
+    let base = Index::<H>::parse(fs::read(repo.0.join(format!(".git/sharedindex.{}", base_id.hex().as_str())))?)?;
+    let expanded = split.expand_split(&base)?;
+    repo.git(&["update-index", "--no-split-index"]);
+    let list = ["ls-files", "--stage", "--debug", "-v"];
+    let expected = repo.git(&list);
+    fs::write(repo.0.join(".git/index"), expanded.as_bytes())?;
+    assert_eq!(repo.git(&list), expected);
+    fs::write(repo.0.join(".git/index"), split.as_bytes())?;
     repo.git(&["update-index", "--no-split-index"]);
     repo.git(&["update-index", "--force-untracked-cache"]);
+    repo.git(&["status", "--porcelain"]);
+    let untracked = roundtrip::<H>(repo, Some(b"UNTR"))?;
+    let mut invalidated = Vec::new();
+    untracked.write(&[fori_index::Edit::Remove(b"extra")], &Default::default(), &mut invalidated)?;
+    fs::write(repo.0.join(".git/index"), invalidated)?;
+    let status = repo.git(&["status", "--porcelain"]);
+    assert!(String::from_utf8_lossy(&status).contains("?? extra"));
     roundtrip::<H>(repo, Some(b"UNTR"))?;
     repo.git(&["update-index", "--no-untracked-cache"]);
     repo.git(&["config", "core.fsmonitor", ".git/monitor"]);
@@ -184,12 +216,21 @@ fn special<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
     repo.git(&["status", "--porcelain"]);
     let index = roundtrip::<H>(repo, Some(b"FSMN"))?;
     let mut out = Vec::new();
-    index.write(&[fori_index::Edit::Remove(b"prefix-0000")], &Default::default(), &mut out)?;
+    let mut cursor = index.cursor();
+    let mut dirty = cursor.get(b"prefix-0005", 0)?.ok_or("missing tracked file")?;
+    dirty.flags.fsmonitor_valid = false;
+    index.write(
+        &[fori_index::Edit::Remove(b"prefix-0000"), fori_index::Edit::Put(dirty)],
+        &Default::default(),
+        &mut out,
+    )?;
     let next = Index::<H>::parse(out)?;
     assert_eq!(
         next.cursor().get(b"prefix-0004", 0)?.map(|e| e.flags),
         index.cursor().get(b"prefix-0004", 0)?.map(|e| e.flags)
     );
+    assert!(next.cursor().get(b"prefix-0005", 0)?.is_some_and(|e| !e.flags.fsmonitor_valid));
+    assert!(next.cursor().get(b"prefix-0006", 0)?.is_some_and(|e| e.flags.fsmonitor_valid));
     fs::write(repo.0.join(".git/index"), next.as_bytes())?;
     repo.git(&["ls-files", "-f"]);
     repo.git(&["config", "--unset", "core.fsmonitor"]);
@@ -213,6 +254,13 @@ fn edits<H: HashKind>(repo: &Repo, file: &std::path::Path) -> Result<(), Box<dyn
     let mut candidate = fs::read(file)?;
     let mut seed = 13u32;
     let id = fori_core::hash_object::<H>(fori_core::ObjectKind::Blob, b"data")?;
+    let mut random = seed;
+    let names: Vec<_> = (0..16)
+        .map(|_| {
+            random = random.wrapping_mul(1103515245).wrapping_add(12345);
+            format!("random-{}{}", (random >> 16) % 5, if random & 1 == 0 { "/sub" } else { "" })
+        })
+        .collect();
     for name in [
         "prefix-0003/sub",
         "prefix-0003",
@@ -222,7 +270,10 @@ fn edits<H: HashKind>(repo: &Repo, file: &std::path::Path) -> Result<(), Box<dyn
         "new/sub",
         "new/another",
         "prefix-0030",
-    ] {
+    ]
+    .into_iter()
+    .chain(names.iter().map(String::as_str))
+    {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         let index = Index::<H>::parse(candidate)?;
         candidate = Vec::new();

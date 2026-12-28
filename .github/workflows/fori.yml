@@ -60,6 +60,11 @@ jobs:
       matrix:
         os: [ubuntu-24.04-arm, macos-26]
         kind: [sha1-files, sha1-reftable, sha256-files, sha256-reftable]
+        # Machines with macOS are few: on main two kinds there, all four on the branches fori-ci/.
+        main: ['${{ github.ref == ''refs/heads/main'' }}']
+        exclude:
+          - {main: 'true', os: macos-26, kind: sha1-reftable}
+          - {main: 'true', os: macos-26, kind: sha256-files}
     runs-on: ${{ matrix.os }}
     steps:
       - *checkout
@@ -72,6 +77,8 @@ jobs:
           if-no-files-found: ignore
           path: run.json
   self-comparison:
+    # Shows that the comparison itself is right; it does not depend on fori.
+    if: github.ref != 'refs/heads/main'
     timeout-minutes: 60
     strategy:
       fail-fast: false

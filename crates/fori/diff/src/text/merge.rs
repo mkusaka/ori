@@ -1,0 +1,310 @@
+//! Three-way content merge. Inputs to the low-level driver are already
+//! normalized; attribute and filter decisions belong to its caller.
+use super::{Edit, Options, Side, Whitespace, Workspace, is_binary};
+use std::ops::Range;
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Style {
+    #[default]
+    Merge,
+    Diff3,
+    ZDiff3,
+}
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Favor {
+    #[default]
+    Conflict,
+    Ours,
+    Theirs,
+    Union,
+}
+#[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Level {
+    Minimal,
+    Eager,
+    Zealous,
+    #[default]
+    ZealousAlnum,
+}
+#[derive(Default, Clone, Copy, Debug)]
+pub enum Driver {
+    #[default]
+    Auto,
+    Binary,
+    VirtualAncestor,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Settings<'a> {
+    pub diff: Options<'a>,
+    pub style: Style,
+    pub favor: Favor,
+    pub level: Level,
+    pub driver: Driver,
+    pub marker_size: u16,
+    pub ours: &'a [u8],
+    pub base: &'a [u8],
+    pub theirs: &'a [u8],
+}
+impl Default for Settings<'_> {
+    fn default() -> Self {
+        Self {
+            diff: Options { indent_heuristic: false, ..Options::default() },
+            style: Style::Merge,
+            favor: Favor::Conflict,
+            level: Level::ZealousAlnum,
+            driver: Driver::Auto,
+            marker_size: 7,
+            ours: b"",
+            base: b"",
+            theirs: b"",
+        }
+    }
+}
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub data: Vec<u8>,
+    pub conflicts: usize,
+    pub binary: bool,
+}
+#[derive(Default)]
+pub struct Merger {
+    left: Workspace,
+    right: Workspace,
+    refine: Workspace,
+    blocks: Vec<Block>,
+    refined: Vec<Block>,
+}
+#[derive(Clone, Copy)]
+struct Image<'a> {
+    side: &'a Side,
+    data: &'a [u8],
+}
+impl<'a> Image<'a> {
+    fn bytes(self, r: &Range<usize>) -> &'a [u8] {
+        self.side
+            .offsets
+            .get(r.start)
+            .zip(self.side.offsets.get(r.end))
+            .and_then(|(&i, &j)| self.data.get(i..j))
+            .unwrap_or_default()
+    }
+    fn line(self, i: usize) -> &'a [u8] {
+        self.side.line(self.data, i)
+    }
+    fn crlf(self, pos: usize) -> Option<bool> {
+        let mut line = self.line(pos);
+        if !line.ends_with(b"\n") {
+            line = self.line(pos.checked_sub(1)?);
+        }
+        line.ends_with(b"\n").then(|| line.ends_with(b"\r\n"))
+    }
+}
+struct Images<'a> {
+    base: Image<'a>,
+    left: Image<'a>,
+    right: Image<'a>,
+}
+struct Block {
+    base: Range<usize>,
+    a: Range<usize>,
+    b: Range<usize>,
+    take: Favor,
+}
+
+// A connected component of touching base intervals is one tentative
+// replacement. Project its unchanged gaps through each side independently.
+fn projection(start: usize, base: &Range<usize>, edits: &[Edit]) -> Range<usize> {
+    let end = match edits.last() {
+        Some(e) => e.new.end + (base.end - e.old.end),
+        None => start + base.len(),
+    };
+    start..end
+}
+fn combine(mut left: &[Edit], mut right: &[Edit], images: &Images<'_>, settings: Settings<'_>, out: &mut Vec<Block>) {
+    let (mut prev, mut i, mut j) = (0, 0, 0);
+    out.clear();
+    while let Some(start) = left.first().into_iter().chain(right.first()).map(|e| e.old.start).min() {
+        let mut end = start;
+        let (mut x, mut y) = (0, 0);
+        loop {
+            if let Some(e) = left.get(x)
+                && e.old.start <= end
+            {
+                end = end.max(e.old.end);
+                x += 1;
+            } else if let Some(e) = right.get(y)
+                && e.old.start <= end
+            {
+                end = end.max(e.old.end);
+                y += 1;
+            } else {
+                break;
+            }
+        }
+        let base = start..end;
+        let a = projection(i + (start - prev), &base, &left[..x]);
+        let b = projection(j + (start - prev), &base, &right[..y]);
+        (prev, i, j) = (end, a.end, b.end);
+        let take = match (x, y) {
+            (0, _) => Favor::Theirs,
+            (_, 0) => Favor::Ours,
+            (1, 1)
+                if settings.level != Level::Minimal
+                    && left.first().map(|e| &e.old) == right.first().map(|e| &e.old)
+                    && a.len() == b.len()
+                    && a.clone().zip(b.clone()).all(|(i, j)| {
+                        settings.diff.whitespace.equivalent(images.left.line(i), images.right.line(j))
+                    }) =>
+            {
+                Favor::Ours
+            }
+            _ => Favor::Conflict,
+        };
+        out.push(Block { base, a, b, take });
+        left = &left[x..];
+        right = &right[y..];
+    }
+}
+impl Block {
+    fn trim(&mut self, images: &Images<'_>, mode: Whitespace) {
+        let same = |i, j| mode.equivalent(images.left.line(i), images.right.line(j));
+        while !self.a.is_empty() && !self.b.is_empty() && same(self.a.start, self.b.start) {
+            self.a.start += 1;
+            self.b.start += 1;
+        }
+        while !self.a.is_empty() && !self.b.is_empty() && same(self.a.end - 1, self.b.end - 1) {
+            self.a.end -= 1;
+            self.b.end -= 1;
+        }
+    }
+}
+
+// Git xmerge.c combines nearby conflicts, including longer intervening
+// punctuation-only runs at the merge-file level.
+fn push(out: &mut Vec<Block>, block: Block, images: &Images<'_>, level: Level) {
+    if let Some(prev) = out.last_mut()
+        && prev.take == Favor::Conflict
+        && block.take == Favor::Conflict
+    {
+        let gap = prev.a.end..block.a.start;
+        if gap.len() <= 3
+            || level == Level::ZealousAlnum && !images.left.bytes(&gap).iter().any(u8::is_ascii_alphanumeric)
+        {
+            prev.a.end = block.a.end;
+            prev.b.end = block.b.end;
+            return;
+        }
+    }
+    out.push(block);
+}
+fn refine(
+    blocks: &mut Vec<Block>,
+    workspace: &mut Workspace,
+    images: &Images<'_>,
+    settings: Settings<'_>,
+    out: &mut Vec<Block>,
+) {
+    out.clear();
+    for mut block in blocks.drain(..) {
+        if block.take != Favor::Conflict || settings.style != Style::Merge || settings.level < Level::Zealous {
+            if block.take == Favor::Conflict && settings.style == Style::ZDiff3 {
+                block.trim(images, settings.diff.whitespace);
+            }
+            out.push(block);
+            continue;
+        }
+        if block.a.is_empty() || block.b.is_empty() {
+            push(out, block, images, settings.level);
+            continue;
+        }
+        let parts = workspace.diff(images.left.bytes(&block.a), images.right.bytes(&block.b), settings.diff);
+        if parts.is_empty() {
+            block.take = Favor::Ours;
+            out.push(block);
+            continue;
+        }
+        for edit in parts {
+            let a = block.a.start + edit.old.start..block.a.start + edit.old.end;
+            let b = block.b.start + edit.new.start..block.b.start + edit.new.end;
+            push(out, Block { a, b, base: 0..0, take: Favor::Conflict }, images, settings.level);
+        }
+    }
+}
+fn marker(out: &mut Vec<u8>, byte: u8, width: u16, label: &[u8], eol: &[u8]) {
+    out.extend(std::iter::repeat_n(byte, if width == 0 { 7 } else { width.into() }));
+    if !label.is_empty() {
+        out.push(b' ');
+        out.extend_from_slice(label);
+    }
+    out.extend_from_slice(eol);
+}
+fn terminated(out: &mut Vec<u8>, data: &[u8], eol: &[u8]) {
+    out.extend_from_slice(data);
+    if !data.is_empty() && !data.ends_with(b"\n") {
+        out.extend_from_slice(eol);
+    }
+}
+fn render(blocks: &[Block], images: &Images<'_>, s: Settings<'_>) -> Outcome {
+    let mut result = Outcome::default();
+    let out = &mut result.data;
+    let mut cursor = 0;
+    for block in blocks {
+        out.extend_from_slice(images.left.bytes(&(cursor..block.a.start)));
+        cursor = block.a.end;
+        let a = images.left.bytes(&block.a);
+        let b = images.right.bytes(&block.b);
+        let cr = images.left.crlf(block.a.start.saturating_sub(1)) != Some(false)
+            && images.right.crlf(block.b.start.saturating_sub(1)) != Some(false)
+            && images.base.crlf(0) == Some(true);
+        let eol: &[u8] = if cr { b"\r\n" } else { b"\n" };
+        match if block.take == Favor::Conflict { s.favor } else { block.take } {
+            Favor::Ours => out.extend_from_slice(a),
+            Favor::Theirs => out.extend_from_slice(b),
+            Favor::Union => {
+                terminated(out, a, eol);
+                out.extend_from_slice(b);
+            }
+            Favor::Conflict => {
+                result.conflicts += 1;
+                marker(out, b'<', s.marker_size, s.ours, eol);
+                terminated(out, a, eol);
+                if s.style != Style::Merge {
+                    marker(out, b'|', s.marker_size, s.base, eol);
+                    terminated(out, images.base.bytes(&block.base), eol);
+                }
+                marker(out, b'=', s.marker_size, b"", eol);
+                terminated(out, b, eol);
+                marker(out, b'>', s.marker_size, s.theirs, eol);
+            }
+        }
+    }
+    out.extend_from_slice(images.left.bytes(&(cursor..images.left.side.ids.len())));
+    result
+}
+impl Merger {
+    pub fn merge(&mut self, base: &[u8], ours: &[u8], theirs: &[u8], settings: Settings<'_>) -> Outcome {
+        if matches!(settings.driver, Driver::Binary) || [base, ours, theirs].into_iter().any(is_binary) {
+            let (data, conflicts) = match (settings.driver, settings.favor) {
+                (Driver::VirtualAncestor, _) => (base, 0),
+                (_, Favor::Theirs) => (theirs, 0),
+                (_, Favor::Ours) => (ours, 0),
+                _ => (ours, 1),
+            };
+            return Outcome { data: data.to_vec(), conflicts, binary: true };
+        }
+        if self.left.diff(base, ours, settings.diff).is_empty() {
+            return Outcome { data: theirs.to_vec(), ..Outcome::default() };
+        }
+        if self.right.diff(base, theirs, settings.diff).is_empty() {
+            return Outcome { data: ours.to_vec(), ..Outcome::default() };
+        }
+        let images = Images {
+            base: Image { side: &self.left.old, data: base },
+            left: Image { side: &self.left.new, data: ours },
+            right: Image { side: &self.right.new, data: theirs },
+        };
+        combine(&self.left.edits, &self.right.edits, &images, settings, &mut self.blocks);
+        refine(&mut self.blocks, &mut self.refine, &images, settings, &mut self.refined);
+        render(&self.refined, &images, settings)
+    }
+}

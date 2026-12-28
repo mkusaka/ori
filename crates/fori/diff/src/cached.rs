@@ -24,7 +24,25 @@ impl<H: HashKind, S: Trees<H>> Trees<H> for Overlay<'_, H, S> {
         Ok(id)
     }
 }
+/// Porcelain (`diff --cached`) hides intent-to-add entries.
 pub fn tree_to_index<H: HashKind>(
+    store: &impl Trees<H>,
+    old: Option<Id<H>>,
+    index: &Index<H>,
+    emit: impl FnMut(Change<'_, H>) -> Result<()>,
+) -> Result<()> {
+    compare::<H, false>(store, old, index, emit)
+}
+/// Plumbing (`diff-index --cached`) includes intent-to-add entries.
+pub fn diff_index<H: HashKind>(
+    store: &impl Trees<H>,
+    old: Option<Id<H>>,
+    index: &Index<H>,
+    emit: impl FnMut(Change<'_, H>) -> Result<()>,
+) -> Result<()> {
+    compare::<H, true>(store, old, index, emit)
+}
+fn compare<H: HashKind, const INTENT: bool>(
     store: &impl Trees<H>,
     old: Option<Id<H>>,
     index: &Index<H>,
@@ -32,7 +50,7 @@ pub fn tree_to_index<H: HashKind>(
 ) -> Result<()> {
     let view = Overlay { store, changed: RefCell::default() };
     let mut conflicts = Vec::new();
-    let staged = snapshot(&view, index, Some(&mut conflicts))?;
+    let staged = snapshot::<H, INTENT>(&view, index, Some(&mut conflicts))?;
     let mut paths = conflicts.split(|&c| c == 0).filter(|p| !p.is_empty()).peekable();
     tree_to_tree(&view, old, Some(staged), |change| {
         while let Some(path) = paths.next_if(|&p| p <= change.path) {

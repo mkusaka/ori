@@ -3,7 +3,7 @@
 mod build;
 mod cached;
 pub use build::trees_from_index;
-pub use cached::tree_to_index;
+pub use cached::{diff_index, tree_to_index};
 mod raw;
 pub mod text;
 mod walk;

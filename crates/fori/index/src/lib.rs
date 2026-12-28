@@ -9,7 +9,10 @@ mod encode;
 mod merge;
 pub use merge::{Edit, WriteOptions};
 mod rewrite;
+mod split;
 mod stat;
+#[cfg(test)]
+mod storage_tests;
 mod undo;
 use decode::{bad, take, word};
 use fori_core::{Error, FileDigest, HashKind, Id, Result};
@@ -52,6 +55,7 @@ pub struct Index<H: HashKind> {
     prefixes: Vec<u8>,
     extensions: Vec<Extension>,
     monitor: Option<bitmap::Monitor>,
+    scratch_len: usize,
 }
 impl<H: HashKind> Index<H> {
     pub fn empty() -> Self {
@@ -70,6 +74,7 @@ impl<H: HashKind> Index<H> {
             prefixes: Vec::new(),
             extensions: Vec::new(),
             monitor: None,
+            scratch_len: 0,
         }
     }
     pub fn as_bytes(&self) -> &[u8] {
@@ -98,6 +103,9 @@ impl<H: HashKind> Index<H> {
         let mut points = Vec::new();
         let mut prefixes = Vec::new();
         let mut scratch = Vec::new();
+        let mut scratch_len = 0;
+        let mut unnamed = false;
+        let mut sparse = false;
         for i in 0..count {
             if version != 4 || i % BLOCK == 0 {
                 let start = prefixes.len();
@@ -107,7 +115,12 @@ impl<H: HashKind> Index<H> {
                 prefixes.extend_from_slice(&scratch);
                 points.push(Restart { offset: body.len() - data.len(), prefix: start..prefixes.len() });
             }
-            decode::entry::<H>(&mut data, version, &mut scratch)?;
+            let e = decode::entry::<H>(&mut data, version, &mut scratch)?;
+            unnamed |= e.path.is_empty();
+            sparse |= e.mode == 0o040000;
+            if version == 4 {
+                scratch_len = scratch_len.max(e.path.len());
+            }
         }
         let end = body.len() - data.len();
         let mut extensions = Vec::new();
@@ -124,7 +137,16 @@ impl<H: HashKind> Index<H> {
                 _ => return Err(Error::unsupported("mandatory index extension")),
             }
         }
-        let mut index = Self { bytes, version, count, end, checksum, points, prefixes, extensions, monitor: None };
+        let mut index =
+            Self { bytes, version, count, end, checksum, points, prefixes, extensions, monitor: None, scratch_len };
+        if unnamed && index.extension(b"link").is_none() || sparse && index.extension(b"sdir").is_none() {
+            return Err(bad());
+        }
+        if let Some(link) = index.extension(b"link")
+            && link.len() < H::LEN
+        {
+            return Err(bad());
+        }
         if index.extension(b"link").is_none()
             && let Some(data) = index.extension(b"FSMN")
         {
@@ -149,7 +171,7 @@ impl<H: HashKind> Index<H> {
         self.bytes.get(ext.payload.clone())
     }
     pub fn cursor(&self) -> Cursor<'_, H> {
-        Cursor { index: self, scratch: Vec::new(), offset: 12, position: 0 }
+        Cursor { index: self, scratch: Vec::with_capacity(self.scratch_len), offset: 12, position: 0 }
     }
 }
 
@@ -165,6 +187,12 @@ impl<H: HashKind> Cursor<'_, H> {
         self.position
     }
     pub fn advance(&mut self) -> Result<Option<Entry<'_, H>>> {
+        if self.index.extension(b"link").is_some() {
+            return Err(Error::unsupported("iteration requires shared index"));
+        }
+        self.raw_advance()
+    }
+    fn raw_advance(&mut self) -> Result<Option<Entry<'_, H>>> {
         if self.position == self.index.count {
             return Ok(None);
         }
@@ -191,7 +219,7 @@ impl<H: HashKind> Cursor<'_, H> {
         self.offset = p.offset;
         self.position = n - n % stride;
         while self.position < n {
-            self.advance()?;
+            self.raw_advance()?;
         }
         Ok(())
     }

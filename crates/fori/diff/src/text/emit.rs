@@ -3,13 +3,13 @@ use super::{Edit, Options, Side, Workspace, is_binary, lines::space};
 use std::{io::Write, ops::Range};
 
 #[derive(Clone, Copy, Debug)]
-pub struct Unified {
-    pub diff: Options,
+pub struct Unified<'a> {
+    pub diff: Options<'a>,
     pub context: usize,
     pub inter_hunk: usize,
     pub force_text: bool,
 }
-impl Default for Unified {
+impl Default for Unified<'_> {
     fn default() -> Self {
         Self { diff: Options::default(), context: 3, inter_hunk: 0, force_text: false }
     }
@@ -96,7 +96,7 @@ fn records(out: &mut Vec<u8>, side: &Side, bytes: &[u8], range: Range<usize>, pr
 impl Workspace {
     /// Append the patch starting at the first @@. Binary changes return
     /// sizes without a body; the caller supplies the binary path message.
-    pub fn unified(&mut self, old: &[u8], new: &[u8], options: Unified, out: &mut Vec<u8>) -> Stat {
+    pub fn unified(&mut self, old: &[u8], new: &[u8], options: Unified<'_>, out: &mut Vec<u8>) -> Stat {
         if old == new {
             return Stat::Text { added: 0, deleted: 0 };
         }

@@ -183,7 +183,11 @@ impl<H: HashKind> Index<H> {
             out,
             source: &self.bytes,
             run: None,
-            previous: Vec::new(),
+            previous: Vec::with_capacity(if self.version == 4 {
+                self.scratch_len.max(edits.iter().map(|e| e.path().len()).max().unwrap_or_default())
+            } else {
+                0
+            }),
             compressed: self.version == 4,
             extended: false,
             count: 0,
@@ -192,7 +196,7 @@ impl<H: HashKind> Index<H> {
         };
         let mut undo = super::undo::Undo::<H>::new(self.extension(b"REUC"));
         let mut remaining = edits.iter().copied().peekable();
-        let mut scratch = Vec::new();
+        let mut scratch = Vec::with_capacity(self.scratch_len);
         let mut data = self.bytes.get(12..self.end).ok_or_else(bad)?;
         let mut replaced: Option<&[u8]> = None;
         for position in 0..self.count {
@@ -253,6 +257,25 @@ impl<H: HashKind> Index<H> {
         n.copy_from_slice(&count.to_be_bytes());
         self.write_extensions(edits, out)?;
         undo.write(out)?;
+        if let Some(data) = self.extension(b"UNTR") {
+            // Without worktree access we cannot refresh individual directories.
+            // Keep the settings and use Git's no-root form (dir.c:write_untracked_extension).
+            let mut rest = data;
+            let ident = decode::varint(&mut rest)?;
+            decode::take(&mut rest, ident)?;
+            decode::take(&mut rest, 2 * 36 + 4)?;
+            for _ in 0..2 {
+                decode::take(&mut rest, H::LEN)?;
+            }
+            let name = memchr::memchr(0, rest).ok_or_else(bad)?;
+            decode::take(&mut rest, name + 1)?;
+            let header = data.get(..data.len() - rest.len()).ok_or_else(bad)?;
+            let size = u32::try_from(header.len() + 1).map_err(|_| bad())?;
+            out.extend_from_slice(b"UNTR");
+            out.extend_from_slice(&size.to_be_bytes());
+            out.extend_from_slice(header);
+            out.push(0);
+        }
         if let (Some(m), Some(words)) = (&self.monitor, dirty) {
             m.write(out, &words)?;
         }

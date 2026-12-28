@@ -95,9 +95,19 @@ impl Search {
             self.counts[id].1 += 1;
         }
         let (all_x, all_y) = (x.clone(), y.clone());
+        // Compare whole cache lines of interned IDs before checking the
+        // boundary. Keep counts for the full file even when most is equal.
+        while x.len().min(y.len()) >= 8 && a.ids[x.start..x.start + 8] == b.ids[y.start..y.start + 8] {
+            x.start += 8;
+            y.start += 8;
+        }
         while !x.is_empty() && !y.is_empty() && a.ids[x.start] == b.ids[y.start] {
             x.start += 1;
             y.start += 1;
+        }
+        while x.len().min(y.len()) >= 8 && a.ids[x.end - 8..x.end] == b.ids[y.end - 8..y.end] {
+            x.end -= 8;
+            y.end -= 8;
         }
         while !x.is_empty() && !y.is_empty() && a.ids[x.end - 1] == b.ids[y.end - 1] {
             x.end -= 1;

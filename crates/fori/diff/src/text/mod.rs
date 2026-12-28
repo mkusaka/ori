@@ -3,21 +3,37 @@ mod compact;
 mod emit;
 pub use emit::{ShortStat, Stat, Unified};
 mod lines;
+pub mod merge;
 mod myers;
 pub mod rename;
+mod sequence;
 pub use lines::Whitespace;
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug)]
-pub struct Options {
+pub enum Algorithm<'a> {
+    Myers,
+    /// Empty for ordinary patience; otherwise the prefixes from --anchored.
+    Patience(&'a [&'a [u8]]),
+    Histogram,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Options<'a> {
+    pub algorithm: Algorithm<'a>,
     pub minimal: bool,
     pub whitespace: Whitespace,
     pub ignore_blank_lines: bool,
     pub indent_heuristic: bool,
 }
-impl Default for Options {
+impl Default for Options<'_> {
     fn default() -> Self {
-        Self { minimal: false, whitespace: Whitespace::Exact, ignore_blank_lines: false, indent_heuristic: true }
+        Self {
+            algorithm: Algorithm::Myers,
+            minimal: false,
+            whitespace: Whitespace::Exact,
+            ignore_blank_lines: false,
+            indent_heuristic: true,
+        }
     }
 }
 
@@ -54,16 +70,21 @@ pub struct Workspace {
     new: Side,
     table: lines::Table,
     search: myers::Search,
+    sequences: sequence::Sequences,
     edits: Vec<Edit>,
 }
 impl Workspace {
-    pub fn diff(&mut self, old: &[u8], new: &[u8], options: Options) -> &[Edit] {
+    pub fn diff(&mut self, old: &[u8], new: &[u8], options: Options<'_>) -> &[Edit] {
         let (a, b) = (&mut self.old, &mut self.new);
         let classes = self.table.load(a, b, old, new, options.whitespace);
         self.search.prepare(classes);
-        self.search.compare(a, b, 0..a.ids.len(), 0..b.ids.len(), options.minimal);
-        compact::compact(a, b, old, options.indent_heuristic);
-        compact::compact(b, a, new, options.indent_heuristic);
+        if matches!(options.algorithm, Algorithm::Myers) {
+            self.search.compare(a, b, 0..a.ids.len(), 0..b.ids.len(), options.minimal);
+        } else {
+            self.sequences.compare(a, b, new, classes, options, &mut self.search);
+        }
+        compact::compact(a, b, old, options, &mut self.search);
+        compact::compact(b, a, new, options, &mut self.search);
         self.edits.clear();
         let (mut i, mut j) = (0, 0);
         loop {
