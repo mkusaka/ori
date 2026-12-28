@@ -90,6 +90,15 @@ fn nested_tags() -> Test {
     let &[outer, inner, commit, tree] = ids.as_slice() else { return Err("missing ids".into()) };
     let store = repo.store()?;
     let mut buf = Vec::new();
+    use fori_odb::Connectivity;
+    let mut overrides = Overrides::default();
+    overrides.replace(commit, tree);
+    overrides.replace(Id::null(), commit);
+    let mut links = History::new(&store, overrides);
+    links.check(&commit, ObjectKind::Commit)?;
+    links.check(&outer, ObjectKind::Tag)?;
+    assert!(links.check(&outer, ObjectKind::Commit).is_err());
+    assert!(links.check(&Id::null(), ObjectKind::Commit).is_err());
     let mut visited = Vec::new();
     assert_eq!(peel_with(&store, outer, Peel::Tags, &mut buf, |id| visited.push(id))?, (commit, ObjectKind::Commit));
     assert_eq!(visited, [outer, inner, commit]);
@@ -112,6 +121,14 @@ fn portable_changed_paths() -> Test {
     let tips = repo.list::<Sha1>(&["rev-parse", "HEAD"])?;
     let tip = *tips.first().ok_or("missing HEAD")?;
     let store = repo.store()?;
+    let mut history = History::new(&store, Overrides::default());
+    let options = Options {
+        paths: vec![b"missing".to_vec(), b"dir/nothing".to_vec(), "dir/café".as_bytes().to_vec()],
+        ..Default::default()
+    };
+    let expected = repo.list::<Sha1>(&["rev-list", "HEAD", "--", "missing", "dir/nothing", "dir/café"])?;
+    assert_eq!(history.walk(&tips, options)?.collect::<fori_core::Result<Vec<_>>>()?, expected);
+    assert_eq!(history.object_reads(), 3, "commit, root and shared directory");
     // Git 2.98 BDAT for dir/café and dir: signed v1, then unsigned v1 (same bits as v2).
     for bits in [[0xa7, 0x62, 0x2a], [0x95, 0x40, 0x3b]] {
         let mut graph = bytes.clone();
@@ -241,6 +258,7 @@ fn random_history<H: HashKind>() -> Test {
     repo.git(&["commit-graph", "write", "--split=no-merge", "--reachable"], "")?;
     let chain = Graph::<H>::open(&objects).ok_or("missing chain")?;
     assert_eq!(chain.layer_count(), 2);
+    assert!(chain.verify_checksums());
     assert!(chain.corrected_dates());
     compare(&repo, Some(chain))?;
     repo.git(&["-c", "commitGraph.generationVersion=1", "commit-graph", "write", "--reachable"], "")?;
@@ -283,6 +301,14 @@ fn random_history<H: HashKind>() -> Test {
     let mut damaged = std::fs::read(&single)?;
     *damaged.last_mut().ok_or("no trailer")? ^= 1;
     std::fs::remove_file(&single)?;
+    std::fs::write(&single, &damaged)?;
+    let graph = Graph::<H>::open(&objects).ok_or("read rejected a modified trailer")?;
+    assert!(!graph.verify_checksums());
+    let mut unverified = History::with_graph(&store, Overrides::default(), Some(graph));
+    let pos = unverified.position(tip)?;
+    assert_eq!(unverified.get(pos)?.tree, commit.tree);
+    assert_eq!(unverified.object_reads(), 0);
+    *damaged.first_mut().ok_or("no header")? ^= 1;
     std::fs::write(single, damaged)?;
     assert!(Graph::<H>::open(&objects).is_none());
     let mut fallback = History::with_graph(&store, Overrides::default(), Graph::open(&objects));
@@ -340,7 +366,7 @@ fn damage<H: HashKind>(bytes: Vec<u8>) -> Test {
             *byte ^= 1 << (seed >> 29);
         }
         if i % 3 == 0 {
-            assert!(Graph::<H>::parse(mutated).is_none());
+            assert!(Graph::<H>::parse(mutated).is_none_or(|g| !g.verify_checksums()));
             continue;
         }
         if i % 5 == 0 {

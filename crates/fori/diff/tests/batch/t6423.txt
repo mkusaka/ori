@@ -1,0 +1,77 @@
+# Rebuilt tree fixtures from Git t/t6423-merge-rename-directories.sh.
+# Case and original files | changes on A | changes on B. Default content = basename + LF.
+1a z/b z/c | z>y | z/d z/e/f
+1b z/b z/c y/d | z/e | z>y
+1c z/b z/c x/d | z>y | x>z
+1d z/b z/c y/d y/e | z>x y/m y/wham=wham1 | y>x z/n z/wham=wham2
+1e z/oldb=b z/oldc=c | z/oldb>y/newb z/oldc>y/newc | z/d
+1f z/b z/c z/d z/e z/f | z/g | z/b>y/b z/c>y/c z>x
+2a z/b z/c | z/b>y/b z/c>w/c | z/d
+2b z/b z/c | z/b>y/b z/c>w/c | x/d
+3a z/b z/c z/d | | z/b>y/b z/c>y/c z/d>x/d
+3b z/b z/c z/d | z/b>y/b z/c>y/c z/d>x/d | z/d>w/d
+4a z/b z/c z/d z/e | z/b>y/b z/c>y/c z/d>y/d | z/f
+5a z/b z/c y/d | z/e=e1 z/f y/e=e2 | z>y
+5b z/b z/c z/d=d1 | -z/d z>y y/d=d2 | y/d=d3 z/e
+5c z/b z/c x/d=d1 | z>y y/d=d2 x>w | x/d>z/d w/d=d3 y/d=d4 z/e
+5d z/b z/c | z>y y/d=d1 | y/d/e z/d=d2 z/f
+6a z/b z/c z/d | -z/c -z/d | z/b>y/b z/c>y/c
+6b1 z/b z/c z/d z/e | z>y y/e>x/e | z>y y/e>z/e z/f
+6b2 z/b z/c | z>y | z>y z/d
+6c z/b z/c | | z>y z/d
+6d z/b z/c x/d | | z>y x>z
+6e z/b z/c | | z>y y/d=d1 z/d=d2
+7a z/b z/c | z>y | z/b>w/b z/c>x/c z/d
+7b z/b z/c x/d=d1 w/d=d2 | z>y w/d>y/d | x/d>z/d
+7c z/b z/c x/d | z>y x>w | x/d>z/d
+7d z/b z/c x/d | z>y -x | x/d>z/d
+7e z/b z/c x/d=d1 | z>y -x x/d/f y/d/g | x/d>z/d
+8a x/a x/b y/c y/d | x/e y/f | y>z x>y
+8b x/a=a1 x/b=b1 y/a=a2 y/b=b2 | x/e=e1 y/e=e2 | y>z x>y
+8c z/b z/c z/d=#1:10 | -z/d z>y | +z/d=11 z/e
+8d z/b z/c z/d=#1:10 | -z/d z>y | z/e
+8e z/b z/c | z>y | z>w z/d
+9a z/b z/c z/d/e z/d/f z/d/g | z/d>x/w z>y | z/d/h z/i
+9b z/b z/c x/d=#1:10 | z>y x/d=#1:11 | x/d=#0:10 x/d>z/d
+9c z/b z/c x/d x/e w/f | z>y w/f>x/f x/g | x>z
+9d z/a y/b x/c w/d v/e u/f | z>y x>w v>u | z/t y>x w>v
+9e dir1/a dir1/b dir2/d dir2/e dir3/g dir3/h dirN/j dirN/k | dir1/c dir1/yo dir2/f dir2/yo dir3/i dir3/yo dirN/l dirN/yo | dir1>combined dir2>combined dir3>combined dirN>combined
+9f goal/a/foo goal/b/bar goal/b/baz | goal>priority | goal/c
+9g goal/a/foo goal/b/bar goal/b/baz | goal/a>priority/alpha goal/b>priority/beta | goal/c
+9h z/b z/c z/d=#1:8:d | | z/d=#1:8:d:more z/b>y/b z/c>y/c z/d>x/d
+10a z/b z/c | -z/c | z/c>z/d
+10b z/b z/c | -z/c z>y | z/c>z/d z/e
+10c z/a z/b x/c x/d | x/c>w/c z>y | x/c>z/c
+10d z/a z/b z/c x/d x/e x/f | z/c>x/wham z>y | x/f>z/wham x>y
+10e z/a z/b | z>y | z/c
+11a z/a z/b=#1:10 | z/b>z/c | z/b=#1:11
+11b z/a x/b x/c=#1:10 | x/c>z/c | z>y x/c=#1:11
+11c y/a x/b x/c=#1:10 | x/c>y/c | y/c/d x/c=#1:11
+11d z/a x/b x/c=#1:10 | x/c>z/c | z>y y/c/d x/c=#1:11
+11e z/a z/b x/c x/d | z>y y/c=different x/c>w/c | x/c>z/c
+11f z/a z/b x/c=#1:10 x/d | z>y x/c>y/wham | x/d>z/wham
+12a node1/leaf1 node1/leaf2 node2/leaf3 node2/leaf4 | node2>node1/node2 | node1/leaf5 node2/leaf6
+12b1 node1/leaf1 node1/leaf2 node2/leaf3 node2/leaf4 | node2>node1/node2 | node1>node2/node1
+12b2 node1/leaf1 node1/leaf2 node2/leaf3 node2/leaf4 | node2>node1/node2 node1/leaf5 | node1>node2/node1 node2/leaf6
+12c1 node1/leaf1=#1:8:leaf1 node1/leaf2=#1:8:leaf2 node2/leaf3=#1:8:leaf3 node2/leaf4=#1:8:leaf4 | node2>node1/node2 *=side_A | node1>node2/node1 *=side_B
+12c2 node1/leaf1=#1:8:leaf1 node1/leaf2=#1:8:leaf2 node2/leaf3=#1:8:leaf3 node2/leaf4=#1:8:leaf4 | node2>node1/node2 *=side_A node1/leaf5 | node1>node2/node1 *=side_B node2/leaf6
+12d a/b/subdir/foo.t=a/b/subdir/foo | a/b/subdir>subdir | a/b/bar.t=a/b/bar
+12e a/b/foo.t=a/b/foo | a/b/foo.t>foo.t | a/b/bar.t=a/b/bar
+12f dir/subdir/a dir/subdir/b dir/subdir/c dir/subdir/d dir/subdir/e=#1:10 dir/subdir/Makefile=#10:20 dir/subdir/tweaked/f dir/subdir/tweaked/g dir/subdir/tweaked/h dir/subdir/tweaked/Makefile=#20:30 @88 | -dir/subdir/tweaked/f -dir/subdir/tweaked/g dir/subdir/e=#2:10 dir/subdir/Makefile=#11:20 dir/subdir/tweaked/Makefile=#21:30 dir/subdir/e>dir/subdir/newsubdir/e dir>folder | dir/subdir/newfile.c=c_code dir/subdir/newsubdir/newfile.py=python_code dir/subdir/e=#1:11 dir/subdir/Makefile=#10:21 dir/subdir/tweaked/Makefile=#20:31
+12g somefile=upon:a:time:there:was:a subdir/a=#1:10 subdir/b=one:two:three:four:five:six | somefile=once:upon:a:time:there:was:a subdir/c= | somefile>newfile subdir>newdir newfile=upon:a:time:there:was:a:repo newdir/a=#1:11 newdir/b=one:two:three:four:five:six:seven
+12h olddir/a=#3:8 olddir/b= | olddir/a=#3:10 olddir>newdir | olddir/a>olddir/alpha
+12i source/subdir/foo source/bar=#1:7 source/baz | source/subdir/foo>source/foo | source/bar>source/subdir/bar source/baz=baz:more_baz
+12i2 source/subdir/foo source/bar=#1:7 source/baz | source/subdir/foo>source/foo source/bar=#1:8 | source/bar>source/subdir/bar source/baz=baz:more_baz
+12j subdir/foo bar baz | subdir/foo>foo | bar>subdir/bar baz=baz:more_baz
+12k dirB/foo dirA/bar dirA/baz | dirB>dirA | dirA/bar>dirB/bar dirA/baz=baz:more_baz
+12l sub1/file sub2/other | sub1>sub3 sub2/new_add_add_file=conflicting | sub2/new_add_add_file=dissimilar sub1/newfile=brand sub2>sub1/sub2
+12m:A dir/subdir/file=1 | dir>renamed-dir | -dir/subdir/file ~dir/subdir=/dev/null
+12n:B tools/hello world | world>tools/world | tools/hello>hello -world
+12n2 tools/hello world | world>tools/world | tools/hello>hello -world
+12o A/file1=1 B/file1=2 C/other A/stuff=Astuff B/stuff=Bstuff | B/file1>C/file1 | A/file1>D/file2 C/other>A/other
+12p A/file1=1 B/file1=2 C/other A/stuff=Astuff B/stuff=Bstuff | A/file1>D/file2 B/file1>C/file1 | C/other>A/other
+12q A/file1=1 B/file1=2 C/other A/stuff=Astuff B/stuff=Bstuff | -A/file1 B/file1>C/file1 | A/file1>D/file2 C/other>A/other
+13a z/b z/c | z>y | z/d z/e/f
+13b x/d=#1:10 z/b z/c | z>y x/d=#1:11 | x/d=#1:10:eleven x/d>z/d
+13c x/d=#1:10 x/e z/b z/c | z>y x/d>y/d | x/d>z/d
+13d a/z a/y b/x c/w | a/y>b/y c>d | a/y>c/y b>d

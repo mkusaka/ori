@@ -1,3 +1,5 @@
+import os
+
 from . import seed, step
 
 
@@ -66,5 +68,37 @@ def read_tree(r):
     yield step('read-tree', '--empty')
 
 
+def checkout_index(r):
+    seed(r)
+    r.write('a', b'changed')
+    yield step('checkout-index', 'a')
+    yield step('checkout-index', '-f', 'a')
+    yield step('checkout-index', 'absent')
+    (r.root / 'a').unlink()
+    yield step('checkout-index', '-n', 'a')
+    yield step('checkout-index', '-u', 'a')
+    r.write('.git/index.lock', b'held')
+    (r.root / 'a').unlink()
+    yield step('checkout-index', '-u', 'a')
+    yield step('checkout-index', 'a')
+
+
+def index_attrs(r):
+    seed(r)
+    r.setup('config', 'checkout.workers', '2')
+    r.setup('config', 'checkout.thresholdForParallelism', '1')
+    r.write('.gitattributes', b'*.txt ident text eol=crlf\n*.wide working-tree-encoding=UTF-16LE\n')
+    r.write('sub/test.txt', b'one\n$Id$\n')
+    r.write('sub/test.wide', 'abcé'.encode('utf-16le'))
+    r.write('sub/run', b'#!/bin/sh\n').chmod(0o755)
+    os.symlink('sub/test.txt', r.root / 'link')
+    r.setup('add', '.gitattributes', 'link', 'sub')
+    for name in ['.gitattributes', 'link', 'sub/test.txt', 'sub/test.wide', 'sub/run']:
+        (r.root / name).unlink()
+    (r.root / 'sub').rmdir()
+    yield step('checkout-index', '-af')
+
+
 cases = {'write-tree.cache': trees, 'read-tree.index': read_tree, 'read-tree.head': read_head,
+         'checkout-index.files': checkout_index, 'checkout-index.attrs': index_attrs,
          'update-ref.direct': refs, 'symbolic-ref.hooks': ref_hooks}

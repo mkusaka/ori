@@ -1,0 +1,24 @@
+# Rebuilt from Git t6422, setup name: initial | left changes | right changes
+rename-delete-untracked ring=A_pretty_inscription | ring>one-ring-to-rule-them-all | -ring owner=gollum
+rename-modify-add-source a=#1:7 | a=#1:8 | a>b a=something_completely_different
+break1 a=#1:5 b=foo | a>c a=Completely_different_content | a=#1:6
+break2 a=#1:5 b=foo | -a c=#1:5:7 a=Completely_different_content | a=Completely_different_content
+break3 a=#1:5 | a>b | a>b a=foobar
+rename-directory-clean file=#1:6 | -file newfile=#0:6 | file=#1:7 newfile/realfile=junk
+rename-directory-conflict file=#1:6 | -file newfile=#1:6:8 | file=#1:7 newfile/realfile=junk
+rename-directory-2 sub/file=#1:6 | -sub sub=#0:6 | sub/file=#1:7
+rename-content-add a=#1:5 | -a b=#0:5 | a=#1:6 b=hello_world
+2to1 a=#1:5 b=5:4:3:2:1 | a>c b=5:4:3:2:1:0 | b>c a=#1:6
+1to2 a=stuff | a>b | a>c
+1to2-add-source1 a=#1:7 | a>b | a>c a=something_completely_different
+1to2-add-source2 a= | a>b | a>b a=important-info
+1to2-add-dest a=stuff | a>b c=precious-data | a>c b=important-info
+rad foo=original_file | -foo bar=different_file | foo>bar
+rrdd foo bar | foo>baz -bar | bar>baz -foo
+mod6 one=#11:19 three=#31:39 five=#51:59 | -one -three five>six two=#10:19 four=#31:40 | -one -three -five six=#11:20 two=#31:39:forty four=#51:60
+rename-rename irrelevant_file= one=% two=%:more_stuff | one>three two=%:more_stuff:yet_more_stuff | one=%:modification two>three
+rename-add irrelevant_file= one=% | one>three | one=%:modification three=%:more_stuff:yet_more_stuff
+add-rename irrelevant_file= two=%:more_stuff | three=%:modification two=%:more_stuff:yet_more_stuff | two>three
+add-add irrelevant_file= | three=%:modification | three=%:more_stuff:yet_more_stuff
+nested one=%:one two=%:two | -one three=%:uno two=%:dos | -two one=%:eins three=%:zwei
+binary orig=\0:1:2:3:4:5:6:7:8:9:10 | -orig orig-A=\0:1:2:3:4:5:6:7:8:9:10:11 | -orig orig-B=0:\0:1:2:3:4:5:6:7:8:9:10

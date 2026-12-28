@@ -195,21 +195,22 @@ fn stable_read(
     out: &mut Vec<u8>,
     writing: bool,
 ) -> Result<FileStat> {
-    let stat =
-        |s: rustix::io::Result<fs::Stat>| s.map(FileStat::from).map_err(|e| Error::io("stat", path(name), e.into()));
-    let current = || stat(fs::statat(fd, leaf, AtFlags::SYMLINK_NOFOLLOW));
+    let current =
+        || fs::statat(fd, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| Error::io("stat", path(name), e.into()));
     for _ in 0..3 {
         out.clear();
-        let before = match expected.mode & 0o170000 {
+        match expected.mode & 0o170000 {
             0o120000 => {
                 let before = current()?;
-                if before.mode != expected.mode {
+                if FileStat::from(before).mode != expected.mode {
                     return Err(changed());
                 }
                 *out = fs::readlinkat(fd, leaf, std::mem::take(out))
                     .map_err(|e| Error::io("readlink", path(name), e.into()))?
                     .into_bytes();
-                before
+                if unchanged(before, current()?) {
+                    return Ok(before.into());
+                }
             }
             0o100000 => {
                 let file = fs::openat(fd, leaf, flags() | OFlags::NONBLOCK, Mode::empty())
@@ -233,16 +234,23 @@ fn stable_read(
                         Err(e) => return Err(Error::io("read", path(name), e.into())),
                     }
                 }
-                if out.len() != size || before != stat(fs::fstat(&file))? {
-                    continue;
+                // Keep the descriptor open until the nofollow pathname stat.
+                // Matching full device and inode makes that same observation
+                // the post-read metadata check, without a second fstat.
+                if out.len() == size && unchanged(raw, current()?) {
+                    return Ok(before);
                 }
-                before
             }
             _ => return Err(Error::unsupported("non-blob worktree path")),
-        };
-        if before == current()? {
-            return Ok(before);
         }
     }
     Err(changed())
+}
+fn unchanged(a: fs::Stat, b: fs::Stat) -> bool {
+    a.st_dev == b.st_dev
+        && a.st_ino == b.st_ino
+        && a.st_size == b.st_size
+        && a.st_mtime == b.st_mtime
+        && a.st_ctime == b.st_ctime
+        && FileStat::from(a) == FileStat::from(b)
 }

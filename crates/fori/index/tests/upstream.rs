@@ -73,6 +73,17 @@ fn check<H: HashKind>() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(cursor.get(b"prefix-0128", 0)?.map(|e| e.mode), Some(0o100644));
         let list = ["ls-files", "--stage", "--debug", "-v"];
         let before = repo.git(&list);
+        index.verify_checksum()?;
+        let mut wrong = index.original_bytes().to_vec();
+        *wrong.last_mut().ok_or("missing trailer")? ^= 1;
+        fs::write(&file, &wrong)?;
+        let read = Image::<H>::open(wrong, Timestamp::default(), false)?;
+        assert_ne!(read.checksum(), index.checksum());
+        assert_eq!(before, repo.git(&list));
+        assert_eq!(read.entry(read.slot(0).ok_or("slot")?)?, index.entry(index.slot(0).ok_or("slot")?)?);
+        assert!(read.verify_checksum().is_err());
+        assert!(!repo.run(&["fsck"], &[]).status.success());
+        fs::write(&file, index.original_bytes())?;
         let mut bytes = Vec::new();
         index.rewrite(false, &mut bytes)?;
         assert_eq!(bytes, fs::read(&file)?);

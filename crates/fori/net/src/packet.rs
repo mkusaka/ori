@@ -12,7 +12,7 @@ pub enum Packet<'a> {
     Data(&'a [u8]),
 }
 
-fn header(bytes: &[u8]) -> io::Result<usize> {
+pub(crate) fn header(bytes: &[u8]) -> io::Result<usize> {
     let mut size = 0usize;
     for &b in bytes.first_chunk::<4>().ok_or_else(short)? {
         let digit = (b as char).to_digit(16).ok_or_else(|| invalid("packet length"))?;

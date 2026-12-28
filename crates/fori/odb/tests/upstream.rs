@@ -170,10 +170,24 @@ fn loose<H: HashKind>() -> Test {
     drop(tx);
     assert!(!store.contains(&staged)?);
     assert_eq!(fs::read_dir(repo.objects())?.count(), 2);
-    let mut tx = store.transaction();
+    let (mut tx, sibling) = std::thread::scope(|scope| {
+        let task = || {
+            let mut tx = store.transaction();
+            assert_eq!(tx.write(ObjectKind::Blob, b"filtered")?, staged);
+            tx.write(ObjectKind::Blob, b"")?;
+            tx.write(ObjectKind::Blob, b"another")?;
+            Ok::<_, fori_core::Error>(tx)
+        };
+        let first = scope.spawn(task);
+        let second = scope.spawn(task);
+        let failed = |_| fori_core::Error::invalid("writer stopped");
+        Ok::<_, fori_core::Error>((first.join().map_err(failed)??, second.join().map_err(failed)??))
+    })?;
+    assert!(!store.contains(&staged)?);
     assert_eq!(tx.write(ObjectKind::Blob, b"filtered")?, staged);
     assert_eq!(tx.write(ObjectKind::Blob, b"filtered")?, staged);
     tx.commit()?;
+    sibling.commit()?;
     assert_eq!(repo.git(&["cat-file", "blob", &staged.to_string()], &[]), b"filtered");
     let data: Vec<_> = (0..=255u8).cycle().take(160001).collect();
     let name = repo.git(&["hash-object", "-w", "--stdin"], &data);
@@ -271,9 +285,10 @@ fn receive<H: HashKind>(pack: &[u8]) -> Test {
         ObjectStore::<H>::open(target.objects(), &StoreOptions { delta_cache_bytes: Some(0), ..Default::default() })?;
     let opts = fori_odb::ReceiveOptions::default();
     let strict = fori_odb::ReceiveOptions { strict: true, ..Default::default() };
-    assert!(
-        matches!(store.receive_pack(One(pack),&strict),Err(e) if matches!(e.reason(),fori_core::Reason::Unsupported(_)))
-    );
+    let received = store.receive(One(pack), &strict)?;
+    let verified = received.verify(&mut &store)?;
+    assert!(fs::read_dir(&dir)?.flatten().all(|e| e.path().extension().is_none()));
+    drop(verified);
     assert_eq!(fs::read_dir(&dir)?.count(), 0);
     let mut flipped = pack.to_vec();
     flipped[15] ^= 1;
@@ -300,8 +315,16 @@ fn receive<H: HashKind>(pack: &[u8]) -> Test {
         fs::remove_file(occupied)?;
         assert_eq!(fs::read_dir(&dir)?.count(), 0, "left files after failure publishing {ext}");
     }
-    eprintln!("{}: late pack, rev, idx link failures rolled back; no temp files, keep or sidecars", H::FORMAT.name());
-    let result = store.receive_pack(One(pack), &opts)?;
+    let result = store.receive_pack(One(pack), &strict)?;
+    let marker = existing.with_extension("keep");
+    let owned = store.receive_pack(pack, &keep)?;
+    assert!(owned.guard.is_some() && marker.is_file());
+    let peer = store.receive_pack(pack, &keep)?;
+    assert!(peer.guard.is_none());
+    drop(peer);
+    assert!(marker.is_file());
+    drop(owned);
+    assert!(!marker.exists());
     let explicit = fori_odb::ReceiveOptions { pack_path: Some(existing.clone()), ..Default::default() };
     assert!(store.receive_pack(pack, &explicit).is_err());
     let stale = target.0.join("old.idx");

@@ -69,13 +69,28 @@ fn action(attr: Attribute<'_>) -> Option<Text> {
         _ => None,
     }
 }
-pub(crate) fn normalize(
-    config: &Conversion,
-    attrs: &Resolved<'_>,
-    data: &mut Vec<u8>,
-    writing: Option<&[u8]>,
-    indexed: impl FnOnce() -> Result<bool>,
-) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckoutEol {
+    Off,
+    Force,
+    Auto,
+}
+impl CheckoutEol {
+    pub fn select(config: &Conversion, attrs: &Resolved<'_>) -> Self {
+        line_endings(config, attrs).1
+    }
+    pub fn convert(self, data: &[u8]) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Force => memchr::memchr(b'\n', data).is_some(),
+            Self::Auto => {
+                let s = stats(data);
+                s.lf && !s.crlf && !s.binary
+            }
+        }
+    }
+}
+fn line_endings(config: &Conversion, attrs: &Resolved<'_>) -> (Text, CheckoutEol) {
     let mode = action(attrs.get(b"text")).or_else(|| action(attrs.get(b"crlf")));
     let eol = match attrs.get(b"eol") {
         Attribute::Value(b"lf") => Some(false),
@@ -89,12 +104,29 @@ pub(crate) fn normalize(
     } else {
         Text::Binary
     });
+    let checkout = if matches!(mode, Text::Binary) || !eol.unwrap_or(!matches!(mode, Text::Input) && config.crlf) {
+        CheckoutEol::Off
+    } else if matches!(mode, Text::Auto) {
+        CheckoutEol::Auto
+    } else {
+        CheckoutEol::Force
+    };
+    (mode, checkout)
+}
+pub(crate) fn normalize(
+    config: &Conversion,
+    attrs: &Resolved<'_>,
+    data: &mut Vec<u8>,
+    writing: Option<&[u8]>,
+    indexed: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    let (mode, checkout) = line_endings(config, attrs);
     if !matches!(mode, Text::Binary) {
         let s = stats(data);
         let detect = matches!(mode, Text::Auto);
         if !(detect && s.binary) {
             let convert = s.crlf && (!detect || !indexed()?);
-            let checkout = eol.unwrap_or(!matches!(mode, Text::Input) && config.crlf);
+            let checkout = checkout != CheckoutEol::Off;
             let unsafe_change = convert && !checkout || s.lf && checkout && (!detect || !s.crlf || convert);
             if unsafe_change && let Some(name) = writing {
                 if config.safe == SafeCrlf::Warn {

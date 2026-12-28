@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 use fori_core::{HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
+use fori_diff::{Intent, trees_for_splice};
 use fori_diff::{PublishTrees, Raw, ReadTrees, TreeIter, append_entry, tree_to_tree, trees_from_index};
-use fori_index::Index;
+use fori_index::{Image, Index, WriteOptions};
 use std::{cell::Cell, fs, path::PathBuf, process::Command};
 struct Repo {
     path: PathBuf,
     writes: Cell<usize>,
     reads: Cell<usize>,
+    largest_batch: Cell<usize>,
 }
 impl Drop for Repo {
     fn drop(&mut self) {
@@ -43,6 +45,7 @@ impl<H: HashKind> ReadTrees<H> for Repo {
 }
 impl<H: HashKind> PublishTrees<H> for Repo {
     fn verify(&self, ids: &[Id<H>]) -> Result<()> {
+        self.largest_batch.set(self.largest_batch.get().max(ids.len()));
         for id in ids {
             let hex = id.hex();
             let (dir, name) = hex.as_str().split_at(2);
@@ -57,10 +60,19 @@ impl<H: HashKind> PublishTrees<H> for Repo {
         hash_object(ObjectKind::Tree, data)
     }
 }
+fn image<H: HashKind>(bytes: Vec<u8>) -> Result<Image<H>> {
+    Image::open(bytes, Default::default(), false)
+}
+fn installed<H: HashKind>(index: &Index<H>, payload: &[u8], skip_hash: bool) -> Result<Vec<u8>> {
+    let plan = index.splice(&[], &WriteOptions { skip_hash, ..Default::default() })?;
+    let mut bytes = Vec::new();
+    plan.write(Some(payload), &mut bytes)?;
+    Ok(bytes)
+}
 fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let path = std::env::temp_dir().join(format!("fori-diff-{}-{}", std::process::id(), H::FORMAT.name()));
     fs::create_dir(&path)?;
-    let repo = Repo { path, writes: Cell::new(0), reads: Cell::new(0) };
+    let repo = Repo { path, writes: Cell::new(0), reads: Cell::new(0), largest_batch: Cell::new(0) };
     repo.git(&["init", "-q", &format!("--object-format={}", H::FORMAT.name())]);
     let p = &repo.path;
     fs::create_dir(p.join("unchanged"))?;
@@ -69,12 +81,13 @@ fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>>
     fs::write(p.join("a.txt"), b"before")?;
     repo.git(&["add", "."]);
     let initial = Index::<H>::parse(fs::read(p.join(".git/index"))?)?;
-    let (root, payload) = fori_diff::trees_with_cache(&repo, &initial)?;
+    let (root, payload) = trees_for_splice(&repo, &initial.splice(&[], &Default::default())?)?;
+    assert!(repo.largest_batch.get() >= 2);
     let old = Id::<H>::parse(repo.git(&["write-tree"]).trim_ascii())?;
     assert_eq!(root, old);
-    let installed = initial.with_cache_tree(&payload, false)?;
-    assert_eq!(installed, fs::read(p.join(".git/index"))?);
-    fs::write(p.join(".git/index"), installed)?;
+    let bytes = installed(&initial, &payload, false)?;
+    assert_eq!(bytes, fs::read(p.join(".git/index"))?);
+    fs::write(p.join(".git/index"), bytes)?;
     assert_eq!(Id::<H>::parse(repo.git(&["write-tree"]).trim_ascii())?, old);
     repo.writes.set(0);
     fs::remove_file(p.join("a"))?;
@@ -82,29 +95,30 @@ fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>>
     fs::write(p.join("a/é\t\n"), b"after")?;
     fs::write(p.join("a.txt"), b"after")?;
     repo.git(&["add", "-A", "--", "a", "a.txt"]);
-    let index = Index::<H>::parse(fs::read(p.join(".git/index"))?)?;
+    let index = image::<H>(fs::read(p.join(".git/index"))?)?;
     let new = Id::<H>::parse(repo.git(&["write-tree"]).trim_ascii())?;
     let mut staged = Vec::new();
-    fori_diff::tree_to_index(&repo, Some(old), &index, |change| {
+    fori_diff::staged(&repo, Some(old), &index, Intent::Hide, |change| {
         Raw { nul: true, quote_path: true }.append(&mut staged, change)
     })?;
     assert_eq!(staged, repo.git(&["diff-index", "--cached", "--raw", "-z", old.hex().as_str()]));
-    let (built, payload) = fori_diff::trees_with_cache(&repo, &index)?;
+    assert_eq!(repo.reads.get(), 1, "only the HEAD root, not the cached sibling");
+    let (built, payload) = trees_for_splice(&repo, &index.splice(&[], &Default::default())?)?;
     assert_eq!(built, new);
     assert_eq!(repo.writes.get(), 2);
-    let cached = Index::<H>::parse(fs::read(p.join(".git/index"))?)?;
+    let cached = image::<H>(fs::read(p.join(".git/index"))?)?;
     assert_eq!(cached.extension(b"TREE"), Some(payload.as_slice()));
-    let installed = index.with_cache_tree(&payload, false)?;
-    assert_eq!(installed, cached.as_bytes());
-    assert_eq!(cached.with_cache_tree(&payload, false)?, installed);
-    assert!(Index::<H>::parse(cached.with_cache_tree(&payload, true)?)?.checksum().is_null());
+    let bytes = installed(&index, &payload, false)?;
+    assert_eq!(bytes, cached.as_bytes());
+    assert_eq!(installed(&cached, &payload, false)?, bytes);
+    assert!(Index::<H>::parse(installed(&cached, &payload, true)?)?.checksum().is_null());
     assert_eq!(trees_from_index(&repo, &cached)?, new);
     assert_eq!(repo.writes.get(), 2);
     repo.reads.set(0);
     let mut unchanged = Vec::new();
     let raw = Raw { nul: true, quote_path: true };
     tree_to_tree(&repo, Some(new), Some(new), |e| raw.append(&mut unchanged, e))?;
-    fori_diff::diff_index(&repo, Some(new), &cached, |e| raw.append(&mut unchanged, e))?;
+    fori_diff::staged(&repo, Some(new), &cached, Intent::Show, |e| raw.append(&mut unchanged, e))?;
     assert!(unchanged.is_empty());
     assert_eq!(repo.reads.get(), 0);
     assert_eq!(repo.writes.get(), 2);
@@ -128,6 +142,7 @@ fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>>
             assert_eq!(out, expected);
         }
     }
+    splice_and_sparse(&repo, old, new)?;
     random_trees(&repo, new)?;
     let writes_before = repo.writes.get();
     let hex = new.hex();
@@ -160,9 +175,9 @@ fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>>
         &mut bytes,
     )?;
     fs::write(p.join(".git/index"), &bytes)?;
-    let conflict = Index::<H>::parse(bytes)?;
+    let conflict = image::<H>(bytes)?;
     let mut actual = Vec::new();
-    fori_diff::tree_to_index(&repo, Some(old), &conflict, |change| {
+    fori_diff::staged(&repo, Some(old), &conflict, Intent::Hide, |change| {
         Raw { nul: true, quote_path: true }.append(&mut actual, change)
     })?;
     let expected = repo.git(&["diff-index", "--cached", "--raw", "-z", old.hex().as_str()]);
@@ -171,6 +186,67 @@ fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>>
         "{}: 6 seeded tree pairs with D/F and intent, diff-index --cached --raw -z, diff-tree -r --raw -z, quotePath on/off, unmerged U, byte-identical TREE install and refresh, missing-object checks passed",
         H::FORMAT.name()
     );
+    Ok(())
+}
+fn splice_and_sparse<H: HashKind>(
+    repo: &Repo,
+    old: Id<H>,
+    new: Id<H>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let path = repo.path.join(".git/index");
+    repo.git(&[
+        "-c",
+        "maintenance.auto=false",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "-qm",
+        "before sparse",
+    ]);
+    repo.git(&["sparse-checkout", "set", "--sparse-index", "--cone", "unchanged"]);
+    let raw = Raw { nul: true, quote_path: true };
+    for version in [3, 4] {
+        repo.git(&["update-index", &format!("--index-version={version}")]);
+        let before = image::<H>(fs::read(&path)?)?;
+        assert!(before.extension(b"sdir").is_some());
+        assert!(before.cursor().get(b"a/", 0)?.is_some_and(|e| e.flags.skip_worktree));
+        let mut bytes = Vec::new();
+        fori_diff::staged(repo, Some(old), &before, Intent::Hide, |c| raw.append(&mut bytes, c))?;
+        assert_eq!(
+            bytes,
+            repo.git(&["diff", "--cached", "--no-renames", "--raw", "-z", "--no-abbrev", old.hex().as_str()])
+        );
+        let mut added = Vec::new();
+        fori_diff::staged(repo, None, &before, Intent::Hide, |c| raw.append(&mut added, c))?;
+        let mut all = Vec::new();
+        tree_to_tree(repo, None, Some(new), |c| raw.append(&mut all, c))?;
+        assert_eq!(added, all);
+        let mut file = before.cursor().get(b"a.txt", 0)?.ok_or("missing ordinary leaf")?;
+        file.mode = 0o100755;
+        let edits = [fori_index::Edit::Put(file)];
+        let denied = [fori_index::Edit::Remove(b"a/file")];
+        assert!(before.splice(&denied, &Default::default()).is_err());
+        let plan = before.splice(&edits, &Default::default())?;
+        let writes = repo.writes.get();
+        let (id, payload) = trees_for_splice(repo, &plan)?;
+        assert_eq!(repo.writes.get(), writes + 1);
+        let mut candidate = Vec::new();
+        plan.write(Some(&payload), &mut candidate)?;
+        repo.git(&["update-index", "--chmod=+x", "a.txt"]);
+        let expected = repo.git(&["ls-files", "--sparse", "--stage", "-z"]);
+        assert_eq!(Id::<H>::parse(repo.git(&["write-tree"]).trim_ascii())?, id);
+        let upstream = image::<H>(fs::read(&path)?)?;
+        assert_eq!(Some(payload.as_slice()), upstream.extension(b"TREE"));
+        fs::write(&path, candidate)?;
+        assert_eq!(expected, repo.git(&["ls-files", "--sparse", "--stage", "-z"]));
+        assert_eq!(Id::<H>::parse(repo.git(&["write-tree"]).trim_ascii())?, id);
+        fs::write(&path, before.as_bytes())?;
+    }
+    repo.git(&["sparse-checkout", "disable"]);
     Ok(())
 }
 fn random_trees<H: HashKind>(repo: &Repo, mut old: Id<H>) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -200,12 +276,18 @@ fn random_trees<H: HashKind>(repo: &Repo, mut old: Id<H>) -> std::result::Result
         let intent = format!("intent-{seed}");
         fs::write(repo.path.join(&intent), b"later")?;
         repo.git(&["add", "-N", &intent]);
-        let index = Index::<H>::parse(fs::read(repo.path.join(".git/index"))?)?;
+        let index = image::<H>(fs::read(repo.path.join(".git/index"))?)?;
         let mut staged = Vec::new();
-        fori_diff::diff_index(repo, Some(old), &index, |e| raw.append(&mut staged, e))?;
+        fori_diff::staged(repo, Some(old), &index, Intent::Show, |e| raw.append(&mut staged, e))?;
         assert_eq!(staged, repo.git(&["diff-index", "--cached", "--raw", "-z", old.hex().as_str()]));
+        staged.clear();
+        fori_diff::staged(repo, Some(old), &index, Intent::Hide, |e| raw.append(&mut staged, e))?;
+        assert_eq!(
+            staged,
+            repo.git(&["diff", "--cached", "--raw", "--no-renames", "--no-abbrev", "-z", old.hex().as_str()])
+        );
         let new = Id::<H>::parse(repo.git(&["write-tree"]).trim_ascii())?;
-        let (built, payload) = fori_diff::trees_with_cache(repo, &index)?;
+        let (built, payload) = trees_for_splice(repo, &index.splice(&[], &Default::default())?)?;
         assert_eq!(built, new);
         let updated = Index::<H>::parse(fs::read(repo.path.join(".git/index"))?)?;
         assert_eq!(updated.extension(b"TREE"), Some(payload.as_slice()));

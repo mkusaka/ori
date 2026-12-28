@@ -162,8 +162,7 @@ fn lock_index(ctx: &Context<'_>) -> Result<Lock> {
     let config = &ctx.repo.config;
     config.boolean("index.skiphash", false)?;
     fori_repo::Hooks::new(&ctx.repo)?;
-    if config.boolean("core.sparsecheckout", false)?
-        || config.boolean("core.splitindex", false)?
+    if config.boolean("core.splitindex", false)?
         || config.boolean("core.ignorestat", false)?
         || config.boolean("index.recordendofindexentries", false)?
         || config.raw("core.bigfilethreshold").is_some()

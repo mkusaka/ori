@@ -36,7 +36,9 @@ impl Options {
                 }
                 b"--file" => opts.file = Some(iter.next().ok_or_else(|| Error::invalid("missing file"))?.into()),
                 b"--" if iter.len() == 0 => break,
-                _ if flag == b"-" || flag.starts_with(b"--") => return Ok(None),
+                _ if flag == b"-" || flag.starts_with(b"--") => {
+                    return Err(Error::unsupported("commit option or pathspec"));
+                }
                 _ if flag.starts_with(b"-") => {
                     flag = flag.strip_prefix(b"-").unwrap_or_default();
                     while let Some((&opt, tail)) = flag.split_first() {
@@ -58,7 +60,7 @@ impl Options {
                                 }
                                 break;
                             }
-                            _ => return Ok(None),
+                            _ => return Err(Error::unsupported("commit option")),
                         }
                         flag = tail;
                     }

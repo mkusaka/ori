@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use fori_core::{Error, HashKind, Id, Result};
-use fori_diff::Item;
+use fori_core::{HashKind, Id, Result};
+mod trie;
 
 use super::{History, Options, Position};
 mod rewrite;
@@ -16,7 +16,7 @@ pub(super) struct Choice {
 #[derive(Default)]
 pub(super) struct Paths<H: HashKind> {
     irrelevant: HashSet<Position>,
-    items: HashMap<(Id<H>, usize), Option<Item<H>>>,
+    trie: trie::Trie<H>,
     choices: HashMap<Position, Choice>,
     pub skipped: usize,
     pub(super) rewritten_counts: HashMap<Position, usize>,
@@ -31,11 +31,7 @@ impl<H: HashKind> Paths<H> {
     ) -> Result<Self> {
         let mut paths = Self::default();
         if !options.paths.is_empty() {
-            for path in &options.paths {
-                if path.contains(&0) || path.split(|&b| b == b'/').any(|part| matches!(part, b"" | b"." | b"..")) {
-                    return Err(Error::invalid("expected a literal repository path"));
-                }
-            }
+            paths.trie = trie::Trie::compile(&options.paths)?;
             paths.irrelevant.clone_from(excluded);
             // Range endpoints still matter when choosing which parent to simplify to.
             for &id in bottom {
@@ -43,15 +39,6 @@ impl<H: HashKind> Paths<H> {
             }
         }
         Ok(paths)
-    }
-
-    fn item(&mut self, history: &mut History<'_, H>, tree: Id<H>, i: usize, path: &[u8]) -> Result<Option<Item<H>>> {
-        if let Some(&item) = self.items.get(&(tree, i)) {
-            return Ok(item);
-        }
-        let item = history.tree_item(tree, path)?;
-        self.items.insert((tree, i), item);
-        Ok(item)
     }
 
     fn same(
@@ -69,15 +56,18 @@ impl<H: HashKind> Paths<H> {
             return Ok(true);
         }
         for (i, path) in paths.iter().enumerate() {
+            if path.is_empty() {
+                return Ok(old.is_none() && tree == fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?);
+            }
             if first && history.graph().and_then(|g| g.filter(id)).is_some_and(|f| !f.maybe_changed(path)) {
                 self.skipped = self.skipped.saturating_add(1);
                 continue;
             }
             let before = match old {
-                Some(t) => self.item(history, t, i, path)?,
+                Some(t) => self.trie.item(history, t, i)?,
                 None => None,
             };
-            if before != self.item(history, tree, i, path)? {
+            if before != self.trie.item(history, tree, i)? {
                 return Ok(false);
             }
         }

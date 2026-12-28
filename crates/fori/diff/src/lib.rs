@@ -3,8 +3,8 @@
 mod build;
 mod cached;
 mod direct;
-pub use build::{trees_for_splice, trees_from_index, trees_with_cache};
-pub use cached::{Intent, diff_index, staged, tree_to_index};
+pub use build::{trees_for_splice, trees_from_index};
+pub use cached::{Intent, staged};
 pub mod merge;
 mod raw;
 pub mod text;

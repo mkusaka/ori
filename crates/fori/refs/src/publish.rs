@@ -181,7 +181,7 @@ impl<H: HashKind> Files<H> {
         let head = RefName::new(b"HEAD")?;
         let head_target = self.read(head)?;
         let mut redirected = Vec::new();
-        for edit in tx.edits {
+        for (slot, edit) in tx.edits.iter().enumerate() {
             let mut current = edit.name.as_bytes().to_vec();
             let mut chain = Vec::new();
             let (mut lock, raw) = loop {
@@ -211,6 +211,9 @@ impl<H: HashKind> Files<H> {
                 break (lock, raw);
             };
             let name = RefName::new(&current)?;
+            if let Some(hook) = &tx.hook {
+                hook.check_target(slot, &current)?;
+            }
             let old = match &raw {
                 Some(Target::Direct(id, _)) => Some(*id),
                 Some(Target::Symbolic(_)) => self.resolve(name)?.id,

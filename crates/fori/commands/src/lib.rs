@@ -2,21 +2,30 @@
 #![forbid(unsafe_code)]
 
 mod add;
+mod branch;
 mod cat_file;
+mod checkout_index;
 mod commit;
 mod diff;
 mod effects;
+mod fetch;
 mod for_each_ref;
 mod index_pack;
+mod ls_remote;
 mod merge_base;
 mod options;
 mod ranges;
 mod read_tree;
+mod refs;
+mod remote;
 mod rev_list;
 mod rev_parse;
 mod revision;
+mod show_ref;
 mod stage;
 mod status;
+mod transfer;
+mod update_ref;
 mod working;
 mod write_tree;
 
@@ -32,6 +41,7 @@ use std::path::PathBuf;
 pub enum ExitStatus {
     Success = 0,
     Failure = 1,
+    NoMatch = 2,
     Fatal = 128,
     Usage = 129,
 }
@@ -87,18 +97,29 @@ fn output_error(e: io::Error) -> Error {
 type Driver = fn(&mut Context<'_>, &[OsString]) -> Result<ExitStatus>;
 
 const COMMANDS: &[(&[u8], Driver)] = &[
+    (b"check-ref-format", refs::check),
+    (b"var", refs::var),
     (b"rev-parse", rev_parse::run),
     (b"rev-list", rev_list::run),
     (b"merge-base", merge_base::run),
     (b"for-each-ref", for_each_ref::run),
+    (b"branch", branch::run),
+    (b"refs", refs::run),
+    (b"show-ref", show_ref::run),
     (b"status", status::run),
     (b"add", add::run),
     (b"read-tree", read_tree::run),
     (b"write-tree", write_tree::run),
+    (b"update-ref", update_ref::run),
+    (b"symbolic-ref", update_ref::symbolic),
     (b"diff", diff::run),
     (b"commit", commit::run),
     (b"cat-file", cat_file::run),
+    (b"checkout-index", checkout_index::run),
     (b"index-pack", index_pack::run),
+    (b"fetch", fetch::run),
+    (b"ls-remote", ls_remote::run),
+    (b"remote", remote::run),
 ];
 
 pub fn run(args: &[OsString]) -> ExitStatus {

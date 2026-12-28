@@ -55,7 +55,9 @@ fn probe<H: HashKind>(
     }
     let mut parents = Parents::default();
     for (&slot, dst) in slots.iter().zip(stats) {
-        *dst = parents.stat(root, image.path(slot)?)?
+        let name = image.path(slot)?;
+        *dst =
+            if name.ends_with(b"/") && image.extension(b"sdir").is_some() { None } else { parents.stat(root, name)? }
     }
     Ok(())
 }
@@ -65,19 +67,17 @@ pub fn scan_pages<H: HashKind>(
     selection: Selection<'_>,
     mut consume: impl FnMut(FactsPage<'_>) -> Result<()>,
 ) -> Result<()> {
-    if image.extension(b"sdir").is_some() {
-        return Err(Error::unsupported("sparse worktree scan"));
-    }
+    let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
+    let fd = open(root, scan::flags() | OFlags::DIRECTORY, Mode::empty())
+        .map_err(|e| Error::io("open worktree", root, e.into()))?;
+    let sparse = crate::tracked::sparse(image, &fd)?;
     let mut slots = Vec::new();
     // Borrow validated names from the image, without decoding stat or IDs.
     // Listing still needs every name to distinguish untracked entries.
     if let Selection::All(mode) = selection
         && mode != Untracked::No
     {
-        let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
-        let fd = open(root, scan::flags() | OFlags::DIRECTORY, Mode::empty())
-            .map_err(|e| Error::io("open worktree", root, e.into()))?;
-        let dirs = crate::tracked::Directory::build(image.slots().map(|slot| image.path(slot)))?;
+        let dirs = crate::tracked::Directory::build(image.slots().map(|slot| image.path(slot)), sparse)?;
         let result = scan::listing(repo, image, mode, dirs, fd, vec![None; image.len()])?;
         let paths = &result.untracked;
         let mut ordinals = image.slots();
@@ -99,9 +99,6 @@ pub fn scan_pages<H: HashKind>(
             return Ok(());
         }
     }
-    let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
-    let fd = open(root, crate::scan::flags() | OFlags::DIRECTORY, Mode::empty())
-        .map_err(|e| Error::io("open worktree", root, e.into()))?;
     let mut stats = Vec::new();
     let paths = Paths::default();
     let mut emit = |part: &[Slot]| {

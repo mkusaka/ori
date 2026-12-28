@@ -113,7 +113,10 @@ impl<H: HashKind> Index<H> {
         undo: &mut Vec<usize>,
     ) -> Result<()> {
         let Some(stage) = edit.stage() else { return Ok(()) };
-        for slash in memchr::memchr_iter(b'/', edit.path()) {
+        for (depth, slash) in memchr::memchr_iter(b'/', edit.path()).enumerate() {
+            if depth >= 128 {
+                return Err(Error::unsupported("index nesting exceeds 128 levels"));
+            }
             let prefix = edit.path().get(..slash).ok_or_else(bad)?;
             let i = edits.partition_point(|x| x.path() < prefix);
             if edits.iter().skip(i).take_while(|x| x.path() == prefix).any(|x| x.stage() == Some(stage)) {
@@ -138,17 +141,25 @@ impl<H: HashKind> Index<H> {
         if !opts.racily_dirty.is_sorted() {
             return Err(Error::invalid("unsorted racy paths"));
         }
-        if self.extension(b"link").is_some()
-            || (self.extension(b"sdir").is_some() && (!edits.is_empty() || !opts.racily_dirty.is_empty()))
-        {
-            return Err(Error::unsupported("editing split or sparse index"));
+        if self.extension(b"link").is_some() {
+            return Err(Error::unsupported("editing unresolved split index"));
         }
+        let sparse = self.extension(b"sdir").is_some();
         let mut cuts = Vec::with_capacity(edits.len());
         let mut undo = Vec::new();
         for &edit in edits {
             self.ancestors(edit, edits, &mut cuts, &mut undo)?;
             let path = edit.path();
             let first = self.lower(path, 0);
+            // Changing an existing materialized leaf cannot expose or
+            // displace a collapsed directory. Other edits need cone policy.
+            if sparse
+                && (!self.matches(first, path, 0)
+                    || self.row(first)?.flags.skip_worktree
+                    || edit.stage().is_some_and(|s| s != 0))
+            {
+                return Err(Error::unsupported("sparse index edit needs expansion"));
+            }
             match edit {
                 Edit::Stat(_, stat) => {
                     if !self.matches(first, path, 0) {
@@ -182,7 +193,7 @@ impl<H: HashKind> Index<H> {
             let n = self.lower(path, 0);
             if self.matches(n, path, 0) {
                 let mut e = self.row(n)?;
-                if e.stat.is_racy(e.mode, opts.timestamp, opts.nanoseconds) {
+                if !e.flags.skip_worktree && e.stat.is_racy(e.mode, opts.timestamp, opts.nanoseconds) {
                     e.stat.size = 0;
                     cuts.push(Cut { range: n..n + 1, entry: Some(e), smudge: true });
                 }

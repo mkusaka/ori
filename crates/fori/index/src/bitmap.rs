@@ -117,3 +117,27 @@ impl Monitor {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_dirty_words_across_run_edges() -> Result<()> {
+        let m = Monitor { version: 2, token: b"abc".to_vec(), dirty: vec![1 << 63, 1, 0, 1 << 3] };
+        let mut dirty = Vec::new();
+        m.copy(&mut dirty, 2, 0, 64);
+        m.copy(&mut dirty, 67, 64, 147);
+        assert_eq!(dirty, [(1 << 61) | (1 << 62), 0, 0, 1]);
+        let mut data = Vec::new();
+        m.write(&mut data, &dirty)?;
+        let mut v1 = 1u32.to_be_bytes().to_vec();
+        v1.extend_from_slice(&1234u64.to_be_bytes());
+        v1.extend_from_slice(data.get(16..).ok_or_else(bad)?);
+        let decoded = Monitor::parse(&v1, 211)?;
+        assert_eq!(decoded.version, 1);
+        assert_eq!(decoded.token, b"1234");
+        assert_eq!(decoded.dirty, dirty);
+        Ok(())
+    }
+}

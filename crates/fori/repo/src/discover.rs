@@ -312,6 +312,7 @@ impl Repository {
                 match ext {
                     b"noop" | b"worktreeconfig" | b"preciousobjects" => (),
                     b"partialclone" if v.is_some() => (),
+                    b"partialclone" => return Err(Error::invalid("missing partial clone remote")),
                     b"objectformat" if version == 1 => {
                         format = Format::from_name(v.unwrap_or_default())
                             .ok_or_else(|| Error::unsupported("object format"))?
@@ -324,7 +325,20 @@ impl Repository {
                         }
                     }
                     b"noop-v1" if version == 1 => (),
-                    b"noop-v1" | b"objectformat" | b"refstorage" => {
+                    b"objectstorage" if version == 1 => {
+                        if v != Some(b"files") {
+                            return Err(Error::unsupported("object storage"));
+                        }
+                    }
+                    b"noop-v1"
+                    | b"objectformat"
+                    | b"refstorage"
+                    | b"objectstorage"
+                    | b"compatobjectformat"
+                    | b"relativeworktrees"
+                    | b"submodulepathconfig"
+                        if version == 0 =>
+                    {
                         return Err(Error::invalid("extension requires version 1"));
                     }
                     _ if version == 0 => (),
@@ -366,6 +380,11 @@ impl Repository {
         includes.set_head(f.head, (ref_storage == RefStorage::Reftable).then_some(format));
         includes.expand(&mut c, Some(&f.git), false)?;
         includes.expand(&mut c, Some(&f.git), true)?;
+        // Command and global settings do not relocate the discovered root,
+        // but Git still validates each core.bare assignment.
+        for value in c.all("core.bare") {
+            crate::config::boolean(value)?;
+        }
         let base = worktree.as_deref().filter(|p| cwd.starts_with(p)).unwrap_or(&cwd);
         let index_file = setting(base, "GIT_INDEX_FILE").unwrap_or_else(|| f.git.join("index"));
         let objects_dir = setting(base, "GIT_OBJECT_DIRECTORY").unwrap_or_else(|| f.common.join("objects"));

@@ -2,6 +2,7 @@ use super::*;
 mod cache;
 mod parallel;
 mod recursive;
+mod scenarios;
 use std::{fmt::Write, path::PathBuf, process::Command};
 
 struct Repo(PathBuf);
@@ -194,6 +195,8 @@ fn check<'a, H: HashKind>(
             b"1" => 1,
             b"2" => 2,
             b"3" => 3,
+            b"4" => 4,
+            b"5" => 5,
             _ => return Err(Error::invalid("unexpected message path count")),
         };
         let paths: Vec<_> = fields.by_ref().take(paths).map(<[u8]>::to_vec).collect();

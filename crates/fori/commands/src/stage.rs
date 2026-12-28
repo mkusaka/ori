@@ -31,11 +31,25 @@ impl<H: HashKind> Snapshot<H> {
         self.identity.clone()
     }
     pub(super) fn unchanged(&self, path: &Path) -> bool {
-        Self::read(path).is_ok_and(|current| match (&self.metadata, &current.metadata) {
-            (Some(a), Some(b)) => same(a, b) && self.index.as_bytes() == current.index.as_bytes(),
-            (None, None) => true,
-            _ => false,
-        })
+        let Some(before) = &self.metadata else {
+            return matches!(path.try_exists(), Ok(false));
+        };
+        let Ok(mut file) = File::open(path) else {
+            return false;
+        };
+        if !file.metadata().is_ok_and(|m| same(before, &m)) {
+            return false;
+        }
+        let mut buf = [0; 16384];
+        for chunk in self.index.original_bytes().chunks(buf.len()) {
+            let Some(out) = buf.get_mut(..chunk.len()) else {
+                return false;
+            };
+            if file.read_exact(out).is_err() || out != chunk {
+                return false;
+            }
+        }
+        file.metadata().is_ok_and(|m| same(before, &m)) && path.metadata().is_ok_and(|m| same(before, &m))
     }
 
     pub(super) fn read(path: &Path) -> Result<Self> {
@@ -59,8 +73,8 @@ impl<H: HashKind> Snapshot<H> {
             }
             // Coarse racy slots form a superset; refine under the configured stat policy.
             let index = Image::open(bytes, StatData::from(&before).mtime, false)?;
-            if index.extension(b"link").is_some() || index.extension(b"sdir").is_some() {
-                return Err(Error::unsupported("split or sparse index"));
+            if index.extension(b"link").is_some() {
+                return Err(Error::unsupported("split index"));
             }
             return Ok(Self { index, metadata: Some(before), identity: Default::default() });
         }

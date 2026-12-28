@@ -78,6 +78,9 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
         Some((parts.next()?, parts.next()?))
     }) {
         let branch = branch.strip_suffix(b"@").ok_or_else(missing)?;
+        if !suffix.iter().all(u8::is_ascii_digit) {
+            return Err(Error::unsupported("reflog date or selector"));
+        }
         (branch, Some(number(suffix)?))
     } else {
         (name, None)

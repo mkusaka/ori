@@ -40,6 +40,19 @@ def revisions(r):
     yield step('rev-list', '--all')
 
 
+def implicit_paths(r):
+    seed(r)
+    r.write('subdir/file', b'one\n')
+    r.setup('add', 'subdir')
+    r.setup('commit', '-qm', 'directory')
+    r.setup('commit', '--allow-empty', '-qm', 'empty')
+    for paths in [('subdir',), ('subdir/',), ('./subdir/file',), ('a', 'subdir'), ('.',), ('--', '.')]:
+        yield step('rev-list', 'HEAD', *paths)
+    r.cwd = r.root/'subdir'
+    yield step('rev-list', 'HEAD', '.')
+    yield step('rev-list', 'HEAD', 'file')
+
+
 def empty(r):
     yield step('rev-list', '--all')
     yield step('rev-list', '--count', '--branches')
@@ -69,6 +82,26 @@ def tracking(r):
     r.setup('config', 'remote.origin.url', '.')
     r.setup('config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
     r.setup('branch', '--set-upstream-to=origin/main', 'main')
+
+
+def branches(r):
+    yield step('branch', '--show-current')
+    yield step('branch', '--list')
+    tracking(r)
+    for args in [(), ('--show-current',), ('--list', '*o*'), ('-a',), ('-r',), ('-v',), ('-vv',),
+                 ('-avv',), ('-rvv',), ('-a', '--list', 'origin/*'), ('--sort=-refname',),
+                 ('--merged', 'topic'), ('--contains=HEAD',), ('--points-at', 'topic'),
+                 ('--format=%(HEAD)%(refname:short)%00%(upstream:short)%(upstream:track)',),
+                 ('-a', '--format=%(refname) %(symref) %(objectname:short) %(subject)')]:
+        yield step('branch', *args)
+    r.setup('switch', '--detach', '-q', 'topic')
+    yield step('branch', '--show-current')
+    yield step('branch', '-avv')
+    yield step('branch', '--format=%(HEAD)%(refname) %(subject)')
+    r.setup('commit', '--allow-empty', '-qm', 'detached')
+    yield step('branch', '--list')
+    r.setup('switch', '--detach', '-q', 'HEAD~1')
+    yield step('branch', '-v')
 
 
 def ref_pages(r):
@@ -132,4 +165,5 @@ def random_walk(r):
 
 
 cases = {'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
-         'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages}
+         'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
+         'branch.list': branches, 'rev-list.implicit-paths': implicit_paths}

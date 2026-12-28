@@ -115,12 +115,23 @@ fn layouts() {
     safe("bare", "safe.bareRepository", "all", "ok");
     safe("normal/.git", "safe.bareRepository", "explicit", "ok");
     safe("normal", "core.bare", "true", "ok");
+    safe("normal", "core.bare", "foo", "error");
     run(&["-C", "normal", "config", "core.worktree", "../../separate"]);
     check("normal", &[], "ok");
-    for (version, expected) in [(0, "ok"), (1, "error"), (2, "error")] {
+    for (version, extension, expected) in [
+        (0, "objectStorage=files", "error"),
+        (1, "objectStorage=files", "ok"),
+        (1, "objectStorage=unknown", "error"),
+        (0, "relativeWorktrees=false", "error"),
+        (0, "submodulePathConfig=false", "error"),
+        (0, "compatObjectFormat=sha256", "error"),
+        (0, "unknown=test", "ok"),
+        (1, "unknown=test", "error"),
+        (2, "unknown=test", "error"),
+    ] {
         fs::write(
             root.join("bare/config"),
-            format!("[core]\nrepositoryformatversion={version}\nbare=true\n[extensions]\nunknown=test\n"),
+            format!("[core]\nrepositoryformatversion={version}\nbare=true\n[extensions]\n{extension}\n"),
         )
         .unwrap();
         check("bare", &[], expected)

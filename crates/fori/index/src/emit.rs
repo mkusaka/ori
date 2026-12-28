@@ -116,6 +116,9 @@ impl<H: HashKind> Splice<'_, H> {
         if let Some(m) = &self.index.monitor {
             m.write(out, dirty)?;
         }
+        if self.index.extension(b"sdir").is_some() {
+            out.extend_from_slice(b"sdir\0\0\0\0");
+        }
         Ok(())
     }
 }

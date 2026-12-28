@@ -30,6 +30,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--stdin" => stdin = true,
             b"--fix-thin" => opts.fix_thin = true,
             b"--strict" => opts.strict = true,
+            _ if bytes.starts_with(b"--strict=") => {
+                opts.strict = true;
+                let settings = std::str::from_utf8(&bytes[9..]).map_err(|_| Error::invalid("invalid fsck options"))?;
+                for setting in settings.split([',', ' ']).filter(|s| !s.is_empty()) {
+                    let (name, level) = setting.split_once('=').ok_or_else(|| Error::invalid("invalid fsck option"))?;
+                    opts.fsck.set(name, level)?;
+                }
+            }
             b"--keep" => opts.keep = Some(Vec::new()),
             b"--rev-index" => opts.no_reverse_index = false,
             b"--index-version=1" => opts.index_v1 = true,
@@ -71,12 +79,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 fn receive<H: HashKind>(ctx: &mut Context<'_>, mut opts: ReceiveOptions, stdin: bool) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
-    let result = if stdin {
+    let received = if stdin {
         opts.pipe = std::fs::metadata("/dev/stdin").is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_socket());
-        store.receive_pack(io::stdin().lock(), &opts)?
+        store.receive(io::stdin().lock(), &opts)?
     } else {
-        store.index_file(&opts)?
+        store.receive_file(&opts)?
     };
+    let verified = if opts.strict {
+        received.verify(&mut fori_history::History::new(&store, Default::default()))?
+    } else {
+        received.verify(&mut &store)?
+    };
+    let result = verified.install()?;
+    if let Some(guard) = result.guard {
+        guard.persist();
+    }
     if stdin {
         ctx.out.write_all(if result.kept { b"keep\t" } else { b"pack\t" }).map_err(output_error)?;
     }

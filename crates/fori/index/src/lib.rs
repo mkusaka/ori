@@ -77,6 +77,8 @@ impl<H: HashKind> Index<H> {
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
+    /// Check structure and order. Like ordinary Git reads, retain the trailer
+    /// without hashing the file; integrity checks call `verify_checksum`.
     pub fn parse(bytes: Vec<u8>) -> Result<Self> {
         Self::parse_at(bytes, Timestamp::default(), false)
     }
@@ -84,13 +86,6 @@ impl<H: HashKind> Index<H> {
         let (body, trailer) =
             bytes.split_at_checked(bytes.len().checked_sub(H::LEN).ok_or_else(bad)?).ok_or_else(bad)?;
         let checksum = Id::<H>::from_bytes(trailer).ok_or_else(bad)?;
-        if !checksum.is_null() {
-            let mut hash = H::File::default();
-            hash.update(body);
-            if hash.finish() != checksum {
-                return Err(Error::corrupt("index checksum"));
-            }
-        }
         let mut data = body;
         if take(&mut data, 4)? != b"DIRC" {
             return Err(bad());
@@ -122,6 +117,9 @@ impl<H: HashKind> Index<H> {
         {
             return Err(bad());
         }
+        if index.extension(b"sdir").is_some_and(|payload| !payload.is_empty()) {
+            return Err(Error::unsupported("sparse directory extension payload"));
+        }
         if let Some(link) = index.extension(b"link")
             && link.len() < H::LEN
         {
@@ -140,8 +138,22 @@ impl<H: HashKind> Index<H> {
     pub fn is_empty(&self) -> bool {
         self.layout.rows.is_empty()
     }
+    /// The stored trailer, not a digest calculated on read.
     pub fn checksum(&self) -> Id<H> {
         self.checksum
+    }
+    /// For fsck. An all-zero trailer denotes index.skipHash, as in Git's verify_hdr.
+    pub fn verify_checksum(&self) -> Result<()> {
+        if self.checksum.is_null() {
+            return Ok(());
+        }
+        let end = self.bytes.len().checked_sub(H::LEN).ok_or_else(bad)?;
+        let mut hash = H::File::default();
+        hash.update(self.bytes.get(..end).ok_or_else(bad)?);
+        if hash.finish() != self.checksum {
+            return Err(Error::corrupt("index checksum"));
+        }
+        Ok(())
     }
     pub fn version(&self) -> u32 {
         self.version

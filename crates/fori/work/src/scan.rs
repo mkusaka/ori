@@ -244,6 +244,7 @@ impl<H: HashKind> Walk<'_, H> {
         collapse: bool,
     ) -> Result<bool> {
         let mut has_rules = false;
+        let lookup = tracked.lookup();
         // DirEntry owns a CString on Linux. RawDir lends names from one
         // getdents buffer per worker, reused before descending.
         #[cfg(target_os = "linux")]
@@ -288,7 +289,7 @@ impl<H: HashKind> Walk<'_, H> {
                 t => t,
             };
             let directory = kind == FileType::Directory;
-            let indexed = tracked.tracked(key);
+            let indexed = lookup(key);
             if let Some(position) = indexed {
                 if !directory || self.mode == Untracked::Normal {
                     continue;
@@ -345,9 +346,10 @@ pub fn scan<H: HashKind>(repo: &Repository, index: &Index<H>, untracked: Untrack
     let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
     let fd = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())
         .map_err(|e| Error::io("open worktree", root, e.into()))?;
-    if index.extension(b"link").is_some() || index.extension(b"sdir").is_some() {
-        return Err(Error::unsupported("split or sparse worktree scan"));
+    if index.extension(b"link").is_some() {
+        return Err(Error::unsupported("split worktree scan"));
     }
+    let sparse = crate::tracked::sparse(index, &fd)?;
     let mut tracked = vec![None; index.len()];
     let jobs = crate::tracked::workers(index.len());
     if untracked == Untracked::No {
@@ -357,6 +359,7 @@ pub fn scan<H: HashKind>(repo: &Repository, index: &Index<H>, untracked: Untrack
     let mut cursor = index.cursor();
     let dirs = Directory::build(
         (0..index.len()).map(|_| cursor.advance()?.map(|e| e.path).ok_or_else(|| Error::corrupt("short index"))),
+        sparse,
     )?;
     listing(repo, index, untracked, dirs, fd, tracked)
 }

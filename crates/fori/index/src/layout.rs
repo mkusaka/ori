@@ -81,6 +81,20 @@ fn compressed(data: &mut &[u8], names: &mut Vec<u8>, previous: usize, limit: usi
     Ok((name, len))
 }
 
+#[inline]
+fn plain(data: &mut &[u8], expected: usize, header: usize) -> Result<usize> {
+    let len = if expected == 4095 { memchr::memchr(0, data).filter(|&n| n >= 4095).ok_or_else(bad)? } else { expected };
+    let Some((_, tail)) = data.split_at_checked(len) else { return Err(bad()) };
+    // The header and name are disjoint parts of this row, both in the image.
+    let pad = 8 - ((header + len) % 8);
+    let Some((padding, next)) = tail.split_at_checked(pad) else { return Err(bad()) };
+    if padding.iter().any(|&b| b != 0) {
+        return Err(bad());
+    }
+    *data = next;
+    Ok(len)
+}
+
 // The active stack contains just the ancestors of the previous path. Its
 // entries are created in prefix order, so no sort or path copies are needed.
 #[inline]
@@ -109,6 +123,12 @@ fn directories(
         match b {
             0 => return Err(bad()),
             b'/' => {
+                if i == 0 || tail.get(i - 1) == Some(&b'/') {
+                    return Err(bad());
+                }
+                if active.len() >= 128 {
+                    return Err(Error::unsupported("index nesting exceeds 128 levels"));
+                }
                 active.push(dirs.len());
                 dirs.push(Directory { first: pos, end: count, len: (start + i + 1) as u32 });
             }
@@ -196,18 +216,7 @@ impl Layout {
                 (name, len, layout.names.as_slice())
             } else {
                 let name = size - data.len();
-                let len = if expected == 4095 {
-                    memchr::memchr(0, data).filter(|&n| n >= 4095).ok_or_else(bad)?
-                } else {
-                    expected
-                };
-                let Some((_, tail)) = data.split_at_checked(len) else { return Err(bad()) };
-                let pad = 8 - ((size - tail.len() - offset) % 8);
-                let Some((padding, next)) = tail.split_at_checked(pad) else { return Err(bad()) };
-                if padding.iter().any(|&b| b != 0) {
-                    return Err(bad());
-                }
-                *data = next;
+                let len = plain(data, expected, name - offset)?;
                 (name, len, bytes)
             };
             let row = Span { offset: offset as u32, name: name as u32, len: len as u32, bits, extra };
@@ -232,7 +241,17 @@ impl Layout {
             if row.stage() != 0 {
                 layout.conflicts.push(i);
             }
-            layout.sparse |= mode == 0o040000;
+            if layout.sparse && prev.ends_with(b"/") && path.starts_with(prev) {
+                return Err(bad());
+            }
+            if mode == 0o040000 {
+                if extra & 0x4000 == 0 || row.stage() != 0 || !path.ends_with(b"/") {
+                    return Err(bad());
+                }
+                layout.sparse = true;
+            } else if path.ends_with(b"/") {
+                return Err(bad());
+            }
             if (StatData { mtime, ..StatData::default() }).is_racy(mode, time, nanos) {
                 layout.racy.push(Slot(i));
             }

@@ -24,11 +24,23 @@ fn untracked(value: &[u8]) -> Result<Untracked> {
         b"no" => Ok(Untracked::No),
         b"normal" => Ok(Untracked::Normal),
         b"all" => Ok(Untracked::All),
-        _ => Err(Error::invalid("invalid untracked files mode")),
+        _ if [b"false".as_slice(), b"off", b"no", b""].iter().any(|v| value.eq_ignore_ascii_case(v)) => {
+            Ok(Untracked::No)
+        }
+        _ if [b"true".as_slice(), b"on", b"yes"].iter().any(|v| value.eq_ignore_ascii_case(v)) => Ok(Untracked::Normal),
+        _ => match std::str::from_utf8(value).ok().and_then(|s| s.parse::<i64>().ok()) {
+            Some(0) => Ok(Untracked::No),
+            Some(_) => Ok(Untracked::Normal),
+            None => Err(Error::invalid("invalid untracked files mode")),
+        },
     }
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if matches!(args,[arg] if arg=="-h") {
+        ctx.line(b"usage: git status [--porcelain[=<version>]] [-b] [-z] [-u[<mode>]]")?;
+        return Ok(ExitStatus::Usage);
+    }
     let mut opts = Options {
         v2: false,
         nul: false,
@@ -56,7 +68,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             bytes if bytes.starts_with(b"-u") => {
                 opts.untracked = untracked(bytes.strip_prefix(b"-u").unwrap_or_default())?
             }
-            _ => return Ok(ExitStatus::Usage),
+            b"--ignore-submodules=none" => (),
+            _ => return Err(Error::unsupported("status option")),
         }
     }
     if !porcelain && !opts.nul {
@@ -82,9 +95,15 @@ struct Record<H: HashKind> {
 fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
     ctx.root()?;
     let layout = &ctx.repo.layout;
-    let head = revision::head::<H>(layout)?;
     let base = Snapshot::<H>::read(&layout.index_file)?;
     let store = ctx.objects()?;
+    ctx.repo.config.boolean("index.skiphash", false)?;
+    let mut observed = scan(&ctx.repo, &base.index, opts.untracked)?;
+    let mut dirty = Vec::new();
+    let updates =
+        refresh(ctx, &base, &store, &observed, opts.untracked, |slot, y, disk, sub| dirty.push((slot, y, disk, sub)))?;
+    // Filters may have moved HEAD. Git collects staged changes only after refresh.
+    let head = revision::head::<H>(layout)?;
     let mut records = Vec::new();
     let mut names = Vec::new();
     let empty = Item { mode: 0, id: Id::null() };
@@ -117,9 +136,8 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
         Ok(())
     })?;
     let staged = records.len();
-    ctx.repo.config.boolean("index.skiphash", false)?;
-    let mut observed = scan(&ctx.repo, &base.index, opts.untracked)?;
-    let updates = refresh(ctx, &base, &store, &observed, |entry, y, disk, sub| {
+    for (slot, y, disk, sub) in dirty {
+        let entry = base.index.entry(slot)?;
         let existing = records
             .get(..staged)
             .and_then(|s| s.binary_search_by(|r| names.get(r.name.clone()).unwrap_or_default().cmp(entry.path)).ok());
@@ -133,14 +151,13 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
             names.extend_from_slice(entry.path);
             records.push(Record { name: start..names.len(), x: b'.', y, head: index, index, disk, stages: None, sub });
         }
-    })?;
+    }
     // Refresh filters can create files or stage paths. Collect untracked paths against
     // the original index after these effects, without replaying any conversion.
     if updates.filter_ran && opts.untracked != Untracked::No {
         observed.untracked = scan(&ctx.repo, &base.index, opts.untracked)?.untracked;
     }
     if !updates.is_empty()
-        && base.index.extension(b"sdir").is_none()
         && let Some(locked) = working::LockedIndex::optional(ctx, base)
     {
         locked.check(ctx, updates)?.refresh(ctx)?;
@@ -153,17 +170,20 @@ pub(super) fn refresh<H: HashKind>(
     base: &Snapshot<H>,
     store: &fori_odb::ObjectStore<H>,
     scan: &fori_work::Scan,
-    mut changed: impl FnMut(fori_index::Entry<'_, H>, u8, u32, [u8; 4]),
+    untracked: Untracked,
+    mut changed: impl FnMut(fori_index::Slot, u8, u32, [u8; 4]),
 ) -> Result<Updates<H>> {
     let policy = working::policy(ctx)?;
     let mut updates = Updates::for_image(base);
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?;
-    let mut cursor = base.index.cursor();
+    if scan.tracked.len() != base.index.len() {
+        return Err(Error::corrupt("worktree scan length"));
+    }
     let mut data = Vec::new();
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
-    for actual in &scan.tracked {
-        let position = cursor.position().saturating_add(1);
-        let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("worktree scan length"))?;
+    for (slot, actual) in base.index.slots().zip(&scan.tracked) {
+        let position = slot.index().saturating_add(1);
+        let entry = base.index.entry(slot)?;
         if entry.stage != 0 {
             let disk = actual
                 .as_ref()
@@ -171,7 +191,7 @@ pub(super) fn refresh<H: HashKind>(
                 .map(|file| working::mode(file, None, policy))
                 .transpose()?
                 .unwrap_or_default();
-            changed(entry, b'U', disk, *b"N...");
+            changed(slot, b'U', disk, *b"N...");
             continue;
         }
         if entry.flags.assume_valid || entry.flags.skip_worktree {
@@ -181,9 +201,14 @@ pub(super) fn refresh<H: HashKind>(
             && let Some(file) = actual
             && file.mode & 0o170000 == 0o040000
         {
-            let sub = submodule(ctx, entry.path, entry.id)?;
+            let ignore = ctx.repo.config.get("diff.ignoresubmodules");
+            if ignore == Some(b"all") {
+                continue;
+            }
+            let listing = if ignore == Some(b"untracked") { Untracked::No } else { untracked };
+            let sub = submodule(ctx, entry.path, entry.id, listing)?;
             if sub != *b"S..." {
-                changed(entry, b'M', entry.mode, sub);
+                changed(slot, b'M', entry.mode, sub);
             }
             continue;
         }
@@ -227,12 +252,12 @@ pub(super) fn refresh<H: HashKind>(
             }
             _ => b'D',
         };
-        changed(entry, y, disk, *b"N...");
+        changed(slot, y, disk, *b"N...");
     }
     Ok(updates)
 }
 
-fn submodule<H: HashKind>(ctx: &Context<'_>, path: &[u8], id: Id<H>) -> Result<[u8; 4]> {
+fn submodule<H: HashKind>(ctx: &Context<'_>, path: &[u8], id: Id<H>, listing: Untracked) -> Result<[u8; 4]> {
     let cwd = ctx.root()?.join(std::ffi::OsStr::from_bytes(path));
     let mut state = *b"S...";
     if !cwd.join(".git").try_exists().map_err(|e| Error::io("inspect submodule", &cwd, e))? {
@@ -265,8 +290,8 @@ fn submodule<H: HashKind>(ctx: &Context<'_>, path: &[u8], id: Id<H>) -> Result<[
         modified = true;
         Ok(())
     })?;
-    let seen = scan(&child.repo, &base.index, Untracked::Normal)?;
-    refresh(&child, &base, &store, &seen, |_, _, _, _| modified = true)?;
+    let seen = scan(&child.repo, &base.index, listing)?;
+    refresh(&child, &base, &store, &seen, listing, |_, _, _, _| modified = true)?;
     {
         let [_, commit, dirty, untracked] = &mut state;
         if head.id != Some(id) {

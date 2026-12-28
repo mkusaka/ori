@@ -34,6 +34,22 @@ fn command(cmd: &[u8], path: &[u8]) -> Vec<u8> {
     out.extend_from_slice(rest);
     out
 }
+use crate::process::{Direction, FilterMeta, Filters};
+#[derive(Default)]
+pub struct SmudgeFilters(Filters);
+impl SmudgeFilters {
+    /// Synchronous checkout does not grant can-delay to a process driver.
+    pub fn apply(
+        &mut self,
+        repo: &Repository,
+        driver: &[u8],
+        name: &[u8],
+        meta: FilterMeta<'_>,
+        data: &mut Vec<u8>,
+    ) -> Result<bool> {
+        apply(&mut self.0, repo, driver, name, Direction::Smudge(meta), data)
+    }
+}
 pub(crate) fn clean(
     filters: &mut crate::process::Filters,
     repo: &Repository,
@@ -42,15 +58,28 @@ pub(crate) fn clean(
     data: &mut Vec<u8>,
 ) -> Result<bool> {
     let Attribute::Value(driver) = attribute else { return Ok(false) };
+    apply(filters, repo, driver, name, Direction::Clean, data)
+}
+fn apply(
+    filters: &mut Filters,
+    repo: &Repository,
+    driver: &[u8],
+    name: &[u8],
+    direction: Direction<'_>,
+    data: &mut Vec<u8>,
+) -> Result<bool> {
     let Some(driver) = repo.policies()?.conversion.driver(driver) else { return Ok(false) };
     let required = driver.required;
     if let Some(cmd) = driver.process.as_deref().filter(|p| !p.is_empty()) {
-        let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
-        return filters.clean(root, repo, cmd, name, data, required);
+        return filters.apply(direction, repo, cmd, name, data, required);
     }
-    let Some(cmd) = driver.clean.as_deref().filter(|s| !s.is_empty()) else {
+    let command_line = match direction {
+        Direction::Clean => &driver.clean,
+        Direction::Smudge(_) => &driver.smudge,
+    };
+    let Some(cmd) = command_line.as_deref().filter(|s| !s.is_empty()) else {
         if required {
-            return Err(Error::invalid("missing required clean filter"));
+            return Err(Error::invalid("missing required filter"));
         }
         return Ok(false);
     };
@@ -65,7 +94,7 @@ pub(crate) fn clean(
     if output.status.success() {
         *data = output.stdout
     } else if required {
-        return Err(Error::invalid("required clean filter failed"));
+        return Err(Error::invalid("required filter failed"));
     }
     Ok(true)
 }

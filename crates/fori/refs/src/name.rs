@@ -34,6 +34,10 @@ impl<'a> RefName<'a> {
         Self::check(name, true)
     }
 
+    pub fn check_onelevel_pattern(name: &[u8]) -> Result<()> {
+        Self::check(name, true)
+    }
+
     fn check(name: &[u8], mut wildcard: bool) -> Result<()> {
         if name == b"@"
             || name.ends_with(b".")

@@ -3,8 +3,9 @@ use crate::{PackedRefs, Peel, Target, parse_loose, transaction::log_record};
 use fori_core::{HashKind, Id, Result, Sha1, Sha256};
 use std::cmp::Reverse;
 
-fn mutate(mut seed: u64, input: &[u8], mut read: impl FnMut(&[u8])) {
-    for _ in 0..2048 {
+fn mutate(mut seed: u64, input: &[u8], mut read: impl FnMut(&[u8])) -> usize {
+    let mut completed = 0;
+    for _ in 0..4096 {
         let mut bytes = input.to_vec();
         for _ in 0..=seed % 4 {
             seed ^= seed << 13;
@@ -18,10 +19,12 @@ fn mutate(mut seed: u64, input: &[u8], mut read: impl FnMut(&[u8])) {
             }
         }
         read(&bytes);
+        completed += 1;
     }
+    completed
 }
 
-fn check<H: HashKind>() -> Result<()> {
+fn check<H: HashKind>() -> Result<usize> {
     let name = b"refs/heads/main";
     let id = Id::<H>::parse("ab".repeat(H::LEN).as_bytes())?;
     let mut delta = Delta::default();
@@ -33,7 +36,7 @@ fn check<H: HashKind>() -> Result<()> {
     );
     let table = delta.encode(1, 1)?;
     Snapshot::<H>::default().apply(&table)?;
-    mutate(91, &table, |bytes| {
+    let tables = mutate(91, &table, |bytes| {
         let _ = Snapshot::<H>::default().apply(bytes);
     });
     let packed = format!(
@@ -41,22 +44,27 @@ fn check<H: HashKind>() -> Result<()> {
         id.hex().as_str(),
         id.hex().as_str()
     );
-    mutate(37, packed.as_bytes(), |bytes| {
+    let packed_count = mutate(37, packed.as_bytes(), |bytes| {
         let _ = PackedRefs::<H>::parse(bytes);
     });
-    for data in [id.hex().as_bytes(), b"ref: refs/heads/main\n"] {
+    let [oid, symref] = [id.hex().as_bytes(), b"ref: refs/heads/main\n"].map(|data| {
         mutate(73, data, |bytes| {
             let _ = parse_loose::<H>(bytes);
-        });
-    }
-    Ok(())
+        })
+    });
+    assert_eq!([tables, packed_count, oid, symref], [4096; 4]);
+    eprintln!(
+        "{} completed mutations: reftable={tables}, packed-refs={packed_count}, loose ID={oid}, loose symref={symref}",
+        std::any::type_name::<H>()
+    );
+    Ok(tables + packed_count + oid + symref)
 }
 
 #[test]
 fn mutated_tables_packed_and_loose() -> Result<()> {
-    check::<Sha1>()?;
-    check::<Sha256>()?;
-    eprintln!("2048 mutations each of reftable, packed-refs, loose OID and loose symref for each hash (16384 total)");
+    let total = check::<Sha1>()? + check::<Sha256>()?;
+    assert_eq!(total, 32768);
+    eprintln!("{total} completed mutation parses without panic");
     Ok(())
 }
 

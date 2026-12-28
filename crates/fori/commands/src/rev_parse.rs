@@ -4,6 +4,11 @@ use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut output = Vec::new();
+    let mut line = |value: &[u8]| {
+        output.extend_from_slice(value);
+        output.push(b'\n');
+    };
     let mut verify = false;
     let mut abbrev = false;
     let mut short = None;
@@ -27,8 +32,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 } else {
                     layout.git_dir.as_os_str().as_bytes()
                 };
-                let bytes = path.to_owned();
-                ctx.line(&bytes)?;
+                line(path);
             }
             b"--show-toplevel" => {
                 let path = layout
@@ -36,11 +40,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     .as_ref()
                     .ok_or_else(|| Error::invalid("this operation must be run in a work tree"))?
                     .clone();
-                ctx.line(path.as_os_str().as_bytes())?;
+                line(path.as_os_str().as_bytes());
             }
             b"--is-inside-work-tree" => {
                 let inside = layout.worktree.as_ref().is_some_and(|p| ctx.cwd.starts_with(p));
-                ctx.line(if inside { b"true" } else { b"false" })?;
+                line(if inside { b"true" } else { b"false" });
             }
             bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("rev-parse option")),
             spec => {
@@ -53,7 +57,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         return Err(Error::invalid("Needed a single revision"));
                     }
                 } else if !value.is_empty() {
-                    ctx.line(&value)?;
+                    line(&value);
                 }
             }
         }
@@ -61,9 +65,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if verify {
         let value = pending.ok_or_else(|| Error::invalid("Needed a single revision"))?;
         if !value.is_empty() {
-            ctx.line(&value)?;
+            line(&value);
         }
     }
+    ctx.out.write_all(&output).map_err(crate::output_error)?;
     Ok(ExitStatus::Success)
 }
 

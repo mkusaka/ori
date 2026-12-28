@@ -1,0 +1,13 @@
+# Rebuilt from Git t6430: c0 | first side | second side
+simple a=hello b=hello c=hello d/e=hello | a=hello:goodbye | a=hello:hello d/e=hello:hello
+remove a=hello b=hello c=hello d/e=hello | a=hello:hello d/e=hello:hello | a=remove-conflict -b
+df1 a=hello b=hello c=hello d/e=hello | a=hello:hello d/e=hello:hello | -b b/c=df-1
+df2 a=hello b=hello c=hello d/e=hello | a=hello:hello d/e=hello:hello | -a a/c=df-2
+df3 a=hello b=hello c=hello d/e=hello | a=hello:hello d/e=hello:hello | -d d=df-3
+symlink-ancestor ~foo=bar | | -foo foo/bar=
+rename-empty-worktree a=hello b=hello c=hello d/e=hello | a>e | -b b/c=df-1
+remove-empty-dir a=hello:hello b=hello c=hello d/e=hello:hello | | -d/e
+submodule a=hello b=hello c=hello d/e=hello | -d ^d=c1 | a=remove-conflict -b
+copy-rename a=hello b=hello c=hello d/e=hello | e=hello | a>e
+rename-link a=hello b=hello c=hello d/e=hello | a>e | a>e ~a=e
+triple-rename sub1=just_a_file sub2/file1=content1 sub2/file2=content2 sub2/file3=content3 simple/bar=base | -sub1 sub2>sub1 | simple/bar=base:more

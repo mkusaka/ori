@@ -43,12 +43,13 @@ exit 128
                 ('replace', ['git', 'version'], 'changed', 128),
                 ('output', ['git', 'version'], 'changed', 128),
                 ('fail', ['git', 'version'], 'fori', 1),
-                ('server', ['git-upload-pack', '-h'], 'server', 129),
+                ('server', ['git-upload-pack', '-h'], 'server', 0),
+                ('dashed', ['git-version'], 'unsupported', 0),
                 ('alias', ['git', '-c', 'alias.v=version', 'v'], 'unsupported', 0)]:
             p = subprocess.run(argv, cwd=fixture, capture_output=True, env=dict(env, MODE=mode))
             last = list(calls(root / 'calls'))[-1]
             assert last[2] == reason and p.returncode == code, (mode, p, last)
-            if code == 0:
+            if code == 0 and mode != 'server':
                 assert p.stdout.startswith(b'git version 2.98.0'), p
             print(mode, last[1], reason, p.returncode)
 

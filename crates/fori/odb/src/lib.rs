@@ -12,7 +12,7 @@ mod probe;
 pub use pack::Reader;
 pub use page::{Batch, Body};
 mod receive;
-pub use receive::{ReceiveOptions, ReceivedPack};
+pub use receive::{Connectivity, Fsck, KeepGuard, ReceiveOptions, Received, ReceivedPack, Verified};
 mod write;
 pub use write::Transaction;
 

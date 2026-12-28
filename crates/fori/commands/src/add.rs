@@ -32,7 +32,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"-A" | b"--all" => opts.all = true,
             b"-u" | b"--update" => opts.update = true,
             b"-n" | b"--dry-run" => opts.dry = true,
-            option if option.starts_with(b"-") => return Ok(ExitStatus::Usage),
+            option if option.starts_with(b"-") => return Err(Error::unsupported("add option")),
             path => opts.paths.push(path),
         }
     }
@@ -48,15 +48,28 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
-    let locked = working::LockedIndex::<H>::take(ctx)?;
     if !opts.update && !opts.all && opts.paths.is_empty() {
+        if ctx.repo.config.boolean("advice.addemptypathspec", true)? {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "Nothing specified, nothing added.\nhint: Maybe you wanted to say 'git add .'?\nhint: Disable this message with \"git config set --global advice.addEmptyPathspec false\""
+            );
+        }
         return Ok(ExitStatus::Success);
     }
-    let updates = plan(ctx, locked.base(), &opts)?;
+    let specs = opts.paths.iter().map(|path| normalize(&ctx.repo.layout.prefix, path)).collect::<Result<Vec<_>>>()?;
+    for name in &specs {
+        if !name.is_empty() && fs::symlink_metadata(ctx.root()?.join(OsStr::from_bytes(name)).join(".git")).is_ok() {
+            return Err(Error::unsupported("nested repository"));
+        }
+    }
+    let locked = working::LockedIndex::<H>::take(ctx)?;
+    let (updates, status) = plan(ctx, locked.base(), &opts, &specs)?;
     if !opts.dry && !updates.is_empty() {
         locked.check(ctx, updates)?.publish(ctx)?;
     }
-    Ok(ExitStatus::Success)
+    Ok(status)
 }
 
 fn normalize(prefix: &[u8], path: &[u8]) -> Result<Vec<u8>> {
@@ -99,16 +112,21 @@ fn show(out: &mut dyn std::io::Write, path: &[u8], remove: bool) -> Result<()> {
 }
 
 pub(super) fn tracked<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>) -> Result<Updates<H>> {
-    plan(ctx, base, &Options { update: true, ..Options::default() })
+    plan(ctx, base, &Options { update: true, ..Options::default() }, &[]).map(|(updates, _)| updates)
 }
 
-fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'_>) -> Result<Updates<H>> {
-    let specs = opts.paths.iter().map(|path| normalize(&ctx.repo.layout.prefix, path)).collect::<Result<Vec<_>>>()?;
+fn plan<H: HashKind>(
+    ctx: &mut Context<'_>,
+    base: &Snapshot<H>,
+    opts: &Options<'_>,
+    specs: &[Vec<u8>],
+) -> Result<(Updates<H>, ExitStatus)> {
+    let mut status = ExitStatus::Success;
     let selected = |name: &[u8]| specs.is_empty() || specs.iter().any(|s| matches(s, name));
     let policy = working::policy(ctx)?;
     use fori_work::{Literal, Scan};
     let listing = if opts.update { Untracked::No } else { Untracked::All };
-    let observation = match specs.as_slice() {
+    let observation = match specs {
         [name] => fori_work::literal(&ctx.repo, &base.index, name, listing)?,
         _ => Literal::Walk,
     };
@@ -136,6 +154,25 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
     for (spec, found) in specs.iter().zip(seen) {
         if !found && !spec.is_empty() && !untracked().any(|path| matches(spec, path)) {
             let name = String::from_utf8_lossy(spec);
+            if !opts.update
+                && let Ok(meta) = fs::symlink_metadata(ctx.root()?.join(OsStr::from_bytes(spec)))
+            {
+                if meta.is_dir() {
+                    continue;
+                }
+                if meta.is_file() || meta.is_symlink() {
+                    use std::io::Write;
+                    if status == ExitStatus::Success {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "The following paths are ignored by one of your .gitignore files:"
+                        );
+                    }
+                    let _ = writeln!(std::io::stderr(), "{name}");
+                    status = ExitStatus::Failure;
+                    continue;
+                }
+            }
             return Err(Error::invalid(format!("pathspec '{name}' did not match any files")));
         }
     }
@@ -196,7 +233,12 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
             continue;
         }
         let read = cleaner.read(entry.path, file, &mut data)?;
-        let mode = working::mode(&read.stat, Some(entry.mode), policy)?;
+        let prior = if entry.stage != 0 {
+            base.index.cursor().get(entry.path, 2)?.map(|ours| ours.mode)
+        } else {
+            Some(entry.mode)
+        };
+        let mode = working::mode(&read.stat, prior, policy)?;
         updates.filter_ran |= read.filter_ran;
         if entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds) {
             updates.compared(position);
@@ -235,5 +277,5 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
         }
     }
     transaction.commit()?;
-    Ok(updates)
+    Ok((updates, status))
 }

@@ -1,5 +1,5 @@
 use super::index::Index;
-use fori_core::{Error, FileDigest, HashKind, Id, Result};
+use fori_core::{Error, HashKind, Id, Result};
 use std::fs;
 use std::io;
 use std::ops::Range;
@@ -43,12 +43,7 @@ impl MultiIndex {
             return Err(invalid());
         }
         let end = data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
-        let (body, trailer) = data.split_at(end);
-        let mut digest = H::File::default();
-        digest.update(body);
-        if digest.finish().as_bytes() != trailer {
-            return Err(invalid());
-        }
+        let body = data.split_at(end).0;
         let count_packs = word(body, 8)?;
         let mut names = None;
         let mut offsets = None;

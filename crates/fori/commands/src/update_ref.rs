@@ -1,6 +1,6 @@
 //! Ref edits are validated here; expected values are checked by the backend under lock.
 use crate::{Context, ExitStatus, effects::refs::publish, revision};
-use fori_core::{Error, Format, HashKind, ObjectKind, Result, Sha1, Sha256};
+use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore, Target};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
@@ -76,19 +76,7 @@ fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatu
         Some(b"") => return Err(Error::invalid("not a valid SHA1")),
         Some(value) => {
             let id = revision::resolve::<H>(ctx, value)?.id;
-            if id.is_null() {
-                Change::Delete
-            } else {
-                let (kind, _) = ctx.objects()?.header(&id)?;
-                if kind != ObjectKind::Commit
-                    && (name.as_bytes() == b"HEAD"
-                        || name.as_bytes().starts_with(b"refs/heads/")
-                        || (follow == Follow::Dereference && refs.resolve(name)?.name.starts_with(b"refs/heads/")))
-                {
-                    return Err(Error::invalid("cannot update branch with non-commit object"));
-                }
-                Change::Set(id)
-            }
+            if id.is_null() { Change::Delete } else { Change::Set(id) }
         }
     };
     let expected = match old {

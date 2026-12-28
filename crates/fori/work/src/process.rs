@@ -9,6 +9,36 @@ use std::{
 };
 
 const PAYLOAD: usize = 65516;
+/// IDs are the hexadecimal bytes sent on the filter protocol.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct FilterMeta<'a> {
+    pub reference: Option<&'a [u8]>,
+    pub treeish: Option<&'a [u8]>,
+    pub blob: Option<&'a [u8]>,
+}
+#[derive(Clone, Copy)]
+pub(crate) enum Direction<'a> {
+    Clean,
+    Smudge(FilterMeta<'a>),
+}
+impl Direction<'_> {
+    fn capability(self) -> usize {
+        match self {
+            Self::Clean => 0,
+            Self::Smudge(_) => 1,
+        }
+    }
+}
+fn field(out: &mut impl Write, key: &[u8], value: &[u8]) -> io::Result<()> {
+    let len = key.len().saturating_add(value.len()).saturating_add(1);
+    if len > PAYLOAD {
+        return Err(protocol());
+    }
+    write!(out, "{:04x}", len + 4)?;
+    out.write_all(key)?;
+    out.write_all(value)?;
+    out.write_all(b"\n")
+}
 fn protocol() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid filter protocol")
 }
@@ -48,7 +78,7 @@ struct Process {
     input: Option<fori_core::child::ChildInput>,
     output: BufReader<ChildStdout>,
     line: Vec<u8>,
-    enabled: bool,
+    enabled: [bool; 2],
 }
 impl Drop for Process {
     fn drop(&mut self) {
@@ -69,7 +99,7 @@ impl Process {
             .stdout(Stdio::piped())
             .spawn()?;
         let output = BufReader::new(child.stdout.take().ok_or_else(protocol)?);
-        let mut p = Self { child, input: Some(writer), output, line: Vec::new(), enabled: false };
+        let mut p = Self { child, input: Some(writer), output, line: Vec::new(), enabled: [false; 2] };
         if let Err(e) = p.handshake() {
             let _ = p.child.kill();
             return Err(e);
@@ -106,8 +136,10 @@ impl Process {
             out.flush()?
         }
         while let Some(line) = self.next()? {
-            if line == b"capability=clean" {
-                self.enabled = true
+            match line {
+                b"capability=clean" => self.enabled[0] = true,
+                b"capability=smudge" => self.enabled[1] = true,
+                _ => (),
             }
         }
         Ok(())
@@ -128,15 +160,32 @@ impl Process {
         }
         Ok(status)
     }
-    fn request(&mut self, name: &[u8], data: &[u8], result: &mut Vec<u8>) -> io::Result<Status> {
-        self.line.clear();
-        self.line.extend_from_slice(b"pathname=");
-        self.line.extend_from_slice(name);
-        self.line.push(b'\n');
+    fn request(
+        &mut self,
+        direction: Direction<'_>,
+        name: &[u8],
+        data: &[u8],
+        result: &mut Vec<u8>,
+    ) -> io::Result<Status> {
         {
-            let mut out = BufWriter::new(self.input.as_mut().ok_or_else(protocol)?);
-            send(&mut out, b"command=clean\n")?;
-            send(&mut out, &self.line)?;
+            let mut out = self.input()?;
+            send(
+                &mut out,
+                match direction {
+                    Direction::Clean => b"command=clean\n",
+                    Direction::Smudge(_) => b"command=smudge\n",
+                },
+            )?;
+            field(&mut out, b"pathname=", name)?;
+            if let Direction::Smudge(meta) = direction {
+                for (key, value) in
+                    [(b"ref=".as_slice(), meta.reference), (b"treeish=", meta.treeish), (b"blob=", meta.blob)]
+                {
+                    if let Some(value) = value {
+                        field(&mut out, key, value)?
+                    }
+                }
+            }
             out.write_all(b"0000")?;
             for chunk in data.chunks(PAYLOAD) {
                 send(&mut out, chunk)?
@@ -159,15 +208,16 @@ pub(crate) struct Filters {
     result: Vec<u8>,
 }
 impl Filters {
-    pub(crate) fn clean(
+    pub(crate) fn apply(
         &mut self,
-        root: &Path,
+        direction: Direction<'_>,
         repo: &fori_repo::Repository,
         cmd: &[u8],
         name: &[u8],
         data: &mut Vec<u8>,
         required: bool,
     ) -> Result<bool> {
+        let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
         let failure =
             |e: io::Error| if required { Err(Error::io("required process filter", root, e)) } else { Ok(true) };
         if !self.running.contains_key(cmd) {
@@ -179,17 +229,17 @@ impl Filters {
             }
         }
         let p = self.running.get_mut(cmd).ok_or_else(|| Error::invalid("missing filter process"))?;
-        if !p.enabled {
-            return if required { Err(Error::invalid("filter lacks clean capability")) } else { Ok(false) };
+        if !p.enabled[direction.capability()] {
+            return if required { Err(Error::invalid("filter lacks required capability")) } else { Ok(false) };
         }
-        match p.request(name, data, &mut self.result) {
+        match p.request(direction, name, data, &mut self.result) {
             Ok(Status::Success) => {
                 std::mem::swap(data, &mut self.result);
                 Ok(true)
             }
             Ok(status) => {
                 if status == Status::Abort {
-                    p.enabled = false
+                    p.enabled[direction.capability()] = false
                 }
                 failure(io::Error::other("filter declined input"))
             }

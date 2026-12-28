@@ -1,7 +1,12 @@
 pub(crate) mod config;
+pub(crate) mod receive;
 
 use fori_core::{Error, Result};
-use fori_net::{endpoint::Endpoint, process::{Ssh, Version}, session::Negotiated};
+use fori_net::{
+    endpoint::Endpoint,
+    process::{Ssh, Version},
+    session::Negotiated,
+};
 use fori_repo::Config;
 use std::{env, ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path};
 
@@ -25,7 +30,9 @@ fn allowed(config: &Config, protocol: &str) -> Result<bool> {
         Some(Some(value)) if value.eq_ignore_ascii_case(b"user") => true,
         _ => return Err(Error::invalid("invalid protocol policy")),
     };
-    Ok(!user || env::var_os("GIT_PROTOCOL_FROM_USER").is_none_or(|v| matches!(v.as_bytes(), b"1" | b"yes" | b"true" | b"on")))
+    Ok(!user
+        || env::var_os("GIT_PROTOCOL_FROM_USER")
+            .is_none_or(|v| matches!(v.as_bytes(), b"1" | b"yes" | b"true" | b"on")))
 }
 
 pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negotiated> {

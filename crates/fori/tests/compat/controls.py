@@ -15,6 +15,8 @@ args = sys.argv[1:]
 if change == 'hook':
     args = ['-c','core.hooksPath=/dev/null'] + args
 if change.startswith('unsupported'):
+    if change.endswith('stdout'):
+        print('partial answer')
     if change.endswith('dirty'):
         Path('.git/index.lock').touch()
     if change.endswith('touch'):
@@ -94,7 +96,8 @@ def main():
                            ('hook-env','events'),('unsupported-touch','identity'),('unlink','hardlinks'),
                            ('diagnostic','cat-file'),('quiet','stderr'),('child','stderr'),
                            ('summary','commit'),('no-summary','stdout'),('tmp-extra','tmp_pack_'),
-                           ('tmp-clean',''),('unsupported','not supported')]:
+                           ('tmp-clean',''),('unsupported-stdout','unsupported wrote stdout'),
+                           ('unsupported','not supported')]:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
             wrapper = base/'client'

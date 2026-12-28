@@ -118,7 +118,7 @@ impl<H: HashKind> View<'_, H> {
         let mut lines = Vec::new();
         let mut redirected = Vec::new();
         let mut names = BTreeSet::new();
-        for edit in tx.edits {
+        for (slot, edit) in tx.edits.iter().enumerate() {
             let original = edit.name.as_bytes();
             let (mut aliases, terminal, old) = self.follow(original)?;
             let name = if edit.follow == Follow::NoDeref {
@@ -127,6 +127,9 @@ impl<H: HashKind> View<'_, H> {
             } else {
                 terminal
             };
+            if let Some(hook) = &tx.hook {
+                hook.check_target(slot, name)?;
+            }
             if !names.insert(name) {
                 return Err(Error::invalid("duplicate reference target"));
             }

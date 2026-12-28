@@ -89,10 +89,21 @@ impl<'a> Query<'a> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let query = Query::parse(args)?;
+    dispatch(ctx, Query::parse(args)?, None)
+}
+
+pub(crate) fn branches(ctx: &mut Context<'_>, args: &[OsString], opts: &crate::branch::List) -> Result<ExitStatus> {
+    let mut query = Query::parse(args)?;
+    if let Some(template) = opts.template() {
+        query.format = format::Format::parse(template)?;
+    }
+    dispatch(ctx, query, Some(opts))
+}
+
+fn dispatch(ctx: &mut Context<'_>, query: Query<'_>, branches: Option<&crate::branch::List>) -> Result<ExitStatus> {
     match ctx.repo.layout.format {
-        Format::Sha1 => list::<Sha1>(ctx, query),
-        Format::Sha256 => list::<Sha256>(ctx, query),
+        Format::Sha1 => list::<Sha1>(ctx, query, branches),
+        Format::Sha256 => list::<Sha256>(ctx, query, branches),
     }
 }
 
@@ -242,7 +253,11 @@ fn abbreviate<H: HashKind>(objects: &Objects<'_, H>, rows: &mut [Row<'_, H>], q:
     Ok(())
 }
 
-fn list<H: HashKind>(ctx: &mut Context<'_>, mut q: Query<'_>) -> Result<ExitStatus> {
+fn list<H: HashKind>(
+    ctx: &mut Context<'_>,
+    mut q: Query<'_>,
+    branches: Option<&crate::branch::List>,
+) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let refs = revision::refs::<H>(&ctx.repo.layout)?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
@@ -257,9 +272,17 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, mut q: Query<'_>) -> Result<ExitStat
     let needs_tracking = q.format.has(b"upstream") || q.sorts.iter().any(|s| s.atom.key == b"upstream");
     let tracking = if needs_tracking { tracking::read(&ctx.repo.config)? } else { Vec::new() };
     let worktree = ctx.repo.layout.worktree.as_ref().map(|p| p.as_os_str().as_bytes());
+    let detached = if branches.is_some_and(|b| b.accepts(b"HEAD"))
+        && head.name == b"HEAD"
+        && let Some(id) = head.id
+    {
+        Some((id, crate::branch::detached(ctx, refs.as_ref(), &store, id)?))
+    } else {
+        None
+    };
     let mut reader = Reader {
         refs: &names,
-        head: &head.name,
+        head: detached.as_ref().map_or(head.name.as_slice(), |(_, label)| label.as_slice()),
         objects,
         scratch: Vec::new(),
         tracking: &tracking,
@@ -279,8 +302,13 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, mut q: Query<'_>) -> Result<ExitStat
         reader.history = Some(ranges::history(ctx, &store)?);
     }
     let mut rows = Vec::new();
-    for reference in &names {
+    let extra =
+        detached.as_ref().map(|(id, label)| RefRow { name: label, id: *id, symbolic: None, peel: Peel::NotTag });
+    for reference in extra.iter().chain(&names) {
         let name = reference.name;
+        if branches.is_some_and(|b| !b.accepts(name)) && !name.starts_with(b"(") {
+            continue;
+        }
         if !q.patterns.is_empty()
             && !q.patterns.iter().any(|(prefix, pattern)| {
                 pattern.matches(name)
@@ -344,9 +372,12 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, mut q: Query<'_>) -> Result<ExitStat
     }
     let mut line = Vec::new();
     let mut shown = 0usize;
+    let width = branches.and_then(|b| rows.iter().map(|r| b.width(r.name)).max()).unwrap_or_default();
     for mut row in rows {
         line.clear();
-        q.format.render(&mut line, |atom, out| reader.field(&mut row, atom, out))?;
+        if branches.is_none_or(|b| b.prefix(row.name, row.symref, row.name == reader.head, width, &mut line)) {
+            q.format.render(&mut line, |atom, out| reader.field(&mut row, atom, out))?;
+        }
         if q.omit_empty && line.is_empty() {
             continue;
         }

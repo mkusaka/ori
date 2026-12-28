@@ -29,11 +29,18 @@ with open('starts', 'ab') as log:
 assert receive() == [b'git-filter-client\n', b'version=2\n']
 send(b'git-filter-server\n', b'version=2\n')
 assert b'capability=clean\n' in receive()
-send(b'capability=clean\n')
+send(b'capability=clean\n', b'capability=smudge\n')
 if 'exit' in sys.argv:
     sys.exit(0)
 while True:
     headers = receive()
+    if headers[0] == b'command=smudge\n':
+        assert headers[1:] == [b'pathname=smudged\n', b'ref=refs/heads/main\n', b'treeish=' + b'1'*40 + b'\n', b'blob=' + b'2'*40 + b'\n']
+        data = receive()
+        send(b'status=success\n')
+        send(*(chunk.lower() for chunk in data))
+        send()
+        continue
     assert headers[0] == b'command=clean\n'
     assert headers[1].startswith(b'pathname=')
     data = receive()

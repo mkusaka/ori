@@ -345,6 +345,7 @@ dependencies = [
  "fori-diff",
  "fori-history",
  "fori-index",
+ "fori-net",
  "fori-odb",
  "fori-refs",
  "fori-repo",

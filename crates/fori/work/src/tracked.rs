@@ -54,6 +54,28 @@ pub(crate) fn split<L: Send, R: Send>(
         Ok((first?, second?))
     })
 }
+/// A collapsed tree is not a file and cannot be listed as an untracked
+/// subtree. Until expansion is available, only accept absent collapsed trees.
+pub(crate) fn sparse<H: HashKind>(index: &Index<H>, root: &OwnedFd) -> Result<bool> {
+    if index.extension(b"sdir").is_none() {
+        return Ok(false);
+    }
+    let mut cursor = index.cursor();
+    let mut stack = Parents::default();
+    while let Some(entry) = cursor.advance()? {
+        if entry.mode != 0o040000 && !entry.path.ends_with(b"/") {
+            continue;
+        }
+        if entry.mode != 0o040000 || entry.stage != 0 || !entry.flags.skip_worktree {
+            return Err(bad());
+        }
+        let dir = entry.path.strip_suffix(b"/").ok_or_else(bad)?;
+        if stack.stat(root, dir)?.is_some() {
+            return Err(Error::unsupported("materialized sparse directory"));
+        }
+    }
+    Ok(true)
+}
 /// No directory listings requested: decode contiguous ranges directly. Keep
 /// missing parents on the stack too, including a symlink in place of a dir.
 pub(crate) fn tracked_only<H: HashKind>(
@@ -75,7 +97,9 @@ pub(crate) fn tracked_only<H: HashKind>(
     let mut stack = Parents::default();
     for slot in out {
         let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("short index"))?;
-        *slot = stack.stat(root, entry.path)?;
+        if entry.mode != 0o040000 {
+            *slot = stack.stat(root, entry.path)?;
+        }
     }
     Ok(())
 }
@@ -131,13 +155,16 @@ pub(crate) struct Directory<'a> {
 impl<'a> Directory<'a> {
     /// An index is ordered by complete path. Finish a subtree on the first
     /// nonmatching prefix rather than looking up every component for every file.
-    pub(crate) fn build(paths: impl ExactSizeIterator<Item = Result<&'a [u8]>>) -> Result<Self> {
+    pub(crate) fn build(paths: impl ExactSizeIterator<Item = Result<&'a [u8]>>, sparse: bool) -> Result<Self> {
         let count = paths.len();
         let mut prefix = Vec::new();
         let mut stack = Vec::new();
         let mut dir = Self::default();
         for (position, path) in paths.enumerate() {
             let path = path?;
+            if sparse && path.ends_with(b"/") {
+                continue;
+            }
             while !path.starts_with(&prefix) {
                 dir = dir.finish(&mut stack, &mut prefix, position)?
             }
@@ -170,7 +197,17 @@ impl<'a> Directory<'a> {
         parent.children.push(self);
         Ok(parent)
     }
-    pub(crate) fn tracked(&self, name: &[u8]) -> Option<usize> {
+    /// Directory entries arrive in filesystem order. For wide directories
+    /// avoid a binary search (and many prefix comparisons) for every name.
+    pub(crate) fn lookup(&self) -> impl Fn(&[u8]) -> Option<usize> + '_ {
+        let table = (!self.folded && self.files.len() >= 32)
+            .then(|| self.files.iter().map(|f| (f.name, f.position)).collect::<std::collections::HashMap<_, _>>());
+        move |name| match &table {
+            Some(table) => table.get(name).copied(),
+            None => self.tracked(name),
+        }
+    }
+    fn tracked(&self, name: &[u8]) -> Option<usize> {
         self.files
             .binary_search_by(|f| {
                 if self.folded {

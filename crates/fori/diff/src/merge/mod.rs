@@ -28,6 +28,22 @@ use std::collections::BTreeMap;
 pub use submodule::Submodule;
 use tree::{Entries, Scan, trivial};
 
+/// Preflight for callers updating an index. Refuse a nonempty list even
+/// when the merge would be a no-op. Compare with the supplied side, which
+/// need not be the checked-out commit; stat-only differences don't count.
+pub fn staged_paths<H: HashKind>(
+    store: &impl ReadTrees<H>,
+    ours: Id<H>,
+    image: &fori_index::Image<H>,
+) -> Result<Vec<Vec<u8>>> {
+    let mut paths = Vec::new();
+    crate::staged(store, Some(ours), image, crate::Intent::Show, |change| {
+        paths.push(change.path.to_vec());
+        Ok(())
+    })?;
+    Ok(paths)
+}
+
 pub trait Objects<H: HashKind>: ReadTrees<H> {
     fn read_blob(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()>;
     /// Select the recursive driver when building a virtual ancestor.
@@ -205,8 +221,9 @@ fn integrate<H: HashKind>(
             continue;
         }
         let displaced = scan.directory_survives(&entries, path);
+        let file_side = if scan.dirs.get(path).is_some_and(|dirs| dirs[1]) { 2 } else { 1 };
         let target = if displaced {
-            let branch = if stages[1].is_some() { options.labels[1] } else { options.labels[2] };
+            let branch = options.labels[file_side];
             scan.displace(&entries, &mut plan, path, branch)?
         } else {
             path.clone()
@@ -228,7 +245,12 @@ fn integrate<H: HashKind>(
         };
         if let Some(item) = selected {
             if displaced || forced {
-                plan.conflicts.entry(target.clone()).or_insert(stages);
+                let mut recorded = stages;
+                if displaced && stages[1].is_some() && stages[2].is_some() && moves.names.contains_key(path) {
+                    recorded = [None; 3];
+                    recorded[file_side] = Some(item);
+                }
+                plan.conflicts.entry(target.clone()).or_insert(recorded);
             }
             entries.insert(target, item);
         }

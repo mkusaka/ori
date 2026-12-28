@@ -4,6 +4,7 @@
 mod message;
 mod summary;
 
+use crate::effects::refs;
 use crate::{
     Context, ExitStatus, add,
     effects::hooks::{Hook, Outcome},
@@ -15,7 +16,7 @@ use fori_core::{ClosedLock, Error, Format, HashKind, Id, ObjectKind, Result, Sha
 use fori_diff::trees_from_index;
 use fori_history::Commit;
 use fori_odb::ObjectStore;
-use fori_refs::{Change, Edit, Expected, Follow, LogPolicy, Phase, RefName, RefStore, Transaction, TransactionHook};
+use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use message::Options;
 use std::{
     ffi::{OsStr, OsString},
@@ -26,6 +27,10 @@ use std::{
 };
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if matches!(args,[arg] if arg=="-h") {
+        ctx.line(b"usage: git commit [-a] [-m <message> | -F <file>]")?;
+        return Ok(ExitStatus::Usage);
+    }
     let Some(opts) = Options::parse(args)? else { return Ok(ExitStatus::Usage) };
     ctx.root()?;
     working::policy(ctx)?;
@@ -72,7 +77,7 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bo
     if !all {
         let mut previous = None;
         let mut line = Vec::new();
-        for slot in base.index.slots() {
+        for slot in base.index.conflicts() {
             let entry = base.index.entry(slot)?;
             if entry.stage == 0 || previous == Some(entry.path) {
                 continue;
@@ -92,7 +97,7 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bo
         add::tracked(ctx, base)?
     } else {
         let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;
-        let mut updates = status::refresh(ctx, base, objects, &scan, |_, _, _, _| {})?;
+        let mut updates = status::refresh(ctx, base, objects, &scan, fori_work::Untracked::No, |_, _, _, _| {})?;
         updates.force_write = false;
         updates
     };
@@ -108,11 +113,11 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bo
 }
 
 fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
-    let refs = revision::refs_with_sync::<H>(&ctx.repo.layout, ctx.storage()?.fsync_reference)?;
+    let refs = refs::store::<H>(ctx)?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
     let objects = ctx.objects::<H>()?;
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
-    log_policy(ctx)?;
+    refs::log_policy(ctx)?;
     let mut old = Vec::new();
     let current = if let Some(id) = head.id {
         if objects.read(&id, &mut old)? != ObjectKind::Commit {
@@ -185,7 +190,8 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     }
     let mut message = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
     message::clean(&mut message)?;
-    if message.is_empty() {
+    // Git sequencer.c:rest_is_empty ignores blank lines and sign-off trailers.
+    if message.split(|b| *b == b'\n').all(|line| line.trim_ascii().is_empty() || line.starts_with(b"Signed-off-by: ")) {
         let _ = writeln!(std::io::stderr(), "Aborting commit due to empty commit message.");
         return Ok(ExitStatus::Failure);
     }
@@ -227,8 +233,9 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         follow: Follow::Dereference,
         message: &log,
     };
-    update(ctx, &*refs, edit, &committer)?;
-    cleanup(ctx, &*refs, &committer)?;
+    refs::publish_as(ctx, &*refs, &[edit], &committer)?;
+    refs::cleanup_auto_merge(ctx, &*refs, &committer)?;
+    cleanup(ctx);
     if let Some(lock) = candidate.lock {
         lock.commit()?;
     }
@@ -259,52 +266,8 @@ fn author_environment(ident: &[u8]) -> Result<[OsString; 3]> {
     Ok([OsStr::from_bytes(name).to_owned(), OsStr::from_bytes(email).to_owned(), date])
 }
 
-struct RefHook<'a, 'b>(&'a Context<'b>, bool);
-
-impl TransactionHook for RefHook<'_, '_> {
-    fn run(&mut self, phase: Phase, input: &[u8]) -> Result<()> {
-        if self.0.hook(Hook::Reference(phase, input))? == Outcome::Veto {
-            if matches!(phase, Phase::Preparing | Phase::Prepared) {
-                self.1 = true;
-            }
-            return Err(Error::invalid("ref updates aborted by hook"));
-        }
-        Ok(())
-    }
-}
-
-fn update<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, edit: Edit<'_, H>, committer: &[u8]) -> Result<()> {
-    let logs = log_policy(ctx)?;
-    let mut hook = RefHook(ctx, false);
-    refs.prepare(Transaction { edits: &[edit], committer, logs, hook: Some(&mut hook) })?.commit()
-}
-
-fn log_policy(ctx: &Context<'_>) -> Result<LogPolicy> {
-    Ok(match ctx.repo.config.get("core.logallrefupdates") {
-        Some(v) if v.eq_ignore_ascii_case(b"always") => LogPolicy::Always,
-        _ if ctx.repo.config.boolean("core.logallrefupdates", true)? => LogPolicy::Normal,
-        _ => LogPolicy::Existing,
-    })
-}
-
-fn cleanup<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, committer: &[u8]) -> Result<()> {
-    let edit = Edit {
-        name: RefName::new(b"AUTO_MERGE")?,
-        expected: Expected::Any,
-        change: Change::Delete,
-        follow: Follow::NoDeref,
-        message: b"",
-    };
-    // sequencer.c: removal is best effort, except for a hook abort.
-    let mut hook = RefHook(ctx, false);
-    let result = refs
-        .prepare(Transaction { edits: &[edit], committer, logs: log_policy(ctx)?, hook: Some(&mut hook) })
-        .and_then(|txn| txn.commit());
-    if hook.1 {
-        result?;
-    }
+fn cleanup(ctx: &Context<'_>) {
     for state in ["MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG"] {
         let _ = fs::remove_file(ctx.repo.layout.git_dir.join(Path::new(state)));
     }
-    Ok(())
 }

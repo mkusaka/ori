@@ -28,10 +28,10 @@ pub(super) fn under(path: &[u8], set: &BTreeSet<Vec<u8>>) -> bool {
 pub(super) fn wanted<H: HashKind>(scan: &Scan<H>) -> Wanted {
     let mut result = Wanted::default();
     for (path, stages) in &scan.pending {
-        if stages[0].is_some() {
+        if stages[0].is_some() || stages.iter().flatten().any(|item| item.mode == crate::DIRECTORY) {
             continue;
         }
-        for dir in parents(path) {
+        for dir in parents(path).take(1) {
             if let Some(present) = scan.dirs.get(dir)
                 && present[0]
             {
@@ -135,7 +135,11 @@ pub(super) fn apply<H: HashKind>(
             if groups[2 - side].contains_key(source) {
                 continue;
             }
-            let blocked = scan.pending.get(target).is_some_and(|s| s[side].is_some())
+            let back_to_source = pairs.get(target).is_some_and(|pair| pair[side - 1].as_ref() == Some(source));
+            let blocked = scan
+                .pending
+                .get(target)
+                .is_some_and(|s| s[side].is_some() || (s[0].is_some() && !back_to_source))
                 || scan.dirs.get(target).is_some_and(|s| s[side])
                 || (!scan.pending.contains_key(target) && !scan.dirs.contains_key(target) && scan.occupied(target)?);
             if blocked || sources.len() > 1 {
@@ -156,6 +160,12 @@ pub(super) fn apply<H: HashKind>(
                 }
                 scan.common.insert(parent.to_vec(), Vec::new());
             }
+            let names = moves.names.entry(target.clone()).or_insert_with(|| {
+                let initial =
+                    if scan.pending.contains_key(target) || scan.dirs.contains_key(target) { target } else { source };
+                std::array::from_fn(|_| initial.clone())
+            });
+            names[side] = source.clone();
             scan.pending.entry(target.clone()).or_default()[side] = item;
             for pair in pairs.values_mut() {
                 if pair[side - 1].as_ref() == Some(source) {

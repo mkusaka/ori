@@ -123,11 +123,6 @@ impl<H: HashKind> Layer<H> {
         }
         let chunks = Chunks::parse(body, count)?;
         let checksum = Id::from_bytes(trailer)?;
-        let mut digest = H::File::default();
-        digest.update(body);
-        if checksum != digest.finish() {
-            return None;
-        }
         let base_ids = body.get(chunks.base.clone())?;
         if base_ids.len() != bases.len().checked_mul(H::LEN)?
             || bases.iter().zip(base_ids.chunks_exact(H::LEN)).any(|(layer, id)| layer.checksum.as_bytes() != id)
@@ -287,6 +282,18 @@ impl<H: HashKind> Graph<H> {
             layers.push(layer);
         }
         Self::from_layers(layers)
+    }
+
+    /// Opening checks the layout and chain identities. Only explicit verification
+    /// needs to hash the full contents of every layer.
+    pub fn verify_checksums(&self) -> bool {
+        self.layers.iter().all(|layer| {
+            let Some(len) = layer.bytes.len().checked_sub(H::LEN) else { return false };
+            let Some(body) = layer.bytes.get(..len) else { return false };
+            let mut digest = H::File::default();
+            digest.update(body);
+            digest.finish() == layer.checksum
+        })
     }
 
     pub fn layer_count(&self) -> usize {

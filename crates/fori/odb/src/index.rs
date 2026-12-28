@@ -1,4 +1,4 @@
-use fori_core::{Error, FileDigest, HashKind, Id, Result};
+use fori_core::{Error, HashKind, Id, Result};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -40,12 +40,7 @@ impl<H: HashKind> Index<H> {
             return Err(invalid());
         }
         let checksum = Id::from_bytes(bytes.get(end..end + H::LEN).ok_or_else(invalid)?).ok_or_else(invalid)?;
-        let (body, trailer) = bytes.split_at(end + H::LEN);
-        let mut digest = H::File::default();
-        digest.update(body);
-        if digest.finish().as_bytes() != trailer {
-            return Err(invalid());
-        }
+        // Like Git load_idx, validate layout here. Full file digests belong to verify-pack.
         let pad = if v2 { 0 } else { 4 };
         let index = Self {
             path,
@@ -70,17 +65,23 @@ impl<H: HashKind> Index<H> {
         Ok(index)
     }
     pub(super) fn id(&self, i: usize) -> Result<Id<H>> {
+        Id::from_bytes(self.name(i)?).ok_or_else(invalid)
+    }
+    fn name(&self, i: usize) -> Result<&[u8]> {
         if i >= self.count {
             return Err(invalid());
         }
         let at = self.first + i * self.stride;
-        Id::from_bytes(self.bytes.get(at..at + H::LEN).ok_or_else(invalid)?).ok_or_else(invalid)
+        self.bytes.get(at..at + H::LEN).ok_or_else(invalid)
     }
     pub(super) fn lower_bound(&self, id: &Id<H>) -> Result<usize> {
-        let (mut lo, mut hi) = (0, self.count);
+        let bucket = usize::from(*id.as_bytes().first().ok_or_else(invalid)?);
+        let at = if self.offsets.is_some() { 8 } else { 0 } + 4 * bucket;
+        let mut lo = if bucket == 0 { 0 } else { word(&self.bytes, at - 4)? as usize };
+        let mut hi = word(&self.bytes, at)? as usize;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.id(mid)? < *id {
+            if self.name(mid)? < id.as_bytes() {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -90,7 +91,7 @@ impl<H: HashKind> Index<H> {
     }
     pub(super) fn find(&self, id: &Id<H>) -> Result<Option<u64>> {
         let i = self.lower_bound(id)?;
-        if i == self.count || self.id(i)? != *id {
+        if i == self.count || self.name(i)? != id.as_bytes() {
             return Ok(None);
         }
         Ok(Some(self.offset(i)?))
@@ -110,12 +111,6 @@ impl<H: HashKind> Index<H> {
                     || word(&data, 8)? != if H::LEN == 20 { 1 } else { 2 }
                     || data.get(end..end + H::LEN) != Some(self.checksum.as_bytes())
                 {
-                    return Err(invalid());
-                }
-                let (body, trailer) = data.split_at(end + H::LEN);
-                let mut hash = H::File::default();
-                hash.update(body);
-                if hash.finish().as_bytes() != trailer {
                     return Err(invalid());
                 }
                 for i in 0..self.count {

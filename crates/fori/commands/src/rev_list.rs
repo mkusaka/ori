@@ -1,9 +1,14 @@
-use crate::ranges;
-
-use crate::{Context, ExitStatus, output_error, revision::number};
+use crate::{
+    Context, ExitStatus, output_error, ranges,
+    revision::{self, number},
+};
 use fori_core::{Error, Format, HashKind, RepoPath, Result, Sha1, Sha256};
 use fori_history::{Options, Order};
-use std::{collections::HashSet, ffi::OsString, os::unix::ffi::OsStrExt};
+use std::{
+    collections::HashSet,
+    ffi::{OsStr, OsString},
+    os::unix::ffi::OsStrExt,
+};
 
 #[derive(Default)]
 struct Listing<'a> {
@@ -19,7 +24,10 @@ fn time(value: &[u8]) -> Result<u64> {
 }
 
 impl<'a> Listing<'a> {
-    fn parse(prefix: &[u8], args: &'a [OsString]) -> Result<Self> {
+    fn parse(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Self> {
+        let prefix = &ctx.repo.layout.prefix;
+        let explicit = args.iter().any(|a| a == "--");
+        let mut first_path = None;
         let mut list = Self::default();
         let opts = &mut list.walk;
         let mut args = args.iter().map(|s| s.as_bytes());
@@ -61,28 +69,52 @@ impl<'a> Listing<'a> {
                         _ => return Err(Error::unsupported("rev-list option")),
                     }
                 }
+                _ if !explicit
+                    && !arg.starts_with(b"-")
+                    && ctx.cwd.join(OsStr::from_bytes(arg)).symlink_metadata().is_ok() =>
+                {
+                    let resolved = match ctx.repo.layout.format {
+                        Format::Sha1 => revision::resolve::<Sha1>(ctx, arg).is_ok(),
+                        Format::Sha256 => revision::resolve::<Sha256>(ctx, arg).is_ok(),
+                    };
+                    if resolved {
+                        return Err(Error::invalid("ambiguous argument: both revision and filename"));
+                    }
+                    first_path = Some(arg);
+                    break;
+                }
                 _ => list.revs.push(arg),
             }
         }
-        for path in args {
+        for path in first_path.into_iter().chain(args) {
+            if !explicit
+                && (path.starts_with(b"-") || ctx.cwd.join(OsStr::from_bytes(path)).symlink_metadata().is_err())
+            {
+                return Err(Error::invalid("expected an existing path after revision"));
+            }
+            if path.is_empty() {
+                return Err(Error::invalid("empty pathspec"));
+            }
             if path.starts_with(b":") || path.iter().any(|b| b"*?[\\".contains(b)) {
                 return Err(Error::unsupported("non-literal pathspec"));
             }
             let path = path.strip_prefix(b"./").unwrap_or(path);
             let path = if path == b"." { b"" } else { path };
-            let full = [prefix, path].concat();
-            let path = full.strip_suffix(b"/").unwrap_or(&full);
-            if path.is_empty() {
-                return Err(Error::unsupported("root pathspec"));
+            let mut full = [prefix.as_slice(), path].concat();
+            if full.ends_with(b"/") {
+                full.pop();
             }
-            opts.paths.push(RepoPath::new(path)?.as_bytes().to_vec());
+            if !full.is_empty() {
+                RepoPath::new(&full)?;
+            }
+            opts.paths.push(full);
         }
         Ok(list)
     }
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let list = Listing::parse(&ctx.repo.layout.prefix, args)?;
+    let list = Listing::parse(ctx, args)?;
     if list.revs.is_empty() {
         return Ok(ExitStatus::Usage);
     }

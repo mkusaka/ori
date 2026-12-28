@@ -206,6 +206,13 @@ pub(super) fn apply<H: HashKind>(
         }
     }
     for (source, targets) in pairs {
+        if targets.iter().flatten().any(|p| p == &source) && targets.iter().flatten().count() == 1 {
+            let stages = scan.pending.get(&source).ok_or_else(crate::bad)?;
+            if (stages[1].is_none() || stages[2].is_none()) && moves.conflicts.insert(source.clone()) {
+                plan.message(&source, Kind::ModifyDelete);
+            }
+            continue;
+        }
         let mut old = scan.pending.remove(&source).ok_or_else(crate::bad)?;
         let (side, dest) = match targets {
             [Some(a), Some(b)] if a == b => {
@@ -253,6 +260,9 @@ pub(super) fn apply<H: HashKind>(
             old[0] = None;
             scan.pending.insert(source, old);
         } else if new[other].is_some() {
+            if new[1] == new[2] {
+                moves.shared_targets.insert(dest.clone());
+            }
             old[side] = new[side];
             let (merged, conflict) = plan.nested(store, options, merger, names, old)?;
             new[side] = Some(merged);
@@ -262,7 +272,9 @@ pub(super) fn apply<H: HashKind>(
         } else {
             new[0] = old[0];
             new[other] = old[other];
-            moves.names.insert(dest.clone(), names.map(<[u8]>::to_vec));
+            let paths = moves.names.entry(dest.clone()).or_insert_with(|| names.map(<[u8]>::to_vec));
+            paths[0] = source.clone();
+            paths[other] = source;
         }
     }
     Ok(moves)

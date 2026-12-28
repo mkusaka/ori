@@ -1,16 +1,8 @@
 use super::{Index, decode::bad};
-use fori_core::{Error, HashKind, Result};
+use fori_core::{HashKind, Result};
 
 impl<H: HashKind> Index<H> {
     /// Install the completed TREE without changing entry bytes or FSMN positions.
-    pub fn with_cache_tree(&self, payload: &[u8], skip_hash: bool) -> Result<Vec<u8>> {
-        if self.extension(b"link").is_some() {
-            return Err(Error::unsupported("cache-tree requires shared index"));
-        }
-        let mut out = Vec::with_capacity(self.bytes.len());
-        self.replace_cache(payload, skip_hash, &mut out)?;
-        Ok(out)
-    }
     pub(super) fn replace_cache(&self, payload: &[u8], skip_hash: bool, out: &mut Vec<u8>) -> Result<()> {
         Self::decode_cache(payload, self.len())?;
         let len = u32::try_from(payload.len()).map_err(|_| bad())?;

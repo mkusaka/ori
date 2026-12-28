@@ -17,7 +17,9 @@ fn extension_case_and_checksum() -> Result<()> {
     if let Some(c) = plain.last_mut() {
         *c ^= 1;
     }
-    assert!(Index::<Sha1>::parse(plain).is_err());
+    assert!(Index::<Sha1>::parse(plain)?.verify_checksum().is_err());
+    fixture(b"Abcd")?.verify_checksum()?;
+    Index::<Sha1>::empty().verify_checksum()?;
     Ok(())
 }
 #[test]

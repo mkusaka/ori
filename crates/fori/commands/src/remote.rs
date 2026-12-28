@@ -1,6 +1,13 @@
-use crate::{Context, ExitStatus, transfer::config::{names, urls}};
+use crate::{
+    Context, ExitStatus,
+    transfer::config::{names, urls},
+};
 use fori_core::{Error, Result};
-use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+use std::{
+    ffi::OsString,
+    io::{self, Write},
+    os::unix::ffi::OsStrExt,
+};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut args = args.iter().map(|arg| arg.as_bytes()).peekable();
@@ -24,11 +31,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             let Some(name) = name else { return Ok(ExitStatus::Usage) };
             if !names(&ctx.repo.config).contains(name) {
+                let _ = writeln!(io::stderr().lock(), "error: No such remote '{}'", String::from_utf8_lossy(name));
                 return Ok(ExitStatus::NoMatch);
             }
             for url in urls(&ctx.repo.config, name, push, true)? {
                 ctx.line(&url)?;
-                if !all { break; }
+                if !all {
+                    break;
+                }
             }
             Ok(ExitStatus::Success)
         }
@@ -60,6 +70,8 @@ fn show(ctx: &mut Context<'_>, verbose: bool) -> Result<ExitStatus> {
             lines.push([name, b"\t", &url, b" (push)"].concat());
         }
     }
-    for line in lines { ctx.line(&line)?; }
+    for line in lines {
+        ctx.line(&line)?;
+    }
     Ok(ExitStatus::Success)
 }

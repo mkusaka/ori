@@ -4,11 +4,14 @@ use fori_repo::{Config, Layout};
 use std::collections::BTreeSet;
 
 pub(crate) fn names(config: &Config) -> BTreeSet<&[u8]> {
-    config.entries().filter_map(|(_, key, _)| {
-        let mut fields = key.strip_prefix(b"remote.")?.rsplitn(2, |&c| c == b'.');
-        fields.next()?;
-        fields.next().filter(|n| !n.is_empty())
-    }).collect()
+    config
+        .entries()
+        .filter_map(|(_, key, _)| {
+            let mut fields = key.strip_prefix(b"remote.")?.rsplitn(2, |&c| c == b'.');
+            fields.next()?;
+            fields.next().filter(|n| !n.is_empty())
+        })
+        .collect()
 }
 
 fn rewrite(config: &Config, url: &[u8], suffix: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -48,7 +51,10 @@ pub(crate) fn urls(config: &Config, name: &[u8], push: bool, literal_fallback: b
             raw.push(name);
         }
         if push {
-            let aliases: Vec<_> = raw.iter().filter_map(|url| rewrite(config, url, b".pushinsteadof").transpose()).collect::<Result<_>>()?;
+            let aliases: Vec<_> = raw
+                .iter()
+                .filter_map(|url| rewrite(config, url, b".pushinsteadof").transpose())
+                .collect::<Result<_>>()?;
             if !aliases.is_empty() {
                 return Ok(aliases);
             }
@@ -59,7 +65,9 @@ pub(crate) fn urls(config: &Config, name: &[u8], push: bool, literal_fallback: b
 
 pub(crate) fn fetch_url(config: &Config, layout: Option<&Layout>, requested: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut name = requested;
-    if name.is_none() && let Some(layout) = layout {
+    if name.is_none()
+        && let Some(layout) = layout
+    {
         let head = match layout.format {
             Format::Sha1 => revision::head::<Sha1>(layout)?.name,
             Format::Sha256 => revision::head::<Sha256>(layout)?.name,
@@ -75,5 +83,8 @@ pub(crate) fn fetch_url(config: &Config, layout: Option<&Layout>, requested: Opt
         let remotes = names(config);
         if remotes.len() == 1 { remotes.first().copied().unwrap_or(b"origin") } else { b"origin" }
     });
-    urls(config, remote, false, name.is_some())?.into_iter().next().ok_or_else(|| Error::invalid("no remote configured"))
+    urls(config, remote, false, name.is_some())?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::invalid("no remote configured"))
 }

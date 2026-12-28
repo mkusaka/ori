@@ -35,9 +35,8 @@ def prepare(root, build, binary, wrapper):
         dest.mkdir()
         for p in build.iterdir():
             if p.name in ('git', 'scalar', 'mergetools') or p.name.startswith('git-'):
-                if not os.access(p, os.X_OK):
-                    continue
-                if name == 'candidate' and p.name.startswith('git') and p.is_file():
+                if (name == 'candidate' and p.name.startswith('git') and p.is_file()
+                        and os.access(p, os.X_OK) and '.' not in p.name):
                     if p.name == 'git':
                         shutil.copy2(wrapper, dest / p.name)
                     else:

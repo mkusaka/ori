@@ -10,10 +10,15 @@ use fori_core::{Format, HashKind, Id};
 use smol::io::{AsyncRead, AsyncWriteExt, BufReader};
 use std::io;
 
+mod fetch;
+pub use fetch::Pack;
+
 #[derive(Default)]
 struct Capabilities {
     format: Option<Format>,
     list: bool,
+    fetch: bool,
+    sideband: bool,
     unborn: bool,
     head: Option<Vec<u8>>,
 }
@@ -29,6 +34,8 @@ impl Capabilities {
                     return Err(invalid("duplicate object format"));
                 }
             }
+            b"fetch" => self.fetch = true,
+            b"side-band-64k" => self.sideband = true,
             b"ls-refs" => {
                 self.list = true;
                 self.unborn = value.split(|&c| c == b' ').any(|feature| feature == b"unborn");
@@ -138,7 +145,7 @@ impl Negotiated {
             }
             Greeting::Legacy(None) => {}
         }
-        Ok(Session { upload: self.upload, legacy: !matches!(self.greeting, Greeting::V2), shallow })
+        Ok(Session { upload: self.upload, caps: self.caps, legacy: !matches!(self.greeting, Greeting::V2), shallow })
     }
 }
 
@@ -151,6 +158,7 @@ fn check_name(name: &[u8]) -> io::Result<()> {
 
 pub struct Session<H: HashKind> {
     upload: Upload,
+    caps: Capabilities,
     legacy: bool,
     pub shallow: Vec<Id<H>>,
 }

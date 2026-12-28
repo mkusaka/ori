@@ -125,7 +125,7 @@ impl<H: HashKind> Names<H> {
 }
 
 pub struct History<'a, H: HashKind> {
-    store: &'a ObjectStore<H>,
+    reader: fori_odb::Reader<'a, H>,
     overrides: Overrides<H>,
     graph: Option<Graph<H>>,
     names: Names<H>,
@@ -136,10 +136,21 @@ pub struct History<'a, H: HashKind> {
     reads: usize,
 }
 
+impl<H: HashKind> fori_odb::Connectivity<H> for History<'_, H> {
+    fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
+        // An external pack link must exist as stored. A replacement or a
+        // commit-graph entry is not evidence that the named object exists.
+        if self.reader.header(id)?.0 != expected {
+            return Err(Error::corrupt("wrong object type in pack link"));
+        }
+        Ok(())
+    }
+}
+
 impl<'a, H: HashKind> History<'a, H> {
     pub fn new(store: &'a ObjectStore<H>, overrides: Overrides<H>) -> Self {
         Self {
-            store,
+            reader: store.reader(),
             overrides,
             graph: None,
             names: Names::default(),
@@ -175,7 +186,7 @@ impl<'a, H: HashKind> History<'a, H> {
         }
         self.reads = self.reads.saturating_add(1);
         self.buffered_commit = None;
-        if self.store.read(&id, &mut self.buffer)? != ObjectKind::Commit {
+        if self.reader.read(&id, &mut self.buffer)? != ObjectKind::Commit {
             return Err(Error::invalid("expected commit"));
         }
         self.buffered_commit = Some(id);
@@ -184,32 +195,13 @@ impl<'a, H: HashKind> History<'a, H> {
         Ok(time)
     }
 
-    pub(crate) fn tree_item(&mut self, mut tree: Id<H>, path: &[u8]) -> Result<Option<fori_diff::Item<H>>> {
-        let mut components = path.split(|&b| b == b'/').peekable();
-        while let Some(name) = components.next() {
-            self.reads = self.reads.saturating_add(1);
-            self.buffered_commit = None;
-            if self.store.read(&self.overrides.resolve(tree)?, &mut self.buffer)? != ObjectKind::Tree {
-                return Err(Error::corrupt("expected tree"));
-            }
-            let mut selected = None;
-            for entry in fori_diff::TreeIter::<H>::new(&self.buffer) {
-                let entry = entry?;
-                if entry.name == name {
-                    selected = Some(entry.item);
-                    break;
-                }
-            }
-            let Some(item) = selected else { return Ok(None) };
-            if components.peek().is_none() {
-                return Ok(Some(item));
-            }
-            if item.mode != fori_diff::DIRECTORY {
-                return Ok(None);
-            }
-            tree = item.id;
+    pub(crate) fn tree_entries(&mut self, tree: Id<H>) -> Result<fori_diff::TreeIter<'_, H>> {
+        self.reads = self.reads.saturating_add(1);
+        self.buffered_commit = None;
+        if self.reader.read(&self.overrides.resolve(tree)?, &mut self.buffer)? != ObjectKind::Tree {
+            return Err(Error::corrupt("expected tree"));
         }
-        Ok(None)
+        Ok(fori_diff::TreeIter::new(&self.buffer))
     }
 
     // A linear walk reads the parent before returning the child. Keep the child's
@@ -226,7 +218,7 @@ impl<'a, H: HashKind> History<'a, H> {
     pub(crate) fn load_body(&mut self, id: Id<H>, into: &mut Vec<u8>) -> Result<()> {
         if !self.take_body(id, into) {
             self.reads = self.reads.saturating_add(1);
-            if self.store.read(&self.overrides.resolve(id)?, into)? != ObjectKind::Commit {
+            if self.reader.read(&self.overrides.resolve(id)?, into)? != ObjectKind::Commit {
                 return Err(Error::invalid("expected commit"));
             }
         }
@@ -265,7 +257,7 @@ impl<'a, H: HashKind> History<'a, H> {
         let original = self.overrides.resolve(id)?;
         self.reads = self.reads.saturating_add(1);
         self.buffered_commit = None;
-        if self.store.read(&original, &mut self.buffer)? != ObjectKind::Commit {
+        if self.reader.read(&original, &mut self.buffer)? != ObjectKind::Commit {
             return Err(Error::invalid("expected commit"));
         }
         self.buffered_commit = Some(id);

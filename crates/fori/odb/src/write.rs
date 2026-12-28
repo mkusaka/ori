@@ -26,6 +26,14 @@ pub(super) fn compress(z: &mut Deflate, mut bytes: &[u8], out: &mut impl Write) 
     }
 }
 
+fn header(z: &mut Deflate, kind: ObjectKind, size: u64, out: &mut impl Write) -> Result<()> {
+    let mut buf = [0; 32];
+    let mut cursor = io::Cursor::new(buf.as_mut_slice());
+    write!(cursor, "{} {size}\0", kind.name()).map_err(|_| Error::invalid("object header too long"))?;
+    let used = cursor.position() as usize;
+    compress(z, &buf[..used], out)
+}
+
 pub(super) fn shared(path: &Path, setting: i32) -> Result<()> {
     if setting == 0 {
         return Ok(());
@@ -62,11 +70,23 @@ fn touch(path: &Path) -> bool {
     utimensat(CWD, path, &times, AtFlags::empty()).is_ok()
 }
 
+#[derive(Default)]
+enum PackUse<H: HashKind> {
+    #[default]
+    Unseen,
+    Skip,
+    Fresh(Vec<Id<H>>),
+}
+
 /// Writes in a private namespace until all clean filters have succeeded.
 pub struct Transaction<'a, H: HashKind> {
     store: &'a ObjectStore<H>,
     dir: Option<PathBuf>,
     pending: std::collections::BTreeMap<Id<H>, PathBuf>,
+    catalog: Option<std::sync::Arc<super::pack::Snapshot<H>>>,
+    touched: Vec<PackUse<H>>,
+    fanout: Option<[bool; 256]>,
+    compressor: Option<Deflate>,
 }
 impl<H: HashKind> Drop for Transaction<'_, H> {
     fn drop(&mut self) {
@@ -102,19 +122,88 @@ impl<H: HashKind> Transaction<'_, H> {
         }
         self.dir.as_deref().ok_or_else(|| Error::invalid("cannot create temporary object directory"))
     }
+    fn existing(&mut self, id: &Id<H>) -> Result<bool> {
+        if self.catalog.is_none() {
+            let snapshot = self.store.indexes(false)?;
+            let snapshot = if snapshot.changed() { self.store.indexes(true)? } else { snapshot };
+            self.touched.resize_with(snapshot.iter().len(), PackUse::default);
+            self.catalog = Some(snapshot);
+        }
+        if let Some(snapshot) = &self.catalog {
+            for (index, touched) in snapshot.iter().zip(&mut self.touched) {
+                if index.find(id)?.is_none() {
+                    continue;
+                }
+                if matches!(touched, PackUse::Unseen) {
+                    *touched = if !index.path.with_extension("mtimes").exists() && touch(&index.path) {
+                        PackUse::Fresh(Vec::new())
+                    } else {
+                        PackUse::Skip
+                    };
+                }
+                if let PackUse::Fresh(ids) = touched {
+                    ids.push(*id);
+                    return Ok(true);
+                }
+            }
+        }
+        if self.fanout.is_none() {
+            self.fanout = Some(self.store.fanout()?);
+        }
+        let first = id.as_bytes().first().ok_or_else(|| Error::invalid("empty object ID"))?;
+        Ok(self.fanout.as_ref().is_some_and(|dirs| dirs[usize::from(*first)])
+            && self.store.dirs().any(|root| touch(&loose_path(root, id))))
+    }
     pub fn write(&mut self, kind: ObjectKind, data: &[u8]) -> Result<Id<H>> {
         let id = hash_object(kind, data)?;
-        if self.pending.contains_key(&id) || self.store.freshen(&id)? {
+        if self.pending.contains_key(&id) || self.existing(&id)? {
             return Ok(id);
         }
         let path = self.private_dir()?.join(id.hex().as_str());
-        self.store.encode(kind, data.len() as u64, data, Some((id, path.clone())))?;
+        let z =
+            self.compressor.get_or_insert_with(|| Deflate::new(self.store.options.compression.unwrap_or(1), true, 15));
+        let mut temp = TempFile::new(
+            path.parent().ok_or_else(|| Error::invalid("missing private directory"))?,
+            FileMode::ReadOnly,
+        )?;
+        let result = (|| {
+            let mut out = io::BufWriter::new(&mut temp);
+            header(z, kind, data.len() as u64, &mut out)?;
+            if !data.is_empty() {
+                compress(z, data, &mut out)?;
+            }
+            compress(z, &[], &mut out)?;
+            out.flush().map_err(|e| Error::io("write object", &path, e))
+        })();
+        z.reset();
+        result?;
+        self.store.finish(&temp)?;
+        temp.persist(&path)?;
         self.pending.insert(id, path);
         Ok(id)
     }
     pub fn commit(self) -> Result<()> {
+        // Revalidate the packs relied on by this transaction before publishing any names.
+        if let Some(snapshot) = &self.catalog {
+            for (index, touched) in snapshot.iter().zip(&self.touched) {
+                if let PackUse::Fresh(ids) = touched
+                    && !index.path.is_file()
+                {
+                    self.store.indexes(true)?;
+                    for id in ids {
+                        if !self.store.freshen(id)? {
+                            return Err(Reason::Missing(id.to_string()).into());
+                        }
+                    }
+                }
+            }
+        }
+        let mut previous = None;
         for (id, source) in &self.pending {
-            let dest = self.store.destination(id)?;
+            let bucket = id.as_bytes().first().copied();
+            let dest =
+                if previous == bucket { loose_path(&self.store.root, id) } else { self.store.destination(id)? };
+            previous = bucket;
             match fs::hard_link(source, &dest) {
                 Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -128,7 +217,15 @@ impl<H: HashKind> Transaction<'_, H> {
 }
 impl<H: HashKind> ObjectStore<H> {
     pub fn transaction(&self) -> Transaction<'_, H> {
-        Transaction { store: self, dir: None, pending: Default::default() }
+        Transaction {
+            store: self,
+            dir: None,
+            pending: Default::default(),
+            catalog: None,
+            touched: Vec::new(),
+            fanout: None,
+            compressor: None,
+        }
     }
     fn freshen(&self, id: &Id<H>) -> Result<bool> {
         use std::sync::atomic::Ordering;
@@ -171,6 +268,13 @@ impl<H: HashKind> ObjectStore<H> {
     pub fn write_stream(&self, kind: ObjectKind, size: u64, input: impl Read) -> Result<Id<H>> {
         self.encode(kind, size, input, None)
     }
+    fn finish(&self, temp: &TempFile) -> Result<()> {
+        shared(temp.path(), self.options.shared_repository)?;
+        if self.options.fsync_loose {
+            fori_core::fsync(temp.file()).map_err(|e| Error::io("sync", temp.path(), e))?;
+        }
+        Ok(())
+    }
     fn encode(
         &self,
         kind: ObjectKind,
@@ -182,7 +286,7 @@ impl<H: HashKind> ObjectStore<H> {
         let dir = known.as_ref().and_then(|(_, path)| path.parent()).unwrap_or(&self.root);
         let mut temp = TempFile::new(dir, FileMode::ReadOnly)?;
         let mut z = Deflate::new(self.options.compression.unwrap_or(1), true, 15);
-        compress(&mut z, format!("{} {size}\0", kind.name()).as_bytes(), &mut temp)?;
+        header(&mut z, kind, size, &mut temp)?;
         let mut hash = known.is_none().then(|| ObjectHasher::<H>::new(kind, size));
         let mut buf = [0; 32768];
         let mut left = size;
@@ -207,10 +311,7 @@ impl<H: HashKind> ObjectStore<H> {
                 (id, self.destination(&id)?)
             }
         };
-        shared(temp.path(), self.options.shared_repository)?;
-        if self.options.fsync_loose {
-            fori_core::fsync(temp.file()).map_err(|e| Error::io("sync", temp.path(), e))?;
-        }
+        self.finish(&temp)?;
         match temp.persist_new(&path) {
             Ok(()) => Ok(id),
             Err(e) if matches!(e.reason(),Reason::Io{source,..} if source.kind()==io::ErrorKind::AlreadyExists) => {

@@ -11,6 +11,11 @@ pub enum Phase {
 }
 
 pub trait TransactionHook {
+    /// Check the destination of edit `slot` with the symbolic chain locked.
+    fn check_target(&self, _slot: usize, _name: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
     fn run(&mut self, phase: Phase, input: &[u8]) -> Result<()>;
 }
 

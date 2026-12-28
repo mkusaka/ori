@@ -106,57 +106,39 @@ fn compare(file: &fs::File, path: &Path) -> Result<()> {
     }
     Ok(())
 }
-// Keep the private names and descriptors alive until the last link succeeds. This
-// also prevents inode reuse if another writer removes or replaces one of our links.
-struct Publication<H: HashKind> {
-    pack: PathBuf,
-    checksum: Id<H>,
-    links: Vec<(TempFile, PathBuf)>,
+/// A transport may release only a keep it created. A standalone index-pack
+/// transfers ownership to its caller instead.
+pub struct KeepGuard {
+    path: Option<PathBuf>,
+    file: fs::File,
 }
-impl<H: HashKind> Publication<H> {
-    fn new(pack: PathBuf, checksum: Id<H>) -> Self {
-        Self { pack, checksum, links: Vec::with_capacity(4) }
-    }
-    fn link(&mut self, temp: TempFile, path: PathBuf, keep: bool) -> Result<bool> {
-        match fs::hard_link(temp.path(), &path) {
-            Ok(()) => {
-                self.links.push((temp, path));
-                Ok(true)
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_file() => {
-                if !keep {
-                    compare(temp.file(), &path)?;
-                }
-                Ok(false)
-            }
-            Err(e) => Err(Error::io("link", path, e)),
-        }
-    }
-    fn commit(mut self) {
-        self.links.clear();
-    }
-    fn adopted(&self) -> bool {
-        // Even with a custom -o, another Git may have finished the canonical index.
-        let Ok(file) = fs::File::open(self.pack.with_extension("idx")) else { return false };
-        let Some(pos) = file.metadata().ok().and_then(|m| m.len().checked_sub((2 * H::LEN) as u64)) else {
-            return false;
-        };
-        let mut buf = H::Bytes::default();
-        file.read_exact_at(buf.as_mut(), pos).is_ok() && buf.as_ref() == self.checksum.as_bytes()
+impl KeepGuard {
+    pub fn persist(mut self) {
+        self.path.take();
     }
 }
-impl<H: HashKind> Drop for Publication<H> {
+impl Drop for KeepGuard {
     fn drop(&mut self) {
-        for (file, path) in self.links.iter().rev() {
-            if (path == &self.pack || path == &self.pack.with_extension("rev")) && self.adopted() {
-                continue;
-            }
-            if let (Ok(ours), Ok(current)) = (file.file().metadata(), fs::symlink_metadata(path))
-                && (ours.dev(), ours.ino()) == (current.dev(), current.ino())
-            {
-                let _ = fs::remove_file(path);
-            }
+        if let Some(path) = &self.path
+            && let (Ok(ours), Ok(current)) = (self.file.metadata(), fs::symlink_metadata(path))
+            && (ours.dev(), ours.ino()) == (current.dev(), current.ino())
+        {
+            let _ = fs::remove_file(path);
         }
+    }
+}
+// A peer can rely on the link before either index appears. Never roll back a
+// published pack or sidecar, even after a later link fails.
+fn link(temp: TempFile, path: &Path, keep: bool) -> Result<bool> {
+    match fs::hard_link(temp.path(), path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_file() => {
+            if !keep {
+                compare(temp.file(), path)?;
+            }
+            Ok(false)
+        }
+        Err(e) => Err(Error::io("link", path, e)),
     }
 }
 pub(super) fn install<H: HashKind>(
@@ -210,8 +192,7 @@ pub(super) fn install<H: HashKind>(
             compare(file.file(), path)?;
         }
     }
-    let mut publication = Publication::new(pack.clone(), checksum);
-    let mut kept = false;
+    let mut guard = None;
     if let Some(message) = &opts.keep {
         let mut keep = TempFile::new(pack.parent().ok_or_else(invalid)?, FileMode::Private)?;
         if !message.is_empty() {
@@ -220,17 +201,20 @@ pub(super) fn install<H: HashKind>(
         }
         shared(keep.path(), mode)?;
         close_writer(&mut keep)?;
-        kept = publication.link(keep, pack.with_extension("keep"), true)?;
+        let path = pack.with_extension("keep");
+        let file = keep.file().try_clone().map_err(io_error)?;
+        if link(keep, &path, true)? {
+            guard = Some(KeepGuard { path: Some(path), file });
+        }
     }
     for (file, path) in files {
         if !installing && path.try_exists().map_err(io_error)? {
             file.persist(&path)?;
-        } else if !publication.link(file, path.clone(), false)? && exclusive && path == pack {
+        } else if !link(file, &path, false)? && exclusive && path == pack {
             return Err(Error::invalid("pack already exists"));
         }
     }
-    publication.commit();
-    Ok(ReceivedPack { checksum, count, kept, tail })
+    Ok(ReceivedPack { checksum, count, kept: guard.is_some(), guard, tail })
 }
 
 #[cfg(test)]
@@ -239,7 +223,7 @@ mod tests {
     use fori_core::Sha1;
 
     #[test]
-    fn peer_adopts_pack_before_custom_index_failure() -> Result<()> {
+    fn peer_adopts_pack_after_custom_index_failure() -> Result<()> {
         let dir = std::env::temp_dir();
         let mut temp = TempFile::new(&dir, FileMode::ReadOnly)?;
         let pack = temp.path().with_extension("pack");
@@ -250,15 +234,14 @@ mod tests {
         let checksum = hash.finish();
         temp.write_all(header).map_err(io_error)?;
         temp.write_all(checksum.as_bytes()).map_err(io_error)?;
-        let mut publishing = Publication::new(pack.clone(), checksum);
-        assert!(publishing.link(temp, pack.clone(), false)?);
+        assert!(link(temp, &pack, false)?);
+        let other = TempFile::new(&dir, FileMode::ReadOnly)?;
+        assert!(link(other, &dir, false).is_err());
+        assert!(pack.is_file());
         // Model the other process publishing the canonical index after our pack link.
         let mut empty = b"\xfftOc\0\0\0\x02".to_vec();
         empty.resize(1032, 0);
         sidecar(&idx, empty, checksum)?.persist_new(&idx)?;
-        let other = TempFile::new(&dir, FileMode::ReadOnly)?;
-        assert!(publishing.link(other, dir.clone(), false).is_err());
-        drop(publishing);
         assert!(pack.is_file() && idx.is_file());
         fs::remove_file(idx).map_err(io_error)?;
         fs::remove_file(pack).map_err(io_error)?;

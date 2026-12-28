@@ -31,7 +31,12 @@ pub fn literal<H: HashKind>(repo: &Repository, index: &Index<H>, name: &[u8], mo
     }
     RepoPath::new(name)?;
     if index.extension(b"sdir").is_some() {
-        return Err(Error::unsupported("sparse worktree scan"));
+        let mut cursor = index.cursor();
+        while let Some(e) = cursor.advance()? {
+            if e.mode == 0o040000 && (name.starts_with(e.path) || e.path.strip_suffix(b"/") == Some(name)) {
+                return Err(Error::unsupported("literal inside sparse directory"));
+            }
+        }
     }
     let mut cursor = index.cursor();
     if !cursor.directory(name)?.is_empty() {

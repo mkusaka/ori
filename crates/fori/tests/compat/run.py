@@ -186,11 +186,13 @@ def run_steps(base, repos, candidate, scenario):
         for side, output in zip(('upstream','candidate'),outputs):
             for field,value in zip(('exit','stdout','stderr'), output):
                 (base/f'{number}.{side}.{field}').write_bytes(value if isinstance(value,bytes) else str(value).encode())
-        code,_,err = outputs[1]
+        code,out,err = outputs[1]
         if code > 0 and re.search(rb'^(?:fatal: |error: )?not supported by fori yet: ',err,re.M):
             delta = difference(original,right.state(raw=True),'unsupported changed')
             if delta:
                 return 'different', label+' '+delta
+            if out:
+                return 'different', label+' unsupported wrote stdout'
             return 'not supported',label+' '+repr(err)
         a,b = [r.normalize(out) for r,out in zip(repos,outputs)]
         deltas = [difference(x,y,key) for x,y,key in zip(observable(args,a),observable(args,b),

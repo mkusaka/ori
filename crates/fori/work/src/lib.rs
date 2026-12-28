@@ -3,7 +3,10 @@
 pub mod checkout;
 mod clean;
 mod convert;
+pub use convert::CheckoutEol;
 mod filter;
+pub use filter::SmudgeFilters;
+pub use process::FilterMeta;
 mod literal;
 mod pages;
 mod paths;

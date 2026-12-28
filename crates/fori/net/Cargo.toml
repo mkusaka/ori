@@ -10,10 +10,18 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+http = ["dep:hyper", "dep:http-body-util", "dep:rustls", "dep:rustls-platform-verifier", "dep:zlib-rs"]
+
 [dependencies]
 fori-core.workspace = true
 memchr.workspace = true
 smol.workspace = true
+hyper = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }
+zlib-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
 hyper = { workspace = true, features = ["server"] }

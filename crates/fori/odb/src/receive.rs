@@ -3,7 +3,7 @@ use super::{
     loose::Decoder,
     pack::{self, Entry, Region},
 };
-use fori_core::{Error, FileMode, HashKind, Id, ObjectDigest, ObjectHasher, ObjectKind, Result, TempFile, hash_object};
+use fori_core::{Error, HashKind, Id, ObjectDigest, ObjectHasher, ObjectKind, Result, hash_object};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -11,10 +11,28 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 mod existing;
+mod fsck;
+mod stages;
+pub use fsck::Fsck;
+pub use stages::{Received, Verified};
 #[cfg(test)]
 mod mutations;
 mod publish;
+pub use publish::KeepGuard;
 mod thin;
+
+/// Answers links that are not satisfied inside a received pack.
+pub trait Connectivity<H: HashKind> {
+    fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()>;
+}
+impl<H: HashKind> Connectivity<H> for &ObjectStore<H> {
+    fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
+        if self.header(id)?.0 != expected {
+            return Err(Error::corrupt("wrong object type in pack link"));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default, Clone, Debug)]
 pub struct ReceiveOptions {
@@ -22,6 +40,7 @@ pub struct ReceiveOptions {
     pub pipe: bool,
     pub compression: Option<i32>,
     pub strict: bool,
+    pub fsck: Fsck,
     pub keep: Option<Vec<u8>>,
     pub output: Option<PathBuf>,
     pub pack_path: Option<PathBuf>,
@@ -35,6 +54,7 @@ pub struct ReceivedPack<H: HashKind> {
     pub checksum: Id<H>,
     pub count: u32,
     pub kept: bool,
+    pub guard: Option<KeepGuard>,
     pub tail: Vec<u8>,
 }
 fn invalid() -> Error {
@@ -306,70 +326,5 @@ impl<H: HashKind> Resolver<'_, H> {
             }
         }
         Ok(offsets.is_empty() && refs.is_empty())
-    }
-}
-impl<H: HashKind> ObjectStore<H> {
-    /// Index an existing pack without copying it into the object directory or replacing it.
-    pub fn index_file(&self, options: &ReceiveOptions) -> Result<ReceivedPack<H>> {
-        if options.strict {
-            return Err(Error::unsupported("index-pack --strict"));
-        }
-        if options.fix_thin {
-            return Err(Error::invalid("--fix-thin requires --stdin"));
-        }
-        let path = options.pack_path.as_deref().ok_or_else(|| Error::invalid("missing pack path"))?;
-        let file = File::open(path).map_err(|e| Error::io("open", path, e))?;
-        let mut batch = scan(&file, io::sink(), false)?;
-        let mut resolver = Resolver {
-            file: &file,
-            offsets: HashMap::new(),
-            ids: HashMap::new(),
-            cache: Mutex::default(),
-            limit: self.options.delta_cache_bytes.unwrap_or(96 * 1024 * 1024),
-        };
-        if !resolver.resolve(&mut batch.items, options.workers.unwrap_or(4))? {
-            return Err(Error::corrupt("unresolved pack delta"));
-        }
-        resolver.check_existing(self, &batch.items)?;
-        drop(resolver);
-        publish::install(None, batch, &self.root.join("pack"), options, self.options.shared_repository)
-    }
-    pub fn receive_pack(&self, input: impl Read, options: &ReceiveOptions) -> Result<ReceivedPack<H>> {
-        if options.strict {
-            return Err(Error::unsupported("index-pack --strict"));
-        }
-        if let Some(path) = &options.pack_path {
-            match std::fs::symlink_metadata(path) {
-                Ok(_) => return Err(Error::invalid("pack already exists")),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(Error::io("stat", path, e)),
-            }
-        }
-        let compression = options.compression.or(self.options.compression).unwrap_or(1);
-        if !(-1..=9).contains(&compression) {
-            return Err(Error::invalid("invalid pack compression"));
-        }
-        let dir = self.root.join("pack");
-        let mut temp = TempFile::new(&dir, FileMode::ReadOnly)?;
-        let mut batch = scan(input, &mut temp, options.pipe)?;
-        let mut resolver = Resolver {
-            file: temp.file(),
-            offsets: HashMap::new(),
-            ids: HashMap::new(),
-            cache: Mutex::default(),
-            limit: self.options.delta_cache_bytes.unwrap_or(96 * 1024 * 1024),
-        };
-        let original = batch.items.len();
-        while !resolver.resolve(&mut batch.items, options.workers.unwrap_or(4))? {
-            if !options.fix_thin || !resolver.append_base(self, &mut batch.items, compression)? {
-                return Err(Error::corrupt("unresolved pack delta"));
-            }
-        }
-        resolver.check_existing(self, &batch.items)?;
-        drop(resolver);
-        if original != batch.items.len() {
-            batch.checksum = thin::finish(temp.file(), &batch.items)?;
-        }
-        publish::install(Some(temp), batch, &dir, options, self.options.shared_repository)
     }
 }

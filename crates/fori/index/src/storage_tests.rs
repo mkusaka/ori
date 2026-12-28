@@ -33,6 +33,7 @@ fn order_and_directory_bounds() -> Result<()> {
             version,
             &[(b"a", 1), (b"a", 2), (b"a.c", 0), (b"a/b/c", 0), (b"a/b/z", 0), (b"a/d", 0), (b"a0", 0)],
         )?;
+        assert_eq!(img.conflicts().map(Slot::index).collect::<Vec<_>>(), [0, 1]);
         assert_eq!(img.directory(b""), 0..7);
         assert_eq!(img.directory(b"a"), 3..6);
         assert_eq!(img.directory(b"a/b/"), 3..5);
@@ -80,6 +81,27 @@ fn reusable_storage() -> Result<()> {
         index.write(&[Edit::Stat(b"path/to/a/file-127", StatData::default())], &WriteOptions::default(), &mut out)?;
         assert_eq!(out.as_ptr(), start);
         assert_eq!(out, index.as_bytes());
+        let edits = [
+            Edit::Remove(b"path/to/a/file-001"),
+            Edit::Stat(b"path/to/a/file-127", StatData { size: 17, ..Default::default() }),
+        ];
+        let plan = index.splice(&edits, &Default::default())?;
+        assert_eq!(plan.pieces.len(), 4);
+        let mut buf = b"prefix".to_vec();
+        assert!(plan.write(Some(b"invalid"), &mut buf).is_err());
+        assert_eq!(buf, b"prefix");
+        let offsets = plan.write_with_offsets(None, &mut buf)?;
+        let result = Index::<Sha1>::parse(buf.split_off(6))?;
+        assert_eq!(offsets.len(), result.len());
+        for (i, offset) in offsets.into_iter().enumerate() {
+            assert_eq!(offset as usize, result.offset(i)?);
+            assert_eq!(plan.entry(i)?, result.row(i)?);
+        }
+        assert_eq!(result.row(126)?.stat.size, 17);
+        assert_eq!(
+            result.bytes.get(result.offset(2)?..result.offset(126)?),
+            index.bytes.get(index.offset(3)?..index.offset(127)?)
+        );
     }
     Ok(())
 }

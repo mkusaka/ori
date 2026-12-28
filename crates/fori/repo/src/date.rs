@@ -8,7 +8,7 @@ fn format_date(seconds: u64, minutes: i32) -> String {
     let m = minutes.unsigned_abs();
     format!("{seconds} {sign}{:02}{:02}", m / 60, m % 60)
 }
-fn offset(s: &str) -> Option<i32> {
+fn offset(s: &str, header: bool) -> Option<i32> {
     let sign = match s.as_bytes().first()? {
         b'+' => 1,
         b'-' => -1,
@@ -24,7 +24,9 @@ fn offset(s: &str) -> Option<i32> {
     if !h.bytes().chain(m.bytes()).all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some(sign * (h.parse::<i32>().ok()? * 60 + m.parse::<i32>().ok()?))
+    let hours = h.parse::<i32>().ok()?;
+    let minutes = m.parse::<i32>().ok()?;
+    (header || hours < 24 && minutes < 60).then_some(sign * (hours * 60 + minutes))
 }
 // Zone abbreviations and their historical offsets from Git date.c.
 fn named_zone(s: &str) -> Option<i32> {
@@ -66,16 +68,23 @@ fn calendar(s: &str) -> Option<(i16, i8, i8)> {
     let b = n.next()?.parse::<i8>().ok()?;
     let c = n.next()?.parse::<i16>().ok()?;
     if a > 70 {
-        return Some((a, b, i8::try_from(c).ok()?));
+        let c = i8::try_from(c).ok()?;
+        return if b > 12 { Some((a, c, b)) } else { Some((a, b, c)) };
     }
     let a = i8::try_from(a).ok()?;
-    if s.contains('.') || a > 12 { Some((c, b, a)) } else { Some((c, a, b)) }
+    if s.contains('.') && b <= 12 || a > 12 { Some((c, b, a)) } else { Some((c, a, b)) }
 }
 fn clock(s: &str) -> Option<(i8, i8, i8)> {
     let mut n = s.split(':');
     let h = n.next()?.parse().ok()?;
     let m = n.next()?.parse().ok()?;
     let sec = n.next().unwrap_or("0").split('.').next()?.parse().ok()?;
+    Some((h, m, sec))
+}
+fn compact_clock(s: &str) -> Option<(i8, i8, i8)> {
+    let h = s.get(..2)?.parse().ok()?;
+    let m = s.get(2..4).unwrap_or("0").parse().ok()?;
+    let sec = s.get(4..6).unwrap_or("0").parse().ok()?;
     Some((h, m, sec))
 }
 fn civil(s: &str) -> Result<(DateTime, Option<i32>)> {
@@ -87,6 +96,7 @@ fn civil(s: &str) -> Result<(DateTime, Option<i32>)> {
     let mut year = None;
     let mut meridiem = None;
     let mut rest = s;
+    let mut iso = false;
     while let Some(c) = rest.as_bytes().first().copied() {
         let len = if c.is_ascii_alphabetic() {
             rest.bytes().take_while(u8::is_ascii_alphabetic).count()
@@ -108,6 +118,10 @@ fn civil(s: &str) -> Result<(DateTime, Option<i32>)> {
         rest = next;
         if c.is_ascii_alphabetic() {
             let word = word.to_ascii_uppercase();
+            if word == "T" && date.is_some() {
+                iso = true;
+                continue;
+            }
             if let Some(i) = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
                 .iter()
                 .position(|m| word.starts_with(m))
@@ -119,19 +133,36 @@ fn civil(s: &str) -> Result<(DateTime, Option<i32>)> {
                 meridiem = Some(word == "PM")
             }
         } else if matches!(c, b'+' | b'-') {
-            if let Some(z) = offset(word) {
+            if let Some(z) = offset(word, false) {
                 zone = Some(z)
             }
         } else if c.is_ascii_digit() {
+            let digits = word.split('.').next().unwrap_or_default();
             if word.contains(':') {
                 time = clock(word)
+            } else if word.len() == 8 && word.bytes().all(|b| b.is_ascii_digit()) {
+                date = Some((
+                    word[..4].parse().map_err(|_| invalid())?,
+                    word[4..6].parse().map_err(|_| invalid())?,
+                    word[6..].parse().map_err(|_| invalid())?,
+                ));
+            } else if (digits.len() == 6 || iso && matches!(digits.len(), 2 | 4))
+                && digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                time = compact_clock(digits);
             } else if word.contains(['-', '.', '/']) {
                 date = calendar(word)
+            } else if word.len() == 4
+                && zone.is_none()
+                && let Ok(n @ 0..=1400) = word.parse::<i32>()
+            {
+                zone = Some(n / 100 * 60 + n % 100)
             } else if word.len() == 4 || day.is_some() {
                 year = word.parse().ok()
             } else {
                 day = word.parse().ok()
             }
+            iso = false;
         }
     }
     let (y, m, d) = date.or_else(|| Some((year?, month?, day?))).ok_or_else(invalid)?;
@@ -145,7 +176,16 @@ fn civil(s: &str) -> Result<(DateTime, Option<i32>)> {
     if let Some(pm) = meridiem {
         h = h % 12 + if pm { 12 } else { 0 }
     }
-    Ok((DateTime::new(y, m, d, h, min, sec, 0).map_err(|_| invalid())?, zone))
+    if !(1..=31).contains(&d) || !(0..=24).contains(&h) || !(0..60).contains(&min) || !(0..=60).contains(&sec) {
+        return Err(invalid());
+    }
+    // Git normalizes day overflow, hour 24 and leap seconds arithmetically.
+    let seconds = ((i64::from(d) - 1) * 24 + i64::from(h)) * 3600 + i64::from(min) * 60 + i64::from(sec);
+    let date = DateTime::new(y, m, 1, 0, 0, 0, 0)
+        .map_err(|_| invalid())?
+        .checked_add(jiff::SignedDuration::from_secs(seconds))
+        .map_err(|_| invalid())?;
+    Ok((date, zone))
 }
 pub(crate) fn parse(raw: &str) -> Result<String> {
     let s = raw.lines().next().unwrap_or_default().trim_ascii();
@@ -161,14 +201,15 @@ pub(crate) fn parse(raw: &str) -> Result<String> {
         && stamp != u64::MAX
     {
         let tz = fields.next();
-        let z = tz.and_then(offset);
         if s.starts_with('@')
-            && tz.is_some_and(|s| s.len() == 5)
-            && let Some(z) = z
+            && s.bytes().filter(|b| b.is_ascii_whitespace()).count() == 1
+            && s.contains(' ')
+            && let Some(z) = tz.filter(|s| s.len() == 5).and_then(|v| offset(v, true))
         {
             return Ok(format_date(stamp, z));
         }
         if (100_000_000..=4_102_444_799).contains(&stamp) {
+            let z = tz.and_then(|v| offset(v, false).or_else(|| named_zone(&v.to_ascii_uppercase())));
             let minutes = match z {
                 Some(m) => m,
                 None => local()?.to_offset(Timestamp::new(stamp as i64, 0).map_err(|_| invalid())?).seconds() / 60,

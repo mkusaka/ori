@@ -1,4 +1,4 @@
-// Built only by the loopback tests and measurement example, never by the client.
+// Opt-in HTTP trial, never enabled by the main client.
 #[path = "body.rs"]
 mod body;
 #[path = "error.rs"]

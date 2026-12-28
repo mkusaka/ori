@@ -18,6 +18,7 @@ pub enum SafeCrlf {
 #[derive(Debug, Default)]
 pub struct Driver {
     pub clean: Option<Vec<u8>>,
+    pub smudge: Option<Vec<u8>>,
     pub process: Option<Vec<u8>>,
     pub required: bool,
 }
@@ -54,6 +55,7 @@ impl Conversion {
             let command = || value.map(<[u8]>::to_vec).ok_or_else(|| Error::invalid("missing filter command"));
             match field {
                 b".clean" => drivers.entry(name.to_vec()).or_default().clean = Some(command()?),
+                b".smudge" => drivers.entry(name.to_vec()).or_default().smudge = Some(command()?),
                 b".process" => drivers.entry(name.to_vec()).or_default().process = Some(command()?),
                 b".required" => drivers.entry(name.to_vec()).or_default().required = crate::config::boolean(value)?,
                 _ => (),

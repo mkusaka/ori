@@ -202,7 +202,13 @@ pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
             })
             .await?;
         assert_eq!(names, [b"HEAD".as_slice(), b"refs/heads/main"]);
-        session.finish().await?;
+        let tip = Id::<H>::from_hex(expected.trim_ascii()).unwrap();
+        let mut incoming = session.fetch(&[tip], &[]).await?;
+        let mut file = fs::File::create(repo.0.join("received.pack"))?;
+        io::copy(&mut incoming, &mut file)?;
+        incoming.finish().await?;
+        repo.verify(tip).await?;
+        fs::remove_file(repo.0.join("received.idx"))?;
     }
     let mut helper = repo.command();
     helper.arg("upload-pack");

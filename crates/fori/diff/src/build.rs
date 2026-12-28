@@ -7,10 +7,6 @@ use std::io::Write;
 pub fn trees_from_index<H: HashKind>(store: &impl PublishTrees<H>, index: &Index<H>) -> Result<Id<H>> {
     build_root(store, &index.splice(&[], &Default::default())?, None)
 }
-/// The second result is the TREE payload for the index writer.
-pub fn trees_with_cache<H: HashKind>(store: &impl PublishTrees<H>, index: &Index<H>) -> Result<(Id<H>, Vec<u8>)> {
-    trees_for_splice(store, &index.splice(&[], &Default::default())?)
-}
 /// Build the candidate's root and TREE payload before writing the index.
 pub fn trees_for_splice<H: HashKind>(store: &impl PublishTrees<H>, plan: &Splice<'_, H>) -> Result<(Id<H>, Vec<u8>)> {
     let mut payload = Vec::new();

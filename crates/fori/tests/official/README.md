@@ -1,0 +1,19 @@
+# Git's own tests against fori
+
+From the repository root with the pinned Git 2.98.0 build and a built fori:
+
+```sh
+d=crates/fori/tests/official
+w=$(mktemp -d)
+rustc --edition 2024 -Dwarnings "$d/wrapper.rs" -o "$w/git"
+python3 -B "$d/controls.py" "$w/git" .work/upstream
+python3 "$d/run.py" --wrapper "$w/git" --fori "$CARGO_TARGET_DIR/debug/fori" --out "$w/results" t2200
+```
+
+Use a new output directory per kind. The positional arguments are script prefixes. Only one script at a time on macOS. In Actions, omit prefixes and use `--share K/N` (one-based, round robin over sorted scripts) and `--kind sha256-reftable` etc. With no `--kind`, `GIT_TEST_DEFAULT_HASH` and `GIT_TEST_DEFAULT_REF_FORMAT` default to `sha1` and `files`. `--timeout` is seconds per side.
+
+Both sides use a private copy of `t/`, the built helpers and `GIT_TEST_INSTALLED` with a matching exec path. The only case instrumentation is an export after the copied test-lib increments its counter. The reference runs first for each script. The wrapper is a separate test executable, not linked with fori. Dashed clients are tried as subcommands, then executed with their original names on refusal. Servers go directly to Git. Upstream can still launch clients through PATH or its exec path. Git builtins called in-process by Git itself are not separate invocations.
+
+The wrapper compares lstat images of the entire disposable fixture, including inode, ctime and mtime with nanoseconds, modes, ownership and sizes, without following symlinks. Atime is not state. It requires an explicit unsupported diagnostic, unsuccessful normal exit, no stdout and equal images. Inaccessible or racing paths block replay (`unverified`), as do observed changes (`changed`). This is a guard for these test fixtures, not isolation: it cannot detect effects outside the fixture, pipe input consumed, network traffic or other external effects. Parallel changes can produce false alarms. Investigate these before interpreting failures.
+
+Each `.calls` line has case (blank for startup), disposition, command, original invocation, arguments and detail in Rust debug escaping. Per-script JSON holds both TAP outcomes, findings, guard and crash alerts and the command table. Passed/failed columns count distinct reference-passing cases using each command, not calls; commands overlap. A missing or skipped candidate case is not a pass. Check `.tap`, verbose `.log` and `.calls` together. `review` is unsorted, not a defect classification. Reproduce before assigning a cause; include only verified human diagnostics in `expected.tsv`, keyed by kind, script, case number and title. New differences, incomplete runs and guard alerts exit nonzero. Keep reproductions in `../compat/scenarios/official.py`.

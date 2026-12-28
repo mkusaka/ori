@@ -85,7 +85,7 @@ fn ranges() {
         for n in 0..12 {
             let dir = tmp.join(format!("root/{branch}/d{n:02}"));
             fs::create_dir_all(&dir).unwrap();
-            for k in 0..24 {
+            for k in 0..if n == 0 { 64 } else { 24 } {
                 fs::write(dir.join(format!("file{k}")), []).unwrap()
             }
             fs::write(dir.join("junk.log"), []).unwrap()

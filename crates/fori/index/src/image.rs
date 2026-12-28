@@ -70,6 +70,10 @@ impl<H: HashKind> Image<H> {
     pub fn racy(&self) -> &[Slot] {
         &self.layout.racy
     }
+    /// Nonzero stages in index order, without visiting ordinary entries.
+    pub fn conflicts(&self) -> impl ExactSizeIterator<Item = Slot> + '_ {
+        self.layout.conflicts.iter().copied().map(Slot)
+    }
     pub fn monitor(&self) -> Option<MonitorView<'_>> {
         self.index.monitor.as_ref().map(|monitor| MonitorView { monitor, count: self.len() })
     }

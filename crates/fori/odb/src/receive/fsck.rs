@@ -1,0 +1,295 @@
+use super::{Connectivity, Item, ReceiveOptions, Resolver, invalid};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Level {
+    Error,
+    Warn,
+    Ignore,
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct Fsck {
+    levels: HashMap<String, Level>,
+}
+
+impl Fsck {
+    pub fn set(&mut self, name: &str, value: &str) -> Result<()> {
+        let name = name.to_ascii_lowercase();
+        if !MESSAGES.contains(&name.as_str()) {
+            return Err(Error::unsupported(format!("fsck message {name}")));
+        }
+        let severity = match value {
+            "error" => Level::Error,
+            "warn" => Level::Warn,
+            "ignore" => Level::Ignore,
+            _ => return Err(Error::invalid("invalid fsck severity")),
+        };
+        self.levels.insert(name, severity);
+        Ok(())
+    }
+    fn issue(&self, name: &'static str) -> Result<()> {
+        let level = self.levels.get(name).copied().unwrap_or(match name {
+            "emptyname" | "fullpathname" | "hasdot" | "hasdotdot" | "hasdotgit" | "nullsha1" | "nulincommit"
+            | "zeropaddedfilemode" => Level::Warn,
+            "badfilemode"
+            | "missingtaggerentry"
+            | "extraheaderentry"
+            | "badtagname"
+            | "gitattributessymlink"
+            | "gitignoresymlink"
+            | "mailmapsymlink" => Level::Ignore,
+            _ => Level::Error,
+        });
+        match level {
+            Level::Error => Err(Error::corrupt(name)),
+            Level::Warn => {
+                eprintln!("warning: {name}");
+                Ok(())
+            }
+            Level::Ignore => Ok(()),
+        }
+    }
+}
+// Object messages from Git fsck.h, FOREACH_FSCK_MSG_ID.
+const MESSAGES: &[&str] = &[
+    "emptyname",
+    "fullpathname",
+    "hasdot",
+    "hasdotdot",
+    "hasdotgit",
+    "nullsha1",
+    "nulincommit",
+    "zeropaddedfilemode",
+    "badfilemode",
+    "missingtaggerentry",
+    "extraheaderentry",
+    "badtagname",
+    "gitattributessymlink",
+    "gitignoresymlink",
+    "mailmapsymlink",
+    "badname",
+    "missingnamebeforeemail",
+    "missingemail",
+    "bademail",
+    "missingspacebeforeemail",
+    "missingspacebeforedate",
+    "baddate",
+    "baddateoverflow",
+    "zeropaddeddate",
+    "badtimezone",
+    "missingauthor",
+    "multipleauthors",
+    "missingcommitter",
+    "duplicateentries",
+    "treenotsorted",
+    "gitmodulessymlink",
+];
+
+fn ident(line: &[u8], policy: &Fsck) -> Result<()> {
+    let Some(open) = memchr::memchr2(b'<', b'>', line) else {
+        return policy.issue("missingemail");
+    };
+    let (name, tail) = line.split_at(open);
+    let Some(tail) = tail.strip_prefix(b"<") else {
+        return policy.issue("badname");
+    };
+    if name.is_empty() {
+        return policy.issue("missingnamebeforeemail");
+    }
+    if !name.ends_with(b" ") {
+        return policy.issue("missingspacebeforeemail");
+    }
+    let Some(close) = memchr::memchr2(b'>', b'<', tail) else {
+        return policy.issue("bademail");
+    };
+    let Some(rest) = tail.split_at(close).1.strip_prefix(b">") else {
+        return policy.issue("bademail");
+    };
+    let Some(rest) = rest.strip_prefix(b" ") else {
+        return policy.issue("missingspacebeforedate");
+    };
+    let mut fields = rest.trim_ascii_start().splitn(2, |&b| b == b' ');
+    let date = fields.next().unwrap_or_default();
+    if date.is_empty() || !date.iter().all(u8::is_ascii_digit) {
+        return policy.issue("baddate");
+    }
+    if date.starts_with(b"0") && date.len() > 1 {
+        return policy.issue("zeropaddeddate");
+    }
+    if std::str::from_utf8(date).ok().and_then(|v| v.parse::<i64>().ok()).is_none() {
+        return policy.issue("baddateoverflow");
+    }
+    if !matches!(fields.next(), Some([b'+' | b'-', zone @ ..]) if zone.len()==4 && zone.iter().all(u8::is_ascii_digit))
+    {
+        return policy.issue("badtimezone");
+    }
+    Ok(())
+}
+
+fn headers(data: &[u8]) -> Result<impl Iterator<Item = &[u8]>> {
+    let bytes = match memchr::memmem::find(data, b"\n\n") {
+        Some(n) => data.split_at(n).0,
+        None => data.strip_suffix(b"\n").ok_or_else(|| Error::corrupt("unterminatedHeader"))?,
+    };
+    if bytes.contains(&0) {
+        return Err(Error::corrupt("nulInHeader"));
+    }
+    Ok(bytes.split(|&b| b == b'\n'))
+}
+fn field<'a>(line: Option<&'a [u8]>, key: &[u8]) -> Result<&'a [u8]> {
+    line.and_then(|l| l.strip_prefix(key)).ok_or_else(invalid)
+}
+fn commit<H: HashKind>(
+    data: &[u8],
+    policy: &Fsck,
+    mut link: impl FnMut(Id<H>, ObjectKind) -> Result<()>,
+) -> Result<()> {
+    let mut lines = headers(data)?.peekable();
+    link(Id::parse(field(lines.next(), b"tree ")?)?, ObjectKind::Tree)?;
+    while let Some(parent) = lines.next_if(|l| l.starts_with(b"parent ")) {
+        link(Id::parse(field(Some(parent), b"parent ")?)?, ObjectKind::Commit)?;
+    }
+    let mut authors = 0;
+    while let Some(author) = lines.next_if(|l| l.starts_with(b"author ")) {
+        ident(field(Some(author), b"author ")?, policy)?;
+        authors += 1usize;
+    }
+    match authors {
+        0 => policy.issue("missingauthor")?,
+        1 => (),
+        _ => policy.issue("multipleauthors")?,
+    }
+    if let Ok(who) = field(lines.next(), b"committer ") {
+        ident(who, policy)?;
+    } else {
+        policy.issue("missingcommitter")?;
+    }
+    if data.contains(&0) {
+        policy.issue("nulincommit")?;
+    }
+    Ok(())
+}
+fn tag<H: HashKind>(data: &[u8], policy: &Fsck, mut link: impl FnMut(Id<H>, ObjectKind) -> Result<()>) -> Result<()> {
+    let mut lines = headers(data)?;
+    let id = Id::parse(field(lines.next(), b"object ")?)?;
+    let kind = ObjectKind::from_name(field(lines.next(), b"type ")?).ok_or_else(invalid)?;
+    let name = field(lines.next(), b"tag ")?;
+    if name.is_empty() || name.contains(&b' ') {
+        policy.issue("badtagname")?;
+    }
+    if let Ok(who) = field(lines.next(), b"tagger ") {
+        ident(who, policy)?;
+    } else {
+        policy.issue("missingtaggerentry")?;
+    }
+    for line in lines {
+        if !line.starts_with(b"gpgsig ") && !line.starts_with(b"gpgsig-sha256 ") && !line.starts_with(b" ") {
+            policy.issue("extraheaderentry")?;
+        }
+    }
+    link(id, kind)
+}
+
+fn tree<H: HashKind>(
+    mut data: &[u8],
+    policy: &Fsck,
+    mut link: impl FnMut(Id<H>, ObjectKind) -> Result<()>,
+) -> Result<()> {
+    let mut previous: Option<(&[u8], bool)> = None;
+    let mut names = HashSet::new();
+    while !data.is_empty() {
+        let end = memchr::memchr(0, data).ok_or_else(invalid)?;
+        let (entry, rest) = data.split_at(end);
+        let (raw, name) = entry.split_at(memchr::memchr(b' ', entry).ok_or_else(invalid)?);
+        let name = name.strip_prefix(b" ").ok_or_else(invalid)?;
+        let mode = std::str::from_utf8(raw).ok().and_then(|s| u32::from_str_radix(s, 8).ok()).ok_or_else(invalid)?;
+        let (bytes, rest) =
+            rest.strip_prefix(&[0]).and_then(|tail| tail.split_at_checked(H::LEN)).ok_or_else(invalid)?;
+        let id = Id::from_bytes(bytes).ok_or_else(invalid)?;
+        data = rest;
+        if raw.starts_with(b"0") {
+            policy.issue("zeropaddedfilemode")?;
+        }
+        if !matches!(mode, 0o100644 | 0o100755 | 0o100664 | 0o120000 | 0o160000 | 0o40000) {
+            policy.issue("badfilemode")?;
+        }
+        if id.is_null() {
+            policy.issue("nullsha1")?;
+        }
+        if name.contains(&b'/') {
+            policy.issue("fullpathname")?;
+        }
+        match name {
+            b"" => policy.issue("emptyname")?,
+            b"." => policy.issue("hasdot")?,
+            b".." => policy.issue("hasdotdot")?,
+            _ if name.eq_ignore_ascii_case(b".git") => policy.issue("hasdotgit")?,
+            _ => (),
+        }
+        if mode == 0o120000 {
+            for (special, msg) in [
+                (b".gitmodules".as_slice(), "gitmodulessymlink"),
+                (b".gitattributes", "gitattributessymlink"),
+                (b".gitignore", "gitignoresymlink"),
+                (b".mailmap", "mailmapsymlink"),
+            ] {
+                if name.eq_ignore_ascii_case(special) {
+                    policy.issue(msg)?;
+                }
+            }
+        }
+        let dir = mode & 0o170000 == 0o40000;
+        if !names.insert(name) {
+            policy.issue("duplicateentries")?;
+        }
+        if let Some((old, old_dir)) = previous {
+            let before = old.iter().copied().chain(old_dir.then_some(b'/'));
+            let after = name.iter().copied().chain(dir.then_some(b'/'));
+            if before.cmp(after) == Ordering::Greater {
+                policy.issue("treenotsorted")?;
+            }
+        }
+        previous = Some((name, dir));
+        if mode & 0o170000 != 0o160000 {
+            link(id, if dir { ObjectKind::Tree } else { ObjectKind::Blob })?;
+        }
+    }
+    Ok(())
+}
+
+impl<H: HashKind> Resolver<'_, H> {
+    pub(super) fn strict(
+        &self,
+        items: &[Item<H>],
+        links: &mut impl Connectivity<H>,
+        options: &ReceiveOptions,
+    ) -> Result<()> {
+        let mut link = |id, expected| {
+            if let Some(&index) = self.ids.get(&id) {
+                if items.get(index).and_then(|item| item.resolved).ok_or_else(invalid)?.1 != expected {
+                    return Err(Error::corrupt("object link type mismatch"));
+                }
+                Ok(())
+            } else {
+                links.check(&id, expected)
+            }
+        };
+        for (key, item) in items.iter().enumerate() {
+            let (_, kind) = item.resolved.ok_or_else(invalid)?;
+            if kind == ObjectKind::Blob {
+                continue;
+            }
+            let data = self.reconstruct(items, key)?;
+            match kind {
+                ObjectKind::Tree => tree(&data, &options.fsck, &mut link)?,
+                ObjectKind::Commit => commit(&data, &options.fsck, &mut link)?,
+                ObjectKind::Tag => tag(&data, &options.fsck, &mut link)?,
+                ObjectKind::Blob => (),
+            }
+        }
+        Ok(())
+    }
+}
