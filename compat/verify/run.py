@@ -326,7 +326,7 @@ def main():
         if item[4] and (count := (ROOT / item[4][1]).read_text().count(item[4][2])) != 1:
             sys.exit(f"{name}: the text to break occurs {count} times in {item[4][1]}")
     if args.list:
-        print("\n".join(items))
+        print("".join(f"{name}\n" for name in items), end="")
         return
 
     LOGS.mkdir(parents=True, exist_ok=True)
