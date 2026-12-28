@@ -1832,11 +1832,11 @@ mod proofs {
     #[kani::stub(crate::repository::Repository::hash_algo, lookups::hash_algo)]
     #[kani::stub(crate::hex::get_oid_hex, lookups::any_name)]
     #[kani::stub(crate::tree::lookup_tree, lookups::tree)]
-    #[kani::stub(lookup_commit, lookups::commit)]
-    #[kani::stub(lookup_commit_graft, lookups::graft)]
-    #[kani::stub(parse_commit_date, lookups::date)]
+    #[kani::stub(super::lookup_commit, lookups::commit)]
+    #[kani::stub(super::lookup_commit_graft, lookups::graft)]
+    #[kani::stub(super::parse_commit_date, lookups::date)]
     #[kani::stub(crate::commit_graph::load_commit_graph_info, lookups::graph)]
-    #[kani::stub(node, lookups::node)]
+    #[kani::stub(super::node, lookups::node)]
     fn e12_buffer_is_total() {
         // Room for the lines of a tree and of two parents, and the beginning of a third.
         const SIZE: usize = 46 + 2 * 48 + 8;

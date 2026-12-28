@@ -207,6 +207,10 @@ fn split(format: &str) {
     check(&repo, "split");
     repo.write("a/new", "new\n");
     repo.write("a/file", "changed\n");
+    // Whether an entry is racy decides what a split index has, and the clock goes on between the two programs.
+    for name in ["a/new", "a/file"] {
+        age(&repo.dir.join(name));
+    }
     repo.git(&["config", "splitIndex.maxPercentChange", "100"]);
     repo.git(&["add", "a/new", "a/file"]);
     repo.git(&["rm", "-q", "--cached", "a-b/file", "z/link"]);

@@ -562,16 +562,16 @@ PROOFS = [
         # The update behind a rejected one is left out.
         ("", PACKED_MERGE, "            continue;", "            i += 1;\n            continue;", "loop invariant not satisfied|possible arithmetic underflow/overflow"),
     ]),
-    ("O09", "kani", PACKED_REFS + "o09_old_record_is_kept", {"next_record", "keep_old", "skip_old"}, [
+    ("O09", "kani", PACKED_REFS + "o09_old_record_is_kept", {"next_record", "keep_old", "skip_old", "find_start_of_record", "find_end_of_record", "parse_ref_line", "parse_peeled_line"}, [
         ("next_record", PACKED, "self.pos += 1 + snapshot.hexsz + 1;", "self.pos += snapshot.hexsz + 1;", "length|died"),
         ("keep_old", PACKED, "buf[self.iter.record_start..self.iter.pos]", "buf[self.iter.record_start..self.iter.record_start + 43]", "length"),
     ]),
-    ("O09", "kani", PACKED_REFS + "o09_old_record_is_left_out", {"next_record", "skip_old"}, []),
-    ("O09", "kani", PACKED_REFS + "o09_check_of_the_old_value_first", {"check_old_value", "maybe_set_rejected"}, [
+    ("O09", "kani", PACKED_REFS + "o09_old_record_is_left_out", {"next_record", "skip_old", "find_start_of_record", "find_end_of_record", "parse_ref_line", "parse_peeled_line"}, []),
+    ("O09", "kani", PACKED_REFS + "o09_check_of_the_old_value_first", {"check_old_value", "maybe_set_rejected", "next_record", "find_start_of_record", "find_end_of_record", "parse_ref_line", "parse_peeled_line"}, [
         ("check_old_value", PACKED, "} else if update.old_oid != self.iter.oid {", "} else if false {", "nothing changed"),
         ("maybe_set_rejected", REFS, "        self.refnames.remove(&update.refname);\n", "", "the other one is left"),
     ]),
-    ("O09", "kani", PACKED_REFS + "o09_check_of_the_old_value_second", {"check_old_value", "maybe_set_rejected"}, []),
+    ("O09", "kani", PACKED_REFS + "o09_check_of_the_old_value_second", {"check_old_value", "maybe_set_rejected", "next_record", "find_start_of_record", "find_end_of_record", "parse_ref_line", "parse_peeled_line"}, []),
     ("O09", "kani", PACKED_REFS + "o09_new_record", {"write_update", "write_packed_entry"}, [
         ("write_packed_entry", PACKED, "&& put(refname)", "&& put(if refname == b\"a\" { b\"b\" } else { refname })", "the record"),
         ("write_update", PACKED, "        if !update.new_oid.is_null() {\n            let peeled", "        {\n            let peeled", "the record"),
