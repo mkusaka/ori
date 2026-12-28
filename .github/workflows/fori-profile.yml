@@ -5,21 +5,39 @@ on:
       operations:
         description: Space-separated bench labels
         type: string
-        default: status-clean staged batch head add-single commit
+        default: ''
   push:
     branches: ['fori-ci/profile**']
 permissions:
   contents: read
 jobs:
-  profile:
+  plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.select.outputs.shards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: select
+        env:
+          OPS: ${{ inputs.operations }}
+        run: python3 crates/fori/bench/shards.py profile >> "$GITHUB_OUTPUT"
+  profile:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
       CARGO_PROFILE_RELEASE_DEBUG: '1'
       CARGO_PROFILE_RELEASE_STRIP: 'none'
       RUSTFLAGS: -Cforce-frame-pointers=yes
-      OPS: ${{ inputs.operations || 'status-clean staged batch head add-single commit' }}
+      OPS: ${{ matrix.shard.ops }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -39,7 +57,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ !cancelled() }}
         with:
-          name: profiles
+          name: profiles-${{ matrix.shard.id }}
           path: |
             profiles/
             crates/fori/target/release/fori
@@ -49,12 +67,13 @@ jobs:
           FORI_BENCH: tiny
         run: |
           python3 crates/fori/bench/test_measure.py
+          read -ra names <<< "$OPS"
           for i in 1 2; do
-            python3 crates/fori/bench/count.py --a "$FORI_GIT" --b crates/fori/target/release/fori --sizes small --json "repeat-$i.json" > /dev/null
+            python3 crates/fori/bench/count.py --a "$FORI_GIT" --b crates/fori/target/release/fori --sizes small --ops "${names[@]}" --json "repeat-$i.json" > /dev/null
           done
           python3 crates/fori/bench/test_measure.py repeat-1.json repeat-2.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ !cancelled() && github.event_name == 'push' }}
         with:
-          name: repeatability
+          name: repeatability-${{ matrix.shard.id }}
           path: repeat-*.json

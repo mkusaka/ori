@@ -59,7 +59,9 @@ def allowed(expr):
 TARGETS = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
 licences = {}
 for target in TARGETS:
-    command = ["cargo", "tree", "--locked", "--workspace", "-e", "normal,build", "--target", target, "--prefix", "none", "-f", "{p}|{l}"]
+    # The search workflow also ships a test build with static Perl matching.
+    command = ["cargo", "tree", "--locked", "--workspace", "--features", "fori-commands/pcre2",
+               "-e", "normal,build", "--target", target, "--prefix", "none", "-f", "{p}|{l}"]
     for line in subprocess.check_output(command, text=True).splitlines():
         if line:
             name, licence = line.removesuffix(" (*)").rsplit("|", 1)

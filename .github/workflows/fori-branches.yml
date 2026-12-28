@@ -2,7 +2,7 @@
 name: fori branch
 on:
   push:
-    branches: ['fori-ci/**', '!fori-ci/bench**', '!fori-ci/profile**', '!fori-ci/official**']
+    branches: ['fori-ci/**', '!fori-ci/bench**', '!fori-ci/profile**', '!fori-ci/official**', '!fori-ci/search**', '!fori-ci/watch**']
 permissions:
   contents: read
   actions: read

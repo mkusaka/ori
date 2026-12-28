@@ -1,6 +1,12 @@
 name: fori
 on:
   workflow_call:
+  workflow_dispatch:
+    inputs:
+      operations:
+        description: Work counts only, space-separated bench labels (blank for all)
+        type: string
+        required: false
   push:
     branches: [main]
     paths: ['crates/fori/**', '.github/workflows/fori*.yml']
@@ -10,7 +16,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: fori-check-${{ github.ref }}
+  group: fori-${{ github.event_name == 'workflow_dispatch' && 'counts' || 'check' }}-${{ github.ref }}
   # Keep the running main check when several small changes land together.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
@@ -18,6 +24,7 @@ env:
   FORI: ${{ github.workspace }}/crates/fori/target/release/fori
 jobs:
   lint:
+    if: github.event_name != 'workflow_dispatch'
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -41,6 +48,7 @@ jobs:
         working-directory: crates/fori
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
   tests:
+    if: github.event_name != 'workflow_dispatch'
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -63,6 +71,7 @@ jobs:
         working-directory: crates/fori
         run: cargo test --locked -p fori-net --features http
   compat:
+    if: github.event_name != 'workflow_dispatch'
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -90,7 +99,7 @@ jobs:
           path: run.json
   self-comparison:
     # Shows that the comparison itself is right; it does not depend on fori.
-    if: github.ref != 'refs/heads/main'
+    if: github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/main'
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -110,6 +119,7 @@ jobs:
           if-no-files-found: ignore
           path: run.json
   controls:
+    if: github.event_name != 'workflow_dispatch'
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -129,6 +139,7 @@ jobs:
           if-no-files-found: ignore
           path: controls.txt
   faults:
+    if: github.event_name != 'workflow_dispatch'
     timeout-minutes: 35
     runs-on: ubuntu-24.04
     steps:
@@ -157,6 +168,7 @@ jobs:
           name: fori-faults
           path: fori-faults-*.txt
   metrics:
+    if: github.event_name != 'workflow_dispatch'
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -176,8 +188,24 @@ jobs:
             exit 1
           fi
       - run: bash crates/fori/ci/metrics.sh "$FORI" >> "$GITHUB_STEP_SUMMARY"
+  count-plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.select.outputs.shards }}
+    steps:
+      - *checkout
+      - id: select
+        env:
+          OPS: ${{ inputs.operations }}
+        run: python3 crates/fori/bench/shards.py counts >> "$GITHUB_OUTPUT"
   counts:
-    timeout-minutes: 15
+    needs: count-plan
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.count-plan.outputs.shards) }}
+    timeout-minutes: 25
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -188,19 +216,22 @@ jobs:
       - name: Compare with the first parent when available
         env:
           GH_TOKEN: ${{ github.token }}
+          OPS: ${{ matrix.shard.ops }}
+          SHARD: ${{ matrix.shard.id }}
         run: |
           parent=$(git rev-parse HEAD^1)
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=counts-$parent" --jq '[.artifacts[] | select(.expired == false)][0].workflow_run.id // empty')
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=counts-$SHARD-$parent" --jq '[.artifacts[] | select(.expired == false)][0].workflow_run.id // empty')
           flags=()
           if [[ -n $run ]]; then
-            gh run download "$run" -n "counts-$parent" -D previous
+            gh run download "$run" -n "counts-$SHARD-$parent" -D previous
             flags+=(--previous previous/counts.json)
           fi
           unset GH_TOKEN
-          python3 crates/fori/bench/count.py --a "$FORI_GIT" --b "$FORI" "${flags[@]}" >> "$GITHUB_STEP_SUMMARY"
+          read -ra names <<< "$OPS"
+          python3 crates/fori/bench/count.py --a "$FORI_GIT" --b "$FORI" --ops "${names[@]}" "${flags[@]}" >> "$GITHUB_STEP_SUMMARY"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: counts-${{ github.sha }}
+          name: ${{ github.event_name == 'workflow_dispatch' && 'manual-' || '' }}counts-${{ matrix.shard.id }}-${{ github.sha }}
           path: counts.json
           if-no-files-found: error
