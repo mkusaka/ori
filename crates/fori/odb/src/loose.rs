@@ -63,7 +63,17 @@ fn parse(header: &[u8]) -> Result<(ObjectKind, u64)> {
 
 pub(super) fn read<H: HashKind>(path: &Path, id: &Id<H>, output: Option<&mut impl Write>) -> Result<(ObjectKind, u64)> {
     let io = |e| Error::io("read loose object", path, e);
-    let mut decoder = Decoder::new(BufReader::new(File::open(path).map_err(io)?));
+    decode(BufReader::new(File::open(path).map_err(io)?), path, id, output)
+}
+
+pub(super) fn decode<H: HashKind>(
+    input: impl BufRead,
+    path: &Path,
+    id: &Id<H>,
+    output: Option<&mut impl Write>,
+) -> Result<(ObjectKind, u64)> {
+    let io = |e| Error::io("read loose object", path, e);
+    let mut decoder = Decoder::new(input);
     let mut buf = [0; 32768];
     let mut used = 0;
     let end = loop {

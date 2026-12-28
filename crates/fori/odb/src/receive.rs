@@ -10,6 +10,8 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+#[cfg(test)]
+mod mutations;
 mod publish;
 mod thin;
 
@@ -41,22 +43,22 @@ fn io_error(e: io::Error) -> Error {
 }
 
 // Only bytes consumed by the inflater belong in the current entry's CRC.
-struct Incoming<'a, H: HashKind, R> {
+struct Incoming<H: HashKind, R, W: Write> {
     input: BufReader<R>,
-    file: BufWriter<&'a mut TempFile>,
+    file: BufWriter<W>,
     hash: H::Object,
     crc: crc32fast::Hasher,
     pos: u64,
     error: Option<io::Error>,
 }
-impl<H: HashKind, R: Read> Read for Incoming<'_, H, R> {
+impl<H: HashKind, R: Read, W: Write> Read for Incoming<H, R, W> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let n = self.fill_buf()?.read(out)?;
         self.consume(n);
         Ok(n)
     }
 }
-impl<H: HashKind, R: Read> BufRead for Incoming<'_, H, R> {
+impl<H: HashKind, R: Read, W: Write> BufRead for Incoming<H, R, W> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if let Some(e) = self.error.take() {
             return Err(e);
@@ -92,8 +94,8 @@ struct Batch<H: HashKind> {
     items: Vec<Item<H>>,
     checksum: Id<H>,
 }
-fn scan<H: HashKind>(input: impl Read, temp: &mut TempFile, pipe: bool) -> Result<Batch<H>> {
-    let mut stream = Incoming::<H, _> {
+fn scan<H: HashKind>(input: impl Read, temp: impl Write, pipe: bool) -> Result<Batch<H>> {
+    let mut stream = Incoming::<H, _, _> {
         input: BufReader::with_capacity(65536, input),
         file: BufWriter::with_capacity(65536, temp),
         hash: H::Object::default(),

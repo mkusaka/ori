@@ -191,19 +191,29 @@ fn packed<H: HashKind>() -> Test {
     let source = Repo::new::<H>("source")?;
     let mut names = Vec::new();
     let mut objects = Vec::new();
-    for i in 0..16 {
-        let mut data = b"a long shared line with repeated text\n".repeat(300);
-        data.splice(i * 100..i * 100 + 4, format!("change-{i}").bytes());
+    let mut data: Vec<u8> =
+        (0..900).flat_map(|i| format!("line {i:04} random {:08x}\n", i * 17389).into_bytes()).collect();
+    for i in 0..40 {
+        data.splice(i * 420..i * 420 + 63, (0..64).map(|j| ((i * 19 + j * 31) % 251) as u8));
         let name = source.git(&["hash-object", "-w", "--stdin"], &data);
         names.extend_from_slice(&name);
-        objects.push((Id::<H>::parse(name.trim_ascii())?, data));
+        objects.push((Id::<H>::parse(name.trim_ascii())?, data.clone()));
     }
     for (kind, version) in
         [("--delta-base-offset", "--index-version=2"), ("--no-delta-base-offset", "--index-version=1")]
     {
         let repo = Repo::new::<H>("packed")?;
-        let pack = source.git(&["pack-objects", "--stdout", kind, "--window=16", "--depth=16"], &names);
-        repo.git(&["index-pack", "--stdin", version], &pack);
+        let pack = source.git(&["pack-objects", "--stdout", kind, "--window=8", "--depth=100", "--threads=1"], &names);
+        let report = repo.git(&["index-pack", "--stdin", version], &pack);
+        let checksum = std::str::from_utf8(&report)?.split_whitespace().next_back().ok_or("missing checksum")?;
+        let verify = repo.git(&["verify-pack", "-v", &format!(".git/objects/pack/pack-{checksum}.idx")], &[]);
+        let depth = std::str::from_utf8(&verify)?
+            .lines()
+            .filter_map(|l| l.split_whitespace().nth(5)?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+        eprintln!("{} {kind} depth={depth}", H::FORMAT.name());
+        assert!(depth >= 12);
         receive::<H>(&pack)?;
         repo.git(&["multi-pack-index", "write"], &[]);
         assert!(repo.objects().join("pack/multi-pack-index").is_file());

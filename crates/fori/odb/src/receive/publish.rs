@@ -141,7 +141,7 @@ pub(super) fn install<H: HashKind>(
     }
     let mut kept = false;
     if let Some(message) = &opts.keep {
-        let mut keep = TempFile::new(pack.parent().ok_or_else(invalid)?, FileMode::Normal)?;
+        let mut keep = TempFile::new(pack.parent().ok_or_else(invalid)?, FileMode::Private)?;
         if !message.is_empty() {
             keep.write_all(message).map_err(io_error)?;
             keep.write_all(b"\n").map_err(io_error)?;
