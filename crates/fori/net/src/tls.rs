@@ -1,5 +1,5 @@
 //! Rustls is provider-neutral. Applications choose the provider at startup.
-use crate::{invalid, unsupported};
+use super::{invalid, unsupported};
 use hyper::{Uri, Version};
 use rustls::{ClientConfig, ClientConnection, Connection, crypto::CryptoProvider, pki_types::ServerName};
 use rustls_platform_verifier::Verifier;

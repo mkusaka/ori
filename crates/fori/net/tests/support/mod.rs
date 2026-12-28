@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 //! Loopback CGI fixture, also used by the provider trial.
+use crate::trial::{
+    http::{Client, Follow, Operation},
+    runtime::{Io, Spawn},
+    tls,
+};
 use fori_core::{HashKind, Id, Sha1, Sha256};
 use fori_net::{
-    http::{Client, Follow, Operation},
     packet::{Band, Packet, Reader},
     process::Upload,
     protocol::{self, Event, Round, Section},
-    runtime::{Io, Spawn},
-    tls,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{
@@ -181,6 +183,27 @@ async fn pack<R: AsyncRead + Unpin, H: HashKind>(reader: &mut Reader<R>, repo: &
 }
 pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
     let repo = Repo::new::<H>().await?;
+    use fori_net::{process::Version, session::Negotiated};
+    let expected = repo.run(&["rev-parse", "HEAD"]).await?;
+    for version in [Version::V0, Version::V1, Version::V2] {
+        let mut helper = repo.command();
+        helper.arg("upload-pack");
+        let peer = Negotiated::start(Upload::local_version(helper, &repo.0, version)?).await?;
+        assert_eq!(peer.format(), H::FORMAT);
+        let mut names = Vec::new();
+        let session = peer
+            .list::<H>(|item| {
+                assert_eq!(item.id, Id::from_hex(expected.trim_ascii()));
+                if item.name == b"HEAD" {
+                    assert_eq!(item.symref, Some(b"refs/heads/main".as_slice()));
+                }
+                names.push(item.name.to_vec());
+                Ok(())
+            })
+            .await?;
+        assert_eq!(names, [b"HEAD".as_slice(), b"refs/heads/main"]);
+        session.finish().await?;
+    }
     let mut helper = repo.command();
     helper.arg("upload-pack");
     let mut upload = Upload::local(helper, &repo.0)?;

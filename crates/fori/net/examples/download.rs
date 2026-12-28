@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 //! Single-process client for bench/net.py. Output is the byte count only.
-use fori_net::http::{Client, Follow, Operation, plain};
+#[path = "../src/trial.rs"]
+pub mod trial;
 use smol::io::AsyncReadExt;
 use std::{io, time::Duration};
+use trial::http::{Client, Follow, Operation, plain};
 
 fn main() -> io::Result<()> {
     let url =

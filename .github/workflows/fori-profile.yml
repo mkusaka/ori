@@ -29,7 +29,11 @@ jobs:
           # The VM kernel need not match the generic tools package's version.
           perf_dir=$(dirname "$(find /usr/lib/linux-tools -name perf -type f | sort -V | tail -1)")
           export PATH="$perf_dir:$PATH"
-          sudo sysctl -w kernel.perf_event_paranoid=2
+          # perf also opens tracking events when recording call graphs.
+          # Limit the change to this step on the disposable VM.
+          original=$(sysctl -n kernel.perf_event_paranoid)
+          trap 'sudo sysctl -w kernel.perf_event_paranoid="$original"' EXIT
+          sudo sysctl -w kernel.perf_event_paranoid=0
           read -ra names <<< "$OPS"
           python3 crates/fori/bench/profile_ops.py --a "$FORI_GIT" --b crates/fori/target/release/fori --ops "${names[@]}" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -40,7 +44,7 @@ jobs:
             profiles/
             crates/fori/target/release/fori
       - name: Check count repeatability on profile branches
-        if: github.event_name == 'push'
+        if: ${{ !cancelled() && github.event_name == 'push' }}
         env:
           FORI_BENCH: tiny
         run: |

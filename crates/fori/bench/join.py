@@ -70,7 +70,7 @@ def main():
             if r["state"] != "ok"
         }
         if len(rows) != n:
-            name += f" ({len(rows)} jobs)"
+            name += f" ({len(rows)} {'job' if len(rows)==1 else 'jobs'})"
         if errors:
             missing[group] += 1
             failed.append((name, cell("; ".join(sorted(errors)))))

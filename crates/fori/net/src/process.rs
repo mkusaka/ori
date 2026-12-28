@@ -9,6 +9,23 @@ use std::{
     path::Path,
 };
 
+#[derive(Clone, Copy, Default)]
+pub enum Version {
+    V0,
+    V1,
+    #[default]
+    V2,
+}
+impl Version {
+    fn apply(self, command: &mut Command) {
+        match self {
+            Self::V0 => command.env_remove("GIT_PROTOCOL"),
+            Self::V1 => command.env("GIT_PROTOCOL", "version=1"),
+            Self::V2 => command.env("GIT_PROTOCOL", "version=2"),
+        };
+    }
+}
+
 pub struct Upload {
     pub input: ChildStdin,
     pub output: ChildStdout,
@@ -35,9 +52,12 @@ impl Upload {
     }
     /// Pass `Command::new("git-upload-pack")` or the configured helper.
     /// Direct argv keeps non-UTF8 names intact without a local shell.
-    pub fn local(mut command: Command, path: &Path) -> io::Result<Self> {
+    pub fn local(command: Command, path: &Path) -> io::Result<Self> {
+        Self::local_version(command, path, Version::V2)
+    }
+    pub fn local_version(mut command: Command, path: &Path, version: Version) -> io::Result<Self> {
         check(path.as_os_str())?;
-        command.arg(path).env("GIT_PROTOCOL", "version=2");
+        version.apply(command.arg(path));
         Self::spawn(command)
     }
 }
@@ -125,6 +145,16 @@ pub struct Ssh {
 }
 impl Ssh {
     pub async fn connect(&self, host: &OsStr, port: Option<u16>, path: &OsStr) -> io::Result<Upload> {
+        self.connect_version(host, port, path, Version::V2, Path::new(".")).await
+    }
+    pub async fn connect_version(
+        &self,
+        host: &OsStr,
+        port: Option<u16>,
+        path: &OsStr,
+        version: Version,
+        cwd: &Path,
+    ) -> io::Result<Upload> {
         check(host)?;
         check(path)?;
         let shell = env::var_os("GIT_SSH_COMMAND").or_else(|| self.command.clone());
@@ -158,8 +188,9 @@ impl Ssh {
             if probe {
                 c.arg("-G");
             }
-            if kind == Variant::Open {
-                c.args(["-o", "SendEnv=GIT_PROTOCOL"]).env("GIT_PROTOCOL", "version=2");
+            c.current_dir(cwd).env_remove("GIT_PROTOCOL");
+            if kind == Variant::Open && !matches!(version, Version::V0) {
+                version.apply(c.args(["-o", "SendEnv=GIT_PROTOCOL"]));
             }
             if let Some(family) = self.family {
                 c.arg(match family {

@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used)] // Test assertions and fixture construction.
 mod support;
+#[path = "../src/trial.rs"]
+pub mod trial;
 use fori_core::{Sha1, Sha256};
 use hyper::Version;
 use support::{bounded, git_http, local};

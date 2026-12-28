@@ -65,6 +65,44 @@ class Measurement(unittest.TestCase):
             ]:
                 self.assertIn(part, table)
 
+    def test_independent_shards(self):
+        def sample(name, speedup):
+            a = dict(wall_ns=speedup * 1_000_000, cpu_s=0.002, rss_bytes=8 << 20)
+            b = dict(wall_ns=1_000_000, cpu_s=0.001, rss_bytes=4 << 20)
+            return dict(
+                name=name,
+                state="ok",
+                group="Looking",
+                reference="plain",
+                cold=False,
+                pairs=[dict(a=a, b=b)],
+            )
+
+        # Unequal numbers of machines must not change the weight of a row.
+        jobs = [
+            [sample("small/staged", 1)],
+            [sample("small/staged", 1)],
+            [sample("linux/staged", 4)],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            files = []
+            for i, rows in enumerate(jobs):
+                f = Path(tmp) / f"{i}.json"
+                f.write_text(json.dumps(rows))
+                files.append(f)
+            table = sp.check_output(
+                [sys.executable, bench.HERE / "join.py", *files], text=True
+            )
+        self.assertIn("3 job(s)", table)
+        self.assertIn(
+            "|**Looking / plain**|2.000|2.000–2.000|2.000|1.000|2.000|1.000|8.000|4.000|",
+            table,
+        )
+        self.assertLess(table.index("Looking / plain"), table.index("Slowest ten"))
+        self.assertLess(
+            table.index("small/staged (2 jobs)"), table.index("linux/staged (1 job")
+        )
+
     def test_trace(self):
         data = count.trace(
             [
