@@ -115,6 +115,23 @@ handles! {
     TagRef => Tag;
 }
 
+/// Objects for harnesses, which are in no table.
+#[cfg(kani)]
+impl CommitRef {
+    pub(crate) fn leak(oid: &ObjectId) -> CommitRef {
+        let object = Object::new(ObjectType::Commit, *oid);
+        CommitRef(NonNull::from(Box::leak(Box::new(Commit { object, body: Default::default() }))))
+    }
+}
+
+#[cfg(kani)]
+impl TreeRef {
+    pub(crate) fn leak(oid: &ObjectId) -> TreeRef {
+        let object = Object::new(ObjectType::Tree, *oid);
+        TreeRef(NonNull::from(Box::leak(Box::new(Tree { object, body: Default::default() }))))
+    }
+}
+
 impl ObjectRef {
     /// So that all handles have the same method.
     pub fn obj(self) -> ObjectRef {

@@ -13,13 +13,14 @@
 
 //! Delta generation. Ported from diff-delta.c and delta.h.
 
+mod create;
+mod index;
+
+use self::create::create;
+use self::index::{Index, create_index};
 use std::ops::Deref;
 
-/// maximum hash entry list for the same hash bucket
-const HASH_LIMIT: u32 = 64;
-
 const RABIN_SHIFT: u32 = 23;
-const RABIN_WINDOW: usize = 16;
 
 #[rustfmt::skip]
 static T: [u32; 256] = [
@@ -115,33 +116,21 @@ static U: [u32; 256] = [
     0x133eb0ac, 0x6d8b90a1, 0x450d4467, 0x3bb8646a
 ];
 
-#[derive(Clone, Copy)]
-struct IndexEntry {
-    /// Offset in the source buffer. The index covers at most the first 4 GiB.
-    ptr: u32,
-    val: u32,
-}
-
-#[derive(Clone, Copy)]
-struct UnpackedIndexEntry {
-    entry: IndexEntry,
-    next: u32,
-}
-
-const NONE: u32 = u32::MAX;
-
 /// `struct delta_index`: the blocks of a source buffer by hash.
 pub struct DeltaIndex<B> {
     memsize: usize,
     src_buf: B,
-    hash_mask: u32,
-    /// Start of each bucket in `entries`, plus the end of the last one.
-    hash: Vec<u32>,
-    entries: Vec<IndexEntry>,
+    index: Index,
 }
 
+/// The hash with one more byte. It has 31 bits, which is what the index of `T` needs.
 fn rabin(val: u32, c: u8) -> u32 {
     ((val << 8) | u32::from(c)) ^ T[(val >> RABIN_SHIFT) as usize]
+}
+
+/// The hash of a window without its first byte.
+fn rabin_without(val: u32, c: u8) -> u32 {
+    val ^ U[usize::from(c)]
 }
 
 impl<B: Deref<Target: AsRef<[u8]>>> DeltaIndex<B> {
@@ -151,118 +140,11 @@ impl<B: Deref<Target: AsRef<[u8]>>> DeltaIndex<B> {
         if buf.is_empty() {
             return None;
         }
-
-        // Determine index hash size.  Note that indexing skips the
-        // first byte to allow for optimizing the Rabin's polynomial
-        // initialization in create_delta().
-        let mut entries = (buf.len() - 1) / RABIN_WINDOW;
-        if buf.len() >= 0xffff_ffff {
-            // Current delta format can't encode offsets into
-            // reference buffer with more than 32 bits.
-            entries = 0xffff_fffe / RABIN_WINDOW;
-        }
-        let mut i = 4;
-        while (1usize << i) < entries / 4 {
-            i += 1;
-        }
-        let hsize = 1usize << i;
-        let hmask = hsize as u32 - 1;
-
-        let mut hash = vec![NONE; hsize];
-        let mut unpacked: Vec<UnpackedIndexEntry> = Vec::with_capacity(entries);
-        let mut hash_count = vec![0u32; hsize];
-
-        // then populate the index
-        let mut prev_val = !0;
-        for block in (0..entries).rev() {
-            let data = block * RABIN_WINDOW;
-            let val = buf[data + 1..=data + RABIN_WINDOW].iter().fold(0, |val, &c| rabin(val, c));
-            let ptr = (data + RABIN_WINDOW) as u32;
-            if val == prev_val {
-                // keep the lowest of consecutive identical blocks
-                if let Some(last) = unpacked.last_mut() {
-                    last.entry.ptr = ptr;
-                }
-            } else {
-                prev_val = val;
-                let i = (val & hmask) as usize;
-                let new = unpacked.len() as u32;
-                unpacked.push(UnpackedIndexEntry { entry: IndexEntry { ptr, val }, next: hash[i] });
-                hash[i] = new;
-                hash_count[i] += 1;
-            }
-        }
-        let mut entries = unpacked.len();
-
-        // Determine a limit on the number of entries in the same hash
-        // bucket.  This guards us against pathological data sets causing
-        // really bad hash distribution with most entries in the same hash
-        // bucket that would bring us to O(m*n) computing costs (m and n
-        // corresponding to reference and target buffer sizes).
-        //
-        // Make sure none of the hash buckets has more entries than
-        // we're willing to test.  Otherwise we cull the entry list
-        // uniformly to still preserve a good repartition across
-        // the reference buffer.
-        for i in 0..hsize {
-            if hash_count[i] <= HASH_LIMIT {
-                continue;
-            }
-
-            // We leave exactly HASH_LIMIT entries in the bucket
-            let excess = (hash_count[i] - HASH_LIMIT) as i32;
-            entries -= excess as usize;
-
-            // Assume that this loop is gone through exactly
-            // HASH_LIMIT times and is entered and left with
-            // acc==0.  So the first statement in the loop
-            // contributes (hash_count[i]-HASH_LIMIT)*HASH_LIMIT
-            // to the accumulator, and the inner loop consequently
-            // is run (hash_count[i]-HASH_LIMIT) times, removing
-            // one element from the list each time.  Since acc
-            // balances out to 0 at the final run, the inner loop
-            // body can't be left with entry==NULL.  So we indeed
-            // encounter entry==NULL in the outer loop only.
-            let mut entry = hash[i];
-            let mut acc = 0;
-            while entry != NONE {
-                acc += excess;
-                if acc > 0 {
-                    let keep = entry;
-                    while acc > 0 {
-                        entry = unpacked[entry as usize].next;
-                        acc -= HASH_LIMIT as i32;
-                    }
-                    unpacked[keep as usize].next = unpacked[entry as usize].next;
-                }
-                entry = unpacked[entry as usize].next;
-            }
-        }
-
-        // Now create the packed index in array form
-        // rather than linked lists.
-        let mut packed_hash = Vec::with_capacity(hsize + 1);
-        let mut packed = Vec::with_capacity(entries);
-        for &head in &hash {
-            // Coalesce all entries belonging to one linked list
-            // into consecutive array entries.
-            packed_hash.push(packed.len() as u32);
-            let mut entry = head;
-            while entry != NONE {
-                let UnpackedIndexEntry { entry: e, next } = unpacked[entry as usize];
-                packed.push(e);
-                entry = next;
-            }
-        }
-        // Sentinel value to indicate the length of the last hash bucket
-        packed_hash.push(packed.len() as u32);
-        assert!(packed.len() == entries);
-
+        let index = create_index(buf);
         // What C allocates on 64-bit platforms: pack-objects limits its
         // window by this size, so it influences which deltas are found.
-        let memsize = 32 + 8 * (hsize + 1) + 16 * entries;
-
-        Some(DeltaIndex { memsize, src_buf, hash_mask: hmask, hash: packed_hash, entries: packed })
+        let memsize = 32 + 8 * index.hash.len() + 16 * index.entries.len();
+        Some(DeltaIndex { memsize, src_buf, index })
     }
 
     /// `sizeof_delta_index()`: the memory C uses for this index.
@@ -270,163 +152,34 @@ impl<B: Deref<Target: AsRef<[u8]>>> DeltaIndex<B> {
         self.memsize
     }
 
-    fn bucket(&self, val: u32) -> &[IndexEntry] {
-        let i = (val & self.hash_mask) as usize;
-        &self.entries[self.hash[i] as usize..self.hash[i + 1] as usize]
-    }
-
     /// `create_delta()`: encodes `trg` relative to the indexed buffer. Returns
     /// `None` for an empty target, or if `max_size` is not zero and the delta
     /// is larger.
     pub fn create_delta(&self, trg: &[u8], max_size: usize) -> Option<Vec<u8>> {
-        if trg.is_empty() {
-            return None;
-        }
-
-        let src = self.src_buf.as_ref();
-        let mut out = Vec::with_capacity(if max_size != 0 { max_size.min(8192) } else { 8192 });
-
-        // store reference and target buffer size
-        for mut l in [src.len(), trg.len()] {
-            while l >= 0x80 {
-                out.push(l as u8 | 0x80);
-                l >>= 7;
-            }
-            out.push(l as u8);
-        }
-
-        // The count of a literal run precedes it and is filled in later.
-        out.push(0);
-        let mut data = trg.len().min(RABIN_WINDOW);
-        out.extend_from_slice(&trg[..data]);
-        let mut val = trg[..data].iter().fold(0, |val, &c| rabin(val, c));
-        let mut inscnt = data;
-
-        let mut moff = 0;
-        let mut msize = 0;
-        while data < trg.len() {
-            if msize < 4096 {
-                val ^= U[trg[data - RABIN_WINDOW] as usize];
-                val = rabin(val, trg[data]);
-                let target = &trg[data..];
-                for entry in self.bucket(val) {
-                    if entry.val != val {
-                        continue;
-                    }
-                    let start = entry.ptr as usize;
-                    let ref_size = ((src.len() - start) as u32 as usize).min(target.len());
-                    if ref_size <= msize {
-                        break;
-                    }
-                    let len = common_prefix(&src[start..start + ref_size], &target[..ref_size]);
-                    if msize < len {
-                        // this is our best match so far
-                        msize = len;
-                        moff = start;
-                        if msize >= 4096 {
-                            // good enough
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if msize < 4 {
-                if inscnt == 0 {
-                    out.push(0);
-                }
-                out.push(trg[data]);
-                data += 1;
-                inscnt += 1;
-                if inscnt == 0x7f {
-                    set_inscnt(&mut out, inscnt);
-                    inscnt = 0;
-                }
-                msize = 0;
-            } else {
-                if inscnt != 0 {
-                    while moff != 0 && src[moff - 1] == trg[data - 1] {
-                        // we can match one byte back
-                        msize += 1;
-                        moff -= 1;
-                        data -= 1;
-                        out.pop();
-                        inscnt -= 1;
-                        if inscnt == 0 {
-                            out.pop(); // remove count slot
-                            break;
-                        }
-                    }
-                    if inscnt != 0 {
-                        set_inscnt(&mut out, inscnt);
-                    }
-                    inscnt = 0;
-                }
-
-                // A copy op is currently limited to 64KB (pack v2)
-                let left = msize.saturating_sub(0x10000);
-                msize -= left;
-
-                let op = out.len();
-                out.push(0);
-                let mut i = 0x80;
-                for (bit, byte) in [
-                    (0x01, moff as u8),
-                    (0x02, (moff >> 8) as u8),
-                    (0x04, (moff >> 16) as u8),
-                    (0x08, (moff >> 24) as u8),
-                    (0x10, msize as u8),
-                    (0x20, (msize >> 8) as u8),
-                ] {
-                    if byte != 0 {
-                        out.push(byte);
-                        i |= bit;
-                    }
-                }
-                out[op] = i;
-
-                data += msize;
-                moff += msize;
-                msize = left;
-
-                if moff > 0xffff_ffff {
-                    msize = 0;
-                }
-
-                if msize < 4096 {
-                    val = trg[data - RABIN_WINDOW..data].iter().fold(0, |val, &c| rabin(val, c));
-                }
-            }
-
-            if max_size != 0 && out.len() > max_size {
-                return None;
-            }
-        }
-
-        if inscnt != 0 {
-            set_inscnt(&mut out, inscnt);
-        }
-
-        if max_size != 0 && out.len() > max_size {
-            return None;
-        }
-        Some(out)
+        create(self.src_buf.as_ref(), &self.index, trg, max_size)
     }
-}
-
-fn set_inscnt(out: &mut [u8], inscnt: usize) {
-    let slot = out.len() - inscnt - 1;
-    out[slot] = inscnt as u8;
-}
-
-fn common_prefix(a: &[u8], b: &[u8]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 /// Creates a delta from source buffer to target buffer. If `max_size` is
 /// non-zero and the resulting delta is to be larger, `None` is returned.
 pub fn diff_delta(src: &[u8], trg: &[u8], max_size: usize) -> Option<Vec<u8>> {
     DeltaIndex::new(src)?.create_delta(trg, max_size)
+}
+
+/// Harnesses for functions that are private here, see proofs.rs.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// What the proof with Verus takes for granted about both functions.
+    #[kani::proof]
+    fn e29_hash_has_31_bits() {
+        let (val, c): (u32, u8) = (kani::any(), kani::any());
+        kani::assume(val < 1 << 31);
+        assert!(rabin(val, c) < 1 << 31, "with one more byte");
+        assert!(rabin_without(val, c) < 1 << 31, "without the first byte");
+        kani::cover!(true, "the end is reached");
+    }
 }
 
 #[cfg(test)]
@@ -466,8 +219,8 @@ mod tests {
         // Blocks alternating between two values land in two buckets.
         let src = [[1u8; 16], [2u8; 16]].concat().repeat(500);
         let index = DeltaIndex::new(&src).unwrap();
-        assert!(index.entries.len() <= 4 * HASH_LIMIT as usize);
-        assert_eq!(index.memsize(), 32 + 8 * index.hash.len() + 16 * index.entries.len());
+        assert!(index.index.entries.len() <= 4 * index::HASH_LIMIT as usize);
+        assert_eq!(index.memsize(), 32 + 8 * index.index.hash.len() + 16 * index.index.entries.len());
         let delta = index.create_delta(&src, 0).unwrap();
         assert_eq!(patch_delta(&src, &delta), Some(src.clone()));
     }

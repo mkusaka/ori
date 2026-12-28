@@ -14,8 +14,8 @@ use crate::gettext::translated;
 use crate::gpg_interface::{
     PayloadType, SIGN_BUFFER_USE_DEFAULT_KEY, SignatureCheck, TrustLevel, parse_signature, sign_buffer,
 };
-use crate::hash::{HASH_ALGOS, HashAlgo, ObjectId};
-use crate::hex::{get_oid_hex, parse_oid_hex};
+use crate::hash::{HASH_ALGOS, HashAlgo, MAX_HEXSZ, ObjectId};
+use crate::hex::{get_oid_hex, parse_oid_hex, to_hex};
 use crate::hook::{RunHooksOpt, run_hooks_opt};
 use crate::ident::{IDENT_STRICT, git_author_info, git_committer_info};
 use crate::object::{Object, ObjectType, PeelStatus};
@@ -1225,6 +1225,25 @@ const COMMIT_UTF8_WARN: &str = "Warning: commit message did not conform to UTF-8
     You may want to amend it after fixing the message, or set the config\n\
     variable i18n.commitEncoding to the encoding your project uses.\n";
 
+/// Appends the lines of the header that each commit has, in this order. NOTE! This means that the same exact tree merged with a
+/// different order of parents will be a _different_ changeset even if everything else stays the same.
+fn append_commit_header(buffer: &mut Vec<u8>, tree: &ObjectId, parents: &[ObjectId], author: &[u8], committer: &[u8]) {
+    let mut append = |key: &[u8], value: &[u8]| {
+        buffer.extend_from_slice(key);
+        buffer.push(b' ');
+        buffer.extend_from_slice(value);
+        buffer.push(b'\n');
+    };
+    let mut hex = [0; MAX_HEXSZ];
+    append(b"tree", to_hex(tree.raw(), &mut hex).as_bytes());
+    for parent in parents {
+        append(b"parent", to_hex(parent.raw(), &mut hex).as_bytes());
+    }
+    // Person/date information
+    append(b"author", author);
+    append(b"committer", committer);
+}
+
 fn write_commit_tree(
     msg: &[u8],
     tree: &ObjectId,
@@ -1234,18 +1253,9 @@ fn write_commit_tree(
     extra: &[CommitExtraHeader],
 ) -> Vec<u8> {
     let mut buffer = Vec::with_capacity(8192);
-    addf!(buffer, "tree {}\n", tree);
-    // NOTE! This ordering means that the same exact tree merged with a
-    // different order of parents will be a _different_ changeset even
-    // if everything else stays the same.
-    for parent in parents {
-        addf!(buffer, "parent {}\n", parent);
-    }
-    // Person/date information
     let author = author.map_or_else(|| git_author_info(IDENT_STRICT), <[u8]>::to_vec);
-    addf!(buffer, "author {}\n", b(&author));
     let committer = committer.map_or_else(|| git_committer_info(IDENT_STRICT), <[u8]>::to_vec);
-    addf!(buffer, "committer {}\n", b(&committer));
+    append_commit_header(&mut buffer, tree, parents, &author, &committer);
     // Not having i18n.commitencoding is the same as having utf-8
     if let Some(encoding) = GIT_COMMIT_ENCODING.get().filter(|e| !is_encoding_utf8(Some(e))) {
         addf!(buffer, "encoding {}\n", b(&encoding));
@@ -1568,6 +1578,145 @@ mod proofs {
         assert!(got.is_ok() || end > algo.hexsz() + 7, "what is too short is another line");
         let accepted = matches!(got, Ok(Some((_, rest))) if rest.len() == 2);
         seen(accepted, matches!(got, Ok(None)) && end == SIZE, got.is_err());
+    }
+
+    /// Stand for the tables of objects: a new object for each name.
+    fn lookup_tree(_r: &'static Repository, oid: &ObjectId) -> Option<TreeRef> {
+        Some(TreeRef::leak(oid))
+    }
+
+    fn lookup_commit(_r: &'static Repository, oid: &ObjectId) -> Option<CommitRef> {
+        Some(CommitRef::leak(oid))
+    }
+
+    fn no_graft(_r: &'static Repository, _oid: &ObjectId) -> Option<Rc<CommitGraft>> {
+        None
+    }
+
+    fn sha256_of_repository(_r: &Repository) -> HashAlgo {
+        HashAlgo::Sha256
+    }
+
+    fn any_oid(algo: HashAlgo) -> ObjectId {
+        ObjectId::from_raw(&kani::any::<[u8; 32]>(), algo)
+    }
+
+    fn same(a: &ObjectId, b: &ObjectId, algo: HashAlgo) -> bool {
+        let i: usize = kani::any_where(|&i| i < algo.rawsz());
+        a.raw()[i] == b.raw()[i]
+    }
+
+    /// Any names of the objects: each line is read as it was written, wherever the one before it ends.
+    fn names<const SIZE: usize>(algo: HashAlgo) {
+        let (tree, parents) = (any_oid(algo), [any_oid(algo), any_oid(algo)]);
+        let mut buffer = Vec::with_capacity(SIZE);
+        append_commit_header(&mut buffer, &tree, &parents, b"a", b"c");
+        assert!(buffer.len() == SIZE, "length");
+        let mut at = algo.hexsz() + 6;
+        let Ok((got, rest)) = parse_tree_line(&buffer, algo) else { panic!("it is read") };
+        assert!(same(&got, &tree, algo), "the tree");
+        assert!(rest.len() == SIZE - at, "the rest");
+        for parent in &parents {
+            let Ok(Some((got, rest))) = parse_parent_line(&buffer[at..], algo) else { panic!("it is read") };
+            at += algo.hexsz() + 8;
+            assert!(same(&got, parent, algo), "the parent");
+            assert!(rest.len() == SIZE - at, "the rest");
+        }
+        assert!(matches!(parse_parent_line(&buffer[at..], algo), Ok(None)), "no other parents");
+        std::mem::forget(buffer);
+    }
+
+    /// A commit with `PARENTS` parents and `DIGITS` digits of the date, of `SIZE` bytes, is written and read. The names of the objects are
+    /// fixed, the persons and the date are any.
+    fn header<const PARENTS: usize, const DIGITS: usize, const SIZE: usize>(algo: HashAlgo) {
+        const START: usize = 7;
+        let name: [u8; 2] = kani::any();
+        kani::assume(name[0] != b'\n' && name[1] != b'\n');
+        let digits: [u8; DIGITS] = kani::any();
+        for digit in digits {
+            kani::assume(digit.is_ascii_digit());
+        }
+        // "N <E> 1234567890 +0130"
+        let mut committer = [b' '; 24];
+        (committer[0], committer[2], committer[3], committer[4]) = (name[0], b'<', name[1], b'>');
+        committer[START - 1..START - 1 + DIGITS].copy_from_slice(&digits);
+        committer[START + DIGITS..START + DIGITS + 5].copy_from_slice(b"+0130");
+        let committer = &committer[..START + DIGITS + 5];
+
+        let oid = |i: u8| ObjectId::from_raw(&[i; 32], algo);
+        let (tree, parents) = (oid(1), [oid(2), oid(3)]);
+        let parents = &parents[..PARENTS];
+        let author: [u8; 2] = kani::any();
+        kani::assume(author[0] != b'\n' && author[1] != b'\n');
+        let mut buffer = Vec::with_capacity(SIZE);
+        append_commit_header(&mut buffer, &tree, parents, &author, committer);
+        // The end of the header, and one byte of the message.
+        buffer.push(b'\n');
+        buffer.push(kani::any());
+        assert!(buffer.len() == SIZE, "length");
+
+        let commit = CommitRef::leak(&algo.null_oid());
+        assert!(commit.parse_buffer(crate::proofs::never_read(), &buffer, false) == 0, "it is read");
+        assert!(commit.maybe_tree().is_some_and(|t| same(&t.object.oid, &tree, algo)), "the tree");
+        let mut rest = commit.parents();
+        for parent in parents {
+            let Some(node) = rest else { panic!("a parent is missing") };
+            assert!(same(&node.item.get().object.oid, parent, algo), "the parent");
+            rest = node.next.get();
+        }
+        assert!(rest.is_none(), "no other parents");
+        let date = digits.iter().fold(0u64, |date, digit| date * 10 + u64::from(digit - b'0'));
+        assert!(commit.date() == date, "the date");
+        std::mem::forget(buffer);
+    }
+
+    /// Stands for the allocation of nodes in blocks, whose list has a destructor, which Kani does not know on macOS.
+    fn node(item: CommitRef, next: CommitList) -> &'static CommitListNode {
+        Box::leak(Box::new(CommitListNode { item: Cell::new(item), next: Cell::new(next) }))
+    }
+
+    fn no_commit_graph(_r: &'static Repository, _item: CommitRef) {}
+
+    macro_rules! headers {
+        ($($(#[$attr:meta])* $algo:path: fn $name:ident() $body:block)*) => {crate::proofs::reporting! {$(
+            $(#[$attr])*
+            #[kani::unwind(34)]
+            #[kani::stub(crate::repository::Repository::hash_algo, $algo)]
+            #[kani::stub(super::node, node)]
+            #[kani::stub(crate::tree::lookup_tree, lookup_tree)]
+            #[kani::stub(super::lookup_commit, lookup_commit)]
+            #[kani::stub(super::lookup_commit_graft, no_graft)]
+            #[kani::stub(crate::commit_graph::load_commit_graph_info, no_commit_graph)]
+            #[kani::stub(std::str::from_utf8, crate::proofs::hex::from_utf8)]
+            fn $name() $body
+        )*}};
+    }
+
+    headers! {
+        crate::proofs::sha1_of_repository: fn e11_names_sha1() {
+            names::<163>(HashAlgo::Sha1);
+            kani::cover!(true, "the end is reached");
+        }
+
+        sha256_of_repository: fn e11_names_sha256() {
+            names::<235>(HashAlgo::Sha256);
+            kani::cover!(true, "the end is reached");
+        }
+
+        crate::proofs::sha1_of_repository: fn e11_commit_without_parents() {
+            header::<0, 1, 82>(HashAlgo::Sha1);
+            kani::cover!(true, "the end is reached");
+        }
+
+        crate::proofs::sha1_of_repository: fn e11_merge() {
+            header::<2, 10, 187>(HashAlgo::Sha1);
+            kani::cover!(true, "the end is reached");
+        }
+
+        sha256_of_repository: fn e11_commit_sha256() {
+            header::<1, 1, 178>(HashAlgo::Sha256);
+            kani::cover!(true, "the end is reached");
+        }
     }
 
     #[kani::proof]

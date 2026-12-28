@@ -1,7 +1,7 @@
 item	seconds	GB	files
 E01 proofs::integers::e01_varint_round_trip	7	0.2	crates/gitcore/src/lib.rs crates/gitcore/src/proofs/integers.rs crates/gitcore/src/varint.rs
-E01-control1 proofs::integers::e01_varint_round_trip	4	0.2	crates/gitcore/src/lib.rs crates/gitcore/src/proofs/integers.rs crates/gitcore/src/varint.rs
-E01-control2 proofs::integers::e01_varint_round_trip	8	0.3	crates/gitcore/src/lib.rs crates/gitcore/src/proofs/integers.rs crates/gitcore/src/varint.rs
+E01-control1 proofs::integers::e01_varint_round_trip	5	0.2	crates/gitcore/src/lib.rs crates/gitcore/src/proofs/integers.rs crates/gitcore/src/varint.rs
+E01-control2 proofs::integers::e01_varint_round_trip	7	0.2	crates/gitcore/src/lib.rs crates/gitcore/src/proofs/integers.rs crates/gitcore/src/varint.rs
 E02 proofs::integers::e02_varint_decode_is_total	2	0.1	crates/gitcore/src/proofs/integers.rs crates/gitcore/src/varint.rs
 E02-control1 proofs::integers::e02_varint_decode_is_total	3	0.1	crates/gitcore/src/proofs/integers.rs crates/gitcore/src/varint.rs
 E02-control2 proofs::integers::e02_varint_decode_is_total	3	0.1	crates/gitcore/src/proofs/integers.rs crates/gitcore/src/varint.rs
@@ -37,19 +37,19 @@ E10 proofs::tree::e10_tree_sha1_of_other_modes	10	0.4	crates/gitcore/src/hash.rs
 E10 proofs::tree::e10_tree_sha256	10	0.2	crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs crates/gitcore/src/object.rs crates/gitcore/src/proofs.rs crates/gitcore/src/proofs/tree.rs crates/gitcore/src/tree/write.rs crates/gitcore/src/tree_walk.rs
 E10-control1 proofs::tree::e10_any_mode	4	0.0	crates/gitcore/src/lib.rs crates/gitcore/src/object.rs crates/gitcore/src/proofs/tree.rs crates/gitcore/src/tree/write.rs
 E10-control1 proofs::tree::e10_tree_sha1	3	0.2	crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs crates/gitcore/src/object.rs crates/gitcore/src/proofs.rs crates/gitcore/src/proofs/tree.rs crates/gitcore/src/tree/write.rs crates/gitcore/src/tree_walk.rs
-E12 commit::proofs::e12_buffer_is_total	71	1.7	crates/gitcore/src/alloc.rs crates/gitcore/src/commit.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs
+E12 commit::proofs::e12_buffer_is_total	77	1.7	crates/gitcore/src/alloc.rs crates/gitcore/src/commit.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs
 E12 commit::proofs::e12_date_is_total	46	1.4	crates/gitcore/src/commit.rs crates/gitcore/src/lib.rs crates/gitcore/src/parse.rs crates/gitcore/src/usage.rs
 E12 commit::proofs::e12_date_of_anything_is_total	11	0.0	crates/gitcore/src/commit.rs crates/gitcore/src/lib.rs crates/gitcore/src/parse.rs crates/gitcore/src/usage.rs
 E12 commit::proofs::e12_parent_line_is_total	73	2.0	crates/gitcore/src/commit.rs crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs
 E12 commit::proofs::e12_tree_line_is_total	64	0.0	crates/gitcore/src/commit.rs crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs
-E12-control1 commit::proofs::e12_buffer_is_total	68	0.0	crates/gitcore/src/alloc.rs crates/gitcore/src/commit.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs
+E12-control1 commit::proofs::e12_buffer_is_total	67	1.7	crates/gitcore/src/alloc.rs crates/gitcore/src/commit.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs
 E12-control1 commit::proofs::e12_date_is_total	44	1.4	crates/gitcore/src/commit.rs crates/gitcore/src/lib.rs crates/gitcore/src/parse.rs crates/gitcore/src/usage.rs
 E12-control1 commit::proofs::e12_parent_line_is_total	90	2.1	crates/gitcore/src/commit.rs crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs
 E12-control1 commit::proofs::e12_tree_line_is_total	88	2.1	crates/gitcore/src/commit.rs crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs
-E12-control2 commit::proofs::e12_buffer_is_total	71	1.7	crates/gitcore/src/alloc.rs crates/gitcore/src/commit.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs
+E12-control2 commit::proofs::e12_buffer_is_total	69	1.7	crates/gitcore/src/alloc.rs crates/gitcore/src/commit.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs
 E12-control2 commit::proofs::e12_parent_line_is_total	82	0.0	crates/gitcore/src/commit.rs crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs
-E12-control3 commit::proofs::e12_buffer_is_total	54	1.6	crates/gitcore/src/alloc.rs crates/gitcore/src/commit.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs
-E12-control4 commit::proofs::e12_buffer_is_total	59	0.0	crates/gitcore/src/alloc.rs crates/gitcore/src/commit.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs
+E12-control3 commit::proofs::e12_buffer_is_total	71	1.7	crates/gitcore/src/alloc.rs crates/gitcore/src/commit.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs
+E12-control4 commit::proofs::e12_buffer_is_total	63	1.7	crates/gitcore/src/alloc.rs crates/gitcore/src/commit.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs
 E13 read_cache::disk::proofs::e13_all_extended_flags	33	0.9	crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs crates/gitcore/src/read_cache/disk.rs crates/gitcore/src/varint.rs
 E13 read_cache::disk::proofs::e13_all_flags	31	0.9	crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs crates/gitcore/src/read_cache/disk.rs crates/gitcore/src/varint.rs
 E13 read_cache::disk::proofs::e13_extended_intent	20	0.0	crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs crates/gitcore/src/read_cache/disk.rs crates/gitcore/src/varint.rs
@@ -104,20 +104,20 @@ E18 proofs::pkt_line::e18_packets_in_8_bytes_with_a_newline	15	0.4	crates/gitcor
 E18-control1 proofs::pkt_line::e18_other_lengths_are_refused	27	0.8	crates/gitcore/src/cstdlib.rs crates/gitcore/src/lib.rs crates/gitcore/src/pkt_line.rs crates/gitcore/src/proofs.rs crates/gitcore/src/proofs/pkt_line.rs crates/gitcore/src/wrapper.rs
 E18-control1 proofs::pkt_line::e18_packets_in_8_bytes	7	0.4	crates/gitcore/src/cstdlib.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/pkt_line.rs crates/gitcore/src/proofs.rs crates/gitcore/src/proofs/pkt_line.rs crates/gitcore/src/wrapper.rs
 E18-control1 proofs::pkt_line::e18_packets_in_8_bytes_with_a_line	19	0.5	crates/gitcore/src/cstdlib.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/pkt_line.rs crates/gitcore/src/proofs.rs crates/gitcore/src/proofs/pkt_line.rs crates/gitcore/src/wrapper.rs
-E19 refs::packed_backend::proofs::e19_record_sha1	95	2.1	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/proofs/hex.rs crates/gitcore/src/refs/packed_backend.rs
-E19 refs::packed_backend::proofs::e19_record_sha256	38	0.9	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/proofs/hex.rs crates/gitcore/src/refs/packed_backend.rs
-E19 refs::packed_backend::proofs::e19_record_with_peeled_value_sha256	75	1.6	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/proofs/hex.rs crates/gitcore/src/refs/packed_backend.rs
-E19-control1 refs::packed_backend::proofs::e19_record_sha1	92	2.0	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/proofs/hex.rs crates/gitcore/src/refs/packed_backend.rs
-E20 refs::packed_backend::proofs::e20_peeled_line_is_total	75	1.8	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/refs/packed_backend.rs
-E20 refs::packed_backend::proofs::e20_records_have_bounds	39	1.9	crates/gitcore/src/lib.rs crates/gitcore/src/mmap.rs crates/gitcore/src/refs/packed_backend.rs
-E20 refs::packed_backend::proofs::e20_ref_line_sha1_is_total	39	0.0	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/refs/packed_backend.rs
-E20 refs::packed_backend::proofs::e20_ref_line_sha256_is_total	45	1.4	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/refs/packed_backend.rs
-E20 refs::packed_backend::proofs::e20_search_is_total	253	4.6	crates/gitcore/src/lib.rs crates/gitcore/src/mmap.rs crates/gitcore/src/refs/packed_backend.rs
-E20-control1 refs::packed_backend::proofs::e20_peeled_line_is_total	68	1.8	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/refs/packed_backend.rs
-E20-control1 refs::packed_backend::proofs::e20_records_have_bounds	20	1.3	crates/gitcore/src/lib.rs crates/gitcore/src/mmap.rs crates/gitcore/src/refs/packed_backend.rs
-E20-control1 refs::packed_backend::proofs::e20_ref_line_sha1_is_total	39	1.3	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/refs/packed_backend.rs
-E20-control1 refs::packed_backend::proofs::e20_search_is_total	190	3.5	crates/gitcore/src/lib.rs crates/gitcore/src/mmap.rs crates/gitcore/src/refs/packed_backend.rs
-E20-control2 refs::packed_backend::proofs::e20_records_have_bounds	27	2.1	crates/gitcore/src/lib.rs crates/gitcore/src/mmap.rs crates/gitcore/src/refs/packed_backend.rs
+E19 refs::packed_backend::proofs::e19_record_sha1	73	2.0	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/proofs/hex.rs crates/gitcore/src/refs/packed_backend.rs
+E19 refs::packed_backend::proofs::e19_record_sha256	39	0.9	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/proofs/hex.rs crates/gitcore/src/refs/packed_backend.rs
+E19 refs::packed_backend::proofs::e19_record_with_peeled_value_sha256	56	1.6	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/proofs/hex.rs crates/gitcore/src/refs/packed_backend.rs
+E19-control1 refs::packed_backend::proofs::e19_record_sha1	80	2.0	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/proofs/hex.rs crates/gitcore/src/refs/packed_backend.rs
+E20 refs::packed_backend::proofs::e20_peeled_line_is_total	57	1.8	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/refs/packed_backend.rs
+E20 refs::packed_backend::proofs::e20_records_have_bounds	32	2.0	crates/gitcore/src/lib.rs crates/gitcore/src/mmap.rs crates/gitcore/src/refs/packed_backend.rs
+E20 refs::packed_backend::proofs::e20_ref_line_sha1_is_total	32	1.3	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/refs/packed_backend.rs
+E20 refs::packed_backend::proofs::e20_ref_line_sha256_is_total	36	1.4	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/refs/packed_backend.rs
+E20 refs::packed_backend::proofs::e20_search_is_total	181	4.7	crates/gitcore/src/lib.rs crates/gitcore/src/mmap.rs crates/gitcore/src/refs/packed_backend.rs
+E20-control1 refs::packed_backend::proofs::e20_peeled_line_is_total	59	1.8	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/refs/packed_backend.rs
+E20-control1 refs::packed_backend::proofs::e20_records_have_bounds	21	1.3	crates/gitcore/src/lib.rs crates/gitcore/src/mmap.rs crates/gitcore/src/refs/packed_backend.rs
+E20-control1 refs::packed_backend::proofs::e20_ref_line_sha1_is_total	41	1.3	crates/gitcore/src/hash.rs crates/gitcore/src/hex.rs crates/gitcore/src/lib.rs crates/gitcore/src/refs/packed_backend.rs
+E20-control1 refs::packed_backend::proofs::e20_search_is_total	166	3.5	crates/gitcore/src/lib.rs crates/gitcore/src/mmap.rs crates/gitcore/src/refs/packed_backend.rs
+E20-control2 refs::packed_backend::proofs::e20_records_have_bounds	28	1.5	crates/gitcore/src/lib.rs crates/gitcore/src/mmap.rs crates/gitcore/src/refs/packed_backend.rs
 E21 reftable::record::proofs::e21_key_is_total	9	0.0	crates/gitcore/src/lib.rs crates/gitcore/src/reftable/entries.rs crates/gitcore/src/reftable/record.rs
 E21 reftable::record::proofs::e21_key_round_trip	16	0.8	crates/gitcore/src/lib.rs crates/gitcore/src/reftable/entries.rs crates/gitcore/src/reftable/record.rs
 E21-control1 reftable::record::proofs::e21_key_round_trip	18	0.7	crates/gitcore/src/lib.rs crates/gitcore/src/reftable/entries.rs crates/gitcore/src/reftable/record.rs
@@ -358,13 +358,61 @@ O13-control1 reftable::merged::proofs::o13_refs_are_ordered_by_name	3	0.2	crates
 O13-control2 compat/verify/merged.rs	2	0.0	compat/verify/heap_laws.rs compat/verify/merged.rs crates/gitcore/src/reftable/error.rs crates/gitcore/src/reftable/merge.rs crates/gitcore/src/reftable/pq.rs
 O13-control3 compat/verify/merged.rs	2	0.0	compat/verify/heap_laws.rs compat/verify/merged.rs crates/gitcore/src/reftable/error.rs crates/gitcore/src/reftable/merge.rs crates/gitcore/src/reftable/pq.rs
 O13-control4 compat/verify/merged.rs	2	0.0	compat/verify/heap_laws.rs compat/verify/merged.rs crates/gitcore/src/reftable/error.rs crates/gitcore/src/reftable/merge.rs crates/gitcore/src/reftable/pq.rs
-S01 tempfile::proofs::s01_lock_step	37	0.9	crates/gitcore/src/lib.rs crates/gitcore/src/lockfile.rs crates/gitcore/src/proofs.rs crates/gitcore/src/stdio.rs crates/gitcore/src/tempfile.rs crates/gitcore/src/tempfile/proofs.rs crates/gitcore/src/usage.rs
-S01-control1 tempfile::proofs::s01_lock_step	27	0.8	crates/gitcore/src/lib.rs crates/gitcore/src/lockfile.rs crates/gitcore/src/proofs.rs crates/gitcore/src/stdio.rs crates/gitcore/src/tempfile.rs crates/gitcore/src/tempfile/proofs.rs crates/gitcore/src/usage.rs
+R01 compat/verify/discover.rs	1	0.0	compat/verify/discover.rs crates/gitcore/src/revision/discover.rs crates/gitcore/src/revision/stream.rs
+R01-control1 compat/verify/discover.rs	1	0.0	compat/verify/discover.rs crates/gitcore/src/revision/discover.rs crates/gitcore/src/revision/stream.rs
+R01-control2 compat/verify/discover.rs	1	0.0	compat/verify/discover.rs crates/gitcore/src/revision/discover.rs crates/gitcore/src/revision/stream.rs
+R01-control3 compat/verify/discover.rs	1	0.0	compat/verify/discover.rs crates/gitcore/src/revision/discover.rs crates/gitcore/src/revision/stream.rs
+R01-control4 compat/verify/discover.rs	1	0.0	compat/verify/discover.rs crates/gitcore/src/revision/discover.rs crates/gitcore/src/revision/stream.rs
+R01-control5 compat/verify/discover.rs	1	0.0	compat/verify/discover.rs crates/gitcore/src/revision/discover.rs crates/gitcore/src/revision/stream.rs
+R02 compat/verify/limit.rs	1	0.0	compat/verify/limit.rs crates/gitcore/src/revision/limit.rs
+R02-control1 compat/verify/limit.rs	1	0.0	compat/verify/limit.rs crates/gitcore/src/revision/limit.rs
+R02-control2 compat/verify/limit.rs	1	0.0	compat/verify/limit.rs crates/gitcore/src/revision/limit.rs
+R02-control3 compat/verify/limit.rs	1	0.0	compat/verify/limit.rs crates/gitcore/src/revision/limit.rs
+R03 compat/verify/paint.rs	1	0.0	compat/verify/paint.rs crates/gitcore/src/commit_reach/paint.rs
+R03-control1 compat/verify/paint.rs	1	0.0	compat/verify/paint.rs crates/gitcore/src/commit_reach/paint.rs
+R03-control2 compat/verify/paint.rs	1	0.0	compat/verify/paint.rs crates/gitcore/src/commit_reach/paint.rs
+R03-control3 compat/verify/paint.rs	1	0.0	compat/verify/paint.rs crates/gitcore/src/commit_reach/paint.rs
+R03-control4 compat/verify/paint.rs	1	0.0	compat/verify/paint.rs crates/gitcore/src/commit_reach/paint.rs
+R03-control5 compat/verify/paint.rs	1	0.0	compat/verify/paint.rs crates/gitcore/src/commit_reach/paint.rs
+R04 compat/verify/traverse.rs	1	0.0	compat/verify/traverse.rs crates/gitcore/src/list_objects/traverse.rs
+R04-control1 compat/verify/traverse.rs	1	0.0	compat/verify/traverse.rs crates/gitcore/src/list_objects/traverse.rs
+R04-control2 compat/verify/traverse.rs	1	0.0	compat/verify/traverse.rs crates/gitcore/src/list_objects/traverse.rs
+R05 compat/verify/roots.rs	1	0.0	compat/verify/roots.rs crates/gitcore/src/reachable/roots.rs
+R05-control1 compat/verify/roots.rs	1	0.0	compat/verify/roots.rs crates/gitcore/src/reachable/roots.rs
+R05-control2 compat/verify/roots.rs	1	0.0	compat/verify/roots.rs crates/gitcore/src/reachable/roots.rs
+R05-control3 compat/verify/roots.rs	1	0.0	compat/verify/roots.rs crates/gitcore/src/reachable/roots.rs
+R05-control4 compat/verify/roots.rs	1	0.0	compat/verify/roots.rs crates/gitcore/src/reachable/roots.rs
+R05-control5 compat/verify/roots.rs	1	0.0	compat/verify/roots.rs crates/gitcore/src/reachable/roots.rs
+R05-control6 compat/verify/roots.rs	1	0.0	compat/verify/roots.rs crates/gitcore/src/reachable/roots.rs
+R06 compat/verify/prune.rs	1	0.0	compat/verify/prune.rs crates/gitcore/src/prune_packed/decision.rs
+R06-control1 compat/verify/prune.rs	1	0.0	compat/verify/prune.rs crates/gitcore/src/prune_packed/decision.rs
+R06-control2 compat/verify/prune.rs	1	0.0	compat/verify/prune.rs crates/gitcore/src/prune_packed/decision.rs
+R06-control3 compat/verify/prune.rs	1	0.0	compat/verify/prune.rs crates/gitcore/src/prune_packed/decision.rs
+R06-control4 compat/verify/prune.rs	1	0.0	compat/verify/prune.rs crates/gitcore/src/prune_packed/decision.rs
+R06-control5 compat/verify/prune.rs	1	0.0	compat/verify/prune.rs crates/gitcore/src/prune_packed/decision.rs
+R07 compat/verify/repack_order.rs	1	0.0	compat/verify/repack_order.rs crates/gitcore/src/builtin/repack/order.rs
+R07-control1 compat/verify/repack_order.rs	1	0.0	compat/verify/repack_order.rs crates/gitcore/src/builtin/repack/order.rs
+R07-control2 compat/verify/repack_order.rs	1	0.0	compat/verify/repack_order.rs crates/gitcore/src/builtin/repack/order.rs
+R07-control3 compat/verify/repack_order.rs	1	0.0	compat/verify/repack_order.rs crates/gitcore/src/builtin/repack/order.rs
+R07-control4 compat/verify/repack_order.rs	1	0.0	compat/verify/repack_order.rs crates/gitcore/src/builtin/repack/order.rs
+S01 tempfile::proofs::s01_lock_step	35	0.9	crates/gitcore/src/lib.rs crates/gitcore/src/lockfile.rs crates/gitcore/src/proofs.rs crates/gitcore/src/stdio.rs crates/gitcore/src/tempfile.rs crates/gitcore/src/tempfile/proofs.rs crates/gitcore/src/usage.rs
+S01-control1 tempfile::proofs::s01_lock_step	35	0.9	crates/gitcore/src/lib.rs crates/gitcore/src/lockfile.rs crates/gitcore/src/proofs.rs crates/gitcore/src/stdio.rs crates/gitcore/src/tempfile.rs crates/gitcore/src/tempfile/proofs.rs crates/gitcore/src/usage.rs
 S02 tempfile::proofs::s02_exclusive_hold	5	0.2	crates/gitcore/src/lib.rs crates/gitcore/src/lockfile.rs crates/gitcore/src/proofs.rs crates/gitcore/src/stdio.rs crates/gitcore/src/tempfile.rs crates/gitcore/src/tempfile/proofs.rs
-S02-control1 tempfile::proofs::s02_exclusive_hold	3	0.0	crates/gitcore/src/lib.rs crates/gitcore/src/lockfile.rs crates/gitcore/src/proofs.rs crates/gitcore/src/stdio.rs crates/gitcore/src/tempfile.rs crates/gitcore/src/tempfile/proofs.rs
+S02-control1 tempfile::proofs::s02_exclusive_hold	4	0.2	crates/gitcore/src/lib.rs crates/gitcore/src/lockfile.rs crates/gitcore/src/proofs.rs crates/gitcore/src/stdio.rs crates/gitcore/src/tempfile.rs crates/gitcore/src/tempfile/proofs.rs
 S05 refs::proofs::s05_permitted	0	0.0	crates/gitcore/src/proofs.rs crates/gitcore/src/refs.rs
 S05 refs::proofs::s05_rejected	0	0.0	crates/gitcore/src/proofs.rs crates/gitcore/src/refs.rs crates/gitcore/src/usage.rs
 S05-control1 refs::proofs::s05_permitted	0	0.0	crates/gitcore/src/proofs.rs crates/gitcore/src/refs.rs
+S06 compat/verify/files_order.rs	1	0.0	compat/verify/files_order.rs crates/gitcore/src/refs/files_backend/order.rs crates/gitcore/src/refs/packed_backend/publish.rs
+S06-control1 compat/verify/files_order.rs	1	0.0	compat/verify/files_order.rs crates/gitcore/src/refs/files_backend/order.rs crates/gitcore/src/refs/packed_backend/publish.rs
+S06-control2 compat/verify/files_order.rs	1	0.0	compat/verify/files_order.rs crates/gitcore/src/refs/files_backend/order.rs crates/gitcore/src/refs/packed_backend/publish.rs
+S06-control3 compat/verify/files_order.rs	1	0.0	compat/verify/files_order.rs crates/gitcore/src/refs/files_backend/order.rs crates/gitcore/src/refs/packed_backend/publish.rs
+S07 compat/verify/files_order.rs	1	0.0	compat/verify/files_order.rs crates/gitcore/src/refs/files_backend/order.rs crates/gitcore/src/refs/packed_backend/publish.rs
+S07-control1 compat/verify/files_order.rs	1	0.0	compat/verify/files_order.rs crates/gitcore/src/refs/files_backend/order.rs crates/gitcore/src/refs/packed_backend/publish.rs
+S07-control2 compat/verify/files_order.rs	1	0.0	compat/verify/files_order.rs crates/gitcore/src/refs/files_backend/order.rs crates/gitcore/src/refs/packed_backend/publish.rs
+S08 compat/verify/files_order.rs	1	0.0	compat/verify/files_order.rs crates/gitcore/src/refs/files_backend/order.rs crates/gitcore/src/refs/packed_backend/publish.rs
+S08-control1 compat/verify/files_order.rs	1	0.0	compat/verify/files_order.rs crates/gitcore/src/refs/files_backend/order.rs crates/gitcore/src/refs/packed_backend/publish.rs
+S08-control2 compat/verify/files_order.rs	1	0.0	compat/verify/files_order.rs crates/gitcore/src/refs/files_backend/order.rs crates/gitcore/src/refs/packed_backend/publish.rs
+S08-control3 compat/verify/files_order.rs	1	0.0	compat/verify/files_order.rs crates/gitcore/src/refs/files_backend/order.rs crates/gitcore/src/refs/packed_backend/publish.rs
 S09 refs::proofs::s09_old_value	1	0.0	crates/gitcore/src/hash.rs crates/gitcore/src/refs.rs
 S09 refs::proofs::s09_read_order	0	0.0	crates/gitcore/src/lib.rs crates/gitcore/src/refs.rs
 S09-control1 refs::proofs::s09_old_value	1	0.1	crates/gitcore/src/hash.rs crates/gitcore/src/refs.rs
@@ -372,6 +420,25 @@ S09-control1 refs::proofs::s09_read_order	0	0.0	crates/gitcore/src/lib.rs crates
 S12 compat/verify/reftable.rs	3	0.0	compat/verify/reftable.rs compat/verify/slices.rs crates/gitcore/src/reftable/constants.rs crates/gitcore/src/reftable/entries.rs crates/gitcore/src/reftable/error.rs crates/gitcore/src/reftable/search.rs crates/gitcore/src/reftable/segment.rs
 S12-control1 compat/verify/reftable.rs	3	0.0	compat/verify/reftable.rs compat/verify/slices.rs crates/gitcore/src/reftable/constants.rs crates/gitcore/src/reftable/entries.rs crates/gitcore/src/reftable/error.rs crates/gitcore/src/reftable/search.rs crates/gitcore/src/reftable/segment.rs
 S12-control2 compat/verify/reftable.rs	3	0.0	compat/verify/reftable.rs compat/verify/slices.rs crates/gitcore/src/reftable/constants.rs crates/gitcore/src/reftable/entries.rs crates/gitcore/src/reftable/error.rs crates/gitcore/src/reftable/search.rs crates/gitcore/src/reftable/segment.rs
+S14 tempfile::signal_proofs::s14_interrupt	30	1.3	crates/gitcore/src/lib.rs crates/gitcore/src/proofs.rs crates/gitcore/src/stdio.rs crates/gitcore/src/tempfile.rs crates/gitcore/src/tempfile/proofs.rs crates/gitcore/src/tempfile/signal_proofs.rs crates/gitcore/src/wrapper.rs
+S14-control1 tempfile::signal_proofs::s14_interrupt	30	1.3	crates/gitcore/src/lib.rs crates/gitcore/src/proofs.rs crates/gitcore/src/stdio.rs crates/gitcore/src/tempfile.rs crates/gitcore/src/tempfile/proofs.rs crates/gitcore/src/tempfile/signal_proofs.rs crates/gitcore/src/wrapper.rs
+U01 cache_entry::proofs::u01_layout	0	0.0	crates/gitcore/src/cache_entry.rs crates/gitcore/src/cache_entry/proofs.rs
+U01 cache_entry::proofs::u01_lifetime	23	1.0	crates/gitcore/src/cache_entry.rs crates/gitcore/src/cache_entry/proofs.rs crates/gitcore/src/proofs.rs
+U01 cache_entry::proofs::u01_rollover	3	0.2	crates/gitcore/src/cache_entry.rs crates/gitcore/src/cache_entry/proofs.rs crates/gitcore/src/proofs.rs
+U01 cache_entry::proofs::u01_transfer	7	0.3	crates/gitcore/src/cache_entry.rs crates/gitcore/src/cache_entry/proofs.rs crates/gitcore/src/lib.rs crates/gitcore/src/proofs.rs
+U01-control1 cache_entry::proofs::u01_layout	0	0.0	crates/gitcore/src/cache_entry.rs crates/gitcore/src/cache_entry/proofs.rs
+U01-control1 cache_entry::proofs::u01_lifetime	9	0.5	crates/gitcore/src/cache_entry.rs crates/gitcore/src/cache_entry/proofs.rs crates/gitcore/src/proofs.rs
+U01-control1 cache_entry::proofs::u01_transfer	1	0.1	crates/gitcore/src/cache_entry.rs crates/gitcore/src/cache_entry/proofs.rs crates/gitcore/src/lib.rs crates/gitcore/src/proofs.rs
+U02 cache_entry::proofs::u02_views	9	0.6	crates/gitcore/src/cache_entry.rs crates/gitcore/src/cache_entry/proofs.rs crates/gitcore/src/proofs.rs
+U02-control1 cache_entry::proofs::u02_views	11	0.6	crates/gitcore/src/cache_entry.rs crates/gitcore/src/cache_entry/proofs.rs crates/gitcore/src/proofs.rs
+U02-control2 cache_entry::proofs::u02_views	7	0.5	crates/gitcore/src/cache_entry.rs crates/gitcore/src/cache_entry/proofs.rs crates/gitcore/src/proofs.rs
+U03 alloc::proofs::u03_blob	6	0.3	crates/gitcore/src/alloc.rs crates/gitcore/src/alloc/proofs.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs crates/gitcore/src/object.rs crates/gitcore/src/proofs.rs
+U03 alloc::proofs::u03_commit	7	0.3	crates/gitcore/src/alloc.rs crates/gitcore/src/alloc/proofs.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs crates/gitcore/src/object.rs crates/gitcore/src/proofs.rs
+U03 alloc::proofs::u03_orders	184	4.3	crates/gitcore/src/alloc.rs crates/gitcore/src/alloc/proofs.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs crates/gitcore/src/object.rs crates/gitcore/src/proofs.rs crates/gitcore/src/usage.rs
+U03 alloc::proofs::u03_tag	7	0.3	crates/gitcore/src/alloc.rs crates/gitcore/src/alloc/proofs.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs crates/gitcore/src/object.rs crates/gitcore/src/proofs.rs
+U03 alloc::proofs::u03_tree	7	0.3	crates/gitcore/src/alloc.rs crates/gitcore/src/alloc/proofs.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs crates/gitcore/src/object.rs crates/gitcore/src/proofs.rs
+U03 alloc::proofs::u03_unknown	19	0.6	crates/gitcore/src/alloc.rs crates/gitcore/src/alloc/proofs.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs crates/gitcore/src/object.rs crates/gitcore/src/proofs.rs crates/gitcore/src/usage.rs
+U03-control1 alloc::proofs::u03_orders	134	5.1	crates/gitcore/src/alloc.rs crates/gitcore/src/alloc/proofs.rs crates/gitcore/src/hash.rs crates/gitcore/src/lib.rs crates/gitcore/src/object.rs crates/gitcore/src/proofs.rs crates/gitcore/src/usage.rs
 U04 mmap::proofs::u04_mapping	1	0.0	crates/gitcore/src/mmap.rs
 U04-control1 mmap::proofs::u04_mapping	1	0.0	crates/gitcore/src/mmap.rs
 U04-control2 mmap::proofs::u04_mapping	0	0.0	crates/gitcore/src/mmap.rs

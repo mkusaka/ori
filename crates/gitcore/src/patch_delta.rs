@@ -11,10 +11,15 @@
 
 //! Delta application. Ported from patch-delta.c and delta.h.
 
+mod apply;
+
+pub use self::apply::DELTA_SIZE_MIN;
+use self::apply::{BadDelta, SizeOverflow, apply, begin, hdr_size};
 use crate::wrapper::xmallocz;
 
-/// the smallest possible delta size is 4 bytes
-pub const DELTA_SIZE_MIN: usize = 4;
+fn die_size_overflow(SizeOverflow { bits, shift }: SizeOverflow) -> ! {
+    die!("size_t overflow: {bits} << {shift}")
+}
 
 /// This must be called twice on the delta data buffer, first to get the
 /// expected source buffer size, and again to get the target buffer size.
@@ -22,98 +27,29 @@ pub const DELTA_SIZE_MIN: usize = 4;
 /// C reads one byte past the end if there is no data left, which is a NUL in
 /// Git's buffers; `pos` ends up past the end in this case.
 pub fn get_delta_hdr_size(delta: &[u8], pos: &mut usize) -> usize {
-    let mut size = 0;
-    let mut i = 0;
-    loop {
-        let cmd = usize::from(delta.get(*pos).copied().unwrap_or(0));
-        *pos += 1;
-        let bits = cmd & 0x7f;
-        if i >= usize::BITS || (bits << i) >> i != bits {
-            die!("size_t overflow: {bits} << {i}");
+    match hdr_size(delta, *pos) {
+        Ok((size, next)) => {
+            *pos = next;
+            size
         }
-        size |= bits << i;
-        i += 7;
-        if cmd & 0x80 == 0 || *pos >= delta.len() {
-            return size;
-        }
+        Err(overflow) => die_size_overflow(overflow),
     }
 }
 
 /// Recreates the target buffer given the source buffer and delta data.
 /// Corrupt instructions are reported and yield `None`.
 pub fn patch_delta(src: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
-    if delta.len() < DELTA_SIZE_MIN {
-        return None;
-    }
-
-    let mut pos = 0;
-
-    // make sure the orig file size matches what we expect
-    if get_delta_hdr_size(delta, &mut pos) != src.len() {
-        return None;
-    }
-
-    // now the result size
-    let mut size = get_delta_hdr_size(delta, &mut pos);
-    let mut out = xmallocz(size);
-
-    let gone_wild = || {
-        error!("delta replay has gone wild");
-        None
+    let (pos, size) = match begin(src, delta) {
+        Ok(header) => header?,
+        Err(overflow) => die_size_overflow(overflow),
     };
-
-    while let Some(&cmd) = delta.get(pos) {
-        pos += 1;
-        if cmd & 0x80 != 0 {
-            let (mut cp_off, mut cp_size) = (0usize, 0usize);
-            for (bit, shift) in [(0x01, 0), (0x02, 8), (0x04, 16), (0x08, 24)] {
-                if cmd & bit != 0 {
-                    let Some(&byte) = delta.get(pos) else {
-                        return gone_wild();
-                    };
-                    cp_off |= usize::from(byte) << shift;
-                    pos += 1;
-                }
-            }
-            for (bit, shift) in [(0x10, 0), (0x20, 8), (0x40, 16)] {
-                if cmd & bit != 0 {
-                    let Some(&byte) = delta.get(pos) else {
-                        return gone_wild();
-                    };
-                    cp_size |= usize::from(byte) << shift;
-                    pos += 1;
-                }
-            }
-            if cp_size == 0 {
-                cp_size = 0x10000;
-            }
-            if cp_off + cp_size > src.len() || cp_size > size {
-                return gone_wild();
-            }
-            out.extend_from_slice(&src[cp_off..cp_off + cp_size]);
-            size -= cp_size;
-        } else if cmd != 0 {
-            let cmd = usize::from(cmd);
-            if cmd > size || cmd > delta.len() - pos {
-                return gone_wild();
-            }
-            out.extend_from_slice(&delta[pos..pos + cmd]);
-            pos += cmd;
-            size -= cmd;
-        } else {
-            // cmd == 0 is reserved for future encoding
-            // extensions. In the mean time we must fail when
-            // encountering them (might be data corruption).
-            error!("unexpected delta opcode 0");
-            return None;
-        }
-    }
-
-    // sanity check
-    if pos != delta.len() || size != 0 {
-        return gone_wild();
-    }
-    Some(out)
+    let mut out = xmallocz(size);
+    match apply(src, delta, pos, size, &mut out) {
+        Ok(()) => return Some(out),
+        Err(BadDelta::Wild) => error!("delta replay has gone wild"),
+        Err(BadDelta::Opcode) => error!("unexpected delta opcode 0"),
+    };
+    None
 }
 
 #[cfg(test)]

@@ -5,6 +5,11 @@
 //! renaming. On the other hand, it can be locked outside of a transaction; it
 //! then remains locked even after the transaction is done.
 
+mod merge;
+mod records;
+
+use self::merge::{Merge, merge};
+use self::records::{cmp_packed_refname, find_location, find_start_of_record};
 use super::internal::*;
 use super::iterator::{IterStatus, REF_ITERATOR_SEEK_SET_PREFIX, RefIterator, empty_ref_iterator_begin};
 use super::{
@@ -22,6 +27,7 @@ use crate::lockfile::{LockFile, unable_to_lock_message};
 use crate::mmap::Mmap;
 use crate::repository::Repository;
 use crate::statinfo::StatValidity;
+use crate::stdio::Stream;
 use crate::tempfile::{Tempfile, create_tempfile};
 use crate::trace2::{self, CounterId};
 use crate::usage::{b, errno, set_errno, strerror};
@@ -30,7 +36,6 @@ use crate::wrapper::*;
 use crate::write_or_die::fsync_component;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::cmp::Ordering;
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -147,12 +152,6 @@ fn die_invalid_line(path: &[u8], p: &[u8]) -> ! {
     }
 }
 
-/// Compares the name at the start of `r1`, which ends with a newline.
-fn cmp_packed_refname(r1: &[u8], r2: &[u8]) -> Ordering {
-    let name = |r: &'_ [u8]| next_eol(r).unwrap_or(r.len());
-    r1[..name(r1)].cmp(&r2[..name(r2)])
-}
-
 /// Why the line of a reference cannot be read.
 enum BadLine {
     Invalid,
@@ -193,24 +192,6 @@ fn write_packed_entry(
         && peeled.is_none_or(|peeled| put(b"^") && put(to_hex(peeled.raw(), &mut hex).as_bytes()) && put(b"\n"))
 }
 
-/// The start of the record that contains offset `p`, or `start` if no other
-/// one is found.
-fn find_start_of_record(buf: &[u8], start: usize, mut p: usize) -> usize {
-    while p > start && (buf[p - 1] != b'\n' || buf[p] == b'^') {
-        p -= 1;
-    }
-    p
-}
-
-/// The start of the record following the one that contains `p`, or `end`.
-fn find_end_of_record(buf: &[u8], mut p: usize, end: usize) -> usize {
-    p += 1;
-    while p < end && (buf[p - 1] != b'\n' || buf[p] == b'^') {
-        p += 1;
-    }
-    p
-}
-
 const SMALL_FILE_SIZE: usize = 32 * 1024;
 
 /// Maps or reads the contents of the file; `None` if it is empty.
@@ -237,24 +218,6 @@ impl Snapshot {
     /// which `verify_buffer_safe()` guarantees.
     fn name_at(&self, rec: usize) -> &[u8] {
         self.buf.get(rec + self.hexsz + 1..).unwrap_or_default()
-    }
-
-    /// Compares the record at `rec` to `refname`. With `start`, a record for
-    /// which `refname` is a proper prefix is greater, otherwise less.
-    fn cmp_record_to_refname(&self, rec: usize, refname: &[u8], start: bool) -> Ordering {
-        let r1 = self.name_at(rec);
-        for (i, &c2) in refname.iter().enumerate() {
-            match r1.get(i) {
-                None | Some(b'\n') => return Ordering::Less,
-                Some(&c1) if c1 != c2 => return c1.cmp(&c2),
-                Some(_) => {}
-            }
-        }
-        match r1.get(refname.len()) {
-            None | Some(b'\n') => Ordering::Equal,
-            Some(_) if start => Ordering::Greater,
-            Some(_) => Ordering::Less,
-        }
     }
 
     /// Checks whether the records are sorted, and if not, sorts them into new
@@ -311,20 +274,7 @@ impl Snapshot {
     /// A binary search over the records. The error is where `refname` would be
     /// inserted.
     fn find_location(&self, refname: &[u8], start: bool) -> Result<usize, usize> {
-        // All records before `lo` come before `refname`, those from `hi` on
-        // come after it. Both are at the start of a record.
-        let mut lo = self.start;
-        let mut hi = self.buf.len();
-        while lo != hi {
-            let mid = lo + (hi - lo) / 2;
-            let rec = find_start_of_record(&self.buf, lo, mid);
-            match self.cmp_record_to_refname(rec, refname, start) {
-                Ordering::Less => lo = find_end_of_record(&self.buf, mid, hi),
-                Ordering::Greater => hi = rec,
-                Ordering::Equal => return Ok(rec),
-            }
-        }
-        Err(lo)
+        find_location(&self.buf, self.start, self.hexsz, refname, start)
     }
 
     /// The offset of the record of `refname`, which does not have to be a proper
@@ -667,85 +617,116 @@ impl PackedRefStore {
 struct OwnLock;
 struct ForeignLock;
 
-/// Iterates in parallel through the current references and the updates, which
-/// are sorted by name.
+/// What [`merge()`] works on: the snapshot, the transaction and the new file.
+struct Merging<'a> {
+    iter: PackedRefIterator,
+    /// Tells if `iter` is at a record.
+    ok: IterStatus,
+    transaction: &'a mut RefTransaction,
+    out: &'a mut Stream,
+    path: Vec<u8>,
+    err: &'a mut Vec<u8>,
+}
+
+impl Merging<'_> {
+    /// The index of the update, whose name is number `i` in the list. Rejected updates are removed from it.
+    fn update_idx(&self, i: usize) -> Option<usize> {
+        self.transaction.refnames.items.get(i).and_then(|item| item.util)
+    }
+
+    fn update(&self, i: usize) -> &RefUpdate {
+        let Some(idx) = self.update_idx(i) else { BUG!("there is no update {}", i) };
+        &self.transaction.updates[idx]
+    }
+
+    fn check_written(&mut self) -> RefResult {
+        if self.out.error() {
+            addf!(*self.err, "error writing to {}: {}", b(&self.path), strerror(errno()));
+            return Err(RefTransactionError::Generic);
+        }
+        Ok(())
+    }
+}
+
+impl Merge for Merging<'_> {
+    type Error = RefTransactionError;
+
+    fn old_name(&self) -> Option<&[u8]> {
+        (self.ok == IterStatus::Ok).then_some(&self.iter.refname)
+    }
+
+    fn update_name(&self, i: usize) -> Option<&[u8]> {
+        self.update_idx(i).map(|idx| self.transaction.updates[idx].refname.as_slice())
+    }
+
+    fn has_new_value(&self, i: usize) -> bool {
+        self.update(i).flags & REF_HAVE_NEW != 0
+    }
+
+    fn check_old_value(&mut self, i: usize, exists: bool) -> Result<bool, RefTransactionError> {
+        let Some(update_idx) = self.update_idx(i) else { return Ok(true) };
+        let update = &self.transaction.updates[update_idx];
+        if update.flags & REF_HAVE_OLD == 0 {
+            return Ok(true);
+        }
+        let name = b(&update.refname);
+        let rejection = if !exists {
+            if update.old_oid.is_null() {
+                return Ok(true);
+            }
+            addf!(*self.err, "cannot update ref '{name}': reference is missing but expected {}", update.old_oid);
+            RefTransactionError::NonexistentRef
+        } else if update.old_oid.is_null() {
+            addf!(*self.err, "cannot update ref '{name}': reference already exists");
+            RefTransactionError::CreateExists
+        } else if update.old_oid != self.iter.oid {
+            addf!(*self.err, "cannot update ref '{name}': is at {} but expected {}", self.iter.oid, update.old_oid);
+            RefTransactionError::IncorrectOldValue
+        } else {
+            return Ok(true);
+        };
+        if self.transaction.maybe_set_rejected(update_idx, rejection, self.err) {
+            return Ok(false);
+        }
+        Err(rejection)
+    }
+
+    fn skip_old(&mut self) {
+        self.ok = self.iter.advance();
+    }
+
+    fn keep_old(&mut self) -> RefResult {
+        // Skip any formatting and write the record verbatim.
+        self.out.write(&self.iter.snapshot.buf[self.iter.record_start..self.iter.pos]);
+        self.ok = self.iter.advance();
+        self.check_written()
+    }
+
+    fn write_update(&mut self, i: usize) -> RefResult {
+        let Some(idx) = self.update_idx(i) else { return Ok(()) };
+        let update = &self.transaction.updates[idx];
+        if !update.new_oid.is_null() {
+            let peeled = (update.flags & REF_HAVE_PEELED != 0).then_some(&update.peeled);
+            write_packed_entry(&update.refname, &update.new_oid, peeled, |part| {
+                self.out.write(part);
+                !self.out.error()
+            });
+        }
+        self.check_written()
+    }
+}
+
+/// Writes the current references with the updates.
 fn merge_updates(refs: Refs, transaction: &mut RefTransaction, out: &mut Tempfile, err: &mut Vec<u8>) -> RefResult {
     let path = out.path().to_vec();
     let out = out.fdopen();
     out.write(PACKED_REFS_HEADER);
     let mut iter = packed_ref_iterator_begin(refs, b"", &[], REFS_FOR_EACH_INCLUDE_BROKEN);
-    let mut ok = iter.advance();
-    let mut i = 0;
-    loop {
-        // Rejected updates are removed from this list.
-        let update_idx = transaction.refnames.items.get(i).and_then(|item| item.util);
-        let update = update_idx.map(|idx| &transaction.updates[idx]);
-        let cmp = match (&update, ok) {
-            (None, IterStatus::Ok) => Ordering::Less,
-            (Some(_), IterStatus::Done | IterStatus::Error) => Ordering::Greater,
-            (Some(update), IterStatus::Ok) => iter.refname.cmp(&update.refname),
-            (None, _) => break,
-        };
-        // Check the old value if necessary.
-        if let (Some(update), Some(update_idx)) = (update, update_idx)
-            && update.flags & REF_HAVE_OLD != 0
-            && cmp.is_ge()
-        {
-            let name = b(&update.refname);
-            let rejection = if cmp.is_gt() {
-                (!update.old_oid.is_null()).then(|| {
-                    addf!(*err, "cannot update ref '{name}': reference is missing but expected {}", update.old_oid);
-                    RefTransactionError::NonexistentRef
-                })
-            } else if update.old_oid.is_null() {
-                addf!(*err, "cannot update ref '{name}': reference already exists");
-                Some(RefTransactionError::CreateExists)
-            } else if update.old_oid != iter.oid {
-                addf!(*err, "cannot update ref '{name}': is at {} but expected {}", iter.oid, update.old_oid);
-                Some(RefTransactionError::IncorrectOldValue)
-            } else {
-                None
-            };
-            if let Some(rejection) = rejection {
-                if transaction.maybe_set_rejected(update_idx, rejection, err) {
-                    continue;
-                }
-                return Err(rejection);
-            }
-        }
-        match update {
-            Some(update) if cmp.is_gt() || (cmp.is_eq() && update.flags & REF_HAVE_NEW != 0) => {
-                // The update takes precedence over the old value.
-                if cmp.is_eq() {
-                    ok = iter.advance();
-                }
-                // A deleted reference is not written.
-                if !update.new_oid.is_null() {
-                    let peeled = (update.flags & REF_HAVE_PEELED != 0).then_some(&update.peeled);
-                    write_packed_entry(&update.refname, &update.new_oid, peeled, |part| {
-                        out.write(part);
-                        !out.error()
-                    });
-                }
-                i += 1;
-            }
-            _ => {
-                // The update doesn't actually want to change anything.
-                if cmp.is_eq() {
-                    i += 1;
-                }
-                // Skip any formatting and write the record verbatim.
-                out.write(&iter.snapshot.buf[iter.record_start..iter.pos]);
-                ok = iter.advance();
-            }
-        }
-        if out.error() {
-            addf!(*err, "error writing to {}: {}", b(&path), strerror(errno()));
-            return Err(RefTransactionError::Generic);
-        }
-    }
-    if ok != IterStatus::Done {
-        err.extend_from_slice(b"unable to write packed-refs file: error iterating over old contents");
+    let ok = iter.advance();
+    let mut merging = Merging { iter, ok, transaction, out, path, err };
+    merge(&mut merging)?;
+    if merging.ok != IterStatus::Done {
+        merging.err.extend_from_slice(b"unable to write packed-refs file: error iterating over old contents");
         return Err(RefTransactionError::Generic);
     }
     Ok(())
@@ -1097,7 +1078,9 @@ fn fsck_content(o: &mut dyn FsckRefReporter, refs: Refs, buf: &[u8]) -> i32 {
 /// Harnesses for functions that are private here, see ../proofs.rs.
 #[cfg(kani)]
 mod proofs {
+    use super::records::find_end_of_record;
     use super::*;
+    use crate::string_list::StringList;
 
     /// Short names of objects. The search only skips them.
     const HEXSZ: usize = 2;
@@ -1202,7 +1185,7 @@ mod proofs {
         kani::cover!(true, "the end is reached");
     }
 
-    /// A record is written, and read with anything behind it. `SIZE` has two bytes more than the longest record of a name of `LEN` bytes.
+    /// A record is read at EOF or with one or two arbitrary bytes behind it. `SIZE` has two bytes more than the longest record of a name of `LEN` bytes.
     fn round_trip<const LEN: usize, const SIZE: usize>(algo: HashAlgo, has_peeled: bool) {
         let raw: [u8; 32] = kani::any();
         let oid = ObjectId::from_raw(&raw, algo);
@@ -1218,7 +1201,11 @@ mod proofs {
         });
         let used = algo.hexsz() + 1 + LEN + 1;
         assert!(written && at == used + if has_peeled { 1 + algo.hexsz() + 1 } else { 0 }, "length");
-        let Ok((got, got_name)) = parse_ref_line(&out, algo) else { panic!("it is read") };
+        let extra: usize = kani::any_where(|&n| n <= 2);
+        let out = &out[..at + extra];
+        kani::cover!(extra == 0, "at EOF");
+        kani::cover!(extra == 2, "with a suffix");
+        let Ok((got, got_name)) = parse_ref_line(out, algo) else { panic!("it is read") };
         let i: usize = kani::any_where(|&i| i < algo.rawsz());
         assert!(got.raw()[i] == oid.raw()[i] && got_name == name, "the reference");
         if has_peeled {
@@ -1252,13 +1239,265 @@ mod proofs {
         kani::cover!(true, "the end is reached");
     }
 
+    /// The file that is written, for the functions that stand for those of `Stream`.
+    const ROOM: usize = 96;
+    thread_local! {
+        static WRITTEN: RefCell<([u8; ROOM], usize)> = const { RefCell::new(([0; ROOM], 0)) };
+    }
+
+    fn write(_out: &mut Stream, data: &[u8]) {
+        WRITTEN.with_borrow_mut(|(buf, len)| {
+            buf[*len..*len + data.len()].copy_from_slice(data);
+            *len += data.len();
+        });
+    }
+
+    fn no_error(_out: &Stream) -> bool {
+        false
+    }
+
+    fn written() -> ([u8; ROOM], usize) {
+        WRITTEN.with_borrow(|written| *written)
+    }
+
+    const OLD: [u8; 128] = *b"1111111111111111111111111111111111111111 a\n^2222222222222222222222222222222222222222\n\
+        3333333333333333333333333333333333333333 b\n";
+    const FIRST: usize = 85;
+
+    fn iterator(buf: &[u8]) -> PackedRefIterator {
+        let snapshot = Snapshot {
+            path: Vec::new(),
+            buf: Buffer::Heap(buf.to_vec()),
+            start: 0,
+            peeled: Peeled::Fully,
+            hexsz: 40,
+            validity: StatValidity::default(),
+        };
+        let null = HashAlgo::Sha1.null_oid();
+        PackedRefIterator {
+            snapshot: Rc::new(snapshot),
+            prefix: Vec::new(),
+            pos: 0,
+            record_start: 0,
+            jump: Vec::new(),
+            jump_cur: 0,
+            oid: null,
+            peeled: null,
+            refname: Vec::with_capacity(4),
+            ref_flags: 0,
+            repo: crate::proofs::never_read(),
+            flags: REFS_FOR_EACH_INCLUDE_BROKEN,
+        }
+    }
+
+    fn transaction(updates: Vec<RefUpdate>, flags: u32) -> RefTransaction {
+        let mut refnames = StringList::new();
+        refnames.items = Vec::with_capacity(2);
+        for (i, update) in updates.iter().enumerate() {
+            refnames.append(update.refname.as_slice()).util = Some(i);
+        }
+        RefTransaction {
+            ref_store: crate::proofs::never_read(),
+            updates,
+            refnames,
+            state: RefTransactionState::Open,
+            rejections: Vec::with_capacity(1),
+            backend_data: None,
+            flags,
+            max_index: 0,
+        }
+    }
+
+    fn update(name: u8, flags: u32, new_oid: ObjectId, old_oid: ObjectId, peeled: ObjectId) -> RefUpdate {
+        RefUpdate {
+            refname: vec![name],
+            new_oid,
+            old_oid,
+            peeled,
+            new_target: None,
+            old_target: None,
+            flags,
+            lock: None,
+            type_: 0,
+            msg: Vec::new(),
+            committer_info: None,
+            index: 0,
+            rejection: None,
+            parent_update: None,
+        }
+    }
+
+    fn any_oid() -> ObjectId {
+        ObjectId::from_raw(&kani::any::<[u8; 20]>(), HashAlgo::Sha1)
+    }
+
+    fn resolves(_refname: &[u8], _repo: &'static Repository, _oid: &ObjectId, _flags: u32) -> bool {
+        panic!("not asked with REFS_FOR_EACH_INCLUDE_BROKEN")
+    }
+
+    /// Any answer about the format of a name; a record whose name is a bad one is kept as well.
+    fn any_format(_refname: &[u8], _flags: u32) -> bool {
+        kani::any()
+    }
+
+    fn safe(_refname: &[u8]) -> bool {
+        true
+    }
+
+    macro_rules! merging {
+        ($($(#[$attr:meta])* fn $name:ident() $body:block)*) => {crate::proofs::reporting! {$(
+            $(#[$attr])*
+            #[kani::unwind(43)]
+            #[kani::stub(crate::repository::Repository::hash_algo, crate::proofs::sha1_of_repository)]
+            #[kani::stub(crate::refs::ref_resolves_to_object, resolves)]
+            #[kani::stub(crate::refs::check_refname_format, any_format)]
+            #[kani::stub(crate::refs::refname_is_safe, safe)]
+            #[kani::stub(crate::strbuf::addf, crate::proofs::addf)]
+            #[kani::stub(crate::stdio::Stream::write, write)]
+            #[kani::stub(crate::stdio::Stream::error, no_error)]
+            #[kani::stub(std::str::from_utf8, crate::proofs::hex::from_utf8)]
+            fn $name() $body
+        )*}};
+    }
+
+    /// The old value of update `I` of two is checked, and a rejected update leaves the list, but no other.
+    fn check_of_the_old_value<const I: usize>() {
+        let null = HashAlgo::Sha1.null_oid();
+        let (current, expected) = (any_oid(), any_oid());
+        let (a, b) = (b'a', b'b');
+        let flags: u32 = kani::any();
+        let batch: bool = kani::any();
+        let updates = vec![update(a, flags, null, expected, null), update(b, flags, null, expected, null)];
+        let mut transaction = transaction(updates, if batch { super::super::REF_TRANSACTION_ALLOW_FAILURE } else { 0 });
+        let (mut iter, mut out, mut err) = (iterator(b""), crate::stdio::stderr(), Vec::new());
+        iter.oid = current;
+        let mut m = Merging {
+            iter,
+            ok: IterStatus::Ok,
+            transaction: &mut transaction,
+            out: &mut out,
+            path: Vec::new(),
+            err: &mut err,
+        };
+        assert!(
+            m.update_name(0) == Some(&[a]) && m.update_name(1) == Some(&[b]) && m.update_name(2).is_none(),
+            "the updates"
+        );
+        assert!(m.has_new_value(I) == (flags & REF_HAVE_NEW != 0), "a new value");
+        let exists: bool = kani::any();
+        let got = m.check_old_value(I, exists);
+        let right = flags & REF_HAVE_OLD == 0
+            || if exists { !expected.is_null() && expected == current } else { expected.is_null() };
+        match got {
+            Ok(true) => {
+                assert!(right && m.update_name(0) == Some(&[a]) && m.update_name(1) == Some(&[b]), "nothing changed")
+            }
+            Ok(false) => {
+                assert!(!right && batch, "rejected");
+                assert!(
+                    m.update_name(0) == Some(&[if I == 0 { b } else { a }]) && m.update_name(1).is_none(),
+                    "the other one is left"
+                );
+            }
+            Err(_) => assert!(!right && !batch, "refused"),
+        }
+        assert!(written().1 == 0, "nothing is written");
+        seen(matches!(got, Ok(true)) && exists, got.is_err(), matches!(got, Ok(false)));
+        std::mem::forget((m.iter, transaction));
+    }
+
+    /// The records of the file one after the other: the first one is kept or left out, and has a peeled value. The contents are fixed, since
+    /// E19 and E20 show how any line is read; the format of the names is any.
+    fn old_records<const KEEP: bool>() {
+        let mut iter = iterator(&OLD);
+        let ok = iter.advance();
+        let (mut transaction, mut out, mut err) = (transaction(Vec::new(), 0), crate::stdio::stderr(), Vec::new());
+        let mut m = Merging { iter, ok, transaction: &mut transaction, out: &mut out, path: Vec::new(), err: &mut err };
+        assert!(m.old_name() == Some(b"a") && m.update_name(0).is_none(), "the first name");
+        if KEEP {
+            assert!(m.keep_old().is_ok(), "written");
+        } else {
+            m.skip_old();
+        }
+        let (new, len) = written();
+        assert!(len == if KEEP { FIRST } else { 0 }, "length");
+        let i: usize = kani::any();
+        assert!(i >= len || new[i] == OLD[i], "the same record");
+        assert!(m.old_name() == Some(b"b"), "the second name");
+        m.skip_old();
+        assert!(m.old_name().is_none() && m.ok == IterStatus::Done, "the end of the file");
+        std::mem::forget((m.iter, transaction));
+    }
+
+    merging! {
+        fn o09_old_record_is_kept() {
+            old_records::<true>();
+            kani::cover!(true, "the end is reached");
+        }
+
+        fn o09_old_record_is_left_out() {
+            old_records::<false>();
+            kani::cover!(true, "the end is reached");
+        }
+
+        fn o09_check_of_the_old_value_first() {
+            check_of_the_old_value::<0>();
+            kani::cover!(true, "the end is reached");
+        }
+
+        fn o09_check_of_the_old_value_second() {
+            check_of_the_old_value::<1>();
+            kani::cover!(true, "the end is reached");
+        }
+
+        /// The new value is written as a record, see E19, and nothing for a deleted reference.
+        fn o09_new_record() {
+            let (new_oid, peeled, name): (_, _, u8) = (any_oid(), any_oid(), kani::any());
+            let null = HashAlgo::Sha1.null_oid();
+            let flags: u32 = kani::any();
+            let mut transaction = transaction(vec![update(name, flags, new_oid, null, peeled)], 0);
+            let (mut out, mut err) = (crate::stdio::stderr(), Vec::new());
+            let mut m = Merging {
+                iter: iterator(b""),
+                ok: IterStatus::Done,
+                transaction: &mut transaction,
+                out: &mut out,
+                path: Vec::new(),
+                err: &mut err,
+            };
+            assert!(m.write_update(0).is_ok(), "written");
+            let mut expected = [0; 85];
+            let hex = b"0123456789abcdef";
+            for j in 0..20 {
+                for (base, byte) in [(0, new_oid.raw()[j]), (44, peeled.raw()[j])] {
+                    expected[base + 2 * j] = hex[(byte >> 4) as usize];
+                    expected[base + 2 * j + 1] = hex[(byte & 15) as usize];
+                }
+            }
+            expected[40..44].copy_from_slice(&[b' ', name, b'\n', b'^']);
+            expected[84] = b'\n';
+            let at = if new_oid.is_null() { 0 } else if flags & REF_HAVE_PEELED != 0 { 85 } else { 43 };
+            let (new, len) = written();
+            let i: usize = kani::any();
+            assert!(len == at && (i >= len || new[i] == expected[i]), "the record");
+            assert!(m.update_name(0) == Some(&[name]) && m.old_name().is_none(), "nothing else changed");
+            kani::cover!(len == 0, "deleted");
+            kani::cover!(len == 43, "a value");
+            kani::cover!(len == 85, "a value and what it peels to");
+            std::mem::forget((m.iter, transaction));
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
     fn search<const SIZE: usize>() -> Result<usize, usize> {
         let bytes: [u8; SIZE] = kani::any();
         kani::assume(SIZE == 0 || bytes[SIZE - 1] == b'\n');
+        let start: usize = kani::any_where(|&s| s <= SIZE);
+        kani::assume(start == 0 || bytes[start - 1] == b'\n');
         let snapshot = Snapshot {
             path: Vec::new(),
             buf: Buffer::Heap(bytes.to_vec()),
-            start: 0,
+            start,
             peeled: Peeled::None,
             hexsz: HEXSZ,
             validity: StatValidity::default(),
@@ -1267,7 +1506,7 @@ mod proofs {
         let len: usize = kani::any_where(|&len| len <= 2);
         let found = snapshot.find_location(&name[..len], kani::any());
         let (Ok(at) | Err(at)) = found;
-        assert!(at <= SIZE, "position in the file");
+        assert!(start <= at && at <= SIZE, "position in the file");
         assert!(at == 0 || at == SIZE || bytes[at - 1] == b'\n', "start of a record");
         assert!(found.is_err() || at < SIZE, "a record that was found is there");
         found

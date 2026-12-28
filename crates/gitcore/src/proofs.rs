@@ -69,6 +69,22 @@ pub(crate) mod reports {
     }
 }
 
+/// A structure of which the functions that are shown only pass the address on. What is read there is any value for Kani.
+pub(crate) fn never_read<T>() -> &'static T {
+    // SAFETY: only for Kani: the memory is there and stays, and nothing is assumed about its contents.
+    unsafe { &*Box::into_raw(Box::new(std::mem::MaybeUninit::<T>::uninit())).cast::<T>() }
+}
+
+/// Stands for `Repository::hash_algo()`.
+#[allow(dead_code, reason = "only named by attributes")]
+pub(crate) fn sha1_of_repository(_repo: &crate::repository::Repository) -> crate::hash::HashAlgo {
+    crate::hash::HashAlgo::Sha1
+}
+
+/// Stands for `strbuf::addf()`: the text is not made.
+#[allow(dead_code, reason = "only named by attributes")]
+pub(crate) fn addf(_sb: &mut Vec<u8>, _args: std::fmt::Arguments<'_>) {}
+
 /// Stands for `gettext::tr_msg()`, which looks the message up in a catalogue.
 #[allow(dead_code, reason = "only named by attributes")]
 pub(crate) fn tr_msg(_msg: &Msg<'_>) -> Translated {

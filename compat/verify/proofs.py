@@ -15,9 +15,12 @@ QUEUE, HEAP = SRC + "prio_queue.rs", SRC + "prio_queue/heap.rs"
 INDEX_ORDER, TREE_ORDER, MODE = SRC + "read_cache/order.rs", SRC + "tree/order.rs", SRC + "object/mode.rs"
 
 TREE, OBJECT, HEX, LOOSE = SRC + "tree_walk.rs", SRC + "object.rs", SRC + "hex.rs", SRC + "object_file.rs"
-EWAH, EWAH_IO, DELTA = SRC + "ewah/ewah_bitmap.rs", SRC + "ewah/ewah_io.rs", SRC + "patch_delta.rs"
+EWAH, EWAH_IO = SRC + "ewah/ewah_bitmap.rs", SRC + "ewah/ewah_io.rs"
+DELTA_OUT, DELTA_CREATE = SRC + "diff_delta.rs", SRC + "diff_delta/create.rs"
+DELTA_INDEX, DELTA_APPLY = SRC + "diff_delta/index.rs", SRC + "patch_delta/apply.rs"
 
 PACKED = SRC + "refs/packed_backend.rs"
+PACKED_RECORDS, PACKED_MERGE, REFS = SRC + "refs/packed_backend/records.rs", SRC + "refs/packed_backend/merge.rs", SRC + "refs.rs"
 BLOCK, DISK, COMMIT = SRC + "reftable/block.rs", SRC + "read_cache/disk.rs", SRC + "commit.rs"
 # Modules with harnesses.
 INTEGERS, PACKETS, TREES, NAMES = "proofs::integers::", "proofs::pkt_line::", "proofs::tree::", "proofs::hex::"
@@ -38,6 +41,8 @@ ZSTREAM, REFTABLE_ZLIB = "git_zlib::proofs::", "reftable::system::proofs::"
 BAD_HEADER = 'if buf.len() <= used || usize::BITS - 7 < shift {\n            error!("bad object header")'
 OUT_OF_BOUNDS = "index out of bounds: .*"
 SLICE = r"panic in core::slice::index::slice_index_fail\b.*"
+
+HEADER = {"append_commit_header", "parse_buffer", "parse_tree_line", "parse_parent_line", "parse_commit_date"}
 
 # ID, tool, harness or file, functions that are used (an ID can have several harnesses, and is proved if all of them are),
 # [(function to break, source file, text, its replacement, message)]
@@ -184,11 +189,12 @@ PROOFS = [
         ("append_octal", TREE_WRITE, ".div_ceil(3)", " / 3", "round trip"),
     ]),
     ("E20", "kani", PACKED_REFS + "e20_records_have_bounds", {"find_start_of_record", "find_end_of_record"}, [
-        ("find_start_of_record", PACKED, "while p > start && (buf[p - 1]", "while (buf[p - 1]", "attempt to subtract with overflow|the record has the position"),
-        ("find_end_of_record", PACKED, "    p += 1;\n    while p < end", "    while p < end", "the record has the position"),
+        ("find_start_of_record", PACKED_RECORDS, "while first > start && (buf[first - 1]", "while (buf[first - 1]", "attempt to subtract with overflow|the record has the position"),
+        ("find_end_of_record", PACKED_RECORDS, "let mut next = p + 1;", "let mut next = p;", "the record has the position"),
     ]),
     ("E20", "kani", PACKED_REFS + "e20_search_is_total", {"find_start_of_record", "find_end_of_record", "find_location"}, [
-        ("find_location", PACKED, "find_start_of_record(&self.buf, lo, mid)", "mid", "start of a record"),
+        ("find_location", PACKED_RECORDS, "let mut lo = begin;", "let mut lo = 0;", "position in the file"),
+        ("find_location", PACKED_RECORDS, "find_start_of_record(buf, lo, mid)", "mid", "start of a record"),
     ]),
     ("E20", "kani", PACKED_REFS + "e20_ref_line_sha1_is_total", {"parse_ref_line"}, [
         ("parse_ref_line", PACKED, "let eol = next_eol(p).ok_or(BadLine::Unterminated)?;", "let eol = next_eol(p).unwrap_or(p.len());", "the end of the line"),
@@ -198,6 +204,7 @@ PROOFS = [
         ("parse_peeled_line", PACKED, "Some((peeled, [b'\\n', ..])) => Some(peeled),", "Some((peeled, _)) => Some(peeled),", "the end of the line"),
     ]),
     ("E19", "kani", PACKED_REFS + "e19_record_sha1", {"write_packed_entry", "parse_ref_line", "parse_peeled_line"}, [
+        ("parse_ref_line", PACKED, "Ok((oid, &p[..eol]))", "if eol + 1 == p.len() { return Err(BadLine::Invalid); } Ok((oid, &p[..eol]))", "it is read"),
         ("write_packed_entry", PACKED, "put(to_hex(peeled.raw(), &mut hex)", "put(to_hex(oid.raw(), &mut hex)", "the peeled value"),
     ]),
     ("E19", "kani", PACKED_REFS + "e19_record_sha256", {"write_packed_entry", "parse_ref_line"}, []),
@@ -236,15 +243,49 @@ PROOFS = [
         ("parse_loose_header", LOOSE, 'die!(raw "size_t overflow: {} + {}", size, digit)', 'panic!("not die")', "not die"),
         ("parse_loose_header", LOOSE, 'die!(raw "size_t overflow: {} * {}", size, 10)', 'return None', "overflow returned"),
     ]),
-    ("E30", "kani", DELTAS + "e30_patch_delta_is_total", {"patch_delta"}, [
-        ("patch_delta", DELTA, "if pos != delta.len() || size != 0 {", "if pos != delta.len() {", "announced size"),
-        ("patch_delta", DELTA, "if cp_off + cp_size > src.len() || cp_size > size {", "if cp_size > size {", r"panic in core::slice::index::slice_index_fail\b.*"),
+    ("E29", "verus", "compat/verify/delta.rs", set(), [
+        # The count of the literals is one too high.
+        ("", DELTA_CREATE, "    out[slot] = inscnt as u8;", "    out[slot] = inscnt as u8 + 1;", "postcondition not satisfied"),
+        # A match goes one byte back, but the offset does not.
+        ("", DELTA_CREATE, "                    moff -= 1;\n", "", "invariant not satisfied at end of loop body"),
+        # The offset has 24 bits.
+        ("", DELTA_CREATE, "i = put_param(out, i, 0x08, ", "i = put_param(out, i, 0x04, ", "precondition not satisfied"),
+        ("", DELTA_APPLY, "cp_size = 0x10000;", "cp_size = 0xffff;", "postcondition not satisfied"),
+        ("", DELTA_APPLY, "size |= bits << i;", "size = bits << i;", "invariant not satisfied at end of loop body|postcondition not satisfied"),
+        # The sentinel points beyond the entries, even for an empty index.
+        ("", DELTA_INDEX, "packed_hash.push(packed.len() as u32);\n\n    Index", "packed_hash.push(u32::MAX);\n\n    Index", "postcondition not satisfied"),
+        ("", DELTA_CREATE, "if trg.is_empty() {", "if trg.is_empty() || max_size != 0 {", "postcondition not satisfied"),
+        # Lose the current buffer at the in-loop size check.
+        ("", DELTA_CREATE, "*progress.borrow_mut() = (out@, data as int, inscnt as int);", "", "postcondition not satisfied"),
+        ("", DELTA_CREATE, "\n    if max_size != 0 && out.len() > max_size {", "\n    if false {", "postcondition not satisfied"),
+        ("", DELTA_INDEX, "        acc += excess;\n", "        acc += excess + 1;\n", "invariant not satisfied.*|precondition not satisfied"),
+    ]),
+    ("E29", "kani", "diff_delta::proofs::e29_hash_has_31_bits", {"rabin", "rabin_without"}, [
+        ("rabin", DELTA_OUT, "0x18fd9e54, 0xb3a42a85,", "0x98fd9e54, 0xb3a42a85,", "with one more byte"),
+    ]),
+    ("E30", "kani", DELTAS + "e30_patch_delta_is_total", {"patch_delta", "apply"}, [
+        ("apply", DELTA_APPLY, "if pos != delta.len() || left != 0 {", "if pos != delta.len() {", "announced size"),
+        ("apply", DELTA_APPLY, "if cp_off + cp_size > src.len() || cp_size > left {", "if cp_size > left {", r"panic in core::slice::index::slice_index_fail\b.*"),
     ]),
     ("E17", "kani", PACKETS + "e17_packet_length", {"packet_header", "hexval"}, [
         ("packet_header", PKT, "[size >> shift & 15]", "[size >> shift & 7]", "round trip"),
         ("hexval", SRC + "hex.rs", "b'a'..=b'f' => Some(c - b'a' + 10)", "b'a'..=b'g' => Some(c - b'a' + 10)",
          "accepts hex digits only"),
     ]),
+    ("E11", "kani", COMMITS + "e11_names_sha1", {"append_commit_header", "parse_tree_line", "parse_parent_line"}, [
+        ("append_commit_header", COMMIT, "    for parent in parents {\n        append(b\"parent\", to_hex(parent.raw()", "    for _ in parents {\n        append(b\"parent\", to_hex(tree.raw()", "the parent"),
+    ]),
+    ("E11", "kani", COMMITS + "e11_names_sha256", {"append_commit_header", "parse_tree_line", "parse_parent_line"}, []),
+    ("E11", "kani", COMMITS + "e11_commit_without_parents", HEADER, [
+        ("parse_buffer", COMMIT, "        self.set_maybe_tree(Some(tree));\n        let mut tail", "        let mut tail", "the tree"),
+    ]),
+    ("E11", "kani", COMMITS + "e11_merge", HEADER, [
+        # Each parent takes the place of the one before it.
+        ("parse_buffer", COMMIT, "return error!(\"bad parent {} in commit {}\", parent, name);\n            };\n            tail = ", "return error!(\"bad parent {} in commit {}\", parent, name);\n            };\n            let _ = ", "the parent"),
+        # The end of the name in place of that of the address.
+        ("parse_commit_date", COMMIT, ".rposition(|&c| c == b'>')", ".position(|&c| c == b' ')", "the date"),
+    ]),
+    ("E11", "kani", COMMITS + "e11_commit_sha256", HEADER, []),
     ("E12", "kani", COMMITS + "e12_date_is_total", {"parse_commit_date"}, [
         ("parse_commit_date", COMMIT, "let date = &buf[gt + 1..eol];", "let date = &buf[gt + 2..eol];", SLICE),
     ]),
@@ -502,6 +543,38 @@ PROOFS = [
         ("", TREE_ORDER, "Ordering::Equal if name1.len() == name2.len() => Ordering::Equal",
          "Ordering::Equal if name1.len() == name2.len() => Ordering::Less", "postcondition not satisfied"),
         ("", TREE_ORDER, "(c1, c2) => c1.cmp(&c2)", "(c1, c2) => c2.cmp(&c1)", "postcondition not satisfied"),
+    ]),
+    ("O08", "verus", "compat/verify/packed_refs.rs", set(), [
+        ("", PACKED_RECORDS, "if c2 == b'\\n' || c1 > c2 { Ordering::Greater }", "if c1 > c2 { Ordering::Greater }", "postcondition not satisfied"),
+        ("", PACKED_RECORDS, "return if i < refname.len() { Ordering::Less }", "return if i < refname.len() { Ordering::Greater }",
+         "postcondition not satisfied"),
+        # The rest of the record is compared as one of its own.
+        ("", PACKED_RECORDS, "let rec = find_start_of_record(buf, lo, mid);", "let rec = mid;", "invariant not satisfied at end of loop body"),
+        # The record in the middle is left out.
+        ("", PACKED_RECORDS, "find_end_of_record(buf, mid, hi)", "hi", "invariant not satisfied at end of loop body"),
+    ]),
+    ("O09", "verus", "compat/verify/packed_refs.rs", set(), [
+        # The old record is written behind the new one.
+        ("", PACKED_MERGE, "                s.skip_old();\n", "", "invariant not satisfied at end of loop body"),
+        # An update without a new value deletes the reference.
+        ("", PACKED_MERGE, "(!both || s.has_new_value(i))", "(!both || true)", "invariant not satisfied at end of loop body"),
+        ("", PACKED_MERGE, "(Some(old), Some(new)) => old.cmp(new)", "(Some(old), Some(new)) => new.cmp(old)", "invariant not satisfied at end of loop body"),
+        # The update behind a rejected one is left out.
+        ("", PACKED_MERGE, "            continue;", "            i += 1;\n            continue;", "loop invariant not satisfied|possible arithmetic underflow/overflow"),
+    ]),
+    ("O09", "kani", PACKED_REFS + "o09_old_record_is_kept", {"next_record", "keep_old", "skip_old"}, [
+        ("next_record", PACKED, "self.pos += 1 + snapshot.hexsz + 1;", "self.pos += snapshot.hexsz + 1;", "length|died"),
+        ("keep_old", PACKED, "buf[self.iter.record_start..self.iter.pos]", "buf[self.iter.record_start..self.iter.record_start + 43]", "length"),
+    ]),
+    ("O09", "kani", PACKED_REFS + "o09_old_record_is_left_out", {"next_record", "skip_old"}, []),
+    ("O09", "kani", PACKED_REFS + "o09_check_of_the_old_value_first", {"check_old_value", "maybe_set_rejected"}, [
+        ("check_old_value", PACKED, "} else if update.old_oid != self.iter.oid {", "} else if false {", "nothing changed"),
+        ("maybe_set_rejected", REFS, "        self.refnames.remove(&update.refname);\n", "", "the other one is left"),
+    ]),
+    ("O09", "kani", PACKED_REFS + "o09_check_of_the_old_value_second", {"check_old_value", "maybe_set_rejected"}, []),
+    ("O09", "kani", PACKED_REFS + "o09_new_record", {"write_update", "write_packed_entry"}, [
+        ("write_packed_entry", PACKED, "&& put(refname)", "&& put(if refname == b\"a\" { b\"b\" } else { refname })", "the record"),
+        ("write_update", PACKED, "        if !update.new_oid.is_null() {\n            let peeled", "        {\n            let peeled", "the record"),
     ]),
     ("O10", "verus", "compat/verify/orders.rs", set(), [
         ("", LOG_KEY, "(!update_index).to_be_bytes()", "update_index.to_be_bytes()", "postcondition not satisfied"),
