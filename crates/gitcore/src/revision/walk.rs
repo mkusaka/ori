@@ -2,6 +2,33 @@
 //! commits.
 
 use super::*;
+#[path = "discover.rs"]
+mod discover;
+use discover::Step;
+
+struct InterestingParents<I, F> {
+    iter: I,
+    enqueue: F,
+    first_only: bool,
+    done: bool,
+}
+
+impl<I: Iterator<Item = Step<CommitRef>>, F: FnMut(CommitRef)> discover::Walk for InterestingParents<I, F> {
+    type Id = CommitRef;
+    fn next(&mut self) -> Step<CommitRef> {
+        if self.done {
+            return Step::End;
+        }
+        self.done = self.first_only;
+        self.iter.next().unwrap_or(Step::End)
+    }
+    fn seen(&self, p: CommitRef) -> bool {
+        p.object.has(SEEN)
+    }
+    fn enqueue(&mut self, p: CommitRef) {
+        (self.enqueue)(p);
+    }
+}
 use crate::commit::{
     AuthorDateSlab, compare_commits_by_author_date, compare_commits_by_gen_then_commit_date, list_copy, list_insert,
     list_sort_by_date, record_author_date, sort_in_topological_order,
@@ -19,6 +46,57 @@ use crate::pretty::repo_logmsg_reencode;
 
 /// How many extra uninteresting commits we want to see..
 const SLOP: i32 = 5;
+
+#[path = "limit.rs"]
+mod limit;
+
+struct LimitWalk<'a> {
+    revs: &'a mut RevInfo,
+    queue: PrioQueue<'static, CommitRef>,
+    interesting_cache: Option<CommitRef>,
+    date: Timestamp,
+    slop: i32,
+    newlist: ListAppender,
+}
+
+impl limit::Limit for LimitWalk<'_> {
+    type Id = CommitRef;
+
+    fn process_next(&mut self) -> limit::Pop<CommitRef> {
+        let Some(commit) = self.queue.get() else { return limit::Pop::End };
+        if Some(commit) == self.interesting_cache {
+            self.interesting_cache = None;
+        }
+        if self.revs.max_age != NO_AGE && commit.date() < self.revs.max_age {
+            commit.object.set_flags(UNINTERESTING);
+        }
+        if !self.revs.process_parents(commit, Some(&mut self.queue)) {
+            return limit::Pop::Error;
+        }
+        limit::Pop::Commit(commit)
+    }
+
+    fn negative(&self, commit: CommitRef) -> bool {
+        commit.object.has(UNINTERESTING)
+    }
+
+    fn mark_and_check(&mut self, commit: CommitRef) -> bool {
+        mark_parents_uninteresting(self.revs.exclude_first_parent_only, commit);
+        self.slop = still_interesting(&mut self.queue, self.date, self.slop, &mut self.interesting_cache);
+        self.slop != 0
+    }
+
+    fn filtered(&self, commit: CommitRef) -> bool {
+        let revs = &self.revs;
+        (revs.min_age != NO_AGE && commit.date() > revs.min_age && !revs.line_level_traverse)
+            || (revs.max_age_as_filter != NO_AGE && commit.date() < revs.max_age_as_filter && !revs.line_level_traverse)
+    }
+
+    fn append(&mut self, commit: CommitRef) {
+        self.date = commit.date();
+        self.newlist.push(commit);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CommitAction {
@@ -288,16 +366,14 @@ impl RevInfo {
         let pass_flags = commit.object.flags() & (SYMMETRIC_LEFT | ANCESTRY_PATH);
         let gently = self.ignore_missing_links || self.exclude_promisor_objects || self.do_not_die_on_missing_objects;
 
-        for p in list_iter(commit.parents()) {
+        let first_only = self.first_parent_only;
+        let iter = list_iter(commit.parents()).map(|p| {
             if p.parse_gently(self.repo, gently) < 0 {
                 if self.exclude_promisor_objects && is_promisor_object(self.repo, &p.object.oid) {
-                    if self.first_parent_only {
-                        break;
-                    }
-                    continue;
+                    return Step::Skip;
                 }
                 if !self.do_not_die_on_missing_objects {
-                    return false;
+                    return Step::Error;
                 }
                 self.missing_commits.insert(p.object.oid);
             }
@@ -307,14 +383,9 @@ impl RevInfo {
                 *sources.at(p) = sources.at(commit).clone();
             }
             p.object.set_flags(pass_flags | CHILD_VISITED);
-            if !p.object.has(SEEN) {
-                enqueue(p);
-            }
-            if self.first_parent_only {
-                break;
-            }
-        }
-        true
+            Step::Visit(p)
+        });
+        discover::discover(&mut InterestingParents { iter, enqueue, first_only, done: false })
     }
 
     fn cherry_pick_list(&mut self, list: CommitList) {
@@ -388,10 +459,7 @@ impl RevInfo {
     }
 
     fn limit_list(&mut self) -> bool {
-        let mut slop = SLOP;
-        let mut date = crate::date::TIME_MAX;
-        let mut newlist = ListAppender::default();
-        let mut interesting_cache = None;
+        let newlist = ListAppender::default();
         let mut queue = new_commit_queue();
 
         if self.ancestry_path_implicit_bottoms {
@@ -405,35 +473,12 @@ impl RevInfo {
             queue.put(commit);
         }
 
-        while let Some(commit) = queue.get() {
-            if Some(commit) == interesting_cache {
-                interesting_cache = None;
-            }
-
-            if self.max_age != NO_AGE && commit.date() < self.max_age {
-                commit.object.set_flags(UNINTERESTING);
-            }
-            if !self.process_parents(commit, Some(&mut queue)) {
-                return false;
-            }
-            if commit.object.has(UNINTERESTING) {
-                mark_parents_uninteresting(self.exclude_first_parent_only, commit);
-                slop = still_interesting(&mut queue, date, slop, &mut interesting_cache);
-                if slop != 0 {
-                    continue;
-                }
-                break;
-            }
-            if self.min_age != NO_AGE && commit.date() > self.min_age && !self.line_level_traverse {
-                continue;
-            }
-            if self.max_age_as_filter != NO_AGE && commit.date() < self.max_age_as_filter && !self.line_level_traverse {
-                continue;
-            }
-            date = commit.date();
-            newlist.push(commit);
+        let mut walk =
+            LimitWalk { revs: self, queue, interesting_cache: None, date: crate::date::TIME_MAX, slop: SLOP, newlist };
+        if !limit::drain(&mut walk) {
+            return false;
         }
-        let newlist = newlist.list();
+        let newlist = walk.newlist.list();
         if self.cherry_pick || self.cherry_mark {
             self.cherry_pick_list(newlist);
         }
@@ -1180,52 +1225,68 @@ impl RevInfo {
             self.commit_list_to_queue();
         }
 
-        loop {
-            let commit = match mode {
-                RevWalkMode::Reflog => self.reflog_info.as_mut()?.next_entry(),
-                RevWalkMode::Topo => self.next_topo_commit(),
-                RevWalkMode::Limited | RevWalkMode::NoWalk => pop_commit(&self.commits),
-                RevWalkMode::Streaming => self.commit_queue.get(),
-            }?;
+        stream::get(self, mode)
+    }
+}
 
-            if mode == RevWalkMode::Reflog {
-                commit.object.clear_flags(ADDED | SEEN | SHOWN);
-            }
+#[path = "stream.rs"]
+mod stream;
 
-            // If we haven't done the list limiting, we need to look at
-            // the parents here. We also need to do the date-based limiting
-            // that we'd otherwise have done in limit_list().
-            if mode != RevWalkMode::Limited && self.max_age != NO_AGE && self.comparison_date(commit) < self.max_age {
-                continue;
-            }
+impl stream::Stream for RevInfo {
+    type Id = CommitRef;
+    type Mode = RevWalkMode;
 
-            match mode {
-                RevWalkMode::Reflog | RevWalkMode::NoWalk => self.try_to_simplify_commit(commit),
-                RevWalkMode::Topo => self.expand_topo_walk(commit),
-                RevWalkMode::Streaming => {
-                    let mut queue = std::mem::replace(&mut self.commit_queue, PrioQueue::new_lifo());
-                    let ok = self.process_parents(commit, Some(&mut queue));
-                    self.commit_queue = queue;
-                    if !ok && !self.ignore_missing_links {
-                        die!("Failed to traverse parents of commit {}", commit.object.oid);
-                    }
+    fn pop(&mut self, mode: RevWalkMode) -> Option<CommitRef> {
+        let commit = match mode {
+            RevWalkMode::Reflog => self.reflog_info.as_mut()?.next_entry(),
+            RevWalkMode::Topo => self.next_topo_commit(),
+            RevWalkMode::Limited | RevWalkMode::NoWalk => pop_commit(&self.commits),
+            RevWalkMode::Streaming => self.commit_queue.get(),
+        }?;
+
+        if mode == RevWalkMode::Reflog {
+            commit.object.clear_flags(ADDED | SEEN | SHOWN);
+        }
+
+        Some(commit)
+    }
+
+    fn too_old(&self, mode: RevWalkMode, commit: CommitRef) -> bool {
+        // Do the date-based limiting that we'd otherwise have done in limit_list().
+        mode != RevWalkMode::Limited && self.max_age != NO_AGE && self.comparison_date(commit) < self.max_age
+    }
+
+    fn expand(&mut self, mode: RevWalkMode, commit: CommitRef) {
+        match mode {
+            RevWalkMode::Reflog | RevWalkMode::NoWalk => self.try_to_simplify_commit(commit),
+            RevWalkMode::Topo => self.expand_topo_walk(commit),
+            RevWalkMode::Streaming => {
+                let mut queue = std::mem::replace(&mut self.commit_queue, PrioQueue::new_lifo());
+                let ok = self.process_parents(commit, Some(&mut queue));
+                self.commit_queue = queue;
+                if !ok && !self.ignore_missing_links {
+                    die!("Failed to traverse parents of commit {}", commit.object.oid);
                 }
-                RevWalkMode::Limited => {}
             }
-
-            match self.simplify_commit(commit) {
-                CommitAction::Ignore => {}
-                CommitAction::Error => die!("Failed to simplify parents of commit {}", commit.object.oid),
-                CommitAction::Show => {
-                    if self.track_linear {
-                        self.track_linear(commit);
-                    }
-                    return Some(commit);
-                }
-            }
+            RevWalkMode::Limited => {}
         }
     }
 
+    fn show(&mut self, commit: CommitRef) -> bool {
+        match self.simplify_commit(commit) {
+            CommitAction::Ignore => false,
+            CommitAction::Error => die!("Failed to simplify parents of commit {}", commit.object.oid),
+            CommitAction::Show => {
+                if self.track_linear {
+                    self.track_linear(commit);
+                }
+                true
+            }
+        }
+    }
+}
+
+impl RevInfo {
     fn create_boundary_commit_list(&mut self) {
         // If revs->commits is non-NULL at this point, an error occurred in
         // get_revision_1().  Ignore the error and continue printing the

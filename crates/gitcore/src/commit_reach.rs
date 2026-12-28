@@ -22,9 +22,7 @@ use crate::trace2;
 use std::cmp::Ordering;
 
 // Remember to update object flag allocation in object.rs
-const PARENT1: u32 = 1 << 16;
-const PARENT2: u32 = 1 << 17;
-const STALE: u32 = 1 << 18;
+use paint::{PARENT1, PARENT2, STALE};
 const RESULT: u32 = 1 << 19;
 const ENQUEUED: u32 = 1 << 20;
 /// Of revision.h.
@@ -120,6 +118,30 @@ impl PaintState {
     }
 }
 
+mod paint;
+
+struct PaintParents<'a, I> {
+    iter: I,
+    state: &'a mut PaintState,
+    repo: &'static Repository,
+}
+
+impl<I: Iterator<Item = CommitRef>> paint::Parents for PaintParents<'_, I> {
+    type Id = CommitRef;
+    fn next(&mut self) -> Option<CommitRef> {
+        self.iter.next()
+    }
+    fn has(&self, p: CommitRef, mask: u32) -> bool {
+        p.object.flags() & mask == mask
+    }
+    fn parse(&self, p: CommitRef) -> bool {
+        p.parse(self.repo) == 0
+    }
+    fn put(&mut self, p: CommitRef, mask: u32) {
+        self.state.put(p, mask);
+    }
+}
+
 /// See Documentation/technical/paint-down-to-common.adoc
 ///
 /// All input commits in `one` and `twos` must have been parsed! `None` after an
@@ -160,35 +182,25 @@ fn paint_down_to_common(
     let mut steps = 0;
     while let Some(commit) = state.get() {
         steps += 1;
-        let mut flags = commit.object.flags() & (PARENT1 | PARENT2 | STALE);
-        if flags == PARENT1 | PARENT2 {
-            if !commit.object.has(RESULT) {
-                commit.object.set_flags(RESULT);
-                result.push(commit);
-                // When the queue is generation-ordered,
-                // no remaining common ancestor can be a
-                // descendant of this one.
-                if mb_flags & MERGE_BASE_FIND_ALL == 0 && state.last_gen < state.topo_ceiling {
-                    break;
-                }
+        let (common, flags) = paint::classify(commit.object.flags());
+        if common && !commit.object.has(RESULT) {
+            commit.object.set_flags(RESULT);
+            result.push(commit);
+            // When the queue is generation-ordered,
+            // no remaining common ancestor can be a
+            // descendant of this one.
+            if mb_flags & MERGE_BASE_FIND_ALL == 0 && state.last_gen < state.topo_ceiling {
+                break;
             }
-            // Mark parents of a found merge stale
-            flags |= STALE;
         }
-        for p in list_iter(commit.parents()) {
-            if p.object.flags() & flags == flags {
-                continue;
+        let mut parents = PaintParents { iter: list_iter(commit.parents()), state: &mut state, repo: r };
+        if let Some(p) = paint::propagate(&mut parents, flags) {
+            // Missing: parsing dies for corrupt commits.
+            if mb_flags & MERGE_BASE_IGNORE_MISSING_COMMITS != 0 {
+                return Some(Vec::new());
             }
-            if p.parse(r) != 0 {
-                // At this stage, we know that the commit is
-                // missing: parsing dies for corrupt commits.
-                if mb_flags & MERGE_BASE_IGNORE_MISSING_COMMITS != 0 {
-                    return Some(Vec::new());
-                }
-                error!("could not parse commit {}", p.object.oid);
-                return None;
-            }
-            state.put(p, flags);
+            error!("could not parse commit {}", p.object.oid);
+            return None;
         }
     }
     trace2::data_intmax("paint_down_to_common", Some(r), "steps", steps);

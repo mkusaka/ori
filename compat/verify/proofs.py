@@ -504,6 +504,29 @@ PROOFS = [
         ("IndexRecord", RECORD, "assign(&mut self.last_key, key);", "assign(&mut self.last_key, &key[1..]);", "its own key"),
         ("ObjRecord::decode", RECORD, "assign(&mut self.hash_prefix, key);", "assign(&mut self.hash_prefix, &key[1..]);", "its own key"),
     ]),
+    ("R03", "verus", "compat/verify/paint.rs", set(), [
+        ("", SRC + "commit_reach/paint.rs", "let common = flags == PARENT1 | PARENT2;", "let common = flags == PARENT1;", "requires not satisfied"),
+        ("", SRC + "commit_reach/paint.rs", "flags |= STALE;", "flags |= PARENT1;", "requires not satisfied"),
+        ("", SRC + "commit_reach/paint.rs", "(common, flags)\n", "(common, flags & !PARENT2)\n", "postcondition not satisfied"),
+        ("", SRC + "commit_reach/paint.rs", "ps.put(p, mask);", "return None;", "postcondition not satisfied"),
+        ("", SRC + "commit_reach/paint.rs", "return Some(p);", "ps.put(p, mask); return Some(p);", "postcondition not satisfied"),
+    ]),
+    ("R01", "verus", "compat/verify/discover.rs", set(), [
+        ("", SRC + "revision/discover.rs", "w.enqueue(p);", "return true;", "postcondition not satisfied"),
+        ("", SRC + "revision/discover.rs", "if !w.seen(p)", "if w.seen(p)", "precondition not satisfied"),
+        ("", SRC + "revision/stream.rs", "w.expand(mode, c);", "", "postcondition not satisfied"),
+        ("", SRC + "revision/stream.rs", "if w.show(c)", "if !w.show(c)", "postcondition not satisfied"),
+        ("", SRC + "revision/stream.rs", "return Some(c);", "return None;", "postcondition not satisfied"),
+    ]),
+    ("R02", "verus", "compat/verify/limit.rs", set(), [
+        ("", SRC + "revision/limit.rs", "w.append(c);", "continue;", "loop invariant not satisfied"),
+        ("", SRC + "revision/limit.rs", "if w.mark_and_check(c)", "if !w.mark_and_check(c)", "precondition not satisfied"),
+        ("", SRC + "revision/limit.rs", "if w.filtered(c)", "if !w.filtered(c)", "loop invariant not satisfied"),
+    ]),
+    ("R04", "verus", "compat/verify/traverse.rs", set(), [
+        ("", SRC + "list_objects/traverse.rs", "if t.schedule(commit)", "if false", "invariant not satisfied at end of loop body"),
+        ("", SRC + "list_objects/traverse.rs", "\n    t.flush(&mut csp);", "", "postcondition not satisfied"),
+    ]),
     ("O13", "verus", "compat/verify/merged.rs", set(), [
         # The oldest table first.
         ("", PQ, "Ordering::Equal => a.index > b.index,", "Ordering::Equal => a.index < b.index,", "postcondition not satisfied"),

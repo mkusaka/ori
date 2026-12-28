@@ -189,38 +189,46 @@ impl TraversalContext<'_> {
             }
         }
     }
+}
 
-    fn do_traverse(&mut self) {
-        let mut csp = Vec::new(); // callee's scratch pad
-        while let Some(commit) = self.revs.get_revision() {
-            let obj = commit.obj();
-            let r = filter_object(self.revs.repo, Situation::Commit, obj, b"", 0, self.filter.as_mut());
+mod traverse;
 
-            // an uninteresting boundary commit may not have its tree
-            // parsed yet, but we are not going to show them anyway
-            if self.revs.tree_objects
-                && !(self.revs.do_not_die_on_missing_objects && self.revs.missing_commits.contains(&obj.oid))
-            {
-                if let Some(tree) = commit.tree(the_repository()) {
-                    tree.object.set_flags(NOT_USER_GIVEN);
-                    self.revs.add_pending_object(Some(tree.obj()), b"");
-                } else if obj.parsed() {
-                    die!("unable to load root tree for commit {}", obj.oid);
-                }
-            }
+impl traverse::Traversal for TraversalContext<'_> {
+    type Commit = CommitRef;
 
-            if r & LOFR_MARK_SEEN != 0 {
-                obj.set_flags(SEEN);
-            }
-            if r & LOFR_DO_SHOW != 0 {
-                self.show.show_commit(self.revs, commit);
-            }
+    fn next(&mut self) -> Option<CommitRef> {
+        self.revs.get_revision()
+    }
 
-            if self.revs.tree_blobs_in_commit_order {
-                self.traverse_non_commits(&mut csp);
+    fn schedule(&mut self, commit: CommitRef) -> bool {
+        let obj = commit.obj();
+        let r = filter_object(self.revs.repo, Situation::Commit, obj, b"", 0, self.filter.as_mut());
+
+        // an uninteresting boundary commit may not have its tree
+        // parsed yet, but we are not going to show them anyway
+        if self.revs.tree_objects
+            && !(self.revs.do_not_die_on_missing_objects && self.revs.missing_commits.contains(&obj.oid))
+        {
+            if let Some(tree) = commit.tree(the_repository()) {
+                tree.object.set_flags(NOT_USER_GIVEN);
+                self.revs.add_pending_object(Some(tree.obj()), b"");
+            } else if obj.parsed() {
+                die!("unable to load root tree for commit {}", obj.oid);
             }
         }
-        self.traverse_non_commits(&mut csp);
+
+        if r & LOFR_MARK_SEEN != 0 {
+            obj.set_flags(SEEN);
+        }
+        if r & LOFR_DO_SHOW != 0 {
+            self.show.show_commit(self.revs, commit);
+        }
+
+        self.revs.tree_blobs_in_commit_order
+    }
+
+    fn flush(&mut self, scratch: &mut Vec<u8>) {
+        self.traverse_non_commits(scratch);
     }
 }
 
@@ -298,7 +306,7 @@ pub fn mark_edges_uninteresting(revs: &RevInfo, show_edge: &mut ShowEdgeFn<'_>, 
 pub fn traverse_commit_list_filtered(revs: &mut RevInfo, show: &mut dyn ShowObjects, mut omitted: Option<&mut OidSet>) {
     let filter = Filter::new(&revs.filter, omitted.as_deref_mut().map(std::mem::take));
     let mut ctx = TraversalContext { revs, show, filter, depth: 0 };
-    ctx.do_traverse();
+    traverse::traverse(&mut ctx);
     if let (Some(filter), Some(omitted)) = (ctx.filter, omitted) {
         *omitted = filter.finish();
     }
