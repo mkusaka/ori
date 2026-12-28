@@ -6,6 +6,9 @@ use fori_refs::{
 use std::{fs, path::PathBuf, process::Command};
 
 #[cfg(unix)]
+#[path = "support/lifecycle.rs"]
+mod lifecycle;
+#[cfg(unix)]
 #[path = "support/transactions.rs"]
 mod transactions;
 
@@ -65,30 +68,38 @@ impl TransactionHook for Recorder {
 }
 
 #[cfg(unix)]
-fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
+fn fixture(algo: &str, tables: bool, suffix: &str) -> std::io::Result<Repo> {
+    let path = std::env::temp_dir().join(format!("fori-writes-{}-{algo}-{tables}-{suffix}", std::process::id()));
+    fs::create_dir(&path)?;
+    let repo = Repo(path);
+    repo.git(&[
+        "init",
+        "-b",
+        "main",
+        if tables { "--ref-format=reftable" } else { "--ref-format=files" },
+        &format!("--object-format={algo}"),
+    ]);
+    repo.git(&["commit", "--allow-empty", "-m", "first"]);
+    repo.git(&["branch", "side"]);
+    repo.git(&["pack-refs", "--all"]);
+    repo.git(&["commit", "--allow-empty", "-m", "second"]);
+    Ok(repo)
+}
+
+#[cfg(unix)]
+fn recording_hook(git: &Repo) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    let init = |suffix: &str| -> std::io::Result<Repo> {
-        let path = std::env::temp_dir().join(format!("fori-writes-{}-{algo}-{tables}-{suffix}", std::process::id()));
-        fs::create_dir(&path)?;
-        let repo = Repo(path);
-        repo.git(&[
-            "init",
-            "-b",
-            "main",
-            if tables { "--ref-format=reftable" } else { "--ref-format=files" },
-            &format!("--object-format={algo}"),
-        ]);
-        repo.git(&["commit", "--allow-empty", "-m", "first"]);
-        repo.git(&["branch", "side"]);
-        repo.git(&["pack-refs", "--all"]);
-        repo.git(&["commit", "--allow-empty", "-m", "second"]);
-        Ok(repo)
-    };
-    let ours = init("ours")?;
-    let git = init("git")?;
     let hook = git.0.join(".git/hooks/reference-transaction");
     fs::write(&hook, b"#!/bin/sh\n{ echo \"$1\"; while IFS= read -r line; do echo \"$line\"; done; } >>.git/events\n")?;
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    Ok(hook)
+}
+
+#[cfg(unix)]
+fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
+    let ours = fixture(algo, tables, "ours")?;
+    let git = fixture(algo, tables, "git")?;
+    let hook = recording_hook(&git)?;
     let dir = ours.0.join(".git");
     let timeout = fori_refs::LockTimeout::from_millis(1000)?;
     let store = Files::<H>::new(&dir, &dir).with_lock_timeouts(timeout, timeout);
@@ -230,7 +241,6 @@ fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
     transactions::policies(backend, &ours, &git, first, second, &mut recorder)?;
     transactions::refusals(backend, &git, first, recorder)?;
     fs::remove_file(hook)?;
-    transactions::interleave(backend, &ours, &git, first, second)?;
     if tables {
         stack.pack_refs()?;
         assert_eq!(fs::read_to_string(dir.join("reftable/tables.list"))?.lines().count(), 1);
@@ -246,7 +256,7 @@ fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
     transactions::race(backend, &ours, first, second)?;
     let storage = if tables { "reftable" } else { "files" };
     eprintln!(
-        "{algo}-{storage}: Git transcript matched for create/update/verify/delete, conflicts, symrefs, no-deref and both hook vetoes; alternating writes, reflogs, packing, refs verify, fsck and concurrent writers passed"
+        "{algo}-{storage}: Git transcript matched for create/update/verify/delete, conflicts, symrefs, no-deref and both hook vetoes; reflogs, packing, refs verify, fsck and concurrent writers passed"
     );
     Ok(())
 }
@@ -421,6 +431,9 @@ fn tables<H: HashKind>(algo: &str) -> Test {
     repo.git(&["pack-refs", "--all"]);
     assert_eq!(store.scan(b"refs/heads/batch/")?.len(), names.len());
     assert_eq!(store.reflog(RefName::new(b"refs/heads/batch/0899")?)?.at_index(0), Some(id));
+    eprintln!(
+        "{algo}-reftable: symbolic-ref, ordered for-each-ref, HEAD reflog, linked/common reads and writes, 900-ref indexed batch, Git pack-refs and live stack reload matched"
+    );
     Ok(())
 }
 
@@ -506,6 +519,9 @@ fn compare<H: HashKind>(algo: &str) -> Test {
         actual.push(b'\n');
     }
     assert_eq!(actual, repo.git(&["for-each-ref", "--format=%(refname)", "refs/heads/"]));
+    eprintln!(
+        "{algo}-files: symbolic-ref, ordered for-each-ref, HEAD reflog index/time, linked HEAD, peeled tag, loose overrides, 4/5-hop boundary, symlink lookup and broken/dangling scan matched"
+    );
     Ok(())
 }
 

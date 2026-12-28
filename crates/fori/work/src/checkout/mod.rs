@@ -1,5 +1,7 @@
 //! Checkout decisions consume facts gathered by the driver under the index lock.
+mod execute;
 mod plan;
+pub use execute::Worktree;
 use fori_core::{HashKind, RepoPath};
 use fori_diff::Item;
 pub use plan::{Decision, Plan, plan};
@@ -126,7 +128,10 @@ impl<H: HashKind> PathState<'_, H> {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests;
+
+#[cfg(test)]
+mod decisions {
     use super::*;
     use fori_core::{Id, Sha1};
 

@@ -239,15 +239,22 @@ pub(super) fn refusals<H: HashKind>(backend: &dyn RefStore<H>, git: &Repo, first
     Ok(())
 }
 
-pub(super) fn interleave<H: HashKind>(
-    backend: &dyn RefStore<H>,
-    ours: &Repo,
-    git: &Repo,
-    first: Id<H>,
-    second: Id<H>,
-) -> Test {
-    let mut state = 0x7654_3210_u32;
-    let count = if std::env::var_os("FORI_REFS_STRESS").is_some() { 256 } else { 8 };
+fn interleave<H: HashKind>(algo: &str, tables: bool) -> Test {
+    let ours = super::fixture(algo, tables, "mixed")?;
+    let git = super::fixture(algo, tables, "upstream-only")?;
+    assert_ne!(ours.0, git.0);
+    let dir = ours.0.join(".git");
+    let files = fori_refs::Files::<H>::new(&dir, &dir);
+    let stack = fori_refs::Reftable::<H>::new(&dir);
+    let backend: &dyn RefStore<H> = if tables { &stack } else { &files };
+    let first = Id::<H>::parse(git.git(&["rev-parse", "HEAD^"]).trim_ascii())?;
+    let second = Id::<H>::parse(git.git(&["rev-parse", "HEAD"]).trim_ascii())?;
+    let seed = if tables { 0x7654_3210_u32 } else { 0x2718_2818_u32 };
+    let mut state = seed;
+    let mut creations = 0;
+    let mut updates = 0;
+    let mut deletions = 0;
+    let count = if std::env::var_os("FORI_REFS_STRESS").is_some() { 256 } else { 16 };
     for step in 0..count {
         state ^= state << 13;
         state ^= state >> 17;
@@ -262,6 +269,12 @@ pub(super) fn interleave<H: HashKind>(
         } else {
             Some(second)
         };
+        match (previous, next) {
+            (None, Some(_)) => creations += 1,
+            (Some(old), Some(new)) if old != new => updates += 1,
+            (Some(_), None) => deletions += 1,
+            _ => (),
+        }
         let message = format!("random step {step}");
         let old = previous.unwrap_or_else(Id::null).hex();
         let new = next.unwrap_or_else(Id::null).hex();
@@ -289,11 +302,31 @@ pub(super) fn interleave<H: HashKind>(
                     .filter_map(|line| line.rsplit_once('-').map(|(range, _)| range.to_owned()))
                     .collect())
             };
-            assert_eq!(ranges(ours)?, ranges(git)?, "compaction at step {step}");
+            assert_eq!(ranges(&ours)?, ranges(&git)?, "compaction at step {step}");
         }
         for args in [&["for-each-ref"][..], &["reflog", "show", "--all", "--format=%gD %H %gn %ge %gs"]] {
             assert_eq!(ours.git(args), git.git(args), "step {step}: {name}");
         }
+    }
+    assert!(
+        creations > 0 && updates > 0 && deletions > 0,
+        "{creations} creates, {updates} updates, {deletions} deletes"
+    );
+    for args in [["refs", "verify"].as_slice(), &["fsck"]] {
+        assert_eq!(ours.git(args), git.git(args));
+    }
+    let fmt = if tables { "reftable" } else { "files" };
+    eprintln!(
+        "{algo}-{fmt} seed={seed:#x}: {count} alternating fori/Git transactions vs separate Git-only repository; {creations} creates, {updates} changes, {deletions} deletes; refs and reflogs equal at every step, refs verify and fsck equal"
+    );
+    Ok(())
+}
+
+#[test]
+fn randomized_alternating_writers_vs_git_only_repo() -> Test {
+    for tables in [false, true] {
+        interleave::<fori_core::Sha1>("sha1", tables)?;
+        interleave::<fori_core::Sha256>("sha256", tables)?;
     }
     Ok(())
 }

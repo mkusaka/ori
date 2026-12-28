@@ -77,14 +77,38 @@ pub(crate) fn loose<H: HashKind>(path: &Path) -> Result<Option<Target<H>>> {
             Err(e) if missing(&e) && !meta.is_symlink() => continue,
             Err(e) => return Err(err(e)),
         };
-        let mut data = Vec::new();
-        file.take(65537).read_to_end(&mut data).map_err(err)?;
-        if data.len() > 65536 && data.starts_with(b"ref:") {
-            return Err(Error::corrupt("oversized symbolic reference"));
-        }
-        return parse_loose(&data).map(Some);
+        return read_loose(file, path).map(Some);
     }
     Err(Error::corrupt("reference changed repeatedly during read"))
+}
+
+fn read_loose<H: HashKind>(file: impl Read, path: &Path) -> Result<Target<H>> {
+    let err = |e| Error::io("read loose reference", path, e);
+    // Normal OIDs and short symbolic refs fit without a heap buffer. Read
+    // through short reads; only long symbolic targets need more bytes.
+    let mut reader = file.take(65537);
+    let mut buf = [0u8; 256];
+    let mut used = 0;
+    while let Some(rest) = buf.get_mut(used..)
+        && !rest.is_empty()
+    {
+        match reader.read(rest) {
+            Ok(0) => break,
+            Ok(n) => used = used.saturating_add(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(err(e)),
+        }
+    }
+    let bytes = buf.get(..used).ok_or_else(|| Error::corrupt("invalid loose reference size"))?;
+    if used < buf.len() || !bytes.starts_with(b"ref:") {
+        return parse_loose(bytes);
+    }
+    let mut data = bytes.to_vec();
+    reader.read_to_end(&mut data).map_err(err)?;
+    if data.len() > 65536 {
+        return Err(Error::corrupt("oversized symbolic reference"));
+    }
+    parse_loose(&data)
 }
 
 impl<H: HashKind> Files<H> {
@@ -233,5 +257,42 @@ impl<H: HashKind> RefStore<H> for Files<H> {
             }
         }
         crate::store::live_refs(self, result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fori_core::{Sha1, Sha256};
+
+    struct Count<'a> {
+        data: &'a [u8],
+        positive: usize,
+    }
+    impl Read for Count<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.data.read(buf)?;
+            if n != 0 {
+                self.positive += 1;
+            }
+            Ok(n)
+        }
+    }
+    fn check<H: HashKind>() -> Result<()> {
+        let text = format!("{}\n", "ab".repeat(H::LEN));
+        let mut input = Count { data: text.as_bytes(), positive: 0 };
+        let path = Path::new("refs/heads/main");
+        assert!(matches!(read_loose::<H>(&mut input, path)?, Target::Direct(..)));
+        assert_eq!(input.positive, 1);
+        let long = format!("ref: refs/heads/{}\n", "a".repeat(400));
+        assert!(matches!(read_loose::<H>(long.as_bytes(), path)?, Target::Symbolic(_)));
+        let oversized = format!("ref: refs/heads/{}\n", "b".repeat(65536));
+        assert!(read_loose::<H>(oversized.as_bytes(), path).is_err());
+        Ok(())
+    }
+    #[test]
+    fn single_positive_read_for_41_and_65_byte_refs_and_bounded_symrefs() -> Result<()> {
+        check::<Sha1>()?;
+        check::<Sha256>()
     }
 }

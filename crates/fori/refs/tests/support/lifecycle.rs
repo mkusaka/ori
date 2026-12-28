@@ -1,0 +1,134 @@
+#![forbid(unsafe_code)]
+use super::{Recorder, Repo, Test, fixture, recording_hook};
+use fori_core::{HashKind, Id, Sha1, Sha256};
+use fori_refs::{Change, Edit, Expected, Files, Follow, LogPolicy, RefName, RefStore, Reftable, Transaction};
+use std::{fs, io::Write, process::Stdio};
+
+const IDENT: &[u8] = b"Test <test@example.org> 1700000000 +0000";
+fn open<H: HashKind>(repo: &Repo, tables: bool) -> Box<dyn RefStore<H>> {
+    let dir = repo.0.join(".git");
+    if tables { Box::new(Reftable::new(&dir)) } else { Box::new(Files::new(&dir, &dir)) }
+}
+fn log_creation<H: HashKind>(algo: &str, tables: bool) -> Test {
+    let ours = fixture(algo, tables, "logs")?;
+    let git = fixture(algo, tables, "logs-control")?;
+    let store = open::<H>(&ours, tables);
+    let id = Id::<H>::parse(git.git(&["rev-parse", "HEAD"]).trim_ascii())?;
+    let old = Id::<H>::parse(git.git(&["rev-parse", "HEAD^"]).trim_ascii())?;
+    for (name, policy, config, value, expected_count) in [
+        ("refs/heads/no-log", LogPolicy::Existing, "false", id, 0),
+        ("refs/heads/normal", LogPolicy::Normal, "true", id, 1),
+        ("refs/heads/normal", LogPolicy::Existing, "false", old, 2),
+        ("refs/remotes/o/topic", LogPolicy::Normal, "true", id, 1),
+        ("refs/notes/topic", LogPolicy::Normal, "true", id, 1),
+        ("refs/tags/normal", LogPolicy::Normal, "true", id, 0),
+        ("refs/custom/forced", LogPolicy::Always, "always", id, 1),
+    ] {
+        let key = RefName::new(name.as_bytes())?;
+        let edits = [Edit {
+            name: key,
+            expected: Expected::Any,
+            change: Change::Set(value),
+            follow: Follow::Dereference,
+            message: b"  clean\tthis\n  message ",
+        }];
+        store.prepare(Transaction { edits: &edits, committer: IDENT, logs: policy, hook: None })?.commit()?;
+        git.git(&[
+            "-c",
+            &format!("core.logAllRefUpdates={config}"),
+            "update-ref",
+            "-m",
+            "  clean\tthis\n  message ",
+            name,
+            value.hex().as_str(),
+        ]);
+        for r in [&ours, &git] {
+            let exists = r.command(&["reflog", "exists", name]).status()?.success();
+            assert_eq!(exists, expected_count != 0, "{config} {name}");
+        }
+        if expected_count > 0 {
+            let log = store.reflog(key)?;
+            assert_eq!(log.entries().count(), expected_count);
+            assert!(
+                log.entries().all(
+                    |entry| entry.committer == b"Test <test@example.org>" && entry.message == b"clean this message"
+                )
+            );
+            let args = ["reflog", "show", "--format=%H %gn %ge %gs", name];
+            assert_eq!(ours.git(&args), git.git(&args));
+        }
+    }
+    eprintln!(
+        "{algo}-{}: reflog exists matched Git: false skips creation and appends existing; true creates heads/remotes/notes but not tags; always creates custom; ident and normalized messages matched",
+        if tables { "reftable" } else { "files" }
+    );
+    Ok(())
+}
+#[test]
+fn core_log_all_ref_updates_creation_policy_against_git() -> Test {
+    for tables in [false, true] {
+        log_creation::<Sha1>("sha1", tables)?;
+        log_creation::<Sha256>("sha256", tables)?;
+    }
+    Ok(())
+}
+
+fn drop_prepared<H: HashKind>(algo: &str, tables: bool) -> Test {
+    let ours = fixture(algo, tables, "drop")?;
+    let git = fixture(algo, tables, "abort-control")?;
+    recording_hook(&git)?;
+    let store = open::<H>(&ours, tables);
+    let head = RefName::new(b"HEAD")?;
+    let old = store.resolve(head)?.id.ok_or("missing HEAD")?;
+    let next = Id::<H>::parse(git.git(&["rev-parse", "HEAD^"]).trim_ascii())?;
+    let mut child = git.command(&["update-ref", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    writeln!(
+        child.stdin.take().ok_or("missing stdin")?,
+        "start\nupdate HEAD {} {}\nprepare\nabort",
+        next.hex().as_str(),
+        old.hex().as_str()
+    )?;
+    let control = child.wait_with_output()?;
+    assert!(control.status.success());
+    let mut recorder = Recorder::default();
+    let edits = [Edit {
+        name: head,
+        expected: Expected::Id(old),
+        change: Change::Set(next),
+        follow: Follow::Dereference,
+        message: b"abort",
+    }];
+    let lock = ours.0.join(if tables { ".git/reftable/tables.list.lock" } else { ".git/refs/heads/main.lock" });
+    let tx = store.prepare(Transaction {
+        edits: &edits,
+        committer: IDENT,
+        logs: LogPolicy::Normal,
+        hook: Some(&mut recorder),
+    })?;
+    assert!(lock.is_file());
+    assert_eq!(store.resolve(head)?.id, Some(old));
+    drop(tx);
+    assert!(!lock.exists());
+    assert!(!ours.0.join(".git/HEAD.lock").exists());
+    assert_eq!(recorder.0, fs::read(git.0.join(".git/events"))?);
+    let phases = std::str::from_utf8(&recorder.0)?.lines().step_by(2).collect::<Vec<_>>();
+    assert_eq!(phases, ["preparing", "prepared", "aborted"]);
+    for args in [&["for-each-ref"][..], &["reflog", "show", "--all", "--format=%gD %H %gs"]] {
+        assert_eq!(ours.git(args), git.git(args));
+    }
+    ours.git(&["update-ref", "HEAD", next.hex().as_str(), old.hex().as_str()]);
+    assert_eq!(store.resolve(head)?.id, Some(next));
+    eprintln!(
+        "{algo}-{}: dropped prepared transaction matched git update-ref --stdin abort: {phases:?}; locks removed, refs and logs unchanged, upstream CAS succeeded",
+        if tables { "reftable" } else { "files" }
+    );
+    Ok(())
+}
+#[test]
+fn dropping_prepared_matches_git_explicit_abort() -> Test {
+    for tables in [false, true] {
+        drop_prepared::<Sha1>("sha1", tables)?;
+        drop_prepared::<Sha256>("sha256", tables)?;
+    }
+    Ok(())
+}
