@@ -52,11 +52,15 @@ def allowed(expr):
         return False
 
 
-metadata = json.loads(
-    subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"])
-)
+# What is really built on the machines that fori is for; the lock file also names crates for others.
+TARGETS = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
+packages = {}
+for target in TARGETS:
+    command = ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target]
+    metadata = json.loads(subprocess.check_output(command))
+    packages.update((p["id"], p) for p in metadata["packages"])
 errors = []
-for p in metadata["packages"]:
+for p in packages.values():
     if p["id"] not in metadata["workspace_members"]:
         if not allowed(p["license"]):
             errors.append(f"{p['name']}: {p['license']}")
@@ -70,4 +74,4 @@ for path in Path(".").rglob("*.rs"):
         errors.append(str(path))
 if errors:
     raise SystemExit("\n".join(errors))
-print("Checked Rust sources and", len(metadata["packages"]), "packages")
+print("Checked Rust sources and", len(packages), "packages")

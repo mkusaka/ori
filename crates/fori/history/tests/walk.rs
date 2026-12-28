@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use fori_core::{HashKind, Id, Sha1, Sha256};
-use fori_history::{History, Options, Order, Overrides, Parents};
+use fori_core::{FileDigest, HashKind, Id, Sha1, Sha256};
+use fori_history::{Graph, History, Options, Order, Overrides, Parents};
 use fori_odb::ObjectStore;
 
 type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -102,6 +102,7 @@ fn random_history<H: HashKind>() -> Test {
         match i {
             1..=3 => (),
             81 => writeln!(input, "from :35\nmerge :3")?,
+            42 => writeln!(input, "from :41\nmerge :4\nmerge :12\nmerge :20")?,
             4 => writeln!(input, "from :1\nmerge :2")?,
             5 => writeln!(input, "from :2\nmerge :1")?,
             _ => {
@@ -111,14 +112,94 @@ fn random_history<H: HashKind>() -> Test {
                 }
             }
         }
-        input.push('\n');
+        let path = if i % 5 == 0 {
+            "dir/café"
+        } else if i % 3 == 0 {
+            "file"
+        } else {
+            "other"
+        };
+        writeln!(input, "M 100644 inline {path}\ndata 2\n{i:02}\n")?;
     }
     repo.git(&["fast-import", "--quiet"], &input)?;
+    let objects = repo.0.join(".git/objects");
+    let single = objects.join("info/commit-graph");
+    compare::<H>(&repo, None)?;
+    let base = repo.git(&["rev-parse", "b35"], "")?;
+    repo.git(&["commit-graph", "write", "--split=no-merge", "--stdin-commits"], &base)?;
+    let partial = Graph::<H>::open(&objects).ok_or("missing partial graph")?;
+    assert_eq!(partial.layer_count(), 1);
+    compare(&repo, Some(partial))?;
+    repo.git(&["commit-graph", "write", "--split=no-merge", "--reachable"], "")?;
+    let chain = Graph::<H>::open(&objects).ok_or("missing chain")?;
+    assert_eq!(chain.layer_count(), 2);
+    assert!(chain.corrected_dates());
+    compare(&repo, Some(chain))?;
+    repo.git(&["-c", "commitGraph.generationVersion=1", "commit-graph", "write", "--reachable"], "")?;
+    let whole = Graph::<H>::open(&objects).ok_or("missing whole graph")?;
+    assert!(!whole.corrected_dates());
+    compare(&repo, Some(whole))?;
+    for version in [1, 2] {
+        std::fs::remove_file(&single)?;
+        repo.git(
+            &[
+                "-c",
+                &format!("commitGraph.changedPathsVersion={version}"),
+                "commit-graph",
+                "write",
+                "--reachable",
+                "--changed-paths",
+            ],
+            "",
+        )?;
+        let graph = Graph::<H>::open(&objects).ok_or("missing filtered graph")?;
+        let tip = Id::<H>::parse(repo.git(&["rev-parse", "b80"], "")?.trim().as_bytes())?;
+        let filter = graph.filter(tip).ok_or("missing filter")?;
+        assert_eq!(filter.version(), version);
+        assert!(filter.maybe_changed("dir/café".as_bytes()));
+        assert!(!filter.maybe_changed(b"never"));
+        compare(&repo, Some(graph))?;
+    }
+    damage::<H>(std::fs::read(single)?)?;
+    Ok(())
+}
+
+fn damage<H: HashKind>(bytes: Vec<u8>) -> Test {
+    let len = bytes.len().checked_sub(H::LEN).ok_or("short graph")?;
+    let mut seed = 3321u32;
+    for i in 0..2048 {
+        let mut mutated = bytes.clone();
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        if let Some(byte) = mutated.get_mut(seed as usize % len) {
+            *byte ^= 1 << (seed >> 29);
+        }
+        if i % 3 == 0 {
+            assert!(Graph::<H>::parse(mutated).is_none());
+            continue;
+        }
+        if i % 5 == 0 {
+            mutated.truncate(seed as usize % len);
+        } else {
+            let (body, trailer) = mutated.split_at_mut(len);
+            let mut hash = H::File::default();
+            hash.update(body);
+            trailer.copy_from_slice(hash.finish().as_bytes());
+        }
+        let _ = Graph::<H>::parse(mutated);
+    }
+    Ok(())
+}
+
+fn compare<H: HashKind>(repo: &Repo, graph: Option<Graph<H>>) -> Test {
     let tips = repo.list::<H>(&["rev-parse", "b80"])?;
     let store = repo.store()?;
-    let mut history = History::new(&store, Overrides::default());
+    let mut history = History::with_graph(&store, Overrides::default(), graph);
     let ids = repo.list::<H>(&["rev-parse", "b4", "b5", "b80", "b81", "b35"])?;
     let &[a, b, left, right, common] = ids.as_slice() else { return Err("missing tips".into()) };
+    let base_pos = history.position(common)?;
+    let covered = history.get(base_pos)?.generation != u64::MAX;
+    assert_eq!(covered, history.graph().is_some());
+    assert_eq!(history.object_reads(), usize::from(!covered));
     assert_eq!(history.merge_bases(a, &[b])?, repo.list::<H>(&["merge-base", "--all", "b4", "b5"])?);
     assert_eq!(history.merge_bases(left, &[right])?, repo.list::<H>(&["merge-base", "--all", "b80", "b81"])?);
     assert_eq!(
@@ -137,6 +218,17 @@ fn random_history<H: HashKind>() -> Test {
     assert_eq!(diff, repo.list::<H>(&["rev-list", "b80", "^b81"])?);
     let symmetric = history.symmetric(left, right, Options::default())?.collect::<fori_core::Result<Vec<_>>>()?;
     assert_eq!(symmetric, repo.list::<H>(&["rev-list", "b80...b81"])?);
+    println!(
+        "{} graph layers={:?} corrected={:?} reads before author order={}",
+        H::FORMAT.name(),
+        history.graph().map(Graph::layer_count),
+        history.graph().map(Graph::corrected_dates),
+        history.object_reads()
+    );
+    let tip_pos = history.position(left)?;
+    if history.graph().is_some() && history.get(tip_pos)?.generation != u64::MAX {
+        assert_eq!(history.object_reads(), 0);
+    }
     for (arg, order) in
         [("--topo-order", Order::Topo), ("--date-order", Order::Date), ("--author-date-order", Order::AuthorDate)]
     {

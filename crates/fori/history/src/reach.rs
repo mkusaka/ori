@@ -28,7 +28,8 @@ impl Side {
 #[derive(Default)]
 struct Frontier {
     marks: HashMap<Position, Side>,
-    queue: BinaryHeap<(u64, Reverse<usize>, Position)>,
+    queue: BinaryHeap<(u64, u64, Reverse<usize>, Position)>,
+    active: HashSet<Position>,
     serial: usize,
     candidates: Vec<(u64, Position)>,
 }
@@ -45,8 +46,13 @@ impl Frontier {
             side
         };
         self.marks.insert(pos, mark);
-        let time = history.get(pos)?.time;
-        self.queue.push((time, Reverse(self.serial), pos));
+        if mark == Side::Older {
+            self.active.remove(&pos);
+        } else {
+            self.active.insert(pos);
+        }
+        let row = history.get(pos)?;
+        self.queue.push((row.generation, row.time, Reverse(self.serial), pos));
         self.serial = self.serial.saturating_add(1);
         Ok(())
     }
@@ -60,6 +66,10 @@ pub struct Counts {
 
 impl<H: HashKind> History<'_, H> {
     pub(crate) fn ancestors(&mut self, tips: &[Id<H>], stop: Option<Position>) -> Result<HashSet<Position>> {
+        let floor = match stop {
+            Some(p) => self.get(p)?.generation,
+            None => 0,
+        };
         let mut marked = HashSet::new();
         let mut stack = Vec::new();
         for &id in tips {
@@ -73,7 +83,9 @@ impl<H: HashKind> History<'_, H> {
             if Some(pos) == stop {
                 break;
             }
-            stack.extend(parsed.parents.iter().rev().copied());
+            if parsed.generation >= floor {
+                stack.extend(parsed.parents.iter().rev().copied());
+            }
         }
         Ok(marked)
     }
@@ -93,7 +105,13 @@ impl<H: HashKind> History<'_, H> {
             f.add(self, pos, Side::Right)?;
         }
         let mut processed = HashMap::new();
-        while let Some((time, _, pos)) = f.queue.pop() {
+        let mut ordered = true;
+        while let Some((generation, time, _, pos)) = f.queue.pop() {
+            ordered &= generation != u64::MAX;
+            if ordered && f.active.is_empty() {
+                break;
+            }
+            f.active.remove(&pos);
             let Some(&side) = f.marks.get(&pos) else { continue };
             // Bad dates can bring us back to a node after its other side arrives.
             if processed.insert(pos, side) == Some(side) {

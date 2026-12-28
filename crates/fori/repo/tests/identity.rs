@@ -1,0 +1,72 @@
+#![forbid(unsafe_code)]
+use fori_repo::{Config, Scope, Source};
+use std::{env, fs, path::Path, process::Command};
+#[test]
+fn identities() {
+    let git = env::var_os("FORI_GIT")
+        .map(Into::into)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git"));
+    if env::var_os("FORI_IDENT_CHILD").is_some() {
+        let mut config = Config::default();
+        config
+            .parse(
+                Source { scope: Scope::Global, file: None },
+                b"[user]\nname = Fallback\nemail = config@example.org\n[committer]\nname = Committer\n",
+            )
+            .unwrap();
+        for (key, actual) in [("GIT_AUTHOR_IDENT", config.author()), ("GIT_COMMITTER_IDENT", config.committer())] {
+            let out = Command::new(&git)
+                .args([
+                    "-c",
+                    "user.name=Fallback",
+                    "-c",
+                    "user.email=config@example.org",
+                    "-c",
+                    "committer.name=Committer",
+                    "var",
+                    key,
+                ])
+                .output()
+                .expect("set FORI_GIT to upstream git");
+            if out.status.success() {
+                assert_eq!(actual.unwrap(), out.stdout.strip_suffix(b"\n").unwrap())
+            } else {
+                assert!(actual.is_err())
+            }
+        }
+        return;
+    }
+    let root = env::temp_dir().join(format!("fori-ident-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    for date in [
+        "@1 +0530",
+        "1700000000 -0700",
+        "Fri, 7 Apr 2023 08:30:05 +0200",
+        "2023-04-07T08:30:05.123Z",
+        "2023-04-07 08:30:05 -05:00",
+        "Sat Feb 3 12:13:14 2024 +0300",
+        "04/07/2023 08:30 PST",
+        "07.04.2023 08:30",
+        "2023-04-07",
+        "yesterday",
+    ] {
+        let status = Command::new(env::current_exe().unwrap())
+            .current_dir(&root)
+            .env_clear()
+            .env("HOME", &root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("TZ", "UTC")
+            .env("FORI_IDENT_CHILD", "1")
+            .env("FORI_GIT", &git)
+            .env("GIT_AUTHOR_NAME", "  ; A<b>c\n Test, ")
+            .env("GIT_AUTHOR_EMAIL", "  <addr@ex> ")
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", "@1234567890 +0900")
+            .args(["--exact", "identities"])
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{date}: {}", String::from_utf8_lossy(&status.stdout));
+    }
+    fs::remove_dir_all(root).unwrap();
+}

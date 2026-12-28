@@ -94,6 +94,28 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         }
         name.get(start..).ok_or_else(changed)
     }
+    pub fn would_convert(&mut self, name: &[u8]) -> Result<bool> {
+        use fori_repo::Attribute;
+        self.parent(name)?;
+        let attrs = self.attrs.query(name, false);
+        if attrs.get(b"ident") == Attribute::Set
+            || matches!(attrs.get(b"filter"), Attribute::Value(_))
+            || attrs.get(b"working-tree-encoding") != Attribute::Unspecified
+        {
+            return Ok(true);
+        }
+        for key in [b"text".as_slice(), b"crlf"] {
+            match attrs.get(key) {
+                Attribute::Unset => return Ok(false),
+                Attribute::Set | Attribute::Value(b"auto" | b"input") => return Ok(true),
+                _ => (),
+            }
+        }
+        let config = &self.repo.config;
+        Ok(matches!(attrs.get(b"eol"), Attribute::Value(b"lf" | b"crlf"))
+            || config.get("core.autocrlf").is_some_and(|s| s.eq_ignore_ascii_case(b"input"))
+            || config.boolean("core.autocrlf", false)?)
+    }
     pub fn read(&mut self, name: &[u8], expected: &FileStat, out: &mut Vec<u8>) -> Result<Cleaned> {
         let leaf = self.parent(name)?;
         let fd = self.fd()?;

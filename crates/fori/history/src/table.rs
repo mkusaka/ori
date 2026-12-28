@@ -4,7 +4,7 @@ use std::ops::Range;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_odb::ObjectStore;
 
-use crate::Commit;
+use crate::{Commit, Graph};
 
 /// Dense address within one History. Naming a parent doesn't read its object.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -47,7 +47,8 @@ impl<H: HashKind> Overrides<H> {
 struct Row<H: HashKind> {
     tree: Id<H>,
     time: u64,
-    author: u64,
+    author: Option<u64>,
+    generation: u64,
     edges: Range<u32>,
 }
 
@@ -56,7 +57,8 @@ pub struct Parsed<'a, H: HashKind> {
     pub id: Id<H>,
     pub tree: Id<H>,
     pub time: u64,
-    pub author: u64,
+    /// Uncovered commits sort before the graph in a descending generation queue.
+    pub generation: u64,
     pub parents: &'a [Position],
 }
 
@@ -85,6 +87,7 @@ impl<H: HashKind> Names<H> {
 pub struct History<'a, H: HashKind> {
     store: &'a ObjectStore<H>,
     overrides: Overrides<H>,
+    graph: Option<Graph<H>>,
     names: Names<H>,
     rows: Vec<Option<Row<H>>>,
     edges: Vec<Position>,
@@ -97,12 +100,44 @@ impl<'a, H: HashKind> History<'a, H> {
         Self {
             store,
             overrides,
+            graph: None,
             names: Names::default(),
             rows: Vec::new(),
             edges: Vec::new(),
             buffer: Vec::new(),
             reads: 0,
         }
+    }
+
+    pub fn with_graph(store: &'a ObjectStore<H>, overrides: Overrides<H>, graph: Option<Graph<H>>) -> Self {
+        let mut history = Self::new(store, overrides);
+        if history.overrides.allows_graph() {
+            history.graph = graph;
+        }
+        history
+    }
+
+    pub fn graph(&self) -> Option<&Graph<H>> {
+        self.graph.as_ref()
+    }
+
+    pub fn author_time(&mut self, pos: Position) -> Result<u64> {
+        let id = self.get(pos)?.id;
+        let row = self
+            .rows
+            .get_mut(pos.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| Error::invalid("missing history row"))?;
+        if let Some(time) = row.author {
+            return Ok(time);
+        }
+        self.reads = self.reads.saturating_add(1);
+        if self.store.read(&id, &mut self.buffer)? != ObjectKind::Commit {
+            return Err(Error::invalid("expected commit"));
+        }
+        let time = Commit::<H>::parse(&self.buffer)?.author_time();
+        row.author = Some(time);
+        Ok(time)
     }
 
     pub fn object_reads(&self) -> usize {
@@ -118,6 +153,22 @@ impl<'a, H: HashKind> History<'a, H> {
     }
 
     fn read_row(&mut self, id: Id<H>) -> Result<Row<H>> {
+        if let Some(graph) = &self.graph
+            && let Some(entry) = graph.find(id)
+        {
+            let start = narrow(self.edges.len())?;
+            for parent in graph.parents(&entry) {
+                self.edges.push(self.names.intern(parent.ok_or_else(|| Error::corrupt("graph parent"))?)?);
+            }
+            let generation = if entry.generation == 0 { u64::MAX } else { entry.generation };
+            return Ok(Row {
+                tree: entry.tree,
+                time: entry.time,
+                author: None,
+                generation,
+                edges: start..narrow(self.edges.len())?,
+            });
+        }
         let original = self.overrides.resolve(id)?;
         self.reads = self.reads.saturating_add(1);
         if self.store.read(&original, &mut self.buffer)? != ObjectKind::Commit {
@@ -140,7 +191,8 @@ impl<'a, H: HashKind> History<'a, H> {
         Ok(Row {
             tree: commit.tree,
             time: commit.time,
-            author: commit.author_time(),
+            author: Some(commit.author_time()),
+            generation: u64::MAX,
             edges: start..narrow(self.edges.len())?,
         })
     }
@@ -159,6 +211,6 @@ impl<'a, H: HashKind> History<'a, H> {
             .edges
             .get(row.edges.start as usize..row.edges.end as usize)
             .ok_or_else(|| Error::invalid("missing history edges"))?;
-        Ok(Parsed { id, tree: row.tree, time: row.time, author: row.author, parents })
+        Ok(Parsed { id, tree: row.tree, time: row.time, generation: row.generation, parents })
     }
 }

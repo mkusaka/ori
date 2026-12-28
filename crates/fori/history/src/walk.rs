@@ -40,6 +40,7 @@ pub struct Walk<'h, 'a, H: HashKind> {
     seen: HashSet<Position>,
     queue: BinaryHeap<(u64, Reverse<usize>, Position)>,
     children: HashMap<Position, usize>,
+    pending: BinaryHeap<(u64, Position)>,
     serial: usize,
     backwards: Vec<Id<H>>,
     finished: bool,
@@ -65,6 +66,7 @@ impl<'a, H: HashKind> History<'a, H> {
             seen,
             queue: BinaryHeap::new(),
             children: HashMap::new(),
+            pending: BinaryHeap::new(),
             serial: 0,
             backwards: Vec::new(),
             finished: false,
@@ -94,26 +96,14 @@ impl<H: HashKind> Walk<'_, '_, H> {
         while let Some((_, _, pos)) = self.queue.pop() {
             tips.push(pos);
         }
-        let mut pending = tips.clone();
+        let mut cutoff = u64::MAX;
         for &pos in &tips {
             self.children.insert(pos, 0);
+            let generation = self.history.get(pos)?.generation;
+            cutoff = cutoff.min(generation);
+            self.pending.push((generation, pos));
         }
-        while let Some(pos) = pending.pop() {
-            let row = self.history.get(pos)?;
-            if self.options.since.is_some_and(|min| row.time < min) {
-                continue;
-            }
-            let limit = if self.options.first_parent { 1 } else { usize::MAX };
-            for &parent in row.parents.iter().take(limit) {
-                if self.seen.insert(parent) {
-                    pending.push(parent);
-                    self.children.insert(parent, 0);
-                }
-                if let Some(count) = self.children.get_mut(&parent) {
-                    *count = count.saturating_add(1);
-                }
-            }
-        }
+        self.count_children(cutoff)?;
         // Topo order uses a stack, except that initial tips keep their date order.
         if self.options.order == Order::Topo {
             tips.reverse();
@@ -126,10 +116,33 @@ impl<H: HashKind> Walk<'_, '_, H> {
         Ok(())
     }
 
+    // Below this generation no commit can still contribute a child to a ready tip.
+    fn count_children(&mut self, cutoff: u64) -> Result<()> {
+        while self.pending.peek().is_some_and(|&(level, _)| level >= cutoff) {
+            let Some((_, pos)) = self.pending.pop() else { break };
+            let row = self.history.get(pos)?;
+            if self.options.since.is_some_and(|min| row.time < min) {
+                continue;
+            }
+            let count = if self.options.first_parent { row.parents.len().min(1) } else { row.parents.len() };
+            for i in 0..count {
+                let Some(&parent) = self.history.get(pos)?.parents.get(i) else { continue };
+                if self.seen.insert(parent) {
+                    self.pending.push((self.history.get(parent)?.generation, parent));
+                    self.children.insert(parent, 0);
+                }
+                if let Some(n) = self.children.get_mut(&parent) {
+                    *n = n.saturating_add(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn ready(&mut self, pos: Position) -> Result<()> {
         let key = match self.options.order {
             Order::Topo => self.serial as u64,
-            Order::AuthorDate => self.history.get(pos)?.author,
+            Order::AuthorDate => self.history.author_time(pos)?,
             Order::Date | Order::Default => self.history.get(pos)?.time,
         };
         self.queue.push((key, Reverse(self.serial), pos));
@@ -152,7 +165,11 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 if let Some(&parent) = self.history.get(pos)?.parents.get(i) {
                     if self.options.order == Order::Default {
                         self.enqueue(parent)?;
-                    } else if let Some(remaining) = self.children.get_mut(&parent) {
+                        continue;
+                    }
+                    let cutoff = self.history.get(parent)?.generation;
+                    self.count_children(cutoff)?;
+                    if let Some(remaining) = self.children.get_mut(&parent) {
                         *remaining = remaining.saturating_sub(1);
                         if *remaining == 0 {
                             self.ready(parent)?;

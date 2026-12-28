@@ -2,8 +2,12 @@
 #![forbid(unsafe_code)]
 mod attributes;
 mod config;
+mod date;
 mod hooks;
+mod identity;
+mod storage;
 pub use hooks::Hooks;
+pub use storage::Storage;
 mod rules;
 pub use attributes::{Attribute, Attributes, Resolved};
 pub use rules::{Ignore, IgnoreMatch};
