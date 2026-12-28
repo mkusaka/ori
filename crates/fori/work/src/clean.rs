@@ -54,8 +54,17 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         Ok(this)
     }
     fn enter(&mut self, fd: OwnedFd, base: &[u8]) -> Result<()> {
+        if !self.attrs.resume(base) {
+            self.load(&fd, base)?;
+        }
+        self.base.clear();
+        self.base.extend_from_slice(base);
+        self.dirs.push((base.len(), fd));
+        Ok(())
+    }
+    fn load(&mut self, fd: &OwnedFd, base: &[u8]) -> Result<()> {
         let mut data = Vec::new();
-        match fs::openat(&fd, ".gitattributes", flags() | OFlags::NONBLOCK, Mode::empty()) {
+        match fs::openat(fd, ".gitattributes", flags() | OFlags::NONBLOCK, Mode::empty()) {
             Ok(file) => {
                 const LIMIT: u64 = 100 * 1024 * 1024;
                 let file = File::from(file);
@@ -72,9 +81,6 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             Err(e) => return Err(Error::io("open", ".gitattributes", e.into())),
         }
         self.attrs.push(base, &data);
-        self.base.clear();
-        self.base.extend_from_slice(base);
-        self.dirs.push((base.len(), fd));
         Ok(())
     }
     fn fd(&self) -> Result<&OwnedFd> {
@@ -101,6 +107,10 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         self.writing = true;
         self
     }
+    pub fn attributes(&mut self, name: &[u8], directory: bool) -> Result<fori_repo::Resolved<'_>> {
+        self.parent(name)?;
+        Ok(self.attrs.query(name, directory))
+    }
     pub fn would_convert(&mut self, name: &[u8]) -> Result<bool> {
         use fori_repo::Attribute;
         self.parent(name)?;
@@ -125,48 +135,64 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     }
     pub fn read(&mut self, name: &[u8], expected: &FileStat, out: &mut Vec<u8>) -> Result<Cleaned> {
         let leaf = self.parent(name)?;
-        let fd = self.fd()?;
-        out.clear();
+        let stat = stable_read(self.fd()?, leaf, name, expected, out)?;
         let mut filter_ran = false;
-        let kind = expected.mode & 0o170000;
-        match kind {
+        if stat.mode & 0o170000 == 0o100000 {
+            let attrs = self.attrs.query(name, false);
+            filter_ran = crate::filter::clean(&mut self.filters, self.repo, attrs.get(b"filter"), name, out)?;
+            crate::filter::encode(attrs.get(b"working-tree-encoding"), out)?;
+            crate::convert::normalize(&self.repo.config, &attrs, out, self.writing.then_some(name), || {
+                let Some(entry) = self.index.get(name, 0)? else { return Ok(false) };
+                self.scratch.clear();
+                (self.blobs)(&entry.id, &mut self.scratch)?;
+                Ok(crate::convert::contains_crlf(&self.scratch))
+            })?;
+        }
+        Ok(Cleaned { filter_ran, stat })
+    }
+}
+fn changed() -> Error {
+    Error::invalid("worktree file changed during read")
+}
+// Retry only before a filter can observe the input. A mode change invalidates
+// the driver's decision, so that case has to go back to the caller.
+fn stable_read(fd: &OwnedFd, leaf: &[u8], name: &[u8], expected: &FileStat, out: &mut Vec<u8>) -> Result<FileStat> {
+    let stat =
+        |s: rustix::io::Result<fs::Stat>| s.map(FileStat::from).map_err(|e| Error::io("stat", path(name), e.into()));
+    let current = || stat(fs::statat(fd, leaf, AtFlags::SYMLINK_NOFOLLOW));
+    for _ in 0..3 {
+        out.clear();
+        let before = match expected.mode & 0o170000 {
             0o120000 => {
-                verify(fs::statat(fd, leaf, AtFlags::SYMLINK_NOFOLLOW), expected, name)?;
+                let before = current()?;
+                if before.mode != expected.mode {
+                    return Err(changed());
+                }
                 *out = fs::readlinkat(fd, leaf, std::mem::take(out))
                     .map_err(|e| Error::io("readlink", path(name), e.into()))?
                     .into_bytes();
-                verify(fs::statat(fd, leaf, AtFlags::SYMLINK_NOFOLLOW), expected, name)?
+                before
             }
             0o100000 => {
                 let mut file = File::from(
                     fs::openat(fd, leaf, flags() | OFlags::NONBLOCK, Mode::empty())
                         .map_err(|e| Error::io("open", path(name), e.into()))?,
                 );
-                verify(fs::fstat(&file), expected, name)?;
+                let before = stat(fs::fstat(&file))?;
+                if before.mode != expected.mode {
+                    return Err(changed());
+                }
                 file.read_to_end(out).map_err(|e| Error::io("read", path(name), e))?;
-                verify(fs::fstat(&file), expected, name)?;
-                let attrs = self.attrs.query(name, false);
-                filter_ran = crate::filter::clean(&mut self.filters, self.repo, attrs.get(b"filter"), name, out)?;
-                crate::filter::encode(attrs.get(b"working-tree-encoding"), out)?;
-                crate::convert::normalize(&self.repo.config, &attrs, out, self.writing.then_some(name), || {
-                    let Some(entry) = self.index.get(name, 0)? else { return Ok(false) };
-                    self.scratch.clear();
-                    (self.blobs)(&entry.id, &mut self.scratch)?;
-                    Ok(crate::convert::contains_crlf(&self.scratch))
-                })?;
+                if before != stat(fs::fstat(&file))? {
+                    continue;
+                }
+                before
             }
             _ => return Err(Error::unsupported("non-blob worktree path")),
+        };
+        if before == current()? {
+            return Ok(before);
         }
-        Ok(Cleaned { filter_ran, stat: *expected })
     }
-}
-fn changed() -> Error {
-    Error::invalid("worktree file changed during read")
-}
-fn verify(stat: rustix::io::Result<fs::Stat>, expected: &FileStat, name: &[u8]) -> Result<()> {
-    let actual = FileStat::from(stat.map_err(|e| Error::io("stat", path(name), e.into()))?);
-    if actual != *expected {
-        return Err(changed());
-    }
-    Ok(())
+    Err(changed())
 }

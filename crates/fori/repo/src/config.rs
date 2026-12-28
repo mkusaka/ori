@@ -39,6 +39,9 @@ impl Config {
             self.push(base + e.source, &other.data[e.key], e.value.map(|r| &other.data[r]))
         }
     }
+    pub(crate) fn indexed(&self) -> impl Iterator<Item = (usize, &Source, &[u8], Option<&[u8]>)> {
+        self.entries.iter().map(|e| (e.source, &self.sources[e.source], &self.data[e.key.clone()], self.value(e)))
+    }
     pub fn source(&mut self, source: Source) -> usize {
         let id = self.sources.len();
         self.sources.push(source);

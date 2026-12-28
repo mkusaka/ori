@@ -35,6 +35,7 @@ pub struct Attributes {
     names: HashMap<Box<[u8]>, usize>,
     assignments: Vec<Assignment>,
     layers: Vec<Layer>,
+    inactive: HashMap<Box<[u8]>, Layer>,
     info: Layer,
     values: Vec<Option<usize>>,
     pending: Vec<usize>,
@@ -49,40 +50,44 @@ fn fields(mut text: &[u8]) -> Option<(Cow<'_, [u8]>, &[u8])> {
     if text.is_empty() || text.starts_with(b"#") || text.starts_with(b"!") {
         return None;
     }
-    if let Some(mut rest) = text.strip_prefix(b"\"") {
-        let mut out = Vec::new();
-        while let Some((&b, r)) = rest.split_first() {
-            rest = r;
-            match b {
-                b'"' => return Some((Cow::Owned(out), rest)),
-                b'\\' => {
-                    let (&c, r) = rest.split_first()?;
-                    rest = r;
-                    out.push(match c {
-                        b'a' => 7,
-                        b'b' => 8,
-                        b't' => 9,
-                        b'n' => 10,
-                        b'v' => 11,
-                        b'f' => 12,
-                        b'r' => 13,
-                        b'"' | b'\\' => c,
-                        b'0'..=b'3' => {
-                            let [a @ b'0'..=b'7', b @ b'0'..=b'7', tail @ ..] = rest else { return None };
-                            rest = tail;
-                            ((c - b'0') << 6) | ((a - b'0') << 3) | (b - b'0')
-                        }
-                        _ => return None,
-                    })
-                }
-                _ => out.push(b),
-            }
-        }
-        return None;
+    if text.starts_with(b"\"") {
+        return quoted(text).map(|(s, r)| (Cow::Owned(s), r));
     }
     let i = text.iter().position(u8::is_ascii_whitespace)?;
     let (pattern, rest) = text.split_at(i);
     Some((Cow::Borrowed(pattern), rest))
+}
+pub(crate) fn quoted(text: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    let mut rest = text.strip_prefix(b"\"")?;
+    let mut out = Vec::new();
+    while let Some((&b, r)) = rest.split_first() {
+        rest = r;
+        match b {
+            b'"' => return Some((out, rest)),
+            b'\\' => {
+                let (&c, r) = rest.split_first()?;
+                rest = r;
+                out.push(match c {
+                    b'a' => 7,
+                    b'b' => 8,
+                    b't' => 9,
+                    b'n' => 10,
+                    b'v' => 11,
+                    b'f' => 12,
+                    b'r' => 13,
+                    b'"' | b'\\' => c,
+                    b'0'..=b'3' => {
+                        let [a @ b'0'..=b'7', b @ b'0'..=b'7', tail @ ..] = rest else { return None };
+                        rest = tail;
+                        ((c - b'0') << 6) | ((a - b'0') << 3) | (b - b'0')
+                    }
+                    _ => return None,
+                })
+            }
+            _ => out.push(b),
+        }
+    }
+    None
 }
 impl Attributes {
     pub fn new(fold: bool) -> Self {
@@ -169,7 +174,20 @@ impl Attributes {
         self.layers.push(layer)
     }
     pub fn pop(&mut self) {
-        self.layers.pop();
+        if let Some(layer) = self.layers.pop()
+            && !layer.base.is_empty()
+        {
+            self.inactive.insert(layer.base.clone(), layer);
+        }
+    }
+    /// Re-enter a directory from this command's attribute snapshot.
+    pub fn resume(&mut self, base: &[u8]) -> bool {
+        if let Some(layer) = self.inactive.remove(base) {
+            self.layers.push(layer);
+            true
+        } else {
+            false
+        }
     }
     /// Resolve from highest priority downward. Claiming an attribute before
     /// expanding its macro also terminates cyclic definitions.

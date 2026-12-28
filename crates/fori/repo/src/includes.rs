@@ -1,11 +1,13 @@
 use crate::{Config, Pattern, Source};
 use fori_core::{Error, Result};
 use std::{
+    collections::HashMap,
     env,
     ffi::OsStr,
     fs,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 fn path(b: &[u8]) -> &Path {
@@ -40,7 +42,7 @@ fn condition(k: &[u8]) -> Option<&[u8]> {
 fn base(src: &Source) -> Result<&Path> {
     src.file.as_deref().and_then(Path::parent).ok_or_else(|| Error::invalid("relative include without source file"))
 }
-fn branch(git: &Path) -> Result<Option<Vec<u8>>> {
+fn branch(git: &Path, head: &[u8], format: Option<fori_core::Format>) -> Result<Option<Vec<u8>>> {
     use fori_refs::{RefName, RefStore, Reftable, Target};
     fn table<H: fori_core::HashKind>(git: &Path) -> Result<Option<Vec<u8>>> {
         match Reftable::<H>::new(git).read(RefName::new(b"HEAD")?)? {
@@ -48,103 +50,153 @@ fn branch(git: &Path) -> Result<Option<Vec<u8>>> {
             _ => Ok(None),
         }
     }
-    let bytes = crate::discover::head_bytes(&git.join("HEAD"))?;
-    let Some(target) = bytes.strip_prefix(b"ref:").map(<[u8]>::trim_ascii) else { return Ok(None) };
-    let target = if target == b"refs/heads/.invalid" {
-        let Some(name) = table::<fori_core::Sha1>(git).or_else(|_| table::<fori_core::Sha256>(git))? else {
-            return Ok(None);
-        };
-        name
-    } else {
-        target.to_vec()
+    let target = match format {
+        Some(fori_core::Format::Sha1) => table::<fori_core::Sha1>(git)?,
+        Some(fori_core::Format::Sha256) => table::<fori_core::Sha256>(git)?,
+        None => head.strip_prefix(b"ref:").map(|s| s.trim_ascii().to_vec()),
     };
-    Ok(target.strip_prefix(b"refs/heads/").map(Vec::from))
+    Ok(target.and_then(|t| t.strip_prefix(b"refs/heads/").map(Vec::from)))
 }
-fn matches(cond: &[u8], src: &Source, git: &Path, urls: Option<&Config>) -> Result<bool> {
-    if let Some(p) = cond.strip_prefix(b"hasconfig:remote.*.url:") {
-        let pat = Pattern::new(p, true, false);
-        return Ok(urls.is_some_and(|c| c.entries().any(|(_, k, v)| remote(k) && v.is_some_and(|v| pat.matches(v)))));
+#[derive(Default)]
+pub(crate) struct Includes {
+    files: HashMap<PathBuf, Option<Rc<Config>>>,
+    branch: Option<Option<Vec<u8>>>,
+    head: Vec<u8>,
+    table: Option<fori_core::Format>,
+}
+impl Includes {
+    pub(crate) fn set_head(&mut self, head: Vec<u8>, table: Option<fori_core::Format>) {
+        self.head = head;
+        self.table = table;
     }
-    let (mut pattern, target, fold) = if let Some(p) = cond.strip_prefix(b"onbranch:") {
-        let Some(branch) = branch(git)? else { return Ok(false) };
-        (p.to_vec(), branch, false)
-    } else if let Some(p) = cond.strip_prefix(b"gitdir:").or_else(|| cond.strip_prefix(b"gitdir/i:")) {
-        let mut prefix = Vec::new();
-        if let Some(rest) = p.strip_prefix(b"./") {
-            let dir = base(src)?;
-            prefix.extend_from_slice(
-                dir.canonicalize().map_err(|e| Error::io("resolve", dir, e))?.as_os_str().as_bytes(),
+    fn matches(&mut self, cond: &[u8], src: &Source, git: Option<&Path>, urls: Option<&Config>) -> Result<bool> {
+        if let Some(p) = cond.strip_prefix(b"hasconfig:remote.*.url:") {
+            let pat = Pattern::new(p, true, false);
+            return Ok(
+                urls.is_some_and(|c| c.entries().any(|(_, k, v)| remote(k) && v.is_some_and(|v| pat.matches(v))))
             );
-            prefix.push(b'/');
-            prefix.extend_from_slice(rest)
+        }
+        let Some(git) = git else { return Ok(false) };
+        let (mut pattern, target, fold) = if let Some(p) = cond.strip_prefix(b"onbranch:") {
+            if self.branch.is_none() {
+                self.branch = Some(branch(git, &self.head, self.table)?)
+            }
+            let Some(Some(branch)) = &self.branch else { return Ok(false) };
+            (p.to_vec(), branch.as_slice(), false)
+        } else if let Some(p) = cond.strip_prefix(b"gitdir:").or_else(|| cond.strip_prefix(b"gitdir/i:")) {
+            let mut prefix = Vec::new();
+            if let Some(rest) = p.strip_prefix(b"./") {
+                let dir = base(src)?;
+                prefix.extend_from_slice(
+                    dir.canonicalize().map_err(|e| Error::io("resolve", dir, e))?.as_os_str().as_bytes(),
+                );
+                prefix.push(b'/');
+                prefix.extend_from_slice(rest)
+            } else {
+                let expanded = expand_path(p)?;
+                if !expanded.is_absolute() {
+                    prefix.extend_from_slice(b"**/")
+                }
+                prefix.extend_from_slice(expanded.as_os_str().as_bytes())
+            }
+            (prefix, git.as_os_str().as_bytes(), cond.starts_with(b"gitdir/i:"))
         } else {
-            let expanded = expand_path(p)?;
-            if !expanded.is_absolute() {
-                prefix.extend_from_slice(b"**/")
-            }
-            prefix.extend_from_slice(expanded.as_os_str().as_bytes())
-        }
-        (prefix, git.as_os_str().as_bytes().to_vec(), cond.starts_with(b"gitdir/i:"))
-    } else {
-        return Ok(false);
-    };
-    if pattern.ends_with(b"/") {
-        pattern.extend_from_slice(b"**")
-    }
-    Ok(Pattern::new(&pattern, true, fold).matches(&target))
-}
-// A URL condition can depend on a later file. Insert those subtrees only after
-// all unconditional sources have been read; never reread the earlier files.
-pub(crate) fn expand(c: &mut Config, git: &Path, late: bool) -> Result<()> {
-    if !c
-        .entries()
-        .any(|(_, k, _)| if late { k.starts_with(URL) } else { k == b"include.path" || condition(k).is_some() })
-    {
-        return Ok(());
-    }
-    let mut out = Config::default();
-    visit(&mut out, c, git, late.then_some(&*c), 0)?;
-    *c = out;
-    Ok(())
-}
-fn visit(out: &mut Config, c: &Config, git: &Path, urls: Option<&Config>, depth: usize) -> Result<()> {
-    if depth > 10 {
-        return Err(Error::invalid("too many nested config includes"));
-    }
-    let mut previous = None;
-    let mut id = 0;
-    for (src, k, v) in c.entries() {
-        if previous != Some(std::ptr::from_ref(src)) {
-            id = out.source(Source { scope: src.scope, file: src.file.clone() });
-            previous = Some(std::ptr::from_ref(src))
-        }
-        out.push(id, k, v);
-        if urls.is_some() {
-            if depth == 0 && !k.starts_with(URL) {
-                continue;
-            }
-            if depth != 0 && remote(k) {
-                return Err(Error::invalid("remote URL in hasconfig include"));
-            }
-        }
-        if k != b"include.path" {
-            let Some(cond) = condition(k) else { continue };
-            if !matches(cond, src, git, urls)? {
-                continue;
-            }
-        }
-        let mut file = expand_path(v.ok_or_else(|| Error::invalid("missing include path"))?)?;
-        if !file.is_absolute() {
-            file = base(src)?.join(file)
-        }
-        let bytes = match fs::read(&file) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(Error::io("read", file, e)),
+            return Ok(false);
         };
-        let mut child = Config::default();
-        child.parse(Source { scope: src.scope, file: Some(file) }, &bytes)?;
-        visit(out, &child, git, urls, depth + 1)?
+        if pattern.ends_with(b"/") {
+            pattern.extend_from_slice(b"**")
+        }
+        Ok(Pattern::new(&pattern, true, fold).matches(target))
     }
-    Ok(())
+    // A URL condition can depend on a later file. Insert those subtrees only after
+    // all unconditional sources have been read; never reread the earlier files.
+    pub(crate) fn protected(&mut self, global: &Config, command: &Config) -> Result<Config> {
+        let mut out = Config::default();
+        self.visit(&mut out, global, None, None, 0, None)?;
+        self.visit(&mut out, command, None, None, 0, None)?;
+        self.expand(&mut out, None, true)?;
+        Ok(out)
+    }
+    pub(crate) fn expand(&mut self, c: &mut Config, git: Option<&Path>, late: bool) -> Result<()> {
+        if !c
+            .entries()
+            .any(|(_, k, _)| if late { k.starts_with(URL) } else { k == b"include.path" || condition(k).is_some() })
+        {
+            return Ok(());
+        }
+        let mut out = Config::default();
+        self.visit(&mut out, c, git, late.then_some(&*c), 0, None)?;
+        *c = out;
+        Ok(())
+    }
+    fn visit(
+        &mut self,
+        out: &mut Config,
+        c: &Config,
+        git: Option<&Path>,
+        urls: Option<&Config>,
+        depth: usize,
+        scope: Option<crate::Scope>,
+    ) -> Result<()> {
+        if depth > 10 {
+            return Err(Error::invalid("too many nested config includes"));
+        }
+        let mut previous = None;
+        let mut id = 0;
+        for (index, src, k, v) in c.indexed() {
+            let origin = scope.unwrap_or(src.scope);
+            if previous != Some(index) {
+                id = out.source(Source { scope: origin, file: src.file.clone() });
+                previous = Some(index)
+            }
+            out.push(id, k, v);
+            if urls.is_some() {
+                if depth == 0 && !k.starts_with(URL) {
+                    continue;
+                }
+                if depth != 0 && remote(k) {
+                    return Err(Error::invalid("remote URL in hasconfig include"));
+                }
+            }
+            let mut validate_only = false;
+            if k != b"include.path" {
+                let Some(cond) = condition(k) else { continue };
+                if !self.matches(cond, src, git, urls)? {
+                    if urls.is_none() || !k.starts_with(URL) {
+                        continue;
+                    }
+                    // Git checks all hasconfig branches for forbidden URL definitions,
+                    // even when the condition turns out not to match.
+                    validate_only = true;
+                }
+            }
+            let mut file = expand_path(v.ok_or_else(|| Error::invalid("missing include path"))?)?;
+            if !file.is_absolute() {
+                file = base(src)?.join(file)
+            }
+            let child = if let Some(cached) = self.files.get(&file) {
+                cached.clone()
+            } else {
+                let child = match fs::read(&file) {
+                    Ok(bytes) => {
+                        let mut child = Config::default();
+                        child.parse(Source { scope: origin, file: Some(file.clone()) }, &bytes)?;
+                        Some(Rc::new(child))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(Error::io("read", file, e)),
+                };
+                self.files.insert(file, child.clone());
+                child
+            };
+            if let Some(child) = child {
+                if validate_only {
+                    self.visit(&mut Config::default(), &child, git, urls, depth + 1, Some(origin))?
+                } else {
+                    self.visit(out, &child, git, urls, depth + 1, Some(origin))?
+                }
+            }
+        }
+        Ok(())
+    }
 }

@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 fori-core.workspace = true
+fori-diff.workspace = true
 fori-index.workspace = true
 fori-repo.workspace = true
 memchr.workspace = true

@@ -78,8 +78,9 @@ fn line(mut b: &[u8]) -> &[u8] {
 }
 struct Found {
     git: PathBuf,
+    head: Vec<u8>,
     common: PathBuf,
-    objects: PathBuf,
+    common_override: bool,
     root: Option<PathBuf>,
     link: Option<PathBuf>,
 }
@@ -107,18 +108,18 @@ fn probe(cwd: &Path, dir: &Path, root: Option<&Path>) -> Result<Option<Found>> {
     {
         return Ok(None);
     }
-    let common = if let Some(p) = setting(cwd, "GIT_COMMON_DIR") {
-        real(&p)?
+    let (common, common_override) = if let Some(p) = setting(cwd, "GIT_COMMON_DIR") {
+        (real(&p)?, true)
     } else if let Some(p) = optional(&git.join("commondir"))? {
-        real(&git.join(path(line(&p))))?
+        (real(&git.join(path(line(&p))))?, true)
     } else {
-        git.clone()
+        (git.clone(), false)
     };
     let objects = setting(cwd, "GIT_OBJECT_DIRECTORY").unwrap_or_else(|| common.join("objects"));
     if !objects.is_dir() || !common.join("refs").is_dir() {
         return Ok(None);
     }
-    Ok(Some(Found { git, common, objects, root: root.map(Path::to_owned), link }))
+    Ok(Some(Found { git, head: data, common, common_override, root: root.map(Path::to_owned), link }))
 }
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DiscoverOptions<'a> {
@@ -132,7 +133,21 @@ fn find(cwd: &Path, git_dir: Option<&Path>) -> Result<(Found, bool)> {
     }
     let ceilings = env::var_os("GIT_CEILING_DIRECTORIES")
         .map(|v| {
-            env::split_paths(&v).filter(|p| p.is_absolute()).filter_map(|p| p.canonicalize().ok()).collect::<Vec<_>>()
+            let mut resolve = true;
+            env::split_paths(&v)
+                .filter_map(|p| {
+                    if p.as_os_str().is_empty() {
+                        resolve = false;
+                        None
+                    } else if !p.is_absolute() {
+                        None
+                    } else if resolve {
+                        p.canonicalize().ok()
+                    } else {
+                        Some(p)
+                    }
+                })
+                .collect::<Vec<_>>()
         })
         .unwrap_or_default();
     let across = env::var_os("GIT_DISCOVERY_ACROSS_FILESYSTEM")
@@ -163,27 +178,35 @@ fn find(cwd: &Path, git_dir: Option<&Path>) -> Result<(Found, bool)> {
     }
     Err(Error::invalid("not a git repository"))
 }
-fn check_owner(f: &Found, c: &Config, command: &Config) -> Result<()> {
+fn owned(f: &Found) -> Result<bool> {
     let uid = rustix::process::geteuid().as_raw();
     let sudo = if uid == 0 { env::var("SUDO_UID").ok().and_then(|v| v.parse::<u32>().ok()) } else { None };
-    if !env::var_os("GIT_TEST_ASSUME_DIFFERENT_OWNER").is_some_and(|v| v == "1")
+    Ok(!env_bool("GIT_TEST_ASSUME_DIFFERENT_OWNER", false)?
         && f.root
             .iter()
             .chain(&f.link)
             .chain([&f.git])
-            .all(|p| p.symlink_metadata().is_ok_and(|m| m.uid() == uid || Some(m.uid()) == sudo))
-    {
-        return Ok(());
-    }
+            .all(|p| p.symlink_metadata().is_ok_and(|m| m.uid() == uid || Some(m.uid()) == sudo)))
+}
+fn check_owner(cwd: &Path, f: &Found, c: &Config) -> Result<()> {
     let target = f.root.as_ref().unwrap_or(&f.git);
     let mut safe = false;
-    for value in c.all("safe.directory").chain(command.all("safe.directory")).flatten() {
-        match value {
+    for value in c.all("safe.directory") {
+        match value.unwrap_or_default() {
+            b"." if target == cwd => safe = true,
             b"" => safe = false,
             b"*" => safe = true,
             v => {
                 let base = v.strip_suffix(b"/*");
-                let p = path(base.unwrap_or(v));
+                let raw = base.unwrap_or(v);
+                let p = if raw.is_empty() {
+                    PathBuf::from("/")
+                } else if let Some(s) = raw.strip_prefix(b"~/") {
+                    let Some(home) = setting(cwd, "HOME") else { continue };
+                    home.join(path(s))
+                } else {
+                    path(raw).to_owned()
+                };
                 if p.is_absolute()
                     && p.canonicalize().is_ok_and(|p| {
                         if base.is_some() { target.starts_with(&p) && target != &p } else { target == &p }
@@ -195,6 +218,31 @@ fn check_owner(f: &Found, c: &Config, command: &Config) -> Result<()> {
         }
     }
     if safe { Ok(()) } else { Err(Error::invalid("dubious repository ownership")) }
+}
+fn alternates(base: &Path) -> Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    let Some(value) = env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES") else { return Ok(dirs) };
+    let mut rest = value.as_bytes();
+    while !rest.is_empty() {
+        if rest.starts_with(b"\"") {
+            let (bytes, tail) =
+                crate::attributes::quoted(rest).ok_or_else(|| Error::invalid("quoted alternate directory"))?;
+            if !bytes.is_empty() {
+                dirs.push(base.join(path(&bytes)))
+            }
+            rest = tail;
+        } else {
+            let (name, tail) = rest.split_at(memchr::memchr(b':', rest).unwrap_or(rest.len()));
+            if !name.is_empty() {
+                dirs.push(base.join(path(name)))
+            }
+            rest = tail
+        }
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(b":").ok_or_else(|| Error::invalid("alternate separator"))?
+        }
+    }
+    Ok(dirs)
 }
 fn load(c: &mut Config, scope: Scope, p: PathBuf) -> Result<()> {
     if let Some(b) = optional(&p)? {
@@ -228,16 +276,23 @@ impl Repository {
             )?;
             load(&mut c, Scope::Global, home.join(".gitconfig"))?
         }
-        let mut command = crate::parameters::command(args)?;
-        crate::includes::expand(&mut c, &f.git, false)?;
-        crate::includes::expand(&mut command, &f.git, false)?;
-        check_owner(&f, &c, &command)?;
-        if !explicit
-            && f.root.is_none()
-            && command.get("safe.barerepository").or_else(|| c.get("safe.barerepository")) == Some(b"explicit")
-            && !f.git.ends_with(".git")
-        {
-            return Err(Error::invalid("bare repository discovery disabled"));
+        let command = crate::parameters::command(args)?;
+        let mut includes = crate::includes::Includes::default();
+        let trusted = explicit || owned(&f)?;
+        if !trusted || (!explicit && f.root.is_none()) {
+            let protected = includes.protected(&c, &command)?;
+            if !trusted {
+                check_owner(&cwd, &f, &protected)?;
+            }
+            if f.root.is_none()
+                && protected.get("safe.barerepository") == Some(b"explicit")
+                && !f.git.ends_with(".git")
+                && ![b"/.git/worktrees/".as_slice(), b"/.git/modules/"]
+                    .iter()
+                    .any(|p| memchr::memmem::find(f.git.as_os_str().as_bytes(), p).is_some())
+            {
+                return Err(Error::invalid("bare repository discovery disabled"));
+            }
         }
         let mut local = Config::default();
         load(&mut local, Scope::Local, f.common.join("config"))?;
@@ -278,18 +333,15 @@ impl Repository {
         if per_tree {
             load(&mut local, Scope::Worktree, f.git.join("config.worktree"))?
         }
-        crate::includes::expand(&mut local, &f.git, false)?;
-        c.append(local);
-        c.append(command);
-        crate::includes::expand(&mut c, &f.git, true)?;
+        // setup.c takes layout only from repository format files, before
+        // includes, -c and the rest of the command's configuration.
+        let use_local = !f.common_override || per_tree;
         let worktree = if let Some(p) = options.worktree.map(|p| cwd.join(p)).or_else(|| setting(&cwd, "GIT_WORK_TREE"))
         {
             Some(real(&p)?)
-        } else if f.common != f.git && !per_tree {
-            f.root
-        } else if c.boolean("core.bare", false)? {
+        } else if use_local && local.boolean("core.bare", false)? {
             None
-        } else if let Some(v) = c.get("core.worktree") {
+        } else if use_local && let Some(v) = local.get("core.worktree") {
             Some(real(&f.git.join(path(v)))?)
         } else if explicit {
             env_bool("GIT_IMPLICIT_WORK_TREE", true)?.then(|| cwd.clone())
@@ -304,15 +356,20 @@ impl Repository {
         if !prefix.is_empty() {
             prefix.push(b'/')
         }
-        let index_file = setting(&cwd, "GIT_INDEX_FILE").unwrap_or_else(|| f.git.join("index"));
-        let alternates = env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-            .map(|v| env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).map(|p| cwd.join(p)).collect())
-            .unwrap_or_default();
+        c.append(local);
+        c.append(command);
+        includes.set_head(f.head, (ref_storage == RefStorage::Reftable).then_some(format));
+        includes.expand(&mut c, Some(&f.git), false)?;
+        includes.expand(&mut c, Some(&f.git), true)?;
+        let base = worktree.as_deref().filter(|p| cwd.starts_with(p)).unwrap_or(&cwd);
+        let index_file = setting(base, "GIT_INDEX_FILE").unwrap_or_else(|| f.git.join("index"));
+        let objects_dir = setting(base, "GIT_OBJECT_DIRECTORY").unwrap_or_else(|| f.common.join("objects"));
+        let alternates = alternates(base)?;
         Ok(Self {
             layout: Layout {
                 git_dir: f.git,
                 common_dir: f.common,
-                objects_dir: f.objects,
+                objects_dir,
                 index_file,
                 worktree,
                 prefix,
