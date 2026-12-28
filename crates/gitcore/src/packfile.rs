@@ -8,7 +8,7 @@ use crate::bswap::{get_be32, get_be64};
 use crate::commit::list_iter;
 use crate::git_zlib::{GitZstream, Z_BUF_ERROR, Z_FINISH, Z_OK, Z_STREAM_END};
 use crate::hash::{HashAlgo, MAX_RAWSZ, ObjectId};
-use crate::hash_lookup::bsearch_hash;
+use crate::hash_lookup::{bsearch_hash, objects_of_fanout};
 use crate::mmap::Mmap;
 use crate::object::{ObjectType, PARSE_OBJECT_SKIP_HASH_CHECK};
 use crate::object_file::git_open;
@@ -210,15 +210,10 @@ pub fn load_idx(path: &[u8], hashsz: usize, idx: &[u8]) -> Option<IdxInfo> {
     }
 
     let fanout = if version > 1 { 8 } else { 0 }; // skip index header
-    let mut nr = 0;
-    for i in 0..256 {
-        let n = get_be32(idx, fanout + 4 * i);
-        if n < nr {
-            error!("non-monotonic index {}", b(path));
-            return None;
-        }
-        nr = n;
-    }
+    let Ok(nr) = objects_of_fanout(&idx[fanout..]) else {
+        error!("non-monotonic index {}", b(path));
+        return None;
+    };
 
     // The products fit, since size_t has 64 bits.
     let n = nr as usize;
@@ -254,6 +249,34 @@ pub fn load_idx(path: &[u8], hashsz: usize, idx: &[u8]) -> Option<IdxInfo> {
         crc_offset = 8 + 4 * 256 + n * hashsz;
     }
     Some(IdxInfo { version: version as i32, num_objects: nr, crc_offset })
+}
+
+/// Where the name of an object is in an index that passed [`load_idx`]. The object has to be one of its `num_objects`.
+fn object_name_at(version: i32, hashsz: usize, n: usize) -> usize {
+    if version == 1 { 4 * 256 + (hashsz + 4) * n + 4 } else { 8 + 4 * 256 + hashsz * n }
+}
+
+/// The offset of an object in the pack, by an index with `nr` objects that passed [`load_idx`]. `None` if that index ends before.
+fn object_offset(idx: &[u8], version: i32, hashsz: usize, nr: usize, n: usize) -> Option<i64> {
+    // Unlike in C, a bad position from a corrupt reverse index is noticed.
+    if n >= nr {
+        return None;
+    }
+    if version == 1 {
+        return Some(i64::from(get_be32(idx, 4 * 256 + (hashsz + 4) * n)));
+    }
+    let table = 4 * 256 + 8 + nr * (hashsz + 4);
+    let off = get_be32(idx, table + 4 * n);
+    if off & 0x8000_0000 == 0 {
+        return Some(i64::from(off));
+    }
+    let at = table + nr * 4 + (off & 0x7fff_ffff) as usize * 8;
+    index_has_offset_at(at, idx.len()).then(|| get_be64(idx, at) as i64)
+}
+
+/// Whether at least 8 bytes can be read at a position in the variable-length segment of the index (the 64-bit extended offset table).
+fn index_has_offset_at(pos: usize, index_size: usize) -> bool {
+    pos < index_size - 8
 }
 
 /// `unlink_pack_path()`: removes the .pack and associated extension files,
@@ -1337,7 +1360,7 @@ impl PackedGit {
             return None;
         }
         let (n, hashsz) = (n as usize, self.rawsz());
-        let at = if self.index_version.get() == 1 { 4 * 256 + (hashsz + 4) * n + 4 } else { 8 + 4 * 256 + hashsz * n };
+        let at = object_name_at(self.index_version.get(), hashsz, n);
         self.with_index(|idx| ObjectId::from_raw(&idx[at..], self.algo()))
     }
 
@@ -1345,7 +1368,7 @@ impl PackedGit {
     /// position in the variable-length segment of the index (the 64-bit
     /// extended offset table).
     pub fn check_pack_index_pos(&self, pos: usize, index_size: usize) {
-        if pos >= index_size - 8 {
+        if !index_has_offset_at(pos, index_size) {
             die!("offset beyond end of pack index for {} (truncated index?)", b(&self.pack_name));
         }
     }
@@ -1354,21 +1377,9 @@ impl PackedGit {
     pub fn nth_packed_object_offset(&self, n: u32) -> i64 {
         let (n, hashsz, nr) = (n as usize, self.rawsz(), self.num_objects.get() as usize);
         self.with_index(|idx| {
-            // Unlike in C, a bad position from a corrupt reverse index is noticed.
-            if n >= nr {
-                self.check_pack_index_pos(usize::MAX, idx.len());
-            }
-            if self.index_version.get() == 1 {
-                return i64::from(get_be32(idx, 4 * 256 + (hashsz + 4) * n));
-            }
-            let table = 4 * 256 + 8 + nr * (hashsz + 4);
-            let off = get_be32(idx, table + 4 * n);
-            if off & 0x8000_0000 == 0 {
-                return i64::from(off);
-            }
-            let at = table + nr * 4 + (off & 0x7fff_ffff) as usize * 8;
-            self.check_pack_index_pos(at, idx.len());
-            get_be64(idx, at) as i64
+            object_offset(idx, self.index_version.get(), hashsz, nr, n).unwrap_or_else(|| {
+                die!("offset beyond end of pack index for {} (truncated index?)", b(&self.pack_name))
+            })
         })
         .unwrap_or_else(|| BUG!("nth_packed_object_offset called without a valid pack-index"))
     }
@@ -1645,5 +1656,64 @@ mod tests {
         // An entry above the limit replaces all others.
         c.add((2, 0), vec![0; 30], 25, ObjectType::Tree);
         assert_eq!((c.cached, c.lru.len()), (30, 1));
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::proofs::reporting;
+
+    /// Any index of at most `SIZE` bytes that is accepted, and any object in it. The size of a hash is a parameter: short ones leave
+    /// room for objects.
+    fn index<const SIZE: usize>(hashsz: usize, version: u32) {
+        let mut idx: [u8; SIZE] = kani::any();
+        if version == 2 {
+            idx[..8].copy_from_slice(&[0xff, b't', b'O', b'c', 0, 0, 0, 2]);
+        } else {
+            kani::assume(idx[0] != 0xff);
+        }
+        let end: usize = kani::any_where(|&end| end <= SIZE);
+        let idx = &idx[..end];
+        let got = load_idx(b"", hashsz, idx);
+        if let Some(info) = got {
+            assert!(info.version == version as i32, "version");
+            let nr = info.num_objects as usize;
+            let n: usize = kani::any();
+            let offset = object_offset(idx, info.version, hashsz, nr, n);
+            assert!(n < nr || offset.is_none(), "no such object");
+            if n < nr {
+                let at = object_name_at(info.version, hashsz, n);
+                assert!(at + hashsz <= end - 2 * hashsz, "the name is in front of the hashes");
+                assert!(version != 1 || offset.is_some(), "version 1 has all offsets");
+                assert!(version != 2 || info.crc_offset + 4 * n + 4 <= end - 2 * hashsz, "the checksum of the object");
+            }
+            kani::cover!(
+                nr == 2 && n < nr && offset.is_some_and(|offset| version == 1 || offset > 1 << 32),
+                "an object"
+            );
+        }
+        kani::cover!(got.is_none(), "refused");
+    }
+
+    /// Any number of objects: more than what `i02_fanout` shows.
+    fn any_fanout(_: &[u8]) -> Result<u32, usize> {
+        kani::any::<Option<u32>>().ok_or(1)
+    }
+
+    reporting! {
+        #[kani::unwind(10)]
+        #[kani::stub(objects_of_fanout, any_fanout)]
+        fn i02_index_version_1() {
+            index::<1040>(2, 1);
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(10)]
+        #[kani::stub(objects_of_fanout, any_fanout)]
+        fn i02_index_version_2() {
+            index::<1064>(2, 2);
+            kani::cover!(true, "the end is reached");
+        }
     }
 }

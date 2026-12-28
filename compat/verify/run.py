@@ -149,7 +149,7 @@ class Watch(threading.Thread):
                 # Only our own: the program that is checked is below the target directory of this run.
                 if not re.match(r"\S*\bcbmc ", command) or f" {self.target}/" not in command:
                     continue
-                if not (m := re.search(r"\d(e\d\d_\w+?)\.out\b", command)):
+                if not (m := re.search(r"\d([a-z]\d\d_\w+?)\.out\b", command)):
                     continue
                 size = int(rss) / 1024 / 1024
                 self.peak[m[1]] = max(size, self.peak.get(m[1], 0))

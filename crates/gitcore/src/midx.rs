@@ -9,7 +9,7 @@ use crate::chunk_format::{ChunkFile, oid_version};
 use crate::csum_file::hashfile_checksum_valid;
 use crate::dir::remove_path;
 use crate::hash::{HashAlgo, ObjectId};
-use crate::hash_lookup::bsearch_hash;
+use crate::hash_lookup::{bsearch_hash, objects_of_fanout};
 use crate::hex::get_oid_hex;
 use crate::mmap::Mmap;
 use crate::object_file::git_open;
@@ -155,37 +155,34 @@ fn midx_read_oid_fanout(chunk: &[u8]) -> Option<u32> {
         error!("multi-pack-index OID fanout is of the wrong size");
         return None;
     }
-    for i in 0..255 {
-        let (fanout1, fanout2) = (get_be32(chunk, 4 * i), get_be32(chunk, 4 * (i + 1)));
-        if fanout1 > fanout2 {
-            error!("oid fanout out of order: fanout[{}] = {:x} > {:x} = fanout[{}]", i, fanout1, fanout2, i + 1);
-            return None;
+    match objects_of_fanout(chunk) {
+        Ok(num_objects) => Some(num_objects),
+        Err(i) => {
+            let (fanout1, fanout2) = (get_be32(chunk, 4 * (i - 1)), get_be32(chunk, 4 * i));
+            error!("oid fanout out of order: fanout[{}] = {:x} > {:x} = fanout[{}]", i - 1, fanout1, fanout2, i);
+            None
         }
     }
-    Some(get_be32(chunk, 4 * 255))
 }
 
-fn load_multi_pack_index_one(source: &'static OdbSourcePacked, midx_name: &[u8]) -> Option<MultiPackIndex> {
-    let algo = source.base().odb.repo.hash_algo();
-    let fd = git_open(midx_name);
-    if fd < 0 {
-        return None;
-    }
-    let Some(st) = fstat(fd) else {
-        error_errno!("failed to read {}", b(midx_name));
-        close(fd);
-        return None;
-    };
-    let midx_size = st.st_size as usize;
-    if midx_size < MIDX_HEADER_SIZE + algo.rawsz() {
-        error!("multi-pack-index file {} is too small", b(midx_name));
-        close(fd);
-        return None;
-    }
-    let data = Mmap::map_or_die(fd, 0, midx_size);
-    close(fd);
+/// What [`read_layout`] found out about a file; the chunks and names are ranges of it.
+struct MidxLayout {
+    version: u8,
+    num_chunks: u8,
+    num_packs: u32,
+    num_objects: u32,
+    chunk_bitmapped_packs: Option<Range<usize>>,
+    chunk_oid_fanout: Range<usize>,
+    chunk_oid_lookup: Range<usize>,
+    chunk_object_offsets: Range<usize>,
+    chunk_large_offsets: Option<Range<usize>>,
+    chunk_revindex: Option<Range<usize>>,
+    pack_names: Vec<Range<usize>>,
+}
 
-    let signature = get_be32(&data, 0);
+/// The part of `load_multi_pack_index_one()` that looks at the contents of the file, which has at least a header and a hash.
+fn read_layout(data: &[u8], algo: HashAlgo) -> Option<MidxLayout> {
+    let signature = get_be32(data, 0);
     if signature != MIDX_SIGNATURE {
         die!("multi-pack-index signature 0x{:08x} does not match signature 0x{:08x}", signature, MIDX_SIGNATURE);
     }
@@ -199,14 +196,9 @@ fn load_multi_pack_index_one(source: &'static OdbSourcePacked, midx_name: &[u8])
         return None;
     }
     let num_chunks = data[MIDX_BYTE_NUM_CHUNKS];
-    let num_packs = get_be32(&data, MIDX_BYTE_NUM_PACKS);
-    let cf = ChunkFile::read_table_of_contents(
-        &data,
-        algo,
-        MIDX_HEADER_SIZE,
-        usize::from(num_chunks),
-        MIDX_CHUNK_ALIGNMENT,
-    )?;
+    let num_packs = get_be32(data, MIDX_BYTE_NUM_PACKS);
+    let cf =
+        ChunkFile::read_table_of_contents(data, algo, MIDX_HEADER_SIZE, usize::from(num_chunks), MIDX_CHUNK_ALIGNMENT)?;
 
     let Some(chunk_pack_names) = cf.chunk(MIDX_CHUNKID_PACKNAMES) else {
         die!("multi-pack-index required pack-name chunk missing or corrupted");
@@ -263,6 +255,84 @@ fn load_multi_pack_index_one(source: &'static OdbSourcePacked, midx_name: &[u8])
         cur = name.end + 1;
         pack_names.push(name);
     }
+    Some(MidxLayout {
+        version,
+        num_chunks,
+        num_packs,
+        num_objects,
+        chunk_bitmapped_packs,
+        chunk_oid_fanout,
+        chunk_oid_lookup,
+        chunk_object_offsets,
+        chunk_large_offsets,
+        chunk_revindex,
+        pack_names,
+    })
+}
+
+/// The position within a layer of an object or pack of the chain, which is not in a layer below. `total` counts those up to this layer
+/// and wraps, as in C: nothing is found then.
+fn position_in_layer(pos: u32, total: u32, in_base: u32) -> Option<u32> {
+    (pos < total).then(|| pos - in_base)
+}
+
+/// The offset of an object in its pack. The position has been compared with the number of objects.
+fn object_offset(offsets: &[u8], large_offsets: Option<&[u8]>, pos: u32) -> i64 {
+    let offset32 = get_be32(offsets, pos as usize * MIDX_CHUNK_OFFSET_WIDTH + 4);
+    if let Some(chunk) = large_offsets
+        && offset32 & MIDX_LARGE_OFFSET_NEEDED != 0
+    {
+        let i = (offset32 ^ MIDX_LARGE_OFFSET_NEEDED) as usize;
+        if i >= chunk.len() / 8 {
+            die!("multi-pack-index large offset out of bounds");
+        }
+        return get_be64(chunk, 8 * i) as i64;
+    }
+    i64::from(offset32)
+}
+
+/// The pack of an object, by its number in the layer. The position has been compared with the number of objects.
+fn object_pack(offsets: &[u8], pos: u32, num_packs: u32) -> u32 {
+    let pack_int_id = get_be32(offsets, pos as usize * MIDX_CHUNK_OFFSET_WIDTH);
+    if pack_int_id >= num_packs {
+        die!("bad pack-int-id: {} ({} total packs)", pack_int_id, num_packs);
+    }
+    pack_int_id
+}
+
+fn load_multi_pack_index_one(source: &'static OdbSourcePacked, midx_name: &[u8]) -> Option<MultiPackIndex> {
+    let algo = source.base().odb.repo.hash_algo();
+    let fd = git_open(midx_name);
+    if fd < 0 {
+        return None;
+    }
+    let Some(st) = fstat(fd) else {
+        error_errno!("failed to read {}", b(midx_name));
+        close(fd);
+        return None;
+    };
+    let midx_size = st.st_size as usize;
+    if midx_size < MIDX_HEADER_SIZE + algo.rawsz() {
+        error!("multi-pack-index file {} is too small", b(midx_name));
+        close(fd);
+        return None;
+    }
+    let data = Mmap::map_or_die(fd, 0, midx_size);
+    close(fd);
+
+    let MidxLayout {
+        version,
+        num_chunks,
+        num_packs,
+        num_objects,
+        chunk_bitmapped_packs,
+        chunk_oid_fanout,
+        chunk_oid_lookup,
+        chunk_object_offsets,
+        chunk_large_offsets,
+        chunk_revindex,
+        pack_names,
+    } = read_layout(&data, algo)?;
 
     let r = Some(source.base().odb.repo);
     trace2::data_intmax("midx", r, "load/num_packs", i64::from(num_packs));
@@ -456,10 +526,10 @@ impl MultiPackIndex {
         let Some(m) = self.layers().find(|m| pos >= m.num_objects_in_base) else {
             BUG!("NULL multi-pack-index for object position: {}", pos);
         };
-        if pos >= m.total_objects() {
+        let Some(local) = position_in_layer(pos, m.total_objects(), m.num_objects_in_base) else {
             die!("invalid MIDX object position, MIDX is likely corrupt");
-        }
-        (m, pos - m.num_objects_in_base)
+        };
+        (m, local)
     }
 
     /// `midx_for_pack()`
@@ -467,10 +537,10 @@ impl MultiPackIndex {
         let Some(m) = self.layers().find(|m| pack_int_id >= m.num_packs_in_base) else {
             BUG!("NULL multi-pack-index for pack ID: {}", pack_int_id);
         };
-        if pack_int_id >= m.total_packs() {
+        let Some(local) = position_in_layer(pack_int_id, m.total_packs(), m.num_packs_in_base) else {
             die!("bad pack-int-id: {} ({} total packs)", pack_int_id, m.total_packs());
-        }
-        (m, pack_int_id - m.num_packs_in_base)
+        };
+        (m, local)
     }
 
     /// `prepare_midx_pack()`: false if the pack does not exist.
@@ -574,28 +644,14 @@ impl MultiPackIndex {
     pub fn nth_midxed_offset(&self, pos: u32) -> i64 {
         let (m, pos) = self.midx_for_object(pos);
         let offsets = &m.data[m.chunk_object_offsets.clone()];
-        let offset32 = get_be32(offsets, pos as usize * MIDX_CHUNK_OFFSET_WIDTH + 4);
-        if let Some(chunk) = &m.chunk_large_offsets
-            && offset32 & MIDX_LARGE_OFFSET_NEEDED != 0
-        {
-            let i = (offset32 ^ MIDX_LARGE_OFFSET_NEEDED) as usize;
-            if i >= chunk.len() / 8 {
-                die!("multi-pack-index large offset out of bounds");
-            }
-            return get_be64(&m.data[chunk.clone()], 8 * i) as i64;
-        }
-        i64::from(offset32)
+        object_offset(offsets, m.chunk_large_offsets.as_ref().map(|chunk| &m.data[chunk.clone()]), pos)
     }
 
     /// `nth_midxed_pack_int_id()`
     pub fn nth_midxed_pack_int_id(&self, pos: u32) -> u32 {
         let (m, pos) = self.midx_for_object(pos);
         let offsets = &m.data[m.chunk_object_offsets.clone()];
-        let pack_int_id = get_be32(offsets, pos as usize * MIDX_CHUNK_OFFSET_WIDTH);
-        if pack_int_id >= m.num_packs {
-            die!("bad pack-int-id: {} ({} total packs)", pack_int_id, m.num_packs);
-        }
-        m.num_packs_in_base + pack_int_id
+        m.num_packs_in_base + object_pack(offsets, pos, m.num_packs)
     }
 
     /// `midx_fill_entry()`: `bad_pack` is set, if it is not yet, when the object is
@@ -855,5 +911,110 @@ mod tests {
         assert_eq!(cmp_idx_or_pack_name(b"pack-1.pack", b"pack-2.idx"), Ordering::Less);
         assert_eq!(cmp_idx_or_pack_name(b"pack-3.idx", b"pack-2.idx"), Ordering::Greater);
         assert_eq!(cmp_idx_or_pack_name(b"pack-1", b"pack-1.idx"), Ordering::Less);
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::proofs::{may_die, reporting};
+
+    const SIZE: usize = 68;
+    const RAW: usize = 20;
+
+    /// What I03 shows for `read_table_of_contents()`: the chunks are in front of the hash of the file. Each is asked for once. Names of
+    /// at most 5 bytes in all.
+    fn any_chunk(_: &ChunkFile, id: u32) -> Option<Range<usize>> {
+        let (start, end): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(start <= end && end <= SIZE - RAW);
+        kani::assume(id != MIDX_CHUNKID_PACKNAMES || end - start <= 5);
+        kani::any::<bool>().then_some(start..end)
+    }
+
+    fn any_contents(_: &[u8], _: HashAlgo, _: usize, _: usize, _: u64) -> Option<ChunkFile> {
+        kani::any::<bool>().then(ChunkFile::default)
+    }
+
+    /// Any number of objects, for chunks of any size: more than what `i03_midx_fanout` shows.
+    fn any_fanout(_: &[u8]) -> Option<u32> {
+        kani::any()
+    }
+
+    fn any_env(_: &str, _: bool) -> bool {
+        kani::any()
+    }
+
+    fn layout(version: u8) {
+        let mut data: [u8; SIZE] = kani::any();
+        data[MIDX_BYTE_FILE_VERSION] = version;
+        let got = read_layout(&data, HashAlgo::Sha1);
+        if let Some(m) = &got {
+            assert!(m.pack_names.len() == m.num_packs as usize, "a name for each pack");
+            let i: usize = kani::any();
+            assert!(i >= m.pack_names.len() || data[m.pack_names[i].clone()].iter().all(|&c| c != 0), "a name");
+            let pos: u32 = kani::any();
+            if pos < m.num_objects {
+                let names = &data[m.chunk_oid_lookup.clone()];
+                assert!((pos as usize + 1) * RAW <= names.len(), "the name of the object");
+                let offsets = &data[m.chunk_object_offsets.clone()];
+                assert!(object_pack(offsets, pos, m.num_packs) < m.num_packs, "one of the packs");
+                object_offset(offsets, m.chunk_large_offsets.as_ref().map(|chunk| &data[chunk.clone()]), pos);
+                kani::cover!(pos == 1 && m.num_packs == 2, "an object");
+            }
+        }
+        kani::cover!(got.is_none(), "refused");
+    }
+
+    #[kani::proof]
+    fn i03_midx_position_in_layer() {
+        let (pos, num, base): (u32, u32, u32) = (kani::any(), kani::any(), kani::any());
+        // The search for the layer ends at the first one with this, and the lowest has no base.
+        kani::assume(pos >= base);
+        let got = position_in_layer(pos, num.wrapping_add(base), base);
+        assert!(got.is_none_or(|at| at < num && base + at == pos), "one of the layer");
+        kani::cover!(got.is_some_and(|at| at > 0), "a position");
+        kani::cover!(got.is_none(), "refused");
+        kani::cover!(true, "the end is reached");
+    }
+
+    may_die! {
+        #[kani::unwind(8)]
+        #[kani::stub(crate::chunk_format::ChunkFile::chunk, any_chunk)]
+        #[kani::stub(crate::chunk_format::ChunkFile::read_table_of_contents, any_contents)]
+        #[kani::stub(midx_read_oid_fanout, any_fanout)]
+        #[kani::stub(crate::parse::git_env_bool, any_env)]
+        fn i03_midx_version_1() {
+            layout(MIDX_VERSION_V1);
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(8)]
+        #[kani::stub(crate::chunk_format::ChunkFile::chunk, any_chunk)]
+        #[kani::stub(crate::chunk_format::ChunkFile::read_table_of_contents, any_contents)]
+        #[kani::stub(midx_read_oid_fanout, any_fanout)]
+        #[kani::stub(crate::parse::git_env_bool, any_env)]
+        fn i03_midx_version_2() {
+            layout(MIDX_VERSION_V2);
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    /// What I02 shows for `objects_of_fanout()`.
+    fn any_values(_: &[u8]) -> Result<u32, usize> {
+        kani::any::<Option<u32>>().ok_or(kani::any_where(|&i| 0 < i && i < 256))
+    }
+
+    reporting! {
+        #[kani::unwind(5)]
+        #[kani::stub(crate::hash_lookup::objects_of_fanout, any_values)]
+        fn i03_midx_fanout() {
+            let bytes: [u8; 1028] = kani::any();
+            let len: usize = kani::any_where(|&len| len <= 1028);
+            let got = midx_read_oid_fanout(&bytes[..len]);
+            assert!(got.is_none() || len == 1024, "the size");
+            kani::cover!(!(got.is_none()), "accepted");
+            kani::cover!(got.is_none() && len == 1024, "refused");
+            kani::cover!(true, "the end is reached");
+        }
     }
 }

@@ -10,7 +10,7 @@
 //! more than look at entries take one handle at a time with [`IndexState::ce`].
 
 mod disk;
-mod order;
+pub(crate) mod order;
 
 pub use crate::cache_entry::*;
 pub use disk::{

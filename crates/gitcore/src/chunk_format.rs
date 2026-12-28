@@ -72,6 +72,7 @@ impl<D> ChunkWriter<D> {
 }
 
 /// `struct chunkfile` for reading: where the chunks are in the file.
+#[cfg_attr(kani, derive(Default))]
 pub struct ChunkFile {
     chunks: Vec<(u32, Range<usize>)>,
 }
@@ -137,4 +138,47 @@ impl ChunkFile {
 /// `oid_version()`: the number of the hash algorithm in chunk-based files.
 pub fn oid_version(algo: HashAlgo) -> u8 {
     algo as u8
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::proofs::reporting;
+
+    const SIZE: usize = 72;
+
+    fn contents(algo: HashAlgo, chunks: usize, alignment: u64) {
+        let file: [u8; SIZE] = kani::any();
+        let end: usize = kani::any_where(|&end| end <= SIZE);
+        let got = ChunkFile::read_table_of_contents(&file[..end], algo, 8, chunks, alignment);
+        if let Some(cf) = &got {
+            assert!(cf.chunks.len() == chunks, "number of chunks");
+            let id: u32 = kani::any();
+            if let Some(range) = cf.chunk(id) {
+                assert!(id != 0 && range.start <= range.end, "a range");
+                assert!(range.end + algo.rawsz() <= end || range.end == 0, "in front of the hash");
+                assert!(range.start as u64 % alignment == 0, "aligned");
+            }
+            let (i, j): (usize, usize) = (kani::any(), kani::any());
+            assert!(!(i < j && j < chunks) || cf.chunks[i].0 != cf.chunks[j].0, "each once");
+        }
+        kani::cover!(got.as_ref().is_some_and(|cf| cf.chunks.iter().all(|(_, range)| !range.is_empty())), "accepted");
+        kani::cover!(chunks == 0 || got.is_none(), "refused");
+    }
+
+    reporting! {
+        #[kani::unwind(14)]
+        fn i03_table_of_contents_with_few_chunks() {
+            contents(HashAlgo::Sha1, 0, 4);
+            contents(HashAlgo::Sha1, 1, 4);
+            contents(HashAlgo::Sha256, 1, 1);
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(14)]
+        fn i03_table_of_contents() {
+            contents(HashAlgo::Sha1, 3, 4);
+            kani::cover!(true, "the end is reached");
+        }
+    }
 }

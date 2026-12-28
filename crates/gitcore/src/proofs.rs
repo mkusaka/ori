@@ -49,6 +49,13 @@ pub(crate) mod reports {
     pub fn die_errno_msg(_e: i32, _msg: &Msg<'_>) -> ! {
         panic!("died")
     }
+    pub fn warning_fl(_fmt: &str, _args: Arguments<'_>) {}
+    pub fn warning_msg(_msg: &Msg<'_>) {}
+    /// Nothing follows the end of the process.
+    pub fn ends_msg(_msg: &Msg<'_>) -> ! {
+        kani::assume(false);
+        unreachable!()
+    }
     pub fn bug_fl(_file: &str, _line: u32, _fmt: &str, _args: Arguments<'_>) -> ! {
         panic!("BUG")
     }
@@ -80,3 +87,20 @@ macro_rules! reporting {
     )*};
 }
 pub(crate) use reporting;
+
+/// As `reporting`, for readers that may refuse a file by ending the process with a message.
+macro_rules! may_die {
+    ($($(#[$attr:meta])* fn $name:ident() $body:block)*) => {$(
+        $(#[$attr])*
+        #[kani::proof]
+        #[kani::stub(crate::usage::error_fl, crate::proofs::reports::error_fl)]
+        #[kani::stub(crate::usage::error_msg, crate::proofs::reports::error_msg)]
+        #[kani::stub(crate::usage::warning_fl, crate::proofs::reports::warning_fl)]
+        #[kani::stub(crate::usage::warning_msg, crate::proofs::reports::warning_msg)]
+        #[kani::stub(crate::usage::die_msg, crate::proofs::reports::ends_msg)]
+        #[kani::stub(crate::usage::bug_fl, crate::proofs::reports::bug_fl)]
+        #[kani::stub(crate::gettext::tr_msg, crate::proofs::tr_msg)]
+        fn $name() $body
+    )*};
+}
+pub(crate) use may_die;

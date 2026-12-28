@@ -2387,3 +2387,88 @@ mod tests {
         assert_eq!(clean("v@{1}"), "v@-1}");
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// The rules of git-check-ref-format(1), written down one by one. Names of C end before a NUL, so that they have none.
+    fn is_valid(name: &[u8], flags: u32) -> bool {
+        let at = |i: usize| name.get(i).copied();
+        let (mut slashes, mut stars) = (0, 0);
+        let mut i = 0;
+        while i < name.len() {
+            let c = name[i];
+            // 4 and 5: control characters, space, and those with a meaning elsewhere.
+            if c < 0x20 || c == 0x7f || matches!(c, b' ' | b'~' | b'^' | b':' | b'?' | b'[' | b'\\') {
+                return false;
+            }
+            let end_of_component = i + 1 == name.len() || name[i + 1] == b'/';
+            let start_of_component = i == 0 || name[i - 1] == b'/';
+            // 1: no component begins with a dot or ends with ".lock".
+            if c == b'.' && start_of_component || end_of_component && i >= 4 && name[i - 4..=i] == *b".lock" {
+                return false;
+            }
+            // 3 and 8: no ".." and no "@{".
+            if c == b'.' && at(i + 1) == Some(b'.') || c == b'@' && at(i + 1) == Some(b'{') {
+                return false;
+            }
+            // 6: no slash at the beginning, at the end, or behind another one.
+            if c == b'/' && (start_of_component || i + 1 == name.len()) {
+                return false;
+            }
+            slashes += u32::from(c == b'/');
+            stars += u32::from(c == b'*');
+            i += 1;
+        }
+        // 2, 5, 7 and 9.
+        !name.is_empty()
+            && (slashes > 0 || flags & REFNAME_ALLOW_ONELEVEL != 0)
+            && (stars == 0 || stars == 1 && flags & REFNAME_REFSPEC_PATTERN != 0)
+            && name[name.len() - 1] != b'.'
+            && name != b"@"
+    }
+
+    fn names<const N: usize>() {
+        let name: [u8; N] = kani::any();
+        kani::assume(name.iter().all(|&c| c != 0));
+        let flags: u32 = kani::any();
+        let got = check_refname_format(&name, flags);
+        assert!(got == is_valid(&name, flags), "as documented");
+        kani::cover!(N == 0 || got, "accepted");
+        kani::cover!(!got, "refused");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn i06_names_of_up_to_4_bytes() {
+        names::<0>();
+        names::<1>();
+        names::<2>();
+        names::<3>();
+        names::<4>();
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn i06_names_of_6_bytes() {
+        names::<5>();
+        names::<6>();
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn i06_names_of_7_bytes() {
+        names::<7>();
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn i06_names_of_8_bytes() {
+        names::<8>();
+        kani::cover!(true, "the end is reached");
+    }
+}

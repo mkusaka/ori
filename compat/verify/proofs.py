@@ -23,6 +23,10 @@ LOOSE_OBJECTS, BITMAPS, DELTAS = "proofs::loose::", "proofs::ewah::", "proofs::d
 REFTABLE_RECORD, REFTABLE_BLOCK = "reftable::record::proofs::", "reftable::block::proofs::"
 ON_DISK, COMMITS, PACKED_REFS = "read_cache::disk::proofs::", "commit::proofs::", "refs::packed_backend::proofs::"
 
+LOOKUP, CHUNKS, MIDX, GRAPH, REFS = (SRC + name for name in ("hash_lookup.rs", "chunk_format.rs", "midx.rs", "commit_graph.rs", "refs.rs"))
+PACK_INDEX, HASH_SEARCH, CHUNK_TABLE = "packfile::proofs::", "hash_lookup::proofs::", "chunk_format::proofs::"
+MULTI_PACK, COMMIT_GRAPH, REF_NAMES = "midx::proofs::", "commit_graph::proofs::", "refs::proofs::"
+
 BAD_HEADER = 'if buf.len() <= used || usize::BITS - 7 < shift {\n            error!("bad object header")'
 OUT_OF_BOUNDS = "index out of bounds: .*"
 SLICE = r"panic in core::slice::index::slice_index_fail\b.*"
@@ -310,6 +314,70 @@ PROOFS = [
     ("I05", "kani", "prio_queue::proofs::i05_replaced", {"ByCompare", "PrioQueue::put"}, [
         ("PrioQueue::put", QUEUE, "        if std::mem::take(&mut self.get_pending) {", "        if self.get_pending {", ".*"),
     ]),
+    ("I02", "kani", HASH_SEARCH + "i02_fanout", {"objects_of_fanout"}, [
+        ("objects_of_fanout", LOOKUP, "        if n < nr {\n", "        if n + 1 == nr {\n", "it does not decrease"),
+    ]),
+    ("I02", "kani", PACK_INDEX + "i02_index_version_1", {"load_idx", "object_offset", "object_name_at"}, [
+        ("load_idx", PACK, "if idx.len() != 4 * 256 + hashsz + hashsz + n * (hashsz + 4) {", "if idx.len() < 4 * 256 + n * (hashsz + 4) {",
+         "the name is in front of the hashes"),
+    ]),
+    ("I02", "kani", PACK_INDEX + "i02_index_version_2", {"load_idx", "object_offset", "object_name_at"}, [
+        ("load_idx", PACK, "let min_size = 8 + 4 * 256 + hashsz + hashsz + n * (hashsz + 4 + 4);", "let min_size = 8 + 4 * 256 + hashsz + hashsz + n * (hashsz + 4);",
+         "the checksum of the object|the name is in front of the hashes|" + SLICE),
+        ("object_offset", PACK, "    index_has_offset_at(at, idx.len()).then(|| get_be64(idx, at) as i64)", "    Some(get_be64(idx, at) as i64)", SLICE),
+        ("object_offset", PACK, "    if n >= nr {\n        return None;\n    }\n", "", "no such object|" + SLICE + "|attempt to .* with overflow"),
+    ]),
+    ("I02", "kani", HASH_SEARCH + "i02_search_in_names", {"bsearch_hash", "name_stage_search"}, [
+        ("bsearch_hash", LOOKUP, "Ok(i) => Ok(lo + i as u32)", "Ok(i) => Ok(i as u32)", "the name is there|" + SLICE),
+        ("name_stage_search", INDEX_ORDER, "first = next + 1,", "first = next + 2,", "a position in the range|the name is not in the range|" + SLICE),
+    ]),
+    ("I02", "kani", HASH_SEARCH + "i02_search_in_names_from_the_first", {"bsearch_hash", "name_stage_search"}, []),
+    ("I02", "kani", HASH_SEARCH + "i02_search_in_names_with_offsets", {"bsearch_hash", "name_stage_search"}, []),
+    ("I03", "kani", CHUNK_TABLE + "i03_table_of_contents_with_few_chunks", {"read_table_of_contents"}, [
+        ("read_table_of_contents", CHUNKS, " || next_chunk_offset > end {", " {", "in front of the hash"),
+        ("read_table_of_contents", CHUNKS, "if next_chunk_offset < chunk_offset || ", "if ", "a range"),
+    ]),
+    ("I03", "kani", CHUNK_TABLE + "i03_table_of_contents", {"read_table_of_contents"}, [
+        ("read_table_of_contents", CHUNKS, "if chunks.iter().any(|(id, _)| *id == chunk_id) {", "if false {", "each once"),
+    ]),
+    ("I03", "kani", MULTI_PACK + "i03_midx_fanout", {"midx_read_oid_fanout"}, [
+        ("midx_read_oid_fanout", MIDX, "if chunk.len() != 4 * 256 {", "if chunk.len() < 4 * 256 {", "the size"),
+    ]),
+    ("I03", "kani", MULTI_PACK + "i03_midx_version_1", {"midx_layout", "midx_object_offset", "midx_object_pack"}, []),
+    ("I03", "kani", MULTI_PACK + "i03_midx_version_2", {"midx_layout", "midx_object_offset", "midx_object_pack"}, [
+        ("midx_layout", MIDX, "chunk.len() == n * MIDX_CHUNK_OFFSET_WIDTH", "chunk.len() <= n * MIDX_CHUNK_OFFSET_WIDTH", SLICE),
+        ("midx_object_offset", MIDX, "if i >= chunk.len() / 8 {", "if i > chunk.len() / 8 {", SLICE),
+        ("midx_object_pack", MIDX, "if pack_int_id >= num_packs {", "if pack_int_id > num_packs {", "one of the packs"),
+    ]),
+    ("I03", "kani", COMMIT_GRAPH + "i03_graph_fanout", {"read_oid_fanout"}, [
+        ("read_oid_fanout", GRAPH, "if fanout.len() != GRAPH_FANOUT_SIZE {", "if fanout.len() < GRAPH_FANOUT_SIZE {", "the size"),
+    ]),
+    ("I03", "kani", COMMIT_GRAPH + "i03_graph_layout", {"graph_layout", "commit_fields"}, [
+        ("graph_layout", GRAPH, "c.len() / width == num_commits as usize", "c.len() / width <= num_commits as usize",
+         "the name of the commit|the data of the commit|its generation|its filter|" + SLICE),
+        ("commit_fields", GRAPH, "graph_data_width(algo) * lex_index as usize + algo.rawsz()", "(graph_data_width(algo) + 1) * lex_index as usize + algo.rawsz()", SLICE),
+    ]),
+    ("I03", "kani", COMMIT_GRAPH + "i03_graph_generation", {"corrected_date"}, [
+        ("corrected_date", GRAPH, "if overflow.len() / 8 <= offset_pos {", "if overflow.len() / 8 < offset_pos {", SLICE),
+    ]),
+    ("I03", "kani", MULTI_PACK + "i03_midx_position_in_layer", {"midx_position_in_layer"}, [
+        ("midx_position_in_layer", MIDX, "(pos < total)", "(pos <= total)", "one of the layer"),
+    ]),
+    ("I03", "kani", COMMIT_GRAPH + "i03_graph_position_in_layer", {"graph_position_in_layer"}, [
+        ("graph_position_in_layer", GRAPH, "(u64::from(pos) < u64::from(num_commits) + ", "(u64::from(pos) <= u64::from(num_commits) + ", "a commit of the layer"),
+    ]),
+    ("I03", "kani", COMMIT_GRAPH + "i03_graph_extra_edges", {"extra_edge"}, [
+        ("extra_edge", GRAPH, "(pos < edges.len() / 4)", "(pos <= edges.len() / 4)", SLICE + "|exactly those that are there"),
+    ]),
+    ("I06", "kani", REF_NAMES + "i06_names_of_up_to_4_bytes", {"check_refname", "check_refname_component"}, [
+        ("check_refname", REFS, "if len > 0 && refname[len - 1] == b'.' && sanitized.is_none() {", "if false {", "as documented"),
+        ("check_refname_component", REFS, "3 => last == b'@',", "3 => false,", "as documented"),
+    ]),
+    ("I06", "kani", REF_NAMES + "i06_names_of_6_bytes", {"check_refname", "check_refname_component"}, [
+        ("check_refname_component", REFS, "if refname[..len].ends_with(LOCK_SUFFIX) {", "if refname[..len] == *LOCK_SUFFIX {", "as documented"),
+    ]),
+    ("I06", "kani", REF_NAMES + "i06_names_of_7_bytes", {"check_refname", "check_refname_component"}, []),
+    ("I06", "kani", REF_NAMES + "i06_names_of_8_bytes", {"check_refname", "check_refname_component"}, []),
     ("O01", "verus", "compat/verify/orders.rs", set(), [
         ("", INDEX_ORDER, "stage1.cmp(&stage2)", "stage2.cmp(&stage1)", "postcondition not satisfied"),
         ("", INDEX_ORDER, "match name1.cmp(name2)", "match name2.cmp(name1)", "postcondition not satisfied"),

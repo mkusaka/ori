@@ -20,7 +20,7 @@ use crate::csum_file::{CSUM_FSYNC, CSUM_HASH_IN_STREAM, Hashfile, hashfile_check
 use crate::dir::read_dir;
 use crate::environment::FSYNC_COMPONENT_COMMIT_GRAPH;
 use crate::hash::{HashAlgo, ObjectId};
-use crate::hash_lookup::{bsearch_hash, oid_pos};
+use crate::hash_lookup::{bsearch_hash, objects_of_fanout, oid_pos};
 use crate::hex::get_oid_hex;
 use crate::json_writer::JsonWriter;
 use crate::lockfile::{LOCK_DIE_ON_ERROR, LockFile};
@@ -271,19 +271,35 @@ fn read_oid_fanout(fanout: &[u8]) -> bool {
         error!("commit-graph oid fanout chunk is wrong size");
         return false;
     }
-    if (0..255).any(|i| get_be32(fanout, 4 * i) > get_be32(fanout, 4 * i + 4)) {
+    if objects_of_fanout(fanout).is_err() {
         error!("commit-graph fanout values out of order");
         return false;
     }
     true
 }
 
-pub fn commit_graph_parse(r: &'static Repository, map: Mmap) -> Option<CommitGraph> {
-    let (hash_algo, size) = (r.hash_algo(), map.len());
+/// What [`read_layout`] found out about a file; the chunks are ranges of it.
+struct GraphLayout {
+    num_chunks: u8,
+    num_commits: u32,
+    chunk_oid_fanout: Range<usize>,
+    chunk_oid_lookup: Range<usize>,
+    chunk_commit_data: Range<usize>,
+    chunk_generation_data: Option<Range<usize>>,
+    chunk_generation_data_overflow: Option<Range<usize>>,
+    chunk_extra_edges: Option<Range<usize>>,
+    chunk_base_graphs: Option<Range<usize>>,
+    bloom: Option<BloomChunks>,
+}
+
+/// The part of [`commit_graph_parse`] that looks at the contents of the file. `versions` returns the configured ones of the generation
+/// numbers and of the changed paths; it is called once the parts that are always there have been checked.
+fn read_layout(map: &[u8], hash_algo: HashAlgo, versions: impl FnOnce() -> (i32, i32)) -> Option<GraphLayout> {
+    let size = map.len();
     if size < graph_min_size(hash_algo) {
         return None;
     }
-    let signature = get_be32(&map, 0);
+    let signature = get_be32(map, 0);
     if signature != GRAPH_SIGNATURE {
         error!("commit-graph signature {:X} does not match signature {:X}", signature, GRAPH_SIGNATURE);
         return None;
@@ -304,13 +320,13 @@ pub fn commit_graph_parse(r: &'static Repository, map: Mmap) -> Option<CommitGra
         error!("commit-graph file is too small to hold {} chunks", num_chunks);
         return None;
     }
-    let cf = ChunkFile::read_table_of_contents(&map, hash_algo, GRAPH_HEADER_SIZE, num_chunks.into(), 1)?;
+    let cf = ChunkFile::read_table_of_contents(map, hash_algo, GRAPH_HEADER_SIZE, num_chunks.into(), 1)?;
 
     let Some(chunk_oid_fanout) = cf.chunk(GRAPH_CHUNKID_OIDFANOUT).filter(|c| read_oid_fanout(&map[c.clone()])) else {
         error!("commit-graph required OID fanout chunk missing or corrupted");
         return None;
     };
-    let num_commits = get_be32(&map, chunk_oid_fanout.start + 4 * 255);
+    let num_commits = get_be32(map, chunk_oid_fanout.start + 4 * 255);
     let right_size = |c: &Range<usize>, width: usize| c.len() / width == num_commits as usize;
     let chunk_oid_lookup = cf
         .chunk(GRAPH_CHUNKID_OIDLOOKUP)
@@ -327,10 +343,7 @@ pub fn commit_graph_parse(r: &'static Repository, map: Mmap) -> Option<CommitGra
         return None;
     };
 
-    let (generation_version, changed_paths_version) = {
-        let settings = r.settings();
-        (settings.commit_graph_generation_version, settings.commit_graph_changed_paths_version)
-    };
+    let (generation_version, changed_paths_version) = versions();
     let (mut chunk_generation_data, mut chunk_generation_data_overflow) = (None, None);
     if generation_version >= 2 {
         chunk_generation_data = cf
@@ -361,14 +374,80 @@ pub fn commit_graph_parse(r: &'static Repository, map: Mmap) -> Option<CommitGra
         // We need both the bloom chunks to exist together. Else ignore the data
         if let (Some(indexes), Some(data)) = (indexes, data) {
             let settings = BloomFilterSettings {
-                hash_version: get_be32(&map, data.start),
-                num_hashes: get_be32(&map, data.start + 4),
-                bits_per_entry: get_be32(&map, data.start + 8),
+                hash_version: get_be32(map, data.start),
+                num_hashes: get_be32(map, data.start + 4),
+                bits_per_entry: get_be32(map, data.start + 8),
                 max_changed_paths: DEFAULT_BLOOM_MAX_CHANGES,
             };
             bloom = Some(BloomChunks { indexes, data, settings });
-            init_bloom_filters();
         }
+    }
+
+    Some(GraphLayout {
+        num_chunks,
+        num_commits,
+        chunk_oid_fanout,
+        chunk_oid_lookup,
+        chunk_commit_data,
+        chunk_generation_data,
+        chunk_generation_data_overflow,
+        chunk_extra_edges: cf.chunk(GRAPH_CHUNKID_EXTRAEDGES),
+        chunk_base_graphs: cf.chunk(GRAPH_CHUNKID_BASE),
+        bloom,
+    })
+}
+
+/// The position within a layer of a position in the chain, which is not in a layer below. `None` if it is behind the last commit.
+fn position_in_layer(pos: u32, num_commits: u32, num_commits_in_base: u32) -> Option<u32> {
+    (u64::from(pos) < u64::from(num_commits) + u64::from(num_commits_in_base)).then(|| pos - num_commits_in_base)
+}
+
+/// The fields after the name of the tree of a commit. Its position has been compared with the number of commits.
+fn commit_fields(data: &[u8], algo: HashAlgo, lex_index: u32) -> [u32; 4] {
+    let at = graph_data_width(algo) * lex_index as usize + algo.rawsz();
+    std::array::from_fn(|i| get_be32(data, at + 4 * i))
+}
+
+/// The corrected date of a commit, whose position has been compared with the number of commits.
+fn corrected_date(date: u64, data: &[u8], overflow: Option<&[u8]>, lex_index: u32) -> u64 {
+    let offset = get_be32(data, 4 * lex_index as usize);
+    if offset & CORRECTED_COMMIT_DATE_OFFSET_OVERFLOW == 0 {
+        return date + u64::from(offset);
+    }
+    let Some(overflow) = overflow else {
+        die!("commit-graph requires overflow generation data but has none");
+    };
+    let offset_pos = (offset ^ CORRECTED_COMMIT_DATE_OFFSET_OVERFLOW) as usize;
+    if overflow.len() / 8 <= offset_pos {
+        die!("commit-graph overflow generation data is too small");
+    }
+    date.wrapping_add(get_be64(overflow, 8 * offset_pos))
+}
+
+/// One of the parents after the first of a merge with more than two; `None` behind the end.
+fn extra_edge(edges: &[u8], pos: usize) -> Option<u32> {
+    (pos < edges.len() / 4).then(|| get_be32(edges, 4 * pos))
+}
+
+pub fn commit_graph_parse(r: &'static Repository, map: Mmap) -> Option<CommitGraph> {
+    let (hash_algo, size) = (r.hash_algo(), map.len());
+    let GraphLayout {
+        num_chunks,
+        num_commits,
+        chunk_oid_fanout,
+        chunk_oid_lookup,
+        chunk_commit_data,
+        chunk_generation_data,
+        chunk_generation_data_overflow,
+        chunk_extra_edges,
+        chunk_base_graphs,
+        bloom,
+    } = read_layout(&map, hash_algo, || {
+        let settings = r.settings();
+        (settings.commit_graph_generation_version, settings.commit_graph_changed_paths_version)
+    })?;
+    if bloom.is_some() {
+        init_bloom_filters();
     }
 
     Some(CommitGraph {
@@ -387,8 +466,8 @@ pub fn commit_graph_parse(r: &'static Repository, map: Mmap) -> Option<CommitGra
         chunk_commit_data,
         chunk_generation_data,
         chunk_generation_data_overflow,
-        chunk_extra_edges: cf.chunk(GRAPH_CHUNKID_EXTRAEDGES),
-        chunk_base_graphs: cf.chunk(GRAPH_CHUNKID_BASE),
+        chunk_extra_edges,
+        chunk_base_graphs,
         bloom: RefCell::new(bloom),
         topo_levels: Cell::new(false),
         map,
@@ -602,17 +681,15 @@ impl CommitGraph {
         while pos < g.num_commits_in_base {
             g = g.base_graph.as_ref().unwrap_or_else(|| BUG!("NULL commit-graph"));
         }
-        if u64::from(pos) >= u64::from(g.num_commits) + u64::from(g.num_commits_in_base) {
+        let Some(lex_index) = position_in_layer(pos, g.num_commits, g.num_commits_in_base) else {
             die!("invalid commit position. commit-graph is likely corrupt");
-        }
-        (g, pos - g.num_commits_in_base)
+        };
+        (g, lex_index)
     }
 
     /// The fields after the name of the tree at a position within this layer.
     fn commit_data(&self, lex_index: u32) -> [u32; 4] {
-        let width = graph_data_width(self.hash_algo);
-        let at = self.chunk_commit_data.start + width * lex_index as usize + self.hash_algo.rawsz();
-        std::array::from_fn(|i| get_be32(&self.map, at + 4 * i))
+        commit_fields(&self.map[self.chunk_commit_data.clone()], self.hash_algo, lex_index)
     }
 
     /// `insert_parent_or_die()`
@@ -636,19 +713,8 @@ impl CommitGraph {
 
         let generation = if g.read_generation_data.get() {
             let chunk = g.chunk_generation_data.as_ref().expect("the data is read");
-            let offset = get_be32(&g.map, chunk.start + 4 * lex_index as usize);
-            if offset & CORRECTED_COMMIT_DATE_OFFSET_OVERFLOW != 0 {
-                let Some(overflow) = &g.chunk_generation_data_overflow else {
-                    die!("commit-graph requires overflow generation data but has none");
-                };
-                let offset_pos = (offset ^ CORRECTED_COMMIT_DATE_OFFSET_OVERFLOW) as usize;
-                if overflow.len() / 8 <= offset_pos {
-                    die!("commit-graph overflow generation data is too small");
-                }
-                date.wrapping_add(get_be64(&g.map, overflow.start + 8 * offset_pos))
-            } else {
-                date + u64::from(offset)
-            }
+            let overflow = g.chunk_generation_data_overflow.as_ref().map(|chunk| &g.map[chunk.clone()]);
+            corrected_date(date, &g.map[chunk.clone()], overflow, lex_index)
         } else {
             level.into()
         };
@@ -679,15 +745,14 @@ impl CommitGraph {
             return true;
         }
         let mut parent_data_pos = (second & GRAPH_EDGE_LAST_MASK) as usize;
-        let edges = g.chunk_extra_edges.clone().unwrap_or(0..0);
+        let edges = &g.map[g.chunk_extra_edges.clone().unwrap_or(0..0)];
         loop {
-            if edges.len() / 4 <= parent_data_pos {
+            let Some(edge_value) = extra_edge(edges, parent_data_pos) else {
                 error!("commit-graph extra-edges pointer out of bounds");
                 list_free(item.parents_cell().take());
                 item.object.set_parsed(false);
                 return false;
-            }
-            let edge_value = get_be32(&g.map, edges.start + 4 * parent_data_pos);
+            };
             pptr = list_insert_at(g.parent_or_die(edge_value & GRAPH_EDGE_LAST_MASK), pptr);
             parent_data_pos += 1;
             if edge_value & GRAPH_LAST_EDGE != 0 {
@@ -1951,4 +2016,118 @@ pub fn commit_graph_verify(g: Option<&Rc<CommitGraph>>, flags: u32) -> i32 {
 /// commit.
 pub fn disable_commit_graph(r: &'static Repository) {
     r.commit_graph_disabled.set(true);
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::proofs::{may_die, reporting};
+
+    /// The smallest file has 1100 bytes; this one has room for chunks of any size up to its hash.
+    const SIZE: usize = 1160;
+    const RAW: usize = 20;
+
+    /// What I03 shows for `read_table_of_contents()`: the chunks are in front of the hash of the file. Each is asked for once.
+    fn any_chunk(_: &ChunkFile, _: u32) -> Option<Range<usize>> {
+        let (start, end): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(start <= end && end <= SIZE - RAW);
+        kani::any::<bool>().then_some(start..end)
+    }
+
+    fn any_contents(_: &[u8], _: HashAlgo, _: usize, _: usize, _: u64) -> Option<ChunkFile> {
+        kani::any::<bool>().then(ChunkFile::default)
+    }
+
+    /// What `read_oid_fanout()` checks first; the values are those of I02.
+    fn any_fanout(fanout: &[u8]) -> bool {
+        fanout.len() == GRAPH_FANOUT_SIZE && kani::any()
+    }
+
+    may_die! {
+        #[kani::unwind(6)]
+        #[kani::stub(crate::chunk_format::ChunkFile::chunk, any_chunk)]
+        #[kani::stub(crate::chunk_format::ChunkFile::read_table_of_contents, any_contents)]
+        #[kani::stub(read_oid_fanout, any_fanout)]
+        fn i03_graph_layout() {
+            let map: [u8; SIZE] = kani::any();
+            let got = read_layout(&map, HashAlgo::Sha1, || (kani::any(), kani::any()));
+            if let Some(g) = &got {
+                let pos: u32 = kani::any();
+                if pos < g.num_commits {
+                    let at = pos as usize;
+                    assert!((at + 1) * RAW <= g.chunk_oid_lookup.len(), "the name of the commit");
+                    assert!((at + 1) * graph_data_width(HashAlgo::Sha1) <= g.chunk_commit_data.len(), "the data of the commit");
+                    commit_fields(&map[g.chunk_commit_data.clone()], HashAlgo::Sha1, pos);
+                    assert!(g.chunk_generation_data.as_ref().is_none_or(|c| 4 * (at + 1) <= c.len()), "its generation");
+                    if let Some(bloom) = &g.bloom {
+                        assert!(4 * (at + 1) <= bloom.indexes.len(), "its filter");
+                    }
+                }
+                assert!(g.bloom.as_ref().is_none_or(|bloom| bloom.data.len() >= BLOOMDATA_CHUNK_HEADER_SIZE), "header of the filters");
+                kani::cover!(pos == 2 && g.num_commits == 3 && g.bloom.is_some(), "a commit");
+            }
+            kani::cover!(got.is_none(), "refused");
+            kani::cover!(true, "the end is reached");
+        }
+
+        /// Any chunks with a place for each of the commits, as the layout has them.
+        #[kani::unwind(6)]
+        fn i03_graph_generation() {
+            let (data, overflow): ([u8; 12], [u8; 20]) = (kani::any(), kani::any());
+            let len: usize = kani::any_where(|&len| len <= overflow.len());
+            let overflow = kani::any::<bool>().then_some(&overflow[..len]);
+            // A date has 34 bits in the file.
+            let date: u64 = kani::any_where(|&date| date < 1 << 34);
+            let got = corrected_date(date, &data, overflow, kani::any_where(|&pos| pos < 3));
+            kani::cover!(got > 1 << 40, "from the second chunk");
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    #[kani::proof]
+    fn i03_graph_position_in_layer() {
+        let (pos, num, base): (u32, u32, u32) = (kani::any(), kani::any(), kani::any());
+        // The search for the layer ends at the first one with this, and the lowest has no base.
+        kani::assume(pos >= base);
+        let got = position_in_layer(pos, num, base);
+        assert!(got.is_none_or(|at| at < num && base + at == pos), "a commit of the layer");
+        assert!(got.is_some() || pos - base >= num, "all of them");
+        kani::cover!(got.is_some_and(|at| at > 0), "a position");
+        kani::cover!(got.is_none(), "refused");
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    fn i03_graph_extra_edges() {
+        let edges: [u8; 11] = kani::any();
+        let len: usize = kani::any_where(|&len| len <= edges.len());
+        let pos: usize = kani::any();
+        let got = extra_edge(&edges[..len], pos);
+        assert!(got.is_some() == (pos < len / 4), "exactly those that are there");
+        kani::cover!(got.is_some() && pos == 1, "an edge");
+        kani::cover!(true, "the end is reached");
+    }
+
+    /// What I02 shows for `objects_of_fanout()`.
+    fn any_values(_: &[u8]) -> Result<u32, usize> {
+        kani::any::<Option<u32>>().ok_or(kani::any_where(|&i| 0 < i && i < 256))
+    }
+
+    reporting! {
+        #[kani::unwind(5)]
+        #[kani::stub(crate::hash_lookup::objects_of_fanout, any_values)]
+        fn i03_graph_fanout() {
+            let bytes: [u8; 1028] = kani::any();
+            let len: usize = kani::any_where(|&len| len <= 1028);
+            let got = read_oid_fanout(&bytes[..len]);
+            // Not in one expression each, since the compiler makes two of them, and one cannot be met.
+            if got {
+                assert!(len == 1024, "the size");
+                kani::cover!(true, "accepted");
+            } else {
+                kani::cover!(len == 1024, "refused");
+            }
+            kani::cover!(true, "the end is reached");
+        }
+    }
 }
