@@ -18,6 +18,9 @@ def record():
              (git/'index.lock').exists(),payload)
     with (base/'events').open('ab') as log:
         log.write(repr(entry).encode()+b'\n')
+    # A framed witness separates child output from free-form client diagnostics.
+    sys.stderr.buffer.write(b'[[compat-child:'+name.encode()+b']]\n')
+    sys.stderr.buffer.flush()
     if action=='clean':
         sys.stdout.buffer.write(data.upper())
     elif action=='reject' or (action=='veto' and args==['prepared']):

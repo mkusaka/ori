@@ -131,7 +131,7 @@ pub(super) fn install<H: HashKind>(
     for (i, (file, _)) in files.iter().enumerate() {
         shared(file.path(), mode)?;
         if if i == 0 { opts.fsync_pack } else { opts.fsync_index } {
-            file.file().sync_all().map_err(io_error)?;
+            rustix::fs::fsync(file.file()).map_err(|e| Error::io("sync", file.path(), e.into()))?;
         }
     }
     for (file, path) in &files {

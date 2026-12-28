@@ -22,8 +22,24 @@ if change.startswith('unsupported'):
     sys.exit('not supported by fori yet: control')
 if change == 'hook-env':
     os.environ['EXTRA_HOOK_VARIABLE'] = 'unexpected'
-p = subprocess.run([git,*args],stdout=subprocess.PIPE)
-out = p.stdout
+p = subprocess.run([git,*args],capture_output=True)
+out,err = p.stdout,p.stderr
+if change == 'diagnostic':
+    err = b'changed diagnostic'
+elif change == 'quiet':
+    err = b''
+elif change == 'child':
+    err = err.replace(b'pre-commit',b'pre-commix')
+elif change == 'summary':
+    out = b'new summary'
+elif change == 'no-summary':
+    out = b''
+elif change == 'tmp-extra':
+    Path('.git/objects/pack/tmp_pack_ABC123').touch()
+elif change == 'tmp-clean':
+    for path in Path('.git/objects/pack').glob('tmp_pack_*'):
+        path.unlink()
+sys.stderr.buffer.write(err)
 if change == 'stdout':
     out = bytes([out[0]^1])+out[1:]
 elif change == 'reflog':
@@ -62,16 +78,25 @@ def main():
                            ('object','objects'),('mode','repo/a'),('unsupported-dirty','index.lock'),
                            ('unreachable','objects'),('orphan','pack-'),('symlink','repo/link'),
                            ('hook-env','events'),('unsupported-touch','identity'),
-                           ('unsupported','not supported')]:
+                           ('diagnostic','cat-file'),('quiet','stderr'),('child','stderr'),
+                           ('summary','commit'),('no-summary','stdout'),('tmp-extra','tmp_pack_'),
+                           ('tmp-clean',''),('unsupported','not supported')]:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
             wrapper = base/'client'
             script = f'git={git!r}\nchange={change!r}\n'+PROGRAM
             wrapper.write_text('#!/bin/sh\nexec '+shlex.join([sys.executable,'-c',script])+' "$@"\n')
             wrapper.chmod(0o755)
-            scenario = {'mode':'status.empty','hook':'hook.pre-commit','hook-env':'hook.pre-commit','object':'add.seed','stat':'add.seed'}.get(change,'rev-parse.seed')
+            scenario = {'mode':'status.empty','hook':'hook.pre-commit','hook-env':'hook.pre-commit',
+                        'object':'add.seed','stat':'add.seed','child':'hook.pre-commit',
+                        'diagnostic':'cat-file.unknown','quiet':'cat-file.unknown',
+                        'summary':'commit.seed','no-summary':'commit.seed',
+                        'tmp-extra':'index-pack.truncated','tmp-clean':'index-pack.truncated'
+                        }.get(change,'rev-parse.seed')
             result,detail = compare(base,git,str(wrapper),'sha1-files',cases[scenario])
-            ok = result == ('not supported' if change=='unsupported' else 'different') and wanted in detail
+            expected = {'unsupported':'not supported','diagnostic':'equal, other wording',
+                        'summary':'equal, other wording','tmp-clean':'equal'}.get(change,'different')
+            ok = result == expected and wanted in detail
             print(change,'detected' if ok else 'FAILED',detail)
             failed |= not ok
     return int(failed)

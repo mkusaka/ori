@@ -221,6 +221,8 @@ def observed(name, action='record'):
 
 
 cases = {'cat-file.broken':broken,'index-pack.repeat':pack_case,'first':first,'odd':odd,'index-pack.truncated':truncated,
+         'rev-parse.tree':single(step('rev-parse','--verify','HEAD^{tree}')),
+         'cat-file.tree':single(step('cat-file','-p','HEAD^{tree}')),
          'rev-parse.unknown':single(step('rev-parse','--verify','unknown')),
          'cat-file.unknown':single(step('cat-file','-p','unknown'))}
 cases.update(variants=variants, changes=changes, reverse=reverse)

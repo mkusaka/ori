@@ -26,7 +26,10 @@ impl Repo {
         let git = std::env::var_os("FORI_GIT").map(PathBuf::from).unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git")
         });
-        let mut child = Command::new(git)
+        self.command(git, args, input)
+    }
+    fn command(&self, program: PathBuf, args: &[&str], input: &[u8]) -> Vec<u8> {
+        let mut child = Command::new(program)
             .args(args)
             .current_dir(&self.0)
             .env("HOME", &self.0)
@@ -41,6 +44,30 @@ impl Repo {
         let out = child.wait_with_output().expect("wait for upstream");
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         out.stdout
+    }
+    fn compare_all<H: HashKind>(&self, store: &ObjectStore<H>, label: &str) -> Test {
+        let names = self.git(&["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], &[]);
+        let expected = self.git(&["cat-file", "--batch"], &names);
+        let ids = store.all_ids()?;
+        let mut actual = Vec::new();
+        let mut data = Vec::new();
+        for id in &ids {
+            let kind = store.read(id, &mut data)?;
+            writeln!(actual, "{id} {} {}", kind.name(), data.len())?;
+            actual.extend_from_slice(&data);
+            actual.push(b'\n');
+        }
+        assert!(actual == expected, "ObjectStore differs for {label}");
+        if let Some(bin) = std::env::var_os("FORI_BIN") {
+            let cli = self.command(bin.into(), &["cat-file", "--batch"], &names);
+            assert!(cli == expected, "cat-file differs for {label}");
+            eprintln!(
+                "{} {label}: ObjectStore and cat-file --batch match upstream for all {} objects",
+                H::FORMAT.name(),
+                ids.len()
+            );
+        }
+        Ok(())
     }
     fn objects(&self) -> PathBuf {
         self.0.join(".git/objects")
@@ -91,6 +118,7 @@ fn thin<H: HashKind>() -> Test {
     store.read(&Id::parse(name.trim_ascii())?, &mut out)?;
     assert_eq!(data, out);
     target.git(&["fsck", "--full"], &[]);
+    target.compare_all(&store, "repaired thin")?;
     Ok(())
 }
 #[test]
@@ -134,6 +162,8 @@ fn loose<H: HashKind>() -> Test {
     }
     let id = store.write(ObjectKind::Blob, b"new blob")?;
     assert_eq!(repo.git(&["cat-file", "blob", &id.to_string()], &[]), b"new blob");
+    repo.compare_all(&store, "loose")?;
+    other.compare_all(&alt, "alternate")?;
     Ok(())
 }
 #[test]
@@ -221,6 +251,11 @@ fn packed<H: HashKind>() -> Test {
             repo.objects(),
             &StoreOptions { delta_cache_bytes: Some(12000), ..Default::default() },
         )?;
+        repo.compare_all(&store, kind)?;
+        let alternate = Repo::new::<H>("pack-alt")?;
+        fs::write(alternate.objects().join("info/alternates"), repo.objects().as_os_str().as_encoded_bytes())?;
+        let alt = ObjectStore::<H>::open(alternate.objects(), &Default::default())?;
+        alternate.compare_all(&alt, "packed alternate + MIDX")?;
         let mut out = Vec::new();
         for (id, data) in &objects {
             assert_eq!(store.read(id, &mut out)?, ObjectKind::Blob);

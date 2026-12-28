@@ -1,6 +1,7 @@
 """Comparable repository state.
 Normalize fixture roots (absolute paths), reftable filename salts (random),
-temporary pack suffixes (mkstemp, keep contents and multiplicity),
+temporary object/pack/index suffixes (mkstemp; run.py also allows only
+upstream to leave extra temporary object files on error, not published data),
 object placement/compression (storage choice), and index timestamps/device/
 inode to correspondence with the local file (independent filesystems).
 Index checksum becomes validity because stat fields feed it. Ignore empty
@@ -16,6 +17,7 @@ import subprocess
 
 
 TABLE = re.compile(rb'(0x[0-9a-f]{12}-0x[0-9a-f]{12}-)[0-9a-f]{8}\.ref')
+TEMP = re.compile(r'/objects/(?:pack/|[0-9a-f]{2}/)?tmp_(?:pack|idx|obj)_\w{6}$')
 OBJECT = re.compile(r'objects/(?:[0-9a-f]{2}/(?:[0-9a-f]{38}|[0-9a-f]{62})|pack/pack-[0-9a-f]{40,64}\.(?:pack|idx|rev))$')
 
 
@@ -161,7 +163,7 @@ def snapshot(git, base, env, algo, raw=False, held=None):
         if not raw and rel.endswith('/.git'):
             data = data.replace(os.fsencode(base), b'<ROOT>')
         if not raw and '/.git/' in rel:
-            if re.search(r'/objects/pack/tmp_pack_\w{6}$',rel):
+            if TEMP.search(rel):
                 key = rel[:-6] + '<random>'
                 result.setdefault(key, []).append((mode,data))
                 result[key].sort()

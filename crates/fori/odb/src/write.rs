@@ -131,7 +131,7 @@ impl<H: HashKind> ObjectStore<H> {
         };
         shared(temp.path(), self.options.shared_repository)?;
         if self.options.fsync_loose {
-            temp.file().sync_all().map_err(|e| Error::io("sync", temp.path(), e))?;
+            rustix::fs::fsync(temp.file()).map_err(|e| Error::io("sync", temp.path(), e.into()))?;
         }
         match temp.persist_new(&path) {
             Ok(()) => Ok(id),

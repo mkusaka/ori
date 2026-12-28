@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -87,22 +88,46 @@ def difference(a,b,key=''):
     return f'{key}: {repr(a)[:300]} != {repr(b)[:300]}'
 
 
-def compare(base, git, candidate, kind, scenario):
+CHILD = re.compile(rb'\[\[compat-child:[^\n]*?\]\]\n')
+
+
+def observable(args, output):
+    code,out,err = output
+    if args[0]=='commit' or (args[0]=='add' and any(a in ('-v','--verbose') for a in args[1:])):
+        out = bool(out)
+    return code,out,(bool(err), CHILD.findall(err), bool(CHILD.sub(b'',err)))
+
+
+def allow_error_temps(left, right, allowed, failed=False):
+    # Retain the exception across later checks, without hiding a different
+    # file or a candidate-only leak. Each list includes mode and bytes.
+    for key in list(left):
+        if not key.endswith('_<random>') or not isinstance(left[key],list):
+            continue
+        excess = Counter(left[key]) - Counter(right.get(key, []))
+        if failed:
+            allowed[key] = excess
+        if excess and excess == allowed.get(key):
+            remaining = sorted((Counter(left[key])-excess).elements())
+            if remaining:
+                left[key] = remaining
+            else:
+                del left[key]
+
+
+def compare(base, git, candidate, kind, scenario, findings=None):
     repos = [Repo(base/side,git,kind) for side in ('upstream','candidate')]
     result, detail = run_steps(base, repos, candidate, scenario)
     checks = [r.normalize(r.call(git,['fsck','--full','--strict'])) for r in repos]
     for side, check in zip(('upstream','candidate'),checks):
         (base/f'fsck.{side}').write_text(repr(check))
-    if result != 'equal':
-        # On early exit the deliberately damaged fixture may still be in
-        # place. Retain both checks without obscuring the first discrepancy.
-        if any(c[0] for c in checks):
-            detail += f'; fsck exits: {checks[0][0]}, {checks[1][0]}'
-        return result,detail
-    if checks[0]!=checks[1]:
-        return 'different',difference(*checks,'fsck')
-    if checks[0][0]:
-        return 'failed',repr(checks[0])
+        if findings is not None:
+            code,out,err = check
+            findings[side] = dict(exit=code,stdout=out.decode(errors='surrogateescape'),
+                                  stderr=err.decode(errors='surrogateescape'))
+    if checks[0]!=checks[1] and result!='not supported':
+        result = 'different'
+        detail = (detail+'; ' if detail else '')+'fsck findings differ'
     return result,detail
 
 
@@ -110,9 +135,13 @@ def run_steps(base, repos, candidate, scenario):
     left,right = repos
     git = left.git
     streams = [iter(scenario(repo)) for repo in repos]
+    wording = []
+    allowed = {}
     for number in range(1,10000):
         steps = [next(stream,None) for stream in streams]
-        before = difference(left.state(),right.state(),'fixture')
+        initial = [r.state() for r in repos]
+        allow_error_temps(*initial,allowed)
+        before = difference(*initial,'fixture')
         if before or steps[0] != steps[1]:
             return 'failed', before or 'different scenario instructions'
         if steps[0] is None:
@@ -131,13 +160,18 @@ def run_steps(base, repos, candidate, scenario):
                 return 'different', label+' '+delta
             return 'not supported',label+' '+repr(err)
         a,b = [r.normalize(out) for r,out in zip(repos,outputs)]
-        deltas = [difference(x,y,key) for x,y,key in zip(a,b,('exit','stdout','stderr'))]
-        deltas.append(difference(left.state(),right.state(),'state'))
+        deltas = [difference(x,y,key) for x,y,key in zip(observable(args,a),observable(args,b),
+                                                         ('exit','stdout','stderr'))]
+        if a != b:
+            wording.append(label)
+        states = [r.state() for r in repos]
+        allow_error_temps(*states,allowed,failed=a[0]>0 and a[0]==b[0])
+        deltas.append(difference(*states,'state'))
         if any(deltas):
             return 'different',label+' '+ '; '.join(filter(None,deltas))
     else:
         raise RuntimeError('scenario did not terminate')
-    return 'equal',''
+    return ('equal, other wording','; '.join(wording)) if wording else ('equal','')
 
 
 def main():
@@ -157,19 +191,24 @@ def main():
     def run(task):
         kind,name = task
         base = Path(tempfile.mkdtemp(prefix='compat-')).resolve()
+        findings = {}
         try:
-            result,detail = compare(base,opts.upstream,opts.fori,kind,cases[name])
+            result,detail = compare(base,opts.upstream,opts.fori,kind,cases[name],findings)
         except Exception:
             result,detail = 'failed',traceback.format_exc()
         if not opts.keep:
             shutil.rmtree(base)
         else:
             detail += f' {base}'
-        print(kind,name,result,detail,flush=True)
-        return dict(kind=kind,scenario=name,result=result,detail=detail)
+        if result in ('different','failed'):
+            summary = detail.splitlines()[-1].split('stderr')[0][:160]
+            print(kind,name,result,summary,flush=True)
+        return dict(kind=kind,scenario=name,result=result,detail=detail,fsck=findings)
 
     with ThreadPoolExecutor(opts.jobs) as pool:
         rows = list(pool.map(run,tasks))
+    for kind in opts.kinds.split(','):
+        print(kind,dict(Counter(row['result'] for row in rows if row['kind']==kind)))
     if opts.json:
         opts.json.write_text(json.dumps(rows,indent=2)+'\n')
     return int(any(r['result'] in ('different','failed') for r in rows))

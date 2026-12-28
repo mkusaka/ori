@@ -11,7 +11,7 @@ import time
 import tempfile
 import threading
 
-from run import binary, Repo, difference, KINDS
+from run import binary, Repo, difference, KINDS, observable
 from scenarios import seed, status, diff, cat, commit, step
 
 
@@ -28,7 +28,7 @@ def alternating(base, opts, start):
         outputs = []
         for j,r in enumerate(repos):
             tool = opts.fori if j and i%2 == start else opts.upstream
-            outputs.append((r.normalize(r.call(tool,command,data)),r.state()))
+            outputs.append((observable(command,r.normalize(r.call(tool,command,data))),r.state()))
         delta = difference(*outputs)
         if delta:
             raise RuntimeError((i,command,delta))
@@ -75,7 +75,7 @@ def refresh_race(base,opts):
             output = pending.result()
         if output[0] or r.setup('cat-file','blob',':b') != b'concurrent':
             raise RuntimeError(('lost concurrent add',output))
-        results.append((r.normalize(output),r.state()))
+        results.append((observable(status[0],r.normalize(output)),r.state()))
         r.setup('fsck','--full','--strict')
     delta = difference(*results)
     if delta:
