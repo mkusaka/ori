@@ -12,7 +12,7 @@ pub(super) fn print<H: HashKind>(
     out: &mut dyn Write,
     objects: &ObjectStore<H>,
     branch: &[u8],
-    id: Id<H>,
+    short: &[u8],
     title: &[u8],
     old: Option<Id<H>>,
     tree: Id<H>,
@@ -24,7 +24,7 @@ pub(super) fn print<H: HashKind>(
         line.extend_from_slice(b" (root-commit)");
     }
     line.push(b' ');
-    line.extend_from_slice(id.hex().as_bytes().get(..7).unwrap_or_default());
+    line.extend_from_slice(short);
     line.extend_from_slice(b"] ");
     line.extend_from_slice(title);
     line.push(b'\n');

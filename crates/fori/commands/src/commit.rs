@@ -33,6 +33,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         || config.raw("commit.cleanup").is_some()
         || config.boolean("rerere.enabled", false)?
         || config.raw("maintenance.commit-graph.auto").is_some()
+        || (opts.amend
+            && (config.raw("notes.rewriteref").is_some() || std::env::var_os("GIT_NOTES_REWRITE_REF").is_some()))
         || ctx.storage()?.shared_repository != 0
     {
         return Err(Error::unsupported("commit configuration"));
@@ -93,6 +95,8 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     let refs = revision::refs_with_sync::<H>(&ctx.repo.layout, ctx.storage()?.fsync_reference)?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
     let objects = ctx.objects::<H>()?;
+    let minimum = revision::minimum(&ctx.repo.config, &objects)?;
+    log_policy(ctx)?;
     let mut old = Vec::new();
     let current = if let Some(id) = head.id {
         if objects.read(&id, &mut old)? != ObjectKind::Commit {
@@ -133,14 +137,15 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     let path = layout.git_dir.join("COMMIT_EDITMSG");
     let message = opts.read(ctx)?;
     fs::write(&path, &message).map_err(|e| Error::io("write", &path, e))?;
-    if pre.is_some() {
-        let after = Snapshot::<H>::read(index)?;
-        candidate.tree = trees_from_index(&Store(&objects), &after.index)?;
-    }
+    // Git decides emptiness from the original candidate, even when pre-commit replaced it.
     let empty = fori_core::hash_object::<H>(ObjectKind::Tree, b"")?;
     if !opts.allow_empty && parents.len() < 2 && candidate.tree == old_tree.unwrap_or(empty) {
         ctx.out.write_all(b"nothing to commit, working tree clean\n").map_err(output_error)?;
         return Ok(ExitStatus::Failure);
+    }
+    if pre.is_some() {
+        let after = Snapshot::<H>::read(index)?;
+        candidate.tree = trees_from_index(&Store(&objects), &after.index)?;
     }
     let message_arg = path.strip_prefix(ctx.root()?).unwrap_or(&path).as_os_str();
     if ctx.hook("prepare-commit-msg", &[message_arg, OsStr::new("message")], Some(index), None)?.is_some_and(|c| c != 0)
@@ -167,7 +172,12 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     body.extend_from_slice(&extra);
     body.push(b'\n');
     body.extend_from_slice(&message);
+    message::repair_utf8(&mut body);
     let id = objects.write(ObjectKind::Commit, &body)?;
+    let mut stored = Vec::new();
+    if objects.read(&id, &mut stored)? != ObjectKind::Commit || stored != body {
+        return Err(Error::corrupt("stored commit"));
+    }
     let title = message.split(|c| *c == b'\n').next().unwrap_or_default();
     let action = std::env::var_os("GIT_REFLOG_ACTION").unwrap_or_else(|| {
         if opts.amend {
@@ -200,7 +210,9 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         let _ = ctx.hook("post-rewrite", &[OsStr::new("amend")], None, Some(input.as_bytes()));
     }
     if !opts.quiet {
-        summary::print(ctx.out, &objects, &head.name, id, title, old_tree, candidate.tree)?;
+        let hex = id.hex();
+        let short = revision::abbreviated(&objects, id, &hex, minimum)?;
+        summary::print(ctx.out, &objects, &head.name, short, title, old_tree, candidate.tree)?;
     }
     Ok(ExitStatus::Success)
 }
@@ -235,13 +247,17 @@ impl TransactionHook for RefHook<'_, '_> {
 }
 
 fn update<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, edit: Edit<'_, H>, committer: &[u8]) -> Result<()> {
-    let logs = match ctx.repo.config.get("core.logallrefupdates") {
-        Some(b"always") => LogPolicy::Always,
-        _ if ctx.repo.config.boolean("core.logallrefupdates", true)? => LogPolicy::Normal,
-        _ => LogPolicy::Existing,
-    };
+    let logs = log_policy(ctx)?;
     let mut hook = RefHook(ctx);
     refs.prepare(Transaction { edits: &[edit], committer, logs, hook: Some(&mut hook) })?.commit()
+}
+
+fn log_policy(ctx: &Context<'_>) -> Result<LogPolicy> {
+    Ok(match ctx.repo.config.get("core.logallrefupdates") {
+        Some(v) if v.eq_ignore_ascii_case(b"always") => LogPolicy::Always,
+        _ if ctx.repo.config.boolean("core.logallrefupdates", true)? => LogPolicy::Normal,
+        _ => LogPolicy::Existing,
+    })
 }
 
 fn cleanup<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, committer: &[u8]) -> Result<()> {
@@ -252,7 +268,7 @@ fn cleanup<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, committer: &[
         follow: Follow::NoDeref,
         message: b"",
     };
-    let _ = update(ctx, refs, edit, committer);
+    update(ctx, refs, edit, committer)?;
     for state in ["MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG"] {
         let _ = fs::remove_file(ctx.repo.layout.git_dir.join(Path::new(state)));
     }

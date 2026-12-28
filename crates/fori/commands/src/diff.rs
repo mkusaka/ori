@@ -55,10 +55,10 @@ fn compare<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     let parent = revision::head(layout)?.id;
     let store = ctx.objects()?;
     let raw = Raw { nul: opts.nul, quote_path: ctx.repo.config.boolean("core.quotepath", true)? };
-    let abbrev = match ctx.repo.config.get("core.abbrev") {
-        None | Some(b"auto") => 7,
-        Some(b"no") => usize::MAX,
-        Some(n) => revision::number(n)?,
+    let abbrev = if opts.style == Style::Raw && !opts.full && !opts.quiet {
+        revision::minimum(&ctx.repo.config, &store)?
+    } else {
+        usize::MAX
     };
     let mut changed = false;
     let mut buf = Vec::new();
@@ -78,8 +78,7 @@ fn compare<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
                 write!(buf, ":{:06o} {:06o} ", a.mode, b.mode).map_err(output_error)?;
                 for id in [a.id, b.id] {
                     let hex = id.hex();
-                    let bytes = hex.as_bytes();
-                    buf.extend_from_slice(bytes.get(..abbrev).unwrap_or(bytes));
+                    buf.extend_from_slice(revision::abbreviated(&store, id, &hex, abbrev)?);
                     buf.push(b' ');
                 }
             }

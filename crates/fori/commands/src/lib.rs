@@ -15,6 +15,7 @@ mod revision;
 mod stage;
 mod status;
 mod working;
+mod write_tree;
 
 use fori_core::{Error, HashKind, Reason, Result};
 use fori_odb::{ObjectStore, StoreOptions};
@@ -84,6 +85,7 @@ const COMMANDS: &[(&[u8], Driver)] = &[
     (b"merge-base", merge_base::run),
     (b"status", status::run),
     (b"add", add::run),
+    (b"write-tree", write_tree::run),
     (b"diff", diff::run),
     (b"commit", commit::run),
     (b"cat-file", cat_file::run),

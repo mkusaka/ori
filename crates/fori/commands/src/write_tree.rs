@@ -63,7 +63,9 @@ fn subtree<H: HashKind>(store: &impl Trees<H>, mut root: Id<H>, prefix: &[u8]) -
                 break;
             }
         }
-        root = child.ok_or_else(|| Error::invalid("write-tree: prefix not found"))?;
+        root = child.ok_or_else(|| {
+            Error::invalid(format!("git-write-tree: prefix {} not found", String::from_utf8_lossy(prefix)))
+        })?;
     }
     Ok(root)
 }

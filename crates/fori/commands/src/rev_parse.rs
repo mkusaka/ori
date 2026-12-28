@@ -1,7 +1,6 @@
 //! Layout queries do not open the object store. Verification delays output until the last argument.
 use crate::{Context, ExitStatus, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
-use fori_odb::Prefix;
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -16,14 +15,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--abbrev-ref" => abbrev = true,
             bytes if bytes == b"--short" || bytes.starts_with(b"--short=") => {
                 verify = true;
-                short = Some(match bytes.strip_prefix(b"--short=") {
-                    Some(n) => revision::number(n)?,
-                    None => match ctx.repo.config.get("core.abbrev") {
-                        None | Some(b"auto") => 7,
-                        Some(b"no") => usize::MAX,
-                        Some(value) => revision::number(value)?,
-                    },
-                });
+                short = Some(bytes.strip_prefix(b"--short=").map(revision::number).transpose()?);
             }
             b"--git-dir" => {
                 let path = if let Some(dir) = &ctx.git_dir {
@@ -75,7 +67,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     Ok(ExitStatus::Success)
 }
 
-fn render<H: HashKind>(ctx: &Context<'_>, spec: &[u8], short: Option<usize>, abbrev: bool) -> Result<Vec<u8>> {
+fn render<H: HashKind>(ctx: &Context<'_>, spec: &[u8], short: Option<Option<usize>>, abbrev: bool) -> Result<Vec<u8>> {
     let rev = revision::resolve::<H>(ctx, spec)?;
     if abbrev {
         let Some(name) = rev.name else { return Ok(Vec::new()) };
@@ -103,14 +95,11 @@ fn render<H: HashKind>(ctx: &Context<'_>, spec: &[u8], short: Option<usize>, abb
     let bytes = hex.as_bytes();
     if let Some(n) = short {
         let objects = ctx.objects::<H>()?;
-        for len in n.max(4)..bytes.len() {
-            let prefix = bytes.get(..len).ok_or_else(|| Error::invalid("invalid abbreviation length"))?;
-            match objects.find_prefix(prefix)? {
-                Prefix::Ambiguous => continue,
-                Prefix::One(id) if id != rev.id => continue,
-                _ => return Ok(prefix.to_owned()),
-            }
-        }
+        let minimum = match n {
+            Some(n) => n,
+            None => revision::minimum(&ctx.repo.config, &objects)?,
+        };
+        return Ok(revision::abbreviated(&objects, rev.id, &hex, minimum)?.to_owned());
     }
     Ok(bytes.to_owned())
 }

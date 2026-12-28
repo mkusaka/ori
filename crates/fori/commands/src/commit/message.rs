@@ -104,6 +104,20 @@ impl Options {
     }
 }
 
+/// Git interprets invalid UTF-8 bytes in the commit buffer as Latin-1.
+pub(super) fn repair_utf8(bytes: &mut Vec<u8>) {
+    if std::str::from_utf8(bytes).is_ok() {
+        return;
+    }
+    let mut fixed = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        fixed.push_str(chunk.valid());
+        fixed.extend(chunk.invalid().iter().copied().map(char::from));
+    }
+    *bytes = fixed.into_bytes();
+    let _ = std::io::Write::write_all(&mut io::stderr(), b"Warning: commit message did not conform to UTF-8.\n");
+}
+
 /// Default non-editor cleanup: remove trailing spaces and squeeze blank lines; retain comments.
 pub(super) fn clean(bytes: &mut Vec<u8>) -> Result<()> {
     if bytes.contains(&0) {

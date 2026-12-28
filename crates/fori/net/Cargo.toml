@@ -14,3 +14,11 @@ workspace = true
 fori-core.workspace = true
 memchr.workspace = true
 smol.workspace = true
+hyper.workspace = true
+http-body-util.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+zlib-rs.workspace = true
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["server"] }

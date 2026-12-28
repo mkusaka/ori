@@ -28,6 +28,45 @@ pub(super) struct Revision<H: HashKind> {
     pub mode: Option<u32>,
 }
 
+pub(super) fn minimum<H: HashKind>(config: &fori_repo::Config, store: &ObjectStore<H>) -> Result<usize> {
+    match config.get("core.abbrev") {
+        None | Some(b"auto") => {
+            // Git odb.c:odb_find_abbrev_len uses half the packed object count's bit length.
+            let count = store.approximate_count()?;
+            Ok((usize::BITS.saturating_sub(count.leading_zeros()) as usize).div_ceil(2).max(7))
+        }
+        Some(b"no") => Ok(usize::MAX),
+        Some(value) => {
+            let n = number(value)?;
+            if n < 4 || n > Id::<H>::null().hex().as_bytes().len() {
+                return Err(Error::invalid("invalid core.abbrev"));
+            }
+            Ok(n)
+        }
+    }
+}
+
+pub(super) fn abbreviated<'a, H: HashKind>(
+    store: &ObjectStore<H>,
+    id: Id<H>,
+    hex: &'a fori_core::Hex,
+    n: usize,
+) -> Result<&'a [u8]> {
+    let bytes = hex.as_bytes();
+    for len in n.max(4)..bytes.len() {
+        let prefix = bytes.get(..len).ok_or_else(|| Error::invalid("invalid abbreviation length"))?;
+        if id.is_null() {
+            return Ok(prefix);
+        }
+        match store.find_prefix(prefix)? {
+            Prefix::Ambiguous => continue,
+            Prefix::One(other) if other != id => continue,
+            _ => return Ok(prefix),
+        }
+    }
+    Ok(bytes)
+}
+
 fn missing() -> Error {
     Error::invalid("Needed a single revision")
 }

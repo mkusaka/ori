@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 //! Re-exec this test binary as the driver so environment and signals stay local to each command.
+#[path = "line/interruption.rs"]
+mod interruption;
 use std::{
     env, fs,
     path::PathBuf,
@@ -19,6 +21,15 @@ fn main() -> Test {
         println!("{hash}: rev-parse, status, cached diff match upstream");
         repo.add_cases()?;
         println!("{hash}: foreign lock, filter visibility, concurrent refresh and racy index passed");
+        repo.hooks()?;
+        println!("{hash}: staged and -a pre-commit replacement and prepared veto passed");
+        repo.changed_file()?;
+        repo.kill()?;
+        println!("{hash}: file replacement and SIGKILL recovery passed");
+        if hash == "sha1" {
+            repo.packed_abbreviation()?;
+            println!("{hash}: packed object count controls staged abbreviation");
+        }
     }
     Ok(())
 }
@@ -138,6 +149,29 @@ impl Fixture {
         self.driver(&["add", "--", "b"])?;
         assert_eq!(self.setup(&["diff", "--name-only"])?.stdout, b"a\n");
         self.setup(&["fsck", "--full"])?;
+        Ok(())
+    }
+
+    fn packed_abbreviation(&self) -> Test {
+        use std::{io::Write, process::Stdio};
+        // The first automatic width transition needs 2^14 packed objects, not a large worktree.
+        let mut stream = Vec::new();
+        for n in 0..16384u32 {
+            stream.extend_from_slice(b"blob\ndata 4\n");
+            stream.extend_from_slice(&n.to_be_bytes());
+            stream.push(b'\n');
+        }
+        let mut child = self
+            .command(false)?
+            .args(["-c", "core.compression=0", "fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().ok_or("fast-import stdin")?.write_all(&stream)?;
+        assert!(child.wait()?.success());
+        self.write("bench-input", b"xxxxxxxxxx")?;
+        self.setup(&["add", "bench-input"])?;
+        self.compare(&["diff", "--cached", "--raw", "-z"])?;
+        self.compare(&["rev-parse", "--short", "HEAD"])?;
         Ok(())
     }
 

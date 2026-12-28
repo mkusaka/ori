@@ -1,0 +1,203 @@
+//! Caller supplies already parsed endpoints, after checking protocol policy.
+use crate::{invalid, unsupported};
+use smol::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    io,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::Path,
+};
+
+pub struct Upload {
+    pub input: ChildStdin,
+    pub output: ChildStdout,
+    child: Child,
+}
+impl Upload {
+    fn spawn(mut command: Command) -> io::Result<Self> {
+        clean(&mut command);
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
+        Ok(Self {
+            input: child.stdin.take().ok_or_else(|| invalid("no child stdin"))?,
+            output: child.stdout.take().ok_or_else(|| invalid("no child stdout"))?,
+            child,
+        })
+    }
+    pub async fn finish(mut self) -> io::Result<()> {
+        drop(self.input);
+        drop(self.output);
+        let status = self.child.status().await?;
+        if !status.success() {
+            return Err(io::Error::other(format!("upload-pack: {status}")));
+        }
+        Ok(())
+    }
+    /// Pass `Command::new("git-upload-pack")` or the configured helper.
+    /// Direct argv keeps non-UTF8 names intact without a local shell.
+    pub fn local(mut command: Command, path: &Path) -> io::Result<Self> {
+        check(path.as_os_str())?;
+        command.arg(path).env("GIT_PROTOCOL", "version=2");
+        Self::spawn(command)
+    }
+}
+fn clean(c: &mut Command) {
+    // Repository-local environment names from Git environment.c:local_repo_env.
+    for name in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        c.env_remove(name);
+    }
+}
+fn check(value: &OsStr) -> io::Result<()> {
+    if value.is_empty() || value.as_bytes().starts_with(b"-") || value.as_bytes().contains(&0) {
+        return Err(invalid("invalid upload-pack endpoint"));
+    }
+    Ok(())
+}
+fn remote(path: &OsStr) -> OsString {
+    let mut bytes = b"git-upload-pack '".to_vec();
+    for &c in path.as_bytes() {
+        if matches!(c, b'\'' | b'!') {
+            bytes.extend_from_slice(&[b'\'', b'\\', c, b'\'']);
+        } else {
+            bytes.push(c)
+        }
+    }
+    bytes.push(b'\'');
+    OsString::from_vec(bytes)
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Variant {
+    Open,
+    Plink,
+    Tortoise,
+    Simple,
+    Auto,
+}
+#[derive(Clone, Copy)]
+pub enum Family {
+    V4,
+    V6,
+}
+
+fn executable(command: &OsStr) -> Vec<u8> {
+    let mut quote = None;
+    let mut word = Vec::new();
+    let mut bytes = command.as_bytes().trim_ascii_start().iter().copied();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'\\' if quote != Some(b'\'') => {
+                if let Some(next) = bytes.next() {
+                    word.push(next)
+                }
+            }
+            b'\'' | b'"' if quote.is_none() => quote = Some(b),
+            _ if quote == Some(b) => quote = None,
+            _ if quote.is_none() && b.is_ascii_whitespace() => break,
+            _ => word.push(b),
+        }
+    }
+    word
+}
+
+#[derive(Default)]
+pub struct Ssh {
+    /// core.sshCommand, before environment overrides.
+    pub command: Option<OsString>,
+    /// ssh.variant, before environment overrides.
+    pub variant: Option<OsString>,
+    pub family: Option<Family>,
+}
+impl Ssh {
+    pub async fn connect(&self, host: &OsStr, port: Option<u16>, path: &OsStr) -> io::Result<Upload> {
+        check(host)?;
+        check(path)?;
+        let shell = env::var_os("GIT_SSH_COMMAND").or_else(|| self.command.clone());
+        let program = shell.clone().or_else(|| env::var_os("GIT_SSH")).unwrap_or_else(|| "ssh".into());
+        let variant = env::var_os("GIT_SSH_VARIANT").or_else(|| self.variant.clone()).unwrap_or_else(|| "auto".into());
+        let mut kind = match variant.as_bytes().to_ascii_lowercase().as_slice() {
+            b"auto" => {
+                let word = if shell.is_some() { executable(&program) } else { program.as_bytes().to_vec() };
+                match word.rsplit(|&b| b == b'/').next().unwrap_or_default().to_ascii_lowercase().as_slice() {
+                    b"ssh" | b"ssh.exe" => Variant::Open,
+                    b"plink" | b"plink.exe" => Variant::Plink,
+                    b"tortoiseplink" | b"tortoiseplink.exe" => Variant::Tortoise,
+                    _ => Variant::Auto,
+                }
+            }
+            b"simple" => Variant::Simple,
+            b"plink" | b"putty" => Variant::Plink,
+            b"tortoiseplink" => Variant::Tortoise,
+            _ => Variant::Open,
+        };
+        let make = |kind, probe| {
+            let mut c = if shell.is_some() {
+                let mut c = Command::new("/bin/sh");
+                let mut script = program.clone();
+                script.push(" \"$@\"");
+                c.arg("-c").arg(script).arg(&program);
+                c
+            } else {
+                Command::new(&program)
+            };
+            if probe {
+                c.arg("-G");
+            }
+            if kind == Variant::Open {
+                c.args(["-o", "SendEnv=GIT_PROTOCOL"]).env("GIT_PROTOCOL", "version=2");
+            }
+            if let Some(family) = self.family {
+                c.arg(match family {
+                    Family::V4 => "-4",
+                    Family::V6 => "-6",
+                });
+            }
+            if kind == Variant::Tortoise {
+                c.arg("-batch");
+            }
+            if let Some(p) = port {
+                c.arg(if kind == Variant::Open { "-p" } else { "-P" }).arg(p.to_string());
+            }
+            c.arg(host);
+            c
+        };
+        if kind == Variant::Auto {
+            let mut probe = make(Variant::Open, true);
+            clean(&mut probe);
+            kind = if probe
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status()
+                .await
+                .is_ok_and(|s| s.success())
+            {
+                Variant::Open
+            } else {
+                Variant::Simple
+            };
+        }
+        if kind == Variant::Simple && (port.is_some() || self.family.is_some()) {
+            return Err(unsupported("simple ssh cannot select port or address family"));
+        }
+        let mut c = make(kind, false);
+        c.arg(remote(path));
+        Upload::spawn(c)
+    }
+}

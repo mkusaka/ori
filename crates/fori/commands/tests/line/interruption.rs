@@ -1,0 +1,110 @@
+#![forbid(unsafe_code)]
+use super::{Fixture, Test};
+use std::{
+    fs,
+    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+};
+
+impl Fixture {
+    fn install(&self, name: &str, body: &str) -> Test {
+        let file = format!(".git/hooks/{name}");
+        self.write(&file, format!("#!/bin/sh\nset -eu\n{body}\n").as_bytes())?;
+        fs::set_permissions(self.dir.join(file), fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
+    pub(super) fn hooks(&self) -> Test {
+        self.install(
+            "pre-commit",
+            r#"test "$GIT_EDITOR" = :
+case "$GIT_INDEX_FILE" in
+    *.lock) test -f .git/index.lock ;;
+    .git/index) test ! -e .git/index.lock ;;
+    *) exit 2 ;;
+esac
+printf '%s' "$GIT_INDEX_FILE" >extra
+"$FORI_GIT" add -- extra"#,
+        )?;
+        self.driver(&["commit", "-qm", "staged"])?;
+        assert_eq!(self.setup(&["show", "HEAD:extra"])?.stdout, b".git/index");
+        self.write("a", b"all\n")?;
+        self.driver(&["commit", "-aqm", "all"])?;
+        assert!(self.setup(&["show", "HEAD:extra"])?.stdout.ends_with(b"/.git/index.lock"));
+        assert_eq!(self.setup(&["show", "HEAD:a"])?.stdout, b"all\n");
+        assert_eq!(self.setup(&["diff", "--cached", "--name-only"])?.stdout, b"");
+        fs::remove_file(self.dir.join(".git/hooks/pre-commit"))?;
+        self.install(
+            "reference-transaction",
+            r#"echo "$1" >>.git/phases
+cat >/dev/null
+test "$1" != prepared"#,
+        )?;
+        let before = self.setup(&["rev-parse", "HEAD"])?.stdout;
+        let index = fs::read(self.dir.join(".git/index"))?;
+        self.write("a", b"refused\n")?;
+        let refused = self.command(true)?.args(["commit", "-am", "refused"]).output()?;
+        assert_eq!(refused.status.code(), Some(128), "{refused:?}");
+        assert_eq!(self.setup(&["rev-parse", "HEAD"])?.stdout, before);
+        assert_eq!(fs::read(self.dir.join(".git/index"))?, index);
+        assert_eq!(fs::read(self.dir.join(".git/phases"))?, b"preparing\nprepared\naborted\n");
+        assert!(!self.dir.join(".git/index.lock").exists());
+        fs::remove_file(self.dir.join(".git/hooks/reference-transaction"))?;
+        self.setup(&["fsck", "--full"])?;
+        Ok(())
+    }
+
+    pub(super) fn changed_file(&self) -> Test {
+        // The scan pins both stats before the filter on a replaces b. Never attach
+        // b's original stat to bytes read from its replacement.
+        self.write(".gitattributes", b"a filter=replace\n")?;
+        self.setup(&["config", "filter.replace.clean", "echo replacement >new-b && mv new-b b && cat"])?;
+        self.write("a", b"modified after commit")?;
+        self.write("b", b"before replacement")?;
+        self.driver(&["add", "a", "b"])?;
+        assert_eq!(self.setup(&["show", ":b"])?.stdout, b"replacement\n");
+        assert_eq!(self.setup(&["diff", "--name-only", "--", "b"])?.stdout, b"");
+        self.setup(&[
+            "config",
+            "filter.replace.clean",
+            "echo replacement >new-b && chmod +x new-b && mv new-b b && cat",
+        ])?;
+        self.write("a", b"second replacement")?;
+        self.write("b", b"before mode change")?;
+        let index = fs::read(self.dir.join(".git/index"))?;
+        let output = self.command(true)?.args(["add", "a", "b"]).output()?;
+        assert_eq!(output.status.code(), Some(128), "{output:?}");
+        assert_eq!(fs::read(self.dir.join("b"))?, b"replacement\n");
+        assert_eq!(fs::read(self.dir.join(".git/index"))?, index);
+        assert!(!self.dir.join(".git/index.lock").exists());
+        fs::remove_file(self.dir.join(".gitattributes"))?;
+        self.setup(&["fsck", "--full"])?;
+        Ok(())
+    }
+
+    pub(super) fn kill(&self) -> Test {
+        self.install(
+            "pre-commit",
+            r#"test -s .git/index.lock
+kill -KILL "$PPID""#,
+        )?;
+        let before = self.setup(&["rev-parse", "HEAD"])?.stdout;
+        let index = fs::read(self.dir.join(".git/index"))?;
+        let output = self.command(true)?.args(["commit", "-am", "interrupted"]).output()?;
+        assert_eq!(output.status.signal(), Some(9), "{output:?}");
+        assert_eq!(fs::read(self.dir.join(".git/index"))?, index);
+        assert_eq!(self.setup(&["rev-parse", "HEAD"])?.stdout, before);
+        self.setup(&["fsck", "--full"])?;
+        self.setup(&["ls-files", "--stage"])?;
+        let stale = self.dir.join(".git/index.lock");
+        let candidate = fs::read(&stale)?;
+        let result = self.command(true)?.args(["add", "a"]).output()?;
+        assert_eq!(result.status.code(), Some(128));
+        assert_eq!(fs::read(&stale)?, candidate);
+        fs::remove_file(stale)?;
+        fs::remove_file(self.dir.join(".git/hooks/pre-commit"))?;
+        self.setup(&["add", "a"])?;
+        self.setup(&["commit", "-qm", "recovery"])?;
+        self.setup(&["fsck", "--full"])?;
+        Ok(())
+    }
+}

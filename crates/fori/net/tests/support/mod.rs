@@ -1,0 +1,342 @@
+#![forbid(unsafe_code)]
+//! Loopback CGI fixture, also used by the provider trial.
+use fori_core::{HashKind, Id, Sha1, Sha256};
+use fori_net::{
+    http::{Client, Follow, Operation},
+    packet::{Band, Packet, Reader},
+    process::Upload,
+    protocol::{self, Event, Round, Section},
+    runtime::{Io, Spawn},
+    tls,
+};
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    Request, Response, Uri, Version,
+    body::{Bytes, Incoming},
+    server::conn::{http1, http2},
+    service::service_fn,
+};
+use rustls::{ClientConfig, ServerConfig};
+use smol::{
+    Async, Timer,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    process::Command,
+};
+use std::{
+    fs, io,
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
+const LIMIT: Duration = Duration::from_secs(10);
+const LARGE: usize = 2 * 1024 * 1024;
+static SERIAL: AtomicUsize = AtomicUsize::new(0);
+
+mod stress;
+pub(crate) fn bounded(task: impl Future<Output = io::Result<()>>) {
+    smol::block_on(smol::future::or(task, async {
+        Timer::after(Duration::from_secs(30)).await;
+        Err(io::ErrorKind::TimedOut.into())
+    }))
+    .unwrap();
+}
+fn git() -> PathBuf {
+    let path = std::env::var_os("FORI_GIT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git"));
+    assert!(path.is_file(), "set FORI_GIT to upstream git");
+    path.canonicalize().unwrap()
+}
+struct Repo(PathBuf);
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+impl Repo {
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(git());
+        cmd.current_dir(&self.0)
+            .env("HOME", &self.0)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+            ]);
+        cmd
+    }
+    async fn run(&self, args: &[&str]) -> io::Result<Vec<u8>> {
+        let output = self.command().args(args).output().await?;
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        Ok(output.stdout)
+    }
+    async fn new<H: HashKind>() -> io::Result<Self> {
+        let root =
+            std::env::temp_dir().join(format!("fori-net-{}-{}", std::process::id(), SERIAL.fetch_add(1, SeqCst)));
+        fs::create_dir(&root)?;
+        let repo = Self(root);
+        repo.run(&["init", "-q", "-b", "main", &format!("--object-format={}", H::FORMAT.name())]).await?;
+        fs::write(repo.0.join("hello"), b"hello\n")?;
+        repo.run(&["add", "hello"]).await?;
+        repo.run(&["commit", "-qm", "one"]).await?;
+        Ok(repo)
+    }
+    async fn verify<H: HashKind>(&self, head: Id<H>) -> io::Result<()> {
+        assert_eq!(self.run(&["rev-parse", "HEAD"]).await?, format!("{}\n", head.hex().as_str()).as_bytes());
+        let hash = self.run(&["index-pack", "--strict", "received.pack"]).await?;
+        assert!(Id::<H>::from_hex(hash.trim_ascii()).is_some());
+        eprintln!(
+            "{} ls-refs HEAD={} index-pack={}",
+            H::FORMAT.name(),
+            head.hex().as_str(),
+            String::from_utf8_lossy(hash.trim_ascii())
+        );
+        Ok(())
+    }
+    async fn backend(&self, req: Request<Incoming>) -> io::Result<Bytes> {
+        let (parts, body) = req.into_parts();
+        let bytes = body.collect().await.map_err(io::Error::other)?.to_bytes();
+        let mut cmd = self.command();
+        cmd.arg("http-backend")
+            .env("GIT_PROJECT_ROOT", &self.0)
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("PATH_INFO", format!("/.git{}", parts.uri.path()))
+            .env("QUERY_STRING", parts.uri.query().unwrap_or_default())
+            .env("REQUEST_METHOD", parts.method.as_str())
+            .env("HTTP_GIT_PROTOCOL", parts.headers["git-protocol"].to_str().unwrap())
+            .env("CONTENT_LENGTH", bytes.len().to_string());
+        if let Some(ct) = parts.headers.get("content-type") {
+            cmd.env("CONTENT_TYPE", ct.to_str().unwrap());
+        }
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
+        child.stdin.take().unwrap().write_all(&bytes).await?;
+        let result = child.output().await?;
+        assert!(result.status.success());
+        let start = result.stdout.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        Ok(Bytes::from(result.stdout).slice(start..))
+    }
+}
+async fn discover<R: AsyncRead + Unpin, H: HashKind>(reader: &mut Reader<R>) -> io::Result<()> {
+    assert_eq!(reader.read().await?, Packet::Data(b"version 2\n"));
+    let mut keys = Vec::new();
+    loop {
+        match reader.read().await? {
+            Packet::Flush => break,
+            Packet::Data(data) => {
+                let cap = protocol::capability(data)?;
+                if cap.key == b"object-format" {
+                    assert_eq!(cap.value, Some(H::FORMAT.name().as_bytes()))
+                }
+                keys.push(cap.key.to_vec());
+            }
+            p => panic!("discovery {p:?}"),
+        }
+    }
+    for key in [b"ls-refs".as_slice(), b"fetch", b"object-format"] {
+        assert!(keys.iter().any(|k| k == key))
+    }
+    Ok(())
+}
+async fn refs<R: AsyncRead + Unpin, H: HashKind>(reader: &mut Reader<R>) -> io::Result<Id<H>> {
+    let mut head = None;
+    loop {
+        match reader.read().await? {
+            Packet::Flush => break,
+            Packet::Data(bytes) => {
+                let r = protocol::reference::<H>(bytes)?;
+                if r.name == b"HEAD" {
+                    assert_eq!(r.symref, Some(b"refs/heads/main".as_slice()));
+                    head = r.id;
+                }
+            }
+            p => panic!("ls-refs {p:?}"),
+        }
+    }
+    Ok(head.unwrap())
+}
+async fn pack<R: AsyncRead + Unpin, H: HashKind>(reader: &mut Reader<R>, repo: &Repo) -> io::Result<()> {
+    let mut file = smol::fs::File::create(repo.0.join("received.pack")).await?;
+    let mut section = Section::Header;
+    loop {
+        match section.accept::<H>(reader.read().await?)? {
+            Event::Section(Section::End) => break,
+            Event::Section(Section::Pack) | Event::Band(Band::Progress(_)) => {}
+            Event::Band(Band::Pack(bytes)) => file.write_all(bytes).await?,
+            other => panic!("fetch {other:?}"),
+        }
+    }
+    file.flush().await
+}
+pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
+    let repo = Repo::new::<H>().await?;
+    let mut helper = repo.command();
+    helper.arg("upload-pack");
+    let mut upload = Upload::local(helper, &repo.0)?;
+    let mut reader = Reader::new(&mut upload.output);
+    discover::<_, H>(&mut reader).await?;
+    upload.input.write_all(&protocol::ls_refs::<H>(true)?).await?;
+    let head = refs::<_, H>(&mut reader).await?;
+    upload.input.write_all(&protocol::fetch(&[head], &[], Round::Done)?).await?;
+    pack::<_, H>(&mut reader, &repo).await?;
+    upload.finish().await?;
+    repo.verify(head).await
+}
+
+#[derive(Default)]
+struct Stats {
+    connections: AtomicUsize,
+    parallel: AtomicUsize,
+    resets: AtomicUsize,
+    stalls: AtomicUsize,
+}
+async fn serve(req: Request<Incoming>, repo: Arc<Repo>, stats: Arc<Stats>) -> io::Result<Response<Full<Bytes>>> {
+    let mut builder = Response::builder();
+    let data = match req.uri().path() {
+        "/old/info/refs" => {
+            builder = builder.status(301).header("location", "../../info/refs?service=git-upload-pack");
+            Bytes::new()
+        }
+        "/parallel" => {
+            stats.parallel.fetch_add(1, SeqCst);
+            while stats.parallel.load(SeqCst) < 200 {
+                Timer::after(Duration::from_millis(2)).await;
+            }
+            Bytes::from_static(b"ok")
+        }
+        "/slow" => Bytes::from(vec![17; LARGE]),
+        "/ok" => Bytes::from_static(b"ok"),
+        "/stall" => {
+            stats.stalls.fetch_add(1, SeqCst);
+            std::future::pending().await
+        }
+        "/reset" => {
+            stats.resets.fetch_add(1, SeqCst);
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
+        "/redirect" => {
+            builder = builder.status(302).header("location", "/gzip");
+            Bytes::new()
+        }
+        "/gzip" => {
+            builder = builder.header("content-encoding", "gzip");
+            Bytes::from_static(&[
+                31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 43, 206, 77, 44, 42, 81, 72, 207, 44, 1, 0, 16, 228, 77, 13, 9, 0,
+                0, 0,
+            ])
+        }
+        _ => repo.backend(req).await?,
+    };
+    Ok(builder.body(Full::new(data)).unwrap())
+}
+async fn handle<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    socket: T,
+    version: Version,
+    repo: Arc<Repo>,
+    stats: Arc<Stats>,
+) {
+    let svc = service_fn(move |req| serve(req, repo.clone(), stats.clone()));
+    if version == Version::HTTP_2 {
+        let _ = http2::Builder::new(Spawn).max_concurrent_streams(256).serve_connection(Io::new(socket), svc).await;
+    } else {
+        let _ = http1::Builder::new().serve_connection(Io::new(socket), svc).await;
+    }
+}
+struct Server {
+    base: String,
+    stats: Arc<Stats>,
+    _task: smol::Task<()>,
+}
+impl Server {
+    fn new(repo: Arc<Repo>, version: Version, tls: Option<Arc<ServerConfig>>) -> io::Result<Self> {
+        let listener = Async::<TcpListener>::bind(([127, 0, 0, 1], 0))?;
+        let base = format!("{}://{}", if tls.is_some() { "https" } else { "http" }, listener.get_ref().local_addr()?);
+        let stats = Arc::new(Stats::default());
+        let counts = stats.clone();
+        let task = smol::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                counts.connections.fetch_add(1, SeqCst);
+                let stats = counts.clone();
+                let repo = repo.clone();
+                let tls = tls.clone();
+                smol::spawn(async move {
+                    socket.get_ref().set_nodelay(true).unwrap();
+                    if let Some(config) = tls {
+                        let session = rustls::ServerConnection::new(config).unwrap();
+                        let (stream, alpn) = tls::Stream::handshake(socket, session.into()).await.unwrap();
+                        assert_eq!(alpn, version);
+                        handle(stream, alpn, repo, stats).await;
+                    } else {
+                        handle(socket, version, repo, stats).await;
+                    }
+                })
+                .detach();
+            }
+        });
+        Ok(Self { base, stats, _task: task })
+    }
+    fn url(&self, path: &str) -> Uri {
+        format!("{}{path}", self.base).parse().unwrap()
+    }
+}
+async fn exchange<C, F, T, H>(server: &Server, client: &Client<C>, repo: &Repo) -> io::Result<()>
+where
+    C: Fn(Uri) -> F,
+    F: Future<Output = io::Result<(T, Version)>>,
+    T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    H: HashKind,
+{
+    let (url, body) = client.discover(&server.url("/"), LIMIT).await?;
+    discover::<_, H>(&mut Reader::new(body)).await?;
+    assert_eq!(url, server.url("/git-upload-pack"));
+    let (_, body) = client.request(url.clone(), Operation::Rpc(protocol::ls_refs::<H>(true)?.into()), LIMIT).await?;
+    let head = refs::<_, H>(&mut Reader::new(body)).await?;
+    let (_, body) =
+        client.request(url, Operation::Rpc(protocol::fetch(&[head], &[], Round::Done)?.into()), LIMIT).await?;
+    pack::<_, H>(&mut Reader::new(body), repo).await?;
+    assert_eq!(server.stats.connections.load(SeqCst), 1);
+    repo.verify(head).await
+}
+async fn clear(uri: Uri, version: Version) -> io::Result<(Async<TcpStream>, Version)> {
+    let socket =
+        Async::<TcpStream>::connect(uri.authority().unwrap().as_str().parse::<std::net::SocketAddr>().unwrap()).await?;
+    socket.get_ref().set_nodelay(true)?;
+    Ok((socket, version))
+}
+pub(crate) async fn git_http(
+    version: Version,
+    config: Option<(Arc<ServerConfig>, Arc<ClientConfig>)>,
+) -> io::Result<()> {
+    for sha256 in [false, true] {
+        let repo = Arc::new(if sha256 { Repo::new::<Sha256>().await? } else { Repo::new::<Sha1>().await? });
+        let server = Server::new(repo.clone(), version, config.as_ref().map(|c| c.0.clone()))?;
+        eprintln!("{version:?} TLS={}", config.is_some());
+        macro_rules! run {
+            ($client:expr) => {{
+                let client = $client;
+                if sha256 {
+                    exchange::<_, _, _, Sha256>(&server, &client, &repo).await?
+                } else {
+                    exchange::<_, _, _, Sha1>(&server, &client, &repo).await?
+                }
+            }};
+        }
+        if let Some((_, client)) = &config {
+            run!(Client::new(|uri| tls::connect(uri, client.clone()), Follow::Initial))
+        } else {
+            run!(Client::new(|uri| clear(uri, version), Follow::Initial))
+        }
+    }
+    Ok(())
+}
