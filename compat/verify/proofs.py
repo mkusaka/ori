@@ -18,7 +18,7 @@ BLOCK, DISK, COMMIT = SRC + "reftable/block.rs", SRC + "read_cache/disk.rs", SRC
 INTEGERS, PACKETS, TREES, NAMES = "proofs::integers::", "proofs::pkt_line::", "proofs::tree::", "proofs::hex::"
 LOOSE_OBJECTS, BITMAPS, DELTAS = "proofs::loose::", "proofs::ewah::", "proofs::delta::"
 REFTABLE_RECORD, REFTABLE_BLOCK = "reftable::record::proofs::", "reftable::block::proofs::"
-ON_DISK, COMMITS = "read_cache::disk::proofs::", "commit::proofs::"
+ON_DISK, COMMITS, PACKED_REFS = "read_cache::disk::proofs::", "commit::proofs::", "refs::packed_backend::proofs::"
 
 BAD_HEADER = 'if buf.len() <= used || usize::BITS - 7 < shift {\n            error!("bad object header")'
 OUT_OF_BOUNDS = "index out of bounds: .*"
@@ -73,13 +73,25 @@ PROOFS = [
         ("parse_mode", OBJECT, "&s[i + 1..]", "&s[i..]", "the name follows the mode"),
     ]),
     ("E09", "kani", TREES + "e09_tree_entry_sha256", {"decode_tree_entry", "parse_mode"}, []),
-    ("E20", "kani", "refs::packed_backend::proofs::e20_records_have_bounds", {"find_start_of_record", "find_end_of_record"}, [
+    ("E20", "kani", PACKED_REFS + "e20_records_have_bounds", {"find_start_of_record", "find_end_of_record"}, [
         ("find_start_of_record", PACKED, "while p > start && (buf[p - 1]", "while (buf[p - 1]", "attempt to subtract with overflow|the record has the position"),
         ("find_end_of_record", PACKED, "    p += 1;\n    while p < end", "    while p < end", "the record has the position"),
     ]),
-    ("E20", "kani", "refs::packed_backend::proofs::e20_search_is_total", {"find_start_of_record", "find_end_of_record", "find_location"}, [
+    ("E20", "kani", PACKED_REFS + "e20_search_is_total", {"find_start_of_record", "find_end_of_record", "find_location"}, [
         ("find_location", PACKED, "find_start_of_record(&self.buf, lo, mid)", "mid", "start of a record"),
     ]),
+    ("E20", "kani", PACKED_REFS + "e20_ref_line_sha1_is_total", {"parse_ref_line"}, [
+        ("parse_ref_line", PACKED, "let eol = next_eol(p).ok_or(BadLine::Unterminated)?;", "let eol = next_eol(p).unwrap_or(p.len());", "the end of the line"),
+    ]),
+    ("E20", "kani", PACKED_REFS + "e20_ref_line_sha256_is_total", {"parse_ref_line"}, []),
+    ("E20", "kani", PACKED_REFS + "e20_peeled_line_is_total", {"parse_peeled_line"}, [
+        ("parse_peeled_line", PACKED, "Some((peeled, [b'\\n', ..])) => Some(peeled),", "Some((peeled, _)) => Some(peeled),", "the end of the line"),
+    ]),
+    ("E19", "kani", PACKED_REFS + "e19_record_sha1", {"write_packed_entry", "parse_ref_line", "parse_peeled_line"}, [
+        ("write_packed_entry", PACKED, "put(to_hex(peeled.raw(), &mut hex)", "put(to_hex(oid.raw(), &mut hex)", "the peeled value"),
+    ]),
+    ("E19", "kani", PACKED_REFS + "e19_record_sha256", {"write_packed_entry", "parse_ref_line"}, []),
+    ("E19", "kani", PACKED_REFS + "e19_record_with_peeled_value_sha256", {"write_packed_entry", "parse_ref_line", "parse_peeled_line"}, []),
     ("E24", "kani", BITMAPS + "e24_ewah_round_trip", {"serialize_to", "read_mmap"}, [
         ("serialize_to", EWAH_IO, "word.to_be_bytes()", "word.to_ne_bytes()", "the same bytes"),
         ("read_mmap", EWAH_IO, "self.rlw = get_be32(rlw) as usize;", "self.rlw = 0;", "the same bytes"),
@@ -121,6 +133,13 @@ PROOFS = [
         ("parse_commit_date", COMMIT, "let date = &buf[gt + 1..eol];", "let date = &buf[gt + 2..eol];", SLICE),
     ]),
     ("E12", "kani", COMMITS + "e12_date_of_anything_is_total", {"parse_commit_date"}, []),
+    ("E12", "kani", COMMITS + "e12_tree_line_is_total", {"parse_tree_line"}, [
+        ("parse_tree_line", COMMIT, "if buffer.len() <= tree_entry_len + 1 || ", "if ", "the rest|" + OUT_OF_BOUNDS + "|" + SLICE),
+    ]),
+    ("E12", "kani", COMMITS + "e12_parent_line_is_total", {"parse_parent_line"}, [
+        ("parse_parent_line", COMMIT, ".filter(|_| rest.len() > parent_entry_len + 1 && ", ".filter(|_| ", "the rest"),
+        ("parse_parent_line", COMMIT, "if rest.len() <= parent_entry_len || ", "if ", "what is too short is another line"),
+    ]),
     ("E15", "kani", ON_DISK + "e15_entry_sha1_is_total", {"parse_entry"}, [
         ("parse_entry", DISK, ".filter(|&n| n < rest.len())", ".filter(|&n| n <= rest.len())", SLICE),
         ("parse_entry", DISK, "if rest[..=suffix_len].iter().position(|&c| c == 0) != Some(suffix_len) {", "if rest[suffix_len] != 0 {",
