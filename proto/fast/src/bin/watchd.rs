@@ -24,6 +24,9 @@ mod mac {
     const LIMIT: usize = 200_000;
     struct Seen { journal: Journal, cookie: u64 }
     struct Root { work: Vec<u8>, git: Vec<u8>, m: Mutex<Seen>, cv: Condvar, stream: Mutex<usize>, sick: AtomicBool }
+    /// The process that delivers the events.
+    static SERVER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    fn alive() -> bool { let p = SERVER.load(SeqCst); p != 0 && (unsafe { libc::kill(p, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)) }
     static EVENTS: AtomicUsize = AtomicUsize::new(0); static COOKIE: AtomicU64 = AtomicU64::new(1); static LOSSES: AtomicUsize = AtomicUsize::new(0);
     impl Seen { fn lost(&mut self) { LOSSES.fetch_add(1, Relaxed); self.journal.lost() } }
     extern "C" fn cb(_: *const c_void, info: *mut c_void, n: usize, paths: *const *const c_char, flags: *const u32, _: *const u64) {
@@ -31,7 +34,7 @@ mod mac {
         for i in 0..n {
             let (p, f) = unsafe { (CStr::from_ptr(*paths.add(i)).to_bytes(), *flags.add(i)) };
             if f & LOST != 0 { g.lost(); continue }
-            if let Some(x) = p.strip_prefix(&r.git[..]) { if let Some(k) = x.strip_prefix(b"/ori-cookie-") { if let Some(k) = std::str::from_utf8(k).ok().and_then(|k| k.parse().ok()) { g.cookie = g.cookie.max(k) } } continue }
+            if let Some(x) = p.strip_prefix(&r.git[..]).filter(|x| x.is_empty() || x[0] == b'/') { if let Some(k) = x.strip_prefix(b"/ori-cookie-") { if let Some(k) = std::str::from_utf8(k).ok().and_then(|k| k.parse().ok()) { g.cookie = g.cookie.max(k) } } continue }
             let Some(x) = p.strip_prefix(&r.work[..]) else { g.lost(); continue };
             let x = x.strip_prefix(b"/").unwrap_or(x); if x == b".git" || x.starts_with(b".git/") { continue }
             if g.journal.log.len() >= LIMIT { g.lost() } else { g.journal.change(x.to_vec()) }
@@ -74,7 +77,7 @@ mod mac {
         let root = { let mut g = roots.lock().unwrap(); match g.get(&key) { Some(r) => r.clone(), None => {
             let r = Arc::new(Root { work: f[0].clone(), git: f[1].clone(), m: Mutex::new(Seen { journal: Journal::new(life), cookie: 0 }), cv: Condvar::new(), stream: Mutex::new(0), sick: false.into() }); r.start(); g.insert(key, r.clone()); r } } };
         if root.sick.load(SeqCst) { root.start() }
-        if !root.sync() { root.start(); if !root.sync() { return w.write_all(b"unknown\0") } }
+        if !root.sync() || !alive() { root.start(); if !root.sync() { return w.write_all(b"unknown\0") } }
         let g = root.m.lock().unwrap(); let now = g.journal.now();
         let mut o = vec![];
         match g.journal.since(token) { None => o.extend(format!("all\0{}\0{}\0", now.life, now.at).bytes()), Some(k) => { o.extend(format!("some\0{}\0{}\0", now.life, now.at).bytes()); for p in &g.journal.log[k..] { o.extend(p); o.push(0) } } }
@@ -87,10 +90,10 @@ mod mac {
         let roots = Roots::default();
         // when fseventsd ends, events may be missing without any mark
         let r2 = roots.clone(); std::thread::spawn(move || loop {
-            let pid = unsafe { let mut b = vec![0i32; 8192]; let n = libc::proc_listallpids(b.as_mut_ptr().cast(), 32768); b.truncate(n.max(0) as usize); b.into_iter().find(|p| { let mut s = [0u8; 256]; let k = libc::proc_name(*p, s.as_mut_ptr().cast(), 256); k > 0 && &s[..k as usize] == b"fseventsd" }) };
-            let Some(pid) = pid else { std::thread::sleep(Duration::from_millis(50)); continue };
+            let pid = unsafe { let mut b = vec![0i32; 8192]; let n = libc::proc_listallpids(b.as_mut_ptr().cast(), 32768); b.truncate(n.max(0) as usize); b.into_iter().find(|p| { let mut s = [0u8; 4096]; let k = libc::proc_pidpath(*p, s.as_mut_ptr().cast(), 4096); k > 0 && s[..k as usize].ends_with(b"/fseventsd") }) };
+            let Some(pid) = pid else { std::thread::sleep(Duration::from_millis(50)); continue }; SERVER.store(pid, SeqCst); eprintln!("fseventsd is {pid}");
             let ok = unsafe { let q = libc::kqueue(); let e = libc::kevent { ident: pid as usize, filter: libc::EVFILT_PROC, flags: libc::EV_ADD, fflags: libc::NOTE_EXIT, data: 0, udata: std::ptr::null_mut() }; let mut o = e; let a = libc::kevent(q, &e, 1, std::ptr::null_mut(), 0, std::ptr::null()); let b = if a == 0 { libc::kevent(q, std::ptr::null(), 0, &mut o, 1, std::ptr::null()) } else { eprintln!("cannot watch fseventsd: {}", std::io::Error::last_os_error()); -1 }; libc::close(q); b == 1 };
-            if !ok { return } for r in r2.lock().unwrap().values() { r.m.lock().unwrap().lost(); r.sick.store(true, SeqCst) }
+            if !ok { return } eprintln!("fseventsd ended"); for r in r2.lock().unwrap().values() { r.m.lock().unwrap().lost(); r.sick.store(true, SeqCst) }
         });
         let _ = Instant::now(); eprintln!("ready");
         for s in l.incoming().flatten() { let r = roots.clone(); std::thread::spawn(move || { let _ = serve(s, r, life); }); }

@@ -123,22 +123,43 @@ fn lstat(root: libc::c_int, p: &[u8]) -> Option<Stat> {
         let real = LAST.with_borrow_mut(|l| { if l.0 != d { let r = (1..=z).filter(|i| p[*i] == b'/').all(|i| plain(root, &p[..i]).is_some_and(|s| s.mode & 0o170000 == 0o040000)); *l = (d.to_vec(), r) } l.1 }); if !real { return None } }
     plain(root, p)
 }
-/// The name that status shows for something that is not tracked: the highest directory without tracked files.
-fn top(ix: &Index, p: &[u8]) -> Vec<u8> { for (i, b) in p.iter().enumerate() { if *b == b'/' && below(ix, &p[..=i]).is_empty() { return p[..=i].to_vec() } } p.to_vec() }
-fn has_file(d: &Path) -> bool { std::fs::read_dir(d).into_iter().flatten().flatten().any(|e| if e.file_type().is_ok_and(|t| t.is_dir()) { has_file(&e.path()) } else { true }) }
-/// Everything that is not tracked below DIR, which is empty or ends with a slash.
-fn untracked(ix: &Index, work: &Path, dir: &[u8], out: &mut Vec<Vec<u8>>) {
-    if !dir.is_empty() && below(ix, dir).is_empty() { if has_file(&work.join(os(dir))) { out.push(top(ix, dir)) } return }
-    for e in std::fs::read_dir(work.join(os(dir))).into_iter().flatten().flatten() {
-        let n = e.file_name(); if dir.is_empty() && n == ".git" { continue }
-        let mut p = [dir, n.as_bytes()].concat();
-        if e.file_type().is_ok_and(|t| t.is_dir()) { if ix.at.get(lower(ix, &p)).is_some() && { let k = lower(ix, &p); ix.e(k).path == p && ix.e(k).mode() == 0o160000 } { continue } p.push(b'/'); untracked(ix, work, &p, out) }
-        else if !{ let k = lower(ix, &p); k < ix.at.len() && ix.e(k).path == p } { out.push(top(ix, &p)) }
+/// Files and directories of the index that differ from P at most in the case of ASCII letters: (path, is a directory).
+fn alike(ix: &Index, p: &[u8]) -> Vec<(Vec<u8>, bool)> {
+    let mut at: Vec<Vec<u8>> = vec![vec![]]; let n = p.split(|b| *b == b'/').count(); let mut out = vec![];
+    for (i, part) in p.split(|b| *b == b'/').enumerate() { let mut next = vec![];
+        for d in &at { let r = below(ix, d);
+            // the usual case first: the very same name, and no search for others if letters have no case
+            let mut k = r.start; while k < r.end { let q = &ix.e(k).path[d.len()..]; let z = q.iter().position(|b| *b == b'/'); let name = &q[..z.unwrap_or(q.len())];
+                let full = [&d[..], name].concat();
+                if name.eq_ignore_ascii_case(part) { if z.is_some() { next.push([&full[..], b"/"].concat()) } if i + 1 == n { out.push((full.clone(), z.is_some())) } }
+                k = if z.is_some() { below(ix, &[&full[..], b"/"].concat()).end } else { k + 1 } } }
+        at = next; if at.is_empty() { break } }
+    out
+}
+/// Is there something that may not be looked at?
+fn denied(root: libc::c_int, p: &[u8]) -> bool { for i in (0..=p.len()).filter(|i| *i == p.len() || p[*i] == b'/') { match plain(root, &p[..i]) { Some(s) if i < p.len() && s.mode & 0o170000 != 0o040000 => return false, None => return std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES), _ => {} } } false }
+struct Tree<'a> { ix: &'a Index, work: &'a Path, rules: std::cell::RefCell<proto::ignore::Rules>, case: bool }
+impl Tree<'_> {
+    fn dir(&self, d: &[u8]) -> bool { d.is_empty() || !below(self.ix, d).is_empty() || self.case && alike(self.ix, &d[..d.len() - 1]).iter().any(|a| a.1) }
+    fn file(&self, p: &[u8]) -> bool { let k = lower(self.ix, p); k < self.ix.at.len() && self.ix.e(k).path == p || self.case && alike(self.ix, p).iter().any(|a| !a.1) }
+    fn ignored(&self, p: &[u8], dir: bool) -> bool { self.rules.borrow_mut().ignored(self.work, p, dir) }
+    /// The name that status shows for something that is not tracked: the highest directory without tracked files.
+    fn top(&self, p: &[u8]) -> Vec<u8> { for (i, b) in p.iter().enumerate() { if *b == b'/' && !self.dir(&p[..=i]) { return p[..=i].to_vec() } } p.to_vec() }
+    fn list(&self, d: &[u8]) -> Vec<(Vec<u8>, bool)> { std::fs::read_dir(self.work.join(os(d))).into_iter().flatten().flatten().map(|e| ([d, &proto::ignore::composed(e.file_name().as_bytes())].concat(), e.file_type().is_ok_and(|t| t.is_dir()))).collect() }
+    /// Is there a file that Git would show if DIR, which has nothing tracked, were added?
+    fn shown(&self, dir: &[u8]) -> bool { if self.ignored(&dir[..dir.len() - 1], true) { return false } let l = self.list(dir);
+        l.iter().any(|(p, d)| !*d && !self.ignored(p, false)) || l.iter().any(|(p, d)| *d && self.shown(&[p, &b"/"[..]].concat())) }
+    /// Everything that is not tracked below DIR, which is empty or ends with a slash.
+    fn untracked(&self, dir: &[u8], out: &mut Vec<Vec<u8>>) {
+        if !dir.is_empty() { let t = self.top(dir); if t.ends_with(b"/") && !self.dir(&t) { if self.shown(&t) { out.push(t) } return } if self.ignored(&dir[..dir.len() - 1], true) { return } }
+        for (mut p, d) in self.list(dir) { if dir.is_empty() && p == b".git" { continue }
+            if d { let k = lower(self.ix, &p); if k < self.ix.at.len() && self.ix.e(k).path == p && self.ix.e(k).mode() == 0o160000 { continue } p.push(b'/'); self.untracked(&p, out) }
+            else if !self.file(&p) && !self.ignored(&p, false) { out.push(p) } }
     }
 }
 /// Is the file the one of the entry? Reads it if the times do not tell.
 fn clean(ix: &Index, k: usize, root: libc::c_int, work: &Path) -> bool {
-    let e = ix.e(k); let Some(s) = lstat(root, e.path) else { return false };
+    let e = ix.e(k); let Some(s) = lstat(root, e.path) else { return denied(root, e.path) };
     if e.mode() == 0o160000 { return true } if e.same(&s) && e.mtime() < ix.mtime { return true }
     let f = work.join(os(e.path)); let v = match s.mode & 0o170000 { 0o120000 => std::fs::read_link(f).map(|l| l.as_os_str().as_bytes().to_vec()), 0o100000 => std::fs::read(f), _ => return false }; let Ok(v) = v else { return false };
     let mut h = Sha1::new(); h.update(format!("blob {}\0", v.len())); h.update(&v); h.finalize()[..] == e.oid[..] && e.mode() & 0o170000 == s.mode & 0o170000 && (e.mode() & 0o170000 == 0o120000 || e.mode() & 0o100 == s.mode & 0o100)
@@ -149,13 +170,15 @@ fn watched(ix: &Index, r: &Repo, work: &Path, root: libc::c_int, th: usize, say:
     let t = Instant::now(); let git = std::fs::canonicalize(&r.git).unwrap(); let work = std::fs::canonicalize(work).unwrap(); let (seen, copy) = (git.join("ori-seen"), git.join("ori-seen-index"));
     // the last answer: life, moment, checksum of the index it belongs to, then paths that were not clean
     let old: Vec<Vec<u8>> = std::fs::read(&seen).map(|b| b.split(|c| *c == 0).map(|p| p.to_vec()).collect()).unwrap_or_default();
-    let id = &ix.d[ix.d.len() - 20..]; let hx = |b: &[u8]| -> Vec<u8> { b.iter().flat_map(|c| format!("{c:02x}").into_bytes()).collect() }; let id = hx(id);
+    let common = std::fs::canonicalize(&r.common).unwrap(); let (rules, sign) = proto::ignore::Rules::new(&common);
+    let tree = Tree { ix, work: &work, rules: rules.into(), case: cfg!(target_os = "macos") };
+    let id = &ix.d[ix.d.len() - 20..]; let hx = |b: &[u8]| -> Vec<u8> { b.iter().flat_map(|c| format!("{c:02x}").into_bytes()).collect() }; let id = [hx(id), b"-".to_vec(), sign.into_bytes()].concat(); let half = |b: &[u8]| b[..40.min(b.len())].to_vec();
     let z = b"0".to_vec(); let (life, at) = if old.len() > 3 { (&old[0], &old[1]) } else { (&z, &z) };
     let ask = || -> std::io::Result<Vec<u8>> { let mut s = UnixStream::connect(std::env::var("ORI_SOCK").unwrap())?; let mut q = work.as_os_str().as_bytes().to_vec(); q.push(0); q.extend(git.as_os_str().as_bytes()); q.push(0); q.extend(life); q.push(0); q.extend(at); q.push(0); s.write_all(&q)?; let mut b = vec![]; s.read_to_end(&mut b)?; Ok(b) };
     let ans = ask().unwrap_or_default(); let t1 = t.elapsed(); let f: Vec<&[u8]> = ans.split(|c| *c == 0).collect();
-    let mut look: BTreeSet<Vec<u8>> = BTreeSet::new(); let mut full = f[0] != b"some"; let same = old.len() > 3 && old[2] == id;
+    let mut look: BTreeSet<Vec<u8>> = BTreeSet::new(); let mut full = f[0] != b"some" || old.len() > 3 && old[2].get(40..) != id.get(40..); let same = old.len() > 3 && old[2] == id;
     if !full { for p in f[3..f.len() - 1].iter().skip(std::env::var_os("ORI_BREAK_SKIP").is_some() as usize) { look.insert(p.to_vec()); } for p in &old[3..old.len() - 1] { look.insert(p.clone()); }
-        if !same { let c = copy.exists().then(|| Index::open(&copy)).filter(|c| hx(&c.d[c.d.len() - 20..]) == old[2]);
+        if !same { let c = copy.exists().then(|| Index::open(&copy)).filter(|c| hx(&c.d[c.d.len() - 20..]) == half(&old[2]));
             if let Some(o) = c { let (mut i, mut j) = (0, 0); while i < o.at.len() || j < ix.at.len() {
                 let c = if i == o.at.len() { std::cmp::Ordering::Greater } else if j == ix.at.len() { std::cmp::Ordering::Less } else { let (a, b) = (o.e(i), ix.e(j)); if a.raw() == b.raw() && a.path == b.path { i += 1; j += 1; continue } a.path.cmp(b.path) };
                 if c.is_le() { look.insert(o.e(i).path.to_vec()); i += 1 } if c.is_ge() { look.insert(ix.e(j).path.to_vec()); j += 1 } } } else { full = true } } }
@@ -163,23 +186,37 @@ fn watched(ix: &Index, r: &Repo, work: &Path, root: libc::c_int, th: usize, say:
     if full {
         let next = AtomicUsize::new(0); let bad = Mutex::new(vec![]);
         std::thread::scope(|s| for _ in 0..th { s.spawn(|| loop { let i = next.fetch_add(256, Relaxed); if i >= n { break } for k in i..(i + 256).min(n) { if !clean(ix, k, root, &work) { bad.lock().unwrap().push(k) } } }); });
-        for k in bad.into_inner().unwrap() { ok[k] = false } untracked(ix, &work, b"", &mut un);
+        for k in bad.into_inner().unwrap() { ok[k] = false } tree.untracked(b"", &mut un);
     } else { let mut done = vec![false; if look.is_empty() { 0 } else { n }]; let mut check = |k: usize, ok: &mut Vec<bool>| if !done[k] { done[k] = true; ok[k] = clean(ix, k, root, &work) };
         for p in &look {
-            let p = p.strip_suffix(b"/").unwrap_or(p); let s = lstat(root, p); let isdir = s.is_some_and(|s| s.mode & 0o170000 == 0o040000); let k = lower(ix, p); let tracked = k < n && ix.e(k).path == p;
-            if tracked { check(k, &mut ok) }
+            let p = &proto::ignore::composed(p.strip_suffix(b"/").unwrap_or(p))[..]; let s = lstat(root, p); let isdir = s.is_some_and(|s| s.mode & 0o170000 == 0o040000);
+            let k = lower(ix, p); if k < n && ix.e(k).path == p { check(k, &mut ok) }
             let mut d = p.to_vec(); if !d.is_empty() { d.push(b'/') }
-            // a directory that came, went or was renamed is named alone
+            // a directory that came, went, was renamed or replaced is named alone
             for k in below(ix, &d) { check(k, &mut ok) }
-            if isdir { untracked(ix, &work, &d, &mut un) } else if s.is_some() && !tracked { un.push(top(ix, p)) }
-            // what was hidden in a directory without tracked files may have to be shown by itself now, and the other way round
-            if let Some(z) = p.iter().rposition(|b| *b == b'/') { if !same && lstat(root, &p[..z]).is_some_and(|s| s.mode & 0o170000 == 0o040000) { untracked(ix, &work, &p[..=z], &mut un) } }
+            // the index may have several names for this one file
+            if tree.case { for (q, dir) in alike(ix, p) { if dir { for k in below(ix, &[&q[..], b"/"].concat()) { check(k, &mut ok) } } else { check(lower(ix, &q), &mut ok) } } }
+            let up = p.iter().rposition(|b| *b == b'/').map_or(0, |z| z + 1); let real = up == 0 || lstat(root, &p[..up - 1]).is_some_and(|s| s.mode & 0o170000 == 0o040000);
+            if isdir { tree.untracked(&d, &mut un) }
+            // other rules, or a change of the index: what is beside it may have to be shown now
+            if real && (s.is_none() && denied(root, p) || !same || p[up..].eq_ignore_ascii_case(b".gitignore")) { tree.untracked(&p[..up], &mut un) }
+            else if s.is_some() && !isdir && !tree.file(p) { let t = tree.top(p); if t.ends_with(b"/") { if tree.shown(&t) { un.push(t) } } else if !tree.ignored(p, false) { un.push(t) } }
         } }
+    // events and the index may have the name in other letters than the directory
+    #[cfg(target_os = "macos")]
+    for p in &mut un { let dir = p.last() == Some(&b'/'); let c = CString::new(work.join(os(p.strip_suffix(b"/").unwrap_or(p))).as_os_str().as_bytes()).unwrap(); let mut b = [0u8; 4096];
+        // the full path as it is on the disk, without opening the file: length, offset and size of the name, name
+        let ok = unsafe { let mut a: libc::attrlist = std::mem::zeroed(); a.bitmapcount = libc::ATTR_BIT_MAP_COUNT; a.commonattr = 0x0800_0000; libc::getattrlist(c.as_ptr(), (&raw mut a).cast(), b.as_mut_ptr().cast(), 4096, 1) == 0 };
+        if ok { let at = 4 + u32::from_ne_bytes(b[4..8].try_into().unwrap()) as usize; b.copy_within(at.., 0) }
+        if ok { let q = &b[..b.iter().position(|c| *c == 0).unwrap()]; if let Some(q) = q.strip_prefix(work.as_os_str().as_bytes()) { *p = proto::ignore::composed(&q[1..]); if dir { p.push(b'/') } } } }
     un.sort(); un.dedup();
+    // what a directory that cannot be listed has inside is known from the events, but Git cannot see it
+    let mut open = std::collections::HashMap::new();
+    un.retain(|p| (0..p.len()).filter(|i| *i == 0 || p[*i] == b'/' && i + 1 < p.len()).all(|i| *open.entry(p[..i].to_vec()).or_insert_with(|| { let c = CString::new(if i == 0 { b"." } else { &p[..i] }).unwrap(); unsafe { libc::faccessat(root, c.as_ptr(), libc::R_OK, 0) == 0 } })));
     // Git does not show a directory that has taken the place of a tracked file
     un.retain(|p| p.strip_suffix(b"/").is_none_or(|q| { let k = lower(ix, q); !(k < n && ix.e(k).path == q) }));
     if f.len() > 2 && (full || !same || f.len() > 4 || !look.is_empty()) {
-        let mut b = [f[1], f[2], &id].join(&0); b.push(0); for k in 0..n { if !ok[k] { b.extend(ix.e(k).path); b.push(0) } } for p in &un { b.extend(p); b.push(0) }
+        let mut b = [f[1], f[2], &id].join(&0); b.push(0); for k in 0..n { if !ok[k] || !look.is_empty() && denied(root, ix.e(k).path) && false { b.extend(ix.e(k).path); b.push(0) } } for p in &un { b.extend(p); b.push(0) }
         let put = |to: &Path, w: &dyn Fn(&Path)| { let t = to.with_extension(format!("{}", std::process::id())); w(&t); std::fs::rename(&t, to).unwrap() };
         if !same { put(&copy, &|t| std::fs::write(t, &ix.d[..]).unwrap()) } put(&seen, &|t| std::fs::write(t, &b).unwrap());
     }
@@ -211,6 +248,16 @@ fn uring(ix: &Index, root: libc::c_int, depth: usize) -> Vec<Found> {
 }
 fn main() {
     let a: Vec<String> = std::env::args().collect();
+    if a[1] != "many" { return print!("{}", answer(&a)) }
+    // many THREADS DIR...: branch, HEAD, last commits and status of several worktrees from one process
+    let (th, dirs) = (a[2].parse::<usize>().unwrap(), &a[3..]); let next = AtomicUsize::new(0); let out = Mutex::new(vec![String::new(); dirs.len()]);
+    std::thread::scope(|s| for _ in 0..th.min(dirs.len()) { s.spawn(|| loop { let i = next.fetch_add(1, Relaxed); let Some(d) = dirs.get(i) else { break };
+        let r = Repo::open(Path::new(d)); let h = std::fs::read_to_string(r.git.join("HEAD")).unwrap(); let mut o = format!("worktree {d}\nbranch {}\n", h.trim().strip_prefix("ref: refs/heads/").unwrap_or("(none)"));
+        let mut c = Some(r.head()); for _ in 0..10 { let Some(x) = c else { break }; let b = r.read(&x).1; let t = String::from_utf8_lossy(&b); let (hd, msg) = t.split_once("\n\n").unwrap_or((&t, "")); o += &format!("commit {} {}\n", x.iter().map(|b| format!("{b:02x}")).collect::<String>(), msg.lines().next().unwrap_or("")); c = hd.lines().find_map(|l| l.strip_prefix("parent ")).and_then(|p| hex(p.as_bytes())) }
+        o += &answer(&["".into(), "watch".into(), "1".into(), d.clone()]); out.lock().unwrap()[i] = o; }); });
+    for o in out.into_inner().unwrap() { print!("{o}") }
+}
+fn answer(a: &[String]) -> String {
     let (bulk, th, work) = (a[1] == "bulk", a[2].parse::<usize>().unwrap(), Path::new(&a[3]));
     let t0 = Instant::now();
     let r = Repo::open(work);
@@ -272,6 +319,7 @@ fn main() {
     for f in out { match f { Found::Entry(k, same) => { seen[k] = same || lstat(root, ix.e(k).path).is_some_and(|s| s.mode & 0o170000 != 0o040000); if !same && seen[k] { st.push(format!(" M {}", String::from_utf8_lossy(ix.e(k).path))) } } Found::Untracked(p) => un.push(format!("?? {}", String::from_utf8_lossy(&p))) } }
     for (k, s) in seen.iter().enumerate() { if !s { st.push(format!(" D {}", String::from_utf8_lossy(ix.e(k).path))) } }
     st.sort_by(|a, b| a[3..].cmp(&b[3..])); un.sort();
-    for l in st.iter().chain(&un) { println!("{l}") }
+    let text: String = st.iter().chain(&un).flat_map(|l| [l.as_str(), "\n"]).collect();
     if a.len() > 4 { eprintln!("index {t1:?} head {t2:?} scan {t3:?} all {:?}", t0.elapsed()) }
+    text
 }

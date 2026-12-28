@@ -1,6 +1,10 @@
 //! Prototype for measuring only: SHA-1, index v2/v3, regular files and symlinks.
 use std::{collections::HashMap, fs, io::Read, path::{Path, PathBuf}};
+pub mod ctype;
+pub mod ignore;
 pub mod journal;
+pub mod splice;
+pub mod wildmatch;
 pub type Oid = [u8; 20];
 pub fn hex(s: &[u8]) -> Option<Oid> {
     let mut o = [0; 20];

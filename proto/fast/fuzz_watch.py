@@ -10,19 +10,28 @@ def ask(*f):
     while x:=c.recv(65536):b+=x
     return b.decode()
 def daemon():
-    p=s.Popen([B+'watchd',S],stderr=s.PIPE,text=True);assert p.stderr.readline()=='ready\n';return p
-s.run([G,'init','-q',T+'/r'],env=E,check=True);names=['a','b','c','dd','e e','ü'];d0=T+'/r'
+    p=s.Popen([B+'watchd',S],stderr=s.PIPE,text=True);
+    while p.stderr.readline()!='ready\n':assert p.poll() is None
+    return p
+s.run([G,'init','-q',T+'/r'],env=E,check=True);names=['a','b','c','dd','e e','ü','A','B','u\u0308'];E['HOME']=T;PAT=['a','/a','b/','*','!a','!*/','dd','a/b','**/c','a/**','/a/*','!/a/b','e*','[ab]','?','ü','A/','!dd/','#x','e\\ e','*d','a/*/c','.gitignore'];d0=T+'/r'
 def path(depth=4):return '/'.join(R.choice(names) for _ in range(R.randint(1,depth)))
 def wr(w,p):
     f=w+'/'+p
     try:os.makedirs(os.path.dirname(f),exist_ok=True);open(f,'w').write(str(R.random())[:R.randint(3,9)])
-    except (NotADirectoryError,IsADirectoryError,FileExistsError):pass
+    except OSError:pass
 for i in range(150):wr(d0,path())
 git(d0,'add','-A');git(d0,'commit','-qm','x');W=[d0]
 for i in range(3):git(d0,'worktree','add','-q','--detach',f'{T}/w{i}');W.append(f'{T}/w{i}')
 def op(w):
     k=R.random();p=path();f=w+'/'+p
     try:
+        if k<.05:
+            q=w+'/'+R.choice(['',path(2)+'/'])+'.gitignore';open(q,'w').write('\n'.join(R.sample(PAT,R.randint(0,3)))+'\n');return'ignore file'
+        if k<.055:open(d0+'/.git/info/exclude','w').write(R.choice(PAT)+'\n');return'exclude file'
+        if k<.075:
+            f=os.path.dirname(f)
+            if f!=w:os.chmod(f,R.choice([0,0o644,0o300,0o755]));shut.add(f);return'chmod directory'
+        if k<.09:[os.chmod(x,0o755) for x in list(shut) if os.path.isdir(x) and not os.path.islink(x)];shut.clear();return'open directories'
         if k<.35:wr(w,p);return'write'
         if k<.45:os.path.isdir(f) and shutil.rmtree(f) or os.path.lexists(f) and os.unlink(f);return'delete'
         if k<.6:q=w+'/'+path();os.makedirs(os.path.dirname(q),exist_ok=True);os.rename(f,q);return'rename'
@@ -38,7 +47,7 @@ def op(w):
         if k<.98:os.utime(f,(1e9,1e9));return'utime'
     except (OSError,IndexError):pass
     return'none'
-D=daemon();n=bad=0;C=collections.Counter();end=time.time()+secs
+shut=set();D=daemon();n=bad=0;C=collections.Counter();end=time.time()+secs
 while time.time()<end:
     k=R.random()
     if k<.01:D.kill();D.wait();D=daemon();C['daemon killed']+=1
@@ -66,7 +75,8 @@ while time.time()<end:
             bad+=1
             if bad==1 and os.environ.get('SHOW'):
                 for l in sorted(set(x)^set(q(b)))[:2]:
-                    p=l[3:].rstrip('/');print(s.run(['ls','-laR',w+'/'+p],capture_output=True,text=True).stdout[:700]);print('index',[z for z in git(w,'ls-files','-s').stdout.splitlines() if p in z][:8]);print('git -uall',[z for z in git(w,'-c','core.quotePath=false','status','--porcelain','-uall').stdout.splitlines() if p in z][:8],'own cfg',git(w,'config','-l','--local').stdout.split())
+                    p=l[3:].rstrip('/');print('DIFF',l,[(y,open(y+'/.gitignore').read()) for y in [w]+[w+'/'+'/'.join(p.split('/')[:z]) for z in range(1,5)] if os.path.isfile(y+'/.gitignore')],'exclude',open(d0+'/.git/info/exclude').read()[-30:]);print(s.run(['find',w+'/'+p,'-ls'],capture_output=True,text=True).stdout[:900]);q0=p.split('/')[0].lower();print('index',[z for z in git(w,'ls-files','-z').stdout.split('\0') if z.split('/')[0].lower()==q0],'nfc/nfd',ascii(p));print('git -uall',[z for z in git(w,'-c','core.quotePath=false','status','--porcelain','-uall').stdout.splitlines() if p in z][:8],'own cfg',git(w,'config','-l','--local').stdout.split())
+                if os.environ.get('KEEP'):print('KEPT',w);D.kill();sys.exit()
                 break
             if bad<4:print('seed',seed,'step',n,log[-8:],a.stderr[-200:],'only new',sorted(set(x)-set(q(b)))[:4],'only git',sorted(set(q(b))-set(x))[:4])
-print('seed',seed,'compared',n,'different',bad,dict(C),ask('stats','','0','0'));D.kill();shutil.rmtree(T)
+print('seed',seed,'compared',n,'different',bad,dict(C),ask('stats','','0','0'));D.kill();s.run(['chmod','-R','u+rwx',T]);shutil.rmtree(T)
