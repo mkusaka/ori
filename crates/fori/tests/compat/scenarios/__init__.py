@@ -174,6 +174,26 @@ def pack_case(r):
     yield step('index-pack','--stdin',data=pack)
 
 
+def pack_variant(case):
+    def scenario(r):
+        pack,ids = incoming(r)
+        if case=='file':
+            yield step('index-pack','../in.pack')
+        elif case=='checksum':
+            yield step('index-pack','--stdin',data=pack[:-1]+bytes([pack[-1]^1]))
+        elif case=='header':
+            yield step('index-pack','--stdin',data=b'not a pack')
+        elif case=='empty':
+            yield step('index-pack','--stdin',data=r.setup('pack-objects','--stdout'))
+        elif case=='strict':
+            yield step('index-pack','--stdin','--strict',data=pack)
+            for oid in ids:
+                r.setup('cat-file','-e',oid)
+        elif case=='keep':
+            yield step('index-pack','--stdin','--keep=compat',data=pack)
+    return scenario
+
+
 def truncated(r):
     pack,_ = incoming(r)
     yield step('index-pack','--stdin',data=pack[:-5])
@@ -185,8 +205,10 @@ def observed(name, action='record'):
         observer = Path(__file__).resolve().parents[1]/'observe.py'
         command = shlex.join([sys.executable,'-B',str(observer),name,r.algo,action])
         r.write('a',b'second\n')
-        if action=='clean':
+        if name=='filter':
             r.setup('config','filter.record.clean',command+' %f')
+            if action=='reject':
+                r.setup('config','filter.record.required','true')
             r.write('.gitattributes',b'a filter=record\n')
             yield add
         else:
@@ -202,12 +224,17 @@ cases = {'cat-file.broken':broken,'index-pack.repeat':pack_case,'first':first,'o
          'rev-parse.unknown':single(step('rev-parse','--verify','unknown')),
          'cat-file.unknown':single(step('cat-file','-p','unknown'))}
 cases.update(variants=variants, changes=changes, reverse=reverse)
+for case in ('file','checksum','header','empty','strict','keep'):
+    cases['index-pack.'+case] = pack_variant(case)
 for hook in ('pre-commit','prepare-commit-msg','commit-msg','post-commit','post-rewrite',
              'reference-transaction','post-index-change'):
     cases['hook.'+hook] = observed(hook)
 cases['hook.edit'] = observed('pre-commit','edit')
 cases['hook.veto'] = observed('reference-transaction','veto')
 cases['filter.clean'] = observed('filter','clean')
+cases['filter.required'] = observed('filter','reject')
+for hook in ('pre-commit','prepare-commit-msg','commit-msg'):
+    cases['hook.reject.'+hook] = observed(hook,'reject')
 for fixture in ('seed','empty','packed','intent','linked','detached','lock','conflict','sparse','submodule','unreadable'):
     for cmd in (verify,status,add,diff,commit,cat):
         cases[cmd[0][0]+'.'+fixture] = single(cmd,fixture)

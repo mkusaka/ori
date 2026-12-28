@@ -88,7 +88,27 @@ def difference(a,b,key=''):
 
 
 def compare(base, git, candidate, kind, scenario):
-    left,right = repos = [Repo(base/side,git,kind) for side in ('upstream','candidate')]
+    repos = [Repo(base/side,git,kind) for side in ('upstream','candidate')]
+    result, detail = run_steps(base, repos, candidate, scenario)
+    checks = [r.normalize(r.call(git,['fsck','--full','--strict'])) for r in repos]
+    for side, check in zip(('upstream','candidate'),checks):
+        (base/f'fsck.{side}').write_text(repr(check))
+    if result != 'equal':
+        # On early exit the deliberately damaged fixture may still be in
+        # place. Retain both checks without obscuring the first discrepancy.
+        if any(c[0] for c in checks):
+            detail += f'; fsck exits: {checks[0][0]}, {checks[1][0]}'
+        return result,detail
+    if checks[0]!=checks[1]:
+        return 'different',difference(*checks,'fsck')
+    if checks[0][0]:
+        return 'failed',repr(checks[0])
+    return result,detail
+
+
+def run_steps(base, repos, candidate, scenario):
+    left,right = repos
+    git = left.git
     streams = [iter(scenario(repo)) for repo in repos]
     for number in range(1,10000):
         steps = [next(stream,None) for stream in streams]
@@ -117,11 +137,6 @@ def compare(base, git, candidate, kind, scenario):
             return 'different',label+' '+ '; '.join(filter(None,deltas))
     else:
         raise RuntimeError('scenario did not terminate')
-    checks = [r.normalize(r.call(git,['fsck','--full','--strict'])) for r in repos]
-    if checks[0]!=checks[1]:
-        return 'different',difference(*checks,'fsck')
-    if checks[0][0]:
-        return 'failed',repr(checks[0])
     return 'equal',''
 
 

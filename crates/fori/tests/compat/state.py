@@ -9,7 +9,6 @@ object fanout directories and directory timestamps (allocation history).
 import hashlib
 import io
 import os
-from pathlib import Path
 import re
 import stat
 import struct
@@ -18,6 +17,22 @@ import subprocess
 
 TABLE = re.compile(rb'(0x[0-9a-f]{12}-0x[0-9a-f]{12}-)[0-9a-f]{8}\.ref')
 OBJECT = re.compile(r'objects/(?:[0-9a-f]{2}/(?:[0-9a-f]{38}|[0-9a-f]{62})|pack/pack-[0-9a-f]{40,64}\.(?:pack|idx|rev))$')
+
+
+def cache_tree(data, oid_size):
+    """Keep raw bytes alongside decoded rows so malformed or reordered trees differ."""
+    rows = []
+    p = 0
+    while p < len(data):
+        nul = data.index(b'\0', p)
+        end = data.index(b'\n', nul+1)
+        count, children = map(int, data[nul+1:end].split())
+        oid = data[end+1:end+1+oid_size] if count >= 0 else b''
+        if count >= 0 and len(oid) != oid_size:
+            raise ValueError('short cache-tree object ID')
+        rows.append((data[p:nul], count, children, oid.hex()))
+        p = end+1+len(oid)
+    return tuple(rows), data
 
 
 def index(data, root, algo):
@@ -71,7 +86,8 @@ def index(data, root, algo):
                          mode=oct(fields[6]), oid=oid, stat=correspondence, metadata=fields[7:])
     while p < len(data)-n:
         tag, length = struct.unpack_from('>4sI', data, p)
-        result['extension', p, tag] = data[p+8:p+8+length]
+        payload = data[p+8:p+8+length]
+        result['extension', p, tag] = cache_tree(payload, n) if tag == b'TREE' else payload
         p += 8+length
     if p != len(data)-n:
         raise ValueError('bad index length')
@@ -80,7 +96,7 @@ def index(data, root, algo):
 
 def objects(git, root, env):
     proc = subprocess.run([git, '--no-replace-objects', 'cat-file', '--batch-all-objects', '--batch'],
-                          cwd=root, env=env, capture_output=True)
+                          cwd=root, env=env, capture_output=True, timeout=30)
     if proc.returncode or proc.stderr:
         return {'error': (proc.returncode, proc.stdout, proc.stderr)}
     stream = io.BytesIO(proc.stdout)
@@ -117,7 +133,12 @@ def snapshot(git, base, env, algo, raw=False, held=None):
         result['references'] = references(git, root, env)
     for path in base.rglob('*'):
         rel = str(path.relative_to(base))
-        mode = path.lstat().st_mode
+        info = path.lstat()
+        mode = info.st_mode
+        if raw:
+            # Same fixture before and after rejection: even a rewrite of the
+            # same bytes or creation and removal of a lock is observable.
+            result[rel, 'identity'] = (info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
         if stat.S_ISDIR(mode):
             if raw or '/objects/' not in rel:
                 result[rel] = mode
@@ -146,7 +167,11 @@ def snapshot(git, base, env, algo, raw=False, held=None):
                 result[key].sort()
                 continue
             if OBJECT.fullmatch(rel.split('/.git/', 1)[1]) and 'error' not in result['objects']:
-                continue
+                # Without its index a pack is invisible to batch-all-objects.
+                # Do not hide abandoned pack components as storage choices.
+                if path.parent.name != 'pack' or (path.with_suffix('.idx').is_file()
+                                                   and path.with_suffix('.pack').is_file()):
+                    continue
             if '/reftable/' in rel:
                 rel = TABLE.sub(rb'\1SALT.ref', rel.encode()).decode()
                 if path.name == 'tables.list':

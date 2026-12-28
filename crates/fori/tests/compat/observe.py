@@ -20,7 +20,7 @@ def record():
         log.write(repr(entry).encode()+b'\n')
     if action=='clean':
         sys.stdout.buffer.write(data.upper())
-    elif action=='veto' and args==['prepared']:
+    elif action=='reject' or (action=='veto' and args==['prepared']):
         sys.exit(1)
     elif action=='edit':
         Path('extra').write_bytes(b'from hook')

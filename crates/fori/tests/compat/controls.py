@@ -17,7 +17,11 @@ if change == 'hook':
 if change.startswith('unsupported'):
     if change.endswith('dirty'):
         Path('.git/index.lock').touch()
+    if change.endswith('touch'):
+        os.utime('.git/HEAD',(1000000000,1000000000))
     sys.exit('not supported by fori yet: control')
+if change == 'hook-env':
+    os.environ['EXTRA_HOOK_VARIABLE'] = 'unexpected'
 p = subprocess.run([git,*args],stdout=subprocess.PIPE)
 out = p.stdout
 if change == 'stdout':
@@ -35,6 +39,12 @@ elif change == 'lock':
 elif change == 'object':
     oid = subprocess.check_output([git,'rev-parse',':a']).strip().decode()
     (Path('.git/objects')/oid[:2]/oid[2:]).unlink()
+elif change == 'unreachable':
+    subprocess.run([git,'hash-object','-w','--stdin'],input=b'unreferenced',stdout=subprocess.DEVNULL,check=True)
+elif change == 'orphan':
+    (Path('.git/objects/pack')/('pack-'+'a'*40+'.pack')).write_bytes(b'orphan')
+elif change == 'symlink':
+    Path('link').symlink_to('absent')
 elif change == 'mode':
     Path('a').chmod(0o755)
 sys.stdout.buffer.write(out)
@@ -50,6 +60,8 @@ def main():
     for change, wanted in [('stdout','stdout'),('exit','exit'),('reflog','logs/HEAD'),
                            ('stat','stat'),('hook','events'),('lock','index.lock'),
                            ('object','objects'),('mode','repo/a'),('unsupported-dirty','index.lock'),
+                           ('unreachable','objects'),('orphan','pack-'),('symlink','repo/link'),
+                           ('hook-env','events'),('unsupported-touch','identity'),
                            ('unsupported','not supported')]:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -57,7 +69,7 @@ def main():
             script = f'git={git!r}\nchange={change!r}\n'+PROGRAM
             wrapper.write_text('#!/bin/sh\nexec '+shlex.join([sys.executable,'-c',script])+' "$@"\n')
             wrapper.chmod(0o755)
-            scenario = {'mode':'status.empty','hook':'hook.pre-commit','object':'add.seed','stat':'add.seed'}.get(change,'rev-parse.seed')
+            scenario = {'mode':'status.empty','hook':'hook.pre-commit','hook-env':'hook.pre-commit','object':'add.seed','stat':'add.seed'}.get(change,'rev-parse.seed')
             result,detail = compare(base,git,str(wrapper),'sha1-files',cases[scenario])
             ok = result == ('not supported' if change=='unsupported' else 'different') and wanted in detail
             print(change,'detected' if ok else 'FAILED',detail)

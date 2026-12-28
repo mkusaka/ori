@@ -2,8 +2,12 @@
 """Seeded interoperation and concurrent, disjoint add operations."""
 import argparse
 import concurrent.futures
+import os
 from pathlib import Path
 import random
+import shlex
+import sys
+import time
 import tempfile
 import threading
 
@@ -30,6 +34,53 @@ def alternating(base, opts, start):
             raise RuntimeError((i,command,delta))
     for r in repos:
         r.setup('fsck','--full','--strict')
+
+
+GATE = '''import sys, time
+from pathlib import Path
+payload = sys.stdin.buffer.read()
+Path('../entered').touch()
+deadline = time.monotonic()+15
+while not Path('../release').exists():
+    if time.monotonic() > deadline:
+        sys.exit('filter timed out')
+    time.sleep(.01)
+sys.stdout.buffer.write(payload)
+'''
+
+
+def refresh_race(base,opts):
+    # Pause a stat refresh inside a clean filter, after reading the index.
+    # A writer then stages b. A stale refresh must not overwrite that entry.
+    results = []
+    for side,tool in [('oracle',opts.upstream),('mixed',opts.fori)]:
+        r = Repo(base/side,opts.upstream,opts.kind)
+        seed(r)
+        r.write('b',b'concurrent')
+        r.write('.gitattributes',b'a filter=gate\n')
+        r.setup('config','filter.gate.clean',shlex.join([sys.executable,'-c',GATE]))
+        r.setup('config','filter.gate.required','true')
+        os.utime(r.root/'a',(1000000000,1000000000))
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(r.call,tool,status[0])
+            try:
+                deadline = time.monotonic()+10
+                while not (r.base/'entered').exists():
+                    if pending.done() or time.monotonic()>deadline:
+                        raise RuntimeError(('status missed filter',pending.result() if pending.done() else 'timeout'))
+                    time.sleep(.01)
+                r.setup('add','--','b')
+            finally:
+                (r.base/'release').touch()
+            output = pending.result()
+        if output[0] or r.setup('cat-file','blob',':b') != b'concurrent':
+            raise RuntimeError(('lost concurrent add',output))
+        results.append((r.normalize(output),r.state()))
+        r.setup('fsck','--full','--strict')
+    delta = difference(*results)
+    if delta:
+        raise RuntimeError(('status refresh race',delta))
+    print('concurrent add preserved during refresh')
 
 
 def simultaneous(base,opts):
@@ -75,8 +126,11 @@ if __name__=='__main__':
     parser.add_argument('--writers',type=int,default=2)
     parser.add_argument('--kind',choices=KINDS,default=KINDS[0])
     options = parser.parse_args()
+    if options.writers < 2:
+        parser.error('--writers must include both clients')
     with tempfile.TemporaryDirectory() as tmp:
         for start in (0,1):
             alternating(Path(tmp).resolve()/str(start),options,start)
         simultaneous(Path(tmp).resolve()/'race',options)
+        refresh_race(Path(tmp).resolve()/'refresh',options)
     print('equal, seed',options.seed)
