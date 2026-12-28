@@ -1,6 +1,6 @@
 # fori: goal and architecture
 
-Draft 2, Dec 29 2026. Joined from two designs made independently. **Fixed** marks decisions of the owner. All else may change at a revision.
+Revision 1, Dec 29 2026. Joined from two designs made independently; changed after the first seven commands were compared and measured (see Revision 1). **Fixed** marks decisions of the owner. All else may change at a revision.
 
 ## Goal (fixed)
 
@@ -95,9 +95,52 @@ Network and watcher are not linked into the main program, to keep its start shor
 - An abstraction is added when it has a second user or keeps a rule, not in advance.
 - `clippy` and `rustfmt` without warnings; exceptions have a reason beside them.
 
+## Revision 1
+
+The first seven commands (`rev-parse`, `status`, `add`, `diff --cached`, `commit`, `cat-file`, `index-pack`) work for both hashes and both reference backends.
+Receiving a pack is 2.3 times as fast as Git. `status` in large repositories (0.6) and `cat-file --batch` (0.4) are slower. The code shows why:
+an index is decoded three times in one `status`, one file that has to be looked at again makes everything be looked at again, and an object is looked up twice and copied for each answer.
+So the crates stay as they are, and **what they hand each other changes: ranges of one image and batches with their order, instead of single paths and IDs.**
+
+| Border | Stays | Changes |
+|---|---|---|
+| `core` | `HashKind`, `Id`, `RepoPath`, locks owned by path, temporary files | One header for objects without a heap string; limits of threads for all processes of a user |
+| `odb` | Buffers of the caller, streams for large objects | `Reader`: one lookup gives header, then body; batches answer by the order of the request, errors included; `probe` for the presence of many IDs; abbreviations with collisions |
+| `index` | Owned bytes, lending cursor, sorted edits, rules of stat | `Image`: opened once, gives slots, directory ranges and racy slots while it is checked; one splice writes edits and the cache-tree together |
+| `refs` | Names, expected values, typed transactions, one dynamic call per batch | Pages of rows in flat memory with target, resolved ID and peeled value; no map, nothing resolved twice |
+| `repo` | Trust before local configuration, `Layout`, `Storage` | `Policies`: every setting parsed once; one environment for hooks and filters |
+| `diff` | Trees as iterators, text, the plan of a merge | Reading and storing trees are two traits; HEAD against the index is one ordered merge without a temporary tree |
+| `work` | Files relative to open directories, no links followed, stable reads | The scan gives pages of facts by slot, in order, to a consumer |
+| `history`, `net` | Positions, walks; packets, our own adapter of `hyper` to `smol` | Pages of commits; a session that checks the format of hashes; a received pack goes through received, verified, installed |
+| `commands` | One driver per command | The kind of repository is chosen once, for a session with one store of each kind |
+
+### Effects
+
+What can be seen from outside goes through types with private constructors in `commands/src/effects/`. A driver chooses the order; it has no other way to do these things:
+
+- **Index:** `Image` → plan → locked → checked (every racy entry that stays was compared) → published, or closed for a hook, read again, then published.
+- **Branch:** a move has the old value that is expected, a stored commit, the line of the reflog and the state files that go with it: prepared → moved → finished. An expected value is never dropped to make a move succeed.
+- **Hooks:** one variant per hook, with its arguments and whether it can refuse.
+- **Sequences** (`rebase`, `cherry-pick`, `revert`): one machine of steps that stops for conflicts and edits, keeps its state in the files of Git, and checks it again when it goes on.
+- **Received objects:** private until they are verified and what they need is there; then installed; only then a reference may name them.
+
+A failure says which step was the last to be finished. There is no rollback across files, as in Git.
+
+### Watcher
+
+`status`, `diff` with the worktree, `add -u` and `commit -a` ask one interface once: "what has changed since this token?" The answer is *everything* or *these paths and directories, up to this token*.
+It never says "clean". Today it always says *everything*; Git's own FSMonitor and our watcher come behind it. A gap, a restart, a time limit or another configuration means *everything*.
+
+### Order of the changes
+
+1. Effects sealed · 2. One session, pages of references, policies · 3. Reader of objects · 4. Scan by slots · 5. HEAD against the index directly, one splice.
+New interfaces come beside the old ones, users move, the old ones go. Every step keeps the comparison for the four kinds equal.
+
+Not changed now: hashing before the lock in `add`, the number of crates, scheduling. TLS is open: the usual providers of cryptography for `rustls` have licences that do not go with GPL-2.0-only.
+
 ## Primitives
 
-`sha1dc`, `sha1` (checksums of our own files), `sha2`, `zlib-rs`, `crc32fast`, `memchr`, `rustix`, `smol`, `hyper`, `rustls`. Each behind a small function of ours.
+`sha1dc`, `sha1` (checksums of our own files), `sha2`, `zlib-rs`, `crc32fast`, `memchr`, `rustix`, `nix` (closing a file with its error), `signal-hook`, `regex` (names of functions), `jiff` (time zones), `encoding_rs`, `smol`, `hyper`, `rustls`. Each behind a small function of ours.
 For measurements any crate may be tried locally. What is published has a licence that goes with GPL-2.0-only. Code copied from Git or ori says from where, in one line.
 
 ## Tests
@@ -114,7 +157,7 @@ For measurements any crate may be tried locally. What is published has a licence
 | Stage | Work | Question at its end |
 |---|---|---|
 | **0. Thin line**, one worker and one reviewer | `rev-parse`, `status --porcelain=v2 -z`, `add`, `diff --cached --raw -z`, `commit`, `cat-file`, `index-pack`; with hooks, a filter, a lock held by others, broken packs; first SHA-1/files, then SHA-256/reftable; comparison and benchmark in CI | No unexplained difference, nothing lost beside upstream, and faster? |
-| **Revision 1** | Borders between crates are fixed; rewriting allowed | Do the types hold for all four kinds? What does the time go into? |
+| **Revision 1** (done) | Borders between crates are fixed; rewriting allowed | The types hold for all four kinds. The time goes into decoding, looking up and copying the same thing again |
 | **1. Local**, in parallel | index/add/status · diff/merge · refs/commit/branch/tag · history/log | |
 | **2. Local, second part, and network** | switch/worktree/stash · rebase/cherry-pick · fetch/clone/push · watcher | |
 | **Revision 2** | | Are merges and checkout exact? Which reads are repeated? Does the watcher pay? |

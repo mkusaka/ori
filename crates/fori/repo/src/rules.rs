@@ -67,9 +67,11 @@ pub(crate) fn read(path: &Path, nofollow: bool) -> Result<Option<Vec<u8>>> {
     };
     let mut data = Vec::new();
     const LIMIT: u64 = 100 * 1024 * 1024;
-    if file.metadata().map_err(|e| Error::io("stat", path, e))?.len() >= LIMIT {
+    let size = file.metadata().map_err(|e| Error::io("stat", path, e))?.len();
+    if size >= LIMIT {
         return Ok(None);
     }
+    data.reserve(size.min(8192) as usize);
     file.take(LIMIT).read_to_end(&mut data).map_err(|e| Error::io("read", path, e))?;
     if data.len() as u64 >= LIMIT {
         return Ok(None);

@@ -39,7 +39,7 @@ fn read_ignore(fd: BorrowedFd<'_>) -> Result<Option<Vec<u8>>> {
         Err(Errno::NOENT | Errno::LOOP) => return Ok(None),
         Err(e) => return Err(Error::io("open", ".gitignore", e.into())),
     };
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(1024);
     file.take(100 * 1024 * 1024 + 1).read_to_end(&mut data).map_err(|e| Error::io("read", ".gitignore", e))?;
     if data.len() > 100 * 1024 * 1024 {
         return Err(Error::unsupported("oversized .gitignore"));
@@ -57,7 +57,7 @@ fn marker(fd: &OwnedFd, name: &str, limit: u64) -> Result<Option<Vec<u8>>> {
     }
     let file = fs::openat(fd, name, flags() | OFlags::NONBLOCK, Mode::empty())
         .map_err(|e| Error::io("open", name, e.into()))?;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(limit.min(1024) as usize);
     File::from(file).take(limit).read_to_end(&mut bytes).map_err(|e| Error::io("read", name, e))?;
     while matches!(bytes.last(), Some(b'\r' | b'\n')) {
         bytes.pop();

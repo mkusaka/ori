@@ -57,7 +57,7 @@ pub(crate) fn env_bool(key: &str, default: bool) -> Result<bool> {
     env::var_os(key).map_or(Ok(default), |v| crate::config::boolean(Some(v.as_bytes())))
 }
 fn bounded(file: &Path, limit: u64) -> Result<Vec<u8>> {
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(limit.min(1024) as usize);
     fs::File::open(file).and_then(|f| f.take(limit).read_to_end(&mut data)).map_err(|e| Error::io("read", file, e))?;
     Ok(data)
 }

@@ -68,7 +68,9 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             Ok(file) => {
                 const LIMIT: u64 = 100 * 1024 * 1024;
                 let file = File::from(file);
-                if file.metadata().map_err(|e| Error::io("stat", ".gitattributes", e))?.len() < LIMIT {
+                let size = file.metadata().map_err(|e| Error::io("stat", ".gitattributes", e))?.len();
+                if size < LIMIT {
+                    data.reserve(size.min(8192) as usize);
                     file.take(LIMIT).read_to_end(&mut data).map_err(|e| Error::io("read", ".gitattributes", e))?;
                 }
             }
@@ -178,16 +180,28 @@ fn stable_read(fd: &OwnedFd, leaf: &[u8], name: &[u8], expected: &FileStat, out:
                 before
             }
             0o100000 => {
-                let mut file = File::from(
-                    fs::openat(fd, leaf, flags() | OFlags::NONBLOCK, Mode::empty())
-                        .map_err(|e| Error::io("open", path(name), e.into()))?,
-                );
-                let before = stat(fs::fstat(&file))?;
+                let file = fs::openat(fd, leaf, flags() | OFlags::NONBLOCK, Mode::empty())
+                    .map_err(|e| Error::io("open", path(name), e.into()))?;
+                let raw = fs::fstat(&file).map_err(|e| Error::io("stat", path(name), e.into()))?;
+                let size = usize::try_from(raw.st_size).map_err(|_| Error::unsupported("worktree file too large"))?;
+                let before = FileStat::from(raw);
                 if before.mode != expected.mode {
                     return Err(changed());
                 }
-                file.read_to_end(out).map_err(|e| Error::io("read", path(name), e))?;
-                if before != stat(fs::fstat(&file))? {
+                // File::read_to_end queries metadata again. The descriptor's
+                // size is already known, and is verified again after the read.
+                while out.len() < size {
+                    if out.len() == out.capacity() {
+                        out.try_reserve((size - out.len()).min(1024 * 1024))
+                            .map_err(|_| Error::unsupported("worktree file too large"))?;
+                    }
+                    match rustix::io::read(&file, rustix::buffer::spare_capacity(out)) {
+                        Ok(0) => break,
+                        Ok(_) | Err(Errno::INTR) => (),
+                        Err(e) => return Err(Error::io("read", path(name), e.into())),
+                    }
+                }
+                if out.len() != size || before != stat(fs::fstat(&file))? {
                     continue;
                 }
                 before

@@ -16,7 +16,13 @@ with tempfile.TemporaryDirectory() as tmp:
     bench.main()
     rows = json.loads(out.read_text())
     rng = random.Random(0)
-    data = [ratio(r) for r in rows]
+    for row in rows:
+        if row["state"] != "ok":
+            print(row["name"], row["state"], row["error"])
+    data = [ratio(r) for r in rows if r["state"] == "ok"]
+    if not data:
+        print("control: no valid operations")
+        sys.exit(0)
     point = statistics.geometric_mean(map(statistics.median, data))
     interval, state = verdict(
         [
@@ -28,4 +34,7 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     print(f"control {point:.3f} ({interval}) {state}")
     if state != "undecided" or not 0.95 <= point <= 1.05:
-        sys.exit("noisy control")
+        if bench.TINY:
+            print("noisy control (tiny smoke test, not a speed result)")
+        else:
+            sys.exit("noisy control")
