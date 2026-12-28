@@ -32,6 +32,32 @@ fn matrix() {
     fs::write(".gitattributes",format!("forced text eol=lf ident\nauto text=auto\nraw binary\nfiltered filter=example ident text\nutf working-tree-encoding=UTF-16 text\nlong {}text\n"," ".repeat(2050))).unwrap();
     let index = Index::<Sha1>::empty();
     let mut data = Vec::new();
+    fs::write("filter.py", include_bytes!("filter.py")).unwrap();
+    fs::write(".git/info/attributes", b"process* filter=upper\nreject filter=upper\n").unwrap();
+    let proc = "filter.upper.process=python3 filter.py";
+    let required = "filter.upper.required=true";
+    let config = Repository::discover(Path::new("."), &[proc.into(), required.into()]).unwrap();
+    let mut worker = Cleaner::new(&config, &index).unwrap();
+    for name in ["process1", "reject", "process2"] {
+        fs::write(name, b"abc\0".repeat(40000)).unwrap();
+        let m = fs::symlink_metadata(name).unwrap();
+        let stat = FileStat { stat: (&m).into(), mode: m.mode() };
+        let result = worker.read(name.as_bytes(), &stat, &mut data);
+        if name == "reject" {
+            assert!(result.is_err());
+            continue;
+        }
+        assert!(result.unwrap().filter_ran);
+        assert_eq!(data, b"ABC\0".repeat(40000));
+    }
+    drop(worker);
+    assert_eq!(fs::read("starts").unwrap(), b"x");
+    let output = Command::new(&git)
+        .args(["-c", proc, "-c", required, "hash-object", "--path=process2", "process2"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(hash_object::<Sha1>(ObjectKind::Blob, &data).unwrap().hex().as_bytes(), output.stdout.trim_ascii_end());
     for mode in ["false", "input", "true"] {
         let setting = format!("core.autocrlf={mode}");
         let filter = "filter.example.clean=sed 's/abc/xyz/g'";

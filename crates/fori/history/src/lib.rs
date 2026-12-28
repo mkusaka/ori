@@ -10,4 +10,4 @@ mod tests;
 mod walk;
 pub use parse::{Commit, Header, Tag};
 pub use table::{History, Overrides, Parsed, Position};
-pub use walk::{Options, Parents, Walk};
+pub use walk::{Options, Order, Parents, Walk};

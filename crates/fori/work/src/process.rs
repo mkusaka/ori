@@ -1,0 +1,198 @@
+use fori_core::{Error, Result};
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    io::{self, BufReader, BufWriter, Read, Write},
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+};
+
+const PAYLOAD: usize = 65516;
+fn protocol() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid filter protocol")
+}
+fn send(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    if data.len() > PAYLOAD {
+        return Err(protocol());
+    }
+    write!(out, "{:04x}", data.len() + 4)?;
+    out.write_all(data)
+}
+fn packet(input: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<bool> {
+    let mut header = [0; 4];
+    input.read_exact(&mut header)?;
+    let len = header
+        .iter()
+        .try_fold(0usize, |n, &b| char::from(b).to_digit(16).map(|x| n * 16 + x as usize))
+        .ok_or_else(protocol)?;
+    if len == 0 {
+        return Ok(false);
+    }
+    let size = len.checked_sub(4).filter(|n| *n <= PAYLOAD).ok_or_else(protocol)?;
+    let start = buf.len();
+    buf.try_reserve(size).map_err(io::Error::other)?;
+    buf.resize(start + size, 0);
+    input.read_exact(&mut buf[start..])?;
+    Ok(true)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Success,
+    Error,
+    Abort,
+    Unknown,
+}
+struct Process {
+    child: Child,
+    output: BufReader<ChildStdout>,
+    line: Vec<u8>,
+    enabled: bool,
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.child.stdin.take();
+        let _ = self.child.wait();
+    }
+}
+impl Process {
+    fn start(root: &Path, cmd: &[u8]) -> io::Result<Self> {
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(OsStr::from_bytes(cmd))
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let output = BufReader::new(child.stdout.take().ok_or_else(protocol)?);
+        let mut p = Self { child, output, line: Vec::new(), enabled: false };
+        if let Err(e) = p.handshake() {
+            let _ = p.child.kill();
+            return Err(e);
+        }
+        Ok(p)
+    }
+    fn input(&mut self) -> io::Result<BufWriter<&mut ChildStdin>> {
+        Ok(BufWriter::new(self.child.stdin.as_mut().ok_or_else(protocol)?))
+    }
+    fn next(&mut self) -> io::Result<Option<&[u8]>> {
+        self.line.clear();
+        if !packet(&mut self.output, &mut self.line)? {
+            return Ok(None);
+        }
+        Ok(Some(self.line.strip_suffix(b"\n").unwrap_or(&self.line)))
+    }
+    fn handshake(&mut self) -> io::Result<()> {
+        {
+            let mut out = self.input()?;
+            send(&mut out, b"git-filter-client\n")?;
+            send(&mut out, b"version=2\n")?;
+            out.write_all(b"0000")?;
+            out.flush()?
+        }
+        if self.next()? != Some(b"git-filter-server") || self.next()? != Some(b"version=2") || self.next()?.is_some() {
+            return Err(protocol());
+        }
+        {
+            let mut out = self.input()?;
+            for cap in [b"capability=clean\n".as_slice(), b"capability=smudge\n", b"capability=delay\n"] {
+                send(&mut out, cap)?
+            }
+            out.write_all(b"0000")?;
+            out.flush()?
+        }
+        while let Some(line) = self.next()? {
+            if line == b"capability=clean" {
+                self.enabled = true
+            }
+        }
+        Ok(())
+    }
+    fn status(&mut self, mut status: Status) -> io::Result<Status> {
+        while let Some(line) = self.next()? {
+            if let Some(s) = line.strip_prefix(b"status=") {
+                status = match s {
+                    b"success" => Status::Success,
+                    b"error" => Status::Error,
+                    b"abort" => Status::Abort,
+                    _ => Status::Unknown,
+                }
+            }
+        }
+        if status == Status::Unknown {
+            return Err(protocol());
+        }
+        Ok(status)
+    }
+    fn request(&mut self, name: &[u8], data: &[u8], result: &mut Vec<u8>) -> io::Result<Status> {
+        self.line.clear();
+        self.line.extend_from_slice(b"pathname=");
+        self.line.extend_from_slice(name);
+        self.line.push(b'\n');
+        {
+            let mut out = BufWriter::new(self.child.stdin.as_mut().ok_or_else(protocol)?);
+            send(&mut out, b"command=clean\n")?;
+            send(&mut out, &self.line)?;
+            out.write_all(b"0000")?;
+            for chunk in data.chunks(PAYLOAD) {
+                send(&mut out, chunk)?
+            }
+            out.write_all(b"0000")?;
+            out.flush()?
+        }
+        let status = self.status(Status::Unknown)?;
+        if status != Status::Success {
+            return Ok(status);
+        }
+        result.clear();
+        while packet(&mut self.output, result)? {}
+        self.status(status)
+    }
+}
+#[derive(Default)]
+pub(crate) struct Filters {
+    running: BTreeMap<Vec<u8>, Process>,
+    result: Vec<u8>,
+}
+impl Filters {
+    pub(crate) fn clean(
+        &mut self,
+        root: &Path,
+        cmd: &[u8],
+        name: &[u8],
+        data: &mut Vec<u8>,
+        required: bool,
+    ) -> Result<bool> {
+        let failure =
+            |e: io::Error| if required { Err(Error::io("required process filter", root, e)) } else { Ok(true) };
+        if !self.running.contains_key(cmd) {
+            match Process::start(root, cmd) {
+                Ok(p) => {
+                    self.running.insert(cmd.into(), p);
+                }
+                Err(e) => return failure(e),
+            }
+        }
+        let p = self.running.get_mut(cmd).ok_or_else(|| Error::invalid("missing filter process"))?;
+        if !p.enabled {
+            return if required { Err(Error::invalid("filter lacks clean capability")) } else { Ok(false) };
+        }
+        match p.request(name, data, &mut self.result) {
+            Ok(Status::Success) => {
+                std::mem::swap(data, &mut self.result);
+                Ok(true)
+            }
+            Ok(status) => {
+                if status == Status::Abort {
+                    p.enabled = false
+                }
+                failure(io::Error::other("filter declined input"))
+            }
+            Err(e) => {
+                let _ = p.child.kill();
+                self.running.remove(cmd);
+                failure(e)
+            }
+        }
+    }
+}

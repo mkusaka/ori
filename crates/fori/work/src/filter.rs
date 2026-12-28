@@ -34,13 +34,20 @@ fn command(cmd: &[u8], path: &[u8]) -> Vec<u8> {
     out.extend_from_slice(rest);
     out
 }
-pub(crate) fn clean(repo: &Repository, attribute: Attribute<'_>, name: &[u8], data: &mut Vec<u8>) -> Result<bool> {
+pub(crate) fn clean(
+    filters: &mut crate::process::Filters,
+    repo: &Repository,
+    attribute: Attribute<'_>,
+    name: &[u8],
+    data: &mut Vec<u8>,
+) -> Result<bool> {
     let Attribute::Value(driver) = attribute else { return Ok(false) };
     let driver = std::str::from_utf8(driver).map_err(|_| Error::unsupported("non-UTF8 filter name"))?;
     let cfg = &repo.config;
     let required = cfg.boolean(&format!("filter.{driver}.required"), false)?;
-    if cfg.get(&format!("filter.{driver}.process")).is_some_and(|p| !p.is_empty()) {
-        return Err(Error::unsupported("long-running filter"));
+    if let Some(cmd) = cfg.get(&format!("filter.{driver}.process")).filter(|p| !p.is_empty()) {
+        let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
+        return filters.clean(root, cmd, name, data, required);
     }
     let Some(cmd) = cfg.get(&format!("filter.{driver}.clean")).filter(|s| !s.is_empty()) else {
         if required {

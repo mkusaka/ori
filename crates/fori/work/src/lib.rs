@@ -4,6 +4,7 @@ mod clean;
 mod convert;
 mod filter;
 mod paths;
+mod process;
 mod scan;
 pub use clean::{Cleaned, Cleaner};
 mod tracked;

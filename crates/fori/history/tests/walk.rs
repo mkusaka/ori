@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fori_core::{HashKind, Id, Sha1, Sha256};
-use fori_history::{History, Options, Overrides, Parents};
+use fori_history::{History, Options, Order, Overrides, Parents};
 use fori_odb::ObjectStore;
 
 type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -96,7 +96,7 @@ fn random_history<H: HashKind>() -> Test {
     for i in 1..=81 {
         writeln!(
             input,
-            "commit refs/heads/b{i}\nmark :{i}\ncommitter A <a@b> {} +0000\ndata 2\n{i:02}",
+            "commit refs/heads/b{i}\nmark :{i}\nauthor B <b@b> 17000000{i:02} +0000\ncommitter A <a@b> {} +0000\ndata 2\n{i:02}",
             1_700_000_000 + next() % 9
         )?;
         match i {
@@ -137,6 +137,15 @@ fn random_history<H: HashKind>() -> Test {
     assert_eq!(diff, repo.list::<H>(&["rev-list", "b80", "^b81"])?);
     let symmetric = history.symmetric(left, right, Options::default())?.collect::<fori_core::Result<Vec<_>>>()?;
     assert_eq!(symmetric, repo.list::<H>(&["rev-list", "b80...b81"])?);
+    for (arg, order) in
+        [("--topo-order", Order::Topo), ("--date-order", Order::Date), ("--author-date-order", Order::AuthorDate)]
+    {
+        let options = Options { order, ..Default::default() };
+        let ordered = history.walk(&tips, options.clone())?.collect::<fori_core::Result<Vec<_>>>()?;
+        assert_eq!(ordered, repo.list::<H>(&["rev-list", arg, "b80"])?, "{arg}");
+        let symmetric = history.symmetric(left, right, options)?.collect::<fori_core::Result<Vec<_>>>()?;
+        assert_eq!(symmetric, repo.list::<H>(&["rev-list", arg, "b80...b81"])?, "{arg} symmetric");
+    }
     for (args, options) in [
         (vec![], Options::default()),
         (vec!["--first-parent"], Options { first_parent: true, ..Default::default() }),

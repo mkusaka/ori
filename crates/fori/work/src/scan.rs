@@ -146,7 +146,8 @@ impl Walk {
                     t => t,
                 };
                 let directory = kind == FileType::Directory;
-                if tracked.tracked(key).is_some_and(|link| link || !directory) {
+                let indexed = tracked.tracked(key);
+                if indexed.is_some_and(|link| link || !directory || self.mode == Untracked::Normal) {
                     continue;
                 }
                 if directory
@@ -159,7 +160,7 @@ impl Walk {
                 if !self.ignore.direct(&self.prefix, directory).is_some_and(|m| m.ignored) {
                     if directory {
                         if let Some(dir) = child(&fd, name)? {
-                            self.untracked_dir(dir, depth + 1)?
+                            self.untracked_dir(dir, depth + 1, indexed.is_some())?
                         }
                     } else if matches!(kind, FileType::RegularFile | FileType::Symlink) {
                         self.output.untracked.push(&self.prefix, false)
@@ -174,8 +175,11 @@ impl Walk {
         }
         Ok(())
     }
-    fn untracked_dir(&mut self, fd: OwnedFd, depth: usize) -> Result<()> {
+    fn untracked_dir(&mut self, fd: OwnedFd, depth: usize, indexed: bool) -> Result<()> {
         let nested = nested_repo(&fd)?;
+        if nested && indexed {
+            return Ok(());
+        }
         let before = self.output.untracked.len();
         if !nested {
             self.visit(fd, &mut Directory::default(), true, depth)?

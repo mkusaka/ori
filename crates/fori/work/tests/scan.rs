@@ -46,7 +46,11 @@ fn porcelain() {
         fs::write(p, p).unwrap()
     }
     symlink("deep/b", "tracked/link").unwrap();
-    run(&["add", "tracked", "moved"]);
+    fs::write("replaced", []).unwrap();
+    run(&["add", "tracked", "moved", "replaced"]);
+    fs::remove_file("replaced").unwrap();
+    fs::create_dir("replaced").unwrap();
+    fs::write("replaced/sub", []).unwrap();
     fs::rename("moved", ".git/hidden").unwrap();
     symlink(".git/hidden", "moved").unwrap();
     fs::create_dir_all("dummy/.git").unwrap();
@@ -83,6 +87,9 @@ fn porcelain() {
                 let meta = fs::symlink_metadata(OsStr::from_bytes(entry.path)).unwrap();
                 let stat = actual.unwrap();
                 assert_eq!(stat.stat, StatData::from(&meta));
+                if meta.is_dir() {
+                    continue;
+                }
                 assert!(!cleaner.read(entry.path, &stat, &mut bytes).unwrap().filter_ran);
                 if meta.is_symlink() {
                     assert_eq!(bytes, b"deep/b")

@@ -21,6 +21,7 @@ type Reader<H> = fn(&Id<H>, &mut Vec<u8>) -> Result<()>;
 pub struct Cleaner<'a, H: HashKind, F = Reader<H>> {
     blobs: F,
     scratch: Vec<u8>,
+    filters: crate::process::Filters,
     repo: &'a Repository,
     index: Cursor<'a, H>,
     attrs: Attributes,
@@ -40,6 +41,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         let mut this = Self {
             blobs,
             scratch: Vec::new(),
+            filters: Default::default(),
             repo,
             index: index.cursor(),
             attrs: Attributes::open(repo)?,
@@ -115,7 +117,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
                 file.read_to_end(out).map_err(|e| Error::io("read", path(name), e))?;
                 verify(fs::fstat(&file), expected, name)?;
                 let attrs = self.attrs.query(name, false);
-                filter_ran = crate::filter::clean(self.repo, attrs.get(b"filter"), name, out)?;
+                filter_ran = crate::filter::clean(&mut self.filters, self.repo, attrs.get(b"filter"), name, out)?;
                 crate::filter::encode(attrs.get(b"working-tree-encoding"), out)?;
                 crate::convert::normalize(&self.repo.config, &attrs, out, || {
                     let Some(entry) = self.index.get(name, 0)? else { return Ok(false) };
