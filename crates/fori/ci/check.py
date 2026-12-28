@@ -63,9 +63,7 @@ for p in metadata["packages"]:
         continue
     for target in p["targets"]:
         path = Path(target["src_path"])
-        if set(target["kind"]) & {"lib", "bin", "proc-macro"} and not re.search(
-            r"^#!\[forbid\(unsafe_code\)\]$", path.read_text(), re.M
-        ):
+        if not re.search(r"^#!\[forbid\(unsafe_code\)\]$", path.read_text(), re.M):
             errors.append(str(path))
 for path in Path(".").rglob("*.rs"):
     if "target" not in path.parts and re.search(r"\bunsafe\b", path.read_text()):

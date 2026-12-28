@@ -2,6 +2,11 @@
 # Dependencies also have to be present when the binary cache hits.
 set -euo pipefail
 . compat/upstream/BASE
+if [[ ${1:-} == --verify ]]; then
+  "$FORI_GIT" version --build-options
+  [[ $("$FORI_GIT" version) == "git version ${tag#v}"* ]]
+  exit
+fi
 if [[ $OSTYPE == darwin* ]]; then
   for dep in gettext pcre2 openssl@3; do
     brew list --versions "$dep" || brew install "$dep"

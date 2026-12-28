@@ -7,6 +7,8 @@ inputs:
 runs:
   using: composite
   steps:
+    - shell: bash
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
     - if: inputs.mode != 'lint'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
@@ -22,10 +24,6 @@ runs:
           ~/.cargo/registry
           crates/fori/target
         key: fori-rust-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ inputs.mode }}-${{ hashFiles('crates/fori/Cargo.lock') }}
-    - if: inputs.mode != 'controls'
-      shell: bash
-      working-directory: crates/fori
-      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
     - if: inputs.mode == 'release'
       shell: bash
       working-directory: crates/fori

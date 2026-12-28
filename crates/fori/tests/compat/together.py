@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Seeded interoperation and concurrent, disjoint add operations."""
+import argparse
+import concurrent.futures
+from pathlib import Path
+import random
+import tempfile
+import threading
+
+from run import binary, Repo, difference, KINDS
+from scenarios import seed, status, diff, cat, commit, step
+
+
+def alternating(base, opts, start):
+    rng = random.Random(opts.seed)
+    repos = [Repo(base/side,opts.upstream,opts.kind) for side in ('oracle','mixed')]
+    for r in repos:
+        seed(r)
+    for i in range(opts.steps):
+        path = 'file'+str(rng.randrange(4))
+        command,data = rng.choice([status,diff,cat,commit,step('add','--',path)])
+        for r in repos:
+            r.write(path,f'{i}\n'.encode())
+        outputs = []
+        for j,r in enumerate(repos):
+            tool = opts.fori if j and i%2 == start else opts.upstream
+            outputs.append((r.normalize(r.call(tool,command,data)),r.state()))
+        delta = difference(*outputs)
+        if delta:
+            raise RuntimeError((i,command,delta))
+    for r in repos:
+        r.setup('fsck','--full','--strict')
+
+
+def simultaneous(base,opts):
+    mixed,oracle = [Repo(base/side,opts.upstream,opts.kind) for side in ('mixed','oracle')]
+    names = [f'writer-{i}' for i in range(opts.writers)]
+    for r in (mixed,oracle):
+        seed(r)
+        for name in names:
+            r.write(name,name.encode())
+    barrier = threading.Barrier(opts.writers)
+
+    def write(i):
+        tool = opts.fori if i%2 else opts.upstream
+        barrier.wait(timeout=20)
+        return mixed.call(tool,['add','--',names[i]])
+
+    with concurrent.futures.ThreadPoolExecutor(opts.writers) as pool:
+        results = list(pool.map(write,range(opts.writers)))
+    successes = []
+    for name,(code,out,err) in zip(names,results):
+        if not code:
+            successes.append(name)
+            oracle.setup('add','--',name)
+        elif code < 0 or b'index.lock' not in err:
+            raise RuntimeError((name,code,out,err))
+    if not successes:
+        raise RuntimeError('no successful writer')
+    # Disjoint writes commute; losers seeing the lock before reading the index
+    # are equivalent to no effect. Replay all winners in one serial order.
+    delta = difference(oracle.state(),mixed.state())
+    if delta:
+        raise RuntimeError((successes,delta))
+    mixed.setup('fsck','--full','--strict')
+    print('serial witness:',successes)
+
+
+if __name__=='__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--upstream',required=True,type=binary)
+    parser.add_argument('--fori',required=True,type=binary)
+    parser.add_argument('--seed',type=int,default=41)
+    parser.add_argument('--steps',type=int,default=10)
+    parser.add_argument('--writers',type=int,default=2)
+    parser.add_argument('--kind',choices=KINDS,default=KINDS[0])
+    options = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        for start in (0,1):
+            alternating(Path(tmp).resolve()/str(start),options,start)
+        simultaneous(Path(tmp).resolve()/'race',options)
+    print('equal, seed',options.seed)

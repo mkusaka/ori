@@ -30,6 +30,12 @@ jobs:
         with:
           path: ~/.cache/fori-packs
           key: fori-packs-${{ runner.os }}-${{ hashFiles('crates/fori/bench/bench.py', 'compat/upstream/BASE') }}
+      # The kernel has tracked names differing only in case.
+      - if: runner.os == 'macOS'
+        run: |
+          hdiutil create -size 16g -type SPARSE -fs 'Case-sensitive APFS' -volname Fixtures "$RUNNER_TEMP/fixtures"
+          hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/fixtures" "$RUNNER_TEMP/fixtures.sparseimage"
+          echo "TMPDIR=$RUNNER_TEMP/fixtures" >> "$GITHUB_ENV"
       - shell: bash
         run: |
           flags=()

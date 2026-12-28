@@ -1,0 +1,162 @@
+"""Comparable repository state.
+Normalize fixture roots (absolute paths), reftable filename salts (random),
+temporary pack suffixes (mkstemp, keep contents and multiplicity),
+object placement/compression (storage choice), and index timestamps/device/
+inode to correspondence with the local file (independent filesystems).
+Index checksum becomes validity because stat fields feed it. Ignore empty
+object fanout directories and directory timestamps (allocation history).
+"""
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import subprocess
+
+
+TABLE = re.compile(rb'(0x[0-9a-f]{12}-0x[0-9a-f]{12}-)[0-9a-f]{8}\.ref')
+OBJECT = re.compile(r'objects/(?:[0-9a-f]{2}/(?:[0-9a-f]{38}|[0-9a-f]{62})|pack/pack-[0-9a-f]{40,64}\.(?:pack|idx|rev))$')
+
+
+def index(data, root, algo):
+    n = hashlib.new(algo).digest_size
+    magic, version, count = struct.unpack_from('>4sII', data)
+    if magic != b'DIRC' or version not in (2, 3, 4):
+        raise ValueError('bad index header')
+    result = {'version': version, 'checksum': hashlib.new(algo, data[:-n]).digest() == data[-n:]}
+    p, name = 12, b''
+    for i in range(count):
+        start = p
+        fields = struct.unpack_from('>10I', data, p)
+        oid = data[p+40:p+40+n].hex()
+        p += 40+n
+        flags, = struct.unpack_from('>H', data, p)
+        p += 2
+        extra = None
+        if flags & 0x4000:
+            extra, = struct.unpack_from('>H', data, p)
+            p += 2
+        prefix = b''
+        if version == 4:
+            cut = 0
+            while True:
+                byte = data[p]
+                p += 1
+                cut = (cut << 7) + (byte & 127)
+                if not byte & 128:
+                    break
+                cut += 1
+            if cut > len(name):
+                raise ValueError('bad index prefix')
+            prefix = name[:len(name)-cut]
+        end = data.index(b'\0', p)
+        name = prefix + data[p:end]
+        p = end+1 if version == 4 else start + ((end-start+8)//8)*8
+        try:
+            s = (root / os.fsdecode(name)).lstat()
+            expected = (*divmod(s.st_ctime_ns, 10**9), *divmod(s.st_mtime_ns, 10**9),
+                        s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_gid, s.st_size)
+        except (FileNotFoundError, NotADirectoryError):
+            expected = (-1,)*10
+        def classify(start, stop):
+            actual = fields[start:stop]
+            if actual == tuple(y & 0xffffffff for y in expected[start:stop]):
+                return 'match'
+            return 'stale' if any(actual) else 'zero'
+
+        correspondence = (classify(0,2), classify(2,4), *(classify(j,j+1) for j in range(4,10)))
+        result[i] = dict(path=name, stage=flags >> 12 & 3, flags=(flags, extra),
+                         mode=oct(fields[6]), oid=oid, stat=correspondence, metadata=fields[7:])
+    while p < len(data)-n:
+        tag, length = struct.unpack_from('>4sI', data, p)
+        result['extension', p, tag] = data[p+8:p+8+length]
+        p += 8+length
+    if p != len(data)-n:
+        raise ValueError('bad index length')
+    return result
+
+
+def objects(git, root, env):
+    proc = subprocess.run([git, '--no-replace-objects', 'cat-file', '--batch-all-objects', '--batch'],
+                          cwd=root, env=env, capture_output=True)
+    if proc.returncode or proc.stderr:
+        return {'error': (proc.returncode, proc.stdout, proc.stderr)}
+    stream = io.BytesIO(proc.stdout)
+    items = {}
+    while header := stream.readline():
+        oid, kind, size = header.split()
+        items[oid] = kind, stream.read(int(size))
+        if stream.read(1) != b'\n':
+            raise ValueError('short object')
+    return items
+
+
+def references(git, root, env):
+    # Keep the backing records too: enumeration alone misses unborn HEAD,
+    # dangling symrefs and the old side of reflog entries.
+    proc = subprocess.run([git, '--no-replace-objects', 'for-each-ref', '--include-root-refs',
+                           '--format=%(refname)%00%(symref)%00%(objectname)%00%(*objectname)'],
+                          cwd=root, env=env, capture_output=True, timeout=30)
+    refs = {}
+    for line in proc.stdout.split(b'\n'):
+        if line:
+            name, target, oid, peeled = line.split(b'\0')
+            refs[name] = (target, oid, peeled)
+    if proc.returncode or proc.stderr:
+        refs['error'] = proc.returncode, proc.stderr.replace(os.fsencode(root.parent), b'<ROOT>')
+    return refs
+
+
+def snapshot(git, base, env, algo, raw=False, held=None):
+    root = base / 'repo'
+    result = {}
+    if not raw:
+        result['objects'] = objects(git, root, env)
+        result['references'] = references(git, root, env)
+    for path in base.rglob('*'):
+        rel = str(path.relative_to(base))
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            if raw or '/objects/' not in rel:
+                result[rel] = mode
+            continue
+        if path.is_symlink():
+            result[rel] = mode, os.readlink(path)
+            continue
+        if not stat.S_ISREG(mode):
+            result[rel] = mode
+            continue
+        if not mode & 0o444:
+            # Read through the descriptor retained before denying access.
+            # chmod here would invalidate the cached ctime.
+            if not held or path not in held or not os.path.samestat(path.stat(), os.fstat(held[path].fileno())):
+                raise ValueError(f'unexpected unreadable file: {rel}')
+            held[path].seek(0)
+            result[rel] = mode, held[path].read()
+            continue
+        data = path.read_bytes()
+        if not raw and rel.endswith('/.git'):
+            data = data.replace(os.fsencode(base), b'<ROOT>')
+        if not raw and '/.git/' in rel:
+            if re.search(r'/objects/pack/tmp_pack_\w{6}$',rel):
+                key = rel[:-6] + '<random>'
+                result.setdefault(key, []).append((mode,data))
+                result[key].sort()
+                continue
+            if OBJECT.fullmatch(rel.split('/.git/', 1)[1]) and 'error' not in result['objects']:
+                continue
+            if '/reftable/' in rel:
+                rel = TABLE.sub(rb'\1SALT.ref', rel.encode()).decode()
+                if path.name == 'tables.list':
+                    data = TABLE.sub(rb'\1SALT.ref', data)
+            if path.name == 'index' and data.startswith(b'DIRC'):
+                tree = base / path.parent.name if path.parent.parent.name == 'worktrees' else root
+                if path.parent.parent.name == 'modules':
+                    tree = root / path.parent.name
+                data = index(data, tree, algo)
+            elif not rel.endswith('.ref'):
+                data = data.replace(os.fsencode(base), b'<ROOT>')
+        result[rel] = mode, data
+    return result

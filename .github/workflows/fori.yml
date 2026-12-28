@@ -10,7 +10,7 @@ permissions:
   contents: read
 concurrency:
   group: fori-check-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
   RUSTUP_TOOLCHAIN: 1.100.1
   FORI_GIT: ${{ github.workspace }}/.work/upstream-install/bin/git
@@ -107,6 +107,8 @@ jobs:
     steps:
       - *checkout
       - uses: ./crates/fori/ci
-      - env:
-          FORI_BENCH: tiny
-        run: python3 crates/fori/bench/bench.py --trace trace.txt --a "$FORI_GIT" --b "$FORI" --json calls.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/fori-packs
+          key: fori-packs-${{ runner.os }}-${{ hashFiles('crates/fori/bench/bench.py', 'compat/upstream/BASE') }}
+      - run: python3 crates/fori/bench/bench.py --trace trace.txt --a "$FORI_GIT" --b "$FORI" --json calls.json >> "$GITHUB_STEP_SUMMARY"

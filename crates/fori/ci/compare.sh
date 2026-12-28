@@ -11,7 +11,7 @@ if [[ $1 == controls ]]; then
   { echo '### Controls'; echo '```'; head -c 8000 controls.txt; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
   exit "$rc"
 fi
-python3 "$script" --upstream "$PWD/.work/upstream-install" --fori "$FORI" --jobs 2 --kinds "$2" --json "$1.json" || rc=$?
+python3 "$script" --upstream "$PWD/.work/upstream-install" --fori "$FORI" --jobs 2 --kinds "$2" --filter "${FORI_FILTER:-}" --json "$1.json" || rc=$?
 python3 - "$1.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
 import collections,json,sys
 rows=json.load(open(sys.argv[1]))

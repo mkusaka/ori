@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import traceback
+
+from state import snapshot
+from scenarios import cases
+
+KINDS = [f'{a}-{r}' for a in ('sha1','sha256') for r in ('files','reftable')]
+
+
+def binary(path):
+    path = Path(path).resolve()
+    if path.is_dir():
+        path = next((p for p in (path/'bin/git', path/'git') if p.is_file()), path/'git')
+    if not os.access(path, os.X_OK) or not path.is_file():
+        raise ValueError(f'not executable: {path}')
+    return str(path)
+
+
+class Repo:
+    def __init__(self, base, git, kind):
+        self.base, self.git = base, git
+        self.held = {}
+        self.root = self.cwd = base/'repo'
+        self.root.mkdir(parents=True)
+        self.algo, refs = kind.split('-')
+        self.env = dict(HOME=str(base), PATH=str(Path(git).parent)+':'+os.environ['PATH'],
+                        LC_ALL='C', TZ='UTC', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1',
+                        GIT_TERMINAL_PROMPT='0', GIT_EDITOR=':', GIT_PAGER='cat')
+        for role in ('AUTHOR','COMMITTER'):
+            for key, value in dict(NAME='Test', EMAIL='test@example.org', DATE='1700000000 +0000').items():
+                self.env[f'GIT_{role}_{key}'] = value
+        self.setup('init','-q','-b','main','--object-format='+self.algo,'--ref-format='+refs)
+        self.setup('config','core.filemode','true')
+        self.setup('config','core.autocrlf','false')
+        self.setup('config','gc.auto','0')
+
+    def call(self, tool, args, data=b''):
+        p = subprocess.run([tool,*args], input=data, capture_output=True, cwd=self.cwd,
+                           env=self.env, timeout=60)
+        return p.returncode, p.stdout, p.stderr
+
+    def setup(self, *args, data=b''):
+        code, out, err = self.call(self.git, args, data)
+        if code:
+            raise RuntimeError((args, code, out, err))
+        return out
+
+    def write(self, name, data):
+        path = self.cwd/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def state(self, raw=False):
+        return snapshot(self.git, self.base, self.env, self.algo, raw, self.held)
+
+    def normalize(self, value):
+        return tuple(v.replace(os.fsencode(self.base), b'<ROOT>') if isinstance(v,bytes) else v for v in value)
+
+
+def difference(a,b,key=''):
+    if a == b:
+        return ''
+    if isinstance(a,dict) and isinstance(b,dict):
+        for k in sorted(a.keys() | b.keys(),key=repr):
+            if k not in a or k not in b:
+                return f'{key}/{k!r} '+('missing' if k in a else 'unexpected')
+            if a[k] != b[k]:
+                return difference(a[k],b[k],f'{key}/{k!r}')
+    if isinstance(a,tuple) and isinstance(b,tuple) and len(a)==len(b):
+        for i,(x,y) in enumerate(zip(a,b)):
+            if x != y:
+                return difference(x,y,f'{key}[{i}]')
+    if isinstance(a,bytes) and isinstance(b,bytes):
+        i = next((i for i,(x,y) in enumerate(zip(a,b)) if x!=y),min(len(a),len(b)))
+        key += f' byte {i}'
+        a,b = a[max(0,i-20):i+80],b[max(0,i-20):i+80]
+    return f'{key}: {repr(a)[:300]} != {repr(b)[:300]}'
+
+
+def compare(base, git, candidate, kind, scenario):
+    left,right = repos = [Repo(base/side,git,kind) for side in ('upstream','candidate')]
+    streams = [iter(scenario(repo)) for repo in repos]
+    for number in range(1,10000):
+        steps = [next(stream,None) for stream in streams]
+        before = difference(left.state(),right.state(),'fixture')
+        if before or steps[0] != steps[1]:
+            return 'failed', before or 'different scenario instructions'
+        if steps[0] is None:
+            break
+        args,data = steps[0]
+        label = f'{number} {args}'
+        original = right.state(raw=True)
+        outputs = [r.call(t,args,data) for r,t in zip(repos,(git,candidate))]
+        for side, output in zip(('upstream','candidate'),outputs):
+            for field,value in zip(('exit','stdout','stderr'), output):
+                (base/f'{number}.{side}.{field}').write_bytes(value if isinstance(value,bytes) else str(value).encode())
+        code,_,err = outputs[1]
+        if code > 0 and re.search(rb'^(?:fatal: |error: )?not supported by fori yet: ',err,re.M):
+            delta = difference(original,right.state(raw=True),'unsupported changed')
+            if delta:
+                return 'different', label+' '+delta
+            return 'not supported',label+' '+repr(err)
+        a,b = [r.normalize(out) for r,out in zip(repos,outputs)]
+        deltas = [difference(x,y,key) for x,y,key in zip(a,b,('exit','stdout','stderr'))]
+        deltas.append(difference(left.state(),right.state(),'state'))
+        if any(deltas):
+            return 'different',label+' '+ '; '.join(filter(None,deltas))
+    else:
+        raise RuntimeError('scenario did not terminate')
+    checks = [r.normalize(r.call(git,['fsck','--full','--strict'])) for r in repos]
+    if checks[0]!=checks[1]:
+        return 'different',difference(*checks,'fsck')
+    if checks[0][0]:
+        return 'failed',repr(checks[0])
+    return 'equal',''
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--upstream',required=True,type=binary)
+    parser.add_argument('--fori',required=True,type=binary)
+    parser.add_argument('--kinds',default=','.join(KINDS))
+    parser.add_argument('--jobs',type=int,default=2)
+    parser.add_argument('--filter',default='')
+    parser.add_argument('--json',type=Path)
+    parser.add_argument('--keep',action='store_true')
+    opts = parser.parse_args()
+    tasks = [(k,name) for k in opts.kinds.split(',') for name in cases if re.search(opts.filter,name)]
+    if not tasks or any(k not in KINDS for k,_ in tasks):
+        parser.error('check --filter and --kinds: '+','.join(KINDS))
+
+    def run(task):
+        kind,name = task
+        base = Path(tempfile.mkdtemp(prefix='compat-')).resolve()
+        try:
+            result,detail = compare(base,opts.upstream,opts.fori,kind,cases[name])
+        except Exception:
+            result,detail = 'failed',traceback.format_exc()
+        if not opts.keep:
+            shutil.rmtree(base)
+        else:
+            detail += f' {base}'
+        print(kind,name,result,detail,flush=True)
+        return dict(kind=kind,scenario=name,result=result,detail=detail)
+
+    with ThreadPoolExecutor(opts.jobs) as pool:
+        rows = list(pool.map(run,tasks))
+    if opts.json:
+        opts.json.write_text(json.dumps(rows,indent=2)+'\n')
+    return int(any(r['result'] in ('different','failed') for r in rows))
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -44,6 +44,34 @@ impl<'a, H: HashKind> CacheTree<'a, H> {
         }
         Ok(Self { name, valid, children })
     }
+    pub(super) fn invalidate(&mut self, path: &[u8]) {
+        self.valid = None;
+        let mut components = path.splitn(2, |&c| c == b'/');
+        let Some(name) = components.next() else { return };
+        if let Ok(i) = self.children.binary_search_by_key(&(name.len(), name), |e| (e.name.len(), e.name)) {
+            if let Some(rest) = components.next() {
+                if let Some(child) = self.children.get_mut(i) {
+                    child.invalidate(rest);
+                }
+            } else {
+                self.children.remove(i);
+            }
+        }
+    }
+    pub(super) fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        use std::io::Write;
+        out.extend_from_slice(self.name);
+        out.push(0);
+        let count = self.valid.map_or(-1, |(n, _)| n as i64);
+        writeln!(out, "{count} {}", self.children.len()).map_err(|_| bad())?;
+        if let Some((_, id)) = self.valid {
+            out.extend_from_slice(id.as_bytes());
+        }
+        for c in &self.children {
+            c.encode(out)?;
+        }
+        Ok(())
+    }
     pub fn child(&self, name: &[u8]) -> Option<&Self> {
         let i = self.children.binary_search_by_key(&(name.len(), name), |e| (e.name.len(), e.name)).ok()?;
         self.children.get(i)

@@ -32,10 +32,19 @@ OPS = [
 
 def machine():
     if LINUX:
-        model = sp.check_output(['lscpu'], text=True, env=dict(os.environ,LC_ALL='C'))
-        cpu = next((s.split(':',1)[1].strip() for s in model.splitlines() if s.startswith('Model name:')),os.uname().machine)
+        model = sp.check_output(["lscpu"], text=True, env=dict(os.environ, LC_ALL="C"))
+        cpu = next(
+            (
+                s.split(":", 1)[1].strip()
+                for s in model.splitlines()
+                if s.startswith("Model name:")
+            ),
+            os.uname().machine,
+        )
     else:
-        cpu = sp.check_output(['sysctl','-n','machdep.cpu.brand_string'], text=True).strip()
+        cpu = sp.check_output(
+            ["sysctl", "-n", "machdep.cpu.brand_string"], text=True
+        ).strip()
     return dict(cpu=cpu, load=os.getloadavg())
 
 
@@ -94,9 +103,11 @@ def prepare(change, root, tracked):
     if change in ("single", "stage", "large"):
         path.write_bytes(b"x" * (10 if TINY or change != "large" else 32 << 20))
     if change in ("untracked", "thousand"):
-        if change=='untracked':
-            for i in range(2 if TINY else 100): files(Path(f'untracked-{i}'),5 if TINY else 100)
-        else: files(path,10 if TINY else 1000)
+        if change == "untracked":
+            for i in range(2 if TINY else 100):
+                files(Path(f"untracked-{i}"), 5 if TINY else 100)
+        else:
+            files(path, 10 if TINY else 1000)
     if change == "stage":
         git("add", "bench-input")
     if change == "batch":
@@ -175,21 +186,24 @@ def run(row, commands, data, restore, args):
             else "invalid"
         )
         row["error"] = b.stderr[:300].decode(errors="replace")
-        return
+        if not args.trace:
+            return
     if args.trace:
-        for label, cmd in zip("ab", commands):
-            restore[label == "b"]()
+        for label, cmd, reset, expected in zip("ab", commands, restore, outputs):
+            reset()
             with data.open("rb") as f:
-                sp.run(
+                traced = sp.run(
                     ["strace", "-c", "-f", "-o", str(args.trace), *cmd],
                     stdin=f,
                     stdout=sp.DEVNULL,
-                    check=True,
+                    stderr=sp.DEVNULL,
                 )
-            lines=args.trace.read_text().splitlines()
-            end=lines[0].index('calls')+len('calls')
-            row[label]=int(lines[-1][:end].split()[-1])
-        print("|", row["name"], "|", row["a"], "|", row["b"], "|")
+                if traced.returncode != expected.returncode:
+                    raise RuntimeError(cmd)
+            lines = args.trace.read_text().splitlines()
+            end = lines[0].index("calls") + len("calls")
+            row[label] = int(lines[-1][:end].split()[-1])
+        print("|", row["name"], "|", row["a"], "|", row["b"], "|", row["state"], "|")
         return
     pairs = row["pairs"] = []
     for i in range(args.pairs):
@@ -202,7 +216,7 @@ def run(row, commands, data, restore, args):
             restore[j]()
             pair["ab"[j]] = measure(commands[j], data, row["starts"], row["cold"])
         pairs.append(pair)
-    row['ratio']=median(p['a']['wall_ns']/p['b']['wall_ns'] for p in pairs)
+    row["ratio"] = median(p["a"]["wall_ns"] / p["b"]["wall_ns"] for p in pairs)
 
 
 def main():
@@ -223,7 +237,7 @@ def main():
     cache = args.cache.absolute()
     if args.trace:
         args.trace = args.trace.absolute()
-        print("|operation|upstream calls|fori calls|\n|---|---:|---:|")
+        print("|operation|upstream calls|fori calls|result|\n|---|---:|---:|---|")
     host = machine()
     rows = []
     original = Path.cwd()
@@ -289,8 +303,6 @@ def main():
                         plain()
                         rows.append(row)
                         output.write_text(json.dumps(rows))
-                        if args.trace and row["state"] != "ok":
-                            print(f"|{name}|—|{row['state']}|")
 
         os.chdir(original)
     if any(r["state"] == "invalid" for r in rows):

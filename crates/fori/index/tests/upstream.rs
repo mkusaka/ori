@@ -58,7 +58,63 @@ fn check<H: HashKind>() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(before, repo.git(&list));
         repo.git(&["fsck"]);
         repo.git(&["write-tree"]);
+        let original = fs::read(&file)?;
+        edits::<H>(&repo, &file)?;
+        fs::write(&file, original)?;
     }
+    Ok(())
+}
+fn edits<H: HashKind>(repo: &Repo, file: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use fori_index::{Edit, Entry};
+    let mut candidate = fs::read(file)?;
+    let mut seed = 13u32;
+    let id = fori_core::hash_object::<H>(fori_core::ObjectKind::Blob, b"data")?;
+    for name in [
+        "prefix-0003/sub",
+        "prefix-0003",
+        "prefix-0020",
+        "prefix-0000",
+        "prefix-0200",
+        "new/sub",
+        "new/another",
+        "prefix-0030",
+    ] {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let index = Index::<H>::parse(candidate)?;
+        candidate = Vec::new();
+        let edit = if seed % 4 == 1 {
+            repo.git(&["update-index", "--force-remove", "--", name]);
+            Edit::Remove(name.as_bytes())
+        } else {
+            let mode = if seed & 0x100 == 0 { 0o100644 } else { 0o100755 };
+            repo.git(&[
+                "update-index",
+                "--add",
+                "--replace",
+                "--cacheinfo",
+                &format!("{mode:o},{},{name}", id.hex().as_str()),
+            ]);
+            Edit::Put(Entry {
+                path: name.as_bytes(),
+                stage: 0,
+                id,
+                mode,
+                flags: Default::default(),
+                stat: Default::default(),
+            })
+        };
+        index.write(&[edit], &Default::default(), &mut candidate)?;
+        let upstream = Index::<H>::parse(fs::read(file)?)?;
+        let result = Index::<H>::parse(candidate.clone())?;
+        assert_eq!(result.extension(b"TREE"), upstream.extension(b"TREE"), "{name}");
+    }
+    let list = ["ls-files", "--stage", "--debug", "-v"];
+    let expected = repo.git(&list);
+    let tree = repo.git(&["write-tree"]);
+    fs::write(file, candidate)?;
+    assert_eq!(repo.git(&list), expected);
+    assert_eq!(repo.git(&["write-tree"]), tree);
+    repo.git(&["fsck"]);
     Ok(())
 }
 #[test]

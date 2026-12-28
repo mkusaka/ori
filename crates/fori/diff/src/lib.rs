@@ -7,7 +7,7 @@ pub use cached::tree_to_index;
 mod raw;
 mod walk;
 use fori_core::{Error, HashKind, Id, Result};
-pub use raw::{Raw,quote_path};
+pub use raw::{Raw, quote_path};
 use std::cmp::Ordering;
 pub use walk::tree_to_tree;
 

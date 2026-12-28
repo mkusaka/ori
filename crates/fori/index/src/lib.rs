@@ -4,6 +4,9 @@
 mod cache;
 pub use cache::CacheTree;
 mod decode;
+mod encode;
+mod merge;
+pub use merge::{Edit, WriteOptions};
 mod rewrite;
 mod stat;
 use decode::{bad, take, word};
@@ -48,6 +51,26 @@ pub struct Index<H: HashKind> {
     extensions: Vec<Extension>,
 }
 impl<H: HashKind> Index<H> {
+    pub fn empty() -> Self {
+        let mut bytes = b"DIRC\0\0\0\x02\0\0\0\0".to_vec();
+        let mut digest = H::File::default();
+        digest.update(&bytes);
+        let checksum = digest.finish();
+        bytes.extend_from_slice(checksum.as_bytes());
+        Self {
+            bytes,
+            version: 2,
+            count: 0,
+            end: 12,
+            checksum,
+            points: Vec::new(),
+            prefixes: Vec::new(),
+            extensions: Vec::new(),
+        }
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
     pub fn parse(bytes: Vec<u8>) -> Result<Self> {
         let (body, trailer) =
             bytes.split_at_checked(bytes.len().checked_sub(H::LEN).ok_or_else(bad)?).ok_or_else(bad)?;
