@@ -93,7 +93,7 @@ fn random_history<H: HashKind>() -> Test {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         seed >> 8
     };
-    for i in 1..=80 {
+    for i in 1..=81 {
         writeln!(
             input,
             "commit refs/heads/b{i}\nmark :{i}\ncommitter A <a@b> {} +0000\ndata 2\n{i:02}",
@@ -101,6 +101,7 @@ fn random_history<H: HashKind>() -> Test {
         )?;
         match i {
             1..=3 => (),
+            81 => writeln!(input, "from :35\nmerge :3")?,
             4 => writeln!(input, "from :1\nmerge :2")?,
             5 => writeln!(input, "from :2\nmerge :1")?,
             _ => {
@@ -116,6 +117,26 @@ fn random_history<H: HashKind>() -> Test {
     let tips = repo.list::<H>(&["rev-parse", "b80"])?;
     let store = repo.store()?;
     let mut history = History::new(&store, Overrides::default());
+    let ids = repo.list::<H>(&["rev-parse", "b4", "b5", "b80", "b81", "b35"])?;
+    let &[a, b, left, right, common] = ids.as_slice() else { return Err("missing tips".into()) };
+    assert_eq!(history.merge_bases(a, &[b])?, repo.list::<H>(&["merge-base", "--all", "b4", "b5"])?);
+    assert_eq!(history.merge_bases(left, &[right])?, repo.list::<H>(&["merge-base", "--all", "b80", "b81"])?);
+    assert_eq!(
+        history.octopus(&[left, right, common])?,
+        repo.list::<H>(&["merge-base", "--all", "--octopus", "b80", "b81", "b35"])?
+    );
+    assert!(history.is_ancestor(common, right)?);
+    assert!(!history.is_ancestor(left, right)?);
+    let counts = history.ahead_behind(left, right)?;
+    assert_eq!(
+        format!("{}\t{}\n", counts.ahead, counts.behind),
+        repo.git(&["rev-list", "--left-right", "--count", "b80...b81"], "")?
+    );
+    let diff = history.excluding(&[left], &[right], Options::default())?.collect::<fori_core::Result<Vec<_>>>()?;
+    assert_eq!(diff, repo.list::<H>(&["rev-list", "b81..b80"])?);
+    assert_eq!(diff, repo.list::<H>(&["rev-list", "b80", "^b81"])?);
+    let symmetric = history.symmetric(left, right, Options::default())?.collect::<fori_core::Result<Vec<_>>>()?;
+    assert_eq!(symmetric, repo.list::<H>(&["rev-list", "b80...b81"])?);
     for (args, options) in [
         (vec![], Options::default()),
         (vec!["--first-parent"], Options { first_parent: true, ..Default::default() }),

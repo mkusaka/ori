@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 mod parse;
+mod reach;
+pub use reach::Counts;
 mod table;
 #[cfg(test)]
 mod tests;

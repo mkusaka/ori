@@ -35,14 +35,20 @@ pub struct Walk<'h, 'a, H: HashKind> {
 
 impl<'a, H: HashKind> History<'a, H> {
     pub fn walk(&mut self, tips: &[Id<H>], options: Options) -> Result<Walk<'_, 'a, H>> {
-        let mut walk = Walk {
-            history: self,
-            options,
-            seen: HashSet::new(),
-            queue: BinaryHeap::new(),
-            backwards: Vec::new(),
-            finished: false,
-        };
+        self.excluding(tips, &[], options)
+    }
+
+    /// `left...right`, excluding every best common ancestor.
+    pub fn symmetric(&mut self, left: Id<H>, right: Id<H>, options: Options) -> Result<Walk<'_, 'a, H>> {
+        let bases = self.merge_bases(left, &[right])?;
+        self.excluding(&[left, right], &bases, options)
+    }
+
+    /// `a..b` is `tips = [b]`, `negative = [a]`, as is `b ^a`.
+    pub fn excluding(&mut self, tips: &[Id<H>], negative: &[Id<H>], options: Options) -> Result<Walk<'_, 'a, H>> {
+        let seen = self.ancestors(negative, None)?;
+        let mut walk =
+            Walk { history: self, options, seen, queue: BinaryHeap::new(), backwards: Vec::new(), finished: false };
         for &id in tips {
             let pos = walk.history.position(id)?;
             walk.enqueue(pos)?;

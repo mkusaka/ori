@@ -1,0 +1,155 @@
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+
+use fori_core::{Error, HashKind, Id, Result};
+
+use crate::{History, Position};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Side {
+    Left,
+    Right,
+    Common,
+    Older,
+}
+
+impl Side {
+    fn joined(self, other: Self) -> Self {
+        if self == other {
+            self
+        } else if self == Self::Older || other == Self::Older {
+            Self::Older
+        } else {
+            Self::Common
+        }
+    }
+}
+
+#[derive(Default)]
+struct Frontier {
+    marks: HashMap<Position, Side>,
+    queue: BinaryHeap<(u64, Reverse<usize>, Position)>,
+    serial: usize,
+    candidates: Vec<(u64, Position)>,
+}
+
+impl Frontier {
+    fn add<H: HashKind>(&mut self, history: &mut History<'_, H>, pos: Position, side: Side) -> Result<()> {
+        let mark = if let Some(&old) = self.marks.get(&pos) {
+            let new = old.joined(side);
+            if old == new {
+                return Ok(());
+            }
+            new
+        } else {
+            side
+        };
+        self.marks.insert(pos, mark);
+        let time = history.get(pos)?.time;
+        self.queue.push((time, Reverse(self.serial), pos));
+        self.serial = self.serial.saturating_add(1);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub ahead: usize,
+    pub behind: usize,
+}
+
+impl<H: HashKind> History<'_, H> {
+    pub(crate) fn ancestors(&mut self, tips: &[Id<H>], stop: Option<Position>) -> Result<HashSet<Position>> {
+        let mut marked = HashSet::new();
+        let mut stack = Vec::new();
+        for &id in tips {
+            stack.push(self.position(id)?);
+        }
+        while let Some(pos) = stack.pop() {
+            if !marked.insert(pos) {
+                continue;
+            }
+            let parsed = self.get(pos)?;
+            if Some(pos) == stop {
+                break;
+            }
+            stack.extend(parsed.parents.iter().rev().copied());
+        }
+        Ok(marked)
+    }
+
+    pub fn is_ancestor(&mut self, ancestor: Id<H>, tip: Id<H>) -> Result<bool> {
+        let pos = self.position(ancestor)?;
+        self.get(pos)?;
+        Ok(self.ancestors(&[tip], Some(pos))?.contains(&pos))
+    }
+
+    fn paint(&mut self, left: Id<H>, right: &[Id<H>]) -> Result<Frontier> {
+        let mut f = Frontier::default();
+        let start = self.position(left)?;
+        f.add(self, start, Side::Left)?;
+        for &id in right {
+            let pos = self.position(id)?;
+            f.add(self, pos, Side::Right)?;
+        }
+        let mut processed = HashMap::new();
+        while let Some((time, _, pos)) = f.queue.pop() {
+            let Some(&side) = f.marks.get(&pos) else { continue };
+            // Bad dates can bring us back to a node after its other side arrives.
+            if processed.insert(pos, side) == Some(side) {
+                continue;
+            }
+            let inherit = if side == Side::Common {
+                f.candidates.push((time, pos));
+                Side::Older
+            } else {
+                side
+            };
+            for i in 0..self.get(pos)?.parents.len() {
+                if let Some(&parent) = self.get(pos)?.parents.get(i) {
+                    f.add(self, parent, inherit)?;
+                }
+            }
+        }
+        Ok(f)
+    }
+
+    /// Common to the first commit and the hypothetical merge of the others.
+    pub fn merge_bases(&mut self, first: Id<H>, others: &[Id<H>]) -> Result<Vec<Id<H>>> {
+        if others.is_empty() || others.contains(&first) {
+            let pos = self.position(first)?;
+            self.get(pos)?;
+            return Ok(vec![first]);
+        }
+        let mut f = self.paint(first, others)?;
+        f.candidates.sort_by_key(|&(time, _)| Reverse(time));
+        f.candidates
+            .into_iter()
+            .filter(|(_, p)| f.marks.get(p) == Some(&Side::Common))
+            .map(|(_, p)| self.id(p))
+            .collect()
+    }
+
+    pub fn merge_base(&mut self, first: Id<H>, other: Id<H>) -> Result<Option<Id<H>>> {
+        Ok(self.merge_bases(first, &[other])?.first().copied())
+    }
+
+    pub fn octopus(&mut self, tips: &[Id<H>]) -> Result<Vec<Id<H>>> {
+        let (&first, rest) = tips.split_first().ok_or_else(|| Error::invalid("octopus needs a commit"))?;
+        let mut bases = self.merge_bases(first, &[])?;
+        for &tip in rest {
+            if bases.is_empty() {
+                break;
+            }
+            bases = self.merge_bases(tip, &bases)?;
+        }
+        Ok(bases)
+    }
+
+    pub fn ahead_behind(&mut self, tip: Id<H>, upstream: Id<H>) -> Result<Counts> {
+        let f = self.paint(tip, &[upstream])?;
+        let ahead = f.marks.values().filter(|&&side| side == Side::Left).count();
+        let behind = f.marks.values().filter(|&&side| side == Side::Right).count();
+        Ok(Counts { ahead, behind })
+    }
+}
