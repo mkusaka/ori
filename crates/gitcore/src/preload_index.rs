@@ -31,6 +31,10 @@ struct ThreadData<'a> {
     matched: Option<&'a [bool]>,
 }
 
+pub(crate) fn preload_skip(ce: &CacheEntry) -> bool {
+    ce.stage() != 0 || ce.is_gitlink() || ce.uptodate() || ce.skip_worktree() || ce.has(CE_FSMONITOR_VALID)
+}
+
 /// Returns the entries that match their files, and the number of calls of
 /// `lstat()`. Finished entries are counted to `progress`.
 fn preload_thread(p: &ThreadData<'_>, range: Range<usize>, progress: Option<Sender<u64>>) -> (Vec<usize>, i64) {
@@ -41,7 +45,7 @@ fn preload_thread(p: &ThreadData<'_>, range: Range<usize>, progress: Option<Send
         let ce = p.entries.get(i);
         let left = nr;
         nr -= 1;
-        if ce.stage() != 0 || ce.is_gitlink() || ce.uptodate() || ce.skip_worktree() || ce.has(CE_FSMONITOR_VALID) {
+        if preload_skip(ce) {
             continue;
         }
         if let Some(progress) = progress.as_ref().filter(|_| left & 31 == 0) {

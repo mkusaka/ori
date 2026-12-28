@@ -200,6 +200,11 @@ impl CacheEntry {
 /// `CHUNK` bytes of its chunk, so that an entry leads to its chunk.
 const CHUNK: usize = 1 << 16;
 
+// Concrete Kani allocation harnesses substitute a smaller power of two.
+fn chunk_bytes() -> usize {
+    CHUNK
+}
+
 struct ChunkHead {
     /// The number of handles, plus one while the pool allocates from the chunk.
     refs: Cell<usize>,
@@ -208,8 +213,23 @@ struct ChunkHead {
 
 const FIRST_ENTRY: usize = size_of::<ChunkHead>().next_multiple_of(ENTRY_ALIGN);
 
+#[cfg(kani)]
+mod proofs;
+
+fn entry_size(namelen: usize) -> usize {
+    (NAME_OFFSET + namelen).next_multiple_of(ENTRY_ALIGN)
+}
+
+fn chunk_size(size: usize) -> usize {
+    chunk_bytes().max(FIRST_ENTRY + size)
+}
+
+fn fits(used: usize, size: usize) -> bool {
+    used + size <= chunk_bytes()
+}
+
 fn chunk_layout(size: usize) -> Layout {
-    Layout::from_size_align(size, CHUNK).expect("the size of a chunk is limited")
+    Layout::from_size_align(size, chunk_bytes()).expect("the size of a chunk is limited")
 }
 
 /// Forgets one reference to the chunk that holds the address `ptr`.
@@ -218,7 +238,7 @@ fn chunk_layout(size: usize) -> Layout {
 /// `ptr` must be derived from the allocation of a live chunk, point to its first
 /// `CHUNK` bytes, and stand for a counted reference, which is given up.
 unsafe fn release_chunk(ptr: *mut u8) {
-    let chunk = ptr.map_addr(|a| a & !(CHUNK - 1));
+    let chunk = ptr.map_addr(|a| a & !(chunk_bytes() - 1));
     // SAFETY: the chunk starts at the rounded down address, is alive because the
     // reference is counted, and is freed with the layout it was allocated with.
     unsafe {
@@ -228,6 +248,8 @@ unsafe fn release_chunk(ptr: *mut u8) {
         if refs == 0 {
             let layout = chunk_layout(head.size);
             dealloc(chunk, layout);
+            #[cfg(kani)]
+            proofs::freed();
         }
     }
 }
@@ -262,9 +284,9 @@ impl CePool {
         let Ok(len) = i32::try_from(namelen) else {
             die!("index entry path is too long ({} bytes)", namelen);
         };
-        let size = (NAME_OFFSET + namelen).next_multiple_of(ENTRY_ALIGN);
+        let size = entry_size(namelen);
         let chunk = match self.chunk.get() {
-            Some(chunk) if self.used.get() + size <= CHUNK => chunk,
+            Some(chunk) if fits(self.used.get(), size) => chunk,
             _ => self.new_chunk(size),
         };
         let start = self.used.get();
@@ -292,7 +314,7 @@ impl CePool {
 
     fn new_chunk(&self, size: usize) -> NonNull<u8> {
         self.close();
-        let size = CHUNK.max(FIRST_ENTRY + size);
+        let size = chunk_size(size);
         let layout = chunk_layout(size);
         // SAFETY: the layout is not empty, and the head fits into the chunk.
         let chunk = unsafe {
@@ -345,7 +367,7 @@ impl Deref for CeRef {
 
 impl Clone for CeRef {
     fn clone(&self) -> CeRef {
-        let chunk = self.0.as_ptr().map_addr(|a| a & !(CHUNK - 1));
+        let chunk = self.0.as_ptr().map_addr(|a| a & !(chunk_bytes() - 1));
         // SAFETY: the chunk starts at the rounded down address and is alive.
         let head = unsafe { &*chunk.cast::<ChunkHead>() };
         head.refs.set(head.refs.get() + 1);

@@ -49,7 +49,27 @@ OUTSIDE = "dereference failure: pointer outside object bounds"
 STREAM = {"zstream_new", "zstream_end"}
 PATTERN, EXPRESSION = {"pcre2_new", "pcre2_drop", "jit_compile"}, {"regex_new", "regex_drop"}
 
+CE = SRC + 'cache_entry.rs'
+CE_POOL = {'entry_size', 'chunk_size', 'fits', 'chunk_layout', 'alloc', 'new_chunk', 'close', 'release_chunk', 'deref', 'drop'}
 PROOFS = [
+    ('U02', 'kani', 'cache_entry::proofs::u02_views', CE_POOL | {'get', 'clone', 'preload_skip'}, [
+        ('preload_skip', SRC + 'preload_index.rs', '    ce.stage() != 0 ||', '    ce.mark_uptodate();\n    ce.stage() != 0 ||', 'read only'),
+        ('get', CE, '        &self.0[i]\n', '        &self.0[0]\n', 'selected entry'),
+    ]),
+    ('U01', 'kani', 'cache_entry::proofs::u01_layout', {'entry_size', 'chunk_size', 'fits', 'chunk_layout'}, [
+        ('entry_size', CE, '(NAME_OFFSET + namelen).next_multiple_of', 'NAME_OFFSET.next_multiple_of', 'name fits'),
+    ]),
+    ('U01', 'kani', 'cache_entry::proofs::u01_lifetime', CE_POOL | {'clone'}, [
+        ('release_chunk', CE, 'if refs == 0 {', 'if refs == 0 && false {', 'last owner frees'),
+    ]),
+    ('U01', 'kani', 'cache_entry::proofs::u01_rollover', CE_POOL, []),
+    ('U01', 'kani', 'cache_entry::proofs::u01_transfer', CE_POOL | {'swap', 'alloc_after', 'into_entries'}, [
+        ('alloc_after', CE, '&ce.name()[..copy_len]', '&ce.name()[..0]', 'prefix retained'),
+    ]),
+    *(('U03', 'kani', 'alloc::proofs::u03_' + name,
+       {'node', 'deref', 'alloc_object_node', 'alloc_commit_node', 'alloc_tree_node', 'alloc_tag_node', 'alloc_blob_node', 'set_type'},
+       [('set_type', SRC + 'alloc.rs', 'self.set_type_field(ty);', 'self.set_type_field(ObjectType::Blob);', 'node type')]
+       if name == 'orders' else []) for name in ('orders', 'commit', 'tree', 'blob', 'tag', 'unknown')),
     ("S01", "kani", "tempfile::proofs::s01_lock_step", {"hold", "create_tempfile_mode", "close", "reopen", "commit", "rename", "rollback", "delete", "drop"}, [
         ("rename", TEMP, "if rename(&self.filename, path) != 0", "if rename(path, &self.filename) != 0", "single rename to target"),
     ]),
