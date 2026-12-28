@@ -1073,6 +1073,7 @@ mod proofs {
             assert!(first == snapshot.start || buf[first - 1] == b'\n' && buf[first] != b'^', "start of a record");
             assert!(last == end || buf[last - 1] == b'\n' && buf[last] != b'^', "start of the next one");
             kani::cover!(last < end && first > snapshot.start, "in the middle");
+            kani::cover!(true, "the end is reached");
         }
 
         /// Each size of the file has a run of its own, so that the solver knows the size of the buffer.
@@ -1082,6 +1083,7 @@ mod proofs {
             let found = search::<7>();
             kani::cover!(found.is_ok(), "found");
             kani::cover!(matches!(found, Err(1..=6)), "between two records");
+            kani::cover!(true, "the end is reached");
         }
     }
 

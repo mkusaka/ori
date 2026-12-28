@@ -1,0 +1,30 @@
+#!/bin/sh
+# The steps of .github/workflows/proofs.yml:
+#   ci.sh list|shares|libraries|run I/N
+# IDS has the proofs to run. For a push it is empty, and BEFORE is the commit that the branch had.
+set -eu
+cd "$(dirname "$0")/../.."
+
+run() {
+	# A list.
+	# shellcheck disable=SC2086
+	set -- "$@" ${IDS-}
+	if test -n "${BEFORE-}"; then
+		# A new branch has no commit before.
+		git cat-file -e "$BEFORE^{commit}" 2>/dev/null || BEFORE=HEAD^
+		set -- --changed "$BEFORE" "$@"
+	fi
+	python3 -B compat/verify/run.py "$@"
+}
+
+case $1 in
+list) run --list ;;
+# Up to about an hour and a half of proofs for each machine.
+shares) run --shares 5400 ;;
+# As for the build. Kani makes no program, but the build scripts look for them.
+libraries)
+	sudo apt-get update -q
+	sudo apt-get install -q -y --no-install-recommends pkg-config libcurl4-openssl-dev libexpat1-dev libpcre2-dev zlib1g-dev ;;
+# One hour for each harness, and what the machine has without the system.
+run) run --timeout 3600 --memory 14.5 --share "$2" --results "results-${2%/*}.tsv" ;;
+esac

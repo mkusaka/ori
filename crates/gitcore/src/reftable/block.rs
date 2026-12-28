@@ -482,3 +482,99 @@ impl IterOps for BlockRecordIter<'_> {
         self.bi.next(self.block, rec)
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    const ROOM: usize = 12;
+
+    /// What `init()` promises: the records lie behind the header, and the restart points and their number behind the records.
+    fn is_sound(block: &Block) -> bool {
+        block.header_off + 4 <= block.restart_off
+            && block.restart_off + 3 * usize::from(block.restart_count) + 2 <= block.block_data.as_slice().len()
+    }
+
+    /// Blocks of the log are read like the others once zlib has unpacked them (T4).
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn e23_block_init_is_total() {
+        let bytes: [u8; ROOM] = kani::any();
+        kani::assume(bytes[0] != BLOCK_TYPE_LOG);
+        let mut buf = Vec::with_capacity(ROOM);
+        buf.extend_from_slice(&bytes);
+        let source = BlockSource::from_buf(buf);
+        let mut block = Block::default();
+        let got = block.init(&source, 0, 0, ROOM as u32, 4, BLOCK_TYPE_ANY);
+        if let Ok(found) = got {
+            assert!(found && is_sound(&block), "a sound block");
+        }
+        kani::cover!(got.is_ok() && block.restart_count == 2, "a block");
+        kani::cover!(got.is_err(), "refused");
+        kani::cover!(true, "the end is reached");
+    }
+
+    /// Any sound block.
+    fn any_block(typ: u8) -> Block {
+        let bytes: [u8; ROOM] = kani::any();
+        let mut buf = Vec::with_capacity(ROOM);
+        buf.extend_from_slice(&bytes);
+        let block = Block {
+            block_data: BlockData::Owned(buf),
+            block_type: typ,
+            hash_size: 2,
+            restart_off: kani::any_where(|&off| off <= ROOM),
+            restart_count: kani::any_where(|&count| count <= 4),
+            ..Block::default()
+        };
+        kani::assume(is_sound(&block));
+        block
+    }
+
+    /// One step from any position, within the block or not, behind any key. With this all sequences of steps stay in the block and end.
+    fn next(typ: u8) {
+        let block = any_block(typ);
+        let mut rec = Record::new(typ).unwrap();
+        let key: [u8; 2] = kani::any();
+        let mut last_key = Vec::with_capacity(32);
+        last_key.extend_from_slice(&key[..kani::any_where(|&len| len <= 2)]);
+        let next_off: usize = kani::any();
+        let mut it = BlockIter { next_off, last_key };
+        let got = it.next(&block, &mut rec);
+        if matches!(got, Ok(true)) {
+            assert!(it.next_off > next_off && it.next_off <= block.restart_off, "it goes on within the block");
+        } else {
+            assert!(it.next_off == next_off, "it stays");
+        }
+        kani::cover!(matches!(got, Ok(true)), "a record");
+        kani::cover!(got.is_err(), "refused");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn e23_block_next_of_index_is_total() {
+        next(BLOCK_TYPE_INDEX);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn e23_block_next_of_refs_is_total() {
+        next(BLOCK_TYPE_REF);
+        kani::cover!(true, "the end is reached");
+    }
+
+    /// The step of the search over the restart points, with any key.
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn e23_block_restart_points_are_total() {
+        let block = any_block(BLOCK_TYPE_INDEX);
+        let idx: usize = kani::any_where(|&idx| idx < usize::from(block.restart_count));
+        assert!(block.restart_offset(idx).is_ok(), "the restart point is in the block");
+        let want: [u8; 2] = kani::any();
+        let got = block.restart_needle_less(idx, &want);
+        kani::cover!(matches!(got, Ok(true)), "less");
+        kani::cover!(got.is_err(), "refused");
+        kani::cover!(true, "the end is reached");
+    }
+}

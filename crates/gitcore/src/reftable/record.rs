@@ -677,3 +677,365 @@ impl EncodeRecord for Record {
         self.with_encoder(|e| e.encode(dest, hash_size))
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// The longest key; the lengths of longer ones are those of E07 and E08.
+    const KEY: usize = 4;
+
+    fn any_key<'a>(key: &'a [u8; KEY]) -> &'a [u8] {
+        let len: usize = kani::any_where(|&len| len <= KEY);
+        &key[..len]
+    }
+
+    /// Text as it stands in the memory of C: without a NUL.
+    fn any_text<const N: usize>() -> Vec<u8> {
+        let text: [u8; N] = kani::any();
+        let i: usize = kani::any_where(|&i| i < N);
+        let mut v = Vec::with_capacity(16);
+        for c in text {
+            kani::assume(c != 0);
+            v.push(c);
+        }
+        assert!(v[i] != 0, "text");
+        v
+    }
+
+    fn same(a: &[u8], b: &[u8]) -> bool {
+        let i: usize = kani::any();
+        a.len() == b.len() && (i >= a.len() || a[i] == b[i])
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn e21_key_round_trip() {
+        let (prev, key): ([u8; KEY], [u8; KEY]) = (kani::any(), kani::any());
+        let (prev, key) = (any_key(&prev), any_key(&key));
+        let extra: u8 = kani::any_where(|&extra| extra < 8);
+        let mut buf: [u8; 12] = kani::any();
+        let room: usize = kani::any_where(|&room| room <= 8);
+        let Ok((n, restart)) = encode_key(&mut buf[..room], prev, key, extra) else {
+            assert!(room < 2 + key.len(), "there was room");
+            return;
+        };
+        assert!(!restart || n == 2 + key.len(), "a restart point has the whole key");
+        let end: usize = kani::any_where(|&end| n <= end && end <= 12);
+        let mut last = Vec::with_capacity(16);
+        last.extend_from_slice(prev);
+        assert!(matches!(decode_key(&mut last, &buf[..end]), Ok(got) if got == (n, extra)), "length and type");
+        assert!(same(&last, key), "the key");
+        kani::cover!(!restart & (n == 4), "with a prefix");
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn e21_key_is_total() {
+        let prev: [u8; KEY] = kani::any();
+        let prev = any_key(&prev);
+        let buf: [u8; 12] = kani::any();
+        let end: usize = kani::any_where(|&end| end <= 12);
+        let mut last = Vec::with_capacity(32);
+        last.extend_from_slice(prev);
+        let got = decode_key(&mut last, &buf[..end]);
+        if let Ok((n, extra)) = got {
+            assert!(n <= end && extra < 8 && last.len() <= prev.len() + n, "within the buffer");
+        }
+        kani::cover!(got.is_ok() & (last.len() > KEY), "a key");
+        kani::cover!(got.is_err(), "refused");
+        kani::cover!(true, "the end is reached");
+    }
+
+    /// A record is written with any room, and read with anything behind it, over a record that was there before.
+    fn round_trip<const SIZE: usize>(rec: &Record, mut old: Record, hash_size: usize) {
+        let mut key = Vec::with_capacity(32);
+        rec.key(&mut key);
+        let mut buf: [u8; SIZE] = kani::any();
+        let room: usize = kani::any_where(|&room| room <= SIZE);
+        let got = rec.encode(&mut buf[..room], hash_size);
+        assert!(room < SIZE || got.is_ok(), "there was room");
+        if let Ok(n) = got {
+            assert!(n <= room, "within the buffer");
+            let end: usize = kani::any_where(|&end| n <= end && end <= SIZE);
+            assert!(
+                matches!(old.decode(&key, rec.val_type(), &buf[..end], hash_size), Ok(used) if used == n),
+                "length"
+            );
+            if let (Record::Obj(a), Record::Obj(b)) = (rec, &old) {
+                // Without the loop over all bytes that `equal()` takes.
+                let i: usize = kani::any();
+                assert!(same(&a.hash_prefix, &b.hash_prefix) && a.offsets.len() == b.offsets.len(), "the record");
+                assert!(i >= a.offsets.len() || a.offsets[i] == b.offsets[i], "the record");
+            } else {
+                assert!(rec.equal(&old, hash_size), "the record");
+            }
+        }
+    }
+
+    fn ref_record(value: RefValue) -> Record {
+        Record::Ref(RefRecord { refname: any_text::<2>(), update_index: kani::any(), value })
+    }
+
+    fn refs(hash_size: usize) {
+        let value = match kani::any_where(|&ty: &u8| ty < 3) {
+            0 => RefValue::Deletion,
+            1 => RefValue::Val1(kani::any()),
+            _ => RefValue::Val2 { value: kani::any(), target_value: kani::any() },
+        };
+        round_trip::<76>(&ref_record(value), Record::Ref(RefRecord::default()), hash_size);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn e22_ref_sha1() {
+        refs(20);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn e22_ref_sha256() {
+        refs(32);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn e22_symref() {
+        let target = if kani::any() { Vec::new() } else { any_text::<3>() };
+        round_trip::<16>(&ref_record(RefValue::Symref(target)), Record::Ref(RefRecord::default()), 20);
+        kani::cover!(true, "the end is reached");
+    }
+
+    fn log_record(value: LogValue) -> Record {
+        Record::Log(LogRecord { refname: any_text::<2>(), update_index: kani::any(), value })
+    }
+
+    fn any_update() -> LogUpdate {
+        LogUpdate {
+            new_hash: kani::any(),
+            old_hash: kani::any(),
+            name: any_text::<1>(),
+            email: any_text::<2>(),
+            time: kani::any(),
+            tz_offset: kani::any(),
+            message: if kani::any() { None } else { Some(any_text::<2>()) },
+        }
+    }
+
+    /// The longest record of `any_update()`: the hashes, two bytes for each of the lengths, the time and the time zone.
+    const fn log_size(hash_size: usize) -> usize {
+        2 * hash_size + 2 + 3 + 10 + 2 + 3
+    }
+
+    /// With enough room; each of the values is compared at any place instead of all places.
+    fn log<const SIZE: usize>(hash_size: usize) {
+        let update = any_update();
+        let message = update.message.is_some();
+        let rec = log_record(LogValue::Update(update));
+        let mut key = Vec::with_capacity(32);
+        rec.key(&mut key);
+        let mut buf: [u8; SIZE] = kani::any();
+        let Ok(n) = rec.encode(&mut buf, hash_size) else { panic!("there was room") };
+        let mut old = Record::Log(LogRecord::default());
+        assert!(matches!(old.decode(&key, rec.val_type(), &buf, hash_size), Ok(used) if used == n), "length");
+        let (Record::Log(a), Record::Log(b)) = (&rec, &old) else { panic!("the type") };
+        assert!(same(&a.refname, &b.refname) && a.update_index == b.update_index, "the record");
+        let (LogValue::Update(a), LogValue::Update(b)) = (&a.value, &b.value) else { panic!("the type") };
+        let i: usize = kani::any_where(|&i| i < hash_size);
+        assert!(a.new_hash[i] == b.new_hash[i] && a.old_hash[i] == b.old_hash[i], "the hashes");
+        assert!(same(&a.name, &b.name) && same(&a.email, &b.email), "the person");
+        assert!(a.time == b.time && a.tz_offset == b.tz_offset, "the time");
+        assert!(
+            same(a.message.as_deref().unwrap_or_default(), b.message.as_deref().unwrap_or_default()),
+            "the message"
+        );
+        kani::cover!(message, "a message");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn e22_log_sha1() {
+        log::<{ log_size(20) }>(20);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn e22_log_sha256() {
+        log::<{ log_size(32) }>(32);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn e22_log_deletion() {
+        let rec = log_record(LogValue::Deletion);
+        let mut key = Vec::with_capacity(32);
+        rec.key(&mut key);
+        assert!(rec.val_type() == 0 && matches!(rec.encode(&mut [], 20), Ok(0)), "it has no value");
+        let mut old = Record::Log(LogRecord::default());
+        assert!(matches!(old.decode(&key, 0, &[], 20), Ok(0)), "length");
+        let (Record::Log(a), Record::Log(b)) = (&rec, &old) else { panic!("the type") };
+        assert!(same(&a.refname, &b.refname) && a.update_index == b.update_index && b.is_deletion(), "the record");
+        kani::cover!(true, "the end is reached");
+    }
+
+    /// With any room, too little for the record or not.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn e22_log_keeps_to_the_room() {
+        const SIZE: usize = log_size(20);
+        let rec = log_record(LogValue::Update(any_update()));
+        let mut buf = [0; SIZE];
+        let room: usize = kani::any_where(|&room| room <= SIZE);
+        let got = rec.encode(&mut buf[..room], 20);
+        assert!(!matches!(got, Ok(n) if n > room), "within the buffer");
+        assert!(room < SIZE || got.is_ok(), "there was room");
+        kani::cover!(got.is_err(), "refused");
+        kani::cover!(true, "the end is reached");
+    }
+
+    fn obj<const N: usize, const SIZE: usize>() {
+        let offsets: [u64; N] = kani::any();
+        let mut list = Vec::with_capacity(16);
+        for offset in offsets {
+            list.push(offset);
+        }
+        let rec = Record::Obj(ObjRecord { hash_prefix: any_text::<2>(), offsets: list });
+        round_trip::<SIZE>(&rec, Record::Obj(ObjRecord::default()), 20);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn e22_obj() {
+        obj::<0, 2>();
+        obj::<1, 11>();
+        obj::<2, 20>();
+        kani::cover!(true, "the end is reached");
+    }
+
+    /// The number of offsets stands in the type of the record up to seven, and in the record from eight on. Each offset is less than
+    /// 128 behind the last one: E07 and `e22_obj()` have the longer ones.
+    fn obj_many<const N: usize, const SIZE: usize>() {
+        let steps: [u8; N] = kani::any();
+        let (mut list, mut at) = (Vec::with_capacity(16), 0u64);
+        for step in steps {
+            kani::assume(step < 0x80);
+            at += u64::from(step);
+            list.push(at);
+        }
+        let rec = Record::Obj(ObjRecord { hash_prefix: any_text::<2>(), offsets: list });
+        round_trip::<SIZE>(&rec, Record::Obj(ObjRecord::default()), 20);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn e22_obj_7() {
+        obj_many::<7, 7>();
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn e22_obj_8() {
+        obj_many::<8, 9>();
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn e22_obj_9() {
+        obj_many::<9, 10>();
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn e22_index() {
+        let rec = Record::Index(IndexRecord { offset: kani::any(), last_key: any_text::<3>() });
+        round_trip::<10>(&rec, Record::Index(IndexRecord::default()), 20);
+        kani::cover!(true, "the end is reached");
+    }
+
+    /// Any key, type and contents, whether a writer makes them or not.
+    fn total<const SIZE: usize>(typ: u8, hash_size: usize) {
+        let mut rec = Record::new(typ).unwrap();
+        let key: [u8; 11] = kani::any();
+        let len: usize = kani::any_where(|&len| len <= 11);
+        let extra: u8 = kani::any_where(|&extra| extra < 8);
+        let src: [u8; SIZE] = kani::any();
+        let end: usize = kani::any_where(|&end| end <= SIZE);
+        let got = rec.decode(&key[..len], extra, &src[..end], hash_size);
+        if let Ok(n) = got {
+            assert!(n <= end, "within the buffer");
+        }
+        kani::cover!(got.is_ok(), "a record");
+        kani::cover!(got.is_err(), "refused");
+    }
+
+    /// Hashes of two bytes; what is within or right behind hashes of the real sizes stands in the next one.
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn e23_ref_is_total() {
+        total::<12>(BLOCK_TYPE_REF, 2);
+        kani::cover!(true, "the end is reached");
+    }
+
+    /// With an update index of one byte, so that the hashes have a fixed place.
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn e23_ref_hashes_are_total() {
+        let mut rec = Record::new(BLOCK_TYPE_REF).unwrap();
+        let (key, mut src): ([u8; 2], [u8; 66]) = (kani::any(), kani::any());
+        src[0] &= 0x7f;
+        let hash_size = if kani::any() { 20 } else { 32 };
+        let end: usize = kani::any_where(|&end| end <= 2 * hash_size + 2);
+        let hashes: usize = if kani::any() { 1 } else { 2 };
+        let got = rec.decode(&key, hashes as u8, &src[..end], hash_size);
+        if end < 1 + hashes * hash_size {
+            assert!(got.is_err(), "too short");
+        } else {
+            assert!(matches!(got, Ok(n) if n == 1 + hashes * hash_size), "within the buffer");
+        }
+        kani::cover!(true, "the end is reached");
+    }
+
+    /// Hashes of two bytes: the strings behind them do not depend on their size, which stands in `e23_log_hashes_are_total()`.
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn e23_log_is_total() {
+        total::<12>(BLOCK_TYPE_LOG, 2);
+        kani::cover!(true, "the end is reached");
+    }
+
+    /// Whatever ends within the hashes or right behind them is refused.
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn e23_log_hashes_are_total() {
+        let mut rec = Record::new(BLOCK_TYPE_LOG).unwrap();
+        let key: [u8; 11] = kani::any();
+        let src: [u8; 65] = kani::any();
+        let hash_size = if kani::any() { 20 } else { 32 };
+        let end: usize = kani::any_where(|&end| end <= 2 * hash_size + 1);
+        let extra: u8 = kani::any_where(|&extra| 0 < extra && extra < 8);
+        assert!(rec.decode(&key, extra, &src[..end], hash_size).is_err(), "too short");
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn e23_obj_is_total() {
+        total::<12>(BLOCK_TYPE_OBJ, 20);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn e23_index_is_total() {
+        total::<12>(BLOCK_TYPE_INDEX, 20);
+        kani::cover!(true, "the end is reached");
+    }
+}

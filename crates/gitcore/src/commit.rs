@@ -1496,3 +1496,33 @@ mod tests {
         assert_eq!(v(copy), [c[4], other, c[2], c[0], c[1]]);
     }
 }
+
+/// Harnesses for functions that are private here, see proofs.rs.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Where the solver would seldom get by itself: both lines have their first words.
+    #[kani::proof]
+    #[kani::unwind(28)]
+    fn e12_date_is_total() {
+        const START: &[u8; 16] = b"author\ncommitter";
+        let mut buf: [u8; 26] = kani::any();
+        buf[..16].copy_from_slice(START);
+        let end: usize = kani::any_where(|&end| end <= 26);
+        let date = parse_commit_date(&buf[..end]);
+        assert!(date == 0 || end > 16 + 2, "a date needs a digit and the end of the line");
+        kani::cover!(date == 1234, "a date");
+        kani::cover!(date > 1 << 63, "a negative one");
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn e12_date_of_anything_is_total() {
+        let buf: [u8; 16] = kani::any();
+        let end: usize = kani::any_where(|&end| end <= 16);
+        assert!(parse_commit_date(&buf[..end]) == 0, "too short for both lines");
+        kani::cover!(true, "the end is reached");
+    }
+}

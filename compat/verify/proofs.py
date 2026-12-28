@@ -1,0 +1,237 @@
+"""The proofs of docs/verification.md and the changes that have to break them; see run.py."""
+
+SRC = "crates/gitcore/src/"
+
+VARINT, RECORD, PKT = SRC + "varint.rs", SRC + "reftable/record.rs", SRC + "pkt_line.rs"
+WRITE, PACK = SRC + "pack_write.rs", SRC + "packfile.rs"
+INDEX_ORDER, TREE_ORDER, MODE = SRC + "read_cache/order.rs", SRC + "tree/order.rs", SRC + "object/mode.rs"
+
+TREE, OBJECT, HEX, LOOSE = SRC + "tree_walk.rs", SRC + "object.rs", SRC + "hex.rs", SRC + "object_file.rs"
+EWAH, EWAH_IO, DELTA = SRC + "ewah/ewah_bitmap.rs", SRC + "ewah/ewah_io.rs", SRC + "patch_delta.rs"
+
+PACKED = SRC + "refs/packed_backend.rs"
+BLOCK, DISK, COMMIT = SRC + "reftable/block.rs", SRC + "read_cache/disk.rs", SRC + "commit.rs"
+# Modules with harnesses.
+INTEGERS, PACKETS, TREES, NAMES = "proofs::integers::", "proofs::pkt_line::", "proofs::tree::", "proofs::hex::"
+LOOSE_OBJECTS, BITMAPS, DELTAS = "proofs::loose::", "proofs::ewah::", "proofs::delta::"
+REFTABLE_RECORD, REFTABLE_BLOCK = "reftable::record::proofs::", "reftable::block::proofs::"
+ON_DISK, COMMITS = "read_cache::disk::proofs::", "commit::proofs::"
+
+BAD_HEADER = 'if buf.len() <= used || usize::BITS - 7 < shift {\n            error!("bad object header")'
+OUT_OF_BOUNDS = "index out of bounds: .*"
+SLICE = r"panic in core::slice::index::slice_index_fail\b.*"
+
+# ID, tool, harness or file, functions that are used (an ID can have several harnesses, and is proved if all of them are),
+# [(function to break, source file, text, its replacement, message)]
+PROOFS = [
+    ("E01", "kani", INTEGERS + "e01_varint_round_trip", {"encode_varint", "decode_varint"}, [
+        # The offset of one per byte is forgotten.
+        ("encode_varint", VARINT, "        value -= 1;\n", "", "value"),
+        ("decode_varint", VARINT, "*bufp = &buf[i + 1..];", "*bufp = &buf[i..];", "consumed length"),
+    ]),
+    ("E02", "kani", INTEGERS + "e02_varint_decode_is_total", {"decode_varint"}, [
+        ("decode_varint", VARINT, "val == 0 || val >> 57 != 0", "false", "longest integer"),
+        ("decode_varint", VARINT, "return 0; // overflow", "return 1; // overflow", "failure"),
+    ]),
+    ("E03", "kani", INTEGERS + "e03_pack_object_header_round_trip", {"encode_header", "unpack_header"}, [
+        ("encode_header", WRITE, "        size >>= 7;\n        n += 1;", "        size >>= 8;\n        n += 1;",
+         "type, size and length"),
+        ("unpack_header", PACK, "    let mut shift = 4;\n    while c & 0x80", "    let mut shift = 5;\n    while c & 0x80",
+         "type, size and length"),
+    ]),
+    ("E04", "kani", INTEGERS + "e04_pack_object_header_is_total", {"unpack_header"}, [
+        ("unpack_header", PACK, BAD_HEADER, BAD_HEADER.replace("buf.len() <= used || ", ""), OUT_OF_BOUNDS),
+        ("unpack_header", PACK, BAD_HEADER, BAD_HEADER.replace(" || usize::BITS - 7 < shift", ""),
+         "attempt to shift left with overflow"),
+    ]),
+    ("E05", "kani", INTEGERS + "e05_ofs_delta_round_trip", {"encode_ofs_delta", "parse_ofs_delta"}, [
+        ("encode_ofs_delta", WRITE, "        ofs -= 1;\n", "", "base"),
+        ("parse_ofs_delta", PACK, "distance.checked_add(1)", "distance.checked_add(0)", "base"),
+    ]),
+    ("E06", "kani", INTEGERS + "e06_ofs_delta_is_total", {"parse_ofs_delta"}, [
+        ("parse_ofs_delta", PACK, "distance >> 57 == 0", "true", OUT_OF_BOUNDS),
+        ("parse_ofs_delta", PACK, "distance.checked_add(1)", "Some(distance + 1)", "attempt to add with overflow"),
+        ("parse_ofs_delta", PACK, "0 < base && base < delta_obj_offset", "base < delta_obj_offset", "the base precedes the delta"),
+        # Signed arithmetic, as in C.
+        ("parse_ofs_delta", PACK, "let distance = i64::try_from(distance).map_err(|_| BadOfsDelta::OutOfBound)?;",
+         "let distance = distance as i64;", "attempt to subtract with overflow"),
+    ]),
+    ("E07", "kani", INTEGERS + "e07_reftable_varint_round_trip", {"put_var_int", "get_var_int"}, [
+        ("put_var_int", RECORD, "        value -= 1;\n", "", "value and length"),
+        ("put_var_int", RECORD, "let mut varint = [0; 10];", "let mut varint = [0; 9];", "attempt to subtract with overflow"),
+    ]),
+    ("E08", "kani", INTEGERS + "e08_reftable_varint_is_total", {"get_var_int"}, [
+        ("get_var_int", RECORD, "val == 0 || val & (!0 << (64 - 7)) != 0", "false", "consumed length"),
+        ("get_var_int", RECORD, "c = *buf.get(n).ok_or(Error::General)?;", "c = buf[n];", OUT_OF_BOUNDS),
+    ]),
+    ("E09", "kani", TREES + "e09_tree_entry_sha1", {"decode_tree_entry", "parse_mode"}, [
+        ("decode_tree_entry", TREE, "if len == 0 {\n            return Err(tr!(\"empty filename", "if false {\n            return Err(tr!(\"empty filename", "a name"),
+        ("decode_tree_entry", TREE, "path: &rest[..len],", "path: &rest[..len + 1],", "the name ends with a NUL|no NUL within the name"),
+        ("parse_mode", OBJECT, "&s[i + 1..]", "&s[i..]", "the name follows the mode"),
+    ]),
+    ("E09", "kani", TREES + "e09_tree_entry_sha256", {"decode_tree_entry", "parse_mode"}, []),
+    ("E20", "kani", "refs::packed_backend::proofs::e20_records_have_bounds", {"find_start_of_record", "find_end_of_record"}, [
+        ("find_start_of_record", PACKED, "while p > start && (buf[p - 1]", "while (buf[p - 1]", "attempt to subtract with overflow|the record has the position"),
+        ("find_end_of_record", PACKED, "    p += 1;\n    while p < end", "    while p < end", "the record has the position"),
+    ]),
+    ("E20", "kani", "refs::packed_backend::proofs::e20_search_is_total", {"find_start_of_record", "find_end_of_record", "find_location"}, [
+        ("find_location", PACKED, "find_start_of_record(&self.buf, lo, mid)", "mid", "start of a record"),
+    ]),
+    ("E24", "kani", BITMAPS + "e24_ewah_round_trip", {"serialize_to", "read_mmap"}, [
+        ("serialize_to", EWAH_IO, "word.to_be_bytes()", "word.to_ne_bytes()", "the same bytes"),
+        ("read_mmap", EWAH_IO, "self.rlw = get_be32(rlw) as usize;", "self.rlw = 0;", "the same bytes"),
+    ]),
+    ("E26", "kani", BITMAPS + "e26_ewah_iterates_in_bounds", {"checked_len", "ewah_iter"}, [
+        ("checked_len", EWAH, "if pointer == self.buffer.len() { words.checked_mul", "if true { words.checked_mul",
+         "assertion failed: self.pointer < self.buffer.len\\(\\)"),
+        ("ewah_iter", EWAH, "if self.pointer == self.buffer.len() {\n                return;", "if false {\n                return;", OUT_OF_BOUNDS),
+    ]),
+    ("E26", "kani", BITMAPS + "e26_ewah_length_is_total", {"checked_len"}, [
+        ("checked_len", EWAH, "words.checked_mul(BITS_IN_EWORD)", "Some(words * BITS_IN_EWORD * 1_000_000_000)", "attempt to multiply with overflow"),
+    ]),
+    ("E27", "kani", NAMES + "e27_hex_sha1", {"to_hex", "hex_to_bytes", "hexval"}, [
+        ("to_hex", HEX, "HEX[usize::from(v & 15)]", "HEX[usize::from(v & 7)]", "round trip"),
+    ]),
+    ("E27", "kani", NAMES + "e27_hex_sha256", {"to_hex", "hex_to_bytes", "hexval"}, []),
+    ("E27", "kani", NAMES + "e27_not_hex_sha1", {"hex_to_bytes", "hexval"}, [
+        ("hex_to_bytes", HEX, ".is_some()) && enough", ".is_some())", "refuses anything else than hex digits"),
+    ]),
+    ("E27", "kani", NAMES + "e27_not_hex_sha256", {"hex_to_bytes", "hexval"}, []),
+    ("E27", "kani", NAMES + "e27_hexval", {"hexval"}, [
+        ("hexval", HEX, "b'A'..=b'F' => Some(c - b'A' + 10)", "b'A'..=b'F' => Some(c - b'A' + 9)", "value of a digit"),
+    ]),
+    ("E28", "kani", LOOSE_OBJECTS + "e28_loose_header_is_total", {"parse_loose_header"}, [
+        ("parse_loose_header", LOOSE, "digits.is_empty() || !digits.iter()", "!digits.iter()", OUT_OF_BOUNDS),
+        ("parse_loose_header", LOOSE, "!digits.iter().all(u8::is_ascii_digit) || ", "", "attempt to subtract with overflow|the number is at the end"),
+    ]),
+    ("E28", "kani", LOOSE_OBJECTS + "e28_loose_header_too_large", {"parse_loose_header"}, []),
+    ("E30", "kani", DELTAS + "e30_patch_delta_is_total", {"patch_delta"}, [
+        ("patch_delta", DELTA, "if pos != delta.len() || size != 0 {", "if pos != delta.len() {", "announced size"),
+        ("patch_delta", DELTA, "if cp_off + cp_size > src.len() || cp_size > size {", "if cp_size > size {", r"panic in core::slice::index::slice_index_fail\b.*"),
+    ]),
+    ("E17", "kani", PACKETS + "e17_packet_length", {"packet_header", "hexval"}, [
+        ("packet_header", PKT, "[size >> shift & 15]", "[size >> shift & 7]", "round trip"),
+        ("hexval", SRC + "hex.rs", "b'a'..=b'f' => Some(c - b'a' + 10)", "b'a'..=b'g' => Some(c - b'a' + 10)",
+         "accepts hex digits only"),
+    ]),
+    ("E12", "kani", COMMITS + "e12_date_is_total", {"parse_commit_date"}, [
+        ("parse_commit_date", COMMIT, "let date = &buf[gt + 1..eol];", "let date = &buf[gt + 2..eol];", SLICE),
+    ]),
+    ("E12", "kani", COMMITS + "e12_date_of_anything_is_total", {"parse_commit_date"}, []),
+    ("E15", "kani", ON_DISK + "e15_entry_sha1_is_total", {"parse_entry"}, [
+        ("parse_entry", DISK, ".filter(|&n| n < rest.len())", ".filter(|&n| n <= rest.len())", SLICE),
+        ("parse_entry", DISK, "if rest[..=suffix_len].iter().position(|&c| c == 0) != Some(suffix_len) {", "if rest[suffix_len] != 0 {",
+         "no NUL in the name"),
+    ]),
+    ("E15", "kani", ON_DISK + "e15_entry_sha256_is_total", {"parse_entry"}, []),
+    ("E16", "kani", ON_DISK + "e16_offset_table_is_total", {"read_ieot_extension"}, [
+        ("read_ieot_extension", DISK, "break &map[start..map.len().min(start + size)];", "break &map[start..start + size];", r"panic in core::slice::index::slice_index_fail\b.*"),
+    ]),
+    ("E16", "kani", ON_DISK + "e16_end_of_entries_is_total", {"read_eoie_extension"}, [
+        ("read_eoie_extension", DISK, "if offset < HEADER_LEN || offset >= eoie {", "if offset >= eoie {", "within the file"),
+    ]),
+    ("E16", "kani", ON_DISK + "e16_extension_is_total", {"extension_at"}, [
+        ("extension_at", DISK, "start..map.len().min(start + size), start + size", "start..start + size, start + size", "the extension is in the file"),
+    ]),
+    ("E18", "kani", PACKETS + "e18_empty_and_cut_off", {"packet_read_with_status", "packet_length"}, []),
+    ("E18", "kani", PACKETS + "e18_packets_in_6_bytes", {"packet_read_with_status", "packet_length"}, []),
+    ("E18", "kani", PACKETS + "e18_packets_in_6_bytes_that_need_more", {"packet_read_with_status", "packet_length"}, []),
+    ("E18", "kani", PACKETS + "e18_packets_in_8_bytes", {"packet_read_with_status", "packet_length"}, [
+        ("packet_read_with_status", PKT, "    if len < 4 {", "    if len < 3 {", "attempt to subtract with overflow"),
+    ]),
+    ("E18", "kani", PACKETS + "e18_packets_in_8_bytes_with_a_line", {"packet_read_with_status", "packet_length"}, [
+        ("packet_read_with_status", PKT, "    if len >= size {", "    if len > size {", "length of the packet"),
+    ]),
+    ("E18", "kani", PACKETS + "e18_packets_in_8_bytes_with_a_long_line", {"packet_read_with_status", "packet_length"}, []),
+    ("E18", "kani", PACKETS + "e18_packets_in_8_bytes_with_a_newline", {"packet_read_with_status", "packet_length"}, []),
+    ("E18", "kani", PACKETS + "e18_other_lengths_are_refused", {"packet_read_with_status"}, [
+        ("packet_read_with_status", PKT, "    let len = len - 4;", "    let len = (len - 4) & 0xff;", "refused"),
+    ]),
+    ("E21", "kani", REFTABLE_RECORD + "e21_key_round_trip", {"encode_key", "decode_key"}, [
+        ("encode_key", RECORD, "(suffix.len() as u64) << 3 | u64::from(extra)", "(suffix.len() as u64) << 2 | u64::from(extra)", "length and type|the key"),
+        ("decode_key", RECORD, "last_key.truncate(k.prefix_len as usize);", "", "the key"),
+    ]),
+    ("E21", "kani", REFTABLE_RECORD + "e21_key_is_total", {"decode_key"}, []),
+    ("E22", "kani", REFTABLE_RECORD + "e22_ref_sha1", {"RefRecord::encode", "RefRecord::decode"}, [
+        ("RefRecord::encode", RECORD, "e.bytes(&target_value[..hash_size])?;", "e.bytes(&value[..hash_size])?;", "the record"),
+    ]),
+    ("E22", "kani", REFTABLE_RECORD + "e22_ref_sha256", {"RefRecord::encode", "RefRecord::decode"}, []),
+    ("E22", "kani", REFTABLE_RECORD + "e22_symref", {"RefRecord::encode", "RefRecord::decode"}, []),
+    ("E22", "kani", REFTABLE_RECORD + "e22_obj", {"encode_obj_offsets", "decode_obj_offsets"}, [
+        ("encode_obj_offsets", RECORD, "e.var_int(off.wrapping_sub(last))?;", "e.var_int(off)?;", "the record"),
+    ]),
+    ("E22", "kani", REFTABLE_RECORD + "e22_obj_8", {"encode_obj_offsets", "decode_obj_offsets"}, [
+        ("encode_obj_offsets", RECORD, "offsets.len() >= 8", "offsets.len() >= 9", "length|the record"),
+    ]),
+    ("E22", "kani", REFTABLE_RECORD + "e22_obj_7", {"encode_obj_offsets", "decode_obj_offsets"}, []),
+    ("E22", "kani", REFTABLE_RECORD + "e22_obj_9", {"encode_obj_offsets", "decode_obj_offsets"}, []),
+    ("E22", "kani", REFTABLE_RECORD + "e22_index", {"IndexRecord"}, []),
+    ("E22", "kani", REFTABLE_RECORD + "e22_log_sha1", {"LogRecord::encode", "LogRecord::decode", "LogRecord::key"}, [
+        ("LogRecord::encode", RECORD, "e.var_int(u.time)?;", "e.var_int(u.time >> 1)?;", "the time"),
+        ("LogRecord::decode", RECORD, "assign(&mut u.email, d.string()?);", "assign(&mut u.name, d.string()?);", "the person"),
+    ]),
+    ("E22", "kani", REFTABLE_RECORD + "e22_log_sha256", {"LogRecord::encode", "LogRecord::decode", "LogRecord::key"}, []),
+    ("E22", "kani", REFTABLE_RECORD + "e22_log_deletion", {"LogRecord::decode", "LogRecord::key"}, [
+        ("LogRecord::key", RECORD, "(!self.update_index).to_be_bytes()", "self.update_index.to_be_bytes()", "the record"),
+    ]),
+    ("E22", "kani", REFTABLE_RECORD + "e22_log_keeps_to_the_room", {"LogRecord::encode"}, []),
+    ("E23", "kani", REFTABLE_RECORD + "e23_obj_is_total", {"decode_obj_offsets"}, [
+        ("decode_obj_offsets", RECORD, "    if count > d.remaining() as u64 {\n        return Err(Error::General);\n    }\n", "", ".*"),
+    ]),
+    ("E23", "kani", REFTABLE_RECORD + "e23_ref_is_total", {"RefRecord::decode", "Decoder::bytes"}, []),
+    ("E23", "kani", REFTABLE_RECORD + "e23_ref_hashes_are_total", {"RefRecord::decode", "Decoder::bytes"}, []),
+    ("E23", "kani", REFTABLE_RECORD + "e23_log_is_total", {"LogRecord::decode", "Decoder::bytes"}, []),
+    ("E23", "kani", REFTABLE_RECORD + "e23_log_hashes_are_total", {"LogRecord::decode", "Decoder::bytes"}, [
+        ("Decoder::bytes", RECORD, "let b = self.src[self.pos..].get(..len).ok_or(Error::Format)?;", "let b = &self.src[self.pos..][..len];", SLICE),
+    ]),
+    ("E23", "kani", REFTABLE_RECORD + "e23_index_is_total", {"IndexRecord"}, []),
+    ("E23", "kani", REFTABLE_BLOCK + "e23_block_init_is_total", {"Block::init"}, [
+        ("Block::init", BLOCK, "if block_size > bytes.len() {", "if block_size > bytes.len() + 3 {", SLICE),
+        ("Block::init", BLOCK, ".filter(|&off| off >= header_size + 4)", ".filter(|&off| off >= header_size)", "a sound block"),
+    ]),
+    ("E23", "kani", REFTABLE_BLOCK + "e23_block_next_of_index_is_total", {"BlockIter::next", "decode_key"}, [
+        ("BlockIter::next", BLOCK, "self.next_off += n;", "self.next_off = n;", "it goes on within the block"),
+    ]),
+    ("E23", "kani", REFTABLE_BLOCK + "e23_block_next_of_refs_is_total", {"BlockIter::next", "decode_key", "RefRecord::decode", "Decoder::bytes"}, []),
+    ("E23", "kani", REFTABLE_BLOCK + "e23_block_restart_points_are_total", {"restart_needle_less", "restart_offset"}, [
+        ("restart_needle_less", BLOCK, "let key = buf[k.consumed..].get(..suffix_len).ok_or(Error::Format)?;", "let key = &buf[k.consumed..][..suffix_len];", SLICE),
+        ("restart_offset", BLOCK, "self.restart_off + 3 * idx", "self.restart_off + 3 * idx + 3", "the restart point is in the block"),
+    ]),
+    ("E25", "kani", BITMAPS + "e25_ewah_returns_one_word", {"ewah_add", "ewah_iter"}, []),
+    ("E25", "kani", BITMAPS + "e25_ewah_returns_what_was_added_to_equal_bits", {"ewah_add", "ewah_iter"}, [
+        ("ewah_add", EWAH, "if no_literal && self.current().run_bit() == v &&", "if no_literal &&", "the words"),
+    ]),
+    ("E25", "kani", BITMAPS + "e25_ewah_returns_what_was_added_to_runs", {"ewah_add", "ewah_iter"}, []),
+    ("E25", "kani", BITMAPS + "e25_ewah_returns_what_was_added_to_words", {"ewah_add", "ewah_iter"}, []),
+    ("E25", "kani", BITMAPS + "e25_ewah_joins_full_words", {"ewah_add", "ewah_set", "ewah_iter"}, []),
+    ("E25", "kani", BITMAPS + "e25_ewah_returns_the_bits", {"ewah_add", "ewah_set", "ewah_iter"}, [
+        ("ewah_set", EWAH, "self.add_empty_words_1(false, dist as u64 - 1);", "self.add_empty_words_1(true, dist as u64 - 1);", "the bits"),
+    ]),
+    ("E26", "kani", BITMAPS + "e26_ewah_bits_are_in_bounds", {"each_bit", "checked_len"}, [
+        ("each_bit", EWAH, "literal &= literal - 1;", "literal -= 1;", "ascending, within the bitmap"),
+    ]),
+    ("E26", "kani", BITMAPS + "e26_ewah_bits_of_two_literal_words", {"each_bit"}, []),
+    ("E26", "kani", BITMAPS + "e26_ewah_bits_of_a_literal_word_and_a_run", {"each_bit"}, []),
+    ("E26", "kani", BITMAPS + "e26_ewah_bits_of_a_run_and_a_literal_word", {"each_bit"}, []),
+    ("E26", "kani", BITMAPS + "e26_ewah_bits_of_a_run", {"each_bit"}, []),
+    ("O01", "verus", "compat/verify/orders.rs", set(), [
+        ("", INDEX_ORDER, "stage1.cmp(&stage2)", "stage2.cmp(&stage1)", "postcondition not satisfied"),
+        ("", INDEX_ORDER, "match name1.cmp(name2)", "match name2.cmp(name1)", "postcondition not satisfied"),
+    ]),
+    ("O02", "verus", "compat/verify/orders.rs", set(), [
+        ("", INDEX_ORDER, "last = next,", "last = next - 1,", "invariant not satisfied at end of loop body"),
+        ("", INDEX_ORDER, "Err(first)\n", "Err(last + 1)\n", "postcondition not satisfied"),
+        ("", INDEX_ORDER, "first = next + 1,", "first = next,", "decreases not satisfied at end of loop"),
+    ]),
+    ("O05", "verus", "compat/verify/orders.rs", set(), [
+        ("", TREE_ORDER, "None if s_isdir(mode) => b'/'", "None if s_isdir(mode) => b'.'", "postcondition not satisfied"),
+        ("", TREE_ORDER, ".cmp(&next_byte(name2, len, mode2))", ".cmp(&next_byte(name2, len, mode1))",
+         "postcondition not satisfied"),
+        ("", MODE, "mode & S_IFMT == S_IFDIR", "mode & S_IFDIR == S_IFDIR", "postcondition not satisfied"),
+    ]),
+    ("O06", "verus", "compat/verify/orders.rs", set(), [
+        ("", TREE_ORDER, "Ordering::Equal if name1.len() == name2.len() => Ordering::Equal",
+         "Ordering::Equal if name1.len() == name2.len() => Ordering::Less", "postcondition not satisfied"),
+        ("", TREE_ORDER, "(c1, c2) => c1.cmp(&c2)", "(c1, c2) => c2.cmp(&c1)", "postcondition not satisfied"),
+    ]),
+]

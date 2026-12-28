@@ -1,160 +1,119 @@
 #!/usr/bin/env python3
-"""Runs the proofs of docs/verification.md with their negative controls.
+"""Runs the proofs of docs/verification.md with their negative controls, on macOS and Linux.
 
-    ORI_WORK=... run.py [--timeout SECONDS] [--no-controls] [ID...]
+    ORI_WORK=... run.py [--timeout SECONDS] [--jobs N] [--memory GB] [--no-controls] [--share I/N] [--changed COMMIT]
+                        [--results FILE] [--list | --shares SECONDS] [ID...]
 
-A proof runs on the sources as they are. A control then runs the same proof on a
-copy of the sources with one change that breaks the property, and has to fail
-with the message given here: a copy that does not compile, or a run that ends for
-another reason, does not count. Running out of time is a failure in both cases.
+The table is in proofs.py. A proof runs on the sources as they are. A control then
+runs the same proof on a copy of the sources with one change that breaks the
+property, and has to fail with the message given there: a copy that does not
+compile, or a run that ends for another reason, does not count. Running out of
+time or memory is a failure in both cases. So is a harness that does not show
+that its end is reached.
 
-The tools are those below $ORI_WORK/tools; docs/verification.md tells how to
-install them. The logs go to $ORI_WORK/runs/verify.
+Each proof and each control is an item of its own. --share takes a part of them,
+--changed those that a change since a commit can affect: their row in the table,
+or one of the files that costs.tsv has for them. --results keeps status, time,
+memory and files of each item; count.py puts such files together and compares
+them.
+
+The tools are those below $ORI_WORK/tools, installed by tools.sh. The logs go to
+$ORI_WORK/runs/verify.
 """
 
 import argparse
+import json
 import os
+import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+HERE = "compat/verify/"
 WORK = Path(os.environ.get("ORI_WORK", ROOT / ".work")).resolve()
 TOOLS = WORK / "tools"
 LOGS = WORK / "runs/verify"
+COSTS = ROOT / HERE / "costs.tsv"
 JOBS = "3"
-VERUS_TOOLCHAIN = "1.100.1-aarch64-apple-darwin"
+MACHINE = "aarch64" if platform.machine() in ("arm64", "aarch64") else "x86_64"
+LINUX = sys.platform == "linux"
+VERUS = TOOLS / f"verus/verus-{'arm64' if MACHINE == 'aarch64' else 'x86'}-{'linux' if LINUX else 'macos'}/verus"
+VERUS_TOOLCHAIN = f"1.100.1-{MACHINE}-{'unknown-linux-gnu' if LINUX else 'apple-darwin'}"
+# Time for an item that has none in costs.tsv.
+UNKNOWN = 600
 
-SRC = "crates/gitcore/src/"
 
-VARINT, RECORD, PKT = SRC + "varint.rs", SRC + "reftable/record.rs", SRC + "pkt_line.rs"
-WRITE, PACK = SRC + "pack_write.rs", SRC + "packfile.rs"
-INDEX_ORDER, TREE_ORDER, MODE = SRC + "read_cache/order.rs", SRC + "tree/order.rs", SRC + "object/mode.rs"
+def table(source):
+    names = {}
+    exec(compile(source, "proofs.py", "exec"), names)  # noqa: S102 -- a file of this repository, of any commit
+    return names["PROOFS"]
 
-TREE, OBJECT, HEX, LOOSE = SRC + "tree_walk.rs", SRC + "object.rs", SRC + "hex.rs", SRC + "object_file.rs"
-EWAH, EWAH_IO, DELTA = SRC + "ewah/ewah_bitmap.rs", SRC + "ewah/ewah_io.rs", SRC + "patch_delta.rs"
 
-PACKED = SRC + "refs/packed_backend.rs"
+def items_of(proofs):
+    """Name -> (ID, tool, harness or file, functions that are used, control or None)."""
+    items = {}
+    for ident, tool, harness, uses, controls in proofs:
+        for i, control in enumerate([None, *controls]):
+            name = f"{ident}{f'-control{i}' if i else ''} {harness}"
+            if name in items:
+                sys.exit(f"{name} is there twice")
+            items[name] = ident, tool, harness, uses, control
+    return items
 
-BAD_HEADER = 'if buf.len() <= used || usize::BITS - 7 < shift {\n            error!("bad object header")'
-OUT_OF_BOUNDS = "index out of bounds: .*"
 
-# ID, tool, harness or file, functions that are used (an ID can have several harnesses, and is proved if all of them are),
-# [(function to break, source file, text, its replacement, message)]
-PROOFS = [
-    ("E01", "kani", "e01_varint_round_trip", {"encode_varint", "decode_varint"}, [
-        # The offset of one per byte is forgotten.
-        ("encode_varint", VARINT, "        value -= 1;\n", "", "value"),
-        ("decode_varint", VARINT, "*bufp = &buf[i + 1..];", "*bufp = &buf[i..];", "consumed length"),
-    ]),
-    ("E02", "kani", "e02_varint_decode_is_total", {"decode_varint"}, [
-        ("decode_varint", VARINT, "val == 0 || val >> 57 != 0", "false", "longest integer"),
-        ("decode_varint", VARINT, "return 0; // overflow", "return 1; // overflow", "failure"),
-    ]),
-    ("E03", "kani", "e03_pack_object_header_round_trip", {"encode_header", "unpack_header"}, [
-        ("encode_header", WRITE, "        size >>= 7;\n        n += 1;", "        size >>= 8;\n        n += 1;",
-         "type, size and length"),
-        ("unpack_header", PACK, "    let mut shift = 4;\n    while c & 0x80", "    let mut shift = 5;\n    while c & 0x80",
-         "type, size and length"),
-    ]),
-    ("E04", "kani", "e04_pack_object_header_is_total", {"unpack_header"}, [
-        ("unpack_header", PACK, BAD_HEADER, BAD_HEADER.replace("buf.len() <= used || ", ""), OUT_OF_BOUNDS),
-        ("unpack_header", PACK, BAD_HEADER, BAD_HEADER.replace(" || usize::BITS - 7 < shift", ""),
-         "attempt to shift left with overflow"),
-    ]),
-    ("E05", "kani", "e05_ofs_delta_round_trip", {"encode_ofs_delta", "parse_ofs_delta"}, [
-        ("encode_ofs_delta", WRITE, "        ofs -= 1;\n", "", "base"),
-        ("parse_ofs_delta", PACK, "distance.checked_add(1)", "distance.checked_add(0)", "base"),
-    ]),
-    ("E06", "kani", "e06_ofs_delta_is_total", {"parse_ofs_delta"}, [
-        ("parse_ofs_delta", PACK, "distance >> 57 == 0", "true", OUT_OF_BOUNDS),
-        ("parse_ofs_delta", PACK, "distance.checked_add(1)", "Some(distance + 1)", "attempt to add with overflow"),
-        ("parse_ofs_delta", PACK, "0 < base && base < delta_obj_offset", "base < delta_obj_offset", "the base precedes the delta"),
-        # Signed arithmetic, as in C.
-        ("parse_ofs_delta", PACK, "let distance = i64::try_from(distance).map_err(|_| BadOfsDelta::OutOfBound)?;",
-         "let distance = distance as i64;", "attempt to subtract with overflow"),
-    ]),
-    ("E07", "kani", "e07_reftable_varint_round_trip", {"put_var_int", "get_var_int"}, [
-        ("put_var_int", RECORD, "        value -= 1;\n", "", "value and length"),
-        ("put_var_int", RECORD, "let mut varint = [0; 10];", "let mut varint = [0; 9];", "attempt to subtract with overflow"),
-    ]),
-    ("E08", "kani", "e08_reftable_varint_is_total", {"get_var_int"}, [
-        ("get_var_int", RECORD, "val == 0 || val & (!0 << (64 - 7)) != 0", "false", "consumed length"),
-        ("get_var_int", RECORD, "c = *buf.get(n).ok_or(Error::General)?;", "c = buf[n];", OUT_OF_BOUNDS),
-    ]),
-    ("E09", "kani", "e09_tree_entry_sha1", {"decode_tree_entry", "parse_mode"}, [
-        ("decode_tree_entry", TREE, "if len == 0 {\n            return Err(tr!(\"empty filename", "if false {\n            return Err(tr!(\"empty filename", "a name"),
-        ("decode_tree_entry", TREE, "path: &rest[..len],", "path: &rest[..len + 1],", "the name ends with a NUL|no NUL within the name"),
-        ("parse_mode", OBJECT, "&s[i + 1..]", "&s[i..]", "the name follows the mode"),
-    ]),
-    ("E09", "kani", "e09_tree_entry_sha256", {"decode_tree_entry", "parse_mode"}, []),
-    ("E20", "kani", "refs::packed_backend::proofs::e20_records_have_bounds", {"find_start_of_record", "find_end_of_record"}, [
-        ("find_start_of_record", PACKED, "while p > start && (buf[p - 1]", "while (buf[p - 1]", "attempt to subtract with overflow|the record has the position"),
-        ("find_end_of_record", PACKED, "    p += 1;\n    while p < end", "    while p < end", "the record has the position"),
-    ]),
-    ("E20", "kani", "refs::packed_backend::proofs::e20_search_is_total", {"find_start_of_record", "find_end_of_record", "find_location"}, [
-        ("find_location", PACKED, "find_start_of_record(&self.buf, lo, mid)", "mid", "start of a record"),
-    ]),
-    ("E24", "kani", "e24_ewah_round_trip", {"serialize_to", "read_mmap"}, [
-        ("serialize_to", EWAH_IO, "word.to_be_bytes()", "word.to_ne_bytes()", "the same bytes"),
-        ("read_mmap", EWAH_IO, "self.rlw = get_be32(rlw) as usize;", "self.rlw = 0;", "the same bytes"),
-    ]),
-    ("E26", "kani", "e26_ewah_iterates_in_bounds", {"checked_len", "ewah_iter"}, [
-        ("checked_len", EWAH, "if pointer == self.buffer.len() { words.checked_mul", "if true { words.checked_mul",
-         "assertion failed: self.pointer < self.buffer.len\\(\\)"),
-        ("ewah_iter", EWAH, "if self.pointer == self.buffer.len() {\n                return;", "if false {\n                return;", OUT_OF_BOUNDS),
-    ]),
-    ("E26", "kani", "e26_ewah_length_is_total", {"checked_len"}, [
-        ("checked_len", EWAH, "words.checked_mul(BITS_IN_EWORD)", "Some(words * BITS_IN_EWORD * 1_000_000_000)", "attempt to multiply with overflow"),
-    ]),
-    ("E27", "kani", "e27_hex_sha1", {"to_hex", "hex_to_bytes", "hexval"}, [
-        ("to_hex", HEX, "HEX[usize::from(v & 15)]", "HEX[usize::from(v & 7)]", "round trip"),
-    ]),
-    ("E27", "kani", "e27_hex_sha256", {"to_hex", "hex_to_bytes", "hexval"}, []),
-    ("E27", "kani", "e27_not_hex_sha1", {"hex_to_bytes", "hexval"}, [
-        ("hex_to_bytes", HEX, ".is_some()) && enough", ".is_some())", "refuses anything else than hex digits"),
-    ]),
-    ("E27", "kani", "e27_not_hex_sha256", {"hex_to_bytes", "hexval"}, []),
-    ("E27", "kani", "e27_hexval", {"hexval"}, [
-        ("hexval", HEX, "b'A'..=b'F' => Some(c - b'A' + 10)", "b'A'..=b'F' => Some(c - b'A' + 9)", "value of a digit"),
-    ]),
-    ("E28", "kani", "e28_loose_header_is_total", {"parse_loose_header"}, [
-        ("parse_loose_header", LOOSE, "digits.is_empty() || !digits.iter()", "!digits.iter()", OUT_OF_BOUNDS),
-        ("parse_loose_header", LOOSE, "!digits.iter().all(u8::is_ascii_digit) || ", "", "attempt to subtract with overflow|the number is at the end"),
-    ]),
-    ("E28", "kani", "e28_loose_header_too_large", {"parse_loose_header"}, []),
-    ("E30", "kani", "e30_patch_delta_is_total", {"patch_delta"}, [
-        ("patch_delta", DELTA, "if pos != delta.len() || size != 0 {", "if pos != delta.len() {", "announced size"),
-        ("patch_delta", DELTA, "if cp_off + cp_size > src.len() || cp_size > size {", "if cp_size > size {", r"panic in core::slice::index::slice_index_fail\b.*"),
-    ]),
-    ("E17", "kani", "e17_packet_length", {"packet_header", "hexval"}, [
-        ("packet_header", PKT, "[size >> shift & 15]", "[size >> shift & 7]", "round trip"),
-        ("hexval", SRC + "hex.rs", "b'a'..=b'f' => Some(c - b'a' + 10)", "b'a'..=b'g' => Some(c - b'a' + 10)",
-         "accepts hex digits only"),
-    ]),
-    ("O01", "verus", "compat/verify/orders.rs", set(), [
-        ("", INDEX_ORDER, "stage1.cmp(&stage2)", "stage2.cmp(&stage1)", "postcondition not satisfied"),
-        ("", INDEX_ORDER, "match name1.cmp(name2)", "match name2.cmp(name1)", "postcondition not satisfied"),
-    ]),
-    ("O02", "verus", "compat/verify/orders.rs", set(), [
-        ("", INDEX_ORDER, "last = next,", "last = next - 1,", "invariant not satisfied at end of loop body"),
-        ("", INDEX_ORDER, "Err(first)\n", "Err(last + 1)\n", "postcondition not satisfied"),
-        ("", INDEX_ORDER, "first = next + 1,", "first = next,", "decreases not satisfied at end of loop"),
-    ]),
-    ("O05", "verus", "compat/verify/orders.rs", set(), [
-        ("", TREE_ORDER, "None if s_isdir(mode) => b'/'", "None if s_isdir(mode) => b'.'", "postcondition not satisfied"),
-        ("", TREE_ORDER, ".cmp(&next_byte(name2, len, mode2))", ".cmp(&next_byte(name2, len, mode1))",
-         "postcondition not satisfied"),
-        ("", MODE, "mode & S_IFMT == S_IFDIR", "mode & S_IFDIR == S_IFDIR", "postcondition not satisfied"),
-    ]),
-    ("O06", "verus", "compat/verify/orders.rs", set(), [
-        ("", TREE_ORDER, "Ordering::Equal if name1.len() == name2.len() => Ordering::Equal",
-         "Ordering::Equal if name1.len() == name2.len() => Ordering::Less", "postcondition not satisfied"),
-        ("", TREE_ORDER, "(c1, c2) => c1.cmp(&c2)", "(c1, c2) => c2.cmp(&c1)", "postcondition not satisfied"),
-    ]),
-]
+def costs():
+    """Name -> (seconds, files) of an earlier run."""
+    if not COSTS.is_file():
+        return {}
+    rows = (line.split("\t") for line in COSTS.read_text().splitlines()[1:])
+    return {name: (float(seconds), files.split()) for name, seconds, _, files in rows}
+
+
+def git(*argv):
+    return subprocess.run(["git", *argv], cwd=ROOT, check=True, stdout=subprocess.PIPE).stdout.decode()
+
+
+def affected(items, commit):
+    """The items that the changes since a commit can affect. A file counts for an item if one of its functions is in the proof. What
+    only has constants or types may be missed, for which there are the runs of everything."""
+    changed = {name for name in git("diff", "--name-only", "-z", "--no-renames", commit).split("\0") if name}
+    if changed & {"Cargo.lock", "Cargo.toml", "crates/gitcore/Cargo.toml", HERE + "tools.sh"}:
+        return items
+    known, before = costs(), {}
+    if HERE + "proofs.py" in changed:
+        try:
+            before = items_of(table(git("show", f"{commit}:{HERE}proofs.py")))
+        except subprocess.CalledProcessError:
+            pass  # It was not there.
+    else:
+        before = items
+    result = {}
+    for name, item in items.items():
+        ident, tool, harness, _, control = item
+        files = set(known.get(name, (0, []))[1]) | set(known.get(f"{ident} {harness}", (0, []))[1])
+        files |= {harness} if tool == "verus" else set()
+        files |= {control[1]} if control else set()
+        # The runner itself is tried on the smallest proof.
+        if before.get(name) != item or files & changed or HERE + "run.py" in changed and ident == "E01":
+            result[name] = item
+    return result
+
+
+def shares(items, count):
+    """Divides the items so that all shares take about the same time."""
+    known = costs()
+    result = [[0, []] for _ in range(count)]
+    for seconds, name in sorted(((known.get(name, (UNKNOWN,))[0], name) for name in items), reverse=True):
+        least = min(result, key=lambda share: share[0])
+        least[0] += seconds
+        least[1].append(name)
+    return [{name: items[name] for name in items if name in names} for _, names in result]
 
 
 def environment():
@@ -169,6 +128,33 @@ def environment():
         "PATH": f"{TOOLS / 'cargo/bin'}:{env['PATH']}",
     }
     return env
+
+
+class Watch(threading.Thread):
+    """Notes how much memory CBMC takes for each harness, and stops it above the limit."""
+
+    def __init__(self, target, limit):
+        super().__init__(daemon=True)
+        self.target, self.limit, self.peak, self.stopped, self.done = str(target), limit, {}, set(), threading.Event()
+
+    def run(self):
+        while not self.done.wait(1):
+            listed = subprocess.run(["ps", "-axww", "-o", "pid=,rss=,command="], stdout=subprocess.PIPE, check=False).stdout.decode(errors="replace")
+            for line in listed.splitlines():
+                pid, rss, command = line.split(None, 2)
+                # Only our own: the program that is checked is below the target directory of this run.
+                if not re.match(r"\S*\bcbmc ", command) or f" {self.target}/" not in command:
+                    continue
+                if not (m := re.search(r"\d(e\d\d_\w+?)\.out\b", command)):
+                    continue
+                size = int(rss) / 1024 / 1024
+                self.peak[m[1]] = max(size, self.peak.get(m[1], 0))
+                if self.limit and size > self.limit:
+                    self.stopped.add(m[1])
+                    try:
+                        os.kill(int(pid), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
 
 def finish(argv, extra, log, timeout):
@@ -186,57 +172,85 @@ def finish(argv, extra, log, timeout):
 
 
 # A result is 'proved', 'failed' (the property was refuted) or 'no result: ...',
-# with the messages.
+# with the messages, seconds, GB and files.
 
 
-def kani(tree, target, harnesses, log, timeout):
+def by_thread(text):
+    """What each thread printed, one after the other; the lines of all of them are mixed."""
+    threads = {}
+    for line in text.splitlines():
+        if m := re.match(r"Thread (\d+): ?(.*)", line):
+            threads.setdefault(m[1], []).append(m[2])
+    return "\n".join(line for lines in threads.values() for line in lines) + "\n"
+
+
+def judge(part, log):
+    # A panic of the standard library may have no text; the function where it happens says what it is.
+    found = [f"panic in {place}" if m.startswith("This is a placeholder message") and place else m.strip('"')
+             for m, place in re.findall(r"^Failed Checks: (.*)(?:\n File: .*, in (.*))?", part, re.M)]
+    covered = re.search(r"\*\* (\d+) of (\d+) cover properties satisfied", part)
+    # Harnesses with "should_panic": the function has to die for each of the inputs, shown by a cover property that cannot be met.
+    if re.search(r"^VERIFICATION:- SUCCESSFUL \(encountered one or more panics as expected\)$", part, re.M):
+        alive = not covered or int(covered[1])
+        return ("no result: it goes on, or that is not checked" if alive else "proved"), []
+    if re.search(r"^VERIFICATION:- SUCCESSFUL$", part, re.M) and re.search(r"^ \*\* 0 of \d+ failed", part, re.M):
+        # The last one is that the end is reached.
+        if not covered:
+            return "no result: not shown that the end is reached", []
+        return "proved" if covered[1] == covered[2] else "no result: a cover property is not satisfied", []
+    if re.search(r"^VERIFICATION:- FAILED$", part, re.M) and found:
+        return "failed", found
+    return f"no result: see {log.name}", []
+
+
+def kani(tree, target, harnesses, log, args):
     """The results of the harnesses."""
     argv = ["cargo", "kani", "--manifest-path", str(tree / "crates/gitcore/Cargo.toml"), "--target-dir", str(target), "--lib",
-            "-Z", "stubbing", "-Z", "unstable-options", "--harness-timeout", f"{timeout}s", "--exact"]
-    argv += [arg for harness in harnesses for arg in ("--harness", harness if "::" in harness else f"proofs::{harness}")]
-    _, text = finish(argv, {}, log, 3600 + timeout * len(harnesses))
-    parts = re.split(r"^Checking harness (?:proofs::)?([\w:]+)\.\.\.$", text, flags=re.M)
+            "-Z", "stubbing", "-Z", "unstable-options", "--harness-timeout", f"{args.timeout}s", "--exact"]
+    argv += [arg for harness in harnesses for arg in ("--harness", harness)]
+    # CBMC only follows constants in arrays of up to 64 elements by itself; a vector with room for more made proofs many times slower.
+    argv += ["--cbmc-args", "--max-field-sensitivity-array-size", "1024"]
+    if args.jobs > 1:
+        argv[2:2] = ["-j", str(args.jobs), "--output-format=terse"]
+    watch = Watch(target, args.memory)
+    watch.start()
+    _, text = finish(argv, {}, log, 3600 + args.timeout * len(harnesses))
+    watch.done.set()
+    watch.join()
+    if args.jobs > 1:
+        text = by_thread(text)
+    parts = re.split(r"^Checking harness ([\w:]+)\.\.\.$", text, flags=re.M)
     parts = dict(zip(parts[1::2], parts[2::2]))
     results = {}
     for harness in harnesses:
-        part = parts.get(harness, "")
-        # A panic of the standard library may have no text; the function where it happens says what it is.
-        found = [f"panic in {place}" if m.startswith("This is a placeholder message") and place else m.strip('"')
-                 for m, place in re.findall(r"^Failed Checks: (.*)(?:\n File: .*, in (.*))?", part, re.M)]
-        covered = re.search(r"\*\* (\d+) of (\d+) cover properties satisfied", part)
-        # Harnesses with "should_panic": the function has to die for each of the inputs, shown by a cover property that cannot be met.
-        dies = re.search(r"^VERIFICATION:- SUCCESSFUL \(encountered one or more panics as expected\)$", part, re.M)
-        if dies:
-            alive = not covered or int(covered[1])
-            results[harness] = ("no result: it goes on, or that is not checked" if alive else "proved"), []
-        elif re.search(r"^VERIFICATION:- SUCCESSFUL$", part, re.M) and re.search(r"^ \*\* 0 of \d+ failed", part, re.M):
-            good = not covered or covered[1] == covered[2]
-            results[harness] = "proved" if good else "no result: a cover property is not satisfied", []
-        elif re.search(r"^VERIFICATION:- FAILED$", part, re.M) and found:
-            results[harness] = "failed", found
-        else:
-            results[harness] = f"no result: see {log.name}", []
+        part, short = parts.get(harness, ""), harness.rsplit("::", 1)[1]
+        status, found = judge(part, log)
+        if short in watch.stopped:
+            status, found = f"no result: more than {args.memory:g} GB", []
+        seconds = re.search(r"^Verification Time: ([\d.]+)s", part, re.M)
+        # The places of the checks and of the loops. Only the long form lists them.
+        files = set(re.findall(r"(?:^\s*- Location: |\bfile )(?:/\S*/)?(crates/gitcore/\S+?\.rs)\b", part, re.M))
+        results[harness] = status, found, float(seconds[1]) if seconds else 0, watch.peak.get(short, 0), files
     return results
 
 
-def verus(tree, path, log, timeout):
-    argv = [str(TOOLS / "verus/verus-arm64-macos/verus"), "--crate-type=lib", "--edition", "2024", "--num-threads", JOBS,
-            str(tree / path)]
-    code, text = finish(argv, {"RUSTUP_TOOLCHAIN": VERUS_TOOLCHAIN}, log, timeout)
+def verus(tree, path, log, args):
+    argv = [str(VERUS), "--crate-type=lib", "--edition", "2024", "--num-threads", JOBS, str(tree / path)]
+    start = time.monotonic()
+    code, text = finish(argv, {"RUSTUP_TOOLCHAIN": VERUS_TOOLCHAIN}, log, args.timeout)
+    rest = time.monotonic() - start, 0, {path, *re.findall(r'#\[path = "(?:\.\./)*(crates/[^"]+)"\]', (tree / path).read_text())}
     m = re.search(r"verification results:: (\d+) verified, (\d+) errors", text)
     if m and code == 0 and int(m[1]) and not int(m[2]):
-        return "proved", []
+        return "proved", [], *rest
     if m and int(m[2]):
-        return "failed", re.findall(r"^error: (?!aborting)(.*)", text, re.M)
-    return f"no result: see {log.name}", []
+        return "failed", re.findall(r"^error: (?!aborting)(.*)", text, re.M), *rest
+    return f"no result: see {log.name}", [], *rest
 
 
 def broken_copy(tree, changes):
     """Makes `tree` a copy of the sources with some changes. Files that are the same
     keep their time, so that only the changed crate is compiled again."""
-    listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT, check=True,
-                            stdout=subprocess.PIPE).stdout.decode().split("\0")
-    for name in filter(None, listed):
+    for name in filter(None, git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0")):
         source, copy = ROOT / name, tree / name
         if not source.is_file():
             continue
@@ -252,63 +266,98 @@ def broken_copy(tree, changes):
             copy.write_bytes(data)
 
 
-def rounds(proofs):
+def rounds(controls):
     """Puts controls for Kani together that do not touch the same functions, since
-    each copy has to be compiled. Returns lists of (name, harness, uses, control)."""
+    each copy has to be compiled."""
     result = []
-    for ident, _, harness, uses, controls in proofs:
-        for i, control in enumerate(controls, 1):
-            for others in result:
-                if all(control[0] not in o[2] and o[3][0] not in uses for o in others):
-                    break
-            else:
-                others = []
-                result.append(others)
-            others.append((f"{ident}-control{i} {harness}", harness, uses, control))
+    for name, (_, _, harness, uses, control) in controls.items():
+        for others in result:
+            if all(control[0] not in o[1] and o[2][0] not in uses and o[0] != harness for o in others.values()):
+                break
+        else:
+            others = {}
+            result.append(others)
+        others[name] = harness, uses, control
     return result
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--timeout", type=int, default=3600, help="for each harness")
+    parser.add_argument("--jobs", type=int, default=1, help="harnesses of Kani at once; the files of an item are only known with 1")
+    parser.add_argument("--memory", type=float, default=0, help="GB for each harness")
     parser.add_argument("--no-controls", action="store_true")
-    parser.add_argument("ids", nargs="*")
+    parser.add_argument("--share", help="I/N: this part of the items")
+    parser.add_argument("--changed", metavar="COMMIT", help="only what the changes since then can affect")
+    parser.add_argument("--results", type=Path)
+    parser.add_argument("--list", action="store_true", help="print the items and end")
+    parser.add_argument("--shares", type=int, metavar="SECONDS", help="print the shares of about this length as a matrix for Actions and end")
+    parser.add_argument("ids", nargs="*", help="IDs, or names of harnesses")
     args = parser.parse_args()
-    if unknown := set(args.ids) - {p[0] for p in PROOFS}:
-        sys.exit(f"no proof for {', '.join(sorted(unknown))}")
-    proofs = [p for p in PROOFS if not args.ids or p[0] in args.ids]
+
+    items = items_of(table((ROOT / HERE / "proofs.py").read_text()))
+    wanted = {i: {name for name, item in items.items() if i == item[0] or i == item[2].rsplit("::", 1)[-1]} for i in args.ids}
+    if unknown := [i for i, names in wanted.items() if not names]:
+        sys.exit(f"no proof for {', '.join(unknown)}")
+    items = {name: item for name, item in items.items()
+             if (not args.ids or name in set().union(*wanted.values())) and not (args.no_controls and item[4])}
+    if args.changed:
+        items = affected(items, args.changed)
+    if args.shares:
+        known = costs()
+        # Each share has to install the tools and to compile, so that small ones are not worth it.
+        total = sum(known.get(name, (UNKNOWN,))[0] for name in items)
+        count = min(len(items), max(1, round(total / args.shares))) if items else 0
+        print(json.dumps({"share": list(range(1, count + 1)), "of": [count] if count else []}))
+        return
+    if args.share:
+        i, n = map(int, args.share.split("/"))
+        items = shares(items, n)[i - 1]
+    if args.list:
+        print("\n".join(items))
+        return
 
     LOGS.mkdir(parents=True, exist_ok=True)
     copy = WORK / "verify/broken"
     shutil.rmtree(copy, ignore_errors=True)
     bad = 0
+    if args.results:
+        args.results.write_text("item\tresult\tmessages\tseconds\tGB\tfiles\n")
 
-    def report(name, result, message=None):
+    def report(name, result):
         nonlocal bad
-        status, found = result
-        ok = status == "proved" if message is None else status == "failed" and any(re.fullmatch(message, m) for m in found)
+        status, found, seconds, size, files = result
+        control = items[name][4]
+        found = list(dict.fromkeys(found))
+        ok = status == "failed" and any(re.fullmatch(control[4], m) for m in found) if control else status == "proved"
         bad += not ok
-        print(f"{'ok ' if ok else 'BAD'} {name:46} {': '.join([status, *filter(None, ['; '.join(dict.fromkeys(found))])])}", flush=True)
+        print(f"{'ok ' if ok else 'BAD'} {name:60} {': '.join([status, *filter(None, ['; '.join(found)])])}"
+              f" ({seconds:.0f} s, {size:.1f} GB)", flush=True)
+        if args.results:
+            with args.results.open("a") as out:
+                out.write("\t".join([name, f"{'ok' if ok else 'BAD'} {status}", "; ".join(sorted(found)), f"{seconds:.0f}", f"{size:.1f}",
+                                     " ".join(sorted(files))]) + "\n")
 
-    if of_kani := [p for p in proofs if p[1] == "kani"]:
-        results = kani(ROOT, WORK / "verify/target", [p[2] for p in of_kani], LOGS / "kani.log", args.timeout)
-        for ident, _, harness, *_ in of_kani:
-            report(f"{ident} {harness}", results[harness])
-        for i, controls in enumerate([] if args.no_controls else rounds(of_kani), 1):
-            broken_copy(copy, [c[1:4] for *_, c in controls])
-            log = LOGS / f"kani-controls{i}.log"
-            results = kani(copy, WORK / "verify/target-broken", [c[1] for c in controls], log, args.timeout)
-            for name, harness, _, control in controls:
-                report(name, results[harness], control[4])
-    for ident, tool, path, _, controls in proofs:
+    proofs = {name: item for name, item in items.items() if item[1] == "kani" and not item[4]}
+    if proofs:
+        results = kani(ROOT, WORK / "verify/target", [item[2] for item in proofs.values()], LOGS / "kani.log", args)
+        for name, item in proofs.items():
+            report(name, results[item[2]])
+    controls = {name: item for name, item in items.items() if item[1] == "kani" and item[4]}
+    for i, some in enumerate(rounds(controls), 1):
+        broken_copy(copy, [control[1:4] for *_, control in some.values()])
+        results = kani(copy, WORK / "verify/target-broken", [harness for harness, *_ in some.values()], LOGS / f"kani-controls{i}.log", args)
+        for name, (harness, *_) in some.items():
+            report(name, results[harness])
+    for name, (_, tool, path, _, control) in items.items():
         if tool != "verus":
             continue
-        report(ident, verus(ROOT, path, LOGS / f"{ident}.log", args.timeout))
-        for i, control in enumerate([] if args.no_controls else controls, 1):
-            name = f"{ident}-control{i}"
+        if control:
             broken_copy(copy, [control[1:4]])
-            report(name, verus(copy, path, LOGS / f"{name}.log", args.timeout), control[4])
+        report(name, verus(copy if control else ROOT, path, LOGS / f"{name.split()[0]}.log", args))
+    print(f"{len(items)} items, {bad} without the expected result")
     sys.exit(bool(bad))
 
 
-main()
+if __name__ == "__main__":
+    main()
