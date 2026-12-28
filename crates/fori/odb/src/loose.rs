@@ -1,0 +1,101 @@
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
+
+use fori_core::{Error, HashKind, Id, ObjectHasher, ObjectKind, Result};
+use zlib_rs::{Inflate, InflateFlush, Status};
+
+pub(super) struct Decoder<R> {
+    input: R,
+    z: Inflate,
+    finished: bool,
+}
+
+impl<R: BufRead> Decoder<R> {
+    pub(super) fn new(input: R) -> Self {
+        Self { input, z: Inflate::new(true, 15), finished: false }
+    }
+
+    pub(super) fn into_inner(self) -> R {
+        self.input
+    }
+}
+
+impl<R: BufRead> Read for Decoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while !self.finished && !buf.is_empty() {
+            let input = self.input.fill_buf()?;
+            let before = (self.z.total_in(), self.z.total_out());
+            let status = self
+                .z
+                .decompress(input, buf, InflateFlush::NoFlush)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid compressed object"))?;
+            let consumed = (self.z.total_in() - before.0) as usize;
+            let written = (self.z.total_out() - before.1) as usize;
+            self.input.consume(consumed);
+            self.finished = status == Status::StreamEnd;
+            if written != 0 || self.finished {
+                return Ok(written);
+            }
+            if consumed == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        Ok(0)
+    }
+}
+
+fn invalid() -> Error {
+    Error::corrupt("invalid loose object")
+}
+
+fn parse(header: &[u8]) -> Result<(ObjectKind, u64)> {
+    let space = memchr::memchr(b' ', header).ok_or_else(invalid)?;
+    let (name, suffix) = header.split_at(space);
+    let kind = ObjectKind::from_name(name).ok_or_else(invalid)?;
+    let digits = suffix.strip_prefix(b" ").ok_or_else(invalid)?;
+    if digits.is_empty() || (digits.starts_with(b"0") && digits.len() > 1) || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(invalid());
+    }
+    let size = std::str::from_utf8(digits).ok().and_then(|s| s.parse().ok()).ok_or_else(invalid)?;
+    Ok((kind, size))
+}
+
+pub(super) fn read<H: HashKind>(path: &Path, id: &Id<H>, output: Option<&mut impl Write>) -> Result<(ObjectKind, u64)> {
+    let io = |e| Error::io("read loose object", path, e);
+    let mut decoder = Decoder::new(BufReader::new(File::open(path).map_err(io)?));
+    let mut buf = [0; 32768];
+    let mut used = 0;
+    let end = loop {
+        let tail = buf.get_mut(used..32).ok_or_else(invalid)?;
+        let n = decoder.read(tail).map_err(io)?;
+        if n == 0 {
+            return Err(invalid());
+        }
+        used += n;
+        if let Some(pos) = memchr::memchr(0, buf.get(..used).ok_or_else(invalid)?) {
+            break pos;
+        }
+    };
+    let (kind, size) = parse(buf.get(..end).ok_or_else(invalid)?)?;
+    let Some(output) = output else {
+        return Ok((kind, size));
+    };
+    let mut hash = ObjectHasher::<H>::new(kind, size);
+    let mut remaining = size;
+    let mut chunk = buf.get(end + 1..used).ok_or_else(invalid)?;
+    loop {
+        remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(invalid)?;
+        hash.update(chunk);
+        output.write_all(chunk).map_err(|e| Error::io("write object contents", path, e))?;
+        let n = decoder.read(&mut buf).map_err(io)?;
+        if n == 0 {
+            break;
+        }
+        chunk = buf.get(..n).ok_or_else(invalid)?;
+    }
+    if remaining != 0 || !decoder.into_inner().fill_buf().map_err(io)?.is_empty() || hash.finish()? != *id {
+        return Err(invalid());
+    }
+    Ok((kind, size))
+}

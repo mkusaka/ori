@@ -1,0 +1,144 @@
+use super::{ObjectStore, loose_path};
+use fori_core::{Error, FileMode, HashKind, Id, ObjectHasher, ObjectKind, Reason, Result, TempFile, hash_object};
+use std::fs::{self, File, Permissions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+use zlib_rs::{Deflate, DeflateFlush, Status};
+
+pub(super) fn compress(z: &mut Deflate, mut bytes: &[u8], out: &mut impl Write) -> Result<()> {
+    let flush = if bytes.is_empty() { DeflateFlush::Finish } else { DeflateFlush::NoFlush };
+    let mut buf = [0; 32768];
+    loop {
+        let before = (z.total_in(), z.total_out());
+        let status = z.compress(bytes, &mut buf, flush).map_err(|_| Error::invalid("compression failed"))?;
+        let used = (z.total_in() - before.0) as usize;
+        let n = (z.total_out() - before.1) as usize;
+        out.write_all(&buf[..n]).map_err(|e| Error::io("compress", "object", e))?;
+        bytes = &bytes[used..];
+        if status == Status::StreamEnd || (bytes.is_empty() && flush == DeflateFlush::NoFlush) {
+            return Ok(());
+        }
+        if used == 0 && n == 0 {
+            return Err(Error::invalid("compression stalled"));
+        }
+    }
+}
+
+pub(super) fn shared(path: &Path, setting: i32) -> Result<()> {
+    if setting == 0 {
+        return Ok(());
+    }
+    let meta = fs::metadata(path).map_err(|e| Error::io("stat", path, e))?;
+    let old = meta.permissions().mode() & 0o7777;
+    let mut bits = setting.unsigned_abs() & 0o777;
+    if old & 0o200 == 0 {
+        bits &= !0o222;
+    }
+    if setting > 0 {
+        bits |= old;
+    } else {
+        bits |= old & 0o7000;
+    }
+    if meta.is_dir() {
+        bits |= (bits & 0o444) >> 2;
+        if bits & 0o060 != 0 {
+            bits |= 0o2000;
+        }
+    }
+    if old != bits {
+        fs::set_permissions(path, Permissions::from_mode(bits)).map_err(|e| Error::io("chmod", path, e))?;
+    }
+    Ok(())
+}
+
+impl<H: HashKind> ObjectStore<H> {
+    fn freshen(&self, id: &Id<H>) -> Result<bool> {
+        use std::sync::atomic::Ordering;
+        for idx in self.indexes(false)?.iter() {
+            if idx.find(id)?.is_none() || idx.path.with_extension("mtimes").exists() {
+                continue;
+            }
+            if idx.freshened.load(Ordering::Relaxed) && idx.path.is_file() {
+                return Ok(true);
+            }
+            if File::open(&idx.path).and_then(|f| f.set_modified(SystemTime::now())).is_ok() {
+                idx.freshened.store(true, Ordering::Relaxed);
+                return Ok(true);
+            }
+        }
+        Ok(self
+            .dirs()
+            .any(|root| File::open(loose_path(root, id)).and_then(|file| file.set_modified(SystemTime::now())).is_ok()))
+    }
+    fn destination(&self, id: &Id<H>) -> Result<PathBuf> {
+        let path = loose_path(&self.root, id);
+        let dir = path.parent().ok_or_else(|| Error::invalid("missing object directory"))?;
+        match fs::create_dir(dir) {
+            Ok(()) => shared(dir, self.options.shared_repository)?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(Error::io("create", dir, e)),
+        }
+        Ok(path)
+    }
+    pub fn write(&self, kind: ObjectKind, data: &[u8]) -> Result<Id<H>> {
+        let id = hash_object(kind, data)?;
+        if self.freshen(&id)? {
+            return Ok(id);
+        }
+        let path = self.destination(&id)?;
+        self.encode(kind, data.len() as u64, data, Some((id, path)))
+    }
+    pub fn write_stream(&self, kind: ObjectKind, size: u64, input: impl Read) -> Result<Id<H>> {
+        self.encode(kind, size, input, None)
+    }
+    fn encode(
+        &self,
+        kind: ObjectKind,
+        size: u64,
+        mut input: impl Read,
+        known: Option<(Id<H>, PathBuf)>,
+    ) -> Result<Id<H>> {
+        // Until a stream has been hashed its fanout directory is unknown.
+        let dir = known.as_ref().and_then(|(_, path)| path.parent()).unwrap_or(&self.root);
+        let mut temp = TempFile::new(dir, FileMode::ReadOnly)?;
+        let mut z = Deflate::new(self.options.compression.unwrap_or(1), true, 15);
+        compress(&mut z, format!("{} {size}\0", kind.name()).as_bytes(), &mut temp)?;
+        let mut hash = known.is_none().then(|| ObjectHasher::<H>::new(kind, size));
+        let mut buf = [0; 32768];
+        let mut left = size;
+        while left != 0 {
+            let n = left.min(buf.len() as u64) as usize;
+            let chunk = &mut buf[..n];
+            input.read_exact(chunk).map_err(|e| Error::io("read object input", temp.path(), e))?;
+            if let Some(hash) = hash.as_mut() {
+                hash.update(chunk);
+            }
+            compress(&mut z, chunk, &mut temp)?;
+            left -= n as u64;
+        }
+        compress(&mut z, &[], &mut temp)?;
+        let (id, path) = match known {
+            Some(pair) => pair,
+            None => {
+                let id = hash.ok_or_else(|| Error::invalid("missing stream hash"))?.finish()?;
+                if self.freshen(&id)? {
+                    return Ok(id);
+                }
+                (id, self.destination(&id)?)
+            }
+        };
+        shared(temp.path(), self.options.shared_repository)?;
+        if self.options.fsync_loose {
+            temp.file().sync_all().map_err(|e| Error::io("sync", temp.path(), e))?;
+        }
+        match temp.persist_new(&path) {
+            Ok(()) => Ok(id),
+            Err(e) if matches!(e.reason(),Reason::Io{source,..} if source.kind()==io::ErrorKind::AlreadyExists) => {
+                Ok(id)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}

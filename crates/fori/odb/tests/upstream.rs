@@ -1,0 +1,222 @@
+#![forbid(unsafe_code)]
+use fori_core::{HashKind, Id, ObjectKind, Sha1, Sha256};
+use fori_odb::{ObjectStore, Prefix, StoreOptions};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+type Test = Result<(), Box<dyn std::error::Error>>;
+struct Repo(PathBuf);
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+impl Repo {
+    fn new<H: HashKind>(label: &str) -> Result<Self, std::io::Error> {
+        let dir = std::env::temp_dir().join(format!("fori-odb-{}-{}-{label}", std::process::id(), H::FORMAT.name()));
+        fs::create_dir(&dir)?;
+        let repo = Self(dir);
+        repo.git(&["init", "-q", &format!("--object-format={}", H::FORMAT.name())], &[]);
+        Ok(repo)
+    }
+    fn git(&self, args: &[&str], input: &[u8]) -> Vec<u8> {
+        let git = std::env::var_os("FORI_GIT").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git")
+        });
+        let mut child = Command::new(git)
+            .args(args)
+            .current_dir(&self.0)
+            .env("HOME", &self.0)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("set FORI_GIT to the upstream Git executable");
+        child.stdin.take().expect("piped stdin").write_all(input).expect("feed upstream");
+        let out = child.wait_with_output().expect("wait for upstream");
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    }
+    fn objects(&self) -> PathBuf {
+        self.0.join(".git/objects")
+    }
+}
+
+fn thin<H: HashKind>() -> Test {
+    let source = Repo::new::<H>("thin-source")?;
+    let target = Repo::new::<H>("thin-target")?;
+    let mut data = b"shared long data for testing delta resolution\n".repeat(700);
+    let commit = |bytes: &[u8]| -> Test {
+        fs::write(source.0.join("f"), bytes)?;
+        source.git(&["add", "f"], &[]);
+        source.git(&["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "test"], &[]);
+        Ok(())
+    };
+    commit(&data)?;
+    let base = source.git(&["pack-objects", "--stdout", "--revs"], b"HEAD\n");
+    target.git(&["index-pack", "--stdin"], &base);
+    data.extend_from_slice(b"small change\n");
+    commit(&data)?;
+    let pack = source.git(&["pack-objects", "--stdout", "--revs", "--thin"], b"HEAD\n^HEAD~1\n");
+    let fixed = source.git(&["index-pack", "--stdin", "--fix-thin", "--rev-index"], &pack);
+    let store = ObjectStore::<H>::open(target.objects(), &Default::default())?;
+    assert!(store.receive_pack(pack.as_slice(), &Default::default()).is_err());
+    let result = store.receive_pack(One(&pack), &fori_odb::ReceiveOptions { fix_thin: true, ..Default::default() })?;
+    assert_eq!(result.count, 4);
+    let fixed = std::str::from_utf8(&fixed)?.split_whitespace().next_back().ok_or("no pack id")?;
+    let listing = |repo: &Repo, id: &str| {
+        let report = repo.git(&["verify-pack", "-v", &format!(".git/objects/pack/pack-{id}.idx")], &[]);
+        let mut ids: Vec<_> = report
+            .split(|b| *b == b'\n')
+            .filter_map(|line| Id::<H>::from_hex(line.split(|b| *b == b' ').next()?))
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(listing(&source, fixed), listing(&target, &result.checksum.to_string()));
+    // The appended base can have different compressed bytes. Compare indexes for the same repaired pack.
+    let repaired = fs::read(target.objects().join(format!("pack/pack-{}.pack", result.checksum)))?;
+    source.git(&["index-pack", "--stdin", "--rev-index"], &repaired);
+    for ext in ["pack", "idx", "rev"] {
+        let path = format!("pack/pack-{}.{ext}", result.checksum);
+        assert_eq!(fs::read(target.objects().join(&path))?, fs::read(source.objects().join(path))?);
+    }
+    let name = source.git(&["rev-parse", "HEAD:f"], &[]);
+    let mut out = Vec::new();
+    store.read(&Id::parse(name.trim_ascii())?, &mut out)?;
+    assert_eq!(data, out);
+    target.git(&["fsck", "--full"], &[]);
+    Ok(())
+}
+#[test]
+fn thin_sha1() -> Test {
+    thin::<Sha1>()
+}
+#[test]
+fn thin_sha256() -> Test {
+    thin::<Sha256>()
+}
+
+fn loose<H: HashKind>() -> Test {
+    let repo = Repo::new::<H>("loose")?;
+    let opts =
+        StoreOptions { shared_repository: -0o660, fsync_loose: true, compression: Some(9), ..Default::default() };
+    let store = ObjectStore::<H>::open(repo.objects(), &opts)?;
+    let data: Vec<_> = (0..=255u8).cycle().take(160001).collect();
+    let name = repo.git(&["hash-object", "-w", "--stdin"], &data);
+    let id = Id::<H>::parse(name.trim_ascii())?;
+    let mut out = Vec::new();
+    assert_eq!(store.header(&id)?, (ObjectKind::Blob, data.len() as u64));
+    assert_eq!(store.read(&id, &mut out)?, ObjectKind::Blob);
+    assert_eq!(out, data);
+    assert_eq!(store.find_prefix(&name[..7])?, Prefix::One(id));
+    let other = Repo::new::<H>("alternate")?;
+    fs::write(other.objects().join("info/alternates"), repo.objects().as_os_str().as_encoded_bytes())?;
+    let alt = ObjectStore::<H>::open(other.objects(), &opts)?;
+    assert_eq!(alt.write(ObjectKind::Blob, &data)?, id);
+    assert!(!other.objects().join(&id.to_string()[..2]).exists());
+    assert_eq!(alt.read(&id, &mut out)?, ObjectKind::Blob);
+    assert_eq!(out, data);
+    for bytes in [b"".as_slice(), b"hello\n", &data[..150000]] {
+        let id = store.write_stream(ObjectKind::Blob, bytes.len() as u64, bytes)?;
+        let hex = id.to_string();
+        let path = repo.objects().join(&hex[..2]).join(&hex[2..]);
+        let before = fs::metadata(&path)?;
+        assert_eq!(before.mode() & 0o777, 0o440);
+        assert_eq!(repo.git(&["cat-file", "blob", &hex], &[]), bytes);
+        assert_eq!(store.write(ObjectKind::Blob, bytes)?, id);
+        assert_eq!(before.ino(), fs::metadata(path)?.ino());
+    }
+    let id = store.write(ObjectKind::Blob, b"new blob")?;
+    assert_eq!(repo.git(&["cat-file", "blob", &id.to_string()], &[]), b"new blob");
+    Ok(())
+}
+#[test]
+fn loose_sha1() -> Test {
+    loose::<Sha1>()
+}
+#[test]
+fn loose_sha256() -> Test {
+    loose::<Sha256>()
+}
+
+struct One<'a>(&'a [u8]);
+impl std::io::Read for One<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(1);
+        self.0.read(&mut buf[..n])
+    }
+}
+fn receive<H: HashKind>(pack: &[u8]) -> Test {
+    let oracle = Repo::new::<H>("oracle")?;
+    oracle.git(&["index-pack", "--stdin", "--rev-index"], pack);
+    let target = Repo::new::<H>("receive")?;
+    let dir = target.objects().join("pack");
+    let store =
+        ObjectStore::<H>::open(target.objects(), &StoreOptions { delta_cache_bytes: Some(0), ..Default::default() })?;
+    let opts = fori_odb::ReceiveOptions::default();
+    let mut flipped = pack.to_vec();
+    flipped[15] ^= 1;
+    let mut extra = pack.to_vec();
+    extra.push(1);
+    for bad in [&pack[..pack.len() - 1], &flipped, &extra] {
+        assert!(store.receive_pack(One(bad), &opts).is_err());
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+    }
+    let result = store.receive_pack(One(pack), &opts)?;
+    let name = format!("pack-{}", result.checksum);
+    for ext in ["idx", "rev", "pack"] {
+        let file = format!("{name}.{ext}");
+        assert_eq!(fs::read(dir.join(&file))?, fs::read(oracle.objects().join("pack").join(file))?);
+    }
+    target.git(&["verify-pack", &format!(".git/objects/pack/{name}.idx")], &[]);
+    target.git(&["fsck", "--full"], &[]);
+    Ok(())
+}
+fn packed<H: HashKind>() -> Test {
+    let source = Repo::new::<H>("source")?;
+    let mut names = Vec::new();
+    let mut objects = Vec::new();
+    for i in 0..16 {
+        let mut data = b"a long shared line with repeated text\n".repeat(300);
+        data.splice(i * 100..i * 100 + 4, format!("change-{i}").bytes());
+        let name = source.git(&["hash-object", "-w", "--stdin"], &data);
+        names.extend_from_slice(&name);
+        objects.push((Id::<H>::parse(name.trim_ascii())?, data));
+    }
+    for (kind, version) in
+        [("--delta-base-offset", "--index-version=2"), ("--no-delta-base-offset", "--index-version=1")]
+    {
+        let repo = Repo::new::<H>("packed")?;
+        let pack = source.git(&["pack-objects", "--stdout", kind, "--window=16", "--depth=16"], &names);
+        repo.git(&["index-pack", "--stdin", version], &pack);
+        receive::<H>(&pack)?;
+        let store = ObjectStore::<H>::open(
+            repo.objects(),
+            &StoreOptions { delta_cache_bytes: Some(12000), ..Default::default() },
+        )?;
+        let mut out = Vec::new();
+        for (id, data) in &objects {
+            assert_eq!(store.read(id, &mut out)?, ObjectKind::Blob);
+            assert_eq!(&out, data);
+            assert_eq!(store.write(ObjectKind::Blob, data)?, *id);
+            assert!(!repo.objects().join(&id.to_string()[..2]).exists());
+        }
+        let id = objects[0].0;
+        assert_eq!(store.find_prefix(&id.to_string().as_bytes()[..11])?, Prefix::One(id));
+    }
+    Ok(())
+}
+#[test]
+fn packed_sha1() -> Test {
+    packed::<Sha1>()
+}
+#[test]
+fn packed_sha256() -> Test {
+    packed::<Sha256>()
+}
