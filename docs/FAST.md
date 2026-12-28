@@ -87,7 +87,7 @@ What ori adds has to be faster than that.
 
 - **This shape does not fit every command.** Reading can have effects too: filters and hooks run in the middle, see locks and half-done states, and cannot be run twice. For each command it is written down first what it observes, what it changes, in which order, and what may be left out, moved or repeated.
 - A view of index, refs and packs together is not consistent by itself. What has to be read again under the lock is listed for each command.
-- Files are accessed in batches: "stat these", "create this tree". Threads on macOS with `getattrlistbulk` where directories are dense; threads on Linux, with `io_uring` as a replaceable part.
+- Files are accessed in batches: "stat these", "create this tree". Threads on macOS with `getattrlistbulk` where directories are dense; threads on Linux.
 - The layer that does I/O is asynchronous for files, network and programs alike, so that reading, receiving, computing and writing overlap. Files are handed over in batches, never one by one (see below).
 - Planning stays made of ordinary functions without I/O. They are easier to prove. A command that has little to do does its few reads directly and starts neither a runtime nor threads.
 - Receiving, inflating, resolving deltas and writing run as a pipeline with limits on items and bytes.
@@ -170,7 +170,9 @@ worktree are there (median, 2 to 4 runs; Git with 4 checkout workers):
 | Pack and its index only, 2,000 commits, at 50 MB/s | 3.1 | 1.4 |
 
 - The pack is ready in about half the time. Writing files side by side with it saves the checkout on slow lines. For the third pack writing the files took most of the time and the gain is not certain.
-- The prototype keeps everything in memory, writes the files where they are visible, and writes no index of the worktree. The real one has to do more.
+- This prototype keeps everything in memory, writes the files where they are visible, and writes no index of the worktree. The real one has to do more.
+- **A limit of memory costs next to nothing.** A second one drops data beyond a limit and makes it again from the pack: linux, 307 MB, took 8.7, 8.1 and 7.9 s with limits of 4,000, 512 and 128 MB, Git 25.1 s. The whole process used 1,812, 758 and 442 MB, Git 171 MB. golang/go with 2,000 commits:
+  1.2 s with 128 MB, 1.3 s with 32 MB, Git 2.7 s. On Linux in CI: 2.8 to 3.8 s against 7.5 and 8.5 s. All index files were equal to Git's.
 
 ### Results that are kept
 
@@ -219,7 +221,7 @@ Async used ritsu with 4 threads for files. It follows that:
 - **Doing several operations at once is what helps**, about twice, cached or not.
 - On macOS async by itself adds nothing to that: files are never "ready later" there, threads do the work. In batches it was as fast as 4 threads here, so files can use the same interface as the network.
 - Each file as a task of its own is slower than one by one where the operation is short.
-- On Linux `io_uring` can go further, because the kernel takes whole batches. Not measured.
+- On Linux `io_uring` did not help: slower than threads for `lstat`, and for reading only 1.1 to 1.2 times as fast with a cold cache, for about twice the CPU time (see below).
 
 ### Collecting requests
 
@@ -286,12 +288,12 @@ Changed after the measurements of Dec 28 2026: starting and "not looking at all"
 | 2 | Measuring: time per part, bytes read and inflated, files looked at, programs started, locks waited for and held (trace2, off by default); some days of real use | trace2 is ported | - |
 | 3 | For each command: what it observes and changes, and what may be moved or repeated | `add` cannot run filters before the lock: a filter saw the lock and other content was stored | Checked against Git |
 | 4 | `status`, `diff`, `diff --cached` of small repositories: index read in place, configuration read once | 145 at once: 1.29 to 0.99 s and 2.2 to 0.8 s of CPU time. The prototype does not read configuration or ignore files | 20 % faster than configured Git |
-| 5 | **One daemon per user that says what has changed** | 13,371 files, 20 at once: Git 0.60 s and 3.6 s of CPU time, nothing to look at 0.13 and 0.08 s. In chromium 4.8 s, with Git's own watcher 1.2 s, nothing to look at 0.05 s. These are limits, without the cost of the daemon | Less CPU, memory and time with many worktrees, daemon included |
+| 5 | **One daemon per user that says what has changed** | 13,371 files, 20 at once: Git 0.60 s and 3.6 s of CPU time, nothing to look at 0.13 and 0.08 s. In chromium 4.8 s, with Git's own watcher 1.2 s, nothing to look at 0.05 s. These are limits; with a prototype of the daemon see below | Less CPU, memory and time with many worktrees, daemon included |
 | 6 | Several questions in one call | See above | Ten questions in less than the time of two commands |
 | 7 | `worktree add`: write files in parallel and build the index directly | 12,000 files up to the end of the first `status`: upstream 2.1 s, direct 1.9 s, cloned directories with all contents checked 2.0 s; cloning uses about 1 instead of 125 MB of disk | 20 % faster, or the space is worth it |
 | 8 | `add`: read and hash plain files without filters before the lock, check them again under it | Upstream holds `index.lock` meanwhile | Lock held for half the time, no update lost to ori |
 | 9 | `fetch` and `clone`: work while receiving, one connection for many requests | See above | 20 % faster to a finished worktree |
-| 10 | Kept results; `io_uring`; an index of history by segments | Not measured | It is the largest part of a real workload |
+| 10 | Kept results; an index of history by segments | Not measured | It is the largest part of a real workload |
 
 The daemon only watches at first. Limits for all commands and shared connections need other guarantees and come later, if at all. It has to notice lost events, know up to which
 moment it has seen everything, leave no gap between the first scan and the start of watching, and start again with a full scan after a restart. If in doubt, everything is looked at.
@@ -325,6 +327,7 @@ duration. The record holds paths and arguments and stays on that machine.
 - Listing and `lstat` in one step (`getattrlistbulk`) for `status` when the untracked cache is valid: 0.81 instead of 0.64 s for 20 worktrees with 13,371 files, and 4.6 instead of 2.9 s of CPU time, because the listing itself is not needed then.
 - The same call without care for names that differ only in case: 13 files of linux were reported as deleted instead of changed.
 - `FSEventStreamFlushSync` alone to learn of the latest changes: about 9 of 10 were not known yet. See below.
+- `io_uring` for `lstat` of many files: 105 to 146 ms instead of 40 to 56 with 4 threads, and 1.5 to 2.6 times the CPU time.
 - Rewriting `status` for large repositories without a watcher: with 13,371 files the prototype was at best a sixth faster than configured Git. `lstat` is nearly all of it.
 - Keeping the comparison of the index with HEAD: Git's tree cache does it already.
 - `openat` and other small savings of system calls: within the noise.
@@ -403,7 +406,7 @@ homebrew-core (long history), and one with fewer than 1,000 files.
 1. The first decision comes earlier than three whole commands: one reading path, one change under a lock, and one asynchronous path, each from end to end. Small experiments before that: an index that another program changes meanwhile, a filter that watches, made-up orders of completion and cancelling.
 2. After `status`, `add` and `worktree add`: does the shape pay off? Otherwise the design is reconsidered before other commands move.
 3. How much of a tree do agents really read?
-4. Linux: nothing above has been measured there.
+4. Linux: a watcher, and small repositories.
 5. The licence: GPL-2.0-only. Another one would need an implementation written without sight of Git and of the faithful version.
 6. Which proofs of the faithful version are still worth it. Specifications can be used again; proofs of code that will be replaced cannot.
 7. Is hyper on ritsu fast enough for packs of several GB, or is a client of our own needed?
@@ -444,3 +447,37 @@ linux (98,370 files, index of 11 MB) and chromium (526,624 files, 80 MB), one co
 - **Writing the index is most of `add` in chromium**: 0.63 of 0.99 s, nearly all of it the checksum. It takes 591 ms with the search for collisions and 34 ms with the SHA-1 of the system. Since `.git` stays the truth, the whole index has to be written each time, unless Git's split index is used.
 - **History needs a commit-graph, more than new code.** linux, 1,531,081 commits, without file contents: `merge-base HEAD v5.0` 25 s without and 0.8 s with it, `log -5` of a file that rarely changes 6.9 and 1.2 s. It took 65 s to write. Filters of changed paths brought the latter to 0.6 s and took 9 minutes. A clone has neither by default.
 - **Receiving linux** (307 MB, pack and its index only, both with fsync, 3 runs, equal index files): Git 15.2 s, prototype 4.9 s, about the same CPU time. The prototype needs 2.1 GB of memory, as it drops nothing.
+
+### A daemon for all worktrees: prototype
+
+One process watches all worktrees. `status` asks it what has changed since the last answer and looks only at that, at what was not clean before, and at what is new in the index. macOS, medians, load 60 to 100:
+
+| | Git, untracked cache | With the daemon |
+|---|---|---|
+| linux, unchanged (9 runs) | 0.89 s (best 0.26), 1.8 s of CPU time | 0.09 s (best 0.04), 0.013 s |
+| linux, one file changed (5) | 0.85 s, 1.7 s | 0.09 s, 0.014 s |
+| 150 worktrees of 1,000 files at once (9) | 1.9 s, 3.9 s | 1.5 s, 0.7 s |
+| The same, one file changed in each (5) | 2.3 s, 3.7 s | 1.5 s, 0.7 s |
+
+- The daemon watched 151 worktrees with 8 MB of memory and needed about 1 ms of CPU time for an answer, which is not part of the table. It used 1 to 2 % of a processor while nobody asked; why is not known yet.
+- All these worktrees together are just beyond the limit of `kern.maxvnodes`, which explains the wide range for Git.
+- **Compared with Git after random changes** (write, delete, rename, symlink, `add`, `commit`, `reset`, `checkout`, the daemon killed, its events stopped): no difference in the last 1,730 comparisons.
+  Before that the test had found four mistakes of the prototype, all in what `status` looks at and none in the watcher: symlinks in the place of directories (three) and a directory in the place of a tracked file. With one path of each answer left out, or without the cookie, it finds differences.
+- **The journal of the daemon is proved** with Verus, on the source that the daemon is built from: an answer has every change since the token, or says that everything has to be looked at. Five broken copies fail. That FSEvents delivers what happened before the cookie is an assumption.
+- Not covered: a real restart of `fseventsd` (its end is noticed and leads to a full scan, but nobody has tried it), ignore files, filters, submodules, names that differ only in case, directories without permission to search them.
+
+### Linux
+
+CI of GitHub, 4 processors, linux with 98,000 files, Git 2.98.0. Two machines, arm64 and x86-64:
+
+| `status` | Warm | Cold cache |
+|---|---|---|
+| Git, untracked cache | 67, 82 ms | 245, 299 ms |
+| Prototype, `lstat` with 4 threads | 40, 56 ms | 361, 440 ms |
+| Prototype, 16 threads | 40, 56 ms | 183, 238 ms |
+| Prototype, best with `io_uring` | 112, 105 ms | 684, 804 ms |
+| Prototype, told that nothing changed | 6, 5 ms | 28, 30 ms |
+
+- **No sudden slowness with several worktrees**: one, two or three in turn took the same time each.
+- With a cold cache more threads than processors help, with a warm one they do not.
+- Starting is cheap: an empty program 0.3 ms, Git 0.5, **ori 0.8**. ori is slower than Git here, and what takes the time is to be found.
