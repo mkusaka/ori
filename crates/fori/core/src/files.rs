@@ -189,6 +189,21 @@ pub struct Lock {
 }
 
 impl Lock {
+    /// Git follows the final symlink for indexes but not for loose refs.
+    pub fn take_index(path: &Path, mode: impl Into<FileMode>) -> Result<Self> {
+        let mut target = path.to_owned();
+        for _ in 0..=5 {
+            match fs::read_link(&target) {
+                Ok(link) => target = target.with_file_name(link),
+                Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidInput) => {
+                    return Self::take(&target, mode);
+                }
+                Err(e) => return Err(Error::io("resolve index", &target, e)),
+            }
+        }
+        Err(Error::invalid("too many symlinks in index path"))
+    }
+
     pub fn take(path: &Path, mode: impl Into<FileMode>) -> Result<Self> {
         let target = std::path::absolute(path).map_err(|e| Error::io("resolve", path, e))?;
         let mut name = target.as_os_str().to_owned();

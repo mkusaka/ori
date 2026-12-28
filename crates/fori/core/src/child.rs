@@ -1,6 +1,8 @@
 //! The caller sets argv, environment and working directory on a standard Command.
 use crate::{Error, Result};
-use smol::{block_on, future, io::AsyncWriteExt};
+use rustix::net::{SendFlags, send};
+use smol::{Async, block_on, future};
+use std::os::{fd::OwnedFd, unix::net::UnixStream};
 use std::{
     io,
     os::unix::process::ExitStatusExt,
@@ -12,13 +14,13 @@ pub fn exit_code(status: ExitStatus) -> i32 {
 }
 
 pub fn capture(command: Command, input: &[u8]) -> Result<Output> {
-    run(command, Some(input), Stdio::piped(), Stdio::piped())
+    run(command, input, Stdio::piped(), Stdio::piped())
 }
 
 /// Hook stdout also goes to the parent's stderr. An absent input means /dev/null.
 pub fn hook(mut command: Command, input: Option<&[u8]>) -> Result<i32> {
     let stderr = rustix::io::dup(io::stderr()).map_err(|e| Error::io("duplicate", "stderr", e.into()))?;
-    if input.is_none() {
+    let Some(input) = input else {
         let status = command
             .stdin(Stdio::null())
             .stdout(Stdio::from(stderr))
@@ -26,32 +28,44 @@ pub fn hook(mut command: Command, input: Option<&[u8]>) -> Result<i32> {
             .status()
             .map_err(|e| Error::io("run", command.get_program(), e))?;
         return Ok(exit_code(status));
-    }
+    };
     let output = run(command, input, stderr.into(), Stdio::inherit())?;
     Ok(exit_code(output.status))
 }
 
-fn run(command: Command, input: Option<&[u8]>, stdout: Stdio, stderr: Stdio) -> Result<Output> {
+fn run(command: Command, input: &[u8], stdout: Stdio, stderr: Stdio) -> Result<Output> {
     let mut command = smol::process::Command::from(command);
-    command
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(stdout)
-        .stderr(stderr)
-        .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|e| Error::io("start", command.get_program(), e))?;
-    let stdin = child.stdin.take();
-    let feed = async move {
-        if let (Some(mut writer), Some(bytes)) = (stdin, input) {
-            match writer.write_all(bytes).await {
-                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => (),
-                result => result?,
-            }
-        }
-        io::Result::Ok(())
-    };
+    let program = command.get_program().to_owned();
+    let (reader, writer) = UnixStream::pair().map_err(|e| Error::io("pipe", &program, e))?;
+    let writer = Async::new(writer).map_err(|e| Error::io("poll", &program, e))?;
+    command.stdin(OwnedFd::from(reader)).stdout(stdout).stderr(stderr).kill_on_drop(true);
+    let child = command.spawn().map_err(|e| Error::io("start", &program, e))?;
+    drop(command);
     let (_, output) =
-        block_on(future::try_zip(feed, child.output())).map_err(|e| Error::io("run", command.get_program(), e))?;
+        block_on(future::try_zip(feed(writer, input), child.output())).map_err(|e| Error::io("run", &program, e))?;
     Ok(output)
+}
+
+// A hook may exit before consuming its input. Suppress SIGPIPE on this send only,
+// not on stdout or on unrelated writes while the cleanup listener is installed.
+async fn feed(writer: Async<UnixStream>, mut bytes: &[u8]) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    let flags = {
+        rustix::net::sockopt::set_socket_nosigpipe(writer.get_ref(), true)?;
+        SendFlags::empty()
+    };
+    #[cfg(not(target_vendor = "apple"))]
+    let flags = SendFlags::NOSIGNAL;
+    while !bytes.is_empty() {
+        match writer.write_with(|fd| send(fd, bytes, flags).map_err(Into::into)).await {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = bytes.get(n..).ok_or(io::ErrorKind::InvalidData)?,
+            Err(e) if matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

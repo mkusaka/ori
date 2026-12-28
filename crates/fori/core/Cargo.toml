@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 memchr.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["net"] }
 sha1.workspace = true
 sha1dc.workspace = true
 sha2.workspace = true

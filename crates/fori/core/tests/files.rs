@@ -32,6 +32,17 @@ fn publication() -> Test {
     TempFile::new(&dir, FileMode::Private)?.persist_new(&dir.join("new"))?;
     TempFile::new(&dir, FileMode::Normal)?.persist(&target)?;
     assert_eq!(fs::read_dir(&dir)?.count(), 2);
+    let alias = dir.join("alias");
+    std::os::unix::fs::symlink("index", &alias)?;
+    let held = Lock::take(&target, FileMode::Normal)?;
+    assert!(matches!(Lock::take_index(&alias,FileMode::Normal),Err(e) if matches!(e.reason(),Reason::Locked(_))));
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "exec 0<&-; echo ok"]);
+    let output = fori_core::child::capture(cmd, &vec![1; 1 << 20])?;
+    assert_eq!(output.stdout, b"ok\n");
+    drop(held);
+    Lock::take_index(&alias, FileMode::Normal)?.commit()?;
+    assert!(alias.is_symlink());
     fs::remove_dir_all(dir)?;
     Ok(())
 }
