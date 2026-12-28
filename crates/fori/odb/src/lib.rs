@@ -5,6 +5,7 @@ mod batch;
 mod delta;
 mod index;
 mod loose;
+mod midx;
 mod pack;
 mod receive;
 pub use receive::{ReceiveOptions, ReceivedPack};

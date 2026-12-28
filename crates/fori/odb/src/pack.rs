@@ -113,7 +113,24 @@ impl<H: HashKind> Cache<H> {
     }
 }
 
-type Catalog<H> = Arc<Vec<Index<H>>>;
+pub(super) struct Snapshot<H: HashKind> {
+    indexes: Vec<Index<H>>,
+    multi: Vec<super::midx::MultiIndex>,
+}
+impl<H: HashKind> Snapshot<H> {
+    pub(super) fn iter(&self) -> std::slice::Iter<'_, Index<H>> {
+        self.indexes.iter()
+    }
+    fn preferred(&self, id: &Id<H>) -> Result<Option<(usize, u64)>> {
+        for m in &self.multi {
+            if let Some(hit) = m.find(id)? {
+                return Ok(Some(hit));
+            }
+        }
+        Ok(None)
+    }
+}
+type Catalog<H> = Arc<Snapshot<H>>;
 #[derive(Default)]
 pub(super) struct Packs<H: HashKind> {
     catalog: RwLock<Option<Catalog<H>>>,
@@ -125,6 +142,7 @@ impl<H: HashKind> ObjectStore<H> {
             return Ok(current.clone());
         }
         let mut indexes = Vec::new();
+        let mut multi = Vec::new();
         for dir in self.dirs() {
             let path = dir.join("pack");
             let entries = match fs::read_dir(&path) {
@@ -147,14 +165,28 @@ impl<H: HashKind> ObjectStore<H> {
                     Err(e) => return Err(Error::io("read", idx, e)),
                 }
             }
+            if let Some(m) = super::midx::MultiIndex::load(&path, &indexes)? {
+                multi.push(m);
+            }
         }
-        let catalog = Arc::new(indexes);
+        let catalog = Arc::new(Snapshot { indexes, multi });
         *self.packs.catalog.write().map_err(|_| invalid())? = Some(catalog.clone());
         Ok(catalog)
     }
     pub(super) fn packed(&self, id: &Id<H>, refresh: bool) -> Result<Option<(ObjectKind, Arc<Vec<u8>>)>> {
-        for idx in self.indexes(refresh)?.iter() {
-            let Some(offset) = idx.find(id)? else { continue };
+        let catalog = self.indexes(refresh)?;
+        let preferred = catalog.preferred(id)?;
+        let first = preferred.into_iter().map(|(i, off)| (i, Some(off)));
+        let rest = (0..catalog.indexes.len()).filter(|&i| preferred.is_none_or(|p| p.0 != i)).map(|i| (i, None));
+        for (i, known) in first.chain(rest) {
+            let idx = catalog.indexes.get(i).ok_or_else(invalid)?;
+            let offset = match known {
+                Some(offset) => offset,
+                None => {
+                    let Some(offset) = idx.find(id)? else { continue };
+                    offset
+                }
+            };
             let file = match File::open(&idx.path) {
                 Ok(f) => f,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,

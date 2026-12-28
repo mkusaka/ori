@@ -205,6 +205,8 @@ fn packed<H: HashKind>() -> Test {
         let pack = source.git(&["pack-objects", "--stdout", kind, "--window=16", "--depth=16"], &names);
         repo.git(&["index-pack", "--stdin", version], &pack);
         receive::<H>(&pack)?;
+        repo.git(&["multi-pack-index", "write"], &[]);
+        assert!(repo.objects().join("pack/multi-pack-index").is_file());
         let store = ObjectStore::<H>::open(
             repo.objects(),
             &StoreOptions { delta_cache_bytes: Some(12000), ..Default::default() },
