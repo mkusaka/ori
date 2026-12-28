@@ -282,10 +282,11 @@ Changed after the measurements of Dec 28 2026: starting and "not looking at all"
 | # | Work | Known so far | Taken if |
 |---|---|---|---|
 | 1 | **Quick start**, in the faithful version already: no frameworks and no libraries of Homebrew at the start | Tried in ori: 6.2 to 3.2 ms of CPU time, 14 to 7 ms until done. An empty program needs 1.6 ms | All tests of the daemon pass |
+| 1b | **Fast checksums for our own files**, in the faithful version as well: SHA-1 of the system where Git allows it (`*_SHA1_UNSAFE`), collisions still looked for in objects | Tried in ori: `add` of one file in chromium 1.12 to 0.63 s, linux 0.14 to 0.09 s | Same bytes in all files, all tests pass |
 | 2 | Measuring: time per part, bytes read and inflated, files looked at, programs started, locks waited for and held (trace2, off by default); some days of real use | trace2 is ported | - |
 | 3 | For each command: what it observes and changes, and what may be moved or repeated | `add` cannot run filters before the lock: a filter saw the lock and other content was stored | Checked against Git |
 | 4 | `status`, `diff`, `diff --cached` of small repositories: index read in place, configuration read once | 145 at once: 1.29 to 0.99 s and 2.2 to 0.8 s of CPU time. The prototype does not read configuration or ignore files | 20 % faster than configured Git |
-| 5 | **One daemon per user that says what has changed** | 13,371 files, 20 at once: Git 0.60 s and 3.6 s of CPU time, nothing to look at 0.13 and 0.08 s. This is the limit, without the cost of the daemon | Less CPU, memory and time with many worktrees, daemon included |
+| 5 | **One daemon per user that says what has changed** | 13,371 files, 20 at once: Git 0.60 s and 3.6 s of CPU time, nothing to look at 0.13 and 0.08 s. In chromium 4.8 s, with Git's own watcher 1.2 s, nothing to look at 0.05 s. These are limits, without the cost of the daemon | Less CPU, memory and time with many worktrees, daemon included |
 | 6 | Several questions in one call | See above | Ten questions in less than the time of two commands |
 | 7 | `worktree add`: write files in parallel and build the index directly | 12,000 files up to the end of the first `status`: upstream 2.1 s, direct 1.9 s, cloned directories with all contents checked 2.0 s; cloning uses about 1 instead of 125 MB of disk | 20 % faster, or the space is worth it |
 | 8 | `add`: read and hash plain files without filters before the lock, check them again under it | Upstream holds `index.lock` meanwhile | Lock held for half the time, no update lost to ori |
@@ -322,6 +323,8 @@ duration. The record holds paths and arguments and stays on that machine.
 
 - `clonefile` for each file: as slow as writing it.
 - Listing and `lstat` in one step (`getattrlistbulk`) for `status` when the untracked cache is valid: 0.81 instead of 0.64 s for 20 worktrees with 13,371 files, and 4.6 instead of 2.9 s of CPU time, because the listing itself is not needed then.
+- The same call without care for names that differ only in case: 13 files of linux were reported as deleted instead of changed.
+- `FSEventStreamFlushSync` alone to learn of the latest changes: about 9 of 10 were not known yet. See below.
 - Rewriting `status` for large repositories without a watcher: with 13,371 files the prototype was at best a sixth faster than configured Git. `lstat` is nearly all of it.
 - Keeping the comparison of the index with HEAD: Git's tree cache does it already.
 - `openat` and other small savings of system calls: within the noise.
@@ -421,3 +424,23 @@ All at once, nothing cached by ori, Git 2.98.0 with a valid untracked cache, `--
 - **Small repositories: starting costs most. Large ones: `lstat`.** The two need different means.
 - The prototypes read neither configuration nor ignore files, so they show what can be reached at most. The output of a third one that lists the directories was equal to Git's in all 20 worktrees.
 - An earlier version of this section gave 3.3 s of CPU time for Git and called the comparison with HEAD repeated work. Both were wrong: the measurement had made the untracked cache invalid by using another `HOME`, and the comparison takes 0.2 ms.
+
+### Very large repositories
+
+linux (98,370 files, index of 11 MB) and chromium (526,624 files, 80 MB), one commit each, medians, load 40 to 110. `status` without changes by us:
+
+| | linux (20 runs) | chromium |
+|---|---|---|
+| Git | 821 ms | 17 s (once) |
+| Git, untracked cache | 189 ms | 4.8 s (4) |
+| Git, untracked cache and its own watcher | 80 ms | 1.2 s (21) |
+| Prototype, `lstat` with 8 threads | 162 ms | 5.0 s (4) |
+| Prototype, told that nothing changed | 11 ms | 0.05 s (21) |
+
+- **macOS remembers 263,168 files and directories here (`kern.maxvnodes`). Beyond that `lstat` becomes much slower.** Visiting linux worktrees in turn took 0.29 and 0.33 s each for one and two of them, 0.99 and 0.95 s for three and four, with 2.5 to 3 times the CPU time.
+  The limit is shared by the whole machine, so many small worktrees reach it as well. No way of calling `lstat` helps; only not calling it does.
+- **The comparison for a daemon is Git with its own watcher**, not Git without. In chromium 1.6 of 1.9 s of one such run were spent on untracked files. Why is not known yet.
+- **A watcher needs a cookie**: a file that is created, and seen in the events, before the answer. 1,200 changes, in one directory or spread over 150 under one watcher: none was missed, median 2 to 3 ms, p95 12 to 22, at most 78. This test did not cover lost events or a restart of `fseventsd`.
+- **Writing the index is most of `add` in chromium**: 0.63 of 0.99 s, nearly all of it the checksum. It takes 591 ms with the search for collisions and 34 ms with the SHA-1 of the system. Since `.git` stays the truth, the whole index has to be written each time, unless Git's split index is used.
+- **History needs a commit-graph, more than new code.** linux, 1,531,081 commits, without file contents: `merge-base HEAD v5.0` 25 s without and 0.8 s with it, `log -5` of a file that rarely changes 6.9 and 1.2 s. It took 65 s to write. Filters of changed paths brought the latter to 0.6 s and took 9 minutes. A clone has neither by default.
+- **Receiving linux** (307 MB, pack and its index only, both with fsync, 3 runs, equal index files): Git 15.2 s, prototype 4.9 s, about the same CPU time. The prototype needs 2.1 GB of memory, as it drops nothing.
