@@ -1,3 +1,5 @@
+import random
+
 from . import seed, step
 
 
@@ -25,6 +27,7 @@ def revisions(r):
                  '--since=@1699999999', '--until=@1699999999'):
         yield step('rev-list', flag, 'HEAD')
     for args in [('--all',), ('--branches', '--not', 'topic'), ('--tags',),
+                 ('--branches=t*',), ('--tags=out*',), ('--branches=main',),
                  ('HEAD^1..',), ('HEAD', '^topic'), ('HEAD^!',), ('HEAD^@',),
                  ('--left-right', 'outer...topic'), ('--left-right', '--count', 'topic...outer'),
                  ('--ancestry-path', 'HEAD~2..HEAD'), ('--skip=1', '-n', '2', 'HEAD'),
@@ -42,4 +45,45 @@ def empty(r):
     yield step('rev-list', '--count', '--branches')
 
 
-cases = {'rev-list.walk': revisions, 'rev-list.empty': empty}
+def bases(r):
+    fork(r)
+    for args in [('HEAD', 'topic'), ('--all', 'outer', 'topic'),
+                 ('--is-ancestor', 'topic', 'HEAD'), ('--is-ancestor', 'HEAD', 'topic'),
+                 ('--octopus', 'main', 'outer', 'topic'), ('-a', 'topic', 'outer', 'main'),
+                 ('--fork-point', 'main', 'topic'), ('--fork-point', 'topic')]:
+        yield step('merge-base', *args)
+    sibling = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'topic', '-p', 'outer^{}',
+                      '-m', 'other merge').strip().decode()
+    yield step('merge-base', 'HEAD', sibling)
+    yield step('merge-base', '--all', 'HEAD', sibling)
+    r.setup('branch', '-f', 'topic', 'HEAD^1')
+    yield step('merge-base', '--fork-point', 'topic', 'loose')
+    root = r.setup('commit-tree', 'HEAD^{tree}', '-m', 'unrelated').strip().decode()
+    yield step('merge-base', 'main', root)
+
+
+def random_walk(r):
+    rng = random.Random(17301)
+    stream = []
+    for i in range(1, 33):
+        stream.extend([f'commit refs/heads/r{i}', f'mark :{i}',
+                       f'committer Test <test@example.org> {1700000000+i} +0000',
+                       'data 1', 'x'])
+        if i > 1:
+            parent = rng.randrange(max(1, i-4), i)
+            stream.append(f'from :{parent}')
+            if i > 3 and rng.randrange(2):
+                other = rng.randrange(1, i)
+                if other != parent:
+                    stream.append(f'merge :{other}')
+        stream.extend([f'M 100644 inline f{rng.randrange(3)}', 'data 1', chr(65+i%26), ''])
+    r.setup('fast-import', '--quiet', data=('\n'.join(stream)+'\n').encode())
+    for _ in range(8):
+        a, b = rng.sample(range(10, 33), 2)
+        order = rng.choice(['--date-order', '--topo-order', '--author-date-order', '--reverse'])
+        select = rng.choice(['--first-parent', '--count', '--left-right', '--no-merges', '--merges'])
+        yield step('rev-list', order, select, f'-{rng.randrange(1, 15)}', f'r{a}...r{b}')
+
+
+cases = {'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+         'merge-base.bases': bases}

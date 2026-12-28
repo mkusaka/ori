@@ -1,6 +1,8 @@
 //! Three-way integration. Objects are returned to the caller for publication;
 //! even a conflicted result has a complete tree, including conflict markers.
 mod collision;
+mod directory;
+pub use directory::DirectoryRenames;
 mod rename;
 pub use rename::Renames;
 mod tree;
@@ -32,6 +34,12 @@ pub enum Kind {
     RenameDelete,
     RenameRename,
     RenameCollision,
+    DirectorySuggested,
+    DirectoryApplied,
+    DirectorySkipped,
+    DirectoryBlocked,
+    DirectoryCollision,
+    DirectorySplit,
 }
 
 #[derive(Debug)]
@@ -51,6 +59,17 @@ pub struct Plan<H: HashKind> {
     /// None removes a file or subtree. The empty path denotes the root.
     /// Apply removals before additions.
     pub checkout: BTreeMap<Vec<u8>, Option<Item<H>>>,
+}
+
+impl<H: HashKind> Plan<H> {
+    /// A directory conflict need not leave any unmerged index entries.
+    pub fn clean(&self) -> bool {
+        self.conflicts.is_empty()
+            && !self
+                .messages
+                .iter()
+                .any(|m| matches!(m.kind, Kind::DirectoryBlocked | Kind::DirectorySplit | Kind::DirectoryCollision))
+    }
 }
 
 pub struct Merged<H: HashKind> {

@@ -1,10 +1,11 @@
 """Paired process measurements. Run in a disposable directory, never the checkout."""
 
-import argparse, json, os, random, shutil, subprocess as sp, sys, tempfile, time
+import argparse, json, os, random, shutil, subprocess as sp, sys, tempfile
 from itertools import islice
 from statistics import median
 from pathlib import Path
 
+HERE = Path(__file__).resolve().parent
 CONTROL = False
 TINY = os.getenv("FORI_BENCH") == "tiny"
 LINUX = sys.platform.startswith("linux")
@@ -14,16 +15,17 @@ SOURCES = {
 }
 # group, label, argv, fixture change, warm starts per batch
 OPS = [
-    ("Asked by tools", "head", "rev-parse HEAD", "", 40),
+    ("Asked by tools", "head", "rev-parse HEAD", "", 10),
     *[
-        ("Looking", "status-" + s, "status --porcelain=v2 -z", s, 5)
+        ("Looking", "status-" + s, "status --porcelain=v2 -z", s, 1)
         for s in ("clean", "one", "hundred", "untracked")
     ],
     *[
         ("Recording", "add-" + s, "add -- bench-input", s, 1)
         for s in ("single", "thousand", "large")
     ],
-    ("Looking", "staged", "diff --cached --raw -z", "stage", 10),
+    ("Recording", "add-all", "add -A", "hundred", 1),
+    ("Looking", "staged", "diff --cached --raw -z", "stage", 2),
     ("Recording", "commit", "commit -m record", "stage", 1),
     ("Asked by tools", "batch", "cat-file --batch", "batch", 1),
     ("Upkeep", "pack", "index-pack --stdin", "pack", 1),
@@ -58,14 +60,30 @@ def files(folder, n):
         (folder / str(i)).write_text(f"{i}\n")
 
 
-def fixture(name, root, cache):
+def environment(root):
+    os.environ.update(
+        HOME=str(root),
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        LC_ALL="C",
+        TZ="UTC",
+    )
+    for role in ("AUTHOR", "COMMITTER"):
+        for k, v in dict(
+            NAME="Test", EMAIL="test@example.org", DATE="2024-01-01T00:00:00Z"
+        ).items():
+            os.environ[f"GIT_{role}_{k}"] = v
+
+
+def fixture(name, root, cache=None):
     repo = root / name
     repo.mkdir()
     os.chdir(repo)
     git("init", "-q", "-b", "main")
     git("config", "gc.auto", "0")
-    if TINY or name == "small":
-        files(Path("src"), 110 if TINY else 1200)
+    git("config", "maintenance.auto", "false")
+    if TINY or name in ("small", "middle"):
+        files(Path("src"), 110 if TINY else 1200 if name == "small" else 12000)
         git("add", ".")
         git("commit", "-qm", "base")
         git("repack", "-ad")
@@ -79,6 +97,7 @@ def fixture(name, root, cache):
                 "-C",
                 store,
                 "fetch",
+                "--quiet",
                 "--depth=1",
                 "--no-tags",
                 "https://github.com/" + project,
@@ -90,8 +109,13 @@ def fixture(name, root, cache):
         for p in (store / "objects/pack").glob("pack-*"):
             shutil.copyfile(p, Path(".git/objects/pack") / p.name)
         shutil.copyfile(store / "shallow", ".git/shallow")
-        git("reset", "--hard", oid)
+        git("reset", "-q", "--hard", oid)
     return repo
+
+
+def tracked_paths():
+    paths = (Path(os.fsdecode(p)) for p in git("ls-files", "-z").split(b"\0") if p)
+    return list(islice((p for p in paths if not p.is_symlink() and p.is_file()), 100))
 
 
 def prepare(change, root, tracked):
@@ -143,7 +167,17 @@ def snapshot(root, ref):
     return restore
 
 
-def measure(cmd, data, count, cold):
+def launcher(root):
+    exe = root / "run"
+    sp.run(["cc", "-O2", HERE / "run.c", "-o", exe], check=True)
+    return exe
+
+
+class Failed(Exception):
+    pass
+
+
+def measure(exe, cmd, data, count, cold):
     wall = cpu = peak = 0
     with data.open("rb") as f:
         if cold:
@@ -156,18 +190,14 @@ def measure(cmd, data, count, cold):
             )
         for _ in range(count):
             f.seek(0)
-            start = time.perf_counter_ns()
-            p = sp.Popen(cmd, stdin=f, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-            _, status, u = os.wait4(p.pid, 0)
-            wall += time.perf_counter_ns() - start
-            p.returncode = os.waitstatus_to_exitcode(status)
-            if p.returncode:
-                raise RuntimeError(cmd)
-            cpu += u.ru_utime + u.ru_stime
-            peak = max(peak, u.ru_maxrss)
-    return dict(
-        wall_ns=wall / count, cpu_s=cpu / count, rss_bytes=peak * (1024 if LINUX else 1)
-    )
+            p = sp.run([exe, *cmd], stdin=f, capture_output=True, check=True)
+            status, elapsed, used, rss = p.stdout.split()
+            if int(status):
+                raise Failed(int(status), p.stderr.decode(errors="replace"))
+            wall += int(elapsed)
+            cpu += float(used)
+            peak = max(peak, int(rss))
+    return dict(wall_ns=wall / count, cpu_s=cpu / count, rss_bytes=peak)
 
 
 def run(row, commands, data, restore, args):
@@ -177,33 +207,25 @@ def run(row, commands, data, restore, args):
         with data.open("rb") as f:
             outputs.append(sp.run(cmd, stdin=f, capture_output=True))
     a, b = outputs
-    if a.returncode:
-        raise RuntimeError(a.stderr)
-    if b.returncode or a.stdout != b.stdout:
+    if a.returncode or b.returncode or a.stdout != b.stdout:
         row["state"] = (
             "not supported"
             if b.returncode and b"not supported by fori yet" in b.stderr
             else "invalid"
         )
-        row["error"] = b.stderr[:300].decode(errors="replace")
-        if not args.trace:
-            return
-    if args.trace:
-        for label, cmd, reset, expected in zip("ab", commands, restore, outputs):
-            reset()
-            with data.open("rb") as f:
-                traced = sp.run(
-                    ["strace", "-c", "-f", "-o", str(args.trace), *cmd],
-                    stdin=f,
-                    stdout=sp.DEVNULL,
-                    stderr=sp.DEVNULL,
-                )
-                if traced.returncode != expected.returncode:
-                    raise RuntimeError(cmd)
-            lines = args.trace.read_text().splitlines()
-            end = lines[0].index("calls") + len("calls")
-            row[label] = int(lines[-1][:end].split()[-1])
-        print("|", row["name"], "|", row["a"], "|", row["b"], "|", row["state"], "|")
+        diff = ""
+        if a.stdout != b.stdout:
+            i = next(
+                (i for i, (x, y) in enumerate(zip(a.stdout, b.stdout)) if x != y),
+                min(len(a.stdout), len(b.stdout)),
+            )
+            diff = f" stdout byte {i}: {a.stdout[i:i+24]!r} vs {b.stdout[i:i+24]!r};"
+        row["stderr"] = [p.stderr.decode(errors="replace") for p in outputs]
+        row["statuses"] = [p.returncode for p in outputs]
+        row["error"] = (
+            f"exit {a.returncode}/{b.returncode};{diff} stderr: "
+            + " / ".join(s[:240] for s in row["stderr"])
+        )
         return
     pairs = row["pairs"] = []
     for i in range(args.pairs):
@@ -214,7 +236,16 @@ def run(row, commands, data, restore, args):
         pair = {}
         for j in (first, 1 - first):
             restore[j]()
-            pair["ab"[j]] = measure(commands[j], data, row["starts"], row["cold"])
+            try:
+                pair["ab"[j]] = measure(
+                    args.exe, commands[j], data, row["starts"], row["cold"]
+                )
+            except Failed as e:
+                row.update(
+                    state="invalid",
+                    error=f'pair {i+1}, {"ab"[j]} exit {e.args[0]}: {e.args[1]}',
+                )
+                return
         pairs.append(pair)
     row["ratio"] = median(p["a"]["wall_ns"] / p["b"]["wall_ns"] for p in pairs)
 
@@ -227,7 +258,7 @@ def main():
     parser.add_argument("--pairs", type=int, default=2 if TINY else 20)
     parser.add_argument("--cache", type=Path, default=Path.home() / ".cache/fori-packs")
     parser.add_argument("--cold", action="store_true")
-    parser.add_argument("--trace", type=Path)
+    parser.add_argument("--sizes", nargs="+", choices=["small", *SOURCES])
     args = parser.parse_args()
     if args.pairs < (1 if TINY else 20):
         parser.error("need 20 pairs")
@@ -235,34 +266,17 @@ def main():
     B = args.b.absolute()
     output = args.json.absolute()
     cache = args.cache.absolute()
-    if args.trace:
-        args.trace = args.trace.absolute()
-        print("|operation|upstream calls|fori calls|result|\n|---|---:|---:|---|")
+    sizes = args.sizes or (["small"] if TINY else ["small", *SOURCES])
     host = machine()
     rows = []
     original = Path.cwd()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
-        os.environ.update(
-            HOME=str(root),
-            GIT_CONFIG_NOSYSTEM="1",
-            GIT_CONFIG_GLOBAL=os.devnull,
-            LC_ALL="C",
-        )
-        for role in ("AUTHOR", "COMMITTER"):
-            for k, v in dict(
-                NAME="Test", EMAIL="test@example.org", DATE="2024-01-01T00:00:00Z"
-            ).items():
-                os.environ[f"GIT_{role}_{k}"] = v
-        for size in ["small"] if TINY else ["small", *SOURCES]:
+        args.exe = launcher(root)
+        environment(root)
+        for size in sizes:
             repo = fixture(size, root, cache)
-            tracked = [
-                Path(os.fsdecode(p)) for p in git("ls-files", "-z").split(b"\0") if p
-            ]
-
-            tracked = list(
-                islice((p for p in tracked if not p.is_symlink() and p.is_file()), 100)
-            )
+            tracked = tracked_paths()
             for group, label, argv, change, count in OPS:
                 if label == "pack" and size == "small" and not TINY:
                     continue
@@ -270,7 +284,12 @@ def main():
                 git("reset", "--hard", "HEAD")
                 git("clean", "-fdx")
                 data = prepare(change, root, tracked)
-                for ref in ["plain"] if CONTROL else ["plain", "untrackedCache"]:
+                cacheable = label.startswith("status-") or label == "add-all"
+                for ref in (
+                    ["plain", "untrackedCache"]
+                    if cacheable and not CONTROL
+                    else ["plain"]
+                ):
                     # Populate the optional extension before taking the snapshot.
                     if ref != "plain":
                         git("config", "core.untrackedCache", "true")
@@ -305,8 +324,6 @@ def main():
                         output.write_text(json.dumps(rows))
 
         os.chdir(original)
-    if any(r["state"] == "invalid" for r in rows):
-        sys.exit("invalid operation")
 
 
 if __name__ == "__main__":

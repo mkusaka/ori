@@ -1,5 +1,8 @@
 //! Detect both sides against the original snapshot before moving stages.
-use super::{Kind, Merger, Message, Objects, Options, Plan, Scan, Stages};
+use super::{
+    Kind, Merger, Message, Objects, Options, Plan, Scan, Stages,
+    directory::{self, DirectoryRenames},
+};
 use crate::{
     DIRECTORY, Item,
     text::{
@@ -16,10 +19,11 @@ pub struct Renames {
     pub minimum: u16,
     /// Zero permits an unlimited exhaustive comparison.
     pub limit: usize,
+    pub directories: DirectoryRenames,
 }
 impl Default for Renames {
     fn default() -> Self {
-        Self { minimum: 0, limit: 7000 }
+        Self { minimum: 0, limit: 7000, directories: DirectoryRenames::Conflict }
     }
 }
 #[derive(Default)]
@@ -28,17 +32,19 @@ pub(super) struct Moves {
     pub(super) names: BTreeMap<Vec<u8>, [Vec<u8>; 3]>,
 }
 
-type Pairs = BTreeMap<Vec<u8>, [Option<Vec<u8>>; 2]>;
+pub(super) type Pairs = BTreeMap<Vec<u8>, [Option<Vec<u8>>; 2]>;
 
 pub(super) fn labels(options: &Options<'_>, names: [&[u8]; 3]) -> [Vec<u8>; 3] {
     std::array::from_fn(|i| [options.labels[i], b":", names[i]].concat())
 }
 
-fn expand<H: HashKind>(scan: &mut Scan<H>, store: &impl Objects<H>) -> Result<()> {
+fn expand<H: HashKind>(scan: &mut Scan<H>, store: &impl Objects<H>, wanted: &directory::Wanted) -> Result<()> {
     // A changed or deleted source on the other side makes destinations
     // relevant. Do not open one-sided additions merely to list their files.
-    let relevant =
-        [1, 2].map(|side| scan.pending.values().any(|s| s[0].is_some() && s[side].is_none() && s[3 - side] != s[0]));
+    let relevant = [1, 2].map(|side| {
+        !wanted[side - 1].is_empty()
+            || scan.pending.values().any(|s| s[0].is_some() && s[side].is_none() && s[3 - side] != s[0])
+    });
     if !relevant.contains(&true) {
         return Ok(());
     }
@@ -46,9 +52,10 @@ fn expand<H: HashKind>(scan: &mut Scan<H>, store: &impl Objects<H>) -> Result<()
         let dirs: Vec<_> = scan
             .pending
             .iter()
-            .filter(|(_, s)| {
+            .filter(|(path, s)| {
                 s.iter().flatten().any(|v| v.mode == DIRECTORY)
-                    && ((s[1].is_none() && s[2].is_none())
+                    && (wanted.iter().any(|set| directory::under(path, set))
+                        || (s[1].is_none() && s[2].is_none())
                         || relevant[0] && s[1].is_some() && s[1] != s[0]
                         || relevant[1] && s[2].is_some() && s[2] != s[0])
             })
@@ -60,7 +67,11 @@ fn expand<H: HashKind>(scan: &mut Scan<H>, store: &impl Objects<H>) -> Result<()
         for (mut path, stages) in dirs {
             scan.pending.remove(&path);
             scan.ours.remove(&path);
-            scan.open(store, &mut path, stages.map(|v| v.map(|item| item.id)))?;
+            scan.open(store, &mut path, stages.map(|v| v.filter(|item| item.mode == DIRECTORY).map(|item| item.id)))?;
+            let files = stages.map(|v| v.filter(|item| item.mode != DIRECTORY));
+            if files != [None; 3] {
+                scan.add(&path, files);
+            }
         }
     }
     Ok(())
@@ -81,7 +92,13 @@ fn signature<'a, H: HashKind>(
     })
 }
 
-fn detect<H: HashKind>(scan: &Scan<H>, store: &impl Objects<H>, config: Renames, plan: &mut Plan<H>) -> Result<Pairs> {
+fn detect<H: HashKind>(
+    scan: &Scan<H>,
+    store: &impl Objects<H>,
+    config: Renames,
+    plan: &mut Plan<H>,
+    wanted: &directory::Wanted,
+) -> Result<Pairs> {
     let mut pairs = Pairs::new();
     let empty = hash_object(ObjectKind::Blob, b"")?;
     let mut old = BTreeMap::new();
@@ -91,7 +108,9 @@ fn detect<H: HashKind>(scan: &Scan<H>, store: &impl Objects<H>, config: Renames,
         let mut targets = Vec::new();
         for (path, s) in &scan.pending {
             let (list, file) = match (s[0], s[side]) {
-                (Some(file), None) if s[3 - side] != s[0] => (&mut sources, file),
+                (Some(file), None) if s[3 - side] != s[0] || directory::under(path, &wanted[side - 1]) => {
+                    (&mut sources, file)
+                }
                 (None, Some(file)) => (&mut targets, file),
                 _ => continue,
             };
@@ -157,14 +176,19 @@ pub(super) fn apply<H: HashKind>(
     plan: &mut Plan<H>,
 ) -> Result<Moves> {
     let mut moves = Moves::default();
-    let Some(config) = options.renames else {
-        return Ok(moves);
-    };
+    let config = options.renames.unwrap_or_default();
     if config.minimum > rename::MAX_SCORE {
         return Err(Error::invalid("rename similarity exceeds 100%"));
     }
-    expand(scan, store)?;
-    let pairs = detect(scan, store, config, plan)?;
+    let wanted = directory::wanted(scan);
+    expand(scan, store, &wanted)?;
+    if options.renames.is_none() {
+        return Ok(moves);
+    }
+    let mut pairs = detect(scan, store, config, plan, &wanted)?;
+    if config.directories != DirectoryRenames::Disabled {
+        directory::apply(scan, &mut pairs, &wanted, config.directories, &mut moves, plan)?;
+    }
     for (source, targets) in pairs {
         let mut old = scan.pending.remove(&source).ok_or_else(crate::bad)?;
         let (side, dest) = match targets {

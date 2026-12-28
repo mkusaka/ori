@@ -13,6 +13,7 @@ pub(super) type Entries<H> = BTreeMap<Vec<u8>, Item<H>>;
 pub(super) struct Scan<H: HashKind> {
     pub pending: Paths<H>,
     pub ours: Entries<H>,
+    pub(super) dirs: BTreeMap<Vec<u8>, [bool; 3]>,
     pub(super) common: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
@@ -37,6 +38,7 @@ impl<H: HashKind> Scan<H> {
         if path.iter().filter(|&&b| b == b'/').count() >= 127 {
             return Err(Error::unsupported("tree nesting exceeds 128 levels"));
         }
+        self.dirs.insert(path.clone(), ids.map(|v| v.is_some()));
         let mut buffers = BTreeMap::new();
         for id in ids.into_iter().flatten() {
             if let std::collections::btree_map::Entry::Vacant(slot) = buffers.entry(id) {
@@ -74,7 +76,8 @@ impl<H: HashKind> Scan<H> {
             path.extend_from_slice(name);
             let dirs = stages.map(|s| s.filter(|v| v.mode == DIRECTORY).map(|v| v.id));
             let files = stages.map(|s| s.filter(|v| v.mode != DIRECTORY));
-            if dirs != [None; 3] && (files != [None; 3] || trivial(dirs).is_none()) {
+            let replaces_file = files[0].is_some() && trivial(stages).flatten().is_some_and(|v| v.mode == DIRECTORY);
+            if dirs != [None; 3] && !replaces_file && (files != [None; 3] || trivial(dirs).is_none()) {
                 self.open(store, path, dirs)?;
                 if files != [None; 3] {
                     self.add(path, files);
@@ -93,7 +96,7 @@ impl<H: HashKind> Scan<H> {
         Ok(())
     }
 
-    fn add(&mut self, path: &[u8], stages: Stages<H>) {
+    pub(super) fn add(&mut self, path: &[u8], stages: Stages<H>) {
         if let Some(item) = stages[1] {
             self.ours.insert(path.to_vec(), item);
         }

@@ -32,6 +32,7 @@ fn make<H: HashKind>(
     stream: &mut Vec<u8>,
     seed: &mut u64,
     moves: &[(char, char, u8)],
+    directory: u8,
 ) -> Result<Id<H>> {
     let mut tree = Vec::new();
     stream.extend_from_slice(
@@ -53,6 +54,15 @@ fn make<H: HashKind>(
         let item = if nested { Item { mode: DIRECTORY, id: db.tree(&[(b"child", item)])? } } else { item };
         append_entry(&mut tree, TreeEntry { name: name.as_bytes(), item })?;
     }
+    let dir = if directory == 1 { "to" } else { "src" };
+    let mut children = Vec::new();
+    for child in ["a", "b", "c"].into_iter().take(if directory == 2 { 3 } else { 2 }) {
+        let data = format!("directory child {child}\n");
+        stream.extend_from_slice(format!("M 100644 inline {dir}/{child}\ndata {}\n{data}\n", data.len()).as_bytes());
+        children.push((child.as_bytes(), db.add(0o100644, data.into_bytes())?));
+    }
+    let subtree = Item { mode: DIRECTORY, id: db.tree(&children)? };
+    append_entry(&mut tree, TreeEntry { name: dir.as_bytes(), item: subtree })?;
     for (path, origin, edit) in moves {
         let name = format!("z{path}");
         let data = format!(
@@ -94,25 +104,56 @@ fn compare<H: HashKind>(count: usize) -> Result<()> {
             scenario.swap(1, 2);
         }
         let [base, left, right] = scenario;
-        let mut next = |moves: &[(char, char, u8)]| make(&mut db, &mut stream, &mut seed, moves);
-        let roots = [next(base)?, next(left)?, next(right)?];
+        let (a, b) = if seed & 128 == 0 { (1, 2) } else { (2, 1) };
+        let mut next = |moves: &[(char, char, u8)], dir| make(&mut db, &mut stream, &mut seed, moves, dir);
+        let roots = [next(base, 0)?, next(left, a)?, next(right, b)?];
         let [base, a, b] = roots;
         writeln!(requests, "{base} -- {a} {b}").map_err(|_| Error::invalid("request"))?;
         cases.push(roots);
     }
     repo.run(&["fast-import", "--quiet"], &stream)?;
-    for renames in [false, true] {
-        let mut args = vec!["merge-tree", "--stdin", "-z", "--write-tree", "--messages"];
-        if !renames {
-            args.push("-Xno-renames");
+    use fori_diff::merge::{DirectoryRenames as Dir, Renames};
+    use fori_diff::text::{
+        Whitespace,
+        merge::{Favor, Style},
+    };
+    let default = Options::default();
+    for (config, setting) in [
+        ("", default),
+        ("-Xno-renames", Options { renames: None, ..default }),
+        ("merge.renames=false", Options { renames: None, ..default }),
+        ("merge.renameLimit=1", Options { renames: Some(Renames { limit: 1, ..Renames::default() }), ..default }),
+        (
+            "merge.directoryRenames=true",
+            Options { renames: Some(Renames { directories: Dir::Apply, ..Renames::default() }), ..default },
+        ),
+        (
+            "merge.directoryRenames=false",
+            Options { renames: Some(Renames { directories: Dir::Disabled, ..Renames::default() }), ..default },
+        ),
+        ("-Xours", Options { favor: Favor::Ours, ..default }),
+        ("-Xtheirs", Options { favor: Favor::Theirs, ..default }),
+        ("merge.conflictStyle=diff3", Options { style: Style::Diff3, ..default }),
+        ("merge.conflictStyle=zdiff3", Options { style: Style::ZDiff3, ..default }),
+        ("-Xignore-space-change", Options { whitespace: Whitespace::IgnoreChange, ..default }),
+        ("-Xignore-all-space", Options { whitespace: Whitespace::IgnoreAll, ..default }),
+        ("-Xignore-space-at-eol", Options { whitespace: Whitespace::IgnoreSpaceAtEol, ..default }),
+        ("-Xignore-cr-at-eol", Options { whitespace: Whitespace::IgnoreCrAtEol, ..default }),
+    ] {
+        let mut args = vec![];
+        if config.starts_with("merge.") {
+            args.extend(["-c", config]);
+        }
+        args.extend(["merge-tree", "--stdin", "-z", "--write-tree", "--messages"]);
+        if config.starts_with("-X") {
+            args.push(config);
         }
         let bytes = repo.run(&args, requests.as_bytes())?;
         let mut fields = bytes.split(|&b| b == 0);
         for (n, roots) in cases.iter().copied().enumerate() {
             let hex = roots.map(|id| id.hex());
-            let options = Options { labels: hex.each_ref().map(|v| v.as_bytes()), ..Options::default() };
-            let result =
-                if renames { fori_diff::merge::trees(&db, roots, &options)? } else { by_path(&db, roots, &options)? };
+            let options = Options { labels: hex.each_ref().map(|v| v.as_bytes()), ..setting };
+            let result = fori_diff::merge::trees(&db, roots, &options)?;
             let clean = fields.next();
             let tree = fields.next();
             let stages: Vec<_> = fields.by_ref().take_while(|s| !s.is_empty()).collect();
@@ -129,6 +170,7 @@ fn compare<H: HashKind>(count: usize) -> Result<()> {
                 fields.next();
             }
             let plan = result.plan;
+            let is_clean = plan.clean();
             let mut actual = vec![];
             for (path, items) in plan.conflicts {
                 for (i, slot) in items.iter().enumerate() {
@@ -153,11 +195,17 @@ fn compare<H: HashKind>(count: usize) -> Result<()> {
                         Kind::RenameRename => b"CONFLICT (rename/rename)",
                         Kind::RenameCollision => b"CONFLICT (rename involved in collision)",
                         Kind::RenameDelete => b"CONFLICT (rename/delete)",
+                        Kind::DirectorySuggested => b"CONFLICT (directory rename suggested)",
+                        Kind::DirectoryApplied => b"Path updated due to directory rename",
+                        Kind::DirectorySkipped => b"Directory rename skipped since directory was renamed on both sides",
+                        Kind::DirectoryBlocked => b"CONFLICT (file in way of directory rename)",
+                        Kind::DirectoryCollision => b"CONFLICT(directory rename collision)",
+                        Kind::DirectorySplit => b"CONFLICT(directory rename unclear split)",
                     };
                     (Some(kind), msg.paths)
                 })
                 .collect();
-            assert_eq!(clean, Some(if actual.is_empty() { b"1".as_slice() } else { b"0".as_slice() }), "case {n}");
+            assert_eq!(clean, Some(if is_clean { b"1".as_slice() } else { b"0".as_slice() }), "case {n}");
             assert_eq!(actual, stages, "case {n}");
             assert_eq!(kinds, messages, "case {n}");
             if tree != Some(result.root.hex().as_bytes()) {
@@ -170,13 +218,14 @@ fn compare<H: HashKind>(count: usize) -> Result<()> {
             }
         }
         assert_eq!(fields.collect::<Vec<_>>(), [b"".as_slice()]);
-        eprintln!("{count} {} triples (renames={renames}) matched git merge-tree", H::FORMAT.name());
+        eprintln!("{count} {} triples ({config}) matched git merge-tree", H::FORMAT.name());
     }
     Ok(())
 }
 
 #[test]
-fn by_path_batch() -> Result<()> {
-    compare::<Sha1>(64)?;
-    compare::<Sha256>(64)
+fn tree_batch() -> Result<()> {
+    let n = std::env::var("FORI_MERGE_TRIPLES").ok().and_then(|s| s.parse().ok()).unwrap_or(64);
+    compare::<Sha1>(n)?;
+    compare::<Sha256>(n)
 }

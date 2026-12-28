@@ -1,7 +1,8 @@
-"""Resample the same jobs across operations to retain machine effects."""
+"""Resample whole jobs, then their pairs. Share machine draws across operations."""
 
-import argparse, json, math, random, statistics as stats
+import argparse, json, random, statistics as stats
 from collections import defaultdict
+from html import escape
 from pathlib import Path
 
 
@@ -10,42 +11,66 @@ def ratio(row, metric="wall_ns"):
 
 
 def verdict(samples):
-    lo, hi = (
-        sorted(samples)[int(0.025 * len(samples))],
-        sorted(samples)[int(0.975 * len(samples))],
-    )
+    ordered = sorted(samples)
+    lo, hi = (ordered[int(q * len(ordered))] for q in (0.025, 0.975))
     return f"{lo:.3f}–{hi:.3f}", (
         "faster" if lo > 1 else "slower" if hi < 1 else "undecided"
     )
+
+
+def cell(text):
+    return (
+        escape(" ".join(text.split()), quote=False)
+        .replace("|", "&#124;")
+        .replace("`", "&#96;")
+    )
+
+
+def metrics(rows):
+    for key, scale in [("wall_ns", 1e-6), ("cpu_s", 1000), ("rss_bytes", 1 / 2**20)]:
+        for side in "ab":
+            yield stats.median(p[side][key] * scale for r in rows for p in r["pairs"])
+
+
+def show(name, point, boot, values, note=""):
+    interval, result = verdict(boot)
+    fields = "|".join(f"{v:.3f}" for v in values)
+    print(f"|{name}|{point:.3f}|{interval}|{fields}|{result} {note}|")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("files", type=Path, nargs="+")
     args = parser.parse_args()
-    if len(args.files) < 5:
-        parser.error("need at least five jobs")
     jobs = [{r["name"]: r for r in json.loads(f.read_text())} for f in args.files]
-    if not all(j.keys() == jobs[0].keys() for j in jobs):
-        parser.error("different workloads")
-    rng = random.Random(42)
     n = len(jobs)
+    rng = random.Random(42)
     draws = [rng.choices(range(n), k=n) for _ in range(2000)]
     print(
-        "|operation or group|wall ×|95%|CPU ×|RSS ×|result|\n|---|---:|---|---:|---:|---|"
+        f"{n} job(s). Git / fori wall ratio (>1 wins); geometric means of measured rows only. Times and peaks are medians per operation.\n"
+    )
+    print(
+        "|group or operation|×|95% low–high|Git ms|fori ms|Git CPU ms|fori CPU ms|Git peak MiB|fori peak MiB|result|\n|---|---:|---|---:|---:|---:|---:|---:|---:|---|"
     )
     groups = defaultdict(list)
-    failed = {}
-    for name, row in jobs[0].items():
+    missing = defaultdict(int)
+    failed = []
+    for name in sorted(set().union(*jobs)):
+        rows = [j[name] for j in jobs if name in j]
+        row = rows[0]
         group = (
             row["group"] + " / " + row["reference"] + (" / cold" if row["cold"] else "")
         )
-        rows = [j[name] for j in jobs]
-        states = {r["state"] for r in rows}
-        if states != {"ok"}:
-            state = "invalid" if "invalid" in states else "not supported"
-            print(f"|{name}|—|—|—|—|{state}|")
-            failed[group] = state
+        errors = {
+            r["state"] + ": " + (r.get("error") or "reason not recorded")
+            for r in rows
+            if r["state"] != "ok"
+        }
+        if len(rows) != n:
+            errors.add(f"missing from {n-len(rows)} jobs")
+        if errors:
+            missing[group] += 1
+            failed.append((name, cell("; ".join(sorted(errors)))))
             continue
         data = [ratio(r) for r in rows]
         point = stats.median(sum(data, []))
@@ -55,22 +80,34 @@ def main():
             )
             for indices in draws
         ]
-        groups[group].append((point, boot))
-        interval, result = verdict(boot)
-        extra = []
-        for metric in ("cpu_s", "rss_bytes"):
-            values = [x for r in rows for x in ratio(r, metric)]
-            extra.append(f"{stats.median(values):.3f}" if values else "—")
-        print(f"|{name}|{point:.3f}|{interval}|{extra[0]}|{extra[1]}|{result}|")
-    for group in sorted(groups.keys() | failed.keys()):
-        if group in failed:
-            print(f"|**{group}**|—|—|—|—|{failed[group]}|")
+        groups[group].append((name, point, boot, list(metrics(rows))))
+    for group in sorted(groups.keys() | missing.keys()):
+        if not groups[group]:
+            print(f"|**{group}**|—|—|—|—|—|—|—|—|no valid results|")
             continue
-        points, boots = zip(*groups[group])
-        interval, result = verdict([stats.geometric_mean(b) for b in zip(*boots)])
-        print(
-            f"|**{group}**|{stats.geometric_mean(points):.3f}|{interval}|—|—|{result}|"
+        _, points, boots, values = zip(*groups[group])
+        note = f"(partial: {missing[group]} excluded)" if missing[group] else ""
+        show(
+            f"**{group}**",
+            stats.geometric_mean(points),
+            [stats.geometric_mean(b) for b in zip(*boots)],
+            [stats.geometric_mean(v) if min(v) > 0 else 0 for v in zip(*values)],
+            note,
         )
+    print("|**Slowest ten by ratio**||||||||||")
+    operations = sorted((x for g in groups.values() for x in g), key=lambda x: x[1])
+    for op in operations[:10]:
+        show(*op)
+    for name, reason in failed:
+        print(f"|{name}|—|—|—|—|—|—|—|—|{reason}|")
+    if len(operations) > 10:
+        print("\n<details><summary>Remaining operations</summary>\n")
+        print(
+            "|operation|×|95%|Git ms|fori ms|Git CPU ms|fori CPU ms|Git peak MiB|fori peak MiB|result|\n|---|---:|---|---:|---:|---:|---:|---:|---:|---|"
+        )
+        for op in operations[10:]:
+            show(*op)
+        print("\n</details>")
 
 
 if __name__ == "__main__":

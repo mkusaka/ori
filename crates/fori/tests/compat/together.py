@@ -12,7 +12,7 @@ import tempfile
 import threading
 
 from run import binary, Repo, difference, KINDS, observable
-from scenarios import seed, status, diff, cat, commit, step
+from scenarios import seed, status, diff, cat, commit, step, verify, incoming
 
 
 def alternating(base, opts, start):
@@ -20,9 +20,13 @@ def alternating(base, opts, start):
     repos = [Repo(base/side,opts.upstream,opts.kind) for side in ('oracle','mixed')]
     for r in repos:
         seed(r)
+    packs = [incoming(r)[0] for r in repos]
+    if packs[0] != packs[1]:
+        raise RuntimeError('unequal input packs')
+    pack = step('index-pack','--stdin',data=packs[0])
     for i in range(opts.steps):
         path = 'file'+str(rng.randrange(4))
-        command,data = rng.choice([status,diff,cat,commit,step('add','--',path)])
+        command,data = rng.choice([status,diff,cat,commit,step('add','--',path),verify,pack])
         for r in repos:
             r.write(path,f'{i}\n'.encode())
         outputs = []
@@ -100,12 +104,22 @@ def simultaneous(base,opts):
     with concurrent.futures.ThreadPoolExecutor(opts.writers) as pool:
         results = list(pool.map(write,range(opts.writers)))
     successes = []
-    for name,(code,out,err) in zip(names,results):
-        if not code:
+    for name,actual in zip(names,results):
+        args = ['add','--',name]
+        if actual[0] == 0:
             successes.append(name)
-            oracle.setup('add','--',name)
-        elif code < 0 or b'index.lock' not in err:
-            raise RuntimeError((name,code,out,err))
+            expected = oracle.call(opts.upstream,args)
+        else:
+            # Reproduce contention, including the exit status, rather than
+            # accepting any failure whose message mentions index.lock.
+            lock = oracle.write('.git/index.lock',b'held')
+            try:
+                expected = oracle.call(opts.upstream,args)
+            finally:
+                lock.unlink()
+        delta = difference(observable(args,expected),observable(args,actual))
+        if delta:
+            raise RuntimeError((name,delta))
     if not successes:
         raise RuntimeError('no successful writer')
     # Disjoint writes commute; losers seeing the lock before reading the index
