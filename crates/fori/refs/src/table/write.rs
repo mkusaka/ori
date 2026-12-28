@@ -157,7 +157,15 @@ impl<H: HashKind> View<'_, H> {
                     }
                     (None, Some(Id::null()))
                 }
-                Change::Set(id) => (Some(Target::Direct(id, Peel::Unknown)), Some(id)),
+                Change::Set(id) => {
+                    let peel = match tx.hook.as_ref().and_then(|hook| hook.peeled(slot)) {
+                        Some(bytes) => {
+                            Peel::Peeled(Id::from_bytes(bytes).ok_or_else(|| Error::invalid("invalid peeled id"))?)
+                        }
+                        None => Peel::Unknown,
+                    };
+                    (Some(Target::Direct(id, peel)), Some(id))
+                }
                 Change::Symbolic(dest) => {
                     (Some(Target::Symbolic(dest.as_bytes().to_vec())), self.follow(dest.as_bytes())?.2)
                 }

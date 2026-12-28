@@ -1,0 +1,110 @@
+use super::{
+    options::{Names, Options},
+    queue::{Queue, name},
+    render::{File, Render},
+};
+use crate::output_error;
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_diff::Item;
+use fori_odb::{Batch, Body, ObjectStore, Reader};
+use std::io::Write;
+
+pub(super) struct Batches<'a, H: HashKind> {
+    store: &'a ObjectStore<H>,
+    reader: Reader<'a, H>,
+    page: Batch<H>,
+    ids: Vec<Id<H>>,
+    widths: Vec<usize>,
+    old: Vec<u8>,
+    new: Vec<u8>,
+    pub minimum: usize,
+    pub full_raw: bool,
+    pub high: bool,
+}
+
+fn blob<H: HashKind>(item: Item<H>) -> bool {
+    item.mode != 0 && item.mode != 0o160000
+}
+
+fn body<'a, 'p: 'a, H: HashKind>(
+    reader: &mut Reader<'_, H>,
+    item: Item<H>,
+    buf: &'a mut Vec<u8>,
+    results: &mut impl Iterator<Item = Result<Body<'p, H>>>,
+) -> Result<&'a [u8]> {
+    if item.mode == 0 {
+        return Ok(b"");
+    }
+    if item.mode == 0o160000 {
+        buf.clear();
+        writeln!(buf, "Subproject commit {}", item.id).map_err(output_error)?;
+        return Ok(buf);
+    }
+    match results.next().ok_or_else(|| Error::corrupt("missing object result"))?? {
+        Body::Bytes(ObjectKind::Blob, bytes) => Ok(bytes),
+        Body::Stream(id) if reader.read(&id, buf)? == ObjectKind::Blob => Ok(buf),
+        _ => Err(Error::corrupt("expected blob")),
+    }
+}
+
+impl<'a, H: HashKind> Batches<'a, H> {
+    pub(super) fn new(store: &'a ObjectStore<H>, minimum: usize, full_raw: bool, high: bool) -> Self {
+        Self {
+            store,
+            reader: store.reader(),
+            page: Batch::new(4 * 1024 * 1024),
+            ids: Vec::new(),
+            widths: Vec::new(),
+            old: Vec::new(),
+            new: Vec::new(),
+            minimum,
+            full_raw,
+            high,
+        }
+    }
+
+    pub(super) fn render(&mut self, q: &Queue<H>, opts: &Options, out: &mut Render) -> Result<bool> {
+        let mut changed = false;
+        for group in q.pairs.chunks(64) {
+            self.ids.clear();
+            self.widths.clear();
+            if opts.patch && !opts.full_index || opts.names == Names::Raw && !self.full_raw {
+                for p in group {
+                    self.ids.extend([p.old.id, p.new.id]);
+                }
+                self.widths.resize(self.ids.len(), 0);
+                self.store.abbreviations(&self.ids, self.minimum, &mut self.widths)?;
+                self.ids.clear();
+            }
+            if opts.bodies() {
+                for p in group {
+                    if p.old.id != p.new.id {
+                        for item in [p.old, p.new] {
+                            if blob(item) {
+                                self.ids.push(item.id);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut results = self.reader.read_into(&self.ids, &mut self.page);
+            let mut sizes = self.widths.as_chunks::<2>().0.iter();
+            for pair in group {
+                let widths = sizes.next().copied().unwrap_or([usize::MAX; 2]);
+                let path = name(&q.paths, pair.path.clone())?;
+                let from = pair.from.clone().map(|r| name(&q.paths, r)).transpose()?;
+                let (old, new) = if opts.bodies() && pair.old.id != pair.new.id {
+                    (
+                        body(&mut self.reader, pair.old, &mut self.old, &mut results)?,
+                        body(&mut self.reader, pair.new, &mut self.new, &mut results)?,
+                    )
+                } else {
+                    (b"".as_slice(), b"".as_slice())
+                };
+                changed |=
+                    out.file(opts, File { pair, from, path, old, new, widths, high: self.high }, self.full_raw)?;
+            }
+        }
+        Ok(changed)
+    }
+}

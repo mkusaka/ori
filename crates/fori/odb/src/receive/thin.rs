@@ -7,22 +7,9 @@ use std::os::unix::fs::FileExt;
 use zlib_rs::Deflate;
 
 fn encode(kind: ObjectKind, data: &[u8], level: i32) -> Result<(Vec<u8>, usize)> {
-    let ty = match kind {
-        ObjectKind::Commit => 1,
-        ObjectKind::Tree => 2,
-        ObjectKind::Blob => 3,
-        ObjectKind::Tag => 4,
-    };
-    let mut size = data.len();
-    let mut b = (ty << 4) | (size & 15) as u8;
-    size >>= 4;
+    use crate::produce::output::{header_bytes, type_code};
     let mut encoded = Vec::new();
-    while size != 0 {
-        encoded.push(b | 128);
-        b = (size & 127) as u8;
-        size >>= 7;
-    }
-    encoded.push(b);
+    header_bytes(type_code(kind), data.len(), &mut encoded);
     let header_len = encoded.len();
     let mut z = Deflate::new(level, true, 15);
     if !data.is_empty() {

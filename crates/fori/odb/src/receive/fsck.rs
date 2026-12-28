@@ -1,7 +1,12 @@
+mod settings;
+mod special;
 use super::{Connectivity, Item, ReceiveOptions, Resolver, invalid};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+pub use settings::FsckScope;
+use special::Special;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+type CheckModules = fn(&[u8], &Fsck) -> Result<()>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Level {
@@ -13,6 +18,9 @@ enum Level {
 #[derive(Clone, Default, Debug)]
 pub struct Fsck {
     levels: HashMap<String, Level>,
+    skip: HashSet<Vec<u8>>,
+    suppress: bool,
+    pub modules: Option<CheckModules>,
 }
 
 impl Fsck {
@@ -30,7 +38,10 @@ impl Fsck {
         self.levels.insert(name, severity);
         Ok(())
     }
-    fn issue(&self, name: &'static str) -> Result<()> {
+    pub fn issue(&self, name: &'static str) -> Result<()> {
+        if self.suppress {
+            return Ok(());
+        }
         let level = self.levels.get(name).copied().unwrap_or(match name {
             "emptyname" | "fullpathname" | "hasdot" | "hasdotdot" | "hasdotgit" | "nullsha1" | "nulincommit"
             | "zeropaddedfilemode" => Level::Warn,
@@ -40,6 +51,7 @@ impl Fsck {
             | "badtagname"
             | "gitattributessymlink"
             | "gitignoresymlink"
+            | "gitmodulesparse"
             | "mailmapsymlink" => Level::Ignore,
             _ => Level::Error,
         });
@@ -86,6 +98,13 @@ const MESSAGES: &[&str] = &[
     "duplicateentries",
     "treenotsorted",
     "gitmodulessymlink",
+    "gitmodulesname",
+    "gitmodulespath",
+    "gitmodulesurl",
+    "gitmodulesupdate",
+    "gitmodulesparse",
+    "gitattributeslarge",
+    "gitattributeslinelength",
 ];
 
 fn ident(line: &[u8], policy: &Fsck) -> Result<()> {
@@ -196,6 +215,7 @@ fn tag<H: HashKind>(data: &[u8], policy: &Fsck, mut link: impl FnMut(Id<H>, Obje
 fn tree<H: HashKind>(
     mut data: &[u8],
     policy: &Fsck,
+    special: &mut BTreeSet<(Id<H>, Special)>,
     mut link: impl FnMut(Id<H>, ObjectKind) -> Result<()>,
 ) -> Result<()> {
     let mut previous: Option<(&[u8], bool)> = None;
@@ -241,6 +261,11 @@ fn tree<H: HashKind>(
                 }
             }
         }
+        if mode != 0o120000
+            && let Some(file) = Special::named(name)
+        {
+            special.insert((id, file));
+        }
         let dir = mode & 0o170000 == 0o40000;
         if !names.insert(name) {
             policy.issue("duplicateentries")?;
@@ -266,8 +291,16 @@ impl<H: HashKind> Resolver<'_, H> {
         items: &[Item<H>],
         links: &mut impl Connectivity<H>,
         options: &ReceiveOptions,
+        store: &crate::ObjectStore<H>,
+        fetch: bool,
     ) -> Result<()> {
+        let fsck = options.strict || options.fsck_objects;
+        let mut special = BTreeSet::new();
+        let suppressed = Fsck { suppress: true, ..Default::default() };
         let mut link = |id, expected| {
+            if !options.strict && !fetch {
+                return Ok(());
+            }
             if let Some(&index) = self.ids.get(&id) {
                 if items.get(index).and_then(|item| item.resolved).ok_or_else(invalid)?.1 != expected {
                     return Err(Error::corrupt("object link type mismatch"));
@@ -278,17 +311,21 @@ impl<H: HashKind> Resolver<'_, H> {
             }
         };
         for (key, item) in items.iter().enumerate() {
-            let (_, kind) = item.resolved.ok_or_else(invalid)?;
+            let (id, kind) = item.resolved.ok_or_else(invalid)?;
+            let policy = if !fsck || options.fsck.skipped(&id) { &suppressed } else { &options.fsck };
             if kind == ObjectKind::Blob {
                 continue;
             }
             let data = self.reconstruct(items, key)?;
             match kind {
-                ObjectKind::Tree => tree(&data, &options.fsck, &mut link)?,
-                ObjectKind::Commit => commit(&data, &options.fsck, &mut link)?,
-                ObjectKind::Tag => tag(&data, &options.fsck, &mut link)?,
+                ObjectKind::Tree => tree(&data, policy, &mut special, &mut link)?,
+                ObjectKind::Commit => commit(&data, policy, &mut link)?,
+                ObjectKind::Tag => tag(&data, policy, &mut link)?,
                 ObjectKind::Blob => (),
             }
+        }
+        if fsck {
+            self.check_special(store, items, special, &options.fsck)?;
         }
         Ok(())
     }

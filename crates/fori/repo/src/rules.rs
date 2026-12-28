@@ -1,4 +1,4 @@
-use crate::{Pattern, Repository};
+use crate::{Pattern, Repository, Scope};
 use fori_core::{Error, Result};
 use std::{
     env, fs,
@@ -50,6 +50,9 @@ pub(crate) fn global(repo: &Repository, key: &str, default: &str) -> Result<Opti
         .map(|dir| dir.join("git").join(default)))
 }
 pub(crate) fn read(path: &Path, nofollow: bool) -> Result<Option<Vec<u8>>> {
+    Ok(read_with_stat(path, nofollow)?.map(|(_, bytes)| bytes))
+}
+fn read_with_stat(path: &Path, nofollow: bool) -> Result<Option<(fs::Metadata, Vec<u8>)>> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     if nofollow {
@@ -67,7 +70,8 @@ pub(crate) fn read(path: &Path, nofollow: bool) -> Result<Option<Vec<u8>>> {
     };
     let mut data = Vec::new();
     const LIMIT: u64 = 100 * 1024 * 1024;
-    let size = file.metadata().map_err(|e| Error::io("stat", path, e))?.len();
+    let meta = file.metadata().map_err(|e| Error::io("stat", path, e))?;
+    let size = meta.len();
     if size >= LIMIT {
         return Ok(None);
     }
@@ -76,7 +80,7 @@ pub(crate) fn read(path: &Path, nofollow: bool) -> Result<Option<Vec<u8>>> {
     if data.len() as u64 >= LIMIT {
         return Ok(None);
     }
-    Ok(Some(data))
+    Ok(Some((meta, data)))
 }
 fn trim(mut line: &[u8]) -> &[u8] {
     while let Some(rest) = line.strip_suffix(b" ") {
@@ -118,12 +122,23 @@ impl Ignore {
     }
     /// The directory walk adds .gitignore layers after these two lower priorities.
     pub fn open(repo: &Repository) -> Result<Self> {
+        Self::open_with(repo, |_, _, _| Ok(()))
+    }
+    /// Report the exact bytes used for global and info exclusions so the
+    /// untracked cache can compare blob IDs without reopening either file.
+    pub fn open_with(
+        repo: &Repository,
+        mut observe: impl FnMut(Scope, &fs::Metadata, &[u8]) -> Result<()>,
+    ) -> Result<Self> {
         let mut rules = Self::new(repo.config.boolean("core.ignorecase", false)?);
-        for file in [global(repo, "core.excludesfile", "ignore")?, Some(repo.layout.common_dir.join("info/exclude"))]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(data) = read(&file, false)? {
+        for (scope, file) in [
+            (Scope::Global, global(repo, "core.excludesfile", "ignore")?),
+            (Scope::Local, Some(repo.layout.common_dir.join("info/exclude"))),
+        ] {
+            if let Some(file) = file
+                && let Some((meta, data)) = read_with_stat(&file, false)?
+            {
+                observe(scope, &meta, &data)?;
                 rules.push(b"", file, &data)
             }
         }

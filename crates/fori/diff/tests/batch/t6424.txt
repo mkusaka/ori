@@ -1,0 +1,6 @@
+# Tree inputs from Git t6424; preflight for dirty indexes in scenarios/index.rs.
+A-E a=#1:10 | | a>subdir/a subdir/e
+B-C a=#1:10 | a=#1:11 b | c
+B-D a=#1:10 | a=#1:11 b | a=#2:10 d
+B-E a=#1:10 | a=#1:11 b | a>subdir/a subdir/e
+B-F a=#1:10 | a=#1:11 b |

@@ -23,6 +23,22 @@ fn entries(version: u32, rows: &[(&[u8], u8)]) -> Result<Image<Sha1>> {
 }
 
 #[test]
+fn ordinals_are_bound_to_one_open_image() -> Result<()> {
+    let a = entries(2, &[(b"a", 0)])?;
+    let b = entries(2, &[(b"b", 0)])?;
+    let again = Image::<Sha1>::open(a.as_bytes().to_vec(), Timestamp::default(), false)?;
+    let slot = a.slot(0).ok_or_else(bad)?;
+    assert!(a.owns(slot));
+    for other in [&b, &again] {
+        assert_ne!(Some(slot), other.slot(0));
+        assert!(!other.owns(slot));
+        assert!(other.path(slot).is_err());
+        assert!(other.entry(slot).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn order_and_directory_bounds() -> Result<()> {
     for version in [2, 3, 4] {
         for (a, b) in [(1, 1), (3, 2), (0, 1)] {
@@ -78,7 +94,9 @@ fn reusable_storage() -> Result<()> {
         }
         let mut out = Vec::with_capacity(index.as_bytes().len());
         let start = out.as_ptr();
-        index.write(&[Edit::Stat(b"path/to/a/file-127", StatData::default())], &WriteOptions::default(), &mut out)?;
+        index
+            .splice(&[Edit::Stat(b"path/to/a/file-127", StatData::default())], &WriteOptions::default())?
+            .write(None, &mut out)?;
         assert_eq!(out.as_ptr(), start);
         assert_eq!(out, index.as_bytes());
         let edits = [

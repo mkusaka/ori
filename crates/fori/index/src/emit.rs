@@ -1,9 +1,5 @@
 use super::{
-    HashKind, Index, Splice,
-    decode::{self, bad},
-    encode,
-    splice::Source,
-    undo::Undo,
+    HashKind, Index, Splice, UntrackedBuilder, UntrackedCache, decode::bad, encode, splice::Source, undo::Undo,
 };
 use fori_core::Result;
 
@@ -44,6 +40,7 @@ impl<H: HashKind> Splice<'_, H> {
         out.extend_from_slice(&(self.len() as u32).to_be_bytes());
         let mut previous: &[u8] = b"";
         let mut dirty = Vec::new();
+        let mut blocks = super::offsets::Blocks::new(self.len(), self.blocks);
         for piece in &self.pieces {
             match &piece.source {
                 Source::Changed(e) => {
@@ -54,40 +51,61 @@ impl<H: HashKind> Splice<'_, H> {
                     if let Some(v) = &mut offsets {
                         v.push(u32::try_from(out.len() - start).map_err(|_| bad())?);
                     }
-                    encode::entry(out, *e, self.version == 4, previous)?;
+                    let (_, restart) = blocks.run(piece.first, 1, out.len() - start)?;
+                    encode::entry_at(out, *e, self.version == 4, previous, restart)?;
                     previous = e.path;
                 }
                 Source::Raw(range) => {
                     if let Some(m) = &index.monitor {
                         m.copy(&mut dirty, range.start, piece.first, range.len());
                     }
-                    let mut first = range.start;
-                    if self.version == 4 {
-                        let old = if first == 0 { b"".as_slice() } else { index.row(first - 1)?.path };
-                        // Only the first path depends on bytes outside this run.
-                        if old != previous {
-                            if let Some(v) = &mut offsets {
-                                v.push(u32::try_from(out.len() - start).map_err(|_| bad())?);
+                    let mut cursor = range.start;
+                    while cursor < range.end {
+                        let ordinal = piece.first + (cursor - range.start);
+                        let mut end = range.end;
+                        let mut was_restart = false;
+                        if self.version == 4 && !self.old_blocks.is_empty() {
+                            let i = self.old_blocks.partition_point(|&n| n <= cursor);
+                            was_restart = i > 0 && self.old_blocks.get(i - 1) == Some(&cursor);
+                            if let Some(&next) = self.old_blocks.get(i) {
+                                end = end.min(next);
                             }
-                            encode::entry(out, index.row(first)?, true, previous)?;
-                            first += 1;
                         }
-                        previous = index.row(range.end - 1)?.path;
-                    }
-                    let from = index.offset(first)?;
-                    let to = index.offset(range.end)?;
-                    if let Some(v) = &mut offsets {
-                        let base = out.len() - start;
-                        for span in index.layout.rows.get(first..range.end).ok_or_else(bad)? {
-                            let rel = (span.offset as usize).checked_sub(from).ok_or_else(bad)?;
-                            v.push(u32::try_from(base.checked_add(rel).ok_or_else(bad)?).map_err(|_| bad())?);
+                        let (len, restart) = blocks.run(ordinal, end - cursor, out.len() - start)?;
+                        let mut first = cursor;
+                        cursor += len;
+                        if self.version == 4 {
+                            let old = if first == 0 { b"".as_slice() } else { index.row(first - 1)?.path };
+                            // A changed predecessor or a thread boundary needs a fresh prefix.
+                            if old != previous || (restart != was_restart && first != 0) {
+                                if let Some(v) = &mut offsets {
+                                    v.push(u32::try_from(out.len() - start).map_err(|_| bad())?);
+                                }
+                                encode::entry_at(out, index.row(first)?, true, previous, restart)?;
+                                first += 1;
+                            }
+                            previous = index.row(cursor - 1)?.path;
                         }
+                        let from = index.offset(first)?;
+                        let to = index.offset(cursor)?;
+                        if let Some(v) = &mut offsets {
+                            let base = out.len() - start;
+                            for span in index.layout.rows.get(first..cursor).ok_or_else(bad)? {
+                                let rel = (span.offset as usize).checked_sub(from).ok_or_else(bad)?;
+                                v.push(u32::try_from(base.checked_add(rel).ok_or_else(bad)?).map_err(|_| bad())?);
+                            }
+                        }
+                        out.extend_from_slice(index.bytes.get(from..to).ok_or_else(bad)?);
                     }
-                    out.extend_from_slice(index.bytes.get(from..to).ok_or_else(bad)?);
                 }
             }
         }
+        let end = out.len();
+        blocks.write(out)?;
         self.extensions(tree, out, &dirty)?;
+        if self.eoie {
+            Index::<H>::eoie(out, start, end)?;
+        }
         encode::finish::<H>(out, start, self.skip_hash)
     }
     fn extensions(&self, tree: Option<&[u8]>, out: &mut Vec<u8>, dirty: &[u64]) -> Result<()> {
@@ -105,13 +123,33 @@ impl<H: HashKind> Splice<'_, H> {
             let len = u32::try_from(out.len() - begin).map_err(|_| bad())?;
             out.get_mut(size..begin).ok_or_else(bad)?.copy_from_slice(&len.to_be_bytes());
         }
-        let mut undo = Undo::<H>::new(self.index.extension(b"REUC"));
-        for &n in &self.undo {
-            undo.record(self.index.row(n)?)?;
+        if let Some(stages) = &self.undo {
+            let mut undo = Undo::<H>::new(self.index.extension(b"REUC"));
+            for &n in stages {
+                undo.record(self.index.row(n)?)?;
+            }
+            undo.write(out)?;
         }
-        undo.write(out)?;
-        if let Some(data) = self.index.extension(b"UNTR") {
-            untracked::<H>(data, out)?;
+        if let Some(data) = self.untracked.unwrap_or_else(|| self.index.extension(b"UNTR")) {
+            let revised;
+            let mut paths = self.edits.iter().filter(|&&e| self.index.invalidates_listing(e)).peekable();
+            let payload = if paths.peek().is_some() {
+                let mut cache = UntrackedCache::<H>::parse(data)?;
+                for edit in paths {
+                    cache.invalidate(edit.path());
+                }
+                let mut builder = UntrackedBuilder::new(cache.header)?;
+                for dir in cache.directories {
+                    builder.push(dir)?;
+                }
+                revised = builder.finish()?;
+                &revised
+            } else {
+                data
+            };
+            out.extend_from_slice(b"UNTR");
+            out.extend_from_slice(&u32::try_from(payload.len()).map_err(|_| bad())?.to_be_bytes());
+            out.extend_from_slice(payload);
         }
         if let Some(m) = &self.index.monitor {
             m.write(out, dirty)?;
@@ -121,24 +159,4 @@ impl<H: HashKind> Splice<'_, H> {
         }
         Ok(())
     }
-}
-
-// Keep the settings and use Git's no-root form (dir.c:write_untracked_extension).
-fn untracked<H: HashKind>(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
-    let mut rest = data;
-    let ident = decode::varint(&mut rest)?;
-    decode::take(&mut rest, ident)?;
-    decode::take(&mut rest, 2 * 36 + 4)?;
-    for _ in 0..2 {
-        decode::take(&mut rest, H::LEN)?;
-    }
-    let name = memchr::memchr(0, rest).ok_or_else(bad)?;
-    decode::take(&mut rest, name + 1)?;
-    let header = data.get(..data.len() - rest.len()).ok_or_else(bad)?;
-    let size = u32::try_from(header.len() + 1).map_err(|_| bad())?;
-    out.extend_from_slice(b"UNTR");
-    out.extend_from_slice(&size.to_be_bytes());
-    out.extend_from_slice(header);
-    out.push(0);
-    Ok(())
 }

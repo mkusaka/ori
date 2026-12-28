@@ -14,6 +14,7 @@ struct Options<'a> {
     tags: bool,
     head: bool,
     verify: bool,
+    exists: bool,
     quiet: bool,
     hash: bool,
     dereference: bool,
@@ -35,6 +36,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--heads" | b"--branches" => opts.branches = true,
             b"--tags" => opts.tags = true,
             b"--verify" => opts.verify = true,
+            b"--exists" => opts.exists = true,
             b"--quiet" | b"-q" => opts.quiet = true,
             b"--dereference" | b"-d" => opts.dereference = true,
             b"--hash" | b"-s" => opts.hash = true,
@@ -57,6 +59,26 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitStatus> {
     let refs = revision::refs::<H>(&ctx.repo.layout)?;
+    if opts.exists {
+        if opts.verify || opts.exclude.is_some() {
+            return Ok(ExitStatus::Usage);
+        }
+        let [name] = opts.patterns.as_slice() else {
+            return Err(Error::invalid("--exists requires exactly one reference"));
+        };
+        let raw = RefName::new(name).and_then(|n| refs.read(n));
+        return Ok(match raw {
+            Ok(Some(_)) => ExitStatus::Success,
+            Ok(None) => {
+                eprintln!("error: reference does not exist");
+                ExitStatus::NoMatch
+            }
+            Err(e) => {
+                eprintln!("error: failed to look up reference: {e}");
+                ExitStatus::Failure
+            }
+        });
+    }
     if let Some(prefix) = opts.exclude {
         if opts.verify {
             return Ok(ExitStatus::Usage);

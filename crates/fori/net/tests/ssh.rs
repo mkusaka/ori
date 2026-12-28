@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 use fori_net::process::{Family, Ssh};
-use smol::{Timer, io::AsyncReadExt};
+use smol::Timer;
+use std::io::Read;
 use std::{ffi::OsStr, io, time::Duration};
 
 // Isolate environment overrides from concurrent tests; never start real ssh.
@@ -31,15 +32,15 @@ fn ssh_argv() -> io::Result<()> {
                 variant: Some(if mode == "ssh" { "simple" } else { &mode }.into()),
                 family: Some(Family::V6),
             };
-            let run = ssh.connect(OsStr::new("user@host"), Some(2222), OsStr::new("p'! a")).await;
+            let run = ssh.connect(OsStr::new("user@host"), Some(2222), OsStr::new("p'! a"));
             if mode == "simple" {
                 assert!(matches!(run,Err(e) if e.kind()==io::ErrorKind::Unsupported));
                 return Ok(());
             }
             let mut process = run?;
             let mut output = String::new();
-            process.output.read_to_string(&mut output).await?;
-            process.finish().await?;
+            process.output.read_to_string(&mut output)?;
+            process.finish()?;
             let args = match mode.as_str() {
                 "ssh" | "auto" => "-o\nSendEnv=GIT_PROTOCOL\n-6\n-p",
                 "tortoiseplink" => "-6\n-batch\n-P",

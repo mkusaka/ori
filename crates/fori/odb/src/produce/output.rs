@@ -1,0 +1,87 @@
+use super::{PackOptions, invalid};
+use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
+use std::io::Write;
+
+pub(super) struct Output<H: HashKind, W> {
+    sink: W,
+    hash: H::File,
+    header: Vec<u8>,
+    pub(super) pos: u64,
+}
+fn io(e: std::io::Error) -> Error {
+    Error::io("write pack", "output", e)
+}
+impl<H: HashKind, W: Write> Output<H, W> {
+    pub(super) fn start(sink: W, count: usize) -> Result<Self> {
+        let count = u32::try_from(count).map_err(|_| Error::unsupported("too many objects for one pack"))?;
+        let mut output = Self { sink, hash: Default::default(), header: Vec::with_capacity(12 + H::LEN), pos: 0 };
+        output.send(b"PACK\0\0\0\x02")?;
+        output.send(&count.to_be_bytes())?;
+        Ok(output)
+    }
+    fn send(&mut self, bytes: &[u8]) -> Result<()> {
+        self.pos = self.pos.checked_add(bytes.len() as u64).ok_or_else(invalid)?;
+        self.sink.write_all(bytes).map_err(io)?;
+        self.hash.update(bytes);
+        Ok(())
+    }
+    pub(super) fn entry(
+        &mut self,
+        kind: ObjectKind,
+        base: Option<(Id<H>, Option<u64>)>,
+        size: usize,
+        compressed: &[u8],
+        options: &PackOptions,
+    ) -> Result<()> {
+        let mut header = std::mem::take(&mut self.header);
+        header.clear();
+        match base {
+            None => header_bytes(type_code(kind), size, &mut header),
+            Some((_, Some(pos))) if options.delta_base_offset => {
+                header_bytes(6, size, &mut header);
+                let distance = self.pos.checked_sub(pos).filter(|n| *n > 0).ok_or_else(invalid)?;
+                offset(distance, &mut header);
+            }
+            Some((id, _)) => {
+                header_bytes(7, size, &mut header);
+                header.extend_from_slice(id.as_bytes());
+            }
+        }
+        self.send(&header)?;
+        self.header = header;
+        self.send(compressed)
+    }
+    pub(super) fn finish(mut self) -> Result<Id<H>> {
+        let id = self.hash.finish();
+        self.sink.write_all(id.as_bytes()).map_err(io)?;
+        self.sink.flush().map_err(io)?;
+        Ok(id)
+    }
+}
+fn offset(mut distance: u64, out: &mut Vec<u8>) {
+    let start = out.len();
+    out.push((distance & 127) as u8);
+    while distance >= 128 {
+        distance = (distance >> 7) - 1;
+        out.push(distance as u8 | 128);
+    }
+    out[start..].reverse();
+}
+pub(crate) fn type_code(kind: ObjectKind) -> u8 {
+    match kind {
+        ObjectKind::Commit => 1,
+        ObjectKind::Tree => 2,
+        ObjectKind::Blob => 3,
+        ObjectKind::Tag => 4,
+    }
+}
+pub(crate) fn header_bytes(kind: u8, mut size: usize, out: &mut Vec<u8>) {
+    let mut b = (kind << 4) | (size & 15) as u8;
+    size >>= 4;
+    while size != 0 {
+        out.push(b | 128);
+        b = (size & 127) as u8;
+        size >>= 7;
+    }
+    out.push(b);
+}

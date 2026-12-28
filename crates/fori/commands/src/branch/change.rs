@@ -129,6 +129,8 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
     let head = store.resolve(RefName::new(b"HEAD")?)?;
     let mut result = ExitStatus::Success;
+    let mut names = Vec::new();
+    let mut messages = Vec::new();
     for &short in &opts.names {
         let full = branch_name(ctx, short)?;
         let name = RefName::new(&full)?;
@@ -158,14 +160,16 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             result = ExitStatus::Failure;
             continue;
         }
-        let edit =
-            Edit { name, expected: Expected::Id(id), change: Change::Delete, follow: Follow::NoDeref, message: b"" };
-        refs::publish(ctx, store, &[edit], false)?;
         if !opts.quiet {
             let hex = id.hex();
             let abbrev = revision::abbreviated(&objects, id, &hex, minimum)?;
-            ctx.line(&[b"Deleted branch ".as_slice(), short, b" (was ", abbrev, b")."].concat())?;
+            messages.push([b"Deleted branch ".as_slice(), short, b" (was ", abbrev, b")."].concat());
         }
+        names.push(refs::UnconditionalDelete(full));
+    }
+    refs::delete_names(ctx, store, &names)?;
+    for message in messages {
+        ctx.line(&message)?;
     }
     Ok(result)
 }

@@ -37,7 +37,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--name-status" if opts.style != Style::NameOnly => opts.style = Style::NameStatus,
             b"--quiet" => opts.quiet = true,
             b"--exit-code" => opts.exit_code = true,
-            _ => return Ok(ExitStatus::Usage),
+            _ => return Err(Error::unsupported("diff option or revision")),
         }
     }
     if !cached || (!raw && opts.style == Style::Raw && !opts.quiet) {

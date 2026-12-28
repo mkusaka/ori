@@ -1,16 +1,19 @@
 //! The worktree: scan, filters, checkout.
 #![forbid(unsafe_code)]
+mod cache;
 pub mod checkout;
+pub use cache::{CacheUpdate, status_scan};
 mod clean;
 mod convert;
 pub use convert::CheckoutEol;
+mod encoding;
 mod filter;
 pub use filter::SmudgeFilters;
 pub use process::FilterMeta;
 mod literal;
 mod pages;
 mod paths;
-pub use literal::{Literal, literal};
+pub use literal::{Literal, ignored_directory, literal};
 pub use pages::{FactsPage, Observation, Selection, scan_pages};
 mod process;
 mod scan;

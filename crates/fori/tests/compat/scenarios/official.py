@@ -27,6 +27,19 @@ def add_nested(r):
     yield step('add', 'sub')
 
 
+def add_recursive(r):
+    r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'one')
+    yield step('add', '.')
+
+
+def add_ignored_dir(r):
+    r.write('.gitignore', b'*.ig\n')
+    r.write('d.ig/d.if', b'')
+    r.write('d.ig/d.ig', b'')
+    yield step('add', 'd.ig')
+
+
 def add_ignored(r):
     r.write('.gitignore', b'b\n')
     r.write('a', b'')
@@ -144,6 +157,7 @@ cases = {'official.object-storage': object_storage, 'official.add-untracked': ad
          'official.hasconfig-url': hasconfig_url, 'official.reflog-date': reflog_date,
          'official.reflog-blob': reflog_blob, 'official.add-glob': add_glob,
          'official.add-nested': add_nested, 'official.add-ignored': add_ignored,
+         'official.add-recursive': add_recursive, 'official.add-ignored-dir': add_ignored_dir,
          'official.add-stage2': add_stage2, 'official.add-options': add_options,
          'official.add-empty': add_empty, 'official.signoff-only': signoff_only,
          'official.commit-options': commit_options, 'official.diff-commits': diff_commits,

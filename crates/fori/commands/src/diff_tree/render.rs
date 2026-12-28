@@ -1,0 +1,170 @@
+use super::{
+    options::{Names, Options},
+    queue::Pair,
+    stats::Stats,
+};
+use crate::output_error;
+use fori_core::{HashKind, Id, Result};
+use fori_diff::{
+    quote_path,
+    text::{Stat, Workspace},
+};
+use std::io::Write;
+
+#[derive(Default)]
+pub(super) struct Render {
+    pub raw: Vec<u8>,
+    pub patch: Vec<u8>,
+    pub stats: Stats,
+    text: Workspace,
+    hunks: Vec<u8>,
+    a: Vec<u8>,
+    b: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+pub(super) struct File<'a, H: HashKind> {
+    pub pair: &'a Pair<H>,
+    pub from: Option<&'a [u8]>,
+    pub path: &'a [u8],
+    pub old: &'a [u8],
+    pub new: &'a [u8],
+    pub widths: [usize; 2],
+    pub high: bool,
+}
+
+fn oid<H: HashKind>(out: &mut Vec<u8>, id: Id<H>, width: usize) {
+    let hex = id.hex();
+    out.extend_from_slice(hex.as_bytes().get(..width).unwrap_or(hex.as_bytes()));
+}
+
+impl<H: HashKind> File<'_, H> {
+    fn names(&self, opts: &Options, out: &mut Vec<u8>, full: bool) -> Result<()> {
+        let p = self.pair;
+        if opts.names == Names::Raw {
+            let [left, right] = if full { [usize::MAX; 2] } else { self.widths };
+            write!(out, ":{:06o} {:06o} ", p.old.mode, p.new.mode).map_err(output_error)?;
+            oid(out, p.old.id, left);
+            out.push(b' ');
+            oid(out, p.new.id, right);
+            out.push(b' ');
+        }
+        let path = |out: &mut Vec<u8>, name: &[u8]| {
+            if opts.z {
+                out.extend_from_slice(name);
+            } else {
+                quote_path(out, name, self.high);
+            }
+        };
+        if opts.names != Names::Only {
+            out.push(p.status);
+            let sep = if opts.z { 0 } else { b'\t' };
+            if let Some(from) = self.from {
+                write!(out, "{:03}", p.score).map_err(output_error)?;
+                out.push(sep);
+                path(out, from);
+            }
+            out.push(sep);
+        }
+        path(out, self.path);
+        out.push(opts.term());
+        Ok(())
+    }
+}
+
+fn label(out: &mut Vec<u8>, scratch: &mut Vec<u8>, prefix: &[u8], name: &[u8], high: bool) {
+    scratch.clear();
+    scratch.extend_from_slice(prefix);
+    scratch.extend_from_slice(name);
+    out.clear();
+    quote_path(out, scratch, high);
+}
+
+impl Render {
+    pub(super) fn file<H: HashKind>(&mut self, opts: &Options, file: File<'_, H>, full_raw: bool) -> Result<bool> {
+        let p = file.pair;
+        self.hunks.clear();
+        let stat = if opts.patch {
+            self.text.unified(file.old, file.new, opts.unified, &mut self.hunks)?
+        } else if opts.bodies() {
+            self.text.stat(file.old, file.new, opts.unified)?
+        } else {
+            Stat::Text { added: 0, deleted: 0 }
+        };
+        let unchanged = stat == Stat::Text { added: 0, deleted: 0 } && p.status == b'M' && p.old.mode == p.new.mode;
+        if !opts.quiet && opts.names != Names::None {
+            file.names(opts, &mut self.raw, full_raw)?;
+        }
+        if unchanged && opts.bodies() {
+            return Ok(false);
+        }
+        if !opts.quiet {
+            if opts.summary() {
+                self.stats.record(opts, stat, file.from, file.path, file.high)?;
+            }
+            if opts.patch {
+                self.patch(&file, opts, stat)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn patch<H: HashKind>(&mut self, file: &File<'_, H>, opts: &Options, stat: Stat) -> Result<()> {
+        let p = file.pair;
+        let out = &mut self.patch;
+        label(&mut self.a, &mut self.scratch, b"a/", file.from.unwrap_or(file.path), file.high);
+        label(&mut self.b, &mut self.scratch, b"b/", file.path, file.high);
+        out.extend_from_slice(b"diff --git ");
+        out.extend_from_slice(&self.a);
+        out.push(b' ');
+        out.extend_from_slice(&self.b);
+        out.push(b'\n');
+        if p.old.mode == 0 {
+            writeln!(out, "new file mode {:06o}", p.new.mode).map_err(output_error)?;
+        } else if p.new.mode == 0 {
+            writeln!(out, "deleted file mode {:06o}", p.old.mode).map_err(output_error)?;
+        } else if p.old.mode != p.new.mode {
+            writeln!(out, "old mode {:06o}\nnew mode {:06o}", p.old.mode, p.new.mode).map_err(output_error)?;
+        }
+        if let Some(from) = file.from {
+            let what = if p.status == b'C' { "copy" } else { "rename" };
+            write!(out, "similarity index {}%\n{what} from ", p.score).map_err(output_error)?;
+            quote_path(out, from, file.high);
+            write!(out, "\n{what} to ").map_err(output_error)?;
+            quote_path(out, file.path, file.high);
+            out.push(b'\n');
+        }
+        if p.old.id == p.new.id {
+            return Ok(());
+        }
+        let [left, right] = if opts.full_index { [usize::MAX; 2] } else { file.widths };
+        out.extend_from_slice(b"index ");
+        oid(out, p.old.id, left);
+        out.extend_from_slice(b"..");
+        oid(out, p.new.id, right);
+        if p.old.mode == p.new.mode {
+            write!(out, " {:06o}", p.old.mode).map_err(output_error)?;
+        }
+        out.push(b'\n');
+        let a = if p.old.mode == 0 { b"/dev/null".as_slice() } else { &self.a };
+        let b = if p.new.mode == 0 { b"/dev/null".as_slice() } else { &self.b };
+        if matches!(stat, Stat::Binary { .. }) {
+            out.extend_from_slice(b"Binary files ");
+            out.extend_from_slice(a);
+            out.extend_from_slice(b" and ");
+            out.extend_from_slice(b);
+            out.extend_from_slice(b" differ\n");
+        } else if !self.hunks.is_empty() {
+            for (prefix, path) in [(b"--- ", a), (b"+++ ", b)] {
+                out.extend_from_slice(prefix);
+                out.extend_from_slice(path);
+                if path.contains(&b' ') && !path.starts_with(b"\"") {
+                    out.push(b'\t');
+                }
+                out.push(b'\n');
+            }
+            out.extend_from_slice(&self.hunks);
+        }
+        Ok(())
+    }
+}

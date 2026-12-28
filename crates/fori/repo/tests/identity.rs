@@ -8,6 +8,15 @@ fn identities() {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git"));
     if env::var_os("FORI_IDENT_CHILD").is_some() {
         let mut config = Config::default();
+        if env::var_os("FORI_ACCOUNT").is_some() {
+            let result = Command::new(&git).args(["var", "GIT_AUTHOR_IDENT"]).output().unwrap();
+            let actual = config.author();
+            assert_eq!(actual.is_ok(), result.status.success());
+            if let Ok(id) = actual {
+                assert_eq!(id, result.stdout.strip_suffix(b"\n").unwrap())
+            }
+            return;
+        }
         config
             .parse(
                 Source { scope: Scope::Global, file: None },
@@ -84,6 +93,23 @@ fn identities() {
             .output()
             .unwrap();
         assert!(status.status.success(), "{date}: {}", String::from_utf8_lossy(&status.stdout));
+    }
+    for only in [false, true] {
+        let mut child = Command::new(env::current_exe().unwrap());
+        child
+            .current_dir(&root)
+            .env_clear()
+            .env("HOME", &root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("FORI_IDENT_CHILD", "1")
+            .env("FORI_ACCOUNT", "1")
+            .env("FORI_GIT", &git)
+            .env("GIT_AUTHOR_DATE", "@1234567890 +0900");
+        if only {
+            child.env("EMAIL", "account@example.org");
+        }
+        assert!(child.args(["--exact", "identities"]).status().unwrap().success())
     }
     fs::remove_dir_all(root).unwrap();
 }

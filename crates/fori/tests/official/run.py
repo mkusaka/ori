@@ -64,7 +64,9 @@ def run(root, script, side, out, kind, timeout):
                TEST_OUTPUT_DIRECTORY=str(root), LC_ALL='C', TEST_NO_MALLOC_CHECK='1',
                GIT_TEST_CHAIN_LINT='0', GIT_TEST_EXT_CHAIN_LINT='0',
                GIT_TEST_INSTALLED=str(root / side), GIT_TEST_EXEC_PATH=str(root / side),
-               GIT_TEST_DEFAULT_HASH=h, GIT_TEST_DEFAULT_REF_FORMAT=refs)
+               GIT_TEST_DEFAULT_HASH=h, GIT_TEST_DEFAULT_REF_FORMAT=refs,
+               # Git 2.98's test-lib consumes the longer spelling.
+               GIT_TEST_DEFAULT_REF_STORAGE_FORMAT=refs)
     tap = out / f'{script}.{side}.tap'
     start = time.monotonic()
     expired = False
@@ -95,11 +97,26 @@ def run(root, script, side, out, kind, timeout):
                 plan=int(plan[1]) if plan else None)
 
 
+def collect_trace(root, trace):
+    # Start a fresh trace even if a script skipped before its first Git call.
+    with trace.open('wb') as log:
+        for path in [root / 'calls', *root.glob('pending-*')]:
+            if path.exists():
+                with path.open('rb') as source:
+                    shutil.copyfileobj(source, log)
+                path.unlink()
+
+
 def calls(path):
     if path.exists():
-        for line in path.read_text().splitlines():
-            case, reason, cmd, rest = line.split('\t', 3)
-            yield case, cmd.strip('"'), reason, rest
+        with path.open(errors='replace') as stream:
+            for line in stream:
+                fields = line.rstrip('\n').split('\t', 3)
+                if len(fields) != 4:
+                    yield '', '(incomplete)', 'interrupted', line
+                    continue
+                case, reason, cmd, rest = fields
+                yield case, cmd.strip('"'), reason, rest
 
 
 def compare(script, baseline, candidate, trace, expected):
@@ -109,7 +126,7 @@ def compare(script, baseline, candidate, trace, expected):
     for case, cmd, reason, detail in calls(trace):
         counts[cmd][reason] += 1
         used[case].add(cmd)
-        if reason in ('panic', 'signal', 'changed', 'unverified'):
+        if reason in ('panic', 'signal', 'changed', 'unverified', 'interrupted'):
             alerts[case].append([cmd, reason, detail])
     differences = []
     passed = 0
@@ -140,11 +157,20 @@ def table(results):
     for row in results:
         for cmd, values in row['commands'].items():
             totals[cmd].update(values)
-    columns = 'fori unsupported server changed unverified panic signal passed failed'.split()
+    columns = 'fori unsupported server changed unverified interrupted panic signal passed failed'.split()
     print(f'{"command":24}', *(f'{k:>11}' for k in columns))
     for cmd, values in sorted(totals.items()):
         print(f'{cmd:24}', *(f'{values[k]:11}' for k in columns))
     print('Cases:', sum(r['passed'] for r in results), 'passed,', sum(r['failed'] for r in results), 'failed')
+
+
+def share(scripts, spec):
+    if not re.fullmatch(r'[1-9][0-9]*/[1-9][0-9]*', spec):
+        raise ValueError('expected --share K/N, both positive')
+    k, total = map(int, spec.split('/'))
+    if k > total:
+        raise ValueError('need 1 <= K <= N')
+    return scripts[k-1::total]
 
 
 def main():
@@ -159,15 +185,19 @@ def main():
     ap.add_argument('--kind', choices=[h+'-'+r for h in ('sha1','sha256') for r in ('files','reftable')],
                     default=os.getenv('GIT_TEST_DEFAULT_HASH', 'sha1')+'-'+os.getenv('GIT_TEST_DEFAULT_REF_FORMAT', 'files'))
     a = ap.parse_args()
-    k, total = map(int, a.share.split('/'))
-    if not 1 <= k <= total:
-        ap.error('need 1 <= K <= N')
+    if a.timeout < 1:
+        ap.error('need a positive timeout')
     build = a.upstream.resolve(strict=True)
     scripts = sorted(p.name for p in (build / 't').glob('t[0-9][0-9][0-9][0-9]-*.sh'))
     for prefix in a.scripts:
         if not any(s.startswith(prefix) for s in scripts):
             ap.error('unknown script: ' + prefix)
-    scripts = [s for s in scripts if not a.scripts or s.startswith(tuple(a.scripts))][k-1::total]
+    try:
+        scripts = share([s for s in scripts if not a.scripts or s.startswith(tuple(a.scripts))], a.share)
+    except ValueError as error:
+        ap.error(str(error))
+    if not scripts:
+        ap.error('empty share: check --upstream and --share')
     if sys.platform == 'darwin' and len(scripts) != 1:
         ap.error('select one script on macOS')
     expected = {}
@@ -186,8 +216,7 @@ def main():
             ref = run(root, script, 'baseline', a.out, a.kind, a.timeout)
             got = run(root, script, 'candidate', a.out, a.kind, a.timeout)
             trace = a.out / (script + '.calls')
-            if (root / 'calls').exists():
-                shutil.move(root / 'calls', trace)
+            collect_trace(root, trace)
             row = compare(script, ref, got, trace, expected)
             results.append(row)
             (a.out / (script + '.json')).write_text(json.dumps(dict(kind=a.kind, **row))+'\n')

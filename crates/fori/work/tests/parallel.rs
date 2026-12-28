@@ -44,6 +44,10 @@ fn ranges() {
             })
             .unwrap();
             assert_eq!(seen, selected);
+            let other =
+                fori_index::Image::<Sha1>::open(image.original_bytes().to_vec(), Default::default(), false).unwrap();
+            let foreign = [other.slot(0).unwrap()];
+            assert!(scan_pages(&repo, &image, Selection::Slots(&foreign), |_| unreachable!()).is_err());
             selected.reverse();
             assert!(scan_pages(&repo, &image, Selection::Slots(&selected), |_| unreachable!()).is_err());
             let mut cursor = index.cursor();

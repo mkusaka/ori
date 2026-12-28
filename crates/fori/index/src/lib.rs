@@ -12,6 +12,7 @@ pub use image::{Image, MonitorView, Slot};
 mod layout;
 mod merge;
 pub use merge::{Edit, WriteOptions};
+mod offsets;
 mod rewrite;
 mod splice;
 pub use splice::Splice;
@@ -20,10 +21,14 @@ mod stat;
 #[cfg(test)]
 mod storage_tests;
 mod undo;
+mod untracked;
+mod untracked_builder;
 use decode::{bad, take, word};
 use fori_core::{Error, FileDigest, HashKind, Id, Result};
 pub use stat::{Comparison, StatData, StatOptions, Timestamp};
 use std::ops::Range;
+pub use untracked::{UntrackedCache, UntrackedDir, UntrackedHeader};
+pub use untracked_builder::UntrackedBuilder;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Flags {
@@ -96,6 +101,9 @@ impl<H: HashKind> Index<H> {
         }
         let count = word(&mut data)? as usize;
         let layout = layout::Layout::read::<H>(&mut data, body, count, version, time, nanos)?;
+        if option_env!("FORI_IMAGE_TRACE").is_some() {
+            eprintln!("Index decode: {count} rows checksum={}", checksum.hex().as_str());
+        }
         let end = body.len() - data.len();
         let mut extensions = Vec::new();
         while !data.is_empty() {

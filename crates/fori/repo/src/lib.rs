@@ -9,7 +9,7 @@ mod identity;
 mod policies;
 mod storage;
 pub use hooks::Hooks;
-pub use policies::{Abbrev, Conversion, Driver, Policies, SafeCrlf};
+pub use policies::{Abbrev, CachePolicy, Conversion, Driver, Policies, SafeCrlf, UntrackedPolicy};
 pub use storage::Storage;
 mod rules;
 pub use attributes::{Attribute, Attributes, Resolved};

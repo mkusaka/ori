@@ -19,6 +19,11 @@ fn segment(sizes: &[u64], factor: u8) -> Option<Range<usize>> {
 }
 
 impl<H: HashKind> Reftable<H> {
+    /// `pack-refs` operates on the current worktree stack only.
+    pub fn optimize(&self, geometric: bool) -> Result<()> {
+        compact::<H>(&self.dir, geometric, self.settings)
+    }
+
     /// Merge all tables, discarding tombstones no longer hiding an older entry.
     pub fn pack_refs(&self) -> Result<()> {
         if let Some(common) = &self.common {

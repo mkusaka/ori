@@ -21,6 +21,7 @@ struct Options<'a> {
     quiet: bool,
     update: bool,
     existing: bool,
+    ignore_skip: bool,
     stage: u8,
     paths: Vec<&'a [u8]>,
 }
@@ -38,6 +39,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--quiet" => opts.quiet = true,
             b"--index" => opts.update = true,
             b"--no-create" => opts.existing = true,
+            b"--ignore-skip-worktree-bits" => opts.ignore_skip = true,
             b"--stage=1" => opts.stage = 1,
             b"--stage=2" => opts.stage = 2,
             b"--stage=3" => opts.stage = 3,
@@ -71,6 +73,37 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
+fn normalize(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
+    use std::path::{Component, Path};
+    let arg = Path::new(std::ffi::OsStr::from_bytes(input));
+    let outside = || Error::invalid("checkout-index path outside repository");
+    let relative = if arg.is_absolute() {
+        arg.strip_prefix(ctx.root()?).map_err(|_| outside())?.to_path_buf()
+    } else {
+        Path::new(std::ffi::OsStr::from_bytes(&ctx.repo.layout.prefix)).join(arg)
+    };
+    let mut name = Vec::new();
+    for part in relative.components() {
+        match part {
+            Component::Normal(s) => {
+                if !name.is_empty() {
+                    name.push(b'/');
+                }
+                name.extend_from_slice(s.as_bytes());
+            }
+            Component::ParentDir if !name.is_empty() => {
+                name.truncate(name.iter().rposition(|b| *b == b'/').unwrap_or(0))
+            }
+            Component::CurDir => (),
+            _ => return Err(outside()),
+        }
+    }
+    if !name.is_empty() && input.ends_with(b"/") {
+        name.push(b'/');
+    }
+    Ok(name)
+}
+
 fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let lock = opts.update.then(|| LockedIndex::<H>::take(ctx)).transpose()?;
@@ -87,26 +120,43 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     if opts.all {
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
-            if entry.stage == opts.stage && entry.path.starts_with(prefix) && !entry.flags.skip_worktree {
+            if entry.stage == opts.stage
+                && entry.path.starts_with(prefix)
+                && (opts.ignore_skip || !entry.flags.skip_worktree)
+            {
                 entries.push(entry);
             }
         }
     } else {
         let mut cursor = base.index.cursor();
         for name in opts.paths {
-            let path = [prefix, name].concat();
-            RepoPath::new(&path)?;
-            if let Some(entry) = cursor.get(&path, opts.stage)? {
-                entries.push(entry);
-            } else {
-                if !opts.quiet {
-                    eprintln!("git checkout-index: {} is not in the cache", String::from_utf8_lossy(name));
-                }
-                status = ExitStatus::Failure;
+            let path = normalize(ctx, name)?;
+            let entry = cursor.get(&path, opts.stage)?;
+            if let Some(selected) = entry.filter(|e| opts.ignore_skip || !e.flags.skip_worktree) {
+                entries.push(selected);
+                continue;
+            }
+            status = ExitStatus::Failure;
+            if !opts.quiet {
+                let reason = if entry.is_some() {
+                    "has skip-worktree enabled; use '--ignore-skip-worktree-bits' to checkout".to_owned()
+                } else if cursor.get(&path, 0)?.is_some()
+                    || cursor.get(&path, 1)?.is_some()
+                    || cursor.get(&path, 2)?.is_some()
+                    || cursor.get(&path, 3)?.is_some()
+                {
+                    if opts.stage == 0 {
+                        "is unmerged".to_owned()
+                    } else {
+                        format!("does not exist at stage {}", opts.stage)
+                    }
+                } else {
+                    "is not in the cache".to_owned()
+                };
+                eprintln!("git checkout-index: {} {reason}", String::from_utf8_lossy(&path));
             }
         }
         entries.sort_unstable_by_key(|entry| entry.path);
-        entries.dedup_by_key(|entry| entry.path);
     }
     let policy = ctx.repo.policies()?.stat;
     let store = ctx.objects::<H>()?;
@@ -117,9 +167,20 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         })?;
     let empty = fori_core::hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut data = Vec::new();
-    let mut paths = Vec::new();
+    let mut paths = Vec::<PathState<'_, H>>::new();
     for entry in entries {
         let path = RepoPath::new(entry.path)?;
+        // An earlier occurrence creates the leaf. Only -u refreshes the cached
+        // stat for the next occurrence to recognize it as already up to date.
+        if paths.last().is_some_and(|prior| prior.path == path) {
+            if !opts.force && !opts.update {
+                if !opts.quiet {
+                    eprintln!("{} already exists, no checkout", String::from_utf8_lossy(entry.path));
+                }
+                status = ExitStatus::Failure;
+            }
+            continue;
+        }
         let disk = match tree.stat(path)? {
             None if opts.existing => continue,
             None => Disk::Missing,
@@ -152,9 +213,10 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     let Decision::Ready(plan) = plan(paths, Mode::Discard)? else {
         return Err(Error::invalid("checkout-index refused"));
     };
-    let stats = materialize(ctx, &store, base, &tree, &plan)?;
-    if opts.update {
+    let stats = materialize(ctx, &store, base, None, &tree, &plan)?;
+    if opts.update && status == ExitStatus::Success {
         let mut updates = Updates::for_image(base);
+        updates.force_write = true;
         for ((path, _), stat) in plan.files.iter().zip(stats) {
             updates.push(path.as_bytes(), Action::Refresh(stat));
         }
@@ -165,16 +227,21 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     Ok(status)
 }
 
-fn materialize<H: HashKind>(
+pub(super) fn materialize<H: HashKind>(
     ctx: &Context<'_>,
     store: &fori_odb::ObjectStore<H>,
     base: &Snapshot<H>,
+    source: Option<fori_core::Id<H>>,
     tree: &Worktree,
     plan: &Plan<'_, H>,
 ) -> Result<Vec<StatData>> {
     let mut reader = store.reader();
     let config = &ctx.repo.policies()?.conversion;
-    let mut attrs = SnapshotAttributes::from_index(&ctx.repo, &base.index, |id, buf| reader.read(id, buf))?;
+    let read = |id: &fori_core::Id<H>, buf: &mut Vec<u8>| reader.read(id, buf);
+    let mut attrs = match source {
+        Some(id) => SnapshotAttributes::from_tree(&ctx.repo, id, read)?,
+        None => SnapshotAttributes::from_index(&ctx.repo, &base.index, read)?,
+    };
     let mut recipes = Vec::with_capacity(plan.files.len());
     for (path, item) in &plan.files {
         let recipe = if item.mode & 0o170000 == 0o100000 {

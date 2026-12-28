@@ -23,6 +23,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     };
     let mut stdin = false;
     let mut format = None;
+    let mut fsck = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let bytes = arg.as_bytes();
@@ -30,12 +31,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--stdin" => stdin = true,
             b"--fix-thin" => opts.fix_thin = true,
             b"--strict" => opts.strict = true,
-            _ if bytes.starts_with(b"--strict=") => {
-                opts.strict = true;
-                let settings = std::str::from_utf8(&bytes[9..]).map_err(|_| Error::invalid("invalid fsck options"))?;
-                for setting in settings.split([',', ' ']).filter(|s| !s.is_empty()) {
-                    let (name, level) = setting.split_once('=').ok_or_else(|| Error::invalid("invalid fsck option"))?;
-                    opts.fsck.set(name, level)?;
+            b"--fsck-objects" => opts.fsck_objects = true,
+            _ if bytes.starts_with(b"--strict=") || bytes.starts_with(b"--fsck-objects=") => {
+                opts.strict |= bytes.starts_with(b"--strict=");
+                opts.fsck_objects = true;
+                let settings = bytes.splitn(2, |&b| b == b'=').nth(1).unwrap_or_default();
+                for setting in settings.split(|&b| matches!(b, b',' | b' ')).filter(|s| !s.is_empty()) {
+                    let mut pair = setting.splitn(2, |&b| b == b'=');
+                    let key = pair.next().unwrap_or_default();
+                    let value = pair.next().ok_or_else(|| Error::invalid("invalid fsck option"))?;
+                    fsck.push((key, value));
                 }
             }
             b"--keep" => opts.keep = Some(Vec::new()),
@@ -72,10 +77,51 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.output.is_none() && opts.pack_path.as_ref().is_some_and(|p| p.extension().is_none_or(|e| e != "pack")) {
         return Err(Error::invalid("packfile name must end with .pack"));
     }
-    match format.unwrap_or(ctx.repo.layout.format) {
+    let format = format.unwrap_or(ctx.repo.layout.format);
+    opts.fsck.modules = Some(modules);
+    for (key, value) in fsck {
+        match format {
+            Format::Sha1 => opts.fsck.setting::<Sha1>(key, value, &ctx.cwd)?,
+            Format::Sha256 => opts.fsck.setting::<Sha256>(key, value, &ctx.cwd)?,
+        }
+    }
+    match format {
         Format::Sha1 => receive::<Sha1>(ctx, opts, stdin),
         Format::Sha256 => receive::<Sha256>(ctx, opts, stdin),
     }
+}
+pub(crate) fn modules(bytes: &[u8], policy: &fori_odb::Fsck) -> Result<()> {
+    let mut config = fori_repo::Config::default();
+    if config.parse(fori_repo::Source { scope: fori_repo::Scope::Local, file: None }, bytes).is_err() {
+        return policy.issue("gitmodulesparse");
+    }
+    for (_, key, value) in config.entries() {
+        let Some(key) = key.strip_prefix(b"submodule.") else { continue };
+        let Some(at) = key.iter().rposition(|&b| b == b'.') else { continue };
+        let (name, attr) = key.split_at(at);
+        if name.is_empty() || name.split(|&b| matches!(b, b'/' | b'\\')).any(|part| part == b"..") {
+            policy.issue("gitmodulesname")?;
+        }
+        let Some(value) = value else { continue };
+        match attr {
+            b".path" if value.starts_with(b"-") => policy.issue("gitmodulespath")?,
+            b".update" if value.starts_with(b"!") => policy.issue("gitmodulesupdate")?,
+            b".url" if invalid_url(value) => policy.issue("gitmodulesurl")?,
+            _ => (),
+        }
+    }
+    Ok(())
+}
+fn invalid_url(mut url: &[u8]) -> bool {
+    if url.starts_with(b"-") || url.contains(&b'\n') || url.windows(3).any(|w| w.eq_ignore_ascii_case(b"%0a")) {
+        return true;
+    }
+    let mut parent = false;
+    while let Some(tail) = url.strip_prefix(b"../").or_else(|| url.strip_prefix(b"./")) {
+        parent |= url.starts_with(b"../");
+        url = tail;
+    }
+    parent && matches!(url.first(), Some(b':' | b'/'))
 }
 fn receive<H: HashKind>(ctx: &mut Context<'_>, mut opts: ReceiveOptions, stdin: bool) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;

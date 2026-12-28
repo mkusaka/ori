@@ -2,12 +2,13 @@
 """Exercise the real shim with a client which deliberately breaks refusal rules."""
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
 
-from run import calls
+from run import calls, collect_trace, compare, parse, prepare, run, share
 
 
 def main(wrapper, build):
@@ -30,6 +31,7 @@ case "$MODE" in
     output) echo visible ;;
     fail) exit 1 ;;
     server) exit 42 ;;
+    wait) printf ready; read line; exit 0 ;;
 esac
 echo 'fatal: not supported by fori yet: control' >&2
 exit 128
@@ -53,6 +55,60 @@ exit 128
                 assert p.stdout.startswith(b'git version 2.98.0'), p
             print(mode, last[1], reason, p.returncode)
 
+        with subprocess.Popen(['git', 'cat-file', '--batch'], cwd=fixture,
+                              env=dict(env, MODE='wait', FORI_CASE='7'),
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+            try:
+                assert select.select([p.stdout], [], [], 5)[0], 'missing partial batch reply'
+                assert p.stdout.read(5) == b'ready'
+            finally:
+                p.kill()
+                p.communicate(timeout=5)
+        trace = root / 'control.calls'
+        collect_trace(root, trace)
+        pending = [row for row in calls(trace) if row[2] == 'interrupted']
+        assert len(pending) == 1 and pending[0][:2] == ('7', 'cat-file'), pending
+        assert '--batch' in pending[0][3]
+        baseline = dict(cases=parse('not ok 1 - excluded\nok 2 # skip prereq\nok 7 - batch'))
+        candidate = dict(cases={}, timeout=True)
+        result = compare('probe', baseline, candidate, trace, {})
+        assert result['failed'] == 1 and result['findings'][0]['category'] == 'time limit'
+        assert result['commands']['cat-file']['failed'] == 1
+        print('interrupted batch call recorded; only reference passes counted')
+
+
+def formats(wrapper, build):
+    # Probe what test-lib actually created, not just the variables sent to it.
+    with tempfile.TemporaryDirectory(prefix='fo-', dir='/tmp') as tmp:
+        root = Path(tmp).resolve()
+        mock = root / 'refuse'
+        mock.write_text('#!/bin/sh\necho "fatal: not supported by fori yet: probe" >&2\nexit 128\n')
+        mock.chmod(0o755)
+        scripts = sorted((Path(build) / 't').glob('t[0-9][0-9][0-9][0-9]-*.sh'))
+        parts = [share(scripts, f'{k}/32') for k in range(1, 33)]
+        assert all(parts) and sorted(s for part in parts for s in part) == scripts
+        print(len(scripts), 'scripts covered exactly once in 32 shares')
+        prepare(root, Path(build).resolve(), mock, wrapper)
+        script = 't9999-format-probe.sh'
+        for kind in ('sha1-files', 'sha1-reftable', 'sha256-files', 'sha256-reftable'):
+            h, refs = kind.split('-')
+            (root / 't' / script).write_text(f'''test_description="report actual repository kind"
+. ./test-lib.sh
+test_expect_success "{kind}" '
+    test "$(git rev-parse --show-object-format)" = {h} &&
+    test "$(git rev-parse --show-ref-storage-format)" = {refs} &&
+    test "$(git --exec-path)" = "$GIT_EXEC_PATH" &&
+    git -c alias.probe="!git version" probe
+'
+test_done
+''')
+            result = run(root, script, 'candidate', root, kind, 30)
+            assert result['exit'] == 0 and result['cases']['1']['status'] == 'pass', result
+            assert any(n == '1' and cmd == 'version' for n, cmd, *_ in calls(root / 'calls'))
+            (root / 'calls').unlink()
+            print(kind, 'actual repository and nested alias OK')
+
 
 if __name__ == '__main__':
     main(*sys.argv[1:])
+    formats(*sys.argv[1:])

@@ -35,7 +35,8 @@ impl<H: HashKind> Scores<H> {
     ) -> Result<Matches> {
         let area = sources.len().saturating_mul(targets.len());
         let threads = parallel::workers(area / 512, workers);
-        let first_limit = if threads > 1 { 1 } else { config.limit };
+        let limit = if config.limit == 0 { Renames::default().limit } else { config.limit };
+        let first_limit = if threads > 1 { 1 } else { limit };
         let mut failure = None;
         let mut preliminary = BTreeMap::new();
         let first = select(sources, targets, config.minimum, first_limit, |i, j| {
@@ -70,7 +71,7 @@ impl<H: HashKind> Scores<H> {
         }
         let n = sources.len().saturating_sub(first.pairs.len());
         let m = targets.len().saturating_sub(first.pairs.len());
-        if config.limit != 0 && (n as u128) * (m as u128) > (config.limit as u128).pow(2) {
+        if (n as u128) * (m as u128) > (limit as u128).pow(2) {
             return Ok(first);
         }
         let mut left = Columns::new(sources);
@@ -98,7 +99,7 @@ impl<H: HashKind> Scores<H> {
         let src = left.refs(&self.signatures)?;
         let dst = right.refs(&self.signatures)?;
         let mut window = Window::default();
-        let result = select(sources, targets, config.minimum, config.limit, |i, j| {
+        let result = select(sources, targets, config.minimum, limit, |i, j| {
             if failure.is_some() {
                 return 0;
             }

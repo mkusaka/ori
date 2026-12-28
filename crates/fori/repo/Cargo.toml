@@ -15,5 +15,6 @@ fori-core.workspace = true
 fori-index.workspace = true
 fori-refs.workspace = true
 memchr.workspace = true
+nix = { workspace = true, features = ["user", "hostname"] }
 jiff.workspace = true
 rustix.workspace = true

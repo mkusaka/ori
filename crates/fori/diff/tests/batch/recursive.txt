@@ -1,0 +1,26 @@
+# Rebuilt from Git t6416 unless specified. Each column is a complete tree.
+# Initial | earlier base | later base | two resolutions | optional further pair
+rename one=#1:10 two=#11:20 | three=#1:10 two=#11:20 | one=#1:10 three=#11:20 | one=#1:10 three=#11:20 | three=#1:10 two=#11:20
+rename-modify one=#1:10 two=#11:20 | three=#1:10 two=#11:20:more | one=#1:10 three=#11:20 | one=#1:10 three=#11:20 | three=#1:10 two=#11:20:more
+rename-add a=#0:9 | a=#0:10 new_a=#0:7:foobar | new_a=#0:9 | new_a=#0:10 | new_a=#0:7:bad_merge
+rename-add-swapped a=#0:9 | new_a=#0:9 | a=#0:10 new_a=#0:7:foobar | new_a=#0:10 | new_a=#0:7:bad_merge
+modify-delete file=A | | file=B | file=B |
+D1-E1 | a/file=a:b:c:d:e:f:g | a=#1:7 | a=#1:7 | a/file=a:b:c:d:e:f:g
+D1-E2 | a/file=a:b:c:d:e:f:g | a=#1:7 | a=#1:7 | a/file=a:b:c:d:e:f:g:h
+D1-E3 | a/file=a:b:c:d:e:f:g | a=#1:7 | a=#1:7 | a=#1:8
+D1-E4 | a/file=a:b:c:d:e:f:g | a=#1:7 | a=#1:7 | a2=#1:8
+D2-E4 | a/file=a:b:c:d:e:f:g | a=#1:7 | a2=#1:7 | a2=#1:8
+1to2-modify a=#1:6 | b=#1:7 | c=#1:6 | newname=#1:7 | newname=#1:8
+add-source a=lots:of:words:and:content | b=lots:of:words:and:content | c=lots:of:words:and:content a=#2:7 | b=lots:of:words:and:content c=lots:of:words:and:content a=#1:7 | b=lots:of:words:and:content c=lots:of:words:and:content a=#2:8
+add-dest a= | b= c=#1:7 | c= | a= c=#1:7 | a= c=#1:8
+symlink-modify ~fickle=lagoon | ~fickle=disneyland | ~fickle=home | ~fickle=disneyland | ~fickle=home
+symlink-add | ~fickle=disneyland | ~fickle=home | ~fickle=disneyland | ~fickle=home
+submodule-modify ^repo=base | ^repo=B | ^repo=C | ^repo=B | ^repo=C
+submodule-add | ^repo=B | ^repo=C | ^repo=B | ^repo=C
+types | ^path=B | ~path=C | ^path=B | ~path=C
+mode | source_me.bash=command | +source_me.bash=command | source_me.bash=command | +source_me.bash=command
+nested a=%:a b=%:b | a=%:a:a_L1 b=%:b:b_L1 | a=%:a:a_R1 b=%:b:b_R1 | a=%:a:a_L2 m=%:b:b_L2 | m=%:a:a_R2 b=%:b:b_R2
+nested-virtual content=% | content=%:left | content=%:right | content=%:left | content=%:right | content=%:left | content=%:right
+t6422-preliminary | folder/A folder/B folder/C folder/D folder/E | ^folder=sub | ^folder=sub | folder/A folder/B folder/C folder/D folder/E
+t6423-13e a/z a/y | b/z b/y | a/z a/y a/x | b/z b/y b/x | b/z b/y a/x
+t6430-same file=zero | file=zero | file=zero | file=zero | file=zero

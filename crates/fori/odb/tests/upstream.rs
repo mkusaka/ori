@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+mod produce;
+mod strict;
 use fori_core::{HashKind, Id, ObjectKind, Sha1, Sha256};
 use fori_odb::{ObjectStore, Prefix, StoreOptions};
 use std::fs;

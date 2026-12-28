@@ -56,6 +56,7 @@ struct Directory {
 }
 #[derive(Default)]
 pub(super) struct Layout {
+    pub owner: u32,
     pub rows: Vec<Span>,
     pub names: Vec<u8>,
     directories: Vec<Directory>,
@@ -180,7 +181,7 @@ impl Layout {
         if count > data.len() / fixed {
             return Err(bad());
         }
-        let mut layout = Self { rows: Vec::with_capacity(count), ..Self::default() };
+        let mut layout = Self { owner: super::image::identity()?, rows: Vec::with_capacity(count), ..Self::default() };
         let mut active = Vec::new();
         let limit = size.saturating_mul(8).min(u32::MAX as usize);
         let mut previous: Option<Span> = None;
@@ -253,7 +254,7 @@ impl Layout {
                 return Err(bad());
             }
             if (StatData { mtime, ..StatData::default() }).is_racy(mode, time, nanos) {
-                layout.racy.push(Slot(i));
+                layout.racy.push(Slot(layout.owner, i));
             }
             layout.rows.push(row);
             previous = Some(row);

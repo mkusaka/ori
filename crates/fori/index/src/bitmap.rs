@@ -30,13 +30,51 @@ pub(super) fn bitmap(data: &mut &[u8], limit: usize) -> Result<Vec<u64>> {
             result.push(long(&mut encoded)?);
         }
     }
-    if marker != last || result.len() != bits.div_ceil(64) {
+    if marker != last
+        || result.len() != bits.div_ceil(64)
+        || (!bits.is_multiple_of(64) && result.last().is_some_and(|w| w >> (bits % 64) != 0))
+    {
         return Err(bad());
     }
     Ok(result)
 }
 pub(super) fn set(words: &[u64], pos: usize) -> bool {
     words.get(pos / 64).is_some_and(|word| word & (1u64 << (pos % 64)) != 0)
+}
+
+// Match Git's ewah_set stream: runs of zero or full words followed by
+// literal words. The last field points to the final run marker.
+pub(super) fn write(out: &mut Vec<u8>, mut words: &[u64]) -> Result<()> {
+    let bits = match words.last() {
+        Some(last) => {
+            words.len().checked_mul(64).and_then(|n| n.checked_sub(last.leading_zeros() as usize)).ok_or_else(bad)?
+        }
+        None => 0,
+    };
+    out.extend_from_slice(&u32::try_from(bits).map_err(|_| bad())?.to_be_bytes());
+    let size = out.len();
+    out.extend_from_slice(&[0; 4]);
+    let start = out.len();
+    loop {
+        let marker = (out.len() - start) / 8;
+        let fill = words.first().copied().unwrap_or_default();
+        let run = if fill == 0 || fill == u64::MAX { words.iter().take_while(|&&w| w == fill).count() } else { 0 };
+        words = words.get(run..).ok_or_else(bad)?;
+        let n = words.iter().take_while(|&&w| w != 0 && w != u64::MAX).count();
+        let control = (n as u64) << 33 | (run as u64) << 1 | u64::from(fill == u64::MAX);
+        out.extend_from_slice(&control.to_be_bytes());
+        let (literal, tail) = words.split_at_checked(n).ok_or_else(bad)?;
+        for w in literal {
+            out.extend_from_slice(&w.to_be_bytes());
+        }
+        if tail.is_empty() {
+            let len = u32::try_from((out.len() - start) / 8).map_err(|_| bad())?;
+            out.get_mut(size..start).ok_or_else(bad)?.copy_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&u32::try_from(marker).map_err(|_| bad())?.to_be_bytes());
+            return Ok(());
+        }
+        words = tail;
+    }
 }
 
 pub(super) struct Monitor {
@@ -88,32 +126,21 @@ impl Monitor {
         }
     }
     pub(super) fn write(&self, out: &mut Vec<u8>, dirty: &[u64]) -> Result<()> {
-        let n = u32::try_from(dirty.len()).map_err(|_| bad())?;
-        let bits = if let Some(last) = dirty.last() {
-            n.checked_mul(64).and_then(|v| v.checked_sub(last.leading_zeros())).ok_or_else(bad)?
-        } else {
-            0
-        };
-        let size = n.checked_mul(8).and_then(|v| v.checked_add(20)).ok_or_else(bad)?;
-        let payload = u32::try_from(self.token.len())
-            .ok()
-            .and_then(|v| v.checked_add(9))
-            .and_then(|v| v.checked_add(size))
-            .ok_or_else(bad)?;
         out.extend_from_slice(b"FSMN");
-        out.extend_from_slice(&payload.to_be_bytes());
+        let size = out.len();
+        out.extend_from_slice(&[0; 4]);
+        let payload = out.len();
         out.extend_from_slice(&2u32.to_be_bytes());
         out.extend_from_slice(&self.token);
         out.push(0);
-        for v in [size, bits, n + 1] {
-            out.extend_from_slice(&v.to_be_bytes());
+        let bitmap = out.len();
+        out.extend_from_slice(&[0; 4]);
+        let start = out.len();
+        write(out, dirty)?;
+        for (at, from) in [(bitmap, start), (size, payload)] {
+            let len = u32::try_from(out.len() - from).map_err(|_| bad())?;
+            out.get_mut(at..from).ok_or_else(bad)?.copy_from_slice(&len.to_be_bytes());
         }
-        // One marker and literal words; no compression is needed for correctness.
-        out.extend_from_slice(&(u64::from(n) << 33).to_be_bytes());
-        for word in dirty {
-            out.extend_from_slice(&word.to_be_bytes());
-        }
-        out.extend_from_slice(&0u32.to_be_bytes());
         Ok(())
     }
 }

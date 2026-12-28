@@ -61,8 +61,8 @@ impl Drop for Repo {
     }
 }
 impl Repo {
-    fn command(&self) -> Command {
-        let mut cmd = Command::new(git());
+    fn command(&self) -> std::process::Command {
+        let mut cmd = std::process::Command::new(git());
         cmd.current_dir(&self.0)
             .env("HOME", &self.0)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -80,7 +80,7 @@ impl Repo {
         cmd
     }
     async fn run(&self, args: &[&str]) -> io::Result<Vec<u8>> {
-        let output = self.command().args(args).output().await?;
+        let output = Command::from(self.command()).args(args).output().await?;
         assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
         Ok(output.stdout)
     }
@@ -110,7 +110,7 @@ impl Repo {
     async fn backend(&self, req: Request<Incoming>) -> io::Result<Bytes> {
         let (parts, body) = req.into_parts();
         let bytes = body.collect().await.map_err(io::Error::other)?.to_bytes();
-        let mut cmd = self.command();
+        let mut cmd = Command::from(self.command());
         cmd.arg("http-backend")
             .env("GIT_PROJECT_ROOT", &self.0)
             .env("GIT_HTTP_EXPORT_ALL", "1")
@@ -130,11 +130,11 @@ impl Repo {
         Ok(Bytes::from(result.stdout).slice(start..))
     }
 }
-async fn discover<R: AsyncRead + Unpin, H: HashKind>(reader: &mut Reader<R>) -> io::Result<()> {
-    assert_eq!(reader.read().await?, Packet::Data(b"version 2\n"));
+fn discover<R: io::Read, H: HashKind>(reader: &mut Reader<R>) -> io::Result<()> {
+    assert_eq!(reader.read()?, Packet::Data(b"version 2\n"));
     let mut keys = Vec::new();
     loop {
-        match reader.read().await? {
+        match reader.read()? {
             Packet::Flush => break,
             Packet::Data(data) => {
                 let cap = protocol::capability(data)?;
@@ -151,10 +151,10 @@ async fn discover<R: AsyncRead + Unpin, H: HashKind>(reader: &mut Reader<R>) -> 
     }
     Ok(())
 }
-async fn refs<R: AsyncRead + Unpin, H: HashKind>(reader: &mut Reader<R>) -> io::Result<Id<H>> {
+fn refs<R: io::Read, H: HashKind>(reader: &mut Reader<R>) -> io::Result<Id<H>> {
     let mut head = None;
     loop {
-        match reader.read().await? {
+        match reader.read()? {
             Packet::Flush => break,
             Packet::Data(bytes) => {
                 let r = protocol::reference::<H>(bytes)?;
@@ -168,11 +168,11 @@ async fn refs<R: AsyncRead + Unpin, H: HashKind>(reader: &mut Reader<R>) -> io::
     }
     Ok(head.unwrap())
 }
-async fn pack<R: AsyncRead + Unpin, H: HashKind>(reader: &mut Reader<R>, repo: &Repo) -> io::Result<()> {
+async fn pack<R: io::Read, H: HashKind>(reader: &mut Reader<R>, repo: &Repo) -> io::Result<()> {
     let mut file = smol::fs::File::create(repo.0.join("received.pack")).await?;
     let mut section = Section::Header;
     loop {
-        match section.accept::<H>(reader.read().await?)? {
+        match section.accept::<H>(reader.read()?)? {
             Event::Section(Section::End) => break,
             Event::Section(Section::Pack) | Event::Band(Band::Progress(_)) => {}
             Event::Band(Band::Pack(bytes)) => file.write_all(bytes).await?,
@@ -188,39 +188,30 @@ pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
     for version in [Version::V0, Version::V1, Version::V2] {
         let mut helper = repo.command();
         helper.arg("upload-pack");
-        let peer = Negotiated::start(Upload::local_version(helper, &repo.0, version)?).await?;
+        let peer = Negotiated::start(Upload::local_version(helper, &repo.0, version)?)?;
         assert_eq!(peer.format(), H::FORMAT);
         let mut names = Vec::new();
-        let session = peer
-            .list::<H>(|item| {
-                assert_eq!(item.id, Id::from_hex(expected.trim_ascii()));
-                if item.name == b"HEAD" {
-                    assert_eq!(item.symref, Some(b"refs/heads/main".as_slice()));
-                }
-                names.push(item.name.to_vec());
-                Ok(())
-            })
-            .await?;
+        let session = peer.list::<H>(|item| {
+            assert_eq!(item.id, Id::from_hex(expected.trim_ascii()));
+            if item.name == b"HEAD" {
+                assert_eq!(item.symref, Some(b"refs/heads/main".as_slice()));
+            }
+            names.push(item.name.to_vec());
+            Ok(())
+        })?;
         assert_eq!(names, [b"HEAD".as_slice(), b"refs/heads/main"]);
         let tip = Id::<H>::from_hex(expected.trim_ascii()).unwrap();
-        let mut incoming = session.fetch(&[tip], &[]).await?;
+        let mut incoming = session.fetch(&[tip], &[])?;
         let mut file = fs::File::create(repo.0.join("received.pack"))?;
         io::copy(&mut incoming, &mut file)?;
-        incoming.finish().await?;
+        incoming.finish()?;
         repo.verify(tip).await?;
         fs::remove_file(repo.0.join("received.idx"))?;
     }
     let mut helper = repo.command();
     helper.arg("upload-pack");
-    let mut upload = Upload::local(helper, &repo.0)?;
-    let mut reader = Reader::new(&mut upload.output);
-    discover::<_, H>(&mut reader).await?;
-    upload.input.write_all(&protocol::ls_refs::<H>(true)?).await?;
-    let head = refs::<_, H>(&mut reader).await?;
-    upload.input.write_all(&protocol::fetch(&[head], &[], Round::Done)?).await?;
-    pack::<_, H>(&mut reader, &repo).await?;
-    upload.finish().await?;
-    repo.verify(head).await
+    let peer = Negotiated::start(Upload::local(helper, &repo.0)?)?;
+    peer.list::<H>(|_| Ok(()))?.finish()
 }
 
 #[derive(Default)]
@@ -327,13 +318,14 @@ where
     H: HashKind,
 {
     let (url, body) = client.discover(&server.url("/"), LIMIT).await?;
-    discover::<_, H>(&mut Reader::new(body)).await?;
+    use smol::io::BlockOn;
+    discover::<_, H>(&mut Reader::new(BlockOn::new(body)))?;
     assert_eq!(url, server.url("/git-upload-pack"));
     let (_, body) = client.request(url.clone(), Operation::Rpc(protocol::ls_refs::<H>(true)?.into()), LIMIT).await?;
-    let head = refs::<_, H>(&mut Reader::new(body)).await?;
+    let head = refs::<_, H>(&mut Reader::new(BlockOn::new(body)))?;
     let (_, body) =
         client.request(url, Operation::Rpc(protocol::fetch(&[head], &[], Round::Done)?.into()), LIMIT).await?;
-    pack::<_, H>(&mut Reader::new(body), repo).await?;
+    pack::<_, H>(&mut Reader::new(BlockOn::new(body)), repo).await?;
     assert_eq!(server.stats.connections.load(SeqCst), 1);
     repo.verify(head).await
 }

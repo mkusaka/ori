@@ -1,6 +1,7 @@
 //! Git builtin/commit.c:442-508,1101-1133,1936-1968. A plain commit publishes the
 //! refreshed index first. With -a, hooks may replace the held candidate. After HEAD
 //! moves we must not roll it back, even if final index publication fails.
+mod maintenance;
 mod message;
 mod summary;
 
@@ -29,7 +30,7 @@ use std::{
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if matches!(args,[arg] if arg=="-h") {
         ctx.line(b"usage: git commit [-a] [-m <message> | -F <file>]")?;
-        return Ok(ExitStatus::Usage);
+        return Ok(ExitStatus::Success);
     }
     let Some(opts) = Options::parse(args)? else { return Ok(ExitStatus::Usage) };
     ctx.root()?;
@@ -39,7 +40,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         || config.raw("i18n.commitencoding").is_some()
         || config.raw("commit.cleanup").is_some()
         || config.boolean("rerere.enabled", false)?
-        || config.raw("maintenance.commit-graph.auto").is_some()
         || (opts.amend
             && (config.raw("notes.rewriteref").is_some() || std::env::var_os("GIT_NOTES_REWRITE_REF").is_some()))
         || ctx.storage()?.shared_repository != 0
@@ -113,6 +113,7 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bo
 }
 
 fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
+    let upkeep = maintenance::Auto::settings(ctx)?;
     let refs = refs::store::<H>(ctx)?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
     let objects = ctx.objects::<H>()?;
@@ -238,6 +239,9 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     cleanup(ctx);
     if let Some(lock) = candidate.lock {
         lock.commit()?;
+    }
+    if let Some(auto) = upkeep {
+        auto.notify::<H>(ctx);
     }
     let _ = ctx.hook(Hook::PostCommit);
     if opts.amend

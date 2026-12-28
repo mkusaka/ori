@@ -1,6 +1,6 @@
 mod format;
 mod object;
-mod tracking;
+pub(crate) mod tracking;
 
 use crate::{Context, ExitStatus, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};

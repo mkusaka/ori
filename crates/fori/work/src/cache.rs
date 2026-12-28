@@ -1,0 +1,242 @@
+//! Git UNTR is evidence about a directory listing, never file contents.
+use crate::{FileStat, Scan, Untracked, scan};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
+use fori_index::{Image, StatData, Timestamp, UntrackedBuilder, UntrackedCache, UntrackedDir, UntrackedHeader};
+use fori_repo::{Ignore, Repository, Scope, UntrackedPolicy};
+use rustix::{
+    fd::{AsFd, OwnedFd},
+    fs,
+};
+use std::os::unix::ffi::OsStrExt;
+
+#[derive(Debug, Default)]
+pub enum CacheUpdate {
+    #[default]
+    Keep,
+    Remove,
+    Replace(Vec<u8>),
+    /// Carry fresh observations only when another edit already requires a write.
+    IfWriting(Vec<u8>),
+}
+// dir.c:add_patterns appends a newline to a nonempty on-disk source
+// before hashing it, even if the source already ended in one.
+fn ignore_id<H: HashKind>(data: &[u8]) -> Result<Id<H>> {
+    let mut digest =
+        fori_core::ObjectHasher::<H>::new(ObjectKind::Blob, data.len() as u64 + u64::from(!data.is_empty()));
+    digest.update(data);
+    if !data.is_empty() {
+        digest.update(b"\n")
+    }
+    digest.finish()
+}
+fn flags(mode: Untracked) -> u32 {
+    if mode == Untracked::Normal { 6 } else { 0 }
+}
+fn ident(repo: &Repository) -> Result<Vec<u8>> {
+    let root = repo.layout.worktree.as_ref().ok_or_else(|| Error::invalid("missing worktree"))?;
+    let system = if cfg!(target_os = "macos") {
+        b"Darwin".as_slice()
+    } else if cfg!(target_os = "linux") {
+        b"Linux"
+    } else {
+        return Err(Error::unsupported("untracked cache platform"));
+    };
+    Ok([b"Location ".as_slice(), root.as_os_str().as_bytes(), b", system ", system, b"\0"].concat())
+}
+/// Only a whole-worktree status can consume the cache. The caller decides
+/// whether to publish the payload under its optional index lock.
+pub fn status_scan<H: HashKind>(
+    repo: &Repository,
+    image: &Image<H>,
+    mode: Untracked,
+    time: Timestamp,
+) -> Result<(Scan, CacheUpdate)> {
+    let policy = repo.untracked_policy()?;
+    let plain = |update| Ok((scan(repo, image, mode)?, update));
+    let present = image.extension(b"UNTR").is_some();
+    if policy.setting == UntrackedPolicy::Remove {
+        return plain(if present { CacheUpdate::Remove } else { CacheUpdate::Keep });
+    }
+    if !present && policy.setting == UntrackedPolicy::Keep {
+        return plain(CacheUpdate::Keep);
+    }
+    let ident = ident(repo)?;
+    let mut stored = image.untracked()?;
+    let write = policy.setting == UntrackedPolicy::Write;
+    if stored.as_ref().is_some_and(|c| {
+        c.header.ident.split(|&b| b == 0).next() != Some(&ident[..ident.len() - 1])
+            || c.header.exclude_per_dir != b".gitignore"
+    }) {
+        if !write {
+            return plain(CacheUpdate::Keep);
+        }
+        stored = None;
+    }
+    let configured = if policy.all { 0 } else { 6 };
+    let previous = stored.as_ref().map_or(configured, |c| c.header.dir_flags);
+    let mut header = UntrackedHeader {
+        ident: &ident,
+        dir_flags: configured,
+        exclude_per_dir: b".gitignore",
+        info_exclude: (StatData::default(), Id::<H>::null()),
+        excludes_file: (StatData::default(), Id::null()),
+    };
+    if policy.disabled || mode == Untracked::No || previous != flags(mode) && previous == configured {
+        return plain(if stored.is_none() {
+            CacheUpdate::Replace(UntrackedBuilder::new(header)?.finish()?)
+        } else {
+            CacheUpdate::Keep
+        });
+    }
+    header.dir_flags = flags(mode);
+    let rules = Ignore::open_with(repo, |scope, stat, bytes| {
+        let pair = (StatData::from(stat), ignore_id(bytes)?);
+        if scope == Scope::Global {
+            header.excludes_file = pair
+        } else {
+            header.info_exclude = pair
+        }
+        Ok(())
+    })?;
+    let old = stored.as_ref().filter(|c| {
+        c.header.dir_flags == header.dir_flags
+            && c.header.info_exclude.1 == header.info_exclude.1
+            && c.header.excludes_file.1 == header.excludes_file.1
+    });
+    let initialize = stored.as_ref().is_none_or(|c| c.directories.is_empty() || c.header.dir_flags != header.dir_flags);
+    let mut cache = Recorder::new(old, time, repo.policies()?.stat.nanoseconds);
+    let result = scan::cached_listing(repo, image, mode, rules, &mut cache)?;
+    if !cache.changed && !initialize {
+        return Ok((result, CacheUpdate::Keep));
+    }
+    let mut builder = UntrackedBuilder::new(header)?;
+    for row in cache.rows {
+        row.write(&mut builder)?
+    }
+    let bytes = builder.finish()?;
+    Ok((result, if initialize || policy.force { CacheUpdate::Replace(bytes) } else { CacheUpdate::IfWriting(bytes) }))
+}
+
+struct Row<H: HashKind> {
+    name: Vec<u8>,
+    stat: StatData,
+    ignore: Option<Id<H>>,
+    check_only: bool,
+    files: Vec<u8>,
+    children: Vec<Row<H>>,
+}
+impl<H: HashKind> Row<H> {
+    fn write(mut self, builder: &mut UntrackedBuilder<H>) -> Result<()> {
+        builder.push(UntrackedDir {
+            name: &self.name,
+            children: self.children.len(),
+            stat: Some(self.stat),
+            check_only: self.check_only,
+            ignore: self.ignore,
+            untracked: &self.files,
+        })?;
+        self.children.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        for child in self.children {
+            child.write(builder)?
+        }
+        Ok(())
+    }
+}
+pub(crate) struct Recorder<'a, H: HashKind> {
+    old: Option<&'a UntrackedCache<'a, H>>,
+    parent: Option<usize>,
+    time: Timestamp,
+    nanos: bool,
+    rows: Vec<Row<H>>,
+    changed: bool,
+}
+pub(crate) struct Visit<H: HashKind> {
+    parent: Option<usize>,
+    siblings: Vec<Row<H>>,
+    row: Row<H>,
+    pub(crate) hit: bool,
+    pub(crate) rules: Option<Vec<u8>>,
+}
+impl<H: HashKind> Visit<H> {
+    pub(crate) fn add(&mut self, name: &[u8], directory: bool) {
+        self.row.files.extend_from_slice(name);
+        if directory {
+            self.row.files.push(b'/')
+        }
+        self.row.files.push(0)
+    }
+}
+impl<'a, H: HashKind> Recorder<'a, H> {
+    fn new(old: Option<&'a UntrackedCache<'a, H>>, time: Timestamp, nanos: bool) -> Self {
+        Self { old, time, nanos, parent: None, rows: Vec::new(), changed: false }
+    }
+    pub(crate) fn fork(&self) -> Self {
+        Self { parent: self.parent, ..Self::new(self.old, self.time, self.nanos) }
+    }
+    pub(crate) fn join(&mut self, other: Self) {
+        self.changed |= other.changed;
+        self.rows.extend(other.rows)
+    }
+    pub(crate) fn enter(&mut self, fd: &OwnedFd, path: &[u8], check_only: bool) -> Result<Visit<H>> {
+        let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+        let stat =
+            FileStat::from(fs::fstat(fd).map_err(|e| Error::io("stat directory", scan::path(path), e.into()))?).stat;
+        let parent = self.parent;
+        let pos = self.old.and_then(|c| {
+            if path.is_empty() { (!c.directories.is_empty()).then_some(0) } else { c.child(parent?, name) }
+        });
+        let saved = self.old.and_then(|c| c.directories.get(pos?));
+        let valid = saved.is_some_and(|d| {
+            d.stat == Some(stat) && d.check_only == check_only && !stat.is_racy(0o040000, self.time, self.nanos)
+        });
+        let rules =
+            if valid && saved.is_some_and(|d| d.ignore.is_none()) { None } else { scan::read_ignore(fd.as_fd())? };
+        let ignore = rules
+            .as_ref()
+            .map(|b| {
+                // Git may reuse the index blob ID for a tracked .gitignore.
+                if let Some(id) = saved.and_then(|d| d.ignore)
+                    && hash_object(ObjectKind::Blob, b)? == id
+                {
+                    return Ok(id);
+                }
+                ignore_id(b)
+            })
+            .transpose()?;
+        // An edited ignore file changes all descendants even when its parent
+        // directory mtime is unchanged. Never reuse their old observations.
+        self.parent = pos.filter(|_| saved.is_some_and(|d| d.ignore == ignore));
+        let hit = valid && self.parent.is_some();
+        self.changed |= !hit;
+        Ok(Visit {
+            parent,
+            siblings: std::mem::take(&mut self.rows),
+            row: Row { name: name.into(), stat, ignore, check_only, files: Vec::new(), children: Vec::new() },
+            hit,
+            rules,
+        })
+    }
+    pub(crate) fn leave(&mut self, mut visit: Visit<H>) {
+        self.parent = visit.parent;
+        visit.row.children = std::mem::replace(&mut self.rows, visit.siblings);
+        self.rows.push(visit.row)
+    }
+    pub(crate) fn replay(&self, mut emit: impl FnMut(&[u8], bool) -> Result<()>) -> Result<()> {
+        let Some((old, i)) = self.old.zip(self.parent) else { return Err(Error::corrupt("missing cached directory")) };
+        let dir = old.directories.get(i).ok_or_else(|| Error::corrupt("invalid cached directory"))?;
+        for child in old.children(i) {
+            let d = old.directories.get(child).ok_or_else(|| Error::corrupt("invalid cached child"))?;
+            emit(d.name, true)?;
+        }
+        for name in dir.names() {
+            if let Some(sub) = name.strip_suffix(b"/") {
+                if old.child(i, sub).is_none() {
+                    emit(sub, true)?
+                }
+            } else {
+                emit(name, false)?
+            }
+        }
+        Ok(())
+    }
+}

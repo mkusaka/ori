@@ -2,7 +2,7 @@
 use crate::process::{Ssh, Upload, Version};
 use crate::session::Negotiated;
 use fori_core::{Error, Result};
-use smol::process::Command;
+use std::process::Command;
 use std::{
     ffi::{OsStr, OsString},
     io,
@@ -115,16 +115,17 @@ impl Endpoint {
         }
     }
 
-    pub async fn open(&self, cwd: &Path, ssh: &Ssh, version: Version) -> io::Result<Negotiated> {
+    pub fn open(&self, cwd: &Path, ssh: &Ssh, version: Version) -> io::Result<Negotiated> {
         let upload = match self {
             Self::Local(path) | Self::File(path) => {
                 let mut command = Command::new("git-upload-pack");
+                fori_core::child::prepare_path(&mut command);
                 command.current_dir(cwd);
                 Upload::local_version(command, path, version)?
             }
-            Self::Ssh { host, port, path } => ssh.connect_version(host, *port, path, version, cwd).await?,
+            Self::Ssh { host, port, path } => ssh.connect_version(host, *port, path, version, cwd)?,
         };
-        Negotiated::start(upload).await
+        Negotiated::start(upload)
     }
 }
 

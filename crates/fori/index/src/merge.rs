@@ -77,6 +77,15 @@ impl<'a, H: HashKind> Cut<'a, H> {
 }
 
 impl<H: HashKind> Index<H> {
+    // Replacing an existing entry leaves the untracked listing intact,
+    // unless the monitor explicitly marks the path stale (read-cache.c).
+    pub(super) fn invalidates_listing(&self, edit: Edit<'_, H>) -> bool {
+        match edit {
+            Edit::Remove(_) => true,
+            Edit::Put(e) => self.monitor.is_some() || !self.matches(self.lower(e.path, e.stage), e.path, e.stage),
+            Edit::Stat(..) => self.monitor.is_some(),
+        }
+    }
     fn matches(&self, pos: usize, path: &[u8], stage: u8) -> bool {
         self.layout.rows.get(pos).is_some_and(|s| s.stage() == stage && s.path(self.names()).is_ok_and(|p| p == path))
     }
@@ -205,11 +214,5 @@ impl<H: HashKind> Index<H> {
         undo.sort_unstable();
         undo.dedup();
         Splice::compile(self, edits, opts.skip_hash, cuts, undo)
-    }
-    pub fn write(&self, edits: &[Edit<'_, H>], opts: &WriteOptions<'_>, out: &mut Vec<u8>) -> Result<()> {
-        if edits.is_empty() && opts.racily_dirty.is_empty() {
-            return self.rewrite(opts.skip_hash, out);
-        }
-        self.splice(edits, opts)?.write(None, out)
     }
 }

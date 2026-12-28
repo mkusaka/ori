@@ -86,6 +86,9 @@ fn sparse<H: HashKind>() -> Result<()> {
         append_entry(&mut large, TreeEntry { name: format!("f{i:05}").as_bytes(), item: old })?;
     }
     let dir = db.add(DIRECTORY, large)?;
+    // Remove the packed bytes, not just a read counter. All the merger
+    // can see of these 10,000 names is a single fixed-size opaque id.
+    assert!(db.objects.remove(&dir.id).is_some());
     let mut root = |x, y| db.tree(&[(b"d.c", old), (b"d", dir), (b"x", x), (b"y", y)]);
     let base = root(old, old)?;
     let ours = root(left, old)?;
@@ -95,11 +98,18 @@ fn sparse<H: HashKind>() -> Result<()> {
     let opts = Options::default();
     assert_eq!(by_path(&db, [base, base, theirs], &opts)?.root, theirs);
     assert_eq!(db.trees.load(Relaxed), 0);
-    let result = by_path(&db, [base, ours, theirs], &opts)?;
+    let result = fori_diff::merge::trees(&db, [base, ours, theirs], &opts)?;
+    assert_eq!(result.plan.trees.len(), 1);
+    assert!(result.plan.trees.contains_key(&expected));
     assert_eq!(result.root, expected);
     assert_eq!(result.plan.checkout, BTreeMap::from([(b"y".to_vec(), Some(right))]));
     let reads = (db.trees.load(Relaxed), db.blobs.load(Relaxed));
-    eprintln!("{}-byte ids, 10003 files, two edits: {} tree reads, {} blob reads", H::LEN, reads.0, reads.1);
+    eprintln!(
+        "{}-byte ids, 10003 files, two edits: {} tree reads, {} blob reads; 10000 unchanged entries unavailable, only root rebuilt",
+        H::LEN,
+        reads.0,
+        reads.1
+    );
     assert_eq!(reads, (3, 0));
     let conflict = by_path(&db, [base, ours, other], &opts)?;
     assert_eq!(conflict.plan.conflicts.get(b"x".as_slice()), Some(&[Some(old), Some(left), Some(right)]));

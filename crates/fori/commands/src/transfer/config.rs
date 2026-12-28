@@ -63,11 +63,30 @@ pub(crate) fn urls(config: &Config, name: &[u8], push: bool, literal_fallback: b
     raw.into_iter().map(|url| Ok(rewrite(config, url, b".insteadof")?.unwrap_or_else(|| url.to_vec()))).collect()
 }
 
+pub(crate) struct Remote<'a> {
+    pub name: &'a [u8],
+    pub url: Vec<u8>,
+    pub merge: Vec<&'a [u8]>,
+}
+
+impl Remote<'_> {
+    pub(crate) fn field<'a>(&self, config: &'a Config, field: &[u8]) -> Result<Vec<&'a [u8]>> {
+        values(config, self.name, field)
+    }
+}
+
 pub(crate) fn fetch_url(config: &Config, layout: Option<&Layout>, requested: Option<&[u8]>) -> Result<Vec<u8>> {
-    let mut name = requested;
-    if name.is_none()
-        && let Some(layout) = layout
-    {
+    Ok(fetch_remote(config, layout.filter(|_| requested.is_none()), requested)?.url)
+}
+
+pub(crate) fn fetch_remote<'a>(
+    config: &'a Config,
+    layout: Option<&Layout>,
+    requested: Option<&'a [u8]>,
+) -> Result<Remote<'a>> {
+    let mut branch_remote = None;
+    let mut merge = Vec::new();
+    if let Some(layout) = layout {
         let head = match layout.format {
             Format::Sha1 => revision::head::<Sha1>(layout)?.name,
             Format::Sha256 => revision::head::<Sha256>(layout)?.name,
@@ -75,16 +94,26 @@ pub(crate) fn fetch_url(config: &Config, layout: Option<&Layout>, requested: Opt
         if let Some(branch) = head.strip_prefix(b"refs/heads/") {
             let key = [b"branch.", branch, b".remote"].concat();
             if let Some((_, _, value)) = config.entries().rev().find(|(_, k, _)| *k == key) {
-                name = Some(value.ok_or_else(|| Error::invalid("branch remote without a value"))?);
+                branch_remote = Some(value.ok_or_else(|| Error::invalid("branch remote without a value"))?);
+                if requested.is_none() || requested == branch_remote {
+                    let key = [b"branch.", branch, b".merge"].concat();
+                    for (_, k, v) in config.entries() {
+                        if k == key {
+                            merge.push(v.ok_or_else(|| Error::invalid("branch merge without a value"))?);
+                        }
+                    }
+                }
             }
         }
     }
+    let name = requested.or(branch_remote);
     let remote = name.unwrap_or_else(|| {
         let remotes = names(config);
         if remotes.len() == 1 { remotes.first().copied().unwrap_or(b"origin") } else { b"origin" }
     });
-    urls(config, remote, false, name.is_some())?
+    let url = urls(config, remote, false, name.is_some())?
         .into_iter()
         .next()
-        .ok_or_else(|| Error::invalid("no remote configured"))
+        .ok_or_else(|| Error::invalid("no remote configured"))?;
+    Ok(Remote { name: remote, url, merge })
 }

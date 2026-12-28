@@ -6,6 +6,12 @@ use fori_diff::{
     merge::{DirectoryRenames, Renames, trees},
 };
 
+mod attributes;
+mod index;
+pub(super) fn snapshot<H: HashKind>(db: &mut Memory<H>, stream: &mut Vec<u8>, spec: &str) -> Result<Id<H>> {
+    import_tree(db, stream, &edit(Files::new(), spec)?)
+}
+
 type Files = BTreeMap<String, (u32, Vec<u8>)>;
 fn bad() -> Error {
     Error::invalid("invalid scenario")
@@ -80,6 +86,9 @@ fn materialize<H: HashKind>(db: &mut Memory<H>, stream: &mut Vec<u8>, files: &Fi
     stream.extend_from_slice(
         b"commit refs/heads/scenarios\ncommitter T <t@example.org> 1000000000 +0000\ndata 1\nx\ndeleteall\n",
     );
+    import_tree(db, stream, files)
+}
+fn import_tree<H: HashKind>(db: &mut Memory<H>, stream: &mut Vec<u8>, files: &Files) -> Result<Id<H>> {
     let mut dirs = BTreeMap::<&str, Vec<(&[u8], Item<H>)>>::new();
     dirs.entry("").or_default();
     for (path, (mode, bytes)) in files {
@@ -165,6 +174,7 @@ fn suite<H: HashKind>(title: &str, data: &str, policies: &[DirectoryRenames]) ->
                 ..Options::default()
             };
             let result = trees(&db, *roots, &opts).map_err(|e| Error::invalid(format!("{title} {name}: {e}")))?;
+            checkout::verify(&db, roots[1], &result)?;
             if let Err(e) = check(&mut fields, result, i) {
                 eprintln!("{title} {name} {policy:?} {i}: {e}");
                 failures.push((name, config, i));
@@ -178,7 +188,11 @@ fn suite<H: HashKind>(title: &str, data: &str, policies: &[DirectoryRenames]) ->
 }
 #[test]
 fn corner_scenarios() -> Result<()> {
-    for (title, data) in [("t6422", include_str!("t6422.txt")), ("t6430", include_str!("t6430.txt"))] {
+    for (title, data) in [
+        ("t6422", include_str!("t6422.txt")),
+        ("t6424", include_str!("t6424.txt")),
+        ("t6430", include_str!("t6430.txt")),
+    ] {
         suite::<Sha1>(title, data, &[DirectoryRenames::Conflict])?;
         suite::<Sha256>(title, data, &[DirectoryRenames::Conflict])?;
     }

@@ -1,5 +1,6 @@
 use super::*;
 mod cache;
+mod checkout;
 mod parallel;
 mod recursive;
 mod scenarios;
@@ -13,6 +14,9 @@ impl Drop for Repo {
 }
 impl Repo {
     fn run(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+        self.status(args, input, true)
+    }
+    fn status(&self, args: &[&str], input: &[u8], success: bool) -> Result<Vec<u8>> {
         let git = std::env::var_os("FORI_GIT").map(PathBuf::from).unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git")
         });
@@ -25,7 +29,10 @@ impl Repo {
             .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             .args(args);
         let out = fori_core::child::capture(cmd, input)?;
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.success(), success, "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        if !success {
+            return Ok(out.stderr);
+        }
         Ok(out.stdout)
     }
 }
@@ -92,7 +99,9 @@ fn compare<H: HashKind>(count: usize) -> Result<()> {
     let repo = Repo(path);
     repo.run(&["init", "-q", &format!("--object-format={}", H::FORMAT.name())], b"")?;
     let mut db = Memory::default();
-    let mut seed = 120;
+    // Reproducible but independent streams for the two object formats.
+    let initial_seed = if H::LEN == 20 { 120u64 } else { 947u64 };
+    let mut seed = initial_seed;
     let mut stream = Vec::new();
     let mut requests = String::new();
     let mut cases = Vec::<[Id<H>; 3]>::new();
@@ -121,6 +130,12 @@ fn compare<H: HashKind>(count: usize) -> Result<()> {
         writeln!(requests, "{base} -- {a} {b}").map_err(|_| Error::invalid("request"))?;
         cases.push(roots);
     }
+    let distinct = cases.iter().collect::<std::collections::BTreeSet<_>>().len();
+    assert_eq!(count, distinct);
+    eprintln!(
+        "{}: {distinct} distinct pseudorandom triples (LCG seed {initial_seed}, randomized file and directory move sides, modes, D/F, symlinks, binary and whitespace edits)",
+        H::FORMAT.name()
+    );
     repo.run(&["fast-import", "--quiet"], &stream)?;
     use fori_diff::merge::{DirectoryRenames as Dir, Renames};
     use fori_diff::text::{
@@ -143,6 +158,7 @@ fn compare<H: HashKind>(count: usize) -> Result<()> {
             "merge.directoryRenames=false",
             Options { renames: Some(Renames { directories: Dir::Disabled, ..Renames::default() }), ..default },
         ),
+        ("-Xfind-renames=95%", Options { renames: Some(Renames { minimum: 57000, ..Renames::default() }), ..default }),
         ("-Xours", Options { favor: Favor::Ours, ..default }),
         ("-Xtheirs", Options { favor: Favor::Theirs, ..default }),
         ("merge.conflictStyle=diff3", Options { style: Style::Diff3, ..default }),
@@ -153,11 +169,16 @@ fn compare<H: HashKind>(count: usize) -> Result<()> {
         ("-Xignore-cr-at-eol", Options { whitespace: Whitespace::IgnoreCrAtEol, ..default }),
         ("-Xsubtree", Options { subtree: Some(b""), ..default }),
         ("-Xsubtree=src", Options { subtree: Some(b"src"), ..default }),
+        ("-Xrenormalize", Options { renormalize: true, ..default }),
     ] {
         if !config.contains(&filter) {
             continue;
         }
         checked = true;
+        if setting.renormalize {
+            let path = repo.0.join(".git/info/attributes");
+            std::fs::write(&path, b"g text eol=lf\n").map_err(|e| Error::io("attributes", &path, e))?;
+        }
         let mut args = vec![];
         if config.starts_with("merge.") {
             args.extend(["-c", config]);
@@ -172,6 +193,7 @@ fn compare<H: HashKind>(count: usize) -> Result<()> {
             let hex = roots.map(|id| id.hex());
             let options = Options { labels: hex.each_ref().map(|v| v.as_bytes()), ..setting };
             let result = fori_diff::merge::trees(&db, roots, &options)?;
+            checkout::verify(&db, roots[1], &result)?;
             check(&mut fields, result, n)?;
         }
         assert_eq!(fields.collect::<Vec<_>>(), [b"".as_slice()]);
@@ -286,5 +308,9 @@ fn check<'a, H: HashKind>(
 fn tree_batch() -> Result<()> {
     let n = std::env::var("FORI_MERGE_TRIPLES").ok().and_then(|s| s.parse().ok()).unwrap_or(64);
     compare::<Sha1>(n)?;
-    compare::<Sha256>(n)
+    compare::<Sha256>(n)?;
+    eprintln!(
+        "checked each Git result: status, root id, ordered mode/id/stage/path entries and message kind/path vectors; replayed checkout delta"
+    );
+    Ok(())
 }

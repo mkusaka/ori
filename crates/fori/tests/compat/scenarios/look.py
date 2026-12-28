@@ -84,6 +84,91 @@ def tracking(r):
     r.setup('branch', '--set-upstream-to=origin/main', 'main')
 
 
+def tree_diff(r):
+    fork(r)
+    for args in [('-r', 'HEAD~2', 'HEAD'), ('-r', '--name-only', '-z', 'HEAD^'),
+                 ('-r', '-M', '--name-status', 'HEAD~2', 'HEAD'), ('-p', 'HEAD~2', 'HEAD'),
+                 ('-p', '-M', '--stat', '--numstat', '--shortstat', 'HEAD~2', 'HEAD'),
+                 ('--root', '-r', 'HEAD~2'), ('-r', '--quiet', 'HEAD^'),
+                 ('-r', '--exit-code', 'HEAD^'), ('-p', '-z', '--raw', 'HEAD~2', 'HEAD'),
+                 ('-r', '--no-commit-id', '--abbrev=9', 'outer'), ('--name-status', 'HEAD'),
+                 ('-r', '--exit-code', 'HEAD', 'HEAD'), ('-M', '--numstat', '-z', 'HEAD~2', 'HEAD')]:
+        yield step('diff-tree', *args)
+    for name, data in [('foo bar', b'abc'), ('dir/a', b'\n'), ('dir/z', b'123\n456\n'),
+                       ('empty', b''), ('crlf', b'a\r\nb\r\n'), ('line\nbreak', b'old\n')]:
+        r.write(name, data)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'new')
+    for args in [('-p',), ('--name-only',), ('--stat',), ('--raw', '--stat'), ('--shortstat',),
+                 ('--no-commit-id', '--numstat', '-z'), ('--abbrev', '-r', '-z')]:
+        yield step('diff-tree', *args, 'HEAD')
+    r.write('dir/z', b'123\nnew\n456\n')
+    r.write('crlf', b'a\nb\n')
+    r.write('binary', b'\0binary2')
+    r.write('foo bar', b'abc xyz\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'change')
+    for args in [(), ('--name-only',), ('--name-status', '-z'), ('--raw',), ('-p', '-U0'),
+                 ('-w',), ('-b',), ('--ignore-cr-at-eol',), ('--stat', '--numstat'), ('--quiet',)]:
+        yield step('diff', *args, 'HEAD^', 'HEAD')
+    yield step('diff', 'HEAD^', 'HEAD', '--', 'dir')
+    yield step('diff-tree', '--name-only', 'HEAD^', 'HEAD')
+
+
+def index_diff(r):
+    fork(r)
+    r.setup('mv', 'odd\tfile', 'new name')
+    r.write('binary', b'\0content\n')
+    r.write('empty', b'')
+    r.setup('add', '.')
+    for args in [(), ('--name-only',), ('--raw', '-z'), ('--stat', '--numstat'), ('-p',),
+                 ('-M', '--name-status'), ('-C', '-p'), ('--quiet',), ('--exit-code',)]:
+        yield step('diff-index', '--cached', *args, 'HEAD')
+    yield step('diff', '--cached')
+    yield step('diff', '--cached', '-p', '--', 'binary')
+
+
+def files(r):
+    yield step('ls-files', '-sz')
+    fork(r)
+    r.write('dir/crlf', b'a\r\nb\r\n')
+    r.write('dir/café', b'text\n')
+    r.write('line\nbreak', b'two\n')
+    r.write('.gitignore', b'ignored*\n')
+    r.setup('add', '.')
+    tip = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('update-index', '--add', '--cacheinfo', '160000,'+tip+',sub')
+    r.setup('update-index', '--assume-unchanged', 'binary')
+    r.setup('update-index', '--skip-worktree', 'dir/crlf')
+    r.setup('update-index', '--index-version=4')
+    r.write('odd\tfile', b'new\n')
+    r.write('ignored.txt', b'ignored\n')
+    r.write('dir/other', b'untracked\n')
+    (r.root/'binary').unlink()
+    for args in [(), ('-s',), ('-ct',), ('-v',), ('-dz',), ('-m',), ('-dmctv',),
+                 ('-s', '--abbrev=8'), ('-o', '--exclude-standard'),
+                 ('-coz', '--exclude-standard'), ('-c', '--', 'dir'),
+                 ('--error-unmatch', '--', 'binary', 'missing'),
+                 ('--format=%(objectmode) %(objecttype) %(objectname) %(stage)%x09%(path)',),
+                 ('-z', '--format=%(objectsize:padded)%x00%(objectsize)%x00%(path)%%')]:
+        yield step('ls-files', *args)
+    r.cwd = r.root/'dir'
+    yield step('ls-files', '-s')
+    yield step('ls-files', '--full-name')
+    yield step('ls-files', '--', '../binary', '../odd\tfile', 'crlf')
+
+
+def unmerged(r):
+    seed(r)
+    ids = [r.setup('hash-object', '-w', '--stdin', data=body).strip().decode()
+           for body in (b'base\n', b'ours\n', b'theirs\n')]
+    records = ''.join(f'100644 {oid} {stage}\tconflict\n' for stage, oid in enumerate(ids, 1))
+    r.setup('update-index', '--index-info', data=records.encode())
+    r.write('conflict', b'ours\n')
+    for args in [('-u',), ('-sz',), ('-tv',), ('-m',), ('--format=%(stage) %(path)',)]:
+        yield step('ls-files', *args)
+
+
 def branches(r):
     yield step('branch', '--show-current')
     yield step('branch', '--list')
@@ -166,4 +251,6 @@ def random_walk(r):
 
 cases = {'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
-         'branch.list': branches, 'rev-list.implicit-paths': implicit_paths}
+         'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
+         'ls-files.list': files, 'ls-files.conflicts': unmerged,
+         'diff-tree.look': tree_diff, 'diff-index.look': index_diff}

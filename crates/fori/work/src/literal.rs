@@ -57,10 +57,40 @@ pub fn literal<H: HashKind>(repo: &Repository, index: &Index<H>, name: &[u8], mo
     if range.is_none() && mode == Untracked::No {
         return Ok(Literal::Unmatched);
     }
+    let (stat, ignored) = match probe(repo, name, range.is_none())? {
+        Probe::Nested => return Ok(Literal::Walk),
+        Probe::Found(file, ignored) => (Some(file), ignored),
+        Probe::Missing => (None, false),
+    };
+    if stat.is_some_and(|s| s.mode & 0o170000 == 0o040000) {
+        return Ok(Literal::Walk);
+    }
+    if let Some(range) = range {
+        return Ok(Literal::Tracked { range, stat });
+    }
+    match stat {
+        Some(file) if !ignored && matches!(file.mode & 0o170000, 0o100000 | 0o120000) => Ok(Literal::Untracked(file)),
+        _ => Ok(Literal::Unmatched),
+    }
+}
+/// Check an explicit directory argument, not the tracked paths beneath it.
+pub fn ignored_directory(repo: &Repository, name: &[u8]) -> Result<bool> {
+    if name.is_empty() {
+        return Ok(false);
+    }
+    RepoPath::new(name)?;
+    Ok(matches!(probe(repo,name,true)?,Probe::Found(file,true) if file.mode&0o170000==0o040000))
+}
+enum Probe {
+    Nested,
+    Missing,
+    Found(FileStat, bool),
+}
+fn probe(repo: &Repository, name: &[u8], untracked: bool) -> Result<Probe> {
     let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
     let mut fd = open(root, flags() | rustix::fs::OFlags::DIRECTORY, Mode::empty())
         .map_err(|e| Error::io("open worktree", root, e.into()))?;
-    let mut rules = if range.is_none() { Some(Ignore::open(repo)?) } else { None };
+    let mut rules = if untracked { Some(Ignore::open(repo)?) } else { None };
     let mut tail = name;
     loop {
         if let Some(ignore) = &mut rules
@@ -71,26 +101,16 @@ pub fn literal<H: HashKind>(repo: &Repository, index: &Index<H>, name: &[u8], mo
         }
         let Some(i) = memchr::memchr(b'/', tail) else { break };
         let Some(next) = child(&fd, &tail[..i])? else {
-            return Ok(range.map_or(Literal::Unmatched, |range| Literal::Tracked { range, stat: None }));
+            return Ok(Probe::Missing);
         };
         if rules.is_some() && nested_repo(&next)? {
-            return Ok(Literal::Walk);
+            return Ok(Probe::Nested);
         }
         fd = next;
         tail = &tail[i + 1..];
     }
-    let stat = measure(&fd, tail)?;
-    if stat.is_some_and(|s| s.mode & 0o170000 == 0o040000) {
-        return Ok(Literal::Walk);
-    }
-    if let Some(range) = range {
-        return Ok(Literal::Tracked { range, stat });
-    }
-    let Some(file) = stat else { return Ok(Literal::Unmatched) };
-    if !matches!(file.mode & 0o170000, 0o100000 | 0o120000)
-        || rules.as_ref().and_then(|r| r.check(name, false)).is_some_and(|m| m.ignored)
-    {
-        return Ok(Literal::Unmatched);
-    }
-    Ok(Literal::Untracked(file))
+    let Some(file) = measure(&fd, tail)? else { return Ok(Probe::Missing) };
+    let directory = file.mode & 0o170000 == 0o040000;
+    let ignored = rules.as_ref().and_then(|r| r.check(name, directory)).is_some_and(|m| m.ignored);
+    Ok(Probe::Found(file, ignored))
 }

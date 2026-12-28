@@ -76,18 +76,17 @@ fn racy_stat_update() -> Result<()> {
     let put =
         |path: &'static [u8], mode| Edit::Put(Entry { path, mode, stage: 0, flags: Default::default(), stat, id });
     let mut bytes = Vec::new();
-    Index::empty().write(
-        &[put(b"a", 0o100644), put(b"b", 0o100644), put(b"c", 0o160000), put(b"d", 0o100644)],
-        &Default::default(),
-        &mut bytes,
-    )?;
+    Index::empty()
+        .splice(
+            &[put(b"a", 0o100644), put(b"b", 0o100644), put(b"c", 0o160000), put(b"d", 0o100644)],
+            &Default::default(),
+        )?
+        .write(None, &mut bytes)?;
     let opts = WriteOptions { timestamp: t, nanoseconds: true, racily_dirty: &[b"a", b"c", b"d"], skip_hash: false };
     let mut out = Vec::new();
-    Index::<Sha1>::parse(bytes)?.write(
-        &[Edit::Stat(b"d", StatData { mtime: Timestamp { sec: 7, nsec: 0 }, ..stat })],
-        &opts,
-        &mut out,
-    )?;
+    Index::<Sha1>::parse(bytes)?
+        .splice(&[Edit::Stat(b"d", StatData { mtime: Timestamp { sec: 7, nsec: 0 }, ..stat })], &opts)?
+        .write(None, &mut out)?;
     let index = Index::<Sha1>::parse(out)?;
     let mut cursor = index.cursor();
     for size in [0, 7, 7, 7] {

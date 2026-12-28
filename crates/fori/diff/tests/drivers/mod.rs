@@ -46,6 +46,49 @@ fn submodule_forward_only() -> Result<()> {
 }
 
 #[test]
+fn unavailable_strategy_and_callbacks_are_refused() -> Result<()> {
+    use fori_core::Reason;
+    use fori_diff::{merge::Renames, text::merge::Favor};
+    let mut db = Memory::<Sha1>::default();
+    let opts = Options { favor: Favor::Union, ..Options::default() };
+    let unavailable = |e: Error| matches!(e.reason(), Reason::Unsupported(_));
+    assert!(trees(&db, [Id::null(); 3], &opts).is_err_and(unavailable));
+    let invalid = Options { renames: Some(Renames { minimum: 60001, ..Renames::default() }), ..Options::default() };
+    assert!(trees(&db, [Id::null(); 3], &invalid).is_err_and(|e| matches!(e.reason(), Reason::Invalid(_))));
+    assert_eq!(db.trees.load(Relaxed), 0);
+    struct NoHooks(Memory<Sha1>);
+    impl ReadTrees<Sha1> for NoHooks {
+        fn read_tree(&self, id: Id<Sha1>, data: &mut Vec<u8>) -> Result<()> {
+            self.0.read_tree(id, data)
+        }
+    }
+    impl Objects<Sha1> for NoHooks {
+        fn read_blob(&self, id: Id<Sha1>, data: &mut Vec<u8>) -> Result<()> {
+            self.0.read_blob(id, data)
+        }
+        fn attributes(&self, _: &[u8], _: bool) -> Result<Attributes<'_>> {
+            Ok(Attributes { driver: MergeDriver::Custom(b"unavailable"), ..Attributes::default() })
+        }
+    }
+    let mut tree = |line: u8| {
+        let item = db.add(0o100644, vec![line, b'\n'])?;
+        db.tree(&[(b"file", item)])
+    };
+    let roots = [tree(b'a')?, tree(b'b')?, tree(b'c')?];
+    let store = NoHooks(db);
+    for renormalize in [false, true] {
+        let result = trees(&store, roots, &Options { renormalize, ..Options::default() });
+        let Err(error) = result else { return Err(Error::invalid("missing callback silently accepted")) };
+        assert!(matches!(error.reason(), Reason::Unsupported(_)));
+        assert!(error.to_string().contains(if renormalize { "renormalization" } else { "custom merge driver" }));
+    }
+    eprintln!(
+        "rejected union as strategy and >100% similarity before tree reads; missing custom driver and renormalizer returned Unsupported"
+    );
+    Ok(())
+}
+
+#[test]
 fn attributes_and_conversions() -> Result<()> {
     let mut db = Memory::<Sha1> { drivers: true, ..Memory::default() };
     let mut tree = |body: &[u8], extra: Option<&[u8]>| {

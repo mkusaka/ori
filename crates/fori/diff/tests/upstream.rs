@@ -166,14 +166,12 @@ fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>>
     if let fori_index::Edit::Put(ref mut e) = missing {
         e.id = hash_object(ObjectKind::Blob, b"not stored")?;
     }
-    Index::<H>::empty().write(&[missing], &Default::default(), &mut bytes)?;
+    Index::<H>::empty().splice(&[missing], &Default::default())?.write(None, &mut bytes)?;
     assert!(trees_from_index(&repo, &Index::<H>::parse(bytes)?).is_err());
     let mut bytes = Vec::new();
-    cached.write(
-        &[put(b"a.txt", 1), put(b"a.txt", 2), put(b"a.txt", 3), put(b"z", 2)],
-        &Default::default(),
-        &mut bytes,
-    )?;
+    cached
+        .splice(&[put(b"a.txt", 1), put(b"a.txt", 2), put(b"a.txt", 3), put(b"z", 2)], &Default::default())?
+        .write(None, &mut bytes)?;
     fs::write(p.join(".git/index"), &bytes)?;
     let conflict = image::<H>(bytes)?;
     let mut actual = Vec::new();

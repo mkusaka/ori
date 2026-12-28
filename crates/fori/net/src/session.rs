@@ -7,8 +7,8 @@ use crate::{
     unsupported,
 };
 use fori_core::{Format, HashKind, Id};
-use smol::io::{AsyncRead, AsyncWriteExt, BufReader};
 use std::io;
+use std::io::{BufReader, Read, Write};
 
 mod fetch;
 pub use fetch::Pack;
@@ -63,8 +63,8 @@ pub struct Negotiated {
     greeting: Greeting,
 }
 
-async fn line<R: AsyncRead + Unpin>(reader: &mut Reader<R>) -> io::Result<Option<&[u8]>> {
-    match reader.read().await? {
+fn line<R: Read>(reader: &mut Reader<R>) -> io::Result<Option<&[u8]>> {
+    match reader.read()? {
         Packet::Data(bytes) if bytes.starts_with(b"ERR ") => Err(invalid("remote service refused request")),
         Packet::Data(bytes) => Ok(Some(bytes.strip_suffix(b"\n").unwrap_or(bytes))),
         Packet::Flush => Ok(None),
@@ -72,11 +72,11 @@ async fn line<R: AsyncRead + Unpin>(reader: &mut Reader<R>) -> io::Result<Option
     }
 }
 
-async fn discover<R: AsyncRead + Unpin>(reader: &mut Reader<R>) -> io::Result<(Capabilities, Greeting)> {
+fn discover<R: Read>(reader: &mut Reader<R>) -> io::Result<(Capabilities, Greeting)> {
     let mut caps = Capabilities::default();
-    let first = match line(reader).await? {
+    let first = match line(reader)? {
         Some(b"version 2") => {
-            while let Some(bytes) = line(reader).await? {
+            while let Some(bytes) = line(reader)? {
                 caps.record(bytes)?;
             }
             if !caps.list {
@@ -84,7 +84,7 @@ async fn discover<R: AsyncRead + Unpin>(reader: &mut Reader<R>) -> io::Result<(C
             }
             return Ok((caps, Greeting::V2));
         }
-        Some(b"version 1") => line(reader).await?,
+        Some(b"version 1") => line(reader)?,
         first => first,
     };
     if let Some(words) = first.and_then(|bytes| bytes.splitn(2, |&b| b == 0).nth(1)) {
@@ -96,8 +96,8 @@ async fn discover<R: AsyncRead + Unpin>(reader: &mut Reader<R>) -> io::Result<(C
 }
 
 impl Negotiated {
-    pub async fn start(mut upload: Upload) -> io::Result<Self> {
-        let (caps, greeting) = discover(&mut Reader::new(&mut upload.output)).await?;
+    pub fn start(mut upload: Upload) -> io::Result<Self> {
+        let (caps, greeting) = discover(&mut Reader::new(&mut upload.output))?;
         Ok(Self { upload, caps, greeting })
     }
 
@@ -105,7 +105,7 @@ impl Negotiated {
         self.caps.format.unwrap_or(Format::Sha1)
     }
 
-    pub async fn list<H: HashKind>(
+    pub fn list<H: HashKind>(
         mut self,
         mut emit: impl FnMut(Reference<'_, H>) -> io::Result<()>,
     ) -> io::Result<Session<H>> {
@@ -116,8 +116,8 @@ impl Negotiated {
         let mut shallow = Vec::new();
         match self.greeting {
             Greeting::V2 => {
-                self.upload.input.write_all(&protocol::ls_refs::<H>(self.caps.unborn)?).await?;
-                while let Some(bytes) = line(&mut reader).await? {
+                self.upload.input.write_all(&protocol::ls_refs::<H>(self.caps.unborn)?)?;
+                while let Some(bytes) = line(&mut reader)? {
                     let item = protocol::reference(bytes)?;
                     check_name(item.name)?;
                     if let Some(target) = item.symref {
@@ -140,7 +140,7 @@ impl Negotiated {
                         Advertisement::Shallow(id) => shallow.push(id),
                         _ => return Err(invalid("misplaced protocol version")),
                     }
-                    next = line(&mut reader).await?;
+                    next = line(&mut reader)?;
                 }
             }
             Greeting::Legacy(None) => {}
@@ -164,10 +164,10 @@ pub struct Session<H: HashKind> {
 }
 
 impl<H: HashKind> Session<H> {
-    pub async fn finish(mut self) -> io::Result<()> {
+    pub fn finish(mut self) -> io::Result<()> {
         if self.legacy {
-            self.upload.input.write_all(b"0000").await?;
+            self.upload.input.write_all(b"0000")?;
         }
-        self.upload.finish().await
+        self.upload.finish()
     }
 }

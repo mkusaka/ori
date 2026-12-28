@@ -131,6 +131,12 @@ impl<H: HashKind> Index<H> {
         }
         Ok(self.reverse.get_or_init(|| order))
     }
+    pub(super) fn crc(&self, row: usize) -> Result<Option<u32>> {
+        if row >= self.count {
+            return Err(invalid());
+        }
+        self.offsets.map(|table| word(&self.bytes, table - 4 * (self.count - row))).transpose()
+    }
     fn offset(&self, i: usize) -> Result<u64> {
         if i >= self.count {
             return Err(invalid());

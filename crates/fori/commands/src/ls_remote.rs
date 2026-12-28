@@ -48,34 +48,32 @@ struct Row<H: HashKind> {
     id: Id<H>,
 }
 
-async fn list<H: HashKind>(peer: Negotiated, opts: &Options, out: &mut dyn Write) -> io::Result<bool> {
+fn list<H: HashKind>(peer: Negotiated, opts: &Options, out: &mut dyn Write) -> io::Result<bool> {
     let mut arena = Vec::new();
     let mut rows = Vec::new();
-    let session = peer
-        .list::<H>(|item| {
-            let Some(id) = item.id else { return Ok(()) };
-            let target = item.symref.map(|target| {
-                let start = arena.len();
-                arena.extend_from_slice(target);
-                start..arena.len()
-            });
+    let session = peer.list::<H>(|item| {
+        let Some(id) = item.id else { return Ok(()) };
+        let target = item.symref.map(|target| {
             let start = arena.len();
-            arena.push(b'/');
-            let name_start = arena.len();
-            arena.extend_from_slice(item.name);
+            arena.extend_from_slice(target);
+            start..arena.len()
+        });
+        let start = arena.len();
+        arena.push(b'/');
+        let name_start = arena.len();
+        arena.extend_from_slice(item.name);
+        if opts.matches(&arena[start..]) {
+            rows.push(Row { name: name_start..arena.len(), target, id });
+        }
+        if let Some(id) = item.peeled {
+            arena.extend_from_slice(b"^{}");
             if opts.matches(&arena[start..]) {
-                rows.push(Row { name: name_start..arena.len(), target, id });
+                rows.push(Row { name: name_start..arena.len(), target: None, id });
             }
-            if let Some(id) = item.peeled {
-                arena.extend_from_slice(b"^{}");
-                if opts.matches(&arena[start..]) {
-                    rows.push(Row { name: name_start..arena.len(), target: None, id });
-                }
-            }
-            Ok(())
-        })
-        .await?;
-    session.finish().await?;
+        }
+        Ok(())
+    })?;
+    session.finish()?;
     rows.sort_unstable_by(|a, b| {
         let order = arena[a.name.clone()].cmp(&arena[b.name.clone()]);
         if opts.descending { order.reverse() } else { order }
@@ -153,8 +151,8 @@ fn execute(
         let _ = writeln!(io::stderr().lock(), "From {}", String::from_utf8_lossy(&url));
     }
     let found = match peer.format() {
-        Format::Sha1 => fori_net::block_on(list::<Sha1>(peer, &opts, out)),
-        Format::Sha256 => fori_net::block_on(list::<Sha256>(peer, &opts, out)),
+        Format::Sha1 => list::<Sha1>(peer, &opts, out),
+        Format::Sha256 => list::<Sha256>(peer, &opts, out),
     }
     .map_err(transport_error)?;
     Ok(if opts.exit_code && !found { ExitStatus::NoMatch } else { ExitStatus::Success })

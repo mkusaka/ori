@@ -9,10 +9,12 @@ mod midx;
 mod pack;
 mod page;
 mod probe;
+mod produce;
 pub use pack::Reader;
 pub use page::{Batch, Body};
+pub use produce::PackOptions;
 mod receive;
-pub use receive::{Connectivity, Fsck, KeepGuard, ReceiveOptions, Received, ReceivedPack, Verified};
+pub use receive::{Connectivity, Fsck, FsckScope, KeepGuard, ReceiveOptions, Received, ReceivedPack, Verified};
 mod write;
 pub use write::Transaction;
 

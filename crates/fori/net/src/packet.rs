@@ -1,6 +1,6 @@
 use crate::invalid;
-use smol::io::{AsyncRead, AsyncReadExt};
 use std::io;
+use std::io::Read;
 
 pub const MAX_DATA: usize = 65520 - 4;
 
@@ -68,19 +68,19 @@ pub struct Reader<R> {
     input: R,
     storage: Vec<u8>,
 }
-impl<R: AsyncRead + Unpin> Reader<R> {
+impl<R: Read> Reader<R> {
     pub fn new(input: R) -> Self {
         Self { input, storage: vec![0; MAX_DATA] }
     }
     pub fn into_inner(self) -> R {
         self.input
     }
-    pub async fn read(&mut self) -> io::Result<Packet<'_>> {
+    pub fn read(&mut self) -> io::Result<Packet<'_>> {
         let mut prefix = [0; 4];
-        self.input.read_exact(&mut prefix).await?;
+        self.input.read_exact(&mut prefix)?;
         let n = header(&prefix)?;
         let body = self.storage.get_mut(..n.saturating_sub(4)).ok_or_else(short)?;
-        self.input.read_exact(body).await?;
+        self.input.read_exact(body)?;
         Ok(packet(n, body))
     }
 }
@@ -112,7 +112,7 @@ mod tests {
             buf.clear();
             p.encode(&mut buf)?;
             assert_eq!(parse(&buf)?, (p, &[][..]));
-            assert_eq!(smol::block_on(Reader::new(buf.as_slice()).read())?, p);
+            assert_eq!(Reader::new(buf.as_slice()).read()?, p);
         }
         for bad in [b"0003", b"fff1", b"+005", b"0005"] {
             assert!(parse(bad).is_err());

@@ -1,0 +1,246 @@
+//! Project paths from the index or a tree onto the index, worktree, or both.
+use crate::{
+    Context, ExitStatus, checkout_index,
+    effects::index::{Action, LockedIndex, Updates},
+    read_tree, revision,
+    stage::Store,
+};
+use fori_core::{Error, Format, HashKind, Id, ObjectKind, RepoPath, Result, Sha1, Sha256, hash_object};
+use fori_diff::Item;
+use fori_index::{Comparison, Entry, StatData};
+use fori_repo::{Hooks, Pathspec};
+use fori_work::checkout::{Change, Decision, Disk, Mode, PathState, Trees, Worktree, plan};
+use std::{ffi::OsString, ops::Range, os::unix::ffi::OsStrExt};
+
+#[derive(Default)]
+struct Options<'a> {
+    source: Option<&'a [u8]>,
+    staged: bool,
+    work: bool,
+    stage: u8,
+    paths: Vec<OsString>,
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut opts = Options::default();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_bytes() {
+            b"--" => {
+                opts.paths.extend(args.cloned());
+                break;
+            }
+            b"--worktree" | b"-W" => opts.work = true,
+            b"--staged" | b"-S" => opts.staged = true,
+            b"-SW" | b"-WS" => {
+                opts.staged = true;
+                opts.work = true;
+            }
+            b"--ours" | b"-2" if opts.stage == 0 => opts.stage = 2,
+            b"--theirs" | b"-3" if opts.stage == 0 => opts.stage = 3,
+            b"--quiet" | b"-q" => (),
+            b"--source" | b"-s" => {
+                let Some(name) = args.next() else { return Ok(ExitStatus::Usage) };
+                opts.source = Some(name.as_bytes());
+            }
+            name if name.starts_with(b"--source=") => opts.source = name.strip_prefix(b"--source="),
+            name if name.starts_with(b"-") => return Err(Error::unsupported("restore option")),
+            _ => opts.paths.push(arg.clone()),
+        }
+    }
+    opts.work |= !opts.staged;
+    if opts.stage != 0 && (opts.staged || opts.source.is_some()) {
+        return Err(Error::invalid("cannot combine stage selection and a tree source"));
+    }
+    if opts.paths.is_empty() {
+        return Err(Error::invalid("you must specify path(s) to restore"));
+    }
+    if ctx.repo.config.boolean("core.sparsecheckout", false)? {
+        return Err(Error::unsupported("sparse restore"));
+    }
+    let hooks = Hooks::new(&ctx.repo)?;
+    if hooks.find("post-checkout").is_some() || hooks.configured("post-checkout")?.next().is_some() {
+        return Err(Error::unsupported("post-checkout hook"));
+    }
+    match ctx.repo.layout.format {
+        Format::Sha1 => apply::<Sha1>(ctx, opts),
+        Format::Sha256 => apply::<Sha256>(ctx, opts),
+    }
+}
+
+/// Paths share one arena, so the index and tree can be joined by ordinal
+/// without allocating or performing a tree lookup for each name.
+#[derive(Default)]
+pub(super) struct Leaves<H: HashKind> {
+    pub(super) cache: Vec<u8>,
+    names: Vec<u8>,
+    items: Vec<(Range<usize>, Item<H>)>,
+}
+impl<H: HashKind> Leaves<H> {
+    pub(super) fn read(store: &Store<'_, H>, tree: Option<Id<H>>) -> Result<Self> {
+        let mut leaves = Self::default();
+        leaves.cache = read_tree::unpack(store, tree, |path, item| {
+            let start = leaves.names.len();
+            leaves.names.extend_from_slice(path);
+            leaves.items.push((start..leaves.names.len(), item));
+            Ok(())
+        })?;
+        Ok(leaves)
+    }
+    pub(super) fn get(&self, position: usize) -> Result<Option<(&[u8], Item<H>)>> {
+        let Some((range, item)) = self.items.get(position) else { return Ok(None) };
+        let path = self.names.get(range.clone()).ok_or_else(|| Error::corrupt("tree path offset"))?;
+        Ok(Some((path, *item)))
+    }
+}
+
+fn value<H: HashKind>(entry: Entry<'_, H>) -> Item<H> {
+    Item { id: entry.id, mode: entry.mode }
+}
+
+fn select<'a, H: HashKind>(
+    ctx: &Context<'_>,
+    opts: &Options<'_>,
+    index: &'a fori_index::Image<H>,
+    source: &'a Leaves<H>,
+) -> Result<Option<Vec<PathState<'a, H>>>> {
+    let prefix = &ctx.repo.layout.prefix;
+    let spec = Pathspec::parse(prefix, &opts.paths)?;
+    if spec.needs_attributes() {
+        return Err(Error::unsupported("restore attribute pathspec"));
+    }
+    let mut checks = opts
+        .paths
+        .iter()
+        .map(|arg| Pathspec::parse(prefix, std::slice::from_ref(arg)).map(|p| (p, false)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut paths = Vec::new();
+    let mut failed = false;
+    let mut cursor = index.cursor();
+    let mut current = cursor.advance()?;
+    let mut position = 0;
+    let mut next = source.get(position)?;
+    while let Some(path) = current.map(|entry| entry.path).into_iter().chain(next.map(|(path, _)| path)).min() {
+        let mut cached = None;
+        let mut conflict = false;
+        while let Some(entry) = current.filter(|entry| entry.path == path) {
+            conflict |= entry.stage != 0;
+            if entry.stage == 0 || entry.stage == opts.stage {
+                cached = Some(entry);
+            }
+            current = cursor.advance()?;
+        }
+        let mut target = None;
+        if let Some((_, item)) = next.filter(|(p, _)| *p == path) {
+            target = Some(item);
+            position = position.checked_add(1).ok_or_else(|| Error::corrupt("tree path count"))?;
+            next = source.get(position)?;
+        }
+        if !spec.matches(path, None)? {
+            continue;
+        }
+        for (check, matched) in &mut checks {
+            *matched |= check.matches(path, None)?;
+        }
+        if cached.is_some_and(|entry| entry.flags.skip_worktree) {
+            return Err(Error::unsupported("restore skip-worktree"));
+        }
+        if opts.source.is_none() && !opts.staged {
+            if conflict && cached.is_none() {
+                let reason = match opts.stage {
+                    2 => "does not have our version",
+                    3 => "does not have their version",
+                    _ => "is unmerged",
+                };
+                eprintln!("error: path '{}' {reason}", String::from_utf8_lossy(path));
+                failed = true;
+                continue;
+            }
+            target = cached.map(value);
+        }
+        if conflict && opts.staged {
+            return Err(Error::unsupported("restore conflicted index"));
+        }
+        paths.push(PathState {
+            path: RepoPath::new(path)?,
+            trees: Trees::One,
+            index: cached.map(value),
+            target,
+            disk: Disk::Missing,
+        });
+    }
+    for (arg, (_, matched)) in opts.paths.iter().zip(checks) {
+        if !matched && !arg.as_bytes().starts_with(b":!") && !arg.as_bytes().starts_with(b":(exclude") {
+            eprintln!("error: pathspec '{}' did not match any file(s) known to git", arg.to_string_lossy());
+            failed = true;
+        }
+    }
+    Ok((!failed).then_some(paths))
+}
+
+fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
+    let objects = ctx.objects::<H>()?;
+    let from = opts.source.or_else(|| opts.staged.then_some(b"HEAD".as_slice()));
+    let root = from
+        .map(|name| revision::tree(&objects, revision::resolve::<H>(ctx, name)?.id, &mut Vec::new()))
+        .transpose()?;
+    let source = Leaves::read(&Store(&objects), root)?;
+    let lock = LockedIndex::<H>::take(ctx)?;
+    let base = lock.base();
+    let Some(mut paths) = select(ctx, &opts, &base.index, &source)? else { return Ok(ExitStatus::Failure) };
+    let tree = opts.work.then(|| Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
+    if let Some(tree) = &tree {
+        let policy = ctx.repo.policies()?.stat;
+        let mut cursor = base.index.cursor();
+        let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
+        for state in &mut paths {
+            let Some(file) = tree.stat(state.path)? else { continue };
+            let entry = cursor.get(state.path.as_bytes(), 0)?;
+            state.disk = if entry.is_some_and(|e| {
+                e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false) == Comparison::Clean
+                    && !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds)
+            }) {
+                Disk::Clean
+            } else {
+                Disk::Modified
+            };
+        }
+    }
+    let mode = if opts.work { Mode::Discard } else { Mode::IndexOnly };
+    let Decision::Ready(plan) = plan(paths, mode)? else { return Err(Error::invalid("restore refused")) };
+    let stats = if let Some(tree) = tree {
+        checkout_index::materialize(ctx, &objects, base, root, &tree, &plan)?
+    } else {
+        Vec::new()
+    };
+    if opts.staged || root.is_none() {
+        let mut updates = Updates::for_image(base);
+        updates.force_write = true;
+        let mut stats = stats.into_iter();
+        for (path, change) in plan.edits {
+            let action = match change {
+                Change::Replace(None) => Action::Remove,
+                Change::Replace(Some(item)) => {
+                    let stat = if opts.work {
+                        stats.next().ok_or_else(|| Error::invalid("missing checkout stat"))?
+                    } else {
+                        StatData::default()
+                    };
+                    if opts.staged {
+                        Action::Stage(0, item.id, item.mode, stat, Default::default())
+                    } else if opts.stage != 0
+                        && let Some(entry) = base.index.cursor().get(path.as_bytes(), opts.stage)?
+                    {
+                        Action::Stage(entry.stage, entry.id, entry.mode, stat, entry.flags)
+                    } else {
+                        Action::Refresh(stat)
+                    }
+                }
+                _ => return Err(Error::invalid("invalid restore plan")),
+            };
+            updates.push(path.as_bytes(), action);
+        }
+        lock.check(ctx, updates)?.publish(ctx)?;
+    }
+    Ok(ExitStatus::Success)
+}

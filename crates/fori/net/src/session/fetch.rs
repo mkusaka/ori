@@ -9,12 +9,8 @@ use crate::{
     unsupported,
 };
 use fori_core::{HashKind, Id};
-use smol::{
-    block_on,
-    io::{AsyncReadExt, AsyncWriteExt},
-};
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     ops::Range,
 };
 
@@ -47,7 +43,7 @@ fn legacy<H: HashKind>(wants: &[Id<H>], haves: &[Id<H>]) -> io::Result<Vec<u8>> 
 }
 
 impl<H: HashKind> Session<H> {
-    pub async fn fetch(mut self, wants: &[Id<H>], haves: &[Id<H>]) -> io::Result<Pack> {
+    pub fn fetch(mut self, wants: &[Id<H>], haves: &[Id<H>]) -> io::Result<Pack> {
         if !self.shallow.is_empty() {
             return Err(unsupported("fetch from a shallow server"));
         }
@@ -62,15 +58,17 @@ impl<H: HashKind> Session<H> {
             }
             protocol::fetch(wants, haves, Round::Done)?
         };
-        self.upload.input.write_all(&request).await?;
+        self.upload.input.write_all(&request)?;
         let mut reader = Reader::new(&mut self.upload.output);
-        let response = line(&mut reader).await?.ok_or_else(|| invalid("missing fetch response"))?;
+        let response = line(&mut reader)?.ok_or_else(|| invalid("missing fetch response"))?;
         if self.legacy {
             if response != b"NAK"
                 && !response.strip_prefix(b"ACK ").and_then(Id::<H>::from_hex).is_some_and(|id| haves.contains(&id))
             {
                 return Err(invalid("unexpected upload-pack acknowledgment"));
             }
+        } else if response == b"shallow-info" {
+            return Err(unsupported("fetch from a shallow server"));
         } else if response != b"packfile" {
             return Err(invalid("missing packfile section"));
         }
@@ -90,10 +88,10 @@ impl Pack {
         Self { upload, storage: vec![0; packet::MAX_DATA], pending: 0..0, finished: false }
     }
 
-    async fn advance(&mut self) -> io::Result<()> {
+    fn advance(&mut self) -> io::Result<()> {
         while self.pending.is_empty() && !self.finished {
             let mut prefix = [0; 4];
-            self.upload.output.read_exact(&mut prefix).await?;
+            self.upload.output.read_exact(&mut prefix)?;
             let len = packet::header(&prefix)?;
             if len == 0 {
                 self.finished = true;
@@ -101,7 +99,7 @@ impl Pack {
             }
             let size = len.checked_sub(4).ok_or_else(|| invalid("unexpected marker in pack"))?;
             let buf = self.storage.get_mut(..size).ok_or_else(|| invalid("packet too large"))?;
-            self.upload.output.read_exact(buf).await?;
+            self.upload.output.read_exact(buf)?;
             match packet::sideband(buf)? {
                 Band::Pack(_) => self.pending = 1..size,
                 Band::Fatal(_) => return Err(invalid("remote failed while sending pack")),
@@ -111,12 +109,12 @@ impl Pack {
         Ok(())
     }
 
-    pub async fn finish(mut self) -> io::Result<()> {
-        self.advance().await?;
+    pub fn finish(mut self) -> io::Result<()> {
+        self.advance()?;
         if !self.finished {
             return Err(invalid("unconsumed pack data"));
         }
-        self.upload.finish().await
+        self.upload.finish()
     }
 }
 
@@ -126,7 +124,7 @@ impl Read for Pack {
             return Ok(0);
         }
         if self.pending.is_empty() {
-            block_on(self.advance())?;
+            self.advance()?;
         }
         let mut bytes = self.storage.get(self.pending.clone()).ok_or_else(|| invalid("invalid sideband range"))?;
         let read = Read::read(&mut bytes, out)?;
@@ -138,8 +136,8 @@ impl Read for Pack {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smol::process::Command;
     use std::path::Path;
+    use std::process::Command;
 
     fn fixture(tail: &str, code: u8) -> io::Result<Pack> {
         let mut helper = Command::new("/bin/sh");
@@ -163,7 +161,7 @@ mod tests {
                 reader.read_exact(std::slice::from_mut(byte))?;
             }
             assert_eq!(&bytes, b"PACK");
-            assert_eq!(block_on(reader.finish()).is_ok(), success, "{tail} status {code}");
+            assert_eq!(reader.finish().is_ok(), success, "{tail} status {code}");
         }
         Ok(())
     }

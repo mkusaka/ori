@@ -59,13 +59,29 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         return Ok(ExitStatus::Success);
     }
     let specs = opts.paths.iter().map(|path| normalize(&ctx.repo.layout.prefix, path)).collect::<Result<Vec<_>>>()?;
-    for name in &specs {
-        if !name.is_empty() && fs::symlink_metadata(ctx.root()?.join(OsStr::from_bytes(name)).join(".git")).is_ok() {
+    let root = ctx.root()?;
+    let recursive = !opts.update
+        && (specs.is_empty()
+            || specs.iter().any(|name| {
+                name.is_empty() || fs::symlink_metadata(root.join(OsStr::from_bytes(name))).is_ok_and(|m| m.is_dir())
+            }));
+    // Discover nested repositories before even touching index.lock. No content
+    // reads or filters precede the lock, and it protects the exact scanned image.
+    let (locked, preview) = if recursive {
+        let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let listing = scan(&ctx.repo, &base.index, Untracked::All)?;
+        if listing
+            .untracked
+            .iter()
+            .any(|p| p.ends_with(b"/") && (specs.is_empty() || specs.iter().any(|s| matches(s, p))))
+        {
             return Err(Error::unsupported("nested repository"));
         }
-    }
-    let locked = working::LockedIndex::<H>::take(ctx)?;
-    let (updates, status) = plan(ctx, locked.base(), &opts, &specs)?;
+        (working::LockedIndex::after_preflight(ctx, base)?, Some(listing))
+    } else {
+        (working::LockedIndex::<H>::take(ctx)?, None)
+    };
+    let (updates, status) = plan(ctx, locked.base(), &opts, &specs, preview)?;
     if !opts.dry && !updates.is_empty() {
         locked.check(ctx, updates)?.publish(ctx)?;
     }
@@ -112,7 +128,7 @@ fn show(out: &mut dyn std::io::Write, path: &[u8], remove: bool) -> Result<()> {
 }
 
 pub(super) fn tracked<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>) -> Result<Updates<H>> {
-    plan(ctx, base, &Options { update: true, ..Options::default() }, &[]).map(|(updates, _)| updates)
+    plan(ctx, base, &Options { update: true, ..Options::default() }, &[], None).map(|(updates, _)| updates)
 }
 
 fn plan<H: HashKind>(
@@ -120,6 +136,7 @@ fn plan<H: HashKind>(
     base: &Snapshot<H>,
     opts: &Options<'_>,
     specs: &[Vec<u8>],
+    preview: Option<fori_work::Scan>,
 ) -> Result<(Updates<H>, ExitStatus)> {
     let mut status = ExitStatus::Success;
     let selected = |name: &[u8]| specs.is_empty() || specs.iter().any(|s| matches(s, name));
@@ -127,11 +144,18 @@ fn plan<H: HashKind>(
     use fori_work::{Literal, Scan};
     let listing = if opts.update { Untracked::No } else { Untracked::All };
     let observation = match specs {
-        [name] => fori_work::literal(&ctx.repo, &base.index, name, listing)?,
+        [name] if preview.is_none() => fori_work::literal(&ctx.repo, &base.index, name, listing)?,
         _ => Literal::Walk,
     };
     let (scan, start, single) = match observation {
-        Literal::Walk => (scan(&ctx.repo, &base.index, listing)?, 0, None),
+        Literal::Walk => (
+            match preview {
+                Some(scan) => scan,
+                None => scan(&ctx.repo, &base.index, listing)?,
+            },
+            0,
+            None,
+        ),
         Literal::Tracked { range, stat } => {
             (Scan { tracked: vec![stat; range.len()], ..Default::default() }, range.start, None)
         }
@@ -157,10 +181,10 @@ fn plan<H: HashKind>(
             if !opts.update
                 && let Ok(meta) = fs::symlink_metadata(ctx.root()?.join(OsStr::from_bytes(spec)))
             {
-                if meta.is_dir() {
+                if meta.is_dir() && !fori_work::ignored_directory(&ctx.repo, spec)? {
                     continue;
                 }
-                if meta.is_file() || meta.is_symlink() {
+                if meta.is_dir() || meta.is_file() || meta.is_symlink() {
                     use std::io::Write;
                     if status == ExitStatus::Success {
                         let _ = writeln!(
@@ -204,7 +228,7 @@ fn plan<H: HashKind>(
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut previous_conflict = Vec::new();
     for actual in &scan.tracked {
-        let position = cursor.position().saturating_add(1);
+        let position = cursor.position();
         let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
         if !selected(entry.path) || entry.flags.assume_valid || entry.flags.skip_worktree {
             continue;
@@ -241,7 +265,7 @@ fn plan<H: HashKind>(
         let mode = working::mode(&read.stat, prior, policy)?;
         updates.filter_ran |= read.filter_ran;
         if entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds) {
-            updates.compared(position);
+            updates.compared(base.index.slot(position).ok_or_else(|| Error::corrupt("scan slot"))?);
         }
         let id = if opts.dry {
             hash_object(ObjectKind::Blob, &data)?

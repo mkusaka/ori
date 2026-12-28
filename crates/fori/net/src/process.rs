@@ -1,6 +1,6 @@
 //! Caller supplies already parsed endpoints, after checking protocol policy.
 use crate::{invalid, unsupported};
-use smol::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -26,25 +26,36 @@ impl Version {
     }
 }
 
+// A failed negotiation must not leave the helper running or unreaped.
+struct Running(Child);
+impl Drop for Running {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 pub struct Upload {
     pub input: ChildStdin,
     pub output: ChildStdout,
-    child: Child,
+    child: Running,
 }
 impl Upload {
     fn spawn(mut command: Command) -> io::Result<Self> {
         clean(&mut command);
-        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
+        let mut child = Running(command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?);
         Ok(Self {
-            input: child.stdin.take().ok_or_else(|| invalid("no child stdin"))?,
-            output: child.stdout.take().ok_or_else(|| invalid("no child stdout"))?,
+            input: child.0.stdin.take().ok_or_else(|| invalid("no child stdin"))?,
+            output: child.0.stdout.take().ok_or_else(|| invalid("no child stdout"))?,
             child,
         })
     }
-    pub async fn finish(mut self) -> io::Result<()> {
+    pub fn finish(mut self) -> io::Result<()> {
         drop(self.input);
         drop(self.output);
-        let status = self.child.status().await?;
+        let status = self.child.0.wait()?;
         if !status.success() {
             return Err(io::Error::other(format!("upload-pack: {status}")));
         }
@@ -144,10 +155,10 @@ pub struct Ssh {
     pub family: Option<Family>,
 }
 impl Ssh {
-    pub async fn connect(&self, host: &OsStr, port: Option<u16>, path: &OsStr) -> io::Result<Upload> {
-        self.connect_version(host, port, path, Version::V2, Path::new(".")).await
+    pub fn connect(&self, host: &OsStr, port: Option<u16>, path: &OsStr) -> io::Result<Upload> {
+        self.connect_version(host, port, path, Version::V2, Path::new("."))
     }
-    pub async fn connect_version(
+    pub fn connect_version(
         &self,
         host: &OsStr,
         port: Option<u16>,
@@ -214,9 +225,7 @@ impl Ssh {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .kill_on_drop(true)
                 .status()
-                .await
                 .is_ok_and(|s| s.success())
             {
                 Variant::Open

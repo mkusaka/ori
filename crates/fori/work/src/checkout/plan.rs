@@ -41,7 +41,7 @@ pub fn plan<'a, H: HashKind>(paths: impl IntoIterator<Item = PathState<'a, H>>, 
         if mode == Mode::IndexOnly {
             continue;
         }
-        if !matches!(state.disk, Disk::Missing | Disk::VacatedDirectory) {
+        if state.disk != Disk::Missing {
             plan.removals.push(path);
         }
         if let Some(item) = next {

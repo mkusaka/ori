@@ -58,6 +58,26 @@ fn matrix() {
         .unwrap();
     assert!(output.status.success());
     assert_eq!(hash_object::<Sha1>(ObjectKind::Blob, &data).unwrap().hex().as_bytes(), output.stdout.trim_ascii_end());
+    let mut smudge = fori_work::SmudgeFilters::default();
+    let meta = fori_work::FilterMeta {
+        reference: Some(b"refs/heads/main"),
+        treeish: Some(&[b'1'; 40]),
+        blob: Some(&[b'2'; 40]),
+    };
+    for _ in 0..2 {
+        data = b"ABC\0".repeat(40000);
+        assert!(smudge.apply(&config, b"upper", b"smudged", meta, &mut data).unwrap());
+        assert_eq!(data, b"abc\0".repeat(40000));
+    }
+    drop(smudge);
+    assert_eq!(fs::read("starts").unwrap(), b"xxx");
+    let oneshot = Repository::discover(Path::new("."), &["filter.test.smudge=sed 's/old/new/g'".into()]).unwrap();
+    let mut src = b"old".to_vec();
+    assert!(fori_work::SmudgeFilters::default().apply(&oneshot, b"test", b"a", Default::default(), &mut src).unwrap());
+    assert_eq!(src, b"new");
+    assert!(fori_work::CheckoutEol::Auto.convert(b"text\n"));
+    assert!(!fori_work::CheckoutEol::Auto.convert(b"mixed\r\nlf\n"));
+    assert!(!fori_work::CheckoutEol::Auto.convert(b"\0\n"));
     let mut optional =
         Repository::discover(Path::new("."), &["filter.upper.process=python3 filter.py exit".into()]).unwrap();
     optional.optional_locks = false;
@@ -114,11 +134,13 @@ fn matrix() {
     assert_eq!(data, b"abc");
     assert_eq!(fs::read("filtered").unwrap(), b"xyz");
     assert_eq!(read.stat.stat.size, 0);
+    fs::write(".git/info/attributes",b"utf32 working-tree-encoding=UTF-32 text\nutf32be working-tree-encoding=UTF-32BE\nutf32le working-tree-encoding=UTF-32LE\nutfbom working-tree-encoding=UTF-16LE-BOM\nlatin working-tree-encoding=ISO-8859-1\nnoencoding -working-tree-encoding\nunsupported working-tree-encoding=UNKNOWN-TEST\n").unwrap();
     for mode in ["false", "input", "true"] {
         let setting = format!("core.autocrlf={mode}");
         let filter = "filter.example.clean=sed 's/abc/xyz/g'";
         let repo = Repository::discover(Path::new("."), &[setting.clone().into(), filter.into()]).unwrap();
         let mut cleaner = Cleaner::new(&repo, &index).unwrap();
+        assert!(cleaner.preflight(b"unsupported").is_err());
         for (name, input) in [
             ("forced", b"$Id: here $\r\n$Id: \n$\r\n".as_slice()),
             ("auto", b"a\r\nb\n"),
@@ -128,6 +150,12 @@ fn matrix() {
             ("plain", b"hello\r\n"),
             ("filtered", b"abc\r\n$Id: abc $\n"),
             ("utf", b"\xff\xfeA\0\r\0\n\0"),
+            ("utfbom", b"\xff\xfeA\0"),
+            ("utf32", b"\xff\xfe\0\0A\0\0\0\r\0\0\0\n\0\0\0"),
+            ("utf32be", b"\0\x01\xf9\x80"),
+            ("utf32le", b"\x80\xf9\x01\0"),
+            ("latin", b"\xfc\xe9"),
+            ("noencoding", b"\xfe\xff"),
         ] {
             fs::write(name, input).unwrap();
             let m = fs::symlink_metadata(name).unwrap();

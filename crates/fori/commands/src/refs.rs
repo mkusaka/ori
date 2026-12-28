@@ -6,8 +6,77 @@ use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     match args.split_first() {
         Some((cmd, tail)) if cmd == "list" => crate::for_each_ref::run(ctx, tail),
+        Some((cmd, tail)) if cmd == "optimize" => pack(ctx, tail),
         Some(_) => Err(Error::unsupported("refs subcommand")),
         None => Ok(ExitStatus::Usage),
+    }
+}
+
+#[derive(Default)]
+struct Pack {
+    all: bool,
+    auto: bool,
+    keep: bool,
+    include: Vec<fori_repo::Pattern>,
+    exclude: Vec<fori_repo::Pattern>,
+}
+
+pub(crate) fn pack(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut options = Pack::default();
+    let mut args = args.iter().map(|s| s.as_bytes());
+    while let Some(arg) = args.next() {
+        match arg {
+            b"--all" => options.all = true,
+            b"--no-all" => options.all = false,
+            b"--auto" => options.auto = true,
+            b"--no-auto" => options.auto = false,
+            b"--prune" => options.keep = false,
+            b"--no-prune" => options.keep = true,
+            b"--no-include" => options.include.clear(),
+            b"--no-exclude" => options.exclude.clear(),
+            _ => {
+                let mut parts = arg.splitn(2, |b| *b == b'=');
+                let patterns = match parts.next() {
+                    Some(b"--include") => &mut options.include,
+                    Some(b"--exclude") => &mut options.exclude,
+                    _ => return Ok(ExitStatus::Usage),
+                };
+                let Some(glob) = parts.next().or_else(|| args.next()) else { return Ok(ExitStatus::Usage) };
+                patterns.push(fori_repo::Pattern::new(glob, false, false));
+            }
+        }
+    }
+    match ctx.repo.layout.format {
+        Format::Sha1 => options.apply::<Sha1>(ctx)?,
+        Format::Sha256 => options.apply::<Sha256>(ctx)?,
+    }
+    Ok(ExitStatus::Success)
+}
+
+impl Pack {
+    fn selected(&self, name: &[u8]) -> bool {
+        !self.exclude.iter().any(|pattern| pattern.matches(name))
+            && (self.all
+                || (self.include.is_empty() && name.starts_with(b"refs/tags/"))
+                || self.include.iter().any(|pattern| pattern.matches(name)))
+    }
+
+    fn apply<H: HashKind>(&self, ctx: &Context<'_>) -> Result<()> {
+        use crate::effects::refs;
+        if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
+            return refs::tables::<H>(ctx)?.optimize(self.auto);
+        }
+        let objects = ctx.objects::<H>()?;
+        let mut buf = Vec::new();
+        refs::files::<H>(ctx)?.pack_selected(
+            self.auto,
+            !self.keep,
+            |name| self.selected(name),
+            |id| {
+                let (peeled, _) = fori_history::peel(&objects, id, fori_history::Peel::Tags, &mut buf)?;
+                Ok((peeled != id).then_some(peeled))
+            },
+        )
     }
 }
 

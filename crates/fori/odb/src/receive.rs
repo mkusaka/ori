@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 mod existing;
 mod fsck;
 mod stages;
-pub use fsck::Fsck;
+pub use fsck::{Fsck, FsckScope};
 pub use stages::{Received, Verified};
 #[cfg(test)]
 mod mutations;
@@ -40,6 +40,7 @@ pub struct ReceiveOptions {
     pub pipe: bool,
     pub compression: Option<i32>,
     pub strict: bool,
+    pub fsck_objects: bool,
     pub fsck: Fsck,
     pub keep: Option<Vec<u8>>,
     pub output: Option<PathBuf>,

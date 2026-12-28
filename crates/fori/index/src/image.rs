@@ -1,13 +1,24 @@
 use crate::{Entry, Index, Timestamp, bitmap::Monitor, decode::bad};
 use fori_core::{Error, HashKind, Id, Result};
-use std::ops::{Deref, Range};
+use std::{
+    ops::{Deref, Range},
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+// Never reuse a live slot's identity, even if the allocator reuses the
+// backing buffer, the trailer is all zeroes or the bytes are identical.
+pub(super) fn identity() -> Result<u32> {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| Error::unsupported("index image identity exhausted"))
+}
 
 /// A zero-based ordinal, meaningful only for the image that issued it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct Slot(pub(crate) u32);
+pub struct Slot(pub(super) u32, pub(super) u32);
 impl Slot {
     pub fn index(self) -> usize {
-        self.0 as usize
+        self.1 as usize
     }
 }
 
@@ -51,16 +62,24 @@ impl<H: HashKind> Image<H> {
         self.delta.as_deref().unwrap_or_else(|| self.as_bytes())
     }
     pub fn slot(&self, n: usize) -> Option<Slot> {
-        (n < self.len()).then_some(Slot(n as u32))
+        (n < self.len()).then_some(Slot(self.layout.owner, n as u32))
     }
     pub fn slots(&self) -> impl ExactSizeIterator<Item = Slot> + DoubleEndedIterator + use<H> {
-        (0..self.len() as u32).map(Slot)
+        let owner = self.layout.owner;
+        (0..self.len() as u32).map(move |n| Slot(owner, n))
+    }
+    /// Validate a selection before consuming any pages of it.
+    pub fn owns(&self, s: Slot) -> bool {
+        self.layout.owner == s.0 && s.index() < self.len()
+    }
+    fn checked(&self, s: Slot) -> Result<usize> {
+        if self.owns(s) { Ok(s.index()) } else { Err(Error::invalid("slot belongs to another index image")) }
     }
     pub fn entry(&self, s: Slot) -> Result<Entry<'_, H>> {
-        self.index.row(s.index())
+        self.index.row(self.checked(s)?)
     }
     pub fn path(&self, s: Slot) -> Result<&[u8]> {
-        self.layout.rows.get(s.index()).ok_or_else(bad)?.path(self.names())
+        self.layout.rows.get(self.checked(s)?).ok_or_else(bad)?.path(self.names())
     }
     /// Half-open ordinals below `dir`; the root is the empty prefix.
     pub fn directory(&self, dir: &[u8]) -> Range<usize> {
@@ -72,10 +91,10 @@ impl<H: HashKind> Image<H> {
     }
     /// Nonzero stages in index order, without visiting ordinary entries.
     pub fn conflicts(&self) -> impl ExactSizeIterator<Item = Slot> + '_ {
-        self.layout.conflicts.iter().copied().map(Slot)
+        self.layout.conflicts.iter().map(|&n| Slot(self.layout.owner, n))
     }
     pub fn monitor(&self) -> Option<MonitorView<'_>> {
-        self.index.monitor.as_ref().map(|monitor| MonitorView { monitor, count: self.len() })
+        self.index.monitor.as_ref().map(|monitor| MonitorView { monitor, owner: self.layout.owner, count: self.len() })
     }
 }
 
@@ -83,6 +102,7 @@ impl<H: HashKind> Image<H> {
 #[derive(Clone, Copy)]
 pub struct MonitorView<'a> {
     monitor: &'a Monitor,
+    owner: u32,
     count: usize,
 }
 impl<'a> MonitorView<'a> {
@@ -94,6 +114,6 @@ impl<'a> MonitorView<'a> {
         &self.monitor.token
     }
     pub fn valid(self, slot: Slot) -> bool {
-        slot.index() < self.count && self.monitor.valid(slot.index())
+        self.owner == slot.0 && slot.index() < self.count && self.monitor.valid(slot.index())
     }
 }

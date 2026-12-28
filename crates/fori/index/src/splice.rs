@@ -14,11 +14,15 @@ pub(super) struct Piece<'a, H: HashKind> {
 /// Borrowed, validated plan bound to one physical index and its sorted edits.
 pub struct Splice<'a, H: HashKind> {
     pub(super) index: &'a Index<H>,
-    edits: &'a [Edit<'a, H>],
+    pub(super) edits: &'a [Edit<'a, H>],
+    pub(super) untracked: Option<Option<&'a [u8]>>,
     pub(super) pieces: Vec<Piece<'a, H>>,
-    pub(super) undo: Vec<usize>,
+    pub(super) undo: Option<Vec<usize>>,
     pub(super) skip_hash: bool,
     pub(super) changed: bool,
+    pub(super) eoie: bool,
+    pub(super) blocks: usize,
+    pub(super) old_blocks: Vec<usize>,
     pub(super) version: u32,
     count: usize,
 }
@@ -30,13 +34,18 @@ impl<'a, H: HashKind> Splice<'a, H> {
         cuts: Vec<Cut<'a, H>>,
         undo: Vec<usize>,
     ) -> Result<Self> {
+        let old_blocks = index.blocks()?;
         let mut plan = Self {
             index,
             edits,
             pieces: Vec::new(),
-            undo,
+            untracked: None,
+            undo: Some(undo),
             skip_hash,
             changed: !cuts.is_empty(),
+            eoie: index.extension(b"EOIE").is_some(),
+            blocks: old_blocks.len(),
+            old_blocks,
             version: if index.version == 4 { 4 } else { 2 },
             count: 0,
         };
@@ -77,6 +86,33 @@ impl<'a, H: HashKind> Splice<'a, H> {
         self.count = first.checked_add(range.len()).ok_or_else(bad)?;
         self.pieces.push(Piece { first, source: Source::Raw(range) });
         Ok(())
+    }
+    /// Override the existing index's thread hints. Zero or one block
+    /// suppresses IEOT; EOIE is independently configurable.
+    #[must_use]
+    pub fn with_acceleration(mut self, eoie: bool, blocks: usize) -> Self {
+        self.changed |= (self.eoie, self.blocks) != (eoie, blocks);
+        self.eoie = eoie;
+        self.blocks = blocks;
+        self
+    }
+    /// Replace the listing snapshot, or remove it explicitly. Edits in this
+    /// same plan still invalidate paths in the supplied snapshot.
+    pub fn with_untracked(mut self, payload: Option<&'a [u8]>) -> Result<Self> {
+        if let Some(data) = payload {
+            crate::UntrackedCache::<H>::parse(data)?;
+        }
+        self.untracked = Some(payload);
+        self.changed |= self.index.extension(b"UNTR") != payload;
+        Ok(self)
+    }
+    /// `read-tree` starts new conflict history. Drop both existing REUC
+    /// records and stages displaced by this operation.
+    #[must_use]
+    pub fn discard_undo(mut self) -> Self {
+        self.undo = None;
+        self.changed |= self.index.extension(b"REUC").is_some();
+        self
     }
     pub fn len(&self) -> usize {
         self.count

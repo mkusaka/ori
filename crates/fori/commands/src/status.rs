@@ -39,7 +39,7 @@ fn untracked(value: &[u8]) -> Result<Untracked> {
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if matches!(args,[arg] if arg=="-h") {
         ctx.line(b"usage: git status [--porcelain[=<version>]] [-b] [-z] [-u[<mode>]]")?;
-        return Ok(ExitStatus::Usage);
+        return Ok(ExitStatus::Success);
     }
     let mut opts = Options {
         v2: false,
@@ -98,10 +98,11 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     let base = Snapshot::<H>::read(&layout.index_file)?;
     let store = ctx.objects()?;
     ctx.repo.config.boolean("index.skiphash", false)?;
-    let mut observed = scan(&ctx.repo, &base.index, opts.untracked)?;
+    let (mut observed, cache) = fori_work::status_scan(&ctx.repo, &base.index, opts.untracked, base.timestamp())?;
     let mut dirty = Vec::new();
-    let updates =
+    let mut updates =
         refresh(ctx, &base, &store, &observed, opts.untracked, |slot, y, disk, sub| dirty.push((slot, y, disk, sub)))?;
+    updates.cache = cache;
     // Filters may have moved HEAD. Git collects staged changes only after refresh.
     let head = revision::head::<H>(layout)?;
     let mut records = Vec::new();
@@ -155,14 +156,21 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     // Refresh filters can create files or stage paths. Collect untracked paths against
     // the original index after these effects, without replaying any conversion.
     if updates.filter_ran && opts.untracked != Untracked::No {
-        observed.untracked = scan(&ctx.repo, &base.index, opts.untracked)?.untracked;
+        let (fresh, cache) = fori_work::status_scan(&ctx.repo, &base.index, opts.untracked, base.timestamp())?;
+        observed.untracked = fresh.untracked;
+        updates.cache = cache;
+    }
+    let mut header = Vec::new();
+    if opts.branch {
+        branch(ctx, &store, &mut header, opts, &head)?;
     }
     if !updates.is_empty()
         && let Some(locked) = working::LockedIndex::optional(ctx, base)
     {
         locked.check(ctx, updates)?.refresh(ctx)?;
     }
-    display(ctx, opts, &head, &observed, records, &names)
+    ctx.out.write_all(&header).map_err(output_error)?;
+    display(ctx, opts, &observed, records, &names)
 }
 
 pub(super) fn refresh<H: HashKind>(
@@ -182,7 +190,6 @@ pub(super) fn refresh<H: HashKind>(
     let mut data = Vec::new();
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {
-        let position = slot.index().saturating_add(1);
         let entry = base.index.entry(slot)?;
         if entry.stage != 0 {
             let disk = actual
@@ -235,7 +242,7 @@ pub(super) fn refresh<H: HashKind>(
                         let read = cleaner.read(entry.path, file, &mut data)?;
                         updates.filter_ran |= read.filter_ran;
                         if racy {
-                            updates.compared(position);
+                            updates.compared(slot);
                         }
                         if hash_object::<H>(ObjectKind::Blob, &data)? == entry.id {
                             if cmp != Comparison::Clean {
@@ -310,16 +317,11 @@ fn submodule<H: HashKind>(ctx: &Context<'_>, path: &[u8], id: Id<H>, listing: Un
 fn display<H: HashKind>(
     ctx: &mut Context<'_>,
     opts: &Options,
-    head: &fori_refs::Resolved<H>,
     scan: &fori_work::Scan,
     mut records: Vec<Record<H>>,
     names: &[u8],
 ) -> Result<ExitStatus> {
     let mut buf = Vec::new();
-    if opts.branch {
-        branch(&mut buf, opts, head)?;
-        ctx.out.write_all(&buf).map_err(output_error)?;
-    }
     records.sort_unstable_by_key(|r| (opts.v2 && r.stages.is_some(), names.get(r.name.clone())));
     for r in records {
         buf.clear();
@@ -388,7 +390,13 @@ fn path(out: &mut Vec<u8>, opts: &Options, name: &[u8]) {
     }
 }
 
-fn branch<H: HashKind>(out: &mut Vec<u8>, opts: &Options, head: &fori_refs::Resolved<H>) -> Result<()> {
+fn branch<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &fori_odb::ObjectStore<H>,
+    out: &mut Vec<u8>,
+    opts: &Options,
+    head: &fori_refs::Resolved<H>,
+) -> Result<()> {
     let end = if opts.nul { 0 } else { b'\n' };
     let name = head.name.strip_prefix(b"refs/heads/");
     if opts.v2 {
@@ -407,6 +415,51 @@ fn branch<H: HashKind>(out: &mut Vec<u8>, opts: &Options, head: &fori_refs::Reso
             out.extend_from_slice(b"No commits yet on ");
         }
         out.extend_from_slice(name.unwrap_or(b"HEAD (no branch)"));
+    }
+    if let (Some(name), Some(tip)) = (name, head.id)
+        && let Some(t) = crate::for_each_ref::tracking::read(&ctx.repo.config)?
+            .into_iter()
+            .find(|t| t.branch == name && !t.target.is_empty())
+    {
+        let short = t
+            .target
+            .strip_prefix(b"refs/heads/")
+            .or_else(|| t.target.strip_prefix(b"refs/remotes/"))
+            .unwrap_or(&t.target);
+        if opts.v2 {
+            out.push(end);
+            out.extend_from_slice(b"# branch.upstream ");
+        } else {
+            out.extend_from_slice(b"...");
+        }
+        out.extend_from_slice(short);
+        let upstream = revision::refs::<H>(&ctx.repo.layout)?.resolve(fori_refs::RefName::new(&t.target)?)?.id;
+        if let Some(id) = upstream {
+            let (a, b) = if id == tip {
+                (0, 0)
+            } else {
+                let count = crate::ranges::history(ctx, store)?.ahead_behind(tip, id)?;
+                (count.ahead, count.behind)
+            };
+            if opts.v2 {
+                out.push(end);
+                write!(out, "# branch.ab +{a} -{b}").map_err(output_error)?;
+            } else if a != 0 || b != 0 {
+                out.extend_from_slice(b" [");
+                if a != 0 {
+                    write!(out, "ahead {a}").map_err(output_error)?;
+                }
+                if a != 0 && b != 0 {
+                    out.extend_from_slice(b", ");
+                }
+                if b != 0 {
+                    write!(out, "behind {b}").map_err(output_error)?;
+                }
+                out.push(b']');
+            }
+        } else if !opts.v2 {
+            out.extend_from_slice(b" [gone]");
+        }
     }
     out.push(end);
     Ok(())

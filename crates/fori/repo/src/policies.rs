@@ -110,7 +110,34 @@ impl Policies {
         })
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UntrackedPolicy {
+    Keep,
+    Write,
+    Remove,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct CachePolicy {
+    pub setting: UntrackedPolicy,
+    pub disabled: bool,
+    pub force: bool,
+    pub all: bool,
+}
 impl Repository {
+    pub fn untracked_policy(&self) -> Result<CachePolicy> {
+        let setting = match self.config.raw("core.untrackedcache").and_then(|v| crate::config::boolean(v).ok()) {
+            Some(false) => UntrackedPolicy::Remove,
+            Some(true) => UntrackedPolicy::Write,
+            None if self.config.boolean("feature.manyfiles", false)? => UntrackedPolicy::Write,
+            None => UntrackedPolicy::Keep,
+        };
+        Ok(CachePolicy {
+            setting,
+            disabled: crate::discover::env_bool("GIT_DISABLE_UNTRACKED_CACHE", false)?,
+            force: crate::discover::env_bool("GIT_FORCE_UNTRACKED_CACHE", setting == UntrackedPolicy::Write)?,
+            all: self.config.get("status.showuntrackedfiles") == Some(b"all"),
+        })
+    }
     pub fn policies(&self) -> Result<&Policies> {
         if let Some(p) = self.policies.get() {
             return Ok(p);

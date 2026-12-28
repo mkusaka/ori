@@ -83,6 +83,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let root = root.filter(|id| *id != empty);
     let mut updates = Updates::for_image(base);
     updates.force_write = true;
+    updates.discard_undo = true;
     // unpack_trees marks the result updated even for an index-only read.
     updates.updated_workdir = true;
     let mut cursor = base.index.cursor();
@@ -115,7 +116,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
 
 /// Prime TREE from the input itself: no leaf probes, object writes or second
 /// walk. Rebuilding from the index would also lose explicit empty subtrees.
-fn unpack<H: HashKind>(
+pub(super) fn unpack<H: HashKind>(
     store: &impl ReadTrees<H>,
     root: Option<Id<H>>,
     mut emit: impl FnMut(&[u8], Item<H>) -> Result<()>,

@@ -124,7 +124,7 @@ fn initial_redirect_and_gzip() {
         assert_eq!(out, b"smart git");
         let (rpc, advertisement) = client.discover(&server.url("/old"), LIMIT).await?;
         assert_eq!(rpc, server.url("/git-upload-pack"));
-        discover::<_, Sha1>(&mut Reader::new(advertisement)).await?;
+        discover::<_, Sha1>(&mut Reader::new(smol::io::BlockOn::new(advertisement)))?;
         assert!(client.request(server.url("/redirect"), Operation::Rpc(Bytes::new()), LIMIT).await.is_err());
         Ok(())
     })

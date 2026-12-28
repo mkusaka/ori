@@ -64,13 +64,55 @@ def fetch_branch(r, ssh=False):
     if ssh:
         ssh_script(r)
     url = 'fixture:../source' if ssh else '../source'
+    r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+printf '%s\\n' "$1" >>hook-log
+cat >>hook-log
+''').chmod(0o755)
     spec = 'refs/heads/topic:refs/remotes/up/topic'
     yield step('fetch', '--porcelain', url, spec)
     yield step('fetch', '--porcelain', '-v', url, spec)
+    yield step('fetch', '--no-tags', '--porcelain', url, 'main')
+    yield step('fetch', '--porcelain', '--no-write-fetch-head', url, 'main')
     yield step('fetch', '--dry-run', '--porcelain', url, 'topic:other')
     yield step('fetch', '--atomic', '--porcelain', url, 'topic:other')
     r.setup('fsck', '--full', '--strict')
 
 
+def mapped(r, ssh=False):
+    seed(r)
+    r.setup('clone', '-q', '--no-local', '.', '../source')
+    if ssh:
+        ssh_script(r)
+    url = 'fixture:../source' if ssh else '../source'
+    r.setup('remote', 'add', 'up', url)
+    r.setup('config', 'branch.main.remote', 'up')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    r.setup('-C', '../source', 'branch', 'nested/topic')
+    r.setup('-C', '../source', 'branch', 'skip')
+    r.setup('-C', '../source', 'tag', 'light')
+    r.setup('-C', '../source', 'tag', '-am', 'release', 'v1')
+    yield step('fetch', '--porcelain')
+    yield step('fetch', '--tags', '--porcelain', '-v', 'up')
+    r.setup('-C', '../source', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0',
+            'commit', '--allow-empty', '-qm', 'new')
+    yield step('fetch', '--porcelain', 'up', 'main')
+    yield step('fetch', '--porcelain', '--atomic', 'up', 'main:other', 'nested/topic:topic')
+    yield step('fetch', '--porcelain', url, 'refs/heads/*:refs/remotes/copy/*', '^refs/heads/skip')
+    yield step('fetch', '--porcelain', '--atomic', url, 'nested/topic:other', 'main:extra')
+    yield step('fetch', '--porcelain', url, 'nested/topic:other', 'main:extra')
+    yield step('fetch', '--porcelain', '--force', url, 'nested/topic:other')
+    r.setup('-C', '../source', 'tag', '-f', 'light')
+    yield step('fetch', '--porcelain', '--tags', 'up')
+    yield step('fetch', '--porcelain', '--force', '--tags', 'up')
+    r.setup('-C', '../source', 'branch', '-D', 'skip')
+    yield step('fetch', '--porcelain', '--prune', '--dry-run', 'up')
+    yield step('fetch', '--porcelain', '--prune', '--atomic', 'up')
+    r.setup('-C', '../source', 'branch', '-D', 'nested/topic')
+    r.setup('config', 'remote.up.prune', 'true')
+    yield step('fetch', '--porcelain', 'up')
+    r.setup('fsck', '--full', '--strict')
+
+
 cases = {'ls-remote.local': listing, 'ls-remote.ssh': ssh_listing, 'remote.urls': urls,
-         'fetch.branch': fetch_branch, 'fetch.ssh': lambda r: fetch_branch(r, ssh=True)}
+         'fetch.branch': fetch_branch, 'fetch.ssh': lambda r: fetch_branch(r, ssh=True),
+         'fetch.mapping': mapped, 'fetch.mapping-ssh': lambda r: mapped(r, ssh=True)}

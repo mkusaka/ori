@@ -4,7 +4,7 @@ remove a=hello b=hello c=hello d/e=hello | a=hello:hello d/e=hello:hello | a=rem
 df1 a=hello b=hello c=hello d/e=hello | a=hello:hello d/e=hello:hello | -b b/c=df-1
 df2 a=hello b=hello c=hello d/e=hello | a=hello:hello d/e=hello:hello | -a a/c=df-2
 df3 a=hello b=hello c=hello d/e=hello | a=hello:hello d/e=hello:hello | -d d=df-3
-symlink-ancestor ~foo=bar | | -foo foo/bar=
+symlink-ancestor ~foo=. bar/file= | | -foo foo/bar=
 rename-empty-worktree a=hello b=hello c=hello d/e=hello | a>e | -b b/c=df-1
 remove-empty-dir a=hello:hello b=hello c=hello d/e=hello:hello | | -d/e
 submodule a=hello b=hello c=hello d/e=hello | -d ^d=c1 | a=remove-conflict -b

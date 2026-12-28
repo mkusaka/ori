@@ -14,7 +14,7 @@ fn damaged_records() -> Result<()> {
     let put = |path: &'static [u8]| {
         Edit::Put(Entry { path, mode: 0o100644, stage: 0, id, flags: Default::default(), stat: Default::default() })
     };
-    Index::empty().write(&[put(b"a"), put(b"b/file")], &opts, &mut index)?;
+    Index::empty().splice(&[put(b"a"), put(b"b/file")], &opts)?.write(None, &mut index)?;
     let mut seed = 17u32;
     for _ in 0..4096 {
         let mut damage = |input: &[u8]| {
@@ -36,7 +36,7 @@ fn damaged_records() -> Result<()> {
         if let Ok(parsed) = Index::<Sha1>::parse(damage(&index)) {
             let _ = parsed.cache_tree();
             let _ = parsed.cursor().get(b"a", 0);
-            let _ = parsed.write(&[put(b"a")], &opts, &mut Vec::new());
+            let _ = parsed.splice(&[put(b"a")], &opts).and_then(|p| p.write(None, &mut Vec::new()));
         }
     }
     Ok(())

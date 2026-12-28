@@ -11,13 +11,22 @@ pub(super) fn finish<H: HashKind>(out: &mut Vec<u8>, start: usize, skip_hash: bo
     }
     Ok(())
 }
-fn varint(out: &mut Vec<u8>, n: usize, continuation: u8) {
+pub(super) fn varint(out: &mut Vec<u8>, n: usize, continuation: u8) {
     if n >= 128 {
         varint(out, (n >> 7) - 1, 128);
     }
     out.push((n as u8 & 127) | continuation);
 }
 pub(super) fn entry<H: HashKind>(out: &mut Vec<u8>, e: Entry<'_, H>, compressed: bool, previous: &[u8]) -> Result<()> {
+    entry_at(out, e, compressed, previous, false)
+}
+pub(super) fn entry_at<H: HashKind>(
+    out: &mut Vec<u8>,
+    e: Entry<'_, H>,
+    compressed: bool,
+    previous: &[u8],
+    restart: bool,
+) -> Result<()> {
     let start = out.len();
     let s = e.stat;
     for n in [s.ctime.sec, s.ctime.nsec, s.mtime.sec, s.mtime.nsec, s.dev, s.ino, e.mode, s.uid, s.gid, s.size] {
@@ -34,7 +43,7 @@ pub(super) fn entry<H: HashKind>(out: &mut Vec<u8>, e: Entry<'_, H>, compressed:
         out.extend_from_slice(&extra.to_be_bytes());
     }
     if compressed {
-        let n = previous.iter().zip(e.path).take_while(|(a, b)| a == b).count();
+        let n = if restart { 0 } else { previous.iter().zip(e.path).take_while(|(a, b)| a == b).count() };
         varint(out, previous.len() - n, 0);
         out.extend_from_slice(e.path.get(n..).ok_or_else(bad)?);
         out.push(0);

@@ -27,7 +27,14 @@ pub struct Received<'a, H: HashKind> {
 pub struct Verified<'a, H: HashKind>(Received<'a, H>);
 
 impl<'a, H: HashKind> Received<'a, H> {
-    pub fn verify(mut self, links: &mut impl Connectivity<H>) -> Result<Verified<'a, H>> {
+    pub fn verify(self, links: &mut impl Connectivity<H>) -> Result<Verified<'a, H>> {
+        self.check(links, None)
+    }
+    /// A normal fetch always checks links and required tips, independently of fsckObjects.
+    pub fn verify_tips(self, links: &mut impl Connectivity<H>, tips: &[fori_core::Id<H>]) -> Result<Verified<'a, H>> {
+        self.check(links, Some(tips))
+    }
+    fn check(mut self, links: &mut impl Connectivity<H>, tips: Option<&[fori_core::Id<H>]>) -> Result<Verified<'a, H>> {
         let mut resolver = Resolver {
             file: self.source.file(),
             offsets: Default::default(),
@@ -44,8 +51,16 @@ impl<'a, H: HashKind> Received<'a, H> {
             }
         }
         resolver.check_existing(self.store, items)?;
-        if self.options.strict {
-            resolver.strict(items, links, &self.options)?;
+        if tips.is_some() || self.options.strict || self.options.fsck_objects {
+            resolver.strict(items, links, &self.options, self.store, tips.is_some())?;
+        }
+        if let Some(tips) = tips {
+            let mut local = self.store.reader();
+            for tip in tips {
+                if !resolver.ids.contains_key(tip) {
+                    local.header(tip)?;
+                }
+            }
         }
         if original != items.len() {
             self.batch.checksum = thin::finish(self.source.file(), items)?;
@@ -55,6 +70,13 @@ impl<'a, H: HashKind> Received<'a, H> {
     }
 }
 impl<H: HashKind> Verified<'_, H> {
+    /// Only the incoming set, not objects already available in the repository.
+    pub fn contains(&self, id: &fori_core::Id<H>) -> bool {
+        self.0.batch.items.iter().any(|item| item.resolved.is_some_and(|(name, _)| name == *id))
+    }
+    pub fn ids(&self) -> impl Iterator<Item = fori_core::Id<H>> + '_ {
+        self.0.batch.items.iter().filter_map(|item| item.resolved.map(|(name, _)| name))
+    }
     pub fn install(self) -> Result<ReceivedPack<H>> {
         let Received { source, batch, options, store } = self.0;
         let temp = match source {

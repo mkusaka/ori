@@ -69,7 +69,7 @@ fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatu
         _ => return Ok(ExitStatus::Usage),
     };
     let name = RefName::new(name)?;
-    let refs = revision::refs_with_sync::<H>(&ctx.repo.layout, ctx.storage()?.fsync_reference)?;
+    let refs = crate::effects::refs::store::<H>(ctx)?;
     let follow = if opts.immediate { Follow::NoDeref } else { Follow::Dereference };
     let change = match value {
         None => Change::Delete,
@@ -108,7 +108,7 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         [name, target] if !opts.delete => (*name, Some(*target)),
         _ => return Ok(ExitStatus::Usage),
     };
-    let refs = revision::refs_with_sync::<H>(&ctx.repo.layout, ctx.storage()?.fsync_reference)?;
+    let refs = crate::effects::refs::store::<H>(ctx)?;
     let reference = RefName::new(name)?;
     let change = if let Some(target) = target {
         if name == b"HEAD" && !target.starts_with(b"refs/") {

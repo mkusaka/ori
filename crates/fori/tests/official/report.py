@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Combine downloaded shares. Never infer a cause from a TAP title alone."""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import sys
+
+from run import table
+
+PRIORITY = ('wrong state', 'crash', 'review', 'wrong result', 'missing feature not refused',
+            'time limit', 'wording')
+
+
+def read_reviews(path):
+    reviews = {}
+    if path:
+        for i, line in enumerate(path.read_text().splitlines(), 1):
+            if not line or line.startswith('#'):
+                continue
+            kind, script, numbers, category, why = line.split('\t')
+            if category not in PRIORITY or category == 'review' or not why.strip():
+                raise ValueError(f'{path}:{i}: invalid review')
+            for item in numbers.split(','):
+                first, _, last = item.partition('-')
+                for n in range(int(first), int(last or first) + 1):
+                    key = kind, script, str(n)
+                    if key in reviews:
+                        raise ValueError(f'{path}:{i}: duplicate {key}')
+                    reviews[key] = category, why
+    return reviews
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('artifacts', type=Path)
+    parser.add_argument('--reviews', type=Path)
+    parser.add_argument('--whole', type=Path, metavar='BUILD', help='require all scripts and all four kinds')
+    parser.add_argument('--json', type=Path)
+    args = parser.parse_args()
+    reviews = read_reviews(args.reviews)
+    seen = set()
+    issues = []
+    findings = []
+    commands = []
+    for path in sorted(args.artifacts.rglob('t????-*.sh.json')):
+        row = json.loads(path.read_text())
+        kind, script = row['kind'], row['script']
+        key = kind, script
+        if key in seen:
+            raise ValueError(f'duplicate result: {key}')
+        seen.add(key)
+        commands.append({k: row[k] for k in ('commands', 'passed', 'failed')})
+        for side in ('baseline', 'candidate'):
+            run = row[side]
+            if run['timeout'] or run['plan'] != len(run['cases']):
+                issues.append([kind, script, side, 'timeout' if run['timeout'] else 'incomplete'])
+        for f in row['findings']:
+            n = f['case']
+            review = reviews.pop((kind, script, n), None)
+            if review:
+                f['category'], f['reason'] = review
+            findings.append(dict(kind=kind, script=script, **f, alerts=row['alerts'].pop(n, [])))
+        for n, alerts in row['alerts'].items():
+            issues.append([kind, script, n, alerts])
+    if not seen:
+        parser.error('no results')
+    if args.whole:
+        scripts = list((args.whole / 't').glob('t[0-9][0-9][0-9][0-9]-*.sh'))
+        if not scripts:
+            parser.error('no reference scripts')
+        for h in ('sha1', 'sha256'):
+            for refs in ('files', 'reftable'):
+                for script in scripts:
+                    key = f'{h}-{refs}', script.name
+                    if key not in seen:
+                        issues.append([*key, 'missing result'])
+    for key in reviews:
+        issues.append([*key, 'unmatched review'])
+    findings.sort(key=lambda f: (PRIORITY.index(f['category']), f['script'], int(f['case']), f['kind']))
+    counts = Counter(f['category'] for f in findings)
+    if args.json:
+        args.json.write_text(json.dumps(dict(scripts=len(seen), counts=counts, issues=issues, findings=findings))+'\n')
+    table(commands)
+    print('Scripts by kind:', dict(Counter(kind for kind, script in seen)))
+    print('Findings:', dict(counts), 'other alerts or gaps:', len(issues))
+    for issue in issues[:10]:
+        print(str(issue)[:300])
+    return int(bool(issues or counts['review']))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

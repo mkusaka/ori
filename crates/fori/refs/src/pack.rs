@@ -9,8 +9,44 @@ use std::{
 impl<H: HashKind> Files<H> {
     /// Pack all direct shared references. The caller supplies object peeling;
     /// None means the object was checked and is not an annotated tag.
-    pub fn pack_refs(&self, mut peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>) -> Result<()> {
+    pub fn pack_refs(&self, peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>) -> Result<()> {
+        self.pack_selected(false, true, |_| true, peel)
+    }
+
+    pub fn pack_selected(
+        &self,
+        auto: bool,
+        prune_loose: bool,
+        selected: impl Fn(&[u8]) -> bool,
+        mut peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>,
+    ) -> Result<()> {
         let path = self.common.join("packed-refs");
+        if auto {
+            let size = match fs::metadata(&path) {
+                Ok(stat) => stat.len(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(Error::io("stat packed references", &path, e)),
+            };
+            // Git refs/files-backend.c:should_pack_refs estimates 100 bytes per packed name.
+            let limit = (size / 100).checked_ilog2().unwrap_or(0).saturating_mul(5).max(16) as usize;
+            let mut refs = BTreeMap::new();
+            self.overlay(b"refs/", false, &mut refs, &mut BTreeSet::new())?;
+            let mut count = 0usize;
+            for (key, target) in &refs {
+                if matches!(target, Target::Direct(..))
+                    && selected(key)
+                    && RefName::new(key)?.split_scope().0 == Scope::Shared
+                {
+                    count = count.saturating_add(1);
+                    if count >= limit {
+                        break;
+                    }
+                }
+            }
+            if count < limit {
+                return Ok(());
+            }
+        }
         let packed_lock = self.packed_timeout.take(&path)?;
         let data = self.packed()?;
         let packed = PackedRefs::<H>::parse(&data)?;
@@ -23,12 +59,14 @@ impl<H: HashKind> Files<H> {
         let mut candidates = Vec::new();
         for (key, target) in &refs {
             let name = RefName::new(key)?;
-            if name.split_scope().0 != Scope::Shared {
+            if name.split_scope().0 != Scope::Shared || !selected(key) {
                 continue;
             }
             if let Target::Direct(id, _) = target {
                 records.insert(name, (*id, Peel::Unknown));
-                candidates.push((name, *id));
+                if prune_loose {
+                    candidates.push((name, *id));
+                }
             }
         }
         let mut tmp = TempFile::new(&self.common, FileMode::Normal)?;

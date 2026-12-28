@@ -8,6 +8,7 @@ impl<H: HashKind> Index<H> {
         let len = u32::try_from(payload.len()).map_err(|_| bad())?;
         let image_start = out.len();
         out.extend_from_slice(self.bytes.get(..self.end).ok_or_else(bad)?);
+        let end = out.len();
         let mut pending = true;
         for ext in &self.extensions {
             if matches!(&ext.tag, b"TREE" | b"EOIE") {
@@ -27,24 +28,25 @@ impl<H: HashKind> Index<H> {
             out.extend_from_slice(&len.to_be_bytes());
             out.extend_from_slice(payload);
         }
+        if self.extension(b"EOIE").is_some() {
+            Self::eoie(out, image_start, end)?;
+        }
         super::encode::finish::<H>(out, image_start, skip_hash)
     }
-    /// Copy the original records, dropping unknown optional extensions. EOIE
-    /// covers extension headers, so discard it if any were omitted.
+    /// Copy the original records and rebuild EOIE over known headers.
     pub fn rewrite(&self, skip_hash: bool, out: &mut Vec<u8>) -> Result<()> {
         let start = out.len();
         out.extend_from_slice(self.bytes.get(..self.end).ok_or_else(bad)?);
-        let known = self
-            .extensions
-            .iter()
-            .try_fold(self.end, |n, e| n.checked_add(8)?.checked_add(e.payload.len()))
-            .ok_or_else(bad)?;
+        let end = out.len();
         for ext in &self.extensions {
-            if ext.tag == *b"EOIE" && known != self.bytes.len() - H::LEN {
+            if ext.tag == *b"EOIE" {
                 continue;
             }
             let from = ext.payload.start.checked_sub(8).ok_or_else(bad)?;
             out.extend_from_slice(self.bytes.get(from..ext.payload.end).ok_or_else(bad)?);
+        }
+        if self.extension(b"EOIE").is_some() {
+            Self::eoie(out, start, end)?;
         }
         super::encode::finish::<H>(out, start, skip_hash)
     }

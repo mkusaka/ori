@@ -60,6 +60,30 @@ fn command(args: &[OsString]) -> &OsStr {
     OsStr::new("(global)")
 }
 
+// A batch client can wait for a NUL-terminated answer without closing stdin.
+// Rust's line-buffered stdout would otherwise retain the last partial line.
+fn forward(mut stream: impl Read) -> io::Result<bool> {
+    let mut buf = [0; 16384];
+    let mut stdout = io::stdout().lock();
+    let mut wrote = false;
+    loop {
+        let n = stream.read(&mut buf)?;
+        if n == 0 {
+            return Ok(wrote);
+        }
+        stdout.write_all(buf.get(..n).ok_or_else(|| io::Error::other("invalid read"))?)?;
+        stdout.flush()?;
+        wrote = true;
+    }
+}
+
+fn refused(first: &[u8]) -> bool {
+    let message = first.strip_prefix(b"fatal: ").unwrap_or(first);
+    message
+        .strip_prefix(b"not supported by fori yet")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b":") || rest.starts_with(b"\n"))
+}
+
 fn main() -> io::Result<()> {
     let exe = env::current_exe()?;
     let root = exe.parent().and_then(Path::parent).ok_or_else(|| io::Error::other("missing harness"))?;
@@ -73,9 +97,17 @@ fn main() -> io::Result<()> {
     }
     let cmd = command(&args);
     let case = env::var("FORI_CASE").unwrap_or_default();
+    let pending = root.join(format!("pending-{}", std::process::id()));
+    let entry = |reason: &str, detail: &str| {
+        format!("{}\t{}\t{:?}\t{:?}\t{:?}\t{:?}\n", case, reason, cmd, invoked, original, detail)
+    };
     let record = |reason: &str, detail: &str| -> io::Result<()> {
-        let line = format!("{}\t{}\t{:?}\t{:?}\t{:?}\t{:?}\n", case, reason, cmd, invoked, original, detail);
-        OpenOptions::new().append(true).create(true).open(root.join("calls"))?.write_all(line.as_bytes())
+        let mut log = OpenOptions::new().append(true).create(true).open(root.join("calls"))?;
+        log.write_all(entry(reason, detail).as_bytes())?;
+        if reason != "server" {
+            fs::remove_file(&pending)?;
+        }
+        Ok(())
     };
     let upstream = |reason: &str, detail: &str| -> io::Result<()> {
         record(reason, detail)?;
@@ -86,32 +118,31 @@ fn main() -> io::Result<()> {
         | b"http-push-server" | b"cvsserver" => return upstream("server", ""),
         _ => (),
     }
+    // If the script times out, the harness kills the process group, including
+    // us. Keep the command that was in progress for diagnosis in that case.
+    fs::write(&pending, entry("interrupted", "no final disposition"))?;
     let fixture = root.join("fixture");
     let before = snapshot(&fixture);
     let path = root.join(format!("err-{}", std::process::id()));
     let mut err = OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
     fs::remove_file(path)?;
-    // Drain stdout as it arrives: cat-file --batch clients wait for each reply.
     let mut child =
         Command::new(root.join("fori")).args(&args).stdout(Stdio::piped()).stderr(err.try_clone()?).spawn()?;
-    let output =
-        io::copy(&mut child.stdout.take().ok_or_else(|| io::Error::other("stdout"))?, &mut io::stdout().lock());
+    let output = forward(child.stdout.take().ok_or_else(|| io::Error::other("stdout"))?);
     let status = child.wait()?;
     err.rewind()?;
     let mut first = Vec::new();
     Read::by_ref(&mut err).take(4096).read_to_end(&mut first)?;
-    let refusal =
-        first.starts_with(b"fatal: not supported by fori yet") || first.starts_with(b"not supported by fori yet");
-    if !status.success() && status.signal().is_none() && refusal {
+    if !status.success() && status.signal().is_none() && refused(&first) {
         let why = String::from_utf8_lossy(&first);
         let after = snapshot(&fixture);
         match (before, after, output) {
-            (Ok(a), Ok(b), Ok(0)) if a == b => return upstream("unsupported", &why),
-            (Ok(a), Ok(b), _) => {
+            (Ok(a), Ok(b), Ok(false)) if a == b => return upstream("unsupported", &why),
+            (Ok(a), Ok(b), wrote) => {
                 let changed = a.keys().chain(b.keys()).find(|p| a.get(*p) != b.get(*p));
-                record("changed", &format!("{changed:?} {why}"))?;
+                record("changed", &format!("path={changed:?} stdout={wrote:?} {why}"))?;
             }
-            _ => record("unverified", &why)?,
+            (Err(e), _, _) | (_, Err(e), _) => record("unverified", &format!("{e}: {why}"))?,
         }
     } else if let Some(sig) = status.signal() {
         record("signal", &sig.to_string())?;

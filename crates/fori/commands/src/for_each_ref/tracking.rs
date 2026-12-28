@@ -4,14 +4,14 @@ use fori_core::{Error, HashKind, Id, Result};
 use fori_repo::Config;
 use std::io::Write;
 
-pub(super) struct Tracking<'a> {
+pub(crate) struct Tracking<'a> {
     pub branch: &'a [u8],
     remote: &'a [u8],
     merge: &'a [u8],
-    target: Vec<u8>,
+    pub(crate) target: Vec<u8>,
 }
 
-pub(super) fn read(config: &Config) -> Result<Vec<Tracking<'_>>> {
+pub(crate) fn read(config: &Config) -> Result<Vec<Tracking<'_>>> {
     let mut records = Vec::new();
     for (_, key, merge) in config.entries() {
         let Some(branch) = key.strip_prefix(b"branch.").and_then(|b| b.strip_suffix(b".merge")) else { continue };

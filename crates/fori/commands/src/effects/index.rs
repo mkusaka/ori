@@ -9,14 +9,7 @@ pub(crate) fn policy(ctx: &Context<'_>) -> Result<StatOptions> {
     if config.get("core.fsmonitor").is_some() {
         return Err(Error::unsupported("fsmonitor"));
     }
-    Ok(StatOptions {
-        check_stat: !config.get("core.checkstat").is_some_and(|s| s.eq_ignore_ascii_case(b"minimal")),
-        trust_ctime: config.boolean("core.trustctime", true)?,
-        file_mode: config.boolean("core.filemode", true)?,
-        symlinks: config.boolean("core.symlinks", true)?,
-        nanoseconds: config.boolean("core.usenanosec", false)?,
-        check_device: false,
-    })
+    Ok(ctx.repo.policies()?.stat)
 }
 
 pub(crate) fn mode(file: &FileStat, prior: Option<u32>, opts: StatOptions) -> Result<u32> {
@@ -41,9 +34,11 @@ pub(crate) struct Updates<H: HashKind> {
     image: Option<std::rc::Rc<()>>,
     names: Vec<u8>,
     items: Vec<(Range<usize>, Action<H>)>,
-    compared: Vec<usize>,
+    compared: Vec<fori_index::Slot>,
     pub(crate) filter_ran: bool,
     pub(crate) force_write: bool,
+    pub(crate) discard_undo: bool,
+    pub(crate) cache: fori_work::CacheUpdate,
     pub(crate) updated_workdir: bool,
     pub(crate) updated_skipworktree: bool,
 }
@@ -59,12 +54,15 @@ impl<H: HashKind> Updates<H> {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.items.is_empty() && !self.force_write
+        self.items.is_empty()
+            && !self.force_write
+            && !self.discard_undo
+            && matches!(self.cache, fori_work::CacheUpdate::Keep | fori_work::CacheUpdate::IfWriting(_))
     }
 
     // Preserve already observed content comparisons: a filter must never be replayed.
-    pub(crate) fn compared(&mut self, position: usize) {
-        self.compared.push(position);
+    pub(crate) fn compared(&mut self, slot: fori_index::Slot) {
+        self.compared.push(slot);
     }
 
     fn check_racy(&mut self, ctx: &Context<'_>, base: &Snapshot<H>) -> Result<()> {
@@ -79,14 +77,14 @@ impl<H: HashKind> Updates<H> {
             {
                 continue;
             }
-            let pos = slot.index().saturating_add(1);
-            if self.filter_ran && self.compared.binary_search(&pos).is_ok() {
+            let compared = self.compared.binary_search(&slot).is_ok();
+            if self.filter_ran && compared {
                 // A filter can rewrite an earlier path without changing stat data.
                 // Do not run it twice; force a content check on the next observation.
                 if !self.items.iter().any(|(r, _)| self.names.get(r.clone()) == Some(entry.path)) {
                     self.push(entry.path, Action::Racy);
                 }
-            } else if self.compared.binary_search(&pos).is_err() {
+            } else if !compared {
                 pending.push(slot);
             }
         }
@@ -147,7 +145,20 @@ impl<H: HashKind> Updates<H> {
             nanoseconds: ctx.repo.config.boolean("core.usenanosec", false)?,
             racily_dirty: &dirty,
         };
-        consume(&base.index.splice(&edits, &options)?)
+        let plan = base.index.splice(&edits, &options)?;
+        let plan = if self.discard_undo { plan.discard_undo() } else { plan };
+        use fori_work::CacheUpdate;
+        let plan = match &self.cache {
+            CacheUpdate::Keep => plan,
+            CacheUpdate::Remove => plan.with_untracked(None)?,
+            CacheUpdate::Replace(payload) | CacheUpdate::IfWriting(payload) => plan.with_untracked(Some(payload))?,
+        };
+        let plan = if let Some((eoie, blocks)) = acceleration(&ctx.repo.config, plan.len())? {
+            plan.with_acceleration(eoie, blocks)
+        } else {
+            plan
+        };
+        consume(&plan)
     }
 }
 
@@ -157,17 +168,39 @@ impl<H: HashKind> Snapshot<H> {
     }
 }
 
+// Git read-cache.c:record_eoie, record_ieot and do_write_index.
+fn acceleration(c: &fori_repo::Config, entries: usize) -> Result<Option<(bool, usize)>> {
+    let threads = match c.raw("index.threads") {
+        None if c.raw("index.recordendofindexentries").is_none() && c.raw("index.recordoffsettable").is_none() => {
+            return Ok(None);
+        }
+        None => 1,
+        Some(Some(v)) if !v.is_empty() && v.iter().all(u8::is_ascii_digit) => {
+            usize::try_from(c.integer("index.threads", 1)?).map_err(|_| Error::invalid("invalid index.threads"))?
+        }
+        Some(_) => usize::from(!c.boolean("index.threads", true)?),
+    };
+    let eoie = c.boolean("index.recordendofindexentries", threads != 1)?;
+    let blocks = if !c.boolean("index.recordoffsettable", threads != 1)? {
+        0
+    } else if threads == 0 {
+        (entries / 10000).min(std::thread::available_parallelism().map_or(0, |n| n.get().saturating_sub(1)))
+    } else {
+        threads.min(entries)
+    };
+    Ok(Some((eoie, blocks)))
+}
+
 fn lock_index(ctx: &Context<'_>) -> Result<Lock> {
     use std::os::unix::fs::PermissionsExt;
     let config = &ctx.repo.config;
     config.boolean("index.skiphash", false)?;
+    acceleration(config, 0)?;
     fori_repo::Hooks::new(&ctx.repo)?;
     if config.boolean("core.splitindex", false)?
         || config.boolean("core.ignorestat", false)?
-        || config.boolean("index.recordendofindexentries", false)?
         || config.raw("core.bigfilethreshold").is_some()
         || config.integer("index.version", 2)? != 2
-        || config.boolean("core.untrackedcache", false)?
     {
         return Err(Error::unsupported("index write configuration"));
     }
@@ -203,6 +236,14 @@ impl<H: HashKind> LockedIndex<H> {
         Ok(Self { lock, base })
     }
 
+    pub(crate) fn after_preflight(ctx: &Context<'_>, base: Snapshot<H>) -> Result<Self> {
+        let lock = lock_index(ctx)?;
+        if !base.unchanged(&ctx.repo.layout.index_file) {
+            return Err(Error::invalid("index changed during add preflight"));
+        }
+        Ok(Self { lock, base })
+    }
+
     pub(crate) fn optional(ctx: &Context<'_>, base: Snapshot<H>) -> Option<Self> {
         if !ctx.optional_locks {
             return None;
@@ -220,6 +261,9 @@ impl<H: HashKind> LockedIndex<H> {
             Some(image) if std::rc::Rc::ptr_eq(image, &self.base.identity()) => (),
             None if updates.is_empty() && updates.compared.is_empty() => (),
             _ => return Err(Error::invalid("index plan does not belong to locked image")),
+        }
+        if updates.compared.iter().any(|slot| !self.base.index.owns(*slot)) {
+            return Err(Error::invalid("foreign comparison slot"));
         }
         updates.check_racy(ctx, &self.base)?;
         Ok(CheckedIndex { lock: self.lock, base: self.base, updates, encoded: None })

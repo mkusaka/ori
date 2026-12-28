@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Renames {
     /// Units of 1/60000; zero selects the default similarity.
     pub minimum: u16,
-    /// Zero permits an unlimited exhaustive comparison.
+    /// `merge.renameLimit`, falling back to `diff.renameLimit`. Zero
+    /// selects the merge default (7000), not an unlimited comparison.
     pub limit: usize,
     pub directories: DirectoryRenames,
 }
@@ -183,13 +184,16 @@ pub(super) fn apply<H: HashKind>(
 ) -> Result<Moves> {
     let mut moves = Moves::default();
     let config = options.renames.unwrap_or_default();
-    let wanted = directory::wanted(scan);
+    // A virtual tree must not choose a location for additions on behalf
+    // of the outer merge. Still detect individual file renames there.
+    let directories = store.virtual_depth() == 0;
+    let wanted = if directories { directory::wanted(scan) } else { directory::Wanted::default() };
     expand(scan, store, &wanted)?;
     if options.renames.is_none() {
         return Ok(moves);
     }
     let mut pairs = detect(scan, store, config, options.workers, plan, &wanted, reuse.as_deref_mut())?;
-    if config.directories != DirectoryRenames::Disabled {
+    if directories && config.directories != DirectoryRenames::Disabled {
         directory::apply(scan, &mut pairs, &wanted, config.directories, &mut moves, plan)?;
     }
     if let Some(cache) = reuse {

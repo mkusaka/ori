@@ -116,7 +116,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         Ok(self.attrs.query(name, directory))
     }
     pub fn preflight(&mut self, name: &[u8]) -> Result<()> {
-        crate::filter::preflight(&self.attributes(name, false)?)
+        crate::encoding::Encoding::select(&self.attributes(name, false)?).map(|_| ())
     }
     pub fn would_convert(&mut self, name: &[u8]) -> Result<bool> {
         use fori_repo::Attribute;
@@ -163,9 +163,9 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         let mut filter_ran = false;
         if stat.mode & 0o170000 == 0o100000 {
             let attrs = self.attrs.query(name, false);
-            crate::filter::preflight(&attrs)?;
+            let encoding = crate::encoding::Encoding::select(&attrs)?;
             filter_ran = crate::filter::clean(&mut self.filters, self.repo, attrs.get(b"filter"), name, out)?;
-            crate::filter::encode(attrs.get(b"working-tree-encoding"), out)?;
+            encoding.encode(out)?;
             crate::convert::normalize(self.conversion, &attrs, out, self.writing.then_some(name), || {
                 let Some(entry) = self.index.get(name, 0)? else { return Ok(false) };
                 self.scratch.clear();

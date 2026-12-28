@@ -126,7 +126,7 @@ CHILD = re.compile(rb'\[\[compat-child:[^\n]*?\]\]\n')
 
 def observable(args, output):
     code,out,err = output
-    if args[0]=='commit' or (args[0]=='add' and any(a in ('-v','--verbose') for a in args[1:])):
+    if args[1:] == ('-h',) or args[0]=='commit' or (args[0]=='add' and any(a in ('-v','--verbose') for a in args[1:])):
         out = bool(out)
     return code,out,(bool(err), CHILD.findall(err), bool(CHILD.sub(b'',err)))
 

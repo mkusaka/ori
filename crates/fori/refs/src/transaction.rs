@@ -16,6 +16,11 @@ pub trait TransactionHook {
         Ok(())
     }
 
+    /// Object evidence for a direct tag update, when supplied by the caller.
+    fn peeled(&self, _slot: usize) -> Option<&[u8]> {
+        None
+    }
+
     fn run(&mut self, phase: Phase, input: &[u8]) -> Result<()>;
 }
 

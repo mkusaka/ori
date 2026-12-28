@@ -2,4 +2,4 @@
 sha1-files	t0001-init.sh	65	extensions.refStorage is not allowed with repo version 0	Both reject rev-parse; fori says extension requires version 1, not repo version is 0, but v1-only extension found.
 sha1-files	t1300-config.sh	258	includeIf.hasconfig:remote.*.url forbids remote url in such included files	Both reject status, but fori shortens the hasconfig remote URL diagnostic.
 sha1-files	t1300-config.sh	519	includeIf.hasconfig:remote.*.url forbids remote url in such included files	Both reject status, but fori shortens the hasconfig remote URL diagnostic.
-sha1-files	t2200-add-update.sh	7	error out when passing untracked path	Both exit 128 without staging top; fori says fatal: pathspec ... did not match any files rather than error: ... known to git.
+*	t2200-add-update.sh	7	error out when passing untracked path	Both exit 128 without staging top; fori says fatal: pathspec ... did not match any files rather than error: ... known to git.

@@ -1,5 +1,8 @@
 pub(crate) mod config;
+pub(crate) mod map;
 pub(crate) mod receive;
+pub(crate) mod refspec;
+pub(crate) mod updates;
 
 use fori_core::{Error, Result};
 use fori_net::{
@@ -12,7 +15,10 @@ use std::{env, ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path};
 
 pub(crate) fn transport_error(e: io::Error) -> Error {
     match e.kind() {
-        io::ErrorKind::Unsupported => Error::unsupported(e.to_string()),
+        io::ErrorKind::Unsupported => match e.downcast::<Error>() {
+            Ok(error) => error,
+            Err(other) => Error::unsupported(other.to_string()),
+        },
         _ => Error::io("communicate with", "remote", e),
     }
 }
@@ -48,5 +54,5 @@ pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negotiated
     };
     let setting = |key| config.get(key).map(|bytes| OsStr::from_bytes(bytes).to_owned());
     let ssh = Ssh { command: setting("core.sshCommand"), variant: setting("ssh.variant"), family: None };
-    fori_net::block_on(endpoint.open(cwd, &ssh, version)).map_err(transport_error)
+    endpoint.open(cwd, &ssh, version).map_err(transport_error)
 }

@@ -1,12 +1,17 @@
 use crate::{
     Context, ExitStatus, effects,
-    transfer::{self, config, receive, transport_error},
+    transfer::{
+        self,
+        config::{self, Remote},
+        map::{Entry, Listing, Plan, Tags},
+        receive,
+        refspec::Spec,
+        updates::{self, Action, Update},
+    },
 };
 use fori_core::{Error, FileMode, Format, HashKind, Id, Result, Sha1, Sha256, TempFile};
-use fori_net::block_on;
-use fori_refs::{Change, Edit, Expected, Follow, RefName, Target};
+use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use std::{
-    env,
     ffi::OsString,
     io::{self, Write},
     os::unix::ffi::OsStrExt,
@@ -16,7 +21,9 @@ use std::{
 struct Options {
     atomic: bool,
     dry_run: bool,
-    no_tags: bool,
+    tags: Tags,
+    force: bool,
+    prune: Option<bool>,
     porcelain: bool,
     quiet: bool,
     verbose: bool,
@@ -31,7 +38,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--" => break,
             b"--atomic" => opts.atomic = true,
             b"--dry-run" => opts.dry_run = true,
-            b"--no-tags" | b"-n" => opts.no_tags = true,
+            b"--no-tags" | b"-n" => opts.tags = Tags::None,
+            b"--tags" | b"-t" => opts.tags = Tags::All,
+            b"--force" | b"-f" => opts.force = true,
+            b"--prune" | b"-p" => opts.prune = Some(true),
+            b"--no-prune" => opts.prune = Some(false),
             b"--porcelain" => opts.porcelain = true,
             b"--no-write-fetch-head" => opts.no_head = true,
             b"--no-auto-maintenance" | b"--no-auto-gc" => (),
@@ -40,209 +51,184 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => return Err(Error::unsupported("fetch option")),
         }
     }
-    let (Some(remote), Some(spec), None) = (rest.next(), rest.next(), rest.next()) else {
-        return Err(Error::unsupported("fetch requires a repository and one branch refspec"));
-    };
     let layout = &ctx.repo.layout;
     if layout.partial_clone.is_some()
         || layout.common_dir.join("shallow").try_exists().map_err(|e| Error::io("stat", "shallow", e))?
     {
         return Err(Error::unsupported("shallow or partial fetch"));
     }
-    if config::names(&ctx.repo.config).contains(remote) || ctx.repo.config.boolean("fetch.prune", false)? {
-        return Err(Error::unsupported("configured fetch mapping or pruning"));
+    let config = &ctx.repo.config;
+    let remote = config::fetch_remote(config, Some(layout), rest.next())?;
+    if opts.prune.is_none() {
+        let default = config.boolean("fetch.prune", false)?;
+        opts.prune = Some(if let Ok(name) = std::str::from_utf8(remote.name) {
+            config.boolean(&format!("remote.{name}.prune"), default)?
+        } else {
+            default
+        });
     }
-    let url = config::fetch_url(&ctx.repo.config, Some(layout), Some(remote))?;
-    let branch = Branch::parse(spec)?;
-    match layout.format {
-        Format::Sha1 => fetch::<Sha1>(ctx, args, &opts, &url, branch),
-        Format::Sha256 => fetch::<Sha256>(ctx, args, &opts, &url, branch),
+    if opts.tags == Tags::Auto
+        && let Some(value) = remote.field(config, b".tagopt")?.last()
+    {
+        opts.tags = match *value {
+            b"--tags" => Tags::All,
+            b"--no-tags" => Tags::None,
+            _ => return Err(Error::unsupported("remote tag policy")),
+        };
     }
+    let specs = rest.map(Spec::fetch).collect::<Result<Vec<_>>>()?;
+    let configured = remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
+    let peer = transfer::open(config, &ctx.cwd, &remote.url)?;
+    let request = Request { args, opts, remote, specs, configured };
+    let mut output = Vec::new();
+    let status = match layout.format {
+        Format::Sha1 => fetch::<Sha1>(ctx, request, peer, &mut output),
+        Format::Sha256 => fetch::<Sha256>(ctx, request, peer, &mut output),
+    }?;
+    ctx.out.write_all(&output).map_err(crate::output_error)?;
+    Ok(status)
 }
 
-struct Branch {
-    source: Vec<u8>,
-    destination: Option<Vec<u8>>,
-}
-
-impl Branch {
-    fn parse(spec: &[u8]) -> Result<Self> {
-        let spec = spec.strip_prefix(b"+").unwrap_or(spec);
-        let mut parts = spec.splitn(2, |&c| c == b':');
-        let src = parts.next().unwrap_or_default();
-        if src.is_empty()
-            || src == b"HEAD"
-            || src.starts_with(b"^")
-            || src.contains(&b'*')
-            || src.starts_with(b"refs/") && !src.starts_with(b"refs/heads/")
-        {
-            return Err(Error::unsupported("fetch source other than a branch"));
-        }
-        let source = qualify(src)?;
-        let destination = parts.next().filter(|name| !name.is_empty()).map(qualify).transpose()?;
-        Ok(Self { source, destination })
-    }
-}
-
-fn qualify(name: &[u8]) -> Result<Vec<u8>> {
-    let full = if name.starts_with(b"refs/") { name.to_vec() } else { [b"refs/heads/", name].concat() };
-    if !full.starts_with(b"refs/heads/") && !full.starts_with(b"refs/remotes/") {
-        return Err(Error::unsupported("fetch destination namespace"));
-    }
-    RefName::qualified(&full)?;
-    Ok(full)
+struct Request<'a> {
+    args: &'a [OsString],
+    opts: Options,
+    remote: Remote<'a>,
+    specs: Vec<Spec<'a>>,
+    configured: Vec<Spec<'a>>,
 }
 
 fn fetch<H: HashKind>(
-    ctx: &mut Context<'_>,
-    args: &[OsString],
-    opts: &Options,
-    url: &[u8],
-    branch: Branch,
+    ctx: &Context<'_>,
+    request: Request<'_>,
+    peer: fori_net::session::Negotiated,
+    out: &mut Vec<u8>,
 ) -> Result<ExitStatus> {
-    let layout = &ctx.repo.layout;
+    let Request { args, opts, remote, specs, configured } = request;
     let refs = effects::refs::store::<H>(ctx)?;
-    let dest = branch.destination.as_deref().map(RefName::qualified).transpose()?;
-    let old = if let Some(name) = dest {
-        if name.as_bytes().starts_with(b"refs/heads/") && layout.worktree.is_some() {
-            if refs.resolve(RefName::new(b"HEAD")?)?.name == name.as_bytes() {
-                return Err(Error::invalid("refusing to fetch into checked out branch"));
-            }
-            if layout.common_dir.join("worktrees").try_exists().map_err(|e| Error::io("stat", "worktrees", e))? {
-                return Err(Error::unsupported("fetch into local branch with linked worktrees"));
-            }
-        }
-        match refs.read(name)? {
-            Some(Target::Direct(id, _)) => Some(id),
-            Some(Target::Symbolic(_)) => return Err(Error::unsupported("symbolic fetch destination")),
-            None => None,
-        }
-    } else {
-        None
-    };
     let store = ctx.objects::<H>()?;
-    let options = receive::options(ctx)?;
-    let peer = transfer::open(&ctx.repo.config, &ctx.cwd, url)?;
-    let mut tip = None;
-    let mut tags = false;
-    let session = block_on(peer.list::<H>(|item| {
-        if item.name == branch.source {
-            if tip.is_some() {
-                return Err(io::Error::other("duplicate advertised branch"));
-            }
-            tip = item.id;
-        }
-        tags |= item.name.starts_with(b"refs/tags/");
-        Ok(())
-    }))
-    .map_err(transport_error)?;
-    let tip = tip.ok_or_else(|| Error::invalid("couldn't find remote ref"))?;
-    if tags && !opts.no_tags {
-        return Err(Error::unsupported("automatic tag following"));
-    }
+    let (list, session) = Listing::<H>::read(peer)?;
     if !session.shallow.is_empty() {
         return Err(Error::unsupported("shallow source"));
     }
-    if old.is_some_and(|id| id != tip) {
-        return Err(Error::unsupported("moving existing fetch destination"));
+    let plan = Plan::select(&list, &remote, &specs, &configured, opts.tags)?;
+    let mut rows = updates::prepare(ctx, &*refs, &plan, opts.force)?;
+    let stale = if opts.prune == Some(true) {
+        list.stale(&*refs, if specs.is_empty() { &configured } else { &specs })?
+    } else {
+        Vec::new()
+    };
+    let mut deletions = Vec::with_capacity(stale.len());
+    for (name, id) in &stale {
+        let name = RefName::qualified(name)?;
+        deletions.push(Edit {
+            name,
+            change: Change::Delete,
+            expected: Expected::Id(*id),
+            follow: Follow::NoDeref,
+            message: b"fetch: prune",
+        });
+        if !opts.quiet {
+            if opts.porcelain {
+                porcelain(out, b'-', *id, Id::null(), name.as_bytes());
+            } else {
+                let _ = writeln!(io::stderr().lock(), " - [deleted] {}", String::from_utf8_lossy(name.as_bytes()));
+            }
+        }
     }
+    let _installed = receive::fetch(ctx, session, &*refs, &store, rows.iter().map(|row| row.new))?;
+    let rejected = updates::decide(ctx, &store, &mut rows)?;
     let write_head = !opts.dry_run && !opts.no_head;
     if write_head {
-        fetch_head(ctx, b"")?;
+        fetch_head(ctx, if opts.atomic { &[] } else { &rows }, &remote.url)?;
     }
-    let _installed = if old == Some(tip) {
-        block_on(session.finish()).map_err(transport_error)?;
-        None
-    } else {
-        Some(receive::branch(session, &store, tip, &options)?)
-    };
-    let short = branch.source.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("not a branch"))?;
-    let description = description(tip, short, url);
-    if write_head && !opts.atomic {
-        fetch_head(ctx, &description)?;
+    if !opts.atomic && !opts.dry_run && !deletions.is_empty() {
+        effects::refs::publish(ctx, &*refs, &deletions, false)?;
+        deletions.clear();
     }
-    if let Some(name) = dest
-        && old.is_none()
+    if !(rejected && opts.atomic) {
+        updates::publish(ctx, &*refs, args, &rows, &deletions, opts.dry_run)?;
+        if write_head && opts.atomic {
+            fetch_head(ctx, &rows, &remote.url)?;
+        }
+    }
+    if !rejected
         && !opts.dry_run
+        && !configured.is_empty()
+        && let Some(head) = list.head.as_deref()
     {
-        let message = reflog(args);
-        let edit = Edit {
-            name,
-            change: Change::Set(tip),
-            expected: Expected::Missing,
-            follow: Follow::NoDeref,
-            message: &message,
-        };
-        effects::refs::publish(ctx, &*refs, &[edit], false)?;
+        updates::remote_head(ctx, &*refs, remote.name, head)?;
     }
-    if write_head && opts.atomic {
-        fetch_head(ctx, &description)?;
+    report(out, &opts, &rows, &remote.url);
+    Ok(if rejected { ExitStatus::Failure } else { ExitStatus::Success })
+}
+
+fn porcelain<H: HashKind>(out: &mut Vec<u8>, flag: u8, old: Id<H>, new: Id<H>, dst: &[u8]) {
+    for part in [&[flag, b' '][..], old.hex().as_bytes(), b" ", new.hex().as_bytes(), b" ", dst, b"\n"] {
+        out.extend_from_slice(part);
     }
-    if old.is_none() || opts.verbose {
-        let dst = branch.destination.as_deref().unwrap_or(b"FETCH_HEAD");
+}
+
+fn report<H: HashKind>(out: &mut Vec<u8>, opts: &Options, rows: &[Update<'_, H>], url: &[u8]) {
+    let mut displayed = false;
+    for row in rows {
+        if row.action == Action::Same && !opts.verbose || row.dest.is_none() && opts.no_head && !opts.dry_run {
+            continue;
+        }
+        let dst = row.dest.map_or(b"FETCH_HEAD".as_slice(), |name| name.as_bytes());
+        let flag = row.action.flag();
         if opts.porcelain {
-            let flag = if old.is_some() { b"= " } else { b"* " };
-            ctx.line(
-                &[
-                    flag.as_slice(),
-                    old.unwrap_or_else(Id::null).hex().as_bytes(),
-                    b" ",
-                    tip.hex().as_bytes(),
-                    b" ",
-                    dst,
-                ]
-                .concat(),
-            )?;
+            porcelain(out, flag, row.old.unwrap_or_else(Id::null), row.new, dst);
         } else if !opts.quiet {
+            let mut err = io::stderr().lock();
+            if !displayed {
+                let _ = writeln!(err, "From {}", String::from_utf8_lossy(url));
+                displayed = true;
+            }
             let _ = writeln!(
-                io::stderr().lock(),
-                "From {}\n * {} -> {}",
-                String::from_utf8_lossy(url),
-                String::from_utf8_lossy(short),
+                err,
+                " {} {} -> {}",
+                char::from(flag),
+                String::from_utf8_lossy(row.source),
                 String::from_utf8_lossy(dst)
             );
         }
     }
-    Ok(ExitStatus::Success)
 }
 
-fn description<H: HashKind>(id: Id<H>, branch: &[u8], url: &[u8]) -> Vec<u8> {
-    let mut url = url;
+fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Update<'_, H>], mut url: &[u8]) -> Result<()> {
+    let dir = &ctx.repo.layout.git_dir;
+    let path = dir.join("FETCH_HEAD");
+    let mut file = TempFile::new(dir, FileMode::Normal)?;
     while let Some(shorter) = url.strip_suffix(b"/") {
         url = shorter;
     }
     let url = url.strip_suffix(b".git").unwrap_or(url);
-    let mut line = [id.hex().as_bytes(), b"\t\tbranch '", branch, b"' of "].concat();
-    for &b in url {
-        if b == b'\n' {
-            line.extend_from_slice(b"\\n");
-        } else {
-            line.push(b);
+    let mut data = Vec::new();
+    for row in rows.iter().filter(|r| r.entry != Entry::Tracking) {
+        data.extend_from_slice(row.new.hex().as_bytes());
+        data.extend_from_slice(if row.entry == Entry::Merge { b"\t\t" } else { b"\tnot-for-merge\t" });
+        if row.source != b"HEAD" {
+            let (prefix, name) = if let Some(branch) = row.source.strip_prefix(b"refs/heads/") {
+                (b"branch ".as_slice(), branch)
+            } else if let Some(tag) = row.source.strip_prefix(b"refs/tags/") {
+                (b"tag ".as_slice(), tag)
+            } else {
+                (b"".as_slice(), row.source)
+            };
+            data.extend_from_slice(prefix);
+            data.push(b'\'');
+            data.extend_from_slice(name);
+            data.extend_from_slice(b"' of ");
         }
+        for &b in url {
+            if b == b'\n' {
+                data.extend_from_slice(b"\\n");
+            } else {
+                data.push(b);
+            }
+        }
+        data.push(b'\n');
     }
-    line.push(b'\n');
-    line
-}
-
-fn fetch_head(ctx: &Context<'_>, data: &[u8]) -> Result<()> {
-    let dir = &ctx.repo.layout.git_dir;
-    let path = dir.join("FETCH_HEAD");
-    let mut file = TempFile::new(dir, FileMode::Normal)?;
-    file.file_mut().write_all(data).map_err(|e| Error::io("write", &path, e))?;
+    file.file_mut().write_all(&data).map_err(|e| Error::io("write", &path, e))?;
     file.persist(&path)
-}
-
-fn reflog(args: &[OsString]) -> Vec<u8> {
-    let mut action = if let Some(action) = env::var_os("GIT_REFLOG_ACTION") {
-        action.as_bytes().to_vec()
-    } else {
-        let mut action = b"fetch".to_vec();
-        for arg in args {
-            action.push(b' ');
-            action.extend_from_slice(arg.as_bytes());
-        }
-        action
-    };
-    action.extend_from_slice(b": storing head");
-    action
 }

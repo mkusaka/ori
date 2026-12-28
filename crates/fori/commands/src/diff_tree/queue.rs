@@ -1,0 +1,119 @@
+use super::options::Detection;
+use crate::stage;
+use fori_core::{Error, HashKind, Id, Result};
+use fori_diff::{
+    Change, Item,
+    text::{
+        is_binary,
+        rename::{self, File, MAX_SCORE, Signature},
+    },
+};
+use fori_odb::ObjectStore;
+use std::ops::Range;
+
+#[derive(Clone)]
+pub(super) struct Pair<H: HashKind> {
+    pub path: Range<usize>,
+    pub from: Option<Range<usize>>,
+    pub old: Item<H>,
+    pub new: Item<H>,
+    pub status: u8,
+    pub score: u16,
+}
+
+#[derive(Default)]
+pub(super) struct Queue<H: HashKind> {
+    pub paths: Vec<u8>,
+    pub pairs: Vec<Pair<H>>,
+}
+
+pub(super) fn name(bytes: &[u8], span: Range<usize>) -> Result<&[u8]> {
+    bytes.get(span).ok_or_else(|| Error::corrupt("missing diff path"))
+}
+
+impl<H: HashKind> Queue<H> {
+    pub(super) fn add(&mut self, mut change: Change<'_, H>, reverse: bool) {
+        if reverse {
+            std::mem::swap(&mut change.before, &mut change.after);
+        }
+        let empty = Item { mode: 0, id: Id::null() };
+        let start = self.paths.len();
+        self.paths.extend_from_slice(change.path);
+        self.pairs.push(Pair {
+            path: start..self.paths.len(),
+            from: None,
+            old: change.before.unwrap_or(empty),
+            new: change.after.unwrap_or(empty),
+            status: stage::letter(change),
+            score: 0,
+        });
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.pairs.clear();
+        self.paths.clear();
+    }
+
+    pub(super) fn detect(&mut self, store: &ObjectStore<H>, mode: Detection, minimum: u16, limit: usize) -> Result<()> {
+        if mode == Detection::Off {
+            return Ok(());
+        }
+        let mut src = Vec::new();
+        let mut dst = Vec::new();
+        let mut sources = Vec::new();
+        let mut destinations = Vec::new();
+        for (i, p) in self.pairs.iter().enumerate() {
+            if p.status == b'D' || mode == Detection::Copies && matches!(p.status, b'M' | b'T') {
+                sources.push(i);
+                src.push(File { path: name(&self.paths, p.path.clone())?, id: p.old.id, mode: p.old.mode });
+            }
+            if p.status == b'A' {
+                destinations.push(i);
+                dst.push(File { path: name(&self.paths, p.path.clone())?, id: p.new.id, mode: p.new.mode });
+            }
+        }
+        if src.is_empty() || dst.is_empty() {
+            return Ok(());
+        }
+        let mut signatures = std::collections::HashMap::<Id<H>, Signature>::new();
+        let mut reader = store.reader();
+        let mut buf = Vec::new();
+        let mut failure = None;
+        let matches = rename::select(&src, &dst, minimum, limit, |a, b| {
+            let (Some(old), Some(new)) = (src.get(a), dst.get(b)) else { return 0 };
+            if failure.is_some() {
+                return 0;
+            }
+            for id in [old.id, new.id] {
+                if let std::collections::hash_map::Entry::Vacant(entry) = signatures.entry(id) {
+                    if let Err(e) = reader.read(&id, &mut buf) {
+                        failure = Some(e);
+                        return 0;
+                    }
+                    entry.insert(Signature::new(&buf, is_binary(&buf)));
+                }
+            }
+            signatures.get(&old.id).zip(signatures.get(&new.id)).map_or(0, |(x, y)| x.score(y))
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let bad = || Error::corrupt("invalid rename ordinal");
+        for m in matches.pairs {
+            let i = *sources.get(m.source).ok_or_else(bad)?;
+            let j = *destinations.get(m.destination).ok_or_else(bad)?;
+            let old = self.pairs.get_mut(i).ok_or_else(bad)?;
+            let (item, path, status) = (old.old, old.path.clone(), old.status);
+            if status == b'D' {
+                old.status = 0;
+            }
+            let new = self.pairs.get_mut(j).ok_or_else(bad)?;
+            new.old = item;
+            new.from = Some(path);
+            new.status = if status == b'D' { b'R' } else { b'C' };
+            new.score = ((u32::from(m.score) * 100) / u32::from(MAX_SCORE)) as u16;
+        }
+        self.pairs.retain(|p| p.status != 0);
+        Ok(())
+    }
+}

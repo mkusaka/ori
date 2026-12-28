@@ -24,6 +24,8 @@ def listing(r):
     yield step('show-ref', '--verify', 'refs/heads/topic/v1')
     yield step('show-ref', '--verify', '-q', 'refs/heads/missing')
     yield step('show-ref', '--tags', 'other')
+    yield step('show-ref', '--exists', 'refs/heads/topic/v1')
+    yield step('show-ref', '--exists', 'refs/heads/missing')
     r.setup('pack-refs', '--all')
     yield step('show-ref', '-d', 'v1')
     yield step('refs', 'list', '--format=%(objectname) %(refname)')
@@ -39,4 +41,54 @@ def branches(r):
     yield step('branch', '-D', 'nested/branch')
 
 
-cases = {'names.validation': validation, 'names.listing': listing, 'names.branches': branches}
+def batch_delete(r):
+    seed(r)
+    for name in ['x', 'y']:
+        r.setup('branch', name)
+        r.setup('tag', name)
+    r.write('.git/hooks/reference-transaction',
+            b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    yield step('branch', '-D', 'x', 'y')
+    yield step('tag', '-d', 'x', 'y')
+
+
+def veto(r):
+    seed(r)
+    r.setup('branch', 'x')
+    r.setup('branch', 'y')
+    r.write('.git/hooks/reference-transaction',
+            b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\ntest "$1" != prepared\n').chmod(0o755)
+    yield step('branch', '-D', 'x', 'y')
+    yield step('branch', 'rejected')
+    yield step('tag', 'rejected')
+    yield step('show-ref')
+
+
+def packing(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('tag', '-m', 'release', 'v1')
+    yield step('pack-refs', '--auto')
+    yield step('pack-refs', '--no-prune')
+    yield step('pack-refs', '--include=refs/heads/*', '--exclude', 'refs/heads/side')
+    yield step('pack-refs')
+    yield step('refs', 'optimize', '--all')
+    yield step('show-ref', '-d')
+
+
+def tags(r):
+    seed(r)
+    yield step('tag', 'light')
+    yield step('tag', '-a', '-m', 'version one', '-m', 'details', 'v1')
+    r.write('message', b'\nrelease  \n\n# details\n\n')
+    yield step('tag', '-F', 'message', '--cleanup=whitespace', '--create-reflog', 'v2')
+    yield step('tag', '--list')
+    yield step('tag', '-l', 'v*', '--sort=-refname', '--format=%(refname:short) %(subject)')
+    yield step('tag', '--contains', 'HEAD')
+    yield step('tag', '-f', '-m', 'replacement', 'v1')
+    yield step('tag', '-d', 'light')
+    yield step('tag', '-d', 'v1', 'v2')
+
+
+cases = {'names.tags': tags, 'names.validation': validation, 'names.listing': listing, 'names.branches': branches,
+         'names.packing': packing, 'names.batch-delete': batch_delete, 'names.veto': veto}

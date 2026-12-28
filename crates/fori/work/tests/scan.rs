@@ -113,6 +113,9 @@ fn porcelain() {
     assert!(matches!(probe(b"nested/child"), Literal::Walk));
     fs::write(".gitignore", b"dummy/\n").unwrap();
     assert!(matches!(probe(b"dummy/file"), Literal::Unmatched));
+    assert!(fori_work::ignored_directory(&repo, b"dummy").unwrap());
+    assert!(!fori_work::ignored_directory(&repo, b"dummy/file").unwrap());
+    assert!(!fori_work::ignored_directory(&repo, b"moved/sub").unwrap());
     random_ignores(&repo, &index, run, seed);
     fs::write(".gitignore", b"*.bin\n**/s2/\nnew/d1/\n").unwrap();
     fs::write("tracked/.gitignore", b"!*.bin\nd3/*\n").unwrap();

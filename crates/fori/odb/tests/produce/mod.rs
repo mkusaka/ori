@@ -1,0 +1,57 @@
+use super::{Repo, Test};
+use fori_core::{HashKind, Id, ObjectKind, Sha1, Sha256, hash_object};
+use fori_odb::{ObjectStore, PackOptions};
+use std::path::PathBuf;
+
+fn check<H: HashKind>() -> Test {
+    let source = Repo::new::<H>("produce")?;
+    let store = ObjectStore::<H>::open(source.objects(), &Default::default())?;
+    let data: Vec<_> = (0..260).map(|i| format!("object number {i}\n").into_bytes()).collect();
+    let raw: Vec<_> = data.iter().map(|bytes| (ObjectKind::Blob, bytes.as_slice())).collect();
+    let mut pack = Vec::new();
+    let mut opts = PackOptions { threads: 2, delta_base_offset: true, ..Default::default() };
+    let hash = store.pack_new(&raw, &opts, &mut pack)?;
+    assert!(store.all_ids()?.is_empty());
+    let mut serial = Vec::new();
+    opts.threads = 1;
+    assert_eq!(store.pack_new(&raw, &opts, &mut serial)?, hash);
+    assert_eq!(pack, serial);
+    source.git(&["index-pack", "--stdin", "--strict"], &pack);
+    source.git(&["verify-pack", &format!(".git/objects/pack/pack-{hash}.idx")], b"");
+    let ids = store.all_ids()?;
+    assert_eq!(ids.len(), raw.len());
+    let mut reused = Vec::new();
+    store.write_pack(&ids, &[], &opts, &mut reused)?;
+    let target = Repo::new::<H>("output")?;
+    target.git(&["index-pack", "--stdin", "--strict"], &reused);
+    let target_store = ObjectStore::<H>::open(target.objects(), &Default::default())?;
+    assert_eq!(target_store.all_ids()?, ids);
+    let mut body: Vec<_> = (0..5000u32).flat_map(u32::to_be_bytes).collect();
+    let base = store.write(ObjectKind::Blob, &body)?;
+    assert_eq!(target_store.write(ObjectKind::Blob, &body)?, base);
+    body.extend_from_slice(b"append");
+    let tip = store.write(ObjectKind::Blob, &body)?;
+    opts.thin = true;
+    let mut thin = Vec::new();
+    store.write_pack(&[tip], &[base], &opts, &mut thin)?;
+    assert_eq!(thin.get(12).map(|b| (b >> 4) & 7), Some(7));
+    target.git(&["index-pack", "--stdin", "--strict", "--fix-thin"], &thin);
+    assert_eq!(target.git(&["cat-file", "blob", &tip.to_string()], b""), body);
+    if let Some(bin) = std::env::var_os("FORI_BIN") {
+        let input = format!("{tip}\n{base}\n{tip}\n");
+        let name =
+            source.command(PathBuf::from(bin), &["pack-objects", "--delta-base-offset", "export"], input.as_bytes());
+        let name = Id::<H>::parse(name.trim_ascii())?;
+        source.git(&["verify-pack", &format!("export-{name}.idx")], b"");
+    }
+    assert_eq!(hash_object::<H>(ObjectKind::Blob, &body)?, tip);
+    Ok(())
+}
+#[test]
+fn sha1() -> Test {
+    check::<Sha1>()
+}
+#[test]
+fn sha256() -> Test {
+    check::<Sha256>()
+}

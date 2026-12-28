@@ -67,6 +67,16 @@ pub fn scan_pages<H: HashKind>(
     selection: Selection<'_>,
     mut consume: impl FnMut(FactsPage<'_>) -> Result<()>,
 ) -> Result<()> {
+    if let Selection::Slots(s) = selection {
+        // Reject a foreign slot even in the last page before probing or
+        // allowing the consumer to observe any earlier page.
+        if s.iter().any(|&slot| !image.owns(slot)) || s.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::invalid("foreign or unordered scan slots"));
+        }
+        if s.is_empty() {
+            return Ok(());
+        }
+    }
     let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
     let fd = open(root, scan::flags() | OFlags::DIRECTORY, Mode::empty())
         .map_err(|e| Error::io("open worktree", root, e.into()))?;
@@ -90,14 +100,6 @@ pub fn scan_pages<H: HashKind>(
             consume(FactsPage { slots: &[], stats: &[], paths, range: start..(start + PAGE).min(paths.len()) })?;
         }
         return Ok(());
-    }
-    if let Selection::Slots(s) = selection {
-        if s.windows(2).any(|w| w[0] >= w[1]) || s.last().is_some_and(|slot| slot.index() >= image.len()) {
-            return Err(Error::invalid("unordered or out of range scan slots"));
-        }
-        if s.is_empty() {
-            return Ok(());
-        }
     }
     let mut stats = Vec::new();
     let paths = Paths::default();
