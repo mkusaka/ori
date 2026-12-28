@@ -24,8 +24,8 @@ Build and install:
 
 ## Tests
 
-Every push and every pull request is built on Linux and runs the tests of the
-crates and the official tests of Git 2.98.0 ([ci.yml](.github/workflows/ci.yml)).
+Every push and every pull request runs the tests of the crates on Linux and macOS,
+and the official tests of Git 2.98.0 on Linux ([ci.yml](.github/workflows/ci.yml)).
 The whole comparison with upstream is started by hand, on Linux
 ([linux-full.yml](.github/workflows/linux-full.yml)) and on macOS
 ([macos-full.yml](.github/workflows/macos-full.yml)); the official tests on macOS run

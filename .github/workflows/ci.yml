@@ -1,4 +1,4 @@
-# Build, tests of the crates and the official tests of Git on Linux, for every push and pull request.
+# Build and the official tests of Git on Linux, tests of the crates on Linux and macOS, for every push and pull request.
 #
 # The paths that are left out are not read by anything here: documents, kept results, proofs, and the comparisons that linux-full.yml
 # and macos-full.yml run. A newer push ends the run of the one before it.
@@ -16,7 +16,6 @@ on:
       - 'compat/fuzz/**'
       - 'compat/state/**'
       - 'compat/wire/**'
-      - 'compat/macos/**'
       - '.github/workflows/linux-full.yml'
       - '.github/workflows/macos-full.yml'
       - '.github/workflows/proofs.yml'
@@ -75,6 +74,20 @@ jobs:
       - run: sh compat/linux/ci.sh environment /tmp/environment
       - run: compat/linux/lane.sh send
       - run: compat/linux/lane.sh nextest
+  crates-macos:
+    name: Tests of the crates, macOS
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - *checkout
+      - run: sh compat/macos/ci.sh packages
+      # That of macos-full.yml.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/environment/upstream.tar.gz
+          key: macos-26-${{ hashFiles('compat/upstream/BASE', 'compat/upstream/build.sh') }}
+      - run: sh compat/macos/ci.sh environment /tmp/environment
+      - run: sh compat/macos/ci.sh crates
   official:
     name: Official tests, ${{ matrix.lane }}
     needs: build

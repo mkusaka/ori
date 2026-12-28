@@ -4,6 +4,7 @@
 #
 #   ci.sh packages            the libraries that both programs are built with; every machine needs them
 #   ci.sh environment DIR     the build of upstream: from DIR/upstream.tar.gz, which is made if it is missing
+#   ci.sh crates              the tests of the crates, some of which need upstream
 #   ci.sh build DIR           builds and installs ori, into DIR/build.tar.gz
 #   ci.sh use-build DIR       the same back, for another machine
 #   ci.sh full STEP K/N       the K-th of N shares of a step of the whole comparison:
@@ -55,6 +56,13 @@ environment)
 		tar -xzf "$what/upstream.tar.gz" -C "$work"
 	fi
 	"$work/upstream/git" version --build-options
+	;;
+crates)
+	nextest=cargo-nextest-0.9.101-universal-apple-darwin.tar.gz
+	curl -fsSL --retry 3 -o "$work/$nextest" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.101/$nextest"
+	echo "e5f73bb459b62d85b7cd13a580417c46bc77a81e6c49e17eb23a04c412f07323  $work/$nextest" | shasum -a 256 -c
+	tar -xzf "$work/$nextest" -C "$work" cargo-nextest
+	CARGO_INCREMENTAL=0 "$work/cargo-nextest" nextest run --workspace --locked --no-fail-fast --test-threads "$jobs"
 	;;
 build)
 	ORI_BUILT_FROM_COMMIT=$(git rev-parse HEAD)
