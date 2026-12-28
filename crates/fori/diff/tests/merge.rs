@@ -4,7 +4,10 @@ use fori_diff::merge::{Kind, Objects, Options, by_path};
 use fori_diff::{DIRECTORY, Item, TreeEntry, Trees, append_entry};
 use std::collections::BTreeMap;
 mod batch;
+mod drivers;
 use fori_core::{Sha1, Sha256};
+use fori_diff::merge::{Attributes, DriverInput, MergeDriver, Submodule};
+use fori_diff::text::merge::Outcome;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 #[derive(Default)]
@@ -12,6 +15,8 @@ struct Memory<H: HashKind> {
     objects: BTreeMap<Id<H>, Vec<u8>>,
     trees: AtomicUsize,
     blobs: AtomicUsize,
+    drivers: bool,
+    history: Vec<Id<H>>,
 }
 impl<H: HashKind> Memory<H> {
     fn add(&mut self, mode: u32, data: Vec<u8>) -> Result<Item<H>> {
@@ -45,6 +50,32 @@ impl<H: HashKind> Objects<H> for Memory<H> {
     fn read_blob(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
         self.blobs.fetch_add(1, Relaxed);
         self.read(id, out)
+    }
+    fn attributes(&self, path: &[u8], _: bool) -> Result<Attributes<'_>> {
+        if !self.drivers {
+            return Ok(Attributes::default());
+        }
+        let driver = match path {
+            b"custom" => MergeDriver::Custom(b"test"),
+            b"binary" => MergeDriver::Binary,
+            b"union" => MergeDriver::Union,
+            _ => MergeDriver::Text,
+        };
+        Ok(Attributes { driver, marker_size: 11 })
+    }
+    fn custom(&self, name: &[u8], input: DriverInput<'_>) -> Result<Outcome> {
+        assert_eq!(name, b"test");
+        assert_eq!(input.path, b"custom");
+        assert_eq!(input.marker_size, 11);
+        assert_eq!(input.labels, Options::default().labels);
+        Ok(Outcome { data: input.data.concat(), conflicts: 0, binary: false })
+    }
+    fn renormalize(&self, _: &[u8], data: &mut Vec<u8>) -> Result<()> {
+        data.retain(|&c| c != b'\r');
+        Ok(())
+    }
+    fn submodule(&self, _: &[u8]) -> Result<Option<&dyn Submodule<H>>> {
+        if self.history.is_empty() { Ok(None) } else { Ok(Some(self)) }
     }
 }
 

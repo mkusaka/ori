@@ -33,6 +33,7 @@ pub struct Repository {
     pub layout: Layout,
     pub config: Config,
     pub optional_locks: bool,
+    pub(crate) policies: std::sync::OnceLock<crate::Policies>,
     pub(crate) child_git_dir: Option<PathBuf>,
     pub(crate) child_worktree: bool,
     pub(crate) child_parameters: Option<OsString>,
@@ -382,6 +383,7 @@ impl Repository {
         };
         Ok(Self {
             optional_locks: true,
+            policies: Default::default(),
             child_git_dir,
             child_worktree,
             child_parameters: crate::child::parameters(args),

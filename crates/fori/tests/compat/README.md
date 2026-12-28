@@ -7,11 +7,14 @@ d=crates/fori/tests/compat
 g=.work/upstream-install
 python3 -m py_compile "$d"/*.py "$d"/scenarios/*.py
 python3 "$d/run.py" --upstream "$g" --fori "$g" --jobs 2 --filter '^first$'
+python3 "$d/verify.py" --upstream "$g"
 python3 "$d/controls.py" --upstream "$g"
 python3 "$d/run.py" --upstream "$g" --fori "$FORI_BINARY" --jobs 2 --json results.json
 python3 "$d/together.py" --upstream "$g" --fori "$FORI_BINARY" --seed 41 --writers 2
 python3 "$d/faults.py" --upstream "$g" --fori "$FORI_BINARY" --command add --seed 42
 ```
+
+`verify.py` lists the registered scenarios and checks the snapshot against known fixture contents on all four kinds. It also checks child arguments, environment, stdin bytes, lock presence and the index read by a reference-transaction hook and a clean filter. `controls.py` runs deliberate mutations and checks both rejection and permitted differences. `first` follows rev-parse → edit → status → add → cached diff → commit → cat-file → status → index-pack, then upstream reads the incoming objects and continues with add and commit before another status.
 
 Either binary argument accepts an executable, a directory containing `git`, or its install prefix. For full self-comparison in CI use `--fori "$g"` without a filter. The default matrix covers `sha1-files,sha1-reftable,sha256-files,sha256-reftable`; `--kinds` takes a comma-separated subset. `--filter` searches scenario names as a regular expression. `--keep` prints the directories of both fixtures and their recorded output. Otherwise temporary directories are removed. JSON is an array with `kind`, `scenario`, `result`, `detail`, and `fsck` (status and text for both sides). The final strict fsck findings and exit status must match, not necessarily be empty or zero. The log lists differences and failures, then counts and unsupported scenario names per kind. Differences and harness failures exit nonzero. Unsupported commands require a diagnostic and no visible changes, including inode replacement or changed ctime/mtime. Both fixtures get a final strict fsck even after a difference; `--keep` retains these checks. The runner stops each scenario at its first discrepancy.
 

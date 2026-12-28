@@ -1,10 +1,12 @@
 //! Checkout decisions consume facts gathered by the driver under the index lock.
 mod execute;
 mod plan;
+mod smudge;
 pub use execute::Worktree;
 use fori_core::{HashKind, RepoPath};
 use fori_diff::Item;
 pub use plan::{Decision, Plan, plan};
+pub use smudge::Smudge;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Disk {

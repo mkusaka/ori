@@ -433,6 +433,7 @@ name = "fori-repo"
 version = "0.1.0"
 dependencies = [
  "fori-core",
+ "fori-index",
  "fori-refs",
  "jiff",
  "memchr",

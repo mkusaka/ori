@@ -1,0 +1,119 @@
+use crate::{Config, Repository, Storage};
+use fori_core::{Error, Result};
+use fori_refs::LockTimeout;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Abbrev {
+    Auto,
+    Full,
+    Length(usize),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafeCrlf {
+    Warn,
+    Reject,
+    Off,
+}
+#[derive(Debug, Default)]
+pub struct Driver {
+    pub clean: Option<Vec<u8>>,
+    pub process: Option<Vec<u8>>,
+    pub required: bool,
+}
+#[derive(Debug)]
+pub struct Conversion {
+    pub auto: bool,
+    pub input: bool,
+    pub crlf: bool,
+    pub safe: SafeCrlf,
+    drivers: HashMap<Vec<u8>, Driver>,
+}
+impl Conversion {
+    pub fn driver(&self, name: &[u8]) -> Option<&Driver> {
+        self.drivers.get(name)
+    }
+    fn new(c: &Config) -> Result<Self> {
+        let input = c.get("core.autocrlf").is_some_and(|v| v.eq_ignore_ascii_case(b"input"));
+        let auto = !input && c.boolean("core.autocrlf", false)?;
+        let crlf = auto || !input && c.get("core.eol").is_some_and(|v| v.eq_ignore_ascii_case(b"crlf"));
+        let safe = if c.raw("core.safecrlf").is_none()
+            || c.get("core.safecrlf").is_some_and(|v| v.eq_ignore_ascii_case(b"warn"))
+        {
+            SafeCrlf::Warn
+        } else if c.boolean("core.safecrlf", false)? {
+            SafeCrlf::Reject
+        } else {
+            SafeCrlf::Off
+        };
+        let mut drivers = HashMap::<Vec<u8>, Driver>::new();
+        for (_, key, value) in c.entries() {
+            let Some(key) = key.strip_prefix(b"filter.") else { continue };
+            let Some(dot) = memchr::memrchr(b'.', key) else { continue };
+            let (name, field) = key.split_at(dot);
+            let command = || value.map(<[u8]>::to_vec).ok_or_else(|| Error::invalid("missing filter command"));
+            match field {
+                b".clean" => drivers.entry(name.to_vec()).or_default().clean = Some(command()?),
+                b".process" => drivers.entry(name.to_vec()).or_default().process = Some(command()?),
+                b".required" => drivers.entry(name.to_vec()).or_default().required = crate::config::boolean(value)?,
+                _ => (),
+            }
+        }
+        Ok(Self { input, auto, crlf, safe, drivers })
+    }
+}
+#[derive(Debug)]
+pub struct Policies {
+    pub storage: Storage,
+    pub loose_timeout: LockTimeout,
+    pub packed_timeout: LockTimeout,
+    pub table_timeout: LockTimeout,
+    pub geometric_factor: u8,
+    pub stat: fori_index::StatOptions,
+    pub conversion: Conversion,
+    pub abbrev: Abbrev,
+}
+impl Policies {
+    pub fn from(c: &Config) -> Result<Self> {
+        let timeout = |key, default| LockTimeout::from_millis(c.integer(key, default)?);
+        let abbrev = match c.raw("core.abbrev") {
+            None => Abbrev::Auto,
+            Some(Some(v)) if v.eq_ignore_ascii_case(b"auto") => Abbrev::Auto,
+            Some(v) if matches!(crate::config::boolean(v), Ok(false)) => Abbrev::Full,
+            _ => {
+                let len = c.integer("core.abbrev", 0)?;
+                if !(4..=64).contains(&len) {
+                    return Err(Error::invalid("invalid core.abbrev"));
+                }
+                Abbrev::Length(len as usize)
+            }
+        };
+        Ok(Self {
+            storage: Storage::new(c)?,
+            loose_timeout: timeout("core.filesreflocktimeout", 100)?,
+            packed_timeout: timeout("core.packedrefstimeout", 1000)?,
+            table_timeout: timeout("reftable.locktimeout", 100)?,
+            geometric_factor: u8::try_from(c.integer("reftable.geometricfactor", 2)?)
+                .map_err(|_| Error::invalid("invalid reftable geometric factor"))?,
+            stat: fori_index::StatOptions {
+                check_device: false,
+                check_stat: !c.get("core.checkstat").is_some_and(|s| s.eq_ignore_ascii_case(b"minimal")),
+                trust_ctime: c.boolean("core.trustctime", true)?,
+                file_mode: c.boolean("core.filemode", true)?,
+                symlinks: c.boolean("core.symlinks", true)?,
+                nanoseconds: c.boolean("core.usenanosec", false)?,
+            },
+            conversion: Conversion::new(c)?,
+            abbrev,
+        })
+    }
+}
+impl Repository {
+    pub fn policies(&self) -> Result<&Policies> {
+        if let Some(p) = self.policies.get() {
+            return Ok(p);
+        }
+        let p = Policies::from(&self.config)?;
+        Ok(self.policies.get_or_init(|| p))
+    }
+}

@@ -111,13 +111,16 @@ if __name__=='__main__':
     parser.add_argument('--seed',type=int,default=42)
     parser.add_argument('--trials',type=int,default=3)
     options = parser.parse_args()
+    print('fault target:',options.fori,options.command,options.kind,'seed:',options.seed,flush=True)
     rng = random.Random(options.seed)
     kills = [attempt(options,delay=rng.uniform(0,.003)) for _ in range(options.trials)]
     if not any(kills):
         raise SystemExit('no timed kill; increase --trials')
+    print('timed kills recovered by upstream with strict fsck:',sum(kills),flush=True)
     if sys.platform.startswith('linux'):
         steps = attempt(options)
         if not steps:
             raise SystemExit('trace had no mutation sites')
         for step in steps:
             attempt(options,site=step)
+        print('syscall kills recovered by upstream with strict fsck:',len(steps),flush=True)

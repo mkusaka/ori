@@ -6,8 +6,8 @@ use std::{io::Write, ops::Range};
 
 pub(super) fn policy(ctx: &Context<'_>) -> Result<StatOptions> {
     let config = &ctx.repo.config;
-    if config.boolean("core.sparsecheckout", false)? || config.get("core.fsmonitor").is_some() {
-        return Err(Error::unsupported("sparse checkout or fsmonitor"));
+    if config.get("core.fsmonitor").is_some() {
+        return Err(Error::unsupported("fsmonitor"));
     }
     Ok(StatOptions {
         check_stat: !config.get("core.checkstat").is_some_and(|s| s.eq_ignore_ascii_case(b"minimal")),
@@ -41,6 +41,8 @@ pub(super) struct Updates<H: HashKind> {
     names: Vec<u8>,
     items: Vec<(Range<usize>, Action<H>)>,
     compared: Vec<usize>,
+    pub(super) filter_ran: bool,
+    pub(super) force_write: bool,
     pub(super) updated_workdir: bool,
     pub(super) updated_skipworktree: bool,
 }
@@ -53,7 +55,7 @@ impl<H: HashKind> Updates<H> {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.items.is_empty() && !self.force_write
     }
 
     // Preserve already observed content comparisons: a filter must never be replayed.
@@ -143,6 +145,19 @@ impl<H: HashKind> Snapshot<H> {
 
 fn lock_index(ctx: &Context<'_>) -> Result<Lock> {
     use std::os::unix::fs::PermissionsExt;
+    let config = &ctx.repo.config;
+    config.boolean("index.skiphash", false)?;
+    fori_repo::Hooks::new(&ctx.repo)?;
+    if config.boolean("core.sparsecheckout", false)?
+        || config.boolean("core.splitindex", false)?
+        || config.boolean("core.ignorestat", false)?
+        || config.boolean("index.recordendofindexentries", false)?
+        || config.raw("core.bigfilethreshold").is_some()
+        || config.integer("index.version", 2)? != 2
+        || config.boolean("core.untrackedcache", false)?
+    {
+        return Err(Error::unsupported("index write configuration"));
+    }
     let shared = ctx.storage()?.shared_repository;
     let lock = Lock::take_index(&ctx.repo.layout.index_file, fori_core::FileMode::Normal)?;
     if shared != 0 {
@@ -225,8 +240,9 @@ impl<H: HashKind> CheckedIndex<H> {
             return Ok(());
         }
         write(ctx, &mut self.lock, self.index.as_bytes())?;
-        self.lock.commit()?;
-        ctx.post_index_change(self.workdir, self.skip)
+        let result = self.lock.commit();
+        ctx.post_index_change(self.workdir, self.skip)?;
+        result
     }
 
     pub(super) fn close(mut self, ctx: &Context<'_>) -> Result<fori_core::ClosedLock> {

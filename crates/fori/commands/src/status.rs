@@ -75,6 +75,8 @@ struct Record<H: HashKind> {
     head: Item<H>,
     index: Item<H>,
     disk: u32,
+    stages: Option<[Item<H>; 3]>,
+    sub: [u8; 4],
 }
 
 fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
@@ -87,6 +89,7 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     let mut names = Vec::new();
     let empty = Item { mode: 0, id: Id::null() };
     let renames = ctx.repo.config.boolean("status.renames", ctx.repo.config.boolean("diff.renames", true)?)?;
+    let mut conflicts = base.index.cursor();
     stage::changes(&store, head.id, &base.index, renames, |change| {
         let start = names.len();
         names.extend_from_slice(change.path);
@@ -98,31 +101,50 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
             head: change.before.unwrap_or(empty),
             index,
             disk: index.mode,
+            sub: if index.mode == 0o160000 { *b"S..." } else { *b"N..." },
+            stages: if change.unmerged {
+                let mut items = [empty; 3];
+                for (stage, slot) in (1..=3).zip(&mut items) {
+                    if let Some(entry) = conflicts.get(change.path, stage)? {
+                        *slot = Item { mode: entry.mode, id: entry.id };
+                    }
+                }
+                Some(items)
+            } else {
+                None
+            },
         });
         Ok(())
     })?;
     let staged = records.len();
-    let scan = scan(&ctx.repo, &base.index, opts.untracked)?;
-    let updates = refresh(ctx, &base, &store, &scan, |entry, y, disk| {
+    let mut observed = scan(&ctx.repo, &base.index, opts.untracked)?;
+    let updates = refresh(ctx, &base, &store, &observed, |entry, y, disk, sub| {
         let existing = records
             .get(..staged)
             .and_then(|s| s.binary_search_by(|r| names.get(r.name.clone()).unwrap_or_default().cmp(entry.path)).ok());
         if let Some(record) = existing.and_then(|i| records.get_mut(i)) {
             record.y = y;
             record.disk = disk;
+            record.sub = sub;
         } else {
             let index = if entry.flags.intent_to_add { empty } else { Item { mode: entry.mode, id: entry.id } };
             let start = names.len();
             names.extend_from_slice(entry.path);
-            records.push(Record { name: start..names.len(), x: b'.', y, head: index, index, disk });
+            records.push(Record { name: start..names.len(), x: b'.', y, head: index, index, disk, stages: None, sub });
         }
     })?;
+    // Refresh filters can create files or stage paths. Collect untracked paths against
+    // the original index after these effects, without replaying any conversion.
+    if updates.filter_ran && opts.untracked != Untracked::No {
+        observed.untracked = scan(&ctx.repo, &base.index, opts.untracked)?.untracked;
+    }
     if !updates.is_empty()
+        && base.index.extension(b"sdir").is_none()
         && let Some(locked) = working::LockedIndex::optional(ctx, base)
     {
-        locked.check(ctx, updates)?.publish(ctx)?;
+        let _ = locked.check(ctx, updates)?.publish(ctx);
     }
-    display(ctx, opts, &head, &scan, records, &names)
+    display(ctx, opts, &head, &observed, records, &names)
 }
 
 pub(super) fn refresh<H: HashKind>(
@@ -130,7 +152,7 @@ pub(super) fn refresh<H: HashKind>(
     base: &Snapshot<H>,
     store: &fori_odb::ObjectStore<H>,
     scan: &fori_work::Scan,
-    mut changed: impl FnMut(fori_index::Entry<'_, H>, u8, u32),
+    mut changed: impl FnMut(fori_index::Entry<'_, H>, u8, u32, [u8; 4]),
 ) -> Result<Updates<H>> {
     let policy = working::policy(ctx)?;
     let mut updates = Updates::default();
@@ -141,10 +163,27 @@ pub(super) fn refresh<H: HashKind>(
     for actual in &scan.tracked {
         let position = cursor.position().saturating_add(1);
         let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("worktree scan length"))?;
-        if entry.stage != 0 || entry.mode == 0o160000 {
-            return Err(Error::unsupported("unmerged or gitlink status"));
+        if entry.stage != 0 {
+            let disk = actual
+                .as_ref()
+                .filter(|f| f.mode & 0o170000 != 0o040000)
+                .map(|file| working::mode(file, None, policy))
+                .transpose()?
+                .unwrap_or_default();
+            changed(entry, b'U', disk, *b"N...");
+            continue;
         }
         if entry.flags.assume_valid || entry.flags.skip_worktree {
+            continue;
+        }
+        if entry.mode == 0o160000
+            && let Some(file) = actual
+            && file.mode & 0o170000 == 0o040000
+        {
+            let sub = submodule(ctx, entry.path, entry.id)?;
+            if sub != *b"S..." {
+                changed(entry, b'M', entry.mode, sub);
+            }
             continue;
         }
         let mut disk = 0;
@@ -153,6 +192,7 @@ pub(super) fn refresh<H: HashKind>(
                 disk = working::mode(file, Some(entry.mode), policy)?;
                 let cmp = entry.stat.compare(entry.mode, &file.stat, file.mode, policy, entry.id == empty_blob, false);
                 let racy = entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds);
+                updates.force_write |= racy;
                 match cmp {
                     _ if entry.flags.intent_to_add => b'A',
                     Comparison::Clean if !racy => continue,
@@ -167,6 +207,7 @@ pub(super) fn refresh<H: HashKind>(
                     _ => {
                         data.clear();
                         let read = cleaner.read(entry.path, file, &mut data)?;
+                        updates.filter_ran |= read.filter_ran;
                         if racy {
                             updates.compared(position);
                         }
@@ -185,9 +226,59 @@ pub(super) fn refresh<H: HashKind>(
             }
             _ => b'D',
         };
-        changed(entry, y, disk);
+        changed(entry, y, disk, *b"N...");
     }
     Ok(updates)
+}
+
+fn submodule<H: HashKind>(ctx: &Context<'_>, path: &[u8], id: Id<H>) -> Result<[u8; 4]> {
+    let cwd = ctx.root()?.join(std::ffi::OsStr::from_bytes(path));
+    let mut state = *b"S...";
+    if !cwd.join(".git").try_exists().map_err(|e| Error::io("inspect submodule", &cwd, e))? {
+        return Ok(state);
+    }
+    if cwd.components().count() > 128 {
+        return Err(Error::unsupported("submodule depth"));
+    }
+    let mut repo = fori_repo::Repository::discover(&cwd, &ctx.overrides)?;
+    if repo.layout.worktree.as_ref() != Some(&cwd) || repo.layout.format != ctx.repo.layout.format {
+        return Err(Error::unsupported("submodule layout"));
+    }
+    repo.optional_locks = false;
+    let head = revision::head::<H>(&repo.layout)?;
+    let mut output = std::io::sink();
+    let child = Context {
+        repo,
+        cwd,
+        overrides: ctx.overrides.clone(),
+        optional_locks: false,
+        git_dir: None,
+        out: &mut output,
+        storage: Default::default(),
+        author_env: None,
+    };
+    let base = Snapshot::<H>::read(&child.repo.layout.index_file)?;
+    let store = child.objects()?;
+    let mut modified = false;
+    stage::changes(&store, head.id, &base.index, false, |_| {
+        modified = true;
+        Ok(())
+    })?;
+    let seen = scan(&child.repo, &base.index, Untracked::Normal)?;
+    refresh(&child, &base, &store, &seen, |_, _, _, _| modified = true)?;
+    {
+        let [_, commit, dirty, untracked] = &mut state;
+        if head.id != Some(id) {
+            *commit = b'C';
+        }
+        if modified {
+            *dirty = b'M';
+        }
+        if seen.untracked.iter().next().is_some() {
+            *untracked = b'U';
+        }
+    }
+    Ok(state)
 }
 
 fn display<H: HashKind>(
@@ -203,15 +294,39 @@ fn display<H: HashKind>(
         branch(&mut buf, opts, head)?;
         ctx.out.write_all(&buf).map_err(output_error)?;
     }
-    records.sort_unstable_by_key(|r| names.get(r.name.clone()));
+    records.sort_unstable_by_key(|r| (opts.v2 && r.stages.is_some(), names.get(r.name.clone())));
     for r in records {
         buf.clear();
-        if opts.v2 {
+        if let Some([a, b, c]) = r.stages {
+            // Git wt-status.c:wt_porcelain_v2_print_unmerged_entry.
+            let key = match (a.mode != 0, b.mode != 0, c.mode != 0) {
+                (true, false, false) => "DD",
+                (false, true, false) => "AU",
+                (true, true, false) => "UD",
+                (false, false, true) => "UA",
+                (true, false, true) => "DU",
+                (false, true, true) => "AA",
+                (true, true, true) => "UU",
+                _ => return Err(Error::corrupt("empty conflict")),
+            };
+            if opts.v2 {
+                write!(
+                    buf,
+                    "u {key} N... {:06o} {:06o} {:06o} {:06o} {} {} {} ",
+                    a.mode, b.mode, c.mode, r.disk, a.id, b.id, c.id
+                )
+                .map_err(output_error)?;
+            } else {
+                buf.extend_from_slice(key.as_bytes());
+                buf.push(b' ');
+            }
+        } else if opts.v2 {
             write!(
                 buf,
-                "1 {}{} N... {:06o} {:06o} {:06o} {} {} ",
+                "1 {}{} {} {:06o} {:06o} {:06o} {} {} ",
                 char::from(r.x),
                 char::from(r.y),
+                std::str::from_utf8(&r.sub).map_err(|_| Error::corrupt("submodule status"))?,
                 r.head.mode,
                 r.index.mode,
                 r.disk,

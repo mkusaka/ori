@@ -42,14 +42,13 @@ pub(crate) fn clean(
     data: &mut Vec<u8>,
 ) -> Result<bool> {
     let Attribute::Value(driver) = attribute else { return Ok(false) };
-    let driver = std::str::from_utf8(driver).map_err(|_| Error::unsupported("non-UTF8 filter name"))?;
-    let cfg = &repo.config;
-    let required = cfg.boolean(&format!("filter.{driver}.required"), false)?;
-    if let Some(cmd) = cfg.get(&format!("filter.{driver}.process")).filter(|p| !p.is_empty()) {
+    let Some(driver) = repo.policies()?.conversion.driver(driver) else { return Ok(false) };
+    let required = driver.required;
+    if let Some(cmd) = driver.process.as_deref().filter(|p| !p.is_empty()) {
         let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
         return filters.clean(root, repo, cmd, name, data, required);
     }
-    let Some(cmd) = cfg.get(&format!("filter.{driver}.clean")).filter(|s| !s.is_empty()) else {
+    let Some(cmd) = driver.clean.as_deref().filter(|s| !s.is_empty()) else {
         if required {
             return Err(Error::invalid("missing required clean filter"));
         }
@@ -71,11 +70,6 @@ pub(crate) fn clean(
     Ok(true)
 }
 pub(crate) fn preflight(attrs: &fori_repo::Resolved<'_>) -> Result<()> {
-    if let Attribute::Value(driver) = attrs.get(b"filter")
-        && std::str::from_utf8(driver).is_err()
-    {
-        return Err(Error::unsupported("non-UTF8 filter name"));
-    }
     match attrs.get(b"working-tree-encoding") {
         Attribute::Unspecified => Ok(()),
         Attribute::Value(v)

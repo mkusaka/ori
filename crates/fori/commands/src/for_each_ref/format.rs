@@ -1,0 +1,182 @@
+use fori_core::{Error, Result};
+
+#[derive(Clone, Copy)]
+pub(super) struct Atom<'a> {
+    pub peel: bool,
+    pub key: &'a [u8],
+    pub arg: &'a [u8],
+}
+
+impl<'a> Atom<'a> {
+    pub(super) fn parse(spec: &'a [u8]) -> Result<Self> {
+        let peel = spec.starts_with(b"*");
+        let mut pair = spec.strip_prefix(b"*").unwrap_or(spec).splitn(2, |&c| c == b':');
+        let key = pair.next().unwrap_or_default();
+        let arg = pair.next().unwrap_or_default();
+        let valid = match key {
+            b"refname" | b"symref" | b"upstream" | b"push" => {
+                matches!(
+                    arg,
+                    b"" | b"short" | b"track" | b"trackshort" | b"track,nobracket" | b"remotename" | b"remoteref"
+                ) || [b"lstrip=".as_slice(), b"rstrip=", b"strip="].iter().any(|s| arg.starts_with(s))
+            }
+            b"objectname" | b"tree" | b"parent" => matches!(arg, b"" | b"short") || arg.starts_with(b"short="),
+            b"objecttype" | b"objectsize" | b"HEAD" | b"tag" | b"type" | b"object" | b"subject" | b"body"
+            | b"worktreepath" => arg.is_empty(),
+            b"contents" => matches!(arg, b"" | b"subject" | b"body" | b"size"),
+            b"author" | b"authorname" | b"committer" | b"committername" | b"tagger" | b"taggername" | b"creator" => {
+                arg.is_empty()
+            }
+            b"authoremail" | b"committeremail" | b"taggeremail" => matches!(arg, b"" | b"trim" | b"localpart"),
+            b"authordate" | b"committerdate" | b"taggerdate" | b"creatordate" => matches!(
+                arg,
+                b"unix" | b"raw" | b"" | b"iso" | b"iso8601" | b"iso-strict" | b"iso8601-strict" | b"short"
+            ),
+            _ => false,
+        };
+        if !valid {
+            return Err(Error::unsupported("reference format atom"));
+        }
+        Ok(Self { peel, key, arg })
+    }
+}
+
+enum Token<'a> {
+    Text(Vec<u8>),
+    Field(Atom<'a>),
+    If(&'a [u8]),
+    Then,
+    Else,
+    End,
+}
+
+pub(super) struct Format<'a> {
+    tokens: Vec<Token<'a>>,
+    stack: Vec<Frame<'a>>,
+}
+
+struct Frame<'a> {
+    start: usize,
+    test: &'a [u8],
+    keep: bool,
+}
+
+impl<'a> Format<'a> {
+    pub(super) fn has(&self, key: &[u8]) -> bool {
+        self.tokens.iter().any(|t| matches!(t,Token::Field(a) if a.key==key))
+    }
+
+    pub(super) fn parse(mut s: &'a [u8]) -> Result<Self> {
+        let mut tokens = Vec::new();
+        let mut text = Vec::new();
+        let mut nesting = Vec::new();
+        let invalid = || Error::invalid("invalid conditional format");
+        while let Some((&byte, rest)) = s.split_first() {
+            s = rest;
+            if byte != b'%' {
+                text.push(byte);
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix(b"%") {
+                text.push(b'%');
+                s = rest;
+                continue;
+            }
+            if let Some((digits, rest)) = s.split_at_checked(2)
+                && digits.iter().all(u8::is_ascii_hexdigit)
+            {
+                let hex = std::str::from_utf8(digits).map_err(|_| invalid())?;
+                text.push(u8::from_str_radix(hex, 16).map_err(|_| invalid())?);
+                s = rest;
+                continue;
+            }
+            let Some(rest) = s.strip_prefix(b"(") else {
+                text.push(b'%');
+                continue;
+            };
+            let end = rest.iter().position(|&b| b == b')').ok_or_else(invalid)?;
+            let (name, tail) = rest.split_at(end);
+            s = tail.strip_prefix(b")").ok_or_else(invalid)?;
+            if !text.is_empty() {
+                tokens.push(Token::Text(std::mem::take(&mut text)));
+            }
+            let token = match name {
+                b"if" => {
+                    nesting.push(0);
+                    Token::If(b"")
+                }
+                _ if name.starts_with(b"if:equals=") || name.starts_with(b"if:notequals=") => {
+                    nesting.push(0);
+                    Token::If(name.strip_prefix(b"if:").ok_or_else(invalid)?)
+                }
+                b"then" => {
+                    let Some(stage @ 0) = nesting.last_mut() else { return Err(invalid()) };
+                    *stage = 1;
+                    Token::Then
+                }
+                b"else" => {
+                    let Some(stage @ 1) = nesting.last_mut() else { return Err(invalid()) };
+                    *stage = 2;
+                    Token::Else
+                }
+                b"end" => {
+                    if !matches!(nesting.pop(), Some(1 | 2)) {
+                        return Err(invalid());
+                    }
+                    Token::End
+                }
+                _ => Token::Field(Atom::parse(name)?),
+            };
+            tokens.push(token);
+        }
+        if !nesting.is_empty() {
+            return Err(invalid());
+        }
+        if !text.is_empty() {
+            tokens.push(Token::Text(text));
+        }
+        Ok(Self { tokens, stack: Vec::new() })
+    }
+
+    pub(super) fn render(
+        &mut self,
+        out: &mut Vec<u8>,
+        mut field: impl FnMut(Atom<'a>, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        let invalid = || Error::invalid("invalid conditional format");
+        for token in &self.tokens {
+            match token {
+                Token::Text(bytes) => out.extend_from_slice(bytes),
+                Token::Field(atom) => field(*atom, out)?,
+                Token::If(test) => self.stack.push(Frame { start: out.len(), test, keep: false }),
+                Token::Then => {
+                    let f = self.stack.last_mut().ok_or_else(invalid)?;
+                    let value = out.get(f.start..).ok_or_else(invalid)?;
+                    f.keep = if let Some(v) = f.test.strip_prefix(b"equals=") {
+                        v == value
+                    } else if let Some(v) = f.test.strip_prefix(b"notequals=") {
+                        v != value
+                    } else {
+                        !value.trim_ascii().is_empty()
+                    };
+                    out.truncate(f.start);
+                }
+                Token::Else => {
+                    let f = self.stack.last_mut().ok_or_else(invalid)?;
+                    if !f.keep {
+                        out.truncate(f.start);
+                    }
+                    f.start = out.len();
+                    f.keep = !f.keep;
+                }
+                Token::End => {
+                    let f = self.stack.pop().ok_or_else(invalid)?;
+                    if !f.keep {
+                        out.truncate(f.start);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

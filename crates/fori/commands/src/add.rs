@@ -128,6 +128,20 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
     }
     let store = ctx.objects::<H>()?;
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?.for_add();
+    let mut preflight = base.index.cursor();
+    for file in &scan.tracked {
+        let entry = preflight.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
+        if selected(entry.path)
+            && !entry.flags.skip_worktree
+            && !entry.flags.assume_valid
+            && file.is_some_and(|f| f.mode & 0o170000 == 0o100000)
+        {
+            cleaner.preflight(entry.path)?;
+        }
+    }
+    for path in scan.untracked.iter().filter(|p| selected(p)) {
+        cleaner.preflight(path)?;
+    }
     let mut updates = Updates::default();
     let mut data = Vec::new();
     let mut cursor = base.index.cursor();
@@ -164,6 +178,7 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
         }
         let mode = working::mode(file, Some(entry.mode), policy)?;
         let read = cleaner.read(entry.path, file, &mut data)?;
+        updates.filter_ran |= read.filter_ran;
         if entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds) {
             updates.compared(position);
         }
@@ -184,6 +199,7 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
         let file = FileStat { mode: meta.mode(), stat: StatData::from(&meta) };
         let mode = working::mode(&file, None, policy)?;
         let read = cleaner.read(path, &file, &mut data)?;
+        updates.filter_ran |= read.filter_ran;
         if opts.dry {
             show(ctx.out, path, false)?;
         } else {

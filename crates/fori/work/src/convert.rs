@@ -1,5 +1,5 @@
 use fori_core::{Error, Result};
-use fori_repo::{Attribute, Config, Resolved};
+use fori_repo::{Attribute, Conversion, Resolved, SafeCrlf};
 
 #[derive(Default)]
 struct Stats {
@@ -70,14 +70,12 @@ fn action(attr: Attribute<'_>) -> Option<Text> {
     }
 }
 pub(crate) fn normalize(
-    config: &Config,
+    config: &Conversion,
     attrs: &Resolved<'_>,
     data: &mut Vec<u8>,
     writing: Option<&[u8]>,
     indexed: impl FnOnce() -> Result<bool>,
 ) -> Result<()> {
-    let input = config.get("core.autocrlf").is_some_and(|v| v.eq_ignore_ascii_case(b"input"));
-    let auto = !input && config.boolean("core.autocrlf", false)?;
     let mode = action(attrs.get(b"text")).or_else(|| action(attrs.get(b"crlf")));
     let eol = match attrs.get(b"eol") {
         Attribute::Value(b"lf") => Some(false),
@@ -86,7 +84,7 @@ pub(crate) fn normalize(
     };
     let mode = mode.unwrap_or(if eol.is_some() {
         Text::Force
-    } else if auto || input {
+    } else if config.auto || config.input {
         Text::Auto
     } else {
         Text::Binary
@@ -96,15 +94,10 @@ pub(crate) fn normalize(
         let detect = matches!(mode, Text::Auto);
         if !(detect && s.binary) {
             let convert = s.crlf && (!detect || !indexed()?);
-            let checkout = eol.unwrap_or(
-                !matches!(mode, Text::Input)
-                    && (auto || !input && config.get("core.eol").is_some_and(|v| v.eq_ignore_ascii_case(b"crlf"))),
-            );
+            let checkout = eol.unwrap_or(!matches!(mode, Text::Input) && config.crlf);
             let unsafe_change = convert && !checkout || s.lf && checkout && (!detect || !s.crlf || convert);
             if unsafe_change && let Some(name) = writing {
-                if config.raw("core.safecrlf").is_none()
-                    || config.get("core.safecrlf").is_some_and(|v| v.eq_ignore_ascii_case(b"warn"))
-                {
+                if config.safe == SafeCrlf::Warn {
                     use std::io::Write;
                     let (old, new) = if checkout { ("LF", "CRLF") } else { ("CRLF", "LF") };
                     let _ = writeln!(
@@ -112,7 +105,7 @@ pub(crate) fn normalize(
                         "warning: in the working copy of '{}', {old} will be replaced by {new} the next time Git touches it",
                         String::from_utf8_lossy(name)
                     );
-                } else if config.boolean("core.safecrlf", false)? {
+                } else if config.safe == SafeCrlf::Reject {
                     return Err(Error::invalid("irreversible line ending conversion"));
                 }
             }

@@ -65,20 +65,19 @@ struct Candidate<H: HashKind> {
 }
 
 fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bool) -> Result<Candidate<H>> {
-    let preview = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let mut cursor = preview.index.cursor();
+    let locked = working::LockedIndex::<H>::take(ctx)?;
+    let base = locked.base();
+    let mut cursor = base.index.cursor();
     while let Some(entry) = cursor.advance()? {
         if entry.stage != 0 || entry.mode == 0o160000 {
             return Err(Error::unsupported("unmerged or gitlink commit"));
         }
     }
-    let locked = working::LockedIndex::<H>::take(ctx)?;
-    let base = locked.base();
     let updates = if all {
         add::tracked(ctx, base)?
     } else {
         let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;
-        status::refresh(ctx, base, objects, &scan, |_, _, _| {})?
+        status::refresh(ctx, base, objects, &scan, |_, _, _, _| {})?
     };
     let mut checked = locked.check(ctx, updates)?;
     let tree = checked.tree(ctx, objects)?;
@@ -125,7 +124,11 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     } else {
         parents.extend(head.id);
     }
-    let old_tree = parents.first().map(|p| revision::tree(&objects, *p, &mut Vec::new())).transpose()?;
+    let old_tree = if opts.amend {
+        parents.first().map(|p| revision::tree(&objects, *p, &mut Vec::new())).transpose()?
+    } else {
+        current.as_ref().map(|c| c.tree)
+    };
     let mut candidate = prepare(ctx, &objects, opts.all)?;
     ctx.author_env = Some(author_environment(&author)?);
     let layout = &ctx.repo.layout;
@@ -139,7 +142,17 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     fs::write(&path, &message).map_err(|e| Error::io("write", &path, e))?;
     // Git decides emptiness from the original candidate, even when pre-commit replaced it.
     let empty = fori_core::hash_object::<H>(ObjectKind::Tree, b"")?;
-    if !opts.allow_empty && parents.len() < 2 && candidate.tree == old_tree.unwrap_or(empty) {
+    let compare = if pre.is_some() && !opts.amend && !opts.allow_empty {
+        let now = refs.resolve(RefName::new(b"HEAD")?)?.id;
+        if now == head.id {
+            old_tree
+        } else {
+            now.map(|id| revision::tree(&objects, id, &mut Vec::new())).transpose()?
+        }
+    } else {
+        old_tree
+    };
+    if !opts.allow_empty && parents.len() < 2 && candidate.tree == compare.unwrap_or(empty) {
         ctx.out.write_all(b"nothing to commit, working tree clean\n").map_err(output_error)?;
         return Ok(ExitStatus::Failure);
     }
@@ -229,7 +242,7 @@ fn author_environment(ident: &[u8]) -> Result<[OsString; 3]> {
     Ok([OsStr::from_bytes(name).to_owned(), OsStr::from_bytes(email).to_owned(), date])
 }
 
-struct RefHook<'a, 'b>(&'a Context<'b>);
+struct RefHook<'a, 'b>(&'a Context<'b>, bool);
 
 impl TransactionHook for RefHook<'_, '_> {
     fn run(&mut self, phase: Phase, input: &[u8]) -> Result<()> {
@@ -240,6 +253,9 @@ impl TransactionHook for RefHook<'_, '_> {
             Phase::Aborted => "aborted",
         };
         if self.0.hook("reference-transaction", &[OsStr::new(name)], None, Some(input))?.is_some_and(|c| c != 0) {
+            if matches!(phase, Phase::Preparing | Phase::Prepared) {
+                self.1 = true;
+            }
             return Err(Error::invalid("ref updates aborted by hook"));
         }
         Ok(())
@@ -248,7 +264,7 @@ impl TransactionHook for RefHook<'_, '_> {
 
 fn update<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, edit: Edit<'_, H>, committer: &[u8]) -> Result<()> {
     let logs = log_policy(ctx)?;
-    let mut hook = RefHook(ctx);
+    let mut hook = RefHook(ctx, false);
     refs.prepare(Transaction { edits: &[edit], committer, logs, hook: Some(&mut hook) })?.commit()
 }
 
@@ -268,7 +284,14 @@ fn cleanup<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, committer: &[
         follow: Follow::NoDeref,
         message: b"",
     };
-    update(ctx, refs, edit, committer)?;
+    // sequencer.c: removal is best effort, except for a hook abort.
+    let mut hook = RefHook(ctx, false);
+    let result = refs
+        .prepare(Transaction { edits: &[edit], committer, logs: log_policy(ctx)?, hook: Some(&mut hook) })
+        .and_then(|txn| txn.commit());
+    if hook.1 {
+        result?;
+    }
     for state in ["MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG"] {
         let _ = fs::remove_file(ctx.repo.layout.git_dir.join(Path::new(state)));
     }

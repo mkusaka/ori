@@ -130,13 +130,15 @@ impl Fixture {
         self.setup(&[
             "config",
             "filter.test.clean",
-            r#"test ! -f .git/index.lock && "$FORI_GIT" add b && tr a-z A-Z"#,
+            r#"test ! -f .git/index.lock && echo extra >extra && "$FORI_GIT" add b extra && tr a-z A-Z"#,
         ])?;
         self.write("b", b"new")?;
         self.write("a", b"CHANGED\n")?;
         let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
         fs::File::open(self.dir.join("a"))?.set_modified(old)?;
-        self.driver(&["status", "--porcelain=v2", "-z"])?;
+        let status = self.driver(&["status", "--porcelain=v2", "-z"])?;
+        assert!(status.stdout.split(|b| *b == 0).any(|line| line == b"? extra"), "{status:?}");
+        assert_eq!(self.setup(&["show", ":extra"])?.stdout, b"extra\n");
         assert_eq!(self.setup(&["show", ":b"])?.stdout, b"new");
         fs::remove_file(self.dir.join(".gitattributes"))?;
         self.setup(&["config", "core.trustctime", "false"])?;

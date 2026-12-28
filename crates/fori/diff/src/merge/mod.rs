@@ -1,24 +1,47 @@
 //! Three-way integration. Objects are returned to the caller for publication;
 //! even a conflicted result has a complete tree, including conflict markers.
 mod collision;
+mod content;
 mod directory;
-pub use directory::DirectoryRenames;
+mod recursive;
+pub use recursive::{Base, recursive};
 mod rename;
-pub use rename::Renames;
+mod submodule;
 mod tree;
 use crate::{
     Item, Trees,
     text::{
-        Algorithm, Whitespace,
-        merge::{Favor, Merger, Settings, Style},
+        Whitespace,
+        merge::{Favor, Merger, Outcome, Style},
     },
 };
-use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
+pub use content::{Attributes, DriverInput, MergeDriver};
+pub use directory::DirectoryRenames;
+use fori_core::{Error, HashKind, Id, Result};
+pub use rename::Renames;
 use std::collections::BTreeMap;
+pub use submodule::Submodule;
 use tree::{Entries, Scan, trivial};
 
 pub trait Objects<H: HashKind>: Trees<H> {
     fn read_blob(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()>;
+    /// Select the recursive driver when building a virtual ancestor.
+    fn attributes(&self, _path: &[u8], _virtual_base: bool) -> Result<Attributes<'_>> {
+        Ok(Attributes::default())
+    }
+    fn custom(&self, _driver: &[u8], _input: DriverInput<'_>) -> Result<Outcome> {
+        Err(Error::unsupported("custom merge driver"))
+    }
+    fn renormalize(&self, _path: &[u8], _data: &mut Vec<u8>) -> Result<()> {
+        Err(Error::unsupported("merge renormalization"))
+    }
+    fn submodule(&self, _path: &[u8]) -> Result<Option<&dyn Submodule<H>>> {
+        Ok(None)
+    }
+    #[doc(hidden)]
+    fn virtual_depth(&self) -> u8 {
+        0
+    }
 }
 
 pub type Stages<H> = [Option<Item<H>>; 3];
@@ -40,6 +63,13 @@ pub enum Kind {
     DirectoryBlocked,
     DirectoryCollision,
     DirectorySplit,
+    SubmoduleFastForward,
+    SubmoduleNotInitialized,
+    SubmoduleNoBase,
+    SubmoduleMissingHistory,
+    SubmoduleRewind,
+    SubmoduleResolution,
+    SubmoduleConflict,
 }
 
 #[derive(Debug)]
@@ -60,7 +90,6 @@ pub struct Plan<H: HashKind> {
     /// Apply removals before additions.
     pub checkout: BTreeMap<Vec<u8>, Option<Item<H>>>,
 }
-
 impl<H: HashKind> Plan<H> {
     /// A directory conflict need not leave any unmerged index entries.
     pub fn clean(&self) -> bool {
@@ -69,6 +98,9 @@ impl<H: HashKind> Plan<H> {
                 .messages
                 .iter()
                 .any(|m| matches!(m.kind, Kind::DirectoryBlocked | Kind::DirectorySplit | Kind::DirectoryCollision))
+    }
+    fn message(&mut self, path: &[u8], kind: Kind) {
+        self.messages.push(Message { kind, paths: vec![path.to_vec()] });
     }
 }
 
@@ -84,6 +116,7 @@ pub struct Options<'a> {
     pub favor: Favor,
     pub style: Style,
     pub whitespace: Whitespace,
+    pub renormalize: bool,
 }
 impl Default for Options<'_> {
     fn default() -> Self {
@@ -93,84 +126,8 @@ impl Default for Options<'_> {
             favor: Favor::Conflict,
             style: Style::Merge,
             whitespace: Whitespace::Exact,
+            renormalize: false,
         }
-    }
-}
-
-impl<H: HashKind> Plan<H> {
-    fn message(&mut self, path: &[u8], kind: Kind) {
-        self.messages.push(Message { kind, paths: vec![path.to_vec()] });
-    }
-
-    fn load(&self, store: &impl Objects<H>, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
-        if let Some(bytes) = self.blobs.get(&id) {
-            out.extend_from_slice(bytes);
-            Ok(())
-        } else {
-            store.read_blob(id, out)
-        }
-    }
-
-    fn resolve(
-        &mut self,
-        store: &impl Objects<H>,
-        options: &Options<'_>,
-        merger: &mut Merger,
-        path: &[u8],
-        stages: Stages<H>,
-        nested: bool,
-    ) -> Result<Option<Item<H>>> {
-        if let Some(selected) = trivial(stages) {
-            return Ok(selected);
-        }
-        let [base, ours, theirs] = stages;
-        let (Some(a), Some(b)) = (ours, theirs) else {
-            self.message(path, Kind::ModifyDelete);
-            self.conflicts.insert(path.to_vec(), stages);
-            return Ok(ours.or(theirs));
-        };
-        if a.mode & 0o170000 != b.mode & 0o170000 {
-            return Err(Error::unsupported("merge across distinct file types"));
-        }
-        let mode = trivial(stages.map(|s| s.map(|v| v.mode))).flatten();
-        let mut conflict = mode.is_none();
-        let id = if let Some(id) = trivial(stages.map(|s| s.map(|v| v.id))).flatten() {
-            id
-        } else if a.mode == 0o120000 {
-            conflict |= options.favor == Favor::Conflict;
-            if options.favor == Favor::Theirs { b.id } else { a.id }
-        } else if a.mode == 0o160000 {
-            return Err(Error::unsupported("submodule merge"));
-        } else {
-            let mut ancestor = Vec::new();
-            let mut left = Vec::new();
-            let mut right = Vec::new();
-            if let Some(old) = base.filter(|v| v.mode & 0o170000 == 0o100000) {
-                self.load(store, old.id, &mut ancestor)?;
-            }
-            self.load(store, a.id, &mut left)?;
-            self.load(store, b.id, &mut right)?;
-            let [base, ours, theirs] = options.labels;
-            let mut settings =
-                Settings { base, ours, theirs, style: options.style, favor: options.favor, ..Settings::low_level() };
-            settings.marker_size += u16::from(nested);
-            settings.diff.algorithm = Algorithm::Histogram;
-            settings.diff.whitespace = options.whitespace;
-            let result = merger.merge(&ancestor, &left, &right, settings);
-            if result.binary && result.conflicts != 0 {
-                self.message(path, Kind::Binary);
-            }
-            self.message(path, Kind::AutoMerging);
-            conflict |= result.conflicts != 0;
-            let id = hash_object(ObjectKind::Blob, &result.data)?;
-            self.blobs.insert(id, result.data);
-            id
-        };
-        if conflict {
-            self.message(path, Kind::Contents);
-            self.conflicts.insert(path.to_vec(), stages);
-        }
-        Ok(Some(Item { id, mode: mode.unwrap_or(a.mode) }))
     }
 }
 
@@ -185,6 +142,9 @@ pub fn trees<H: HashKind>(store: &impl Objects<H>, roots: [Id<H>; 3], options: &
     if options.favor == Favor::Union {
         return Err(Error::unsupported("union strategy option"));
     }
+    if options.renames.is_some_and(|r| r.minimum > crate::text::rename::MAX_SCORE) {
+        return Err(Error::invalid("rename similarity exceeds 100%"));
+    }
     let mut plan = Plan::default();
     if let Some(root) = trivial(roots) {
         if root != roots[1] {
@@ -198,11 +158,17 @@ pub fn trees<H: HashKind>(store: &impl Objects<H>, roots: [Id<H>; 3], options: &
     let mut merger = Merger::default();
     let moves = rename::apply(&mut scan, store, options, &mut merger, &mut plan)?;
     for (path, &stages) in scan.pending.iter().rev() {
-        if let [_, Some(a), Some(b)] = stages
+        if let [base, Some(a), Some(b)] = stages
             && a.mode & 0o170000 != b.mode & 0o170000
             && trivial(stages).is_none()
         {
-            scan.separate(&mut entries, &mut plan, path, options, stages)?;
+            if store.virtual_depth() != 0 {
+                if let Some(item) = base {
+                    entries.insert(path.clone(), item);
+                }
+            } else {
+                scan.separate(&mut entries, &mut plan, path, options, stages)?;
+            }
             continue;
         }
         let forced = moves.conflicts.contains(path);
@@ -224,7 +190,7 @@ pub fn trees<H: HashKind>(store: &impl Objects<H>, roots: [Id<H>; 3], options: &
             if item.is_some() && item.map(|v| v.id) != stages[0].map(|v| v.id) {
                 plan.message(&target, Kind::ModifyDelete);
             }
-            item
+            if store.virtual_depth() != 0 { stages[0] } else { item }
         } else {
             plan.resolve(store, &opts, &mut merger, &target, stages, false)?
         };

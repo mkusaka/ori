@@ -93,8 +93,8 @@ pub(super) fn changes<H: HashKind>(
     let mut added = false;
     let mut deleted = false;
     tree_to_index(&Store(store), old, index, |change| {
-        added |= change.before.is_none();
-        deleted |= change.after.is_none();
+        added |= !change.unmerged && change.before.is_none();
+        deleted |= !change.unmerged && change.after.is_none();
         if detect_renames && added && deleted {
             return Err(Error::unsupported("staged rename detection"));
         }

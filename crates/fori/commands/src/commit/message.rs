@@ -36,7 +36,7 @@ impl Options {
                 }
                 b"--file" => opts.file = Some(iter.next().ok_or_else(|| Error::invalid("missing file"))?.into()),
                 b"--" if iter.len() == 0 => break,
-                _ if flag.starts_with(b"--") => return Ok(None),
+                _ if flag == b"-" || flag.starts_with(b"--") => return Ok(None),
                 _ if flag.starts_with(b"-") => {
                     flag = flag.strip_prefix(b"-").unwrap_or_default();
                     while let Some((&opt, tail)) = flag.split_first() {

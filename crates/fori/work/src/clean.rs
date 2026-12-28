@@ -22,6 +22,7 @@ pub struct Cleaner<'a, H: HashKind, F = Reader<H>> {
     blobs: F,
     scratch: Vec<u8>,
     filters: crate::process::Filters,
+    conversion: &'a fori_repo::Conversion,
     writing: bool,
     repo: &'a Repository,
     index: Cursor<'a, H>,
@@ -43,6 +44,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             blobs,
             scratch: Vec::new(),
             filters: Default::default(),
+            conversion: &repo.policies()?.conversion,
             writing: false,
             repo,
             index: index.cursor(),
@@ -133,10 +135,9 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
                 _ => (),
             }
         }
-        let config = &self.repo.config;
         Ok(matches!(attrs.get(b"eol"), Attribute::Value(b"lf" | b"crlf"))
-            || config.get("core.autocrlf").is_some_and(|s| s.eq_ignore_ascii_case(b"input"))
-            || config.boolean("core.autocrlf", false)?)
+            || self.conversion.input
+            || self.conversion.auto)
     }
     pub fn read(&mut self, name: &[u8], expected: &FileStat, out: &mut Vec<u8>) -> Result<Cleaned> {
         let leaf = self.parent(name)?;
@@ -147,7 +148,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             crate::filter::preflight(&attrs)?;
             filter_ran = crate::filter::clean(&mut self.filters, self.repo, attrs.get(b"filter"), name, out)?;
             crate::filter::encode(attrs.get(b"working-tree-encoding"), out)?;
-            crate::convert::normalize(&self.repo.config, &attrs, out, self.writing.then_some(name), || {
+            crate::convert::normalize(self.conversion, &attrs, out, self.writing.then_some(name), || {
                 let Some(entry) = self.index.get(name, 0)? else { return Ok(false) };
                 self.scratch.clear();
                 (self.blobs)(&entry.id, &mut self.scratch)?;

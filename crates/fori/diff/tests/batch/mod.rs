@@ -1,5 +1,5 @@
 use super::*;
-use fori_diff::TreeIter;
+mod recursive;
 use std::{fmt::Write, path::PathBuf, process::Command};
 
 struct Repo(PathBuf);
@@ -154,71 +154,86 @@ fn compare<H: HashKind>(count: usize) -> Result<()> {
             let hex = roots.map(|id| id.hex());
             let options = Options { labels: hex.each_ref().map(|v| v.as_bytes()), ..setting };
             let result = fori_diff::merge::trees(&db, roots, &options)?;
-            let clean = fields.next();
-            let tree = fields.next();
-            let stages: Vec<_> = fields.by_ref().take_while(|s| !s.is_empty()).collect();
-            let mut messages = vec![];
-            while let Some(size) = fields.next().filter(|s| !s.is_empty()) {
-                let paths = match size {
-                    b"1" => 1,
-                    b"2" => 2,
-                    b"3" => 3,
-                    _ => return Err(Error::invalid("unexpected message path count")),
-                };
-                let paths: Vec<_> = fields.by_ref().take(paths).map(<[u8]>::to_vec).collect();
-                messages.push((fields.next(), paths));
-                fields.next();
-            }
-            let plan = result.plan;
-            let is_clean = plan.clean();
-            let mut actual = vec![];
-            for (path, items) in plan.conflicts {
-                for (i, slot) in items.iter().enumerate() {
-                    if let Some(item) = slot {
-                        let mut line = format!("{:06o} {} {}\t", item.mode, item.id, i + 1).into_bytes();
-                        line.extend_from_slice(&path);
-                        actual.push(line);
-                    }
-                }
-            }
-            let kinds: Vec<_> = plan
-                .messages
-                .into_iter()
-                .map(|msg| {
-                    let kind: &[u8] = match msg.kind {
-                        Kind::AutoMerging => b"Auto-merging",
-                        Kind::Contents => b"CONFLICT (contents)",
-                        Kind::Binary => b"CONFLICT (binary)",
-                        Kind::ModifyDelete => b"CONFLICT (modify/delete)",
-                        Kind::FileDirectory => b"CONFLICT (file/directory)",
-                        Kind::DistinctModes => b"CONFLICT (distinct modes)",
-                        Kind::RenameRename => b"CONFLICT (rename/rename)",
-                        Kind::RenameCollision => b"CONFLICT (rename involved in collision)",
-                        Kind::RenameDelete => b"CONFLICT (rename/delete)",
-                        Kind::DirectorySuggested => b"CONFLICT (directory rename suggested)",
-                        Kind::DirectoryApplied => b"Path updated due to directory rename",
-                        Kind::DirectorySkipped => b"Directory rename skipped since directory was renamed on both sides",
-                        Kind::DirectoryBlocked => b"CONFLICT (file in way of directory rename)",
-                        Kind::DirectoryCollision => b"CONFLICT(directory rename collision)",
-                        Kind::DirectorySplit => b"CONFLICT(directory rename unclear split)",
-                    };
-                    (Some(kind), msg.paths)
-                })
-                .collect();
-            assert_eq!(clean, Some(if is_clean { b"1".as_slice() } else { b"0".as_slice() }), "case {n}");
-            assert_eq!(actual, stages, "case {n}");
-            assert_eq!(kinds, messages, "case {n}");
-            if tree != Some(result.root.hex().as_bytes()) {
-                for id in roots {
-                    if let Some(data) = db.objects.get(&id) {
-                        eprintln!("{:?}", TreeIter::<H>::new(data).collect::<Vec<_>>());
-                    }
-                }
-                return Err(Error::invalid(format!("tree mismatch at case {n}: {}", result.root)));
-            }
+            check(&mut fields, result, n)?;
         }
         assert_eq!(fields.collect::<Vec<_>>(), [b"".as_slice()]);
         eprintln!("{count} {} triples ({config}) matched git merge-tree", H::FORMAT.name());
+    }
+    Ok(())
+}
+
+fn check<'a, H: HashKind>(
+    fields: &mut impl Iterator<Item = &'a [u8]>,
+    result: fori_diff::merge::Merged<H>,
+    n: usize,
+) -> Result<()> {
+    let clean = fields.next();
+    let tree = fields.next();
+    let stages: Vec<_> = fields.by_ref().take_while(|s| !s.is_empty()).collect();
+    let mut messages = vec![];
+    while let Some(size) = fields.next().filter(|s| !s.is_empty()) {
+        let paths = match size {
+            b"1" => 1,
+            b"2" => 2,
+            b"3" => 3,
+            _ => return Err(Error::invalid("unexpected message path count")),
+        };
+        let paths: Vec<_> = fields.by_ref().take(paths).map(<[u8]>::to_vec).collect();
+        messages.push((fields.next(), paths));
+        fields.next();
+    }
+    let plan = result.plan;
+    let is_clean = plan.clean();
+    let mut actual = vec![];
+    for (path, items) in plan.conflicts {
+        for (i, slot) in items.iter().enumerate() {
+            if let Some(item) = slot {
+                let mut line = format!("{:06o} {} {}\t", item.mode, item.id, i + 1).into_bytes();
+                line.extend_from_slice(&path);
+                actual.push(line);
+            }
+        }
+    }
+    let kinds: Vec<_> = plan
+        .messages
+        .into_iter()
+        .map(|msg| {
+            let kind: &[u8] = match msg.kind {
+                Kind::AutoMerging => b"Auto-merging",
+                Kind::Contents => b"CONFLICT (contents)",
+                Kind::Binary => b"CONFLICT (binary)",
+                Kind::ModifyDelete => b"CONFLICT (modify/delete)",
+                Kind::FileDirectory => b"CONFLICT (file/directory)",
+                Kind::DistinctModes => b"CONFLICT (distinct modes)",
+                Kind::RenameRename => b"CONFLICT (rename/rename)",
+                Kind::RenameCollision => b"CONFLICT (rename involved in collision)",
+                Kind::RenameDelete => b"CONFLICT (rename/delete)",
+                Kind::DirectorySuggested => b"CONFLICT (directory rename suggested)",
+                Kind::DirectoryApplied => b"Path updated due to directory rename",
+                Kind::DirectorySkipped => b"Directory rename skipped since directory was renamed on both sides",
+                Kind::DirectoryBlocked => b"CONFLICT (file in way of directory rename)",
+                Kind::DirectoryCollision => b"CONFLICT(directory rename collision)",
+                Kind::DirectorySplit => b"CONFLICT(directory rename unclear split)",
+                Kind::SubmoduleFastForward => b"Fast forwarding submodule",
+                Kind::SubmoduleNotInitialized => b"CONFLICT (submodule not initialized)",
+                Kind::SubmoduleNoBase => b"CONFLICT (submodule lacks merge base)",
+                Kind::SubmoduleMissingHistory => b"CONFLICT (submodule history not available)",
+                Kind::SubmoduleRewind => b"CONFLICT (submodule may have rewinds)",
+                Kind::SubmoduleResolution => b"CONFLICT (submodule with possible resolution)",
+                Kind::SubmoduleConflict => b"CONFLICT (submodule)",
+            };
+            (Some(kind), msg.paths)
+        })
+        .collect();
+    assert_eq!(clean, Some(if is_clean { b"1".as_slice() } else { b"0".as_slice() }), "case {n}");
+    assert_eq!(actual, stages, "case {n}");
+    assert_eq!(kinds, messages, "case {n}");
+    if tree != Some(result.root.hex().as_bytes()) {
+        return Err(Error::invalid(format!(
+            "tree mismatch at case {n}: {} vs {:?}",
+            result.root,
+            tree.map(String::from_utf8_lossy)
+        )));
     }
     Ok(())
 }

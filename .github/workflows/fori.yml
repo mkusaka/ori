@@ -122,20 +122,32 @@ jobs:
           path: controls.txt
   faults:
     timeout-minutes: 35
-    # faults.py traces legacy syscalls such as open and creat as well as openat.
     runs-on: ubuntu-24.04
     steps:
       - *checkout
       - uses: ./crates/fori/ci
-        with:
-          mode: controls
-      - shell: bash
-        run: python3 crates/fori/tests/compat/faults.py --upstream "$FORI_GIT" --fori "$FORI_GIT" | tee faults.txt
+      - name: Upstream recovery control
+        shell: bash
+        run: python3 crates/fori/tests/compat/faults.py --upstream "$FORI_GIT" --fori "$FORI_GIT" 2>&1 | tee faults.txt
+      - name: Recover after killing fori at mutation syscalls
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          result=0
+          for op in add commit index-pack; do
+            python3 crates/fori/tests/compat/faults.py --upstream "$FORI_GIT" --fori "$FORI" --trials 8 --command "$op" 2>&1 | tee "fori-faults-$op.txt" || result=1
+          done
+          exit "$result"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: upstream-faults
           path: faults.txt
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: fori-faults
+          path: fori-faults-*.txt
   metrics:
     timeout-minutes: 35
     strategy:
