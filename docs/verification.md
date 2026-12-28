@@ -24,6 +24,8 @@ property written down here, not that it does the same as the C function.
 * An assumption has to be a documented precondition of the function, and the
   callers have to establish it. It is listed under "Bounds". Checks of the
   tools (overflow, bounds, pointers, unwinding) are not turned off.
+* Every harness of Kani shows by a cover property that its end is reached. Without
+  that, an assumption that nothing meets would make everything behind it true.
 * Every proof has a negative control: the same harness is run on a deliberately
   broken copy of the function and must fail with the expected message.
 
@@ -34,34 +36,33 @@ repository is then examined).
 
 ## Tools
 
-`compat/verify/run.py` runs the proofs, each followed by its negative controls.
-Everything is installed below `$ORI_WORK/tools`, and nothing outside of it is
-used or changed, except for the `rustup` command itself.
+`compat/verify/run.py` runs the proofs of `compat/verify/proofs.py`, each followed by its negative controls.
+`compat/verify/tools.sh` installs everything below `$ORI_WORK/tools`, and nothing outside of it is
+used or changed, except for the `rustup` command itself. The same versions are used on macOS and Linux:
 
 | Tool | Version | Compiler | File of the release | SHA-256 |
 |------|---------|----------|---------------------|---------|
 | Kani | 0.69.0 (CBMC 6.11.0) | 1.102.0-beta.1 (`beta-2026-12-22`) | `kani-0.69.0-aarch64-apple-darwin.tar.gz` | `88de8afd40f652852bf5062621d5f0d71a9f2bac3fc70e40a2372ac96ad3eaeb` |
+| | | | `kani-0.69.0-aarch64-unknown-linux-gnu.tar.gz` | `dbf9545e7a4d9c0daeb0e66ac095c3d9dd42aeb89acb976ccf942d41ea6925ec` |
 | `cargo kani` | 0.69.0 | the same | `kani-verifier` on crates.io | `29fd63cf2359e36fcc7ec9fa0c9ff882feb07b8e2b51464df678ff4533fcef1c` |
 | Verus | 0.2026.12.20.7c69201 (Z3 4.16.0) | 1.100.1 | `verus-0.2026.12.20.7c69201-arm64-macos.zip` | `2b4d17369c8e8e19d20455cda8ac057685c0f0735483ea964f99f4c7ba56627c` |
+| | | | `verus-0.2026.12.20.7c69201-arm64-linux.zip` | `56a7e8e065e86b8fb0532f5543c7290061f8c86b0788d15df8b6a8b1f22bb8aa` |
 
 The releases are those of `model-checking/kani` and `verus-lang/verus` on
-GitHub. After the checksums were compared:
+GitHub. The script compares the checksums before it unpacks anything.
 
-```sh
-cd "$ORI_WORK/tools"
-export RUSTUP_HOME=$PWD/rustup CARGO_HOME=$PWD/cargo KANI_HOME=$PWD/kani-home
-mkdir -p kani-home verus
-tar xzf kani-0.69.0-*.tar.gz -C kani-home
-unzip -q verus-*.zip -d verus
-rustup toolchain install --no-self-update --profile minimal \
-    -c rust-src,rustc-dev,llvm-tools beta-2026-12-22
-rustup toolchain install --no-self-update --profile minimal 1.100.1
-cargo +beta-2026-12-22 install --locked --version =0.69.0 kani-verifier
-ln -s "$RUSTUP_HOME"/toolchains/beta-2026-12-22-* kani-home/kani-0.69.0/toolchain
-```
+### Where the proofs run
+
+In GitHub Actions, on Linux for arm64 (`.github/workflows/proofs.yml`). Started by hand it runs all of them, or
+those named. A push runs what its changes can affect: proofs whose row in the table is new or changed, and those
+with a function in a changed file, by the list of an earlier run in `compat/verify/costs.tsv`. Files that a proof takes only
+constants or types from are not in that list, so everything is run again for each candidate.
+
+Each proof and each control is an item of its own, divided among machines by the times in the same file. A machine has 16 GB and runs one harness at a time, with
+limits of 14.5 GB and one hour. The last job checks that each item has exactly one result.
 
 Kani compiles the whole of `gitcore` with `cfg(kani)`; the harnesses are in
-`crates/gitcore/src/proofs.rs`, or in the module of the function if they need
+`crates/gitcore/src/proofs`, or in the module of the function if they need
 its private parts. The functions that report an error or die are
 replaced there: the first by one that returns -1 as documented, the second by a
 panic, so that reaching it fails the proof. The texts of messages are not made. Kani turns off the checks of CBMC
@@ -257,6 +258,28 @@ preconditions of unsafe blocks. Verus with `vstd`: properties without a bound on
 number or length. State machines with fault injection: interruption and
 concurrency.
 
+## Postponed
+
+Decided on Dec 28 2026. The fast version ([PLAN.md](PLAN.md), stage 5; its draft is `docs/FAST.md` on the branch `docs/fast-version`) replaces a large part of the code, and a proof about code that is
+replaced is lost with it. So only what the fast version needs as well goes on here: specifications, reading and writing of formats, and
+parts without I/O that both can use. **The list keeps its 87 properties.** What is postponed stays `unproved` or `partial`, and is counted
+as such.
+
+| Properties | What is postponed | Reason |
+|------------|-------------------|--------|
+| E15 | storing the entry; the reader is shown | the pool of entries in memory is replaced |
+| O03, O04, I04 | all | the index in memory is replaced. That it is sorted without duplicates is the precondition of O02, which stays |
+| O09, S01 to S11, S13, R06, R07 | the proof on the present functions | locks, transactions, writers and `gc` are replaced. **What they have to guarantee is not**: it goes on as state machines over a model of the file system, to which the new functions will be tied. Until then no status changes, since a model alone proves nothing |
+| R01 to R05 | all | walks over objects with flags in memory; history is read in another way |
+| S14, U05, U13 | all | the list of temporary files, the signal handlers and the start of programs are written for the present structure |
+| I01 | all | windows on packs in memory are replaced |
+| U01 to U03 | all | memory of index entries and objects is replaced |
+| U04, U06, U07 | blocks outside of the wrappers of `mmap`, zlib and PCRE2 | the wrappers can be shared, their callers are replaced |
+| U08 to U12, U15, U16 | all | conditions of single blocks of the present code. Each block is still examined in stage 2 |
+| U14 | all | libcurl and expat are to be replaced |
+
+Until then these are covered by what phase 1 has: the comparison with upstream, fault injection and fuzzing.
+
 ## Changes to the list
 
 No property was added, split or dropped.
@@ -270,3 +293,7 @@ No property was added, split or dropped.
   changes nothing in ori, where the range of the hash is checked again, and the
   proof held. The control breaks the end of the name now.
 * O02, O05, O06: the functions moved to files of their own, which Verus can read.
+* E18: after an empty line, a harness chose a position within the line, which there is none of, and all that followed counted as shown.
+  Found by a cover property before the result was recorded. Since then each harness shows that its end is reached.
+* Dec 28 2026: 39 properties are postponed in whole or in part, because the fast version replaces their code (see [Postponed](#postponed)).
+  They stay in the list with their status. U04, U06 and U07 go on for the wrappers only.
