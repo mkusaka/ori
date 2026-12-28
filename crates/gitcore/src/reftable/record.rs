@@ -9,6 +9,8 @@
 
 use super::basics::{HASH_SIZE_MAX, common_prefix_size, cstr, get_be16, get_be64};
 use super::constants::*;
+use super::entries::ReadRecord;
+pub use super::entries::{KeyLen, decode_key, decode_keylen, get_var_int};
 use super::error::{Error, Result};
 use super::key::{append_update_index, compare_log_keys};
 use std::cmp::Ordering;
@@ -16,31 +18,6 @@ use std::cmp::Ordering;
 pub type HashBytes = [u8; HASH_SIZE_MAX];
 
 const NO_HASH: HashBytes = [0; HASH_SIZE_MAX];
-
-/// Decodes a varint from the start of `buf`. Returns its value and length.
-pub fn get_var_int(buf: &[u8]) -> Result<(u64, usize)> {
-    let mut c = *buf.first().ok_or(Error::General)?;
-    let mut n = 1;
-    let mut val = u64::from(c & 0x7f);
-
-    while c & 0x80 != 0 {
-        // We use a micro-optimization here: whenever we see that the 0x80 bit
-        // is set, we know that the remainder of the value cannot be 0. The
-        // zero-values thus don't need to be encoded at all, which is why we
-        // subtract 1 when encoding and add 1 when decoding.
-        //
-        // This allows us to save a byte in some edge cases.
-        val = val.wrapping_add(1);
-        if val == 0 || val & (!0 << (64 - 7)) != 0 {
-            return Err(Error::General); // overflow
-        }
-        c = *buf.get(n).ok_or(Error::General)?;
-        n += 1;
-        val = (val << 7) + u64::from(c & 0x7f);
-    }
-
-    Ok((val, n))
-}
 
 /// Encodes a varint at the start of `dest`. Returns its length.
 pub fn put_var_int(dest: &mut [u8], mut value: u64) -> Result<usize> {
@@ -152,38 +129,6 @@ pub fn encode_key(dest: &mut [u8], prev_key: &[u8], key: &[u8], extra: u8) -> Re
     e.var_int((suffix.len() as u64) << 3 | u64::from(extra))?;
     e.bytes(suffix)?;
     Ok((e.pos, prefix_len == 0))
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct KeyLen {
-    pub prefix_len: u64,
-    pub suffix_len: u64,
-    pub extra: u8,
-    /// Number of bytes the lengths occupy.
-    pub consumed: usize,
-}
-
-/// Decodes a record's key lengths.
-pub fn decode_keylen(buf: &[u8]) -> Result<KeyLen> {
-    let mut d = Decoder::new(buf);
-    let prefix_len = d.var_int()?;
-    let suffix_len = d.var_int()?;
-    Ok(KeyLen { prefix_len, suffix_len: suffix_len >> 3, extra: (suffix_len & 0x7) as u8, consumed: d.pos })
-}
-
-/// Decodes into `last_key`, which is expected to contain the decoded key of the
-/// preceding record, if any. Returns the number of bytes read and the extra
-/// bits.
-pub fn decode_key(last_key: &mut Vec<u8>, buf: &[u8]) -> Result<(usize, u8)> {
-    let k = decode_keylen(buf)?;
-    let mut d = Decoder { src: buf, pos: k.consumed };
-    let suffix = d.bytes(k.suffix_len).map_err(|_| Error::General)?;
-    if k.prefix_len > last_key.len() as u64 {
-        return Err(Error::General);
-    }
-    last_key.truncate(k.prefix_len as usize);
-    last_key.extend_from_slice(suffix);
-    Ok((d.pos, k.extra))
 }
 
 /// The value of a ref record.
@@ -642,8 +587,7 @@ impl Record {
                 // the update index is reversed when comparing keys. For
                 // reference, see how we handle this in `LogRecord::key()`.
                 //
-                // Upstream returns the 64-bit difference as an `int`; keep the
-                // truncation so that both agree on every table.
+                // The difference is an `int`, as in C.
                 (b.update_index.wrapping_sub(a.update_index) as i32).cmp(&0)
             }),
             // When the prefix is the same then the object record that is longer
@@ -663,6 +607,15 @@ impl Record {
             (Record::Index(a), Record::Index(b)) => a.offset == b.offset && a.last_key == b.last_key,
             _ => false,
         }
+    }
+}
+
+impl ReadRecord for Record {
+    fn read(&mut self, key: &[u8], extra: u8, src: &[u8], hash_size: usize) -> Result<usize> {
+        self.decode(key, extra, src, hash_size)
+    }
+    fn own_key(&self, dest: &mut Vec<u8>) {
+        self.key(dest);
     }
 }
 
@@ -1127,6 +1080,48 @@ mod proofs {
         }
         kani::cover!(got.is_ok(), "a record");
         kani::cover!(got.is_err(), "refused");
+    }
+
+    /// What the search in a block needs: a record has the key that it was read with, whatever its value is.
+    fn own_key<K: Kind, const LEN: usize, const SIZE: usize>(key: [u8; LEN]) {
+        let mut rec = K::default();
+        let src: [u8; SIZE] = kani::any();
+        let extra: u8 = kani::any_where(|&extra| extra < 8);
+        let got = rec.read(&key, extra, &src, 2);
+        if let Ok(n) = got {
+            assert!(n <= SIZE, "within the buffer");
+            let mut own = Vec::with_capacity(16);
+            rec.put_key(&mut own);
+            assert!(same(&own, &key), "its own key");
+        }
+        kani::cover!(got.is_ok(), "a record");
+    }
+
+    fn any_name() -> [u8; 3] {
+        kani::any_where(|name: &[u8; 3]| name[0] != 0 && name[1] != 0 && name[2] != 0)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn o12_ref_has_its_key() {
+        own_key::<RefRecord, 3, 6>(any_name());
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn o12_log_has_its_key() {
+        let ([a, b, c], [d, e, f, g, h, i, j, k]) = (any_name(), kani::any());
+        own_key::<LogRecord, 12, 10>([a, b, c, 0, d, e, f, g, h, i, j, k]);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn o12_index_and_obj_have_their_key() {
+        own_key::<IndexRecord, 3, 6>(kani::any());
+        own_key::<ObjRecord, 3, 6>(kani::any());
+        kani::cover!(true, "the end is reached");
     }
 
     /// Hashes of two bytes; what is within or right behind hashes of the real sizes stands in the next one.

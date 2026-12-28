@@ -8,6 +8,8 @@ TREE_WRITE = SRC + "tree/write.rs"
 DECIMAL = SRC + "object_file/decimal.rs"
 WRITE, PACK = SRC + "pack_write.rs", SRC + "packfile.rs"
 SEARCH, SEGMENT, LOG_KEY = SRC + "reftable/search.rs", SRC + "reftable/segment.rs", SRC + "reftable/key.rs"
+PQ, MERGE, MERGED, WRITER = (SRC + f"reftable/{name}.rs" for name in ("pq", "merge", "merged", "writer"))
+ENTRIES = SRC + "reftable/entries.rs"
 REVINDEX = SRC + "pack_revindex/sort.rs"
 QUEUE, HEAP = SRC + "prio_queue.rs", SRC + "prio_queue/heap.rs"
 INDEX_ORDER, TREE_ORDER, MODE = SRC + "read_cache/order.rs", SRC + "tree/order.rs", SRC + "object/mode.rs"
@@ -71,8 +73,8 @@ PROOFS = [
         ("put_var_int", RECORD, "let mut varint = [0; 10];", "let mut varint = [0; 9];", "attempt to subtract with overflow"),
     ]),
     ("E08", "kani", INTEGERS + "e08_reftable_varint_is_total", {"get_var_int"}, [
-        ("get_var_int", RECORD, "val == 0 || val & (!0 << (64 - 7)) != 0", "false", "consumed length"),
-        ("get_var_int", RECORD, "c = *buf.get(n).ok_or(Error::General)?;", "c = buf[n];", OUT_OF_BOUNDS),
+        ("get_var_int", ENTRIES, "val == 0 || val & (!0 << (64 - 7)) != 0", "false", "consumed length"),
+        ("get_var_int", ENTRIES, "c = *buf.get(n).ok_or(Error::General)?;", "c = buf[n];", OUT_OF_BOUNDS),
     ]),
     ("E09", "kani", TREES + "e09_tree_entry_sha1", {"decode_tree_entry", "parse_mode"}, [
         ("decode_tree_entry", TREE, "if len == 0 {\n            return Err(tr!(\"empty filename", "if false {\n            return Err(tr!(\"empty filename", "a name"),
@@ -222,7 +224,7 @@ PROOFS = [
     ]),
     ("E21", "kani", REFTABLE_RECORD + "e21_key_round_trip", {"encode_key", "decode_key"}, [
         ("encode_key", RECORD, "(suffix.len() as u64) << 3 | u64::from(extra)", "(suffix.len() as u64) << 2 | u64::from(extra)", "length and type|the key"),
-        ("decode_key", RECORD, "last_key.truncate(k.prefix_len as usize);", "", "the key"),
+        ("decode_key", ENTRIES, "last_key.truncate(k.prefix_len as usize);", "", "the key"),
     ]),
     ("E21", "kani", REFTABLE_RECORD + "e21_key_is_total", {"decode_key"}, []),
     ("E22", "kani", REFTABLE_RECORD + "e22_ref_sha1", {"RefRecord::encode", "RefRecord::decode"}, [
@@ -268,7 +270,7 @@ PROOFS = [
         ("Block::init", BLOCK, ".filter(|&off| off >= header_size + 4)", ".filter(|&off| off >= header_size)", "a sound block"),
     ]),
     ("E23", "kani", REFTABLE_BLOCK + "e23_block_next_of_index_first", {"BlockIter::next", "decode_key", "Decoder::bytes"}, [
-        ("BlockIter::next", BLOCK, "self.next_off += n;", "", "it goes on within the block"),
+        ("BlockIter::next", ENTRIES, "self.next_off += n;", "", "it goes on within the block"),
     ]),
     ("E23", "kani", REFTABLE_BLOCK + "e23_block_next_of_index_behind_1_byte", {"BlockIter::next", "decode_key", "Decoder::bytes"}, []),
     ("E23", "kani", REFTABLE_BLOCK + "e23_block_next_of_index_behind_2_bytes", {"BlockIter::next", "decode_key", "Decoder::bytes"}, []),
@@ -276,8 +278,8 @@ PROOFS = [
     ("E23", "kani", REFTABLE_BLOCK + "e23_block_next_of_refs_behind_1_byte", {"BlockIter::next", "decode_key", "RefRecord::decode", "Decoder::bytes"}, []),
     ("E23", "kani", REFTABLE_BLOCK + "e23_block_next_of_refs_behind_2_bytes", {"BlockIter::next", "decode_key", "RefRecord::decode", "Decoder::bytes"}, []),
     ("E23", "kani", REFTABLE_BLOCK + "e23_block_restart_points_are_total", {"restart_needle_less", "restart_offset"}, [
-        ("restart_needle_less", BLOCK, "let key = buf[k.consumed..].get(..suffix_len).ok_or(Error::Format)?;", "let key = &buf[k.consumed..][..suffix_len];", SLICE),
-        ("restart_offset", BLOCK, "self.restart_off + 3 * idx", "self.restart_off + 3 * idx + 3", "the restart point is in the block"),
+        ("restart_needle_less", ENTRIES, "let key = buf[k.consumed..].get(..suffix_len).ok_or(Error::Format)?;", "let key = &buf[k.consumed..][..suffix_len];", SLICE),
+        ("restart_offset", ENTRIES, "let p = self.restart_off + 3 * idx;", "let p = self.restart_off + 3 * idx + 3;", "the restart point is in the block"),
     ]),
     ("E25", "kani", BITMAPS + "e25_ewah_returns_one_word", {"ewah_add", "ewah_iter"}, []),
     ("E25", "kani", BITMAPS + "e25_ewah_returns_what_was_added_to_equal_bits", {"ewah_add", "ewah_iter"}, [
@@ -403,9 +405,48 @@ PROOFS = [
         ("", LOG_KEY, "dest.push(0);", "dest.push(1);", "postcondition not satisfied"),
         ("", LOG_KEY, "update_index2.cmp(&update_index1)", "update_index1.cmp(&update_index2)", "postcondition not satisfied"),
     ]),
+    ("O11", "verus", "compat/verify/orders.rs", set(), [
+        ("", LOG_KEY, "if !matches!(last_key.as_slice().cmp(key), Ordering::Less) {", "if matches!(last_key.as_slice().cmp(key), Ordering::Greater) {",
+         "postcondition not satisfied"),
+        ("", LOG_KEY, "    last_key.clear();\n", "", "postcondition not satisfied"),
+    ]),
+    ("O11", "kani", "reftable::writer::proofs::o11_second_key_is_greater_or_refused", {"Writer::add_record", "BlockWriter", "encode_key"}, [
+        ("Writer::add_record", WRITER, "        if !take_next_key(&mut self.last_key, &self.scratch) {\n            return Err(Error::Api);\n        }\n",
+         "        take_next_key(&mut self.last_key, &self.scratch);\n", "a greater key"),
+    ]),
     ("O12", "verus", "compat/verify/reftable.rs", set(), [
         ("", SEARCH, "if f(mid)? {", "if !f(mid)? {", "invariant not satisfied at end of loop body"),
         ("", SEARCH, "return Ok(hi);", "return Ok(lo);", "postcondition not satisfied"),
+        # The record itself is passed.
+        ("", ENTRIES, "if !matches!(self.last_key.as_slice().cmp(want), Ordering::Less) {",
+         "if matches!(self.last_key.as_slice().cmp(want), Ordering::Greater) {", "invariant not satisfied at end of loop body"),
+        ("", ENTRIES, "Ordering::Less) {\n                self.next_off = prev_off;\n", "Ordering::Less) {\n", "postcondition not satisfied"),
+        # From the restart point behind it.
+        ("", ENTRIES, "matches!(needle.cmp(key), Ordering::Less)", "matches!(needle.cmp(key), Ordering::Greater)", "postcondition not satisfied"),
+    ]),
+    ("O12", "kani", REFTABLE_BLOCK + "o12_written_block_with_a_shared_byte", {"BlockWriter", "BlockIter::next", "BlockIter::seek", "restart_needle_less", "restart_offset", "encode_key", "decode_key"}, []),
+    ("O12", "kani", REFTABLE_BLOCK + "o12_written_block_with_two_restart_points", {"BlockWriter", "BlockIter::next", "BlockIter::seek", "restart_needle_less", "restart_offset", "encode_key", "decode_key"}, [
+        ("BlockWriter", BLOCK, "self.restarts.push(self.next as u32);", "self.restarts.push((self.next + n) as u32);",
+         "a restart point is at a record"),
+    ]),
+    ("O12", "kani", REFTABLE_RECORD + "o12_ref_has_its_key", {"RefRecord::decode", "Decoder::bytes"}, [
+        ("RefRecord::decode", RECORD, "assign(&mut self.refname, cstr(key));", "assign(&mut self.refname, &key[1..]);", "its own key"),
+    ]),
+    ("O12", "kani", REFTABLE_RECORD + "o12_log_has_its_key", {"LogRecord::decode", "Decoder::bytes"}, []),
+    ("O12", "kani", REFTABLE_RECORD + "o12_index_and_obj_have_their_key", {"IndexRecord", "decode_obj_offsets"}, []),
+    ("O13", "verus", "compat/verify/merged.rs", set(), [
+        # The oldest table first.
+        ("", PQ, "Ordering::Equal => a.index > b.index,", "Ordering::Equal => a.index < b.index,", "postcondition not satisfied"),
+        # The same key of the next table is not passed.
+        ("", MERGE, "if matches!(top.rec.compare(&entry.rec)?, Ordering::Greater) {", "if !matches!(top.rec.compare(&entry.rec)?, Ordering::Less) {",
+         "loop invariant not satisfied"),
+        ("", MERGE, "self.advance_index = Some(entry.index);", "self.advance_index = None;", "precondition not satisfied"),
+        ("", MERGE, "if !(suppress_deletions && rec.is_deletion()) {", "if !rec.is_deletion() {", "invariant not satisfied at end of loop body"),
+    ]),
+    ("O13", "kani", "reftable::merged::proofs::o13_refs_are_ordered_by_name", {"Record::compare refs"}, []),
+    ("O13", "kani", "reftable::merged::proofs::o13_logs_are_ordered_by_key", {"Record::compare"}, [
+        ("Record::compare", RECORD, "(b.update_index.wrapping_sub(a.update_index) as i32).cmp(&0)", "(a.update_index.wrapping_sub(b.update_index) as i32).cmp(&0)",
+         "the order of the keys"),
     ]),
     ("S12", "verus", "compat/verify/reftable.rs", set(), [
         ("", SEGMENT, "seg.end = i + 1;", "seg.end = i;", "loop invariant not satisfied"),

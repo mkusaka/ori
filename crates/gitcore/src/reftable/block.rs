@@ -7,9 +7,11 @@
 //! Reading and writing blocks. Ported from block.c, block.h and
 //! reftable-block.h.
 
-use super::basics::{binsearch, get_be16, get_be24, put_be16, put_be24, try_zeroed};
+use super::basics::{get_be16, get_be24, put_be16, put_be24, try_zeroed};
 use super::blocksource::{BlockData, BlockSource};
 use super::constants::*;
+pub use super::entries::BlockIter;
+use super::entries::Entries;
 use super::error::{Error, Result};
 use super::iter::{IterOps, RecordIterator};
 use super::record::*;
@@ -146,6 +148,25 @@ impl BlockWriter {
         }
 
         Ok(self.next)
+    }
+}
+
+#[cfg(kani)]
+impl BlockWriter {
+    /// What `init()` does, but for zlib, with room for short keys.
+    pub(super) fn for_proofs(typ: u8, block_size: usize) -> BlockWriter {
+        let mut block = vec![0; block_size];
+        block[0] = typ;
+        BlockWriter {
+            block,
+            restart_interval: 16,
+            hash_size: 20,
+            next: 4,
+            restarts: Vec::with_capacity(4),
+            last_key: Vec::with_capacity(4),
+            scratch: Vec::with_capacity(4),
+            ..BlockWriter::default()
+        }
     }
 }
 
@@ -308,43 +329,26 @@ impl Block {
         self.block_type
     }
 
-    /// The part of the block with records, from `off` on.
-    fn records_from(&self, off: usize) -> Option<&[u8]> {
-        self.block_data.as_slice().get(off..self.restart_off)
+    /// The records and the restart points, for reading them.
+    fn entries(&self) -> Entries<'_> {
+        Entries {
+            data: self.block_data.as_slice(),
+            start: self.header_off + 4,
+            restart_off: self.restart_off,
+            restart_count: self.restart_count.into(),
+            hash_size: self.hash_size,
+        }
     }
 
     /// Decodes the first key in the block.
     pub fn first_key(&self, key: &mut Vec<u8>) -> Result<()> {
         key.clear();
-        decode_key(key, self.records_from(self.header_off + 4).ok_or(Error::Format)?)?;
+        let entries = self.entries();
+        decode_key(key, entries.records_from(entries.start).ok_or(Error::Format)?)?;
         if key.is_empty() {
             return Err(Error::Format);
         }
         Ok(())
-    }
-
-    fn restart_offset(&self, idx: usize) -> Result<usize> {
-        let p = self.block_data.as_slice().get(self.restart_off + 3 * idx..).ok_or(Error::Format)?;
-        Ok(get_be24(p)? as usize)
-    }
-
-    fn restart_needle_less(&self, idx: usize, needle: &[u8]) -> Result<bool> {
-        // The restart offset must point to a record, which is stored before the
-        // restart table. Verify that this is the case.
-        let off = self.restart_offset(idx)?;
-        let buf = self.records_from(off).filter(|b| !b.is_empty()).ok_or(Error::Format)?;
-
-        // Records at restart points are stored without prefix compression, so
-        // there is no need to fully decode the record key here. This removes
-        // the need for allocating memory.
-        let k = decode_keylen(buf).map_err(|_| Error::Format)?;
-        if k.prefix_len != 0 {
-            return Err(Error::Format);
-        }
-        let suffix_len = usize::try_from(k.suffix_len).map_err(|_| Error::Format)?;
-        let key = buf[k.consumed..].get(..suffix_len).ok_or(Error::Format)?;
-
-        Ok(needle < key)
     }
 
     /// `reftable_block_init_iterator()`: a generic record iterator.
@@ -353,16 +357,6 @@ impl Block {
         bi.seek_start(self);
         RecordIterator::new(BlockRecordIter { block: self, bi })
     }
-}
-
-/// Iterator for records contained in a single block, which is passed to each
-/// call.
-#[derive(Default)]
-pub struct BlockIter {
-    /// Offset within the block of the next entry to read.
-    next_off: usize,
-    /// Key for the last entry we read.
-    last_key: Vec<u8>,
 }
 
 impl BlockIter {
@@ -379,95 +373,14 @@ impl BlockIter {
 
     /// Reads the next record. Returns false at the end of the block.
     pub fn next(&mut self, block: &Block, rec: &mut Record) -> Result<bool> {
-        self.next_with(block, |key, extra, src, hash_size| rec.decode(key, extra, src, hash_size))
-    }
-
-    /// The step itself; `decode` reads the record for a key, and returns the number of its bytes.
-    fn next_with(
-        &mut self,
-        block: &Block,
-        decode: impl FnOnce(&[u8], u8, &[u8], usize) -> Result<usize>,
-    ) -> Result<bool> {
-        if self.next_off >= block.restart_off {
-            return Ok(false);
-        }
-        let buf = block.records_from(self.next_off).ok_or(Error::Format)?;
-
-        let (mut n, extra) = decode_key(&mut self.last_key, buf).map_err(|_| Error::General)?;
-        if self.last_key.is_empty() {
-            return Err(Error::Format);
-        }
-        n += decode(&self.last_key, extra, &buf[n..], block.hash_size).map_err(|_| Error::General)?;
-
-        self.next_off += n;
-        Ok(true)
+        self.next_entry(&block.entries(), rec)
     }
 
     /// Positions the iterator at the desired record key. It is not an error in
     /// case the record cannot be found. If so, a subsequent call to `next()`
     /// will yield the record after it, or the end of the block.
     pub fn seek_key(&mut self, block: &Block, want: &[u8]) -> Result<()> {
-        let mut rec = Record::new(block.typ())?;
-
-        // Perform a binary search over the block's restart points, which avoids
-        // doing a linear scan over the whole block. Like this, we identify the
-        // section of the block that should contain our key.
-        //
-        // Note that we explicitly search for the first restart point _greater_
-        // than the sought-after record, not _greater or equal_ to it. In case
-        // the sought-after record is located directly at the restart point we
-        // would otherwise start doing the linear search at the preceding
-        // restart point. While that works alright, we would end up scanning too
-        // many records.
-        let i = binsearch(block.restart_count.into(), |idx| block.restart_needle_less(idx, want))?;
-
-        // Now there are multiple cases:
-        //
-        //   - `i == 0`: The wanted record is smaller than the record found at
-        //     the first restart point. As the first restart point is the first
-        //     record in the block, our wanted record cannot be located in this
-        //     block at all. We still need to position the iterator so that the
-        //     next call to `next()` will yield an end-of-iterator signal.
-        //
-        //   - `i == restart_count`: The wanted record was not found at any of
-        //     the restart points. As there is no restart point at the end of
-        //     the section the record may thus be contained in the last block.
-        //
-        //   - `i > 0`: The wanted record must be contained in the section
-        //     before the found restart point. We thus do a linear search
-        //     starting from the preceding restart point.
-        self.next_off = if i > 0 { block.restart_offset(i - 1)? } else { block.header_off + 4 };
-
-        // We're looking for the last entry less than the wanted key so that the
-        // next call to `next()` would yield the wanted record. We thus don't
-        // want to position our iterator at the sought after record, but one
-        // before. To do so, we have to go one entry too far and then back up.
-        loop {
-            let prev_off = self.next_off;
-
-            if !self.next(block, &mut rec)? {
-                self.next_off = prev_off;
-                return Ok(());
-            }
-
-            rec.key(&mut self.last_key);
-
-            // Check whether the current key is greater or equal to the
-            // sought-after key. In case it is greater we know that the record
-            // does not exist in the block and can thus abort early. In case it
-            // is equal to the sought-after key we have found the desired
-            // record.
-            //
-            // Note that we store the next record's key directly in `last_key`
-            // without restoring the key of the preceding record in case we need
-            // to go one record back. This is safe to do as `next()` would
-            // return the ref whose key is equal to `last_key` now, and
-            // naturally all keys share a prefix with themselves.
-            if *self.last_key >= *want {
-                self.next_off = prev_off;
-                return Ok(());
-            }
-        }
+        self.seek_entry(&block.entries(), &mut Record::new(block.typ())?, want)
     }
 }
 
@@ -494,6 +407,7 @@ impl IterOps for BlockRecordIter<'_> {
 
 #[cfg(kani)]
 mod proofs {
+    use super::super::entries::ReadRecord;
     use super::super::record::{IndexRecord, RefRecord};
     use super::*;
 
@@ -541,9 +455,21 @@ mod proofs {
         block
     }
 
+    /// Reads the value with a function, so that the solver does not follow all kinds of records.
+    struct By<F>(F);
+
+    impl<F: FnMut(&[u8], u8, &[u8], usize) -> Result<usize>> ReadRecord for By<F> {
+        fn read(&mut self, key: &[u8], extra: u8, src: &[u8], hash_size: usize) -> Result<usize> {
+            (self.0)(key, extra, src, hash_size)
+        }
+        fn own_key(&self, _dest: &mut Vec<u8>) {
+            unreachable!()
+        }
+    }
+
     /// One step from any position, within the block or not, behind any key of `KEY` bytes. With this all sequences of steps stay in the
     /// block and end. Only what lies between the position and the end of the records counts, so that the end can stay where it is.
-    fn next<const KEY: usize>(typ: u8, decode: impl FnOnce(&[u8], u8, &[u8], usize) -> Result<usize>) {
+    fn next<const KEY: usize>(typ: u8, decode: impl FnMut(&[u8], u8, &[u8], usize) -> Result<usize>) {
         let bytes: [u8; ROOM] = kani::any();
         let mut buf = Vec::with_capacity(ROOM);
         buf.extend_from_slice(&bytes);
@@ -561,7 +487,7 @@ mod proofs {
         last_key.extend_from_slice(&key);
         let next_off: usize = kani::any();
         let mut it = BlockIter { next_off, last_key };
-        let got = it.next_with(&block, decode);
+        let got = it.next_entry(&block.entries(), &mut By(decode));
         if matches!(got, Ok(true)) {
             assert!(it.next_off > next_off && it.next_off <= block.restart_off, "it goes on within the block");
         } else {
@@ -619,11 +545,77 @@ mod proofs {
     fn e23_block_restart_points_are_total() {
         let block = any_block(BLOCK_TYPE_INDEX);
         let idx: usize = kani::any_where(|&idx| idx < usize::from(block.restart_count));
-        assert!(block.restart_offset(idx).is_ok(), "the restart point is in the block");
+        assert!(block.entries().restart_offset(idx).is_ok(), "the restart point is in the block");
         let want: [u8; 2] = kani::any();
-        let got = block.restart_needle_less(idx, &want);
+        let got = block.entries().restart_needle_less(idx, &want);
         kani::cover!(matches!(got, Ok(true)), "less");
         kani::cover!(got.is_err(), "refused");
+        kani::cover!(true, "the end is reached");
+    }
+
+    struct Index(IndexRecord);
+
+    impl ReadRecord for Index {
+        fn read(&mut self, key: &[u8], _extra: u8, src: &[u8], _hash_size: usize) -> Result<usize> {
+            self.0.decode(key, src)
+        }
+        fn own_key(&self, dest: &mut Vec<u8>) {
+            self.0.key(dest);
+        }
+    }
+
+    /// The blocks that `BlockWriter` makes are those that the proof of the search takes: reading returns the records and then ends, and the
+    /// restart points are at those with their whole key. Whether the second one has it or shares a byte with the first one is fixed, since
+    /// the places of all that follows depend on it.
+    fn written_block(keys: [[u8; 2]; 2], restarts: usize) {
+        const SIZE: usize = 24;
+        let mut bw = BlockWriter::for_proofs(BLOCK_TYPE_INDEX, SIZE);
+        for (i, key) in keys.iter().enumerate() {
+            let mut last_key = Vec::with_capacity(4);
+            last_key.extend_from_slice(key);
+            assert!(bw.add(&IndexRecord { offset: i as u64, last_key }).is_ok(), "there is room");
+        }
+        let end = bw.finish().unwrap();
+        let restart_count = bw.restarts.len();
+        assert!(restart_count == restarts, "the restart points");
+        let entries = Entries {
+            data: &bw.block[..end],
+            start: 4,
+            restart_off: end - 2 - 3 * restart_count,
+            restart_count,
+            hash_size: 20,
+        };
+
+        let mut it = BlockIter { next_off: 4, last_key: Vec::with_capacity(8) };
+        let mut rec = Index(IndexRecord { offset: 0, last_key: Vec::with_capacity(8) });
+        for (i, key) in keys.iter().enumerate() {
+            if i < restarts {
+                assert!(
+                    matches!(entries.restart_offset(i), Ok(off) if off == it.next_off),
+                    "a restart point is at a record"
+                );
+                let less = entries.restart_needle_less(i, &[key[0]]);
+                assert!(less == Ok(true) && entries.restart_needle_less(i, key) == Ok(false), "it has the whole key");
+            }
+            assert!(matches!(it.next_entry(&entries, &mut rec), Ok(true)) && rec.0.offset == i as u64, "the record");
+            assert!(it.last_key.len() == 2 && it.last_key[0] == key[0] && it.last_key[1] == key[1], "the key");
+        }
+        assert!(it.next_off == entries.restart_off, "the restart points follow");
+        assert!(matches!(it.next_entry(&entries, &mut rec), Ok(false)), "the end of the block");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn o12_written_block_with_a_shared_byte() {
+        let a = kani::any();
+        written_block([[a, 0x10], [a, 0x20]], 1);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn o12_written_block_with_two_restart_points() {
+        written_block([[0x10, kani::any()], [0x20, kani::any()]], 2);
         kani::cover!(true, "the end is reached");
     }
 }

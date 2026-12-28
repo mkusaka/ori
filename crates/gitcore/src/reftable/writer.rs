@@ -11,6 +11,7 @@ use super::basics::{FORMAT_ID_SHA256, Hash, common_prefix_size, put_be24, put_be
 use super::block::{BlockWriter, footer_size, header_size};
 use super::constants::*;
 use super::error::{Error, Result};
+use super::key::take_next_key;
 use super::record::{EncodeRecord, IndexRecord, LogRecord, LogValue, LogView, ObjView, RefRecord, RefView};
 use super::system::crc32;
 use super::tree::Tree;
@@ -291,10 +292,9 @@ impl<'a> Writer<'a> {
             return Err(Error::Api);
         }
         rec.key(&mut self.scratch);
-        if self.last_key >= self.scratch {
+        if !take_next_key(&mut self.last_key, &self.scratch) {
             return Err(Error::Api);
         }
-        self.last_key.clone_from(&self.scratch);
 
         if !self.block_writer_active {
             self.reinit_block_writer(rec.typ())?;
@@ -597,5 +597,48 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         self.flush_nonempty_block()
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// There is room for both records, which this shows.
+    fn not_reached<'a: 'a>(_: &mut Writer<'a>) -> Result<()> {
+        panic!("the block is full")
+    }
+
+    /// Two records after another in one block, with any keys.
+    #[kani::proof]
+    #[kani::stub(Writer::flush_nonempty_block, not_reached)]
+    #[kani::unwind(6)]
+    fn o11_second_key_is_greater_or_refused() {
+        let mut out = Vec::new();
+        let mut w = Writer {
+            out: &mut out,
+            pending_padding: 0,
+            last_key: Vec::with_capacity(2),
+            scratch: Vec::with_capacity(2),
+            next: 0,
+            min_update_index: 0,
+            max_update_index: 0,
+            opts: WriteOptions { block_size: 64, ..WriteOptions::default() },
+            hash_id: Hash::Sha1,
+            block_writer: BlockWriter::for_proofs(BLOCK_TYPE_INDEX, 64),
+            block_writer_active: true,
+            closed: false,
+            index: Vec::new(),
+            obj_index_tree: Tree::default(),
+            stats: Stats::default(),
+        };
+        let (a, b): ([u8; 2], [u8; 2]) = (kani::any(), kani::any());
+        assert!(w.add_record(&IndexRecord { offset: 0, last_key: a.to_vec() }).is_ok(), "the first one");
+        let got = w.add_record(&IndexRecord { offset: 0, last_key: b.to_vec() });
+        assert!(got.is_ok() == (a < b), "a greater key");
+        assert!(got.is_ok() || got == Err(Error::Api) && w.block_writer.entries == 1, "refused");
+        kani::cover!(got.is_ok(), "taken");
+        kani::cover!(got.is_err(), "refused");
+        kani::cover!(true, "the end is reached");
     }
 }

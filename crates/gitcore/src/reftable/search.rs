@@ -20,7 +20,12 @@ use {
 #[cfg_attr(verus_only, verus_spec(ret =>
     requires ascending(sz, f),
     ensures match ret {
-        Ok(i) => i <= sz && false_before(f, i as int) && true_from(f, i as int, sz as int),
+        Ok(i) => {
+            &&& i <= sz && false_before(f, i as int) && true_from(f, i as int, sz as int)
+            // These two were asked for.
+            &&& i > 0 ==> f.ensures(((i - 1) as usize,), Ok(false))
+            &&& i < sz ==> f.ensures((i,), Ok(true))
+        },
         Err(e) => exists|i: usize| i < sz && #[trigger] f.ensures((i,), Err(e)),
     },
 ))]
@@ -42,6 +47,8 @@ pub fn binsearch<F: Fn(usize) -> Result<bool>>(sz: usize, f: F) -> Result<usize>
             ascending(sz, f),
             lo > 0 ==> false_before(f, lo + 1),
             true_from(f, hi as int, sz as int),
+            lo > 0 ==> f.ensures((lo,), Ok(false)),
+            hi < sz ==> f.ensures((hi,), Ok(true)),
         decreases hi - lo,
     ))]
     while hi - lo > 1 {

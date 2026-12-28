@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://developers.google.com/open-source/licenses/bsd
 
-//! The keys of log records, by which they are sorted. Ported from record.c. compat/verify/orders.rs proves what the attributes for Verus
+//! The keys of log records, by which they are sorted, and the order of the records of a table. Ported from record.c and writer.c. compat/verify/orders.rs proves what the attributes for Verus
 //! say, which other compilers do not see.
 
 use std::cmp::Ordering;
@@ -38,4 +38,19 @@ pub fn compare_log_keys(name1: &[u8], update_index1: u64, name2: &[u8], update_i
         Ordering::Equal => update_index2.cmp(&update_index1),
         cmp => cmp,
     }
+}
+
+/// Takes the key of the next record of a table. Returns false, and keeps the last one, if it does not come after that.
+#[cfg_attr(verus_only, verus_spec(ret =>
+    ensures
+        ret == (crate::slice_order(old(last_key)@, key@) == Ordering::Less),
+        final(last_key)@ == if ret { key@ } else { old(last_key)@ },
+))]
+pub fn take_next_key(last_key: &mut Vec<u8>, key: &[u8]) -> bool {
+    if !matches!(last_key.as_slice().cmp(key), Ordering::Less) {
+        return false;
+    }
+    last_key.clear();
+    last_key.extend_from_slice(key);
+    true
 }

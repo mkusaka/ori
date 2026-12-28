@@ -8,24 +8,24 @@ use super::*;
 use crate::reftable::constants::BLOCK_TYPE_REF;
 use crate::reftable::pq::*;
 
-fn check(pq: &MergedIterPqueue) {
+fn check(pq: &MergedIterPqueue<Record>) {
     for i in 1..pq.heap.len() {
         assert!(pq_less(&pq.heap[(i - 1) / 2], &pq.heap[i]).unwrap());
     }
 }
 
-fn entry(name: &str, index: usize) -> PqEntry {
+fn entry(name: &str, index: usize) -> PqEntry<Record> {
     PqEntry { index, rec: Box::new(Record::Ref(ref_rec(name, 0, RefValue::Deletion))) }
 }
 
-fn name(e: &PqEntry) -> Vec<u8> {
+fn name(e: &PqEntry<Record>) -> Vec<u8> {
     assert_eq!(e.rec.typ(), BLOCK_TYPE_REF);
     let Record::Ref(r) = &*e.rec else { unreachable!() };
     r.refname.clone()
 }
 
 /// Adds the entries for 1..n in pseudo-random order.
-fn fill(n: usize, make: impl Fn(usize) -> PqEntry) -> MergedIterPqueue {
+fn fill(n: usize, make: impl Fn(usize) -> PqEntry<Record>) -> MergedIterPqueue<Record> {
     let mut pq = MergedIterPqueue::default();
     let mut i = 1;
     loop {
@@ -38,7 +38,7 @@ fn fill(n: usize, make: impl Fn(usize) -> PqEntry) -> MergedIterPqueue {
     }
 }
 
-fn remove(pq: &mut MergedIterPqueue) -> PqEntry {
+fn remove(pq: &mut MergedIterPqueue<Record>) -> PqEntry<Record> {
     let top = pq.top().map(|e| (name(e), e.index)).unwrap();
     let e = pq.remove().unwrap().unwrap();
     check(pq);

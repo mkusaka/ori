@@ -18,7 +18,8 @@ use super::basics::Hash;
 use super::constants::*;
 use super::error::{Error, Result};
 use super::iter::{IterOps, RecordIterator};
-use super::pq::{MergedIterPqueue, PqEntry};
+use super::merge::{Merge, MergedSubiter, Source};
+use super::pq::{Keyed, MergedIterPqueue};
 use super::record::{EncodeRecord, Record};
 use super::table::Table;
 use std::cmp::Ordering;
@@ -67,14 +68,13 @@ impl MergedTable {
     pub fn init_iter(&self, typ: u8) -> Result<RecordIterator<'static>> {
         let mut subiters = Vec::with_capacity(self.tables.len());
         for t in &self.tables {
-            subiters.push(MergedSubiter { rec: Some(Box::new(Record::new(typ)?)), iter: t.init_iter(typ)? });
+            let rec = Some(Box::new(Record::new(typ)?));
+            subiters.push(MergedSubiter { rec, iter: TableRecords { iter: t.init_iter(typ)?, typ } });
         }
         Ok(RecordIterator::new(MergedIter {
-            subiters,
+            merge: Merge { subiters, pq: MergedIterPqueue::default(), advance_index: None },
             typ,
-            pq: MergedIterPqueue::default(),
             suppress_deletions: self.suppress_deletions,
-            advance_index: None,
         }))
     }
 
@@ -89,94 +89,45 @@ impl MergedTable {
     }
 }
 
-struct MergedSubiter {
+/// The records of one table.
+struct TableRecords {
     iter: RecordIterator<'static>,
-    /// Absent while it is queued.
-    rec: Option<Box<Record>>,
+    typ: u8,
+}
+
+impl Keyed for Record {
+    fn compare(&self, b: &Record) -> Result<Ordering> {
+        self.compare(b)
+    }
+    fn is_deletion(&self) -> bool {
+        self.is_deletion()
+    }
+}
+
+impl Source for TableRecords {
+    type Record = Record;
+    type Want = Record;
+
+    fn seek(&mut self, want: &Record) -> Result<bool> {
+        self.iter.seek(want)
+    }
+    fn next(&mut self, rec: &mut Record) -> Result<bool> {
+        self.iter.next(rec)
+    }
+    fn new_record(&self) -> Result<Record> {
+        Record::new(self.typ)
+    }
 }
 
 struct MergedIter {
-    subiters: Vec<MergedSubiter>,
+    merge: Merge<TableRecords>,
     typ: u8,
-    pq: MergedIterPqueue,
     suppress_deletions: bool,
-    advance_index: Option<usize>,
-}
-
-impl MergedIter {
-    /// Queues the next record of a subiterator. Returns false if it has none.
-    fn advance_subiter(&mut self, index: usize) -> Result<bool> {
-        let sub = &mut self.subiters[index];
-        let mut rec = match sub.rec.take() {
-            Some(rec) => rec,
-            None => Box::new(Record::new(self.typ)?),
-        };
-        let ret = sub.iter.next(&mut rec);
-        if ret == Ok(true) {
-            self.pq.add(PqEntry { index, rec });
-        } else {
-            sub.rec = Some(rec);
-        }
-        ret
-    }
-
-    fn next_entry(&mut self, rec: &mut Record) -> Result<bool> {
-        if let Some(index) = self.advance_index {
-            // When there are no pqueue entries then we only have a single
-            // subiter left. There is no need to use the pqueue in that case
-            // anymore as we know that the subiter will return entries in the
-            // correct order already.
-            //
-            // While this may sound like a very specific edge case, it may
-            // happen more frequently than you think. Most repositories will end
-            // up having a single large base table that contains most of the
-            // refs. It's thus likely that we exhaust all subiters but the one
-            // from that base ref.
-            if self.pq.is_empty() {
-                return self.subiters[index].iter.next(rec);
-            }
-
-            self.advance_subiter(index)?;
-            self.advance_index = None;
-        }
-
-        let Some(mut entry) = self.pq.remove()? else { return Ok(false) };
-
-        // One can also use reftable as datacenter-local storage, where the ref
-        // database is maintained in globally consistent database (e.g.
-        // CockroachDB or Spanner). In this scenario, replication delays
-        // together with compaction may cause newer tables to contain older
-        // entries. In such a deployment, the loop below must be changed to
-        // collect all entries for the same key, and return new the newest one.
-        while let Some(top) = self.pq.top() {
-            if top.rec.compare(&entry.rec)? == Ordering::Greater {
-                break;
-            }
-            if let Some(top) = self.pq.remove()? {
-                self.subiters[top.index].rec = Some(top.rec);
-                self.advance_subiter(top.index)?;
-            }
-        }
-
-        self.advance_index = Some(entry.index);
-        std::mem::swap(rec, &mut *entry.rec);
-        self.subiters[entry.index].rec = Some(entry.rec);
-        Ok(true)
-    }
 }
 
 impl IterOps for MergedIter {
     fn seek(&mut self, want: &Record) -> Result<bool> {
-        self.advance_index = None;
-        for e in self.pq.heap.drain(..) {
-            self.subiters[e.index].rec = Some(e.rec);
-        }
-
-        for i in 0..self.subiters.len() {
-            if self.subiters[i].iter.seek(want)? {
-                self.advance_subiter(i)?;
-            }
-        }
+        self.merge.seek(want)?;
         Ok(true)
     }
 
@@ -184,11 +135,47 @@ impl IterOps for MergedIter {
         if rec.typ() != self.typ {
             return Err(Error::Api);
         }
-        while self.next_entry(rec)? {
-            if !(self.suppress_deletions && rec.is_deletion()) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.merge.next(rec, self.suppress_deletions)
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::super::key::compare_log_keys;
+    use super::super::record::{LogRecord, RefRecord};
+    use super::*;
+
+    fn name(bytes: [u8; 2], len: usize) -> Vec<u8> {
+        let mut name = Vec::with_capacity(2);
+        name.extend_from_slice(&bytes[..len]);
+        name
+    }
+
+    /// What the proof of merging takes from the records: the comparison is that of their names, a total order.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn o13_refs_are_ordered_by_name() {
+        let (a, b): ([u8; 2], [u8; 2]) = (kani::any(), kani::any());
+        let (m, n): (usize, usize) = (kani::any_where(|&len| len <= 2), kani::any_where(|&len| len <= 2));
+        let x = Record::Ref(RefRecord { refname: name(a, m), ..RefRecord::default() });
+        let y = Record::Ref(RefRecord { refname: name(b, n), ..RefRecord::default() });
+        assert!(matches!(Keyed::compare(&x, &y), Ok(got) if got == a[..m].cmp(&b[..n])), "the order of the names");
+        kani::cover!(true, "the end is reached");
+    }
+
+    /// The same for the log, where it is that of the keys (O10).
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn o13_logs_are_ordered_by_key() {
+        let (a, b): ([u8; 2], [u8; 2]) = (kani::any(), kani::any());
+        let (m, n): (usize, usize) = (kani::any_where(|&len| len <= 2), kani::any_where(|&len| len <= 2));
+        let (i, j): (u64, u64) = (kani::any_where(|&i| i < 1 << 31), kani::any_where(|&j| j < 1 << 31));
+        let x = Record::Log(LogRecord { refname: name(a, m), update_index: i, ..LogRecord::default() });
+        let y = Record::Log(LogRecord { refname: name(b, n), update_index: j, ..LogRecord::default() });
+        assert!(
+            matches!(Keyed::compare(&x, &y), Ok(got) if got == compare_log_keys(&a[..m], i, &b[..n], j)),
+            "the order of the keys"
+        );
+        kani::cover!(true, "the end is reached");
     }
 }
