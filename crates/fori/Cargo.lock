@@ -349,6 +349,7 @@ dependencies = [
  "fori-refs",
  "fori-repo",
  "fori-work",
+ "jiff",
 ]
 
 [[package]]

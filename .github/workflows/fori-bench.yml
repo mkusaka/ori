@@ -68,11 +68,7 @@ jobs:
           for os in ubuntu-24.04-arm macos-26; do
             echo "## $os" >> summary.md
             echo >> summary.md
-            for i in {1..5}; do
-              files=(raw-"$os-$i"-*/samples.json)
-              if (( ${#files[@]} )); then jq -s 'add' "${files[@]}" > "$os-$i.json"; fi
-            done
-            jobs=("$os"-*.json)
+            jobs=(raw-"$os"-*/samples.json)
             if (( ${#jobs[@]} )); then
               python3 crates/fori/bench/join.py "${jobs[@]}" >> summary.md
             else

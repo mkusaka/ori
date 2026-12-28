@@ -3,7 +3,9 @@
 
 mod graph;
 mod parse;
+mod peel;
 pub use graph::{Filter, Graph};
+pub use peel::{Peel, peel, peel_with};
 mod reach;
 pub use reach::Counts;
 mod table;

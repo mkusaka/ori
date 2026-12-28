@@ -65,6 +65,42 @@ impl Repo {
 }
 
 #[test]
+fn nested_tags() -> Test {
+    use fori_core::ObjectKind;
+    use fori_history::{Peel, peel, peel_with};
+    let repo = Repo::init::<Sha256>()?;
+    repo.git(&["fast-import", "--quiet"], "commit refs/heads/main\nmark :1\ncommitter A <a@b> 1700000000 +0000\ndata 1\nx\n\ntag inner\nfrom :1\ntagger A <a@b> 1700000000 +0000\ndata 1\ny\n")?;
+    repo.git(
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "advice.nestedTag=false",
+            "tag",
+            "-am",
+            "z",
+            "outer",
+            "inner",
+        ],
+        "",
+    )?;
+    let ids = repo.list::<Sha256>(&["rev-parse", "outer", "inner", "outer^{}", "outer^{tree}"])?;
+    let &[outer, inner, commit, tree] = ids.as_slice() else { return Err("missing ids".into()) };
+    let store = repo.store()?;
+    let mut buf = Vec::new();
+    let mut visited = Vec::new();
+    assert_eq!(peel_with(&store, outer, Peel::Tags, &mut buf, |id| visited.push(id))?, (commit, ObjectKind::Commit));
+    assert_eq!(visited, [outer, inner, commit]);
+    assert_eq!(peel(&store, outer, Peel::Object, &mut buf)?, (outer, ObjectKind::Tag));
+    assert_eq!(peel(&store, outer, Peel::To(ObjectKind::Tag), &mut buf)?.0, outer);
+    assert_eq!(peel(&store, outer, Peel::To(ObjectKind::Tree), &mut buf)?.0, tree);
+    assert!(peel(&store, outer, Peel::To(ObjectKind::Blob), &mut buf).is_err());
+    Ok(())
+}
+
+#[test]
 fn portable_changed_paths() -> Test {
     let repo = Repo::init::<Sha1>()?;
     repo.git(&["fast-import", "--quiet"], "commit refs/heads/main\ncommitter A <a@b> 1700000000 +0000\ndata 1\nx\nM 100644 inline dir/café\ndata 1\na\n\n")?;

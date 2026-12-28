@@ -45,7 +45,9 @@ def main():
     jobs = [{r["name"]: r for r in json.loads(f.read_text())} for f in args.files]
     n = len(jobs)
     rng = random.Random(42)
-    draws = [rng.choices(range(n), k=n) for _ in range(2000)]
+    # Separate shards can finish independently. Reuse a draw only for rows
+    # measured on exactly the same machines, not across unrelated shards.
+    panels = {}
     print(
         f"{n} job(s). Git / fori wall ratio (>1 wins); geometric means of measured rows only. Times and peaks are medians per operation.\n"
     )
@@ -56,7 +58,8 @@ def main():
     missing = defaultdict(int)
     failed = []
     for name in sorted(set().union(*jobs)):
-        rows = [j[name] for j in jobs if name in j]
+        panel = tuple(i for i, j in enumerate(jobs) if name in j)
+        rows = [jobs[i][name] for i in panel]
         row = rows[0]
         group = (
             row["group"] + " / " + row["reference"] + (" / cold" if row["cold"] else "")
@@ -67,18 +70,22 @@ def main():
             if r["state"] != "ok"
         }
         if len(rows) != n:
-            errors.add(f"missing from {n-len(rows)} jobs")
+            name += f" ({len(rows)} jobs)"
         if errors:
             missing[group] += 1
             failed.append((name, cell("; ".join(sorted(errors)))))
             continue
+        if panel not in panels:
+            panels[panel] = [
+                rng.choices(range(len(rows)), k=len(rows)) for _ in range(2000)
+            ]
         data = [ratio(r) for r in rows]
         point = stats.median(sum(data, []))
         boot = [
             stats.median(
                 x for i in indices for x in rng.choices(data[i], k=len(data[i]))
             )
-            for indices in draws
+            for indices in panels[panel]
         ]
         groups[group].append((name, point, boot, list(metrics(rows))))
     for group in sorted(groups.keys() | missing.keys()):
