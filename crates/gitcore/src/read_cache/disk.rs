@@ -190,35 +190,47 @@ fn read_index_extension(
 
 fn load_index_extensions(repo: Option<i32>, map: &[u8], algo: HashAlgo, mut offset: usize) -> Option<Vec<Extension>> {
     let mut out = Vec::new();
-    while offset <= map.len() - algo.rawsz() - 8 {
-        // After an array of active_nr index entries, there can be arbitrary
-        // number of extended sections, each of which is prefixed with extension
-        // name (4-byte) and section length in 4-byte network byte order.
-        let size = be32(map, offset + 4) as usize;
-        let start = offset + 8;
-        // C reads past the end of the mapping when the size is wrong.
-        read_index_extension(repo, map, &map[offset..offset + 4], start..map.len().min(start + size), algo, &mut out)?;
-        offset = start + size;
+    while let Some((name, data, next)) = extension_at(map, algo, offset) {
+        read_index_extension(repo, map, name, data, algo, &mut out)?;
+        offset = next;
     }
     Some(out)
 }
 
-/// `create_from_disk()`: parses the entry at `start` and returns its size.
+/// The name of the extension at `offset`, where its data is, and the offset of the next one; `None` at the end of the extensions.
+fn extension_at(map: &[u8], algo: HashAlgo, offset: usize) -> Option<(&[u8], Range<usize>, usize)> {
+    if offset > map.len() - algo.rawsz() - 8 {
+        return None;
+    }
+    // After an array of active_nr index entries, there can be arbitrary
+    // number of extended sections, each of which is prefixed with extension
+    // name (4-byte) and section length in 4-byte network byte order.
+    let size = be32(map, offset + 4) as usize;
+    let start = offset + 8;
+    // C reads past the end of the mapping when the size is wrong.
+    Some((&map[offset..offset + 4], start..map.len().min(start + size), start + size))
+}
+
+/// What `parse_entry()` finds in an entry, apart from the fields with a fixed place.
+struct ParsedEntry {
+    flags: u32,
+    /// How much of the previous name this one starts with.
+    copy_len: usize,
+    /// Where the rest of the name is in the entry.
+    suffix: Range<usize>,
+    /// The size of the entry, which may lie behind the end of the file with the padding of older versions.
+    size: usize,
+}
+
+/// The part of `create_from_disk()` that has to find its way through the entry at the start of `ondisk`. `previous` is the name of the
+/// last entry in the same block.
 ///
 /// Entries that do not lie within the file or whose name is not terminated are
 /// refused, where C has undefined behaviour. So are names with a NUL within:
 /// C takes some of them for longer than others, and a tree with one would be
 /// damaged.
-fn create_from_disk(
-    out: &mut SendEntries,
-    map: &[u8],
-    version: u32,
-    algo: HashAlgo,
-    start: usize,
-    first_in_block: bool,
-) -> Result<usize, Report> {
+fn parse_entry(ondisk: &[u8], version: u32, algo: HashAlgo, previous: Option<&[u8]>) -> Result<ParsedEntry, Report> {
     let corrupt = || report!("index file corrupt");
-    let ondisk = map.get(start..).ok_or_else(corrupt)?;
     let flagsp = ONDISK_DATA + algo.rawsz();
     if ondisk.len() < flagsp + 4 {
         return Err(corrupt());
@@ -248,11 +260,11 @@ fn create_from_disk(
         let strip_len = decode_varint(&mut rest);
         name = ondisk.len() - rest.len();
         // If we're at the beginning of a block, ignore the previous name
-        if let Some(previous) = out.last().filter(|_| !first_in_block) {
+        if let Some(previous) = previous {
             copy_len = usize::try_from(strip_len)
                 .ok()
-                .and_then(|strip_len| previous.namelen().checked_sub(strip_len))
-                .ok_or_else(|| report!("malformed name field in the index, near path '{}'", b(previous.name())))?;
+                .and_then(|strip_len| previous.len().checked_sub(strip_len))
+                .ok_or_else(|| report!("malformed name field in the index, near path '{}'", b(previous)))?;
         }
     }
 
@@ -266,8 +278,26 @@ fn create_from_disk(
         let name: Vec<u8> = rest[..suffix_len].iter().copied().take_while(|&c| c != 0).collect();
         return Err(report!("malformed name field in the index, near path '{}'", b(&name)));
     }
+    let suffix = name..name + suffix_len;
+    // The names of older versions are padded with one to eight NUL bytes.
+    let size = if version == 4 { suffix.end + 1 } else { (suffix.end + 8) & !7 };
+    Ok(ParsedEntry { flags, copy_len, suffix, size })
+}
 
-    let ce = out.alloc_after(algo.null_oid(), copy_len, &rest[..suffix_len]);
+/// `create_from_disk()`: parses the entry at `start` and returns its size.
+fn create_from_disk(
+    out: &mut SendEntries,
+    map: &[u8],
+    version: u32,
+    algo: HashAlgo,
+    start: usize,
+    first_in_block: bool,
+) -> Result<usize, Report> {
+    let ondisk = map.get(start..).ok_or_else(|| report!("index file corrupt"))?;
+    let previous = out.last().filter(|_| !first_in_block).map(CacheEntry::name);
+    let ParsedEntry { flags, copy_len, suffix, size } = parse_entry(ondisk, version, algo, previous)?;
+
+    let ce = out.alloc_after(algo.null_oid(), copy_len, &ondisk[suffix]);
     let field = |i: usize| be32(ondisk, 4 * i);
     ce.stat_data.set(StatData {
         ctime_sec: field(0),
@@ -282,10 +312,8 @@ fn create_from_disk(
     });
     ce.set_mode(field(6));
     ce.replace_flags(flags & !CE_NAMEMASK);
-    ce.set_oid(&ObjectId::from_raw(&ondisk[ONDISK_DATA..flagsp], algo));
-
-    // The names of older versions are padded with one to eight NUL bytes.
-    Ok(if version == 4 { name + suffix_len + 1 } else { (name + suffix_len + 8) & !7 })
+    ce.set_oid(&ObjectId::from_raw(&ondisk[ONDISK_DATA..ONDISK_DATA + algo.rawsz()], algo));
+    Ok(size)
 }
 
 /// `load_cache_entry_block()`: returns the end of the entries.
@@ -1245,6 +1273,115 @@ impl Repository {
         let mut lock = LockFile::new();
         if self.index().needs_write() && self.hold_locked_index(&mut lock, 0) >= 0 {
             self.update_index_if_able(&mut lock);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::proofs::reporting;
+
+    /// Stand for the hash functions, which are correct (T5): the hash of some data is any hash.
+    #[allow(dead_code, reason = "only named by attributes")]
+    fn hash_update(_: &mut HashCtx, _: impl AsRef<[u8]>) {}
+
+    #[allow(dead_code, reason = "only named by attributes")]
+    fn hash_finish(_: HashCtx) -> ObjectId {
+        let algo = if kani::any() { HashAlgo::Sha1 } else { HashAlgo::Sha256 };
+        ObjectId::from_raw(&kani::any::<[u8; 32]>()[..algo.rawsz()], algo)
+    }
+
+    fn any_algo() -> HashAlgo {
+        if kani::any() { HashAlgo::Sha1 } else { HashAlgo::Sha256 }
+    }
+
+    /// A file is refused before if it has no room for the header and the hash.
+    fn any_file<'a>(map: &'a [u8], algo: HashAlgo) -> &'a [u8] {
+        let end: usize = kani::any_where(|&end| HEADER_LEN + algo.rawsz() <= end && end <= map.len());
+        &map[..end]
+    }
+
+    reporting! {
+        #[kani::unwind(82)]
+        #[kani::stub(crate::hash::HashCtx::update, hash_update)]
+        #[kani::stub(crate::hash::HashCtx::finish, hash_finish)]
+        fn e16_end_of_entries_is_total() {
+            let algo = any_algo();
+            let bytes: [u8; 100] = kani::any();
+            let map = any_file(&bytes, algo);
+            let got = read_eoie_extension(map, algo);
+            assert!(got.is_none_or(|offset| HEADER_LEN <= offset && offset + 8 <= map.len()), "within the file");
+            kani::cover!(got.is_some(), "accepted");
+            kani::cover!(got.is_none(), "refused");
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(10)]
+        fn e16_offset_table_is_total() {
+            let algo = any_algo();
+            let bytes: [u8; 84] = kani::any();
+            let map = any_file(&bytes, algo);
+            let got = read_ieot_extension(map, algo, kani::any());
+            assert!(got.as_ref().is_none_or(|blocks| !blocks.is_empty() && 8 * blocks.len() <= map.len()), "within the file");
+            kani::cover!(got.is_some_and(|blocks| blocks.len() == 2), "a table");
+            kani::cover!(true, "the end is reached");
+        }
+
+        /// One extension at any place. The next one is behind it, so that the loop over them ends.
+        #[kani::unwind(10)]
+        fn e16_extension_is_total() {
+            let algo = any_algo();
+            let bytes: [u8; 84] = kani::any();
+            let map = any_file(&bytes, algo);
+            let offset: usize = kani::any();
+            let got = extension_at(map, algo, offset);
+            if let Some((name, data, next)) = &got {
+                assert!(name.len() == 4 && data.start <= data.end && data.end <= map.len(), "the extension is in the file");
+                assert!(offset < *next, "it goes on");
+            }
+            kani::cover!(got.as_ref().is_some_and(|(_, data, next)| data.end < *next), "longer than the file");
+            kani::cover!(got.is_none(), "the end");
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    /// Any entry, behind one with a name of up to three bytes or none.
+    fn entry<const SIZE: usize>(algo: HashAlgo, version: u32) {
+        let bytes: [u8; SIZE] = kani::any();
+        let end: usize = kani::any_where(|&end| end <= SIZE);
+        let previous: [u8; 3] = kani::any();
+        let len: usize = kani::any_where(|&len| len <= 3);
+        let previous = kani::any::<bool>().then_some(&previous[..len]);
+        let got = parse_entry(&bytes[..end], version, algo, previous);
+        if let Ok(entry) = &got {
+            assert!(ONDISK_DATA + algo.rawsz() + 2 <= entry.suffix.start, "behind the flags");
+            assert!(entry.suffix.start <= entry.suffix.end && entry.suffix.end < end, "within the file");
+            assert!(entry.copy_len <= previous.map_or(0, <[u8]>::len), "within the previous name");
+            assert!(entry.size > entry.suffix.end, "it goes on");
+            let i: usize = kani::any();
+            assert!(!entry.suffix.contains(&i) || bytes[i] != 0, "no NUL in the name");
+            assert!(bytes[entry.suffix.end] == 0, "a NUL behind it");
+        }
+        kani::cover!(got.as_ref().is_ok_and(|entry| version != 4 || entry.copy_len == 2), "an entry");
+        kani::cover!(got.is_err(), "refused");
+    }
+
+    reporting! {
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e15_entry_sha1_is_total() {
+            entry::<70>(HashAlgo::Sha1, 4);
+            entry::<70>(HashAlgo::Sha1, 3);
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e15_entry_sha256_is_total() {
+            entry::<82>(HashAlgo::Sha256, 4);
+            entry::<82>(HashAlgo::Sha256, 3);
+            kani::cover!(true, "the end is reached");
         }
     }
 }

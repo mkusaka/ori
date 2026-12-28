@@ -317,6 +317,12 @@ pub struct Report {
 }
 
 impl Report {
+    /// The report of the proofs, which make no texts.
+    #[cfg(kani)]
+    pub(crate) fn without_text() -> Report {
+        Report { text: Vec::new(), fmt: Vec::new() }
+    }
+
     pub fn die(&self) -> ! {
         die_c(&self.fmt, &self.text)
     }
