@@ -1,0 +1,4 @@
+{
+  "max_growth_percent": 5,
+  "metrics": ["instructions", "allocations", "bytes_read", "syscalls"]
+}

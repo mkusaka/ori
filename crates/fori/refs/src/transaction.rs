@@ -49,6 +49,20 @@ pub struct Edit<'a, H: HashKind> {
     pub message: &'a [u8],
 }
 
+/// A proposal. Only `RefStore::prepare` can turn it into a committable value.
+///
+/// ```compile_fail,E0599
+/// fn publish(tx: fori_refs::Transaction<'_, fori_core::Sha1>) {
+///     tx.commit();
+/// }
+/// ```
+/// A successful or failed commit consumes the prepared value.
+/// ```compile_fail,E0382
+/// fn twice(prepared: fori_refs::PreparedUpdate<'_>) {
+///     let _ = prepared.commit();
+///     let _ = prepared.commit();
+/// }
+/// ```
 pub struct Transaction<'a, H: HashKind> {
     pub edits: &'a [Edit<'a, H>],
     /// Raw Git ident, including timestamp and zone, without newline.

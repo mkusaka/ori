@@ -190,10 +190,60 @@ fn log_value<H: HashKind>(out: &mut Vec<u8>, line: &[u8]) -> Result<()> {
     string(out, email);
     var(out, entry.timestamp);
     out.extend_from_slice(&minutes.to_be_bytes());
-    let mut msg = entry.message.to_vec();
-    msg.push(b'\n');
-    string(out, &msg);
+    var(out, (entry.message.len() as u64).checked_add(1).ok_or_else(too_large)?);
+    out.extend_from_slice(entry.message);
+    out.push(b'\n');
     Ok(())
+}
+
+fn object_blocks(out: &mut Vec<u8>, mut objects: Vec<(&[u8], u64)>) -> Result<(u64, u64)> {
+    if objects.is_empty() {
+        return Ok((0, 0));
+    }
+    objects.sort_unstable();
+    objects.dedup();
+    let mut width = 2;
+    for pair in objects.windows(2) {
+        if let [(a, _), (b, _)] = pair
+            && a != b
+        {
+            width = width.max(a.iter().zip(*b).take_while(|(x, y)| x == y).count().saturating_add(1));
+        }
+    }
+    // The footer reserves five bits for the abbreviation length.
+    if width > 31 {
+        return Ok((0, 0));
+    }
+    let start = out.len().checked_next_multiple_of(BLOCK_SIZE).ok_or_else(too_large)?;
+    out.resize(start, 0);
+    let position = (start as u64).checked_mul(32).ok_or_else(too_large)? | width as u64;
+    let mut section = Section::new(b'o', 4);
+    let mut offsets = Vec::new();
+    for group in objects.chunk_by(|a, b| a.0 == b.0) {
+        let key = group.first().and_then(|(id, _)| id.get(..width)).ok_or_else(too_large)?;
+        let mut previous = 0;
+        offsets.clear();
+        for (_, pos) in group {
+            var(&mut offsets, pos.checked_sub(previous).ok_or_else(too_large)?);
+            previous = *pos;
+        }
+        // Zero count tells readers to scan if the posting list cannot fit.
+        let count = if offsets.len() > BLOCK_SIZE - 64 {
+            offsets.clear();
+            0
+        } else {
+            group.len() as u64
+        };
+        let tag = if count < 8 { count } else { 0 };
+        section.record(out, key, tag, |data| {
+            if tag == 0 {
+                var(data, count);
+            }
+            data.extend_from_slice(&offsets);
+            Ok(())
+        })?;
+    }
+    Ok((position, section.finish(out)?))
 }
 
 impl<H: HashKind> Delta<H> {
@@ -208,7 +258,10 @@ impl<H: HashKind> Delta<H> {
         }
         let mut footer = out.clone();
         let mut base = out.len() + 4;
+        let mut objects = Vec::new();
         let mut ref_index = 0u64;
+        let mut object_pos = 0u64;
+        let mut object_index = 0u64;
         let mut log_index = 0u64;
         if !self.refs.is_empty() {
             let mut section = Section::new(b'r', base);
@@ -233,8 +286,18 @@ impl<H: HashKind> Delta<H> {
                     }
                     Ok(())
                 })?;
+                if let Some(Target::Direct(id, peel)) = value {
+                    let pos = if section.base > 4 { 0 } else { out.len() as u64 };
+                    objects.push((id.as_bytes(), pos));
+                    if let Peel::Peeled(target) = peel {
+                        objects.push((target.as_bytes(), pos));
+                    }
+                }
             }
             ref_index = section.finish(&mut out)?;
+            if ref_index != 0 {
+                (object_pos, object_index) = object_blocks(&mut out, objects)?;
+            }
             base = 4;
         }
         let mut log_pos = 0u64;
@@ -259,7 +322,8 @@ impl<H: HashKind> Delta<H> {
             log_index = section.finish(&mut out)?;
         }
         footer.extend_from_slice(&ref_index.to_be_bytes());
-        footer.extend_from_slice(&[0; 16]);
+        footer.extend_from_slice(&object_pos.to_be_bytes());
+        footer.extend_from_slice(&object_index.to_be_bytes());
         footer.extend_from_slice(&log_pos.to_be_bytes());
         footer.extend_from_slice(&log_index.to_be_bytes());
         footer.extend_from_slice(&crc32fast::hash(&footer).to_be_bytes());

@@ -68,7 +68,7 @@ impl TransactionHook for Recorder {
 fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
     use std::os::unix::fs::PermissionsExt;
     let init = |suffix: &str| -> std::io::Result<Repo> {
-        let path = std::env::temp_dir().join(format!("fori-writes-{}-{algo}-{suffix}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("fori-writes-{}-{algo}-{tables}-{suffix}", std::process::id()));
         fs::create_dir(&path)?;
         let repo = Repo(path);
         repo.git(&[
@@ -244,14 +244,30 @@ fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
         assert_eq!(ours.git(args), git.git(args));
     }
     transactions::race(backend, &ours, first, second)?;
+    let storage = if tables { "reftable" } else { "files" };
+    eprintln!(
+        "{algo}-{storage}: Git transcript matched for create/update/verify/delete, conflicts, symrefs, no-deref and both hook vetoes; alternating writes, reflogs, packing, refs verify, fsck and concurrent writers passed"
+    );
     Ok(())
 }
 #[cfg(unix)]
 #[test]
-fn upstream_writes() -> Test {
-    writes::<Sha1>("sha1", false)?;
-    writes::<Sha256>("sha256", false)?;
-    writes::<Sha1>("sha1", true)?;
+fn upstream_writes_files_sha1() -> Test {
+    writes::<Sha1>("sha1", false)
+}
+#[cfg(unix)]
+#[test]
+fn upstream_writes_files_sha256() -> Test {
+    writes::<Sha256>("sha256", false)
+}
+#[cfg(unix)]
+#[test]
+fn upstream_writes_reftable_sha1() -> Test {
+    writes::<Sha1>("sha1", true)
+}
+#[cfg(unix)]
+#[test]
+fn upstream_writes_reftable_sha256() -> Test {
     writes::<Sha256>("sha256", true)
 }
 

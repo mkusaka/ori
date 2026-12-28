@@ -1,0 +1,58 @@
+#![forbid(unsafe_code)]
+use fori_repo::{Hooks, Repository};
+use std::{env, fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+#[test]
+fn order() {
+    let git = env::var_os("FORI_GIT")
+        .map(Into::into)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git"));
+    if env::var_os("FORI_HOOK_CHILD").is_none() {
+        let root = env::temp_dir().join(format!("fori-hooks-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let status = Command::new(env::current_exe().unwrap())
+            .env_clear()
+            .current_dir(&root)
+            .env("HOME", &root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("FORI_GIT", git)
+            .env("FORI_HOOK_CHILD", "1")
+            .args(["--exact", "order"])
+            .status()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert!(Command::new(&git).args(["init", "-q"]).status().expect("set FORI_GIT to upstream Git").success());
+    fs::create_dir("hooks").unwrap();
+    fs::write("hooks/pre-commit", b"#!/bin/sh\necho file\n").unwrap();
+    fs::set_permissions("hooks/pre-commit", fs::Permissions::from_mode(0o755)).unwrap();
+    for tail in ["hook.a.event=pre-commit", "hook.a.event=", "hook.a.enabled=false", "hook.pre-commit.enabled=false"] {
+        let settings = [
+            "core.hooksPath=hooks",
+            "hook.a.command=echo a",
+            "hook.a.event=pre-commit",
+            "hook.b.command=echo b",
+            "hook.b.event=pre-commit",
+            tail,
+        ];
+        let mut cmd = Command::new(&git);
+        for s in settings {
+            cmd.args(["-c", s]);
+        }
+        let out = cmd.args(["hook", "run", "pre-commit"]).output().unwrap();
+        assert!(out.status.success());
+        let repo = Repository::discover(Path::new("."), &settings.map(Into::into)).unwrap();
+        let hooks = Hooks::new(&repo).unwrap();
+        let mut expected = String::new();
+        for c in hooks.configured("pre-commit").unwrap() {
+            expected.push_str(c.to_str().unwrap().strip_prefix("echo ").unwrap());
+            expected.push('\n')
+        }
+        if hooks.find("pre-commit").is_some() {
+            expected.push_str("file\n")
+        }
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), expected, "{tail}")
+    }
+}

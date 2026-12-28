@@ -2,9 +2,10 @@
 name: fori branch
 on:
   push:
-    branches: ['fori-ci/**', '!fori-ci/bench**']
+    branches: ['fori-ci/**', '!fori-ci/bench**', '!fori-ci/profile**']
 permissions:
   contents: read
+  actions: read
 jobs:
   ci:
     uses: ./.github/workflows/fori.yml

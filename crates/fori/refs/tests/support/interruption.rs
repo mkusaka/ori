@@ -99,7 +99,7 @@ fn check(algo: &str, format: &str) -> Test {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git"));
     assert!(git.is_file(), "set FORI_GIT to upstream git");
-    let run = |cwd: &Path, args: &[&str]| -> Test {
+    let run = |cwd: &Path, args: &[&str]| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let out = Command::new(&git)
             .current_dir(cwd)
             .env("HOME", &root)
@@ -119,7 +119,7 @@ fn check(algo: &str, format: &str) -> Test {
             .output()
             .map_err(|e| format!("upstream {args:?}: {e}"))?;
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        Ok(())
+        Ok(out.stdout)
     };
     run(&pristine, &["init", "-b", "main", &format!("--object-format={algo}"), &format!("--ref-format={format}")])?;
     run(&pristine, &["commit", "--allow-empty", "-m", "first"])?;
@@ -130,6 +130,9 @@ fn check(algo: &str, format: &str) -> Test {
         run(&pristine, &["update-ref", "refs/heads/side", "HEAD"])?;
         run(&pristine, &["commit", "--allow-empty", "-m", "third"])?;
     }
+    let old = run(&pristine, &["rev-parse", "HEAD"])?;
+    let side = run(&pristine, &["rev-parse", "refs/heads/side"])?;
+    assert_ne!(old, side);
     for stop in 1..=24 {
         let cwd = root.join(stop.to_string());
         copy(&pristine, &cwd).map_err(|e| format!("copy {algo} {format} at {stop}: {e}"))?;
@@ -142,11 +145,27 @@ fn check(algo: &str, format: &str) -> Test {
             .map_err(|e| format!("child {algo} {format} at {stop}: {e}"))?;
         if output.status.success() {
             assert!(stop > 2);
+            eprintln!(
+                "{algo}-{format}: upstream observed correct state and continued after {} publication stops",
+                stop - 1
+            );
             return Ok(());
         }
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(output.status.signal(), Some(13), "{output:?}");
-        run(&cwd, &["for-each-ref"])?;
+        let files = format == "files";
+        let moved = stop >= if files { 3 } else { 2 };
+        let removed = stop >= if files { 6 } else { 2 };
+        // The old packed side must never reappear during the two-phase deletion.
+        let mut expected = if moved { side.clone() } else { old.clone() };
+        if !removed {
+            expected.extend_from_slice(&side);
+        }
+        assert_eq!(
+            run(&cwd, &["for-each-ref", "--sort=refname", "--format=%(objectname)"])?,
+            expected,
+            "{algo}-{format} publication {stop}"
+        );
         run(&cwd, &["update-ref", "refs/heads/recovered", "HEAD"])?;
         run(&cwd, &["refs", "verify"])?;
         run(&cwd, &["fsck"])?;

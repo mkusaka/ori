@@ -3,7 +3,7 @@ use fori_core::{Error, HashKind, Result};
 use fori_index::Index;
 use fori_repo::{Ignore, Repository};
 use rustix::{
-    fd::OwnedFd,
+    fd::{BorrowedFd, OwnedFd},
     fs::{self, AtFlags, Dir, FileType, Mode, OFlags},
     io::Errno,
 };
@@ -33,7 +33,7 @@ pub(crate) fn child(fd: impl rustix::fd::AsFd, name: &[u8]) -> Result<Option<Own
         Err(e) => Err(Error::io("open directory", path(name), e.into())),
     }
 }
-fn read_ignore(fd: &OwnedFd) -> Result<Option<Vec<u8>>> {
+fn read_ignore(fd: BorrowedFd<'_>) -> Result<Option<Vec<u8>>> {
     let file = match fs::openat(fd, ".gitignore", flags() | OFlags::NONBLOCK, Mode::empty()) {
         Ok(f) => File::from(f),
         Err(Errno::NOENT | Errno::LOOP) => return Ok(None),
@@ -97,6 +97,8 @@ struct Group<'a> {
 }
 struct Walk {
     paths: crate::Paths,
+    pending: Vec<u8>,
+    candidates: Vec<(std::ops::Range<usize>, bool, bool)>,
     ignore: Ignore,
     mode: Untracked,
     fold: bool,
@@ -104,7 +106,7 @@ struct Walk {
     scratch: Vec<u8>,
 }
 impl Walk {
-    fn children(&mut self, fd: &OwnedFd, group: Group<'_>, list: bool, depth: usize, budget: usize) -> Result<()> {
+    fn children(&mut self, fd: BorrowedFd<'_>, group: Group<'_>, depth: usize, budget: usize) -> Result<()> {
         let Group { dirs, slots, start } = group;
         let (Some(first), Some(last)) = (dirs.first(), dirs.last()) else { return Ok(()) };
         let size = last.end - first.start;
@@ -120,6 +122,8 @@ impl Walk {
             let (left, right) = slots.split_at_mut(boundary - start);
             let mut other = Self {
                 paths: Default::default(),
+                pending: Vec::new(),
+                candidates: Vec::new(),
                 ignore: self.ignore.clone(),
                 mode: self.mode,
                 fold: self.fold,
@@ -127,8 +131,8 @@ impl Walk {
                 scratch: Vec::new(),
             };
             crate::tracked::split(
-                || self.children(fd, Group { dirs: a, slots: left, start }, list, depth, n),
-                || other.children(fd, Group { dirs: b, slots: right, start: boundary }, list, depth, budget - n),
+                || self.children(fd, Group { dirs: a, slots: left, start }, depth, n),
+                || other.children(fd, Group { dirs: b, slots: right, start: boundary }, depth, budget - n),
             )?;
             self.paths.append(other.paths);
             return Ok(());
@@ -137,9 +141,8 @@ impl Walk {
         for sub in dirs {
             if let Some(child) = child(fd, &sub.name)? {
                 self.prefix.extend_from_slice(&sub.name);
-                let descend = list && !self.ignore.direct(&self.prefix, true).is_some_and(|m| m.ignored);
                 let range = sub.start - start..sub.end - start;
-                self.visit(child, sub, &mut slots[range], descend, depth, budget)?;
+                self.visit(child, sub, &mut slots[range], depth, budget)?;
                 self.prefix.truncate(len)
             }
         }
@@ -150,16 +153,20 @@ impl Walk {
         fd: OwnedFd,
         tracked: &mut Directory,
         slots: &mut [Option<FileStat>],
-        list: bool,
         depth: usize,
         budget: usize,
     ) -> Result<()> {
         if depth > 256 {
             return Err(Error::unsupported("deep worktree"));
         }
-        tracked.stat(&fd, slots, list && self.fold, budget)?;
+        tracked.stat(&fd, slots, self.fold, budget)?;
         let len = self.prefix.len();
-        let data = if list { read_ignore(&fd)? } else { None };
+        let mark = self.candidates.len();
+        let offset = self.pending.len();
+        let mut entries = Dir::new(fd).map_err(|e| Error::io("opendir", path(&self.prefix), e.into()))?;
+        let has_rules = self.list(&mut entries, tracked)?;
+        let fd = entries.fd().map_err(|e| Error::io("dirfd", ".", e.into()))?;
+        let data = if has_rules { read_ignore(fd)? } else { None };
         if let Some(data) = &data {
             self.ignore.push(&self.prefix, path(&self.prefix).join(".gitignore"), data)
         }
@@ -167,64 +174,76 @@ impl Walk {
             self.prefix.push(b'/')
         }
         let base = self.prefix.len();
-        self.children(
-            &fd,
-            Group { dirs: &mut tracked.children, slots, start: tracked.start },
-            list,
-            depth + 1,
-            budget,
-        )?;
-        if list {
-            let mut entries = Dir::new(fd).map_err(|e| Error::io("opendir", path(&self.prefix), e.into()))?;
-            while let Some(entry) = entries.read() {
-                let fd = || entries.fd().map_err(|e| Error::io("dirfd", ".", e.into()));
-                let entry = entry.map_err(|e| Error::io("readdir", path(&self.prefix), e.into()))?;
-                let name = entry.file_name().to_bytes();
-                if matches!(name, b"." | b".." | b".git") || self.fold && name.eq_ignore_ascii_case(b".git") {
-                    continue;
-                }
-                let key = if self.fold && name.iter().any(u8::is_ascii_uppercase) {
-                    self.scratch.clear();
-                    self.scratch.extend_from_slice(name);
-                    self.scratch.make_ascii_lowercase();
-                    self.scratch.as_slice()
-                } else {
-                    name
-                };
-                let kind = match entry.file_type() {
-                    FileType::Unknown => match fs::statat(fd()?, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
-                        Ok(s) => FileType::from_raw_mode(s.st_mode),
-                        Err(Errno::NOENT) => continue,
-                        Err(e) => return Err(Error::io("lstat", path(name), e.into())),
-                    },
-                    t => t,
-                };
-                let directory = kind == FileType::Directory;
-                let indexed = tracked.tracked(key);
-                if indexed.is_some_and(|link| link || !directory || self.mode == Untracked::Normal) {
-                    continue;
-                }
-                if directory && tracked.has_child(name, self.fold) {
-                    continue;
-                }
-                self.prefix.extend_from_slice(name);
-                if !self.ignore.direct(&self.prefix, directory).is_some_and(|m| m.ignored) {
-                    if directory {
-                        if let Some(dir) = child(fd()?, name)? {
-                            self.untracked_dir(dir, depth + 1, indexed.is_some())?
+        self.children(fd, Group { dirs: &mut tracked.children, slots, start: tracked.start }, depth + 1, budget)?;
+        // A clean subtree never consults the ignore matcher. On a miss, test
+        // the parents once for the whole directory, then each candidate.
+        if mark < self.candidates.len()
+            && (len == 0 || !self.ignore.check(&self.prefix[..len], true).is_some_and(|m| m.ignored))
+        {
+            for i in mark..self.candidates.len() {
+                let (range, directory, indexed) = &self.candidates[i];
+                self.prefix.extend_from_slice(&self.pending[range.clone()]);
+                if !self.ignore.direct(&self.prefix, *directory).is_some_and(|m| m.ignored) {
+                    if *directory {
+                        if let Some(dir) = child(fd, &self.prefix[base..])? {
+                            self.untracked_dir(dir, depth + 1, *indexed)?
                         }
-                    } else if matches!(kind, FileType::RegularFile | FileType::Symlink) {
+                    } else {
                         self.paths.push(&self.prefix, false)
                     }
                 }
                 self.prefix.truncate(base)
             }
         }
+        self.candidates.truncate(mark);
+        self.pending.truncate(offset);
         self.prefix.truncate(len);
         if data.is_some() {
             self.ignore.pop()
         }
         Ok(())
+    }
+    fn list(&mut self, entries: &mut Dir, tracked: &Directory) -> Result<bool> {
+        let mut has_rules = false;
+        while let Some(entry) = entries.read() {
+            let fd = || entries.fd().map_err(|e| Error::io("dirfd", ".", e.into()));
+            let entry = entry.map_err(|e| Error::io("readdir", path(&self.prefix), e.into()))?;
+            let name = entry.file_name().to_bytes();
+            if matches!(name, b"." | b".." | b".git") || self.fold && name.eq_ignore_ascii_case(b".git") {
+                continue;
+            }
+            let key = if self.fold && name.iter().any(u8::is_ascii_uppercase) {
+                self.scratch.clear();
+                self.scratch.extend_from_slice(name);
+                self.scratch.make_ascii_lowercase();
+                self.scratch.as_slice()
+            } else {
+                name
+            };
+            has_rules |= key == b".gitignore";
+            let kind = match entry.file_type() {
+                FileType::Unknown => match fs::statat(fd()?, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(s) => FileType::from_raw_mode(s.st_mode),
+                    Err(Errno::NOENT) => continue,
+                    Err(e) => return Err(Error::io("lstat", path(name), e.into())),
+                },
+                t => t,
+            };
+            let directory = kind == FileType::Directory;
+            let indexed = tracked.tracked(key);
+            if indexed.is_some_and(|link| link || !directory || self.mode == Untracked::Normal) {
+                continue;
+            }
+            if directory && tracked.has_child(name, self.fold) {
+                continue;
+            }
+            if directory || matches!(kind, FileType::RegularFile | FileType::Symlink) {
+                let start = self.pending.len();
+                self.pending.extend_from_slice(name);
+                self.candidates.push((start..self.pending.len(), directory, indexed.is_some()))
+            }
+        }
+        Ok(has_rules)
     }
     fn untracked_dir(&mut self, fd: OwnedFd, depth: usize, indexed: bool) -> Result<()> {
         let nested = nested_repo(&fd)?;
@@ -233,7 +252,7 @@ impl Walk {
         }
         let before = self.paths.len();
         if !nested {
-            self.visit(fd, &mut Directory::default(), &mut [], true, depth, 1)?
+            self.visit(fd, &mut Directory::default(), &mut [], depth, 1)?
         }
         if nested || self.mode == Untracked::Normal && before != self.paths.len() {
             self.paths.truncate(before);
@@ -257,13 +276,15 @@ pub fn scan<H: HashKind>(repo: &Repository, index: &Index<H>, untracked: Untrack
     }
     let mut walk = Walk {
         paths: Default::default(),
+        pending: Vec::new(),
+        candidates: Vec::new(),
         ignore: Ignore::open(repo)?,
         mode: untracked,
         fold: repo.config.boolean("core.ignorecase", false)?,
         prefix: Vec::new(),
         scratch: Vec::new(),
     };
-    walk.visit(fd, &mut Directory::build(index)?, &mut tracked, true, 0, jobs)?;
+    walk.visit(fd, &mut Directory::build(index)?, &mut tracked, 0, jobs)?;
     walk.paths.sort();
     Ok(Scan { tracked, untracked: walk.paths })
 }
