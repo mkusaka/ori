@@ -28,9 +28,9 @@ jobs:
           b relr -Clink-arg=-Wl,-z,pack-relative-relocs
           b nopie -Crelocation-model=static -Clink-arg=-no-pie
           b static-gcc -Clink-arg=-static-libgcc
-          b now -Clink-arg=-Wl,-z,lazy
+          b mold-prelink -Clink-arg=-Wl,-z,norelro
           echo 'fn main() {}' > r.rs && rustc +stable -O r.rs -o /tmp/v/empty-rust; echo 'int main(void){return 0;}' > e.c; cc -O2 e.c -o /tmp/v/empty-c
-          ls -la /tmp/v /tmp/git/bin/git; for f in /tmp/v/plain /tmp/v/relr /tmp/v/nopie /tmp/git/bin/git; do echo "$f"; size -A $f | grep -E 'rela|relr|data.rel|eh_frame|gcc_except|\.text|\.data'; readelf -r $f | grep -c RELATIV; done
+          ls -la /tmp/v /tmp/git/bin/git; for f in /tmp/v/plain /tmp/v/relr /tmp/v/nopie /tmp/git/bin/git; do echo "$f"; size -A $f | grep -E 'rela|relr|data.rel|eh_frame|gcc_except|\.text|\.data'; readelf -r $f | grep -c RELATIV || true; done
       - name: What happens at the start
         run: |
           export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
