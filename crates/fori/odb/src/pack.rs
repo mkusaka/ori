@@ -116,6 +116,32 @@ impl<H: HashKind> Cache<H> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fori_core::Sha1;
+    #[test]
+    fn packed_base_cache_evicts_by_capacity_not_length() {
+        let mut cache = Cache::<Sha1>::default();
+        let limit = 1024;
+        for offset in 12..44 {
+            let data = Arc::new(Vec::with_capacity(400));
+            cache.insert(Base { pack: Id::null(), offset, kind: ObjectKind::Blob, data }, limit);
+            let retained: usize =
+                cache.entries.values().map(|base| base.data.capacity() + size_of::<Base<Sha1>>()).sum();
+            assert_eq!(retained, cache.bytes);
+            assert!(retained <= limit);
+        }
+        assert!(!cache.entries.contains_key(&(Id::null(), 12)));
+        assert!(cache.entries.contains_key(&(Id::null(), 43)));
+        cache.insert(
+            Base { pack: Id::null(), offset: 44, kind: ObjectKind::Blob, data: Arc::new(vec![1; limit + 1]) },
+            limit,
+        );
+        assert!(!cache.entries.contains_key(&(Id::null(), 44)));
+    }
+}
+
 pub(super) struct Snapshot<H: HashKind> {
     indexes: Vec<Index<H>>,
     multi: Vec<super::midx::MultiIndex>,

@@ -142,6 +142,23 @@ fn thin_sha256() -> Test {
     thin::<Sha256>()
 }
 
+#[derive(Default)]
+struct Chunks {
+    bytes: usize,
+    max: usize,
+    calls: usize,
+}
+impl Write for Chunks {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes += buf.len();
+        self.calls += 1;
+        self.max = self.max.max(buf.len());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 fn loose<H: HashKind>() -> Test {
     let repo = Repo::new::<H>("loose")?;
     let opts =
@@ -152,6 +169,17 @@ fn loose<H: HashKind>() -> Test {
     let id = Id::<H>::parse(name.trim_ascii())?;
     let mut out = Vec::new();
     assert_eq!(store.header(&id)?, (ObjectKind::Blob, data.len() as u64));
+    let mut chunks = Chunks::default();
+    assert_eq!(store.stream(&id, &mut chunks)?, ObjectKind::Blob);
+    assert_eq!(chunks.bytes, data.len());
+    assert!(chunks.max <= 32768 && chunks.calls >= 5);
+    eprintln!(
+        "{} streamed {} loose bytes in {} writes, maximum {} bytes",
+        H::FORMAT.name(),
+        chunks.bytes,
+        chunks.calls,
+        chunks.max
+    );
     assert_eq!(store.read(&id, &mut out)?, ObjectKind::Blob);
     assert_eq!(out, data);
     assert_eq!(store.find_prefix(&name[..7])?, Prefix::One(id));
@@ -245,6 +273,11 @@ fn receive<H: HashKind>(pack: &[u8]) -> Test {
     }
     eprintln!("{}: late pack, rev, idx link failures rolled back; no temp files, keep or sidecars", H::FORMAT.name());
     let result = store.receive_pack(One(pack), &opts)?;
+    eprintln!(
+        "{} one-byte input: {} objects, delta cache disabled; truncated/flipped/extra rejected, no residue",
+        H::FORMAT.name(),
+        result.count
+    );
     let piped = store.receive_pack(extra.as_slice(), &fori_odb::ReceiveOptions { pipe: true, ..Default::default() })?;
     assert_eq!(piped.tail, [1]);
     let name = format!("pack-{}", result.checksum);
@@ -316,6 +349,15 @@ fn packed<H: HashKind>() -> Test {
         let pack = source.git(&["pack-objects", "--stdout", kind, "--window=8", "--depth=100", "--threads=1"], &names);
         let report = repo.git(&["index-pack", "--stdin", version], &pack);
         let checksum = std::str::from_utf8(&report)?.split_whitespace().next_back().ok_or("missing checksum")?;
+        let index_path = repo.objects().join(format!("pack/pack-{checksum}.idx"));
+        let idx = fs::read(index_path)?;
+        if version == "--index-version=1" {
+            assert!(!idx.starts_with(b"\xfftOc"));
+            assert_eq!(idx.len(), 1024 + objects.len() * (4 + H::LEN) + 2 * H::LEN);
+        } else {
+            assert!(idx.starts_with(b"\xfftOc\0\0\0\x02"));
+        }
+        eprintln!("{} upstream {version}: verified file layout ({} bytes)", H::FORMAT.name(), idx.len());
         let verify = repo.git(&["verify-pack", "-v", &format!(".git/objects/pack/pack-{checksum}.idx")], &[]);
         let depth = std::str::from_utf8(&verify)?
             .lines()

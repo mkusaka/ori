@@ -27,6 +27,7 @@ enum Field<'a> {
     Size,
     Disk,
     Base,
+    ObjectMode,
     Rest,
 }
 fn parse_format(mut fmt: &[u8]) -> Result<Vec<Field<'_>>> {
@@ -48,6 +49,7 @@ fn parse_format(mut fmt: &[u8]) -> Result<Vec<Field<'_>>> {
                 b"objectsize" => Field::Size,
                 b"objectsize:disk" => Field::Disk,
                 b"deltabase" => Field::Base,
+                b"objectmode" => Field::ObjectMode,
                 b"rest" => Field::Rest,
                 _ => return Err(Error::unsupported("batch format atom")),
             });
@@ -166,12 +168,33 @@ fn single<H: HashKind>(ctx: &mut Context<'_>, store: &ObjectStore<H>, op: &[u8],
     }
     Ok(ExitStatus::Success)
 }
+fn path_mode<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, spec: &[u8]) -> Result<Option<u32>> {
+    let Some(colon) = spec.iter().position(|b| *b == b':') else { return Ok(None) };
+    let path = spec.get(colon + 1..).ok_or_else(|| Error::invalid("invalid tree path"))?;
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let path = path.strip_suffix(b"/").unwrap_or(path);
+    let start = path.iter().rposition(|b| *b == b'/').map_or(0, |n| n + 1);
+    let name = path.get(start..).ok_or_else(|| Error::invalid("invalid tree path"))?;
+    let parent = spec.get(..colon + 1 + start).ok_or_else(|| Error::invalid("invalid tree path"))?;
+    let tree = revision::resolve::<H>(ctx, parent)?.id;
+    let mut buf = Vec::new();
+    store.read(&tree, &mut buf)?;
+    for entry in fori_diff::TreeIter::<H>::new(&buf) {
+        let entry = entry?;
+        if entry.name == name {
+            return Ok(Some(entry.item.mode));
+        }
+    }
+    Err(Error::invalid("missing tree entry"))
+}
 impl Batch<'_> {
     fn process<H: HashKind>(&self, ctx: &mut Context<'_>, store: &ObjectStore<H>) -> Result<()> {
         let mut line = Vec::new();
         if self.all {
             for id in store.all_ids()? {
-                self.emit(ctx, store, id, b"", self.mode == Mode::Contents, &mut line)?;
+                self.emit(ctx, store, (id, None), b"", self.mode == Mode::Contents, &mut line)?;
             }
             return Ok(());
         }
@@ -235,7 +258,7 @@ impl Batch<'_> {
         contents: bool,
         line: &mut Vec<u8>,
     ) -> Result<()> {
-        let (spec, rest) = if self.format.contains(&Field::Rest) {
+        let (spec, rest) = if self.mode != Mode::Command && self.format.contains(&Field::Rest) {
             let n = spec.iter().position(|b| matches!(b, b' ' | b'\t')).unwrap_or(spec.len());
             let (name, rest) = spec.split_at(n);
             (name, rest.trim_ascii_start())
@@ -243,13 +266,19 @@ impl Batch<'_> {
             (spec, b"".as_slice())
         };
         let mut ambiguous = false;
+        let mut mode = None;
         let id = if spec.is_empty() {
             None
         } else if let Some(id) = Id::from_hex(spec) {
             Some(id)
         } else {
             match revision::resolve::<H>(ctx, spec) {
-                Ok(r) => Some(r.id),
+                Ok(r) => {
+                    if self.format.contains(&Field::ObjectMode) {
+                        mode = path_mode(ctx, store, spec)?;
+                    }
+                    Some(r.id)
+                }
                 Err(e) if matches!(e.reason(), Reason::Invalid(_)) => {
                     ambiguous = store.find_prefix(spec)? == Prefix::Ambiguous;
                     None
@@ -259,7 +288,7 @@ impl Batch<'_> {
         };
         let missing = match id {
             None => true,
-            Some(id) => match self.emit(ctx, store, id, rest, contents, line) {
+            Some(id) => match self.emit(ctx, store, (id, mode), rest, contents, line) {
                 Ok(()) => false,
                 Err(e) if matches!(e.reason(), Reason::Missing(_)) => true,
                 Err(e) => return Err(e),
@@ -276,7 +305,7 @@ impl Batch<'_> {
         &self,
         ctx: &mut Context<'_>,
         store: &ObjectStore<H>,
-        id: Id<H>,
+        (id, mode): (Id<H>, Option<u32>),
         rest: &[u8],
         contents: bool,
         line: &mut Vec<u8>,
@@ -296,6 +325,11 @@ impl Batch<'_> {
                 Field::Size => write!(line, "{size}").map_err(output_error)?,
                 Field::Disk => write!(line, "{}", storage.0).map_err(output_error)?,
                 Field::Base => write!(line, "{}", storage.1).map_err(output_error)?,
+                Field::ObjectMode => {
+                    if let Some(bits) = mode {
+                        write!(line, "{bits:06o}").map_err(output_error)?;
+                    }
+                }
                 Field::Rest => line.extend_from_slice(rest),
             }
         }

@@ -1,9 +1,28 @@
-use super::scan;
+use super::{Bases, scan};
 use crate::{index::Index, loose, write::compress};
-use fori_core::{FileDigest, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
+use fori_core::{
+    FileDigest, Format, HashKind, Id, ObjectDigest, ObjectKind, Reason, Result, Sha1, Sha256, hash_object,
+};
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use zlib_rs::Deflate;
+
+#[test]
+fn receive_cache_evicts_by_capacity_and_skips_oversized_bases() {
+    let mut cache = Bases::default();
+    let limit = 1024;
+    for key in 0..32 {
+        cache.remember(key, Arc::new(Vec::with_capacity(400)), limit);
+        let retained: usize =
+            cache.queue.iter().map(|(_, bytes)| bytes.capacity() + size_of::<(usize, Arc<Vec<u8>>)>()).sum();
+        assert_eq!(retained, cache.bytes);
+        assert!(retained <= limit);
+    }
+    cache.remember(32, Arc::new(vec![1; limit + 1]), limit);
+    assert_eq!(cache.queue.back().map(|entry| entry.0), Some(31));
+    assert!(cache.queue.iter().all(|entry| entry.0 > 0));
+}
 
 fn damaged(src: &[u8], seed: &mut u64) -> Vec<u8> {
     let mut next = || {
@@ -35,6 +54,58 @@ fn checksum<H: HashKind>(data: &mut Vec<u8>) -> Id<H> {
     let id = hash.finish();
     data.extend_from_slice(id.as_bytes());
     id
+}
+// Inject the error at the digest boundary, independently for the object and the transport.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Probe<const PACK: bool>;
+#[derive(Default, Clone)]
+struct Reject<const PACK: bool>(Vec<u8>);
+impl<const PACK: bool> HashKind for Probe<PACK> {
+    type Bytes = [u8; 20];
+    type Object = Reject<PACK>;
+    type File = Self;
+    const FORMAT: Format = Format::Sha1;
+    const LEN: usize = 20;
+}
+impl<const PACK: bool> FileDigest<Self> for Probe<PACK> {
+    fn update(&mut self, _: &[u8]) {
+        panic!("incoming data must not use H::File")
+    }
+    fn finish(self) -> Id<Self> {
+        panic!("incoming data must not use H::File")
+    }
+}
+impl<const PACK: bool> ObjectDigest<Probe<PACK>> for Reject<PACK> {
+    fn update(&mut self, data: &[u8]) {
+        self.0.extend_from_slice(data);
+    }
+    fn finish(self) -> Result<Id<Probe<PACK>>> {
+        if self.0.starts_with(b"PACK") == PACK {
+            return Err(Reason::Collision.into());
+        }
+        Ok(Id::null())
+    }
+}
+#[test]
+fn collision_errors_propagate_from_both_received_pack_and_object_digest() -> Result<()> {
+    let mut bytes = b"PACK\0\0\0\x02\0\0\0\x01\x3b".to_vec();
+    bytes.extend(compressed(b"hello world")?);
+    bytes.extend([0; 20]);
+    assert!(
+        matches!(scan::<Probe<true>>(bytes.as_slice(),io::sink(),false),Err(e) if matches!(e.reason(),Reason::Collision))
+    );
+    assert!(
+        matches!(scan::<Probe<false>>(bytes.as_slice(),io::sink(),false),Err(e) if matches!(e.reason(),Reason::Collision))
+    );
+    assert!(
+        matches!(hash_object::<Probe<false>>(ObjectKind::Blob,b"hello world"),Err(e) if matches!(e.reason(),Reason::Collision))
+    );
+    eprintln!(
+        "SHA-1 H::Object={}, H::File={}",
+        std::any::type_name::<<Sha1 as HashKind>::Object>(),
+        std::any::type_name::<<Sha1 as HashKind>::File>()
+    );
+    Ok(())
 }
 fn exercise<H: HashKind>() -> Result<()> {
     let data = b"hello world";

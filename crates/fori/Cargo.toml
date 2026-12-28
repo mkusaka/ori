@@ -27,6 +27,7 @@ http-body-util = "0.1"
 hyper = { version = "1.13", default-features = false, features = ["client", "http1", "http2"] }
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 memchr = "2.8.4"
+nix = { version = "0.32", default-features = false }
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-platform-verifier = "0.7"
