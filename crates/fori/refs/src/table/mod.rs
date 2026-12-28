@@ -138,6 +138,62 @@ impl<H: HashKind> Reftable<H> {
 }
 
 impl<H: HashKind> RefStore<H> for Reftable<H> {
+    fn read_batch(&self, query: crate::Query<'_>, page: &mut crate::RefPage<H>) -> Result<crate::Next> {
+        use crate::{Next, Query};
+        use std::ops::Bound::{Included, Unbounded};
+        page.clear();
+        let here = self.snapshot()?;
+        let shared = match &self.common {
+            Some(store) => store.snapshot()?,
+            None => Arc::clone(&here),
+        };
+        let mut lookup = |name: RefName<'_>| {
+            if name.is_pseudo() {
+                return self.read(name);
+            }
+            let (scope, bare) = name.split_scope();
+            let stack = match scope {
+                Scope::Current => &here,
+                Scope::Main | Scope::Shared => &shared,
+                Scope::Linked(_) => return self.read(name),
+            };
+            Ok(stack.refs.get(bare.as_bytes()).map(|(_, target)| target.clone()))
+        };
+        let (prefix, after) = match query {
+            Query::Candidates(names) => return page.candidates(names, lookup),
+            Query::Prefix { prefix, after } => (prefix, after),
+        };
+        let start = after.map_or(prefix, |a| a.max(prefix));
+        let range = (Included(start), Unbounded);
+        let mut common = shared
+            .refs
+            .range::<[u8], _>(range)
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .filter(|(key, _)| self.common.is_none() || !local(key))
+            .peekable();
+        let mut current = self
+            .common
+            .iter()
+            .flat_map(|_| here.refs.range::<[u8], _>(range))
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .filter(|(key, _)| local(key))
+            .peekable();
+        loop {
+            let row = match (common.peek(), current.peek()) {
+                (Some(a), Some(b)) if a.0 > b.0 => current.next(),
+                (Some(_), _) => common.next(),
+                _ => current.next(),
+            };
+            let Some((key, (_, target))) = row else { break };
+            if key.starts_with(b"refs/")
+                && after != Some(key.as_slice())
+                && page.push(key, target, &mut lookup)? == Next::More
+            {
+                return Ok(Next::More);
+            }
+        }
+        Ok(Next::Done)
+    }
     fn prepare<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<crate::PreparedUpdate<'a>> {
         self.prepare(tx).map(crate::PreparedUpdate::Table)
     }

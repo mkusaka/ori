@@ -22,6 +22,8 @@ pub use publish::Prepared;
 pub use transaction::{Change, Edit, Expected, Follow, LogPolicy, Phase, Transaction, TransactionHook};
 mod log;
 pub use log::{LogEntry, Reflog};
+mod page;
+pub use page::{Next, Query, RefPage, RefRow};
 mod store;
 pub use files::{Files, parse_loose};
 pub use store::{PreparedUpdate, RefStore, References, Resolved, Target};

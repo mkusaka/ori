@@ -166,6 +166,15 @@ impl<H: HashKind> Files<H> {
         result: &mut References<H>,
         broken: &mut std::collections::BTreeSet<Vec<u8>>,
     ) -> Result<()> {
+        self.visit(prefix, current, |name, value| {
+            if let Some(target) = value {
+                result.insert(name.to_vec(), target);
+            } else {
+                broken.insert(name.to_vec());
+            }
+        })
+    }
+    fn visit(&self, prefix: &[u8], current: bool, mut emit: impl FnMut(&[u8], Option<Target<H>>)) -> Result<()> {
         let root = if current { &self.git } else { &self.common };
         let mut dirs = vec![root.join("refs")];
         while let Some(dir) = dirs.pop() {
@@ -206,11 +215,11 @@ impl<H: HashKind> Files<H> {
                 }
                 match loose(&path) {
                     Ok(Some(value)) => {
-                        result.insert(bytes.to_vec(), value);
+                        emit(bytes, Some(value));
                     }
                     Ok(None) => (),
                     Err(e) if matches!(e.reason(), fori_core::Reason::Corrupt(_)) => {
-                        broken.insert(bytes.to_vec());
+                        emit(bytes, None);
                     }
                     Err(e) => return Err(e),
                 }
@@ -220,7 +229,11 @@ impl<H: HashKind> Files<H> {
     }
 }
 
+mod batch;
 impl<H: HashKind> RefStore<H> for Files<H> {
+    fn read_batch(&self, query: crate::Query<'_>, page: &mut crate::RefPage<H>) -> Result<crate::Next> {
+        self.batch(query, page)
+    }
     fn prepare<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<crate::PreparedUpdate<'a>> {
         self.prepare(tx).map(crate::PreparedUpdate::Files)
     }

@@ -9,6 +9,53 @@ fn open<H: HashKind>(repo: &Repo, tables: bool) -> Box<dyn RefStore<H>> {
     let dir = repo.0.join(".git");
     if tables { Box::new(Reftable::new(&dir)) } else { Box::new(Files::new(&dir, &dir)) }
 }
+#[test]
+fn ordered_pages_and_dwim_against_git() -> Test {
+    for tables in [false, true] {
+        pages::<Sha1>("sha1", tables)?;
+        pages::<Sha256>("sha256", tables)?;
+    }
+    Ok(())
+}
+fn pages<H: HashKind>(algo: &str, tables: bool) -> Test {
+    use fori_refs::{Next, Query, RefPage};
+    let repo = fixture(algo, tables, "pages")?;
+    let store = open::<H>(&repo, tables);
+    let mut child = repo.command(&["update-ref", "--stdin"]).stdin(Stdio::piped()).spawn()?;
+    let mut input = child.stdin.take().ok_or("missing stdin")?;
+    for i in 0..520 {
+        writeln!(input, "create refs/heads/p{i:04} HEAD")?;
+    }
+    drop(input);
+    assert!(child.wait()?.success());
+    repo.git(&["pack-refs", "--all"]);
+    repo.git(&["update-ref", "refs/heads/p0001", "HEAD^"]);
+    repo.git(&["symbolic-ref", "refs/heads/p0000-alias", "refs/heads/p0001"]);
+    let mut page = RefPage::default();
+    let mut out = Vec::new();
+    let mut after = None;
+    for expected in [Next::More, Next::Done] {
+        let next = store.read_batch(Query::Prefix { prefix: b"refs/heads/p", after: after.as_deref() }, &mut page)?;
+        assert_eq!(next, expected);
+        for row in page.rows() {
+            out.extend_from_slice(row.name);
+            writeln!(out, " {}", row.id.hex().as_str())?;
+        }
+        after = page.rows().next_back().map(|row| row.name.to_vec());
+    }
+    assert_eq!(out, repo.git(&["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/p*"]));
+    let names = [RefName::new(b"refs/tags/missing")?, RefName::new(b"refs/heads/p0000-alias")?, RefName::new(b"HEAD")?];
+    assert_eq!(store.read_batch(Query::Candidates(&names), &mut page)?, Next::Done);
+    let mut rows = page.rows();
+    for (name, target) in [("refs/heads/p0000-alias", "refs/heads/p0001"), ("HEAD", "refs/heads/main")] {
+        let row = rows.next().ok_or("missing resolved row")?;
+        assert_eq!(row.name, name.as_bytes());
+        assert_eq!(row.symbolic, Some(target.as_bytes()));
+        assert_eq!(row.id.hex().as_bytes(), repo.git(&["rev-parse", name]).trim_ascii());
+    }
+    assert!(rows.next().is_none());
+    Ok(())
+}
 fn log_creation<H: HashKind>(algo: &str, tables: bool) -> Test {
     let ours = fixture(algo, tables, "logs")?;
     let git = fixture(algo, tables, "logs-control")?;

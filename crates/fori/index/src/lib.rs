@@ -6,6 +6,9 @@ mod cache;
 pub use cache::CacheTree;
 mod decode;
 mod encode;
+mod image;
+pub use image::{Image, MonitorView, Slot};
+mod layout;
 mod merge;
 pub use merge::{Edit, WriteOptions};
 mod rewrite;
@@ -36,26 +39,20 @@ pub struct Entry<'a, H: HashKind> {
     pub stat: StatData,
 }
 
-const BLOCK: usize = 64;
-struct Restart {
-    offset: usize,
-    prefix: Range<usize>,
-}
 struct Extension {
     tag: [u8; 4],
     payload: Range<usize>,
 }
+/// Physical index, possibly the delta half of a split index. Use `Image`
+/// to resolve a shared base and obtain logical slots.
 pub struct Index<H: HashKind> {
     bytes: Vec<u8>,
     version: u32,
-    count: usize,
     end: usize,
     checksum: Id<H>,
-    points: Vec<Restart>,
-    prefixes: Vec<u8>,
+    layout: layout::Layout,
     extensions: Vec<Extension>,
     monitor: Option<bitmap::Monitor>,
-    scratch_len: usize,
 }
 impl<H: HashKind> Index<H> {
     pub fn empty() -> Self {
@@ -67,20 +64,20 @@ impl<H: HashKind> Index<H> {
         Self {
             bytes,
             version: 2,
-            count: 0,
             end: 12,
             checksum,
-            points: Vec::new(),
-            prefixes: Vec::new(),
+            layout: layout::Layout::default(),
             extensions: Vec::new(),
             monitor: None,
-            scratch_len: 0,
         }
     }
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
     pub fn parse(bytes: Vec<u8>) -> Result<Self> {
+        Self::parse_at(bytes, Timestamp::default(), false)
+    }
+    fn parse_at(bytes: Vec<u8>, time: Timestamp, nanos: bool) -> Result<Self> {
         let (body, trailer) =
             bytes.split_at_checked(bytes.len().checked_sub(H::LEN).ok_or_else(bad)?).ok_or_else(bad)?;
         let checksum = Id::<H>::from_bytes(trailer).ok_or_else(bad)?;
@@ -100,28 +97,7 @@ impl<H: HashKind> Index<H> {
             return Err(Error::unsupported("index version"));
         }
         let count = word(&mut data)? as usize;
-        let mut points = Vec::new();
-        let mut prefixes = Vec::new();
-        let mut scratch = Vec::new();
-        let mut scratch_len = 0;
-        let mut unnamed = false;
-        let mut sparse = false;
-        for i in 0..count {
-            if version != 4 || i % BLOCK == 0 {
-                let start = prefixes.len();
-                if scratch.len() > body.len().saturating_sub(start) {
-                    return Err(Error::unsupported("index restart storage limit"));
-                }
-                prefixes.extend_from_slice(&scratch);
-                points.push(Restart { offset: body.len() - data.len(), prefix: start..prefixes.len() });
-            }
-            let e = decode::entry::<H>(&mut data, version, &mut scratch)?;
-            unnamed |= e.path.is_empty();
-            sparse |= e.mode == 0o040000;
-            if version == 4 {
-                scratch_len = scratch_len.max(e.path.len());
-            }
-        }
+        let layout = layout::Layout::read::<H>(&mut data, body, count, version, time, nanos)?;
         let end = body.len() - data.len();
         let mut extensions = Vec::new();
         while !data.is_empty() {
@@ -137,9 +113,10 @@ impl<H: HashKind> Index<H> {
                 _ => return Err(Error::unsupported("mandatory index extension")),
             }
         }
-        let mut index =
-            Self { bytes, version, count, end, checksum, points, prefixes, extensions, monitor: None, scratch_len };
-        if unnamed && index.extension(b"link").is_none() || sparse && index.extension(b"sdir").is_none() {
+        let mut index = Self { bytes, version, end, checksum, layout, extensions, monitor: None };
+        if index.layout.unnamed && index.extension(b"link").is_none()
+            || index.layout.sparse && index.extension(b"sdir").is_none()
+        {
             return Err(bad());
         }
         if let Some(link) = index.extension(b"link")
@@ -155,10 +132,10 @@ impl<H: HashKind> Index<H> {
         Ok(index)
     }
     pub fn len(&self) -> usize {
-        self.count
+        self.layout.rows.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.count == 0
+        self.layout.rows.is_empty()
     }
     pub fn checksum(&self) -> Id<H> {
         self.checksum
@@ -171,105 +148,69 @@ impl<H: HashKind> Index<H> {
         self.bytes.get(ext.payload.clone())
     }
     pub fn cursor(&self) -> Cursor<'_, H> {
-        Cursor { index: self, scratch: Vec::with_capacity(self.scratch_len), offset: 12, position: 0 }
+        Cursor { index: self, position: 0 }
+    }
+    fn names(&self) -> &[u8] {
+        if self.version == 4 { &self.layout.names } else { &self.bytes }
+    }
+    fn row(&self, n: usize) -> Result<Entry<'_, H>> {
+        let span = self.layout.rows.get(n).ok_or_else(bad)?;
+        span.entry(&self.bytes, span.path(self.names())?, self.monitor.as_ref().is_some_and(|m| m.valid(n)))
+    }
+    fn offset(&self, n: usize) -> Result<usize> {
+        if n == self.len() {
+            return Ok(self.end);
+        }
+        self.layout.rows.get(n).map(|s| s.offset as usize).ok_or_else(bad)
+    }
+    fn lower(&self, path: &[u8], stage: u8) -> usize {
+        let names = self.names();
+        self.layout.rows.partition_point(|s| s.path(names).is_ok_and(|p| (p, s.stage()) < (path, stage)))
     }
 }
 
-/// A lending cursor: compressed paths borrow its reusable reconstruction buffer.
+/// Lending cursor. Seeking never replays compressed entries.
 pub struct Cursor<'a, H: HashKind> {
     index: &'a Index<H>,
-    scratch: Vec<u8>,
-    offset: usize,
     position: usize,
 }
-impl<H: HashKind> Cursor<'_, H> {
+impl<'a, H: HashKind> Cursor<'a, H> {
     pub fn position(&self) -> usize {
         self.position
     }
-    pub fn advance(&mut self) -> Result<Option<Entry<'_, H>>> {
+    pub fn advance(&mut self) -> Result<Option<Entry<'a, H>>> {
         if self.index.extension(b"link").is_some() {
             return Err(Error::unsupported("iteration requires shared index"));
         }
         self.raw_advance()
     }
-    fn raw_advance(&mut self) -> Result<Option<Entry<'_, H>>> {
-        if self.position == self.index.count {
+    fn raw_advance(&mut self) -> Result<Option<Entry<'a, H>>> {
+        if self.position == self.index.len() {
             return Ok(None);
         }
-        let mut data = self.index.bytes.get(self.offset..self.index.end).ok_or_else(bad)?;
-        let mut e = decode::entry(&mut data, self.index.version, &mut self.scratch)?;
-        e.flags.fsmonitor_valid = self.index.monitor.as_ref().is_some_and(|m| m.valid(self.position));
-        self.offset = self.index.end - data.len();
+        let e = self.index.row(self.position)?;
         self.position += 1;
         Ok(Some(e))
     }
     pub fn seek(&mut self, n: usize) -> Result<()> {
-        if n == self.index.count {
-            self.offset = self.index.end;
-            self.position = n;
-            return Ok(());
-        }
-        if n > self.index.count {
+        if n > self.index.len() {
             return Err(Error::invalid("index position"));
         }
-        let stride = if self.index.version == 4 { BLOCK } else { 1 };
-        let p = self.index.points.get(n / stride).ok_or_else(bad)?;
-        self.scratch.clear();
-        self.scratch.extend_from_slice(self.index.prefixes.get(p.prefix.clone()).ok_or_else(bad)?);
-        self.offset = p.offset;
-        self.position = n - n % stride;
-        while self.position < n {
-            self.raw_advance()?;
-        }
+        self.position = n;
         Ok(())
     }
-    /// Index positions under a directory, excluding a file of the same name.
-    /// The empty directory denotes the repository root.
+    /// Entries below a directory, excluding a file of the same name.
     pub fn directory(&mut self, dir: &[u8]) -> Result<Range<usize>> {
         if self.index.extension(b"link").is_some() {
             return Err(Error::unsupported("range requires shared index"));
         }
-        let dir = dir.strip_suffix(b"/").unwrap_or(dir);
-        if dir.is_empty() {
-            return Ok(0..self.index.count);
-        }
-        let mut bound = |end: bool| -> Result<usize> {
-            let mut lo = 0;
-            let mut hi = self.index.count;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                self.seek(mid)?;
-                let e = self.advance()?.ok_or_else(bad)?;
-                let cmp = e.path.iter().take(dir.len().saturating_add(1)).cmp(dir.iter().chain(std::iter::once(&b'/')));
-                if cmp.is_lt() || (end && cmp.is_eq()) {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            Ok(lo)
-        };
-        Ok(bound(false)?..bound(true)?)
+        Ok(self.index.layout.directory(self.index.names(), dir))
     }
-    pub fn get(&mut self, path: &[u8], stage: u8) -> Result<Option<Entry<'_, H>>> {
+    pub fn get(&mut self, path: &[u8], stage: u8) -> Result<Option<Entry<'a, H>>> {
         if self.index.extension(b"link").is_some() {
             return Err(Error::unsupported("lookup requires shared index"));
         }
-        let mut lo = 0;
-        let mut hi = self.index.count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            self.seek(mid)?;
-            let e = self.advance()?.ok_or_else(bad)?;
-            match (e.path, e.stage).cmp(&(path, stage)) {
-                std::cmp::Ordering::Equal => {
-                    self.seek(mid)?;
-                    return self.advance();
-                }
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-            }
-        }
-        Ok(None)
+        self.position = self.index.lower(path, stage);
+        Ok(self.raw_advance()?.filter(|e| e.path == path && e.stage == stage))
     }
 }

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use fori_core::{HashKind, Sha1, Sha256};
-use fori_index::Index;
+use fori_index::{Image, Index, Timestamp};
 use std::{fs, path::PathBuf, process::Command};
 
 struct Repo(PathBuf);
@@ -53,8 +53,18 @@ fn check<H: HashKind>() -> Result<(), Box<dyn std::error::Error>> {
             repo.git(&["update-index", "--skip-worktree", "prefix-0001"]);
         }
         repo.git(&["update-index", &format!("--index-version={version}")]);
-        let index = Index::<H>::parse(fs::read(&file)?)?;
+        let index = Image::<H>::open(fs::read(&file)?, Timestamp { sec: 1, nsec: 0 }, true)?;
         assert_eq!(index.version(), version);
+        assert_eq!(index.racy().len(), 140);
+        let mut names = Vec::new();
+        for s in index.slots() {
+            assert_eq!(index.slot(s.index()), Some(s));
+            let path = index.path(s)?;
+            assert_eq!(index.entry(s)?.path, path);
+            names.extend_from_slice(path);
+            names.push(0);
+        }
+        assert_eq!(names, repo.git(&["ls-files", "-z"]));
         assert_eq!(index.len(), 140);
         let mut cursor = index.cursor();
         for i in 0..140 {
@@ -209,6 +219,14 @@ fn special<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
     let base_id = split.shared_id()?.ok_or("missing base")?;
     let base = Index::<H>::parse(fs::read(repo.0.join(format!(".git/sharedindex.{}", base_id.hex().as_str())))?)?;
     let expanded = split.expand_split(&base)?;
+    assert!(Image::<H>::open(split.as_bytes().to_vec(), Timestamp::default(), false).is_err());
+    let image = Image::<H>::open_with(split.as_bytes().to_vec(), Timestamp::default(), false, |id| {
+        assert_eq!(id, base_id);
+        Ok(base.as_bytes().to_vec())
+    })?;
+    assert_eq!(image.original_bytes(), split.as_bytes());
+    assert_eq!(image.as_bytes(), expanded.as_bytes());
+    assert_eq!(image.slots().len(), expanded.len());
     repo.git(&["update-index", "--no-split-index"]);
     let list = ["ls-files", "--stage", "--debug", "-v"];
     let expected = repo.git(&list);
@@ -236,6 +254,13 @@ fn special<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
     repo.git(&["update-index", "--fsmonitor"]);
     repo.git(&["status", "--porcelain"]);
     let index = roundtrip::<H>(repo, Some(b"FSMN"))?;
+    let image = Image::<H>::open(index.as_bytes().to_vec(), Timestamp::default(), false)?;
+    let view = image.monitor().ok_or("missing monitor")?;
+    assert_eq!(view.version(), 2);
+    assert_eq!(view.token(), b"token");
+    for s in image.slots() {
+        assert_eq!(view.valid(s), image.entry(s)?.flags.fsmonitor_valid);
+    }
     let mut out = Vec::new();
     let mut cursor = index.cursor();
     let mut dirty = cursor.get(b"prefix-0005", 0)?.ok_or("missing tracked file")?;

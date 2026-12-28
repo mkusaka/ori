@@ -184,7 +184,7 @@ impl<H: HashKind> Index<H> {
             source: &self.bytes,
             run: None,
             previous: Vec::with_capacity(if self.version == 4 {
-                self.scratch_len.max(edits.iter().map(|e| e.path().len()).max().unwrap_or_default())
+                edits.iter().map(|e| e.path().len()).max().unwrap_or_default()
             } else {
                 0
             }),
@@ -196,14 +196,11 @@ impl<H: HashKind> Index<H> {
         };
         let mut undo = super::undo::Undo::<H>::new(self.extension(b"REUC"));
         let mut remaining = edits.iter().copied().peekable();
-        let mut scratch = Vec::with_capacity(self.scratch_len);
-        let mut data = self.bytes.get(12..self.end).ok_or_else(bad)?;
         let mut replaced: Option<&[u8]> = None;
-        for position in 0..self.count {
-            let from = self.end - data.len();
-            let mut e = decode::entry::<H>(&mut data, self.version, &mut scratch)?;
-            e.flags.fsmonitor_valid = self.monitor.as_ref().is_some_and(|m| m.valid(position));
-            let to = self.end - data.len();
+        for position in 0..self.len() {
+            let from = self.offset(position)?;
+            let mut e = self.row(position)?;
+            let to = self.offset(position + 1)?;
             if replaced == Some(e.path) {
                 undo.record(e)?;
                 continue;

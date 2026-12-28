@@ -57,6 +57,7 @@ pub(crate) fn live_refs<H: HashKind>(store: &impl RefStore<H>, mut refs: Referen
 }
 
 pub trait RefStore<H: HashKind> {
+    fn read_batch(&self, query: crate::Query<'_>, page: &mut crate::RefPage<H>) -> Result<crate::Next>;
     fn prepare<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<PreparedUpdate<'a>>;
     fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>>;
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>>;

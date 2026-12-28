@@ -1,0 +1,226 @@
+//! Flat row spans. Only v4 needs a name arena; other names live in DIRC.
+use super::{
+    Entry, Flags, Slot, StatData, Timestamp,
+    decode::{bad, take, varint},
+};
+use fori_core::{Error, HashKind, Id, Result};
+use std::ops::Range;
+
+#[derive(Clone, Copy)]
+pub(super) struct Span {
+    pub offset: u32,
+    name: u32,
+    len: u32,
+    bits: u16,
+    extra: u16,
+}
+impl Span {
+    pub(super) fn stage(self) -> u8 {
+        ((self.bits >> 12) & 3) as u8
+    }
+    pub(super) fn path(self, names: &[u8]) -> Result<&[u8]> {
+        names.get(self.name as usize..).and_then(|s| s.get(..self.len as usize)).ok_or_else(bad)
+    }
+    // The fixed fields stay in the image. Project only when a consumer needs them.
+    pub(super) fn entry<'a, H: HashKind>(self, bytes: &[u8], path: &'a [u8], valid: bool) -> Result<Entry<'a, H>> {
+        let row = bytes.get(self.offset as usize..).ok_or_else(bad)?;
+        let (words, tail) = row.split_at_checked(40).ok_or_else(bad)?;
+        let [cs, cn, ms, mn, dev, ino, mode, uid, gid, size] =
+            *words.as_chunks::<4>().0.first_chunk::<10>().ok_or_else(bad)?;
+        let stat = StatData {
+            ctime: Timestamp { sec: u32::from_be_bytes(cs), nsec: u32::from_be_bytes(cn) },
+            mtime: Timestamp { sec: u32::from_be_bytes(ms), nsec: u32::from_be_bytes(mn) },
+            dev: u32::from_be_bytes(dev),
+            ino: u32::from_be_bytes(ino),
+            uid: u32::from_be_bytes(uid),
+            gid: u32::from_be_bytes(gid),
+            size: u32::from_be_bytes(size),
+        };
+        let flags = Flags {
+            assume_valid: self.bits & 0x8000 != 0,
+            skip_worktree: self.extra & 0x4000 != 0,
+            intent_to_add: self.extra & 0x2000 != 0,
+            fsmonitor_valid: valid,
+        };
+        let id = Id::from_bytes(tail.get(..H::LEN).ok_or_else(bad)?).ok_or_else(bad)?;
+        Ok(Entry { path, stat, flags, stage: self.stage(), mode: u32::from_be_bytes(mode), id })
+    }
+}
+
+struct Directory {
+    first: u32,
+    end: u32,
+    len: u32,
+}
+#[derive(Default)]
+pub(super) struct Layout {
+    pub rows: Vec<Span>,
+    pub names: Vec<u8>,
+    directories: Vec<Directory>,
+    pub racy: Vec<Slot>,
+    pub extended: Vec<u32>,
+    pub conflicts: Vec<u32>,
+    pub unnamed: bool,
+    pub sparse: bool,
+}
+
+fn compressed(data: &mut &[u8], names: &mut Vec<u8>, previous: usize, limit: usize) -> Result<(usize, usize)> {
+    let keep = previous.checked_sub(varint(data)?).ok_or_else(bad)?;
+    let suffix = take(data, memchr::memchr(0, data).ok_or_else(bad)?)?;
+    take(data, 1)?;
+    let name = names.len();
+    let len = keep.checked_add(suffix.len()).ok_or_else(bad)?;
+    if len > limit.saturating_sub(name) {
+        return Err(Error::unsupported("expanded index names exceed storage limit"));
+    }
+    let start = name.checked_sub(previous).ok_or_else(bad)?;
+    names.extend_from_within(start..start + keep);
+    names.extend_from_slice(suffix);
+    Ok((name, len))
+}
+
+// The active stack contains just the ancestors of the previous path. Its
+// entries are created in prefix order, so no sort or path copies are needed.
+fn directories(
+    dirs: &mut Vec<Directory>,
+    active: &mut Vec<usize>,
+    prev: &[u8],
+    path: &[u8],
+    pos: u32,
+    count: u32,
+) -> Result<()> {
+    let mut start = 0;
+    while let Some(&i) = active.last() {
+        let d = dirs.get_mut(i).ok_or_else(bad)?;
+        let n = d.len as usize;
+        if path.get(..n) == prev.get(..n) {
+            start = n;
+            break;
+        }
+        d.end = pos;
+        active.pop();
+    }
+    let tail = path.get(start..).ok_or_else(bad)?;
+    for slash in tail.iter().enumerate().filter_map(|(i, &b)| (b == b'/').then_some(i)) {
+        active.push(dirs.len());
+        dirs.push(Directory { first: pos, end: count, len: (start + slash + 1) as u32 });
+    }
+    Ok(())
+}
+
+impl Layout {
+    pub(super) fn directory(&self, names: &[u8], dir: &[u8]) -> Range<usize> {
+        let dir = dir.strip_suffix(b"/").unwrap_or(dir);
+        if dir.is_empty() {
+            return 0..self.rows.len();
+        }
+        let found = self.directories.binary_search_by(|d| {
+            let prefix = self
+                .rows
+                .get(d.first as usize)
+                .and_then(|s| s.path(names).ok())
+                .and_then(|p| p.get(..d.len as usize))
+                .unwrap_or_default();
+            prefix.iter().cmp(dir.iter().chain(std::iter::once(&b'/')))
+        });
+        if let Ok(i) = found
+            && let Some(d) = self.directories.get(i)
+        {
+            return d.first as usize..d.end as usize;
+        }
+        let at = self.rows.partition_point(|s| {
+            s.path(names).is_ok_and(|p| p.iter().cmp(dir.iter().chain(std::iter::once(&b'/'))).is_lt())
+        });
+        at..at
+    }
+
+    pub(super) fn read<H: HashKind>(
+        data: &mut &[u8],
+        bytes: &[u8],
+        count: usize,
+        version: u32,
+        time: Timestamp,
+        nanos: bool,
+    ) -> Result<Self> {
+        let size = bytes.len();
+        if size > u32::MAX as usize {
+            return Err(Error::unsupported("index exceeds 4 GiB"));
+        }
+        let fixed = 42 + H::LEN;
+        if count > data.len() / fixed {
+            return Err(bad());
+        }
+        let mut layout = Self { rows: Vec::with_capacity(count), ..Self::default() };
+        let mut active = Vec::new();
+        let limit = size.saturating_mul(8).min(u32::MAX as usize);
+        let mut previous: Option<Span> = None;
+        for i in 0..count as u32 {
+            let offset = size - data.len();
+            let fields = take(data, fixed)?;
+            let bits = u16::from_be_bytes(*fields.last_chunk().ok_or_else(bad)?);
+            let extra = if bits & 0x4000 != 0 {
+                let extra = u16::from_be_bytes(take(data, 2)?.try_into().map_err(|_| bad())?);
+                if extra & !0x6000 != 0 {
+                    return Err(Error::unsupported("index entry flags"));
+                }
+                layout.extended.push(i);
+                extra
+            } else {
+                0
+            };
+            let expected = usize::from(bits & 4095);
+            let (name, len, names) = if version == 4 {
+                let (name, len) = compressed(data, &mut layout.names, previous.map_or(0, |p| p.len as usize), limit)?;
+                if len.min(4095) != expected {
+                    return Err(bad());
+                }
+                (name, len, layout.names.as_slice())
+            } else {
+                let name = size - data.len();
+                let len = if expected == 4095 {
+                    memchr::memchr(0, data).filter(|&n| n >= 4095).ok_or_else(bad)?
+                } else {
+                    expected
+                };
+                let path = take(data, len)?;
+                let pad = 8 - ((name + len - offset) % 8);
+                if path.contains(&0) || take(data, pad)?.iter().any(|&b| b != 0) {
+                    return Err(bad());
+                }
+                (name, len, bytes)
+            };
+            let row = Span { offset: offset as u32, name: name as u32, len: len as u32, bits, extra };
+            let path = row.path(names)?;
+            let prev = match previous {
+                Some(p) => p.path(names)?,
+                None => b"",
+            };
+            if path.is_empty() {
+                if !prev.is_empty() {
+                    return Err(bad());
+                }
+                layout.unnamed = true;
+            } else if prev > path
+                || (prev == path && previous.is_some_and(|p| p.stage() == 0 || p.stage() >= row.stage()))
+            {
+                return Err(Error::corrupt("unordered index entries"));
+            }
+            directories(&mut layout.directories, &mut active, prev, path, i, count as u32)?;
+            if row.stage() != 0 {
+                layout.conflicts.push(i);
+            }
+            let mode = u32::from_be_bytes(fields.get(24..28).ok_or_else(bad)?.try_into().map_err(|_| bad())?);
+            layout.sparse |= mode == 0o040000;
+            let mtime = Timestamp {
+                sec: u32::from_be_bytes(fields.get(8..12).ok_or_else(bad)?.try_into().map_err(|_| bad())?),
+                nsec: u32::from_be_bytes(fields.get(12..16).ok_or_else(bad)?.try_into().map_err(|_| bad())?),
+            };
+            if (StatData { mtime, ..StatData::default() }).is_racy(mode, time, nanos) {
+                layout.racy.push(Slot(i));
+            }
+            layout.rows.push(row);
+            previous = Some(row);
+        }
+        Ok(layout)
+    }
+}

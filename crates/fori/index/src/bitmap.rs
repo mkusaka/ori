@@ -40,12 +40,14 @@ pub(super) fn set(words: &[u64], pos: usize) -> bool {
 }
 
 pub(super) struct Monitor {
-    token: Vec<u8>,
+    pub(super) version: u32,
+    pub(super) token: Vec<u8>,
     dirty: Vec<u64>,
 }
 impl Monitor {
     pub(super) fn parse(mut data: &[u8], count: usize) -> Result<Self> {
-        let token = match word(&mut data)? {
+        let version = word(&mut data)?;
+        let token = match version {
             1 => long(&mut data)?.to_string().into_bytes(),
             2 => {
                 let n = memchr::memchr(0, data).ok_or_else(bad)?;
@@ -62,7 +64,7 @@ impl Monitor {
         if !data.is_empty() {
             return Err(bad());
         }
-        Ok(Self { token, dirty })
+        Ok(Self { version, token, dirty })
     }
     pub(super) fn valid(&self, pos: usize) -> bool {
         !set(&self.dirty, pos)
