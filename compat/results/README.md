@@ -89,7 +89,15 @@ These are not candidates, and their records are not kept here: they cover what w
 | 52159867391, Linux | all of these, with another division into jobs | the same numbers of cases | none | the same, but for races |
 | 52159875799, macOS 26 | official suite with a terminal, four lanes: the tests that need one | 568 | none | none |
 | | the other tests of these scripts | 12,090 | 774, which upstream skips as well | none |
+| 52159922133, macOS 26 | `compat/diff` | 24,628 | none | 32 known |
+| | the same with `--processes` | 24,628 | none | 32 known, 5 documented, 1 that varies with upstream alone |
+| 52159887282, macOS 26 on Intel | official suite, results compared one by one | 135,704 | 192 (t1517), and 50 scripts that upstream skips as well | none |
+| 52159897959, macOS 26 on Intel | `compat/diff` | 24,628 | none | 30 known, 1 only by SIGPIPE, 5 explained |
 
+- On Intel, three of the five lines that are explained have another text of libcurl: upstream was linked with that of Homebrew and ori with that of
+  macOS. The other two are lines of the known differences whose output also depends on the machine. Of the tests of the official suite,
+  2 fail with both programs.
+- The other steps of run 52159922133 had not ended when this was written.
 - Before the two changes, 204 of 24,454 cases in German and 2 of the 9,600 cases of the fuzzer were not equal because of ori.
 - `cat-file --batch-command` with a server that is cut off: `upload-pack` ends by SIGPIPE in 819 of 1,931 runs with upstream and in 757 of 1,696 with ori.
 - `compat/state`: 38 and 40 lines vary in a way that these runs alone do not explain. 5 of them are in both runs: the order of a trace, the process ID in
