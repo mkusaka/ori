@@ -1,0 +1,15 @@
+[package]
+name = "fori"
+description = "A fast Git client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fori-commands.workspace = true
+fori-core.workspace = true

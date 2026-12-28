@@ -19,6 +19,8 @@ on:
       - '.github/workflows/linux-full.yml'
       - '.github/workflows/macos-full.yml'
       - '.github/workflows/proofs.yml'
+      - 'crates/fori/**'
+      - '.github/workflows/fori*.yml'
   pull_request:
     paths-ignore: *unused
 permissions:

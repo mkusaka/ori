@@ -1,0 +1,16 @@
+[package]
+name = "fori-diff"
+description = "Trees and what differs between them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fori-core.workspace = true
+fori-index.workspace = true
+memchr.workspace = true

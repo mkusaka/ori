@@ -1,0 +1,20 @@
+[package]
+name = "fori-commands"
+description = "One module for each command; each owns the order of its effects"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fori-core.workspace = true
+fori-diff.workspace = true
+fori-index.workspace = true
+fori-odb.workspace = true
+fori-refs.workspace = true
+fori-repo.workspace = true
+fori-work.workspace = true

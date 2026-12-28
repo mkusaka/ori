@@ -1,0 +1,15 @@
+[package]
+name = "fori-index"
+description = "The index, its extensions and edits"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fori-core.workspace = true
+memchr.workspace = true

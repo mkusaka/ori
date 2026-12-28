@@ -1,0 +1,2 @@
+# Ends the search for the configuration of ori, which is for code that behaves like C.
+allow-unwrap-in-tests = true

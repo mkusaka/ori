@@ -1,0 +1,49 @@
+# A workspace of its own: nothing here is part of the workspace of ori, and nothing depends on gitcore.
+[workspace]
+resolver = "3"
+members = ["cli", "commands", "core", "diff", "index", "odb", "refs", "repo", "work"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-2.0-only"
+publish = false
+
+[workspace.dependencies]
+fori-commands = { path = "commands" }
+fori-core = { path = "core" }
+fori-diff = { path = "diff" }
+fori-index = { path = "index" }
+fori-odb = { path = "odb" }
+fori-refs = { path = "refs" }
+fori-repo = { path = "repo" }
+fori-work = { path = "work" }
+crc32fast = "1.5.6"
+memchr = "2.8.4"
+rustix = { version = "1.1.7", features = ["fs", "process"] }
+sha1 = { version = "0.11.0", default-features = false }
+sha1dc = "0.1.5"
+sha2 = { version = "0.11.3", default-features = false }
+zlib-rs = { version = "0.6.10", default-features = false, features = ["std", "rust-allocator"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+iter_over_hash_type = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "warn"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.release]
+codegen-units = 1
+debug = "line-tables-only"
+lto = "fat"
+panic = "abort"
