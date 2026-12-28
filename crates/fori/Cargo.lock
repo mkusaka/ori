@@ -278,6 +278,7 @@ version = "0.1.0"
 dependencies = [
  "fori-core",
  "fori-diff",
+ "fori-history",
  "fori-index",
  "fori-odb",
  "fori-refs",

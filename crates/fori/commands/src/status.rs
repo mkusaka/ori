@@ -83,10 +83,8 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     let head = revision::head::<H>(layout)?;
     let base = Snapshot::<H>::read(&layout.index_file)?;
     let store = ctx.objects()?;
-    let policy = working::policy(ctx)?;
     let mut records = Vec::new();
     let mut names = Vec::new();
-    let mut updates = Updates::default();
     let empty = Item { mode: 0, id: Id::null() };
     let renames = ctx.repo.config.boolean("status.renames", ctx.repo.config.boolean("diff.renames", true)?)?;
     stage::changes(&store, head.id, &base.index, renames, |change| {
@@ -105,11 +103,43 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     })?;
     let staged = records.len();
     let scan = scan(&ctx.repo, &base.index, opts.untracked)?;
+    let updates = refresh(ctx, &base, &store, &scan, |entry, y, disk| {
+        let existing = records
+            .get(..staged)
+            .and_then(|s| s.binary_search_by(|r| names.get(r.name.clone()).unwrap_or_default().cmp(entry.path)).ok());
+        if let Some(record) = existing.and_then(|i| records.get_mut(i)) {
+            record.y = y;
+            record.disk = disk;
+        } else {
+            let index = if entry.flags.intent_to_add { empty } else { Item { mode: entry.mode, id: entry.id } };
+            let start = names.len();
+            names.extend_from_slice(entry.path);
+            records.push(Record { name: start..names.len(), x: b'.', y, head: index, index, disk });
+        }
+    })?;
+    if !updates.is_empty()
+        && let Some(locked) = working::LockedIndex::optional(ctx, base)
+    {
+        locked.check(ctx, updates)?.publish(ctx)?;
+    }
+    display(ctx, opts, &head, &scan, records, &names)
+}
+
+pub(super) fn refresh<H: HashKind>(
+    ctx: &Context<'_>,
+    base: &Snapshot<H>,
+    store: &fori_odb::ObjectStore<H>,
+    scan: &fori_work::Scan,
+    mut changed: impl FnMut(fori_index::Entry<'_, H>, u8, u32),
+) -> Result<Updates<H>> {
+    let policy = working::policy(ctx)?;
+    let mut updates = Updates::default();
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?;
     let mut cursor = base.index.cursor();
     let mut data = Vec::new();
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
     for actual in &scan.tracked {
+        let position = cursor.position().saturating_add(1);
         let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("worktree scan length"))?;
         if entry.stage != 0 || entry.mode == 0o160000 {
             return Err(Error::unsupported("unmerged or gitlink status"));
@@ -137,6 +167,9 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
                     _ => {
                         data.clear();
                         let read = cleaner.read(entry.path, file, &mut data)?;
+                        if racy {
+                            updates.compared(position);
+                        }
                         if hash_object::<H>(ObjectKind::Blob, &data)? == entry.id {
                             if cmp != Comparison::Clean {
                                 updates.push(entry.path, Action::Refresh(read.stat.stat));
@@ -152,30 +185,22 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
             }
             _ => b'D',
         };
-        let existing = records
-            .get(..staged)
-            .and_then(|s| s.binary_search_by(|r| names.get(r.name.clone()).unwrap_or_default().cmp(entry.path)).ok());
-        if let Some(record) = existing.and_then(|i| records.get_mut(i)) {
-            record.y = y;
-            record.disk = disk;
-        } else {
-            let index = if entry.flags.intent_to_add { empty } else { Item { mode: entry.mode, id: entry.id } };
-            let start = names.len();
-            names.extend_from_slice(entry.path);
-            records.push(Record { name: start..names.len(), x: b'.', y, head: index, index, disk });
-        }
+        changed(entry, y, disk);
     }
-    if ctx.optional_locks
-        && !updates.is_empty()
-        && let Ok(lock) = working::lock_index(ctx)
-        && base.unchanged(&layout.index_file)
-    {
-        let bytes = updates.encode(ctx, &base)?;
-        working::publish(ctx, lock, &bytes)?;
-    }
+    Ok(updates)
+}
+
+fn display<H: HashKind>(
+    ctx: &mut Context<'_>,
+    opts: &Options,
+    head: &fori_refs::Resolved<H>,
+    scan: &fori_work::Scan,
+    mut records: Vec<Record<H>>,
+    names: &[u8],
+) -> Result<ExitStatus> {
     let mut buf = Vec::new();
     if opts.branch {
-        branch(&mut buf, opts, &head)?;
+        branch(&mut buf, opts, head)?;
         ctx.out.write_all(&buf).map_err(output_error)?;
     }
     records.sort_unstable_by_key(|r| names.get(r.name.clone()));

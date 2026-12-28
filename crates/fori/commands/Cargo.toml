@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 fori-core.workspace = true
 fori-diff.workspace = true
+fori-history.workspace = true
 fori-index.workspace = true
 fori-odb.workspace = true
 fori-refs.workspace = true

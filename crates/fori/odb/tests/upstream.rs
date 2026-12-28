@@ -232,7 +232,18 @@ fn receive<H: HashKind>(pack: &[u8]) -> Test {
     assert!(store.receive_pack(One(pack), &opts).is_err());
     assert_eq!(fs::read_dir(&dir)?.count(), 1);
     assert_eq!(fs::read(&existing)?, b"old");
-    fs::remove_file(existing)?;
+    fs::remove_file(&existing)?;
+    // A dangling link passes an existence preflight but prevents the final hard link.
+    let keep = fori_odb::ReceiveOptions { keep: Some(b"late".to_vec()), ..Default::default() };
+    for ext in ["pack", "rev", "idx"] {
+        let occupied = existing.with_extension(ext);
+        std::os::unix::fs::symlink("absent", &occupied)?;
+        assert!(store.receive_pack(pack, &keep).is_err());
+        assert_eq!(fs::read_link(&occupied)?, PathBuf::from("absent"));
+        fs::remove_file(occupied)?;
+        assert_eq!(fs::read_dir(&dir)?.count(), 0, "left files after failure publishing {ext}");
+    }
+    eprintln!("{}: late pack, rev, idx link failures rolled back; no temp files, keep or sidecars", H::FORMAT.name());
     let result = store.receive_pack(One(pack), &opts)?;
     let piped = store.receive_pack(extra.as_slice(), &fori_odb::ReceiveOptions { pipe: true, ..Default::default() })?;
     assert_eq!(piped.tail, [1]);
@@ -253,6 +264,13 @@ fn receive<H: HashKind>(pack: &[u8]) -> Test {
         cli.git(&["fsck", "--full"], &[]);
         eprintln!("{} CLI index-pack: .idx .rev .pack byte-identical; verify-pack and fsck passed", H::FORMAT.name());
     }
+    // A conflicting custom output must not remove an already indexed peer pack.
+    let custom = dir.join("custom.idx");
+    std::os::unix::fs::symlink("absent", &custom)?;
+    let conflict = fori_odb::ReceiveOptions { output: Some(custom.clone()), ..Default::default() };
+    assert!(store.receive_pack(pack, &conflict).is_err());
+    fs::remove_file(&custom)?;
+    assert!(!custom.with_extension("rev").exists());
     target.git(&["verify-pack", &format!(".git/objects/pack/{name}.idx")], &[]);
     target.git(&["fsck", "--full"], &[]);
     Ok(())

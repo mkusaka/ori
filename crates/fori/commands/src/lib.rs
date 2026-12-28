@@ -3,6 +3,7 @@
 
 mod add;
 mod cat_file;
+mod commit;
 mod diff;
 mod hooks;
 mod index_pack;
@@ -37,6 +38,7 @@ pub(crate) struct Context<'a> {
     pub overrides: Vec<OsString>,
     pub git_dir: Option<OsString>,
     storage: std::cell::OnceCell<fori_repo::Storage>,
+    author_env: Option<[OsString; 3]>,
 }
 
 impl Context<'_> {
@@ -79,14 +81,10 @@ const COMMANDS: &[(&[u8], Driver)] = &[
     (b"status", status::run),
     (b"add", add::run),
     (b"diff", diff::run),
-    (b"commit", pending),
+    (b"commit", commit::run),
     (b"cat-file", cat_file::run),
     (b"index-pack", index_pack::run),
 ];
-
-fn pending(_: &mut Context<'_>, _: &[OsString]) -> Result<ExitStatus> {
-    Err(Error::unsupported("command"))
-}
 
 pub fn run(args: &[OsString]) -> ExitStatus {
     let stdout = io::stdout();

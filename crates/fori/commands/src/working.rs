@@ -40,6 +40,7 @@ pub(super) enum Action<H: HashKind> {
 pub(super) struct Updates<H: HashKind> {
     names: Vec<u8>,
     items: Vec<(Range<usize>, Action<H>)>,
+    compared: Vec<usize>,
 }
 
 impl<H: HashKind> Updates<H> {
@@ -53,7 +54,54 @@ impl<H: HashKind> Updates<H> {
         self.items.is_empty()
     }
 
-    pub(super) fn encode(&self, ctx: &Context<'_>, base: &Snapshot<H>) -> Result<Vec<u8>> {
+    // Preserve already observed content comparisons: a filter must never be replayed.
+    pub(super) fn compared(&mut self, position: usize) {
+        self.compared.push(position);
+    }
+
+    fn check_racy(&mut self, ctx: &Context<'_>, base: &Snapshot<H>) -> Result<()> {
+        let opts = policy(ctx)?;
+        let mut cursor = base.index.cursor();
+        let mut pending = Vec::new();
+        while let Some(entry) = cursor.advance()? {
+            if entry.stage != 0
+                || entry.flags.assume_valid
+                || entry.flags.skip_worktree
+                || !entry.stat.is_racy(entry.mode, base.timestamp(), opts.nanoseconds)
+            {
+                continue;
+            }
+            let pos = cursor.position();
+            if self.compared.binary_search(&pos).is_err() {
+                pending.push(pos);
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let store = ctx.objects::<H>()?;
+        let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;
+        let mut cleaner =
+            fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?;
+        let mut data = Vec::new();
+        for pos in pending {
+            let ordinal = pos.checked_sub(1).ok_or_else(|| Error::corrupt("index position"))?;
+            let Some(file) = scan.tracked.get(ordinal).ok_or_else(|| Error::corrupt("scan length"))? else { continue };
+            cursor.seek(ordinal)?;
+            let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("index position"))?;
+            if entry.stat.compare(entry.mode, &file.stat, file.mode, opts, true, false) != fori_index::Comparison::Clean
+            {
+                continue;
+            }
+            cleaner.read(entry.path, file, &mut data)?;
+            if fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? != entry.id {
+                self.push(entry.path, Action::Racy);
+            }
+        }
+        Ok(())
+    }
+
+    fn encode(&self, ctx: &Context<'_>, base: &Snapshot<H>) -> Result<Vec<u8>> {
         let mut edits = Vec::with_capacity(self.items.len());
         let mut dirty = Vec::new();
         for (range, action) in &self.items {
@@ -74,6 +122,7 @@ impl<H: HashKind> Updates<H> {
             Edit::Put(e) => e.path,
             Edit::Remove(p) | Edit::Stat(p, _) => *p,
         });
+        dirty.sort_unstable();
         let options = WriteOptions {
             skip_hash: ctx.repo.config.boolean("index.skiphash", false)?,
             timestamp: base.timestamp(),
@@ -92,7 +141,7 @@ impl<H: HashKind> Snapshot<H> {
     }
 }
 
-pub(super) fn lock_index(ctx: &Context<'_>) -> Result<Lock> {
+fn lock_index(ctx: &Context<'_>) -> Result<Lock> {
     use std::os::unix::fs::PermissionsExt;
     let shared = ctx.storage()?.shared_repository;
     let lock = Lock::take_index(&ctx.repo.layout.index_file, fori_core::FileMode::Normal)?;
@@ -106,7 +155,7 @@ pub(super) fn lock_index(ctx: &Context<'_>) -> Result<Lock> {
     Ok(lock)
 }
 
-pub(super) fn write(ctx: &Context<'_>, lock: &mut Lock, bytes: &[u8]) -> Result<()> {
+fn write(ctx: &Context<'_>, lock: &mut Lock, bytes: &[u8]) -> Result<()> {
     lock.write_all(bytes).map_err(|e| Error::io("write index", lock.path(), e))?;
     if ctx.storage()?.fsync_index {
         fori_core::fsync(lock.file()).map_err(|e| Error::io("sync index", lock.path(), e))?;
@@ -114,8 +163,68 @@ pub(super) fn write(ctx: &Context<'_>, lock: &mut Lock, bytes: &[u8]) -> Result<
     Ok(())
 }
 
-pub(super) fn publish(ctx: &Context<'_>, mut lock: Lock, bytes: &[u8]) -> Result<()> {
-    write(ctx, &mut lock, bytes)?;
-    lock.commit()?;
-    ctx.post_index_change()
+pub(super) struct LockedIndex<H: HashKind> {
+    lock: Lock,
+    base: Snapshot<H>,
+}
+
+impl<H: HashKind> LockedIndex<H> {
+    pub(super) fn take(ctx: &Context<'_>) -> Result<Self> {
+        let lock = lock_index(ctx)?;
+        let base = Snapshot::read(&ctx.repo.layout.index_file)?;
+        Ok(Self { lock, base })
+    }
+
+    pub(super) fn optional(ctx: &Context<'_>, base: Snapshot<H>) -> Option<Self> {
+        if !ctx.optional_locks {
+            return None;
+        }
+        let lock = lock_index(ctx).ok()?;
+        base.unchanged(&ctx.repo.layout.index_file).then_some(Self { lock, base })
+    }
+
+    pub(super) fn base(&self) -> &Snapshot<H> {
+        &self.base
+    }
+
+    pub(super) fn check(self, ctx: &Context<'_>, mut updates: Updates<H>) -> Result<CheckedIndex<H>> {
+        updates.check_racy(ctx, &self.base)?;
+        let changed = !updates.is_empty();
+        let index = if changed { fori_index::Index::parse(updates.encode(ctx, &self.base)?)? } else { self.base.index };
+        Ok(CheckedIndex { lock: self.lock, index, changed })
+    }
+}
+
+pub(super) struct CheckedIndex<H: HashKind> {
+    lock: Lock,
+    index: fori_index::Index<H>,
+    changed: bool,
+}
+
+impl<H: HashKind> CheckedIndex<H> {
+    pub(super) fn tree(&mut self, ctx: &Context<'_>, objects: &fori_odb::ObjectStore<H>) -> Result<Id<H>> {
+        let (tree, payload) = fori_diff::trees_with_cache(&crate::stage::Store(objects), &self.index)?;
+        if self.index.extension(b"TREE") != Some(&payload) {
+            let bytes = self.index.with_cache_tree(&payload, ctx.repo.config.boolean("index.skiphash", false)?)?;
+            self.index = fori_index::Index::parse(bytes)?;
+            self.changed = true;
+        }
+        Ok(tree)
+    }
+
+    pub(super) fn publish(mut self, ctx: &Context<'_>) -> Result<()> {
+        if !self.changed {
+            return Ok(());
+        }
+        write(ctx, &mut self.lock, self.index.as_bytes())?;
+        self.lock.commit()?;
+        ctx.post_index_change()
+    }
+
+    pub(super) fn close(mut self, ctx: &Context<'_>) -> Result<fori_core::ClosedLock> {
+        write(ctx, &mut self.lock, self.index.as_bytes())?;
+        let held = self.lock.close()?;
+        ctx.post_index_change()?;
+        Ok(held)
+    }
 }

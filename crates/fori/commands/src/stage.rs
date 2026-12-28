@@ -66,6 +66,10 @@ impl<H: HashKind> Snapshot<H> {
 pub(super) struct Store<'a, H: HashKind>(pub &'a ObjectStore<H>);
 
 impl<H: HashKind> Trees<H> for Store<'_, H> {
+    fn contains(&self, id: Id<H>) -> Result<bool> {
+        self.0.contains(&id)
+    }
+
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
         if self.0.read(&id, out)? != ObjectKind::Tree {
             return Err(Error::corrupt("expected tree"));
@@ -99,6 +103,9 @@ pub(super) fn changes<H: HashKind>(
 }
 
 pub(super) fn letter<H: HashKind>(change: Change<'_, H>) -> u8 {
+    if change.unmerged {
+        return b'U';
+    }
     match (change.before, change.after) {
         (None, None) => b'U',
         (None, _) => b'A',

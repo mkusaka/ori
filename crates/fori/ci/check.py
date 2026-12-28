@@ -17,7 +17,8 @@ ALLOWED = {
 
 
 def allowed(expr):
-    parts = re.split(r"\s+(OR|AND)\s+|([()])", expr or "")
+    # "MIT/Apache-2.0" is how cargo wrote OR before it had expressions.
+    parts = re.split(r"\s+(OR|AND)\s+|([()])", (expr or "").replace("/", " OR "))
     tokens = iter(t.strip() for t in parts if t and t.strip())
 
     def parse():

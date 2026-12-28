@@ -56,6 +56,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     };
     let options = DiscoverOptions { git_dir: git_dir.as_deref().map(Path::new), worktree, overrides: &overrides };
     let repo = Repository::discover_with(&cwd, &options)?;
-    let mut ctx = Context { repo, out, cwd, overrides, optional_locks, git_dir, storage: Default::default() };
+    let mut ctx =
+        Context { repo, out, cwd, overrides, optional_locks, git_dir, storage: Default::default(), author_env: None };
     driver(&mut ctx, args.as_slice())
 }

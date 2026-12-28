@@ -6,12 +6,15 @@ use fori_refs::{Files, RefName, RefStore, Resolved};
 use fori_repo::{Layout, RefStorage};
 
 pub(super) fn refs<H: HashKind>(layout: &Layout) -> Result<Box<dyn RefStore<H>>> {
+    refs_with_sync(layout, false)
+}
+
+pub(super) fn refs_with_sync<H: HashKind>(layout: &Layout, sync: bool) -> Result<Box<dyn RefStore<H>>> {
     match layout.ref_storage {
-        RefStorage::Files => Ok(Box::new(Files::new(&layout.git_dir, &layout.common_dir))),
-        RefStorage::Reftable if layout.git_dir == layout.common_dir => {
-            Ok(Box::new(fori_refs::Reftable::new(&layout.git_dir)))
+        RefStorage::Files => Ok(Box::new(Files::new(&layout.git_dir, &layout.common_dir).with_fsync(sync))),
+        RefStorage::Reftable => {
+            Ok(Box::new(fori_refs::Reftable::with_common_dir(&layout.git_dir, &layout.common_dir).with_fsync(sync)))
         }
-        RefStorage::Reftable => Err(Error::unsupported("linked reftable worktree")),
     }
 }
 

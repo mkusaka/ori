@@ -5,7 +5,7 @@ use crate::{
     stage::Snapshot,
     working::{self, Action, Updates},
 };
-use fori_core::{Error, Format, HashKind, Lock, ObjectKind, RepoPath, Result, Sha1, Sha256, hash_object};
+use fori_core::{Error, Format, HashKind, ObjectKind, RepoPath, Result, Sha1, Sha256, hash_object};
 use fori_index::{Comparison, StatData};
 use fori_work::{Cleaner, FileStat, Untracked, scan};
 use std::{
@@ -41,22 +41,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     ctx.root()?;
     working::policy(ctx)?;
-    let lock = working::lock_index(ctx)?;
-    if !opts.update && !opts.all && opts.paths.is_empty() {
-        return Ok(ExitStatus::Success);
-    }
     match ctx.repo.layout.format {
-        Format::Sha1 => apply::<Sha1>(ctx, opts, lock),
-        Format::Sha256 => apply::<Sha256>(ctx, opts, lock),
+        Format::Sha1 => apply::<Sha1>(ctx, opts),
+        Format::Sha256 => apply::<Sha256>(ctx, opts),
     }
 }
 
-fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, lock: Lock) -> Result<ExitStatus> {
-    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let updates = plan(ctx, &base, &opts)?;
+fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
+    let locked = working::LockedIndex::<H>::take(ctx)?;
+    if !opts.update && !opts.all && opts.paths.is_empty() {
+        return Ok(ExitStatus::Success);
+    }
+    let updates = plan(ctx, locked.base(), &opts)?;
     if !opts.dry && !updates.is_empty() {
-        let bytes = updates.encode(ctx, &base)?;
-        working::publish(ctx, lock, &bytes)?;
+        locked.check(ctx, updates)?.publish(ctx)?;
     }
     Ok(ExitStatus::Success)
 }
@@ -100,6 +98,10 @@ fn show(out: &mut dyn std::io::Write, path: &[u8], remove: bool) -> Result<()> {
         .map_err(output_error)
 }
 
+pub(super) fn tracked<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>) -> Result<Updates<H>> {
+    plan(ctx, base, &Options { update: true, ..Options::default() })
+}
+
 fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'_>) -> Result<Updates<H>> {
     let specs = opts.paths.iter().map(|path| normalize(&ctx.repo.layout.prefix, path)).collect::<Result<Vec<_>>>()?;
     let selected = |name: &[u8]| specs.is_empty() || specs.iter().any(|s| matches(s, name));
@@ -121,6 +123,9 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
             return Err(Error::invalid(format!("pathspec '{name}' did not match any files")));
         }
     }
+    if scan.untracked.iter().any(|p| selected(p) && p.ends_with(b"/")) {
+        return Err(Error::unsupported("nested repository"));
+    }
     let store = ctx.objects::<H>()?;
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?.for_add();
     let mut updates = Updates::default();
@@ -129,6 +134,7 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut previous_conflict = Vec::new();
     for actual in &scan.tracked {
+        let position = cursor.position().saturating_add(1);
         let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
         if !selected(entry.path) || entry.flags.assume_valid || entry.flags.skip_worktree {
             continue;
@@ -158,6 +164,9 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
         }
         let mode = working::mode(file, Some(entry.mode), policy)?;
         let read = cleaner.read(entry.path, file, &mut data)?;
+        if entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds) {
+            updates.compared(position);
+        }
         let id = if opts.dry { hash_object(ObjectKind::Blob, &data)? } else { store.write(ObjectKind::Blob, &data)? };
         if id == entry.id && mode == entry.mode && entry.stage == 0 && !entry.flags.intent_to_add {
             if entry.stat != read.stat.stat {
@@ -170,9 +179,6 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
         }
     }
     for path in scan.untracked.iter().filter(|p| selected(p)) {
-        if path.ends_with(b"/") {
-            return Err(Error::unsupported("nested repository"));
-        }
         let full = ctx.root()?.join(OsStr::from_bytes(path));
         let meta = fs::symlink_metadata(&full).map_err(|e| Error::io("stat", &full, e))?;
         let file = FileStat { mode: meta.mode(), stat: StatData::from(&meta) };
@@ -183,29 +189,6 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, base: &Snapshot<H>, opts: &Options<'
         } else {
             let id = store.write(ObjectKind::Blob, &data)?;
             updates.push(path, Action::Put(id, mode, read.stat.stat));
-        }
-    }
-    // Rewriting the index moves its racy boundary even for paths outside the pathspec.
-    // Preserve a dirty equal-stat entry by smudging its size (Git read-cache.c:2978).
-    if !opts.dry && !updates.is_empty() && !specs.is_empty() {
-        let mut cursor = base.index.cursor();
-        for actual in &scan.tracked {
-            let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
-            let Some(file) = actual else { continue };
-            if entry.stage != 0
-                || entry.flags.skip_worktree
-                || entry.flags.assume_valid
-                || selected(entry.path)
-                || !entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds)
-                || entry.stat.compare(entry.mode, &file.stat, file.mode, policy, entry.id == empty_blob, false)
-                    != Comparison::Clean
-            {
-                continue;
-            }
-            cleaner.read(entry.path, file, &mut data)?;
-            if hash_object(ObjectKind::Blob, &data)? != entry.id {
-                updates.push(entry.path, Action::Racy);
-            }
         }
     }
     Ok(updates)

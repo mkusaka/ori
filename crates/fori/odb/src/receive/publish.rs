@@ -1,9 +1,9 @@
 use super::{Batch, ReceiveOptions, ReceivedPack, invalid, io_error};
 use crate::write::shared;
-use fori_core::{Error, FileDigest, FileMode, HashKind, Id, Reason, Result, TempFile};
+use fori_core::{Error, FileDigest, FileMode, HashKind, Id, Result, TempFile};
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 struct Row<H: HashKind> {
@@ -92,20 +92,57 @@ fn compare(file: &fs::File, path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn add(temp: TempFile, path: PathBuf, keep: bool) -> Result<bool> {
-    let file = temp.file().try_clone().map_err(io_error)?;
-    match temp.persist_new(&path) {
-        Ok(()) => Ok(true),
-        Err(e)
-            if matches!(e.reason(),Reason::Io{source,..} if source.kind()==io::ErrorKind::AlreadyExists)
-                && path.is_file() =>
-        {
-            if !keep {
-                compare(&file, &path)?;
+// Keep the private names and descriptors alive until the last link succeeds. This
+// also prevents inode reuse if another writer removes or replaces one of our links.
+struct Publication<H: HashKind> {
+    pack: PathBuf,
+    checksum: Id<H>,
+    links: Vec<(TempFile, PathBuf)>,
+}
+impl<H: HashKind> Publication<H> {
+    fn new(pack: PathBuf, checksum: Id<H>) -> Self {
+        Self { pack, checksum, links: Vec::with_capacity(4) }
+    }
+    fn link(&mut self, temp: TempFile, path: PathBuf, keep: bool) -> Result<bool> {
+        match fs::hard_link(temp.path(), &path) {
+            Ok(()) => {
+                self.links.push((temp, path));
+                Ok(true)
             }
-            Ok(false)
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_file() => {
+                if !keep {
+                    compare(temp.file(), &path)?;
+                }
+                Ok(false)
+            }
+            Err(e) => Err(Error::io("link", path, e)),
         }
-        Err(e) => Err(e),
+    }
+    fn commit(mut self) {
+        self.links.clear();
+    }
+    fn adopted(&self) -> bool {
+        // Even with a custom -o, another Git may have finished the canonical index.
+        let Ok(file) = fs::File::open(self.pack.with_extension("idx")) else { return false };
+        let Some(pos) = file.metadata().ok().and_then(|m| m.len().checked_sub((2 * H::LEN) as u64)) else {
+            return false;
+        };
+        let mut buf = H::Bytes::default();
+        file.read_exact_at(buf.as_mut(), pos).is_ok() && buf.as_ref() == self.checksum.as_bytes()
+    }
+}
+impl<H: HashKind> Drop for Publication<H> {
+    fn drop(&mut self) {
+        for (file, path) in self.links.iter().rev() {
+            if (path == &self.pack || path == &self.pack.with_extension("rev")) && self.adopted() {
+                continue;
+            }
+            if let (Ok(ours), Ok(current)) = (file.file().metadata(), fs::symlink_metadata(path))
+                && (ours.dev(), ours.ino()) == (current.dev(), current.ino())
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 }
 pub(super) fn install<H: HashKind>(
@@ -149,6 +186,7 @@ pub(super) fn install<H: HashKind>(
             compare(file.file(), path)?;
         }
     }
+    let mut publication = Publication::new(pack.clone(), checksum);
     let mut kept = false;
     if let Some(message) = &opts.keep {
         let mut keep = TempFile::new(pack.parent().ok_or_else(invalid)?, FileMode::Private)?;
@@ -157,11 +195,44 @@ pub(super) fn install<H: HashKind>(
             keep.write_all(b"\n").map_err(io_error)?;
         }
         shared(keep.path(), mode)?;
-        kept = add(keep, pack.with_extension("keep"), true)?;
+        kept = publication.link(keep, pack.with_extension("keep"), true)?;
     }
     for (file, path) in files {
-        // Another writer may already rely on a link once it is visible.
-        add(file, path, false)?;
+        publication.link(file, path, false)?;
     }
+    publication.commit();
     Ok(ReceivedPack { checksum, count, kept, tail })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fori_core::Sha1;
+
+    #[test]
+    fn peer_adopts_pack_before_custom_index_failure() -> Result<()> {
+        let dir = std::env::temp_dir();
+        let mut temp = TempFile::new(&dir, FileMode::ReadOnly)?;
+        let pack = temp.path().with_extension("pack");
+        let idx = pack.with_extension("idx");
+        let mut hash = <Sha1 as HashKind>::File::default();
+        let header = b"PACK\x00\x00\x00\x02\x00\x00\x00\x00";
+        hash.update(header);
+        let checksum = hash.finish();
+        temp.write_all(header).map_err(io_error)?;
+        temp.write_all(checksum.as_bytes()).map_err(io_error)?;
+        let mut publishing = Publication::new(pack.clone(), checksum);
+        assert!(publishing.link(temp, pack.clone(), false)?);
+        // Model the other process publishing the canonical index after our pack link.
+        let mut empty = b"\xfftOc\0\0\0\x02".to_vec();
+        empty.resize(1032, 0);
+        sidecar(&idx, empty, checksum)?.persist_new(&idx)?;
+        let other = TempFile::new(&dir, FileMode::ReadOnly)?;
+        assert!(publishing.link(other, dir.clone(), false).is_err());
+        drop(publishing);
+        assert!(pack.is_file() && idx.is_file());
+        fs::remove_file(idx).map_err(io_error)?;
+        fs::remove_file(pack).map_err(io_error)?;
+        Ok(())
+    }
 }

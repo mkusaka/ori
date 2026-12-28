@@ -27,7 +27,7 @@ hyper = { version = "1.13", default-features = false, features = ["client", "htt
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 memchr = "2.8.4"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-platform-verifier = "0.7"
 rustix = { version = "1.1.7", features = ["fs", "process"] }
 sha1 = { version = "0.11.0", default-features = false }

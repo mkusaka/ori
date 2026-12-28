@@ -177,6 +177,7 @@ fn check_pairs(f: &Fixture, pairs: &[(Vec<u8>, Vec<u8>)]) -> Test {
         "--ignore-space-at-eol",
         "--ignore-blank-lines",
         "--no-indent-heuristic",
+        "--text",
         "-U0",
         "--inter-hunk-context=4",
     ] {
@@ -192,6 +193,7 @@ fn check_pairs(f: &Fixture, pairs: &[(Vec<u8>, Vec<u8>)]) -> Test {
             "--ignore-space-at-eol" => options.diff.whitespace = Whitespace::IgnoreSpaceAtEol,
             "--ignore-blank-lines" => options.diff.ignore_blank_lines = true,
             "--no-indent-heuristic" => options.diff.indent_heuristic = false,
+            "--text" => options.force_text = true,
             "-U0" => options.context = 0,
             "--inter-hunk-context=4" => options.inter_hunk = 4,
             _ => (),
@@ -232,7 +234,7 @@ fn check_pairs(f: &Fixture, pairs: &[(Vec<u8>, Vec<u8>)]) -> Test {
 #[test]
 fn random_patches() -> Test {
     let count = std::env::var("FORI_TEXT_PAIRS").ok().map(|s| s.parse()).transpose()?.unwrap_or(64);
-    eprintln!("{count} random pairs, 13 Git diff modes");
+    eprintln!("{count} random pairs, 14 Git diff modes");
     patches(count)
 }
 
@@ -253,7 +255,7 @@ fn history_patches() -> Test {
             }
         }
     }
-    eprintln!("{} Git C history pairs, 13 Git diff modes", pairs.len());
+    eprintln!("{} Git C history pairs, 14 Git diff modes", pairs.len());
     assert!(pairs.len() >= 8);
     let mut merger = Merger::default();
     let mut triples = 0;
@@ -320,7 +322,7 @@ fn builtin_headers() -> Test {
         let mut actual = Vec::new();
         workspace.unified(&old, &new, Unified { context: 1, driver, ..Unified::default() }, &mut actual)?;
         let upstream = expected.get(name.as_str()).ok_or_else(|| format!("missing {name}"))?;
-        assert_eq!(String::from_utf8_lossy(&actual), String::from_utf8_lossy(upstream), "{name}");
+        assert_eq!(&actual, upstream, "{name}");
     }
     Ok(())
 }
@@ -450,6 +452,71 @@ fn check_merge(f: &Fixture, merger: &mut Merger, index: usize, base: &[u8], ours
             let around = |s: &[u8]| String::from_utf8_lossy(&s[k.saturating_sub(80)..s.len().min(k + 80)]).into_owned();
             panic!("{arg} {index} byte {k}: actual {:?} expected {:?}", around(&actual.data), around(&expected.stdout));
         }
+    }
+    Ok(())
+}
+
+// Batch the oracle, not the implementation under test. The base consists
+// exclusively of unique keys. Surviving keys stay in order; no replacement
+// can match a key. Thus the two base scripts have no alignment choices.
+// Four shared alphanumeric lines prevent conflict coalescing across cases.
+#[test]
+fn independent_replacements() -> Test {
+    let f = Fixture::new("replacements")?;
+    let mut rng = Random(781);
+    let mut files = [Vec::new(), Vec::new(), Vec::new()];
+    let mut ends = Vec::new();
+    for case in 0..3072 {
+        let [base, ours, theirs] = &mut files;
+        for n in 0..4 {
+            let key = format!("case {case} boundary {n}\n");
+            for side in [&mut *base, &mut *ours, &mut *theirs] {
+                side.extend_from_slice(key.as_bytes());
+            }
+        }
+        for n in 0..=rng.draw(6) {
+            let key = format!("old {case} {n}\n");
+            base.extend_from_slice(key.as_bytes());
+            for side in [&mut *ours, &mut *theirs] {
+                match rng.draw(6) {
+                    0 => (),
+                    1 | 2 => side.extend_from_slice(key.as_bytes()),
+                    _ => {
+                        let len = 1 + rng.draw(7);
+                        side.extend(rng.text(len));
+                        if !side.ends_with(b"\n") {
+                            side.push(b'\n');
+                        }
+                    }
+                }
+            }
+        }
+        ends.push([base.len(), ours.len(), theirs.len()]);
+    }
+    for (name, bytes) in ["base", "ours", "theirs"].into_iter().zip(&files) {
+        fs::write(f.root.join(name), bytes)?;
+    }
+    let mut merger = Merger::default();
+    for (style, flag) in
+        [(Style::Merge, "--diff-algorithm=myers"), (Style::Diff3, "--diff3"), (Style::ZDiff3, "--zdiff3")]
+    {
+        let expected = f.command().args(["merge-file", "-p", flag, "ours", "base", "theirs"]).output()?;
+        let settings = Settings { style, base: b"base", ours: b"ours", theirs: b"theirs", ..Settings::default() };
+        let mut start = [0; 3];
+        let mut consumed = 0;
+        let mut conflicts = 0;
+        for (case, &end) in ends.iter().enumerate() {
+            let [base, ours, theirs] = std::array::from_fn(|i| &files[i][start[i]..end[i]]);
+            let result = merger.merge_file(base, ours, theirs, settings)?;
+            let next = consumed + result.data.len();
+            assert_eq!(expected.stdout.get(consumed..next), Some(result.data.as_slice()), "{style:?} case {case}");
+            conflicts += result.conflicts;
+            consumed = next;
+            start = end;
+        }
+        assert_eq!(expected.status.code(), Some(conflicts.min(127) as i32));
+        assert_eq!(expected.stdout.len(), consumed);
+        eprintln!("{style:?}: {} independent replacement triples, {conflicts} conflicts, {consumed} bytes", ends.len());
     }
     Ok(())
 }
