@@ -8,11 +8,9 @@ mod paths;
 use paths::Paths;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Parents {
-    #[default]
-    Any,
-    Merges,
-    NonMerges,
+pub struct Parents {
+    pub min: usize,
+    pub max: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -201,10 +199,9 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 continue;
             }
             let count = self.paths.rewritten_counts.get(&pos).copied().unwrap_or(count);
-            match self.options.parents {
-                Parents::Merges if count < 2 => continue,
-                Parents::NonMerges if count >= 2 => continue,
-                _ => {}
+            let Parents { min, max } = self.options.parents;
+            if count < min || max.is_some_and(|limit| count > limit) {
+                continue;
             }
             if self.options.skip != 0 {
                 self.options.skip -= 1;

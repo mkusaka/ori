@@ -89,6 +89,10 @@ fn random_history<H: HashKind>() -> Test {
     let repo = Repo::init::<H>()?;
     let mut input = String::new();
     let mut seed = 1307u32 + H::LEN as u32;
+    println!(
+        "{} fast-import seed={seed}: roots 1,2,3; criss-cross 4,5; four parents 42; equal/skew dates, random merges",
+        H::FORMAT.name()
+    );
     let mut next = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         seed >> 8
@@ -344,6 +348,7 @@ fn compare<H: HashKind>(repo: &Repo, graph: Option<Graph<H>>) -> Test {
         let symmetric = history.symmetric(left, right, options)?.collect::<fori_core::Result<Vec<_>>>()?;
         assert_eq!(symmetric, repo.list::<H>(&["rev-list", arg, "b80...b81", "--", path])?, "{arg} symmetric path");
     }
+    let mut checked = String::new();
     for (args, options) in [
         (vec![], Options::default()),
         (vec!["--full-history"], Options { full_history: true, ..Default::default() }),
@@ -353,11 +358,17 @@ fn compare<H: HashKind>(repo: &Repo, graph: Option<Graph<H>>) -> Test {
             vec!["--reverse", "--skip=3", "--max-count=11"],
             Options { reverse: true, skip: 3, max_count: Some(11), ..Default::default() },
         ),
-        (vec!["--merges"], Options { parents: Parents::Merges, ..Default::default() }),
-        (vec!["--no-merges"], Options { parents: Parents::NonMerges, ..Default::default() }),
+        (vec!["--merges"], Options { parents: Parents { min: 2, max: None }, ..Default::default() }),
+        (vec!["--no-merges"], Options { parents: Parents { min: 0, max: Some(1) }, ..Default::default() }),
+        (vec!["--max-parents=0"], Options { parents: Parents { min: 0, max: Some(0) }, ..Default::default() }),
+        (
+            vec!["--min-parents=2", "--max-parents=2"],
+            Options { parents: Parents { min: 2, max: Some(2) }, ..Default::default() },
+        ),
         (vec!["--until=@1700000004"], Options { until: Some(1700000004), ..Default::default() }),
         (vec!["--since=@1700000002"], Options { since: Some(1700000002), ..Default::default() }),
     ] {
+        write!(checked, " {}", args.join(" "))?;
         let mut argv = vec!["rev-list"];
         argv.extend(args);
         argv.push("b80");
@@ -375,7 +386,10 @@ fn compare<H: HashKind>(repo: &Repo, graph: Option<Graph<H>>) -> Test {
         }
         assert_eq!(actual, expected, "{argv:?}");
     }
-    println!("{}: rev-list orders, ranges, limits with/without path and merge bases matched", H::FORMAT.name());
+    println!(
+        "{}: matched Git rev-list with/without {path}: default --topo-order --date-order --author-date-order a..b ^a a...b --ancestry-path{checked}; merge-base single/--all/--octopus and ahead-behind",
+        H::FORMAT.name()
+    );
     Ok(())
 }
 
