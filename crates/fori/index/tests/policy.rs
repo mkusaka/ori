@@ -34,6 +34,26 @@ fn comparisons() {
     let later = StatData { ctime: Timestamp { sec: 1, nsec: 0 }, ..stat };
     assert!(!stat.matches(&later, opts));
     assert!(stat.matches(&later, StatOptions { trust_ctime: false, ..opts }));
+    let minimal = StatOptions { check_stat: false, ..opts };
+    let ns = Timestamp { sec: 0, nsec: 1 };
+    for actual in [
+        later,
+        StatData { ino: 3, ..stat },
+        StatData { uid: 4, ..stat },
+        StatData { gid: 5, ..stat },
+        StatData { mtime: ns, ..stat },
+        StatData { ctime: ns, ..stat },
+    ] {
+        assert!(!stat.matches(&actual, opts));
+        assert!(stat.matches(&actual, minimal));
+    }
+    assert!(!stat.matches(&StatData { size: 8, ..stat }, minimal));
+    assert!(!stat.matches(&StatData { mtime: later.ctime, ..stat }, minimal));
+    assert!(stat.matches(&StatData { mtime: ns, ctime: ns, ..stat }, StatOptions { nanoseconds: false, ..opts }));
+    assert!(stat.matches(&StatData { dev: 7, ..stat }, opts));
+    assert!(!stat.matches(&StatData { dev: 7, ..stat }, StatOptions { check_device: true, ..opts }));
+    assert_eq!(StatData::stored_size(1u64 << 32), 0x8000_0000);
+    assert_eq!(StatData::stored_size((1u64 << 32) + 7), 7);
     let compare = |mode, disk, options, changed| stat.compare(mode, &stat, disk, options, false, changed);
     assert_eq!(compare(0o100644, 0o100755, opts, false), Comparison::ModeChanged);
     assert_eq!(compare(0o100644, 0o100755, StatOptions { file_mode: false, ..opts }, false), Comparison::Clean);
@@ -41,6 +61,10 @@ fn comparisons() {
     assert_eq!(compare(0o120000, 0o100644, StatOptions { symlinks: false, ..opts }, false), Comparison::Clean);
     assert_eq!(compare(0o160000, 0o040000, opts, false), Comparison::Clean);
     assert_eq!(compare(0o160000, 0o040000, opts, true), Comparison::DataChanged);
+    assert_eq!(compare(0o100644, 0o100655, opts, false), Comparison::Clean);
+    eprintln!(
+        "stat: checkStat minimal/default, trustctime, uid/gid/inode/device, nanoseconds, fileMode owner x, symlink fallback, gitlink HEAD and 32-bit size passed"
+    );
 }
 #[test]
 fn racy_stat_update() -> Result<()> {

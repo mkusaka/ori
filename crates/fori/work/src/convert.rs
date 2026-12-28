@@ -73,6 +73,7 @@ pub(crate) fn normalize(
     config: &Config,
     attrs: &Resolved<'_>,
     data: &mut Vec<u8>,
+    writing: Option<&[u8]>,
     indexed: impl FnOnce() -> Result<bool>,
 ) -> Result<()> {
     let input = config.get("core.autocrlf").is_some_and(|v| v.eq_ignore_ascii_case(b"input"));
@@ -100,11 +101,20 @@ pub(crate) fn normalize(
                     && (auto || !input && config.get("core.eol").is_some_and(|v| v.eq_ignore_ascii_case(b"crlf"))),
             );
             let unsafe_change = convert && !checkout || s.lf && checkout && (!detect || !s.crlf || convert);
-            if unsafe_change
-                && !config.get("core.safecrlf").is_some_and(|v| v.eq_ignore_ascii_case(b"warn"))
-                && config.boolean("core.safecrlf", false)?
-            {
-                return Err(Error::invalid("irreversible line ending conversion"));
+            if unsafe_change && let Some(name) = writing {
+                if config.raw("core.safecrlf").is_none()
+                    || config.get("core.safecrlf").is_some_and(|v| v.eq_ignore_ascii_case(b"warn"))
+                {
+                    use std::io::Write;
+                    let (old, new) = if checkout { ("LF", "CRLF") } else { ("CRLF", "LF") };
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "warning: in the working copy of '{}', {old} will be replaced by {new} the next time Git touches it",
+                        String::from_utf8_lossy(name)
+                    );
+                } else if config.boolean("core.safecrlf", false)? {
+                    return Err(Error::invalid("irreversible line ending conversion"));
+                }
             }
             if convert {
                 let mut write = 0;

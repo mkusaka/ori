@@ -1,6 +1,7 @@
 //! One module for each command; each owns the order of its effects.
 #![forbid(unsafe_code)]
 
+mod add;
 mod cat_file;
 mod diff;
 mod hooks;
@@ -35,14 +36,30 @@ pub(crate) struct Context<'a> {
     pub optional_locks: bool,
     pub overrides: Vec<OsString>,
     pub git_dir: Option<OsString>,
+    storage: std::cell::OnceCell<fori_repo::Storage>,
 }
 
 impl Context<'_> {
+    fn storage(&self) -> Result<fori_repo::Storage> {
+        if let Some(opts) = self.storage.get() {
+            return Ok(*opts);
+        }
+        let opts = fori_repo::Storage::new(&self.repo.config)?;
+        Ok(*self.storage.get_or_init(|| opts))
+    }
+
     fn objects<H: HashKind>(&self) -> Result<ObjectStore<H>> {
         let layout = &self.repo.layout;
+        let opts = self.storage()?;
         ObjectStore::open(
             &layout.objects_dir,
-            &StoreOptions { alternates: layout.alternates.clone(), ..Default::default() },
+            &StoreOptions {
+                alternates: layout.alternates.clone(),
+                compression: Some(opts.loose_compression),
+                fsync_loose: opts.fsync_loose,
+                shared_repository: opts.shared_repository,
+                delta_cache_bytes: opts.delta_cache_bytes,
+            },
         )
     }
 
@@ -60,7 +77,7 @@ type Driver = fn(&mut Context<'_>, &[OsString]) -> Result<ExitStatus>;
 const COMMANDS: &[(&[u8], Driver)] = &[
     (b"rev-parse", rev_parse::run),
     (b"status", status::run),
-    (b"add", pending),
+    (b"add", add::run),
     (b"diff", diff::run),
     (b"commit", pending),
     (b"cat-file", cat_file::run),
@@ -82,7 +99,16 @@ pub fn run(args: &[OsString]) -> ExitStatus {
             if matches!(e.reason(),Reason::Io{source,..} if source.kind()==io::ErrorKind::BrokenPipe) {
                 fori_core::broken_pipe()
             }
-            let _ = writeln!(io::stderr().lock(), "fatal: {e}");
+            if let Reason::Locked(path) = e.reason() {
+                // Git lockfile.c:unable_to_lock_message.
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "fatal: Unable to create '{}': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale",
+                    path.display()
+                );
+            } else {
+                let _ = writeln!(io::stderr().lock(), "fatal: {e}");
+            }
             ExitStatus::Fatal
         }
     }

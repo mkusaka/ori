@@ -69,8 +69,10 @@ for p in packages.values():
         path = Path(target["src_path"])
         if not re.search(r"^#!\[forbid\(unsafe_code\)\]$", path.read_text(), re.M):
             errors.append(str(path))
+# The compiler forbids unsafe code; this finds an attribute or a macro that would get around it. The word may be in a string.
+STRING = re.compile(r'r(#*)".*?"\1|"(?:\\.|[^"\\])*"', re.S)
 for path in Path(".").rglob("*.rs"):
-    if "target" not in path.parts and re.search(r"\bunsafe\b", path.read_text()):
+    if "target" not in path.parts and re.search(r"\bunsafe\b", STRING.sub('""', path.read_text())):
         errors.append(str(path))
 if errors:
     raise SystemExit("\n".join(errors))

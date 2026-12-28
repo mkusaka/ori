@@ -113,8 +113,6 @@ impl Random {
 }
 fn patches(count: usize) -> Test {
     let f = Fixture::new("patch")?;
-    fs::create_dir(f.root.join("a"))?;
-    fs::create_dir(f.root.join("b"))?;
     let mut rng = Random(614);
     let mut pairs = Vec::new();
     for i in 0..count {
@@ -125,9 +123,26 @@ fn patches(count: usize) -> Test {
         if i % 3 == 1 && a.len() > 6 {
             b.splice(..0, a.iter().copied().cycle().skip(5).take(a.len()));
         }
-        fs::write(f.root.join(format!("a/{i}")), &a)?;
-        fs::write(f.root.join(format!("b/{i}")), &b)?;
+        if i % 17 == 4 {
+            b.insert(0, 0);
+        }
+        if i % 7 == 6 && a.len() > 8 {
+            let mid = a.len() / 2;
+            b.clear();
+            b.extend_from_slice(&a[mid..]);
+            b.extend_from_slice(&a[..mid]);
+        }
         pairs.push((a, b));
+    }
+    check_pairs(&f, &pairs)
+}
+fn check_pairs(f: &Fixture, pairs: &[(Vec<u8>, Vec<u8>)]) -> Test {
+    let count = pairs.len();
+    fs::create_dir(f.root.join("a"))?;
+    fs::create_dir(f.root.join("b"))?;
+    for (i, (a, b)) in pairs.iter().enumerate() {
+        fs::write(f.root.join(format!("a/{i}")), a)?;
+        fs::write(f.root.join(format!("b/{i}")), b)?;
     }
     let mut workspace = Workspace::default();
     for arg in [
@@ -164,10 +179,14 @@ fn patches(count: usize) -> Test {
         let output = f.command().args(["diff", "--no-index", "--no-color", arg, "a", "b"]).output()?;
         assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
         let mut expected = vec![Vec::new(); count];
+        let mut binary = vec![false; count];
         let mut index = None;
         for line in output.stdout.split_inclusive(|&c| c == b'\n') {
             if line.starts_with(b"diff --git ") {
                 index = None;
+            } else if let Some(path) = line.strip_prefix(b"Binary files a/a/") {
+                let number = path.split(|&c| c == b' ').next().ok_or("binary path")?;
+                binary[std::str::from_utf8(number)?.parse::<usize>()?] = true;
             } else if index.is_none()
                 && let Some(path) = line.strip_prefix(b"+++ b/b/")
             {
@@ -178,7 +197,8 @@ fn patches(count: usize) -> Test {
         }
         for (i, (a, b)) in pairs.iter().enumerate() {
             let mut body = Vec::new();
-            workspace.unified(a, b, options, &mut body);
+            let stat = workspace.unified(a, b, options, &mut body)?;
+            assert_eq!(binary[i], matches!(stat, fori_diff::text::Stat::Binary { .. }), "{arg} pair {i}");
             if body != expected[i] {
                 let pretty = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
                 let k = body.iter().zip(&expected[i]).take_while(|(x, y)| x == y).count();
@@ -191,7 +211,129 @@ fn patches(count: usize) -> Test {
 }
 #[test]
 fn random_patches() -> Test {
-    patches(64)
+    let count = std::env::var("FORI_TEXT_PAIRS").ok().map(|s| s.parse()).transpose()?.unwrap_or(64);
+    eprintln!("{count} random pairs, 13 Git diff modes");
+    patches(count)
+}
+
+#[test]
+#[ignore = "requires FORI_GIT_SOURCE with Git v2.98.0 history"]
+fn history_patches() -> Test {
+    let f = Fixture::new("history")?;
+    let source = std::env::var("FORI_GIT_SOURCE")?;
+    let mut pairs = Vec::new();
+    for path in ["diff.c", "xdiff/xdiffi.c", "builtin/log.c", "merge-ort.c"] {
+        let commits = f.run(&["-C", &source, "log", "-5", "--format=%H", "v2.98.0", "--", path])?;
+        let mut previous = None;
+        for rev in commits.lines() {
+            let object = f.command().args(["-C", &source, "show", &format!("{rev}:{path}")]).output()?;
+            assert!(object.status.success());
+            if let Some(new) = previous.replace(object.stdout.clone()) {
+                pairs.push((object.stdout, new));
+            }
+        }
+    }
+    eprintln!("{} Git C history pairs, 13 Git diff modes", pairs.len());
+    assert!(pairs.len() >= 8);
+    check_pairs(&f, &pairs)
+}
+
+#[test]
+#[ignore = "requires FORI_GIT_SOURCE with t/t4018"]
+fn builtin_headers() -> Test {
+    let f = Fixture::new("headers")?;
+    f.run(&["init", "-q"])?;
+    fs::create_dir(f.root.join("a"))?;
+    fs::create_dir(f.root.join("b"))?;
+    let source = PathBuf::from(std::env::var_os("FORI_GIT_SOURCE").ok_or("need FORI_GIT_SOURCE")?);
+    let mut names = Vec::new();
+    let mut attrs = String::new();
+    for file in fs::read_dir(source.join("t/t4018"))? {
+        let file = file?;
+        let name = file.file_name().into_string().map_err(|_| "filename")?;
+        let Some((driver, _)) = name.split_once('-') else {
+            continue;
+        };
+        if driver.starts_with("custom") {
+            continue;
+        }
+        let old = fs::read(file.path())?;
+        let new = String::from_utf8(old.clone())?.replace("ChangeMe", "IWasChanged");
+        fs::write(f.root.join("a").join(&name), old)?;
+        fs::write(f.root.join("b").join(&name), new)?;
+        attrs.push_str(&format!("{name} diff={driver}\n"));
+        names.push(name);
+    }
+    fs::write(f.root.join(".gitattributes"), attrs)?;
+    let result = f.command().args(["diff", "--no-index", "-U1", "a", "b"]).output()?;
+    assert_eq!(result.status.code(), Some(1));
+    let mut workspace = Workspace::default();
+    let mut expected = std::collections::BTreeMap::new();
+    let mut name = None;
+    for line in result.stdout.split_inclusive(|&c| c == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            name = None;
+        } else if let Some(path) = line.strip_prefix(b"+++ b/b/") {
+            name = Some(std::str::from_utf8(path)?.trim());
+        } else if let Some(key) = name {
+            expected.entry(key).or_insert_with(Vec::new).extend_from_slice(line);
+        }
+    }
+    eprintln!("{} upstream function header fixtures", names.len());
+    assert!(names.len() > 150);
+    for name in names {
+        let old = fs::read(f.root.join("a").join(&name))?;
+        let new = fs::read(f.root.join("b").join(&name))?;
+        let driver = name.split_once('-').ok_or("driver")?.0;
+        let mut actual = Vec::new();
+        workspace.unified(&old, &new, Unified { context: 1, driver, ..Unified::default() }, &mut actual)?;
+        let upstream = expected.get(name.as_str()).ok_or_else(|| format!("missing {name}"))?;
+        assert_eq!(String::from_utf8_lossy(&actual), String::from_utf8_lossy(upstream), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn stats() -> Test {
+    use fori_diff::text::{ShortStat, Stat};
+    let f = Fixture::new("stat")?;
+    fs::create_dir(f.root.join("a"))?;
+    fs::create_dir(f.root.join("b"))?;
+    let mut workspace = Workspace::default();
+    let mut totals = ShortStat::default();
+    let mut expected = String::new();
+    for (name, old, new) in
+        [("file", b"1\n2\n3\n".as_slice(), b"1\n4".as_slice()), ("bin", b"\0old", b"\0new!"), ("empty", b"", b"line\n")]
+    {
+        fs::write(f.root.join("a").join(name), old)?;
+        fs::write(f.root.join("b").join(name), new)?;
+        let mut body = Vec::new();
+        let stat = workspace.unified(old, new, Unified::default(), &mut body)?;
+        totals.record(stat);
+        match stat {
+            Stat::Binary { old, new } => {
+                assert_eq!((old, new), (4, 5));
+                assert!(body.is_empty());
+                expected.push_str("-\t-\t");
+            }
+            Stat::Text { added, deleted } => expected.push_str(&format!("{added}\t{deleted}\t")),
+        }
+        expected.push_str(&format!("{{a => b}}/{name}\n"));
+    }
+    let result = f.command().args(["diff", "--no-index", "--stat", "--numstat", "--shortstat", "a", "b"]).output()?;
+    let output = String::from_utf8(result.stdout)?;
+    for line in expected.lines() {
+        assert!(output.lines().any(|s| s == line), "{line:?} not found in {output:?}");
+    }
+    assert!(
+        output.contains(&format!(
+            "{} files changed, {} insertions(+), {} deletions(-)",
+            totals.files, totals.added, totals.deleted
+        )),
+        "{output}"
+    );
+    assert!(output.contains("Bin 4 -> 5 bytes"));
+    Ok(())
 }
 
 #[test]

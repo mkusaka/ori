@@ -72,12 +72,20 @@ fn check<H: HashKind>() -> Result<(), Box<dyn std::error::Error>> {
         repo.git(&["write-tree"]);
         let original = fs::read(&file)?;
         edits::<H>(&repo, &file)?;
+        eprintln!(
+            "{} v{version}: borrowed paths, lookup, byte roundtrip, 24 seeded update-index edits, H::File checksum, TREE, ls-files --stage --debug -v, fsck, write-tree matched",
+            H::FORMAT.name()
+        );
         fs::write(&file, original)?;
     }
     special::<H>(&repo)?;
     repo.git(&["sparse-checkout", "disable"]);
     large::<H>(&repo)?;
     conflicts::<H>(&repo)?;
+    eprintln!(
+        "{}: matched stages 1/2/3, D/F, resolve-undo, unmerged write-tree failure; intent, assume-valid, skip-worktree, skipHash, split expansion, sparse, UNTR, FSMN and 10000 common-prefix v4 entries with IEOT/EOIE passed",
+        H::FORMAT.name()
+    );
     Ok(())
 }
 fn large<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
@@ -140,6 +148,19 @@ fn conflicts<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>>
     fs::write(&file, out)?;
     assert_eq!(expected, repo.git(&list));
     repo.git(&["fsck"]);
+    let mut cursor = actual.cursor();
+    assert_eq!(cursor.directory(b"a")?, 1..2);
+    let mut replace = put(b"conflict", 2);
+    if let Edit::Put(ref mut e) = replace {
+        e.mode = 0o100755;
+    }
+    let mut partial = Vec::new();
+    actual.write(&[replace], &Default::default(), &mut partial)?;
+    repo.input(&["update-index", "--index-info"], format!("100755 {} 2\tconflict\n", id.hex().as_str()).as_bytes());
+    let expected = repo.git(&list);
+    fs::write(&file, &partial)?;
+    assert_eq!(repo.git(&list), expected);
+    let actual = Index::<H>::parse(partial)?;
     repo.git(&["update-index", "--add", "--cacheinfo", &format!("100644,{},conflict", id.hex().as_str())]);
     let expected = repo.git(&["ls-files", "--resolve-undo"]);
     assert!(!expected.is_empty());
@@ -302,6 +323,17 @@ fn edits<H: HashKind>(repo: &Repo, file: &std::path::Path) -> Result<(), Box<dyn
         let upstream = Index::<H>::parse(fs::read(file)?)?;
         let result = Index::<H>::parse(candidate.clone())?;
         assert_eq!(result.extension(b"TREE"), upstream.extension(b"TREE"), "{name}");
+        assert_eq!(result.len(), upstream.len());
+        use fori_core::FileDigest;
+        let mut checksum = H::File::default();
+        let (body, trailer) =
+            candidate.split_at_checked(candidate.len().checked_sub(H::LEN).ok_or("checksum")?).ok_or("body")?;
+        checksum.update(body);
+        assert_eq!(checksum.finish().as_bytes(), trailer);
+        let (mut left, mut right) = (result.cursor(), upstream.cursor());
+        while let Some(entry) = left.advance()? {
+            assert_eq!(Some(entry), right.advance()?, "{name}");
+        }
     }
     let list = ["ls-files", "--stage", "--debug", "-v"];
     let expected = repo.git(&list);

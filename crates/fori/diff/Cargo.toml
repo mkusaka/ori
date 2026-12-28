@@ -14,3 +14,4 @@ workspace = true
 fori-core.workspace = true
 fori-index.workspace = true
 memchr.workspace = true
+regex.workspace = true

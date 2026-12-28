@@ -14,6 +14,7 @@ pub struct Position(pub(crate) u32);
 pub struct Overrides<H: HashKind> {
     replacements: HashMap<Id<H>, Id<H>>,
     grafts: HashMap<Id<H>, Option<Vec<Id<H>>>>,
+    shallow_file: bool,
     pub keep_true_parents: bool,
 }
 
@@ -30,8 +31,47 @@ impl<H: HashKind> Overrides<H> {
         self.grafts.insert(id, None);
     }
 
+    /// Report malformed or duplicate lines to the driver; retain the first valid graft.
+    pub fn read_grafts(&mut self, data: &[u8], mut invalid: impl FnMut(&[u8])) {
+        for line in data.split(|&b| b == b'\n') {
+            let line = line.trim_ascii_end();
+            if line.is_empty() || line.starts_with(b"#") {
+                continue;
+            }
+            let mut tokens = line.split(u8::is_ascii_whitespace);
+            let Some(id) = tokens.next().and_then(Id::from_hex) else {
+                invalid(line);
+                continue;
+            };
+            let Some(parents) = tokens.map(Id::from_hex).collect::<Option<Vec<_>>>() else {
+                invalid(line);
+                continue;
+            };
+            if self.grafts.contains_key(&id) {
+                invalid(line);
+                continue;
+            }
+            self.graft(id, parents);
+        }
+    }
+
+    /// Even an empty shallow file disables the commit graph.
+    pub fn read_shallow(&mut self, data: &[u8]) -> Result<()> {
+        self.shallow_file = true;
+        for line in data.split_inclusive(|&b| b == b'\n') {
+            for fragment in line.chunks(1023) {
+                let id = fragment
+                    .get(..2 * H::LEN)
+                    .and_then(Id::from_hex)
+                    .ok_or_else(|| Error::corrupt("bad shallow line"))?;
+                self.shallow(id);
+            }
+        }
+        Ok(())
+    }
+
     pub fn allows_graph(&self) -> bool {
-        self.replacements.is_empty() && self.grafts.is_empty()
+        !self.shallow_file && self.replacements.is_empty() && self.grafts.is_empty()
     }
 
     pub(crate) fn resolve(&self, mut id: Id<H>) -> Result<Id<H>> {
@@ -138,6 +178,33 @@ impl<'a, H: HashKind> History<'a, H> {
         let time = Commit::<H>::parse(&self.buffer)?.author_time();
         row.author = Some(time);
         Ok(time)
+    }
+
+    pub(crate) fn tree_item(&mut self, mut tree: Id<H>, path: &[u8]) -> Result<Option<fori_diff::Item<H>>> {
+        let mut components = path.split(|&b| b == b'/').peekable();
+        while let Some(name) = components.next() {
+            self.reads = self.reads.saturating_add(1);
+            if self.store.read(&self.overrides.resolve(tree)?, &mut self.buffer)? != ObjectKind::Tree {
+                return Err(Error::corrupt("expected tree"));
+            }
+            let mut selected = None;
+            for entry in fori_diff::TreeIter::<H>::new(&self.buffer) {
+                let entry = entry?;
+                if entry.name == name {
+                    selected = Some(entry.item);
+                    break;
+                }
+            }
+            let Some(item) = selected else { return Ok(None) };
+            if components.peek().is_none() {
+                return Ok(Some(item));
+            }
+            if item.mode != fori_diff::DIRECTORY {
+                return Ok(None);
+            }
+            tree = item.id;
+        }
+        Ok(None)
     }
 
     pub fn object_reads(&self) -> usize {

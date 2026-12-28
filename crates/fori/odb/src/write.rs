@@ -1,10 +1,10 @@
 use super::{ObjectStore, loose_path};
 use fori_core::{Error, FileMode, HashKind, Id, ObjectHasher, ObjectKind, Reason, Result, TempFile, hash_object};
-use std::fs::{self, File, Permissions};
+use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_NOW, utimensat};
+use std::fs::{self, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 use zlib_rs::{Deflate, DeflateFlush, Status};
 
 pub(super) fn compress(z: &mut Deflate, mut bytes: &[u8], out: &mut impl Write) -> Result<()> {
@@ -53,6 +53,12 @@ pub(super) fn shared(path: &Path, setting: i32) -> Result<()> {
     Ok(())
 }
 
+fn touch(path: &Path) -> bool {
+    let now = Timespec { tv_sec: 0, tv_nsec: UTIME_NOW };
+    let times = Timestamps { last_access: now, last_modification: now };
+    utimensat(CWD, path, &times, AtFlags::empty()).is_ok()
+}
+
 impl<H: HashKind> ObjectStore<H> {
     fn freshen(&self, id: &Id<H>) -> Result<bool> {
         use std::sync::atomic::Ordering;
@@ -63,14 +69,12 @@ impl<H: HashKind> ObjectStore<H> {
             if idx.freshened.load(Ordering::Relaxed) && idx.path.is_file() {
                 return Ok(true);
             }
-            if File::open(&idx.path).and_then(|f| f.set_modified(SystemTime::now())).is_ok() {
+            if touch(&idx.path) {
                 idx.freshened.store(true, Ordering::Relaxed);
                 return Ok(true);
             }
         }
-        Ok(self
-            .dirs()
-            .any(|root| File::open(loose_path(root, id)).and_then(|file| file.set_modified(SystemTime::now())).is_ok()))
+        Ok(self.dirs().any(|root| touch(&loose_path(root, id))))
     }
     fn destination(&self, id: &Id<H>) -> Result<PathBuf> {
         let path = loose_path(&self.root, id);
@@ -131,7 +135,7 @@ impl<H: HashKind> ObjectStore<H> {
         };
         shared(temp.path(), self.options.shared_repository)?;
         if self.options.fsync_loose {
-            rustix::fs::fsync(temp.file()).map_err(|e| Error::io("sync", temp.path(), e.into()))?;
+            fori_core::fsync(temp.file()).map_err(|e| Error::io("sync", temp.path(), e))?;
         }
         match temp.persist_new(&path) {
             Ok(()) => Ok(id),

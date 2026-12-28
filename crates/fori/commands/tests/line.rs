@@ -17,6 +17,8 @@ fn main() -> Test {
         let repo = Fixture::new(hash)?;
         repo.read_commands()?;
         println!("{hash}: rev-parse, status, cached diff match upstream");
+        repo.add_cases()?;
+        println!("{hash}: foreign lock, filter visibility, concurrent refresh and racy index passed");
     }
     Ok(())
 }
@@ -89,6 +91,53 @@ impl Fixture {
 
     fn write(&self, name: &str, bytes: &[u8]) -> Test {
         fs::write(self.dir.join(name), bytes)?;
+        Ok(())
+    }
+
+    fn driver(&self, args: &[&str]) -> Test<Output> {
+        let out = self.command(true)?.args(args).output()?;
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        Ok(out)
+    }
+
+    fn add_cases(&self) -> Test {
+        self.write(".git/index.lock", b"foreign")?;
+        self.compare(&["add", "--", "a"])?;
+        assert_eq!(fs::read(self.dir.join(".git/index.lock"))?, b"foreign");
+        fs::remove_file(self.dir.join(".git/index.lock"))?;
+        self.write(".gitattributes", b"a filter=test\n")?;
+        self.setup(&["config", "filter.test.required", "true"])?;
+        self.setup(&[
+            "config",
+            "filter.test.clean",
+            "test -f .git/index.lock && echo yes >>.git/observed && tr a-z A-Z",
+        ])?;
+        self.write("a", b"changed\n")?;
+        self.driver(&["add", "--", "a"])?;
+        assert_eq!(fs::read(self.dir.join(".git/observed"))?, b"yes\n");
+        assert_eq!(self.setup(&["show", ":a"])?.stdout, b"CHANGED\n");
+        self.setup(&[
+            "config",
+            "filter.test.clean",
+            r#"test ! -f .git/index.lock && "$FORI_GIT" add b && tr a-z A-Z"#,
+        ])?;
+        self.write("b", b"new")?;
+        self.write("a", b"CHANGED\n")?;
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        fs::File::open(self.dir.join("a"))?.set_modified(old)?;
+        self.driver(&["status", "--porcelain=v2", "-z"])?;
+        assert_eq!(self.setup(&["show", ":b"])?.stdout, b"new");
+        fs::remove_file(self.dir.join(".gitattributes"))?;
+        self.setup(&["config", "core.trustctime", "false"])?;
+        self.setup(&["add", "a"])?;
+        self.write("a", b"another\n")?;
+        for file in ["a", ".git/index"] {
+            fs::File::open(self.dir.join(file))?.set_modified(old)?;
+        }
+        self.write("b", b"changed b")?;
+        self.driver(&["add", "--", "b"])?;
+        assert_eq!(self.setup(&["diff", "--name-only"])?.stdout, b"a\n");
+        self.setup(&["fsck", "--full"])?;
         Ok(())
     }
 

@@ -223,6 +223,34 @@ impl<H: HashKind> Cursor<'_, H> {
         }
         Ok(())
     }
+    /// Index positions under a directory, excluding a file of the same name.
+    /// The empty directory denotes the repository root.
+    pub fn directory(&mut self, dir: &[u8]) -> Result<Range<usize>> {
+        if self.index.extension(b"link").is_some() {
+            return Err(Error::unsupported("range requires shared index"));
+        }
+        let dir = dir.strip_suffix(b"/").unwrap_or(dir);
+        if dir.is_empty() {
+            return Ok(0..self.index.count);
+        }
+        let mut bound = |end: bool| -> Result<usize> {
+            let mut lo = 0;
+            let mut hi = self.index.count;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                self.seek(mid)?;
+                let e = self.advance()?.ok_or_else(bad)?;
+                let cmp = e.path.iter().take(dir.len().saturating_add(1)).cmp(dir.iter().chain(std::iter::once(&b'/')));
+                if cmp.is_lt() || (end && cmp.is_eq()) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            Ok(lo)
+        };
+        Ok(bound(false)?..bound(true)?)
+    }
     pub fn get(&mut self, path: &[u8], stage: u8) -> Result<Option<Entry<'_, H>>> {
         if self.index.extension(b"link").is_some() {
             return Err(Error::unsupported("lookup requires shared index"));

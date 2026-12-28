@@ -56,11 +56,14 @@ impl Drop for Process {
     }
 }
 impl Process {
-    fn start(root: &Path, cmd: &[u8]) -> io::Result<Self> {
-        let mut child = Command::new("/bin/sh")
+    fn start(root: &Path, prefix: &[u8], cmd: &[u8]) -> io::Result<Self> {
+        let mut command = Command::new("/bin/sh");
+        fori_core::child::prepare_path(&mut command);
+        let mut child = command
             .arg("-c")
             .arg(OsStr::from_bytes(cmd))
             .current_dir(root)
+            .env("GIT_PREFIX", OsStr::from_bytes(prefix))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -158,6 +161,7 @@ impl Filters {
     pub(crate) fn clean(
         &mut self,
         root: &Path,
+        prefix: &[u8],
         cmd: &[u8],
         name: &[u8],
         data: &mut Vec<u8>,
@@ -166,7 +170,7 @@ impl Filters {
         let failure =
             |e: io::Error| if required { Err(Error::io("required process filter", root, e)) } else { Ok(true) };
         if !self.running.contains_key(cmd) {
-            match Process::start(root, cmd) {
+            match Process::start(root, prefix, cmd) {
                 Ok(p) => {
                     self.running.insert(cmd.into(), p);
                 }

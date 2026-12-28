@@ -1,6 +1,6 @@
 use crate::{Context, stage::Snapshot};
-use fori_core::{Error, HashKind, Lock, Result};
-use fori_index::{Edit, StatData, StatOptions, Timestamp, WriteOptions};
+use fori_core::{Error, HashKind, Id, Lock, Result};
+use fori_index::{Edit, Entry, Flags, StatData, StatOptions, Timestamp, WriteOptions};
 use fori_work::FileStat;
 use std::{io::Write, ops::Range};
 
@@ -29,19 +29,21 @@ pub(super) fn mode(file: &FileStat, prior: Option<u32>, opts: StatOptions) -> Re
     }
 }
 
-pub(super) enum Action {
+pub(super) enum Action<H: HashKind> {
+    Remove,
+    Put(Id<H>, u32, StatData),
     Refresh(StatData),
     Racy,
 }
 
 #[derive(Default)]
-pub(super) struct Updates {
+pub(super) struct Updates<H: HashKind> {
     names: Vec<u8>,
-    items: Vec<(Range<usize>, Action)>,
+    items: Vec<(Range<usize>, Action<H>)>,
 }
 
-impl Updates {
-    pub(super) fn push(&mut self, path: &[u8], action: Action) {
+impl<H: HashKind> Updates<H> {
+    pub(super) fn push(&mut self, path: &[u8], action: Action<H>) {
         let start = self.names.len();
         self.names.extend_from_slice(path);
         self.items.push((start..self.names.len(), action));
@@ -51,12 +53,16 @@ impl Updates {
         self.items.is_empty()
     }
 
-    pub(super) fn encode<H: HashKind>(&self, ctx: &Context<'_>, base: &Snapshot<H>) -> Result<Vec<u8>> {
+    pub(super) fn encode(&self, ctx: &Context<'_>, base: &Snapshot<H>) -> Result<Vec<u8>> {
         let mut edits = Vec::with_capacity(self.items.len());
         let mut dirty = Vec::new();
         for (range, action) in &self.items {
             let path = self.names.get(range.clone()).ok_or_else(|| Error::invalid("index edit path"))?;
             edits.push(match *action {
+                Action::Put(id, mode, stat) => {
+                    Edit::Put(Entry { path, mode, id, stage: 0, stat, flags: Flags::default() })
+                }
+                Action::Remove => Edit::Remove(path),
                 Action::Refresh(stat) => Edit::Stat(path, stat),
                 Action::Racy => {
                     dirty.push(path);
@@ -86,8 +92,30 @@ impl<H: HashKind> Snapshot<H> {
     }
 }
 
-pub(super) fn publish(ctx: &Context<'_>, mut lock: Lock, bytes: &[u8]) -> Result<()> {
+pub(super) fn lock_index(ctx: &Context<'_>) -> Result<Lock> {
+    use std::os::unix::fs::PermissionsExt;
+    let shared = ctx.storage()?.shared_repository;
+    let lock = Lock::take_index(&ctx.repo.layout.index_file, fori_core::FileMode::Normal)?;
+    if shared != 0 {
+        let file = lock.file();
+        let mut perms = file.metadata().map_err(|e| Error::io("stat", lock.path(), e))?.permissions();
+        let mode = if shared < 0 { shared.unsigned_abs() } else { perms.mode() | shared.unsigned_abs() };
+        perms.set_mode(mode);
+        file.set_permissions(perms).map_err(|e| Error::io("set permissions", lock.path(), e))?;
+    }
+    Ok(lock)
+}
+
+pub(super) fn write(ctx: &Context<'_>, lock: &mut Lock, bytes: &[u8]) -> Result<()> {
     lock.write_all(bytes).map_err(|e| Error::io("write index", lock.path(), e))?;
+    if ctx.storage()?.fsync_index {
+        fori_core::fsync(lock.file()).map_err(|e| Error::io("sync index", lock.path(), e))?;
+    }
+    Ok(())
+}
+
+pub(super) fn publish(ctx: &Context<'_>, mut lock: Lock, bytes: &[u8]) -> Result<()> {
+    write(ctx, &mut lock, bytes)?;
     lock.commit()?;
     ctx.post_index_change()
 }

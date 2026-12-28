@@ -160,8 +160,51 @@ fn random_history<H: HashKind>() -> Test {
         assert!(!filter.maybe_changed(b"never"));
         compare(&repo, Some(graph))?;
     }
-    damage::<H>(std::fs::read(single)?)?;
+    damage::<H>(std::fs::read(&single)?)?;
+    check_overrides::<H>(&repo)?;
+    let mut damaged = std::fs::read(&single)?;
+    *damaged.last_mut().ok_or("no trailer")? ^= 1;
+    std::fs::remove_file(&single)?;
+    std::fs::write(single, damaged)?;
+    assert!(Graph::<H>::open(&objects).is_none());
     Ok(())
+}
+
+fn check_overrides<H: HashKind>(repo: &Repo) -> Test {
+    let ids = repo.list::<H>(&["rev-parse", "b80", "b79", "b4", "b5"])?;
+    let &[tip, parent, a, b] = ids.as_slice() else { return Err("missing tips".into()) };
+    let store = repo.store::<H>()?;
+    let check = |overrides: Overrides<H>| -> Test {
+        let graph = Graph::open(&repo.0.join(".git/objects")).ok_or("missing graph")?;
+        let mut history = History::with_graph(&store, overrides, Some(graph));
+        assert!(history.graph().is_none());
+        let actual = history.walk(&[tip], Options::default())?.collect::<fori_core::Result<Vec<_>>>()?;
+        assert_eq!(actual, repo.list::<H>(&["-c", "advice.graftFileDeprecated=false", "rev-list", "b80"])?);
+        Ok(())
+    };
+    let graft = format!("# boundary\n{parent} {a} {b}\n");
+    let file = repo.0.join(".git/info/grafts");
+    std::fs::write(&file, &graft)?;
+    let mut overrides = Overrides::default();
+    let mut bad = 0;
+    overrides.read_grafts(graft.as_bytes(), |_| bad += 1);
+    assert_eq!(bad, 0);
+    check(overrides)?;
+    let shallow = format!("{parent}\n");
+    let boundary = repo.0.join(".git/shallow");
+    std::fs::write(&boundary, &shallow)?;
+    let mut overrides = Overrides::default();
+    overrides.read_grafts(graft.as_bytes(), |_| bad += 1);
+    overrides.read_shallow(shallow.as_bytes())?;
+    check(overrides)?;
+    std::fs::remove_file(file)?;
+    std::fs::remove_file(boundary)?;
+    repo.git(&["replace", "b79", "b4"], "")?;
+    repo.git(&["replace", "b4", "b5"], "")?;
+    let mut overrides = Overrides::default();
+    overrides.replace(parent, a);
+    overrides.replace(a, b);
+    check(overrides)
 }
 
 fn damage<H: HashKind>(bytes: Vec<u8>) -> Test {
@@ -229,6 +272,14 @@ fn compare<H: HashKind>(repo: &Repo, graph: Option<Graph<H>>) -> Test {
     if history.graph().is_some() && history.get(tip_pos)?.generation != u64::MAX {
         assert_eq!(history.object_reads(), 0);
     }
+    let path = "dir/café";
+    let paths = vec![path.as_bytes().to_vec()];
+    let range_options = Options { paths: paths.clone(), ..Default::default() };
+    let diff = history.excluding(&[left], &[right], range_options.clone())?.collect::<fori_core::Result<Vec<_>>>()?;
+    assert_eq!(diff, repo.list::<H>(&["rev-list", "b81..b80", "--", path])?);
+    assert_eq!(diff, repo.list::<H>(&["rev-list", "b80", "^b81", "--", path])?);
+    let symmetric = history.symmetric(left, right, range_options)?.collect::<fori_core::Result<Vec<_>>>()?;
+    assert_eq!(symmetric, repo.list::<H>(&["rev-list", "b80...b81", "--", path])?);
     for (arg, order) in
         [("--topo-order", Order::Topo), ("--date-order", Order::Date), ("--author-date-order", Order::AuthorDate)]
     {
@@ -237,9 +288,15 @@ fn compare<H: HashKind>(repo: &Repo, graph: Option<Graph<H>>) -> Test {
         assert_eq!(ordered, repo.list::<H>(&["rev-list", arg, "b80"])?, "{arg}");
         let symmetric = history.symmetric(left, right, options)?.collect::<fori_core::Result<Vec<_>>>()?;
         assert_eq!(symmetric, repo.list::<H>(&["rev-list", arg, "b80...b81"])?, "{arg} symmetric");
+        let options = Options { order, paths: paths.clone(), ..Default::default() };
+        let ordered = history.walk(&tips, options.clone())?.collect::<fori_core::Result<Vec<_>>>()?;
+        assert_eq!(ordered, repo.list::<H>(&["rev-list", arg, "b80", "--", path])?, "{arg} path");
+        let symmetric = history.symmetric(left, right, options)?.collect::<fori_core::Result<Vec<_>>>()?;
+        assert_eq!(symmetric, repo.list::<H>(&["rev-list", arg, "b80...b81", "--", path])?, "{arg} symmetric path");
     }
     for (args, options) in [
         (vec![], Options::default()),
+        (vec!["--full-history"], Options { full_history: true, ..Default::default() }),
         (vec!["--first-parent"], Options { first_parent: true, ..Default::default() }),
         (
             vec!["--reverse", "--skip=3", "--max-count=11"],
@@ -254,7 +311,17 @@ fn compare<H: HashKind>(repo: &Repo, graph: Option<Graph<H>>) -> Test {
         argv.extend(args);
         argv.push("b80");
         let expected = repo.list::<H>(&argv)?;
-        let actual = history.walk(&tips, options)?.collect::<fori_core::Result<Vec<_>>>()?;
+        let actual = history.walk(&tips, options.clone())?.collect::<fori_core::Result<Vec<_>>>()?;
+        assert_eq!(actual, expected, "{argv:?}");
+        argv.extend(["--", path]);
+        let expected = repo.list::<H>(&argv)?;
+        let filtered = history.graph().and_then(|g| g.filter(left)).is_some();
+        let mut walk = history.walk(&tips, Options { paths: paths.clone(), ..options })?;
+        let actual = walk.by_ref().collect::<fori_core::Result<Vec<_>>>()?;
+        if filtered && argv.len() == 4 {
+            assert!(walk.bloom_skips() > 0);
+            println!("{} Bloom skips: {}", H::FORMAT.name(), walk.bloom_skips());
+        }
         assert_eq!(actual, expected, "{argv:?}");
     }
     Ok(())

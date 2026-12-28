@@ -4,6 +4,8 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use fori_core::{HashKind, Id, Result};
 
 use crate::{History, Position};
+mod paths;
+use paths::Paths;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Parents {
@@ -32,11 +34,15 @@ pub struct Options {
     pub since: Option<u64>,
     pub until: Option<u64>,
     pub parents: Parents,
+    /// Literal paths from the repository root, including directories.
+    pub paths: Vec<Vec<u8>>,
+    pub full_history: bool,
 }
 
 pub struct Walk<'h, 'a, H: HashKind> {
     history: &'h mut History<'a, H>,
     options: Options,
+    paths: Paths<H>,
     seen: HashSet<Position>,
     queue: BinaryHeap<(u64, Reverse<usize>, Position)>,
     children: HashMap<Position, usize>,
@@ -60,8 +66,10 @@ impl<'a, H: HashKind> History<'a, H> {
     /// `a..b` is `tips = [b]`, `negative = [a]`, as is `b ^a`.
     pub fn excluding(&mut self, tips: &[Id<H>], negative: &[Id<H>], options: Options) -> Result<Walk<'_, 'a, H>> {
         let seen = self.ancestors(negative, None)?;
+        let paths = Paths::new(&options, &seen, negative, self)?;
         let mut walk = Walk {
             history: self,
+            paths,
             options,
             seen,
             queue: BinaryHeap::new(),
@@ -83,6 +91,10 @@ impl<'a, H: HashKind> History<'a, H> {
 }
 
 impl<H: HashKind> Walk<'_, '_, H> {
+    pub fn bloom_skips(&self) -> usize {
+        self.paths.skipped
+    }
+
     fn enqueue(&mut self, pos: Position) -> Result<()> {
         if self.seen.insert(pos) {
             let time = self.history.get(pos)?.time;
@@ -124,8 +136,8 @@ impl<H: HashKind> Walk<'_, '_, H> {
             if self.options.since.is_some_and(|min| row.time < min) {
                 continue;
             }
-            let count = if self.options.first_parent { row.parents.len().min(1) } else { row.parents.len() };
-            for i in 0..count {
+            let choice = self.paths.choose(self.history, &self.options, pos)?;
+            for i in choice.follow {
                 let Some(&parent) = self.history.get(pos)?.parents.get(i) else { continue };
                 if self.seen.insert(parent) {
                     self.pending.push((self.history.get(parent)?.generation, parent));
@@ -160,8 +172,8 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 continue;
             }
             let count = self.history.get(pos)?.parents.len();
-            let follow = if self.options.first_parent { count.min(1) } else { count };
-            for i in 0..follow {
+            let choice = self.paths.choose(self.history, &self.options, pos)?;
+            for i in choice.follow {
                 if let Some(&parent) = self.history.get(pos)?.parents.get(i) {
                     if self.options.order == Order::Default {
                         self.enqueue(parent)?;
@@ -177,7 +189,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
                     }
                 }
             }
-            if self.options.until.is_some_and(|max| time > max) {
+            if !choice.show || self.options.until.is_some_and(|max| time > max) {
                 continue;
             }
             match self.options.parents {

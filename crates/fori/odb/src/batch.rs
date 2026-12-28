@@ -48,7 +48,8 @@ impl<H: HashKind> ObjectStore<H> {
         for (i, id) in ids.iter().enumerate() {
             let mut location = (usize::MAX, 0);
             for (pack, idx) in indexes.iter().enumerate() {
-                if let Some(offset) = idx.find(id)? {
+                // Planning is only a hint. Report any lookup error in request order below.
+                if let Ok(Some(offset)) = idx.find(id) {
                     location = (pack, offset);
                     break;
                 }
@@ -59,11 +60,11 @@ impl<H: HashKind> ObjectStore<H> {
         let mut results = Vec::with_capacity(ids.len());
         for (_, i, id) in plan {
             let mut bytes = Vec::new();
-            let kind = self.read(&id, &mut bytes)?;
-            results.push((i, (kind, bytes)));
+            let result = self.read(&id, &mut bytes).map(|kind| (kind, bytes));
+            results.push((i, result));
         }
         results.sort_unstable_by_key(|r| r.0);
-        Ok(results.into_iter().map(|(_, r)| r).collect())
+        results.into_iter().map(|(_, r)| r).collect()
     }
     pub fn storage(&self, id: &Id<H>) -> Result<(u64, Id<H>)> {
         let bad = || Error::corrupt("invalid pack offset");

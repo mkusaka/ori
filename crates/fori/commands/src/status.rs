@@ -5,7 +5,7 @@ use crate::{
     stage::{self, Snapshot},
     working::{self, Action, Updates},
 };
-use fori_core::{Error, FileMode, Format, HashKind, Id, Lock, ObjectKind, Result, Sha1, Sha256, hash_object};
+use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
 use fori_diff::{Item, quote_path};
 use fori_index::Comparison;
 use fori_work::{Cleaner, Untracked, scan};
@@ -105,7 +105,7 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     })?;
     let staged = records.len();
     let scan = scan(&ctx.repo, &base.index, opts.untracked)?;
-    let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
+    let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?;
     let mut cursor = base.index.cursor();
     let mut data = Vec::new();
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
@@ -128,7 +128,12 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
                     Comparison::Clean if !racy => continue,
                     Comparison::TypeChanged => b'T',
                     Comparison::ModeChanged => b'M',
-                    _ if entry.stat.size != 0 && entry.stat.size != file.stat.size => b'M',
+                    _ if entry.stat.size != 0
+                        && entry.stat.size != file.stat.size
+                        && !cleaner.would_convert(entry.path)? =>
+                    {
+                        b'M'
+                    }
                     _ => {
                         data.clear();
                         let read = cleaner.read(entry.path, file, &mut data)?;
@@ -162,7 +167,7 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     }
     if ctx.optional_locks
         && !updates.is_empty()
-        && let Ok(lock) = Lock::take_index(&layout.index_file, FileMode::Normal)
+        && let Ok(lock) = working::lock_index(ctx)
         && base.unchanged(&layout.index_file)
     {
         let bytes = updates.encode(ctx, &base)?;

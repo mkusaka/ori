@@ -51,6 +51,7 @@ impl Context<'_> {
         let Some(path) = Hooks::new(&self.repo)?.find(name) else { return Ok(None) };
         let root = layout.worktree.as_deref().unwrap_or(&layout.git_dir);
         let mut cmd = Command::new(path.strip_prefix(root).unwrap_or(&path));
+        child::prepare_path(&mut cmd);
         cmd.args(args).current_dir(root).env("GIT_PREFIX", OsStr::from_bytes(&layout.prefix));
         if self.git_dir.is_some() {
             cmd.env("GIT_DIR", &layout.git_dir);

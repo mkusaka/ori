@@ -208,17 +208,30 @@ impl<H: HashKind> Index<H> {
                 undo.record(e)?;
                 continue;
             }
-            while remaining.peek().is_some_and(|edit| edit.path() < e.path) {
+            while remaining.peek().is_some_and(|edit| {
+                edit.path() < e.path || matches!(edit, Edit::Put(p) if p.path==e.path && p.stage>0 && p.stage<e.stage)
+            }) {
                 w.insert(remaining.next().ok_or_else(bad)?)?;
             }
             let mut changed = false;
-            if let Some(edit) = remaining.peek().copied().filter(|edit| edit.path() == e.path) {
+            if let Some(edit) = remaining
+                .peek()
+                .copied()
+                .filter(|edit| edit.path() == e.path && !matches!(edit, Edit::Put(p) if e.stage!=0 && p.stage>e.stage))
+            {
                 if let Edit::Stat(_, stat) = edit {
                     if e.stage != 0 {
                         return Err(Error::invalid("stat edit on conflict"));
                     }
                     remaining.next();
                     e.stat = stat;
+                    changed = true;
+                } else if let Edit::Put(p) = edit
+                    && p.stage != 0
+                {
+                    // Only a merged entry resolves all outstanding stages.
+                    remaining.next();
+                    e = p;
                     changed = true;
                 } else {
                     undo.record(e)?;

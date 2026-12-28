@@ -47,7 +47,7 @@ pub(crate) fn clean(
     let required = cfg.boolean(&format!("filter.{driver}.required"), false)?;
     if let Some(cmd) = cfg.get(&format!("filter.{driver}.process")).filter(|p| !p.is_empty()) {
         let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
-        return filters.clean(root, cmd, name, data, required);
+        return filters.clean(root, &repo.layout.prefix, cmd, name, data, required);
     }
     let Some(cmd) = cfg.get(&format!("filter.{driver}.clean")).filter(|s| !s.is_empty()) else {
         if required {
@@ -56,7 +56,9 @@ pub(crate) fn clean(
         return Ok(false);
     };
     let mut process = Command::new("/bin/sh");
+    child::prepare_path(&mut process);
     process
+        .env("GIT_PREFIX", OsStr::from_bytes(&repo.layout.prefix))
         .arg("-c")
         .arg(OsStr::from_bytes(&command(cmd, name)))
         .current_dir(repo.layout.worktree.as_ref().ok_or_else(|| Error::invalid("missing worktree"))?);

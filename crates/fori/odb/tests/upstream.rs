@@ -144,7 +144,16 @@ fn loose<H: HashKind>() -> Test {
     assert_eq!(out, data);
     assert_eq!(store.find_prefix(&name[..7])?, Prefix::One(id));
     let other = Repo::new::<H>("alternate")?;
-    fs::write(other.objects().join("info/alternates"), repo.objects().as_os_str().as_encoded_bytes())?;
+    let mut quoted = b"\"".to_vec();
+    quoted.extend_from_slice(repo.objects().as_os_str().as_encoded_bytes());
+    quoted.extend_from_slice(b"\"\n");
+    fs::write(other.objects().join("info/alternates"), quoted)?;
+    let env_store = ObjectStore::<H>::open(
+        other.objects(),
+        &StoreOptions { alternates: vec![repo.objects()], ..Default::default() },
+    )?;
+    assert_eq!(env_store.read(&id, &mut out)?, ObjectKind::Blob);
+    assert_eq!(out, data);
     let alt = ObjectStore::<H>::open(other.objects(), &opts)?;
     assert_eq!(alt.write(ObjectKind::Blob, &data)?, id);
     assert!(!other.objects().join(&id.to_string()[..2]).exists());
@@ -285,6 +294,24 @@ fn packed<H: HashKind>() -> Test {
         store.read(&id, &mut out)?;
         assert_eq!(out, objects[0].1);
         assert_eq!(store.find_prefix(&id.to_string().as_bytes()[..11])?, Prefix::One(id));
+        let pack_path = repo.objects().join(format!("pack/pack-{checksum}.pack"));
+        let retired = repo.0.join("retired.pack");
+        fs::rename(&pack_path, &retired)?;
+        fs::write(&pack_path, b"PACK")?;
+        let missing = Id::null();
+        assert!(
+            matches!(store.read_many(&[missing,objects[1].0]),Err(e) if matches!(e.reason(),fori_core::Reason::Missing(_)))
+        );
+        fs::remove_file(&pack_path)?;
+        // A repack can remove a pack known to this store and make its objects loose.
+        fs::remove_file(loose.join(&hex[2..]))?;
+        fs::copy(source.objects().join(&hex[..2]).join(&hex[2..]), loose.join(&hex[2..]))?;
+        store.read(&id, &mut out)?;
+        assert_eq!(out, objects[0].1);
+        let replacement = source.git(&["pack-objects", "--stdout", "--window=0"], &names);
+        repo.git(&["index-pack", "--stdin"], &replacement);
+        store.read(&objects[1].0, &mut out)?;
+        assert_eq!(out, objects[1].1);
     }
     Ok(())
 }

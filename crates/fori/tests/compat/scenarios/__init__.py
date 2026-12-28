@@ -117,6 +117,22 @@ def single(command, fixture='seed'):
     return scenario
 
 
+def maintenance(r):
+    seed(r)
+    r.write('a',b'second\n')
+    r.setup('add','a')
+    # Require synchronous maintenance so commit's exit is the observation
+    # barrier. Force a real task even with only two commits.
+    for key,value in [('gc.auto','6700'),('maintenance.auto','true'),
+                      ('maintenance.autoDetach','false'),('gc.autoDetach','false'),
+                      ('maintenance.commit-graph.enabled','true'),
+                      ('maintenance.commit-graph.auto','1')]:
+        r.setup('config',key,value)
+    yield commit
+    if not (r.root/'.git/objects/info/commit-graphs/commit-graph-chain').is_file():
+        raise RuntimeError('automatic commit-graph maintenance did not run')
+
+
 def variants(r):
     seed(r)
     r.setup('tag','-a','v1','-m','version')
@@ -203,7 +219,8 @@ def observed(name, action='record'):
     def scenario(r):
         seed(r)
         observer = Path(__file__).resolve().parents[1]/'observe.py'
-        command = shlex.join([sys.executable,'-B',str(observer),name,r.algo,action])
+        implicit = '' if 'GIT_EXEC_PATH' in r.env else os.fsdecode(r.setup('--exec-path').rstrip(b'\n'))
+        command = shlex.join([sys.executable,'-B',str(observer),name,r.algo,action,implicit])
         r.write('a',b'second\n')
         if name=='filter':
             r.setup('config','filter.record.clean',command+' %f')
@@ -226,6 +243,7 @@ cases = {'cat-file.broken':broken,'index-pack.repeat':pack_case,'first':first,'o
          'rev-parse.unknown':single(step('rev-parse','--verify','unknown')),
          'cat-file.unknown':single(step('cat-file','-p','unknown'))}
 cases.update(variants=variants, changes=changes, reverse=reverse)
+cases['commit.maintenance'] = maintenance
 for case in ('file','checksum','header','empty','strict','keep'):
     cases['index-pack.'+case] = pack_variant(case)
 for hook in ('pre-commit','prepare-commit-msg','commit-msg','post-commit','post-rewrite',

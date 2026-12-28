@@ -6,6 +6,7 @@ use std::{cell::Cell, fs, path::PathBuf, process::Command};
 struct Repo {
     path: PathBuf,
     writes: Cell<usize>,
+    reads: Cell<usize>,
 }
 impl Drop for Repo {
     fn drop(&mut self) {
@@ -36,6 +37,7 @@ impl<H: HashKind> Trees<H> for Repo {
         Ok(self.path.join(".git/objects").join(dir).join(name).is_file())
     }
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        self.reads.set(self.reads.get() + 1);
         let bytes = self.git(&["cat-file", "tree", id.hex().as_str()]);
         for e in TreeIter::<H>::new(&bytes) {
             append_entry(out, e?)?;
@@ -51,7 +53,7 @@ impl<H: HashKind> Trees<H> for Repo {
 fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let path = std::env::temp_dir().join(format!("fori-diff-{}-{}", std::process::id(), H::FORMAT.name()));
     fs::create_dir(&path)?;
-    let repo = Repo { path, writes: Cell::new(0) };
+    let repo = Repo { path, writes: Cell::new(0), reads: Cell::new(0) };
     repo.git(&["init", "-q", &format!("--object-format={}", H::FORMAT.name())]);
     let p = &repo.path;
     fs::create_dir(p.join("unchanged"))?;
@@ -77,6 +79,15 @@ fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>>
     let cached = Index::<H>::parse(fs::read(p.join(".git/index"))?)?;
     assert_eq!(trees_from_index(&repo, &cached)?, new);
     assert_eq!(repo.writes.get(), 2);
+    repo.reads.set(0);
+    let mut unchanged = Vec::new();
+    let raw = Raw { nul: true, quote_path: true };
+    tree_to_tree(&repo, Some(new), Some(new), |e| raw.append(&mut unchanged, e))?;
+    fori_diff::diff_index(&repo, Some(new), &cached, |e| raw.append(&mut unchanged, e))?;
+    assert!(unchanged.is_empty());
+    assert_eq!(repo.reads.get(), 0);
+    assert_eq!(repo.writes.get(), 2);
+    eprintln!("{}: equal trees and valid TREE comparison: zero reads, zero writes, zero changes", H::FORMAT.name());
     for (a, b) in [(old, new), (new, old)] {
         for (nul, quote_path) in [(true, true), (false, true), (false, false)] {
             let mut out = Vec::new();
@@ -133,7 +144,11 @@ fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>>
         Raw { nul: true, quote_path: true }.append(&mut actual, change)
     })?;
     let expected = repo.git(&["diff-index", "--cached", "--raw", "-z", old.hex().as_str()]);
-    assert_eq!(String::from_utf8_lossy(&actual), String::from_utf8_lossy(&expected));
+    assert_eq!(actual, expected);
+    eprintln!(
+        "{}: 6 seeded tree pairs with D/F and intent, diff-index --cached --raw -z, diff-tree -r --raw -z, quotePath on/off, unmerged U, cache-tree writes and missing-object checks passed",
+        H::FORMAT.name()
+    );
     Ok(())
 }
 fn random_trees<H: HashKind>(repo: &Repo, mut old: Id<H>) -> std::result::Result<(), Box<dyn std::error::Error>> {

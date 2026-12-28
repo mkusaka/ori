@@ -9,6 +9,15 @@ use std::{
     process::{Command, ExitStatus, Output, Stdio},
 };
 
+/// There is no private exec path for fori. Only prepend one selected by the caller.
+pub fn prepare_path(command: &mut Command) {
+    if let Some(mut path) = std::env::var_os("GIT_EXEC_PATH").filter(|s| !s.is_empty()) {
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()));
+        command.env("PATH", path);
+    }
+}
+
 pub fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or_else(|| 128i32.saturating_add(status.signal().unwrap_or_default()))
 }

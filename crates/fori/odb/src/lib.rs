@@ -43,6 +43,38 @@ pub struct ObjectStore<H: HashKind> {
     packs: pack::Packs<H>,
 }
 
+fn unquote(line: &[u8]) -> Option<Vec<u8>> {
+    let mut input = line.strip_prefix(b"\"")?.strip_suffix(b"\"")?.iter().copied();
+    let mut path = Vec::new();
+    while let Some(ch) = input.next() {
+        if ch != b'\\' {
+            path.push(ch);
+            continue;
+        }
+        let value = match input.next()? {
+            b'a' => 7,
+            b'b' => 8,
+            b't' => 9,
+            b'n' => 10,
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => 13,
+            c @ (b'\\' | b'"') => c,
+            a @ b'0'..=b'3' => {
+                let b = input.next()?;
+                let c = input.next()?;
+                if !(b'0'..=b'7').contains(&b) || !(b'0'..=b'7').contains(&c) {
+                    return None;
+                }
+                ((a - b'0') << 6) | ((b - b'0') << 3) | (c - b'0')
+            }
+            _ => return None,
+        };
+        path.push(value);
+    }
+    Some(path)
+}
+
 fn alternatives(root: &Path, dirs: &mut Vec<PathBuf>, parent: &Path, depth: usize) -> Result<()> {
     if depth > 5 {
         return Ok(());
@@ -57,10 +89,8 @@ fn alternatives(root: &Path, dirs: &mut Vec<PathBuf>, parent: &Path, depth: usiz
         if line.is_empty() || line.starts_with(b"#") {
             continue;
         }
-        if line.starts_with(b"\"") {
-            return Err(Error::unsupported("quoted alternate path"));
-        }
-        let candidate = parent.join(std::ffi::OsStr::from_bytes(line));
+        let decoded = unquote(line);
+        let candidate = parent.join(std::ffi::OsStr::from_bytes(decoded.as_deref().unwrap_or(line)));
         let Ok(dir) = candidate.canonicalize() else { continue };
         if dir != root && !dirs.contains(&dir) && dir.is_dir() {
             dirs.push(dir.clone());
@@ -101,11 +131,8 @@ impl<H: HashKind> ObjectStore<H> {
 
     fn get(&self, id: &Id<H>, mut output: Option<&mut impl Write>) -> Result<(ObjectKind, u64)> {
         for refresh in [false, true] {
-            if let Some((kind, data)) = self.packed(id, refresh)? {
-                if let Some(output) = output {
-                    output.write_all(&data).map_err(|e| Error::io("write object", &self.root, e))?;
-                }
-                return Ok((kind, data.len() as u64));
+            if let Some(info) = self.packed(id, refresh, output.as_deref_mut())? {
+                return Ok(info);
             }
             for dir in self.dirs() {
                 match loose::read(&loose_path(dir, id), id, output.as_deref_mut()) {

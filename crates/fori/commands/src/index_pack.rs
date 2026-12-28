@@ -7,50 +7,14 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 
-fn durability(value: Option<&[u8]>) -> Result<(bool, bool)> {
-    let Some(value) = value else { return Ok((true, true)) };
-    let mut defaults = 3;
-    let mut add = 0;
-    let mut remove = 0;
-    for token in value.split(|b| *b == b',').map(<[u8]>::trim_ascii) {
-        let (negative, component) = match token.strip_prefix(b"-") {
-            Some(c) => (true, c),
-            None => (false, token),
-        };
-        // Git matches component prefixes, so `pack` also selects `pack-metadata`.
-        let mask = match component {
-            b"none" if !negative => {
-                defaults = 0;
-                continue;
-            }
-            b"pack" | b"all" => 3,
-            b"objects" | b"committed" | b"added" => 1,
-            b"pack-metadata" | b"derived-metadata" => 2,
-            b"loose-object" | b"commit-graph" | b"index" | b"reference" => 0,
-            _ => return Err(Error::unsupported("core.fsync component")),
-        };
-        if negative {
-            remove |= mask;
-        } else {
-            add |= mask;
-        }
-    }
-    let bits = (defaults & !remove) | add;
-    Ok((bits & 1 != 0, bits & 2 != 0))
-}
-
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let config = &ctx.repo.config;
-    if config.get("core.fsyncmethod").is_some_and(|v| !v.eq_ignore_ascii_case(b"fsync")) {
-        return Err(Error::unsupported("core.fsyncMethod"));
-    }
-    let (fsync_pack, fsync_index) = durability(config.get("core.fsync"))?;
-    let compression = config.integer("core.loosecompression", config.integer("core.compression", 1)?)?;
+    let storage = ctx.storage()?;
     let mut opts = ReceiveOptions {
-        fsync_pack,
-        fsync_index,
-        compression: Some(i32::try_from(compression).map_err(|_| Error::invalid("invalid compression"))?),
-        no_reverse_index: !ctx.repo.config.boolean("pack.writereverseindex", true)?,
+        fsync_pack: storage.fsync_pack,
+        fsync_index: storage.fsync_pack_metadata,
+        compression: Some(storage.loose_compression),
+        workers: storage.pack_threads,
+        no_reverse_index: !storage.write_reverse_index,
         ..Default::default()
     };
     let mut stdin = false;

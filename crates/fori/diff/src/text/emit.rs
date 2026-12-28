@@ -1,5 +1,6 @@
 //! Unified hunk bodies; the caller owns file headers, path quoting and color.
-use super::{Edit, Options, Side, Workspace, is_binary, lines::space};
+use super::{Edit, Options, Side, Workspace, is_binary};
+use fori_core::Result;
 use std::{io::Write, ops::Range};
 
 #[derive(Clone, Copy, Debug)]
@@ -8,10 +9,11 @@ pub struct Unified<'a> {
     pub context: usize,
     pub inter_hunk: usize,
     pub force_text: bool,
+    pub driver: &'a str,
 }
 impl Default for Unified<'_> {
     fn default() -> Self {
-        Self { diff: Options::default(), context: 3, inter_hunk: 0, force_text: false }
+        Self { diff: Options::default(), context: 3, inter_hunk: 0, force_text: false, driver: "default" }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,23 +67,19 @@ fn next_hunk(edits: &[Edit], mut first: usize, context: usize, inter: usize) -> 
     }
     Some(first..last + 1)
 }
+// xdiff-interface.c drops a common suffix only for zero-context output.
+// Recover one full record boundary even when the block starts after LF.
+fn trim_tail<'a>(a: &'a [u8], b: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+    let amount = a.rchunks_exact(1024).zip(b.rchunks_exact(1024)).take_while(|(x, y)| x == y).count() * 1024;
+    let tail = &a[a.len() - amount..];
+    let drop = memchr::memchr(b'\n', tail).map_or(0, |pos| amount - pos - 1);
+    (&a[..a.len() - drop], &b[..b.len() - drop])
+}
 fn coordinates(out: &mut Vec<u8>, span: Range<usize>) {
     let _ = write!(out, "{}", span.start + usize::from(!span.is_empty()));
     if span.len() != 1 {
         let _ = write!(out, ",{}", span.len());
     }
-}
-fn function(line: &[u8]) -> Option<&[u8]> {
-    if !line.first().is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_' || c == b'$') {
-        return None;
-    }
-    let mut s = line.get(..80).unwrap_or(line);
-    while let Some((&c, rest)) = s.split_last()
-        && space(c)
-    {
-        s = rest;
-    }
-    Some(s)
 }
 fn records(out: &mut Vec<u8>, side: &Side, bytes: &[u8], range: Range<usize>, prefix: u8) {
     for i in range {
@@ -96,13 +94,14 @@ fn records(out: &mut Vec<u8>, side: &Side, bytes: &[u8], range: Range<usize>, pr
 impl Workspace {
     /// Append the patch starting at the first @@. Binary changes return
     /// sizes without a body; the caller supplies the binary path message.
-    pub fn unified(&mut self, old: &[u8], new: &[u8], options: Unified<'_>, out: &mut Vec<u8>) -> Stat {
+    pub fn unified(&mut self, old: &[u8], new: &[u8], options: Unified<'_>, out: &mut Vec<u8>) -> Result<Stat> {
         if old == new {
-            return Stat::Text { added: 0, deleted: 0 };
+            return Ok(Stat::Text { added: 0, deleted: 0 });
         }
         if !options.force_text && (is_binary(old) || is_binary(new)) {
-            return Stat::Binary { old: old.len(), new: new.len() };
+            return Ok(Stat::Binary { old: old.len(), new: new.len() });
         }
+        let (old, new) = if options.context == 0 { trim_tail(old, new) } else { (old, new) };
         self.diff(old, new, options.diff);
         let (mut deleted, mut added) = (0, 0);
         let (mut pos, mut scanned, mut name) = (0, 0, &[][..]);
@@ -113,8 +112,11 @@ impl Workspace {
             let x = first.old.start.saturating_sub(options.context);
             let y = first.new.start.saturating_sub(options.context);
             let tail = options.context.min(self.old.ids.len() - last.old.end).min(self.new.ids.len() - last.new.end);
-            if let Some(label) = (scanned..x).rev().find_map(|i| function(self.old.line(old, i))) {
-                name = label;
+            if x > scanned {
+                let mut finder = self.drivers.get(options.driver)?;
+                if let Some(label) = (scanned..x).rev().find_map(|i| finder.find(self.old.line(old, i))) {
+                    name = label;
+                }
             }
             scanned = x;
             out.extend_from_slice(b"@@ -");
@@ -138,6 +140,6 @@ impl Workspace {
             }
             records(out, &self.new, new, cursor..cursor + tail, b' ');
         }
-        Stat::Text { added, deleted }
+        Ok(Stat::Text { added, deleted })
     }
 }

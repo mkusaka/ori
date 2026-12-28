@@ -9,11 +9,15 @@ from state import index
 def record():
     base = Path.home()
     git = base/'repo/.git'
-    name,algo,action,*args = sys.argv[1:]
+    name,algo,action,implicit,*args = sys.argv[1:]
     data = sys.stdin.buffer.read()
     path = Path(os.getenv('GIT_INDEX_FILE',git/'index'))
     payload = index(path.read_bytes(),Path.cwd(),algo) if path.exists() else None
     env = {k:v.replace(str(base),'<ROOT>') for k,v in sorted(os.environ.items())}
+    # Only upstream prepends its own built-in helper directory by default.
+    # An explicitly configured exec path and the remaining PATH are exact.
+    if implicit and 'PATH' in env:
+        env['PATH'] = env['PATH'].removeprefix(implicit+os.pathsep)
     entry = (name,[a.replace(str(base),'<ROOT>') for a in args],env,data,
              (git/'index.lock').exists(),payload)
     with (base/'events').open('ab') as log:

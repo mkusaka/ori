@@ -22,6 +22,7 @@ pub struct Cleaner<'a, H: HashKind, F = Reader<H>> {
     blobs: F,
     scratch: Vec<u8>,
     filters: crate::process::Filters,
+    writing: bool,
     repo: &'a Repository,
     index: Cursor<'a, H>,
     attrs: Attributes,
@@ -42,6 +43,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             blobs,
             scratch: Vec::new(),
             filters: Default::default(),
+            writing: false,
             repo,
             index: index.cursor(),
             attrs: Attributes::open(repo)?,
@@ -94,6 +96,11 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         }
         name.get(start..).ok_or_else(changed)
     }
+    #[must_use]
+    pub fn for_add(mut self) -> Self {
+        self.writing = true;
+        self
+    }
     pub fn would_convert(&mut self, name: &[u8]) -> Result<bool> {
         use fori_repo::Attribute;
         self.parent(name)?;
@@ -141,7 +148,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
                 let attrs = self.attrs.query(name, false);
                 filter_ran = crate::filter::clean(&mut self.filters, self.repo, attrs.get(b"filter"), name, out)?;
                 crate::filter::encode(attrs.get(b"working-tree-encoding"), out)?;
-                crate::convert::normalize(&self.repo.config, &attrs, out, || {
+                crate::convert::normalize(&self.repo.config, &attrs, out, self.writing.then_some(name), || {
                     let Some(entry) = self.index.get(name, 0)? else { return Ok(false) };
                     self.scratch.clear();
                     (self.blobs)(&entry.id, &mut self.scratch)?;

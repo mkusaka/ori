@@ -184,6 +184,9 @@ impl Batch<'_> {
             }
             if input.last() == Some(&self.input) {
                 input.pop();
+                if self.input == b'\n' && input.last() == Some(&b'\r') {
+                    input.pop();
+                }
             }
             let (contents, spec) = match self.mode {
                 Mode::Contents => (true, input.as_slice()),

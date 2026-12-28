@@ -1,5 +1,6 @@
 //! Content comparisons. Paths and file contents are bytes, not Unicode.
 mod compact;
+mod driver;
 mod emit;
 pub use emit::{ShortStat, Stat, Unified};
 mod lines;
@@ -72,6 +73,7 @@ pub struct Workspace {
     search: myers::Search,
     sequences: sequence::Sequences,
     edits: Vec<Edit>,
+    drivers: driver::Drivers,
 }
 impl Workspace {
     pub fn diff(&mut self, old: &[u8], new: &[u8], options: Options<'_>) -> &[Edit] {

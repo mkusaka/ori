@@ -1,8 +1,8 @@
 use super::{ObjectStore, delta, index::Index, loose::Decoder};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -96,20 +96,23 @@ struct Base<H: HashKind> {
 #[derive(Default)]
 pub(super) struct Cache<H: HashKind> {
     bytes: usize,
-    queue: VecDeque<Base<H>>,
+    queue: VecDeque<(Id<H>, u64)>,
+    entries: HashMap<(Id<H>, u64), Base<H>>,
 }
 impl<H: HashKind> Cache<H> {
     fn insert(&mut self, base: Base<H>, limit: usize) {
         let cost = base.data.capacity().saturating_add(size_of::<Base<H>>());
-        if cost > limit {
+        let key = (base.pack, base.offset);
+        if cost > limit || self.entries.contains_key(&key) {
             return;
         }
         while self.bytes > limit - cost {
-            let Some(old) = self.queue.pop_front() else { return };
+            let Some(old) = self.queue.pop_front().and_then(|k| self.entries.remove(&k)) else { return };
             self.bytes -= old.data.capacity() + size_of::<Base<H>>();
         }
         self.bytes += cost;
-        self.queue.push_back(base);
+        self.queue.push_back(key);
+        self.entries.insert(key, base);
     }
 }
 
@@ -173,7 +176,12 @@ impl<H: HashKind> ObjectStore<H> {
         *self.packs.catalog.write().map_err(|_| invalid())? = Some(catalog.clone());
         Ok(catalog)
     }
-    pub(super) fn packed(&self, id: &Id<H>, refresh: bool) -> Result<Option<(ObjectKind, Arc<Vec<u8>>)>> {
+    pub(super) fn packed(
+        &self,
+        id: &Id<H>,
+        refresh: bool,
+        output: Option<&mut impl Write>,
+    ) -> Result<Option<(ObjectKind, u64)>> {
         let catalog = self.indexes(refresh)?;
         let preferred = catalog.preferred(id)?;
         let first = preferred.into_iter().map(|(i, off)| (i, Some(off)));
@@ -192,15 +200,18 @@ impl<H: HashKind> ObjectStore<H> {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(Error::io("open", &idx.path, e)),
             };
-            let (kind, data) = self.resolve(idx, &file, offset)?;
-            if hash_object(kind, &data)? != *id {
-                return Err(invalid());
-            }
-            return Ok(Some((kind, data)));
+            return self.resolve(idx, &file, offset, id, output).map(Some);
         }
         Ok(None)
     }
-    fn resolve(&self, idx: &Index<H>, file: &File, mut pos: u64) -> Result<(ObjectKind, Arc<Vec<u8>>)> {
+    fn resolve(
+        &self,
+        idx: &Index<H>,
+        file: &File,
+        mut pos: u64,
+        id: &Id<H>,
+        output: Option<&mut impl Write>,
+    ) -> Result<(ObjectKind, u64)> {
         let end = file
             .metadata()
             .map_err(|e| Error::io("stat", &idx.path, e))?
@@ -212,28 +223,43 @@ impl<H: HashKind> ObjectStore<H> {
         if trailer.as_ref() != idx.checksum.as_bytes() {
             return Err(invalid());
         }
+        let mut target = None;
         let mut seen = HashSet::new();
         let mut stack = Vec::new();
         let (kind, mut data) = loop {
             if pos < 12 || pos >= end || !seen.insert(pos) || seen.len() > idx.count {
                 return Err(invalid());
             }
-            if let Some(base) = self
-                .packs
-                .cache
-                .lock()
-                .map_err(|_| invalid())?
-                .queue
-                .iter()
-                .rev()
-                .find(|b| b.pack == idx.checksum && b.offset == pos)
-            {
+            if let Some(base) = self.packs.cache.lock().map_err(|_| invalid())?.entries.get(&(idx.checksum, pos)) {
                 break (base.kind, base.data.clone());
             }
             let mut input = BufReader::new(Region { file, pos, end });
             let (entry, size) = header(&mut input, pos)?;
             let next = match entry {
                 Entry::Whole(kind) => {
+                    if output.is_none() {
+                        return Ok((kind, target.unwrap_or(size)));
+                    }
+                    if stack.is_empty() {
+                        let mut decoder = Decoder::new(input);
+                        let mut hash = fori_core::ObjectHasher::<H>::new(kind, size);
+                        let mut buf = [0; 32768];
+                        let mut remaining = size;
+                        let sink = output.ok_or_else(invalid)?;
+                        loop {
+                            let n = decoder.read(&mut buf).map_err(|_| invalid())?;
+                            if n == 0 {
+                                break;
+                            }
+                            remaining = remaining.checked_sub(n as u64).ok_or_else(invalid)?;
+                            hash.update(&buf[..n]);
+                            sink.write_all(&buf[..n]).map_err(|e| Error::io("write object", &idx.path, e))?;
+                        }
+                        if remaining != 0 || hash.finish()? != *id {
+                            return Err(invalid());
+                        }
+                        return Ok((kind, size));
+                    }
                     let mut bytes = Vec::new();
                     inflate(input, size, &mut bytes)?;
                     break (kind, Arc::new(bytes));
@@ -241,7 +267,16 @@ impl<H: HashKind> ObjectStore<H> {
                 Entry::Ofs(base) => base,
                 Entry::Ref(id) => idx.find(&id)?.ok_or_else(invalid)?,
             };
-            stack.push((pos, input.get_ref().pos - input.buffer().len() as u64, size));
+            if output.is_none() {
+                if target.is_none() {
+                    let mut prefix = [0; 20];
+                    let n = size.min(20) as usize;
+                    Decoder::new(input).read_exact(&mut prefix[..n]).map_err(|_| invalid())?;
+                    target = Some(delta::sizes(&mut &prefix[..n])?.1);
+                }
+            } else {
+                stack.push((pos, input.get_ref().pos - input.buffer().len() as u64, size));
+            }
             pos = next;
         };
         let mut delta = Vec::new();
@@ -258,6 +293,12 @@ impl<H: HashKind> ObjectStore<H> {
             pos = offset;
             data = Arc::new(result);
         }
-        Ok((kind, data))
+        if let Some(out) = output {
+            if hash_object(kind, &data)? != *id {
+                return Err(invalid());
+            }
+            out.write_all(&data).map_err(|e| Error::io("write object", &idx.path, e))?;
+        }
+        Ok((kind, target.unwrap_or(data.len() as u64)))
     }
 }

@@ -43,6 +43,7 @@ class Repo:
         self.setup('config','core.filemode','true')
         self.setup('config','core.autocrlf','false')
         self.setup('config','gc.auto','0')
+        self.setup('config','maintenance.auto','false')
 
     def call(self, tool, args, data=b''):
         p = subprocess.run([tool,*args], input=data, capture_output=True, cwd=self.cwd,

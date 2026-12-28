@@ -86,6 +86,30 @@ pub(super) fn tree<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, buf: &mut V
     }
 }
 
+fn peel<H: HashKind>(objects: &ObjectStore<H>, mut id: Id<H>, want: &[u8], buf: &mut Vec<u8>) -> Result<Id<H>> {
+    for _ in 0..64 {
+        let kind = objects.read(&id, buf)?;
+        if want == b"object" || kind.name().as_bytes() == want {
+            return Ok(id);
+        }
+        if kind == ObjectKind::Tag {
+            let first = buf
+                .split(|b| *b == b'\n')
+                .next()
+                .and_then(|l| l.strip_prefix(b"object "))
+                .ok_or_else(|| Error::corrupt("tag target"))?;
+            id = Id::parse(first)?;
+        } else if want.is_empty() {
+            return Ok(id);
+        } else if want == b"tree" && kind == ObjectKind::Commit {
+            return tree(objects, id, buf);
+        } else {
+            return Err(missing());
+        }
+    }
+    Err(Error::corrupt("too many nested tags"))
+}
+
 fn parent<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, n: usize, buf: &mut Vec<u8>) -> Result<Id<H>> {
     if objects.read(&id, buf)? != ObjectKind::Commit {
         return Err(missing());
@@ -114,6 +138,15 @@ pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revi
     let objects = ctx.objects()?;
     let mut buf = Vec::new();
     while let Some((&op, tail)) = suffix.split_first() {
+        if op == b'^'
+            && let Some(types) = tail.strip_prefix(b"{")
+        {
+            let mut parts = types.splitn(2, |c| *c == b'}');
+            let want = parts.next().ok_or_else(missing)?;
+            suffix = parts.next().ok_or_else(missing)?;
+            rev.id = peel(&objects, rev.id, want, &mut buf)?;
+            continue;
+        }
         let digits = tail.iter().take_while(|b| b.is_ascii_digit()).count();
         let (count, rest) = tail.split_at(digits);
         let n = if count.is_empty() { 1 } else { number(count)? };

@@ -41,9 +41,6 @@ impl Input<'_> {
         while self.peek().is_some_and(|c| name(c) || c == b'.') {
             key.push(self.pop().ok_or_else(syntax)?.to_ascii_lowercase())
         }
-        if key.is_empty() {
-            return Err(syntax());
-        }
         if self.peek().is_some_and(space) {
             self.spaces();
             if self.pop() != Some(b'"') {
@@ -76,10 +73,16 @@ impl Input<'_> {
                     self.comment();
                     break;
                 }
-                b'"' => quoted = !quoted,
+                b'"' => {
+                    quoted = !quoted;
+                    end = out.len()
+                }
                 b'\\' => {
                     let escaped = match self.pop() {
-                        Some(b'\n') | None => continue,
+                        Some(b'\n') | None => {
+                            end = out.len();
+                            continue;
+                        }
                         Some(b'n') => b'\n',
                         Some(b't') => b'\t',
                         Some(b'b') => 8,
@@ -128,7 +131,9 @@ pub fn parse(bytes: &[u8], mut entry: impl FnMut(&[u8], Option<&[u8]>) -> Result
                 while input.peek().is_some_and(name) {
                     key.push(input.pop().ok_or_else(syntax)?.to_ascii_lowercase())
                 }
-                input.spaces();
+                while matches!(input.peek(), Some(b' ' | b'\t')) {
+                    input.pop();
+                }
                 match input.pop() {
                     None | Some(b'\n') => entry(&key, None)?,
                     Some(b'=') => {

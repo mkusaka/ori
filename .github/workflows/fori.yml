@@ -52,6 +52,9 @@ jobs:
         with:
           mode: tests
       - working-directory: crates/fori
+        env:
+          FORI_REFS_STRESS: 1
+          FORI_TEXT_MERGES: 3072
         run: cargo test --locked --workspace --no-fail-fast
   compat:
     timeout-minutes: 60
