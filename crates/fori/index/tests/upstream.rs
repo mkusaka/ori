@@ -129,6 +129,13 @@ fn conflicts<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>>
     fs::write(&file, out)?;
     assert_eq!(expected, repo.git(&list));
     repo.git(&["fsck"]);
+    repo.git(&["update-index", "--add", "--cacheinfo", &format!("100644,{},conflict", id.hex().as_str())]);
+    let expected = repo.git(&["ls-files", "--resolve-undo"]);
+    assert!(!expected.is_empty());
+    let mut resolved = Vec::new();
+    actual.write(&[put(b"conflict", 0)], &Default::default(), &mut resolved)?;
+    fs::write(&file, resolved)?;
+    assert_eq!(expected, repo.git(&["ls-files", "--resolve-undo"]));
     Ok(())
 }
 fn roundtrip<H: HashKind>(repo: &Repo, tag: Option<&[u8; 4]>) -> Result<Index<H>, Box<dyn std::error::Error>> {

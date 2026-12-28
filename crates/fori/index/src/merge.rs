@@ -172,11 +172,7 @@ impl<H: HashKind> Index<H> {
             let len = u32::try_from(out.len() - begin).map_err(|_| bad())?;
             out.get_mut(size..begin).ok_or_else(bad)?.copy_from_slice(&len.to_be_bytes());
         }
-        if let Some(data) = self.extension(b"REUC") {
-            out.extend_from_slice(b"REUC");
-            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            out.extend_from_slice(data);
-        }
+
         Ok(())
     }
     fn merge(&self, edits: &[Edit<'_, H>], opts: &WriteOptions<'_>, out: &mut Vec<u8>, start: usize) -> Result<()> {
@@ -194,6 +190,7 @@ impl<H: HashKind> Index<H> {
             restart: false,
             dirty: self.monitor.as_ref().map(|_| Vec::new()),
         };
+        let mut undo = super::undo::Undo::<H>::new(self.extension(b"REUC"));
         let mut remaining = edits.iter().copied().peekable();
         let mut scratch = Vec::new();
         let mut data = self.bytes.get(12..self.end).ok_or_else(bad)?;
@@ -204,6 +201,7 @@ impl<H: HashKind> Index<H> {
             e.flags.fsmonitor_valid = self.monitor.as_ref().is_some_and(|m| m.valid(position));
             let to = self.end - data.len();
             if replaced == Some(e.path) {
+                undo.record(e)?;
                 continue;
             }
             while remaining.peek().is_some_and(|edit| edit.path() < e.path) {
@@ -219,11 +217,13 @@ impl<H: HashKind> Index<H> {
                     e.stat = stat;
                     changed = true;
                 } else {
+                    undo.record(e)?;
                     replaced = Some(edit.path());
                     w.restart = true;
                     continue;
                 }
             } else if displaced(e.path, e.stage, edits) {
+                undo.record(e)?;
                 w.restart = true;
                 continue;
             }
@@ -252,6 +252,7 @@ impl<H: HashKind> Index<H> {
         v.copy_from_slice(&version.to_be_bytes());
         n.copy_from_slice(&count.to_be_bytes());
         self.write_extensions(edits, out)?;
+        undo.write(out)?;
         if let (Some(m), Some(words)) = (&self.monitor, dirty) {
             m.write(out, &words)?;
         }

@@ -10,6 +10,7 @@ mod merge;
 pub use merge::{Edit, WriteOptions};
 mod rewrite;
 mod stat;
+mod undo;
 use decode::{bad, take, word};
 use fori_core::{Error, FileDigest, HashKind, Id, Result};
 pub use stat::{Comparison, StatData, StatOptions, Timestamp};

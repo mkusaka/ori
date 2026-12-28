@@ -10,7 +10,6 @@ concurrency:
   cancel-in-progress: true
 env:
   RUSTUP_TOOLCHAIN: 1.100.1
-  FORI_GIT: ${{ github.workspace }}/.work/upstream-install/bin/git
   FORI: ${{ github.workspace }}/crates/fori/target/release/fori
 jobs:
   sample:

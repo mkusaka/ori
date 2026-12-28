@@ -2,6 +2,9 @@
 # Dependencies also have to be present when the binary cache hits.
 set -euo pipefail
 . compat/upstream/BASE
+# Not below the checkout: cargo would take the crate of upstream for a part of the workspace of ori.
+export ORI_WORK="$HOME/fori-work" ORI_GIT_SRC="$RUNNER_TEMP/git-src"
+FORI_GIT=$ORI_WORK/upstream-install/bin/git
 if [[ ${1:-} == --verify ]]; then
   "$FORI_GIT" version --build-options
   [[ $("$FORI_GIT" version) == "git version ${tag#v}"* ]]
@@ -15,7 +18,6 @@ else
   sudo apt-get update -qq
   sudo apt-get install -y libcurl4-openssl-dev libexpat1-dev libpcre2-dev libssl-dev gettext strace valgrind linux-tools-common linux-tools-generic
 fi
-export ORI_WORK="$PWD/.work" ORI_GIT_SRC="$RUNNER_TEMP/git-src"
 if [[ ! -x $FORI_GIT ]]; then
   git clone --depth=1 --branch "$tag" https://github.com/git/git "$ORI_GIT_SRC"
   # build.sh verifies the commit and sets -O2 and USE_LIBPCRE2.
@@ -23,3 +25,4 @@ if [[ ! -x $FORI_GIT ]]; then
   make -C "$ORI_WORK/upstream" -j2 install
 fi
 "$FORI_GIT" version --build-options
+echo "FORI_GIT=$FORI_GIT" >>"$GITHUB_ENV"

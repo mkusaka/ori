@@ -1,0 +1,88 @@
+//! Merge saved conflict stages into the sorted resolve-undo stream.
+use super::{
+    Entry,
+    decode::{bad, take},
+};
+use fori_core::{HashKind, Id, Result};
+use std::io::Write;
+
+fn field<'a>(data: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let n = memchr::memchr(0, data).ok_or_else(bad)?;
+    let value = take(data, n)?;
+    take(data, 1)?;
+    Ok(value)
+}
+type Stages<H> = [Option<(u32, Id<H>)>; 3];
+pub(super) struct Undo<'a, H: HashKind> {
+    old: &'a [u8],
+    path: Vec<u8>,
+    stages: Stages<H>,
+    data: Vec<u8>,
+}
+impl<'a, H: HashKind> Undo<'a, H> {
+    pub(super) fn new(old: Option<&'a [u8]>) -> Self {
+        Self { old: old.unwrap_or_default(), path: Vec::new(), stages: [None; 3], data: Vec::new() }
+    }
+    fn flush(&mut self) -> Result<()> {
+        if self.path.is_empty() {
+            return Ok(());
+        }
+        while !self.old.is_empty() {
+            let mut data = self.old;
+            let name = field(&mut data)?;
+            if name > self.path.as_slice() {
+                break;
+            }
+            let mut modes = [0; 3];
+            for m in &mut modes {
+                *m = u32::from_str_radix(std::str::from_utf8(field(&mut data)?).map_err(|_| bad())?, 8)
+                    .map_err(|_| bad())?;
+            }
+            for (slot, mode) in self.stages.iter_mut().zip(modes) {
+                if mode != 0 {
+                    let id = Id::<H>::from_bytes(take(&mut data, H::LEN)?).ok_or_else(bad)?;
+                    if name == self.path {
+                        slot.get_or_insert((mode, id));
+                    }
+                }
+            }
+            if name != self.path {
+                self.data.extend_from_slice(self.old.get(..self.old.len() - data.len()).ok_or_else(bad)?);
+            }
+            self.old = data;
+        }
+        self.data.extend_from_slice(&self.path);
+        self.data.push(0);
+        for stage in self.stages {
+            write!(self.data, "{:o}\0", stage.map_or(0, |s| s.0)).map_err(|_| bad())?;
+        }
+        for (_, id) in self.stages.into_iter().flatten() {
+            self.data.extend_from_slice(id.as_bytes());
+        }
+        self.path.clear();
+        self.stages = [None; 3];
+        Ok(())
+    }
+    pub(super) fn record(&mut self, e: Entry<'_, H>) -> Result<()> {
+        if e.stage == 0 {
+            return Ok(());
+        }
+        if self.path != e.path {
+            self.flush()?;
+            self.path.extend_from_slice(e.path);
+        }
+        *self.stages.get_mut(usize::from(e.stage - 1)).ok_or_else(bad)? = Some((e.mode, e.id));
+        Ok(())
+    }
+    pub(super) fn write(mut self, out: &mut Vec<u8>) -> Result<()> {
+        self.flush()?;
+        let size = self.data.len().checked_add(self.old.len()).and_then(|n| u32::try_from(n).ok()).ok_or_else(bad)?;
+        if size != 0 {
+            out.extend_from_slice(b"REUC");
+            out.extend_from_slice(&size.to_be_bytes());
+            out.extend_from_slice(&self.data);
+            out.extend_from_slice(self.old);
+        }
+        Ok(())
+    }
+}
