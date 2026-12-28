@@ -52,6 +52,314 @@ pub(super) fn read_lines(filename: &[u8]) -> Result<Vec<Vec<u8>>> {
     }
 }
 
+pub(super) fn write_list(lock: &mut Flock, list: &[u8], after_commit: impl FnOnce()) -> Result<()> {
+    publish_list(
+        lock,
+        |l| system::write_data(l.fd(), list),
+        |l| system::fsync(l.fd()),
+        |l| {
+            let result = l.commit();
+            after_commit();
+            result
+        },
+    )
+}
+
+fn publish_list<L>(
+    lock: &mut L,
+    write: impl FnOnce(&mut L) -> Result<()>,
+    sync: impl FnOnce(&mut L) -> Result<()>,
+    commit: impl FnOnce(&mut L) -> Result<()>,
+) -> Result<()> {
+    write(lock)?;
+    sync(lock)?;
+    commit(lock)
+}
+
+fn replacement_names<'a, N>(
+    names: &'a [N],
+    first: usize,
+    last: usize,
+    new_table: &'a Option<N>,
+) -> impl Iterator<Item = &'a N> {
+    names[..first].iter().chain(new_table).chain(&names[last + 1..])
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(5)]
+fn s10_range() {
+    let first: usize = kani::any_where(|i| *i < 2);
+    let last: usize = kani::any_where(|i| first <= *i && *i < 2);
+    let empty: bool = kani::any();
+    let names = *b"ab";
+    let result = publish_compaction(
+        || Ok((!empty).then_some(b'c')),
+        |table| {
+            let mut list = replacement_names(&names, first, last, table);
+            let expected: &[u8] = match (first, last, empty) {
+                (0, 0, false) => b"cb",
+                (0, 0, true) => b"b",
+                (0, 1, false) => b"c",
+                (0, 1, true) => b"",
+                (1, 1, false) => b"ac",
+                (1, 1, true) => b"a",
+                _ => unreachable!(),
+            };
+            for name in expected {
+                assert!(list.next() == Some(name), "replace only compacted range");
+            }
+            assert!(list.next().is_none(), "replace only compacted range");
+            Ok(())
+        },
+        |_| panic!("published table removed"),
+    );
+    assert!(result.is_ok());
+    kani::cover!(true, "the end is reached");
+}
+
+fn publish_compaction<N>(
+    table: impl FnOnce() -> Result<Option<N>>,
+    list: impl FnOnce(&Option<N>) -> Result<()>,
+    remove: impl FnOnce(&N),
+) -> Result<()> {
+    let name = table()?;
+    if list(&name).is_err() {
+        if let Some(name) = &name {
+            remove(name);
+        }
+        return Err(Error::Io);
+    }
+    Ok(())
+}
+
+fn load_snapshot<N, T, M>(
+    names: &[N],
+    mut cur: Vec<Option<T>>,
+    reuse_open: bool,
+    same: impl Fn(&T, &N) -> bool,
+    mut open: impl FnMut(&N) -> Result<T>,
+    merge: impl FnOnce(Vec<T>) -> Result<M>,
+    mut retire: impl FnMut(T),
+) -> Result<M> {
+    let new_tables = open_snapshot(names, |name| {
+        // This is linear; we assume compaction keeps the number of tables
+        // under control so this is not quadratic.
+        let reused = if reuse_open {
+            cur.iter_mut().find(|t| t.as_ref().is_some_and(|t| same(t, name))).and_then(Option::take)
+        } else {
+            None
+        };
+        match reused {
+            Some(table) => Ok(table),
+            None => open(name),
+        }
+    })?;
+    let merged = merge(new_tables)?;
+    for table in cur.into_iter().flatten() {
+        retire(table);
+    }
+    Ok(merged)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
+fn s11_retire() {
+    let old: [u8; 2] = kani::any();
+    let new: [u8; 2] = kani::any();
+    let reuse: bool = kani::any();
+    let missing: Option<u8> = kani::any();
+    let merge_ok: bool = kani::any();
+    kani::assume(old[0] != old[1] && new[0] != new[1]);
+    kani::assume(reuse || (!new.contains(&old[0]) && !new.contains(&old[1])));
+    let merged = Cell::new(false);
+    let mut retired = [false; 2];
+    let result = load_snapshot(
+        &new,
+        vec![Some(old[0]), Some(old[1])],
+        reuse,
+        |table, name| table == name,
+        |name| {
+            assert!(new.contains(name) && (!reuse || !old.contains(name)), "open only new listed table");
+            if Some(*name) == missing { Err(Error::Io) } else { Ok(*name) }
+        },
+        |tables| {
+            assert!(tables == new, "merge exactly the snapshot");
+            merged.set(merge_ok);
+            if merge_ok { Ok(tables) } else { Err(Error::Io) }
+        },
+        |table| {
+            assert!(merged.get() && old.contains(&table) && !new.contains(&table), "never unlink listed table");
+            let index = usize::from(table != old[0]);
+            assert!(!retired[index]);
+            retired[index] = true;
+        },
+    );
+    let unavailable = missing.is_some_and(|n| new.contains(&n) && !old.contains(&n));
+    assert!(result.is_ok() == (merge_ok && !unavailable));
+    for i in 0..2 {
+        assert!(retired[i] == (result.is_ok() && !new.contains(&old[i])));
+    }
+    kani::cover!(true, "the end is reached");
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn s11_read() {
+    let Ok(names) = parse_names(b"a\nb\n") else { panic!("valid list refused") };
+    let result = open_snapshot(&names, |name| {
+        assert!(name.len() == 1, "one whole name per open");
+        Ok(name[0])
+    });
+    assert!(result.as_deref() == Ok(b"ab".as_slice()), "open the parsed list exactly");
+    kani::cover!(true, "the end is reached");
+}
+
+fn open_snapshot<N, T>(names: &[N], mut open: impl FnMut(&N) -> Result<T>) -> Result<Vec<T>> {
+    let mut tables = Vec::with_capacity(names.len());
+    for name in names {
+        tables.push(open(name)?);
+    }
+    Ok(tables)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn s10_list() {
+    let fail: u8 = kani::any();
+    let mut trace = 0;
+    let result = publish_list(
+        &mut trace,
+        |t| {
+            *t = 1;
+            if fail == 1 { Err(Error::Io) } else { Ok(()) }
+        },
+        |t| {
+            assert!(*t == 1 && fail != 1, "write before sync");
+            *t = 2;
+            if fail == 2 { Err(Error::Io) } else { Ok(()) }
+        },
+        |t| {
+            assert!(*t == 2 && fail != 2, "sync before commit");
+            *t = 3;
+            if fail == 3 { Err(Error::Io) } else { Ok(()) }
+        },
+    );
+    assert!(trace == if fail == 1 || fail == 2 { fail } else { 3 });
+    assert!(result.is_ok() == !(1..=3).contains(&fail));
+    kani::cover!(true, "the end is reached");
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn s10_compact() {
+    let (ready, empty, committed): (bool, bool, bool) = kani::any();
+    let token: u8 = kani::any();
+    let trace = Cell::new(0);
+    let result = publish_compaction(
+        || {
+            trace.set(1);
+            if ready { Ok((!empty).then_some(token)) } else { Err(Error::Io) }
+        },
+        |name| {
+            assert!(trace.get() == 1 && ready && *name == (!empty).then_some(token), "table before list");
+            trace.set(2);
+            if committed { Ok(()) } else { Err(Error::Io) }
+        },
+        |name| {
+            assert!(trace.get() == 2 && !committed && !empty && *name == token, "remove unpublished only");
+            trace.set(3);
+        },
+    );
+    assert!(result.is_ok() == (ready && committed));
+    assert!(
+        trace.get()
+            == if !ready {
+                1
+            } else if committed || empty {
+                2
+            } else {
+                3
+            }
+    );
+    kani::cover!(true, "the end is reached");
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
+fn s11_snapshot() {
+    let names: [u8; 3] = kani::any();
+    let len: usize = kani::any_where(|n| *n <= 3);
+    let missing: usize = kani::any();
+    let mut count = 0;
+    let result = open_snapshot(&names[..len], |name| {
+        assert!(count < len && *name == names[count], "open in list order");
+        count += 1;
+        if count - 1 == missing { Err(Error::Io) } else { Ok(*name) }
+    });
+    match result {
+        Err(_) => assert!(missing < len && count == missing + 1),
+        Ok(tables) => assert!(missing >= len && count == len && tables == names[..len], "complete snapshot"),
+    }
+    kani::cover!(true, "the end is reached");
+}
+
+fn record_table(pending: &mut Vec<Vec<u8>>, name: Vec<u8>, rename: impl FnOnce(&[u8]) -> Result<()>) -> Result<()> {
+    rename(&name)?;
+    pending.push(name);
+    Ok(())
+}
+
+fn commit_tables<T>(
+    old: &[T],
+    name: impl Fn(&T) -> &[u8],
+    pending: &mut Vec<Vec<u8>>,
+    publish: impl FnOnce(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let list = join_lines(old.iter().map(name).chain(pending.iter().map(|n| &n[..])));
+    publish(&list)?;
+    // Success, no more state to clean up.
+    pending.clear();
+    Ok(())
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(8)]
+fn s10_add() {
+    let (rename_ok, list_ok): (bool, bool) = kani::any();
+    let mut pending = Vec::new();
+    let mut moved = false;
+    let mut attempted = false;
+    let result = record_table(&mut pending, b"b".to_vec(), |name| {
+        assert!(name == b"b", "rename new table only");
+        moved = rename_ok;
+        if moved { Ok(()) } else { Err(Error::Io) }
+    })
+    .and_then(|()| {
+        commit_tables(
+            &[b"a"],
+            |n| *n,
+            &mut pending,
+            |list| {
+                assert!(moved && list == b"a\nb\n", "append renamed table only");
+                attempted = true;
+                if list_ok { Ok(()) } else { Err(Error::Io) }
+            },
+        )
+    });
+    assert!(attempted == rename_ok && result.is_ok() == (rename_ok && list_ok));
+    if rename_ok && !list_ok {
+        assert!(pending.len() == 1 && pending[0] == b"b");
+    } else {
+        assert!(pending.is_empty(), "no published table left for drop");
+    }
+    kani::cover!(true, "the end is reached");
+}
+
 /// The contents of a "tables.list" file.
 fn join_lines<'a>(names: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     let mut buf = Vec::new();
@@ -173,39 +481,29 @@ impl Stack {
 
     fn reload_once(&mut self, names: &[Vec<u8>], reuse_open: bool) -> Result<()> {
         // Dropping these on failure leaves the old stack as it is.
-        let mut cur: Vec<Option<Rc<Table>>> = self.merged.tables.iter().cloned().map(Some).collect();
-        let mut new_tables = Vec::with_capacity(names.len());
-
-        for name in names {
-            // This is linear; we assume compaction keeps the number of tables
-            // under control so this is not quadratic.
-            let reused = if reuse_open {
-                cur.iter_mut().find(|t| t.as_ref().is_some_and(|t| t.name() == name)).and_then(Option::take)
-            } else {
-                None
-            };
-            new_tables.push(match reused {
-                Some(table) => table,
-                None => {
-                    let source = BlockSource::from_file(&self.filename(name))?;
-                    Rc::new(Table::new(source, name)?)
-                }
-            });
-        }
-
-        // Success!
-        let mut new_merged = MergedTable::new(new_tables, self.opts.hash_id)?;
-        new_merged.suppress_deletions = self.opts.suppress_deletions;
-
-        // Close the old, non-reused tables and proactively try to unlink them.
-        // This is done for systems like Windows, where the underlying file of
-        // such an open table wouldn't have been possible to be unlinked by the
-        // compacting process.
-        for table in cur.into_iter().flatten() {
-            let path = self.filename(table.name());
-            drop(table);
-            wrapper::unlink(&path);
-        }
+        let cur: Vec<Option<Rc<Table>>> = self.merged.tables.iter().cloned().map(Some).collect();
+        let new_merged = load_snapshot(
+            names,
+            cur,
+            reuse_open,
+            |t, name| t.name() == name,
+            |name| {
+                let source = BlockSource::from_file(&self.filename(name))?;
+                Ok(Rc::new(Table::new(source, name)?))
+            },
+            |tables| {
+                let mut merged = MergedTable::new(tables, self.opts.hash_id)?;
+                merged.suppress_deletions = self.opts.suppress_deletions;
+                Ok(merged)
+            },
+            |table| {
+                // Close the old, non-reused tables and proactively try to unlink them.
+                // On Windows the compacting process may not have been able to unlink an open table.
+                let path = self.filename(table.name());
+                drop(table);
+                wrapper::unlink(&path);
+            },
+        )?;
 
         // Update the stack to point to the new tables.
         self.merged = new_merged;
@@ -614,35 +912,32 @@ impl Stack {
 
         // If the resulting compacted table is not empty, then we need to move it
         // into place now.
-        let mut new_table_name = None;
-        if let Some(new_table) = &mut new_table {
-            let tables = self.tables();
-            let mut name = format_name(tables[first].min_update_index(), tables[last].max_update_index());
-            name.extend_from_slice(b".ref");
-            new_table.rename(&self.filename(&name))?;
-            new_table_name = Some(name);
-        }
+        publish_compaction(
+            || {
+                let mut new_table_name = None;
+                if let Some(new_table) = &mut new_table {
+                    let tables = self.tables();
+                    let mut name = format_name(tables[first].min_update_index(), tables[last].max_update_index());
+                    name.extend_from_slice(b".ref");
+                    new_table.rename(&self.filename(&name))?;
+                    new_table_name = Some(name);
+                }
+                Ok(new_table_name)
+            },
+            |new_table_name| {
+                // Write the new "tables.list" contents with the compacted table we have
+                // just written. In case the compacted table became empty we simply skip
+                // writing it.
+                let tables_list = join_lines(
+                    replacement_names(&names, first_to_replace, last_to_replace, new_table_name).map(|n| &n[..]),
+                );
 
-        // Write the new "tables.list" contents with the compacted table we have
-        // just written. In case the compacted table became empty we simply skip
-        // writing it.
-        let tables_list = join_lines(
-            names[..first_to_replace]
-                .iter()
-                .chain(&new_table_name)
-                .chain(&names[last_to_replace + 1..])
-                .map(|n| &n[..]),
-        );
-
-        let published = system::write_data(tables_list_lock.fd(), &tables_list)
-            .and_then(|()| system::fsync(tables_list_lock.fd()))
-            .and_then(|()| tables_list_lock.commit());
-        if published.is_err() {
-            if let Some(name) = &new_table_name {
+                write_list(tables_list_lock, &tables_list, || {})
+            },
+            |name| {
                 wrapper::unlink(&self.filename(name));
-            }
-            return Err(Error::Io);
-        }
+            },
+        )?;
 
         // Reload the stack before deleting the compacted tables. We can only
         // delete the files after we closed them on Windows, so this needs to
@@ -828,10 +1123,7 @@ impl Addition {
 
         // On Windows, this relies on rand() picking a unique destination name.
         // Maybe we should do retry loop as well?
-        tab_file.rename(&stack_filename(&self.reftable_dir, &next_name))?;
-
-        self.new_tables.push(next_name);
-        Ok(())
+        record_table(&mut self.new_tables, next_name, |name| tab_file.rename(&stack_filename(&self.reftable_dir, name)))
     }
 
     /// Commits the transaction to the stack it was created from, releasing the
@@ -844,17 +1136,12 @@ impl Addition {
             return Ok(());
         }
 
-        let old = stack.tables().iter().map(|t| t.name());
-        let table_list = join_lines(old.chain(self.new_tables.iter().map(|n| &n[..])));
-
-        system::write_data(self.list_lock.fd(), &table_list)?;
-        system::fsync(self.list_lock.fd())?;
-        let committed = self.list_lock.commit();
-        self.list_locked.set(false);
-        committed?;
-
-        // Success, no more state to clean up.
-        self.new_tables.clear();
+        commit_tables(
+            stack.tables(),
+            |t| t.name(),
+            &mut self.new_tables,
+            |list| write_list(&mut self.list_lock, list, || self.list_locked.set(false)),
+        )?;
 
         stack.reload_maybe_reuse(true)?;
 

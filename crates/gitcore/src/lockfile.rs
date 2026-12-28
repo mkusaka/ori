@@ -278,6 +278,11 @@ impl LockFile {
         self.tempfile.as_mut().is_none_or(Tempfile::close)
     }
 
+    #[cfg(kani)]
+    pub(crate) fn held_for_proof(tempfile: Tempfile) -> Self {
+        Self { tempfile: Some(tempfile), pid_tempfile: None }
+    }
+
     pub fn reopen(&mut self) -> i32 {
         self.temp().reopen()
     }

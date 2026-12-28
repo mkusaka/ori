@@ -337,6 +337,68 @@ impl Drop for ActiveFile {
     }
 }
 
+#[cfg(kani)]
+#[allow(dead_code, reason = "effects named by Kani stubs")]
+mod publication {
+    use super::*;
+    use std::sync::atomic::AtomicU8;
+
+    static ENTRY: Entry = Entry {
+        path: AtomicPtr::new(ptr::null_mut()),
+        fd: AtomicI32::new(7),
+        owner: AtomicI32::new(1),
+        claimed: AtomicBool::new(true),
+        next: AtomicPtr::new(ptr::null_mut()),
+    };
+    static PHASE: AtomicU8 = AtomicU8::new(0);
+    static FAIL: AtomicU8 = AtomicU8::new(0);
+
+    fn write(fd: i32, bytes: &[u8]) -> bool {
+        assert!(fd == 7 && bytes == b"a.ref\n" && PHASE.swap(1, SeqCst) == 0, "write lock only");
+        FAIL.load(SeqCst) != 1
+    }
+    fn sync(fd: i32) -> Result<()> {
+        assert!(fd == 7 && PHASE.swap(2, SeqCst) == 1 && FAIL.load(SeqCst) != 1, "sync written lock");
+        if FAIL.load(SeqCst) == 2 { Err(Error::Io) } else { Ok(()) }
+    }
+    fn close(fd: i32) -> i32 {
+        assert!(fd == 7 && ENTRY.fd.load(SeqCst) == -1 && PHASE.swap(3, SeqCst) < 3, "close lock once");
+        if FAIL.load(SeqCst) == 3 { -1 } else { 0 }
+    }
+    fn rename(from: &[u8], to: &[u8]) -> i32 {
+        assert!(from == b"tables.list.lock" && to == b"tables.list", "replace list only from lock");
+        assert!(PHASE.swap(4, SeqCst) == 3 && !(1..=3).contains(&FAIL.load(SeqCst)), "rename after close");
+        if FAIL.load(SeqCst) == 4 { -1 } else { 0 }
+    }
+    fn unlink(path: &[u8]) -> i32 {
+        assert!(path == b"tables.list.lock" && (1..=4).contains(&FAIL.load(SeqCst)), "only failed lock removed");
+        assert!((3..=4).contains(&PHASE.swap(5, SeqCst)));
+        if kani::any() { -1 } else { 0 }
+    }
+    #[kani::proof]
+    #[kani::unwind(20)]
+    #[kani::stub(crate::wrapper::write_in_full, write)]
+    #[kani::stub(crate::reftable::system::fsync, sync)]
+    #[kani::stub(crate::wrapper::close, close)]
+    #[kani::stub(crate::wrapper::rename, rename)]
+    #[kani::stub(crate::wrapper::unlink_or_warn, unlink)]
+    #[kani::stub(crate::usage::errno, crate::tempfile::publication::errno)]
+    #[kani::stub(crate::usage::set_errno, crate::tempfile::publication::set_errno)]
+    fn s10_names() {
+        let fail: u8 = kani::any();
+        FAIL.store(fail, SeqCst);
+        let file = ActiveFile { entry: Some(&ENTRY), path: b"tables.list.lock".to_vec(), fd: 7 };
+        let mut lock = Flock(Some(LockFile { file, pid_file: None }));
+        let mut attempted = false;
+        let result = crate::reftable::stack::write_list(&mut lock, b"a.ref\n", || attempted = true);
+        assert!(attempted == (fail != 1 && fail != 2));
+        let _ = lock.release();
+        assert!(result.is_ok() == !(1..=4).contains(&fail));
+        assert!(PHASE.load(SeqCst) == if result.is_ok() { 4 } else { 5 });
+        kani::cover!(true, "the end is reached");
+    }
+}
+
 fn check(ok: bool) -> Result<()> {
     if ok { Ok(()) } else { Err(Error::Io) }
 }

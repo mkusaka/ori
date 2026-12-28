@@ -61,6 +61,7 @@ PACKED_PUBLISH = SRC + "refs/packed_backend/publish.rs"
 DECISION = SRC + "prune_packed/decision.rs"
 REPACK_ORDER = SRC + "builtin/repack/order.rs"
 ROOT_CALLS = SRC + "reachable/roots.rs"
+STACK = SRC + "reftable/stack.rs"
 PROOFS = [
     ("S06", "verus", "compat/verify/files_order.rs", set(), [
         ("prepare", FILES_ORDER, "cleanup(tx);", "", "postcondition not satisfied"),
@@ -94,6 +95,60 @@ PROOFS = [
     ("R05", "verus", "compat/verify/roots.rs", set(), [
         ("collect", ROOT_CALLS, f"roots.{call};", "", "postcondition not satisfied")
         for call in ("indexes()", "refs(&store)", "head(store)", "other_heads()", "rebase()", "reflogs()")
+    ]),
+    ("S03", "kani", ON_DISK + "s03_names", {"with_index_lock", "finish_index", "seal_index", "commit", "rename", "delete"}, [
+        ("commit", SRC + "lockfile.rs", "self.commit_to(&dest)", "self.commit_to(b\"other\")", "rename to protected target"),
+    ]),
+    ("S03", "kani", ON_DISK + "s03_seal", {"seal_index"}, [
+        ("seal_index", DISK, "finalize(CSUM_HASH_IN_STREAM | csum_fsync);", "finalize(CSUM_HASH_IN_STREAM);", "request index sync"),
+    ]),
+    ("S03", "kani", ON_DISK + "s03_finish", {"finish_index"}, [
+        ("finish_index", DISK, "if !write(lock) {", "if false && !write(lock) {", "commit after write"),
+    ]),
+    ("S04", "kani", ON_DISK + "s04_names", {"publish_split", "with_shared_temp", "finish_shared", "seal_index", "rename", "delete"}, [
+        ("delete", SRC + "tempfile.rs", "ok &= unlink_or_warn(&self.filename) == 0;", 'ok &= unlink_or_warn(b"sharedindex.a") == 0;', "unlink temporary only"),
+    ]),
+    ("S04", "kani", ON_DISK + "s04_shared", {"finish_shared"}, [
+        ("finish_shared", DISK, "if !written || !chmod() {", "if !chmod() {", "shared rename after write and chmod"),
+    ]),
+    ("S04", "kani", ON_DISK + "s04_split", {"publish_split"}, [
+        ("publish_split", DISK, "Ok(false) => return false,", "Ok(false) => (),", "shared before split"),
+    ]),
+    ("S13", "kani", "object_file::proofs::s13_target", {"place_object"}, [
+        ("place_object", SRC + "object_file.rs", "if link(tmpfile, filename) != 0 {", "if link(filename, tmpfile) != 0 {", "publish temporary to final only"),
+    ]),
+    ("S13", "kani", "odb::source_loose::s13_loose", {"publish_loose"}, [
+        ("publish_loose", SRC + "odb/source_loose.rs", "    sync_close();", "", "closed before touch"),
+    ]),
+    ("S13", "kani", "pack_write::s13_names", {"stage_names", "pack_destination", "publish_pack"}, [
+        ("stage_names", SRC + "pack_write.rs", 'rename(pack, "pack");', 'rename(pack, "idx");', "no index rename"),
+    ]),
+    ("S13", "kani", "object_file::s13_pack", {"publish_pack"}, [
+        ("publish_pack", SRC + "object_file.rs", "    rename_idx(index);", "", "index published last"),
+    ]),
+    ("S10", "kani", "reftable::system::publication::s10_names", {"write_list", "publish_list", "Flock::commit"}, [
+        ("Flock::commit", SRC + "reftable/system.rs", "check(file.rename(&target))", 'check(file.rename(b"other"))', "replace list only from lock"),
+    ]),
+    ("S10", "kani", "reftable::stack::s10_add", {"record_table", "commit_tables", "join_lines"}, [
+        ("commit_tables", STACK, "    pending.clear();", "", "no published table left for drop"),
+    ]),
+    ("S10", "kani", "reftable::stack::s10_list", {"publish_list"}, [
+        ("publish_list", STACK, "    sync(lock)?;", "", "sync before commit"),
+    ]),
+    ("S10", "kani", "reftable::stack::s10_compact", {"publish_compaction"}, [
+        ("publish_compaction", STACK, "let name = table()?;", "let name = None;", "table before list"),
+    ]),
+    ("S10", "kani", "reftable::stack::s10_range", {"replacement_names", "publish_compaction"}, [
+        ("replacement_names", STACK, ".chain(&names[last + 1..])", ".chain(&names[last..])", "replace only compacted range"),
+    ]),
+    ("S11", "kani", "reftable::stack::s11_read", {"parse_names", "open_snapshot"}, [
+        ("parse_names", SRC + "reftable/basics.rs", "names.push(p[..next].to_vec());", "names.insert(0, p[..next].to_vec());", "open the parsed list exactly"),
+    ]),
+    ("S11", "kani", "reftable::stack::s11_retire", {"open_snapshot", "load_snapshot"}, [
+        ("load_snapshot", STACK, "let reused = if reuse_open {", "let reused = if false {", "open only new listed table"),
+    ]),
+    ("S11", "kani", "reftable::stack::s11_snapshot", {"open_snapshot"}, [
+        ("open_snapshot", STACK, "for name in names {\n        tables.push(open(name)?);", "for name in names.iter().rev() {\n        tables.push(open(name)?);", "open in list order"),
     ]),
     ('U02', 'kani', 'cache_entry::proofs::u02_views', CE_POOL | {'get', 'clone', 'preload_skip'}, [
         ('preload_skip', SRC + 'preload_index.rs', '    ce.stage() != 0 ||', '    ce.mark_uptodate();\n    ce.stage() != 0 ||', 'read only'),

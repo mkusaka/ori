@@ -386,10 +386,26 @@ pub const FOF_SKIP_COLLISION_CHECK: u32 = 1;
 /// `finalize_object_file_flags()`: moves the just written object into its final
 /// resting place.
 pub fn finalize_object_file(repo: &'static Repository, tmpfile: &[u8], filename: &[u8], flags: u32) -> i32 {
+    place_object(
+        tmpfile,
+        filename,
+        flags,
+        || repo.cfg().object_creation_uses_renames.get(),
+        |name| adjust_shared_perm(repo, name),
+    )
+}
+
+fn place_object(
+    tmpfile: &[u8],
+    filename: &[u8],
+    flags: u32,
+    uses_renames: impl Fn() -> bool,
+    chmod: impl FnOnce(&[u8]) -> i32,
+) -> i32 {
     let mut retries = 0;
     loop {
         let mut ret = 0;
-        let use_rename = repo.cfg().object_creation_uses_renames.get();
+        let use_rename = uses_renames();
         if !use_rename {
             if link(tmpfile, filename) != 0 {
                 ret = errno();
@@ -440,11 +456,14 @@ pub fn finalize_object_file(repo: &'static Repository, tmpfile: &[u8], filename:
         }
         break;
     }
-    if adjust_shared_perm(repo, filename) != 0 {
+    if chmod(filename) != 0 {
         return error!("unable to set permission to '{}'", b(filename));
     }
     0
 }
+
+#[cfg(kani)]
+mod proofs;
 
 /// Called with the name and path of a loose object.
 pub type LooseObjectCb<'a> = &'a mut dyn FnMut(&ObjectId, &[u8]) -> i32;
@@ -768,9 +787,10 @@ impl OdbTransactionFiles {
         };
         let packname = xstrfmt!("{}/pack/pack-{}.", b(repo.objects().source_path()), hash);
         let mut written: Vec<&PackIdxEntry> = state.written.iter().collect();
-        let idx_tmp_name =
-            stage_tmp_packfiles(repo, &packname, &pack_tmp_name, &mut written, None, &state.pack_idx_opts, &hash);
-        rename_tmp_packfile_idx(repo, &packname, &idx_tmp_name);
+        publish_pack(
+            || stage_tmp_packfiles(repo, &packname, &pack_tmp_name, &mut written, None, &state.pack_idx_opts, &hash),
+            |idx| rename_tmp_packfile_idx(repo, &packname, &idx),
+        );
     }
 
     fn write_pack_lockfile(&self, pack_name: &[u8], keep_msg: &[u8]) -> Option<Tempfile> {
@@ -1106,6 +1126,31 @@ pub fn odb_transaction_files_begin(source: &'static dyn OdbSource, flags: u32) -
         pack_names: RefCell::default(),
         pack_lockfiles: RefCell::default(),
     }))
+}
+
+pub(crate) fn publish_pack<T>(stage: impl FnOnce() -> T, rename_idx: impl FnOnce(T)) {
+    let index = stage();
+    rename_idx(index);
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn s13_pack() {
+    let staged = std::cell::Cell::new(false);
+    let token: u32 = kani::any();
+    let mut published = false;
+    publish_pack(
+        || {
+            staged.set(true);
+            token
+        },
+        |idx| {
+            assert!(staged.get() && idx == token, "pack before index");
+            published = true;
+        },
+    );
+    assert!(published, "index published last");
+    kani::cover!(true, "the end is reached");
 }
 
 #[cfg(test)]

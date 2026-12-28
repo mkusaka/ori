@@ -432,16 +432,22 @@ pub fn create_tmp_packfile(r: &'static Repository) -> (Hashfile, Vec<u8>) {
 }
 
 fn rename_tmp_packfile(r: &'static Repository, name_prefix: &[u8], source: &[u8], ext: &str) {
-    let name = [name_prefix, ext.as_bytes()].concat();
+    let name = pack_destination(name_prefix, ext);
     if finalize_object_file(r, source, &name, 0) != 0 {
         die!("unable to rename temporary file to '{}'", b(&name));
     }
 }
 
+fn pack_destination(name_prefix: &[u8], ext: &str) -> Vec<u8> {
+    [name_prefix, ext.as_bytes()].concat()
+}
+
+const INDEX_EXTENSION: &str = "idx";
+
 /// `rename_tmp_packfile_idx()`: makes the staged pack visible to other
 /// processes. `name_prefix` ends with a dot.
 pub fn rename_tmp_packfile_idx(r: &'static Repository, name_prefix: &[u8], idx_tmp_name: &[u8]) {
-    rename_tmp_packfile(r, name_prefix, idx_tmp_name, "idx");
+    rename_tmp_packfile(r, name_prefix, idx_tmp_name, INDEX_EXTENSION);
 }
 
 /// `stage_tmp_packfiles()`: writes the other files for a pack, and moves all of
@@ -474,14 +480,66 @@ pub fn stage_tmp_packfiles<E: AsRef<PackIdxEntry>>(
         write_mtimes_file(r, written_list.iter().map(|e| cruft_mtime(e)), hash)
     });
 
-    rename_tmp_packfile(r, name_prefix, pack_tmp_name, "pack");
-    if let Some(name) = rev_tmp_name {
-        rename_tmp_packfile(r, name_prefix, &name, "rev");
+    stage_names(pack_tmp_name, rev_tmp_name, mtimes_tmp_name, idx_tmp_name, |source, ext| {
+        rename_tmp_packfile(r, name_prefix, source, ext)
+    })
+}
+
+fn stage_names<T: AsRef<[u8]>>(
+    pack: &[u8],
+    rev: Option<T>,
+    mtimes: Option<T>,
+    index: T,
+    mut rename: impl FnMut(&[u8], &'static str),
+) -> T {
+    rename(pack, "pack");
+    if let Some(name) = rev {
+        rename(name.as_ref(), "rev");
     }
-    if let Some(name) = mtimes_tmp_name {
-        rename_tmp_packfile(r, name_prefix, &name, "mtimes");
+    if let Some(name) = mtimes {
+        rename(name.as_ref(), "mtimes");
     }
-    idx_tmp_name
+    index
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(10)]
+fn s13_names() {
+    let (rev, times): (bool, bool) = kani::any();
+    let count = std::cell::Cell::new(0);
+    crate::object_file::publish_pack(
+        || {
+            stage_names(&[1], rev.then_some([2]), times.then_some([3]), [4], |source, ext| {
+                let step = count.get();
+                let expected = if step == 0 {
+                    1
+                } else if step == 1 && rev {
+                    2
+                } else {
+                    3
+                };
+                assert!(source == [expected], "pack renamed first");
+                assert!(
+                    pack_destination(b"p.", ext)
+                        == match expected {
+                            1 => b"p.pack".as_slice(),
+                            2 => b"p.rev",
+                            _ => b"p.mtimes",
+                        },
+                    "no index rename"
+                );
+                count.set(step + 1);
+            })
+        },
+        |idx| {
+            assert!(idx == [4] && count.get() == 1 + i32::from(rev) + i32::from(times), "all names staged");
+            assert!(pack_destination(b"p.", INDEX_EXTENSION) == b"p.idx", "publish matching index");
+            count.set(4);
+        },
+    );
+    assert!(count.get() == 4, "index published last");
+    kani::cover!(true, "the end is reached");
 }
 
 /// `write_promisor_file()`: lists the names and references that were asked for.

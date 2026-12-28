@@ -321,29 +321,72 @@ impl OdbSourceLoose {
             die!("unable to deflate new object {} ({})", oid, status);
         }
         let (fd, tmp_file) = (w.fd, std::mem::take(&mut w.tmp_file));
-        match w.end() {
-            Err(status) => die!("deflateEnd on object {} failed ({})", oid, status),
-            Ok((parano_oid, _)) if parano_oid != *oid => {
-                die!("confused by unstable object source data for {}", oid)
-            }
-            Ok(_) => {}
-        }
-        self.close_loose_object(fd, &tmp_file);
-
-        if let Some(mtime) = mtime
-            && !set_file_times(&tmp_file, Some(mtime))
-            && flags & ODB_WRITE_OBJECT_SILENT == 0
-        {
-            warning_errno!("failed utime() on {}", b(&tmp_file));
-        }
-
-        let ret = finalize_object_file(self.base.odb.repo, &tmp_file, &filename, FOF_SKIP_COLLISION_CHECK);
+        let ret = publish_loose(
+            || match w.end() {
+                Err(status) => die!("deflateEnd on object {} failed ({})", oid, status),
+                Ok((parano_oid, _)) if parano_oid != *oid => {
+                    die!("confused by unstable object source data for {}", oid)
+                }
+                Ok(_) => {}
+            },
+            || self.close_loose_object(fd, &tmp_file),
+            || {
+                if let Some(mtime) = mtime
+                    && !set_file_times(&tmp_file, Some(mtime))
+                    && flags & ODB_WRITE_OBJECT_SILENT == 0
+                {
+                    warning_errno!("failed utime() on {}", b(&tmp_file));
+                }
+            },
+            |()| finalize_object_file(self.base.odb.repo, &tmp_file, &filename, FOF_SKIP_COLLISION_CHECK),
+        );
         if ret < 0 {
             return ret;
         }
         self.cache_mark_seen(oid);
         0
     }
+}
+
+fn publish_loose<T, R>(
+    end: impl FnOnce() -> T,
+    sync_close: impl FnOnce(),
+    touch: impl FnOnce(),
+    publish: impl FnOnce(T) -> R,
+) -> R {
+    let completed = end();
+    sync_close();
+    touch();
+    publish(completed)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn s13_loose() {
+    let trace = std::cell::Cell::new(0);
+    let result: i32 = kani::any();
+    let token: u32 = kani::any();
+    let ret = publish_loose(
+        || {
+            trace.set(1);
+            token
+        },
+        || {
+            assert!(trace.get() == 1, "complete before sync");
+            trace.set(2);
+        },
+        || {
+            assert!(trace.get() == 2, "closed before touch");
+            trace.set(3);
+        },
+        |completed| {
+            assert!(trace.get() == 3 && completed == token, "closed before publication");
+            trace.set(4);
+            result
+        },
+    );
+    assert!(trace.get() == 4 && ret == result);
+    kani::cover!(true, "the end is reached");
 }
 
 impl LooseWriter {
@@ -594,31 +637,35 @@ impl OdbSource for OdbSourceLoose {
             die!("unable to stream deflate new object ({})", status);
         }
         let (fd, tmp_file) = (w.fd, std::mem::take(&mut w.tmp_file));
-        let (oid, compat_oid) = w.end().unwrap_or_else(|s| die!("deflateEnd on stream object failed ({})", s));
-        self.close_loose_object(fd, &tmp_file);
+        publish_loose(
+            || w.end().unwrap_or_else(|s| die!("deflateEnd on stream object failed ({})", s)),
+            || self.close_loose_object(fd, &tmp_file),
+            || {},
+            |(oid, compat_oid)| {
+                if self.base.odb.freshen_object(&oid) {
+                    unlink_or_warn(&tmp_file);
+                    return Some(oid);
+                }
+                let filename = self.object_path(&oid);
 
-        if self.base.odb.freshen_object(&oid) {
-            unlink_or_warn(&tmp_file);
-            return Some(oid);
-        }
-        let filename = self.object_path(&oid);
-
-        // We finally know the object path, and create the missing dir.
-        let dir = &filename[..directory_size(&filename)];
-        if !dir.is_empty() && safe_create_dir_in_gitdir(repo, dir) != 0 && errno() != libc::EEXIST {
-            error_errno!("unable to create directory {}", b(dir));
-            return None;
-        }
-        if finalize_object_file(repo, &tmp_file, &filename, FOF_SKIP_COLLISION_CHECK) < 0 {
-            return None;
-        }
-        self.cache_mark_seen(&oid);
-        if let Some(compat_oid) = compat_oid
-            && add_loose_object_map(self, &oid, &compat_oid) != 0
-        {
-            return None;
-        }
-        Some(oid)
+                // We finally know the object path, and create the missing dir.
+                let dir = &filename[..directory_size(&filename)];
+                if !dir.is_empty() && safe_create_dir_in_gitdir(repo, dir) != 0 && errno() != libc::EEXIST {
+                    error_errno!("unable to create directory {}", b(dir));
+                    return None;
+                }
+                if finalize_object_file(repo, &tmp_file, &filename, FOF_SKIP_COLLISION_CHECK) < 0 {
+                    return None;
+                }
+                self.cache_mark_seen(&oid);
+                if let Some(compat_oid) = compat_oid
+                    && add_loose_object_map(self, &oid, &compat_oid) != 0
+                {
+                    return None;
+                }
+                Some(oid)
+            },
+        )
     }
 
     fn begin_transaction(&'static self, _flags: u32) -> Option<Rc<dyn OdbTransaction>> {

@@ -715,27 +715,33 @@ impl Packer {
             self.opt.idx.flags |= WRITE_MTIMES;
         }
 
-        let to_pack = &self.to_pack;
-        let mut written: Vec<&ObjectEntry> = self.written_list.iter().map(|&e| &to_pack.objects[e]).collect();
-        let mtime = |entry: &ObjectEntry| to_pack.find(&entry.idx.oid).map_or(0, |e| to_pack.cruft_mtime(e));
-        let idx_tmp_name =
-            stage_tmp_packfiles(self.r, &name, pack_tmp_name, &mut written, Some(&mtime), &self.opt.idx, hash);
+        let r = self.r;
+        crate::object_file::publish_pack(
+            || {
+                let to_pack = &self.to_pack;
+                let mut written: Vec<&ObjectEntry> = self.written_list.iter().map(|&e| &to_pack.objects[e]).collect();
+                let mtime = |entry: &ObjectEntry| to_pack.find(&entry.idx.oid).map_or(0, |e| to_pack.cruft_mtime(e));
+                let idx_tmp_name =
+                    stage_tmp_packfiles(self.r, &name, pack_tmp_name, &mut written, Some(&mtime), &self.opt.idx, hash);
 
-        if let Some(writer) = &mut bitmap_writer {
-            // The bitmap needs the objects in the order of the index.
-            self.written_list.sort_by_key(|&e| self.to_pack.objects[e].idx.oid);
-            self.stop_progress();
-            writer.show_progress(self.opt.progress != 0);
-            writer.select_commits(&self.to_pack, std::mem::take(&mut self.indexed_commits));
-            if !writer.build(&mut self.to_pack) {
-                die!("failed to write bitmap index");
-            }
-            let bitmap_name = [&name, b"bitmap".as_slice()].concat();
-            writer.finish(&self.to_pack, &self.written_list, &bitmap_name, self.opt.write_bitmap_options);
-            self.opt.write_bitmap_index = 0;
-        }
+                if let Some(writer) = &mut bitmap_writer {
+                    // The bitmap needs the objects in the order of the index.
+                    self.written_list.sort_by_key(|&e| self.to_pack.objects[e].idx.oid);
+                    self.stop_progress();
+                    writer.show_progress(self.opt.progress != 0);
+                    writer.select_commits(&self.to_pack, std::mem::take(&mut self.indexed_commits));
+                    if !writer.build(&mut self.to_pack) {
+                        die!("failed to write bitmap index");
+                    }
+                    let bitmap_name = [&name, b"bitmap".as_slice()].concat();
+                    writer.finish(&self.to_pack, &self.written_list, &bitmap_name, self.opt.write_bitmap_options);
+                    self.opt.write_bitmap_index = 0;
+                }
 
-        rename_tmp_packfile_idx(self.r, &name, &idx_tmp_name);
+                idx_tmp_name
+            },
+            |idx| rename_tmp_packfile_idx(r, &name, &idx),
+        );
         puts(hash.to_string());
     }
 

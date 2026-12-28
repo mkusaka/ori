@@ -418,6 +418,85 @@ impl Drop for Tempfile {
 #[cfg(kani)]
 mod proofs;
 
+#[cfg(kani)]
+#[allow(dead_code, reason = "effects named by Kani stubs")]
+pub(crate) mod publication {
+    use super::*;
+    use std::sync::atomic::AtomicU8;
+
+    // One held, unbuffered file. Signal-list bookkeeping is outside the trace.
+    const FD: i32 = 7;
+    static NODE: Node = Node {
+        next: AtomicPtr::new(null_mut()),
+        filename: AtomicPtr::new(null_mut()),
+        directory: AtomicPtr::new(null_mut()),
+        fd: AtomicI32::new(FD),
+        owner: AtomicI32::new(1),
+    };
+    static PHASE: AtomicU8 = AtomicU8::new(0);
+    static SHARED: AtomicBool = AtomicBool::new(false);
+    static FAIL: AtomicBool = AtomicBool::new(false);
+
+    static SEALED: AtomicBool = AtomicBool::new(false);
+    static CLOSE_OK: AtomicBool = AtomicBool::new(false);
+
+    pub fn start(shared: bool, close_ok: bool, fail: bool) -> Tempfile {
+        CLOSE_OK.store(close_ok, SeqCst);
+        SHARED.store(shared, SeqCst);
+        FAIL.store(fail, SeqCst);
+        Tempfile { node: Some(&NODE), fp: None, filename: source().to_vec(), directory: None }
+    }
+
+    fn source() -> &'static [u8] {
+        if SHARED.load(SeqCst) { b"sharedindex_123456" } else { b"index.lock" }
+    }
+
+    pub fn sealed() {
+        assert!(NODE.fd.load(SeqCst) == FD && !SEALED.swap(true, SeqCst), "finalize open temporary once");
+    }
+    pub fn close(fd: i32) -> i32 {
+        assert!(fd == FD && NODE.fd.load(SeqCst) == -1 && phase() == 0, "close held descriptor");
+        if !CLOSE_OK.load(SeqCst) {
+            return -1;
+        }
+        // A rollback may also close an unfinished file. It must not become publishable.
+        if SEALED.load(SeqCst) {
+            PHASE.store(1, SeqCst);
+        }
+        0
+    }
+    pub fn phase() -> u8 {
+        PHASE.load(SeqCst)
+    }
+    pub fn deactivate(t: &mut Tempfile) {
+        t.node = None;
+    }
+    pub fn errno() -> i32 {
+        libc::EIO
+    }
+    pub fn set_errno(_: i32) {}
+    pub fn rename(from: &[u8], to: &[u8]) -> i32 {
+        assert!(phase() == 1 && from == source(), "rename complete source only");
+        let target: &[u8] = if SHARED.load(SeqCst) { b"sharedindex.a" } else { b"index" };
+        assert!(to == target, "rename to protected target");
+        if FAIL.load(SeqCst) {
+            PHASE.store(2, SeqCst);
+            -1
+        } else {
+            PHASE.store(3, SeqCst);
+            0
+        }
+    }
+    pub fn no_directory(_: &[u8]) -> i32 {
+        panic!("unexpected directory removal")
+    }
+    pub fn unlink(path: &[u8]) -> i32 {
+        assert!(NODE.fd.load(SeqCst) == -1 && path == source() && phase() < 3, "unlink temporary only");
+        PHASE.store(4, SeqCst);
+        if kani::any() { -1 } else { 0 }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

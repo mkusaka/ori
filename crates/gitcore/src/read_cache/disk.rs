@@ -1117,11 +1117,14 @@ impl IndexState {
             write_extension(&mut f, None, b"EOIE", &sb);
         }
 
-        let fsync = ALTERNATE_INDEX_OUTPUT.get().is_none() && flags & COMMIT_LOCK != 0;
-        let csum_fsync = if fsync { CSUM_FSYNC } else { 0 };
-        self.oid.set(f.finalize(FSYNC_COMPONENT_INDEX, CSUM_HASH_IN_STREAM | csum_fsync).0);
-
-        if !tempfile.close() {
+        if !seal_index(
+            flags,
+            ALTERNATE_INDEX_OUTPUT.get().is_some(),
+            |options| {
+                self.oid.set(f.finalize(FSYNC_COMPONENT_INDEX, options).0);
+            },
+            || tempfile.close(),
+        ) {
             error!("could not close '{}'", b(tempfile.path()));
             return false;
         }
@@ -1143,23 +1146,38 @@ impl IndexState {
         let was_full = !self.is_sparse();
         self.convert_to_sparse(0);
 
-        let lock_path = lock.path().to_vec();
-        trace2::region_enter_printf("index", "do_write_index", Some(self.repo), format_args!("{}", b(&lock_path)));
-        let written = self.do_write_index(lock.temp(), write_extensions, flags);
-        trace2::region_leave_printf("index", "do_write_index", Some(self.repo), format_args!("{}", b(&lock_path)));
+        finish_index(
+            lock,
+            flags,
+            |lock| {
+                let lock_path = lock.path().to_vec();
+                trace2::region_enter_printf(
+                    "index",
+                    "do_write_index",
+                    Some(self.repo),
+                    format_args!("{}", b(&lock_path)),
+                );
+                let written = self.do_write_index(lock.temp(), write_extensions, flags);
+                trace2::region_leave_printf(
+                    "index",
+                    "do_write_index",
+                    Some(self.repo),
+                    format_args!("{}", b(&lock_path)),
+                );
 
-        if was_full {
-            self.ensure_full_index();
-        }
-        if !written {
-            return false;
-        }
-        let ret = if flags & COMMIT_LOCK != 0 { commit_locked_index(lock) } else { lock.close() };
-
-        let arg = |flag: &Cell<bool>| if flag.replace(false) { "1" } else { "0" };
-        let args = [arg(&self.updated_workdir), arg(&self.updated_skipworktree)];
-        run_hooks_l(Some(the_repository()), "post-index-change", &args);
-        ret
+                if was_full {
+                    self.ensure_full_index();
+                }
+                written
+            },
+            commit_locked_index,
+            |lock| lock.close(),
+            || {
+                let arg = |flag: &Cell<bool>| if flag.replace(false) { "1" } else { "0" };
+                let args = [arg(&self.updated_workdir), arg(&self.updated_skipworktree)];
+                run_hooks_l(Some(the_repository()), "post-index-change", &args);
+            },
+        )
     }
 
     fn write_split_index(&self, lock: &mut LockFile, flags: u32) -> bool {
@@ -1183,21 +1201,24 @@ impl IndexState {
         if was_full {
             self.ensure_full_index();
         }
-        if !written {
-            return false;
-        }
-        if adjust_shared_perm(r, &temp_path) != 0 {
-            error!("cannot fix permission bits on '{}'", b(&temp_path));
-            return false;
-        }
-
-        let hex = base.oid.get().to_string();
-        if !temp.rename(&repo_git_path(r, format!("sharedindex.{hex}"))) {
-            return false;
-        }
-        si.base_oid.set(base.oid.get());
-        clean_shared_index_files(&hex);
-        true
+        finish_shared(
+            written,
+            || {
+                if adjust_shared_perm(r, &temp_path) != 0 {
+                    error!("cannot fix permission bits on '{}'", b(&temp_path));
+                    return false;
+                }
+                true
+            },
+            || {
+                let hex = base.oid.get().to_string();
+                temp.rename(&repo_git_path(r, format!("sharedindex.{hex}"))).then_some(hex)
+            },
+            |hex| {
+                si.base_oid.set(base.oid.get());
+                clean_shared_index_files(&hex);
+            },
+        )
     }
 
     fn too_many_not_shared_entries(&self) -> bool {
@@ -1235,20 +1256,13 @@ impl IndexState {
         if git_env_bool("GIT_TEST_CHECK_CACHE_TREE", false) && !self.cache_tree_verify() {
             return false;
         }
-        if flags & SKIP_IF_UNCHANGED != 0 && self.cache_changed.get() == 0 {
-            if flags & COMMIT_LOCK != 0 {
-                lock.rollback();
+        let skip = flags & SKIP_IF_UNCHANGED != 0 && self.cache_changed.get() == 0;
+        with_index_lock(lock, flags, skip, |lock| {
+            if self.fsmonitor_last_update.borrow().is_some() {
+                self.fill_fsmonitor_bitmap();
             }
-            return true;
-        }
-        if self.fsmonitor_last_update.borrow().is_some() {
-            self.fill_fsmonitor_bitmap();
-        }
-        let ret = self.write_locked_1(lock, flags);
-        if flags & COMMIT_LOCK != 0 {
-            lock.rollback();
-        }
-        ret
+            self.write_locked_1(lock, flags)
+        })
     }
 
     fn write_locked_1(&self, lock: &mut LockFile, flags: u32) -> bool {
@@ -1279,29 +1293,95 @@ impl IndexState {
         }
 
         let new_shared_index = self.cache_changed.get() & SPLIT_INDEX_ORDERED != 0;
-        if new_shared_index {
-            // Same initial permissions as the main .git/index file
-            let Some(mut temp) = mks_tempfile_sm(&repo_git_path(r, "sharedindex_XXXXXX"), 0, 0o666) else {
-                return self.do_write_locked_index(lock, flags, !WRITE_SPLIT_INDEX_EXTENSION);
-            };
-            let written = self.write_shared_index(&si, &mut temp, flags);
-            let saved_errno = errno();
-            if temp.is_active() {
-                temp.delete();
-            }
-            crate::usage::set_errno(saved_errno);
-            if !written {
-                return false;
-            }
-        }
-
-        let ret = self.write_split_index(lock, flags);
+        let ret = publish_split(
+            lock,
+            new_shared_index,
+            |lock| {
+                // Same initial permissions as the main .git/index file
+                let Some(mut temp) = mks_tempfile_sm(&repo_git_path(r, "sharedindex_XXXXXX"), 0, 0o666) else {
+                    return Err(self.do_write_locked_index(lock, flags, !WRITE_SPLIT_INDEX_EXTENSION));
+                };
+                Ok(with_shared_temp(&mut temp, |temp| self.write_shared_index(&si, temp, flags)))
+            },
+            |lock| self.write_split_index(lock, flags),
+        );
         // Freshen the shared index only if the split-index was written
         if ret && !new_shared_index && !si.base_oid.get().is_null() {
             freshen_shared_index(&repo_git_path(r, format!("sharedindex.{}", si.base_oid.get())), true);
         }
         ret
     }
+}
+
+fn with_index_lock(lock: &mut LockFile, flags: u32, skip: bool, write: impl FnOnce(&mut LockFile) -> bool) -> bool {
+    let result = skip || write(lock);
+    if flags & COMMIT_LOCK != 0 {
+        lock.rollback();
+    }
+    result
+}
+
+fn seal_index(flags: u32, alternate: bool, finalize: impl FnOnce(u32), close: impl FnOnce() -> bool) -> bool {
+    let fsync = !alternate && flags & COMMIT_LOCK != 0;
+    let csum_fsync = if fsync { CSUM_FSYNC } else { 0 };
+    finalize(CSUM_HASH_IN_STREAM | csum_fsync);
+    close()
+}
+
+fn finish_index<L>(
+    lock: &mut L,
+    flags: u32,
+    write: impl FnOnce(&mut L) -> bool,
+    commit: impl FnOnce(&mut L) -> bool,
+    close: impl FnOnce(&mut L) -> bool,
+    hook: impl FnOnce(),
+) -> bool {
+    if !write(lock) {
+        return false;
+    }
+    let ret = if flags & COMMIT_LOCK != 0 { commit(lock) } else { close(lock) };
+    hook();
+    ret
+}
+
+fn with_shared_temp(temp: &mut Tempfile, write: impl FnOnce(&mut Tempfile) -> bool) -> bool {
+    let written = write(temp);
+    let saved_errno = errno();
+    if temp.is_active() {
+        temp.delete();
+    }
+    crate::usage::set_errno(saved_errno);
+    written
+}
+
+fn finish_shared<N>(
+    written: bool,
+    chmod: impl FnOnce() -> bool,
+    rename: impl FnOnce() -> Option<N>,
+    record: impl FnOnce(N),
+) -> bool {
+    if !written || !chmod() {
+        return false;
+    }
+    let Some(name) = rename() else { return false };
+    record(name);
+    true
+}
+
+fn publish_split<L>(
+    lock: &mut L,
+    new_base: bool,
+    shared: impl FnOnce(&mut L) -> Result<bool, bool>,
+    split: impl FnOnce(&mut L) -> bool,
+) -> bool {
+    if new_base {
+        match shared(lock) {
+            Err(full_index_result) => return full_index_result,
+            Ok(false) => return false,
+            Ok(true) => (),
+        }
+    }
+    split(lock)
 }
 
 impl Repository {
@@ -1329,6 +1409,198 @@ impl Repository {
 mod proofs {
     use super::*;
     use crate::proofs::reporting;
+
+    use crate::tempfile::publication as io;
+
+    fn seal_for_publication(temp: &mut Tempfile, flags: u32) -> bool {
+        seal_index(
+            flags,
+            false,
+            |options| {
+                assert!(options & CSUM_HASH_IN_STREAM != 0);
+                assert!((options & CSUM_FSYNC != 0) == (flags & COMMIT_LOCK != 0), "sync requested before publication");
+                io::sealed();
+            },
+            || temp.close(),
+        )
+    }
+
+    reporting! {
+    #[kani::stub(crate::wrapper::close, io::close)]
+    #[kani::stub(crate::wrapper::rmdir_or_warn, io::no_directory)]
+    #[kani::unwind(24)]
+    #[kani::stub(crate::tempfile::Tempfile::deactivate, io::deactivate)]
+    #[kani::stub(crate::wrapper::rename, io::rename)]
+    #[kani::stub(crate::wrapper::unlink_or_warn, io::unlink)]
+    #[kani::stub(crate::usage::errno, io::errno)]
+    #[kani::stub(crate::usage::set_errno, io::set_errno)]
+    fn s03_names() {
+        let (data, closed, fail, skip, flags): (bool, bool, bool, bool, u32) = kani::any();
+        let mut lock = LockFile::held_for_proof(io::start(false, closed, fail));
+        let result = with_index_lock(&mut lock, flags, skip, |lock| {
+            finish_index(lock, flags, |lock| data && seal_for_publication(lock.temp(), flags),
+                LockFile::commit, LockFile::close, || {})
+        });
+        let written = data && closed;
+        let commit = flags & COMMIT_LOCK != 0;
+        assert!(result == (skip || (written && (!commit || !fail))));
+        let expected = if commit {
+            if !skip && written && !fail { 3 } else { 4 }
+        } else if !skip && written { 1 } else { 0 };
+        assert!(io::phase() == expected, "commit or attempt lock cleanup");
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::stub(crate::wrapper::close, io::close)]
+    #[kani::stub(crate::wrapper::rmdir_or_warn, io::no_directory)]
+    #[kani::unwind(24)]
+    #[kani::stub(crate::tempfile::Tempfile::deactivate, io::deactivate)]
+    #[kani::stub(crate::wrapper::rename, io::rename)]
+    #[kani::stub(crate::wrapper::unlink_or_warn, io::unlink)]
+    #[kani::stub(crate::usage::errno, io::errno)]
+    #[kani::stub(crate::usage::set_errno, io::set_errno)]
+    fn s04_names() {
+        let (data, closed, mode, fail, index): (bool, bool, bool, bool, bool) = kani::any();
+        let mut temp = io::start(true, closed, fail);
+        let recorded = Cell::new(false);
+        let result = publish_split(&mut (), true, |_| {
+            Ok(with_shared_temp(&mut temp, |temp| {
+                let written = data && seal_for_publication(temp, COMMIT_LOCK);
+                finish_shared(written, || mode, || temp.rename(b"sharedindex.a").then_some(()), |_| {
+                    assert!(io::phase() == 3, "reference only renamed base");
+                    recorded.set(true);
+                })
+            }))
+        }, |_| {
+            assert!(recorded.get() && io::phase() == 3, "split references published base");
+            index
+        });
+        let published = data && closed && mode && !fail;
+        assert!(result == (published && index));
+        assert!(io::phase() == if published { 3 } else { 4 }, "shared rename or cleanup");
+        kani::cover!(true, "the end is reached");
+    }
+
+    }
+
+    #[kani::proof]
+    fn s03_seal() {
+        let (flags, alternate, closed): (u32, bool, bool) = kani::any();
+        let trace = Cell::new(None);
+        let result = seal_index(
+            flags,
+            alternate,
+            |options| trace.set(Some(options)),
+            || {
+                let Some(bits) = trace.get() else { panic!("finalize before close") };
+                assert!(bits & CSUM_HASH_IN_STREAM != 0);
+                assert!((bits & CSUM_FSYNC != 0) == (!alternate && flags & COMMIT_LOCK != 0), "request index sync");
+                trace.set(None);
+                closed
+            },
+        );
+        assert!(trace.get().is_none() && result == closed);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    fn s03_finish() {
+        let flags: u32 = kani::any();
+        let (written, finished): (bool, bool) = kani::any();
+        let mut trace = 0;
+        let mut hooked = false;
+        let result = finish_index(
+            &mut trace,
+            flags,
+            |t| {
+                *t = 1;
+                written
+            },
+            |t| {
+                assert!(*t == 1 && written, "commit after write");
+                *t = 2;
+                finished
+            },
+            |t| {
+                assert!(*t == 1 && written, "close after write");
+                *t = 3;
+                finished
+            },
+            || hooked = true,
+        );
+        assert!(
+            trace
+                == if !written {
+                    1
+                } else if flags & COMMIT_LOCK != 0 {
+                    2
+                } else {
+                    3
+                }
+        );
+        assert!(hooked == written && result == (written && finished));
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    fn s04_shared() {
+        let (written, mode, moved): (bool, bool, bool) = kani::any();
+        let token: u32 = kani::any();
+        let trace = Cell::new(0);
+        let ok = finish_shared(
+            written,
+            || {
+                trace.set(1);
+                mode
+            },
+            || {
+                assert!(written && trace.get() == 1 && mode, "shared rename after write and chmod");
+                trace.set(2);
+                moved.then_some(token)
+            },
+            |name| {
+                assert!(trace.get() == 2 && moved && name == token, "record after rename");
+                trace.set(3);
+            },
+        );
+        assert!(ok == (written && mode && moved));
+        assert!(
+            trace.get()
+                == if !written {
+                    0
+                } else if !mode {
+                    1
+                } else if !moved {
+                    2
+                } else {
+                    3
+                }
+        );
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    fn s04_split() {
+        let (new, fallback, base, index): (bool, bool, bool, bool) = kani::any();
+        let mut trace = 0;
+        let result = publish_split(
+            &mut trace,
+            new,
+            |t| {
+                *t = 1;
+                if fallback { Err(base) } else { Ok(base) }
+            },
+            |t| {
+                assert!(!new || (*t == 1 && !fallback && base), "shared before split");
+                *t = 2;
+                index
+            },
+        );
+        let split = !new || (!fallback && base);
+        assert!(trace == if split { 2 } else { 1 });
+        assert!(result == if split { index } else { fallback && base });
+        kani::cover!(true, "the end is reached");
+    }
 
     /// Stand for the hash functions, which are correct (T5): the hash of some data is any hash.
     #[allow(dead_code, reason = "only named by attributes")]
