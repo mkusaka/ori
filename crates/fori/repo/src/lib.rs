@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 mod attributes;
 mod config;
+mod hooks;
+pub use hooks::Hooks;
 mod rules;
 pub use attributes::{Attribute, Attributes, Resolved};
 pub use rules::{Ignore, IgnoreMatch};

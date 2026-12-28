@@ -1,0 +1,93 @@
+#![forbid(unsafe_code)]
+use fori_core::Sha1;
+use fori_index::{Index, StatData};
+use fori_repo::Repository;
+use fori_work::{Untracked, scan};
+use std::{
+    env,
+    ffi::OsStr,
+    fs,
+    os::unix::{ffi::OsStrExt, fs::symlink},
+    path::Path,
+    process::Command,
+};
+#[test]
+fn porcelain() {
+    let git = env::var_os("FORI_GIT")
+        .map(Into::into)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git"));
+    if env::var_os("FORI_SCAN_CHILD").is_none() {
+        let tmp = env::temp_dir().join(format!("fori-scan-{}", std::process::id()));
+        fs::create_dir(&tmp).unwrap();
+        let status = Command::new(env::current_exe().unwrap())
+            .current_dir(&tmp)
+            .env_clear()
+            .env("HOME", &tmp)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("FORI_GIT", git)
+            .env("FORI_SCAN_CHILD", "1")
+            .args(["--exact", "porcelain"])
+            .status()
+            .unwrap();
+        fs::remove_dir_all(tmp).unwrap();
+        assert!(status.success());
+        return;
+    }
+    let run = |args: &[&str]| {
+        let result = Command::new(&git).args(args).output().expect("set FORI_GIT to upstream Git");
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        result.stdout
+    };
+    run(&["init", "-q"]);
+    fs::create_dir_all("tracked/deep").unwrap();
+    fs::create_dir_all("moved/sub").unwrap();
+    for p in ["tracked/a", "tracked/deep/b", "moved/sub/secret"] {
+        fs::write(p, p).unwrap()
+    }
+    symlink("deep/b", "tracked/link").unwrap();
+    run(&["add", "tracked", "moved"]);
+    fs::rename("moved", ".git/hidden").unwrap();
+    symlink(".git/hidden", "moved").unwrap();
+    run(&["init", "-q", "nested"]);
+    fs::write("nested/child", []).unwrap();
+    let repo = Repository::discover(Path::new("."), &[]).unwrap();
+    let index = Index::<Sha1>::parse(fs::read(".git/index").unwrap()).unwrap();
+    let mut seed = 9382u32;
+    for i in 0..75 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let dir = if i % 3 == 0 { "tracked" } else { "new" };
+        let folder = format!("{dir}/d{}/s{}", seed % 5, (seed >> 8) % 3);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(format!("{folder}/f{i}.{}", if seed.is_multiple_of(3) { "bin" } else { "txt" }), []).unwrap()
+    }
+    fs::write(".gitignore", b"*.bin\n**/s2/\nnew/d1/\n").unwrap();
+    fs::write("tracked/.gitignore", b"!*.bin\nd3/*\n").unwrap();
+    fs::write(".git/info/exclude", b"**/f2*\n").unwrap();
+    for (mode, flag) in [(Untracked::All, "-uall"), (Untracked::Normal, "-unormal"), (Untracked::No, "-uno")] {
+        let out = scan(&repo, &index, mode).unwrap();
+        let porcelain = run(&["status", "--porcelain=v2", "-z", flag]);
+        let expected = porcelain.split(|b| *b == 0).filter_map(|r| r.strip_prefix(b"? ")).collect::<Vec<_>>();
+        assert_eq!(out.untracked.iter().collect::<Vec<_>>(), expected);
+        let mut cleaner = fori_work::Cleaner::new(&repo, &index).unwrap();
+        let mut bytes = Vec::new();
+        let mut cursor = index.cursor();
+        for actual in out.tracked {
+            let entry = cursor.advance().unwrap().unwrap();
+            if entry.path.starts_with(b"moved/") {
+                assert!(actual.is_none())
+            } else {
+                let meta = fs::symlink_metadata(OsStr::from_bytes(entry.path)).unwrap();
+                let stat = actual.unwrap();
+                assert_eq!(stat.stat, StatData::from(&meta));
+                assert!(!cleaner.read(entry.path, &stat, &mut bytes).unwrap().filter_ran);
+                if meta.is_symlink() {
+                    assert_eq!(bytes, b"deep/b")
+                } else {
+                    assert_eq!(bytes, entry.path)
+                }
+                assert!(cleaner.read(b"moved/sub/secret", &stat, &mut bytes).is_err());
+            }
+        }
+    }
+}
