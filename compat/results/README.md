@@ -91,13 +91,23 @@ These are not candidates, and their records are not kept here: they cover what w
 | | the other tests of these scripts | 12,090 | 774, which upstream skips as well | none |
 | 52159922133, macOS 26 | `compat/diff` | 24,628 | none | 32 known |
 | | the same with `--processes` | 24,628 | none | 32 known, 5 documented, 1 that varies with upstream alone |
+| | the same in German | 24,628 | none | 32 known |
+| | `compat/fuzz`, seeds 1-200 | 9,600 | none | 112, each examined: no mistake of ori |
+| | `compat/faults` | 1,523 parts, 85,578 faults, 720 signals | none; 35 faults did not meet their step again and were compared in a repetition on macOS 27 | 1 race of the last message |
+| | `compat/faults --listing` | 99 parts | none | the 76 messages of `git gc` that are known |
+| | `compat/state` | 944 scripts | none | 93 lines of findings that are known |
+| | tests that need a terminal, four lanes | 568 | none | |
 | 52159887282, macOS 26 on Intel | official suite, results compared one by one | 135,704 | 192 (t1517), and 50 scripts that upstream skips as well | none |
 | 52159897959, macOS 26 on Intel | `compat/diff` | 24,628 | none | 30 known, 1 only by SIGPIPE, 5 explained |
 
 - On Intel, three of the five lines that are explained have another text of libcurl: upstream was linked with that of Homebrew and ori with that of
   macOS. The other two are lines of the known differences whose output also depends on the machine. Of the tests of the official suite,
   2 fail with both programs.
-- The other steps of run 52159922133 had not ended when this was written.
+- `compat/state` on macOS 26: the lines that vary beyond the known rules come from the time (dates, the second in which a file was written, which of several packs
+  of one second is preferred, how often a test asks whether a daemon has ended) or from the order in which processes write. Both programs give both forms when the
+  commands are repeated, but for one order of the messages of a failing clone (t0411), which was seen with ori only.
+- The 35 faults of `compat/faults` belong to `git merge --autostash` with reftable, killed in a sequence of steps that depends on the second.
+- The last job of run 52159922133 confirms the numbers: each step has as many results as the whole has cases, before and after the division.
 - Before the two changes, 204 of 24,454 cases in German and 2 of the 9,600 cases of the fuzzer were not equal because of ori.
 - `cat-file --batch-command` with a server that is cut off: `upload-pack` ends by SIGPIPE in 819 of 1,931 runs with upstream and in 757 of 1,696 with ori.
 - `compat/state`: 38 and 40 lines vary in a way that these runs alone do not explain. 5 of them are in both runs: the order of a trace, the process ID in
