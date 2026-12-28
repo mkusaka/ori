@@ -1,7 +1,7 @@
 # A workspace of its own: nothing here is part of the workspace of ori, and nothing depends on gitcore.
 [workspace]
 resolver = "3"
-members = ["cli", "commands", "core", "diff", "index", "odb", "refs", "repo", "work"]
+members = ["cli", "commands", "core", "diff", "history", "index", "odb", "refs", "repo", "work"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,7 @@ publish = false
 fori-commands = { path = "commands" }
 fori-core = { path = "core" }
 fori-diff = { path = "diff" }
+fori-history = { path = "history" }
 fori-index = { path = "index" }
 fori-odb = { path = "odb" }
 fori-refs = { path = "refs" }

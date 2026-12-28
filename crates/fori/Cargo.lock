@@ -299,6 +299,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fori-history"
+version = "0.1.0"
+dependencies = [
+ "fori-core",
+ "fori-odb",
+ "memchr",
+]
+
+[[package]]
 name = "fori-index"
 version = "0.1.0"
 dependencies = [
