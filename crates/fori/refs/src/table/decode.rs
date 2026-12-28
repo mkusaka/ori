@@ -1,0 +1,233 @@
+use super::Snapshot;
+use crate::{Peel, RefName, Target};
+use fori_core::{Error, HashKind, Id, Result};
+use std::io::Write;
+use zlib_rs::{Inflate, InflateFlush, Status};
+
+fn bad() -> Error {
+    Error::corrupt("invalid reftable")
+}
+struct Input<'a>(&'a [u8]);
+impl<'a> Input<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let (part, tail) = self.0.split_at_checked(n).ok_or_else(bad)?;
+        self.0 = tail;
+        Ok(part)
+    }
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.take(N)?.try_into().map_err(|_| bad())
+    }
+    fn byte(&mut self) -> Result<u8> {
+        Ok(u8::from_be_bytes(self.array()?))
+    }
+    fn u24(&mut self) -> Result<usize> {
+        let [a, b, c] = self.array()?;
+        usize::try_from(u32::from_be_bytes([0, a, b, c])).map_err(|_| bad())
+    }
+    fn var(&mut self) -> Result<u64> {
+        let mut value = 0u64;
+        loop {
+            let byte = self.byte()?;
+            value = value.checked_mul(128).ok_or_else(bad)? | u64::from(byte & 127);
+            if byte < 128 {
+                return Ok(value);
+            }
+            value = value.checked_add(1).ok_or_else(bad)?;
+        }
+    }
+    fn len(&mut self) -> Result<usize> {
+        usize::try_from(self.var()?).map_err(|_| bad())
+    }
+    fn string(&mut self) -> Result<&'a [u8]> {
+        let n = self.len()?;
+        self.take(n)
+    }
+    fn id<H: HashKind>(&mut self) -> Result<Id<H>> {
+        Id::from_bytes(self.take(H::LEN)?).ok_or_else(bad)
+    }
+}
+
+fn log<H: HashKind>(data: &mut Input<'_>) -> Result<Vec<u8>> {
+    let old = data.id::<H>()?;
+    let new = data.id::<H>()?;
+    let name = data.string()?;
+    let email = data.string()?;
+    let time = data.var()?;
+    let offset = i16::from_be_bytes(data.array()?);
+    let sign = if offset < 0 { '-' } else { '+' };
+    let minutes = offset.unsigned_abs();
+    let msg = data.string()?;
+    let mut line = Vec::new();
+    line.extend_from_slice(old.hex().as_bytes());
+    line.push(b' ');
+    line.extend_from_slice(new.hex().as_bytes());
+    line.push(b' ');
+    line.extend_from_slice(name);
+    line.extend_from_slice(b" <");
+    line.extend_from_slice(email);
+    write!(&mut line, "> {time} {sign}{:02}{:02}", minutes / 60, minutes % 60).map_err(|_| bad())?;
+    line.push(b'\t');
+    line.extend_from_slice(msg);
+    if !msg.ends_with(b"\n") {
+        line.push(b'\n');
+    }
+    Ok(line)
+}
+
+impl<H: HashKind> Snapshot<H> {
+    fn record(&mut self, kind: u8, tag: usize, key: &[u8], data: &mut Input<'_>, min: u64) -> Result<()> {
+        match kind {
+            b'r' => {
+                RefName::new(key)?;
+                let index = min.checked_add(data.var()?).ok_or_else(bad)?;
+                if index > self.max {
+                    return Err(bad());
+                }
+                let target = match tag {
+                    0 => {
+                        self.refs.remove(key);
+                        return Ok(());
+                    }
+                    1 => Target::Direct(data.id()?, Peel::Unknown),
+                    2 => Target::Direct(data.id()?, Peel::Peeled(data.id()?)),
+                    3 => Target::Symbolic(RefName::new(data.string()?)?.as_bytes().to_vec()),
+                    _ => return Err(bad()),
+                };
+                self.refs.insert(key.to_vec(), (index, target));
+            }
+            b'g' => {
+                let (name, suffix) = key.split_at_checked(key.len().checked_sub(9).ok_or_else(bad)?).ok_or_else(bad)?;
+                RefName::new(name)?;
+                let mut suffix = Input(suffix);
+                if suffix.byte()? != 0 {
+                    return Err(bad());
+                }
+                let index = !u64::from_be_bytes(suffix.array()?);
+                let entries = self.logs.entry(name.to_vec()).or_default();
+                match tag {
+                    0 => {
+                        entries.remove(&index);
+                    }
+                    1 => {
+                        entries.insert(index, log::<H>(data)?);
+                    }
+                    _ => return Err(bad()),
+                }
+            }
+            b'i' if tag == 0 => {
+                data.var()?;
+            }
+            b'o' => {
+                let count = if tag == 0 { data.len()? } else { tag };
+                let mut pos = 0u64;
+                for _ in 0..count {
+                    pos = pos.checked_add(data.var()?).ok_or_else(bad)?;
+                }
+            }
+            _ => return Err(bad()),
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, kind: u8, payload: &[u8], base: usize, min: u64) -> Result<()> {
+        let (body, count) = payload.split_last_chunk::<2>().ok_or_else(bad)?;
+        let count = usize::from(u16::from_be_bytes(*count));
+        if count == 0 {
+            return Err(bad());
+        }
+        let end = body.len().checked_sub(count.checked_mul(3).ok_or_else(bad)?).ok_or_else(bad)?;
+        let (records, offsets) = body.split_at_checked(end).ok_or_else(bad)?;
+        let mut restarts = Input(offsets);
+        let mut next = Some(restarts.u24()?);
+        if next != Some(base) {
+            return Err(bad());
+        }
+        let mut input = Input(records);
+        let mut key = Vec::new();
+        while !input.0.is_empty() {
+            let offset = base.checked_add(end.checked_sub(input.0.len()).ok_or_else(bad)?).ok_or_else(bad)?;
+            let prefix = input.len()?;
+            if next == Some(offset) {
+                if prefix != 0 {
+                    return Err(bad());
+                }
+                next = if restarts.0.is_empty() { None } else { Some(restarts.u24()?) };
+            }
+            if prefix > key.len() {
+                return Err(bad());
+            }
+            let value = input.len()?;
+            key.truncate(prefix);
+            key.extend_from_slice(input.take(value >> 3)?);
+            if key.len() > 65536 {
+                return Err(bad());
+            }
+            self.record(kind, value & 7, &key, &mut input, min)?;
+        }
+        if next.is_some() {
+            return Err(bad());
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut input = Input(bytes);
+        if input.take(4)? != b"REFT" {
+            return Err(bad());
+        }
+        let version = input.byte()?;
+        let size = input.u24()?;
+        let min = u64::from_be_bytes(input.array()?);
+        let max = u64::from_be_bytes(input.array()?);
+        if max < min {
+            return Err(bad());
+        }
+        self.max = max;
+        let header: usize = match version {
+            1 if H::LEN == 20 => 24,
+            2 => {
+                let id = input.take(4)?;
+                if id != (if H::LEN == 20 { b"sha1" } else { b"s256" }) {
+                    return Err(bad());
+                }
+                28
+            }
+            _ => return Err(bad()),
+        };
+        let (body, footer) =
+            bytes.split_at_checked(bytes.len().checked_sub(header + 44).ok_or_else(bad)?).ok_or_else(bad)?;
+        let (fields, crc) = footer.split_last_chunk::<4>().ok_or_else(bad)?;
+        if fields.get(..header) != body.get(..header) || crc32fast::hash(fields) != u32::from_be_bytes(*crc) {
+            return Err(bad());
+        }
+        let mut blocks = Input(body);
+        let mut skip = header;
+        while !blocks.0.is_empty() {
+            blocks.take(skip)?;
+            let kind = blocks.byte()?;
+            let len = blocks.u24()?;
+            let base = skip.checked_add(4).ok_or_else(bad)?;
+            let n = len.checked_sub(base).ok_or_else(bad)?;
+            if kind == b'g' {
+                let mut z = Inflate::new(true, 15);
+                let mut out = vec![0; n.checked_add(1).ok_or_else(bad)?];
+                let status = z.decompress(blocks.0, &mut out, InflateFlush::Finish).map_err(|_| bad())?;
+                if status != Status::StreamEnd || usize::try_from(z.total_out()).ok() != Some(n) {
+                    return Err(bad());
+                }
+                blocks.take(usize::try_from(z.total_in()).map_err(|_| bad())?)?;
+                self.block(kind, out.get(..n).ok_or_else(bad)?, base, min)?;
+            } else {
+                self.block(kind, blocks.take(n)?, base, min)?;
+                if blocks.0.first() == Some(&0) {
+                    let pad = size.checked_sub(len).ok_or_else(bad)?;
+                    if blocks.take(pad)?.iter().any(|b| *b != 0) {
+                        return Err(bad());
+                    }
+                }
+            }
+            skip = 0;
+        }
+        Ok(())
+    }
+}

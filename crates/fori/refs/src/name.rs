@@ -1,0 +1,81 @@
+use fori_core::{Error, Result};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RefName<'a>(&'a [u8]);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Scope<'a> {
+    Shared,
+    Current,
+    Main,
+    Linked(&'a [u8]),
+}
+
+fn local(name: &[u8]) -> bool {
+    name.iter().all(|b| b.is_ascii_uppercase() || matches!(b, b'-' | b'_'))
+        || name.starts_with(b"refs/worktree/")
+        || name.starts_with(b"refs/bisect/")
+        || name.starts_with(b"refs/rewritten/")
+}
+
+impl<'a> RefName<'a> {
+    /// Like REFNAME_ALLOW_ONELEVEL: callers may also address HEAD and other root names.
+    pub fn new(name: &'a [u8]) -> Result<Self> {
+        if name == b"@"
+            || name.ends_with(b".")
+            || name.windows(2).any(|pair| matches!(pair, b".." | b"@{"))
+            || name.iter().any(|b| matches!(b, 0..=32 | 127 | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\'))
+            || name
+                .split(|b| *b == b'/')
+                .any(|part| part.is_empty() || part.starts_with(b".") || part.ends_with(b".lock"))
+        {
+            return Err(Error::invalid("invalid reference name"));
+        }
+        Ok(Self(name))
+    }
+
+    pub fn qualified(name: &'a [u8]) -> Result<Self> {
+        if !name.contains(&b'/') {
+            return Err(Error::invalid("expected multi-component reference"));
+        }
+        Self::new(name)
+    }
+
+    pub fn as_bytes(self) -> &'a [u8] {
+        self.0
+    }
+
+    pub fn is_pseudo(self) -> bool {
+        matches!(self.0, b"FETCH_HEAD" | b"MERGE_HEAD")
+    }
+
+    pub fn is_root(self) -> bool {
+        // Irregular root names from Git refs.c:is_root_ref.
+        matches!(
+            self.0,
+            b"HEAD"
+                | b"AUTO_MERGE"
+                | b"BISECT_EXPECTED_REV"
+                | b"NOTES_MERGE_PARTIAL"
+                | b"NOTES_MERGE_REF"
+                | b"MERGE_AUTOSTASH"
+        ) || (self.0.ends_with(b"_HEAD") && !self.0.contains(&b'/') && local(self.0) && !self.is_pseudo())
+    }
+
+    pub fn split_scope(self) -> (Scope<'a>, Self) {
+        if let Some(rest) = self.0.strip_prefix(b"main-worktree/")
+            && local(rest)
+        {
+            return (Scope::Main, Self(rest));
+        }
+        if let Some(rest) = self.0.strip_prefix(b"worktrees/") {
+            let mut parts = rest.splitn(2, |b| *b == b'/');
+            if let (Some(id), Some(name)) = (parts.next(), parts.next())
+                && local(name)
+            {
+                return (Scope::Linked(id), Self(name));
+            }
+        }
+        (if local(self.0) { Scope::Current } else { Scope::Shared }, self)
+    }
+}

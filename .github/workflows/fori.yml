@@ -10,6 +10,7 @@ permissions:
   contents: read
 concurrency:
   group: fori-check-${{ github.ref }}
+  # Keep the running main check when several small changes land together.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
   RUSTUP_TOOLCHAIN: 1.100.1
@@ -71,6 +72,25 @@ jobs:
           name: compat-${{ matrix.os }}-${{ matrix.kind }}
           if-no-files-found: ignore
           path: run.json
+  self-comparison:
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [sha1-files, sha1-reftable, sha256-files, sha256-reftable]
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - *checkout
+      - uses: ./crates/fori/ci
+        with:
+          mode: controls
+      - run: FORI="$FORI_GIT" bash crates/fori/ci/compare.sh run '${{ matrix.kind }}'
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: upstream-self-${{ matrix.kind }}
+          if-no-files-found: ignore
+          path: run.json
   controls:
     timeout-minutes: 30
     strategy:
@@ -84,12 +104,17 @@ jobs:
         with:
           mode: controls
       - run: bash crates/fori/ci/compare.sh controls
+      - if: ${{ !cancelled() && matrix.os == 'ubuntu-24.04' }}
+        run: python3 crates/fori/tests/compat/faults.py --upstream "$FORI_GIT" --fori "$FORI_GIT" | tee faults.txt
+        shell: bash
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: controls-${{ matrix.os }}
           if-no-files-found: ignore
-          path: controls.txt
+          path: |
+            controls.txt
+            faults.txt
   metrics:
     timeout-minutes: 35
     strategy:

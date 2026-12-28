@@ -1,0 +1,235 @@
+#![forbid(unsafe_code)]
+use fori_core::{HashKind, Id, Sha1, Sha256};
+use fori_refs::{
+    Change, Edit, Expected, Files, Follow, LogPolicy, Phase, RefName, RefStore, Target, Transaction, TransactionHook,
+};
+use std::{fs, path::PathBuf, process::Command};
+
+type Test = Result<(), Box<dyn std::error::Error>>;
+struct Repo(PathBuf);
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+impl Repo {
+    fn git(&self, args: &[&str]) -> Vec<u8> {
+        let git = std::env::var_os("FORI_GIT").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git")
+        });
+        assert!(git.is_file(), "set FORI_GIT to upstream git");
+        let output = Command::new(git)
+            .current_dir(&self.0)
+            .env("HOME", &self.0)
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.email=test@example.org", "-c", "user.name=Test"])
+            .args(args)
+            .output()
+            .expect("run upstream");
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    }
+}
+
+#[derive(Default)]
+struct Recorder(Vec<u8>);
+impl TransactionHook for Recorder {
+    fn run(&mut self, phase: Phase, lines: &[u8]) -> fori_core::Result<()> {
+        self.0.extend_from_slice(match phase {
+            Phase::Preparing => b"preparing\n",
+            Phase::Prepared => b"prepared\n",
+            Phase::Aborted => b"aborted\n",
+            Phase::Committed => b"committed\n",
+        });
+        self.0.extend_from_slice(lines);
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn writes<H: HashKind>(algo: &str) -> Test {
+    use std::os::unix::fs::PermissionsExt;
+    let init = |suffix: &str| -> std::io::Result<Repo> {
+        let path = std::env::temp_dir().join(format!("fori-writes-{}-{algo}-{suffix}", std::process::id()));
+        fs::create_dir(&path)?;
+        let repo = Repo(path);
+        repo.git(&["init", "-b", "main", "--ref-format=files", &format!("--object-format={algo}")]);
+        repo.git(&["commit", "--allow-empty", "-m", "first"]);
+        repo.git(&["branch", "side"]);
+        repo.git(&["pack-refs", "--all"]);
+        repo.git(&["commit", "--allow-empty", "-m", "second"]);
+        Ok(repo)
+    };
+    let ours = init("ours")?;
+    let git = init("git")?;
+    let hook = git.0.join(".git/hooks/reference-transaction");
+    fs::write(&hook, b"#!/bin/sh\n{ echo \"$1\"; while IFS= read -r line; do echo \"$line\"; done; } >>.git/events\n")?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    let dir = ours.0.join(".git");
+    let store = Files::<H>::new(&dir, &dir);
+    let first = Id::<H>::parse(ours.git(&["rev-parse", "HEAD^"]).trim_ascii())?;
+    let second = Id::<H>::parse(ours.git(&["rev-parse", "HEAD"]).trim_ascii())?;
+    let mut recorder = Recorder::default();
+    for (name, change, expected) in [
+        ("HEAD", Change::Set(first), Expected::Id(second)),
+        ("refs/heads/main", Change::Set(second), Expected::Id(first)),
+        ("refs/heads/topic/a", Change::Set(second), Expected::Missing),
+        ("refs/heads/topic/a", Change::Delete, Expected::Any),
+        ("refs/heads/side", Change::Delete, Expected::Any),
+    ] {
+        let message = "  test\t  this\nnow  ";
+        let edit = Edit {
+            name: RefName::new(name.as_bytes())?,
+            change,
+            expected,
+            follow: Follow::Dereference,
+            message: message.as_bytes(),
+        };
+        store
+            .prepare(Transaction {
+                edits: &[edit],
+                committer: b"Test <test@example.org> 1700000000 +0000",
+                logs: LogPolicy::Normal,
+                hook: Some(&mut recorder),
+            })?
+            .commit()?;
+        if let Change::Set(id) = change {
+            let old = if let Expected::Id(id) = expected { id } else { Id::null() };
+            git.git(&["update-ref", "-m", message, name, id.hex().as_str(), old.hex().as_str()]);
+        } else {
+            git.git(&["update-ref", "-d", name]);
+        }
+        let events = fs::read(git.0.join(".git/events"))?;
+        assert_eq!(String::from_utf8_lossy(&recorder.0), String::from_utf8_lossy(&events));
+        for args in [&["for-each-ref"][..], &["reflog", "show", "--all", "--format=%H %gs"]] {
+            assert_eq!(ours.git(args), git.git(args));
+        }
+        for log in ["logs/HEAD", "logs/refs/heads/main"] {
+            assert_eq!(fs::read(dir.join(log))?, fs::read(git.0.join(".git").join(log))?);
+        }
+    }
+    ours.git(&["refs", "verify"]);
+    ours.git(&["fsck"]);
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn upstream_writes() -> Test {
+    writes::<Sha1>("sha1")?;
+    writes::<Sha256>("sha256")
+}
+
+fn tables<H: HashKind>(algo: &str) -> Test {
+    let path = std::env::temp_dir().join(format!("fori-tables-{}-{algo}", std::process::id()));
+    fs::create_dir(&path)?;
+    let repo = Repo(path);
+    repo.git(&["init", "-b", "main", "--ref-format=reftable", &format!("--object-format={algo}")]);
+    let store = fori_refs::Reftable::<H>::new(repo.0.join(".git"));
+    let head = RefName::new(b"HEAD")?;
+    assert_eq!(store.read(head)?, Some(Target::Symbolic(repo.git(&["symbolic-ref", "HEAD"]).trim_ascii().to_vec())));
+    assert!(store.resolve(head)?.id.is_none());
+    for args in [
+        &["commit", "--allow-empty", "-m", "one"][..],
+        &["branch", "side"],
+        &["tag", "-a", "v1", "-m", "release"],
+        &["commit", "--allow-empty", "-m", "two"],
+        &["branch", "-d", "side"],
+        &["pack-refs", "--all"],
+    ] {
+        repo.git(args);
+        let mut actual = Vec::new();
+        for name in store.scan(b"refs/")?.keys() {
+            let id = store.resolve(RefName::new(name)?)?.id.ok_or("missing ref")?;
+            actual.extend_from_slice(name);
+            actual.push(b' ');
+            actual.extend_from_slice(id.hex().as_bytes());
+            actual.push(b'\n');
+        }
+        assert_eq!(actual, repo.git(&["for-each-ref", "--format=%(refname) %(objectname)"]));
+        let mut log = Vec::new();
+        for entry in store.reflog(head)?.entries().rev() {
+            log.extend_from_slice(entry.new.hex().as_bytes());
+            log.push(b' ');
+            log.extend_from_slice(entry.message);
+            log.push(b'\n');
+        }
+        assert_eq!(log, repo.git(&["reflog", "--format=%H %gs", "HEAD"]));
+    }
+    Ok(())
+}
+
+#[test]
+fn upstream_tables() -> Test {
+    tables::<Sha1>("sha1")?;
+    tables::<Sha256>("sha256")
+}
+
+fn compare<H: HashKind>(algo: &str) -> Test {
+    let path = std::env::temp_dir().join(format!("fori-files-{}-{algo}", std::process::id()));
+    fs::create_dir(&path)?;
+    let repo = Repo(path);
+    repo.git(&["init", "-b", "main", "--ref-format=files", &format!("--object-format={algo}")]);
+    repo.git(&["commit", "--allow-empty", "-m", "first"]);
+    repo.git(&["tag", "-a", "v1", "-m", "release"]);
+    repo.git(&["branch", "side"]);
+    repo.git(&["pack-refs", "--all"]);
+    repo.git(&["commit", "--allow-empty", "-m", "second"]);
+    repo.git(&["symbolic-ref", "refs/heads/alias", "refs/heads/main"]);
+    let common = repo.0.join(".git");
+    let store = Files::<H>::new(&common, &common);
+    let head = RefName::new(b"HEAD")?;
+    let log = store.reflog(head)?;
+    let mut reflog = Vec::new();
+    for entry in log.entries().rev() {
+        reflog.extend_from_slice(entry.new.hex().as_bytes());
+        reflog.push(b' ');
+        reflog.extend_from_slice(entry.message);
+        reflog.push(b'\n');
+    }
+    assert_eq!(reflog, repo.git(&["reflog", "--format=%H %gs", "HEAD"]));
+    assert_eq!(log.at_index(1), Some(Id::parse(repo.git(&["rev-parse", "HEAD@{1}"]).trim_ascii())?));
+    let latest = log.entries().next_back().ok_or("empty log")?;
+    assert_eq!(
+        log.at_time(latest.timestamp),
+        Some(Id::parse(repo.git(&["rev-parse", &format!("HEAD@{{{}}}", latest.timestamp)]).trim_ascii())?)
+    );
+    assert_eq!(store.read(head)?, Some(Target::Symbolic(repo.git(&["symbolic-ref", "HEAD"]).trim_ascii().to_vec())));
+    let mut actual = Vec::new();
+    for name in store.scan(b"refs/")?.keys() {
+        let id = store.resolve(RefName::new(name)?)?.id.ok_or("missing target")?;
+        actual.extend_from_slice(name);
+        actual.push(b' ');
+        actual.extend_from_slice(id.hex().as_bytes());
+        actual.push(b'\n');
+    }
+    assert_eq!(actual, repo.git(&["for-each-ref", "--format=%(refname) %(objectname)"]));
+    repo.git(&["worktree", "add", "linked", "side"]);
+    let linked = Files::<H>::new(common.join("worktrees/linked"), &common);
+    assert_eq!(
+        linked.resolve(head)?.id,
+        Some(Id::parse(repo.git(&["-C", "linked", "rev-parse", "HEAD"]).trim_ascii())?)
+    );
+    fs::write(common.join("refs/heads/side"), b"broken")?;
+    assert!(store.read(RefName::new(b"refs/heads/side")?).is_err());
+    assert!(!store.scan(b"refs/heads/")?.contains_key(b"refs/heads/side".as_slice()));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("refs/heads/main", common.join("refs/heads/link"))?;
+        assert_eq!(store.resolve(RefName::new(b"refs/heads/link")?)?, store.resolve(head)?);
+    }
+    fs::write(common.join("refs/heads/loop"), b"ref: refs/heads/loop\n")?;
+    assert!(store.resolve(RefName::new(b"refs/heads/loop")?).is_err());
+    Ok(())
+}
+
+#[test]
+fn files_sha1() -> Test {
+    compare::<Sha1>("sha1")
+}
+#[test]
+fn files_sha256() -> Test {
+    compare::<Sha256>("sha256")
+}

@@ -1,0 +1,130 @@
+use crate::RefName;
+use fori_core::{Error, HashKind, Id, Result};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    Preparing,
+    Prepared,
+    Committed,
+    Aborted,
+}
+
+pub trait TransactionHook {
+    fn run(&mut self, phase: Phase, input: &[u8]) -> Result<()>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Expected<'a, H: HashKind> {
+    Any,
+    Missing,
+    Id(Id<H>),
+    Symbolic(RefName<'a>),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Change<'a, H: HashKind> {
+    Set(Id<H>),
+    Symbolic(RefName<'a>),
+    Delete,
+    Verify,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Follow {
+    Dereference,
+    NoDeref,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LogPolicy {
+    Existing,
+    Normal,
+    Always,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Edit<'a, H: HashKind> {
+    pub name: RefName<'a>,
+    pub expected: Expected<'a, H>,
+    pub change: Change<'a, H>,
+    pub follow: Follow,
+    pub message: &'a [u8],
+}
+
+pub struct Transaction<'a, H: HashKind> {
+    pub edits: &'a [Edit<'a, H>],
+    /// Raw Git ident, including timestamp and zone, without newline.
+    pub committer: &'a [u8],
+    pub logs: LogPolicy,
+    pub hook: Option<&'a mut dyn TransactionHook>,
+}
+
+impl<H: HashKind> Transaction<'_, H> {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.committer.is_empty() || self.committer.iter().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+            return Err(Error::invalid("invalid committer"));
+        }
+        let mut seen = BTreeSet::new();
+        for edit in self.edits {
+            if !seen.insert(edit.name) {
+                return Err(Error::invalid("duplicate reference update"));
+            }
+            if edit.name.is_pseudo() || !(edit.name.is_root() || edit.name.as_bytes().starts_with(b"refs/")) {
+                return Err(Error::unsupported("updating special reference"));
+            }
+            if matches!(edit.change, Change::Set(id) if id.is_null()) {
+                return Err(Error::invalid("null reference value"));
+            }
+            if edit.message.contains(&0) {
+                return Err(Error::invalid("NUL in reflog message"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn hook_line<H: HashKind>(out: &mut Vec<u8>, edit: &Edit<'_, H>, name: &[u8]) {
+    let zero = Id::<H>::null().hex();
+    match edit.expected {
+        Expected::Id(id) => out.extend_from_slice(id.hex().as_bytes()),
+        Expected::Symbolic(target) => {
+            out.extend_from_slice(b"ref:");
+            out.extend_from_slice(target.as_bytes());
+        }
+        _ => out.extend_from_slice(zero.as_bytes()),
+    }
+    out.push(b' ');
+    match edit.change {
+        Change::Set(id) => out.extend_from_slice(id.hex().as_bytes()),
+        Change::Symbolic(target) => {
+            out.extend_from_slice(b"ref:");
+            out.extend_from_slice(target.as_bytes());
+        }
+        _ => out.extend_from_slice(zero.as_bytes()),
+    }
+    out.push(b' ');
+    out.extend_from_slice(name);
+    out.push(b'\n');
+}
+
+pub(crate) fn notify(hook: &mut Option<&mut dyn TransactionHook>, phase: Phase, input: &[u8]) -> Result<()> {
+    if let Some(hook) = hook {
+        hook.run(phase, input)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn log_record<H: HashKind>(old: Id<H>, new: Id<H>, who: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut line = Vec::new();
+    line.extend_from_slice(old.hex().as_bytes());
+    line.push(b' ');
+    line.extend_from_slice(new.hex().as_bytes());
+    line.push(b' ');
+    line.extend_from_slice(who);
+    let mut separator = b'\t';
+    for word in message.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()) {
+        line.push(separator);
+        line.extend_from_slice(word);
+        separator = b' ';
+    }
+    line.push(b'\n');
+    line
+}

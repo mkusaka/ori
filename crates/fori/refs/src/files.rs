@@ -1,0 +1,190 @@
+use crate::{PackedRefs, Peel, RefName, RefStore, References, Scope, Target};
+use fori_core::{Error, HashKind, Id, Result};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+use std::{
+    ffi::OsStr,
+    fs,
+    io::{self, Read},
+    marker::PhantomData,
+    path::{Path, PathBuf},
+};
+
+pub struct Files<H: HashKind> {
+    git: PathBuf,
+    pub(crate) common: PathBuf,
+    hash: PhantomData<H>,
+}
+
+fn os(bytes: &[u8]) -> Result<&OsStr> {
+    #[cfg(unix)]
+    {
+        Ok(OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes).map(OsStr::new).map_err(|_| Error::invalid("non-UTF8 reference path"))
+    }
+}
+
+fn missing(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
+pub fn parse_loose<H: HashKind>(data: &[u8]) -> Result<Target<H>> {
+    let broken = || Error::corrupt("broken loose reference");
+    if let Some(rest) = data.strip_prefix(b"ref:") {
+        let name = RefName::new(rest.trim_ascii()).map_err(|_| broken())?;
+        return Ok(Target::Symbolic(name.as_bytes().to_vec()));
+    }
+    let (digits, tail) = data.split_at_checked(H::LEN.checked_mul(2).ok_or_else(broken)?).ok_or_else(broken)?;
+    if tail.first().is_some_and(|b| !b.is_ascii_whitespace() && *b != 0) {
+        return Err(broken());
+    }
+    Ok(Target::Direct(Id::from_hex(digits).ok_or_else(broken)?, Peel::Unknown))
+}
+
+fn loose<H: HashKind>(path: &Path) -> Result<Option<Target<H>>> {
+    let err = |e| Error::io("read loose reference", path, e);
+    for _ in 0..3 {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if missing(&e) => return Ok(None),
+            Err(e) => return Err(err(e)),
+        };
+        if meta.is_dir() {
+            return Ok(None);
+        }
+        if meta.is_symlink() {
+            let dest = match fs::read_link(path) {
+                Ok(dest) => dest,
+                Err(e) if missing(&e) || e.kind() == io::ErrorKind::InvalidInput => continue,
+                Err(e) => return Err(err(e)),
+            };
+            let bytes = dest.as_os_str().as_encoded_bytes();
+            if bytes.starts_with(b"refs/") && RefName::qualified(bytes).is_ok() {
+                return Ok(Some(Target::Symbolic(bytes.to_vec())));
+            }
+        }
+        if !meta.is_file() && !meta.is_symlink() {
+            return Err(Error::corrupt("not a regular reference file"));
+        }
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if missing(&e) && !meta.is_symlink() => continue,
+            Err(e) => return Err(err(e)),
+        };
+        let mut data = Vec::new();
+        file.take(65537).read_to_end(&mut data).map_err(err)?;
+        if data.len() > 65536 && data.starts_with(b"ref:") {
+            return Err(Error::corrupt("oversized symbolic reference"));
+        }
+        return parse_loose(&data).map(Some);
+    }
+    Err(Error::corrupt("reference changed repeatedly during read"))
+}
+
+impl<H: HashKind> Files<H> {
+    pub fn new(git_dir: impl Into<PathBuf>, common_dir: impl Into<PathBuf>) -> Self {
+        Self { git: git_dir.into(), common: common_dir.into(), hash: PhantomData }
+    }
+
+    pub(crate) fn path(&self, name: RefName<'_>, log: bool) -> Result<PathBuf> {
+        let (scope, bare) = name.split_scope();
+        let mut path = match scope {
+            Scope::Current => self.git.clone(),
+            Scope::Shared | Scope::Main => self.common.clone(),
+            Scope::Linked(id) => self.common.join("worktrees").join(os(id)?),
+        };
+        if log {
+            path.push("logs");
+        }
+        path.push(os(bare.as_bytes())?);
+        Ok(path)
+    }
+
+    pub(crate) fn packed(&self) -> Result<Vec<u8>> {
+        let path = self.common.join("packed-refs");
+        match fs::read(&path) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) if missing(&e) => Ok(Vec::new()),
+            Err(e) => Err(Error::io("read packed references", path, e)),
+        }
+    }
+
+    fn overlay(&self, prefix: &[u8], current: bool, result: &mut References<H>) -> Result<()> {
+        let root = if current { &self.git } else { &self.common };
+        let mut dirs = vec![root.join("refs")];
+        while let Some(dir) = dirs.pop() {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if missing(&e) => continue,
+                Err(e) => return Err(Error::io("list references", dir, e)),
+            };
+            for item in entries {
+                let entry = item.map_err(|e| Error::io("list references", &dir, e))?;
+                let path = entry.path();
+                let relative = path.strip_prefix(root).map_err(|_| Error::invalid("invalid reference path"))?;
+                let bytes = relative.as_os_str().as_encoded_bytes();
+                if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
+                if !bytes.starts_with(prefix) && !prefix.starts_with(bytes) {
+                    continue;
+                }
+                if entry.file_type().map_err(|e| Error::io("inspect reference", &path, e))?.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if !bytes.starts_with(prefix) {
+                    continue;
+                }
+                let Ok(name) = RefName::qualified(bytes) else {
+                    continue;
+                };
+                if self.git != self.common && (name.split_scope().0 == Scope::Current) != current {
+                    continue;
+                }
+                match loose(&path) {
+                    Ok(Some(value)) => {
+                        result.insert(bytes.to_vec(), value);
+                    }
+                    Ok(None) => (),
+                    Err(e) if matches!(e.reason(), fori_core::Reason::Corrupt(_)) => {
+                        result.remove(bytes);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<H: HashKind> RefStore<H> for Files<H> {
+    fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
+        if let Some(value) = loose(&self.path(name, false)?)? {
+            return Ok(Some(value));
+        }
+        if name.split_scope().0 != Scope::Shared {
+            return Ok(None);
+        }
+        Ok(PackedRefs::parse(&self.packed()?)?.get(name).map(|r| Target::Direct(r.id, r.peel)))
+    }
+
+    fn scan(&self, prefix: &[u8]) -> Result<References<H>> {
+        let data = self.packed()?;
+        let packed = PackedRefs::parse(&data)?;
+        let mut result = References::new();
+        for record in packed.scan(prefix) {
+            if record.name.split_scope().0 == Scope::Shared && record.name.as_bytes().starts_with(b"refs/") {
+                result.insert(record.name.as_bytes().to_vec(), Target::Direct(record.id, record.peel));
+            }
+        }
+        self.overlay(prefix, false, &mut result)?;
+        if self.git != self.common {
+            self.overlay(prefix, true, &mut result)?;
+        }
+        Ok(result)
+    }
+}
