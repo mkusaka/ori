@@ -284,7 +284,7 @@ impl RefRecord {
         Ok(e.pos)
     }
 
-    fn decode(&mut self, key: &[u8], val_type: u8, src: &[u8], hash_size: usize) -> Result<usize> {
+    pub(super) fn decode(&mut self, key: &[u8], val_type: u8, src: &[u8], hash_size: usize) -> Result<usize> {
         let mut d = Decoder::new(src);
         let update_index = d.var_int()?;
         assign(&mut self.refname, cstr(key));
@@ -476,6 +476,22 @@ fn decode_obj_offsets(offsets: &mut Vec<u64>, val_type: u8, src: &[u8]) -> Resul
     Ok(d.pos)
 }
 
+impl ObjRecord {
+    pub(super) fn decode(&mut self, key: &[u8], val_type: u8, src: &[u8]) -> Result<usize> {
+        assign(&mut self.hash_prefix, key);
+        decode_obj_offsets(&mut self.offsets, val_type, src)
+    }
+}
+
+impl IndexRecord {
+    pub(super) fn decode(&mut self, key: &[u8], src: &[u8]) -> Result<usize> {
+        assign(&mut self.last_key, key);
+        let (offset, n) = get_var_int(src)?;
+        self.offset = offset;
+        Ok(n)
+    }
+}
+
 /// What a block writer needs from a record.
 pub trait EncodeRecord {
     fn typ(&self) -> u8;
@@ -602,16 +618,8 @@ impl Record {
         match self {
             Record::Ref(r) => r.decode(key, extra, src, hash_size),
             Record::Log(r) => r.decode(key, extra, src, hash_size),
-            Record::Obj(r) => {
-                assign(&mut r.hash_prefix, key);
-                decode_obj_offsets(&mut r.offsets, extra, src)
-            }
-            Record::Index(r) => {
-                assign(&mut r.last_key, key);
-                let (offset, n) = get_var_int(src)?;
-                r.offset = offset;
-                Ok(n)
-            }
+            Record::Obj(r) => r.decode(key, extra, src),
+            Record::Index(r) => r.decode(key, src),
         }
     }
 
@@ -748,34 +756,110 @@ mod proofs {
         kani::cover!(true, "the end is reached");
     }
 
+    /// One kind of records. The harnesses do not go through `Record` and `dyn EncodeRecord`, which only choose the kind: the solver would
+    /// follow all four of them.
+    trait Kind: Default {
+        fn put_key(&self, dest: &mut Vec<u8>);
+        fn kind(&self) -> u8;
+        fn write(&self, dest: &mut [u8], hash_size: usize) -> Result<usize>;
+        fn read(&mut self, key: &[u8], extra: u8, src: &[u8], hash_size: usize) -> Result<usize>;
+        fn check(&self, b: &Self, hash_size: usize);
+    }
+
+    impl Kind for RefRecord {
+        fn put_key(&self, dest: &mut Vec<u8>) {
+            RefView { rec: self, update_index: self.update_index }.key(dest);
+        }
+        fn kind(&self) -> u8 {
+            self.val_type()
+        }
+        fn write(&self, dest: &mut [u8], hash_size: usize) -> Result<usize> {
+            RefView { rec: self, update_index: self.update_index }.encode(dest, hash_size)
+        }
+        fn read(&mut self, key: &[u8], extra: u8, src: &[u8], hash_size: usize) -> Result<usize> {
+            self.decode(key, extra, src, hash_size)
+        }
+        fn check(&self, b: &Self, hash_size: usize) {
+            assert!(self.equal(b, hash_size), "the record");
+        }
+    }
+
+    impl Kind for ObjRecord {
+        fn put_key(&self, dest: &mut Vec<u8>) {
+            ObjView { hash_prefix: &self.hash_prefix, offsets: &self.offsets }.key(dest);
+        }
+        fn kind(&self) -> u8 {
+            ObjView { hash_prefix: &self.hash_prefix, offsets: &self.offsets }.val_type()
+        }
+        fn write(&self, dest: &mut [u8], hash_size: usize) -> Result<usize> {
+            ObjView { hash_prefix: &self.hash_prefix, offsets: &self.offsets }.encode(dest, hash_size)
+        }
+        fn read(&mut self, key: &[u8], extra: u8, src: &[u8], _hash_size: usize) -> Result<usize> {
+            self.decode(key, extra, src)
+        }
+        /// Without the loop over all bytes that `equal()` takes.
+        fn check(&self, b: &Self, _hash_size: usize) {
+            let i: usize = kani::any();
+            assert!(same(&self.hash_prefix, &b.hash_prefix) && self.offsets.len() == b.offsets.len(), "the record");
+            assert!(i >= self.offsets.len() || self.offsets[i] == b.offsets[i], "the record");
+        }
+    }
+
+    impl Kind for IndexRecord {
+        fn put_key(&self, dest: &mut Vec<u8>) {
+            EncodeRecord::key(self, dest);
+        }
+        fn kind(&self) -> u8 {
+            EncodeRecord::val_type(self)
+        }
+        fn write(&self, dest: &mut [u8], hash_size: usize) -> Result<usize> {
+            EncodeRecord::encode(self, dest, hash_size)
+        }
+        fn read(&mut self, key: &[u8], _extra: u8, src: &[u8], _hash_size: usize) -> Result<usize> {
+            self.decode(key, src)
+        }
+        fn check(&self, b: &Self, _hash_size: usize) {
+            assert!(same(&self.last_key, &b.last_key) && self.offset == b.offset, "the record");
+        }
+    }
+
+    /// `message` stands beside the record in the writer; for a record of its own it is the one that the record has.
+    impl Kind for LogRecord {
+        fn put_key(&self, dest: &mut Vec<u8>) {
+            self.key(dest);
+        }
+        fn kind(&self) -> u8 {
+            LogView { rec: self, message: None }.val_type()
+        }
+        fn write(&self, dest: &mut [u8], hash_size: usize) -> Result<usize> {
+            self.encode(self.update().and_then(|u| u.message.as_deref()), dest, hash_size)
+        }
+        fn read(&mut self, key: &[u8], extra: u8, src: &[u8], hash_size: usize) -> Result<usize> {
+            self.decode(key, extra, src, hash_size)
+        }
+        fn check(&self, b: &Self, hash_size: usize) {
+            assert!(self.equal(b, hash_size), "the record");
+        }
+    }
+
     /// A record is written with any room, and read with anything behind it, over a record that was there before.
-    fn round_trip<const SIZE: usize>(rec: &Record, mut old: Record, hash_size: usize) {
+    fn round_trip<K: Kind, const SIZE: usize>(rec: &K, mut old: K, hash_size: usize) {
         let mut key = Vec::with_capacity(32);
-        rec.key(&mut key);
+        rec.put_key(&mut key);
         let mut buf: [u8; SIZE] = kani::any();
         let room: usize = kani::any_where(|&room| room <= SIZE);
-        let got = rec.encode(&mut buf[..room], hash_size);
+        let got = rec.write(&mut buf[..room], hash_size);
         assert!(room < SIZE || got.is_ok(), "there was room");
         if let Ok(n) = got {
             assert!(n <= room, "within the buffer");
             let end: usize = kani::any_where(|&end| n <= end && end <= SIZE);
-            assert!(
-                matches!(old.decode(&key, rec.val_type(), &buf[..end], hash_size), Ok(used) if used == n),
-                "length"
-            );
-            if let (Record::Obj(a), Record::Obj(b)) = (rec, &old) {
-                // Without the loop over all bytes that `equal()` takes.
-                let i: usize = kani::any();
-                assert!(same(&a.hash_prefix, &b.hash_prefix) && a.offsets.len() == b.offsets.len(), "the record");
-                assert!(i >= a.offsets.len() || a.offsets[i] == b.offsets[i], "the record");
-            } else {
-                assert!(rec.equal(&old, hash_size), "the record");
-            }
+            assert!(matches!(old.read(&key, rec.kind(), &buf[..end], hash_size), Ok(used) if used == n), "length");
+            rec.check(&old, hash_size);
         }
     }
 
-    fn ref_record(value: RefValue) -> Record {
-        Record::Ref(RefRecord { refname: any_text::<2>(), update_index: kani::any(), value })
+    fn ref_record(value: RefValue) -> RefRecord {
+        RefRecord { refname: any_text::<2>(), update_index: kani::any(), value }
     }
 
     fn refs(hash_size: usize) {
@@ -784,7 +868,7 @@ mod proofs {
             1 => RefValue::Val1(kani::any()),
             _ => RefValue::Val2 { value: kani::any(), target_value: kani::any() },
         };
-        round_trip::<76>(&ref_record(value), Record::Ref(RefRecord::default()), hash_size);
+        round_trip::<_, 76>(&ref_record(value), RefRecord::default(), hash_size);
     }
 
     #[kani::proof]
@@ -805,19 +889,19 @@ mod proofs {
     #[kani::unwind(12)]
     fn e22_symref() {
         let target = any_text::<3>();
-        round_trip::<16>(&ref_record(RefValue::Symref(target)), Record::Ref(RefRecord::default()), 20);
+        round_trip::<_, 16>(&ref_record(RefValue::Symref(target)), RefRecord::default(), 20);
         kani::cover!(true, "the end is reached");
     }
 
     #[kani::proof]
     #[kani::unwind(12)]
     fn e22_empty_symref() {
-        round_trip::<16>(&ref_record(RefValue::Symref(Vec::new())), Record::Ref(RefRecord::default()), 20);
+        round_trip::<_, 16>(&ref_record(RefValue::Symref(Vec::new())), RefRecord::default(), 20);
         kani::cover!(true, "the end is reached");
     }
 
-    fn log_record(value: LogValue) -> Record {
-        Record::Log(LogRecord { refname: any_text::<2>(), update_index: kani::any(), value })
+    fn log_record(value: LogValue) -> LogRecord {
+        LogRecord { refname: any_text::<2>(), update_index: kani::any(), value }
     }
 
     fn any_update() -> LogUpdate {
@@ -859,12 +943,12 @@ mod proofs {
     fn log<const SIZE: usize>(hash_size: usize, update: LogUpdate) {
         let rec = log_record(LogValue::Update(update));
         let mut key = Vec::with_capacity(32);
-        rec.key(&mut key);
+        rec.put_key(&mut key);
         let mut buf: [u8; SIZE] = kani::any();
-        let Ok(n) = rec.encode(&mut buf, hash_size) else { panic!("there was room") };
-        let mut old = Record::Log(LogRecord::default());
-        assert!(matches!(old.decode(&key, rec.val_type(), &buf, hash_size), Ok(used) if used == n), "length");
-        let (Record::Log(a), Record::Log(b)) = (&rec, &old) else { panic!("the type") };
+        let Ok(n) = rec.write(&mut buf, hash_size) else { panic!("there was room") };
+        let mut old = LogRecord::default();
+        assert!(matches!(old.read(&key, rec.kind(), &buf, hash_size), Ok(used) if used == n), "length");
+        let (a, b) = (&rec, &old);
         assert!(same(&a.refname, &b.refname) && a.update_index == b.update_index, "the record");
         let (LogValue::Update(a), LogValue::Update(b)) = (&a.value, &b.value) else { panic!("the type") };
         let i: usize = kani::any_where(|&i| i < hash_size);
@@ -919,11 +1003,11 @@ mod proofs {
     fn e22_log_deletion() {
         let rec = log_record(LogValue::Deletion);
         let mut key = Vec::with_capacity(32);
-        rec.key(&mut key);
-        assert!(rec.val_type() == 0 && matches!(rec.encode(&mut [], 20), Ok(0)), "it has no value");
-        let mut old = Record::Log(LogRecord::default());
-        assert!(matches!(old.decode(&key, 0, &[], 20), Ok(0)), "length");
-        let (Record::Log(a), Record::Log(b)) = (&rec, &old) else { panic!("the type") };
+        rec.put_key(&mut key);
+        assert!(rec.kind() == 0 && matches!(rec.write(&mut [], 20), Ok(0)), "it has no value");
+        let mut old = LogRecord::default();
+        assert!(matches!(old.read(&key, 0, &[], 20), Ok(0)), "length");
+        let (a, b) = (&rec, &old);
         assert!(same(&a.refname, &b.refname) && a.update_index == b.update_index && b.is_deletion(), "the record");
         kani::cover!(true, "the end is reached");
     }
@@ -936,7 +1020,7 @@ mod proofs {
         let rec = log_record(LogValue::Update(any_update()));
         let mut buf = [0; SIZE];
         let room: usize = kani::any_where(|&room| room <= SIZE);
-        let got = rec.encode(&mut buf[..room], 20);
+        let got = rec.write(&mut buf[..room], 20);
         assert!(!matches!(got, Ok(n) if n > room), "within the buffer");
         assert!(room < SIZE || got.is_ok(), "there was room");
         kani::cover!(got.is_err(), "refused");
@@ -949,8 +1033,8 @@ mod proofs {
         for offset in offsets {
             list.push(offset);
         }
-        let rec = Record::Obj(ObjRecord { hash_prefix: any_text::<2>(), offsets: list });
-        round_trip::<SIZE>(&rec, Record::Obj(ObjRecord::default()), 20);
+        let rec = ObjRecord { hash_prefix: any_text::<2>(), offsets: list };
+        round_trip::<_, SIZE>(&rec, ObjRecord::default(), 20);
     }
 
     #[kani::proof]
@@ -972,8 +1056,8 @@ mod proofs {
             at += u64::from(step);
             list.push(at);
         }
-        let rec = Record::Obj(ObjRecord { hash_prefix: any_text::<2>(), offsets: list });
-        round_trip::<SIZE>(&rec, Record::Obj(ObjRecord::default()), 20);
+        let rec = ObjRecord { hash_prefix: any_text::<2>(), offsets: list };
+        round_trip::<_, SIZE>(&rec, ObjRecord::default(), 20);
     }
 
     #[kani::proof]
@@ -993,9 +1077,8 @@ mod proofs {
             list.push(at);
         }
         let mut buf = [0; SIZE];
-        let rec = Record::Obj(ObjRecord { hash_prefix: Vec::new(), offsets: list });
-        assert!(rec.val_type() == 0, "the number is in the record");
-        let Record::Obj(rec) = rec else { panic!("the type") };
+        let rec = ObjRecord { hash_prefix: Vec::new(), offsets: list };
+        assert!(rec.kind() == 0, "the number is in the record");
         assert!(matches!(encode_obj_offsets(&rec.offsets, &mut buf), Ok(n) if n == SIZE), "length");
         assert!(usize::from(buf[0]) == N, "number");
         let mut got = Vec::with_capacity(16);
@@ -1021,20 +1104,20 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(12)]
     fn e22_index() {
-        let rec = Record::Index(IndexRecord { offset: kani::any(), last_key: any_text::<3>() });
-        round_trip::<10>(&rec, Record::Index(IndexRecord::default()), 20);
+        let rec = IndexRecord { offset: kani::any(), last_key: any_text::<3>() };
+        round_trip::<_, 10>(&rec, IndexRecord::default(), 20);
         kani::cover!(true, "the end is reached");
     }
 
     /// Any key, type and contents, whether a writer makes them or not.
-    fn total<const SIZE: usize>(typ: u8, hash_size: usize) {
-        let mut rec = Record::new(typ).unwrap();
+    fn total<K: Kind, const SIZE: usize>(hash_size: usize) {
+        let mut rec = K::default();
         let key: [u8; 11] = kani::any();
         let len: usize = kani::any_where(|&len| len <= 11);
         let extra: u8 = kani::any_where(|&extra| extra < 8);
         let src: [u8; SIZE] = kani::any();
         let end: usize = kani::any_where(|&end| end <= SIZE);
-        let got = rec.decode(&key[..len], extra, &src[..end], hash_size);
+        let got = rec.read(&key[..len], extra, &src[..end], hash_size);
         if let Ok(n) = got {
             assert!(n <= end, "within the buffer");
         }
@@ -1046,7 +1129,7 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(14)]
     fn e23_ref_is_total() {
-        total::<12>(BLOCK_TYPE_REF, 2);
+        total::<RefRecord, 12>(2);
         kani::cover!(true, "the end is reached");
     }
 
@@ -1054,7 +1137,7 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(14)]
     fn e23_ref_hashes_are_total() {
-        let mut rec = Record::new(BLOCK_TYPE_REF).unwrap();
+        let mut rec = RefRecord::default();
         let (key, mut src): ([u8; 2], [u8; 66]) = (kani::any(), kani::any());
         src[0] &= 0x7f;
         let hash_size = if kani::any() { 20 } else { 32 };
@@ -1073,7 +1156,7 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(14)]
     fn e23_log_is_total() {
-        total::<12>(BLOCK_TYPE_LOG, 2);
+        total::<LogRecord, 12>(2);
         kani::cover!(true, "the end is reached");
     }
 
@@ -1081,7 +1164,7 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(14)]
     fn e23_log_hashes_are_total() {
-        let mut rec = Record::new(BLOCK_TYPE_LOG).unwrap();
+        let mut rec = LogRecord::default();
         let key: [u8; 11] = kani::any();
         let src: [u8; 65] = kani::any();
         let hash_size = if kani::any() { 20 } else { 32 };
@@ -1094,14 +1177,14 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(14)]
     fn e23_obj_is_total() {
-        total::<12>(BLOCK_TYPE_OBJ, 20);
+        total::<ObjRecord, 12>(20);
         kani::cover!(true, "the end is reached");
     }
 
     #[kani::proof]
     #[kani::unwind(14)]
     fn e23_index_is_total() {
-        total::<12>(BLOCK_TYPE_INDEX, 20);
+        total::<IndexRecord, 12>(20);
         kani::cover!(true, "the end is reached");
     }
 }

@@ -313,6 +313,10 @@ def main():
     if args.share:
         i, n = map(int, args.share.split("/"))
         items = shares(items, n)[i - 1]
+    # Known now instead of after an hour of proofs.
+    for name, item in items.items():
+        if item[4] and (count := (ROOT / item[4][1]).read_text().count(item[4][2])) != 1:
+            sys.exit(f"{name}: the text to break occurs {count} times in {item[4][1]}")
     if args.list:
         print("\n".join(items))
         return

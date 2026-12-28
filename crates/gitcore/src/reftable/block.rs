@@ -379,6 +379,15 @@ impl BlockIter {
 
     /// Reads the next record. Returns false at the end of the block.
     pub fn next(&mut self, block: &Block, rec: &mut Record) -> Result<bool> {
+        self.next_with(block, |key, extra, src, hash_size| rec.decode(key, extra, src, hash_size))
+    }
+
+    /// The step itself; `decode` reads the record for a key, and returns the number of its bytes.
+    fn next_with(
+        &mut self,
+        block: &Block,
+        decode: impl FnOnce(&[u8], u8, &[u8], usize) -> Result<usize>,
+    ) -> Result<bool> {
         if self.next_off >= block.restart_off {
             return Ok(false);
         }
@@ -388,7 +397,7 @@ impl BlockIter {
         if self.last_key.is_empty() {
             return Err(Error::Format);
         }
-        n += rec.decode(&self.last_key, extra, &buf[n..], block.hash_size).map_err(|_| Error::General)?;
+        n += decode(&self.last_key, extra, &buf[n..], block.hash_size).map_err(|_| Error::General)?;
 
         self.next_off += n;
         Ok(true)
@@ -485,6 +494,7 @@ impl IterOps for BlockRecordIter<'_> {
 
 #[cfg(kani)]
 mod proofs {
+    use super::super::record::{IndexRecord, RefRecord};
     use super::*;
 
     const ROOM: usize = 12;
@@ -533,7 +543,7 @@ mod proofs {
 
     /// One step from any position, within the block or not, behind any key of `KEY` bytes. With this all sequences of steps stay in the
     /// block and end. Only what lies between the position and the end of the records counts, so that the end can stay where it is.
-    fn next<const KEY: usize>(typ: u8) {
+    fn next<const KEY: usize>(typ: u8, decode: impl FnOnce(&[u8], u8, &[u8], usize) -> Result<usize>) {
         let bytes: [u8; ROOM] = kani::any();
         let mut buf = Vec::with_capacity(ROOM);
         buf.extend_from_slice(&bytes);
@@ -546,13 +556,12 @@ mod proofs {
             ..Block::default()
         };
         assert!(is_sound(&block), "a sound block");
-        let mut rec = Record::new(typ).unwrap();
         let key: [u8; KEY] = kani::any();
         let mut last_key = Vec::with_capacity(32);
         last_key.extend_from_slice(&key);
         let next_off: usize = kani::any();
         let mut it = BlockIter { next_off, last_key };
-        let got = it.next(&block, &mut rec);
+        let got = it.next_with(&block, decode);
         if matches!(got, Ok(true)) {
             assert!(it.next_off > next_off && it.next_off <= block.restart_off, "it goes on within the block");
         } else {
@@ -565,42 +574,42 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(14)]
     fn e23_block_next_of_index_first() {
-        next::<0>(BLOCK_TYPE_INDEX);
+        next::<0>(BLOCK_TYPE_INDEX, |key, _, src, _| IndexRecord::default().decode(key, src));
         kani::cover!(true, "the end is reached");
     }
 
     #[kani::proof]
     #[kani::unwind(14)]
     fn e23_block_next_of_index_behind_1_byte() {
-        next::<1>(BLOCK_TYPE_INDEX);
+        next::<1>(BLOCK_TYPE_INDEX, |key, _, src, _| IndexRecord::default().decode(key, src));
         kani::cover!(true, "the end is reached");
     }
 
     #[kani::proof]
     #[kani::unwind(14)]
     fn e23_block_next_of_index_behind_2_bytes() {
-        next::<2>(BLOCK_TYPE_INDEX);
+        next::<2>(BLOCK_TYPE_INDEX, |key, _, src, _| IndexRecord::default().decode(key, src));
         kani::cover!(true, "the end is reached");
     }
 
     #[kani::proof]
     #[kani::unwind(14)]
     fn e23_block_next_of_refs_first() {
-        next::<0>(BLOCK_TYPE_REF);
+        next::<0>(BLOCK_TYPE_REF, |key, extra, src, hash_size| RefRecord::default().decode(key, extra, src, hash_size));
         kani::cover!(true, "the end is reached");
     }
 
     #[kani::proof]
     #[kani::unwind(14)]
     fn e23_block_next_of_refs_behind_1_byte() {
-        next::<1>(BLOCK_TYPE_REF);
+        next::<1>(BLOCK_TYPE_REF, |key, extra, src, hash_size| RefRecord::default().decode(key, extra, src, hash_size));
         kani::cover!(true, "the end is reached");
     }
 
     #[kani::proof]
     #[kani::unwind(14)]
     fn e23_block_next_of_refs_behind_2_bytes() {
-        next::<2>(BLOCK_TYPE_REF);
+        next::<2>(BLOCK_TYPE_REF, |key, extra, src, hash_size| RefRecord::default().decode(key, extra, src, hash_size));
         kani::cover!(true, "the end is reached");
     }
 

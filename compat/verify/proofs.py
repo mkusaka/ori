@@ -180,7 +180,7 @@ PROOFS = [
         ("LogRecord::encode", RECORD, "e.var_int(u.time)?;", "e.var_int(u.time >> 1)?;", "the time"),
     ]),
     ("E22", "kani", REFTABLE_RECORD + "e22_log_deletion", {"LogRecord::decode", "LogRecord::key"}, [
-        ("LogRecord::key", RECORD, "(!self.update_index).to_be_bytes()", "self.update_index.to_be_bytes()", "the record"),
+        ("LogRecord::key", LOG_KEY, "(!update_index).to_be_bytes()", "update_index.to_be_bytes()", "the record"),
     ]),
     ("E22", "kani", REFTABLE_RECORD + "e22_log_keeps_to_the_room", {"LogRecord::encode"}, []),
     ("E23", "kani", REFTABLE_RECORD + "e23_obj_is_total", {"decode_obj_offsets"}, [
