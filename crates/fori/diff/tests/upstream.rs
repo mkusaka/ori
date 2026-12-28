@@ -1,0 +1,100 @@
+#![forbid(unsafe_code)]
+use fori_core::{HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
+use fori_diff::{Raw, TreeIter, Trees, append_entry, tree_to_tree, trees_from_index};
+use fori_index::Index;
+use std::{cell::Cell, fs, path::PathBuf, process::Command};
+struct Repo {
+    path: PathBuf,
+    writes: Cell<usize>,
+}
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+impl Repo {
+    fn git(&self, args: &[&str]) -> Vec<u8> {
+        let git = std::env::var_os("FORI_GIT").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git")
+        });
+        let output = Command::new(git)
+            .current_dir(&self.path)
+            .env("HOME", &self.path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()
+            .expect("set FORI_GIT to upstream git");
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    }
+}
+impl<H: HashKind> Trees<H> for Repo {
+    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        let bytes = self.git(&["cat-file", "tree", id.hex().as_str()]);
+        for e in TreeIter::<H>::new(&bytes) {
+            append_entry(out, e?)?;
+        }
+        assert_eq!(*out, bytes);
+        Ok(())
+    }
+    fn write_tree(&self, data: &[u8]) -> Result<Id<H>> {
+        self.writes.set(self.writes.get() + 1);
+        hash_object(ObjectKind::Tree, data)
+    }
+}
+fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::temp_dir().join(format!("fori-diff-{}-{}", std::process::id(), H::FORMAT.name()));
+    fs::create_dir(&path)?;
+    let repo = Repo { path, writes: Cell::new(0) };
+    repo.git(&["init", "-q", &format!("--object-format={}", H::FORMAT.name())]);
+    let p = &repo.path;
+    fs::create_dir(p.join("unchanged"))?;
+    fs::write(p.join("unchanged/sub"), b"same")?;
+    fs::write(p.join("a"), b"before")?;
+    fs::write(p.join("a.txt"), b"before")?;
+    repo.git(&["add", "."]);
+    let old = Id::<H>::parse(repo.git(&["write-tree"]).trim_ascii())?;
+    fs::remove_file(p.join("a"))?;
+    fs::create_dir(p.join("a"))?;
+    fs::write(p.join("a/é\t\n"), b"after")?;
+    fs::write(p.join("a.txt"), b"after")?;
+    repo.git(&["add", "-A", "--", "a", "a.txt"]);
+    let index = Index::<H>::parse(fs::read(p.join(".git/index"))?)?;
+    let new = Id::<H>::parse(repo.git(&["write-tree"]).trim_ascii())?;
+    let mut staged = Vec::new();
+    fori_diff::tree_to_index(&repo, Some(old), &index, |change| {
+        Raw { nul: true, quote_path: true }.append(&mut staged, change)
+    })?;
+    assert_eq!(staged, repo.git(&["diff-index", "--cached", "--raw", "-z", old.hex().as_str()]));
+    assert_eq!(trees_from_index(&repo, &index)?, new);
+    assert_eq!(repo.writes.get(), 2);
+    let cached = Index::<H>::parse(fs::read(p.join(".git/index"))?)?;
+    assert_eq!(trees_from_index(&repo, &cached)?, new);
+    assert_eq!(repo.writes.get(), 2);
+    for (a, b) in [(old, new), (new, old)] {
+        for (nul, quote_path) in [(true, true), (false, true), (false, false)] {
+            let mut out = Vec::new();
+            let raw = Raw { nul, quote_path };
+            tree_to_tree(&repo, Some(a), Some(b), |change| raw.append(&mut out, change))?;
+            let expected = repo.git(&[
+                "-c",
+                &format!("core.quotePath={quote_path}"),
+                "diff-tree",
+                "-r",
+                "--raw",
+                if nul { "-z" } else { "--no-abbrev" },
+                a.hex().as_str(),
+                b.hex().as_str(),
+            ]);
+            assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(&expected));
+            assert_eq!(out, expected);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn upstream() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    compare::<Sha1>()?;
+    compare::<Sha256>()
+}
