@@ -58,7 +58,7 @@ def count():
     own = 0
     for status in Path("/proc").glob("[0-9]*/status"):
         try:
-            fields = dict(line.split(":", 1) for line in status.read_text().splitlines() if ":" in line)
+            fields = dict(line.split(":", 1) for line in status.read_text(errors="replace").splitlines() if ":" in line)
             own += int(fields["Threads"]) if int(fields["Uid"].split()[0]) == os.getuid() else 0
         except (OSError, KeyError):
             pass  # it has ended
