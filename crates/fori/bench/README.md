@@ -28,7 +28,10 @@ resamples jobs, then pairs within each job. Groups with exclusions are partial,
 not passes. Do not interpret old pre-launcher RSS or a one-job interval as
 release evidence. JSON retains diagnostics for invalid operations.
 
-`count.py` creates local small and middle repositories. Use `--ops head staged`
+`count.py` creates local small and middle repositories. In both, `add-thousand`
+adds paths whose blobs are already packed, while `add-thousand-new` writes new
+blobs. Timing compares this pair on the synthetic small fixture; the downloaded
+repositories have no guaranteed packed counterpart. Use `--ops head staged`
 to select rows, `--previous counts.json --json next.json` for changes. CI checks
 both binaries against the first parent's counts, when available. A change over
 `limits.json`'s threshold fails unless that file changed. Compare like platforms,

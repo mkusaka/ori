@@ -22,7 +22,7 @@ OPS = [
     ],
     *[
         ("Recording", "add-" + s, "add -- bench-input", s, 1)
-        for s in ("single", "thousand", "large")
+        for s in ("single", "thousand", "thousand-new", "large")
     ],
     ("Recording", "add-all", "add -A", "hundred", 1),
     ("Looking", "staged", "diff --cached --raw -z", "stage", 2),
@@ -54,10 +54,10 @@ def git(*args):
     return sp.check_output([A, *args])
 
 
-def files(folder, n):
+def files(folder, n, prefix=""):
     folder.mkdir()
     for i in range(n):
-        (folder / str(i)).write_text(f"{i}\n")
+        (folder / str(i)).write_text(f"{prefix}{i}\n")
 
 
 def environment(root):
@@ -126,12 +126,14 @@ def prepare(change, root, tracked):
                 f.write(b"change\n")
     if change in ("single", "stage", "large"):
         path.write_bytes(b"x" * (10 if TINY or change != "large" else 32 << 20))
-    if change in ("untracked", "thousand"):
+    if change in ("untracked", "thousand", "thousand-new"):
         if change == "untracked":
             for i in range(2 if TINY else 100):
                 files(Path(f"untracked-{i}"), 5 if TINY else 100)
         else:
-            files(path, 10 if TINY else 1000)
+            # Plain numbers already exist in the synthetic fixture's pack.
+            prefix = "bench-new-" if change == "thousand-new" else ""
+            files(path, 10 if TINY else 1000, prefix)
     if change == "stage":
         git("add", "bench-input")
     if change == "batch":
@@ -279,6 +281,9 @@ def main():
             tracked = tracked_paths()
             for group, label, argv, change, count in OPS:
                 if label == "pack" and size == "small" and not TINY:
+                    continue
+                # Only small has a known all-packed counterpart in the timing panel.
+                if change == "thousand-new" and size != "small":
                     continue
                 os.chdir(repo)
                 git("reset", "--hard", "HEAD")

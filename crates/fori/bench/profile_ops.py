@@ -20,7 +20,10 @@ def collect(args):
             bench.git("clean", "-qfdx")
             data = bench.prepare(change, root, tracked)
             restore = bench.snapshot(root, "base")
-            starts = 100 if name == "head" else 5
+            # Aim for hundreds of samples even on sub-millisecond commands.
+            starts = {"head": 400, "staged": 40, "add-single": 20, "batch": 20}.get(
+                name, 5
+            )
             for _ in range(1 if bench.TINY else starts):
                 restore()
                 with data.open("rb") as f:
@@ -86,6 +89,9 @@ def main():
                 "none",
                 "--comms",
                 args.b.name,
+                # The default denominator includes the filtered-out setup tools.
+                "--percentage",
+                "relative",
                 "--sort",
                 "symbol",
                 "-i",
@@ -94,7 +100,7 @@ def main():
             text=True,
         )
         (args.out / (name + ".txt")).write_text(result)
-        print(f"### {name}\n```text")
+        print(f"### {name} — share of {args.b.name} user CPU samples\n```text")
         print("\n".join(result.splitlines()[:35]))
         print("```")
 

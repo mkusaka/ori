@@ -56,7 +56,12 @@ jobs:
         env:
           FORI_REFS_STRESS: 1
           FORI_TEXT_MERGES: 3072
+          FORI_EXTENDED_MUTATIONS: 1
         run: cargo test --locked --workspace --no-fail-fast
+      - name: Test the optional HTTP transport separately
+        if: ${{ !cancelled() }}
+        working-directory: crates/fori
+        run: cargo test --locked -p fori-net --features http
   compat:
     timeout-minutes: 60
     strategy:
@@ -158,6 +163,15 @@ jobs:
     steps:
       - *checkout
       - uses: ./crates/fori/ci
+      - name: Keep HTTP and TLS out of local command startup
+        working-directory: crates/fori
+        shell: bash
+        run: |
+          tree=$(cargo tree --locked -p fori -e normal --prefix none)
+          if grep -E '^(hyper|rustls) ' <<< "$tree"; then
+            echo '::error::fori must not link the optional HTTP transport'
+            exit 1
+          fi
       - run: bash crates/fori/ci/metrics.sh "$FORI" >> "$GITHUB_STEP_SUMMARY"
   counts:
     timeout-minutes: 15
