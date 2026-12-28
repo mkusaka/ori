@@ -1,8 +1,8 @@
 # The fast version: what we want
 
 Draft, Dec 28 2026. It says what stage 5 of [PLAN.md](PLAN.md) is for and what is known so far. Nothing
-of it is built. The numbers come from prototypes on a loaded M1 Max with macOS 27; they give
-directions, not limits.
+of it is part of ori. The numbers come from prototypes on a loaded M1 Max with macOS 27; they give
+directions, not limits. **Decided** are the goal, the scope and the conditions. All else is a proposal.
 
 ## Goal
 
@@ -40,6 +40,11 @@ what they depend on with them. What has not moved runs on the faithful code, so 
 **At the end nothing in scope runs on the faithful code**; it stays as the reference for comparisons. The first three commands
 decide whether this way is kept (see Open).
 
+**One implementation owns a whole command.** Which one is chosen before anything is changed. The faithful code keeps the index,
+references, configuration and the open transaction in memory; if both wrote in one process, the one with the older index
+would undo the other's update although both took the lock. Until a command has moved completely, the two share only pure functions with
+clear inputs and results. A part that still needs the faithful code to change something runs it as a program of its own.
+
 ## What may change
 
 | Free | Fixed |
@@ -63,12 +68,12 @@ What ori adds has to be faster than that.
 
 ## Conditions
 
-- `.git` in the standard format is the only truth. Other programs may read and write it at any time.
+- `.git` in the standard format is the only truth about the repository. Other programs may read and write it at any time. Results also depend on the worktree, configuration outside of it, the environment, and filters and hooks.
 - Our own data is an addition. Deleted, stale or damaged, it never leads to a wrong result, and it can be made again from `.git`.
 - The standard `.lock` files are respected. ori does not overwrite an update of another program with an index that it read before that update.
 - A daemon is optional. Without it, or when it dies, results are the same.
 - Seen from outside it behaves like upstream: output, exit status, files, order of hooks. Differences are listed.
-- No check of integrity is dropped for speed. Start-up time and memory do not exceed those of upstream.
+- No check of integrity is dropped for speed. Start-up time does not exceed that of upstream. Memory has limits of its own for one command, for many at once, and for a daemon; they are fixed before the measurement that decides.
 
 ## Shape
 
@@ -80,6 +85,8 @@ What ori adds has to be faster than that.
       |
     output   in the order of Git
 
+- **This shape does not fit every command.** Reading can have effects too: filters and hooks run in the middle, see locks and half-done states, and cannot be run twice. For each command it is written down first what it observes, what it changes, in which order, and what may be left out, moved or repeated.
+- A view of index, refs and packs together is not consistent by itself. What has to be read again under the lock is listed for each command.
 - Files are accessed in batches: "stat these", "create this tree". Threads on macOS with `getattrlistbulk` where directories are dense; threads on Linux, with `io_uring` as a replaceable part.
 - The layer that does I/O is asynchronous for files, network and programs alike, so that reading, receiving, computing and writing overlap. Files are handed over in batches, never one by one (see below).
 - Planning stays made of ordinary functions without I/O. They are easier to prove. A command that has little to do does its few reads directly and starts neither a runtime nor threads.
@@ -108,10 +115,14 @@ verus-tla, Loom, Miri), which is what we want here, and it has epoll, kqueue, `i
 behind a small interface of ours, so that it can be replaced.
 
 **HTTP/2: hyper on ritsu, by `ritsu-compat`.** Its tests cover 50 streams at once, bodies beyond the flow control window, abandoned requests and shutdown.
-Still to be done: TLS with ALPN, which decides about HTTP/2 with real servers; other servers as the peer; and reading, which copies at most 8 KiB
-at a time and may slow down large packs. hyper needs a part of the tokio crate, not its runtime. HTTP/1.1 comes from hyper as well, so that there is one client.
+TLS with ALPN, curl and nginx as the other end, and larger reads were added on Dec 28 2026. With the connection and its consumer on one worker, a download over HTTP/2 with TLS
+reaches 0.90 to 1.00 of the throughput of Tokio ([ritsu's record](https://github.com/mkusaka/ritsu/blob/main/docs/receive.md)). hyper needs a part of the tokio crate, not its runtime. HTTP/1.1 comes from hyper as well, so that there is one client.
 
-**Without libcurl in the end.** Our own client replaces it: HTTP/1.1 and HTTP/2, TLS, proxies (HTTP and SOCKS), Basic, Bearer and Digest, client certificates,
+**Measured** (HEAD of ten repositories on github.com, protocol 2, 4 runs, same answers): ten programs one after another 13.8 s, ten at once 3.2 s, ten streams of one connection
+0.96 s, with 1.1, 1.1 and 0.05 s of CPU time. Now and then one stream never got an answer, once in about 30 runs also with curl. So every request has a time limit
+of its own and is asked again on a new connection where that is safe.
+
+**Without libcurl in the end.** This is a goal of its own, not a means for speed. Our own client replaces it: HTTP/1.1 and HTTP/2, TLS, proxies (HTTP and SOCKS), Basic, Bearer and Digest, client certificates,
 `.netrc`, cookies, compression, the certificates of the system. NTLM and Kerberos come last; Kerberos uses the library of the system. libcurl is only a
 bridge on the way, and it is removed when every item of a fixed list (the `http.*` settings of Git and what the official tests use) is done or
 is listed as not supported. ssh stays a program of the user.
@@ -121,8 +132,9 @@ is listed as not supported. ssh stays a program of the user.
 Nothing here needs a change of a server or an extension that is not in protocol 2 today:
 
 - All wanted references and objects of a command in one request; missing objects of a partial clone collected first.
-- Several remotes, submodules and worktrees: the same fetch is done once, requests to one host share a connection.
-- Only the references that are needed are asked for (`ref-prefix`), and the answer is used by all commands that wait for it.
+- Several remotes and submodules: requests to one host share a connection if the user, credentials, proxy, TLS settings and extra headers are the same.
+- Only the references that are needed are asked for (`ref-prefix`). This is a hint: a server may send more, so the client still selects.
+- Joining the same fetch of several commands comes last. Depth, filter, tags, `FETCH_HEAD`, reflogs and hooks may all differ.
 - Several references in one push. Separate pushes of the user are never joined: hooks and atomicity would change.
 - Negotiation: larger and better chosen groups of "have", to save rounds.
 - What a server offers (`want-ref`, bundles, packs at other addresses) is used, and never expected.
@@ -134,22 +146,45 @@ reads and inflates the data again. Ours does all of it at once:
 
     receive --> inflate in order --> hash whole objects        (several workers)
                      |           --> resolve deltas whose base is known (several workers)
-                     |           --> write files of the new worktree
+                     |           --> prepare files of the new worktree, not visible yet
                      '--> write the pack, checksum of the pack
 
 - **Finding the objects stays in order.** A pack does not say how long an object is when compressed; its end is only known once it has been inflated. So one worker inflates the stream. All that follows runs side by side.
-- What has been inflated is kept, within a limit of memory, and not inflated again. A delta whose base is known is resolved at once; the base of an offset delta always comes earlier. Others wait for their base.
+- What has been inflated is kept within a limit of memory. Beyond it data is dropped and inflated again from the pack: a pack may name all its bases first and all deltas last. A delta whose base is known is resolved at once; the base of an offset delta always comes earlier. Others wait for their base.
 - Inflating and deflating take CPU time, they do not wait. The asynchronous side hands them to workers and awaits the result; they never run on the thread that serves connections.
-- When too much is waiting, less is received. Memory does not grow with the pack.
-- Objects become visible only after the checksum and all checks of today. Files that were written early are removed if anything fails; hooks and filters run after the checks.
+- When too much is waiting, less is received, but never so little that a base that others wait for cannot arrive. This is to be proved. A small record for each object remains.
+- Objects become visible only after the checksum and all checks of today. In quarantine they are visible to certain hooks only, never to a cache or a daemon that others use.
+- **Files are prepared in a directory that nobody else uses and appear after the checks.** To delete visible files after a failure is not enough: editors and watchers have seen them, and the user may have changed them. Only plain files are prepared; those with filters, symlinks, submodules and paths that collide wait for the usual checkout. Attributes and sparse patterns have to be known first.
+- A missing object is only fetched where Git would do so: each request carries whether it may be missing, whether the network may be used, and from which remote.
 - Objects in a pack that is on disk have known places, so they are inflated by several workers. The same holds for deflating in `add`, `commit` and `repack`: each object by itself.
+
+Measured with packs of golang/go, 4 workers, the same checks for collisions, `verify-pack` and `fsck` passed. Seconds until the files of the
+worktree are there (median, 2 to 4 runs; Git with 4 checkout workers):
+
+| | Git 2.98.0 | Prototype |
+|---|---|---|
+| One commit, 31 MB, 13,372 files, as fast as possible | 3.2 | 1.7 |
+| The same at 10 MB/s (3.1 s for the transfer alone) | 4.8 | 3.3 |
+| 2,000 commits, 44 MB, at 50 MB/s | 5.9 (best 4.8) | 5.4 (best 5.1) |
+| Pack and its index only, one commit, as fast as possible | 1.4 | 0.6 |
+| Pack and its index only, 2,000 commits, at 50 MB/s | 3.1 | 1.4 |
+
+- The pack is ready in about half the time. Writing files side by side with it saves the checkout on slow lines. For the third pack writing the files took most of the time and the gain is not certain.
+- The prototype keeps everything in memory, writes the files where they are visible, and writes no index of the worktree. The real one has to do more.
 
 ### Results that are kept
 
-Objects never change, so what is computed from their names alone stays right for ever: the difference of two trees, renames, merge bases, the
-commits that touch a path. These results are stored beside `.git` and shared by all worktrees.
+Objects never change, so what is computed from them alone stays right for ever. That is true of fewer results than it seems: with the same HEAD, an entry in `.git/shallow` changes
+the history, and the same blob gives different files at two paths with different attributes. In this order:
 
-- The key has everything that the result depends on: names of objects, options, attributes, `replace` and grafts, version of the algorithm.
+1. Objects and parsed trees.
+2. The difference of two fixed trees.
+3. Merge bases, history of a path, renames.
+4. Nothing that depends on a worktree, an index or an external filter.
+
+- The key has everything that the result depends on: format of hashes, names of objects, options, `replace`, grafts, shallow boundary, limits and settings of renames, attributes and where they come from, version of the algorithm.
+- A kept result must not hide that an object is missing, where Git would report or fetch it. A checksum finds damage, not a wrong or stale key; both are part of the specification.
+- What Git already has comes first: the tree cache in the index, commit-graph, Bloom filters, the index over several packs. `status` compares the index with HEAD in about 0.2 ms by means of the tree cache.
 - They come from the planning functions, which have no I/O. That the stored result equals a new one is what is proved.
 - A limit of size, a checksum for each entry; a damaged or missing entry is computed again.
 - commit-graph, the index over several packs and the filters of changed paths are kept up to date in the background, in Git's own formats.
@@ -160,10 +195,13 @@ Ten calls of `git cat-file` took 187 ms, one call that answers ten questions 18 
 Agents ask for status, diff, log and branches again and again, so there is a way to ask them together, over one view of the repository. It is an addition of
 ori with a format of its own; the commands of Git stay as they are.
 
-### Many new objects in one pack
+### Many new objects in one pack: an option, not the default
 
 Storing 3,000 new files as loose objects took 3.8 s, of which hashing was 0.2 s. As one pack it took 0.8 instead of 1.8 s of CPU time (3 runs with Git 2.39.1; the elapsed
-time varied too much to tell). When `add` or `commit` brings many objects, they go into a pack, which other programs read as well. That the files in `.git` differ from upstream's then is listed as a difference.
+time varied too much to tell).
+
+**It can be seen from outside**, so the default stays with loose objects: `rev-list --unpacked` leaves the commit out, `prune` no longer removes an unreachable object, automatic `gc` starts at other times,
+and `core.fsync` treats packs and loose objects differently. All but the last two were reproduced with Git 2.98.0. Before it is offered as an option, the cost of later `gc` and `repack` is measured too.
 
 ### Files at the same time
 
@@ -179,7 +217,7 @@ brackets, best time in ms:
 Async used ritsu with 4 threads for files. It follows that:
 
 - **Doing several operations at once is what helps**, about twice, cached or not.
-- On macOS async by itself adds nothing to that: files are never "ready later" there, threads do the work. In batches it costs nothing either, so files can use the same interface as the network.
+- On macOS async by itself adds nothing to that: files are never "ready later" there, threads do the work. In batches it was as fast as 4 threads here, so files can use the same interface as the network.
 - Each file as a task of its own is slower than one by one where the operation is short.
 - On Linux `io_uring` can go further, because the kernel takes whole batches. Not measured.
 
@@ -188,8 +226,8 @@ Async used ritsu with 4 threads for files. It follows that:
 As a dataloader does: code asks for one object or file, and requests that come up together are carried out together. This makes batches
 without every caller having to build them.
 
-- **No waiting by the clock.** A batch goes out when no task can go on without an answer, or when it is full. For the network: while a request is under way the next batch is collected.
-- Equal requests are joined. Answers are kept only for what cannot change (objects by their name). The state of files and references is read again.
+- **No waiting by the clock.** A batch goes out when its queue has been offered to all tasks that are ready once, when it is full, or when asked to. "When all tasks wait" is not enough: an unrelated task that goes on would hold it back for ever. For the network: while a request is under way the next batch is collected.
+- Equal requests are joined if the conditions are equal too (may it be missing, may it be fetched, quarantine). If one of those who wait is cancelled, the others still get their answer. Answers are kept only for what cannot change (objects by their name). The state of files and references is read again.
 - Within a batch the order is free: objects by their place in the pack, files by directory. Results and errors go back to the one who asked, and output stays in the order of Git.
 - Where the whole list is known in advance (`checkout`, `status`), it is handed over as a list. A task for each file would cost more than `lstat` itself.
 - What depends on an answer cannot be collected with it: walking trees goes level by level, a delta needs its base. Known next steps are asked for ahead.
@@ -200,7 +238,7 @@ without every caller having to build them.
 
 What was measured: small savings are lost in the noise; doing without the work is what counts. In this order:
 
-1. Not at all: caches that are known to be valid, configuration and index read once, no program started for work that can be done in the process.
+1. Not at all: libraries that a command does not need, caches that are known to be valid, configuration and index read once, no program started for work that can be done in the process.
 2. Once for many: `getattrlistbulk`, `writev`, `io_uring`, one fsync for a group where the configuration allows it.
 3. Cheaper: paths relative to an open directory, `statx` with only the fields needed, `mmap` or `pread` by measurement, `copy_file_range` and reflinks.
 
@@ -239,16 +277,23 @@ Used where a measurement shows a gain. Unstable in the nightly of Dec 16 2026, a
 
 ## Work, in order
 
+Changed after the measurements of Dec 28 2026: starting and "not looking at all" are worth more than looking faster.
+
 | # | Work | Known so far | Taken if |
 |---|---|---|---|
-| 1 | Measuring: time per part, counts of system calls, time that locks are waited for and held (trace2, off by default; OpenTelemetry stays outside) | trace2 is ported | - |
-| 2 | `status`: the untracked cache, then listing and `lstat` in one step, in parallel | 87 % of the time was the walk for untracked files (12,492 files). `getattrlistbulk` is 1.1 to 3.6 times as fast as `lstat` and listing | 20 % faster than configured Git, small repositories at most 5 % slower |
-| 3 | `worktree add`: write files in parallel and build the index directly | 12,000 files: upstream with 4 workers 2.5 s, direct 1.7 s, cloned directories with all contents checked 1.1 s | 20 % faster up to the end of the first `status` |
-| 4 | `add`: read and hash before the lock is taken | Upstream holds `index.lock` meanwhile | Lock held for half the time, no update lost to ori |
-| 5 | `fetch` and `clone`: work while receiving, one connection for many requests | Upstream checks connectivity and writes files after the pack has been received and indexed | 20 % faster to a finished worktree, with a local server and with delays added |
-| 6 | Kept results, and several questions in one call | See above | Repeated `diff`, `log` and `merge-base` 20 % faster; ten questions in less than the time of two commands |
-| 7 | One daemon per user that watches all worktrees in use | Upstream starts one per worktree. If events are lost, everything is scanned | Less CPU, memory and total time with many worktrees |
-| 8 | `io_uring`; an index of history by segments | Not measured | It is the largest part of a real workload |
+| 1 | **Quick start**, in the faithful version already: no frameworks and no libraries of Homebrew at the start | Tried in ori: 6.2 to 3.2 ms of CPU time, 14 to 7 ms until done. An empty program needs 1.6 ms | All tests of the daemon pass |
+| 2 | Measuring: time per part, bytes read and inflated, files looked at, programs started, locks waited for and held (trace2, off by default); some days of real use | trace2 is ported | - |
+| 3 | For each command: what it observes and changes, and what may be moved or repeated | `add` cannot run filters before the lock: a filter saw the lock and other content was stored | Checked against Git |
+| 4 | `status`, `diff`, `diff --cached` of small repositories: index read in place, configuration read once | 145 at once: 1.29 to 0.99 s and 2.2 to 0.8 s of CPU time. The prototype does not read configuration or ignore files | 20 % faster than configured Git |
+| 5 | **One daemon per user that says what has changed** | 13,371 files, 20 at once: Git 0.60 s and 3.6 s of CPU time, nothing to look at 0.13 and 0.08 s. This is the limit, without the cost of the daemon | Less CPU, memory and time with many worktrees, daemon included |
+| 6 | Several questions in one call | See above | Ten questions in less than the time of two commands |
+| 7 | `worktree add`: write files in parallel and build the index directly | 12,000 files up to the end of the first `status`: upstream 2.1 s, direct 1.9 s, cloned directories with all contents checked 2.0 s; cloning uses about 1 instead of 125 MB of disk | 20 % faster, or the space is worth it |
+| 8 | `add`: read and hash plain files without filters before the lock, check them again under it | Upstream holds `index.lock` meanwhile | Lock held for half the time, no update lost to ori |
+| 9 | `fetch` and `clone`: work while receiving, one connection for many requests | See above | 20 % faster to a finished worktree |
+| 10 | Kept results; `io_uring`; an index of history by segments | Not measured | It is the largest part of a real workload |
+
+The daemon only watches at first. Limits for all commands and shared connections need other guarantees and come later, if at all. It has to notice lost events, know up to which
+moment it has seen everything, leave no gap between the first scan and the start of watching, and start again with a full scan after a restart. If in doubt, everything is looked at.
 
 Later, if agents turn out to read only a small part of a tree: files that appear when they are opened
 (FUSE on Linux first, FSKit on macOS after that).
@@ -276,6 +321,9 @@ duration. The record holds paths and arguments and stays on that machine.
 ### Tried and rejected
 
 - `clonefile` for each file: as slow as writing it.
+- Listing and `lstat` in one step (`getattrlistbulk`) for `status` when the untracked cache is valid: 0.81 instead of 0.64 s for 20 worktrees with 13,371 files, and 4.6 instead of 2.9 s of CPU time, because the listing itself is not needed then.
+- Rewriting `status` for large repositories without a watcher: with 13,371 files the prototype was at best a sixth faster than configured Git. `lstat` is nearly all of it.
+- Keeping the comparison of the index with HEAD: Git's tree cache does it already.
 - `openat` and other small savings of system calls: within the noise.
 - More than 4 threads for files on APFS as the default: at most a little faster, for much more CPU time.
 - `status` that never writes the index back: files with ambiguous times are read again each time, about 57 instead of 3 ms for 1,000 files.
@@ -311,8 +359,21 @@ modules, explicit state, no global variables. A function without a proof is an e
 | Miri | `unsafe` and the memory model | No undefined behaviour in the tests |
 | Property-based tests | Sequences of operations on random repositories; writing and reading back; with and without caches | A failure is reduced to a small case, which stays as a test |
 | Fuzzing, guided by coverage | All data from outside: packs, index, protocol, configuration, our own files | No crash, no reading beyond the end, no unbounded memory; differences from Git are explained |
-| Mutation tests | Tests and specifications themselves | Every mutant of new code is caught by a test or a proof, or it is recorded why it changes nothing |
+| Mutation tests | Tests and specifications themselves, for the operators and files in a fixed list | Every mutant in the list is caught by a test or a proof, or it is recorded why it changes nothing |
 | Comparison with Git, injected faults | What is seen from outside, and whether the real system behaves as the proofs assume | As in Phase 1, and with Git and ori at work on the same repository at once |
+
+**What is proved first.** A pure function that is right helps little if it is given a stale index. In this order:
+
+1. Data that has not been checked never becomes visible, and no update rests on a stale state.
+2. A kept result is only used when all that it depends on is the same.
+3. Collecting: what is answered together could have been answered one by one at some moment.
+4. Deltas, readers, index and trees; then that cancelling and failing give everything back and nobody waits for ever.
+5. The fast algorithms that a measurement has selected.
+
+That ritsu is proved says nothing about what is built on it: requests, queues, cancelling and buffers of ori need a state machine of their own, tied to the code.
+
+**Speed is guarded as well.** In CI the amounts that do not vary: system calls, bytes read, copied and inflated, files looked at, programs started. Times are compared on one machine in alternating order,
+against Git, the faithful version and the last fast version, as median and p95; if they scatter too much, nothing is decided.
 
 ### Tools of our own
 
@@ -336,7 +397,7 @@ homebrew-core (long history), and one with fewer than 1,000 files.
 
 ## Open
 
-1. **150 worktrees, `status` in all of them at once.** Measured for a small repository only (see below). Missing: a large one, worktrees on different commits, and with changes.
+1. The first decision comes earlier than three whole commands: one reading path, one change under a lock, and one asynchronous path, each from end to end. Small experiments before that: an index that another program changes meanwhile, a filter that watches, made-up orders of completion and cancelling.
 2. After `status`, `add` and `worktree add`: does the shape pay off? Otherwise the design is reconsidered before other commands move.
 3. How much of a tree do agents really read?
 4. Linux: nothing above has been measured there.
@@ -345,17 +406,18 @@ homebrew-core (long history), and one with fewer than 1,000 files.
 7. Is hyper on ritsu fast enough for packs of several GB, or is a client of our own needed?
 8. Limits for the commands of every day. The 20 % and 5 % above are proposals.
 
-### 150 worktrees: first measurement
+### `status` in many worktrees
 
-1,000 files, all worktrees on one commit and unchanged, Git 2.98.0 with the untracked cache filled, 8 runs, load about 230. Medians:
+All at once, nothing cached by ori, Git 2.98.0 with a valid untracked cache, `--no-optional-locks`, load about 70 to 120, medians, elapsed time and CPU time of all:
 
-| | Until all are done | CPU time of all |
+| | 145 worktrees, 1,000 files, unchanged (9 runs) | 20 worktrees, 13,371 files, different commits, half of them changed (14 runs) |
 |---|---|---|
-| `status`, 150 at once | 0.91 s | 3.3 s |
-| `status`, at most 32 at once | 0.97 s | 3.3 s |
-| `status`, at most 8 at once | 1.3 s | 3.3 s |
-| `git version`, 150 at once | 0.62 s | 1.4 s |
+| Git | 1.29 s, 2.2 s | 0.60 s, 3.6 s |
+| ori today | 1.19 s, 1.8 s | 0.66 s, 3.9 s |
+| ori with the quick start | 1.06 s, 1.3 s | 0.64 s, 4.0 s |
+| Prototype: `lstat` of files and directories | 0.99 s, 0.8 s | 0.51 s, 2.8 s |
+| Prototype: told that nothing changed | 0.91 s, 0.5 s | 0.13 s, 0.08 s |
 
-- **About 40 % of the CPU time is starting the program.** Several questions in one call, and a quicker start, count most here.
-- In one trace of 16 ms, 7 ms passed before the index had been read, 4.6 ms went into comparing the index with the tree of HEAD, 3.5 ms into `lstat`, 0.9 ms into untracked files. The comparison with HEAD is the same work in all 150: a case for kept results.
-- Limiting how many run at once saved no CPU time and made it slower. The shared limit of threads has to show its use with large repositories, where each command starts more threads.
+- **Small repositories: starting costs most. Large ones: `lstat`.** The two need different means.
+- The prototypes read neither configuration nor ignore files, so they show what can be reached at most. The output of a third one that lists the directories was equal to Git's in all 20 worktrees.
+- An earlier version of this section gave 3.3 s of CPU time for Git and called the comparison with HEAD repeated work. Both were wrong: the measurement had made the untracked cache invalid by using another `HOME`, and the comparison takes 0.2 ms.
