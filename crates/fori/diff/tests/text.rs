@@ -136,6 +136,26 @@ fn patches(count: usize) -> Test {
     }
     check_pairs(&f, &pairs)
 }
+#[test]
+fn long_snakes_and_frequency_cutoffs() -> Test {
+    let f = Fixture::new("frontiers")?;
+    let mut rng = Random(311);
+    let mut old = rng.text(850);
+    let mut new = rng.text(870);
+    let common = b"    }\n".repeat(180);
+    old.extend_from_slice(&common);
+    new.extend_from_slice(&common);
+    old.extend(rng.text(920));
+    new.extend(rng.text(800));
+    let mut rare = b"unmatched\n".repeat(50);
+    rare.extend_from_slice(b"    }\n");
+    rare.extend(b"absent\n".repeat(50));
+    let mut many = b"x\n".repeat(1000);
+    let mut other = b"x\n".repeat(999);
+    many.extend_from_slice(b"more\n");
+    other.extend_from_slice(b"less\n");
+    check_pairs(&f, &[(old, new), (rare, common), (many, other)])
+}
 fn check_pairs(f: &Fixture, pairs: &[(Vec<u8>, Vec<u8>)]) -> Test {
     let count = pairs.len();
     fs::create_dir(f.root.join("a"))?;

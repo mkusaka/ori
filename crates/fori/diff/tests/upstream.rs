@@ -61,7 +61,15 @@ fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>>
     fs::write(p.join("a"), b"before")?;
     fs::write(p.join("a.txt"), b"before")?;
     repo.git(&["add", "."]);
+    let initial = Index::<H>::parse(fs::read(p.join(".git/index"))?)?;
+    let (root, payload) = fori_diff::trees_with_cache(&repo, &initial)?;
     let old = Id::<H>::parse(repo.git(&["write-tree"]).trim_ascii())?;
+    assert_eq!(root, old);
+    let installed = initial.with_cache_tree(&payload, false)?;
+    assert_eq!(installed, fs::read(p.join(".git/index"))?);
+    fs::write(p.join(".git/index"), installed)?;
+    assert_eq!(Id::<H>::parse(repo.git(&["write-tree"]).trim_ascii())?, old);
+    repo.writes.set(0);
     fs::remove_file(p.join("a"))?;
     fs::create_dir(p.join("a"))?;
     fs::write(p.join("a/é\t\n"), b"after")?;
@@ -74,9 +82,15 @@ fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>>
         Raw { nul: true, quote_path: true }.append(&mut staged, change)
     })?;
     assert_eq!(staged, repo.git(&["diff-index", "--cached", "--raw", "-z", old.hex().as_str()]));
-    assert_eq!(trees_from_index(&repo, &index)?, new);
+    let (built, payload) = fori_diff::trees_with_cache(&repo, &index)?;
+    assert_eq!(built, new);
     assert_eq!(repo.writes.get(), 2);
     let cached = Index::<H>::parse(fs::read(p.join(".git/index"))?)?;
+    assert_eq!(cached.extension(b"TREE"), Some(payload.as_slice()));
+    let installed = index.with_cache_tree(&payload, false)?;
+    assert_eq!(installed, cached.as_bytes());
+    assert_eq!(cached.with_cache_tree(&payload, false)?, installed);
+    assert!(Index::<H>::parse(cached.with_cache_tree(&payload, true)?)?.checksum().is_null());
     assert_eq!(trees_from_index(&repo, &cached)?, new);
     assert_eq!(repo.writes.get(), 2);
     repo.reads.set(0);
@@ -108,11 +122,12 @@ fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>>
         }
     }
     random_trees(&repo, new)?;
+    let writes_before = repo.writes.get();
     let hex = new.hex();
     let (dir, name) = hex.as_str().split_at(2);
     fs::remove_file(p.join(".git/objects").join(dir).join(name))?;
     assert_eq!(trees_from_index(&repo, &cached)?, new);
-    assert_eq!(repo.writes.get(), 3);
+    assert_eq!(repo.writes.get(), writes_before + 1);
     let id = hash_object::<H>(ObjectKind::Blob, b"after")?;
     let put = |path: &'static [u8], stage| {
         fori_index::Edit::Put(fori_index::Entry {
@@ -146,7 +161,7 @@ fn compare<H: HashKind>() -> std::result::Result<(), Box<dyn std::error::Error>>
     let expected = repo.git(&["diff-index", "--cached", "--raw", "-z", old.hex().as_str()]);
     assert_eq!(actual, expected);
     eprintln!(
-        "{}: 6 seeded tree pairs with D/F and intent, diff-index --cached --raw -z, diff-tree -r --raw -z, quotePath on/off, unmerged U, cache-tree writes and missing-object checks passed",
+        "{}: 6 seeded tree pairs with D/F and intent, diff-index --cached --raw -z, diff-tree -r --raw -z, quotePath on/off, unmerged U, byte-identical TREE install and refresh, missing-object checks passed",
         H::FORMAT.name()
     );
     Ok(())
@@ -183,6 +198,10 @@ fn random_trees<H: HashKind>(repo: &Repo, mut old: Id<H>) -> std::result::Result
         fori_diff::diff_index(repo, Some(old), &index, |e| raw.append(&mut staged, e))?;
         assert_eq!(staged, repo.git(&["diff-index", "--cached", "--raw", "-z", old.hex().as_str()]));
         let new = Id::<H>::parse(repo.git(&["write-tree"]).trim_ascii())?;
+        let (built, payload) = fori_diff::trees_with_cache(repo, &index)?;
+        assert_eq!(built, new);
+        let updated = Index::<H>::parse(fs::read(repo.path.join(".git/index"))?)?;
+        assert_eq!(updated.extension(b"TREE"), Some(payload.as_slice()));
         let mut trees = Vec::new();
         tree_to_tree(repo, Some(old), Some(new), |e| raw.append(&mut trees, e))?;
         assert_eq!(trees, repo.git(&["diff-tree", "-r", "--raw", "-z", old.hex().as_str(), new.hex().as_str()]));

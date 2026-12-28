@@ -58,7 +58,7 @@ impl<'a, H: HashKind> CacheTree<'a, H> {
             }
         }
     }
-    pub(super) fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         use std::io::Write;
         out.extend_from_slice(self.name);
         out.push(0);
@@ -79,11 +79,13 @@ impl<'a, H: HashKind> CacheTree<'a, H> {
 }
 impl<H: HashKind> Index<H> {
     pub fn cache_tree(&self) -> Result<Option<CacheTree<'_, H>>> {
-        let Some(mut data) = self.extension(b"TREE") else { return Ok(None) };
+        self.extension(b"TREE").map(|data| self.decode_cache(data)).transpose()
+    }
+    pub(super) fn decode_cache<'a>(&self, mut data: &'a [u8]) -> Result<CacheTree<'a, H>> {
         let root = CacheTree::parse(&mut data, 0)?;
         if !data.is_empty() || root.valid.is_some_and(|(n, _)| n != self.len()) {
             return Err(bad());
         }
-        Ok(Some(root))
+        Ok(root)
     }
 }

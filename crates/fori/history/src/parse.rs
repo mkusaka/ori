@@ -44,6 +44,26 @@ fn identity_time(identity: &[u8]) -> u64 {
         .map_or(0, |date| timestamp(date.trim_ascii_start()))
 }
 
+// Author ordering uses split_ident_line: unlike commit dates, the zone must be present.
+fn author_date(identity: &[u8]) -> Option<u64> {
+    let identity = identity.split(|&b| b == b'\n').next()?;
+    let start = memchr(b'<', identity)?;
+    if identity.get(..start)?.contains(&0) {
+        return None;
+    }
+    let end = memrchr(b'>', identity)?;
+    if end <= start {
+        return None;
+    }
+    let date = identity.get(end..)?.strip_prefix(b">")?.trim_ascii_start();
+    let digits = date.iter().take_while(|b| b.is_ascii_digit()).count();
+    let zone = date.get(digits..)?.trim_ascii_start();
+    if digits == 0 || !matches!(zone, [b'+' | b'-', b'0'..=b'9', ..]) {
+        return None;
+    }
+    Some(timestamp(date))
+}
+
 fn commit_time(rest: &[u8]) -> Option<u64> {
     let (_, rest) = line(rest.strip_prefix(b"author")?)?;
     Some(identity_time(line(rest.strip_prefix(b"committer")?)?.0))
@@ -77,7 +97,7 @@ impl<'a, H: HashKind> Commit<'a, H> {
     }
 
     pub fn author_time(&self) -> u64 {
-        self.headers().find_map(|h| h.value(b"author").map(identity_time)).unwrap_or_default()
+        self.headers().find_map(|h| h.value(b"author")).and_then(author_date).unwrap_or_default()
     }
 
     pub fn headers(&self) -> impl Iterator<Item = Header<'a>> {

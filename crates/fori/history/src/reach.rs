@@ -96,7 +96,8 @@ impl<H: HashKind> History<'_, H> {
         Ok(self.ancestors(&[tip], Some(pos))?.contains(&pos))
     }
 
-    fn paint(&mut self, left: Id<H>, right: &[Id<H>]) -> Result<Frontier> {
+    fn paint(&mut self, left: Id<H>, right: &[Id<H>], single: bool) -> Result<Frontier> {
+        let ceiling = if self.graph().is_some_and(|g| g.corrected_dates()) { u64::MAX } else { (1 << 30) - 1 };
         let mut f = Frontier::default();
         let start = self.position(left)?;
         f.add(self, start, Side::Left)?;
@@ -119,6 +120,9 @@ impl<H: HashKind> History<'_, H> {
             }
             let inherit = if side == Side::Common {
                 f.candidates.push((time, pos));
+                if single && generation < ceiling {
+                    break;
+                }
                 Side::Older
             } else {
                 side
@@ -134,12 +138,16 @@ impl<H: HashKind> History<'_, H> {
 
     /// Common to the first commit and the hypothetical merge of the others.
     pub fn merge_bases(&mut self, first: Id<H>, others: &[Id<H>]) -> Result<Vec<Id<H>>> {
+        self.bases(first, others, false)
+    }
+
+    fn bases(&mut self, first: Id<H>, others: &[Id<H>], single: bool) -> Result<Vec<Id<H>>> {
         if others.is_empty() || others.contains(&first) {
             let pos = self.position(first)?;
             self.get(pos)?;
             return Ok(vec![first]);
         }
-        let mut f = self.paint(first, others)?;
+        let mut f = self.paint(first, others, single)?;
         f.candidates.sort_by_key(|&(time, _)| Reverse(time));
         f.candidates
             .into_iter()
@@ -149,7 +157,18 @@ impl<H: HashKind> History<'_, H> {
     }
 
     pub fn merge_base(&mut self, first: Id<H>, other: Id<H>) -> Result<Option<Id<H>>> {
-        Ok(self.merge_bases(first, &[other])?.first().copied())
+        Ok(self.bases(first, &[other], true)?.first().copied())
+    }
+
+    /// The caller supplies the oldest old tip followed by the new tips from the reflog,
+    /// omitting entries that no longer resolve to commits.
+    pub fn fork_point(&mut self, tip: Id<H>, current: Id<H>, reflog: &[Id<H>]) -> Result<Option<Id<H>>> {
+        let candidates = if reflog.is_empty() { std::slice::from_ref(&current) } else { reflog };
+        let bases = self.merge_bases(tip, candidates)?;
+        Ok(match bases.as_slice() {
+            [base] if candidates.contains(base) => Some(*base),
+            _ => None,
+        })
     }
 
     pub fn octopus(&mut self, tips: &[Id<H>]) -> Result<Vec<Id<H>>> {
@@ -165,7 +184,7 @@ impl<H: HashKind> History<'_, H> {
     }
 
     pub fn ahead_behind(&mut self, tip: Id<H>, upstream: Id<H>) -> Result<Counts> {
-        let f = self.paint(tip, &[upstream])?;
+        let f = self.paint(tip, &[upstream], false)?;
         let ahead = f.marks.values().filter(|&&side| side == Side::Left).count();
         let behind = f.marks.values().filter(|&&side| side == Side::Right).count();
         Ok(Counts { ahead, behind })

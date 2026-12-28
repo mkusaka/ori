@@ -37,6 +37,8 @@ pub struct Options {
     /// Literal paths from the repository root, including directories.
     pub paths: Vec<Vec<u8>>,
     pub full_history: bool,
+    pub simplify_merges: bool,
+    pub ancestry_path: bool,
 }
 
 pub struct Walk<'h, 'a, H: HashKind> {
@@ -65,8 +67,14 @@ impl<'a, H: HashKind> History<'a, H> {
 
     /// `a..b` is `tips = [b]`, `negative = [a]`, as is `b ^a`.
     pub fn excluding(&mut self, tips: &[Id<H>], negative: &[Id<H>], options: Options) -> Result<Walk<'_, 'a, H>> {
-        let seen = self.ancestors(negative, None)?;
-        let paths = Paths::new(&options, &seen, negative, self)?;
+        let mut options = options;
+        options.full_history |= options.simplify_merges || options.ancestry_path;
+        if options.simplify_merges && options.order == Order::Default {
+            options.order = Order::Topo;
+        }
+        let mut seen = self.ancestors(negative, None)?;
+        let mut paths = Paths::new(&options, &seen, negative, self)?;
+        paths.rewrite(self, tips, negative, &mut seen, &options)?;
         let mut walk = Walk {
             history: self,
             paths,
@@ -192,6 +200,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
             if !choice.show || self.options.until.is_some_and(|max| time > max) {
                 continue;
             }
+            let count = self.paths.rewritten_counts.get(&pos).copied().unwrap_or(count);
             match self.options.parents {
                 Parents::Merges if count < 2 => continue,
                 Parents::NonMerges if count >= 2 => continue,

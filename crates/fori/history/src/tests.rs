@@ -10,9 +10,9 @@ fn sample<H: HashKind>() -> String {
 }
 
 #[test]
-fn folded_headers_and_dates() {
+fn folded_headers_and_dates() -> fori_core::Result<()> {
     let raw = sample::<Sha256>();
-    let c = Commit::<Sha256>::parse(raw.as_bytes()).unwrap();
+    let c = Commit::<Sha256>::parse(raw.as_bytes())?;
     assert_eq!(c.parents().collect::<Vec<_>>(), [Id::null()]);
     assert_eq!((c.author_time(), c.time), (23, 42));
     assert_eq!(c.encoding(), Some(b"latin1".as_slice()));
@@ -22,6 +22,18 @@ fn folded_headers_and_dates() {
         spans,
         [(Format::Sha1, Some("gpgsig first\n second\n")), (Format::Sha256, Some("gpgsig-sha256 other\n"))]
     );
+    Ok(())
+}
+
+#[test]
+fn author_order_requires_zone_while_committer_time_accepts_a_prefix() -> fori_core::Result<()> {
+    for (date, expected) in [("123", 0), ("123oops +01", 0), ("123-07", 123), ("123 +", 0), ("123 +07", 123)] {
+        let raw = format!("tree {}\nauthor A <a> {date}\ncommitter B <b> {date}\n\n", Id::<Sha1>::null());
+        let commit = Commit::<Sha1>::parse(raw.as_bytes())?;
+        assert_eq!(commit.author_time(), expected);
+        assert_eq!(commit.time, 123);
+    }
+    Ok(())
 }
 
 #[test]
@@ -36,17 +48,18 @@ fn mandatory_lines_only() {
 }
 
 #[test]
-fn signed_tag() {
+fn signed_tag() -> Result<(), Box<dyn std::error::Error>> {
     let raw = format!(
         "object {}\ntype commit\ntag v1\ntagger T <t> 123 +0000\n\nmsg\n-----BEGIN SSH SIGNATURE-----\ndata\n",
         Id::<Sha1>::null()
     );
-    let tag = Tag::<Sha1>::parse(raw.as_bytes()).unwrap();
+    let tag = Tag::<Sha1>::parse(raw.as_bytes())?;
     assert_eq!(tag.kind, ObjectKind::Commit);
     assert_eq!(tag.time, 123);
     assert_eq!(tag.name, b"v1");
-    let (_, range) = tag.signatures().next().unwrap();
+    let (_, range) = tag.signatures().next().ok_or("missing signature")?;
     assert_eq!(raw.get(range), Some("-----BEGIN SSH SIGNATURE-----\ndata\n"));
+    Ok(())
 }
 
 #[test]
@@ -70,4 +83,5 @@ fn damaged_headers() {
         }
         let _ = Tag::<Sha1>::parse(&bytes);
     }
+    println!("4096 commit header mutations");
 }

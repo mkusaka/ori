@@ -119,8 +119,12 @@ impl<H: HashKind> Cache<H> {
 pub(super) struct Snapshot<H: HashKind> {
     indexes: Vec<Index<H>>,
     multi: Vec<super::midx::MultiIndex>,
+    directories: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>,
 }
 impl<H: HashKind> Snapshot<H> {
+    pub(super) fn changed(&self) -> bool {
+        self.directories.iter().any(|(path, stamp)| fs::metadata(path).and_then(|m| m.modified()).ok() != *stamp)
+    }
     pub(super) fn iter(&self) -> std::slice::Iter<'_, Index<H>> {
         self.indexes.iter()
     }
@@ -146,8 +150,10 @@ impl<H: HashKind> ObjectStore<H> {
         }
         let mut indexes = Vec::new();
         let mut multi = Vec::new();
+        let mut directories = Vec::new();
         for dir in self.dirs() {
             let path = dir.join("pack");
+            directories.push((path.clone(), fs::metadata(&path).and_then(|m| m.modified()).ok()));
             let entries = match fs::read_dir(&path) {
                 Ok(e) => e,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -172,7 +178,7 @@ impl<H: HashKind> ObjectStore<H> {
                 multi.push(m);
             }
         }
-        let catalog = Arc::new(Snapshot { indexes, multi });
+        let catalog = Arc::new(Snapshot { indexes, multi, directories });
         *self.packs.catalog.write().map_err(|_| invalid())? = Some(catalog.clone());
         Ok(catalog)
     }

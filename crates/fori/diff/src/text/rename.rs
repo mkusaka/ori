@@ -223,3 +223,42 @@ fn exhaustive<Id>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn file(path: &[u8], id: u32) -> File<'_, u32> {
+        File { path, id, mode: 0o100644 }
+    }
+
+    #[test]
+    fn exact_then_basename_before_limit() {
+        let src = [file(b"a/k", 1), file(b"a/m", 2), file(b"a/x", 1), file(b"a/y", 3)];
+        let dst = [file(b"b/g", 4), file(b"b/m", 5), file(b"b/x", 1), file(b"b/z", 6)];
+        let result = select(&src, &dst, 0, 1, |i, j| {
+            assert_eq!((i, j), (1, 1));
+            45000
+        });
+        assert_eq!(result.needed_limit, 2);
+        assert_eq!(
+            result.pairs,
+            [Pair { source: 1, destination: 1, score: 45000 }, Pair { source: 2, destination: 2, score: MAX_SCORE }]
+        );
+    }
+    #[test]
+    fn stable_four_slot_ties() {
+        let src = [file(b"a", 1), file(b"b", 2), file(b"c", 3), file(b"d", 4), file(b"e", 5)];
+        let dst = [file(b"f", 6), file(b"g", 7), file(b"h", 8), file(b"i", 9), file(b"j", 10)];
+        let result = select(&src, &dst, 0, 0, |i, _| if i == 0 { 31000 } else { 35000 });
+        // The fifth score replaces slot zero, so it wins the tie.
+        assert_eq!(result.pairs.iter().map(|p| p.source).collect::<Vec<_>>(), [4, 1, 2, 3]);
+    }
+    #[test]
+    fn final_span_and_crlf() {
+        let old = Signature::new(b"a\r\nb", false);
+        let new = Signature::new(b"a\nb", false);
+        assert_eq!(old.copied_and_added(&new), (3, 0));
+        assert_eq!(old.score(&new), 45000);
+        assert_eq!(Signature::new(b"a\r\nb", true).score(&new), 15000);
+    }
+}

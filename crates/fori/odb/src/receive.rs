@@ -291,6 +291,29 @@ impl<H: HashKind> Resolver<'_, H> {
     }
 }
 impl<H: HashKind> ObjectStore<H> {
+    /// Index an existing pack without copying it into the object directory or replacing it.
+    pub fn index_file(&self, options: &ReceiveOptions) -> Result<ReceivedPack<H>> {
+        if options.strict {
+            return Err(Error::unsupported("index-pack --strict"));
+        }
+        if options.fix_thin {
+            return Err(Error::invalid("--fix-thin requires --stdin"));
+        }
+        let path = options.pack_path.as_deref().ok_or_else(|| Error::invalid("missing pack path"))?;
+        let file = File::open(path).map_err(|e| Error::io("open", path, e))?;
+        let mut batch = scan(&file, io::sink(), false)?;
+        let mut resolver = Resolver {
+            file: &file,
+            offsets: HashMap::new(),
+            ids: HashMap::new(),
+            cache: Mutex::default(),
+            limit: self.options.delta_cache_bytes.unwrap_or(96 * 1024 * 1024),
+        };
+        if !resolver.resolve(&mut batch.items, options.workers.unwrap_or(4))? {
+            return Err(Error::corrupt("unresolved pack delta"));
+        }
+        publish::install(None, batch, &self.root.join("pack"), options, self.options.shared_repository)
+    }
     pub fn receive_pack(&self, input: impl Read, options: &ReceiveOptions) -> Result<ReceivedPack<H>> {
         if options.strict {
             return Err(Error::unsupported("index-pack --strict"));
@@ -318,6 +341,6 @@ impl<H: HashKind> ObjectStore<H> {
         if original != batch.items.len() {
             batch.checksum = thin::finish(temp.file(), &batch.items)?;
         }
-        publish::install(temp, batch, &dir, options, self.options.shared_repository)
+        publish::install(Some(temp), batch, &dir, options, self.options.shared_repository)
     }
 }

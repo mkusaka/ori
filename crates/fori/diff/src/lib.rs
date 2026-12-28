@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 mod build;
 mod cached;
-pub use build::trees_from_index;
+pub use build::{trees_from_index, trees_with_cache};
 pub use cached::{diff_index, tree_to_index};
 mod raw;
 pub mod text;

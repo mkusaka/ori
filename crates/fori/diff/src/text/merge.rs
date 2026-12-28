@@ -45,6 +45,13 @@ pub struct Settings<'a> {
     pub base: &'a [u8],
     pub theirs: &'a [u8],
 }
+impl Settings<'_> {
+    /// The ordinary low-level text driver is less aggressive than merge-file
+    /// about combining conflicts separated by punctuation-only lines.
+    pub fn low_level() -> Self {
+        Self { level: Level::Zealous, ..Self::default() }
+    }
+}
 impl Default for Settings<'_> {
     fn default() -> Self {
         Self {
@@ -332,5 +339,32 @@ impl Merger {
         combine(&self.left.edits, &self.right.edits, &images, settings, &mut self.blocks);
         refine(&mut self.blocks, &mut self.refine, &images, settings, &mut self.refined);
         render(&self.refined, &images, settings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refinement_levels() {
+        let mut m = Merger::default();
+        let run = |m: &mut Merger, level, ours: &[u8], theirs: &[u8]| {
+            m.merge(b"base\n", ours, theirs, Settings { level, ..Settings::default() }).conflicts
+        };
+        assert_eq!(run(&mut m, Level::Minimal, b"a\n", b"a\n"), 1);
+        assert_eq!(run(&mut m, Level::Eager, b"a\n", b"a\n"), 0);
+        let (a, b) = (b"a\n{\n}\n{\n}\nb\n", b"x\n{\n}\n{\n}\ny\n");
+        assert_eq!(run(&mut m, Level::Eager, a, b), 1);
+        assert_eq!(run(&mut m, Level::Zealous, a, b), 2);
+        assert_eq!(run(&mut m, Level::ZealousAlnum, a, b), 1);
+    }
+
+    #[test]
+    fn unlabeled_incomplete_lines_and_union() {
+        let mut m = Merger::default();
+        let settings = Settings { marker_size: 0, ..Settings::low_level() };
+        assert_eq!(m.merge(b"", b"a", b"b", settings).data, b"<<<<<<<\na\n=======\nb\n>>>>>>>\n");
+        assert_eq!(m.merge(b"", b"a", b"b", Settings { favor: Favor::Union, ..settings }).data, b"a\nb");
     }
 }

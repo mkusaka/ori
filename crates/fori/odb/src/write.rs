@@ -62,7 +62,11 @@ fn touch(path: &Path) -> bool {
 impl<H: HashKind> ObjectStore<H> {
     fn freshen(&self, id: &Id<H>) -> Result<bool> {
         use std::sync::atomic::Ordering;
-        for idx in self.indexes(false)?.iter() {
+        let mut indexes = self.indexes(false)?;
+        if indexes.changed() {
+            indexes = self.indexes(true)?;
+        }
+        for idx in indexes.iter() {
             if idx.find(id)?.is_none() || idx.path.with_extension("mtimes").exists() {
                 continue;
             }

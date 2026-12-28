@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fori_core::{FileDigest, HashKind, Id, Sha1, Sha256};
-use fori_history::{Graph, History, Options, Order, Overrides, Parents};
+use fori_history::{Commit, Graph, History, Options, Order, Overrides, Parents, Tag};
 use fori_odb::ObjectStore;
 
 type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -88,7 +88,7 @@ fn first_page() -> Test {
 fn random_history<H: HashKind>() -> Test {
     let repo = Repo::init::<H>()?;
     let mut input = String::new();
-    let mut seed = 1307u32;
+    let mut seed = 1307u32 + H::LEN as u32;
     let mut next = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         seed >> 8
@@ -97,12 +97,14 @@ fn random_history<H: HashKind>() -> Test {
         writeln!(
             input,
             "commit refs/heads/b{i}\nmark :{i}\nauthor B <b@b> 17000000{i:02} +0000\ncommitter A <a@b> {} +0000\ndata 2\n{i:02}",
-            1_700_000_000 + next() % 9
+            if i == 42 { 4_100_000_000 } else { 1_700_000_000 + next() % 9 }
         )?;
         match i {
             1..=3 => (),
             81 => writeln!(input, "from :35\nmerge :3")?,
             42 => writeln!(input, "from :41\nmerge :4\nmerge :12\nmerge :20")?,
+            46 | 66 | 76 => writeln!(input, "from :{}", i - 2)?,
+            47 | 67 | 77 => writeln!(input, "from :{}\nmerge :{}", i - 1, i - 2)?,
             4 => writeln!(input, "from :1\nmerge :2")?,
             5 => writeln!(input, "from :2\nmerge :1")?,
             _ => {
@@ -112,16 +114,31 @@ fn random_history<H: HashKind>() -> Test {
                 }
             }
         }
-        let path = if i % 5 == 0 {
+        let path = if i % 5 == 0 || matches!(i, 47 | 66 | 67 | 76) {
             "dir/café"
         } else if i % 3 == 0 {
             "file"
         } else {
             "other"
         };
-        writeln!(input, "M 100644 inline {path}\ndata 2\n{i:02}\n")?;
+        let contents = if i == 47 { 45 } else { i };
+        writeln!(input, "M 100644 inline {path}\ndata 2\n{contents:02}\n")?;
     }
+    input.push_str("tag annotated\nfrom :80\ntagger T <t@b> 1700000999 +0000\ndata 4\nnote\n");
     repo.git(&["fast-import", "--quiet"], &input)?;
+    let raw = repo.git(&["cat-file", "tag", "annotated"], "")?;
+    let tag = Tag::<H>::parse(raw.as_bytes())?;
+    assert_eq!(tag.time, 1_700_000_999);
+    assert_eq!(tag.name, b"annotated");
+    assert_eq!(tag.message(), b"note");
+    let raw = repo.git(&["cat-file", "commit", "b80"], "")?;
+    let commit = Commit::<H>::parse(raw.as_bytes())?;
+    let data = repo.git(&["show", "-s", "--format=%H %T %at %ct %P", "b80"], "")?;
+    let parents = commit.parents().map(|id| id.to_string()).collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        data.trim(),
+        format!("{} {} {} {} {parents}", tag.target, commit.tree, commit.author_time(), commit.time)
+    );
     let objects = repo.0.join(".git/objects");
     let single = objects.join("info/commit-graph");
     compare::<H>(&repo, None)?;
@@ -161,12 +178,27 @@ fn random_history<H: HashKind>() -> Test {
         compare(&repo, Some(graph))?;
     }
     damage::<H>(std::fs::read(&single)?)?;
+    repo.git(&["update-ref", "--create-reflog", "refs/heads/upstream", "b70"], "")?;
+    repo.git(&["update-ref", "refs/heads/upstream", "b81"], "")?;
+    let tips = repo.list::<H>(&["rev-parse", "b70", "b81", "b80"])?;
+    let &[old, current, tip] = tips.as_slice() else { return Err("missing reflog tips".into()) };
+    let store = repo.store()?;
+    let mut history = History::with_graph(&store, Overrides::default(), Graph::open(&objects));
+    assert_eq!(
+        history.fork_point(tip, current, &[old, current])?,
+        repo.list::<H>(&["merge-base", "--fork-point", "upstream", "b80"])?.first().copied()
+    );
     check_overrides::<H>(&repo)?;
     let mut damaged = std::fs::read(&single)?;
     *damaged.last_mut().ok_or("no trailer")? ^= 1;
     std::fs::remove_file(&single)?;
     std::fs::write(single, damaged)?;
     assert!(Graph::<H>::open(&objects).is_none());
+    let mut fallback = History::with_graph(&store, Overrides::default(), Graph::open(&objects));
+    let pos = fallback.position(tip)?;
+    assert_eq!(fallback.get(pos)?.tree, commit.tree);
+    assert_eq!(fallback.object_reads(), 1);
+    println!("{}: graft, shallow, replace and graph fallback checked", H::FORMAT.name());
     Ok(())
 }
 
@@ -230,6 +262,7 @@ fn damage<H: HashKind>(bytes: Vec<u8>) -> Test {
         }
         let _ = Graph::<H>::parse(mutated);
     }
+    println!("{}: 2048 graph mutations, including recomputed checksums", H::FORMAT.name());
     Ok(())
 }
 
@@ -243,7 +276,15 @@ fn compare<H: HashKind>(repo: &Repo, graph: Option<Graph<H>>) -> Test {
     let covered = history.get(base_pos)?.generation != u64::MAX;
     assert_eq!(covered, history.graph().is_some());
     assert_eq!(history.object_reads(), usize::from(!covered));
+    let tip_pos = history.position(left)?;
+    if history.graph().is_some_and(Graph::corrected_dates) {
+        let row = history.get(tip_pos)?;
+        if row.generation != u64::MAX {
+            assert!(row.generation > row.time + (1 << 31));
+        }
+    }
     assert_eq!(history.merge_bases(a, &[b])?, repo.list::<H>(&["merge-base", "--all", "b4", "b5"])?);
+    assert_eq!(history.merge_base(a, b)?, repo.list::<H>(&["merge-base", "b4", "b5"])?.first().copied());
     assert_eq!(history.merge_bases(left, &[right])?, repo.list::<H>(&["merge-base", "--all", "b80", "b81"])?);
     assert_eq!(
         history.octopus(&[left, right, common])?,
@@ -268,12 +309,21 @@ fn compare<H: HashKind>(repo: &Repo, graph: Option<Graph<H>>) -> Test {
         history.graph().map(Graph::corrected_dates),
         history.object_reads()
     );
-    let tip_pos = history.position(left)?;
     if history.graph().is_some() && history.get(tip_pos)?.generation != u64::MAX {
         assert_eq!(history.object_reads(), 0);
     }
     let path = "dir/café";
     let paths = vec![path.as_bytes().to_vec()];
+    for with_path in [false, true] {
+        let mut args = vec!["rev-list", "--ancestry-path", "b35..b80"];
+        let mut options = Options { ancestry_path: true, ..Default::default() };
+        if with_path {
+            args.extend(["--", path]);
+            options.paths.clone_from(&paths);
+        }
+        let actual = history.excluding(&[left], &[common], options)?.collect::<fori_core::Result<Vec<_>>>()?;
+        assert_eq!(actual, repo.list::<H>(&args)?, "{args:?}");
+    }
     let range_options = Options { paths: paths.clone(), ..Default::default() };
     let diff = history.excluding(&[left], &[right], range_options.clone())?.collect::<fori_core::Result<Vec<_>>>()?;
     assert_eq!(diff, repo.list::<H>(&["rev-list", "b81..b80", "--", path])?);
@@ -297,6 +347,7 @@ fn compare<H: HashKind>(repo: &Repo, graph: Option<Graph<H>>) -> Test {
     for (args, options) in [
         (vec![], Options::default()),
         (vec!["--full-history"], Options { full_history: true, ..Default::default() }),
+        (vec!["--simplify-merges"], Options { simplify_merges: true, ..Default::default() }),
         (vec!["--first-parent"], Options { first_parent: true, ..Default::default() }),
         (
             vec!["--reverse", "--skip=3", "--max-count=11"],
@@ -324,6 +375,7 @@ fn compare<H: HashKind>(repo: &Repo, graph: Option<Graph<H>>) -> Test {
         }
         assert_eq!(actual, expected, "{argv:?}");
     }
+    println!("{}: rev-list orders, ranges, limits with/without path and merge bases matched", H::FORMAT.name());
     Ok(())
 }
 

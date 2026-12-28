@@ -1,0 +1,148 @@
+//! Operations needing the entire range, unlike a normal path walk.
+use std::collections::{HashMap, HashSet};
+
+use fori_core::{Error, HashKind, Id, Result};
+
+use super::{History, Options, Paths, Position};
+
+fn postorder<H: HashKind>(
+    history: &mut History<'_, H>,
+    tips: &[Id<H>],
+    excluded: &HashSet<Position>,
+    first: bool,
+) -> Result<Vec<Position>> {
+    let mut stack = Vec::new();
+    let mut entered = HashSet::new();
+    let mut finished = HashSet::new();
+    let mut order = Vec::new();
+    for &id in tips {
+        stack.push((history.position(id)?, false));
+    }
+    while let Some((pos, exit)) = stack.pop() {
+        if finished.contains(&pos) || excluded.contains(&pos) {
+            continue;
+        }
+        if exit {
+            finished.insert(pos);
+            order.push(pos);
+        } else {
+            if !entered.insert(pos) {
+                return Err(Error::corrupt("cycle in history"));
+            }
+            stack.push((pos, true));
+            let row = history.get(pos)?;
+            let limit = if first { 1 } else { row.parents.len() };
+            stack.extend(row.parents.iter().take(limit).map(|&p| (p, false)));
+        }
+    }
+    Ok(order)
+}
+
+impl<H: HashKind> Paths<H> {
+    pub(in crate::walk) fn rewrite(
+        &mut self,
+        history: &mut History<'_, H>,
+        tips: &[Id<H>],
+        negative: &[Id<H>],
+        excluded: &mut HashSet<Position>,
+        options: &Options,
+    ) -> Result<()> {
+        let simplify = options.simplify_merges && !options.paths.is_empty();
+        if !simplify && !options.ancestry_path {
+            return Ok(());
+        }
+        if options.ancestry_path && negative.is_empty() {
+            return Err(Error::invalid("ancestry path requires a bottom commit"));
+        }
+        let order = postorder(history, tips, excluded, options.first_parent)?;
+        if options.ancestry_path {
+            let mut connected = HashSet::new();
+            for &id in negative {
+                connected.insert(history.position(id)?);
+            }
+            for &pos in &order {
+                let parents = history.get(pos)?.parents;
+                if parents.iter().any(|p| connected.contains(p)) {
+                    connected.insert(pos);
+                } else {
+                    excluded.insert(pos);
+                    self.irrelevant.insert(pos);
+                }
+            }
+        }
+        if !simplify {
+            return Ok(());
+        }
+        let mut representatives = HashMap::new();
+        let mut parents = Vec::new();
+        let mut retained = Vec::new();
+        for pos in order {
+            if excluded.contains(&pos) {
+                continue;
+            }
+            let mut choice = self.choose(history, options, pos)?;
+            parents.clear();
+            for &p in history.get(pos)?.parents.iter().take(choice.follow.len()) {
+                let parent = representatives.get(&p).copied().unwrap_or(p);
+                if !parents.contains(&parent) {
+                    parents.push(parent);
+                }
+            }
+            if parents.len() > 1 {
+                self.reduce(history, options, pos, &parents, &mut retained)?;
+                std::mem::swap(&mut parents, &mut retained);
+            }
+            let mut relevant = parents.iter().copied().filter(|p| !self.irrelevant.contains(p));
+            if let Some(parent) = relevant.next() {
+                if relevant.next().is_some() {
+                    choice.show = true;
+                } else {
+                    choice.show = !self.same(history, &options.paths, pos, Some(parent), false)?;
+                    if !choice.show {
+                        representatives.insert(pos, parent);
+                    }
+                }
+            }
+            self.rewritten_counts.insert(pos, parents.len());
+            self.choices.insert(pos, choice);
+        }
+        Ok(())
+    }
+
+    fn reduce(
+        &mut self,
+        history: &mut History<'_, H>,
+        options: &Options,
+        pos: Position,
+        parents: &[Position],
+        retained: &mut Vec<Position>,
+    ) -> Result<()> {
+        retained.clear();
+        let mut same_parent = None;
+        let mut retained_same = false;
+        for &p in parents {
+            let same = self.same(history, &options.paths, pos, Some(p), false)?;
+            if same {
+                same_parent.get_or_insert(p);
+            }
+            let mut redundant =
+                history.get(p)?.parents.is_empty() && self.same(history, &options.paths, p, None, true)?;
+            for &other in parents {
+                if redundant {
+                    break;
+                }
+                if other != p && history.is_ancestor(history.id(p)?, history.id(other)?)? {
+                    redundant = true;
+                }
+            }
+            if !redundant {
+                retained_same |= same;
+                retained.push(p);
+            }
+        }
+        if !retained_same && let Some(p) = same_parent {
+            retained.push(p);
+        }
+        Ok(())
+    }
+}

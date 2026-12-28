@@ -5,6 +5,7 @@ use fori_core::{Error, HashKind, Id, Result};
 use fori_diff::Item;
 
 use super::{History, Options, Position};
+mod rewrite;
 
 #[derive(Clone)]
 pub(super) struct Choice {
@@ -18,6 +19,7 @@ pub(super) struct Paths<H: HashKind> {
     items: HashMap<(Id<H>, usize), Option<Item<H>>>,
     choices: HashMap<Position, Choice>,
     pub skipped: usize,
+    pub(super) rewritten_counts: HashMap<Position, usize>,
 }
 
 impl<H: HashKind> Paths<H> {

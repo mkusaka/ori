@@ -33,6 +33,11 @@ impl Repo {
             .args(args)
             .current_dir(&self.0)
             .env("HOME", &self.0)
+            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "maintenance.auto")
+            .env("GIT_CONFIG_VALUE_0", "false")
+            .env("GIT_CONFIG_KEY_1", "gc.auto")
+            .env("GIT_CONFIG_VALUE_1", "0")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .stdin(Stdio::piped())
@@ -91,6 +96,13 @@ fn thin<H: HashKind>() -> Test {
     commit(&data)?;
     let pack = source.git(&["pack-objects", "--stdout", "--revs", "--thin"], b"HEAD\n^HEAD~1\n");
     let fixed = source.git(&["index-pack", "--stdin", "--fix-thin", "--rev-index"], &pack);
+    if let Some(bin) = std::env::var_os("FORI_BIN") {
+        let cli = Repo::new::<H>("thin-cli")?;
+        cli.git(&["index-pack", "--stdin"], &base);
+        cli.command(bin.into(), &["index-pack", "--stdin", "--fix-thin"], &pack);
+        cli.git(&["fsck", "--full"], &[]);
+        cli.compare_all(&ObjectStore::<H>::open(cli.objects(), &Default::default())?, "CLI --fix-thin")?;
+    }
     let store = ObjectStore::<H>::open(target.objects(), &Default::default())?;
     assert!(store.receive_pack(pack.as_slice(), &Default::default()).is_err());
     let result = store.receive_pack(One(&pack), &fori_odb::ReceiveOptions { fix_thin: true, ..Default::default() })?;
@@ -147,13 +159,13 @@ fn loose<H: HashKind>() -> Test {
     let mut quoted = b"\"".to_vec();
     quoted.extend_from_slice(repo.objects().as_os_str().as_encoded_bytes());
     quoted.extend_from_slice(b"\"\n");
-    fs::write(other.objects().join("info/alternates"), quoted)?;
     let env_store = ObjectStore::<H>::open(
         other.objects(),
         &StoreOptions { alternates: vec![repo.objects()], ..Default::default() },
     )?;
     assert_eq!(env_store.read(&id, &mut out)?, ObjectKind::Blob);
     assert_eq!(out, data);
+    fs::write(other.objects().join("info/alternates"), quoted)?;
     let alt = ObjectStore::<H>::open(other.objects(), &opts)?;
     assert_eq!(alt.write(ObjectKind::Blob, &data)?, id);
     assert!(!other.objects().join(&id.to_string()[..2]).exists());
@@ -166,7 +178,9 @@ fn loose<H: HashKind>() -> Test {
         let before = fs::metadata(&path)?;
         assert_eq!(before.mode() & 0o777, 0o440);
         assert_eq!(repo.git(&["cat-file", "blob", &hex], &[]), bytes);
+        fs::File::open(&path)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
         assert_eq!(store.write(ObjectKind::Blob, bytes)?, id);
+        assert!(fs::metadata(&path)?.modified()? > std::time::SystemTime::UNIX_EPOCH);
         assert_eq!(before.ino(), fs::metadata(path)?.ino());
     }
     let id = store.write(ObjectKind::Blob, b"new blob")?;
@@ -199,6 +213,11 @@ fn receive<H: HashKind>(pack: &[u8]) -> Test {
     let store =
         ObjectStore::<H>::open(target.objects(), &StoreOptions { delta_cache_bytes: Some(0), ..Default::default() })?;
     let opts = fori_odb::ReceiveOptions::default();
+    let strict = fori_odb::ReceiveOptions { strict: true, ..Default::default() };
+    assert!(
+        matches!(store.receive_pack(One(pack),&strict),Err(e) if matches!(e.reason(),fori_core::Reason::Unsupported(_)))
+    );
+    assert_eq!(fs::read_dir(&dir)?.count(), 0);
     let mut flipped = pack.to_vec();
     flipped[15] ^= 1;
     let mut extra = pack.to_vec();
@@ -222,6 +241,18 @@ fn receive<H: HashKind>(pack: &[u8]) -> Test {
         let file = format!("{name}.{ext}");
         assert_eq!(fs::read(dir.join(&file))?, fs::read(oracle.objects().join("pack").join(file))?);
     }
+    if let Some(bin) = std::env::var_os("FORI_BIN") {
+        let cli = Repo::new::<H>("index-cli")?;
+        let report = cli.command(bin.into(), &["index-pack", "--stdin", "--rev-index"], pack);
+        assert_eq!(report, format!("pack\t{}\n", result.checksum).as_bytes());
+        for ext in ["idx", "rev", "pack"] {
+            let path = format!("pack/{name}.{ext}");
+            assert!(fs::read(cli.objects().join(&path))? == fs::read(oracle.objects().join(path))?);
+        }
+        cli.git(&["verify-pack", &format!(".git/objects/pack/{name}.idx")], &[]);
+        cli.git(&["fsck", "--full"], &[]);
+        eprintln!("{} CLI index-pack: .idx .rev .pack byte-identical; verify-pack and fsck passed", H::FORMAT.name());
+    }
     target.git(&["verify-pack", &format!(".git/objects/pack/{name}.idx")], &[]);
     target.git(&["fsck", "--full"], &[]);
     Ok(())
@@ -238,6 +269,28 @@ fn packed<H: HashKind>() -> Test {
         names.extend_from_slice(&name);
         objects.push((Id::<H>::parse(name.trim_ascii())?, data.clone()));
     }
+    let wide = source.git(&["pack-objects", "--stdout", "--window=40", "--depth=1", "--threads=1"], &names);
+    let parallel = Repo::new::<H>("parallel")?;
+    let db = ObjectStore::<H>::open(
+        parallel.objects(),
+        &StoreOptions { delta_cache_bytes: Some(32768), ..Default::default() },
+    )?;
+    assert!(db.all_ids()?.is_empty());
+    let options = fori_odb::ReceiveOptions { workers: Some(3), ..Default::default() };
+    db.receive_pack(One(&wide), &options)?;
+    let (id, bytes) = &objects[0];
+    assert_eq!(db.write(ObjectKind::Blob, bytes)?, *id);
+    assert!(!parallel.objects().join(&id.to_string()[..2]).exists());
+    let delta_count = objects
+        .iter()
+        .map(|(id, _)| db.storage(id))
+        .collect::<fori_core::Result<Vec<_>>>()?
+        .iter()
+        .filter(|(_, base)| !base.is_null())
+        .count();
+    assert!(delta_count >= 3);
+    eprintln!("{} parallel receive: {delta_count} independent deltas, 32 KiB cache", H::FORMAT.name());
+    parallel.compare_all(&db, "parallel receive")?;
     for (kind, version) in
         [("--delta-base-offset", "--index-version=2"), ("--no-delta-base-offset", "--index-version=1")]
     {
@@ -254,6 +307,15 @@ fn packed<H: HashKind>() -> Test {
         eprintln!("{} {kind} depth={depth}", H::FORMAT.name());
         assert!(depth >= 12);
         receive::<H>(&pack)?;
+        if kind == "--delta-base-offset" {
+            let large = Repo::new::<H>("big-offsets")?;
+            large.git(&["index-pack", "--stdin", "--index-version=2,8192"], &pack);
+            let idx = large.objects().join(format!("pack/pack-{checksum}.idx"));
+            let bytes = fs::metadata(idx)?.len() as usize;
+            assert!(bytes > 1032 + objects.len() * (H::LEN + 8) + 2 * H::LEN);
+            let large_store = ObjectStore::<H>::open(large.objects(), &Default::default())?;
+            large.compare_all(&large_store, "64-bit offset table")?;
+        }
         repo.git(&["multi-pack-index", "write"], &[]);
         assert!(repo.objects().join("pack/multi-pack-index").is_file());
         let store = ObjectStore::<H>::open(
@@ -265,6 +327,8 @@ fn packed<H: HashKind>() -> Test {
         fs::write(alternate.objects().join("info/alternates"), repo.objects().as_os_str().as_encoded_bytes())?;
         let alt = ObjectStore::<H>::open(alternate.objects(), &Default::default())?;
         alternate.compare_all(&alt, "packed alternate + MIDX")?;
+        let pack_path = repo.objects().join(format!("pack/pack-{checksum}.pack"));
+        fs::File::open(&pack_path)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
         let mut out = Vec::new();
         for (id, data) in &objects {
             assert_eq!(store.read(id, &mut out)?, ObjectKind::Blob);
@@ -272,6 +336,7 @@ fn packed<H: HashKind>() -> Test {
             assert_eq!(store.write(ObjectKind::Blob, data)?, *id);
             assert!(!repo.objects().join(&id.to_string()[..2]).exists());
         }
+        assert!(fs::metadata(&pack_path)?.modified()? > std::time::SystemTime::UNIX_EPOCH);
         let mut ids = objects.iter().map(|p| p.0).collect::<Vec<_>>();
         let mut storage = Vec::new();
         for id in &ids {
@@ -294,7 +359,6 @@ fn packed<H: HashKind>() -> Test {
         store.read(&id, &mut out)?;
         assert_eq!(out, objects[0].1);
         assert_eq!(store.find_prefix(&id.to_string().as_bytes()[..11])?, Prefix::One(id));
-        let pack_path = repo.objects().join(format!("pack/pack-{checksum}.pack"));
         let retired = repo.0.join("retired.pack");
         fs::rename(&pack_path, &retired)?;
         fs::write(&pack_path, b"PACK")?;

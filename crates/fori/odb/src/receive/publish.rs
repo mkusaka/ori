@@ -109,7 +109,7 @@ fn add(temp: TempFile, path: PathBuf, keep: bool) -> Result<bool> {
     }
 }
 pub(super) fn install<H: HashKind>(
-    temp: TempFile,
+    temp: Option<TempFile>,
     batch: Batch<H>,
     dir: &Path,
     opts: &ReceiveOptions,
@@ -123,14 +123,24 @@ pub(super) fn install<H: HashKind>(
     let idx = opts.output.clone().unwrap_or_else(|| pack.with_extension("idx"));
     let rev = idx.with_extension("rev");
     let (index, reverse) = indexes(batch)?;
-    let mut files = vec![(temp, pack.clone())];
+    if idx == pack
+        || (!opts.no_reverse_index && (rev == idx || rev == pack))
+        || (opts.keep.is_some() && pack.with_extension("keep") == idx)
+    {
+        return Err(Error::invalid("conflicting pack output paths"));
+    }
+    let mut files = Vec::new();
+    let installing = temp.is_some();
+    if let Some(temp) = temp {
+        files.push((temp, pack.clone()));
+    }
     if !opts.no_reverse_index {
         files.push((sidecar(&rev, reverse, checksum)?, rev));
     }
     files.push((sidecar(&idx, index, checksum)?, idx));
     for (i, (file, _)) in files.iter().enumerate() {
         shared(file.path(), mode)?;
-        if if i == 0 { opts.fsync_pack } else { opts.fsync_index } {
+        if if installing && i == 0 { opts.fsync_pack } else { opts.fsync_index } {
             fori_core::fsync(file.file()).map_err(|e| Error::io("sync", file.path(), e))?;
         }
     }
