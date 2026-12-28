@@ -32,56 +32,9 @@ pub const RIDX_SIGNATURE: u32 = 0x5249_4458; // "RIDX"
 pub const RIDX_VERSION: u32 = 1;
 pub(crate) const RIDX_HEADER_SIZE: usize = 12;
 
-/// `struct revindex_entry`: an offset and the position in the index.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct RevindexEntry {
-    offset: i64,
-    nr: u32,
-}
-
-/// This is a least-significant-digit radix sort.
-///
-/// It sorts the entries by their offset. `max` must be at least as large as the
-/// largest offset, and lets us quit the sort early.
-fn sort_revindex(entries: &mut Vec<RevindexEntry>, max: i64) {
-    // We use a "digit" size of 16 bits. That keeps our memory
-    // usage reasonable, and we can generally (for a 4G or smaller
-    // packfile) quit after two rounds of radix-sorting.
-    const DIGIT_SIZE: u32 = 16;
-    const BUCKETS: usize = 1 << DIGIT_SIZE;
-    let mut pos = vec![0u32; BUCKETS];
-    let mut to = vec![RevindexEntry::default(); entries.len()];
-
-    // If (max >> bits) is zero, then we know that the radix digit we are
-    // on (and any higher) will be zero for all entries, and our loop will
-    // be a no-op, as everybody lands in the same zero-th bucket.
-    let mut bits = 0;
-    while bits < i64::BITS && max >> bits != 0 {
-        let bucket = |e: &RevindexEntry| (e.offset >> bits) as usize & (BUCKETS - 1);
-        // We want pos[i] to store the index of the last element that
-        // will go in bucket "i" (actually one past the last element).
-        // To do this, we first count the items that will go in each
-        // bucket, which gives us a relative offset from the last
-        // bucket. We can then cumulatively add the index from the
-        // previous bucket to get the true index.
-        pos.fill(0);
-        for e in entries.iter() {
-            pos[bucket(e)] += 1;
-        }
-        for i in 1..BUCKETS {
-            pos[i] += pos[i - 1];
-        }
-        // Now we can drop the elements into their correct buckets, going
-        // backwards to keep the sort stable.
-        for e in entries.iter().rev() {
-            let p = &mut pos[bucket(e)];
-            *p -= 1;
-            to[*p as usize] = *e;
-        }
-        std::mem::swap(entries, &mut to);
-        bits += DIGIT_SIZE;
-    }
-}
+mod sort;
+pub(crate) use sort::RevindexEntry;
+use sort::sort_revindex;
 
 /// Maps a reverse index: `Ok(None)` if there is none.
 fn load_revindex_from_disk(algo: HashAlgo, revindex_name: &[u8], num_objects: u32) -> Result<Option<Mmap>, i32> {

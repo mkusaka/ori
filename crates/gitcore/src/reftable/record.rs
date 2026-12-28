@@ -10,6 +10,7 @@
 use super::basics::{HASH_SIZE_MAX, common_prefix_size, cstr, get_be16, get_be64};
 use super::constants::*;
 use super::error::{Error, Result};
+use super::key::{append_update_index, compare_log_keys};
 use std::cmp::Ordering;
 
 pub type HashBytes = [u8; HASH_SIZE_MAX];
@@ -375,8 +376,7 @@ impl LogRecord {
 
     fn key(&self, dest: &mut Vec<u8>) {
         assign(dest, cstr(&self.refname));
-        dest.push(0);
-        dest.extend_from_slice(&(!self.update_index).to_be_bytes());
+        append_update_index(dest, self.update_index);
     }
 
     fn encode(&self, message: Option<&[u8]>, dest: &mut [u8], hash_size: usize) -> Result<usize> {
@@ -423,7 +423,7 @@ impl LogRecord {
     /// `reftable_log_record_compare_key()`, for sorting: by name, then newest
     /// first.
     pub fn compare_key(&self, b: &LogRecord) -> Ordering {
-        self.refname.cmp(&b.refname).then(b.update_index.cmp(&self.update_index))
+        compare_log_keys(&self.refname, self.update_index, &b.refname, b.update_index)
     }
 }
 

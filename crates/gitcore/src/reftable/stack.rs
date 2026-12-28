@@ -14,11 +14,11 @@
 use super::basics::{Hash, parse_names};
 use super::block::header_size;
 use super::blocksource::BlockSource;
-use super::constants::DEFAULT_GEOMETRIC_FACTOR;
 use super::error::{Error, Result};
 use super::iter::RecordIterator;
 use super::merged::MergedTable;
 use super::record::{LogRecord, LogValue, RefRecord};
+use super::segment::{Segment, suggest_compaction_segment};
 use super::system::{self, Fd, Flock, TmpFile, file_id};
 use super::table::Table;
 use super::writer::{Output, WriteOptions, Writer};
@@ -887,86 +887,4 @@ impl Drop for Addition {
             self.list_locked.set(false);
         }
     }
-}
-
-/// A half-open range of tables.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Segment {
-    pub start: usize,
-    pub end: usize,
-    pub bytes: u64,
-}
-
-impl Segment {
-    pub fn is_empty(&self) -> bool {
-        self.end <= self.start
-    }
-}
-
-pub fn suggest_compaction_segment(sizes: &[u64], factor: u8) -> Segment {
-    let mut seg = Segment::default();
-    let factor = u64::from(if factor == 0 { DEFAULT_GEOMETRIC_FACTOR } else { factor });
-
-    // If there are no tables or only a single one then we don't have to compact
-    // anything. The sequence is geometric by definition already.
-    if sizes.len() <= 1 {
-        return seg;
-    }
-
-    // Find the ending table of the compaction segment needed to restore the
-    // geometric sequence. Note that the segment end is exclusive.
-    //
-    // To do so, we iterate backwards starting from the most recent table until a
-    // valid segment end is found. If the preceding table is smaller than the
-    // current table multiplied by the geometric factor (2), the compaction
-    // segment end has been identified.
-    //
-    // Tables after the ending point are not added to the byte count because they
-    // are already valid members of the geometric sequence. Due to the properties
-    // of a geometric sequence, it is not possible for the sum of these tables to
-    // exceed the value of the ending point table.
-    //
-    // Example table size sequence requiring no compaction:
-    //     64, 32, 16, 8, 4, 2, 1
-    //
-    // Example table size sequence where compaction segment end is set to the
-    // last table. Since the segment end is exclusive, the last table is excluded
-    // during subsequent compaction and the table with size 3 is the final table
-    // included:
-    //     64, 32, 16, 8, 4, 3, 1
-    let mut i = sizes.len() - 1;
-    let mut bytes = 0u64;
-    while i > 0 {
-        if sizes[i - 1] < sizes[i].wrapping_mul(factor) {
-            seg.end = i + 1;
-            bytes = sizes[i];
-            break;
-        }
-        i -= 1;
-    }
-
-    // Find the starting table of the compaction segment by iterating through the
-    // remaining tables and keeping track of the accumulated size of all tables
-    // seen from the segment end table. The previous table is compared to the
-    // accumulated size because the tables from the segment end are merged
-    // backwards recursively.
-    //
-    // Note that we keep iterating even after we have found the first starting
-    // point. This is because there may be tables in the stack preceding that
-    // first starting point which violate the geometric sequence.
-    //
-    // Example compaction segment start set to table with size 32:
-    //     128, 32, 16, 8, 4, 3, 1
-    while i > 0 {
-        let curr = bytes;
-        bytes = bytes.wrapping_add(sizes[i - 1]);
-
-        if sizes[i - 1] < curr.wrapping_mul(factor) {
-            seg.start = i - 1;
-            seg.bytes = bytes;
-        }
-        i -= 1;
-    }
-
-    seg
 }

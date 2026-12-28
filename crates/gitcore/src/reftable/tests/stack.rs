@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::reftable::error::{Error, Result};
+use crate::reftable::segment::suggest_compaction_segment;
 use crate::reftable::stack::*;
 use crate::reftable::system::FSYNCS;
 use std::cell::Cell;

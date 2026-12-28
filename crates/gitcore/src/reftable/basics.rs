@@ -11,6 +11,7 @@
 //! disk are still allocated fallibly.
 
 use super::error::{Error, Result};
+pub use super::search::binsearch;
 
 /// Hash functions understood by the reftable library. The values are arbitrary
 /// and somewhat random, as upstream.
@@ -90,37 +91,6 @@ pub fn get_be32(p: &[u8]) -> Result<u32> {
 
 pub fn get_be64(p: &[u8]) -> Result<u64> {
     get_be::<8>(p)
-}
-
-/// Finds the smallest index `i` in `[0, sz)` at which `f(i)` is true, assuming
-/// that `f` is ascending. Returns `sz` if `f(i)` is false for all indices. An
-/// error from `f` aborts the search.
-pub fn binsearch(sz: usize, mut f: impl FnMut(usize) -> Result<bool>) -> Result<usize> {
-    let mut lo = 0;
-    let mut hi = sz;
-
-    if sz == 0 {
-        return Ok(0);
-    }
-
-    // Invariants:
-    //
-    //  (hi == sz) || f(hi) == true
-    //  (lo == 0 && f(0) == true) || f(lo) == false
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if f(mid)? {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-
-    if lo != 0 {
-        return Ok(hi);
-    }
-
-    Ok(if f(0)? { 0 } else { 1 })
 }
 
 /// Parses a newline-separated list of names. Empty names are discarded.

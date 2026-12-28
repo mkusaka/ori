@@ -10,6 +10,8 @@
 
 use std::cmp::Ordering;
 
+mod heap;
+
 struct Entry<T> {
     ctr: usize,
     /// `None` only for the root while a removal is pending.
@@ -17,6 +19,18 @@ struct Entry<T> {
 }
 
 type Compare<'a, T> = Box<dyn FnMut(&T, &T) -> Ordering + 'a>;
+
+/// The order of the heap: that of the caller, and insertion order among equals.
+struct ByCompare<'q, 'a, T>(&'q mut Compare<'a, T>);
+
+impl<T> heap::Compare<Entry<T>> for ByCompare<'_, '_, T> {
+    fn compare(&mut self, a: &Entry<T>, b: &Entry<T>) -> Ordering {
+        match (&a.data, &b.data) {
+            (Some(x), Some(y)) => (self.0)(x, y).then(a.ctr.cmp(&b.ctr)),
+            _ => BUG!("comparing missing queue elements"),
+        }
+    }
+}
 
 pub struct PrioQueue<'a, T> {
     compare: Option<Compare<'a, T>>,
@@ -55,14 +69,6 @@ impl<'a, T> PrioQueue<'a, T> {
         self.array.iter().filter_map(|e| e.data.as_ref())
     }
 
-    fn cmp(&mut self, i: usize, j: usize) -> Ordering {
-        let (a, b) = (&self.array[i], &self.array[j]);
-        match (&mut self.compare, &a.data, &b.data) {
-            (Some(compare), Some(x), Some(y)) => compare(x, y).then(a.ctr.cmp(&b.ctr)),
-            _ => BUG!("comparing missing queue elements"),
-        }
-    }
-
     /// Reverses the LIFO elements.
     pub fn reverse(&mut self) {
         if self.compare.is_some() {
@@ -77,55 +83,26 @@ impl<'a, T> PrioQueue<'a, T> {
         self.get_pending = false;
     }
 
-    /// Pushes down the element at the root.
-    fn sift_down_root(&mut self) {
-        let mut ix = 0;
-        while ix * 2 + 1 < self.array.len() {
-            let mut child = ix * 2 + 1; // left
-            if child + 1 < self.array.len() && self.cmp(child, child + 1).is_ge() {
-                child += 1; // use right child
-            }
-            if self.cmp(ix, child).is_le() {
-                break;
-            }
-            self.array.swap(child, ix);
-            ix = child;
-        }
-    }
-
     fn flush_get(&mut self) {
-        if self.get_pending {
-            self.get_pending = false;
-            self.array.swap_remove(0);
-            self.sift_down_root();
+        if let Some(compare) = &mut self.compare
+            && std::mem::take(&mut self.get_pending)
+        {
+            heap::remove_root(&mut self.array, &mut ByCompare(compare));
         }
     }
 
     pub fn put(&mut self, thing: T) {
         let entry = Entry { ctr: self.insertion_ctr, data: Some(thing) };
         self.insertion_ctr += 1;
-        if self.get_pending {
-            self.get_pending = false;
-            self.array[0] = entry;
-            self.sift_down_root();
+        let Some(compare) = &mut self.compare else {
+            self.array.push(entry); // LIFO
             return;
-        }
-
-        // Append at the end
-        self.array.push(entry);
-        if self.compare.is_none() {
-            return; // LIFO
-        }
-
-        // Bubble up the new one
-        let mut ix = self.array.len() - 1;
-        while ix > 0 {
-            let parent = (ix - 1) / 2;
-            if self.cmp(parent, ix).is_le() {
-                break;
-            }
-            self.array.swap(parent, ix);
-            ix = parent;
+        };
+        let mut by = ByCompare(compare);
+        if std::mem::take(&mut self.get_pending) {
+            heap::replace_root(&mut self.array, entry, &mut by);
+        } else {
+            heap::push(&mut self.array, entry, &mut by);
         }
     }
 
@@ -162,6 +139,67 @@ impl<'a, T> PrioQueue<'a, T> {
         }
         self.flush_get();
         self.array[0].data.as_ref()
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// What `heap.rs` leaves to its caller: the counter, the removal that is put off, and the elements that are handed out. `gets` has a
+    /// bit for each step that takes an element; the others add one.
+    /// `peeks` has the steps before which the next element is looked at.
+    fn steps<const N: usize>(gets: u32, peeks: u32) {
+        let mut queue = PrioQueue::new(|a: &(u8, usize), b: &(u8, usize)| a.0.cmp(&b.0));
+        queue.array.reserve(8);
+        let mut left: [Option<u8>; N] = [None; N];
+        for i in 0..N {
+            if gets >> i & 1 == 0 {
+                let value = kani::any();
+                queue.put((value, i));
+                left[i] = Some(value);
+                continue;
+            }
+            let peeked = if peeks >> i & 1 != 0 { queue.peek().copied() } else { None };
+            let got = queue.get();
+            assert!(peeked.is_none() || peeked == got, "peek shows the next one");
+            match got {
+                Some((value, at)) => {
+                    assert!(left[at] == Some(value), "one of those that were added");
+                    for j in 0..N {
+                        assert!(
+                            left[j].is_none_or(|other| value < other || value == other && at <= j),
+                            "the first one"
+                        );
+                    }
+                    left[at] = None;
+                }
+                None => assert!(left.iter().all(Option::is_none), "it is empty"),
+            }
+        }
+        assert!(queue.len() == left.iter().flatten().count(), "length");
+    }
+
+    crate::proofs::reporting! {
+        /// Two elements, all of them out, and one more.
+        #[kani::unwind(7)]
+        fn i05_all_out() {
+            steps::<5>(0b11100, 0);
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(7)]
+        fn i05_all_out_after_a_look() {
+            steps::<4>(0b1100, 0b1100);
+            kani::cover!(true, "the end is reached");
+        }
+
+        /// An element is added while the removal of another one is put off.
+        #[kani::unwind(7)]
+        fn i05_replaced() {
+            steps::<5>(0b10100, 0);
+            kani::cover!(true, "the end is reached");
+        }
     }
 }
 
