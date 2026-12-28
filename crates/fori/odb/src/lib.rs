@@ -10,6 +10,7 @@ mod pack;
 mod receive;
 pub use receive::{ReceiveOptions, ReceivedPack};
 mod write;
+pub use write::Transaction;
 
 use fori_core::{Error, HashKind, Id, ObjectKind, Reason, Result};
 use std::fs;
@@ -131,7 +132,7 @@ impl<H: HashKind> ObjectStore<H> {
 
     fn get<const VERIFY: bool>(&self, id: &Id<H>, mut output: Option<&mut impl Write>) -> Result<(ObjectKind, u64)> {
         for refresh in [false, true] {
-            if let Some(info) = self.packed::<VERIFY>(id, refresh, output.as_deref_mut())? {
+            if let Some(info) = self.packed::<VERIFY, _>(id, refresh, output.as_deref_mut(), |_, _, _| Ok(()))? {
                 return Ok(info);
             }
             for dir in self.dirs() {
@@ -152,8 +153,19 @@ impl<H: HashKind> ObjectStore<H> {
         self.get::<true>(id, Some(out)).map(|(kind, _)| kind)
     }
     /// For display only. Installed packs have already been hashed on reception.
-    pub fn display(&self, id: &Id<H>, out: &mut impl Write) -> Result<ObjectKind> {
-        self.get::<false>(id, Some(out)).map(|(kind, _)| kind)
+    pub fn display<W: Write>(
+        &self,
+        id: &Id<H>,
+        out: &mut W,
+        mut prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
+    ) -> Result<()> {
+        if self.packed::<false, _>(id, false, Some(out), &mut prefix)?.is_some() {
+            return Ok(());
+        }
+        let (kind, size) = self.header(id)?;
+        prefix(out, kind, size)?;
+        self.get::<false>(id, Some(out))?;
+        Ok(())
     }
     pub fn header(&self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
         self.get::<false>(id, None::<&mut io::Sink>)

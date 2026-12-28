@@ -164,6 +164,17 @@ fn loose<H: HashKind>() -> Test {
     let opts =
         StoreOptions { shared_repository: -0o660, fsync_loose: true, compression: Some(9), ..Default::default() };
     let store = ObjectStore::<H>::open(repo.objects(), &opts)?;
+    let mut tx = store.transaction();
+    let staged = tx.write(ObjectKind::Blob, b"filtered")?;
+    assert!(!store.contains(&staged)?);
+    drop(tx);
+    assert!(!store.contains(&staged)?);
+    assert_eq!(fs::read_dir(repo.objects())?.count(), 2);
+    let mut tx = store.transaction();
+    assert_eq!(tx.write(ObjectKind::Blob, b"filtered")?, staged);
+    assert_eq!(tx.write(ObjectKind::Blob, b"filtered")?, staged);
+    tx.commit()?;
+    assert_eq!(repo.git(&["cat-file", "blob", &staged.to_string()], &[]), b"filtered");
     let data: Vec<_> = (0..=255u8).cycle().take(160001).collect();
     let name = repo.git(&["hash-object", "-w", "--stdin"], &data);
     let id = Id::<H>::parse(name.trim_ascii())?;
@@ -183,6 +194,18 @@ fn loose<H: HashKind>() -> Test {
     assert_eq!(store.read(&id, &mut out)?, ObjectKind::Blob);
     assert_eq!(out, data);
     assert_eq!(store.find_prefix(&name[..7])?, Prefix::One(id));
+    let broken = Repo::new::<H>("existing-corrupt")?;
+    let wrong = broken.git(&["hash-object", "-w", "--stdin"], b"not this object");
+    let wrong = std::str::from_utf8(wrong.trim_ascii())?;
+    let hex = id.to_string();
+    let misplaced = broken.objects().join(&hex[..2]);
+    fs::create_dir_all(&misplaced)?;
+    fs::rename(broken.objects().join(&wrong[..2]).join(&wrong[2..]), misplaced.join(&hex[2..]))?;
+    let db = ObjectStore::<H>::open(broken.objects(), &Default::default())?;
+    let pack = repo.git(&["pack-objects", "--stdout"], &name);
+    assert!(db.receive_pack(pack.as_slice(), &Default::default()).is_err());
+    assert_eq!(fs::read_dir(broken.objects().join("pack"))?.count(), 0);
+    eprintln!("{} conflicting existing loose object rejected before publication", H::FORMAT.name());
     let other = Repo::new::<H>("alternate")?;
     let mut quoted = b"\"".to_vec();
     quoted.extend_from_slice(repo.objects().as_os_str().as_encoded_bytes());

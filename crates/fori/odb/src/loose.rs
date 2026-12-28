@@ -16,6 +16,13 @@ impl<R: BufRead> Decoder<R> {
         Self { input, z: Inflate::new(true, 15), finished: false }
     }
 
+    pub(super) fn reuse(input: R, mut z: Inflate) -> Self {
+        z.reset(true);
+        Self { input, z, finished: false }
+    }
+    pub(super) fn state(self) -> Inflate {
+        self.z
+    }
     pub(super) fn into_inner(self) -> R {
         self.input
     }

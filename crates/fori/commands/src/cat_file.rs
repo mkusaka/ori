@@ -168,27 +168,6 @@ fn single<H: HashKind>(ctx: &mut Context<'_>, store: &ObjectStore<H>, op: &[u8],
     }
     Ok(ExitStatus::Success)
 }
-fn path_mode<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, spec: &[u8]) -> Result<Option<u32>> {
-    let Some(colon) = spec.iter().position(|b| *b == b':') else { return Ok(None) };
-    let path = spec.get(colon + 1..).ok_or_else(|| Error::invalid("invalid tree path"))?;
-    if path.is_empty() {
-        return Ok(None);
-    }
-    let path = path.strip_suffix(b"/").unwrap_or(path);
-    let start = path.iter().rposition(|b| *b == b'/').map_or(0, |n| n + 1);
-    let name = path.get(start..).ok_or_else(|| Error::invalid("invalid tree path"))?;
-    let parent = spec.get(..colon + 1 + start).ok_or_else(|| Error::invalid("invalid tree path"))?;
-    let tree = revision::resolve::<H>(ctx, parent)?.id;
-    let mut buf = Vec::new();
-    store.read(&tree, &mut buf)?;
-    for entry in fori_diff::TreeIter::<H>::new(&buf) {
-        let entry = entry?;
-        if entry.name == name {
-            return Ok(Some(entry.item.mode));
-        }
-    }
-    Err(Error::invalid("missing tree entry"))
-}
 impl Batch<'_> {
     fn process<H: HashKind>(&self, ctx: &mut Context<'_>, store: &ObjectStore<H>) -> Result<()> {
         let mut line = Vec::new();
@@ -274,9 +253,7 @@ impl Batch<'_> {
         } else {
             match revision::resolve::<H>(ctx, spec) {
                 Ok(r) => {
-                    if self.format.contains(&Field::ObjectMode) {
-                        mode = path_mode(ctx, store, spec)?;
-                    }
+                    mode = r.mode;
                     Some(r.id)
                 }
                 Err(e) if matches!(e.reason(), Reason::Invalid(_)) => {
@@ -310,34 +287,38 @@ impl Batch<'_> {
         contents: bool,
         line: &mut Vec<u8>,
     ) -> Result<()> {
-        let (kind, size) = store.header(&id)?;
-        line.clear();
-        let storage = if self.format.contains(&Field::Disk) || self.format.contains(&Field::Base) {
-            store.storage(&id)?
-        } else {
-            (0, Id::null())
-        };
-        for field in &self.format {
-            match field {
-                Field::Text(text) => line.extend_from_slice(text),
-                Field::Name => line.extend_from_slice(id.hex().as_str().as_bytes()),
-                Field::Type => line.extend_from_slice(kind.name().as_bytes()),
-                Field::Size => write!(line, "{size}").map_err(output_error)?,
-                Field::Disk => write!(line, "{}", storage.0).map_err(output_error)?,
-                Field::Base => write!(line, "{}", storage.1).map_err(output_error)?,
-                Field::ObjectMode => {
-                    if let Some(bits) = mode {
-                        write!(line, "{bits:06o}").map_err(output_error)?;
+        let mut prefix = |out: &mut &mut dyn Write, kind: ObjectKind, size: u64| -> Result<()> {
+            line.clear();
+            let storage = if self.format.contains(&Field::Disk) || self.format.contains(&Field::Base) {
+                store.storage(&id)?
+            } else {
+                (0, Id::null())
+            };
+            for field in &self.format {
+                match field {
+                    Field::Text(text) => line.extend_from_slice(text),
+                    Field::Name => line.extend_from_slice(id.hex().as_str().as_bytes()),
+                    Field::Type => line.extend_from_slice(kind.name().as_bytes()),
+                    Field::Size => write!(line, "{size}").map_err(output_error)?,
+                    Field::Disk => write!(line, "{}", storage.0).map_err(output_error)?,
+                    Field::Base => write!(line, "{}", storage.1).map_err(output_error)?,
+                    Field::ObjectMode => {
+                        if let Some(bits) = mode {
+                            write!(line, "{bits:06o}").map_err(output_error)?;
+                        }
                     }
+                    Field::Rest => line.extend_from_slice(rest),
                 }
-                Field::Rest => line.extend_from_slice(rest),
             }
-        }
-        line.push(self.output);
-        ctx.out.write_all(line).map_err(output_error)?;
+            line.push(self.output);
+            out.write_all(line).map_err(output_error)
+        };
         if contents {
-            store.stream(&id, &mut ctx.out)?;
+            store.display(&id, &mut ctx.out, prefix)?;
             ctx.out.write_all(&[self.output]).map_err(output_error)?;
+        } else {
+            let (kind, size) = store.header(&id)?;
+            prefix(&mut ctx.out, kind, size)?;
         }
         Ok(())
     }

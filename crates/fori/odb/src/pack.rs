@@ -1,3 +1,4 @@
+mod window;
 use super::{ObjectStore, delta, index::Index, loose::Decoder};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -5,6 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, RwLock};
+use window::Scratch;
 
 pub(super) enum Entry<H: HashKind> {
     Whole(ObjectKind),
@@ -168,6 +170,7 @@ type Catalog<H> = Arc<Snapshot<H>>;
 pub(super) struct Packs<H: HashKind> {
     catalog: RwLock<Option<Catalog<H>>>,
     cache: Mutex<Cache<H>>,
+    scratch: Mutex<Option<Scratch<H>>>,
 }
 impl<H: HashKind> ObjectStore<H> {
     pub(super) fn indexes(&self, refresh: bool) -> Result<Catalog<H>> {
@@ -208,11 +211,12 @@ impl<H: HashKind> ObjectStore<H> {
         *self.packs.catalog.write().map_err(|_| invalid())? = Some(catalog.clone());
         Ok(catalog)
     }
-    pub(super) fn packed<const VERIFY: bool>(
+    pub(super) fn packed<const VERIFY: bool, W: Write>(
         &self,
         id: &Id<H>,
         refresh: bool,
-        output: Option<&mut impl Write>,
+        output: Option<&mut W>,
+        prefix: impl FnOnce(&mut W, ObjectKind, u64) -> Result<()>,
     ) -> Result<Option<(ObjectKind, u64)>> {
         let catalog = self.indexes(refresh)?;
         let preferred = catalog.preferred(id)?;
@@ -256,17 +260,22 @@ impl<H: HashKind> ObjectStore<H> {
                     &local
                 }
             };
-            return self.resolve::<VERIFY>(idx, opened, offset, id, output).map(Some);
+            // Do not hold the mutex over output: a writer may itself consult the store.
+            let mut scratch = self.packs.scratch.lock().map_err(|_| invalid())?.take().unwrap_or_default();
+            let result = self.resolve::<VERIFY, _>((idx, opened), offset, id, output, prefix, &mut scratch);
+            *self.packs.scratch.lock().map_err(|_| invalid())? = Some(scratch);
+            return result.map(Some);
         }
         Ok(None)
     }
-    fn resolve<const VERIFY: bool>(
+    fn resolve<const VERIFY: bool, W: Write>(
         &self,
-        idx: &Index<H>,
-        opened: &(File, u64),
+        (idx, opened): (&Index<H>, &(File, u64)),
         mut pos: u64,
         id: &Id<H>,
-        output: Option<&mut impl Write>,
+        output: Option<&mut W>,
+        prefix: impl FnOnce(&mut W, ObjectKind, u64) -> Result<()>,
+        scratch: &mut Scratch<H>,
     ) -> Result<(ObjectKind, u64)> {
         let file = &opened.0;
         let end = opened.1;
@@ -280,7 +289,7 @@ impl<H: HashKind> ObjectStore<H> {
             if let Some(base) = self.packs.cache.lock().map_err(|_| invalid())?.entries.get(&(idx.checksum, pos)) {
                 break (base.kind, base.data.clone());
             }
-            let mut input = BufReader::new(Region { file, pos, end });
+            let mut input = scratch.window.cursor(idx.checksum, Region { file, pos, end });
             let (entry, size) = header(&mut input, pos)?;
             let next = match entry {
                 Entry::Whole(kind) => {
@@ -288,13 +297,20 @@ impl<H: HashKind> ObjectStore<H> {
                         return Ok((kind, target.unwrap_or(size)));
                     }
                     if stack.is_empty() {
-                        let mut decoder = Decoder::new(input);
+                        let mut decoder = match scratch.state.take() {
+                            Some(z) => Decoder::reuse(input, z),
+                            None => Decoder::new(input),
+                        };
                         let mut hash = VERIFY.then(|| fori_core::ObjectHasher::<H>::new(kind, size));
-                        let mut buf = [0; 32768];
+                        let buf = &mut scratch.output;
+                        if buf.is_empty() {
+                            buf.resize(131072, 0);
+                        }
                         let mut remaining = size;
                         let sink = output.ok_or_else(invalid)?;
+                        prefix(sink, kind, size)?;
                         loop {
-                            let n = decoder.read(&mut buf).map_err(|_| invalid())?;
+                            let n = decoder.read(buf).map_err(|_| invalid())?;
                             if n == 0 {
                                 break;
                             }
@@ -304,6 +320,7 @@ impl<H: HashKind> ObjectStore<H> {
                             }
                             sink.write_all(&buf[..n]).map_err(|e| Error::io("write object", &idx.path, e))?;
                         }
+                        scratch.state = Some(decoder.state());
                         if remaining != 0 || (if let Some(hash) = hash { hash.finish()? != *id } else { false }) {
                             return Err(invalid());
                         }
@@ -327,13 +344,13 @@ impl<H: HashKind> ObjectStore<H> {
                     target = Some(delta::sizes(&mut &prefix[..n])?.1);
                 }
             } else {
-                stack.push((pos, input.get_ref().pos - input.buffer().len() as u64, size));
+                stack.push((pos, input.region.pos, size));
             }
             pos = next;
         };
         let mut delta = Vec::new();
         while let Some((offset, start, size)) = stack.pop() {
-            inflate(Region { file, pos: start, end }, size, &mut delta)?;
+            inflate(scratch.window.cursor(idx.checksum, Region { file, pos: start, end }), size, &mut delta)?;
             let mut result = Vec::new();
             delta::apply(&data, &delta, &mut result)?;
             let base = Base { pack: idx.checksum, offset: pos, kind, data };
@@ -349,6 +366,7 @@ impl<H: HashKind> ObjectStore<H> {
             if VERIFY && hash_object(kind, &data)? != *id {
                 return Err(invalid());
             }
+            prefix(out, kind, data.len() as u64)?;
             out.write_all(&data).map_err(|e| Error::io("write object", &idx.path, e))?;
         }
         Ok((kind, target.unwrap_or(data.len() as u64)))

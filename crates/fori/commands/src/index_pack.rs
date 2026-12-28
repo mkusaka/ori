@@ -14,6 +14,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         compression: Some(storage.loose_compression),
         workers: storage.pack_threads,
         no_reverse_index: !storage.write_reverse_index,
+        index_v1: match ctx.repo.config.integer("pack.indexversion", 2)? {
+            0 | 1 => true,
+            2 => false,
+            _ => return Err(Error::invalid("invalid pack.indexVersion")),
+        },
         ..Default::default()
     };
     let mut stdin = false;
@@ -27,6 +32,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--strict" => opts.strict = true,
             b"--keep" => opts.keep = Some(Vec::new()),
             b"--rev-index" => opts.no_reverse_index = false,
+            b"--index-version=1" => opts.index_v1 = true,
+            b"--index-version=2" => opts.index_v1 = false,
             b"--no-rev-index" => opts.no_reverse_index = true,
             b"-o" => opts.output = Some(ctx.cwd.join(args.next().ok_or_else(|| Error::invalid("missing index path"))?)),
             _ if bytes.starts_with(b"--keep=") => opts.keep = Some(bytes[7..].to_vec()),

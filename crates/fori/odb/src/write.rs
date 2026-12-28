@@ -62,7 +62,74 @@ fn touch(path: &Path) -> bool {
     utimensat(CWD, path, &times, AtFlags::empty()).is_ok()
 }
 
+/// Writes in a private namespace until all clean filters have succeeded.
+pub struct Transaction<'a, H: HashKind> {
+    store: &'a ObjectStore<H>,
+    dir: Option<PathBuf>,
+    pending: std::collections::BTreeMap<Id<H>, PathBuf>,
+}
+impl<H: HashKind> Drop for Transaction<'_, H> {
+    fn drop(&mut self) {
+        for path in self.pending.values() {
+            let _ = fs::remove_file(path);
+        }
+        if let Some(dir) = &self.dir {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+impl<H: HashKind> Transaction<'_, H> {
+    fn private_dir(&mut self) -> Result<&Path> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if self.dir.is_none() {
+            for _ in 0..128 {
+                let dir = self.store.root.join(format!(
+                    "tmp_objdir-fori-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => {
+                        self.dir = Some(dir);
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(Error::io("create", dir, e)),
+                }
+            }
+        }
+        self.dir.as_deref().ok_or_else(|| Error::invalid("cannot create temporary object directory"))
+    }
+    pub fn write(&mut self, kind: ObjectKind, data: &[u8]) -> Result<Id<H>> {
+        let id = hash_object(kind, data)?;
+        if self.pending.contains_key(&id) || self.store.freshen(&id)? {
+            return Ok(id);
+        }
+        let path = self.private_dir()?.join(id.hex().as_str());
+        self.store.encode(kind, data.len() as u64, data, Some((id, path.clone())))?;
+        self.pending.insert(id, path);
+        Ok(id)
+    }
+    pub fn commit(self) -> Result<()> {
+        for (id, source) in &self.pending {
+            let dest = self.store.destination(id)?;
+            match fs::hard_link(source, &dest) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    super::loose::read(&dest, id, Some(&mut io::sink()))?;
+                }
+                Err(e) => return Err(Error::io("publish object", dest, e)),
+            }
+        }
+        Ok(())
+    }
+}
 impl<H: HashKind> ObjectStore<H> {
+    pub fn transaction(&self) -> Transaction<'_, H> {
+        Transaction { store: self, dir: None, pending: Default::default() }
+    }
     fn freshen(&self, id: &Id<H>) -> Result<bool> {
         use std::sync::atomic::Ordering;
         let mut indexes = self.indexes(false)?;

@@ -10,6 +10,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+mod existing;
 #[cfg(test)]
 mod mutations;
 mod publish;
@@ -313,11 +314,19 @@ impl<H: HashKind> ObjectStore<H> {
         if !resolver.resolve(&mut batch.items, options.workers.unwrap_or(4))? {
             return Err(Error::corrupt("unresolved pack delta"));
         }
+        resolver.check_existing(self, &batch.items)?;
         publish::install(None, batch, &self.root.join("pack"), options, self.options.shared_repository)
     }
     pub fn receive_pack(&self, input: impl Read, options: &ReceiveOptions) -> Result<ReceivedPack<H>> {
         if options.strict {
             return Err(Error::unsupported("index-pack --strict"));
+        }
+        if let Some(path) = &options.pack_path {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => return Err(Error::invalid("pack already exists")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(Error::io("stat", path, e)),
+            }
         }
         let compression = options.compression.or(self.options.compression).unwrap_or(1);
         if !(-1..=9).contains(&compression) {
@@ -339,6 +348,7 @@ impl<H: HashKind> ObjectStore<H> {
                 return Err(Error::corrupt("unresolved pack delta"));
             }
         }
+        resolver.check_existing(self, &batch.items)?;
         if original != batch.items.len() {
             batch.checksum = thin::finish(temp.file(), &batch.items)?;
         }

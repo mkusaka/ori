@@ -48,6 +48,10 @@ fn compare<H: HashKind, const INTENT: bool>(
     index: &Index<H>,
     mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
 ) -> Result<()> {
+    // A sparse index may itself contain directories that require a tree walk.
+    if index.extension(b"sdir").is_none() {
+        return super::direct::compare::<H, INTENT>(store, old, index, emit);
+    }
     let view = Overlay { store, changed: RefCell::default() };
     let mut conflicts = Vec::new();
     let staged = snapshot::<H, INTENT>(&view, index, Some(&mut conflicts))?;

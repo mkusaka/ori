@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod build;
 mod cached;
+mod direct;
 pub use build::{trees_from_index, trees_with_cache};
 pub use cached::{diff_index, tree_to_index};
 pub mod merge;
