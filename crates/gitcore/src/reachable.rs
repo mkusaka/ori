@@ -26,6 +26,46 @@ use crate::tree::lookup_tree;
 use crate::usage::{b, errno};
 use crate::worktree::{get_worktrees, other_head_refs};
 
+mod roots;
+
+struct Pending<'a> {
+    repo: &'static Repository,
+    revs: &'a mut RevInfo,
+}
+
+impl roots::Roots for Pending<'_> {
+    type Store = crate::refs::Refs;
+
+    fn indexes(&mut self) {
+        self.revs.add_index_objects_to_pending(0);
+    }
+
+    fn store(&self) -> Self::Store {
+        get_main_ref_store(self.repo)
+    }
+
+    fn refs(&mut self, store: &Self::Store) {
+        store.for_each_ref(&mut |reference| add_one_ref(reference, self.revs));
+    }
+
+    fn head(&mut self, store: Self::Store) {
+        // Detached HEAD is not included in the list above.
+        store.head_ref(&mut |reference| add_one_ref(reference, self.revs));
+    }
+
+    fn other_heads(&mut self) {
+        other_head_refs(self.repo, &mut |reference| add_one_ref(reference, self.revs));
+    }
+
+    fn rebase(&mut self) {
+        add_rebase_files(self.revs);
+    }
+
+    fn reflogs(&mut self) {
+        self.revs.add_reflogs_to_pending(0);
+    }
+}
+
 /// `struct connectivity_progress`
 struct ConnectivityProgress<'a> {
     progress: Option<&'a mut Progress>,
@@ -192,24 +232,7 @@ pub fn mark_reachable_objects(
     revs.blob_objects = true;
     revs.tree_objects = true;
 
-    // Add all refs from the index file
-    revs.add_index_objects_to_pending(0);
-
-    // Add all external refs
-    let refs = get_main_ref_store(r);
-    refs.for_each_ref(&mut |reference| add_one_ref(reference, revs));
-
-    // detached HEAD is not included in the list above
-    refs.head_ref(&mut |reference| add_one_ref(reference, revs));
-    other_head_refs(r, &mut |reference| add_one_ref(reference, revs));
-
-    // rebase autostash and orig-head
-    add_rebase_files(revs);
-
-    // Add all reflog info
-    if mark_reflog {
-        revs.add_reflogs_to_pending(0);
-    }
+    roots::collect(&mut Pending { repo: r, revs }, mark_reflog);
 
     let mut cp = ConnectivityProgress { progress, count: 0 };
     if let Some(bitmap_git) = prepare_bitmap_walk(revs, false) {

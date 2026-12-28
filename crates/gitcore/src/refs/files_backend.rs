@@ -1116,6 +1116,119 @@ fn refs_rename_ref_available(refs: Refs, old_refname: &[u8], new_refname: &[u8])
     ok
 }
 
+mod order;
+
+struct FilesEffects<'a> {
+    store: &'a FilesRefStore,
+    refs: Refs,
+    transaction: &'a mut RefTransaction,
+    data: &'a mut FilesTransactionData,
+    err: &'a mut Vec<u8>,
+}
+
+impl order::Prepare for FilesEffects<'_> {
+    type Error = RefTransactionError;
+
+    fn stage(&mut self) -> RefResult {
+        self.store.do_prepare(self.refs, self.transaction, self.data, self.err)
+    }
+
+    fn count(&self) -> usize {
+        self.transaction.updates.len()
+    }
+
+    fn release(&mut self, index: usize) {
+        let update = &mut self.transaction.updates[index];
+        if let Some(lock) = update.lock.take() {
+            unlock_ref(&mut self.data.locks[lock]);
+            self.store.try_remove_empty_parents(self.refs, &update.refname, REMOVE_EMPTY_PARENTS_REF);
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(packed_transaction) = self.data.packed_transaction.take() {
+            let mut err = Vec::new();
+            if packed_transaction.abort(&mut err).is_err() {
+                error!("error aborting transaction: {}", b(&err));
+            }
+        }
+        if self.data.packed_refs_locked {
+            packed_refs_unlock(self.store.packed_ref_store);
+        }
+        self.transaction.state = RefTransactionState::Closed;
+    }
+}
+
+impl order::Finish for FilesEffects<'_> {
+    type Error = RefTransactionError;
+
+    fn update(&mut self, index: usize, prefer_symlink_refs: bool) -> RefResult {
+        let update = &mut self.transaction.updates[index];
+        if update.rejection.is_some() {
+            return Ok(());
+        }
+        if update.flags & (REF_NEEDS_COMMIT | REF_LOG_ONLY) != 0 {
+            self.store.parse_and_write_reflog(self.refs, update, self.data, self.err)?;
+        }
+        let Some(lock_idx) = update.lock else { return Ok(()) };
+        let lock = self.data.lock(lock_idx);
+        // Fall back to a regular symbolic reference if creating a symlink fails.
+        if let Some(new_target) = update.new_target.as_ref().filter(|_| prefer_symlink_refs)
+            && create_ref_symlink(lock, new_target)
+        {
+            return Ok(());
+        }
+        if update.flags & REF_NEEDS_COMMIT != 0 {
+            self.store.clear_loose_ref_cache();
+            if !commit_ref(lock) {
+                addf!(*self.err, "couldn't set '{}'", b(&lock.ref_name));
+                unlock_ref(&mut self.data.locks[lock_idx]);
+                update.lock = None;
+                return Err(RefTransactionError::Generic);
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_reflogs(&mut self) {
+        // On error a reference without a reflog is less bad than the opposite.
+        for update in self.transaction.updates.iter().filter(|u| u.rejection.is_none()) {
+            if update.flags & REF_DELETING != 0
+                && update.flags & (REF_LOG_ONLY | REF_IS_PRUNING) == 0
+                && unlink_or_warn(&self.store.reflog_path(self.refs, &update.refname)) == 0
+            {
+                self.store.try_remove_empty_parents(self.refs, &update.refname, REMOVE_EMPTY_PARENTS_REFLOG);
+            }
+        }
+    }
+
+    fn packed(&mut self) -> RefResult {
+        if let Some(mut packed_transaction) = self.data.packed_transaction.take() {
+            packed_transaction.commit(self.err)?;
+        }
+        Ok(())
+    }
+
+    fn count(&self) -> usize {
+        self.transaction.updates.len()
+    }
+
+    fn loose(&mut self, index: usize) -> RefResult {
+        let update = &mut self.transaction.updates[index];
+        if update.rejection.is_none() && update.flags & REF_DELETING != 0 && update.flags & REF_LOG_ONLY == 0 {
+            update.flags |= REF_DELETED_RMDIR;
+            if update.type_ & REF_ISPACKED == 0 || update.type_ & REF_ISSYMREF != 0 {
+                let path = self.store.ref_path(self.refs, &update.refname);
+                if unlink(&path) != 0 && errno() != libc::ENOENT {
+                    append_errno_message(self.err, "unable to unlink", &path);
+                    return Err(RefTransactionError::Generic);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct FilesTransactionData {
     packed_transaction: Option<RefTransaction>,
@@ -1370,22 +1483,7 @@ impl FilesRefStore {
 
     /// Unlocks any references that are still locked, and closes the transaction.
     fn transaction_cleanup(&self, refs: Refs, transaction: &mut RefTransaction, mut data: FilesTransactionData) {
-        for update in &mut transaction.updates {
-            if let Some(lock) = update.lock.take() {
-                unlock_ref(&mut data.locks[lock]);
-                self.try_remove_empty_parents(refs, &update.refname, REMOVE_EMPTY_PARENTS_REF);
-            }
-        }
-        if let Some(packed_transaction) = data.packed_transaction {
-            let mut err = Vec::new();
-            if packed_transaction.abort(&mut err).is_err() {
-                error!("error aborting transaction: {}", b(&err));
-            }
-        }
-        if data.packed_refs_locked {
-            packed_refs_unlock(self.packed_ref_store);
-        }
-        transaction.state = RefTransactionState::Closed;
+        order::cleanup(&mut FilesEffects { store: self, refs, transaction, data: &mut data, err: &mut Vec::new() });
     }
 
     fn do_prepare(
@@ -1532,63 +1630,7 @@ impl FilesRefStore {
     ) -> RefResult {
         let prefer_symlink_refs = self.write_options(refs).prefer_symlink_refs;
 
-        // Perform updates first so live commits remain referenced.
-        for update in transaction.updates.iter_mut().filter(|u| u.rejection.is_none()) {
-            if update.flags & (REF_NEEDS_COMMIT | REF_LOG_ONLY) != 0 {
-                self.parse_and_write_reflog(refs, update, data, err)?;
-            }
-            let Some(lock_idx) = update.lock else { continue };
-            let lock = data.lock(lock_idx);
-            // We try creating a symlink, if that succeeds we continue. If not,
-            // we create a regular symbolic reference.
-            if let Some(new_target) = update.new_target.as_ref().filter(|_| prefer_symlink_refs)
-                && create_ref_symlink(lock, new_target)
-            {
-                continue;
-            }
-            if update.flags & REF_NEEDS_COMMIT != 0 {
-                self.clear_loose_ref_cache();
-                if !commit_ref(lock) {
-                    addf!(*err, "couldn't set '{}'", b(&lock.ref_name));
-                    unlock_ref(&mut data.locks[lock_idx]);
-                    update.lock = None;
-                    return Err(RefTransactionError::Generic);
-                }
-            }
-        }
-
-        // Now that updates are safely completed, we can perform deletes. First
-        // delete the reflogs, since in the unexpected event of an error leaving
-        // a reference without a reflog is less bad than the opposite.
-        for update in transaction.updates.iter().filter(|u| u.rejection.is_none()) {
-            if update.flags & REF_DELETING != 0
-                && update.flags & (REF_LOG_ONLY | REF_IS_PRUNING) == 0
-                && unlink_or_warn(&self.reflog_path(refs, &update.refname)) == 0
-            {
-                self.try_remove_empty_parents(refs, &update.refname, REMOVE_EMPTY_PARENTS_REFLOG);
-            }
-        }
-
-        // Then delete any packed versions of the references, while retaining
-        // the lock.
-        if let Some(mut packed_transaction) = data.packed_transaction.take() {
-            packed_transaction.commit(err)?;
-        }
-
-        // Now delete the loose versions of the references.
-        for update in transaction.updates.iter_mut().filter(|u| u.rejection.is_none()) {
-            if update.flags & REF_DELETING != 0 && update.flags & REF_LOG_ONLY == 0 {
-                update.flags |= REF_DELETED_RMDIR;
-                if update.type_ & REF_ISPACKED == 0 || update.type_ & REF_ISSYMREF != 0 {
-                    // It is a loose reference.
-                    let path = self.ref_path(refs, &update.refname);
-                    if unlink(&path) != 0 && errno() != libc::ENOENT {
-                        append_errno_message(err, "unable to unlink", &path);
-                        return Err(RefTransactionError::Generic);
-                    }
-                }
-            }
-        }
+        order::finish(&mut FilesEffects { store: self, refs, transaction, data, err }, prefer_symlink_refs)?;
         self.clear_loose_ref_cache();
         Ok(())
     }
@@ -1726,10 +1768,7 @@ impl RefStorageBe for FilesRefStore {
         files_downcast(refs, REF_STORE_WRITE, "ref_transaction_prepare");
         if transaction.flags & REF_TRANSACTION_FLAG_INITIAL == 0 && !transaction.updates.is_empty() {
             let mut data = FilesTransactionData::default();
-            if let Err(e) = self.do_prepare(refs, transaction, &mut data, err) {
-                self.transaction_cleanup(refs, transaction, data);
-                return Err(e);
-            }
+            order::prepare(&mut FilesEffects { store: self, refs, transaction, data: &mut data, err })?;
             transaction.backend_data = Some(Box::new(data));
         }
         transaction.state = RefTransactionState::Prepared;

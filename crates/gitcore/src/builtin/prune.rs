@@ -79,7 +79,9 @@ impl Prune {
     }
 
     fn prune_object(&mut self, oid: &ObjectId, fullpath: &[u8]) {
-        if self.is_object_reachable(oid) {
+        use crate::prune_packed::decision::{Action, prune};
+        let reachable = self.is_object_reachable(oid);
+        if reachable {
             return;
         }
         let Some(st) = lstat(fullpath) else {
@@ -87,14 +89,15 @@ impl Prune {
             error!(raw "Could not stat '{}'", b(fullpath));
             return;
         };
-        if !self.expired(st.st_mtime) {
+        let action = prune(reachable, st.st_mtime as u64, self.expire, self.show_only);
+        if matches!(action, Action::Keep) {
             return;
         }
-        if self.show_only || self.verbose {
+        if matches!(action, Action::Show) || self.verbose {
             let info = self.revs.repo.objects().object_info(oid);
             printf!("{} {}\n", oid, info.map_or("unknown", |(ty, _)| ty.name()));
         }
-        if !self.show_only {
+        if matches!(action, Action::Delete) {
             unlink_or_warn(fullpath);
         }
     }

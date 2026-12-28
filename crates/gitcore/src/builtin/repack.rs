@@ -31,6 +31,47 @@ use crate::usage::b;
 use crate::wt_status::wt_status_get_state;
 use std::cell::{Cell, RefCell};
 
+mod order;
+
+struct Replacement<'a, F> {
+    repo: &'static Repository,
+    names: &'a mut StringList<GeneratedPack>,
+    existing: &'a mut ExistingPacks,
+    geometry: &'a PackGeometry,
+    packdir: &'a [u8],
+    packtmp: &'a [u8],
+    incremental_midx: bool,
+    show_progress: bool,
+    refresh: F,
+}
+
+impl<F: FnMut(&StringList<GeneratedPack>, &mut ExistingPacks) -> i32> order::Batch for Replacement<'_, F> {
+    fn count(&self) -> usize {
+        self.names.items.len()
+    }
+
+    fn install(&mut self, i: usize) {
+        let item = &mut self.names.items[i];
+        let Some(pack) = &mut item.util else { BUG!("the pack '{}' has no files", b(&item.string)) };
+        pack.install(&item.string, self.packdir, self.packtmp);
+    }
+
+    fn refresh(&mut self) -> i32 {
+        (self.refresh)(self.names, self.existing)
+    }
+
+    fn retire(&mut self) {
+        self.existing.remove_redundant(self.packdir, self.incremental_midx);
+        if self.geometry.split_factor != 0 {
+            self.geometry.remove_redundant(self.names, self.existing, self.packdir, self.incremental_midx);
+        }
+    }
+
+    fn prune(&mut self) {
+        prune_packed_objects(self.repo, if self.show_progress { PRUNE_PACKED_VERBOSE } else { 0 });
+    }
+}
+
 // Bits of `pack_everything`
 const ALL_INTO_ONE: i32 = 1;
 const LOOSEN_UNREACHABLE: i32 = 2;
@@ -644,54 +685,56 @@ pub fn cmd_repack(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, _repo: 
 
     repo.objects().close();
 
-    // Ok we have prepared all new packfiles.
-    for item in &mut names.items {
-        let Some(pack) = &mut item.util else { BUG!("the pack '{}' has no files", b(&item.string)) };
-        pack.install(&item.string, &packdir, &packtmp);
-    }
-    // End of pack replacement.
-
-    if delete_redundant && all_into_one {
-        if incremental_midx {
-            existing.retain_midx_packs();
-        }
-        existing.mark_for_deletion(&names);
-    }
-
-    if midx {
-        let ret = repack_write_midx(&RepackWriteMidxOpts {
-            existing: &existing,
+    let ret = order::publish(
+        &mut Replacement {
+            repo,
+            names: &mut names,
+            existing: &mut existing,
             geometry: &geometry,
-            names: &names,
-            refs_snapshot: refs_snapshot.as_ref().map(|snapshot| snapshot.path()),
             packdir: &packdir,
+            packtmp: &packtmp,
+            incremental_midx,
             show_progress,
-            write_bitmaps: write_bitmaps == Some(true),
-            midx_must_contain_cruft,
-            midx_split_factor: midx_split_factor as u32,
-            mode: write_midx,
-        });
-        if ret != 0 {
-            return ret;
-        }
+            refresh: |names: &StringList<GeneratedPack>, existing: &mut ExistingPacks| {
+                if delete_redundant && all_into_one {
+                    if incremental_midx {
+                        existing.retain_midx_packs();
+                    }
+                    existing.mark_for_deletion(names);
+                }
+                if midx {
+                    let ret = repack_write_midx(&RepackWriteMidxOpts {
+                        existing,
+                        geometry: &geometry,
+                        names,
+                        refs_snapshot: refs_snapshot.as_ref().map(|snapshot| snapshot.path()),
+                        packdir: &packdir,
+                        show_progress,
+                        write_bitmaps: write_bitmaps == Some(true),
+                        midx_must_contain_cruft,
+                        midx_split_factor: midx_split_factor as u32,
+                        mode: write_midx,
+                    });
+                    if ret != 0 {
+                        return ret;
+                    }
+                }
+                repo.objects().reprepare();
+                0
+            },
+        },
+        delete_redundant,
+    );
+    if ret != 0 {
+        return ret;
     }
 
-    repo.objects().reprepare();
-
-    if delete_redundant {
-        existing.remove_redundant(&packdir, incremental_midx);
-
-        if geometry.split_factor != 0 {
-            geometry.remove_redundant(&names, &existing, &packdir, incremental_midx);
-        }
-        prune_packed_objects(repo, if show_progress { PRUNE_PACKED_VERBOSE } else { 0 });
-
-        if !keep_unreachable
-            && (pack_everything & LOOSEN_UNREACHABLE == 0 || unpack_unreachable.is_some())
-            && is_repository_shallow(repo)
-        {
-            prune_shallow(PRUNE_QUICK);
-        }
+    if delete_redundant
+        && !keep_unreachable
+        && (pack_everything & LOOSEN_UNREACHABLE == 0 || unpack_unreachable.is_some())
+        && is_repository_shallow(repo)
+    {
+        prune_shallow(PRUNE_QUICK);
     }
 
     if run_update_server_info {

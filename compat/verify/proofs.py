@@ -51,7 +51,45 @@ PATTERN, EXPRESSION = {"pcre2_new", "pcre2_drop", "jit_compile"}, {"regex_new", 
 
 CE = SRC + 'cache_entry.rs'
 CE_POOL = {'entry_size', 'chunk_size', 'fits', 'chunk_layout', 'alloc', 'new_chunk', 'close', 'release_chunk', 'deref', 'drop'}
+FILES_ORDER = SRC + "refs/files_backend/order.rs"
+PACKED_PUBLISH = SRC + "refs/packed_backend/publish.rs"
+DECISION = SRC + "prune_packed/decision.rs"
+REPACK_ORDER = SRC + "builtin/repack/order.rs"
+ROOT_CALLS = SRC + "reachable/roots.rs"
 PROOFS = [
+    ("S06", "verus", "compat/verify/files_order.rs", set(), [
+        ("prepare", FILES_ORDER, "cleanup(tx);", "", "postcondition not satisfied"),
+        ("cleanup", FILES_ORDER, "tx.close();", "", "postcondition not satisfied"),
+        ("cleanup", FILES_ORDER, "tx.release(i);", "", "invariant not satisfied at end of loop body"),
+    ]),
+    ("S07", "verus", "compat/verify/files_order.rs", set(), [
+        ("finish", FILES_ORDER, "tx.update(j, symlinks)?;", "", "invariant not satisfied at end of loop body"),
+        ("finish", FILES_ORDER, "tx.loose(i)?;", "", "invariant not satisfied at end of loop body"),
+    ]),
+    ("S08", "verus", "compat/verify/files_order.rs", set(), [
+        ("finish", PACKED_PUBLISH, "let result = tx.replace();", "let result = Ok(());", "postcondition not satisfied"),
+        ("finish", PACKED_PUBLISH, "tx.cleanup();", "", "postcondition not satisfied"),
+        ("finish", FILES_ORDER, "tx.packed()?;", "let _ = tx.packed();", "invariant not satisfied before loop"),
+    ]),
+    ("R06", "verus", "compat/verify/prune.rs", set(), [
+        ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
+        ("prune", DECISION, "mtime > expire", "mtime < expire", "postcondition not satisfied"),
+        ("duplicate", DECISION, "if !packed {", "if packed {", "postcondition not satisfied"),
+        ("duplicate", DECISION, "if !packed {\n        Action::Keep\n    } else if dry_run",
+         "if !packed { Action::Keep } else if false", "postcondition not satisfied"),
+        ("prune", DECISION, "mtime > expire {\n        Action::Keep\n    } else if dry_run",
+         "mtime > expire { Action::Keep } else if false", "postcondition not satisfied"),
+    ]),
+    ("R07", "verus", "compat/verify/repack_order.rs", set(), [
+        ("publish", REPACK_ORDER, "batch.install(i);", "", "invariant not satisfied at end of loop body"),
+        ("publish", REPACK_ORDER, "batch.retire();", "", "precondition not satisfied"),
+        ("publish", REPACK_ORDER, "batch.prune();", "", "postcondition not satisfied"),
+        ("publish", REPACK_ORDER, "ret == 0 && remove", "remove", "precondition not satisfied"),
+    ]),
+    ("R05", "verus", "compat/verify/roots.rs", set(), [
+        ("collect", ROOT_CALLS, f"roots.{call};", "", "postcondition not satisfied")
+        for call in ("indexes()", "refs(&store)", "head(store)", "other_heads()", "rebase()", "reflogs()")
+    ]),
     ('U02', 'kani', 'cache_entry::proofs::u02_views', CE_POOL | {'get', 'clone', 'preload_skip'}, [
         ('preload_skip', SRC + 'preload_index.rs', '    ce.stage() != 0 ||', '    ce.mark_uptodate();\n    ce.stage() != 0 ||', 'read only'),
         ('get', CE, '        &self.0[i]\n', '        &self.0[0]\n', 'selected entry'),

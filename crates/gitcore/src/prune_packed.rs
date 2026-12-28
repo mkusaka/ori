@@ -7,6 +7,8 @@ use crate::repository::Repository;
 use crate::usage::b;
 use crate::wrapper::{rmdir, unlink_or_warn};
 
+pub(crate) mod decision;
+
 pub const PRUNE_PACKED_DRY_RUN: u32 = 1;
 pub const PRUNE_PACKED_VERBOSE: u32 = 2;
 
@@ -17,11 +19,14 @@ pub fn prune_packed_objects(r: &'static Repository, opts: u32) {
     for_each_loose_file_in_source(
         r.objects().source(),
         Some(&mut |oid, path| {
-            if !has_object_pack(r, oid) {
-            } else if dry_run {
-                printf!("rm -f {}\n", b(path));
-            } else {
-                unlink_or_warn(path);
+            match decision::duplicate(has_object_pack(r, oid), dry_run) {
+                decision::Action::Keep => {}
+                decision::Action::Show => {
+                    printf!("rm -f {}\n", b(path));
+                }
+                decision::Action::Delete => {
+                    unlink_or_warn(path);
+                }
             }
             0
         }),

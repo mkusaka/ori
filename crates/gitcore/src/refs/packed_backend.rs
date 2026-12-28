@@ -816,6 +816,32 @@ pub(crate) fn is_packed_transaction_needed(ref_store: Refs, transaction: &RefTra
         })
 }
 
+mod publish;
+
+struct PackedPublication<'a> {
+    store: &'a PackedRefStore,
+    transaction: &'a mut RefTransaction,
+    tempfile: &'a mut Tempfile,
+    path: &'a [u8],
+    err: &'a mut Vec<u8>,
+}
+
+impl publish::Publication for PackedPublication<'_> {
+    type Error = RefTransactionError;
+
+    fn replace(&mut self) -> RefResult {
+        if !self.tempfile.rename(self.path) {
+            addf!(*self.err, "error replacing {}: {}", b(&*self.store.path.borrow()), strerror(errno()));
+            return Err(RefTransactionError::Generic);
+        }
+        Ok(())
+    }
+
+    fn cleanup(&mut self) {
+        self.store.cleanup(self.transaction);
+    }
+}
+
 impl RefStorageBe for PackedRefStore {
     fn name(&self) -> &'static str {
         "packed"
@@ -869,13 +895,13 @@ impl RefStorageBe for PackedRefStore {
         self.clear_snapshot();
         let packed_refs_path = self.lock.borrow().locked_path();
         let Some(mut tempfile) = self.tempfile.take() else { BUG!("no new packed-refs file was prepared") };
-        let mut result = Ok(());
-        if !tempfile.rename(&packed_refs_path) {
-            addf!(*err, "error replacing {}: {}", b(&*self.path.borrow()), strerror(errno()));
-            result = Err(RefTransactionError::Generic);
-        }
-        self.cleanup(transaction);
-        result
+        publish::finish(&mut PackedPublication {
+            store: self,
+            transaction,
+            tempfile: &mut tempfile,
+            path: &packed_refs_path,
+            err,
+        })
     }
 
     fn transaction_abort(&self, refs: Refs, transaction: &mut RefTransaction, _err: &mut Vec<u8>) -> RefResult {
