@@ -1,0 +1,32 @@
+name: Native fori build
+description: Install pinned Rust and upstream Git, build fori when needed
+inputs:
+  mode:
+    description: lint, tests, controls or release
+    default: release
+runs:
+  using: composite
+  steps:
+    - if: inputs.mode != 'lint'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: .work/upstream-install
+        key: fori-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('compat/upstream/BASE', 'compat/upstream/build.sh', 'crates/fori/ci/upstream.sh') }}
+    - if: inputs.mode != 'lint'
+      shell: bash
+      run: bash crates/fori/ci/upstream.sh
+    - if: inputs.mode != 'controls'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: |
+          ~/.cargo/registry
+          crates/fori/target
+        key: fori-rust-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ inputs.mode }}-${{ hashFiles('crates/fori/Cargo.lock') }}
+    - if: inputs.mode != 'controls'
+      shell: bash
+      working-directory: crates/fori
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+    - if: inputs.mode == 'release'
+      shell: bash
+      working-directory: crates/fori
+      run: cargo build --locked --release -p fori

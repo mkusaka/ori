@@ -25,6 +25,8 @@ rustix = { version = "1.1.7", features = ["fs", "process"] }
 sha1 = { version = "0.11.0", default-features = false }
 sha1dc = "0.1.5"
 sha2 = { version = "0.11.3", default-features = false }
+signal-hook = { version = "0.4.7", default-features = false, features = ["iterator"] }
+smol = "2.0.2"
 zlib-rs = { version = "0.6.10", default-features = false, features = ["std", "rust-allocator"] }
 
 [workspace.lints.rust]

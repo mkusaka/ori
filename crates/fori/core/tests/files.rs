@@ -1,0 +1,67 @@
+#![forbid(unsafe_code)]
+use fori_core::{FileMode, Lock, Reason, TempFile};
+use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM};
+use std::{fs, io::Write, os::unix::process::ExitStatusExt, process::Command};
+
+type Test = Result<(), Box<dyn std::error::Error>>;
+
+#[test]
+fn publication() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-lock-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let target = dir.join("index");
+    let mut first = Lock::take(&target, FileMode::Normal)?;
+    first.write_all(b"candidate")?;
+    let closed = first.close()?;
+    assert!(!target.exists());
+    assert_eq!(fs::read(closed.path())?, b"candidate");
+    assert!(matches!(Lock::take(&target,0o666),Err(e) if matches!(e.reason(),Reason::Locked(_))));
+    closed.commit()?;
+    let mut temp = TempFile::new(&dir, FileMode::ReadOnly)?;
+    temp.write_all(b"new")?;
+    assert!(temp.persist_new(&target).is_err());
+    assert_eq!(fs::read(&target)?, b"candidate");
+    let own = Lock::take(&target, FileMode::Private)?.close()?;
+    let mut hook = Command::new("sh");
+    hook.env("GIT_INDEX_FILE", own.path())
+        .args(["-c", r#"printf hook > "$GIT_INDEX_FILE.lock" && mv "$GIT_INDEX_FILE.lock" "$GIT_INDEX_FILE""#]);
+    assert_eq!(fori_core::child::hook(hook, None)?, 0);
+    own.commit()?;
+    assert_eq!(fs::read(&target)?, b"hook");
+    drop(Lock::take(&target, FileMode::Normal)?);
+    TempFile::new(&dir, FileMode::Private)?.persist_new(&dir.join("new"))?;
+    TempFile::new(&dir, FileMode::Normal)?.persist(&target)?;
+    assert_eq!(fs::read_dir(&dir)?.count(), 2);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn signal_cleanup() -> Test {
+    if let Some(dir) = std::env::var_os("FORI_TEST_SIGNAL_DIR") {
+        let dir = std::path::Path::new(&dir);
+        let _closed = Lock::take(&dir.join("index"), FileMode::Normal)?.close()?;
+        let _temp = TempFile::new(dir, FileMode::Private)?;
+        let _open = Lock::take(&dir.join("ref"), FileMode::Normal)?;
+        signal_hook::low_level::raise(std::env::var("FORI_TEST_SIGNAL")?.parse()?)?;
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        return Err("signal ignored".into());
+    }
+    let dir = std::env::temp_dir().join(format!("fori-interrupt-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("foreign.lock"), b"other")?;
+    for sig in [SIGINT, SIGTERM, SIGHUP, SIGPIPE, SIGQUIT] {
+        let status = Command::new(std::env::current_exe()?)
+            .args(["--exact", "signal_cleanup"])
+            .env("FORI_TEST_SIGNAL_DIR", &dir)
+            .env("FORI_TEST_SIGNAL", sig.to_string())
+            .current_dir(&dir)
+            .output()?
+            .status;
+        assert_eq!(status.signal(), Some(sig), "{status}");
+        assert_eq!(fs::read(dir.join("foreign.lock"))?, b"other");
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

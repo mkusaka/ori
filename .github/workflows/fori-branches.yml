@@ -1,0 +1,10 @@
+# GitHub ANDs branch and path filters, so unfiltered branch pushes need a caller.
+name: fori branch
+on:
+  push:
+    branches: ['fori-ci/**', '!fori-ci/bench**']
+permissions:
+  contents: read
+jobs:
+  ci:
+    uses: ./.github/workflows/fori.yml

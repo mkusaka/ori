@@ -1,0 +1,75 @@
+"""Run from the fori workspace. Unknown licence expressions fail closed."""
+
+import json, re, subprocess
+from pathlib import Path
+
+ALLOWED = {
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "GPL-2.0-only",
+    "GPL-2.0-or-later",
+    "Unlicense",
+    "CC0-1.0",
+}
+
+
+def allowed(expr):
+    parts = re.split(r"\s+(OR|AND)\s+|([()])", expr or "")
+    tokens = iter(t.strip() for t in parts if t and t.strip())
+
+    def parse():
+        options = [True]
+        op = False
+        for token in tokens:
+            if op:
+                if token == ")":
+                    return any(options), True
+                if token == "OR":
+                    options.append(True)
+                elif token != "AND":
+                    raise ValueError
+            else:
+                if token == "(":
+                    value, closed = parse()
+                    if not closed:
+                        raise ValueError
+                elif token in ("AND", "OR", ")"):
+                    raise ValueError
+                else:
+                    value = token in ALLOWED
+                options[-1] &= value
+            op = not op
+        if not op:
+            raise ValueError
+        return any(options), False
+
+    try:
+        return parse() == (True, False)
+    except ValueError:
+        return False
+
+
+metadata = json.loads(
+    subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"])
+)
+errors = []
+for p in metadata["packages"]:
+    if p["id"] not in metadata["workspace_members"]:
+        if not allowed(p["license"]):
+            errors.append(f"{p['name']}: {p['license']}")
+        continue
+    for target in p["targets"]:
+        path = Path(target["src_path"])
+        if set(target["kind"]) & {"lib", "bin", "proc-macro"} and not re.search(
+            r"^#!\[forbid\(unsafe_code\)\]$", path.read_text(), re.M
+        ):
+            errors.append(str(path))
+for path in Path(".").rglob("*.rs"):
+    if "target" not in path.parts and re.search(r"\bunsafe\b", path.read_text()):
+        errors.append(str(path))
+if errors:
+    raise SystemExit("\n".join(errors))
+print("Checked Rust sources and", len(metadata["packages"]), "packages")

@@ -144,8 +144,8 @@ impl<H: HashKind> Id<H> {
             return None;
         }
         let mut id = H::Bytes::default();
-        for (byte, pair) in id.as_mut().iter_mut().zip(digits.chunks_exact(2)) {
-            *byte = digit(pair[0])? << 4 | digit(pair[1])?;
+        for (byte, &[high, low]) in id.as_mut().iter_mut().zip(digits.as_chunks().0) {
+            *byte = digit(high)? << 4 | digit(low)?;
         }
         Some(Self(id))
     }
@@ -161,9 +161,8 @@ impl<H: HashKind> Id<H> {
     pub fn hex(&self) -> Hex {
         const DIGITS: &[u8; 16] = b"0123456789abcdef";
         let mut hex = Hex { digits: [0; 64], len: 2 * H::LEN };
-        for (pair, byte) in hex.digits.chunks_exact_mut(2).zip(self.as_bytes()) {
-            pair[0] = DIGITS[usize::from(byte >> 4)];
-            pair[1] = DIGITS[usize::from(byte & 15)];
+        for (pair, byte) in hex.digits.as_chunks_mut().0.iter_mut().zip(self.as_bytes()) {
+            *pair = [DIGITS[usize::from(byte >> 4)], DIGITS[usize::from(byte & 15)]];
         }
         hex
     }

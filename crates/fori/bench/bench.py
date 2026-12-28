@@ -1,0 +1,301 @@
+"""Paired process measurements. Run in a disposable directory, never the checkout."""
+
+import argparse, json, os, random, shutil, subprocess as sp, sys, tempfile, time
+from itertools import islice
+from statistics import median
+from pathlib import Path
+
+CONTROL = False
+TINY = os.getenv("FORI_BENCH") == "tiny"
+LINUX = sys.platform.startswith("linux")
+SOURCES = {
+    "go": ("golang/go", "6885bad7dd86880be6929c02085e5c7a67ff2887"),
+    "linux": ("torvalds/linux", "ffc253263a1375a65fa6c9f62a893e9767fbebfa"),
+}
+# group, label, argv, fixture change, warm starts per batch
+OPS = [
+    ("Asked by tools", "head", "rev-parse HEAD", "", 40),
+    *[
+        ("Looking", "status-" + s, "status --porcelain=v2 -z", s, 5)
+        for s in ("clean", "one", "hundred", "untracked")
+    ],
+    *[
+        ("Recording", "add-" + s, "add -- bench-input", s, 1)
+        for s in ("single", "thousand", "large")
+    ],
+    ("Looking", "staged", "diff --cached --raw -z", "stage", 10),
+    ("Recording", "commit", "commit -m record", "stage", 1),
+    ("Asked by tools", "batch", "cat-file --batch", "batch", 1),
+    ("Upkeep", "pack", "index-pack --stdin", "pack", 1),
+]
+
+
+def machine():
+    if LINUX:
+        model = sp.check_output(['lscpu'], text=True, env=dict(os.environ,LC_ALL='C'))
+        cpu = next((s.split(':',1)[1].strip() for s in model.splitlines() if s.startswith('Model name:')),os.uname().machine)
+    else:
+        cpu = sp.check_output(['sysctl','-n','machdep.cpu.brand_string'], text=True).strip()
+    return dict(cpu=cpu, load=os.getloadavg())
+
+
+def git(*args):
+    return sp.check_output([A, *args])
+
+
+def files(folder, n):
+    folder.mkdir()
+    for i in range(n):
+        (folder / str(i)).write_text(f"{i}\n")
+
+
+def fixture(name, root, cache):
+    repo = root / name
+    repo.mkdir()
+    os.chdir(repo)
+    git("init", "-q", "-b", "main")
+    git("config", "gc.auto", "0")
+    if TINY or name == "small":
+        files(Path("src"), 110 if TINY else 1200)
+        git("add", ".")
+        git("commit", "-qm", "base")
+        git("repack", "-ad")
+    else:
+        project, oid = SOURCES[name]
+        store = cache / oid
+        if not store.exists():
+            store.mkdir(parents=True)
+            git("-C", store, "init", "-q", "--bare")
+            git(
+                "-C",
+                store,
+                "fetch",
+                "--depth=1",
+                "--no-tags",
+                "https://github.com/" + project,
+                oid,
+            )
+            git("-C", store, "update-ref", "refs/heads/main", oid)
+            git("-C", store, "repack", "-ad")
+        # Reuse the exact pack, without alternates or a network remote.
+        for p in (store / "objects/pack").glob("pack-*"):
+            shutil.copyfile(p, Path(".git/objects/pack") / p.name)
+        shutil.copyfile(store / "shallow", ".git/shallow")
+        git("reset", "--hard", oid)
+    return repo
+
+
+def prepare(change, root, tracked):
+    path = Path("bench-input")
+    if change in ("one", "hundred"):
+        for p in tracked[: 1 if change == "one" else 100]:
+            with p.open("ab") as f:
+                f.write(b"change\n")
+    if change in ("single", "stage", "large"):
+        path.write_bytes(b"x" * (10 if TINY or change != "large" else 32 << 20))
+    if change in ("untracked", "thousand"):
+        if change=='untracked':
+            for i in range(2 if TINY else 100): files(Path(f'untracked-{i}'),5 if TINY else 100)
+        else: files(path,10 if TINY else 1000)
+    if change == "stage":
+        git("add", "bench-input")
+    if change == "batch":
+        ids = git("ls-files", "-s", "-z").split(b"\0")[:5000]
+        data = root / "ids"
+        data.write_bytes(b"".join(x.split()[1] + b"\n" for x in ids if x))
+        return data
+    if change == "pack":
+        pack = next(Path(".git/objects/pack").glob("*.pack")).absolute()
+        (root / "receive").mkdir(exist_ok=True)
+        os.chdir(root / "receive")
+        git("init", "-q")
+        return pack
+    return Path(os.devnull)
+
+
+def snapshot(root, ref):
+    # Keep immutable pack files linked. Reset loose objects, refs, logs and index together.
+    base = root / ref
+
+    def copy(src, dst):
+        if "/objects/pack/" in src:
+            return os.link(src, dst)
+        return shutil.copy2(src, dst)
+
+    shutil.rmtree(base, ignore_errors=True)
+    shutil.copytree(".git", base, copy_function=copy)
+
+    def restore():
+        shutil.rmtree(".git")
+        shutil.copytree(base, ".git", copy_function=copy)
+
+    return restore
+
+
+def measure(cmd, data, count, cold):
+    wall = cpu = peak = 0
+    with data.open("rb") as f:
+        if cold:
+            os.sync()
+            sp.run(
+                ["sudo", "-n", "tee", "/proc/sys/vm/drop_caches"],
+                input=b"3\n",
+                stdout=sp.DEVNULL,
+                check=True,
+            )
+        for _ in range(count):
+            f.seek(0)
+            start = time.perf_counter_ns()
+            p = sp.Popen(cmd, stdin=f, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+            _, status, u = os.wait4(p.pid, 0)
+            wall += time.perf_counter_ns() - start
+            p.returncode = os.waitstatus_to_exitcode(status)
+            if p.returncode:
+                raise RuntimeError(cmd)
+            cpu += u.ru_utime + u.ru_stime
+            peak = max(peak, u.ru_maxrss)
+    return dict(
+        wall_ns=wall / count, cpu_s=cpu / count, rss_bytes=peak * (1024 if LINUX else 1)
+    )
+
+
+def run(row, commands, data, restore, args):
+    outputs = []
+    for cmd, reset in zip(commands, restore):
+        reset()
+        with data.open("rb") as f:
+            outputs.append(sp.run(cmd, stdin=f, capture_output=True))
+    a, b = outputs
+    if a.returncode:
+        raise RuntimeError(a.stderr)
+    if b.returncode or a.stdout != b.stdout:
+        row["state"] = (
+            "not supported"
+            if b.returncode and b"not supported by fori yet" in b.stderr
+            else "invalid"
+        )
+        row["error"] = b.stderr[:300].decode(errors="replace")
+        return
+    if args.trace:
+        for label, cmd in zip("ab", commands):
+            restore[label == "b"]()
+            with data.open("rb") as f:
+                sp.run(
+                    ["strace", "-c", "-f", "-o", str(args.trace), *cmd],
+                    stdin=f,
+                    stdout=sp.DEVNULL,
+                    check=True,
+                )
+            lines=args.trace.read_text().splitlines()
+            end=lines[0].index('calls')+len('calls')
+            row[label]=int(lines[-1][:end].split()[-1])
+        print("|", row["name"], "|", row["a"], "|", row["b"], "|")
+        return
+    pairs = row["pairs"] = []
+    for i in range(args.pairs):
+        if i % 2 == 0:
+            first = random.randrange(2)
+        else:
+            first = 1 - first
+        pair = {}
+        for j in (first, 1 - first):
+            restore[j]()
+            pair["ab"[j]] = measure(commands[j], data, row["starts"], row["cold"])
+        pairs.append(pair)
+    row['ratio']=median(p['a']['wall_ns']/p['b']['wall_ns'] for p in pairs)
+
+
+def main():
+    global A
+    parser = argparse.ArgumentParser()
+    for key in ("a", "b", "json"):
+        parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--pairs", type=int, default=2 if TINY else 20)
+    parser.add_argument("--cache", type=Path, default=Path.home() / ".cache/fori-packs")
+    parser.add_argument("--cold", action="store_true")
+    parser.add_argument("--trace", type=Path)
+    args = parser.parse_args()
+    if args.pairs < (1 if TINY else 20):
+        parser.error("need 20 pairs")
+    A = args.a.absolute()
+    B = args.b.absolute()
+    output = args.json.absolute()
+    cache = args.cache.absolute()
+    if args.trace:
+        args.trace = args.trace.absolute()
+        print("|operation|upstream calls|fori calls|\n|---|---:|---:|")
+    host = machine()
+    rows = []
+    original = Path.cwd()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        os.environ.update(
+            HOME=str(root),
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            LC_ALL="C",
+        )
+        for role in ("AUTHOR", "COMMITTER"):
+            for k, v in dict(
+                NAME="Test", EMAIL="test@example.org", DATE="2024-01-01T00:00:00Z"
+            ).items():
+                os.environ[f"GIT_{role}_{k}"] = v
+        for size in ["small"] if TINY else ["small", *SOURCES]:
+            repo = fixture(size, root, cache)
+            tracked = [
+                Path(os.fsdecode(p)) for p in git("ls-files", "-z").split(b"\0") if p
+            ]
+
+            tracked = list(
+                islice((p for p in tracked if not p.is_symlink() and p.is_file()), 100)
+            )
+            for group, label, argv, change, count in OPS:
+                if label == "pack" and size == "small" and not TINY:
+                    continue
+                os.chdir(repo)
+                git("reset", "--hard", "HEAD")
+                git("clean", "-fdx")
+                data = prepare(change, root, tracked)
+                for ref in ["plain"] if CONTROL else ["plain", "untrackedCache"]:
+                    # Populate the optional extension before taking the snapshot.
+                    if ref != "plain":
+                        git("config", "core.untrackedCache", "true")
+                        git("status", "--porcelain=v2", "-z")
+                    restore = snapshot(root, ref)
+                    if ref == "plain":
+                        plain = restore
+                    for cold in (
+                        [False, True]
+                        if LINUX and args.cold and label in ("head", "status-clean")
+                        else [False]
+                    ):
+                        name = f"{size}/{label}/{ref}" + ("/cold" if cold else "")
+                        row = dict(
+                            host=host,
+                            name=name,
+                            group=group,
+                            reference=ref,
+                            cold=cold,
+                            starts=1 if TINY or cold else count,
+                            state="ok",
+                        )
+                        run(
+                            row,
+                            [[p, *argv.split()] for p in (A, B)],
+                            data,
+                            (restore, plain),
+                            args,
+                        )
+                        plain()
+                        rows.append(row)
+                        output.write_text(json.dumps(rows))
+                        if args.trace and row["state"] != "ok":
+                            print(f"|{name}|—|{row['state']}|")
+
+        os.chdir(original)
+    if any(r["state"] == "invalid" for r in rows):
+        sys.exit("invalid operation")
+
+
+if __name__ == "__main__":
+    main()

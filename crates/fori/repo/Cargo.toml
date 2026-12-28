@@ -13,3 +13,4 @@ workspace = true
 [dependencies]
 fori-core.workspace = true
 memchr.workspace = true
+rustix.workspace = true
