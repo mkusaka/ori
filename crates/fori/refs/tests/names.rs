@@ -34,6 +34,15 @@ fn check_ref_format() -> std::io::Result<()> {
             .status()?;
         assert_eq!(RefName::new(name.as_bytes()).is_ok(), status.success(), "{name}");
     }
+    for pattern in ["refs/heads/*", "refs/*/x*", "*/main", "*", "refs/head*x", "refs/no-star"] {
+        let status = Command::new(&git)
+            .env("HOME", std::env::temp_dir())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["check-ref-format", "--refspec-pattern", pattern])
+            .status()?;
+        assert_eq!(RefName::check_pattern(pattern.as_bytes()).is_ok(), status.success(), "{pattern}");
+    }
     Ok(())
 }
 

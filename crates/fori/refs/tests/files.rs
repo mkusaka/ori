@@ -225,6 +225,57 @@ fn upstream_writes() -> Test {
     writes::<Sha256>("sha256", true)
 }
 
+fn first_table<H: HashKind>(algo: &str) -> Test {
+    let path = std::env::temp_dir().join(format!("fori-first-table-{}-{algo}", std::process::id()));
+    fs::create_dir(&path)?;
+    let repo = Repo(path);
+    repo.git(&["init", "-b", "main", "--ref-format=reftable", &format!("--object-format={algo}")]);
+    repo.git(&["commit", "--allow-empty", "-m", "first"]);
+    let upstream = repo.0.join(".git/reftable");
+    let shadow = repo.0.join("shadow/reftable");
+    fs::create_dir_all(&shadow)?;
+    for file in fs::read_dir(&upstream)? {
+        let file = file?;
+        fs::copy(file.path(), shadow.join(file.file_name()))?;
+    }
+    let old = Id::<H>::parse(repo.git(&["rev-parse", "HEAD"]).trim_ascii())?;
+    repo.git(&["commit", "--allow-empty", "-m", "second"]);
+    let new = Id::<H>::parse(repo.git(&["rev-parse", "HEAD"]).trim_ascii())?;
+    let candidate = fori_refs::Reftable::<H>::new(repo.0.join("shadow"));
+    let edits = [Edit {
+        name: RefName::new(b"HEAD")?,
+        change: Change::Set(new),
+        expected: Expected::Id(old),
+        follow: Follow::Dereference,
+        message: b"commit: second",
+    }];
+    candidate
+        .prepare(Transaction {
+            edits: &edits,
+            committer: b"Test <test@example.org> 1700000000 +0000",
+            logs: LogPolicy::Normal,
+            hook: None,
+        })?
+        .commit()?;
+    let files = |path: &std::path::Path| -> std::io::Result<Vec<Vec<u8>>> {
+        fs::read_to_string(path.join("tables.list"))?.lines().map(|name| fs::read(path.join(name))).collect()
+    };
+    let actual = files(&shadow)?;
+    let expected = files(&upstream)?;
+    assert_eq!(actual.len(), expected.len());
+    for (a, b) in actual.iter().zip(expected) {
+        let offset = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        assert!(a == &b, "{algo} table differs at byte {offset}, lengths {} and {}", a.len(), b.len());
+    }
+    Ok(())
+}
+
+#[test]
+fn upstream_first_table_bytes() -> Test {
+    first_table::<Sha1>("sha1")?;
+    first_table::<Sha256>("sha256")
+}
+
 fn tables<H: HashKind>(algo: &str) -> Test {
     let path = std::env::temp_dir().join(format!("fori-tables-{}-{algo}", std::process::id()));
     fs::create_dir(&path)?;

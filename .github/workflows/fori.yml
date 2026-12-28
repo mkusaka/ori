@@ -66,8 +66,8 @@ jobs:
         # Machines with macOS are few: on main two kinds there, all four on the branches fori-ci/.
         main: ['${{ github.ref == ''refs/heads/main'' }}']
         exclude:
-          - {main: 'true', os: macos-26, kind: sha1-reftable}
-          - {main: 'true', os: macos-26, kind: sha256-files}
+          - {main: true, os: macos-26, kind: sha1-reftable}
+          - {main: true, os: macos-26, kind: sha256-files}
     runs-on: ${{ matrix.os }}
     steps:
       - *checkout

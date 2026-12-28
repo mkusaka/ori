@@ -21,17 +21,35 @@ pub(crate) fn local(name: &[u8]) -> bool {
 impl<'a> RefName<'a> {
     /// Like REFNAME_ALLOW_ONELEVEL: callers may also address HEAD and other root names.
     pub fn new(name: &'a [u8]) -> Result<Self> {
+        Self::check(name, false)?;
+        Ok(Self(name))
+    }
+
+    /// Validate a multi-component refspec pattern without making a wildcard
+    /// usable as the name of a file or as an update target.
+    pub fn check_pattern(name: &[u8]) -> Result<()> {
+        if !name.contains(&b'/') {
+            return Err(Error::invalid("expected multi-component pattern"));
+        }
+        Self::check(name, true)
+    }
+
+    fn check(name: &[u8], mut wildcard: bool) -> Result<()> {
         if name == b"@"
             || name.ends_with(b".")
             || name.windows(2).any(|pair| matches!(pair, b".." | b"@{"))
-            || name.iter().any(|b| matches!(b, 0..=32 | 127 | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\'))
+            || name.iter().any(|b| match b {
+                b'*' => !std::mem::take(&mut wildcard),
+                0..=32 | 127 | b'~' | b'^' | b':' | b'?' | b'[' | b'\\' => true,
+                _ => false,
+            })
             || name
                 .split(|b| *b == b'/')
                 .any(|part| part.is_empty() || part.starts_with(b".") || part.ends_with(b".lock"))
         {
             return Err(Error::invalid("invalid reference name"));
         }
-        Ok(Self(name))
+        Ok(())
     }
 
     pub fn qualified(name: &'a [u8]) -> Result<Self> {

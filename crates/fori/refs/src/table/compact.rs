@@ -49,7 +49,11 @@ fn compact<H: HashKind>(dir: &Path, geometric: bool, sync: bool) -> Result<()> {
         if !meta.is_file() {
             return Err(invalid());
         }
-        sizes.push(meta.len().saturating_sub(if H::LEN == 20 { 23 } else { 27 }));
+        // Git's table size excludes the footer. The geometric weight further
+        // excludes all but one byte of the header, even for an empty table.
+        let header = if H::LEN == 20 { 24 } else { 28 };
+        let footer = header + 44;
+        sizes.push(meta.len().checked_sub(footer + header - 1).ok_or_else(invalid)?);
     }
     let range = if geometric {
         let Some(range) = segment(&sizes) else {

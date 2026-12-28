@@ -159,7 +159,7 @@ impl TempFile {
 
     fn close(mut self) -> Result<Guard> {
         self.file.flush().map_err(|e| Error::io("flush", self.path(), e))?;
-        drop(self.file);
+        crate::close(self.file).map_err(|e| Error::io("close", &self.guard.0, e))?;
         Ok(self.guard)
     }
 

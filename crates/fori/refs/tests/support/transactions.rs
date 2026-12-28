@@ -282,6 +282,15 @@ pub(super) fn interleave<H: HashKind>(
         }
         git.git(&args);
         assert_eq!(backend.resolve(key)?.id, next);
+        if ours.0.join(".git/reftable/tables.list").exists() {
+            let ranges = |repo: &Repo| -> std::io::Result<Vec<String>> {
+                Ok(fs::read_to_string(repo.0.join(".git/reftable/tables.list"))?
+                    .lines()
+                    .filter_map(|line| line.rsplit_once('-').map(|(range, _)| range.to_owned()))
+                    .collect())
+            };
+            assert_eq!(ranges(ours)?, ranges(git)?, "compaction at step {step}");
+        }
         for args in [&["for-each-ref"][..], &["reflog", "show", "--all", "--format=%gD %H %gn %ge %gs"]] {
             assert_eq!(ours.git(args), git.git(args), "step {step}: {name}");
         }
