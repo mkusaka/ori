@@ -289,9 +289,9 @@ Changed after the measurements of Dec 28 2026: starting and "not looking at all"
 | 3 | For each command: what it observes and changes, and what may be moved or repeated | `add` cannot run filters before the lock: a filter saw the lock and other content was stored | Checked against Git |
 | 4 | `status`, `diff`, `diff --cached` of small repositories: index read in place, configuration read once | 145 at once: 1.29 to 0.99 s and 2.2 to 0.8 s of CPU time. The prototype does not read configuration or ignore files | 20 % faster than configured Git |
 | 5 | **One daemon per user that says what has changed** | 13,371 files, 20 at once: Git 0.60 s and 3.6 s of CPU time, nothing to look at 0.13 and 0.08 s. In chromium 4.8 s, with Git's own watcher 1.2 s, nothing to look at 0.05 s. These are limits; with a prototype of the daemon see below | Less CPU, memory and time with many worktrees, daemon included |
-| 6 | Several questions in one call | See above | Ten questions in less than the time of two commands |
+| 6 | Several questions in one call | 150 worktrees with four questions each 0.43 s, see below | Ten questions in less than the time of two commands |
 | 7 | `worktree add`: write files in parallel and build the index directly | 12,000 files up to the end of the first `status`: upstream 2.1 s, direct 1.9 s, cloned directories with all contents checked 2.0 s; cloning uses about 1 instead of 125 MB of disk | 20 % faster, or the space is worth it |
-| 8 | `add`: read and hash plain files without filters before the lock, check them again under it | Upstream holds `index.lock` meanwhile | Lock held for half the time, no update lost to ori |
+| 8 | `add`: read and hash plain files without filters before the lock, check them again under it | 60 MB: locked for 0.3 ms instead of 4.9 s, see below | Lock held for half the time, no update lost to ori |
 | 9 | `fetch` and `clone`: work while receiving, one connection for many requests | See above | 20 % faster to a finished worktree |
 | 10 | Kept results; an index of history by segments | Not measured | It is the largest part of a real workload |
 
@@ -459,12 +459,36 @@ One process watches all worktrees. `status` asks it what has changed since the l
 | 150 worktrees of 1,000 files at once (9) | 1.9 s, 3.9 s | 1.5 s, 0.7 s |
 | The same, one file changed in each (5) | 2.3 s, 3.7 s | 1.5 s, 0.7 s |
 
-- The daemon watched 151 worktrees with 8 MB of memory and needed about 1 ms of CPU time for an answer, which is not part of the table. It used 1 to 2 % of a processor while nobody asked; why is not known yet.
+- The daemon watched 151 worktrees with 8 MB of memory, needed about 0.5 ms of CPU time for an answer, which is not part of the table, and none while nobody asked.
 - All these worktrees together are just beyond the limit of `kern.maxvnodes`, which explains the wide range for Git.
-- **Compared with Git after random changes** (write, delete, rename, symlink, `add`, `commit`, `reset`, `checkout`, the daemon killed, its events stopped): no difference in the last 1,730 comparisons.
-  Before that the test had found four mistakes of the prototype, all in what `status` looks at and none in the watcher: symlinks in the place of directories (three) and a directory in the place of a tracked file. With one path of each answer left out, or without the cookie, it finds differences.
+- **Compared with Git after random changes**: write, delete, rename, symlinks, permissions, ignore files, names that differ in case or in the form of Unicode, `add`, `commit`, `reset`, `checkout`, the daemon killed, its events stopped.
+  After the last correction 11,414 comparisons with 21 seeds, 15 of them new, had no difference. With one path of each answer left out, or without the cookie, the test finds differences.
+- **What it found on the way is what the real one has to get right.** In the daemon: `.gitignore` was taken for something inside of `.git`. In `status`: symlinks in the place of directories; a directory in the place of a tracked file; two entries of the index for one file on a disk that ignores case, as linux has them;
+  the letters of a name on the disk and in the events; directories that may be listed but not entered, and the other way round. Some appeared only after several thousand comparisons.
 - **The journal of the daemon is proved** with Verus, on the source that the daemon is built from: an answer has every change since the token, or says that everything has to be looked at. Five broken copies fail. That FSEvents delivers what happened before the cookie is an assumption.
-- Not covered: a real restart of `fseventsd` (its end is noticed and leads to a full scan, but nobody has tried it), ignore files, filters, submodules, names that differ only in case, directories without permission to search them.
+  The mistake with `.gitignore` was outside of the proof: a proved part does not help if a change never reaches it.
+- Not covered: filters, submodules, nested repositories, sparse checkouts, and a real restart of `fseventsd`. An earlier version of this text said that its end is noticed. It was not: the daemon could not read the name of that process. It now finds it and asks the system to be told of its end, but no restart has been tried.
+
+### Several questions in one call: prototype
+
+Branch, HEAD, the last ten commits and `status`, with the daemon (8 runs, load about 115):
+
+| | Time | CPU time |
+|---|---|---|
+| One worktree, four commands of Git | 119 ms | 55 ms |
+| One worktree, one call | 29 ms | 9 ms |
+| 150 worktrees, only `status`, Git, all at once | 1.77 s | 2.3 s |
+| 150 worktrees, only `status`, the prototype, all at once | 1.25 s | 0.6 s and 0.07 s in the daemon |
+| 150 worktrees, all four questions, one call with 8 threads | **0.43 s** | 0.2 s and 0.06 s in the daemon |
+
+### `add`: prototype
+
+It reads, hashes and stores the files before it takes the lock. Under the lock it reads the index anew, looks whether the files are still the same, and puts the entries together. Plain files only, no filters; it drops the extensions of the index.
+
+- **The index is locked for 0.3 ms instead of 4.9 s** while a file of 60 MB is added (7 runs).
+- **41 at once**, one of them with 60 MB: with Git 40 fail because of the lock, with the prototype, which waits for it, none. Half and half: only those of Git fail. No entry was lost in any run (4 each), and `fsck` was content.
+- **Proved** with Verus on the source it is built from: every entry of the index that was read under the lock is in the new one, unless this `add` is about the same path, and everything added is there. Three broken copies fail. That the order is right is not proved yet, nor that the lock keeps others away.
+- Waiting for the lock differs from Git, which fails at once. It has to be an option, or be listed as a difference.
 
 ### Linux
 
@@ -480,4 +504,5 @@ CI of GitHub, 4 processors, linux with 98,000 files, Git 2.98.0. Two machines, a
 
 - **No sudden slowness with several worktrees**: one, two or three in turn took the same time each.
 - With a cold cache more threads than processors help, with a warm one they do not.
-- Starting is cheap: an empty program 0.3 ms, Git 0.5, **ori 0.8**. ori is slower than Git here, and what takes the time is to be found.
+- Starting is cheap: an empty program 0.3 ms, Git 0.5, **ori 0.8**. The main reason is known: the program holds 22,421 addresses that are adjusted at each start (Git 4,553), which writes to about 110 more pages.
+  Linked for a fixed address ori needs 0.60 instead of 0.78 ms. The price is that the program itself is always loaded at the same address, which makes attacks easier, so fewer such addresses are better; they are spread over the whole program. A more compact list of them (`relr`) did not help. An empty Rust program needs 0.1 ms more than one in C.
