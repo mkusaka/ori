@@ -49,7 +49,11 @@ impl<H: HashKind> Files<H> {
                 writeln!(&mut tmp, "^{}", target.hex().as_str()).map_err(err)?;
             }
         }
+        if self.sync {
+            fori_core::fsync(tmp.file()).map_err(|e| Error::io("sync packed references", &path, e))?;
+        }
         tmp.persist(&path)?;
+        crate::published();
         // The loose value can change during the rewrite. Never prune a different one.
         for (name, id) in candidates {
             let file = self.path(name, false)?;
@@ -64,6 +68,7 @@ impl<H: HashKind> Files<H> {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(Error::io("prune packed reference", &file, e)),
                 }
+                crate::published();
                 drop(lock);
                 prune(&file);
             }

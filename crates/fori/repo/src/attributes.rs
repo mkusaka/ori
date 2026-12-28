@@ -39,7 +39,7 @@ pub struct Attributes {
     values: Vec<Option<usize>>,
     pending: Vec<usize>,
 }
-fn valid(name: &[u8]) -> bool {
+pub(crate) fn valid(name: &[u8]) -> bool {
     !name.is_empty()
         && !name.starts_with(b"-")
         && name.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))

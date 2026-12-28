@@ -5,6 +5,10 @@ use fori_refs::{
 };
 use std::{fs, path::PathBuf, process::Command};
 
+#[cfg(unix)]
+#[path = "support/transactions.rs"]
+mod transactions;
+
 type Test = Result<(), Box<dyn std::error::Error>>;
 struct Repo(PathBuf);
 impl Drop for Repo {
@@ -13,22 +17,33 @@ impl Drop for Repo {
     }
 }
 impl Repo {
-    fn git(&self, args: &[&str]) -> Vec<u8> {
+    fn command(&self, args: &[&str]) -> Command {
         let git = std::env::var_os("FORI_GIT").map(PathBuf::from).unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git")
         });
         assert!(git.is_file(), "set FORI_GIT to upstream git");
-        let output = Command::new(git)
-            .current_dir(&self.0)
+        let mut cmd = Command::new(git);
+        cmd.current_dir(&self.0)
             .env("HOME", &self.0)
             .env("GIT_AUTHOR_DATE", "1700000000 +0000")
             .env("GIT_COMMITTER_DATE", "1700000000 +0000")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args(["-c", "user.email=test@example.org", "-c", "user.name=Test"])
-            .args(args)
-            .output()
-            .expect("run upstream");
+            .args([
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "user.name=Test",
+            ])
+            .args(args);
+        cmd
+    }
+    fn git(&self, args: &[&str]) -> Vec<u8> {
+        let output = self.command(args).output().expect("run upstream");
         assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
         output.stdout
     }
@@ -113,12 +128,10 @@ fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
         ("refs/heads/topic/a", Change::Delete, Expected::Any),
         ("refs/heads/side", Change::Delete, Expected::Any),
     ];
-    if !tables {
-        edits.extend([
-            ("HEAD", Change::Set(second), Expected::Any),
-            ("refs/heads/main", Change::Set(second), Expected::Any),
-        ]);
-    }
+    edits.extend([
+        ("HEAD", Change::Set(second), Expected::Any),
+        ("refs/heads/main", Change::Set(second), Expected::Any),
+    ]);
     for (name, change, expected) in edits {
         let message = "  test\t  this\nnow  ";
         let edit = Edit {
@@ -162,6 +175,11 @@ fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
             assert_eq!(fs::read(dir.join(log))?, fs::read(git.0.join(".git").join(log))?);
         }
     }
+    let backend: &dyn RefStore<H> = if tables { &stack } else { &store };
+    transactions::batches(backend, &git, first, &mut recorder)?;
+    transactions::refusals(backend, &git, first, recorder)?;
+    fs::remove_file(hook)?;
+    transactions::interleave(backend, &ours, &git, first, second)?;
     if tables {
         stack.pack_refs()?;
         assert_eq!(fs::read_to_string(dir.join("reftable/tables.list"))?.lines().count(), 1);
@@ -174,6 +192,7 @@ fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
     {
         assert_eq!(ours.git(args), git.git(args));
     }
+    transactions::race(backend, &ours, first, second)?;
     Ok(())
 }
 #[cfg(unix)]
@@ -221,6 +240,69 @@ fn tables<H: HashKind>(algo: &str) -> Test {
         }
         assert_eq!(log, repo.git(&["reflog", "--format=%H %gs", "HEAD"]));
     }
+    let id = store.resolve(head)?.id.ok_or("missing tip")?;
+    repo.git(&["worktree", "add", "-b", "linked-tip", "linked"]);
+    let root = repo.0.join(".git");
+    let linked = fori_refs::Reftable::<H>::with_common_dir(root.join("worktrees/linked"), &root);
+    repo.git(&["-C", "linked", "update-ref", "refs/worktree/local", "HEAD"]);
+    assert_eq!(linked.resolve(head)?.id, Some(id));
+    assert_eq!(linked.scan(b"refs/worktree/")?.len(), 1);
+    assert!(store.scan(b"refs/worktree/")?.is_empty());
+    let first = Id::parse(repo.git(&["rev-parse", "HEAD^"]).trim_ascii())?;
+    let edits = [Edit {
+        name: head,
+        expected: Expected::Id(id),
+        change: Change::Set(first),
+        follow: Follow::Dereference,
+        message: b"linked update",
+    }];
+    linked
+        .prepare(Transaction {
+            edits: &edits,
+            committer: b"Test <test@example.org> 1700000000 +0000",
+            logs: LogPolicy::Normal,
+            hook: None,
+        })?
+        .commit()?;
+    assert_eq!(repo.git(&["-C", "linked", "rev-parse", "HEAD"]).trim_ascii(), first.hex().as_bytes());
+    assert_eq!(repo.git(&["-C", "linked", "reflog", "-1", "--format=%gs"]).trim_ascii(), b"linked update");
+    assert_eq!(linked.resolve(RefName::new(b"main-worktree/HEAD")?)?.id, Some(id));
+    assert_eq!(store.resolve(RefName::new(b"worktrees/linked/HEAD")?)?.id, Some(first));
+    assert_eq!(store.reflog(RefName::new(b"refs/heads/linked-tip")?)?.at_index(0), Some(first));
+    assert_eq!(linked.reflog(head)?.at_index(0), Some(first));
+    let names: Vec<_> = (0..900).map(|i| format!("refs/heads/batch/{i:04}")).collect();
+    let edits = names
+        .iter()
+        .map(|name| -> fori_core::Result<_> {
+            Ok(Edit {
+                name: RefName::new(name.as_bytes())?,
+                change: Change::Set(id),
+                expected: Expected::Missing,
+                follow: Follow::Dereference,
+                message: b"batch",
+            })
+        })
+        .collect::<fori_core::Result<Vec<_>>>()?;
+    store
+        .prepare(Transaction {
+            edits: &edits,
+            committer: b"Test <test@example.org> 1700000000 +0000",
+            logs: LogPolicy::Normal,
+            hook: None,
+        })?
+        .commit()?;
+    let tip = format!("{}\n", id.hex().as_str());
+    for name in ["refs/heads/batch/0000", "refs/heads/batch/0450", "refs/heads/batch/0899"] {
+        assert_eq!(repo.git(&["rev-parse", name]), tip.as_bytes());
+        assert_eq!(repo.git(&["reflog", "--format=%H", name]), tip.as_bytes());
+    }
+    repo.git(&["refs", "verify"]);
+    let listing = repo.git(&["for-each-ref", "--format=%(refname)", "refs/heads/batch"]);
+    assert_eq!(listing, format!("{}\n", names.join("\n")).as_bytes());
+    repo.git(&["branch", "another"]);
+    repo.git(&["pack-refs", "--all"]);
+    assert_eq!(store.scan(b"refs/heads/batch/")?.len(), names.len());
+    assert_eq!(store.reflog(RefName::new(b"refs/heads/batch/0899")?)?.at_index(0), Some(id));
     Ok(())
 }
 

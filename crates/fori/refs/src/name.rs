@@ -11,7 +11,7 @@ pub enum Scope<'a> {
     Linked(&'a [u8]),
 }
 
-fn local(name: &[u8]) -> bool {
+pub(crate) fn local(name: &[u8]) -> bool {
     name.iter().all(|b| b.is_ascii_uppercase() || matches!(b, b'-' | b'_'))
         || name.starts_with(b"refs/worktree/")
         || name.starts_with(b"refs/bisect/")

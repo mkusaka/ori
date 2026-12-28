@@ -1,0 +1,259 @@
+use crate::{Attribute, Pattern, Resolved, discover::env_bool};
+use fori_core::{Error, Result};
+use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+
+#[derive(Default)]
+struct Magic {
+    top: bool,
+    literal: bool,
+    glob: bool,
+    icase: bool,
+    exclude: bool,
+    prefix: Option<usize>,
+    requirements: Vec<Requirement>,
+}
+struct Requirement {
+    name: Box<[u8]>,
+    kind: Kind,
+}
+enum Kind {
+    Set,
+    Unset,
+    Unspecified,
+    Value(Vec<u8>),
+}
+fn invalid() -> Error {
+    Error::invalid("invalid pathspec")
+}
+impl Requirement {
+    fn parse(word: &[u8]) -> Result<Self> {
+        let (name, kind) = match word {
+            [b'-', name @ ..] => (name, Kind::Unset),
+            [b'!', name @ ..] => (name, Kind::Unspecified),
+            _ => {
+                let mut pieces = word.splitn(2, |b| *b == b'=');
+                let name = pieces.next().ok_or_else(invalid)?;
+                let kind = if let Some(v) = pieces.next() {
+                    let mut value = Vec::new();
+                    let mut chars = v.iter().copied();
+                    while let Some(c) = chars.next() {
+                        let c = if c == b'\\' { chars.next().ok_or_else(invalid)? } else { c };
+                        if !c.is_ascii_alphanumeric() && !matches!(c, b',' | b'-' | b'_') {
+                            return Err(invalid());
+                        }
+                        value.push(c)
+                    }
+                    Kind::Value(value)
+                } else {
+                    Kind::Set
+                };
+                (name, kind)
+            }
+        };
+        if !crate::attributes::valid(name) {
+            return Err(invalid());
+        }
+        Ok(Self { name: name.into(), kind })
+    }
+    fn matches(&self, attrs: &Resolved<'_>) -> bool {
+        attrs.get(&self.name)
+            == match &self.kind {
+                Kind::Set => Attribute::Set,
+                Kind::Unset => Attribute::Unset,
+                Kind::Unspecified => Attribute::Unspecified,
+                Kind::Value(v) => Attribute::Value(v),
+            }
+    }
+}
+impl Magic {
+    fn word(&mut self, word: &[u8]) -> Result<()> {
+        match word {
+            b"" => (),
+            b"top" => self.top = true,
+            b"literal" => self.literal = true,
+            b"glob" => self.glob = true,
+            b"icase" => self.icase = true,
+            b"exclude" => self.exclude = true,
+            _ if word.starts_with(b"prefix:") => {
+                self.prefix = Some(
+                    std::str::from_utf8(word.strip_prefix(b"prefix:").ok_or_else(invalid)?)
+                        .map_err(|_| invalid())?
+                        .parse()
+                        .map_err(|_| invalid())?,
+                )
+            }
+            _ => {
+                let req = word.strip_prefix(b"attr:").ok_or_else(invalid)?;
+                if !self.requirements.is_empty() {
+                    return Err(invalid());
+                }
+                for w in req.split(|b| *b == b' ').filter(|w| !w.is_empty()) {
+                    self.requirements.push(Requirement::parse(w)?)
+                }
+                if self.requirements.is_empty() {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
+    }
+    fn parse<'a>(&mut self, arg: &'a [u8]) -> Result<&'a [u8]> {
+        let Some(mut rest) = arg.strip_prefix(b":") else { return Ok(arg) };
+        if let Some(words) = rest.strip_prefix(b"(") {
+            let mut from = 0;
+            let mut escape = false;
+            for (i, &c) in words.iter().enumerate() {
+                if escape {
+                    escape = false;
+                    continue;
+                }
+                if c == b'\\' {
+                    escape = true;
+                    continue;
+                }
+                if matches!(c, b',' | b')') {
+                    self.word(words.get(from..i).ok_or_else(invalid)?)?;
+                    from = i + 1;
+                    if c == b')' {
+                        return words.get(from..).ok_or_else(invalid);
+                    }
+                }
+            }
+            return Err(invalid());
+        }
+        while let Some((&c, r)) = rest.split_first() {
+            match c {
+                b'/' => self.top = true,
+                b'!' | b'^' => self.exclude = true,
+                b':' => return Ok(r),
+                b'"' | b'#' | b'%' | b'&' | b'\'' | b')' | b',' | b'-' | b';' | b'<' | b'=' | b'>' | b'@' | b'_'
+                | b'`' | b'~' => return Err(invalid()),
+                _ => break,
+            }
+            rest = r
+        }
+        Ok(rest)
+    }
+}
+struct Item {
+    magic: Magic,
+    text: Vec<u8>,
+    pattern: Option<Pattern>,
+    exact: usize,
+}
+impl Item {
+    fn new(prefix: &[u8], raw: &[u8], magic: Magic) -> Result<Self> {
+        if raw.starts_with(b"/") || raw.contains(&0) || magic.literal && magic.glob {
+            return Err(invalid());
+        }
+        let mut text = Vec::new();
+        let mut exact = 0;
+        for (is_prefix, bytes) in
+            [(true, if magic.top || magic.prefix.is_some() { b"".as_slice() } else { prefix }), (false, raw)]
+        {
+            for segment in bytes.split(|b| *b == b'/') {
+                match segment {
+                    b"" | b"." => continue,
+                    b".." => {
+                        if text.is_empty() {
+                            return Err(invalid());
+                        }
+                        text.truncate(memchr::memrchr(b'/', &text).unwrap_or(0));
+                        exact = exact.min(text.len());
+                    }
+                    s => {
+                        if !text.is_empty() {
+                            text.push(b'/')
+                        }
+                        text.extend_from_slice(s)
+                    }
+                }
+            }
+            if is_prefix {
+                exact = text.len()
+            }
+        }
+        if let Some(n) = magic.prefix {
+            if n > text.len() {
+                return Err(invalid());
+            }
+            exact = n
+        }
+        let tail = text.get(exact..).ok_or_else(invalid)?;
+        let pattern = (!magic.literal && tail.iter().any(|c| matches!(c, b'*' | b'?' | b'[' | b'\\')))
+            .then(|| Pattern::new(tail, magic.glob, magic.icase));
+        Ok(Self { magic, text, pattern, exact })
+    }
+    fn matches(&self, path: &[u8]) -> bool {
+        if self.text.is_empty() {
+            return true;
+        }
+        let Some((head, rest)) = path.split_at_checked(self.exact) else { return false };
+        if !self.text.starts_with(head) {
+            return false;
+        }
+        if let Some((candidate, after)) = path.split_at_checked(self.text.len())
+            && (candidate == self.text || self.magic.icase && candidate.eq_ignore_ascii_case(&self.text))
+            && (after.is_empty() || after.starts_with(b"/"))
+        {
+            return true;
+        }
+        self.pattern.as_ref().is_some_and(|p| p.matches(rest))
+    }
+}
+/// Compiled for one invocation. Paths are repository relative, even below cwd.
+pub struct Pathspec {
+    items: Vec<Item>,
+    only_negative: bool,
+    needs_attrs: bool,
+}
+impl Pathspec {
+    pub fn parse(prefix: &[u8], args: &[OsString]) -> Result<Self> {
+        let literal = env_bool("GIT_LITERAL_PATHSPECS", false)?;
+        let glob = env_bool("GIT_GLOB_PATHSPECS", false)?;
+        let noglob = env_bool("GIT_NOGLOB_PATHSPECS", false)?;
+        let icase = env_bool("GIT_ICASE_PATHSPECS", false)?;
+        if literal && (glob || noglob || icase) || glob && noglob {
+            return Err(invalid());
+        }
+        let mut items = Vec::new();
+        let mut needs_attrs = false;
+        let mut only_negative = true;
+        for arg in args {
+            if arg.is_empty() {
+                return Err(invalid());
+            }
+            let mut magic = Magic::default();
+            let raw = if literal { arg.as_bytes() } else { magic.parse(arg.as_bytes())? };
+            magic.literal |= literal || noglob && !magic.glob;
+            magic.glob |= glob && !magic.literal;
+            magic.icase |= icase;
+            needs_attrs |= !magic.requirements.is_empty();
+            only_negative &= magic.exclude;
+            items.push(Item::new(prefix, raw, magic)?)
+        }
+        Ok(Self { items, needs_attrs, only_negative })
+    }
+    pub fn needs_attributes(&self) -> bool {
+        self.needs_attrs
+    }
+    pub fn matches(&self, path: &[u8], attrs: Option<&Resolved<'_>>) -> Result<bool> {
+        let mut selected = self.only_negative;
+        for item in &self.items {
+            if !item.matches(path) {
+                continue;
+            }
+            if !item.magic.requirements.is_empty() {
+                let attrs = attrs.ok_or_else(|| Error::invalid("pathspec requires attributes"))?;
+                if !item.magic.requirements.iter().all(|r| r.matches(attrs)) {
+                    continue;
+                }
+            }
+            if item.magic.exclude {
+                return Ok(false);
+            }
+            selected = true
+        }
+        Ok(selected)
+    }
+}

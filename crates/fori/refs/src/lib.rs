@@ -1,6 +1,16 @@
 //! Git references and reflogs.
 #![forbid(unsafe_code)]
 
+#[cfg(all(test, unix))]
+#[path = "../tests/support/interruption.rs"]
+mod interruption;
+
+#[inline]
+fn published() {
+    #[cfg(all(test, unix))]
+    interruption::checkpoint();
+}
+
 mod files;
 mod table;
 pub use table::{Reftable, TablePrepared};

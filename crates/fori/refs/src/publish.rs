@@ -102,14 +102,17 @@ impl Prepared<'_> {
         for item in &mut self.updates {
             if let Some((create, line)) = &item.record {
                 append(&item.log, *create, line)?;
+                crate::published();
             }
             if matches!(item.action, Action::Publish) {
                 item.lock.take().ok_or_else(|| Error::invalid("missing reference lock"))?.commit()?;
+                crate::published();
             }
         }
         for item in &self.updates {
             if matches!(item.action, Action::Delete) {
                 unlink(&item.log)?;
+                crate::published();
                 prune(&item.log);
             }
         }
@@ -117,11 +120,13 @@ impl Prepared<'_> {
             && let Some(file) = packed.replacement.take()
         {
             file.persist(&packed.path)?;
+            crate::published();
             let _ = notify(&mut hook, Phase::Committed, &packed.lines);
         }
         for item in &self.updates {
             if matches!(item.action, Action::Delete) {
                 unlink(&item.path)?;
+                crate::published();
             }
         }
         self.packed = None;
@@ -162,7 +167,7 @@ impl<H: HashKind> Files<H> {
         }
         let mut prepared = Prepared { updates: Vec::new(), packed: None, hook: None, lines: Vec::new() };
         let mut names = BTreeSet::new();
-        let mut deletes = BTreeSet::new();
+        let mut deletes = Vec::new();
         let head = RefName::new(b"HEAD")?;
         let head_target = self.read(head)?;
         let mut redirected = Vec::new();
@@ -214,7 +219,7 @@ impl<H: HashKind> Files<H> {
             let (action, new) = match edit.change {
                 Change::Verify => (Action::Hold, None),
                 Change::Delete => {
-                    deletes.insert(current.clone());
+                    deletes.push(current.clone());
                     (Action::Delete, None)
                 }
                 Change::Set(id) if matches!(raw, Some(Target::Direct(prev, _)) if prev == id) => {
@@ -222,6 +227,9 @@ impl<H: HashKind> Files<H> {
                 }
                 Change::Set(id) => {
                     writeln!(lock, "{}", id.hex().as_str()).map_err(|e| Error::io("write reference", &path, e))?;
+                    if self.sync {
+                        fori_core::fsync(lock.file()).map_err(|e| Error::io("sync reference", &path, e))?;
+                    }
                     (Action::Publish, Some(id))
                 }
                 Change::Symbolic(target) => {
@@ -326,11 +334,7 @@ impl<H: HashKind> Files<H> {
         Ok(())
     }
 
-    fn stage_deletes(
-        &self,
-        deletes: &BTreeSet<Vec<u8>>,
-        hook: &mut Option<&mut dyn TransactionHook>,
-    ) -> Result<PackedDelete> {
+    fn stage_deletes(&self, deletes: &[Vec<u8>], hook: &mut Option<&mut dyn TransactionHook>) -> Result<PackedDelete> {
         let path = self.common.join("packed-refs");
         let lock = Lock::take(&path, FileMode::Normal)?;
         let bytes = self.packed()?;
@@ -354,6 +358,7 @@ impl<H: HashKind> Files<H> {
         }
         let replacement = if needed {
             notify(hook, Phase::Preparing, &lines)?;
+            let deletes: BTreeSet<&[u8]> = deletes.iter().map(Vec::as_slice).collect();
             let mut tmp = TempFile::new(&self.common, FileMode::Normal)?;
             let mut skip = false;
             for line in bytes.split_inclusive(|b| *b == b'\n') {
@@ -369,6 +374,9 @@ impl<H: HashKind> Files<H> {
                 }
             }
             notify(hook, Phase::Prepared, &lines)?;
+            if self.sync {
+                fori_core::fsync(tmp.file()).map_err(|e| Error::io("sync packed references", &path, e))?;
+            }
             Some(tmp)
         } else {
             let _ = notify(hook, Phase::Aborted, &lines);

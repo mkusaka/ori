@@ -18,5 +18,7 @@ mod discover;
 mod parameters;
 pub use discover::{DiscoverOptions, Layout, RefStorage, Repository};
 mod parse;
+mod pathspec;
 pub use config::{Config, Scope, Source};
 pub use parse::parse;
+pub use pathspec::Pathspec;

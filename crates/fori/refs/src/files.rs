@@ -13,10 +13,11 @@ use std::{
 pub struct Files<H: HashKind> {
     git: PathBuf,
     pub(crate) common: PathBuf,
+    pub(crate) sync: bool,
     hash: PhantomData<H>,
 }
 
-fn os(bytes: &[u8]) -> Result<&OsStr> {
+pub(crate) fn os(bytes: &[u8]) -> Result<&OsStr> {
     #[cfg(unix)]
     {
         Ok(OsStr::from_bytes(bytes))
@@ -86,7 +87,13 @@ pub(crate) fn loose<H: HashKind>(path: &Path) -> Result<Option<Target<H>>> {
 
 impl<H: HashKind> Files<H> {
     pub fn new(git_dir: impl Into<PathBuf>, common_dir: impl Into<PathBuf>) -> Self {
-        Self { git: git_dir.into(), common: common_dir.into(), hash: PhantomData }
+        Self { git: git_dir.into(), common: common_dir.into(), sync: false, hash: PhantomData }
+    }
+
+    #[must_use]
+    pub fn with_fsync(mut self, reference: bool) -> Self {
+        self.sync = reference;
+        self
     }
 
     pub(crate) fn path(&self, name: RefName<'_>, log: bool) -> Result<PathBuf> {

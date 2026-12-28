@@ -93,6 +93,44 @@ impl Block {
     }
 }
 
+// Unaligned sections need an index as soon as a second block is written.
+struct Section {
+    kind: u8,
+    base: usize,
+    block: Block,
+    index: Block,
+}
+impl Section {
+    fn new(kind: u8, base: usize) -> Self {
+        Self { kind, base, block: Block::default(), index: Block::default() }
+    }
+    fn flush(&mut self, out: &mut Vec<u8>) -> Result<()> {
+        let pos = if self.base > 4 { 0 } else { out.len() as u64 };
+        self.index.key(&self.block.last, 0, 4)?;
+        var(&mut self.index.data, pos);
+        std::mem::take(&mut self.block).finish(out, self.kind, self.base)?;
+        self.base = 4;
+        Ok(())
+    }
+    fn record(&mut self, out: &mut Vec<u8>, key: &[u8], tag: u64) -> Result<&mut Vec<u8>> {
+        if self.block.data.len() >= 4096 {
+            self.flush(out)?;
+        }
+        self.block.key(key, tag, self.base)?;
+        Ok(&mut self.block.data)
+    }
+    fn finish(mut self, out: &mut Vec<u8>) -> Result<u64> {
+        if self.index.count == 0 {
+            self.block.finish(out, self.kind, self.base)?;
+            return Ok(0);
+        }
+        self.flush(out)?;
+        let pos = out.len() as u64;
+        self.index.finish(out, b'i', 4)?;
+        Ok(pos)
+    }
+}
+
 fn log_value<H: HashKind>(out: &mut Vec<u8>, line: &[u8]) -> Result<()> {
     let invalid = || Error::invalid("invalid reflog identity");
     let entry = log::parse::<H>(line.strip_suffix(b"\n").unwrap_or(line)).ok_or_else(invalid)?;
@@ -125,8 +163,10 @@ impl<H: HashKind> Delta<H> {
         }
         let mut footer = out.clone();
         let mut base = out.len() + 4;
+        let mut ref_index = 0u64;
+        let mut log_index = 0u64;
         if !self.refs.is_empty() {
-            let mut block = Block::default();
+            let mut section = Section::new(b'r', base);
             for (key, (index, value)) in &self.refs {
                 let tag = match value {
                     None => 0,
@@ -134,20 +174,20 @@ impl<H: HashKind> Delta<H> {
                     Some(Target::Direct(..)) => 1,
                     Some(Target::Symbolic(_)) => 3,
                 };
-                block.key(key, tag, base)?;
-                var(&mut block.data, index.checked_sub(min).ok_or_else(too_large)?);
+                let data = section.record(&mut out, key, tag)?;
+                var(data, index.checked_sub(min).ok_or_else(too_large)?);
                 match value {
                     None => (),
                     Some(Target::Direct(id, peel)) => {
-                        block.data.extend_from_slice(id.as_bytes());
+                        data.extend_from_slice(id.as_bytes());
                         if let Peel::Peeled(target) = peel {
-                            block.data.extend_from_slice(target.as_bytes());
+                            data.extend_from_slice(target.as_bytes());
                         }
                     }
-                    Some(Target::Symbolic(dest)) => string(&mut block.data, dest),
+                    Some(Target::Symbolic(dest)) => string(data, dest),
                 }
             }
-            block.finish(&mut out, b'r', base)?;
+            ref_index = section.finish(&mut out)?;
             base = 4;
         }
         let mut log_pos = 0u64;
@@ -155,21 +195,24 @@ impl<H: HashKind> Delta<H> {
             if base == 4 {
                 log_pos = out.len() as u64;
             }
-            let mut block = Block::default();
+            let mut section = Section::new(b'g', base);
+            let mut key = Vec::new();
             for ((name, Reverse(index)), line) in &self.logs {
-                let mut key = name.clone();
+                key.clear();
+                key.extend_from_slice(name);
                 key.push(0);
                 key.extend_from_slice(&(!index).to_be_bytes());
-                block.key(&key, u64::from(line.is_some()), base)?;
+                let data = section.record(&mut out, &key, u64::from(line.is_some()))?;
                 if let Some(line) = line {
-                    log_value::<H>(&mut block.data, line)?;
+                    log_value::<H>(data, line)?;
                 }
             }
-            block.finish(&mut out, b'g', base)?;
+            log_index = section.finish(&mut out)?;
         }
-        footer.extend_from_slice(&[0; 24]);
+        footer.extend_from_slice(&ref_index.to_be_bytes());
+        footer.extend_from_slice(&[0; 16]);
         footer.extend_from_slice(&log_pos.to_be_bytes());
-        footer.extend_from_slice(&[0; 8]);
+        footer.extend_from_slice(&log_index.to_be_bytes());
         footer.extend_from_slice(&crc32fast::hash(&footer).to_be_bytes());
         out.extend_from_slice(&footer);
         Ok(out)

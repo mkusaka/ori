@@ -4,7 +4,7 @@ mod encode;
 #[cfg(test)]
 mod mutations;
 mod write;
-use crate::{RefName, RefStore, References, Reflog, Target};
+use crate::{RefName, RefStore, References, Reflog, Scope, Target, name::local};
 use fori_core::{Error, HashKind, Result};
 use std::{
     collections::BTreeMap,
@@ -26,12 +26,41 @@ struct Snapshot<H: HashKind> {
 
 pub struct Reftable<H: HashKind> {
     dir: PathBuf,
+    common: Option<Box<Self>>,
+    sync: bool,
     cache: Mutex<Arc<Snapshot<H>>>,
 }
 
 impl<H: HashKind> Reftable<H> {
     pub fn new(git_dir: impl Into<PathBuf>) -> Self {
-        Self { dir: git_dir.into().join("reftable"), cache: Mutex::default() }
+        Self { dir: git_dir.into().join("reftable"), common: None, sync: false, cache: Mutex::default() }
+    }
+
+    pub fn with_common_dir(git_dir: impl Into<PathBuf>, common_dir: impl Into<PathBuf>) -> Self {
+        let mut store = Self::new(git_dir);
+        let shared = Self::new(common_dir);
+        if store.dir != shared.dir {
+            store.common = Some(Box::new(shared));
+        }
+        store
+    }
+
+    fn scoped(&self, scope: Scope<'_>) -> Result<Arc<Snapshot<H>>> {
+        let main = self.common.as_deref().unwrap_or(self);
+        match scope {
+            Scope::Current => self.snapshot(),
+            Scope::Main | Scope::Shared => main.snapshot(),
+            Scope::Linked(id) => {
+                let root = main.dir.parent().ok_or_else(|| Error::invalid("missing common directory"))?;
+                Self::new(root.join("worktrees").join(crate::files::os(id)?)).snapshot()
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn with_fsync(mut self, reference: bool) -> Self {
+        self.sync = reference;
+        self
     }
 
     fn snapshot(&self) -> Result<Arc<Snapshot<H>>> {
@@ -67,7 +96,8 @@ impl<H: HashKind> Reftable<H> {
     }
 
     pub fn reflog(&self, name: RefName<'_>) -> Result<Reflog<H>> {
-        let snapshot = self.snapshot()?;
+        let (scope, name) = name.split_scope();
+        let snapshot = self.scoped(scope)?;
         let mut data = Vec::new();
         if let Some(entries) = snapshot.logs.get(name.as_bytes()) {
             for line in entries.values() {
@@ -86,16 +116,21 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
         self.reflog(name)
     }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
-        Ok(self.snapshot()?.refs.get(name.as_bytes()).map(|(_, value)| value.clone()))
+        let (scope, name) = name.split_scope();
+        Ok(self.scoped(scope)?.refs.get(name.as_bytes()).map(|(_, value)| value.clone()))
     }
     fn scan(&self, prefix: &[u8]) -> Result<References<H>> {
         let snapshot = self.snapshot()?;
-        Ok(snapshot
+        let mut refs: References<H> = snapshot
             .refs
             .range::<[u8], _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
             .take_while(|(name, _)| name.starts_with(prefix))
-            .filter(|(name, _)| name.starts_with(b"refs/"))
+            .filter(|(name, _)| name.starts_with(b"refs/") && (self.common.is_none() || local(name)))
             .map(|(name, (_, target))| (name.clone(), target.clone()))
-            .collect())
+            .collect();
+        if let Some(common) = &self.common {
+            refs.extend(common.scan(prefix)?.into_iter().filter(|(name, _)| !local(name)));
+        }
+        Ok(refs)
     }
 }

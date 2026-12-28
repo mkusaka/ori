@@ -1,6 +1,7 @@
 use super::{Reftable, Snapshot, encode::Delta};
 use crate::{
     Change, Expected, Follow, Peel, Phase, Target, Transaction, TransactionHook,
+    name::local,
     publish::creates,
     transaction::{hook_line, log_record, notify},
 };
@@ -14,8 +15,9 @@ use std::{
 
 #[must_use]
 pub struct TablePrepared<'a> {
-    publication: Option<Pending>,
-    auto_compact: fn(&Path) -> Result<()>,
+    publications: Vec<Pending>,
+    sync: bool,
+    auto_compact: fn(&Path, bool) -> Result<()>,
     hook: Option<&'a mut dyn TransactionHook>,
     lines: Vec<u8>,
 }
@@ -29,16 +31,23 @@ pub(super) struct Publication {
     pub(super) list: Lock,
 }
 impl Publication {
-    pub(super) fn publish(self) -> Result<()> {
-        self.table.file().sync_all().map_err(|e| Error::io("sync reftable", &self.path, e))?;
+    pub(super) fn publish(self, sync: bool) -> Result<()> {
+        if sync {
+            fori_core::fsync(self.table.file()).map_err(|e| Error::io("sync reftable", &self.path, e))?;
+        }
         self.table.persist_new(&self.path)?;
-        self.list.file().sync_all().map_err(|e| Error::io("sync tables.list", self.list.path(), e))?;
-        self.list.commit()
+        crate::published();
+        if sync {
+            fori_core::fsync(self.list.file()).map_err(|e| Error::io("sync tables.list", self.list.path(), e))?;
+        }
+        self.list.commit()?;
+        crate::published();
+        Ok(())
     }
 }
 impl Drop for TablePrepared<'_> {
     fn drop(&mut self) {
-        self.publication = None;
+        self.publications.clear();
         let _ = notify(&mut self.hook, Phase::Aborted, &self.lines);
     }
 }
@@ -48,17 +57,18 @@ impl TablePrepared<'_> {
     }
     pub fn commit(mut self) -> Result<()> {
         let mut hook = self.hook.take();
-        match self.publication.take() {
-            Some(Pending::Verify(lock)) => drop(lock),
-            Some(Pending::Write(publication)) => {
-                let dir = publication.path.parent().map(Path::to_owned);
-                publication.publish()?;
-                // Maintenance is best-effort once the new stack is visible.
-                if let Some(dir) = dir {
-                    let _ = (self.auto_compact)(&dir);
+        for pending in self.publications.drain(..) {
+            match pending {
+                Pending::Verify(lock) => drop(lock),
+                Pending::Write(publication) => {
+                    let dir = publication.path.parent().map(Path::to_owned);
+                    publication.publish(self.sync)?;
+                    // Maintenance is best-effort once the new stack is visible.
+                    if let Some(dir) = dir {
+                        let _ = (self.auto_compact)(&dir, self.sync);
+                    }
                 }
             }
-            None => return Err(Error::invalid("missing reftable transaction")),
         }
         let _ = notify(&mut hook, Phase::Committed, &self.lines);
         Ok(())
@@ -79,11 +89,18 @@ pub(super) fn stage(dir: &Path, mut list: Lock, prefix: &[u8], min: u64, max: u6
 
 type Chain<'a, H> = (Vec<&'a [u8]>, &'a [u8], Option<Id<H>>);
 
-impl<H: HashKind> Snapshot<H> {
+struct View<'a, H: HashKind> {
+    current: &'a Snapshot<H>,
+    shared: &'a Snapshot<H>,
+}
+impl<H: HashKind> View<'_, H> {
+    fn stack(&self, name: &[u8]) -> &Snapshot<H> {
+        if local(name) { self.current } else { self.shared }
+    }
     fn follow<'s>(&'s self, mut name: &'s [u8]) -> Result<Chain<'s, H>> {
         let mut aliases = Vec::new();
         for _ in 0..5 {
-            match self.refs.get(name).map(|(_, t)| t) {
+            match self.stack(name).refs.get(name).map(|(_, t)| t) {
                 Some(Target::Symbolic(dest)) => {
                     aliases.push(name);
                     name = dest;
@@ -113,7 +130,7 @@ impl<H: HashKind> Snapshot<H> {
                 return Err(Error::invalid("duplicate reference target"));
             }
             hook_line(if aliases.is_empty() { &mut lines } else { &mut redirected }, edit, name);
-            let raw = self.refs.get(name).map(|(_, t)| t);
+            let raw = self.stack(name).refs.get(name).map(|(_, t)| t);
             let valid = match edit.expected {
                 Expected::Any => true,
                 Expected::Missing => raw.is_none(),
@@ -126,7 +143,7 @@ impl<H: HashKind> Snapshot<H> {
             let (target, new) = match edit.change {
                 Change::Verify => continue,
                 Change::Delete => {
-                    if let Some(entries) = self.logs.get(name) {
+                    if let Some(entries) = self.stack(name).logs.get(name) {
                         for i in entries.keys() {
                             delta.logs.insert((name.to_vec(), Reverse(*i)), None);
                         }
@@ -138,16 +155,22 @@ impl<H: HashKind> Snapshot<H> {
                     (Some(Target::Symbolic(dest.as_bytes().to_vec())), self.follow(dest.as_bytes())?.2)
                 }
             };
-            delta.refs.insert(name.to_vec(), (index, target));
+            let unchanged =
+                matches!((raw, &target), (Some(Target::Direct(a, _)), Some(Target::Direct(b, _))) if a == b);
+            if !unchanged {
+                delta.refs.insert(name.to_vec(), (index, target));
+            }
             if let Some(id) = new {
-                if matches!(self.refs.get(b"HEAD".as_slice()), Some((_,Target::Symbolic(s))) if s == name)
+                if matches!(self.current.refs.get(b"HEAD".as_slice()), Some((_,Target::Symbolic(s))) if s == name)
                     && !aliases.contains(&b"HEAD".as_slice())
                 {
                     aliases.push(b"HEAD");
                 }
-                aliases.push(name);
+                if !unchanged {
+                    aliases.push(name);
+                }
                 for n in aliases {
-                    if creates(tx.logs, n) || self.logs.get(n).is_some_and(|entries| !entries.is_empty()) {
+                    if creates(tx.logs, n) || self.stack(n).logs.get(n).is_some_and(|entries| !entries.is_empty()) {
                         delta.logs.insert(
                             (n.to_vec(), Reverse(index)),
                             Some(log_record(old.unwrap_or_else(Id::null), id, tx.committer, edit.message)),
@@ -162,14 +185,14 @@ impl<H: HashKind> Snapshot<H> {
             }
             let mut prefix = name.clone();
             prefix.push(b'/');
-            if self.refs.range(prefix.clone()..).next().is_some_and(|(n, _)| n.starts_with(&prefix))
+            if self.stack(name).refs.range(prefix.clone()..).next().is_some_and(|(n, _)| n.starts_with(&prefix))
                 || delta.refs.range(prefix.clone()..).next().is_some_and(|(n, _)| n.starts_with(&prefix))
             {
                 return Err(Error::invalid("reference has descendants"));
             }
             for pos in memchr::memchr_iter(b'/', name) {
                 if let Some(parent) = name.get(..pos)
-                    && self.refs.contains_key(parent)
+                    && self.stack(name).refs.contains_key(parent)
                 {
                     return Err(Error::invalid("conflicting reference ancestor"));
                 }
@@ -181,6 +204,13 @@ impl<H: HashKind> Snapshot<H> {
 }
 
 impl<H: HashKind> Reftable<H> {
+    fn pending(&self, list: Lock, snapshot: &Snapshot<H>, index: u64, delta: &Delta<H>) -> Result<Pending> {
+        if delta.refs.is_empty() && delta.logs.is_empty() {
+            return Ok(Pending::Verify(list));
+        }
+        Ok(Pending::Write(stage(&self.dir, list, &snapshot.list, index, index, &delta.encode(index, index)?)?))
+    }
+
     pub fn prepare<'a>(&self, mut tx: Transaction<'a, H>) -> Result<TablePrepared<'a>> {
         tx.validate()?;
         let mut input = Vec::new();
@@ -191,16 +221,40 @@ impl<H: HashKind> Reftable<H> {
             let _ = notify(&mut tx.hook, Phase::Aborted, &input);
             return Err(e);
         }
-        let list = Lock::take(&self.dir.join("tables.list"), FileMode::Normal)?;
-        let snapshot = self.snapshot()?;
-        let index = snapshot.max.checked_add(1).ok_or_else(|| Error::corrupt("update index overflow"))?;
-        let (delta, lines) = snapshot.plan(&tx, index)?;
-        let publication = if delta.refs.is_empty() && delta.logs.is_empty() {
-            Some(Pending::Verify(list))
-        } else {
-            Some(Pending::Write(stage(&self.dir, list, &snapshot.list, index, index, &delta.encode(index, index)?)?))
+        let shared = self.common.as_deref().unwrap_or(self);
+        let list = Lock::take(&shared.dir.join("tables.list"), FileMode::Normal)?;
+        let current_lock =
+            self.common.as_ref().map(|_| Lock::take(&self.dir.join("tables.list"), FileMode::Normal)).transpose()?;
+        let snapshot = shared.snapshot()?;
+        let current = if current_lock.is_some() { self.snapshot()? } else { snapshot.clone() };
+        let overflow = || Error::corrupt("update index overflow");
+        let index = snapshot.max.checked_add(1).ok_or_else(overflow)?;
+        let view = View { current: &current, shared: &snapshot };
+        let (mut delta, lines) = view.plan(&tx, index)?;
+        let mut publications = Vec::new();
+        if let Some(lock) = current_lock {
+            let local_index = current.max.checked_add(1).ok_or_else(overflow)?;
+            let mut private = Delta::<H>::default();
+            for (name, (_, target)) in delta.refs.extract_if(.., |name, _| local(name)) {
+                private.refs.insert(name, (local_index, target));
+            }
+            for ((name, rev), line) in delta.logs.extract_if(.., |(name, _), _| local(name)) {
+                let key = if line.is_some() { Reverse(local_index) } else { rev };
+                private.logs.insert((name, key), line);
+            }
+            publications.push(self.pending(lock, &current, local_index, &private)?);
+        }
+        publications.push(shared.pending(list, &snapshot, index, &delta)?);
+        if tx.edits.first().is_some_and(|edit| !local(edit.name.as_bytes())) {
+            publications.reverse();
+        }
+        let mut prepared = TablePrepared {
+            publications,
+            sync: self.sync,
+            auto_compact: super::compact::auto::<H>,
+            hook: tx.hook,
+            lines,
         };
-        let mut prepared = TablePrepared { publication, auto_compact: super::compact::auto::<H>, hook: tx.hook, lines };
         notify(&mut prepared.hook, Phase::Prepared, &prepared.lines)?;
         Ok(prepared)
     }

@@ -19,15 +19,18 @@ fn segment(sizes: &[u64]) -> Option<Range<usize>> {
 impl<H: HashKind> Reftable<H> {
     /// Merge all tables, discarding tombstones no longer hiding an older entry.
     pub fn pack_refs(&self) -> Result<()> {
-        compact::<H>(&self.dir, false)
+        if let Some(common) = &self.common {
+            compact::<H>(&common.dir, false, self.sync)?;
+        }
+        compact::<H>(&self.dir, false, self.sync)
     }
 }
 
-pub(super) fn auto<H: HashKind>(dir: &Path) -> Result<()> {
-    compact::<H>(dir, true)
+pub(super) fn auto<H: HashKind>(dir: &Path, sync: bool) -> Result<()> {
+    compact::<H>(dir, true, sync)
 }
 
-fn compact<H: HashKind>(dir: &Path, geometric: bool) -> Result<()> {
+fn compact<H: HashKind>(dir: &Path, geometric: bool, sync: bool) -> Result<()> {
     let path = dir.join("tables.list");
     let lock = Lock::take(&path, FileMode::Normal)?;
     let list = fs::read_to_string(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
@@ -86,9 +89,10 @@ fn compact<H: HashKind>(dir: &Path, geometric: bool) -> Result<()> {
     for name in names.get(range.end..).ok_or_else(invalid)? {
         writeln!(publication.list, "{name}").map_err(|e| Error::io("write tables.list", &path, e))?;
     }
-    publication.publish()?;
+    publication.publish(sync)?;
     for name in selected {
         let _ = fs::remove_file(dir.join(name));
+        crate::published();
     }
     Ok(())
 }
