@@ -1310,7 +1310,8 @@ impl Smart {
 fn smart_fetch_v0() {
     let Some(smart) = Smart::new("smart0") else { return };
     smart.fetches("0");
-    let shown = smart.ok("git fetch -v -v -v {url} main 2>&1 | grep POST", "0");
+    // The helper and `git fetch` write to the same stream, so that a "done" can stand in front.
+    let shown = smart.ok("git fetch -v -v -v {url} main 2>&1 | grep -o 'POST.*'", "0");
     assert!(shown.out.contains(" bytes)"), "{shown}");
     smart.fails("git archive --remote={url} main", "0");
 }
