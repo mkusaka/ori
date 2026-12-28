@@ -77,6 +77,9 @@ PROOFS = [
         ("create_tempfile_mode", TEMP, "let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;",
          "let flags = libc::O_RDWR | libc::O_CREAT;", "exclusive creation"),
     ]),
+    ("S14", "kani", "tempfile::signal_proofs::s14_interrupt", {"activate", "deactivate", "release_name", "nodes", "remove_tempfiles_in_signal", "rename", "delete", "close"}, [
+        ("remove_tempfiles_in_signal", TEMP, "libc::unlink(name);", "if fd >= 0 { libc::unlink(name); }", "all registered names exactly once"),
+    ]),
     ("S05", "kani", REF_NAMES + "s05_permitted", TX_GUARDS, [
         ("prepare_before_commit", REFS, "Self::Open => true,", "Self::Open => false,", "prepare exactly once"),
     ]),

@@ -131,10 +131,10 @@ fn no_link(_: &mut Vec<u8>) {
 fn no_delay() -> u32 {
     unreachable!("zero timeout")
 }
-fn no_buffer(_: &Stream) -> bool {
+pub(super) fn no_buffer(_: &Stream) -> bool {
     unreachable!("descriptor only")
 }
-fn no_stream(_: &mut Stream) -> bool {
+pub(super) fn no_stream(_: &mut Stream) -> bool {
     unreachable!("descriptor only")
 }
 

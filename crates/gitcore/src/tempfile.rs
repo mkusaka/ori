@@ -55,6 +55,8 @@ fn nodes() -> impl Iterator<Item = &'static Node> {
 
 /// Async-signal-safe.
 fn remove_tempfiles_in_signal() {
+    #[cfg(kani)]
+    use signal_proofs as libc;
     IN_SIGNAL.store(true, SeqCst);
     let me = getpid();
     for p in nodes() {
@@ -106,22 +108,48 @@ extern "C" fn remove_tempfiles_on_signal(signo: i32) {
     sigchain::pop_and_raise(signo);
 }
 
+#[cfg(kani)]
+mod signal_proofs;
+
+macro_rules! interrupt {
+    () => {
+        #[cfg(kani)]
+        signal_proofs::point();
+    };
+}
+
 fn release_name(slot: &AtomicPtr<c_char>) {
     let old = slot.swap(null_mut(), SeqCst);
+    #[cfg(kani)]
+    signal_proofs::withdraw(old);
+    interrupt!();
     // A handler sets IN_SIGNAL before loading the slot, so if the flag is
     // still clear here, any later handler sees the null stored above.
     if !old.is_null() && !IN_SIGNAL.load(SeqCst) {
+        interrupt!();
         // SAFETY: created by CString::into_raw in activate().
         drop(unsafe { CString::from_raw(old) });
+        interrupt!();
     }
 }
 
-fn activate(filename: Vec<u8>, directory: Option<Vec<u8>>, fd: i32) -> Tempfile {
+fn take_unused() -> Option<&'static Node> {
     INIT.call_once(|| {
         sigchain::push_common(remove_tempfiles_on_signal);
         stdio::atexit(remove_tempfiles_on_exit);
     });
-    let recycled = FREE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    interrupt!();
+    FREE.lock().unwrap_or_else(|e| e.into_inner()).pop()
+}
+
+fn recycle(node: &'static Node) {
+    FREE.lock().unwrap_or_else(|e| e.into_inner()).push(node);
+}
+
+fn activate(filename: Vec<u8>, directory: Option<Vec<u8>>, fd: i32) -> Tempfile {
+    interrupt!();
+    let recycled = take_unused();
+    interrupt!();
     let node = recycled.unwrap_or_else(|| {
         let node: &'static mut Node = Box::leak(Box::new(Node {
             next: AtomicPtr::new(null_mut()),
@@ -132,9 +160,12 @@ fn activate(filename: Vec<u8>, directory: Option<Vec<u8>>, fd: i32) -> Tempfile 
         }));
         let node: &'static Node = node;
         let raw = std::ptr::from_ref(node).cast_mut();
+        interrupt!();
         let mut head = LIST.load(SeqCst);
         loop {
+            interrupt!();
             node.next.store(head, SeqCst);
+            interrupt!();
             match LIST.compare_exchange(head, raw, SeqCst, SeqCst) {
                 Ok(_) => break,
                 Err(h) => head = h,
@@ -142,13 +173,26 @@ fn activate(filename: Vec<u8>, directory: Option<Vec<u8>>, fd: i32) -> Tempfile 
         }
         node
     });
+    interrupt!();
     node.fd.store(fd, SeqCst);
-    node.owner.store(getpid(), SeqCst);
+    interrupt!();
+    let owner = getpid();
+    interrupt!();
+    node.owner.store(owner, SeqCst);
+    interrupt!();
     if let Some(dir) = &directory {
-        node.directory.store(cstr(dir).into_raw(), SeqCst);
+        let name = cstr(dir).into_raw();
+        interrupt!();
+        node.directory.store(name, SeqCst);
+        interrupt!();
     }
     // Publishing the name activates the node, so it must come last.
-    node.filename.store(cstr(&filename).into_raw(), SeqCst);
+    let name = cstr(&filename).into_raw();
+    interrupt!();
+    node.filename.store(name, SeqCst);
+    #[cfg(kani)]
+    signal_proofs::publish(name);
+    interrupt!();
     Tempfile { node: Some(node), fp: None, filename, directory }
 }
 
@@ -280,7 +324,9 @@ impl Tempfile {
     /// Returns false, with `errno` set, if writing or closing failed.
     pub fn close(&mut self) -> bool {
         let Some(node) = self.node else { return true };
+        interrupt!();
         let fd = node.fd.swap(-1, SeqCst);
+        interrupt!();
         if fd < 0 {
             return true;
         }
@@ -293,7 +339,11 @@ impl Tempfile {
                 }
                 !failed && closed
             }
-            None => close(fd) == 0,
+            None => {
+                let result = close(fd);
+                interrupt!();
+                result == 0
+            }
         }
     }
 
@@ -335,8 +385,10 @@ impl Tempfile {
         }
         let mut ok = self.close();
         ok &= unlink_or_warn(&self.filename) == 0;
+        interrupt!();
         if let Some(dir) = &self.directory {
             ok &= rmdir_or_warn(dir) == 0;
+            interrupt!();
         }
         self.deactivate();
         ok
@@ -346,8 +398,11 @@ impl Tempfile {
         if let Some(node) = self.node.take() {
             release_name(&node.filename);
             release_name(&node.directory);
+            interrupt!();
             node.owner.store(0, SeqCst);
-            FREE.lock().unwrap_or_else(|e| e.into_inner()).push(node);
+            interrupt!();
+            recycle(node);
+            interrupt!();
         }
     }
 }

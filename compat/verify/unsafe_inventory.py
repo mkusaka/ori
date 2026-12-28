@@ -152,7 +152,7 @@ def entries(path):
 def main():
     rows, tests = [], 0
     for path in sorted((ROOT / "crates").rglob("*.rs")):
-        if {"tests", "examples", "target", "proofs", "proofs.rs"} & set(path.relative_to(ROOT).parts):
+        if {"tests", "examples", "target", "proofs"} & set(path.relative_to(ROOT).parts) or path.name.endswith("proofs.rs"):
             tests += len(UNSAFE.findall(blank(path.read_text())))
             continue
         for e in entries(path):

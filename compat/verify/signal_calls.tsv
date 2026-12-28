@@ -1,0 +1,147 @@
+# root	caller	call sites in source order	reviewed crate edges
+U05	tempfile:remove_tempfiles_on_signal	crate::gettext::in_signal remove_tempfiles_in_signal sigchain::pop_and_raise	gettext:in_signal tempfile:remove_tempfiles_in_signal sigchain:pop_and_raise
+-	tempfile:remove_tempfiles_in_signal	cfg .store getpid nodes .load .is_null .load .load libc::close libc::unlink .load .is_null libc::rmdir	tempfile:getpid tempfile:nodes
+-	tempfile:getpid	libc::getpid	-
+-	tempfile:nodes	.load std::iter::from_fn .as_ref .load Some	-
+-	gettext:in_signal	.store	-
+-	sigchain:pop_and_raise	pop libc::raise	sigchain:pop
+-	sigchain:pop_common	.into_iter .rev pop	sigchain:pop
+-	sigchain:pop	.load libc::signal .load .store	-
+U05	progress:progress_interval	.store	-
+U05	builtin/fast_import:checkpoint_signal	.store	-
+U05	daemon:child_handler	-	-
+U05	../../githttp/src/http_push:remove_locks_on_signal	.load sigchain::pop_and_raise .store	sigchain:pop_and_raise
+U05	builtin/fetch:unlock_pack_on_signal	unlock_packs_in_signal_handler sigchain::pop_and_raise	transport:unlock_packs_in_signal_handler sigchain:pop_and_raise
+-	transport:unlock_packs_in_signal_handler	held_pack_lockfiles .for_each libc::unlink .as_ptr	transport:held_pack_lockfiles
+-	transport:held_pack_lockfiles	std::iter::from_fn .load .as_ref Some .filter .load .map .as_c_str	-
+U05	reftable/system:remove_on_signal	.store remove_active sigchain::pop_and_raise	reftable/system:remove_active sigchain:pop_and_raise
+-	reftable/system:remove_active	libc::getpid entries .load .is_null .load .load wrapper::close libc::unlink std::ffi::CStr::from_ptr wrapper::unlink_or_warn .to_bytes	reftable/system:entries wrapper:close
+-	reftable/system:entries	.load .as_ref std::iter::successors get get	-
+U05	run_command:cleanup_children_on_signal	cleanup_children sigchain::pop_and_raise	run_command:cleanup_children sigchain:pop_and_raise
+-	run_command:cleanup_children	children .load .load trace_printf! fn std::mem::transmute handler .load .load libc::kill .load .store .store children .swap libc::waitpid null_mut errno	run_command:children usage:errno
+-	run_command:children	.load std::iter::from_fn .as_ref .load Some	-
+U05	run_command:handle_children_on_signal	Some .load .as_ref kill_children sigchain::pop_and_raise	run_command:kill_children sigchain:pop_and_raise
+-	run_command:kill_children	.iter .map .load .filter libc::kill	-
+U13	run_command:fork_child	errno run_child	usage:errno run_command:run_child
+-	run_command:run_child	libc::dup2 child_die close child_die close set_cloexec dup Some dup shut shut dup shut dup Some dup shut shut dup shut dup dup Some dup shut shut dup shut .filter close Some libc::chdir .as_ptr child_die libc::signal libc::signal libc::sigprocmask null_mut child_die .as_ptr libc::execve .add .as_ptr errno libc::execve .as_ptr errno child_die child_die	wrapper:close run_command:child_die run_command:set_cloexec usage:errno
+-	run_command:child_die	.copy_from_slice .to_ne_bytes .copy_from_slice errno .to_ne_bytes xwrite libc::_exit	usage:errno wrapper:xwrite
+-	run_command:set_cloexec	libc::fcntl libc::fcntl	-
+-	usage:errno	std::io::Error::last_os_error .raw_os_error .unwrap_or	-
+-	usage:set_errno	cfg libc::__error cfg libc::__errno_location	-
+-	wrapper:close	libc::close	-
+-	wrapper:xwrite	.len .min libc::write .as_ptr .cast errno handle_nonblock	usage:errno wrapper:handle_nonblock
+-	wrapper:handle_nonblock	errno libc::poll	usage:errno
+-	wrapper:write_in_full	.is_empty xwrite set_errno	wrapper:xwrite usage:set_errno
+U05	terminal:restore_term_on_signal	restore_term libc::raise	terminal:restore_term
+-	terminal:restore_term	.load set_term .get .cast close_term_fd sigchain::pop_common reset_job_signals	terminal:set_term terminal:close_term_fd sigchain:pop_common terminal:reset_job_signals
+-	terminal:set_term	libc::tcsetattr .load	-
+-	terminal:close_term_fd	.load .swap close .store	wrapper:close
+-	terminal:reset_job_signals	.swap libc::signal	-
+U05	terminal:print_background_resume_msg	errno .store write_err stop_here set_errno	usage:errno terminal:write_err terminal:stop_here usage:set_errno
+U05	terminal:restore_terminal_on_suspend	errno MaybeUninit::uninit libc::tcgetattr .load .as_mut_ptr set_term .get .cast write_err stop_here write_err set_errno sigset const sigaction sigaction Some action .store sigprocmask set_term .as_ptr sigprocmask .load write_err sigaction Some set_errno	usage:errno terminal:set_term terminal:write_err terminal:stop_here usage:set_errno terminal:sigset terminal:sigaction terminal:action terminal:sigprocmask
+-	terminal:write_err	Some .get write_in_full write_in_full write_in_full	wrapper:write_in_full
+-	terminal:stop_here	sigaction Some action sigset libc::raise sigset sigprocmask sigprocmask sigaction Some	terminal:sigaction terminal:action terminal:sigset terminal:sigprocmask
+-	terminal:sigaction	zeroed libc::sigaction .map_or null	-
+-	terminal:action	zeroed	-
+-	terminal:sigset	zeroed libc::sigemptyset .iter .for_each libc::sigaddset	-
+-	terminal:sigprocmask	libc::sigprocmask null_mut	-
+U05	builtin/clone:remove_on_signal	crate::gettext::in_signal remove sigchain::pop_and_raise	gettext:in_signal builtin/clone:remove sigchain:pop_and_raise
+-	builtin/clone:remove	.load warning! .into_iter .filter_map remove_dir_recursively	dir:remove_dir_recursively
+U05	builtin/worktree:remove_junk_on_signal	remove_junk sigchain::pop_and_raise	builtin/worktree:remove_junk sigchain:pop_and_raise
+-	builtin/worktree:remove_junk	.load std::process::id .load .into_iter .filter_map remove_dir_recursively	dir:remove_dir_recursively
+-	dir:remove_dir_recursively	remove_dir_recurse .to_vec	dir:remove_dir_recurse
+-	dir:remove_dir_recurse	repo_resolve_gitlink_ref the_repository .is_some Some Some read_dir errno rmdir .len strbuf::complete .len .truncate .extend_from_slice lstat errno Some s_isdir remove_dir_recurse Some Some unlink errno .truncate is_original_cwd rmdir errno Some	dir:remove_dir_recurse dir:read_dir dir:next dir:drop usage:errno wrapper:rmdir wrapper:unlink wrapper:lstat strbuf:complete wrapper:s_isdir dir:is_original_cwd
+-	dir:read_dir	std::ptr::NonNull::new libc::opendir cstr .as_ptr .map	wrapper:cstr
+-	dir:next	libc::readdir .as_ptr .is_null std::ffi::CStr::from_ptr const .cast .to_bytes .to_vec is_dot_or_dotdot precompose_entry_name Some	dir:is_dot_or_dotdot precompose_utf8:precompose_entry_name
+-	dir:drop	libc::closedir .as_ptr	-
+-	wrapper:cstr	.iter .position .unwrap_or .len CString::new .expect	-
+-	wrapper:rmdir	cstr libc::rmdir .as_ptr crate::symlinks::invalidate_lstat_cache	wrapper:cstr symlinks:invalidate_lstat_cache
+-	wrapper:unlink	cstr libc::unlink .as_ptr	wrapper:cstr
+-	wrapper:lstat	cstr stat_with libc::lstat .as_ptr	wrapper:cstr wrapper:stat_with
+U05	pager:wait_for_pager_signal	.load close_pager_fds finish_pager_in_signal sigchain::pop_and_raise	pager:close_pager_fds pager:finish_pager_in_signal sigchain:pop_and_raise
+-	pager:close_pager_fds	close .load close	wrapper:close
+-	pager:finish_pager_in_signal	.load finish_command_in_signal .load .load	run_command:finish_command_in_signal
+-	run_command:finish_command_in_signal	wait_or_whine trace2::child_exit_in_signal	run_command:wait_or_whine trace2:child_exit_in_signal
+-	run_command:wait_or_whine	libc::waitpid errno errno error_errno! b libc::WIFSIGNALED libc::WTERMSIG error! b libc::WIFEXITED libc::WEXITSTATUS error! b clear_child_for_cleanup set_errno	usage:errno usage:set_errno
+U05	trace2:main_signal_handler	now tr2_dst::in_signal wanted .for_each .signal sigchain::pop_and_raise	trace2:now trace2/tr2_dst:in_signal trace2:wanted trace2/tr2_tgt_normal:signal trace2/tr2_tgt_perf:signal trace2/tr2_tgt_event:signal sigchain:pop_and_raise
+-	trace2:child_exit_in_signal	Location::caller is_enabled now .wrapping_sub wanted .for_each .child_exit	trace2:is_enabled trace2:now trace2:wanted trace2/tr2_tgt_normal:child_exit trace2/tr2_tgt_perf:child_exit trace2/tr2_tgt_event:child_exit
+-	trace2:is_enabled	.load	-
+-	trace2:now	getnanotime tr2_tls::absolute_elapsed	trace:getnanotime trace2/tr2_tls:absolute_elapsed
+-	trace:getnanotime	AtomicU64::new gettimeofday u64::from .load wall highres_nanos .store wall highres_nanos	trace:gettimeofday trace:highres_nanos
+-	trace:gettimeofday	std::time::SystemTime::now .duration_since .unwrap_or_default .as_secs .subsec_micros	-
+-	trace:highres_nanos	cfg! libc::clock_gettime	-
+-	trace2/tr2_tls:absolute_elapsed	.load .wrapping_sub .load	-
+-	trace2:wanted	.into_iter .filter .dst .want	trace2/tr2_dst:want trace2/tr2_tgt_normal:dst trace2/tr2_tgt_perf:dst trace2/tr2_tgt_event:dst
+-	trace2/tr2_dst:in_signal	.store	-
+-	trace2/tr2_dst:want	.get_trace_fd	trace2/tr2_dst:get_trace_fd
+-	trace2/tr2_dst:get_trace_fd	.swap .load tr2_sysenv::get .unwrap_or_default .as_slice .strcaseeq .strcaseeq i32::from is_absolute_path is_directory .try_auto_path .try_path .starts_with .try_unix_domain_socket warning! .name b .disable .store	-
+-	trace2/tr2_dst:write_line	Mutex::new .get_trace_fd strbuf::complete_line .load .then .lock .unwrap_or_else .into_inner sigchain::push_ignore libc::write .as_ptr .cast .len errno sigchain::pop drop .disable want_warning warning! .name strerror set_errno	trace2/tr2_dst:get_trace_fd sigchain:push_ignore sigchain:pop usage:errno usage:set_errno usage:strerror strbuf:complete_line trace2/tr2_dst:disable trace2/tr2_dst:want_warning trace2/tr2_dst:name
+-	sigchain:push_ignore	push_raw	sigchain:push_raw
+-	sigchain:push_raw	check_signum .load BUG! libc::signal .store .store	sigchain:check_signum
+-	sigchain:check_signum	BUG!	-
+-	trace2/tr2_tgt:seconds	-	-
+-	trace2/tr2_tgt_perf:abs	Some .Columns::default	-
+-	trace2/tr2_tgt_perf:abs_rel	Some Some .Columns::default	-
+-	trace2/tr2_tgt_normal:dst	-	-
+-	trace2/tr2_tgt_normal:signal	write_fl Location::caller xstrfmt! seconds	trace2/tr2_tgt_normal:write_fl trace2/tr2_tgt:seconds
+-	trace2/tr2_tgt_normal:child_exit	seconds write_fl xstrfmt!	trace2/tr2_tgt_normal:write_fl trace2/tr2_tgt:seconds
+-	trace2/tr2_tgt_normal:write_fl	Vec::new .load addf! tr2_tbuf::local_time upstream_file .file .line .len .resize .extend_from_slice .write_line	trace2/tr2_dst:write_line trace2/tr2_tbuf:local_time trace:upstream_file
+-	trace2/tr2_tgt_perf:dst	-	-
+-	trace2/tr2_tgt_perf:signal	write_fl Location::caller Columns::abs xstrfmt!	trace2/tr2_tgt_perf:write_fl trace2/tr2_tgt_perf:abs
+-	trace2/tr2_tgt_perf:child_exit	xstrfmt! write_fl Columns::abs_rel	trace2/tr2_tgt_perf:write_fl trace2/tr2_tgt_perf:abs_rel
+-	trace2/tr2_tgt_perf:write_fl	with_self .clone .nr_open_regions Vec::new .load addf! tr2_tbuf::local_time .len format! upstream_file .file .line .len .extend_from_slice .as_bytes .extend_from_slice .extend_from_slice .as_bytes .len pad_to .extend_from_slice addf! tr2_sid::depth b .len Some addf! pad_to .extend_from_slice Some addf! seconds addf! addf! b .unwrap_or .resize .len .saturating_sub .extend_from_slice .write_line	trace2/tr2_dst:write_line trace2/tr2_tls:with_self trace2/tr2_tls:nr_open_regions trace2/tr2_tbuf:local_time trace:upstream_file trace2/tr2_tgt_perf:pad_to trace2/tr2_sid:depth trace2/tr2_tgt:seconds
+-	trace2/tr2_tgt_event:dst	-	-
+-	trace2/tr2_tgt_event:signal	write Location::caller .object_double seconds .object_intmax i64::from	trace2/tr2_tgt_event:write trace2/tr2_tgt:seconds
+-	trace2/tr2_tgt_event:child_exit	write .object_intmax i64::from .object_intmax i64::from .object_intmax i64::from .object_double seconds	trace2/tr2_tgt_event:write trace2/tr2_tgt:seconds
+-	trace2/tr2_tgt_event:write	.load JsonWriter::new .object_begin .object_string .object_string tr2_sid::get .object_string with_self .clone .object_string tr2_tbuf::utc_datetime_extended .object_string upstream_file .file .object_intmax i64::from .line Some .object_intmax i64::from add .end .write_line	trace2/tr2_dst:write_line trace2/tr2_tls:with_self trace2/tr2_tbuf:utc_datetime_extended trace:upstream_file trace2/tr2_sid:get json_writer:new json_writer:object_begin json_writer:object_string json_writer:object_intmax json_writer:object_double json_writer:end
+-	trace:upstream_file	.rsplit .next .unwrap_or Some .strip_suffix .to_string .starts_with .to_string .replace format!	-
+-	trace:local_tm	std::mem::zeroed libc::localtime_r	-
+-	trace2/tr2_tbuf:local_time	gettimeofday local_tm format!	trace:gettimeofday trace:local_tm
+-	trace2/tr2_tbuf:utc_datetime_extended	utc format!	trace2/tr2_tbuf:utc
+-	trace2/tr2_tbuf:utc	gettimeofday std::mem::zeroed libc::gmtime_r	trace:gettimeofday
+-	trace2/tr2_tls:with_self	.with_borrow create_self getnanotime .with_borrow_mut Some f BUG!	trace2/tr2_tls:create_self trace:getnanotime
+-	trace2/tr2_tls:create_self	.fetch_add Vec::new addf! .extend_from_slice .as_bytes .truncate vec! Default::default Default::default .set Some Box::new	-
+-	trace2/tr2_tls:nr_open_regions	.len	-
+-	trace2/tr2_sid:depth	get .iter .filter .count	trace2/tr2_sid:get
+-	trace2/tr2_sid:get	.get_or_init getenv .unwrap_or_default .is_empty .push append_my_sid_component setenv .clone	-
+-	trace2/tr2_tgt_perf:pad_to	.len .resize	-
+-	trace2/tr2_dst:want_warning	OnceLock::new .get_or_init tr2_sysenv::get .is_some_and atoi	trace2/tr2_sysenv:get cstdlib:atoi
+-	trace2/tr2_dst:disable	.swap close .load .store .store	wrapper:close
+-	trace2/tr2_dst:name	tr2_sysenv::display_name	trace2/tr2_sysenv:display_name
+-	trace2/tr2_sysenv:get	settings Some getenv .filter .is_empty Some .clone	trace2/tr2_sysenv:settings wrapper:getenv
+-	trace2/tr2_sysenv:display_name	-	-
+-	usage:strerror	b std::ffi::CStr::from_ptr libc::strerror .to_bytes .to_string	-
+-	strbuf:complete_line	complete	strbuf:complete
+-	strbuf:complete	.last .is_some_and .push	-
+-	json_writer:new	JsonWriter::default	-
+-	json_writer:object_begin	.begin	json_writer:begin
+-	json_writer:begin	.push .push	-
+-	json_writer:object_string	.object_common .as_ref append_quoted_string .as_ref	json_writer:object_common json_writer:append_quoted_string
+-	json_writer:object_intmax	.object_common .as_ref addf!	json_writer:object_common
+-	json_writer:object_double	.object_common .as_ref .fmt_double	json_writer:object_common json_writer:fmt_double
+-	json_writer:fmt_double	.is_nan .extend_from_slice usize::try_from .unwrap_or addf!	-
+-	json_writer:object_common	.assert_in_object .new_member append_quoted_string .push .push	json_writer:assert_in_object json_writer:new_member json_writer:append_quoted_string
+-	json_writer:assert_in_object	.last BUG! b Some Some BUG! b	-
+-	json_writer:append_quoted_string	.push .extend_from_slice .extend_from_slice .extend_from_slice .extend_from_slice .extend_from_slice .extend_from_slice .extend_from_slice addf! .push .push	-
+-	json_writer:new_member	.maybe_add_comma .push .indent_pretty	json_writer:maybe_add_comma json_writer:indent_pretty
+-	json_writer:maybe_add_comma	.push	-
+-	json_writer:indent_pretty	.resize .len .len	-
+-	json_writer:end	Some .pop BUG! b .push .indent_pretty .push	json_writer:indent_pretty
+-	wrapper:stat_with	std::mem::MaybeUninit::uninit f .as_mut_ptr .then .assume_init	-
+-	wrapper:s_isdir	fmt_of	wrapper:fmt_of
+-	dir:is_original_cwd	original_cwd .is_some_and	setup:original_cwd
+-	setup:original_cwd	.get	-
+-	dir:is_dot_or_dotdot	-	-
+-	precompose_utf8:precompose_entry_name	cfg .is_ascii the_repository .cfg .get Some errno Some Iconv::open die! reencode_string_iconv .unwrap_or set_errno	usage:errno usage:set_errno utf8:open utf8:drop utf8:reencode_string_iconv
+-	symlinks:invalidate_lstat_cache	.with_borrow_mut	symlinks:reset
+-	symlinks:reset	.clear	-
+-	wrapper:fmt_of	-	-
+-	trace2/tr2_sysenv:settings	.lock .unwrap_or_else .into_inner	-
+-	wrapper:getenv	std::env::var_os std::ffi::OsStr::from_bytes .as_ref .map	-
+-	utf8:open	cstr cstr ffi::iconv_open .as_ptr .as_ptr .then Iconv	wrapper:cstr
+-	utf8:drop	ffi::iconv_close	-
+-	utf8:reencode_string_iconv	vec! .len .as_ptr .cast_mut .cast .len .len .as_mut_ptr .cast ffi::iconv errno .len .len .truncate Some .resize std::ptr::null_mut ffi::iconv .cast .cast	usage:errno
+-	cstdlib:atoi	strtol	cstdlib:strtol
+-	cstdlib:strtol	scan Some .checked_sub_unsigned Some i64::try_from .ok .unwrap_or	cstdlib:scan
+-	cstdlib:scan	.iter .take_while matches! .count at at .min .len .iter .take_while .is_ascii_digit .count Some .iter .try_fold .checked_mul .checked_add u64::from	cstdlib:at
+-	cstdlib:at	.get .copied .unwrap_or	-
