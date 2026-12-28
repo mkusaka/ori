@@ -1,0 +1,96 @@
+#![forbid(unsafe_code)]
+use fori_repo::{RefStorage, Repository};
+use std::{
+    env, fs,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
+fn upstream() -> PathBuf {
+    env::var_os("FORI_GIT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.work/upstream-install/bin/git"))
+}
+fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
+    let out = Command::new(upstream())
+        .current_dir(dir)
+        .env_clear()
+        .env("HOME", dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(args)
+        .output()
+        .expect("set FORI_GIT to upstream Git");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    out.stdout
+}
+#[test]
+fn layouts() {
+    if let Some(root) = env::var_os("FORI_LAYOUT_FIXTURE") {
+        let root = PathBuf::from(root);
+        let cwd = root.join("normal/sub");
+        let layout = Repository::discover_with(
+            &cwd,
+            &fori_repo::DiscoverOptions {
+                git_dir: Some(Path::new("../../meta")),
+                worktree: Some(Path::new("..")),
+                overrides: &["core.filemode=false".into()],
+            },
+        )
+        .unwrap()
+        .layout;
+        for (flag, expected) in [
+            ("--absolute-git-dir", layout.git_dir.as_os_str().as_bytes()),
+            ("--show-toplevel", layout.worktree.as_ref().unwrap().as_os_str().as_bytes()),
+            ("--show-prefix", layout.prefix.as_slice()),
+        ] {
+            assert_eq!(
+                git(&cwd, &["--git-dir=../../meta", "--work-tree=..", "rev-parse", flag]).trim_ascii_end(),
+                expected
+            );
+        }
+        for name in ["normal/sub", "bare", "linked", "separate/sub"] {
+            let cwd = root.join(name);
+            let l = Repository::discover(&cwd, &[]).unwrap().layout;
+            for (flag, p) in [("--git-dir", &l.git_dir), ("--git-common-dir", &l.common_dir)] {
+                assert_eq!(
+                    git(&cwd, &["rev-parse", "--path-format=absolute", flag]).trim_ascii_end(),
+                    p.as_os_str().as_bytes()
+                )
+            }
+            assert_eq!(git(&cwd, &["rev-parse", "--show-prefix"]).trim_ascii_end(), l.prefix);
+            if name == "bare" {
+                assert!(l.worktree.is_none());
+                assert_eq!(l.ref_storage, RefStorage::Reftable);
+                assert_eq!(l.format, fori_core::Format::Sha256)
+            } else {
+                assert_eq!(
+                    git(&cwd, &["rev-parse", "--show-toplevel"]).trim_ascii_end(),
+                    l.worktree.unwrap().as_os_str().as_bytes()
+                )
+            }
+        }
+        return;
+    }
+    let root = env::temp_dir().join(format!("fori-layout-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "normal"]);
+    git(&root, &["init", "--bare", "--object-format=sha256", "--ref-format=reftable", "bare"]);
+    git(&root, &["init", "--separate-git-dir=meta", "separate"]);
+    git(&root, &["-C", "normal", "worktree", "add", "--orphan", "-b", "other", "../linked"]);
+    for p in ["normal/sub", "separate/sub"] {
+        fs::create_dir(root.join(p)).unwrap()
+    }
+    let status = Command::new(env::current_exe().unwrap())
+        .env_clear()
+        .env("HOME", &root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("FORI_GIT", upstream())
+        .env("FORI_LAYOUT_FIXTURE", &root)
+        .args(["--exact", "layouts"])
+        .status()
+        .unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(status.success());
+}

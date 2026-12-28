@@ -1,0 +1,158 @@
+use crate::{Pattern, Repository};
+use fori_core::{Error, Result};
+use std::{
+    env, fs,
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+
+pub(crate) fn lines(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+    data.split(|c| *c == b'\n').enumerate().map(|(i, line)| (i + 1, line.strip_suffix(b"\r").unwrap_or(line)))
+}
+#[derive(Debug)]
+pub(crate) struct Matcher {
+    pattern: Pattern,
+    basename: bool,
+    directory: bool,
+}
+impl Matcher {
+    pub(crate) fn new(text: &[u8], fold: bool) -> Self {
+        let directory = text.ends_with(b"/");
+        let text = text.strip_suffix(b"/").unwrap_or(text);
+        let basename = !text.contains(&b'/');
+        Self { pattern: Pattern::new(text.strip_prefix(b"/").unwrap_or(text), true, fold), basename, directory }
+    }
+    pub(crate) fn matches(&self, relative: &[u8], directory: bool) -> bool {
+        if self.directory && !directory {
+            return false;
+        }
+        let name = if self.basename { relative.rsplit(|c| *c == b'/').next().unwrap_or_default() } else { relative };
+        self.pattern.matches(name)
+    }
+}
+pub(crate) fn relative<'a>(base: &[u8], path: &'a [u8], fold: bool) -> Option<&'a [u8]> {
+    if base.is_empty() {
+        return Some(path);
+    }
+    let (prefix, rest) = path.split_at_checked(base.len())?;
+    if prefix == base || fold && prefix.eq_ignore_ascii_case(base) { rest.strip_prefix(b"/") } else { None }
+}
+pub(crate) fn global(repo: &Repository, key: &str, default: &str) -> Result<Option<PathBuf>> {
+    if let Some(p) = repo.config.path(key)? {
+        return Ok(Some(repo.layout.worktree.as_ref().unwrap_or(&repo.layout.git_dir).join(p)));
+    }
+    Ok(env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|v| PathBuf::from(v).join(".config")))
+        .map(|dir| dir.join("git").join(default)))
+}
+pub(crate) fn read(path: &Path, nofollow: bool) -> Result<Option<Vec<u8>>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    if nofollow {
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let mut file = match options.open(path) {
+        Ok(f) => f,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || nofollow && e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(Error::io("open", path, e)),
+    };
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).map_err(|e| Error::io("read", path, e))?;
+    Ok(Some(data))
+}
+fn trim(mut line: &[u8]) -> &[u8] {
+    while let Some(rest) = line.strip_suffix(b" ") {
+        if rest.iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1 {
+            break;
+        }
+        line = rest
+    }
+    line
+}
+#[derive(Debug)]
+struct Rule {
+    matcher: Matcher,
+    negative: bool,
+    line: usize,
+    text: Box<[u8]>,
+}
+#[derive(Debug)]
+struct Layer {
+    base: Box<[u8]>,
+    origin: PathBuf,
+    rules: Vec<Rule>,
+}
+#[derive(Debug)]
+pub struct IgnoreMatch<'a> {
+    pub origin: &'a Path,
+    pub line: usize,
+    pub pattern: &'a [u8],
+    pub ignored: bool,
+}
+#[derive(Debug, Default)]
+pub struct Ignore {
+    fold: bool,
+    layers: Vec<Layer>,
+}
+impl Ignore {
+    pub fn new(fold: bool) -> Self {
+        Self { fold, ..Self::default() }
+    }
+    /// The directory walk adds .gitignore layers after these two lower priorities.
+    pub fn open(repo: &Repository) -> Result<Self> {
+        let mut rules = Self::new(repo.config.boolean("core.ignorecase", false)?);
+        for file in [global(repo, "core.excludesfile", "ignore")?, Some(repo.layout.common_dir.join("info/exclude"))]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(data) = read(&file, false)? {
+                rules.push(b"", file, &data)
+            }
+        }
+        Ok(rules)
+    }
+    pub fn push(&mut self, base: &[u8], origin: PathBuf, data: &[u8]) {
+        let rules = lines(data)
+            .filter_map(|(line, text)| {
+                let text = trim(text);
+                if text.is_empty() || text.starts_with(b"#") {
+                    return None;
+                }
+                let negative = text.starts_with(b"!");
+                let pattern = text.strip_prefix(b"!").unwrap_or(text);
+                Some(Rule { matcher: Matcher::new(pattern, self.fold), negative, line, text: text.into() })
+            })
+            .collect();
+        self.layers.push(Layer { base: base.into(), origin, rules })
+    }
+    pub fn pop(&mut self) {
+        self.layers.pop();
+    }
+    /// Used by a walk that already checked the parents.
+    pub fn direct(&self, path: &[u8], directory: bool) -> Option<IgnoreMatch<'_>> {
+        self.layers.iter().rev().find_map(|layer| {
+            let name = relative(&layer.base, path, self.fold)?;
+            let rule = layer.rules.iter().rev().find(|r| r.matcher.matches(name, directory))?;
+            Some(IgnoreMatch { origin: &layer.origin, line: rule.line, pattern: &rule.text, ignored: !rule.negative })
+        })
+    }
+    pub fn check(&self, path: &[u8], directory: bool) -> Option<IgnoreMatch<'_>> {
+        for i in memchr::memchr_iter(b'/', path) {
+            if let Some(hit) = self.direct(path.get(..i)?, true)
+                && hit.ignored
+            {
+                return Some(hit);
+            }
+        }
+        self.direct(path, directory)
+    }
+}
