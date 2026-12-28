@@ -168,7 +168,16 @@ fn receive<H: HashKind>(pack: &[u8]) -> Test {
         assert!(store.receive_pack(One(bad), &opts).is_err());
         assert_eq!(fs::read_dir(&dir)?.count(), 0);
     }
+    let checksum = Id::<H>::from_bytes(&pack[pack.len() - H::LEN..]).ok_or("no trailer")?;
+    let existing = dir.join(format!("pack-{checksum}.pack"));
+    fs::write(&existing, b"old")?;
+    assert!(store.receive_pack(One(pack), &opts).is_err());
+    assert_eq!(fs::read_dir(&dir)?.count(), 1);
+    assert_eq!(fs::read(&existing)?, b"old");
+    fs::remove_file(existing)?;
     let result = store.receive_pack(One(pack), &opts)?;
+    let piped = store.receive_pack(extra.as_slice(), &fori_odb::ReceiveOptions { pipe: true, ..Default::default() })?;
+    assert_eq!(piped.tail, [1]);
     let name = format!("pack-{}", result.checksum);
     for ext in ["idx", "rev", "pack"] {
         let file = format!("{name}.{ext}");
@@ -207,7 +216,27 @@ fn packed<H: HashKind>() -> Test {
             assert_eq!(store.write(ObjectKind::Blob, data)?, *id);
             assert!(!repo.objects().join(&id.to_string()[..2]).exists());
         }
+        let mut ids = objects.iter().map(|p| p.0).collect::<Vec<_>>();
+        let mut storage = Vec::new();
+        for id in &ids {
+            let (size, base) = store.storage(id)?;
+            writeln!(storage, "{size} {base}")?;
+        }
+        assert_eq!(storage, repo.git(&["cat-file", "--batch-check=%(objectsize:disk) %(deltabase)"], &names));
+        ids.reverse();
+        for ((kind, data), (_, expected)) in store.read_many(&ids)?.into_iter().zip(objects.iter().rev()) {
+            assert_eq!(kind, ObjectKind::Blob);
+            assert_eq!(&data, expected);
+        }
+        ids.sort();
+        assert_eq!(store.all_ids()?, ids);
         let id = objects[0].0;
+        let hex = id.to_string();
+        let loose = repo.objects().join(&hex[..2]);
+        fs::create_dir(&loose)?;
+        fs::write(loose.join(&hex[2..]), [])?;
+        store.read(&id, &mut out)?;
+        assert_eq!(out, objects[0].1);
         assert_eq!(store.find_prefix(&id.to_string().as_bytes()[..11])?, Prefix::One(id));
     }
     Ok(())

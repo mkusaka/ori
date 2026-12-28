@@ -12,7 +12,7 @@ pub struct LogEntry<'a, H: HashKind> {
     pub message: &'a [u8],
 }
 
-fn parse<H: HashKind>(line: &[u8]) -> Option<LogEntry<'_, H>> {
+pub(crate) fn parse<H: HashKind>(line: &[u8]) -> Option<LogEntry<'_, H>> {
     let mut fields = line.splitn(3, |b| *b == b' ');
     let old = Id::from_hex(fields.next()?)?;
     let new = Id::from_hex(fields.next()?)?;

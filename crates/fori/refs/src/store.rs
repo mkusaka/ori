@@ -18,7 +18,26 @@ pub struct Resolved<H: HashKind> {
 
 pub type References<H> = BTreeMap<Vec<u8>, Target<H>>;
 
+#[must_use = "dropping the transaction aborts it"]
+pub enum PreparedUpdate<'a> {
+    Files(crate::Prepared<'a>),
+    Table(crate::TablePrepared<'a>),
+}
+impl PreparedUpdate<'_> {
+    pub fn commit(self) -> Result<()> {
+        match self {
+            Self::Files(p) => p.commit(),
+            Self::Table(p) => p.commit(),
+        }
+    }
+    pub fn abort(self) {
+        drop(self);
+    }
+}
+
 pub trait RefStore<H: HashKind> {
+    fn prepare<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<PreparedUpdate<'a>>;
+    fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>>;
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>>;
     /// Raw references under refs/, including symbolic targets.
     fn scan(&self, prefix: &[u8]) -> Result<References<H>>;

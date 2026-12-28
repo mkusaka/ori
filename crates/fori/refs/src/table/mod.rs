@@ -1,4 +1,6 @@
 mod decode;
+mod encode;
+mod write;
 use crate::{RefName, RefStore, References, Reflog, Target};
 use fori_core::{Error, HashKind, Result};
 use std::{
@@ -7,6 +9,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
+pub use write::TablePrepared;
 
 #[derive(Default)]
 struct Snapshot<H: HashKind> {
@@ -71,6 +74,12 @@ impl<H: HashKind> Reftable<H> {
 }
 
 impl<H: HashKind> RefStore<H> for Reftable<H> {
+    fn prepare<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<crate::PreparedUpdate<'a>> {
+        self.prepare(tx).map(crate::PreparedUpdate::Table)
+    }
+    fn reflog(&self, name: RefName<'_>) -> Result<Reflog<H>> {
+        self.reflog(name)
+    }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
         Ok(self.snapshot()?.refs.get(name.as_bytes()).map(|(_, value)| value.clone()))
     }

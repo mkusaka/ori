@@ -3,7 +3,7 @@
 
 mod files;
 mod table;
-pub use table::Reftable;
+pub use table::{Reftable, TablePrepared};
 mod publish;
 mod transaction;
 pub use publish::Prepared;
@@ -12,7 +12,7 @@ mod log;
 pub use log::{LogEntry, Reflog};
 mod store;
 pub use files::{Files, parse_loose};
-pub use store::{RefStore, References, Resolved, Target};
+pub use store::{PreparedUpdate, RefStore, References, Resolved, Target};
 mod name;
 mod packed;
 pub use name::{RefName, Scope};

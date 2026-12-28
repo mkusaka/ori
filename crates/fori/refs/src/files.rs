@@ -112,7 +112,13 @@ impl<H: HashKind> Files<H> {
         }
     }
 
-    fn overlay(&self, prefix: &[u8], current: bool, result: &mut References<H>) -> Result<()> {
+    fn overlay(
+        &self,
+        prefix: &[u8],
+        current: bool,
+        result: &mut References<H>,
+        broken: &mut std::collections::BTreeSet<Vec<u8>>,
+    ) -> Result<()> {
         let root = if current { &self.git } else { &self.common };
         let mut dirs = vec![root.join("refs")];
         while let Some(dir) = dirs.pop() {
@@ -151,7 +157,7 @@ impl<H: HashKind> Files<H> {
                     }
                     Ok(None) => (),
                     Err(e) if matches!(e.reason(), fori_core::Reason::Corrupt(_)) => {
-                        result.remove(bytes);
+                        broken.insert(bytes.to_vec());
                     }
                     Err(e) => return Err(e),
                 }
@@ -162,6 +168,12 @@ impl<H: HashKind> Files<H> {
 }
 
 impl<H: HashKind> RefStore<H> for Files<H> {
+    fn prepare<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<crate::PreparedUpdate<'a>> {
+        self.prepare(tx).map(crate::PreparedUpdate::Files)
+    }
+    fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
+        self.reflog(name)
+    }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
         if let Some(value) = loose(&self.path(name, false)?)? {
             return Ok(Some(value));
@@ -173,17 +185,23 @@ impl<H: HashKind> RefStore<H> for Files<H> {
     }
 
     fn scan(&self, prefix: &[u8]) -> Result<References<H>> {
+        // A concurrent pack publishes before pruning loose files. Look at loose first.
+        let mut result = References::new();
+        let mut broken = std::collections::BTreeSet::new();
+        self.overlay(prefix, false, &mut result, &mut broken)?;
+        if self.git != self.common {
+            self.overlay(prefix, true, &mut result, &mut broken)?;
+        }
         let data = self.packed()?;
         let packed = PackedRefs::parse(&data)?;
-        let mut result = References::new();
         for record in packed.scan(prefix) {
-            if record.name.split_scope().0 == Scope::Shared && record.name.as_bytes().starts_with(b"refs/") {
+            if record.name.split_scope().0 == Scope::Shared
+                && record.name.as_bytes().starts_with(b"refs/")
+                && !broken.contains(record.name.as_bytes())
+                && !result.contains_key(record.name.as_bytes())
+            {
                 result.insert(record.name.as_bytes().to_vec(), Target::Direct(record.id, record.peel));
             }
-        }
-        self.overlay(prefix, false, &mut result)?;
-        if self.git != self.common {
-            self.overlay(prefix, true, &mut result)?;
         }
         Ok(result)
     }

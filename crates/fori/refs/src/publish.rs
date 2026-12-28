@@ -136,7 +136,7 @@ impl Prepared<'_> {
     }
 }
 
-fn creates(policy: LogPolicy, name: &[u8]) -> bool {
+pub(crate) fn creates(policy: LogPolicy, name: &[u8]) -> bool {
     match policy {
         LogPolicy::Existing => false,
         LogPolicy::Always => true,
@@ -217,7 +217,9 @@ impl<H: HashKind> Files<H> {
                     deletes.insert(current.clone());
                     (Action::Delete, None)
                 }
-                Change::Set(id) if matches!(raw, Some(Target::Direct(prev, _)) if prev == id) => (Action::Hold, None),
+                Change::Set(id) if matches!(raw, Some(Target::Direct(prev, _)) if prev == id) => {
+                    (Action::Hold, Some(id))
+                }
                 Change::Set(id) => {
                     writeln!(lock, "{}", id.hex().as_str()).map_err(|e| Error::io("write reference", &path, e))?;
                     (Action::Publish, Some(id))
@@ -258,8 +260,8 @@ impl<H: HashKind> Files<H> {
                 path,
                 log: self.path(name, true)?,
                 lock: Some(lock.close()?),
+                record: if matches!(action, Action::Publish) { record(&current) } else { None },
                 action,
-                record: record(&current),
             });
             if !via_head && matches!(&head_target, Some(Target::Symbolic(s)) if s == &current) {
                 let path = self.path(head, false)?;
@@ -302,8 +304,24 @@ impl<H: HashKind> Files<H> {
                 return Err(Error::invalid("reference has a conflicting ancestor"));
             }
         }
-        if self.path(name, false)?.is_dir() {
-            return Err(Error::invalid("reference is a directory"));
+        let path = self.path(name, false)?;
+        if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            let mut dirs = vec![path];
+            let mut pos = 0;
+            while let Some(dir) = dirs.get(pos).cloned() {
+                let err = |e| Error::io("inspect reference directory", &dir, e);
+                for child in fs::read_dir(&dir).map_err(err)? {
+                    let child = child.map_err(err)?;
+                    if !child.file_type().map_err(err)?.is_dir() {
+                        return Err(Error::invalid("reference has descendants"));
+                    }
+                    dirs.push(child.path());
+                }
+                pos += 1;
+            }
+            for dir in dirs.iter().rev() {
+                fs::remove_dir(dir).map_err(|e| Error::io("remove empty reference directory", dir, e))?;
+            }
         }
         Ok(())
     }

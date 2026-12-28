@@ -11,6 +11,7 @@ pub(super) struct Index<H: HashKind> {
     stride: usize,
     offsets: Option<usize>,
     pub count: usize,
+    reverse: std::sync::OnceLock<Vec<(u64, usize)>>,
 }
 fn invalid() -> Error {
     Error::corrupt("bad pack index")
@@ -48,6 +49,7 @@ impl<H: HashKind> Index<H> {
         let index = Self {
             path,
             freshened: AtomicBool::new(false),
+            reverse: Default::default(),
             checksum,
             bytes,
             first: start + pad,
@@ -90,6 +92,47 @@ impl<H: HashKind> Index<H> {
             return Ok(None);
         }
         Ok(Some(self.offset(i)?))
+    }
+    pub(super) fn reverse(&self) -> Result<&[(u64, usize)]> {
+        if let Some(order) = self.reverse.get() {
+            return Ok(order);
+        }
+        let path = self.path.with_extension("rev");
+        let mut order = Vec::with_capacity(self.count);
+        match std::fs::read(&path) {
+            Ok(data) => {
+                let end = 12 + self.count * 4;
+                if data.len() != end + 2 * H::LEN
+                    || !data.starts_with(b"RIDX")
+                    || word(&data, 4)? != 1
+                    || word(&data, 8)? != if H::LEN == 20 { 1 } else { 2 }
+                    || data.get(end..end + H::LEN) != Some(self.checksum.as_bytes())
+                {
+                    return Err(invalid());
+                }
+                let (body, trailer) = data.split_at(end + H::LEN);
+                let mut hash = H::File::default();
+                hash.update(body);
+                if hash.finish().as_bytes() != trailer {
+                    return Err(invalid());
+                }
+                for i in 0..self.count {
+                    let row = word(&data, 12 + 4 * i)? as usize;
+                    order.push((self.offset(row)?, row));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                for i in 0..self.count {
+                    order.push((self.offset(i)?, i));
+                }
+                order.sort_unstable();
+            }
+            Err(e) => return Err(Error::io("read", path, e)),
+        }
+        if !order.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err(invalid());
+        }
+        Ok(self.reverse.get_or_init(|| order))
     }
     fn offset(&self, i: usize) -> Result<u64> {
         if i >= self.count {

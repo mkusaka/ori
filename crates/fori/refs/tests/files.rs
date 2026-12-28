@@ -50,13 +50,19 @@ impl TransactionHook for Recorder {
 }
 
 #[cfg(unix)]
-fn writes<H: HashKind>(algo: &str) -> Test {
+fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
     use std::os::unix::fs::PermissionsExt;
     let init = |suffix: &str| -> std::io::Result<Repo> {
         let path = std::env::temp_dir().join(format!("fori-writes-{}-{algo}-{suffix}", std::process::id()));
         fs::create_dir(&path)?;
         let repo = Repo(path);
-        repo.git(&["init", "-b", "main", "--ref-format=files", &format!("--object-format={algo}")]);
+        repo.git(&[
+            "init",
+            "-b",
+            "main",
+            if tables { "--ref-format=reftable" } else { "--ref-format=files" },
+            &format!("--object-format={algo}"),
+        ]);
         repo.git(&["commit", "--allow-empty", "-m", "first"]);
         repo.git(&["branch", "side"]);
         repo.git(&["pack-refs", "--all"]);
@@ -70,16 +76,27 @@ fn writes<H: HashKind>(algo: &str) -> Test {
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
     let dir = ours.0.join(".git");
     let store = Files::<H>::new(&dir, &dir);
+    let stack = fori_refs::Reftable::<H>::new(&dir);
+    if !tables {
+        fs::create_dir_all(dir.join("refs/heads/topic/a/old"))?;
+    }
     let first = Id::<H>::parse(ours.git(&["rev-parse", "HEAD^"]).trim_ascii())?;
     let second = Id::<H>::parse(ours.git(&["rev-parse", "HEAD"]).trim_ascii())?;
     let mut recorder = Recorder::default();
-    for (name, change, expected) in [
+    let mut edits = vec![
         ("HEAD", Change::Set(first), Expected::Id(second)),
         ("refs/heads/main", Change::Set(second), Expected::Id(first)),
         ("refs/heads/topic/a", Change::Set(second), Expected::Missing),
         ("refs/heads/topic/a", Change::Delete, Expected::Any),
         ("refs/heads/side", Change::Delete, Expected::Any),
-    ] {
+    ];
+    if !tables {
+        edits.extend([
+            ("HEAD", Change::Set(second), Expected::Any),
+            ("refs/heads/main", Change::Set(second), Expected::Any),
+        ]);
+    }
+    for (name, change, expected) in edits {
         let message = "  test\t  this\nnow  ";
         let edit = Edit {
             name: RefName::new(name.as_bytes())?,
@@ -88,15 +105,23 @@ fn writes<H: HashKind>(algo: &str) -> Test {
             follow: Follow::Dereference,
             message: message.as_bytes(),
         };
-        store
-            .prepare(Transaction {
-                edits: &[edit],
-                committer: b"Test <test@example.org> 1700000000 +0000",
-                logs: LogPolicy::Normal,
-                hook: Some(&mut recorder),
-            })?
-            .commit()?;
-        if let Change::Set(id) = change {
+        let edits = [edit];
+        let tx = Transaction {
+            edits: &edits,
+            committer: b"Test <test@example.org> 1700000000 +0000",
+            logs: LogPolicy::Normal,
+            hook: Some(&mut recorder),
+        };
+        if tables {
+            stack.prepare(tx)?.commit()?;
+        } else {
+            store.prepare(tx)?.commit()?;
+        }
+        if let Change::Set(id) = change
+            && expected == Expected::Any
+        {
+            git.git(&["update-ref", "-m", message, name, id.hex().as_str()]);
+        } else if let Change::Set(id) = change {
             let old = if let Expected::Id(id) = expected { id } else { Id::null() };
             git.git(&["update-ref", "-m", message, name, id.hex().as_str(), old.hex().as_str()]);
         } else {
@@ -106,6 +131,9 @@ fn writes<H: HashKind>(algo: &str) -> Test {
         assert_eq!(String::from_utf8_lossy(&recorder.0), String::from_utf8_lossy(&events));
         for args in [&["for-each-ref"][..], &["reflog", "show", "--all", "--format=%H %gs"]] {
             assert_eq!(ours.git(args), git.git(args));
+        }
+        if tables {
+            continue;
         }
         for log in ["logs/HEAD", "logs/refs/heads/main"] {
             assert_eq!(fs::read(dir.join(log))?, fs::read(git.0.join(".git").join(log))?);
@@ -118,8 +146,10 @@ fn writes<H: HashKind>(algo: &str) -> Test {
 #[cfg(unix)]
 #[test]
 fn upstream_writes() -> Test {
-    writes::<Sha1>("sha1")?;
-    writes::<Sha256>("sha256")
+    writes::<Sha1>("sha1", false)?;
+    writes::<Sha256>("sha256", false)?;
+    writes::<Sha1>("sha1", true)?;
+    writes::<Sha256>("sha256", true)
 }
 
 fn tables<H: HashKind>(algo: &str) -> Test {
