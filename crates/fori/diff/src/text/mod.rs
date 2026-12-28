@@ -110,6 +110,9 @@ impl Workspace {
     }
 }
 
+// Git xdiff-interface.h caps the size of a text input just under 1 GiB.
+const MAX_TEXT_SIZE: usize = 1023 * 1024 * 1024;
+
 /// Default classification when no attribute overrides it (xdiff-interface.c).
 pub fn is_binary(data: &[u8]) -> bool {
     data.get(..8000).unwrap_or(data).contains(&0)

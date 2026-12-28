@@ -95,11 +95,27 @@ impl Workspace {
     /// Append the patch starting at the first @@. Binary changes return
     /// sizes without a body; the caller supplies the binary path message.
     pub fn unified(&mut self, old: &[u8], new: &[u8], options: Unified<'_>, out: &mut Vec<u8>) -> Result<Stat> {
+        self.output(old, new, options, Some(out))
+    }
+    /// Count changed lines without rendering a patch or compiling a driver.
+    pub fn stat(&mut self, old: &[u8], new: &[u8], options: Unified<'_>) -> Result<Stat> {
+        self.output(old, new, options, None)
+    }
+    fn output(
+        &mut self,
+        old: &[u8],
+        new: &[u8],
+        options: Unified<'_>,
+        mut output: Option<&mut Vec<u8>>,
+    ) -> Result<Stat> {
         if old == new {
             return Ok(Stat::Text { added: 0, deleted: 0 });
         }
         if !options.force_text && (is_binary(old) || is_binary(new)) {
             return Ok(Stat::Binary { old: old.len(), new: new.len() });
+        }
+        if old.len().max(new.len()) > super::MAX_TEXT_SIZE {
+            return Err(fori_core::Error::unsupported("text exceeds xdiff size limit"));
         }
         let (old, new) = if options.context == 0 { trim_tail(old, new) } else { (old, new) };
         self.diff(old, new, options.diff);
@@ -107,6 +123,13 @@ impl Workspace {
         let (mut pos, mut scanned, mut name) = (0, 0, &[][..]);
         while let Some(range) = next_hunk(&self.edits, pos, options.context, options.inter_hunk) {
             pos = range.end;
+            let Some(out) = output.as_deref_mut() else {
+                for edit in &self.edits[range] {
+                    deleted += edit.old.len();
+                    added += edit.new.len();
+                }
+                continue;
+            };
             let first = &self.edits[range.start];
             let last = &self.edits[range.end - 1];
             let x = first.old.start.saturating_sub(options.context);

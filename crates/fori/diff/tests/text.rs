@@ -235,6 +235,18 @@ fn history_patches() -> Test {
     }
     eprintln!("{} Git C history pairs, 13 Git diff modes", pairs.len());
     assert!(pairs.len() >= 8);
+    let mut merger = Merger::default();
+    let mut triples = 0;
+    for window in pairs.windows(2) {
+        if let [(base, ours), (theirs, middle)] = window
+            && base == middle
+        {
+            check_merge(&f, &mut merger, triples, base, ours, theirs)?;
+            triples += 1;
+        }
+    }
+    eprintln!("{triples} Git C history triples x 6 merge modes");
+    assert!(triples >= 4);
     check_pairs(&f, &pairs)
 }
 
@@ -309,6 +321,7 @@ fn stats() -> Test {
         fs::write(f.root.join("b").join(name), new)?;
         let mut body = Vec::new();
         let stat = workspace.unified(old, new, Unified::default(), &mut body)?;
+        assert_eq!(workspace.stat(old, new, Unified::default())?, stat);
         totals.record(stat);
         match stat {
             Stat::Binary { old, new } => {
@@ -336,13 +349,15 @@ fn stats() -> Test {
     Ok(())
 }
 
+use fori_diff::text::merge::{Favor, Merger, Settings, Style};
 #[test]
 fn random_merges() -> Test {
-    use fori_diff::text::merge::{Favor, Merger, Settings, Style};
     let f = Fixture::new("merge")?;
     let mut rng = Random(98);
     let mut merger = Merger::default();
-    for index in 0..16 {
+    let count = std::env::var("FORI_TEXT_MERGES").ok().map(|s| s.parse()).transpose()?.unwrap_or(24);
+    eprintln!("{count} random triples x merge, diff3, zdiff3; first 16 also ours/theirs/union");
+    for index in 0..count {
         let mut base = rng.text(24);
         let mut ours = rng.text(22);
         let mut theirs = rng.text(23);
@@ -364,56 +379,83 @@ fn random_merges() -> Test {
             ours = b"x\r\ny".to_vec();
             theirs = b"x\r\nz".to_vec();
         }
-        for (name, bytes) in [("base", &base), ("ours", &ours), ("theirs", &theirs)] {
-            fs::write(f.root.join(name), bytes)?;
+        check_merge(&f, &mut merger, index, &base, &ours, &theirs)?;
+    }
+    Ok(())
+}
+fn check_merge(f: &Fixture, merger: &mut Merger, index: usize, base: &[u8], ours: &[u8], theirs: &[u8]) -> Test {
+    for (name, bytes) in [("base", base), ("ours", ours), ("theirs", theirs)] {
+        fs::write(f.root.join(name), bytes)?;
+    }
+    for arg in ["--diff-algorithm=myers", "--diff3", "--zdiff3", "--ours", "--theirs", "--union"]
+        .into_iter()
+        .take(if index < 16 { 6 } else { 3 })
+    {
+        let mut settings = Settings { ours: b"O", base: b"B", theirs: b"T", marker_size: 9, ..Settings::default() };
+        match arg {
+            "--diff3" => settings.style = Style::Diff3,
+            "--zdiff3" => settings.style = Style::ZDiff3,
+            "--ours" => settings.favor = Favor::Ours,
+            "--theirs" => settings.favor = Favor::Theirs,
+            "--union" => settings.favor = Favor::Union,
+            _ => (),
         }
-        for arg in ["--diff-algorithm=myers", "--diff3", "--zdiff3", "--ours", "--theirs", "--union"] {
-            let mut settings = Settings { ours: b"O", base: b"B", theirs: b"T", marker_size: 9, ..Settings::default() };
-            match arg {
-                "--diff3" => settings.style = Style::Diff3,
-                "--zdiff3" => settings.style = Style::ZDiff3,
-                "--ours" => settings.favor = Favor::Ours,
-                "--theirs" => settings.favor = Favor::Theirs,
-                "--union" => settings.favor = Favor::Union,
-                _ => (),
-            }
-            let expected = f
-                .command()
-                .args([
-                    "merge-file",
-                    "-p",
-                    arg,
-                    "--marker-size=9",
-                    "-L",
-                    "O",
-                    "-L",
-                    "B",
-                    "-L",
-                    "T",
-                    "ours",
-                    "base",
-                    "theirs",
-                ])
-                .output()?;
-            let actual = merger.merge(&base, &ours, &theirs, settings);
-            assert_eq!(
-                expected.status.code(),
-                Some(actual.conflicts.min(127) as i32),
-                "{arg} {index}: {}",
-                String::from_utf8_lossy(&expected.stderr)
-            );
-            if actual.data != expected.stdout {
-                panic!(
-                    "{arg} {index}: actual {:?} expected {:?}",
-                    String::from_utf8_lossy(&actual.data),
-                    String::from_utf8_lossy(&expected.stdout)
-                );
-            }
+        let expected = f
+            .command()
+            .args([
+                "merge-file",
+                "-p",
+                arg,
+                "--marker-size=9",
+                "-L",
+                "O",
+                "-L",
+                "B",
+                "-L",
+                "T",
+                "ours",
+                "base",
+                "theirs",
+            ])
+            .output()?;
+        let actual = merger.merge_file(base, ours, theirs, settings)?;
+        assert_eq!(
+            expected.status.code(),
+            Some(actual.conflicts.min(127) as i32),
+            "{arg} {index}: {}",
+            String::from_utf8_lossy(&expected.stderr)
+        );
+        if actual.data != expected.stdout {
+            let k = actual.data.iter().zip(&expected.stdout).take_while(|(x, y)| x == y).count();
+            let around = |s: &[u8]| String::from_utf8_lossy(&s[k.saturating_sub(80)..s.len().min(k + 80)]).into_owned();
+            panic!("{arg} {index} byte {k}: actual {:?} expected {:?}", around(&actual.data), around(&expected.stdout));
         }
     }
     Ok(())
 }
 
+#[test]
+fn binary_merge() -> Test {
+    let f = Fixture::new("binary")?;
+    let (base, ours, theirs) = (&b"base"[..], &b"\0ours"[..], &b"theirs"[..]);
+    for (name, data) in [("ours", ours), ("base", base), ("theirs", theirs)] {
+        fs::write(f.root.join(name), data)?;
+    }
+    let mut merger = Merger::default();
+    for style in ["--diff-algorithm=myers", "--diff3", "--zdiff3"] {
+        let expected = f.command().args(["merge-file", "-p", style, "ours", "base", "theirs"]).output()?;
+        assert!(!expected.status.success() && expected.stdout.is_empty());
+        assert!(merger.merge_file(base, ours, theirs, Settings::default()).is_err());
+    }
+    let tentative = merger.merge(base, ours, theirs, Settings::default());
+    assert!(tentative.binary);
+    assert_eq!(tentative.data, ours);
+    assert_eq!(tentative.conflicts, 1);
+    let favored = merger.merge(base, ours, theirs, Settings { favor: Favor::Theirs, ..Settings::default() });
+    assert_eq!(favored.data, theirs);
+    assert_eq!(favored.conflicts, 0);
+    Ok(())
+}
 #[test]
 fn random_renames() -> Test {
     let f = Fixture::new("rename")?;

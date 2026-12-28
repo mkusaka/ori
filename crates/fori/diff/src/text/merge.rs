@@ -156,7 +156,11 @@ fn combine(mut left: &[Edit], mut right: &[Edit], images: &Images<'_>, settings:
                         settings.diff.whitespace.equivalent(images.left.line(i), images.right.line(j))
                     }) =>
             {
-                Favor::Ours
+                // Identical replacements are context, not barriers to
+                // combining the conflicts on their two sides.
+                left = &left[x..];
+                right = &right[y..];
+                continue;
             }
             _ => Favor::Conflict,
         };
@@ -281,9 +285,28 @@ fn render(blocks: &[Block], images: &Images<'_>, s: Settings<'_>) -> Outcome {
     out.extend_from_slice(images.left.bytes(&(cursor..images.left.side.ids.len())));
     result
 }
+fn binary(bytes: &[u8]) -> bool {
+    bytes.len() > super::MAX_TEXT_SIZE || is_binary(bytes)
+}
+
 impl Merger {
+    /// Unlike the low-level merge driver, merge-file rejects binary inputs
+    /// instead of choosing a tentative working tree version.
+    pub fn merge_file(
+        &mut self,
+        base: &[u8],
+        ours: &[u8],
+        theirs: &[u8],
+        settings: Settings<'_>,
+    ) -> fori_core::Result<Outcome> {
+        if matches!(settings.driver, Driver::Binary) || [ours, base, theirs].into_iter().any(binary) {
+            return Err(fori_core::Error::invalid("cannot merge binary files"));
+        }
+        Ok(self.text(base, ours, theirs, settings))
+    }
+    /// Low-level merge, including the built-in binary driver.
     pub fn merge(&mut self, base: &[u8], ours: &[u8], theirs: &[u8], settings: Settings<'_>) -> Outcome {
-        if matches!(settings.driver, Driver::Binary) || [base, ours, theirs].into_iter().any(is_binary) {
+        if matches!(settings.driver, Driver::Binary) || [base, ours, theirs].into_iter().any(binary) {
             let (data, conflicts) = match (settings.driver, settings.favor) {
                 (Driver::VirtualAncestor, _) => (base, 0),
                 (_, Favor::Theirs) => (theirs, 0),
@@ -292,6 +315,9 @@ impl Merger {
             };
             return Outcome { data: data.to_vec(), conflicts, binary: true };
         }
+        self.text(base, ours, theirs, settings)
+    }
+    fn text(&mut self, base: &[u8], ours: &[u8], theirs: &[u8], settings: Settings<'_>) -> Outcome {
         if self.left.diff(base, ours, settings.diff).is_empty() {
             return Outcome { data: theirs.to_vec(), ..Outcome::default() };
         }

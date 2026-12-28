@@ -185,13 +185,16 @@ def main():
     parser.add_argument('--json',type=Path)
     parser.add_argument('--keep',action='store_true')
     opts = parser.parse_args()
-    tasks = [(k,name) for k in opts.kinds.split(',') for name in cases if re.search(opts.filter,name)]
+    kinds = list(dict.fromkeys(opts.kinds.split(',')))
+    tasks = [(k,name) for k in kinds for name in cases if re.search(opts.filter,name)]
     if not tasks or any(k not in KINDS for k,_ in tasks):
         parser.error('check --filter and --kinds: '+','.join(KINDS))
 
+    keep = Path(tempfile.mkdtemp(prefix='compat-')).resolve() if opts.keep else None
+
     def run(task):
         kind,name = task
-        base = Path(tempfile.mkdtemp(prefix='compat-')).resolve()
+        base = keep/kind/name if keep else Path(tempfile.mkdtemp(prefix='compat-')).resolve()
         findings = {}
         try:
             result,detail = compare(base,opts.upstream,opts.fori,kind,cases[name],findings)
@@ -202,14 +205,15 @@ def main():
         else:
             detail += f' {base}'
         if result in ('different','failed'):
-            summary = detail.splitlines()[-1].split('stderr')[0][:160]
+            summary = detail.splitlines()[-1].split(': ',1)[0][:120]
             print(kind,name,result,summary,flush=True)
         return dict(kind=kind,scenario=name,result=result,detail=detail,fsck=findings)
 
     with ThreadPoolExecutor(opts.jobs) as pool:
         rows = list(pool.map(run,tasks))
-    for kind in opts.kinds.split(','):
-        print(kind,dict(Counter(row['result'] for row in rows if row['kind']==kind)))
+    for kind in kinds:
+        counts = Counter(row['result'] for row in rows if row['kind']==kind)
+        print(kind,dict(counts),f'kept: {keep/kind}' if keep else '')
     if opts.json:
         opts.json.write_text(json.dumps(rows,indent=2)+'\n')
     return int(any(r['result'] in ('different','failed') for r in rows))
