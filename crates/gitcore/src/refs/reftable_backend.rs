@@ -556,26 +556,25 @@ impl ReftableRefStore {
                 return Err(RefTransactionError::ExpectedSymref);
             }
             transaction.check_old_target(referent, idx, err)?;
-        } else if u.flags & (REF_LOG_ONLY | REF_HAVE_OLD) == REF_HAVE_OLD {
-            if current_oid == old_oid {
-                // Normally matching the expected old value is enough. But if we
-                // found a symref pointing to nothing we'll also get the null
-                // one. When following it, that's good (we'll write to what it
-                // points to). Otherwise it means we'll clobber the symref, even
-                // though the caller asked for this to be a creation event.
-                if u.flags & REF_NO_DEREF != 0 && !referent.is_empty() && old_oid.is_null() {
+        } else if needs_old_oid(u.flags) {
+            match compare_old_oid(u.flags, &current_oid, &old_oid, referent) {
+                OldOidCheck::Match => {}
+                OldOidCheck::Dangling => {
                     addf!(*err, _("cannot lock ref '{original}': dangling symref already exists"));
                     return Err(RefTransactionError::CreateExists);
                 }
-            } else if old_oid.is_null() {
-                addf!(*err, _("cannot lock ref '{original}': reference already exists"));
-                return Err(RefTransactionError::CreateExists);
-            } else if current_oid.is_null() {
-                addf!(*err, _("cannot lock ref '{original}': reference is missing but expected {old_oid}"));
-                return Err(RefTransactionError::NonexistentRef);
-            } else {
-                addf!(*err, _("cannot lock ref '{original}': is at {current_oid} but expected {old_oid}"));
-                return Err(RefTransactionError::IncorrectOldValue);
+                OldOidCheck::Exists => {
+                    addf!(*err, _("cannot lock ref '{original}': reference already exists"));
+                    return Err(RefTransactionError::CreateExists);
+                }
+                OldOidCheck::Missing => {
+                    addf!(*err, _("cannot lock ref '{original}': reference is missing but expected {old_oid}"));
+                    return Err(RefTransactionError::NonexistentRef);
+                }
+                OldOidCheck::Different => {
+                    addf!(*err, _("cannot lock ref '{original}': is at {current_oid} but expected {old_oid}"));
+                    return Err(RefTransactionError::IncorrectOldValue);
+                }
             }
         }
 
@@ -602,10 +601,23 @@ impl ReftableRefStore {
     ) -> Result<(), (RefTransactionError, Error)> {
         let failure = |e: Error| (RefTransactionError::Reftable(e), e);
         self.err.get().map_err(failure)?;
-        // Lock all stacks that will be modified during the transaction.
-        for u in &transaction.updates {
-            self.table_for(refs, tx_data, &u.refname, err).map_err(failure)?;
-        }
+        let count = transaction.updates.len();
+        prepare_after_locks(
+            (transaction, tx_data, err),
+            count,
+            |(tx, data, err), i| self.table_for(refs, data, &tx.updates[i].refname, err).map(|_| ()).map_err(failure),
+            |(tx, data, err)| self.prepare_locked(refs, tx, data, err),
+        )
+    }
+
+    fn prepare_locked(
+        &self,
+        refs: Refs,
+        transaction: &mut RefTransaction,
+        tx_data: &mut TransactionData,
+        err: &mut Vec<u8>,
+    ) -> Result<(), (RefTransactionError, Error)> {
+        let failure = |e: Error| (RefTransactionError::Reftable(e), e);
 
         // It's dubious whether we should reload the stack that "HEAD" belongs
         // to. It may happen that we only modify other stacks, so that it may be

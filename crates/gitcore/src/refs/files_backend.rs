@@ -616,7 +616,7 @@ impl FilesRefStore {
 
         // First lock the file so it can't change out from under us.
         let mut attempts_remaining = 3;
-        loop {
+        let result = loop {
             match safe_create_leading_directories(Some(refs.repo), &ref_file) {
                 Ok(()) => {}
                 Err(ScldError::Exists) => {
@@ -642,8 +642,11 @@ impl FilesRefStore {
                 }
             }
             let timeout = get_files_ref_lock_timeout_ms(transaction.ref_store.repo);
-            if lock.lk.hold_timeout(refs.repo, &ref_file, LOCK_NO_DEREF, timeout) >= 0 {
-                break;
+            if let Some(result) = read_after_hold(
+                || lock.lk.hold_timeout(refs.repo, &ref_file, LOCK_NO_DEREF, timeout),
+                || self.read_ref_internal(refs, &refname, &mut lock.old_oid, referent, &mut type_, false),
+            ) {
+                break result;
             }
             let myerr = errno();
             // Maybe somebody just deleted one of the leading directories.
@@ -661,11 +664,7 @@ impl FilesRefStore {
             let conflict = refs.repo.ignore_case()
                 && transaction.updates[..update_idx].iter().any(|u| u.refname.strcaseeq(&refname));
             return Err(if conflict { RefTransactionError::CaseConflict } else { RefTransactionError::CreateExists });
-        }
-
-        // Now we hold the lock and can read the reference without fear that its
-        // value will change.
-        let result = self.read_ref_internal(refs, &refname, &mut lock.old_oid, referent, &mut type_, false);
+        };
         transaction.updates[update_idx].type_ = type_;
         let Err(failure_errno) = result else { return Ok(lock) };
         let error = match failure_errno {
@@ -1204,31 +1203,30 @@ fn check_old_oid(
     err: &mut Vec<u8>,
 ) -> RefResult {
     let update = &transaction.updates[idx];
-    if update.flags & REF_LOG_ONLY != 0 || update.flags & REF_HAVE_OLD == 0 {
+    if !needs_old_oid(update.flags) {
         return Ok(());
     }
     let name = b(transaction.original_update_refname(idx));
     let old_oid = &update.old_oid;
-    if oid == old_oid {
-        // If we found a symbolic reference pointing to nothing, we also get a
-        // null value. When not following it we would clobber it, even though
-        // the caller asked for this to be a creation.
-        if update.flags & REF_NO_DEREF != 0 && !referent.is_empty() && oid.is_null() {
+    match compare_old_oid(update.flags, oid, old_oid, referent) {
+        OldOidCheck::Match => Ok(()),
+        OldOidCheck::Dangling => {
             addf!(*err, "cannot lock ref '{name}': dangling symref already exists");
-            return Err(RefTransactionError::CreateExists);
+            Err(RefTransactionError::CreateExists)
         }
-        return Ok(());
+        OldOidCheck::Exists => {
+            addf!(*err, "cannot lock ref '{name}': reference already exists");
+            Err(RefTransactionError::CreateExists)
+        }
+        OldOidCheck::Missing => {
+            addf!(*err, "cannot lock ref '{name}': reference is missing but expected {old_oid}");
+            Err(RefTransactionError::NonexistentRef)
+        }
+        OldOidCheck::Different => {
+            addf!(*err, "cannot lock ref '{name}': is at {oid} but expected {old_oid}");
+            Err(RefTransactionError::IncorrectOldValue)
+        }
     }
-    if old_oid.is_null() {
-        addf!(*err, "cannot lock ref '{name}': reference already exists");
-        return Err(RefTransactionError::CreateExists);
-    }
-    if oid.is_null() {
-        addf!(*err, "cannot lock ref '{name}': reference is missing but expected {old_oid}");
-        return Err(RefTransactionError::NonexistentRef);
-    }
-    addf!(*err, "cannot lock ref '{name}': is at {oid} but expected {old_oid}");
-    Err(RefTransactionError::IncorrectOldValue)
 }
 
 impl FilesRefStore {

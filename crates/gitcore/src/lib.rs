@@ -3,6 +3,9 @@
 //! Each module corresponds to the upstream C file of the same name; see
 //! `docs/porting-map.tsv` for the exact file and function mapping.
 
+// Kani expands each syscall stub as a nested attribute.
+#![cfg_attr(kani, recursion_limit = "512")]
+
 // Modules that define macros come first.
 #[macro_use]
 pub mod gettext;

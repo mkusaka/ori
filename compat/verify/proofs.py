@@ -35,7 +35,26 @@ SLICE = r"panic in core::slice::index::slice_index_fail\b.*"
 
 # ID, tool, harness or file, functions that are used (an ID can have several harnesses, and is proved if all of them are),
 # [(function to break, source file, text, its replacement, message)]
+TEMP = SRC + "tempfile.rs"
+TX_GUARDS = {"check_prepare", "abort_backend", "prepare_before_commit"}
 PROOFS = [
+    ("S01", "kani", "tempfile::proofs::s01_lock_step", {"hold", "create_tempfile_mode", "close", "reopen", "commit", "rename", "rollback", "delete", "drop"}, [
+        ("rename", TEMP, "if rename(&self.filename, path) != 0", "if rename(path, &self.filename) != 0", "single rename to target"),
+    ]),
+    ("S02", "kani", "tempfile::proofs::s02_exclusive_hold", {"hold", "create_tempfile_mode"}, [
+        ("create_tempfile_mode", TEMP, "let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;",
+         "let flags = libc::O_RDWR | libc::O_CREAT;", "exclusive creation"),
+    ]),
+    ("S05", "kani", REF_NAMES + "s05_permitted", TX_GUARDS, [
+        ("prepare_before_commit", REFS, "Self::Open => true,", "Self::Open => false,", "prepare exactly once"),
+    ]),
+    ("S05", "kani", REF_NAMES + "s05_rejected", TX_GUARDS, []),
+    ("S09", "kani", REF_NAMES + "s09_old_value", {"needs_old_oid", "compare_old_oid"}, [
+        ("compare_old_oid", REFS, "if current == old {", "if current != old {", "only matching old value"),
+    ]),
+    ("S09", "kani", REF_NAMES + "s09_read_order", {"read_after_hold", "prepare_after_locks"}, [
+        ("prepare_after_locks", REFS, "for idx in 0..count {", "for idx in 1..count {", "all stacks locked before read"),
+    ]),
     ("E01", "kani", INTEGERS + "e01_varint_round_trip", {"encode_varint", "decode_varint"}, [
         # The offset of one per byte is forgotten.
         ("encode_varint", VARINT, "        value -= 1;\n", "", "value"),

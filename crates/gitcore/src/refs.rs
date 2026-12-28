@@ -1749,6 +1749,84 @@ impl Drop for RefTransaction {
     }
 }
 
+/// A failed lock attempt must leave errno available to the retry loop.
+fn read_after_hold<T>(hold: impl FnOnce() -> i32, read: impl FnOnce() -> T) -> Option<T> {
+    (hold() >= 0).then(read)
+}
+
+/// Reftable locks the stacks of all original updates before reading any
+/// old value. Preparing those updates may enqueue further updates.
+fn prepare_after_locks<C, E>(
+    mut context: C,
+    count: usize,
+    mut lock: impl FnMut(&mut C, usize) -> Result<(), E>,
+    prepare: impl FnOnce(C) -> Result<(), E>,
+) -> Result<(), E> {
+    for idx in 0..count {
+        lock(&mut context, idx)?;
+    }
+    prepare(context)
+}
+
+/// The two backends report the same old-OID failures, but only reftable
+/// translates these messages here. Symbolic target checks are separate.
+#[derive(PartialEq, Eq)]
+enum OldOidCheck {
+    Match,
+    Dangling,
+    Exists,
+    Missing,
+    Different,
+}
+
+fn needs_old_oid(flags: u32) -> bool {
+    flags & (REF_LOG_ONLY | REF_HAVE_OLD) == REF_HAVE_OLD
+}
+
+fn compare_old_oid(flags: u32, current: &ObjectId, old: &ObjectId, referent: &[u8]) -> OldOidCheck {
+    if current == old {
+        // A null OID can mean a dangling symref. Do not overwrite the
+        // symref itself when the caller asked for creation.
+        if flags & REF_NO_DEREF != 0 && !referent.is_empty() && current.is_null() {
+            OldOidCheck::Dangling
+        } else {
+            OldOidCheck::Match
+        }
+    } else if old.is_null() {
+        OldOidCheck::Exists
+    } else if current.is_null() {
+        OldOidCheck::Missing
+    } else {
+        OldOidCheck::Different
+    }
+}
+
+impl RefTransactionState {
+    fn check_prepare(self) {
+        match self {
+            Self::Open => {}
+            Self::Prepared => BUG!("prepare called twice on reference transaction"),
+            Self::Closed => BUG!("prepare called on a closed reference transaction"),
+        }
+    }
+
+    fn abort_backend(self) -> bool {
+        match self {
+            Self::Open => false,
+            Self::Prepared => true,
+            Self::Closed => BUG!("abort called on a closed reference transaction"),
+        }
+    }
+
+    fn prepare_before_commit(self) -> bool {
+        match self {
+            Self::Open => true,
+            Self::Prepared => false,
+            Self::Closed => BUG!("commit called on a closed reference transaction"),
+        }
+    }
+}
+
 impl RefTransaction {
     /// `ref_transaction_maybe_set_rejected()`: marks an update of a batch as
     /// rejected and takes the details. Returns false if that is not possible.
@@ -2000,11 +2078,7 @@ impl RefTransaction {
     /// Locks the references and verifies that the updates can succeed.
     pub fn prepare(&mut self, err: &mut Vec<u8>) -> RefResult {
         let refs = self.ref_store;
-        match self.state {
-            RefTransactionState::Open => {}
-            RefTransactionState::Prepared => BUG!("prepare called twice on reference transaction"),
-            RefTransactionState::Closed => BUG!("prepare called on a closed reference transaction"),
-        }
+        self.state.check_prepare();
         if refs.repo.disable_ref_updates.get() {
             err.extend_from_slice(&tr!("ref updates forbidden inside quarantine environment").0);
             return Err(RefTransactionError::Generic);
@@ -2026,11 +2100,7 @@ impl RefTransaction {
 
     fn do_abort(&mut self, err: &mut Vec<u8>) -> RefResult {
         let refs = self.ref_store;
-        let ret = match self.state {
-            RefTransactionState::Open => Ok(()),
-            RefTransactionState::Prepared => refs.be.transaction_abort(refs, self, err),
-            RefTransactionState::Closed => BUG!("abort called on a closed reference transaction"),
-        };
+        let ret = if self.state.abort_backend() { refs.be.transaction_abort(refs, self, err) } else { Ok(()) };
         self.run_hook("aborted");
         ret
     }
@@ -2043,10 +2113,8 @@ impl RefTransaction {
     /// Performs the updates, after preparing them if that was not done.
     pub fn commit(&mut self, err: &mut Vec<u8>) -> RefResult {
         let refs = self.ref_store;
-        match self.state {
-            RefTransactionState::Open => self.prepare(err)?,
-            RefTransactionState::Prepared => {}
-            RefTransactionState::Closed => BUG!("commit called on a closed reference transaction"),
+        if self.state.prepare_before_commit() {
+            self.prepare(err)?;
         }
         refs.be.transaction_finish(refs, self, err)?;
         if self.flags & REF_TRANSACTION_FLAG_INITIAL == 0 {
@@ -2391,6 +2459,77 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    crate::proofs::reporting! {
+        #[kani::unwind(6)]
+        fn s09_read_order() {
+            use std::cell::Cell;
+            let fd: i32 = kani::any();
+            let held = Cell::new(false);
+            let got = read_after_hold(|| { held.set(fd >= 0); fd }, || {
+                assert!(held.get(), "file locked before read");
+                1
+            });
+            assert!(got.is_some() == (fd >= 0), "read on successful hold");
+            let count: usize = kani::any_where(|n| *n <= 4);
+            let fail: usize = kani::any();
+            let prepared = Cell::new(false);
+            let result = prepare_after_locks(0usize, count, |held, i| {
+                assert!(*held == i, "stack lock order");
+                if i == fail { return Err(()); }
+                *held += 1;
+                Ok(())
+            }, |held| {
+                assert!(held == count, "all stacks locked before read");
+                prepared.set(true);
+                Ok(())
+            });
+            assert!(prepared.get() == (fail >= count) && result.is_ok() == prepared.get(), "stop at lock failure");
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(34)]
+        fn s09_old_value() {
+            use crate::hash::HashAlgo;
+            let algo = if kani::any() { HashAlgo::Sha1 } else { HashAlgo::Sha256 };
+            let a: [u8; 32] = kani::any();
+            let b: [u8; 32] = kani::any();
+            let current = ObjectId::from_raw(&a, algo);
+            let expected = ObjectId::from_raw(&b, algo);
+            let flags: u32 = kani::any();
+            let symbolic: bool = kani::any();
+            let name: [u8; 1] = kani::any();
+            let referent: &[u8] = if symbolic { &name } else { b"" };
+            let check = needs_old_oid(flags);
+            assert!(check == (flags & REF_HAVE_OLD != 0 && flags & REF_LOG_ONLY == 0), "old value required");
+            let same = a[..algo.rawsz()] == b[..algo.rawsz()];
+            let dangling = symbolic && flags & REF_NO_DEREF != 0 && expected.is_null();
+            let accepted = compare_old_oid(flags, &current, &expected, referent) == OldOidCheck::Match;
+            assert!(accepted == (same && !dangling), "only matching old value");
+            kani::cover!(check && accepted, "matching update");
+            kani::cover!(true, "the end is reached");
+        }
+
+        fn s05_permitted() {
+            use RefTransactionState::{Open, Prepared};
+            Open.check_prepare();
+            assert!(Open.prepare_before_commit() && !Prepared.prepare_before_commit(), "prepare exactly once");
+            assert!(!Open.abort_backend() && Prepared.abort_backend(), "abort only prepared backend");
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::should_panic]
+        fn s05_rejected() {
+            use RefTransactionState::{Closed, Prepared};
+            match kani::any::<u8>() {
+                0 => Prepared.check_prepare(),
+                1 => Closed.check_prepare(),
+                2 => { Closed.prepare_before_commit(); }
+                _ => { Closed.abort_backend(); }
+            }
+            kani::cover!(true, "UNREACHABLE");
+        }
+    }
 
     /// The rules of git-check-ref-format(1), written down one by one. Names of C end before a NUL, so that they have none.
     fn is_valid(name: &[u8], flags: u32) -> bool {
