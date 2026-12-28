@@ -26,9 +26,12 @@ Build and install:
 
 Every push and every pull request is built on Linux and runs the tests of the
 crates and the official tests of Git 2.98.0 ([ci.yml](.github/workflows/ci.yml)).
-The whole comparison with upstream is started by hand
-([linux-full.yml](.github/workflows/linux-full.yml)); on macOS it runs on a
-machine of the project.
+The whole comparison with upstream is started by hand, on Linux
+([linux-full.yml](.github/workflows/linux-full.yml)) and on macOS
+([macos-full.yml](.github/workflows/macos-full.yml)); the official tests on macOS run
+on a machine of the project. The proofs ([docs/verification.md](docs/verification.md))
+run whole by hand, and on a push where it can affect them
+([proofs.yml](.github/workflows/proofs.yml)).
 
 Some differences from upstream are on purpose; that list and its test cases are not
 part of this repository. Commit names in documents and records from before the
