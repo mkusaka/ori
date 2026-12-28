@@ -1,5 +1,5 @@
 use crate::{Files, PackedRefs, Peel, RefName, References, Scope, Target, files::loose, publish::prune};
-use fori_core::{Error, FileMode, HashKind, Id, Lock, Reason, Result, TempFile};
+use fori_core::{Error, FileMode, HashKind, Id, Reason, Result, TempFile};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -11,7 +11,7 @@ impl<H: HashKind> Files<H> {
     /// None means the object was checked and is not an annotated tag.
     pub fn pack_refs(&self, mut peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>) -> Result<()> {
         let path = self.common.join("packed-refs");
-        let _packed_lock = Lock::take(&path, FileMode::Normal)?;
+        let packed_lock = self.packed_timeout.take(&path)?;
         let data = self.packed()?;
         let packed = PackedRefs::<H>::parse(&data)?;
         let mut records = BTreeMap::new();
@@ -54,10 +54,11 @@ impl<H: HashKind> Files<H> {
         }
         tmp.persist(&path)?;
         crate::published();
+        drop(packed_lock);
         // The loose value can change during the rewrite. Never prune a different one.
         for (name, id) in candidates {
             let file = self.path(name, false)?;
-            let lock = match Lock::take(&file, FileMode::Normal) {
+            let lock = match self.loose_timeout.take(&file) {
                 Ok(lock) => lock,
                 Err(e) if matches!(e.reason(), Reason::Locked(_)) || e.is_not_found() => continue,
                 Err(e) => return Err(e),

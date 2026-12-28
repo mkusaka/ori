@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from importlib import import_module
 import os
 from pathlib import Path
 import shlex
@@ -291,9 +292,13 @@ for fixture in ('seed','empty','packed','intent','linked','detached','lock','con
 
 
 # Scenario modules export a mapping from unique names to generators.
-if Path(__file__).with_name('look.py').is_file():
-    from .look import cases as look_cases
-    duplicates = cases.keys() & look_cases.keys()
-    if duplicates:
-        raise ValueError(f'duplicate scenarios: {sorted(duplicates)}')
-    cases.update(look_cases)
+for path in sorted(Path(__file__).parent.glob('*.py')):
+    if path.stem.startswith('_'):
+        continue
+    additions = import_module('.'+path.stem, __package__).cases
+    for name,scenario in additions.items():
+        if name in cases:
+            raise ValueError(f'duplicate scenario: {name}')
+        if Path(name).name != name or name in ('','..') or not callable(scenario):
+            raise ValueError(f'invalid scenario in {path.name}: {name!r}')
+        cases[name] = scenario

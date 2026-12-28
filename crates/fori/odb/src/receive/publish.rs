@@ -21,7 +21,7 @@ fn sidecar<H: HashKind>(path: &Path, mut data: Vec<u8>, checksum: Id<H>) -> Resu
     file.write_all(&data).map_err(io_error)?;
     Ok(file)
 }
-fn indexes<H: HashKind>(batch: Batch<H>) -> Result<(Vec<u8>, Vec<u8>)> {
+fn indexes<H: HashKind>(batch: Batch<H>, v1: bool) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut rows = Vec::new();
     let mut fanout = [0u32; 256];
     for (order, item) in batch.items.into_iter().enumerate() {
@@ -35,22 +35,31 @@ fn indexes<H: HashKind>(batch: Batch<H>) -> Result<(Vec<u8>, Vec<u8>)> {
     if rows.windows(2).any(|w| matches!(w,[a,b] if a.id==b.id)) {
         return Err(Error::corrupt("duplicate pack object"));
     }
-    let mut index = b"\xfftOc\0\0\0\x02".to_vec();
+    let v1 = v1 && rows.iter().all(|row| row.offset < 0x8000_0000);
+    let mut index = if v1 { Vec::new() } else { b"\xfftOc\0\0\0\x02".to_vec() };
     let mut total = 0u32;
     for count in fanout {
         total = total.checked_add(count).ok_or_else(invalid)?;
         index.extend_from_slice(&total.to_be_bytes());
     }
     for row in &rows {
+        if v1 {
+            index.extend_from_slice(&(row.offset as u32).to_be_bytes());
+        }
         index.extend_from_slice(row.id.as_bytes());
     }
-    for row in &rows {
-        index.extend_from_slice(&row.crc.to_be_bytes());
+    if !v1 {
+        for row in &rows {
+            index.extend_from_slice(&row.crc.to_be_bytes());
+        }
     }
     let mut big = Vec::new();
     let mut order = vec![0u32; rows.len()];
     for (i, row) in rows.iter().enumerate() {
         *order.get_mut(row.order).ok_or_else(invalid)? = u32::try_from(i).map_err(|_| invalid())?;
+        if v1 {
+            continue;
+        }
         let offset = if row.offset < 0x8000_0000 {
             row.offset as u32
         } else {
@@ -71,6 +80,11 @@ fn indexes<H: HashKind>(batch: Batch<H>) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((index, reverse))
 }
 
+fn close_writer(file: &mut TempFile) -> Result<()> {
+    let reader = fs::File::open(file.path()).map_err(io_error)?;
+    let writer = std::mem::replace(file.file_mut(), reader);
+    fori_core::close(writer).map_err(|e| Error::io("close", file.path(), e))
+}
 fn compare(file: &fs::File, path: &Path) -> Result<()> {
     let other = fs::File::open(path).map_err(io_error)?;
     let len = file.metadata().map_err(io_error)?.len();
@@ -159,7 +173,7 @@ pub(super) fn install<H: HashKind>(
     let pack = opts.pack_path.clone().unwrap_or_else(|| dir.join(format!("pack-{checksum}.pack")));
     let idx = opts.output.clone().unwrap_or_else(|| pack.with_extension("idx"));
     let rev = idx.with_extension("rev");
-    let (index, reverse) = indexes(batch)?;
+    let (index, reverse) = indexes(batch, opts.index_v1)?;
     if idx == pack
         || (!opts.no_reverse_index && (rev == idx || rev == pack))
         || (opts.keep.is_some() && pack.with_extension("keep") == idx)
@@ -168,6 +182,10 @@ pub(super) fn install<H: HashKind>(
     }
     let mut files = Vec::new();
     let installing = temp.is_some();
+    let exclusive = installing && opts.pack_path.is_some();
+    if exclusive && pack.try_exists().map_err(io_error)? {
+        return Err(Error::invalid("pack already exists"));
+    }
     if let Some(temp) = temp {
         files.push((temp, pack.clone()));
     }
@@ -175,14 +193,20 @@ pub(super) fn install<H: HashKind>(
         files.push((sidecar(&rev, reverse, checksum)?, rev));
     }
     files.push((sidecar(&idx, index, checksum)?, idx));
-    for (i, (file, _)) in files.iter().enumerate() {
+    for (i, (file, _)) in files.iter_mut().enumerate() {
         shared(file.path(), mode)?;
         if if installing && i == 0 { opts.fsync_pack } else { opts.fsync_index } {
             fori_core::fsync(file.file()).map_err(|e| Error::io("sync", file.path(), e))?;
         }
+        close_writer(file)?;
     }
     for (file, path) in &files {
-        if path.try_exists().map_err(io_error)? {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && !meta.is_file()
+        {
+            return Err(Error::invalid("pack destination is not a regular file"));
+        }
+        if installing && path.try_exists().map_err(io_error)? {
             compare(file.file(), path)?;
         }
     }
@@ -195,10 +219,15 @@ pub(super) fn install<H: HashKind>(
             keep.write_all(b"\n").map_err(io_error)?;
         }
         shared(keep.path(), mode)?;
+        close_writer(&mut keep)?;
         kept = publication.link(keep, pack.with_extension("keep"), true)?;
     }
     for (file, path) in files {
-        publication.link(file, path, false)?;
+        if !installing && path.try_exists().map_err(io_error)? {
+            file.persist(&path)?;
+        } else if !publication.link(file, path.clone(), false)? && exclusive && path == pack {
+            return Err(Error::invalid("pack already exists"));
+        }
     }
     publication.commit();
     Ok(ReceivedPack { checksum, count, kept, tail })

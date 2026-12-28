@@ -54,6 +54,9 @@ pub(super) fn shared(path: &Path, setting: i32) -> Result<()> {
 }
 
 fn touch(path: &Path) -> bool {
+    if !fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() != 0) {
+        return false;
+    }
     let now = Timespec { tv_sec: 0, tv_nsec: UTIME_NOW };
     let times = Timestamps { last_access: now, last_modification: now };
     utimensat(CWD, path, &times, AtFlags::empty()).is_ok()
@@ -144,6 +147,7 @@ impl<H: HashKind> ObjectStore<H> {
         match temp.persist_new(&path) {
             Ok(()) => Ok(id),
             Err(e) if matches!(e.reason(),Reason::Io{source,..} if source.kind()==io::ErrorKind::AlreadyExists) => {
+                super::loose::read(&path, &id, Some(&mut io::sink()))?;
                 Ok(id)
             }
             Err(e) => Err(e),

@@ -25,6 +25,7 @@ pub struct ReceiveOptions {
     pub output: Option<PathBuf>,
     pub pack_path: Option<PathBuf>,
     pub no_reverse_index: bool,
+    pub index_v1: bool,
     pub fsync_pack: bool,
     pub fsync_index: bool,
     pub workers: Option<usize>,

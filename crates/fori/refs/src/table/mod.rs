@@ -24,16 +24,33 @@ struct Snapshot<H: HashKind> {
     logs: BTreeMap<Vec<u8>, BTreeMap<u64, Vec<u8>>>,
 }
 
+#[derive(Clone, Copy)]
+struct Settings {
+    sync: bool,
+    timeout: crate::LockTimeout,
+    factor: u8,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self { sync: false, timeout: crate::LockTimeout::REFERENCE, factor: 2 }
+    }
+}
+
 pub struct Reftable<H: HashKind> {
     dir: PathBuf,
     common: Option<Box<Self>>,
-    sync: bool,
+    settings: Settings,
     cache: Mutex<Arc<Snapshot<H>>>,
 }
 
 impl<H: HashKind> Reftable<H> {
     pub fn new(git_dir: impl Into<PathBuf>) -> Self {
-        Self { dir: git_dir.into().join("reftable"), common: None, sync: false, cache: Mutex::default() }
+        Self {
+            dir: git_dir.into().join("reftable"),
+            common: None,
+            settings: Settings::default(),
+            cache: Mutex::default(),
+        }
     }
 
     pub fn with_common_dir(git_dir: impl Into<PathBuf>, common_dir: impl Into<PathBuf>) -> Self {
@@ -59,7 +76,19 @@ impl<H: HashKind> Reftable<H> {
 
     #[must_use]
     pub fn with_fsync(mut self, reference: bool) -> Self {
-        self.sync = reference;
+        self.settings.sync = reference;
+        self
+    }
+
+    #[must_use]
+    pub fn with_lock_timeout(mut self, timeout: crate::LockTimeout) -> Self {
+        self.settings.timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn with_geometric_factor(mut self, factor: u8) -> Self {
+        self.settings.factor = if factor == 0 { 2 } else { factor };
         self
     }
 

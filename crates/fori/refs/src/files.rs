@@ -1,4 +1,4 @@
-use crate::{PackedRefs, Peel, RefName, RefStore, References, Scope, Target};
+use crate::{LockTimeout, PackedRefs, Peel, RefName, RefStore, References, Scope, Target};
 use fori_core::{Error, HashKind, Id, Result};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -14,6 +14,8 @@ pub struct Files<H: HashKind> {
     git: PathBuf,
     pub(crate) common: PathBuf,
     pub(crate) sync: bool,
+    pub(crate) loose_timeout: LockTimeout,
+    pub(crate) packed_timeout: LockTimeout,
     hash: PhantomData<H>,
 }
 
@@ -87,7 +89,21 @@ pub(crate) fn loose<H: HashKind>(path: &Path) -> Result<Option<Target<H>>> {
 
 impl<H: HashKind> Files<H> {
     pub fn new(git_dir: impl Into<PathBuf>, common_dir: impl Into<PathBuf>) -> Self {
-        Self { git: git_dir.into(), common: common_dir.into(), sync: false, hash: PhantomData }
+        Self {
+            git: git_dir.into(),
+            common: common_dir.into(),
+            sync: false,
+            loose_timeout: LockTimeout::REFERENCE,
+            packed_timeout: LockTimeout::PACKED,
+            hash: PhantomData,
+        }
+    }
+
+    #[must_use]
+    pub fn with_lock_timeouts(mut self, loose: LockTimeout, packed: LockTimeout) -> Self {
+        self.loose_timeout = loose;
+        self.packed_timeout = packed;
+        self
     }
 
     #[must_use]

@@ -25,6 +25,20 @@ pub fn fsync(file: &std::fs::File) -> std::io::Result<()> {
     rustix::fs::fsync(file).map_err(Into::into)
 }
 
+/// Metadata waits benefit from more concurrency on Linux than on APFS.
+pub fn file_threads(files: usize) -> usize {
+    let limit = if cfg!(target_os = "linux") { 16 } else { 4 };
+    (files / 512).clamp(1, limit)
+}
+
+#[test]
+fn file_wait_limits() {
+    assert_eq!(file_threads(0), 1);
+    assert_eq!(file_threads(1000), 1);
+    assert_eq!(file_threads(1024), 2);
+    assert_eq!(file_threads(usize::MAX), if cfg!(target_os = "linux") { 16 } else { 4 });
+}
+
 pub fn threads(work: usize) -> usize {
     if work < 2 {
         return 1;

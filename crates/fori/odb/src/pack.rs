@@ -208,7 +208,7 @@ impl<H: HashKind> ObjectStore<H> {
         *self.packs.catalog.write().map_err(|_| invalid())? = Some(catalog.clone());
         Ok(catalog)
     }
-    pub(super) fn packed(
+    pub(super) fn packed<const VERIFY: bool>(
         &self,
         id: &Id<H>,
         refresh: bool,
@@ -227,39 +227,54 @@ impl<H: HashKind> ObjectStore<H> {
                     offset
                 }
             };
-            let file = match File::open(&idx.path) {
-                Ok(f) => f,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(Error::io("open", &idx.path, e)),
+            // Bound descriptors per snapshot. A descriptor pinned for batch display stays
+            // valid across a rename, without sharing seek positions between readers.
+            let local;
+            let opened = if !VERIFY && let Some(opened) = idx.opened.get() {
+                opened
+            } else {
+                let file = match File::open(&idx.path) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(Error::io("open", &idx.path, e)),
+                };
+                let end = file
+                    .metadata()
+                    .map_err(|e| Error::io("stat", &idx.path, e))?
+                    .len()
+                    .checked_sub(H::LEN as u64)
+                    .ok_or_else(invalid)?;
+                let mut trailer = H::Bytes::default();
+                file.read_exact_at(trailer.as_mut(), end).map_err(|_| invalid())?;
+                if trailer.as_ref() != idx.checksum.as_bytes() {
+                    return Err(invalid());
+                }
+                if !VERIFY && i < 16 {
+                    idx.opened.get_or_init(|| (file, end))
+                } else {
+                    local = (file, end);
+                    &local
+                }
             };
-            return self.resolve(idx, &file, offset, id, output).map(Some);
+            return self.resolve::<VERIFY>(idx, opened, offset, id, output).map(Some);
         }
         Ok(None)
     }
-    fn resolve(
+    fn resolve<const VERIFY: bool>(
         &self,
         idx: &Index<H>,
-        file: &File,
+        opened: &(File, u64),
         mut pos: u64,
         id: &Id<H>,
         output: Option<&mut impl Write>,
     ) -> Result<(ObjectKind, u64)> {
-        let end = file
-            .metadata()
-            .map_err(|e| Error::io("stat", &idx.path, e))?
-            .len()
-            .checked_sub(H::LEN as u64)
-            .ok_or_else(invalid)?;
-        let mut trailer = H::Bytes::default();
-        file.read_exact_at(trailer.as_mut(), end).map_err(|_| invalid())?;
-        if trailer.as_ref() != idx.checksum.as_bytes() {
-            return Err(invalid());
-        }
+        let file = &opened.0;
+        let end = opened.1;
         let mut target = None;
         let mut seen = HashSet::new();
         let mut stack = Vec::new();
         let (kind, mut data) = loop {
-            if pos < 12 || pos >= end || !seen.insert(pos) || seen.len() > idx.count {
+            if pos < 12 || pos >= end || seen.len() >= idx.count {
                 return Err(invalid());
             }
             if let Some(base) = self.packs.cache.lock().map_err(|_| invalid())?.entries.get(&(idx.checksum, pos)) {
@@ -274,7 +289,7 @@ impl<H: HashKind> ObjectStore<H> {
                     }
                     if stack.is_empty() {
                         let mut decoder = Decoder::new(input);
-                        let mut hash = fori_core::ObjectHasher::<H>::new(kind, size);
+                        let mut hash = VERIFY.then(|| fori_core::ObjectHasher::<H>::new(kind, size));
                         let mut buf = [0; 32768];
                         let mut remaining = size;
                         let sink = output.ok_or_else(invalid)?;
@@ -284,10 +299,12 @@ impl<H: HashKind> ObjectStore<H> {
                                 break;
                             }
                             remaining = remaining.checked_sub(n as u64).ok_or_else(invalid)?;
-                            hash.update(&buf[..n]);
+                            if let Some(hash) = hash.as_mut() {
+                                hash.update(&buf[..n]);
+                            }
                             sink.write_all(&buf[..n]).map_err(|e| Error::io("write object", &idx.path, e))?;
                         }
-                        if remaining != 0 || hash.finish()? != *id {
+                        if remaining != 0 || (if let Some(hash) = hash { hash.finish()? != *id } else { false }) {
                             return Err(invalid());
                         }
                         return Ok((kind, size));
@@ -299,6 +316,9 @@ impl<H: HashKind> ObjectStore<H> {
                 Entry::Ofs(base) => base,
                 Entry::Ref(id) => idx.find(&id)?.ok_or_else(invalid)?,
             };
+            if !seen.insert(pos) {
+                return Err(invalid());
+            }
             if output.is_none() {
                 if target.is_none() {
                     let mut prefix = [0; 20];
@@ -326,7 +346,7 @@ impl<H: HashKind> ObjectStore<H> {
             data = Arc::new(result);
         }
         if let Some(out) = output {
-            if hash_object(kind, &data)? != *id {
+            if VERIFY && hash_object(kind, &data)? != *id {
                 return Err(invalid());
             }
             out.write_all(&data).map_err(|e| Error::io("write object", &idx.path, e))?;

@@ -12,6 +12,8 @@ fn published() {
 }
 
 mod files;
+mod timeout;
+pub use timeout::LockTimeout;
 mod table;
 pub use table::{Reftable, TablePrepared};
 mod publish;

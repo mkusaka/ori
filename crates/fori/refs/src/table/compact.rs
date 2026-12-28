@@ -1,14 +1,16 @@
-use super::{Reftable, Snapshot, encode::Delta, write::stage};
+use super::{Reftable, Settings, Snapshot, encode::Delta, write::stage};
 use fori_core::{Error, FileMode, HashKind, Lock, Result};
 use std::{cmp::Reverse, fs, io::Write, ops::Range, path::Path};
 
 // Git reftable/stack.c:suggest_compaction_segment, default factor two.
-fn segment(sizes: &[u64]) -> Option<Range<usize>> {
-    let last = sizes.windows(2).rposition(|pair| matches!(pair,[a,b] if *a < b.saturating_mul(2)))?.checked_add(1)?;
+fn segment(sizes: &[u64], factor: u8) -> Option<Range<usize>> {
+    let factor = u64::from(factor);
+    let last =
+        sizes.windows(2).rposition(|pair| matches!(pair,[a,b] if *a < b.saturating_mul(factor)))?.checked_add(1)?;
     let mut sum = *sizes.get(last)?;
     let mut start = last;
     for (i, size) in sizes.get(..last)?.iter().enumerate().rev() {
-        if *size < sum.saturating_mul(2) {
+        if *size < sum.saturating_mul(factor) {
             start = i;
         }
         sum = sum.saturating_add(*size);
@@ -20,19 +22,19 @@ impl<H: HashKind> Reftable<H> {
     /// Merge all tables, discarding tombstones no longer hiding an older entry.
     pub fn pack_refs(&self) -> Result<()> {
         if let Some(common) = &self.common {
-            compact::<H>(&common.dir, false, self.sync)?;
+            compact::<H>(&common.dir, false, self.settings)?;
         }
-        compact::<H>(&self.dir, false, self.sync)
+        compact::<H>(&self.dir, false, self.settings)
     }
 }
 
-pub(super) fn auto<H: HashKind>(dir: &Path, sync: bool) -> Result<()> {
-    compact::<H>(dir, true, sync)
+pub(super) fn auto<H: HashKind>(dir: &Path, settings: Settings) -> Result<()> {
+    compact::<H>(dir, true, settings)
 }
 
-fn compact<H: HashKind>(dir: &Path, geometric: bool, sync: bool) -> Result<()> {
+fn compact<H: HashKind>(dir: &Path, geometric: bool, settings: Settings) -> Result<()> {
     let path = dir.join("tables.list");
-    let lock = Lock::take(&path, FileMode::Normal)?;
+    let lock = settings.timeout.take(&path)?;
     let list = fs::read_to_string(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
     let invalid = || Error::corrupt("invalid reftable stack");
     let names: Vec<_> = list.lines().collect();
@@ -56,7 +58,7 @@ fn compact<H: HashKind>(dir: &Path, geometric: bool, sync: bool) -> Result<()> {
         sizes.push(meta.len().checked_sub(footer + header - 1).ok_or_else(invalid)?);
     }
     let range = if geometric {
-        let Some(range) = segment(&sizes) else {
+        let Some(range) = segment(&sizes, settings.factor) else {
             return Ok(());
         };
         range
@@ -65,13 +67,18 @@ fn compact<H: HashKind>(dir: &Path, geometric: bool, sync: bool) -> Result<()> {
     };
     let selected = names.get(range.clone()).ok_or_else(invalid)?;
     let mut held = Vec::new();
+    for name in selected {
+        held.push(Lock::take(&dir.join(name), FileMode::Normal)?);
+    }
+    // Writers can append while this segment is being merged. The per-table
+    // locks exclude overlapping compactions, not independent new transactions.
+    drop(lock);
     let mut snapshot = Snapshot::<H>::default();
     if range.start != 0 {
         snapshot.tombstones = Some(Delta::default());
     }
     for name in selected {
         let file = dir.join(name);
-        held.push(Lock::take(&file, FileMode::Normal)?);
         let bytes = fs::read(&file).map_err(|e| Error::io("read reftable", &file, e))?;
         snapshot.apply(&bytes)?;
     }
@@ -85,15 +92,23 @@ fn compact<H: HashKind>(dir: &Path, geometric: bool, sync: bool) -> Result<()> {
             delta.logs.insert((name.clone(), Reverse(index)), Some(line));
         }
     }
+    let publication = stage(dir, min, snapshot.max, &delta.encode(min, snapshot.max)?, settings.sync)?;
+    let lock = settings.timeout.take(&path)?;
+    let latest = fs::read_to_string(&path).map_err(|e| Error::io("reload tables.list", &path, e))?;
+    let current: Vec<_> = latest.lines().collect();
+    let start = current
+        .windows(selected.len())
+        .position(|window| window == selected)
+        .ok_or_else(|| Error::invalid("compaction input changed"))?;
+    if range.start == 0 && start != 0 {
+        return Err(Error::invalid("compaction base changed"));
+    }
+    let end = start.checked_add(selected.len()).ok_or_else(invalid)?;
     let mut prefix = Vec::new();
-    for name in names.get(..range.start).ok_or_else(invalid)? {
+    for name in current.get(..start).ok_or_else(invalid)? {
         writeln!(&mut prefix, "{name}").map_err(|_| invalid())?;
     }
-    let mut publication = stage(dir, lock, &prefix, min, snapshot.max, &delta.encode(min, snapshot.max)?)?;
-    for name in names.get(range.end..).ok_or_else(invalid)? {
-        writeln!(publication.list, "{name}").map_err(|e| Error::io("write tables.list", &path, e))?;
-    }
-    publication.publish(sync)?;
+    publication.publish(lock, &prefix, current.get(end..).ok_or_else(invalid)?, settings.sync)?;
     for name in selected {
         let _ = fs::remove_file(dir.join(name));
         crate::published();
@@ -106,8 +121,9 @@ mod tests {
     use super::segment;
     #[test]
     fn geometric_segments() {
-        assert_eq!(segment(&[64, 32, 16, 8, 4, 2, 1]), None);
-        assert_eq!(segment(&[128, 32, 16, 8, 4, 3, 1]), Some(1..6));
-        assert_eq!(segment(&[64, 32, 16, 8, 4, 3, 1]), Some(0..6));
+        assert_eq!(segment(&[64, 32, 16, 8, 4, 2, 1], 2), None);
+        assert_eq!(segment(&[128, 32, 16, 8, 4, 3, 1], 2), Some(1..6));
+        assert_eq!(segment(&[64, 32, 16, 8, 4, 3, 1], 2), Some(0..6));
+        assert_eq!(segment(&[16, 8, 4], 3), Some(0..3));
     }
 }

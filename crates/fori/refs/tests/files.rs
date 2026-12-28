@@ -90,8 +90,9 @@ fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
     fs::write(&hook, b"#!/bin/sh\n{ echo \"$1\"; while IFS= read -r line; do echo \"$line\"; done; } >>.git/events\n")?;
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
     let dir = ours.0.join(".git");
-    let store = Files::<H>::new(&dir, &dir);
-    let stack = fori_refs::Reftable::<H>::new(&dir);
+    let timeout = fori_refs::LockTimeout::from_millis(1000)?;
+    let store = Files::<H>::new(&dir, &dir).with_lock_timeouts(timeout, timeout);
+    let stack = fori_refs::Reftable::<H>::new(&dir).with_lock_timeout(timeout);
     if tables {
         let edits = [Edit {
             name: RefName::new(b"refs/heads/notyet")?,
@@ -109,7 +110,8 @@ fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
         let lock = dir.join("reftable/tables.list.lock");
         let held = stack.prepare(verify())?;
         assert!(lock.is_file());
-        assert!(stack.prepare(verify()).is_err());
+        let immediate = fori_refs::Reftable::<H>::new(&dir).with_lock_timeout(fori_refs::LockTimeout::from_millis(0)?);
+        assert!(immediate.prepare(verify()).is_err());
         drop(held);
         assert!(!lock.exists());
         stack.prepare(verify())?.commit()?;
@@ -117,12 +119,40 @@ fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
     }
     if !tables {
         fs::create_dir_all(dir.join("refs/heads/topic/a/old"))?;
+        fs::create_dir_all(dir.join("logs/refs/heads/topic/a/old"))?;
     }
     let first = Id::<H>::parse(ours.git(&["rev-parse", "HEAD^"]).trim_ascii())?;
     let second = Id::<H>::parse(ours.git(&["rev-parse", "HEAD"]).trim_ascii())?;
     let mut recorder = Recorder::default();
     let backend: &dyn RefStore<H> = if tables { &stack } else { &store };
     let list = dir.join("reftable/tables.list");
+    let path = if tables { list.clone() } else { dir.join("HEAD") };
+    let busy = fori_core::Lock::take(&path, fori_core::FileMode::Normal)?;
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        drop(busy);
+    });
+    let update = [Edit {
+        name: RefName::new(b"HEAD")?,
+        expected: Expected::Id(second),
+        change: Change::Set(first),
+        follow: Follow::Dereference,
+        message: b"discard",
+    }];
+    let prepared = backend.prepare(Transaction {
+        edits: &update,
+        committer: b"Test <test@example.org> 1700000000 +0000",
+        logs: LogPolicy::Normal,
+        hook: None,
+    })?;
+    release.join().map_err(|_| "release thread failed")?;
+    if tables {
+        assert_eq!(fs::metadata(dir.join("reftable/tables.list.lock"))?.len(), 0);
+        let count = fs::read_to_string(&list)?.lines().count();
+        assert_eq!(fs::read_dir(dir.join("reftable"))?.count(), count + 2);
+    }
+    drop(prepared);
+    assert_eq!(backend.resolve(RefName::new(b"HEAD")?)?.id, Some(second));
     let before = fs::read(&list).ok();
     let cleanup = [Edit {
         name: RefName::new(b"AUTO_MERGE")?,

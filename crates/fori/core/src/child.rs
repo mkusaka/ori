@@ -45,9 +45,9 @@ pub fn hook(mut command: Command, input: Option<&[u8]>) -> Result<i32> {
 fn run(command: Command, input: &[u8], stdout: Stdio, stderr: Stdio) -> Result<Output> {
     let mut command = smol::process::Command::from(command);
     let program = command.get_program().to_owned();
-    let (reader, writer) = UnixStream::pair().map_err(|e| Error::io("pipe", &program, e))?;
-    let writer = Async::new(writer).map_err(|e| Error::io("poll", &program, e))?;
-    command.stdin(OwnedFd::from(reader)).stdout(stdout).stderr(stderr).kill_on_drop(true);
+    let (reader, writer) = socket_input().map_err(|e| Error::io("pipe", &program, e))?;
+    let writer = Async::new(writer.0).map_err(|e| Error::io("poll", &program, e))?;
+    command.stdin(reader).stdout(stdout).stderr(stderr).kill_on_drop(true);
     let child = command.spawn().map_err(|e| Error::io("start", &program, e))?;
     drop(command);
     let (_, output) =
@@ -57,16 +57,36 @@ fn run(command: Command, input: &[u8], stdout: Stdio, stderr: Stdio) -> Result<O
 
 // A hook may exit before consuming its input. Suppress SIGPIPE on this send only,
 // not on stdout or on unrelated writes while the cleanup listener is installed.
-async fn feed(writer: Async<UnixStream>, mut bytes: &[u8]) -> io::Result<()> {
+pub struct ChildInput(UnixStream);
+
+pub fn socket_input() -> io::Result<(Stdio, ChildInput)> {
+    let (reader, writer) = UnixStream::pair()?;
     #[cfg(target_vendor = "apple")]
-    let flags = {
-        rustix::net::sockopt::set_socket_nosigpipe(writer.get_ref(), true)?;
-        SendFlags::empty()
-    };
+    rustix::net::sockopt::set_socket_nosigpipe(&writer, true)?;
+    Ok((Stdio::from(OwnedFd::from(reader)), ChildInput(writer)))
+}
+
+impl io::Write for ChildInput {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        send_input(&self.0, data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn send_input(fd: &UnixStream, bytes: &[u8]) -> io::Result<usize> {
+    #[cfg(target_vendor = "apple")]
+    let flags = SendFlags::empty();
     #[cfg(not(target_vendor = "apple"))]
     let flags = SendFlags::NOSIGNAL;
+    send(fd, bytes, flags).map_err(Into::into)
+}
+
+async fn feed(writer: Async<UnixStream>, mut bytes: &[u8]) -> io::Result<()> {
     while !bytes.is_empty() {
-        match writer.write_with(|fd| send(fd, bytes, flags).map_err(Into::into)).await {
+        match writer.write_with(|fd| send_input(fd, bytes)).await {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => bytes = bytes.get(n..).ok_or(io::ErrorKind::InvalidData)?,
             Err(e) if matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => break,

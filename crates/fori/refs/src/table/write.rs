@@ -1,4 +1,4 @@
-use super::{Reftable, Snapshot, encode::Delta};
+use super::{Reftable, Settings, Snapshot, encode::Delta};
 use crate::{
     Change, Expected, Follow, Peel, Phase, Target, Transaction, TransactionHook,
     name::local,
@@ -16,31 +16,34 @@ use std::{
 #[must_use]
 pub struct TablePrepared<'a> {
     publications: Vec<Pending>,
-    sync: bool,
-    auto_compact: fn(&Path, bool) -> Result<()>,
+    settings: Settings,
+    auto_compact: fn(&Path, Settings) -> Result<()>,
     hook: Option<&'a mut dyn TransactionHook>,
     lines: Vec<u8>,
 }
 enum Pending {
     Verify(Lock),
-    Write(Publication),
+    Write { dir: PathBuf, list: Lock, prefix: Vec<u8>, index: u64, bytes: Vec<u8> },
 }
 pub(super) struct Publication {
     table: TempFile,
     path: PathBuf,
-    pub(super) list: Lock,
+    name: String,
 }
 impl Publication {
-    pub(super) fn publish(self, sync: bool) -> Result<()> {
-        if sync {
-            fori_core::fsync(self.table.file()).map_err(|e| Error::io("sync reftable", &self.path, e))?;
-        }
+    pub(super) fn publish(self, mut list: Lock, prefix: &[u8], suffix: &[&str], sync: bool) -> Result<()> {
         self.table.persist_new(&self.path)?;
         crate::published();
-        if sync {
-            fori_core::fsync(self.list.file()).map_err(|e| Error::io("sync tables.list", self.list.path(), e))?;
+        list.write_all(prefix)
+            .and_then(|()| writeln!(list, "{}", self.name))
+            .map_err(|e| Error::io("write tables.list", list.path(), e))?;
+        for name in suffix {
+            writeln!(list, "{name}").map_err(|e| Error::io("write tables.list", list.path(), e))?;
         }
-        self.list.commit()?;
+        if sync {
+            fori_core::fsync(list.file()).map_err(|e| Error::io("sync tables.list", list.path(), e))?;
+        }
+        list.commit()?;
         crate::published();
         Ok(())
     }
@@ -60,13 +63,11 @@ impl TablePrepared<'_> {
         for pending in self.publications.drain(..) {
             match pending {
                 Pending::Verify(lock) => drop(lock),
-                Pending::Write(publication) => {
-                    let dir = publication.path.parent().map(Path::to_owned);
-                    publication.publish(self.sync)?;
+                Pending::Write { dir, list, prefix, index, bytes } => {
+                    let publication = stage(&dir, index, index, &bytes, self.settings.sync)?;
+                    publication.publish(list, &prefix, &[], self.settings.sync)?;
                     // Maintenance is best-effort once the new stack is visible.
-                    if let Some(dir) = dir {
-                        let _ = (self.auto_compact)(&dir, self.sync);
-                    }
+                    let _ = (self.auto_compact)(&dir, self.settings);
                 }
             }
         }
@@ -75,16 +76,16 @@ impl TablePrepared<'_> {
     }
 }
 
-pub(super) fn stage(dir: &Path, mut list: Lock, prefix: &[u8], min: u64, max: u64, data: &[u8]) -> Result<Publication> {
+pub(super) fn stage(dir: &Path, min: u64, max: u64, data: &[u8], sync: bool) -> Result<Publication> {
     let mut table = TempFile::new(dir, FileMode::Normal)?;
     let salt = crc32fast::hash(table.path().as_os_str().as_encoded_bytes());
     let name = format!("0x{min:012x}-0x{max:012x}-{salt:08x}.ref");
     let path = dir.join(&name);
     table.write_all(data).map_err(|e| Error::io("write reftable", &path, e))?;
-    list.write_all(prefix)
-        .and_then(|()| writeln!(list, "{name}"))
-        .map_err(|e| Error::io("write tables.list", dir, e))?;
-    Ok(Publication { table, path, list })
+    if sync {
+        fori_core::fsync(table.file()).map_err(|e| Error::io("sync reftable", &path, e))?;
+    }
+    Ok(Publication { table, path, name })
 }
 
 type Chain<'a, H> = (Vec<&'a [u8]>, &'a [u8], Option<Id<H>>);
@@ -211,7 +212,13 @@ impl<H: HashKind> Reftable<H> {
         if delta.refs.is_empty() && delta.logs.is_empty() {
             return Ok(Pending::Verify(list));
         }
-        Ok(Pending::Write(stage(&self.dir, list, &snapshot.list, index, index, &delta.encode(index, index)?)?))
+        Ok(Pending::Write {
+            dir: self.dir.clone(),
+            list,
+            prefix: snapshot.list.clone(),
+            index,
+            bytes: delta.encode(index, index)?,
+        })
     }
 
     pub fn prepare<'a>(&self, mut tx: Transaction<'a, H>) -> Result<TablePrepared<'a>> {
@@ -225,9 +232,9 @@ impl<H: HashKind> Reftable<H> {
             return Err(e);
         }
         let shared = self.common.as_deref().unwrap_or(self);
-        let list = Lock::take(&shared.dir.join("tables.list"), FileMode::Normal)?;
+        let list = self.settings.timeout.take(&shared.dir.join("tables.list"))?;
         let current_lock =
-            self.common.as_ref().map(|_| Lock::take(&self.dir.join("tables.list"), FileMode::Normal)).transpose()?;
+            self.common.as_ref().map(|_| self.settings.timeout.take(&self.dir.join("tables.list"))).transpose()?;
         let snapshot = shared.snapshot()?;
         let current = if current_lock.is_some() { self.snapshot()? } else { snapshot.clone() };
         let overflow = || Error::corrupt("update index overflow");
@@ -253,7 +260,7 @@ impl<H: HashKind> Reftable<H> {
         }
         let mut prepared = TablePrepared {
             publications,
-            sync: self.sync,
+            settings: self.settings,
             auto_compact: super::compact::auto::<H>,
             hook: tx.hook,
             lines,

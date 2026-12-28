@@ -6,6 +6,7 @@ pub(super) struct Index<H: HashKind> {
     pub path: PathBuf,
     pub freshened: AtomicBool,
     pub checksum: Id<H>,
+    pub(super) opened: std::sync::OnceLock<(std::fs::File, u64)>,
     bytes: Vec<u8>,
     first: usize,
     stride: usize,
@@ -49,6 +50,7 @@ impl<H: HashKind> Index<H> {
         let index = Self {
             path,
             freshened: AtomicBool::new(false),
+            opened: Default::default(),
             reverse: Default::default(),
             checksum,
             bytes,

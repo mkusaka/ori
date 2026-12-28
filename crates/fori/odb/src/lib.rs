@@ -129,9 +129,9 @@ impl<H: HashKind> ObjectStore<H> {
         std::iter::once(self.root.as_path()).chain(self.alternates.iter().map(PathBuf::as_path))
     }
 
-    fn get(&self, id: &Id<H>, mut output: Option<&mut impl Write>) -> Result<(ObjectKind, u64)> {
+    fn get<const VERIFY: bool>(&self, id: &Id<H>, mut output: Option<&mut impl Write>) -> Result<(ObjectKind, u64)> {
         for refresh in [false, true] {
-            if let Some(info) = self.packed(id, refresh, output.as_deref_mut())? {
+            if let Some(info) = self.packed::<VERIFY>(id, refresh, output.as_deref_mut())? {
                 return Ok(info);
             }
             for dir in self.dirs() {
@@ -149,10 +149,14 @@ impl<H: HashKind> ObjectStore<H> {
         self.stream(id, into)
     }
     pub fn stream(&self, id: &Id<H>, out: &mut impl Write) -> Result<ObjectKind> {
-        self.get(id, Some(out)).map(|(kind, _)| kind)
+        self.get::<true>(id, Some(out)).map(|(kind, _)| kind)
+    }
+    /// For display only. Installed packs have already been hashed on reception.
+    pub fn display(&self, id: &Id<H>, out: &mut impl Write) -> Result<ObjectKind> {
+        self.get::<false>(id, Some(out)).map(|(kind, _)| kind)
     }
     pub fn header(&self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
-        self.get(id, None::<&mut io::Sink>)
+        self.get::<false>(id, None::<&mut io::Sink>)
     }
     pub fn contains(&self, id: &Id<H>) -> Result<bool> {
         for dir in self.dirs() {

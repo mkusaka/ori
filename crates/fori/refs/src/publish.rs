@@ -85,12 +85,18 @@ fn append(path: &Path, create: bool, line: &[u8]) -> Result<()> {
     if create {
         parents(path)?;
     }
-    let mut file = match fs::OpenOptions::new().append(true).create(create).open(path) {
+    let open = || fs::OpenOptions::new().append(true).create(create).open(path);
+    let mut file = match open() {
         Ok(f) => f,
-        Err(e) if !create && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if !create && matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::IsADirectory) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::IsADirectory => {
+            remove_empty_tree(path)?;
+            open().map_err(|e| Error::io("create reflog", path, e))?
+        }
         Err(e) => return Err(Error::io("open reflog", path, e)),
     };
-    file.write_all(line).map_err(|e| Error::io("append reflog", path, e))
+    file.write_all(line).map_err(|e| Error::io("append reflog", path, e))?;
+    fori_core::close(file).map_err(|e| Error::io("close reflog", path, e))
 }
 
 impl Prepared<'_> {
@@ -189,7 +195,7 @@ impl<H: HashKind> Files<H> {
                 }
                 let path = self.path(name, false)?;
                 parents(&path)?;
-                let lock = Lock::take(&path, FileMode::Normal)?;
+                let lock = self.loose_timeout.take(&path)?;
                 let raw = self.read(name)?;
                 if edit.follow == Follow::Dereference
                     && let Some(Target::Symbolic(next)) = raw
@@ -278,7 +284,7 @@ impl<H: HashKind> Files<H> {
             if !via_head && matches!(&head_target, Some(Target::Symbolic(s)) if s == &current) {
                 let path = self.path(head, false)?;
                 check_path(&self.path(head, true)?, head, true)?;
-                let held = Lock::take(&path, FileMode::Normal)?.close()?;
+                let held = self.loose_timeout.take(&path)?.close()?;
                 if self.read(head)? != head_target {
                     return Err(Error::invalid("HEAD changed during update"));
                 }
@@ -316,31 +322,36 @@ impl<H: HashKind> Files<H> {
                 return Err(Error::invalid("reference has a conflicting ancestor"));
             }
         }
-        let path = self.path(name, false)?;
-        if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            let mut dirs = vec![path];
-            let mut pos = 0;
-            while let Some(dir) = dirs.get(pos).cloned() {
-                let err = |e| Error::io("inspect reference directory", &dir, e);
-                for child in fs::read_dir(&dir).map_err(err)? {
-                    let child = child.map_err(err)?;
-                    if !child.file_type().map_err(err)?.is_dir() {
-                        return Err(Error::invalid("reference has descendants"));
-                    }
-                    dirs.push(child.path());
-                }
-                pos += 1;
-            }
-            for dir in dirs.iter().rev() {
-                fs::remove_dir(dir).map_err(|e| Error::io("remove empty reference directory", dir, e))?;
-            }
-        }
-        Ok(())
+        remove_empty_tree(&self.path(name, false)?)
     }
+}
 
+fn remove_empty_tree(path: &Path) -> Result<()> {
+    if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        let mut dirs = vec![path.to_owned()];
+        let mut pos = 0;
+        while let Some(dir) = dirs.get(pos).cloned() {
+            let err = |e| Error::io("inspect reference directory", &dir, e);
+            for child in fs::read_dir(&dir).map_err(err)? {
+                let child = child.map_err(err)?;
+                if !child.file_type().map_err(err)?.is_dir() {
+                    return Err(Error::invalid("reference has descendants"));
+                }
+                dirs.push(child.path());
+            }
+            pos += 1;
+        }
+        for dir in dirs.iter().rev() {
+            fs::remove_dir(dir).map_err(|e| Error::io("remove empty reference directory", dir, e))?;
+        }
+    }
+    Ok(())
+}
+
+impl<H: HashKind> Files<H> {
     fn stage_deletes(&self, deletes: &[Vec<u8>], hook: &mut Option<&mut dyn TransactionHook>) -> Result<PackedDelete> {
         let path = self.common.join("packed-refs");
-        let lock = Lock::take(&path, FileMode::Normal)?;
+        let lock = self.packed_timeout.take(&path)?;
         let bytes = self.packed()?;
         let packed = PackedRefs::<H>::parse(&bytes)?;
         let mut lines = Vec::new();
