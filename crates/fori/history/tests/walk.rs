@@ -65,6 +65,42 @@ impl Repo {
 }
 
 #[test]
+fn portable_changed_paths() -> Test {
+    let repo = Repo::init::<Sha1>()?;
+    repo.git(&["fast-import", "--quiet"], "commit refs/heads/main\ncommitter A <a@b> 1700000000 +0000\ndata 1\nx\nM 100644 inline dir/café\ndata 1\na\n\n")?;
+    repo.git(
+        &["-c", "commitGraph.changedPathsVersion=1", "commit-graph", "write", "--reachable", "--changed-paths"],
+        "",
+    )?;
+    let bytes = std::fs::read(repo.0.join(".git/objects/info/commit-graph"))?;
+    let tips = repo.list::<Sha1>(&["rev-parse", "HEAD"])?;
+    let tip = *tips.first().ok_or("missing HEAD")?;
+    let store = repo.store()?;
+    // Git 2.98 BDAT for dir/café and dir: signed v1, then unsigned v1 (same bits as v2).
+    for bits in [[0xa7, 0x62, 0x2a], [0x95, 0x40, 0x3b]] {
+        let mut graph = bytes.clone();
+        let len = graph.len().checked_sub(Sha1::LEN).ok_or("short graph")?;
+        let (body, trailer) = graph.split_at_mut(len);
+        let data = body.last_chunk_mut::<15>().ok_or("missing BDAT")?;
+        assert_eq!(data.first_chunk::<12>(), Some(&[0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 10]));
+        *data.last_chunk_mut::<3>().ok_or("missing filter")? = bits;
+        let mut hash = <Sha1 as HashKind>::File::default();
+        hash.update(body);
+        trailer.copy_from_slice(hash.finish().as_bytes());
+        let graph = Graph::parse(graph).ok_or("invalid graph")?;
+        let filter = graph.filter(tip).ok_or("missing filter")?;
+        assert!(!filter.maybe_changed(b"never"));
+        for path in ["dir/café".as_bytes(), b"\x80", b"\xff/subdir", b"\xff/subdir/file"] {
+            assert!(filter.maybe_changed(path));
+        }
+        let mut history = History::with_graph(&store, Overrides::default(), Some(graph));
+        let options = Options { paths: vec!["dir/café".as_bytes().to_vec()], ..Default::default() };
+        assert_eq!(history.walk(&tips, options)?.collect::<fori_core::Result<Vec<_>>>()?, tips);
+    }
+    Ok(())
+}
+
+#[test]
 fn first_page() -> Test {
     let repo = Repo::init::<Sha1>()?;
     let mut input = String::new();
@@ -377,11 +413,13 @@ fn compare<H: HashKind>(repo: &Repo, graph: Option<Graph<H>>) -> Test {
         assert_eq!(actual, expected, "{argv:?}");
         argv.extend(["--", path]);
         let expected = repo.list::<H>(&argv)?;
-        let filtered = history.graph().and_then(|g| g.filter(left)).is_some();
+        let version = history.graph().and_then(|g| g.filter(left)).map(|f| f.version());
         let mut walk = history.walk(&tips, Options { paths: paths.clone(), ..options })?;
         let actual = walk.by_ref().collect::<fori_core::Result<Vec<_>>>()?;
-        if filtered && argv.len() == 4 {
-            assert!(walk.bloom_skips() > 0);
+        if let Some(version) = version
+            && argv.len() == 4
+        {
+            assert_eq!(walk.bloom_skips() > 0, version == 2);
             println!("{} Bloom skips: {}", H::FORMAT.name(), walk.bloom_skips());
         }
         assert_eq!(actual, expected, "{argv:?}");
