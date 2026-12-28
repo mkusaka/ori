@@ -1,5 +1,6 @@
 """Comparable repository state.
 Normalize fixture roots (absolute paths), reftable filename salts (random),
+reftable blocking and compression (compare every ref/log record instead),
 temporary object/pack/index suffixes (mkstemp; run.py also allows only
 upstream to leave extra temporary object files on error, not published data),
 object placement/compression (storage choice), and index timestamps/device/
@@ -14,6 +15,9 @@ import re
 import stat
 import struct
 import subprocess
+import zlib
+
+from tables import table
 
 
 TABLE = re.compile(rb'(0x[0-9a-f]{12}-0x[0-9a-f]{12}-)[0-9a-f]{8}\.ref')
@@ -186,6 +190,12 @@ def snapshot(git, base, env, algo, raw=False, held=None):
                     continue
             if '/reftable/' in rel:
                 rel = TABLE.sub(rb'\1SALT.ref', rel.encode()).decode()
+                if TABLE.fullmatch(os.fsencode(path.name)):
+                    try:
+                        data = table(data)
+                    except (ValueError, IndexError, KeyError, struct.error, zlib.error):
+                        # Preserve malformed tables byte for byte.
+                        pass
                 if path.name == 'tables.list':
                     data = TABLE.sub(rb'\1SALT.ref', data)
             if path.name == 'index' and data.startswith(b'DIRC'):

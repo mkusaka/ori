@@ -82,6 +82,10 @@ pub(super) struct Table {
     entries: Vec<Class>,
 }
 impl Table {
+    #[cfg(test)]
+    pub(super) fn storage(&self) -> ((usize, usize), usize) {
+        (super::buffer(&self.entries), self.heads.capacity())
+    }
     pub(super) fn load(&mut self, a: &mut Side, b: &mut Side, old: &[u8], new: &[u8], mode: Whitespace) -> usize {
         self.heads.clear();
         self.entries.clear();

@@ -145,7 +145,13 @@ impl<H: HashKind> Files<H> {
                 if !bytes.starts_with(prefix) && !prefix.starts_with(bytes) {
                     continue;
                 }
-                if entry.file_type().map_err(|e| Error::io("inspect reference", &path, e))?.is_dir() {
+                let kind = entry.file_type().map_err(|e| Error::io("inspect reference", &path, e))?;
+                // The directory iterator follows links for classification; direct lookup
+                // still interprets a normalized refs/... link even if it dangles on disk.
+                if kind.is_symlink() && !path.is_file() {
+                    continue;
+                }
+                if kind.is_dir() {
                     dirs.push(path);
                     continue;
                 }
@@ -210,6 +216,6 @@ impl<H: HashKind> RefStore<H> for Files<H> {
                 result.insert(record.name.as_bytes().to_vec(), Target::Direct(record.id, record.peel));
             }
         }
-        Ok(result)
+        crate::store::live_refs(self, result)
     }
 }

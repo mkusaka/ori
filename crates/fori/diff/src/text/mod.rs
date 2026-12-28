@@ -110,6 +110,41 @@ impl Workspace {
     }
 }
 
+// Guard against turning an inline record into an owner (e.g. Vec or Box)
+// and against accidentally rebuilding the working arrays on every file.
+#[cfg(test)]
+fn buffer<T>(items: &Vec<T>) -> (usize, usize) {
+    assert!(!std::mem::needs_drop::<T>(), "{} must be inline metadata", std::any::type_name::<T>());
+    (items.as_ptr().addr(), items.capacity())
+}
+
+#[test]
+fn reuses_inline_line_storage() -> std::fmt::Result {
+    use std::fmt::Write;
+    let (mut left, mut right) = (String::new(), String::new());
+    for i in 0..4096 {
+        writeln!(left, "line {i}")?;
+        writeln!(right, "line {}", if i % 16 == 1 { i + 1 } else { i })?;
+    }
+    let mut workspace = Workspace::default();
+    let side = |s: &Side| [buffer(&s.ids), buffer(&s.changed), buffer(&s.offsets)];
+    let snapshot = |w: &Workspace| {
+        (side(&w.old), side(&w.new), buffer(&w.edits), w.table.storage(), w.search.storage(), w.sequences.storage())
+    };
+    for algorithm in [Algorithm::Myers, Algorithm::Patience(&[]), Algorithm::Histogram] {
+        let options = Options { algorithm, ..Options::default() };
+        let n = workspace.diff(left.as_bytes(), right.as_bytes(), options).len();
+        assert!(n > 0);
+        let warm = snapshot(&workspace);
+        assert_eq!(workspace.diff(left.as_bytes(), right.as_bytes(), options).len(), n);
+        assert_eq!(warm, snapshot(&workspace));
+        eprintln!(
+            "{algorithm:?}: 8192 input lines, {n} edits; 18 flat vector buffers retained (same addresses and capacities), hash table capacity retained, no owning record types"
+        );
+    }
+    Ok(())
+}
+
 // Git xdiff-interface.h caps the size of a text input just under 1 GiB.
 const MAX_TEXT_SIZE: usize = 1023 * 1024 * 1024;
 

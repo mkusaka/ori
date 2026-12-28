@@ -53,19 +53,21 @@ def allowed(expr):
         return False
 
 
-# What is really built on the machines that fori is for; the lock file also names crates for others.
+# What is really built on the machines that fori is for. The lock file and `cargo metadata` also name optional crates that nothing uses.
 TARGETS = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
-packages = {}
+licences = {}
 for target in TARGETS:
-    command = ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target]
-    metadata = json.loads(subprocess.check_output(command))
-    packages.update((p["id"], p) for p in metadata["packages"])
+    command = ["cargo", "tree", "--locked", "--workspace", "-e", "normal,build", "--target", target, "--prefix", "none", "-f", "{p}|{l}"]
+    for line in subprocess.check_output(command, text=True).splitlines():
+        if line:
+            name, licence = line.removesuffix(" (*)").rsplit("|", 1)
+            licences[name] = licence
+metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
 errors = []
-for p in packages.values():
-    if p["id"] not in metadata["workspace_members"]:
-        if not allowed(p["license"]):
-            errors.append(f"{p['name']}: {p['license']}")
-        continue
+for name, licence in licences.items():
+    if not allowed(licence):
+        errors.append(f"{name}: {licence}")
+for p in metadata["packages"]:
     for target in p["targets"]:
         path = Path(target["src_path"])
         if not re.search(r"^#!\[forbid\(unsafe_code\)\]$", path.read_text(), re.M):
@@ -77,4 +79,4 @@ for path in Path(".").rglob("*.rs"):
         errors.append(str(path))
 if errors:
     raise SystemExit("\n".join(errors))
-print("Checked Rust sources and", len(packages), "packages")
+print("Checked Rust sources and", len(licences), "packages")

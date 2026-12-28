@@ -11,6 +11,7 @@ license = "GPL-2.0-only"
 publish = false
 
 [workspace.dependencies]
+encoding_rs = "0.8"
 fori-commands = { path = "commands" }
 fori-core = { path = "core" }
 fori-diff = { path = "diff" }

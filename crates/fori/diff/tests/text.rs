@@ -165,7 +165,7 @@ fn check_pairs(f: &Fixture, pairs: &[(Vec<u8>, Vec<u8>)]) -> Test {
         fs::write(f.root.join(format!("b/{i}")), b)?;
     }
     let mut workspace = Workspace::default();
-    for arg in [
+    let modes = [
         "--diff-algorithm=myers",
         "--patience",
         "--histogram",
@@ -180,7 +180,9 @@ fn check_pairs(f: &Fixture, pairs: &[(Vec<u8>, Vec<u8>)]) -> Test {
         "--text",
         "-U0",
         "--inter-hunk-context=4",
-    ] {
+    ];
+    let mut bytes = 0usize;
+    for arg in modes {
         let mut options = Unified::default();
         match arg {
             "--patience" => options.diff.algorithm = fori_diff::text::Algorithm::Patience(&[]),
@@ -198,6 +200,7 @@ fn check_pairs(f: &Fixture, pairs: &[(Vec<u8>, Vec<u8>)]) -> Test {
             "--inter-hunk-context=4" => options.inter_hunk = 4,
             _ => (),
         }
+
         let output = f.command().args(["diff", "--no-index", "--no-color", arg, "a", "b"]).output()?;
         assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
         let mut expected = vec![Vec::new(); count];
@@ -221,6 +224,7 @@ fn check_pairs(f: &Fixture, pairs: &[(Vec<u8>, Vec<u8>)]) -> Test {
             let mut body = Vec::new();
             let stat = workspace.unified(a, b, options, &mut body)?;
             assert_eq!(binary[i], matches!(stat, fori_diff::text::Stat::Binary { .. }), "{arg} pair {i}");
+            bytes += body.len();
             if body != expected[i] {
                 let pretty = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
                 let k = body.iter().zip(&expected[i]).take_while(|(x, y)| x == y).count();
@@ -229,12 +233,17 @@ fn check_pairs(f: &Fixture, pairs: &[(Vec<u8>, Vec<u8>)]) -> Test {
             }
         }
     }
+    eprintln!(
+        "PASS git diff --no-index: {count} pairs x {} modes, {bytes} hunk bytes equal, binary flags equal: {}",
+        modes.len(),
+        modes.join(" ")
+    );
     Ok(())
 }
 #[test]
 fn random_patches() -> Test {
     let count = std::env::var("FORI_TEXT_PAIRS").ok().map(|s| s.parse()).transpose()?.unwrap_or(64);
-    eprintln!("{count} random pairs, 14 Git diff modes");
+    eprintln!("{count} random pairs: repeated lines, moved blocks, indented code, CRLF, incomplete lines, binary");
     patches(count)
 }
 
@@ -267,7 +276,9 @@ fn history_patches() -> Test {
             triples += 1;
         }
     }
-    eprintln!("{triples} Git C history triples x 6 merge modes");
+    eprintln!(
+        "PASS git merge-file -p: {triples} Git C history triples byte-identical merge/diff3/zdiff3/ours/theirs/union"
+    );
     assert!(triples >= 4);
     check_pairs(&f, &pairs)
 }
@@ -378,7 +389,7 @@ fn random_merges() -> Test {
     let mut rng = Random(98);
     let mut merger = Merger::default();
     let count = std::env::var("FORI_TEXT_MERGES").ok().map(|s| s.parse()).transpose()?.unwrap_or(24);
-    eprintln!("{count} random triples x merge, diff3, zdiff3; first 16 also ours/theirs/union");
+
     for index in 0..count {
         let mut base = rng.text(24);
         let mut ours = rng.text(22);
@@ -403,6 +414,9 @@ fn random_merges() -> Test {
         }
         check_merge(&f, &mut merger, index, &base, &ours, &theirs)?;
     }
+    eprintln!(
+        "PASS git merge-file -p: {count} random triples byte-identical merge/diff3/zdiff3; first 16 also ours/theirs/union, marker size 9, labels O/B/T"
+    );
     Ok(())
 }
 fn check_merge(f: &Fixture, merger: &mut Merger, index: usize, base: &[u8], ours: &[u8], theirs: &[u8]) -> Test {
@@ -516,7 +530,10 @@ fn independent_replacements() -> Test {
         }
         assert_eq!(expected.status.code(), Some(conflicts.min(127) as i32));
         assert_eq!(expected.stdout.len(), consumed);
-        eprintln!("{style:?}: {} independent replacement triples, {conflicts} conflicts, {consumed} bytes", ends.len());
+        eprintln!(
+            "PASS git merge-file -p {style:?}: {} independent random replacement triples, {conflicts} conflicts, {consumed} bytes equal",
+            ends.len()
+        );
     }
     Ok(())
 }
@@ -548,6 +565,7 @@ fn random_renames() -> Test {
     let f = Fixture::new("rename")?;
     f.run(&["init", "-q"])?;
     let mut rng = Random(42);
+    let mut matched = 0;
     for _ in 0..3 {
         let a = rng.files("a");
         let b = rng.files("b");
@@ -576,7 +594,11 @@ fn random_renames() -> Test {
             actual.sort();
             expected.sort();
             assert_eq!(actual, expected, "{percent}% limit {limit}");
+            matched += actual.len();
         }
     }
+    eprintln!(
+        "PASS git diff-tree -M: 3 random tree pairs x (-M50% -l0, -M40% -l3, -M100% -l0, -M75% -l0): {matched} identical source/destination/score tuples"
+    );
     Ok(())
 }

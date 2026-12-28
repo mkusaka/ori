@@ -142,13 +142,16 @@ impl<H: HashKind> View<'_, H> {
             }
             let (target, new) = match edit.change {
                 Change::Verify => continue,
+                Change::Delete if raw.is_none() => continue,
                 Change::Delete => {
-                    if let Some(entries) = self.stack(name).logs.get(name) {
+                    if !matches!(raw, Some(Target::Symbolic(_)))
+                        && let Some(entries) = self.stack(name).logs.get(name)
+                    {
                         for i in entries.keys() {
                             delta.logs.insert((name.to_vec(), Reverse(*i)), None);
                         }
                     }
-                    (None, None)
+                    (None, Some(Id::null()))
                 }
                 Change::Set(id) => (Some(Target::Direct(id, Peel::Unknown)), Some(id)),
                 Change::Symbolic(dest) => {
@@ -166,7 +169,7 @@ impl<H: HashKind> View<'_, H> {
                 {
                     aliases.push(b"HEAD");
                 }
-                if !unchanged {
+                if !unchanged && (edit.change != Change::Delete || matches!(raw, Some(Target::Symbolic(_)))) {
                     aliases.push(name);
                 }
                 for n in aliases {

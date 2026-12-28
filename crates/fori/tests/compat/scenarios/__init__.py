@@ -285,3 +285,12 @@ for hook in ('pre-commit','prepare-commit-msg','commit-msg'):
 for fixture in ('seed','empty','packed','intent','linked','detached','lock','conflict','sparse','submodule','unreadable'):
     for cmd in (verify,status,add,diff,commit,cat):
         cases[cmd[0][0]+'.'+fixture] = single(cmd,fixture)
+
+
+# Scenario modules export a mapping from unique names to generators.
+if Path(__file__).with_name('look.py').is_file():
+    from .look import cases as look_cases
+    duplicates = cases.keys() & look_cases.keys()
+    if duplicates:
+        raise ValueError(f'duplicate scenarios: {sorted(duplicates)}')
+    cases.update(look_cases)

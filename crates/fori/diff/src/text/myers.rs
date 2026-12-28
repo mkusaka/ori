@@ -79,6 +79,18 @@ fn filter(side: &mut Side, range: Range<usize>, freq: impl Fn(usize) -> usize, l
 }
 
 impl Search {
+    #[cfg(test)]
+    pub(super) fn storage(&self) -> [(usize, usize); 6] {
+        use super::buffer;
+        [
+            buffer(&self.counts),
+            buffer(&self.old),
+            buffer(&self.new),
+            buffer(&self.forward.values),
+            buffer(&self.backward.values),
+            buffer(&self.pending),
+        ]
+    }
     pub(super) fn compare(
         &mut self,
         a: &mut Side,

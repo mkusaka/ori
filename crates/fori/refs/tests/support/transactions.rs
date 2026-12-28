@@ -48,6 +48,148 @@ pub(super) fn batches<H: HashKind>(backend: &dyn RefStore<H>, git: &Repo, id: Id
     Ok(())
 }
 
+pub(super) fn policies<H: HashKind>(
+    backend: &dyn RefStore<H>,
+    ours: &Repo,
+    git: &Repo,
+    first: Id<H>,
+    second: Id<H>,
+    recorder: &mut Recorder,
+) -> Test {
+    let main = RefName::new(b"refs/heads/main")?;
+    let alias = "refs/heads/alias";
+    let custom = "refs/custom/log";
+    let mut apply = |name: &str,
+                     change: Change<'_, H>,
+                     expected: Expected<'_, H>,
+                     policy: LogPolicy,
+                     message: &str,
+                     args: &[&str]|
+     -> Test {
+        let edits = [Edit {
+            name: RefName::new(name.as_bytes())?,
+            change,
+            expected,
+            follow: Follow::NoDeref,
+            message: message.as_bytes(),
+        }];
+        let result = backend
+            .prepare(Transaction { edits: &edits, committer: WHO, logs: policy, hook: Some(recorder) })
+            .and_then(|tx| tx.commit());
+        let output = git.command(args).output()?;
+        assert_eq!(
+            output.status.success(),
+            result.is_ok(),
+            "{args:?} {result:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events = fs::read(git.0.join(".git/events"))?;
+        let offset = events.iter().zip(&recorder.0).take_while(|(a, b)| a == b).count();
+        assert_eq!(recorder.0.get(offset..), events.get(offset..), "{args:?}");
+        for query in [
+            &["for-each-ref", "--format=%(refname) %(objectname) %(symref)"][..],
+            &["reflog", "show", "--all", "--format=%gD %H %gs"],
+        ] {
+            assert_eq!(ours.git(query), git.git(query), "{args:?}");
+        }
+        Ok(())
+    };
+    apply(
+        alias,
+        Change::Symbolic(main),
+        Expected::Any,
+        LogPolicy::Normal,
+        "sym",
+        &["symbolic-ref", "-m", "sym", alias, "refs/heads/main"],
+    )?;
+    apply(
+        alias,
+        Change::Set(first),
+        Expected::Any,
+        LogPolicy::Normal,
+        "detach",
+        &["update-ref", "--no-deref", "-m", "detach", alias, first.hex().as_str()],
+    )?;
+    apply(
+        alias,
+        Change::Set(second),
+        Expected::Id(second),
+        LogPolicy::Normal,
+        "wrong",
+        &["update-ref", "--no-deref", "-m", "wrong", alias, second.hex().as_str(), second.hex().as_str()],
+    )?;
+    apply(
+        "refs/heads/alias/sub",
+        Change::Set(first),
+        Expected::Any,
+        LogPolicy::Normal,
+        "conflict",
+        &["update-ref", "-m", "conflict", "refs/heads/alias/sub", first.hex().as_str()],
+    )?;
+    apply(
+        "refs/heads",
+        Change::Set(first),
+        Expected::Any,
+        LogPolicy::Normal,
+        "parent",
+        &["update-ref", "-m", "parent", "refs/heads", first.hex().as_str()],
+    )?;
+    apply(
+        alias,
+        Change::Symbolic(main),
+        Expected::Any,
+        LogPolicy::Normal,
+        "reattach",
+        &["symbolic-ref", "-m", "reattach", alias, "refs/heads/main"],
+    )?;
+    apply(
+        alias,
+        Change::Delete,
+        Expected::Any,
+        LogPolicy::Normal,
+        "drop alias",
+        &["update-ref", "--no-deref", "-m", "drop alias", "-d", alias],
+    )?;
+    assert_eq!(ours.git(&["reflog", "list"]), git.git(&["reflog", "list"]));
+    apply(
+        alias,
+        Change::Set(first),
+        Expected::Missing,
+        LogPolicy::Normal,
+        "restore",
+        &["update-ref", "--no-deref", "-m", "restore", alias, first.hex().as_str(), Id::<H>::null().hex().as_str()],
+    )?;
+    for (policy, config, value, msg) in [
+        (LogPolicy::Existing, "false", first, "no-create"),
+        (LogPolicy::Normal, "true", second, "normal"),
+        (LogPolicy::Always, "always", first, "force"),
+        (LogPolicy::Existing, "false", second, "append"),
+    ] {
+        apply(
+            custom,
+            Change::Set(value),
+            Expected::Any,
+            policy,
+            msg,
+            &["-c", &format!("core.logAllRefUpdates={config}"), "update-ref", "-m", msg, custom, value.hex().as_str()],
+        )?;
+    }
+    let log = backend.reflog(RefName::new(custom.as_bytes())?)?;
+    assert_eq!(log.entries().map(|entry| entry.message).collect::<Vec<_>>(), [b"force".as_slice(), b"append"]);
+    assert_eq!(log.at_index(0), Some(second));
+    assert_eq!(log.at_index(1), Some(first));
+    assert_eq!(log.at_time(1699999999), Some(second));
+    assert_eq!(log.at_time(1700000000), Some(second));
+    for key in ["FETCH_HEAD", "MERGE_HEAD"] {
+        let path = ours.0.join(".git").join(key);
+        fs::write(&path, format!("{}\t\ttest\n{}\n", first.hex().as_str(), second.hex().as_str()))?;
+        assert_eq!(backend.resolve(RefName::new(key.as_bytes())?)?.id, Some(first));
+        assert_eq!(ours.git(&["rev-parse", key]).trim_ascii(), first.hex().as_bytes());
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 struct Veto(Phase, Recorder);
 impl TransactionHook for Veto {
     fn run(&mut self, phase: Phase, lines: &[u8]) -> Result<()> {

@@ -74,12 +74,25 @@ fn log<H: HashKind>(data: &mut Input<'_>) -> Result<Vec<u8>> {
     Ok(line)
 }
 
+struct Layout {
+    blocks: std::collections::BTreeMap<u64, u8>,
+    object_len: usize,
+    min: u64,
+}
+impl Layout {
+    fn check(&self, pos: u64, kind: u8) -> Result<()> {
+        if pos != 0 && self.blocks.get(&pos) != Some(&kind) {
+            return Err(bad());
+        }
+        Ok(())
+    }
+}
 impl<H: HashKind> Snapshot<H> {
-    fn record(&mut self, kind: u8, tag: usize, key: &[u8], data: &mut Input<'_>, min: u64) -> Result<()> {
+    fn record(&mut self, kind: u8, tag: usize, key: &[u8], data: &mut Input<'_>, layout: &Layout) -> Result<()> {
         match kind {
             b'r' => {
                 RefName::new(key)?;
-                let index = min.checked_add(data.var()?).ok_or_else(bad)?;
+                let index = layout.min.checked_add(data.var()?).ok_or_else(bad)?;
                 if index > self.max {
                     return Err(bad());
                 }
@@ -121,13 +134,26 @@ impl<H: HashKind> Snapshot<H> {
                 }
             }
             b'i' if tag == 0 => {
-                data.var()?;
+                // Index entries must address earlier block boundaries, not arbitrary bytes.
+                if !layout.blocks.contains_key(&data.var()?) {
+                    return Err(bad());
+                }
             }
             b'o' => {
+                if key.len() != layout.object_len || key.len() > H::LEN {
+                    return Err(bad());
+                }
                 let count = if tag == 0 { data.len()? } else { tag };
                 let mut pos = 0u64;
-                for _ in 0..count {
-                    pos = pos.checked_add(data.var()?).ok_or_else(bad)?;
+                for i in 0..count {
+                    let delta = data.var()?;
+                    if i != 0 && delta == 0 {
+                        return Err(bad());
+                    }
+                    pos = pos.checked_add(delta).ok_or_else(bad)?;
+                    if layout.blocks.get(&pos) != Some(&b'r') {
+                        return Err(bad());
+                    }
                 }
             }
             _ => return Err(bad()),
@@ -135,7 +161,7 @@ impl<H: HashKind> Snapshot<H> {
         Ok(())
     }
 
-    fn block(&mut self, kind: u8, payload: &[u8], base: usize, min: u64) -> Result<()> {
+    fn block(&mut self, kind: u8, payload: &[u8], base: usize, layout: &Layout) -> Result<()> {
         let (body, count) = payload.split_last_chunk::<2>().ok_or_else(bad)?;
         let count = usize::from(u16::from_be_bytes(*count));
         if count == 0 {
@@ -168,7 +194,7 @@ impl<H: HashKind> Snapshot<H> {
             if key.len() > 65536 {
                 return Err(bad());
             }
-            self.record(kind, value & 7, &key, &mut input, min)?;
+            self.record(kind, value & 7, &key, &mut input, layout)?;
         }
         if next.is_some() {
             return Err(bad());
@@ -207,9 +233,17 @@ impl<H: HashKind> Snapshot<H> {
         if fields.get(..header) != body.get(..header) || crc32fast::hash(fields) != u32::from_be_bytes(*crc) {
             return Err(bad());
         }
+        let mut footer = Input(fields.get(header..).ok_or_else(bad)?);
+        let ref_index = u64::from_be_bytes(footer.array()?);
+        let objects = u64::from_be_bytes(footer.array()?);
+        let obj_index = u64::from_be_bytes(footer.array()?);
+        let logs = u64::from_be_bytes(footer.array()?);
+        let log_index = u64::from_be_bytes(footer.array()?);
+        let mut layout = Layout { blocks: Default::default(), object_len: (objects & 31) as usize, min };
         let mut blocks = Input(body);
         let mut skip = header;
         while !blocks.0.is_empty() {
+            let pos = body.len().checked_sub(blocks.0.len()).ok_or_else(bad)? as u64;
             blocks.take(skip)?;
             let kind = blocks.byte()?;
             let len = blocks.u24()?;
@@ -227,9 +261,9 @@ impl<H: HashKind> Snapshot<H> {
                     return Err(bad());
                 }
                 blocks.take(usize::try_from(z.total_in()).map_err(|_| bad())?)?;
-                self.block(kind, out.get(..n).ok_or_else(bad)?, base, min)?;
+                self.block(kind, out.get(..n).ok_or_else(bad)?, base, &layout)?;
             } else {
-                self.block(kind, blocks.take(n)?, base, min)?;
+                self.block(kind, blocks.take(n)?, base, &layout)?;
                 if blocks.0.first() == Some(&0) {
                     let pad = size.checked_sub(len).ok_or_else(bad)?;
                     if blocks.take(pad)?.iter().any(|b| *b != 0) {
@@ -237,8 +271,13 @@ impl<H: HashKind> Snapshot<H> {
                     }
                 }
             }
+            layout.blocks.insert(pos, kind);
             skip = 0;
         }
-        Ok(())
+        layout.check(ref_index, b'i')?;
+        layout.check(objects >> 5, b'o')?;
+        layout.check(obj_index, b'i')?;
+        layout.check(logs, b'g')?;
+        layout.check(log_index, b'i')
     }
 }

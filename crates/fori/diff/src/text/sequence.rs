@@ -19,6 +19,11 @@ pub(super) struct Sequences {
     pending: Vec<Region>,
 }
 impl Sequences {
+    #[cfg(test)]
+    pub(super) fn storage(&self) -> [(usize, usize); 4] {
+        use super::buffer;
+        [buffer(&self.index), buffer(&self.link), buffer(&self.tails), buffer(&self.pending)]
+    }
     pub(super) fn compare(
         &mut self,
         a: &mut Side,

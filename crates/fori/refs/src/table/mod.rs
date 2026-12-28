@@ -116,6 +116,10 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
         self.reflog(name)
     }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
+        if name.is_pseudo() {
+            let root = self.dir.parent().ok_or_else(|| Error::invalid("missing git directory"))?;
+            return crate::files::loose(&root.join(crate::files::os(name.as_bytes())?));
+        }
         let (scope, name) = name.split_scope();
         Ok(self.scoped(scope)?.refs.get(name.as_bytes()).map(|(_, value)| value.clone()))
     }
@@ -131,6 +135,6 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
         if let Some(common) = &self.common {
             refs.extend(common.scan(prefix)?.into_iter().filter(|(name, _)| !local(name)));
         }
-        Ok(refs)
+        crate::store::live_refs(self, refs)
     }
 }

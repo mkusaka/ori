@@ -217,10 +217,13 @@ impl<H: HashKind> Files<H> {
             }
             let path = self.path(name, false)?;
             let (action, new) = match edit.change {
-                Change::Verify => (Action::Hold, None),
+                // Split log-only updates carry the null new OID even on verification.
+                Change::Verify => (Action::Hold, Some(Id::null())),
                 Change::Delete => {
-                    deletes.push(current.clone());
-                    (Action::Delete, None)
+                    if !name.is_root() {
+                        deletes.push(current.clone());
+                    }
+                    (Action::Delete, Some(Id::null()))
                 }
                 Change::Set(id) if matches!(raw, Some(Target::Direct(prev, _)) if prev == id) => {
                     (Action::Hold, Some(id))
@@ -245,7 +248,8 @@ impl<H: HashKind> Files<H> {
             }
             let record = |n: &[u8]| {
                 new.map(|id| {
-                    (creates(tx.logs, n), log_record(old.unwrap_or_else(Id::null), id, tx.committer, edit.message))
+                    let msg = if edit.change == Change::Verify { b"".as_slice() } else { edit.message };
+                    (creates(tx.logs, n), log_record(old.unwrap_or_else(Id::null), id, tx.committer, msg))
                 })
             };
             if chain.is_empty() {
@@ -357,7 +361,10 @@ impl<H: HashKind> Files<H> {
             );
         }
         let replacement = if needed {
-            notify(hook, Phase::Preparing, &lines)?;
+            if let Err(err) = notify(hook, Phase::Preparing, &lines) {
+                let _ = notify(hook, Phase::Aborted, &lines);
+                return Err(err);
+            }
             let deletes: BTreeSet<&[u8]> = deletes.iter().map(Vec::as_slice).collect();
             let mut tmp = TempFile::new(&self.common, FileMode::Normal)?;
             let mut skip = false;
@@ -373,9 +380,13 @@ impl<H: HashKind> Files<H> {
                     tmp.write_all(line).map_err(|e| Error::io("rewrite packed references", &path, e))?;
                 }
             }
-            notify(hook, Phase::Prepared, &lines)?;
             if self.sync {
                 fori_core::fsync(tmp.file()).map_err(|e| Error::io("sync packed references", &path, e))?;
+            }
+            if let Err(err) = notify(hook, Phase::Prepared, &lines) {
+                drop(tmp);
+                let _ = notify(hook, Phase::Aborted, &lines);
+                return Err(err);
             }
             Some(tmp)
         } else {

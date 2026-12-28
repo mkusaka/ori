@@ -121,6 +121,27 @@ fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
     let first = Id::<H>::parse(ours.git(&["rev-parse", "HEAD^"]).trim_ascii())?;
     let second = Id::<H>::parse(ours.git(&["rev-parse", "HEAD"]).trim_ascii())?;
     let mut recorder = Recorder::default();
+    let backend: &dyn RefStore<H> = if tables { &stack } else { &store };
+    let list = dir.join("reftable/tables.list");
+    let before = fs::read(&list).ok();
+    let cleanup = [Edit {
+        name: RefName::new(b"AUTO_MERGE")?,
+        change: Change::Delete,
+        expected: Expected::Any,
+        follow: Follow::NoDeref,
+        message: b"",
+    }];
+    backend
+        .prepare(Transaction {
+            edits: &cleanup,
+            committer: b"Test <test@example.org> 1700000000 +0000",
+            logs: LogPolicy::Normal,
+            hook: Some(&mut recorder),
+        })?
+        .commit()?;
+    git.git(&["update-ref", "--no-deref", "-d", "AUTO_MERGE"]);
+    assert_eq!(before, fs::read(&list).ok());
+    assert_eq!(recorder.0, fs::read(git.0.join(".git/events"))?);
     let mut edits = vec![
         ("HEAD", Change::Set(first), Expected::Id(second)),
         ("refs/heads/main", Change::Set(second), Expected::Id(first)),
@@ -175,8 +196,8 @@ fn writes<H: HashKind>(algo: &str, tables: bool) -> Test {
             assert_eq!(fs::read(dir.join(log))?, fs::read(git.0.join(".git").join(log))?);
         }
     }
-    let backend: &dyn RefStore<H> = if tables { &stack } else { &store };
     transactions::batches(backend, &git, first, &mut recorder)?;
+    transactions::policies(backend, &ours, &git, first, second, &mut recorder)?;
     transactions::refusals(backend, &git, first, recorder)?;
     fs::remove_file(hook)?;
     transactions::interleave(backend, &ours, &git, first, second)?;
@@ -357,6 +378,21 @@ fn compare<H: HashKind>(algo: &str) -> Test {
         linked.resolve(head)?.id,
         Some(Id::parse(repo.git(&["-C", "linked", "rev-parse", "HEAD"]).trim_ascii())?)
     );
+    let peeled = Id::<H>::parse(repo.git(&["rev-parse", "v1^{}"]).trim_ascii())?;
+    assert_eq!(store.resolve(RefName::new(b"refs/tags/v1")?)?.peel, fori_refs::Peel::Peeled(peeled));
+    let mut previous = "refs/heads/main".to_owned();
+    for i in 1..=5 {
+        let next = format!("refs/heads/depth{i}");
+        fs::write(common.join(&next), format!("ref: {previous}\n"))?;
+        let expected = repo.command(&["rev-parse", "--verify", &next]).output()?;
+        let actual = store.resolve(RefName::new(next.as_bytes())?);
+        assert_eq!(actual.is_ok(), expected.status.success());
+        if let Ok(tip) = actual {
+            assert_eq!(tip.id, Some(Id::parse(expected.stdout.trim_ascii())?));
+        }
+        previous = next;
+    }
+    fs::write(common.join("refs/heads/dangling"), b"ref: refs/heads/absent\n")?;
     fs::write(common.join("refs/heads/side"), b"broken")?;
     assert!(store.read(RefName::new(b"refs/heads/side")?).is_err());
     assert!(!store.scan(b"refs/heads/")?.contains_key(b"refs/heads/side".as_slice()));
@@ -367,6 +403,12 @@ fn compare<H: HashKind>(algo: &str) -> Test {
     }
     fs::write(common.join("refs/heads/loop"), b"ref: refs/heads/loop\n")?;
     assert!(store.resolve(RefName::new(b"refs/heads/loop")?).is_err());
+    let mut actual = Vec::new();
+    for name in store.scan(b"refs/heads/")?.keys() {
+        actual.extend_from_slice(name);
+        actual.push(b'\n');
+    }
+    assert_eq!(actual, repo.git(&["for-each-ref", "--format=%(refname)", "refs/heads/"]));
     Ok(())
 }
 

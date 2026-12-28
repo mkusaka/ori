@@ -35,7 +35,7 @@ fn string(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(value);
 }
 fn compress(input: &[u8], dst: &mut Vec<u8>) -> Result<()> {
-    let mut z = Deflate::new(6, true, 15);
+    let mut z = Deflate::new(9, true, 15);
     let mut scratch = [0; 8192];
     loop {
         let start = usize::try_from(z.total_in()).map_err(|_| too_large())?;
@@ -54,6 +54,8 @@ fn compress(input: &[u8], dst: &mut Vec<u8>) -> Result<()> {
     }
 }
 
+const BLOCK_SIZE: usize = 4096;
+
 #[derive(Default)]
 struct Block {
     data: Vec<u8>,
@@ -62,9 +64,15 @@ struct Block {
     count: usize,
 }
 impl Block {
-    fn key(&mut self, key: &[u8], tag: u64, base: usize) -> Result<()> {
+    fn try_record(
+        &mut self,
+        key: &[u8],
+        tag: u64,
+        base: usize,
+        value: &impl Fn(&mut Vec<u8>) -> Result<()>,
+    ) -> Result<bool> {
+        let start = self.data.len();
         let prefix = if self.count.is_multiple_of(16) {
-            u24(&mut self.offsets, self.data.len().checked_add(base).ok_or_else(too_large)?)?;
             0
         } else {
             key.iter().zip(&self.last).take_while(|(a, b)| a == b).count()
@@ -73,10 +81,24 @@ impl Block {
         var(&mut self.data, prefix as u64);
         var(&mut self.data, (suffix.len() as u64).checked_mul(8).ok_or_else(too_large)? | tag);
         self.data.extend_from_slice(suffix);
+        value(&mut self.data)?;
+        let total = self
+            .data
+            .len()
+            .saturating_add(base)
+            .saturating_add(self.offsets.len())
+            .saturating_add(if prefix == 0 { 5 } else { 2 });
+        if total > BLOCK_SIZE {
+            self.data.truncate(start);
+            return Ok(false);
+        }
+        if prefix == 0 {
+            u24(&mut self.offsets, start.checked_add(base).ok_or_else(too_large)?)?;
+        }
         self.last.clear();
         self.last.extend_from_slice(key);
         self.count = self.count.checked_add(1).ok_or_else(too_large)?;
-        Ok(())
+        Ok(true)
     }
     fn finish(mut self, out: &mut Vec<u8>, kind: u8, base: usize) -> Result<()> {
         let count = u16::try_from(self.offsets.len() / 3).map_err(|_| too_large())?;
@@ -93,40 +115,63 @@ impl Block {
     }
 }
 
-// Unaligned sections need an index as soon as a second block is written.
+// Padding is only emitted when another block follows in the same section.
 struct Section {
     kind: u8,
     base: usize,
     block: Block,
-    index: Block,
+    index: Vec<(Vec<u8>, u64)>,
 }
 impl Section {
     fn new(kind: u8, base: usize) -> Self {
-        Self { kind, base, block: Block::default(), index: Block::default() }
+        Self { kind, base, block: Block::default(), index: Vec::new() }
     }
-    fn flush(&mut self, out: &mut Vec<u8>) -> Result<()> {
-        let pos = if self.base > 4 { 0 } else { out.len() as u64 };
-        self.index.key(&self.block.last, 0, 4)?;
-        var(&mut self.index.data, pos);
+    fn flush(&mut self, out: &mut Vec<u8>, pad: bool) -> Result<()> {
+        let pos = if self.base > 4 { 0 } else { out.len() };
+        self.index.push((std::mem::take(&mut self.block.last), pos as u64));
         std::mem::take(&mut self.block).finish(out, self.kind, self.base)?;
+        if pad && self.kind != b'g' {
+            out.resize(pos.checked_add(BLOCK_SIZE).ok_or_else(too_large)?, 0);
+        }
         self.base = 4;
         Ok(())
     }
-    fn record(&mut self, out: &mut Vec<u8>, key: &[u8], tag: u64) -> Result<&mut Vec<u8>> {
-        if self.block.data.len() >= 4096 {
-            self.flush(out)?;
+    fn record(
+        &mut self,
+        out: &mut Vec<u8>,
+        key: &[u8],
+        tag: u64,
+        value: impl Fn(&mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        if !self.block.try_record(key, tag, self.base, &value)? {
+            if self.block.count == 0 {
+                return Err(too_large());
+            }
+            self.flush(out, true)?;
+            if !self.block.try_record(key, tag, self.base, &value)? {
+                return Err(too_large());
+            }
         }
-        self.block.key(key, tag, self.base)?;
-        Ok(&mut self.block.data)
+        Ok(())
     }
     fn finish(mut self, out: &mut Vec<u8>) -> Result<u64> {
-        if self.index.count == 0 {
-            self.block.finish(out, self.kind, self.base)?;
-            return Ok(0);
+        let mut pos = 0;
+        while self.index.len() >= 3 {
+            self.flush(out, true)?;
+            let entries = std::mem::take(&mut self.index);
+            self.kind = b'i';
+            pos = out.len() as u64;
+            for (key, offset) in &entries {
+                self.record(out, key, 0, |buf| {
+                    var(buf, *offset);
+                    Ok(())
+                })?;
+            }
+            if self.index.len().saturating_add(1) >= entries.len() {
+                return Err(too_large());
+            }
         }
-        self.flush(out)?;
-        let pos = out.len() as u64;
-        self.index.finish(out, b'i', 4)?;
+        self.block.finish(out, self.kind, self.base)?;
         Ok(pos)
     }
 }
@@ -155,7 +200,7 @@ impl<H: HashKind> Delta<H> {
     pub(super) fn encode(&self, min: u64, max: u64) -> Result<Vec<u8>> {
         let mut out = b"REFT".to_vec();
         out.push(if H::LEN == 20 { 1 } else { 2 });
-        out.extend_from_slice(&[0; 3]);
+        u24(&mut out, BLOCK_SIZE)?;
         out.extend_from_slice(&min.to_be_bytes());
         out.extend_from_slice(&max.to_be_bytes());
         if H::LEN != 20 {
@@ -174,18 +219,20 @@ impl<H: HashKind> Delta<H> {
                     Some(Target::Direct(..)) => 1,
                     Some(Target::Symbolic(_)) => 3,
                 };
-                let data = section.record(&mut out, key, tag)?;
-                var(data, index.checked_sub(min).ok_or_else(too_large)?);
-                match value {
-                    None => (),
-                    Some(Target::Direct(id, peel)) => {
-                        data.extend_from_slice(id.as_bytes());
-                        if let Peel::Peeled(target) = peel {
-                            data.extend_from_slice(target.as_bytes());
+                section.record(&mut out, key, tag, |data| {
+                    var(data, index.checked_sub(min).ok_or_else(too_large)?);
+                    match value {
+                        None => (),
+                        Some(Target::Direct(id, peel)) => {
+                            data.extend_from_slice(id.as_bytes());
+                            if let Peel::Peeled(target) = peel {
+                                data.extend_from_slice(target.as_bytes());
+                            }
                         }
+                        Some(Target::Symbolic(dest)) => string(data, dest),
                     }
-                    Some(Target::Symbolic(dest)) => string(data, dest),
-                }
+                    Ok(())
+                })?;
             }
             ref_index = section.finish(&mut out)?;
             base = 4;
@@ -202,10 +249,12 @@ impl<H: HashKind> Delta<H> {
                 key.extend_from_slice(name);
                 key.push(0);
                 key.extend_from_slice(&(!index).to_be_bytes());
-                let data = section.record(&mut out, &key, u64::from(line.is_some()))?;
-                if let Some(line) = line {
-                    log_value::<H>(data, line)?;
-                }
+                section.record(&mut out, &key, u64::from(line.is_some()), |data| {
+                    if let Some(line) = line {
+                        log_value::<H>(data, line)?;
+                    }
+                    Ok(())
+                })?;
             }
             log_index = section.finish(&mut out)?;
         }

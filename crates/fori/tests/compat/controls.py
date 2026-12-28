@@ -42,6 +42,8 @@ elif change == 'tmp-clean':
 sys.stderr.buffer.write(err)
 if change == 'stdout':
     out = bytes([out[0]^1])+out[1:]
+elif change == 'table-log':
+    subprocess.run([git,'reflog','delete','HEAD@{0}'],check=True)
 elif change == 'reflog':
     log = Path('.git/logs/HEAD')
     log.write_bytes(b''.join(log.read_bytes().splitlines(True)[:-1]))
@@ -86,7 +88,7 @@ def main():
     git = parser.parse_args().upstream
     failed = False
     for change, wanted in [('stdout','stdout'),('exit','exit'),('reflog','logs/HEAD'),
-                           ('stat','stat'),('hook','events'),('lock','index.lock'),
+                           ('table-log','reftable/'),('stat','stat'),('hook','events'),('lock','index.lock'),
                            ('object','objects'),('mode','repo/a'),('unsupported-dirty','index.lock'),
                            ('unreachable','objects'),('orphan','pack-'),('symlink','repo/link'),
                            ('hook-env','events'),('unsupported-touch','identity'),('unlink','hardlinks'),
@@ -106,7 +108,8 @@ def main():
                         'tmp-extra':'index-pack.truncated','tmp-clean':'index-pack.truncated'
                         }.get(change,'rev-parse.seed')
             fixture = linked_files if change=='unlink' else cases[scenario]
-            result,detail = compare(base,git,str(wrapper),'sha1-files',fixture)
+            kind = 'sha256-reftable' if change=='table-log' else 'sha1-files'
+            result,detail = compare(base,git,str(wrapper),kind,fixture)
             expected = {'unsupported':'not supported','diagnostic':'equal, other wording',
                         'summary':'equal, other wording','tmp-clean':'equal'}.get(change,'different')
             ok = result == expected and wanted in detail

@@ -16,8 +16,11 @@ def record():
     env = {k:v.replace(str(base),'<ROOT>') for k,v in sorted(os.environ.items())}
     # Only upstream prepends its own built-in helper directory by default.
     # An explicitly configured exec path and the remaining PATH are exact.
-    if implicit and 'PATH' in env:
-        env['PATH'] = env['PATH'].removeprefix(implicit+os.pathsep)
+    if implicit:
+        if env.get('GIT_EXEC_PATH') == implicit:
+            del env['GIT_EXEC_PATH']
+        if 'PATH' in env:
+            env['PATH'] = env['PATH'].removeprefix(implicit+os.pathsep)
     entry = (name,[a.replace(str(base),'<ROOT>') for a in args],env,data,
              (git/'index.lock').exists(),payload)
     with (base/'events').open('ab') as log:
