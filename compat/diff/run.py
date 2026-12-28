@@ -15,7 +15,8 @@ output and to standard error, both run again with one pipe for the two. Lines th
 difference that is meant. cases/<name>.known holds, for each of
 them, what differs, how upstream ended and exactly what ori did; anything else is
 unexpected. --record-known writes these files: review the change as you would code. They are
-made on macOS; cases/<name>.linux.known has the entries that are others on Linux.
+made on macOS; cases/<name>.linux.known has the entries that are others on Linux, also for lines without
+the mark, which are equal on macOS and may be so on Linux.
 
 A line that starts with `waits:` never ends with either of them, because its programs wait for each
 other: after WAIT seconds it is stopped as soon as none of them uses the processor any more. It is
@@ -871,7 +872,9 @@ def main():
         ori = observe(ori_bin, "together" in up)
         found = differences(up, ori)
         record = None
-        if line.startswith("known:") and not args.only_statuses:
+        # Without the mark, a line that is equal on macOS can have a record for Linux.
+        here = found and " ".join([line, *variant.split()]) in known_differences(args.dir, name)[0]
+        if (here or line.startswith("known:")) and not args.only_statuses:
             text = {key: normalize(ori[key], args.ori).decode(errors="backslashreplace").replace(str(root), "<root>")
                     for key in ("stdout", "stderr")}
             record = {"differs": list(found), "upstream status": up["status"], "status": ori["status"], **text}

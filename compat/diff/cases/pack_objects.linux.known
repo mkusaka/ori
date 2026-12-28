@@ -1,0 +1,34 @@
+{
+ "git pack-objects --no-reuse-delta --window=1000000000 a <all GIT_DEFAULT_HASH=sha1": {
+  "differs": [
+   "status",
+   "stdout",
+   "stderr",
+   "file repo",
+   "file repo/.git/objects/pack",
+   "file repo/a-f4a6ae8d7f94dfd506df920c4eda89782ad5f191.idx",
+   "file repo/a-f4a6ae8d7f94dfd506df920c4eda89782ad5f191.pack",
+   "file repo/a-f4a6ae8d7f94dfd506df920c4eda89782ad5f191.rev"
+  ],
+  "upstream status": 128,
+  "status": 0,
+  "stdout": "f4a6ae8d7f94dfd506df920c4eda89782ad5f191\n",
+  "stderr": ""
+ },
+ "git pack-objects --no-reuse-delta --window=1000000000 a <all GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable": {
+  "differs": [
+   "status",
+   "stdout",
+   "stderr",
+   "file repo",
+   "file repo/.git/objects/pack",
+   "file repo/a-547e460edbf7f16dd51f69a8392138abc5442618c2366d6784b8dbfa03dcd300.idx",
+   "file repo/a-547e460edbf7f16dd51f69a8392138abc5442618c2366d6784b8dbfa03dcd300.pack",
+   "file repo/a-547e460edbf7f16dd51f69a8392138abc5442618c2366d6784b8dbfa03dcd300.rev"
+  ],
+  "upstream status": 128,
+  "status": 0,
+  "stdout": "547e460edbf7f16dd51f69a8392138abc5442618c2366d6784b8dbfa03dcd300\n",
+  "stderr": ""
+ }
+}

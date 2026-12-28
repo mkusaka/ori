@@ -12,6 +12,36 @@ build, written by `compat/harness/archive.py` and never changed afterwards:
 - `faults.tar.gz`, `wire.tar.gz`: records and logs of `compat/faults` and `compat/wire`;
 - `commits.txt`: the commits of the binary and of each harness, `sha256.txt` the installed files.
 
+## What was verified, in order
+
+Commits are those of the published history; the names of the directories have those of the original one. macOS was 27.0 on arm64 and Linux Debian 13 on
+arm64 in a virtual machine, until the runs in GitHub Actions. "Match" counts the tests of the fixed manifest over the four combinations of SHA-1 or
+SHA-256 with files or reftable; what is missing are the 52 tests of t1517 for programs that ori does not have, unless noted.
+
+| Build | Checked | Result | Then |
+|---|---|---|---|
+| bf653f2a, Dec 23 2026 (99ce1c2f) | official suite and `compat/diff` on macOS | 125,469 of 125,533 match, 8 differ, 56 not run; 15 unexpected differences in `compat/diff` | the first complete run; audit of the harnesses ([harness-audit.md](../../docs/harness-audit.md)), 55 commits of fixes |
+| 4cdd8040, Dec 24 (19fe155) | official suite on macOS and Linux | 125,481 of 125,533 and 127,961 of 128,013 match | |
+| | `compat/diff` on Linux, 24,381 cases | 13 unexpected | |
+| | `compat/faults` and `compat/state` on both, `compat/wire` on macOS | findings in `compat/faults`; the comparison of states was stopped on macOS after 620 of 936 scripts | 16 commits of fixes, a new candidate |
+| 661c7d3a, Dec 25 (d32ccc5) | everything, see [below](#darwin-d32ccc58381c-linux-d32ccc58381c) | each difference explained, none a defect of ori; what was not run is named there | 14 commits of fixes, a new candidate |
+| 2fe81298, Dec 25 (62ab8a2) | official suite on both | 125,481 of 125,533 and 127,961 of 128,013 match | |
+| | `compat/diff`, 24,499 cases, on both; on macOS also with `--processes` | macOS: 24,442 equal, 56 known, 1 only by SIGPIPE. Linux: 24,436 equal, 56 known, 3 only by SIGPIPE, 4 unexpected | |
+| | `compat/faults` on both | 1,523 and 1,525 parts done | |
+| | `compat/wire` on macOS | all 21 units run, 2 of them with differences | |
+| | `compat/state` on macOS | 936 of 936 scripts, with 93 lines of findings that are known | 1 commit of fixes (a NUL in a path of the index, two bitmaps for a commit), a new candidate |
+| adb16984, Dec 26 (d3b8a8f) | everything, see [below](#darwin-d3b8a8f3c841-linux-d3b8a8f3c841) | each difference explained, none a defect of ori left | published; phase 1 ended |
+| 8868cb89 and f95895a6, Dec 27 and 28 | everything in GitHub Actions, on Linux, macOS 26 and Intel, see [the table](#runs-in-github-actions-after-d3b8a8f) | each difference explained but for what is in [unverified.md](../../docs/unverified.md) | |
+| since Dec 28, each change | proofs ([verification.md](../../docs/verification.md)), tests of the crates and the official suite on Linux; `compat/diff` on Linux after changes for the proofs | 24,628 cases with 825d9703 and with 803aabdd: 2 unexpected, both the memory of upstream (see below) | |
+
+The checks are: the official suite of Git 2.98.0; `compat/diff`, the same command lines with both programs; `--processes`, also the programs that they start;
+`compat/faults`, a failed system call or a signal at every step, and the repository after it; `compat/state`, all files after each command of the
+official scripts; `compat/wire`, client and server of different programs; `compat/fuzz`, random changes of what is read.
+What each cannot see is in [harness-audit.md](../../docs/harness-audit.md).
+
+Raw records of the builds before adb16984 are kept only as far as they are in this directory, and as logs and evaluations. The copies of the
+files that `compat/state` had compared were deleted on Dec 29 2026.
+
 ## darwin-99ce1c2f3e1f
 
 `t1092` reached the limit of 1800 s in all lanes, without a failure up to there, and

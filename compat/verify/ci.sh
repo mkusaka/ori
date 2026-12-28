@@ -10,8 +10,8 @@ run() {
 	# shellcheck disable=SC2086
 	set -- "$@" ${IDS-}
 	if test -n "${BEFORE-}"; then
-		# A new branch has no commit before.
-		git cat-file -e "$BEFORE^{commit}" 2>/dev/null || BEFORE=HEAD^
+		# The history is not there, and a new branch has no commit before.
+		git cat-file -e "$BEFORE^{commit}" 2>/dev/null || git fetch -q --depth=1 origin "$BEFORE" || BEFORE=HEAD^
 		set -- --changed "$BEFORE" "$@"
 	fi
 	python3 -B compat/verify/run.py "$@"

@@ -68,6 +68,8 @@ jobs:
   crates:
     name: Tests of the crates
     needs: environment
+    # CI has them for every push.
+    if: inputs.steps == 'all'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     steps:
