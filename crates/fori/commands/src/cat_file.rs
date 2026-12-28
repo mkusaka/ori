@@ -177,24 +177,33 @@ impl Batch<'_> {
         }
         let mut stdin = io::stdin().lock();
         let mut input = Vec::new();
+        let mut queued = Vec::new();
+        let mut specs = Vec::new();
         loop {
             input.clear();
-            if stdin.read_until(self.input, &mut input).map_err(|e| Error::io("read", "stdin", e))? == 0 {
-                break;
-            }
+            let eof = stdin.read_until(self.input, &mut input).map_err(|e| Error::io("read", "stdin", e))? == 0;
             if input.last() == Some(&self.input) {
                 input.pop();
                 if self.input == b'\n' && input.last() == Some(&b'\r') {
                     input.pop();
                 }
             }
+            // Buffered commands are resolved at flush, not when the request arrives.
+            if eof || (self.mode == Mode::Command && self.buffer && input == b"flush") {
+                for (contents, range) in queued.drain(..) {
+                    let spec = specs.get(range).ok_or_else(|| Error::invalid("invalid batch request"))?;
+                    self.request(ctx, store, spec, contents, &mut line)?;
+                }
+                specs.clear();
+                if eof {
+                    break;
+                }
+                ctx.out.flush().map_err(output_error)?;
+                continue;
+            }
             let (contents, spec) = match self.mode {
                 Mode::Contents => (true, input.as_slice()),
                 Mode::Check => (false, input.as_slice()),
-                Mode::Command if input == b"flush" && self.buffer => {
-                    ctx.out.flush().map_err(output_error)?;
-                    continue;
-                }
                 Mode::Command => {
                     if let Some(s) = input.strip_prefix(b"contents ") {
                         (true, s)
@@ -205,44 +214,61 @@ impl Batch<'_> {
                     }
                 }
             };
-            let (spec, rest) = if self.format.contains(&Field::Rest) {
-                let n = spec.iter().position(|b| matches!(b, b' ' | b'\t')).unwrap_or(spec.len());
-                let (name, rest) = spec.split_at(n);
-                (name, rest.trim_ascii_start())
+            if self.mode == Mode::Command && self.buffer {
+                let start = specs.len();
+                specs.extend_from_slice(spec);
+                queued.push((contents, start..specs.len()));
             } else {
-                (spec, b"".as_slice())
-            };
-            let mut ambiguous = false;
-            let id = if spec.is_empty() {
-                None
-            } else if let Some(id) = Id::from_hex(spec) {
-                Some(id)
-            } else {
-                match revision::resolve::<H>(ctx, spec) {
-                    Ok(r) => Some(r.id),
-                    Err(e) if matches!(e.reason(), Reason::Invalid(_)) => {
-                        ambiguous = store.find_prefix(spec)? == Prefix::Ambiguous;
-                        None
-                    }
-                    Err(e) => return Err(e),
+                self.request(ctx, store, spec, contents, &mut line)?;
+                if !self.buffer {
+                    ctx.out.flush().map_err(output_error)?;
                 }
-            };
-            let missing = match id {
-                None => true,
-                Some(id) => match self.emit(ctx, store, id, rest, contents, &mut line) {
-                    Ok(()) => false,
-                    Err(e) if matches!(e.reason(), Reason::Missing(_)) => true,
-                    Err(e) => return Err(e),
-                },
-            };
-            if missing {
-                ctx.out.write_all(spec).map_err(output_error)?;
-                ctx.out.write_all(if ambiguous { b" ambiguous" } else { b" missing" }).map_err(output_error)?;
-                ctx.out.write_all(&[self.output]).map_err(output_error)?;
             }
-            if !self.buffer {
-                ctx.out.flush().map_err(output_error)?;
+        }
+        Ok(())
+    }
+    fn request<H: HashKind>(
+        &self,
+        ctx: &mut Context<'_>,
+        store: &ObjectStore<H>,
+        spec: &[u8],
+        contents: bool,
+        line: &mut Vec<u8>,
+    ) -> Result<()> {
+        let (spec, rest) = if self.format.contains(&Field::Rest) {
+            let n = spec.iter().position(|b| matches!(b, b' ' | b'\t')).unwrap_or(spec.len());
+            let (name, rest) = spec.split_at(n);
+            (name, rest.trim_ascii_start())
+        } else {
+            (spec, b"".as_slice())
+        };
+        let mut ambiguous = false;
+        let id = if spec.is_empty() {
+            None
+        } else if let Some(id) = Id::from_hex(spec) {
+            Some(id)
+        } else {
+            match revision::resolve::<H>(ctx, spec) {
+                Ok(r) => Some(r.id),
+                Err(e) if matches!(e.reason(), Reason::Invalid(_)) => {
+                    ambiguous = store.find_prefix(spec)? == Prefix::Ambiguous;
+                    None
+                }
+                Err(e) => return Err(e),
             }
+        };
+        let missing = match id {
+            None => true,
+            Some(id) => match self.emit(ctx, store, id, rest, contents, line) {
+                Ok(()) => false,
+                Err(e) if matches!(e.reason(), Reason::Missing(_)) => true,
+                Err(e) => return Err(e),
+            },
+        };
+        if missing {
+            ctx.out.write_all(spec).map_err(output_error)?;
+            ctx.out.write_all(if ambiguous { b" ambiguous" } else { b" missing" }).map_err(output_error)?;
+            ctx.out.write_all(&[self.output]).map_err(output_error)?;
         }
         Ok(())
     }

@@ -1,7 +1,15 @@
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import shlex
 import sys
+
+
+@dataclass(frozen=True)
+class Pipe:
+    payload: bytes = b''
+    bytewise: bool = False
+    stall: bool = False
 
 
 def step(*args,data=b''):
@@ -184,6 +192,21 @@ def broken(r):
     path.chmod(0o444)
 
 
+def stalled(r):
+    # The output exceeds a pipe buffer even when the kernel grows it.
+    blob = bytes(range(256))*8192
+    oid = r.setup('hash-object','-w','--stdin',data=blob).strip().decode()
+    yield step('cat-file','blob',oid,data=Pipe(stall=True))
+
+
+def root_commit(r):
+    r.write('a',b'first\n')
+    r.setup('add','a')
+    yield step('commit','-m','first')
+    yield verify
+    yield cat
+
+
 def pack_case(r):
     pack,_ = incoming(r)
     yield step('index-pack','--stdin',data=pack)
@@ -193,7 +216,9 @@ def pack_case(r):
 def pack_variant(case):
     def scenario(r):
         pack,ids = incoming(r)
-        if case=='file':
+        if case=='bytewise':
+            yield step('index-pack','--stdin',data=Pipe(pack,bytewise=True))
+        elif case=='file':
             yield step('index-pack','../in.pack')
         elif case=='checksum':
             yield step('index-pack','--stdin',data=pack[:-1]+bytes([pack[-1]^1]))
@@ -244,7 +269,9 @@ cases = {'cat-file.broken':broken,'index-pack.repeat':pack_case,'first':first,'o
          'cat-file.unknown':single(step('cat-file','-p','unknown'))}
 cases.update(variants=variants, changes=changes, reverse=reverse)
 cases['commit.maintenance'] = maintenance
-for case in ('file','checksum','header','empty','strict','keep'):
+cases['commit.root'] = root_commit
+cases['cat-file.stalled'] = stalled
+for case in ('file','checksum','header','empty','strict','keep','bytewise'):
     cases['index-pack.'+case] = pack_variant(case)
 for hook in ('pre-commit','prepare-commit-msg','commit-msg','post-commit','post-rewrite',
              'reference-transaction','post-index-change'):

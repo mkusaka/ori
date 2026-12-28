@@ -1,7 +1,7 @@
 # A workspace of its own: nothing here is part of the workspace of ori, and nothing depends on gitcore.
 [workspace]
 resolver = "3"
-members = ["cli", "commands", "core", "diff", "history", "index", "odb", "refs", "repo", "work"]
+members = ["cli", "commands", "core", "diff", "history", "index", "net", "odb", "refs", "repo", "work"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,20 +16,26 @@ fori-core = { path = "core" }
 fori-diff = { path = "diff" }
 fori-history = { path = "history" }
 fori-index = { path = "index" }
+fori-net = { path = "net" }
 fori-odb = { path = "odb" }
 fori-refs = { path = "refs" }
 fori-repo = { path = "repo" }
 fori-work = { path = "work" }
 crc32fast = "1.5.6"
+http-body-util = "0.1"
+hyper = { version = "1.13", default-features = false, features = ["client", "http1", "http2"] }
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 memchr = "2.8.4"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+rustls-platform-verifier = "0.7"
 rustix = { version = "1.1.7", features = ["fs", "process"] }
 sha1 = { version = "0.11.0", default-features = false }
 sha1dc = "0.1.5"
 sha2 = { version = "0.11.3", default-features = false }
 signal-hook = { version = "0.4.7", default-features = false, features = ["iterator"] }
 smol = "2.0.2"
+smol-hyper = "0.1.1"
 zlib-rs = { version = "0.6.10", default-features = false, features = ["std", "rust-allocator"] }
 
 [workspace.lints.rust]

@@ -59,6 +59,11 @@ elif change == 'unreachable':
     subprocess.run([git,'hash-object','-w','--stdin'],input=b'unreferenced',stdout=subprocess.DEVNULL,check=True)
 elif change == 'orphan':
     (Path('.git/objects/pack')/('pack-'+'a'*40+'.pack')).write_bytes(b'orphan')
+elif change == 'unlink':
+    alias = Path('alias')
+    payload = alias.read_bytes()
+    alias.unlink()
+    alias.write_bytes(payload)
 elif change == 'symlink':
     Path('link').symlink_to('absent')
 elif change == 'mode':
@@ -66,6 +71,13 @@ elif change == 'mode':
 sys.stdout.buffer.write(out)
 sys.exit(42 if change=='exit' else p.returncode)
 '''
+
+
+def linked_files(r):
+    import os
+    r.write('file',b'same content')
+    os.link(r.root/'file',r.root/'alias')
+    yield ('status','--porcelain=v2','-z'), b''
 
 
 def main():
@@ -77,7 +89,7 @@ def main():
                            ('stat','stat'),('hook','events'),('lock','index.lock'),
                            ('object','objects'),('mode','repo/a'),('unsupported-dirty','index.lock'),
                            ('unreachable','objects'),('orphan','pack-'),('symlink','repo/link'),
-                           ('hook-env','events'),('unsupported-touch','identity'),
+                           ('hook-env','events'),('unsupported-touch','identity'),('unlink','hardlinks'),
                            ('diagnostic','cat-file'),('quiet','stderr'),('child','stderr'),
                            ('summary','commit'),('no-summary','stdout'),('tmp-extra','tmp_pack_'),
                            ('tmp-clean',''),('unsupported','not supported')]:
@@ -93,7 +105,8 @@ def main():
                         'summary':'commit.seed','no-summary':'commit.seed',
                         'tmp-extra':'index-pack.truncated','tmp-clean':'index-pack.truncated'
                         }.get(change,'rev-parse.seed')
-            result,detail = compare(base,git,str(wrapper),'sha1-files',cases[scenario])
+            fixture = linked_files if change=='unlink' else cases[scenario]
+            result,detail = compare(base,git,str(wrapper),'sha1-files',fixture)
             expected = {'unsupported':'not supported','diagnostic':'equal, other wording',
                         'summary':'equal, other wording','tmp-clean':'equal'}.get(change,'different')
             ok = result == expected and wanted in detail

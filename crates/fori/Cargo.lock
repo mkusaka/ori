@@ -327,6 +327,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fori-net"
+version = "0.1.0"
+dependencies = [
+ "fori-core",
+ "memchr",
+ "smol",
+]
+
+[[package]]
 name = "fori-odb"
 version = "0.1.0"
 dependencies = [

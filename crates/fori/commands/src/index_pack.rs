@@ -2,7 +2,6 @@ use crate::{Context, ExitStatus, output_error};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_odb::ReceiveOptions;
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
@@ -43,7 +42,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => return Ok(ExitStatus::Usage),
         }
     }
-    if !stdin && (opts.pack_path.is_none() || opts.fix_thin) {
+    if !stdin && opts.fix_thin {
+        return Err(Error::invalid("--fix-thin requires --stdin"));
+    }
+    if !opts.no_reverse_index && opts.output.as_ref().is_some_and(|path| path.extension().is_none_or(|e| e != "idx")) {
+        return Err(Error::invalid("index file name must end with .idx"));
+    }
+    if !stdin && opts.pack_path.is_none() {
         return Ok(ExitStatus::Usage);
     }
     if stdin && format.is_some() {
@@ -63,9 +68,7 @@ fn receive<H: HashKind>(ctx: &mut Context<'_>, mut opts: ReceiveOptions, stdin: 
         opts.pipe = std::fs::metadata("/dev/stdin").is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_socket());
         store.receive_pack(io::stdin().lock(), &opts)?
     } else {
-        let path = opts.pack_path.as_ref().ok_or_else(|| Error::invalid("missing pack path"))?;
-        let file = File::open(path).map_err(|e| Error::io("open", path, e))?;
-        store.receive_pack(file, &opts)?
+        store.index_file(&opts)?
     };
     if stdin {
         ctx.out.write_all(if result.kept { b"keep\t" } else { b"pack\t" }).map_err(output_error)?;

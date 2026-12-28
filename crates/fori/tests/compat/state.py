@@ -18,7 +18,13 @@ import subprocess
 
 TABLE = re.compile(rb'(0x[0-9a-f]{12}-0x[0-9a-f]{12}-)[0-9a-f]{8}\.ref')
 TEMP = re.compile(r'/objects/(?:pack/|[0-9a-f]{2}/)?tmp_(?:pack|idx|obj)_\w{6}$')
-OBJECT = re.compile(r'objects/(?:[0-9a-f]{2}/(?:[0-9a-f]{38}|[0-9a-f]{62})|pack/pack-[0-9a-f]{40,64}\.(?:pack|idx|rev))$')
+FANOUT = re.compile(r'repo/\.git/objects/[0-9a-f]{2}')
+
+
+def object_path(algo):
+    size = hashlib.new(algo).digest_size*2
+    return re.compile(rf'repo/\.git/objects/(?:[0-9a-f]{{2}}/[0-9a-f]{{{size-2}}}|'
+                      rf'pack/pack-[0-9a-f]{{{size}}}\.(?:pack|idx|rev))')
 
 
 def cache_tree(data, oid_size):
@@ -129,6 +135,8 @@ def references(git, root, env):
 
 def snapshot(git, base, env, algo, raw=False, held=None):
     root = base / 'repo'
+    storage = object_path(algo)
+    links = {}
     result = {}
     if not raw:
         result['objects'] = objects(git, root, env)
@@ -142,7 +150,7 @@ def snapshot(git, base, env, algo, raw=False, held=None):
             # same bytes or creation and removal of a lock is observable.
             result[rel, 'identity'] = (info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
         if stat.S_ISDIR(mode):
-            if raw or '/objects/' not in rel:
+            if raw or not FANOUT.fullmatch(rel):
                 result[rel] = mode
             continue
         if path.is_symlink():
@@ -151,6 +159,8 @@ def snapshot(git, base, env, algo, raw=False, held=None):
         if not stat.S_ISREG(mode):
             result[rel] = mode
             continue
+        if info.st_nlink > 1 and '/.git/' not in rel:
+            links.setdefault((info.st_dev,info.st_ino),[]).append(rel)
         if not mode & 0o444:
             # Read through the descriptor retained before denying access.
             # chmod here would invalidate the cached ctime.
@@ -168,7 +178,7 @@ def snapshot(git, base, env, algo, raw=False, held=None):
                 result.setdefault(key, []).append((mode,data))
                 result[key].sort()
                 continue
-            if OBJECT.fullmatch(rel.split('/.git/', 1)[1]) and 'error' not in result['objects']:
+            if storage.fullmatch(rel) and 'error' not in result['objects']:
                 # Without its index a pack is invisible to batch-all-objects.
                 # Do not hide abandoned pack components as storage choices.
                 if path.parent.name != 'pack' or (path.with_suffix('.idx').is_file()
@@ -186,4 +196,5 @@ def snapshot(git, base, env, algo, raw=False, held=None):
             elif not rel.endswith('.ref'):
                 data = data.replace(os.fsencode(base), b'<ROOT>')
         result[rel] = mode, data
+    result['hardlinks'] = sorted(tuple(sorted(names)) for names in links.values())
     return result

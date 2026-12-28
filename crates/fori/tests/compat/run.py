@@ -6,13 +6,16 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
+import signal
 import subprocess
+import time
 import tempfile
 import traceback
 
 from state import snapshot
-from scenarios import cases
+from scenarios import Pipe, cases
 
 KINDS = [f'{a}-{r}' for a in ('sha1','sha256') for r in ('files','reftable')]
 
@@ -46,9 +49,38 @@ class Repo:
         self.setup('config','maintenance.auto','false')
 
     def call(self, tool, args, data=b''):
-        p = subprocess.run([tool,*args], input=data, capture_output=True, cwd=self.cwd,
-                           env=self.env, timeout=60)
-        return p.returncode, p.stdout, p.stderr
+        with subprocess.Popen([tool,*args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, cwd=self.cwd, env=self.env,
+                              start_new_session=True) as child:
+            try:
+                if isinstance(data,Pipe):
+                    if data.bytewise:
+                        # These tiny fixture packs fit in an empty pipe. A
+                        # client may legitimately reject the command early.
+                        if len(data.payload)>512:
+                            raise ValueError('bytewise input exceeds minimum pipe capacity')
+                        try:
+                            for byte in data.payload:
+                                os.write(child.stdin.fileno(),bytes([byte]))
+                                time.sleep(.0005)
+                        except BrokenPipeError:
+                            pass
+                        data = b''
+                    elif data.stall:
+                        # Wait for the first output before withholding reads.
+                        child.stdin.close()
+                        child.stdin = None
+                        if select.select([child.stdout],[],[],5)[0]:
+                            time.sleep(.05)
+                        data = None
+                out,err = child.communicate(data,timeout=60)
+            except BaseException:
+                try:
+                    os.killpg(child.pid,signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
+        return child.returncode,out,err
 
     def setup(self, *args, data=b''):
         code, out, err = self.call(self.git, args, data)
