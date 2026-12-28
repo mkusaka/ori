@@ -1,6 +1,7 @@
 """The proofs of docs/verification.md and the changes that have to break them; see run.py."""
 
 SRC = "crates/gitcore/src/"
+SPEC = "compat/verify/spec/"
 
 VARINT, RECORD, PKT = SRC + "varint.rs", SRC + "reftable/record.rs", SRC + "pkt_line.rs"
 WRITE, PACK = SRC + "pack_write.rs", SRC + "packfile.rs"
@@ -308,5 +309,58 @@ PROOFS = [
          "invariant not satisfied at end of loop body|precondition not met: index in bounds for this access"),
         # Not all digits.
         ("", REVINDEX, "while bits < i64::BITS &&", "while bits < 48 &&", "postcondition not satisfied"),
+    ]),
+    # Specifications of protocols. They are no properties of docs/verification.md: a model proves nothing about the code.
+    ("M01", "verus", SPEC + "lock.rs", set(), [
+        # No O_EXCL.
+        ("", SPEC + "lock.rs", "require(pre.fs.can_create(Name::Lock, file));", "require(!pre.fs.data.dom().contains(file));",
+         "could not show invariant `one_holder` on the `post` state"),
+        # The contents are not synchronized before the rename.
+        ("", SPEC + "lock.rs", "require(pre.synchronized ==> pre.fs.synced.contains(file));", "",
+         "could not show invariant `target_was_complete` on the `post` state"),
+        # A lock is removed while its owner lives.
+        ("", SPEC + "lock.rs", "require(pre.holders.dom() =~= Set::empty());", "",
+         "could not show invariant `holder_has_the_file` on the `post` state"),
+    ]),
+    ("M02", "verus", SPEC + "index.rs", set(), [
+        # A shared index goes that was used lately.
+        ("", SPEC + "index.rs", "require(!pre.new.contains(hash));", "",
+         "could not show invariant `index_is_sound` on the `post` state"),
+        # The time passes while a command runs.
+        ("", SPEC + "index.rs", "require(pre.writer.is_none() || !pre.writer.unwrap().alive);", "",
+         "could not show invariant `writer_has_its_files` on the `post` state"),
+    ]),
+    ("M03", "verus", SPEC + "objects.rs", set(), [
+        # The index of a pack comes first.
+        ("", SPEC + "objects.rs", "require(pre.fs.has(Name::Pack(pack)));", "",
+         "could not show invariant `index_of_a_pack_comes_last` on the `post` state"),
+        # The pack goes before its index.
+        ("", SPEC + "objects.rs", "require(!pre.fs.has(Name::Idx(pack)));\n        update fs = pre.fs.unlink", "update fs = pre.fs.unlink",
+         "could not show invariant `index_of_a_pack_comes_last` on the `post` state"),
+        # The name is given while the file is still written.
+        ("", SPEC + "objects.rs", "== file && !pre.open.contains(file));\n        require(!pre.fs.has(Name::Loose(object)));", "== file);\n        require(!pre.fs.has(Name::Loose(object)));",
+         "could not show invariant `files_stay` on the `post` state"),
+    ]),
+    ("M04", "verus", SPEC + "stack.rs", set(), [
+        # A table goes before the list that has it.
+        ("", SPEC + "stack.rs", "require(pre.gone.contains(table));", "require(pre.used.contains(table));",
+         "could not show invariant `lists_name_only_tables` on the `post` state"),
+        # The compaction does not look for its tables again.
+        ("", SPEC + "stack.rs", "require(list.subrange(first, first + tables.len()) =~= tables);", "",
+         "could not show invariant `holder_has_its_tables` on the `post` state"),
+        # The names of tables can come again.
+        ("", SPEC + "stack.rs", "is Adding);\n        require(!pre.used.contains(table));", "is Adding);",
+         "could not show invariant `holder_has_its_tables` on the `post` state"),
+    ]),
+    ("M05", "verus", SPEC + "gc.rs", set(), [
+        # What was marked may be in an old pack only.
+        ("", SPEC + "gc.rs", "pre.stores.last().has_beside(o, old));\n        update gc", "pre.stores.last().has(o));\n        update gc",
+         "could not show invariant `gc_keeps_what_is_used` on the `post` state|assertion failed"),
+        # prune does not look at the time of the file.
+        ("", SPEC + "gc.rs", "        require(!pre.new.contains(object));\n", "",
+         "could not show invariant `nothing_is_missing` on the `post` state"),
+        # A6 does not hold.
+        ("", SPEC + "gc.rs", "Gc::Removing(_, marked) => marked.contains(object) || pre.new.contains(object),", "Gc::Removing(_, _) => true,",
+         "could not show invariant `gc_keeps_what_is_used` on the `post` state|assertion failed"),
     ]),
 ]

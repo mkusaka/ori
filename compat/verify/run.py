@@ -238,7 +238,11 @@ def verus(tree, path, log, args):
     argv = [str(VERUS), "--crate-type=lib", "--edition", "2024", "--num-threads", JOBS, str(tree / path)]
     start = time.monotonic()
     code, text = finish(argv, {"RUSTUP_TOOLCHAIN": VERUS_TOOLCHAIN}, log, args.timeout)
-    rest = time.monotonic() - start, 0, {path, *re.findall(r'#\[path = "(?:\.\./)*(crates/[^"]+)"\]', (tree / path).read_text())}
+    source = (tree / path).read_text()
+    # What it includes: functions of gitcore, and files beside it.
+    files = {path, *re.findall(r'#\[path = "(?:\.\./)*(crates/[^"]+)"\]', source)}
+    files |= {f"{Path(path).parent}/{name}.rs" for name in re.findall(r"(?<!\]\n)^mod (\w+);$", source, re.M)}
+    rest = time.monotonic() - start, 0, files
     m = re.search(r"verification results:: (\d+) verified, (\d+) errors", text)
     if m and code == 0 and int(m[1]) and not int(m[2]):
         return "proved", [], *rest
