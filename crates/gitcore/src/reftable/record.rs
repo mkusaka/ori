@@ -1067,24 +1067,28 @@ mod proofs {
         kani::cover!(true, "the end is reached");
     }
 
-    /// The same with the number in the record. The buffer has the size of the record, so that the solver knows the number.
+    /// The same with the number in the record. What the writer makes is compared with the bytes as they have to be, and those are read, so
+    /// that the solver knows the number.
     fn obj_counted<const N: usize, const SIZE: usize>() {
         let steps: [u8; N] = kani::any();
+        let mut bytes = [0; SIZE];
+        bytes[0] = N as u8;
         let (mut list, mut at) = (Vec::with_capacity(16), 0u64);
-        for step in steps {
-            kani::assume(step < 0x80);
-            at += u64::from(step);
+        for i in 0..N {
+            kani::assume(steps[i] < 0x80);
+            at += u64::from(steps[i]);
             list.push(at);
+            bytes[i + 1] = steps[i];
         }
-        let mut buf = [0; SIZE];
-        let rec = ObjRecord { hash_prefix: Vec::new(), offsets: list };
-        assert!(rec.kind() == 0, "the number is in the record");
-        assert!(matches!(encode_obj_offsets(&rec.offsets, &mut buf), Ok(n) if n == SIZE), "length");
-        assert!(usize::from(buf[0]) == N, "number");
-        let mut got = Vec::with_capacity(16);
-        assert!(matches!(decode_obj_offsets(&mut got, 0, &buf), Ok(n) if n == SIZE), "length");
         let i: usize = kani::any_where(|&i| i < N);
-        assert!(got.len() == N && got[i] == rec.offsets[i], "the record");
+        let mut got = Vec::with_capacity(16);
+        assert!(matches!(decode_obj_offsets(&mut got, 0, &bytes), Ok(n) if n == SIZE), "length");
+        assert!(got.len() == N && got[i] == list[i], "the record");
+
+        let mut buf = [0; SIZE];
+        assert!(ObjView { hash_prefix: &[], offsets: &list }.val_type() == 0, "the number is in the record");
+        assert!(matches!(encode_obj_offsets(&list, &mut buf), Ok(n) if n == SIZE), "length");
+        assert!(buf[0] == bytes[0] && buf[i + 1] == bytes[i + 1], "the record");
     }
 
     #[kani::proof]
