@@ -369,4 +369,5 @@ No property was added, split or dropped.
 * S13: `publish_loose` in `odb/source_loose.rs` orders both writers' tails; `place_object` contains `finalize_object_file`'s link/rename loop. `pack_destination` joins prefix and extension; `stage_names` and `publish_pack` order pack renames and both callers' staging and index publication.
 * S10, S11: `record_table` and `commit_tables` handle pending additions. `write_list`/`publish_list` are common to addition and compaction, `replacement_names` splices the range, `publish_compaction` orders the table and list in `compact_range_1`, and `load_snapshot`/`open_snapshot` take the reuse, open, merge and retirement loops of `reload_once`.
 * U08 to U12, U14 to U16: `compat/verify/unsafe_review.tsv` has a line for each of these blocks: what it needs, why that holds, and how it could go. A script compares it with
-  the source. Two things were mended: a buffer that libcurl lends is initialized before Rust gets a reference to it, and the lock for reading objects is initialized once.
+  the source. Three things were mended: a buffer that libcurl lends is initialized before Rust gets a reference to it, the lock for reading objects is initialized once,
+  and `git maintenance start` with `crontab` stops if the present entries cannot be read, in place of writing a table without them.

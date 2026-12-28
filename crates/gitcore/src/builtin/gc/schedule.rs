@@ -388,10 +388,16 @@ fn crontab_update_schedule(run_maintenance: bool, fd: i32) -> i32 {
     // Read from the .lock file, filtering out the old
     // schedule while appending the new schedule.
     // SAFETY: only descriptors and offsets are involved.
-    let mut cron_list = unsafe {
+    let list = unsafe {
         libc::lseek(fd, 0, libc::SEEK_SET);
-        Stream::from_fd(libc::dup(fd))
+        libc::dup(fd)
     };
+    if list < 0 {
+        // Reading nothing here would drop the user's other entries.
+        tmpedit.delete();
+        return error!("failed to open temporary file");
+    }
+    let mut cron_list = Stream::from_fd(list);
     let mut line = Vec::new();
     let mut in_old_region = false;
     while getdelim(&mut line, &mut cron_list, b'\n') {

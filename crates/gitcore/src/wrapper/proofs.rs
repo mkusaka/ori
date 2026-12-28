@@ -91,6 +91,10 @@ pub(super) mod libc {
         assert!(n <= 256, "entropy chunk limit");
         let bytes: [u8; 256] = kani::any();
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast(), n) };
+        if n > 0 {
+            // A write of its own, so that a control sees which bound is broken.
+            unsafe { *p.cast::<u8>().add(n - 1) = kani::any() };
+        }
         status()
     }
 

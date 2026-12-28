@@ -75,6 +75,9 @@ def callback_types():
             'extern "C" fn fwrite_wwwauth(ptr: *const c_char, eltsize: usize, nmemb: usize, _: *const c_void) -> usize {',
             'extern "C" fn curl_trace(_: *mut CURL, kind: curl_infotype, data: *mut c_char, size: usize, _: *mut c_void) -> c_int {',
         ],
+        HTTP / 'imap_send.rs': [
+            'unsafe extern "C" fn fread_buffer(ptr: *mut c_char, eltsize: usize, nmemb: usize, buffer: *mut c_void) -> usize {',
+        ],
         FSM: ['type Callback = unsafe extern "C" fn(*const c_void, *mut c_void, usize, *mut c_void, *const u32, *const u64);'],
     }
     for path, declarations in inputs.items():
