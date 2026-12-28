@@ -9,42 +9,34 @@ concurrency:
   group: proto-linux
   cancel-in-progress: true
 jobs:
-  measure:
-    strategy:
-      fail-fast: false
-      matrix:
-        machine: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.machine }}
+  start:
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Build Git 2.98.0 and the prototypes
+      - name: Tools and Git
         run: |
-          sudo apt-get update -q && sudo apt-get install -qy libcurl4-openssl-dev libexpat1-dev zlib1g-dev gettext time >/dev/null
-          git clone -q --depth 1 --branch v2.98.0 https://github.com/git/git /tmp/git-src
-          (make -s -C /tmp/git-src -j4 prefix=/tmp/git NO_TCLTK=1 all install >/tmp/make.log 2>&1 || (tail -30 /tmp/make.log; exit 1)) &
-          rustup toolchain install stable --profile minimal >/dev/null 2>&1; cargo +stable build --release --manifest-path proto/fast/Cargo.toml 2>&1 | tail -3
-          wait %1; /tmp/git/bin/git version --build-options; df -h /tmp | tail -1
-      - name: Get linux
-        run: |
-          mkdir /tmp/m && cd /tmp/m && G=/tmp/git/bin/git
-          $G clone -q --depth 1 https://github.com/torvalds/linux linux && cd linux
-          $G config core.untrackedCache true; $G config gc.auto 0
-          for i in 1 2 3; do $G -c checkout.workers=4 worktree add -q --detach ../w/$i; done
-          sleep 2; for d in . ../w/1 ../w/2 ../w/3; do $G -C $d status --porcelain; $G -C $d status --porcelain; done; df -h /tmp | tail -1; mount | grep -E ' (/|/tmp|/mnt) '
-      - name: Status and files
-        run: python3 proto/fast/linux.py /tmp/m/linux /tmp/git/bin/git $PWD/proto/fast/target/release
-      - name: Receiving
-        run: RUNS=4 python3 proto/fast/limit.py /tmp/m/linux/.git/objects/pack/*.pack $PWD/proto/fast/target/release/recv2 /tmp/git/bin/git 4000 512 128
-  start:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - run: |
-          sudo apt-get update -q && sudo apt-get install -qy libcurl4-openssl-dev libexpat1-dev zlib1g-dev libpcre2-dev gettext musl-tools >/dev/null
+          sudo apt-get update -q && sudo apt-get install -qy libcurl4-openssl-dev libexpat1-dev zlib1g-dev libpcre2-dev gettext strace >/dev/null
+          sudo apt-get install -qy linux-tools-common linux-tools-$(uname -r) >/dev/null || true
           git clone -q --depth 1 --branch v2.98.0 https://github.com/git/git /tmp/git-src
           make -s -C /tmp/git-src -j4 prefix=/tmp/git NO_TCLTK=1 USE_LIBPCRE=1 all install >/tmp/make.log 2>&1 || (tail -30 /tmp/make.log; exit 1)
-          rustup toolchain install stable --profile minimal >/dev/null 2>&1; cargo +stable build --release -p ori --bin git 2>&1 | tail -3
-          echo 'int main(void){return 0;}' > e.c; cc -O2 e.c -o empty; musl-gcc -static -O2 e.c -o empty-static
-          ldd target/release/git /tmp/git/bin/git; python3 proto/fast/start.py empty=$PWD/empty empty-static=$PWD/empty-static git=/tmp/git/bin/git ori=$PWD/target/release/git
+          rustup toolchain install stable --profile minimal >/dev/null 2>&1
+      - name: Builds of ori that differ in how they are linked
+        run: |
+          mkdir -p /tmp/v; b() { n=$1; shift; cargo +stable rustc --release -p ori --bin git -- "$@" 2>&1 | grep -E '^error|Finished'; cp target/release/git /tmp/v/$n; }
+          b plain
+          b relr -Clink-arg=-Wl,-z,pack-relative-relocs
+          b nopie -Crelocation-model=static -Clink-arg=-no-pie
+          b static-gcc -Clink-arg=-static-libgcc
+          b now -Clink-arg=-Wl,-z,lazy
+          echo 'fn main() {}' > r.rs && rustc +stable -O r.rs -o /tmp/v/empty-rust; echo 'int main(void){return 0;}' > e.c; cc -O2 e.c -o /tmp/v/empty-c
+          ls -la /tmp/v /tmp/git/bin/git; for f in /tmp/v/plain /tmp/v/relr /tmp/v/nopie /tmp/git/bin/git; do echo "$f"; size -A $f | grep -E 'rela|relr|data.rel|eh_frame|gcc_except|\.text|\.data'; readelf -r $f | grep -c RELATIV; done
+      - name: What happens at the start
+        run: |
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+          for p in /tmp/v/plain /tmp/git/bin/git /tmp/v/empty-rust; do echo "== $p"; strace -f -r $p version 2>&1 | cut -c1-150; done
+          for p in plain relr nopie static-gcc empty-rust; do echo "== $p"; LD_DEBUG=statistics /tmp/v/$p version 2>&1 | grep -E 'total startup|relocation|load' ; done; LD_DEBUG=statistics /tmp/git/bin/git version 2>&1 | grep -E 'total startup|relocation|load'
+          sudo sysctl -q kernel.perf_event_paranoid=-1 || true
+          for p in /tmp/v/plain /tmp/v/nopie /tmp/git/bin/git; do perf stat -r 200 -e page-faults,task-clock $p version 2>&1 >/dev/null | grep -E 'page-faults|task-clock|elapsed' || true; done
+      - name: Times
+        run: python3 proto/fast/start.py empty-c=/tmp/v/empty-c empty-rust=/tmp/v/empty-rust git=/tmp/git/bin/git ori=/tmp/v/plain relr=/tmp/v/relr nopie=/tmp/v/nopie static-gcc=/tmp/v/static-gcc
