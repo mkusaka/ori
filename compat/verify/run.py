@@ -145,7 +145,10 @@ class Watch(threading.Thread):
         while not self.done.wait(1):
             listed = subprocess.run(["ps", "-axww", "-o", "pid=,rss=,command="], stdout=subprocess.PIPE, check=False).stdout.decode(errors="replace")
             for line in listed.splitlines():
-                pid, rss, command = line.split(None, 2)
+                fields = line.split(None, 2)
+                if len(fields) < 3:  # Some processes have no command.
+                    continue
+                pid, rss, command = fields
                 # Only our own: the program that is checked is below the target directory of this run.
                 if not re.match(r"\S*\bcbmc ", command) or f" {self.target}/" not in command:
                     continue

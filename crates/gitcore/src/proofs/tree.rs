@@ -1,24 +1,11 @@
-//! Entries of trees: E09 and E10.
+//! Entries of trees: E09, E10, and for O07 what the harnesses beside the writers use.
 
 use crate::hash::{HashAlgo, ObjectId};
 use crate::object::{S_IFDIR, S_IFLNK, S_IFREG, parse_mode};
 use crate::proofs::reporting;
-use crate::tree::append_tree_entry;
 use crate::tree::write::append_octal;
+use crate::tree::{append_tree_entry, base_name_compare};
 use crate::tree_walk::{TREE_DESC_RAW_MODES, TreeDesc};
-
-/// Stands for `memchr()` of the C library, by its documentation (T4).
-#[allow(dead_code, reason = "only named by attributes")]
-fn memchr(c: u8, s: &[u8]) -> Option<usize> {
-    let mut i = 0;
-    while i < s.len() {
-        if s[i] == c {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
 
 /// The largest input for a tree entry: a mode, a name and a hash.
 const TREE_ROOM: usize = 48;
@@ -47,7 +34,7 @@ fn tree_entry(algo: HashAlgo) {
 
 reporting! {
     #[kani::unwind(50)]
-    #[kani::stub(crate::xdiff::xutils::memchr, memchr)]
+    #[kani::stub(crate::xdiff::xutils::memchr, crate::proofs::memchr)]
     fn e09_tree_entry_sha1() {
         tree_entry(HashAlgo::Sha1);
         kani::cover!(true, "the end is reached");
@@ -56,7 +43,7 @@ reporting! {
 
 reporting! {
     #[kani::unwind(50)]
-    #[kani::stub(crate::xdiff::xutils::memchr, memchr)]
+    #[kani::stub(crate::xdiff::xutils::memchr, crate::proofs::memchr)]
     fn e09_tree_entry_sha256() {
         tree_entry(HashAlgo::Sha256);
         kani::cover!(true, "the end is reached");
@@ -103,14 +90,14 @@ fn any_name<const N: usize>() {
 
 reporting! {
     #[kani::unwind(50)]
-    #[kani::stub(crate::xdiff::xutils::memchr, memchr)]
+    #[kani::stub(crate::xdiff::xutils::memchr, crate::proofs::memchr)]
     fn e10_tree_sha1() {
         tree_round_trip(HashAlgo::Sha1, (S_IFREG | 0o644, b"a"), (S_IFDIR, b"b c"));
         kani::cover!(true, "the end is reached");
     }
 
     #[kani::unwind(50)]
-    #[kani::stub(crate::xdiff::xutils::memchr, memchr)]
+    #[kani::stub(crate::xdiff::xutils::memchr, crate::proofs::memchr)]
     fn e10_tree_sha1_of_other_modes() {
         tree_round_trip(HashAlgo::Sha1, (S_IFDIR, b"a"), (S_IFREG | 0o755, b"a.b"));
         tree_round_trip(HashAlgo::Sha1, (S_IFLNK, b"7"), (0o160000, b"70"));
@@ -118,14 +105,14 @@ reporting! {
     }
 
     #[kani::unwind(50)]
-    #[kani::stub(crate::xdiff::xutils::memchr, memchr)]
+    #[kani::stub(crate::xdiff::xutils::memchr, crate::proofs::memchr)]
     fn e10_tree_sha256() {
         tree_round_trip(HashAlgo::Sha256, (S_IFREG | 0o644, b"a"), (S_IFDIR, b"b c"));
         kani::cover!(true, "the end is reached");
     }
 
     #[kani::unwind(50)]
-    #[kani::stub(crate::xdiff::xutils::memchr, memchr)]
+    #[kani::stub(crate::xdiff::xutils::memchr, crate::proofs::memchr)]
     fn e10_any_name() {
         any_name::<1>();
         any_name::<3>();
@@ -146,4 +133,54 @@ fn e10_any_mode() {
     assert!(matches!(parse_mode(&buf), Some((got, rest)) if got == mode && rest.is_empty() && len <= 7), "round trip");
     kani::cover!(mode == 0, "nothing but a zero");
     kani::cover!(true, "the end is reached");
+}
+
+/// A file or a directory with any name of this length.
+pub fn any_entry(len: usize, algo: HashAlgo) -> (u32, Vec<u8>, ObjectId) {
+    let mut name = Vec::with_capacity(4);
+    for _ in 0..len {
+        name.push(kani::any_where(|&c| c != 0 && c != b'/'));
+    }
+    let modes = [0o100644, 0o100755, 0o120000, 0o40000, 0o160000];
+    let i: usize = kani::any_where(|&i| i < modes.len());
+    let raw: [u8; 32] = kani::any();
+    (modes[i], name, ObjectId::from_raw(&raw[..algo.rawsz()], algo))
+}
+
+type Record = (u32, [u8; 2], ObjectId);
+static mut WRITTEN: [Option<Record>; 3] = [None; 3];
+
+/// E10 checks serialization. Record its complete arguments, pushing one marker per call.
+#[allow(dead_code, reason = "only named by attributes")]
+pub fn append_record(buf: &mut Vec<u8>, mode: u32, name: &[u8], oid: &ObjectId) {
+    assert!(name.len() == 1 || name.len() == 2, "a name of the harness");
+    let record = (mode, [name[0], name.get(1).copied().unwrap_or(0)], *oid);
+    // SAFETY: one thread per harness.
+    unsafe { WRITTEN[buf.len()] = Some(record) };
+    buf.push(0);
+}
+
+/// Check a permutation even when two entries have the same object name or are identical.
+pub fn check_sorted(buf: &[u8], [a, b, c]: [Record; 3]) {
+    assert!(buf.len() == 3, "three entries");
+    // SAFETY: one thread per harness.
+    let records = unsafe { WRITTEN }.map(Option::unwrap);
+    let [x, y, z] = records;
+    assert!(
+        x == a && ((y == b && z == c) || (y == c && z == b))
+            || x == b && ((y == a && z == c) || (y == c && z == a))
+            || x == c && ((y == a && z == b) || (y == b && z == a)),
+        "each complete entry once"
+    );
+    let record = |i: usize| (records[i].0, records[i].1);
+    for i in 0..2 {
+        let ((mode1, name1), (mode2, name2)) = (record(i), record(i + 1));
+        let len = |name: [u8; 2]| if name[1] == 0 { 1 } else { 2 };
+        let order = base_name_compare(&name1[..len(name1)], mode1, &name2[..len(name2)], mode2);
+        assert!(order.is_lt() || order.is_eq() && name1 == name2 && (mode1 == S_IFDIR) == (mode2 == S_IFDIR), "sorted");
+    }
+    kani::cover!(x.1[1] != 0, "the longest name comes first");
+    kani::cover!(z.1[1] != 0, "the longest name comes last");
+    kani::cover!(a.0 == 0o100755 && b.0 == 0o120000 && c.0 == 0o160000, "mixed modes");
+    kani::cover!(a.2 == c.2 && a.2.raw().len() == 32, "shared SHA-256");
 }

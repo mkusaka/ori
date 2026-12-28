@@ -26,12 +26,18 @@ struct Treeent {
     name: Vec<u8>,
 }
 
-fn write_tree(repo: &'static Repository, entries: &mut [Treeent]) -> ObjectId {
+/// The bytes of a tree with these entries, which it sorts.
+fn sorted_tree(entries: &mut [Treeent]) -> Vec<u8> {
     qsort_by(entries, |a, b| base_name_compare(&a.name, a.mode, &b.name, b.mode));
     let mut buf = Vec::new();
     for ent in entries {
         append_tree_entry(&mut buf, ent.mode, &ent.name, &ent.oid);
     }
+    buf
+}
+
+fn write_tree(repo: &'static Repository, entries: &mut [Treeent]) -> ObjectId {
+    let buf = sorted_tree(entries);
     // As upstream this names the tree even if writing it failed, which was reported.
     let oid = repo.objects().write_object(&buf, ObjectType::Tree);
     oid.unwrap_or_else(|| crate::object_file::hash_object_file(repo.hash_algo(), &buf, ObjectType::Tree))
@@ -130,4 +136,41 @@ pub fn cmd_mktree(mut args: Vec<Vec<u8>>, prefix: Option<&'static [u8]>, repo: O
         entries.clear(); // for re-use in batch mode
     }
     0
+}
+
+/// Harnesses for functions that are private here, see proofs.rs.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::proofs::tree::{any_entry, check_sorted};
+    use std::cmp::Ordering;
+
+    /// Stands for `qsort()`, by its documentation (T4).
+    fn sort<T>(items: &mut [T], compare: impl Fn(&T, &T) -> Ordering) {
+        assert!(items.len() == 3, "two orders of three elements");
+        for i in [0, 1, 0] {
+            if compare(&items[i], &items[i + 1]).is_gt() {
+                items.swap(i, i + 1);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    #[kani::stub(crate::qsort::qsort_by, sort)]
+    #[kani::stub(crate::tree::write::append_tree_entry, crate::proofs::tree::append_record)]
+    fn o07_mktree() {
+        use crate::hash::HashAlgo;
+        let algo = if kani::any() { HashAlgo::Sha1 } else { HashAlgo::Sha256 };
+        let entry = |len| {
+            let (mode, name, oid) = any_entry(len, algo);
+            let known = (mode, [name[0], name.get(1).copied().unwrap_or(0)], oid);
+            (Treeent { mode, oid, name }, known)
+        };
+        let ((entry1, known1), (entry2, known2), (entry3, known3)) = (entry(1), entry(2), entry(1));
+        let known = [known1, known2, known3];
+        let buf = sorted_tree(&mut [entry1, entry2, entry3]);
+        check_sorted(&buf, known);
+        kani::cover!(true, "the end is reached");
+    }
 }

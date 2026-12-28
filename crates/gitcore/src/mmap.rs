@@ -5,6 +5,10 @@ use crate::usage::errno;
 use std::ops::Deref;
 use std::sync::OnceLock;
 
+/// In proofs, functions that stand for those of the system.
+#[cfg(kani)]
+use self::proofs::libc;
+
 /// A read-only private mapping. As in C, the file must not be truncated while it
 /// is mapped; Git never modifies the files it maps in place.
 pub struct Mmap {
@@ -94,5 +98,97 @@ mod tests {
         let expected = errno();
         assert!(Mmap::map(dir.as_raw_fd(), 0, 4096).is_none());
         assert_eq!(errno(), expected);
+    }
+}
+
+/// Harnesses for functions that are private here, see proofs.rs.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use std::ffi::c_void;
+
+    /// The mapping that there is, as the kernel knows it.
+    static mut REQUEST: Option<(i32, i64, usize)> = None;
+    static mut MAPPED: Option<(*mut c_void, usize)> = None;
+
+    fn mapped() -> Option<(*mut c_void, usize)> {
+        // SAFETY: a harness has one thread.
+        unsafe { MAPPED }
+    }
+
+    /// The functions that are used here do what their documentation allows, and check what it asks for.
+    pub mod libc {
+        use super::{MAPPED, c_void, mapped};
+        pub use ::libc::*;
+        use std::alloc::{Layout, alloc, dealloc};
+
+        /// No address space has room for more.
+        const MOST: usize = 1 << 47;
+
+        /// Memory of the length asked for with any contents, or a failure.
+        pub unsafe fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void {
+            assert!(addr.is_null() && flags & MAP_FIXED == 0, "no memory that exists is replaced");
+            assert!(prot == PROT_READ && flags == MAP_PRIVATE, "a private mapping for reading");
+            assert!(len > 0, "a mapping has a length");
+            // SAFETY: the harness has one thread.
+            unsafe { super::REQUEST = Some((fd, offset, len)) };
+            if len > MOST || kani::any() {
+                return MAP_FAILED;
+            }
+            // SAFETY: the size is not zero, and a harness has one thread.
+            unsafe {
+                let data = alloc(Layout::from_size_align_unchecked(len, 1)).cast();
+                MAPPED = Some((data, len));
+                data
+            }
+        }
+
+        /// The memory is gone.
+        pub unsafe fn munmap(addr: *mut c_void, len: usize) -> i32 {
+            assert!(mapped() == Some((addr, len)), "exactly what was mapped");
+            // SAFETY: allocated in `mmap` with this layout, and a harness has one thread.
+            unsafe {
+                MAPPED = None;
+                dealloc(addr.cast(), Layout::from_size_align_unchecked(len, 1));
+            }
+            0
+        }
+    }
+
+    /// Any limit: a mapping above it ends the process.
+    fn limit_check(_length: usize) {}
+
+    #[kani::proof]
+    #[kani::stub(mmap_limit_check, limit_check)]
+    fn u04_mapping() {
+        let len: usize = kani::any();
+        let (fd, offset) = (kani::any(), kani::any());
+        let map = Mmap::map(fd, offset, len);
+        // SAFETY: the harness has one thread.
+        let request = unsafe { REQUEST };
+        assert!(request == (len != 0).then_some((fd, offset, len)), "the requested file range");
+        assert!(mapped().is_some() == (len > 0 && map.is_some()), "a mapping belongs to a value");
+        if let Some(map) = map {
+            // The value may move, and the slice is taken from where it is then.
+            let map = Box::new(map);
+            let slice: &[u8] = &map;
+            assert!(slice.len() == len, "the length of the mapping");
+            let i: usize = kani::any();
+            if i < len {
+                // Kani checks that this is within memory that is still there.
+                let base = mapped().unwrap().0.cast::<u8>();
+                assert!(slice.as_ptr() == base, "the mapping address");
+                // SAFETY: the recorded mapping is live and i is within its length.
+                assert!(slice[i] == unsafe { *base.add(i) }, "the same contents");
+                kani::cover!(i > 1 << 40, "far into the mapping");
+            }
+            drop(map);
+            kani::cover!(len > 0, "unmapped");
+        } else {
+            assert!(len > 0, "nothing is mapped for an empty file");
+            kani::cover!(true, "failed");
+        }
+        assert!(mapped().is_none(), "nothing stays mapped");
+        kani::cover!(true, "the end is reached");
     }
 }

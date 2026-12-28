@@ -21,7 +21,8 @@ use std::mem::{MaybeUninit, align_of, size_of};
 use std::ops::Deref;
 use std::ptr::NonNull;
 
-const BLOCKING: usize = 1024;
+/// Proofs need a few nodes only.
+const BLOCKING: usize = if cfg!(kani) { 4 } else { 1024 };
 
 /// Room for an object of any type; `union any_object`.
 #[repr(C)]

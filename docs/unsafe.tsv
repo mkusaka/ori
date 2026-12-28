@@ -168,7 +168,7 @@ crates/gitcore/src/grep/pcre2.rs	drop	block	-	each handle was allocated by PCRE2
 crates/gitcore/src/grep/pcre2.rs	unsafe impl Send for MatchData	impl	-	the block has no ties to the thread that allocated it.	U07
 crates/gitcore/src/grep/pcre2.rs	new	block	-	the pattern is compiled.	U07
 crates/gitcore/src/grep/pcre2.rs	drop	block	-	allocated by PCRE2 and freed once.	U07
-crates/gitcore/src/grep/pcre2.rs	jit_functional	block	-	the pattern has the given length, and the result is checked before use and freed once.	U07
+crates/gitcore/src/grep/pcre2.rs	try_jit	block	-	the pattern has the given length, and the result is checked before use and freed once.	U07
 crates/gitcore/src/grep/pcre2.rs	new	block	-	null selects the default memory functions; the tables stay alive as long as the pattern.	U07
 crates/gitcore/src/grep/pcre2.rs	new	block	-	the pattern has the given length; the context is valid or null.	U07
 crates/gitcore/src/grep/pcre2.rs	exec	block	-	the subject has the given length, and the match data was created for this pattern. It is not shared: `Pcre2` is not `Sync`.	U07

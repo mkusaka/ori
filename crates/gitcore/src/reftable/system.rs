@@ -15,6 +15,9 @@
 
 use super::error::{Error, Result};
 use crate::mmap::Mmap;
+/// In proofs, functions that stand for those of zlib.
+#[cfg(kani)]
+use crate::proofs::libz_sys;
 use crate::usage::{b, errno, set_errno};
 use crate::{sigchain, stdio, wrapper};
 use std::ffi::{CString, c_char};
@@ -610,5 +613,95 @@ impl Drop for Inflate {
     fn drop(&mut self) {
         // SAFETY: the stream was initialised by inflateInit_().
         unsafe { libz_sys::inflateEnd(self.0.as_mut_ptr()) };
+    }
+}
+
+/// Harnesses for functions that are private here, see proofs.rs.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::proofs::any_memory;
+    use crate::proofs::libz_sys::{SUMMED, any_msg, open, state_of};
+
+    /// The most that a compressed block takes here.
+    const ROOM: usize = 16;
+
+    /// Any bound that there is room for, or one that does not fit into 32 bits.
+    unsafe extern "C" fn any_bound(strm: libz_sys::z_streamp, _length: libz_sys::uLong) -> libz_sys::uLong {
+        // SAFETY: Kani checks that the stream is live and has not moved.
+        let state = unsafe { state_of(strm) };
+        // SAFETY: the state is checked for null before use.
+        assert!(!state.is_null() && unsafe { (*state).kind == libz_sys::Kind::Deflate }, "open deflater for bound");
+        kani::any_where(|&bound| bound <= ROOM as u64 || bound > u32::MAX.into())
+    }
+
+    /// What earlier calls leave behind: their buffers may be gone.
+    fn used_before(s: &mut ZStream) {
+        let s = s.as_mut_ptr();
+        // SAFETY: the stream is there.
+        unsafe {
+            assert!(!state_of(s).is_null(), "the stream is open");
+            (*s).next_in = ptr::without_provenance_mut(kani::any());
+            (*s).next_out = ptr::without_provenance_mut(kani::any());
+            (*s).avail_in = kani::any();
+            (*s).avail_out = kani::any();
+            (*s).total_in = kani::any();
+            (*s).total_out = kani::any();
+            (*s).msg = any_msg();
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    #[kani::stub(libz_sys::deflateBound, any_bound)]
+    fn u06_reftable_deflate() {
+        if let Ok(mut deflate) = Deflate::new() {
+            used_before(&mut deflate.0);
+            let mut out = Vec::with_capacity(kani::any_where(|&n| n <= 2 * ROOM));
+            if kani::any() && out.capacity() > 0 {
+                out.push(1);
+            }
+            let done = deflate.compress(any_memory(1 << 33), &mut out).is_ok();
+            assert!(!done || out.len() <= ROOM, "within the bound");
+            used_before(&mut deflate.0);
+            // The value may move before it is dropped.
+            drop(Box::new(deflate));
+            kani::cover!(done && out.len() == ROOM, "compressed");
+            kani::cover!(!done, "refused");
+        }
+        assert!(open() == 0, "ended once");
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    fn u06_reftable_inflate() {
+        if let Ok(mut inflate) = Inflate::new() {
+            used_before(&mut inflate.0);
+            let (src, dst) = (any_memory(1 << 33), any_memory(1 << 33));
+            let done = inflate.inflate(src, dst);
+            if let Ok((read, written)) = done {
+                assert!(read <= src.len() && written <= dst.len(), "within the buffers");
+                kani::cover!(read > 1 << 30 && written > 1 << 30, "inflated");
+            }
+            used_before(&mut inflate.0);
+            drop(Box::new(inflate));
+            kani::cover!(done.is_err(), "refused");
+        }
+        assert!(open() == 0, "ended once");
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    fn u06_reftable_checksum() {
+        let data = any_memory(1 << 33);
+        // SAFETY: a harness has one thread.
+        unsafe { SUMMED = data.as_ptr() };
+        crc32(data);
+        // SAFETY: as above.
+        let end = unsafe { SUMMED };
+        assert!(end == data.as_ptr().wrapping_add(data.len() % (1usize << 32)), "length modulo 2^32");
+        kani::cover!(data.len() == 1 << 32 && end == data.as_ptr(), "zero at 2^32");
+        kani::cover!(data.len() > u32::MAX as usize, "more than zlib takes at once");
+        kani::cover!(true, "the end is reached");
     }
 }

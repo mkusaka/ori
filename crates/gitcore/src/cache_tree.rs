@@ -1,5 +1,8 @@
 //! The cached tree objects of the index. Ported from cache-tree.c.
 
+mod level;
+
+use self::level::split_at_slash;
 use crate::alloc::TreeRef;
 use crate::hash::{HashAlgo, ObjectId};
 use crate::lockfile::LockFile;
@@ -54,14 +57,6 @@ pub struct CacheTree {
 
 fn subtree_name_cmp(one: &[u8], two: &[u8]) -> Ordering {
     one.len().cmp(&two.len()).then_with(|| one.cmp(two))
-}
-
-/// Up to the first slash, and what comes after it.
-fn split_at_slash(path: &[u8]) -> (&[u8], Option<&[u8]>) {
-    match path.iter().position(|&c| c == b'/') {
-        Some(i) => (&path[..i], Some(&path[i + 1..])),
-        None => (path, None),
-    }
 }
 
 impl CacheTree {

@@ -28,6 +28,12 @@ ON_DISK, COMMITS, PACKED_REFS = "read_cache::disk::proofs::", "commit::proofs::"
 LOOKUP, CHUNKS, MIDX, GRAPH, REFS = (SRC + name for name in ("hash_lookup.rs", "chunk_format.rs", "midx.rs", "commit_graph.rs", "refs.rs"))
 PACK_INDEX, HASH_SEARCH, CHUNK_TABLE = "packfile::proofs::", "hash_lookup::proofs::", "chunk_format::proofs::"
 MULTI_PACK, COMMIT_GRAPH, REF_NAMES = "midx::proofs::", "commit_graph::proofs::", "refs::proofs::"
+LEVEL, MKTREE, MERGE_ORT = SRC + "cache_tree/level.rs", SRC + "builtin/mktree.rs", SRC + "merge_ort.rs"
+MMAP, ZLIB = SRC + "mmap.rs", SRC + "git_zlib.rs"
+SYSTEM = SRC + "reftable/system.rs"
+PCRE, REGEX = SRC + "grep/pcre2.rs", SRC + "regex.rs"
+PCRE2, POSIX = "grep::pcre2::proofs::", "regex::proofs::"
+ZSTREAM, REFTABLE_ZLIB = "git_zlib::proofs::", "reftable::system::proofs::"
 
 BAD_HEADER = 'if buf.len() <= used || usize::BITS - 7 < shift {\n            error!("bad object header")'
 OUT_OF_BOUNDS = "index out of bounds: .*"
@@ -37,6 +43,12 @@ SLICE = r"panic in core::slice::index::slice_index_fail\b.*"
 # [(function to break, source file, text, its replacement, message)]
 TEMP = SRC + "tempfile.rs"
 TX_GUARDS = {"check_prepare", "abort_backend", "prepare_before_commit"}
+OUTSIDE = "dereference failure: pointer outside object bounds"
+
+# Each harness of a stream opens and ends one.
+STREAM = {"zstream_new", "zstream_end"}
+PATTERN, EXPRESSION = {"pcre2_new", "pcre2_drop", "jit_compile"}, {"regex_new", "regex_drop"}
+
 PROOFS = [
     ("S01", "kani", "tempfile::proofs::s01_lock_step", {"hold", "create_tempfile_mode", "close", "reopen", "commit", "rename", "rollback", "delete", "drop"}, [
         ("rename", TEMP, "if rename(&self.filename, path) != 0", "if rename(path, &self.filename) != 0", "single rename to target"),
@@ -507,6 +519,121 @@ PROOFS = [
         ("", REVINDEX, "while bits < i64::BITS &&", "while bits < 48 &&", "postcondition not satisfied"),
     ]),
     # Specifications of protocols. They are no properties of docs/verification.md: a model proves nothing about the code.
+    ("E12", "kani", COMMITS + "e12_buffer_is_total", {"parse_buffer", "parse_tree_line", "parse_parent_line"}, [
+        ("parse_buffer", COMMIT, "g.parents.is_none() || !GRAFTS_KEEP_TRUE_PARENTS.get()", "g.parents.is_none() || true", "exact parent list length"),
+        ("parse_buffer", COMMIT, "if hide_parents {", "if hide_parents && false {", "exact parent list length"),
+        # It reads the same line again and again.
+        ("parse_buffer", COMMIT, "rest = next;\n                    parent", "parent", r"unwinding assertion loop \d+"),
+        ("parse_buffer", COMMIT, "        self.object.set_parsed(true);\n        0\n    }\n\n    /// `repo_parse_commit_internal()`",
+         "        0\n    }\n\n    /// `repo_parse_commit_internal()`", "parsed exactly if there was no error"),
+    ]),
+    ("U04", "kani", "mmap::proofs::u04_mapping", {"map", "deref", "mmap_drop"}, [
+        ("mmap_drop", MMAP, "self.data.cast_mut().cast(), self.len)", "self.data.cast_mut().cast(), self.len - 1)", "exactly what was mapped"),
+        ("deref", MMAP, "from_raw_parts(self.data, self.len)", "from_raw_parts(self.data, self.len + 1)", "the length of the mapping"),
+        ("map", MMAP, "libc::MAP_PRIVATE, fd, offset)", "libc::MAP_PRIVATE, fd, 0)", "the requested file range"),
+        ("deref", MMAP, "from_raw_parts(self.data, self.len)", "from_raw_parts(self.data.wrapping_add(1), self.len)", "the mapping address"),
+        # The result is not looked at.
+        ("map", MMAP, "(data != libc::MAP_FAILED).then(", "true.then(", "a mapping belongs to a value"),
+        # It is unmapped while the value is still there.
+        ("map", MMAP, "        (data != libc::MAP_FAILED)", "        // SAFETY: a broken copy.\n        if data != libc::MAP_FAILED { unsafe { libc::munmap(data, len) }; }\n        (data != libc::MAP_FAILED)",
+         "a mapping belongs to a value"),
+    ]),
+    ("U06", "kani", ZSTREAM + "u06_stream_begins", STREAM, [
+        ("zstream_new", ZLIB, "strm: Box::new(MaybeUninit::zeroed()),\n            gzhead", "strm: Box::new(MaybeUninit::uninit()),\n            gzhead",
+         "the default allocator.*"),
+        # What was opened is not freed.
+        ("zstream_new", ZLIB, "        s.mode = mode;\n", "", "after the call"),
+    ]),
+    ("U06", "kani", ZSTREAM + "u06_inflate", STREAM | {"zstream_run", "zlib_buf_cap"}, [
+        ("zlib_buf_cap", ZLIB, "len.min(ZLIB_BUF_MAX)", "(len + 1).min(ZLIB_BUF_MAX)", OUTSIDE),
+    ]),
+    ("U06", "kani", ZSTREAM + "u06_deflate", STREAM | {"zstream_run", "zlib_buf_cap"}, [
+        ("zstream_run", ZLIB, "        ZIo { status, consumed, produced }", "        self.total_out += 1; ZIo { status, consumed, produced }", "totals stay in range"),
+        # The second round begins at the start again.
+        ("zstream_run", ZLIB, "&mut output[produced..]);", "&mut output[..]);", "within the buffers"),
+    ]),
+    ("U06", "kani", ZSTREAM + "u06_run_after_the_end", STREAM | {"zstream_run", "zlib_buf_cap"}, []),
+    ("U06", "kani", ZSTREAM + "u06_reset_and_end", STREAM | {"zstream_reset"}, [
+        ("zstream_end", ZLIB, "        self.mode = Mode::Ended;\n        status\n", "        status\n", "between two calls|after the call"),
+        ("zstream_end", ZLIB, "Mode::Inflate => z::inflateEnd(strm)", "Mode::Inflate => z::deflateEnd(strm)", "a stream of this kind"),
+        ("zstream_reset", ZLIB, "Mode::Deflate => z::deflateReset(strm)", "Mode::Deflate => z::inflateReset(strm)", "a stream of this kind"),
+    ]),
+    ("U06", "kani", ZSTREAM + "u06_gzip_header", STREAM | {"set_gzip_header_os"}, [
+        ("zstream_new", ZLIB, '"deflateInit2", level, 15 + 16', '"deflateInit2", level, 15', "gzip window bits"),
+        # It is freed while zlib refers to it.
+        ("set_gzip_header_os", ZLIB, "self.gzhead = Some(head);\n    }\n\n    /// Number", "drop(head);\n    }\n\n    /// Number",
+         "dereference failure: deallocated dynamic object"),
+    ]),
+    ("U06", "kani", ZSTREAM + "u06_message_and_version", STREAM | {"zstream_msg"}, [
+        ("zstream_msg", ZLIB, "if msg.is_null() {", "if false {", "dereference failure: pointer NULL|null pointer dereference occurred"),
+    ]),
+    ("U06", "kani", ZSTREAM + "u06_checksums", {"checksum"}, [
+        ("checksum", ZLIB, "chunk.len() as z::uInt", "data.len() as z::uInt", "the next bytes"),
+    ]),
+    ("U06", "kani", REFTABLE_ZLIB + "u06_reftable_deflate", {"reftable_deflate"}, [
+        ("reftable_deflate", SYSTEM, "libz_sys::deflateBound(s,", "libz_sys::deflateBound(std::mem::MaybeUninit::zeroed().as_mut_ptr(),", "open deflater for bound"),
+        ("reftable_deflate", SYSTEM, "(*s).avail_out = bound;", "(*s).avail_out = bound + 1;", OUTSIDE),
+        ("reftable_deflate", SYSTEM, "libz_sys::deflateEnd(self.0", "libz_sys::inflateEnd(self.0", "a stream of this kind"),
+    ]),
+    ("U06", "kani", REFTABLE_ZLIB + "u06_reftable_inflate", {"reftable_inflate"}, [
+        ("reftable_inflate", SYSTEM, "(*s).avail_out = dst_len;", "(*s).avail_out = src_len;", OUTSIDE),
+    ]),
+    ("U06", "kani", REFTABLE_ZLIB + "u06_reftable_checksum", {"reftable_crc32"}, [
+        ("reftable_crc32", SYSTEM, "data.len() as u32) as u32", "(data.len() as u32).wrapping_add(1)) as u32", OUTSIDE),
+    ]),
+    ("U07", "kani", PCRE2 + "u07_pcre2_pattern", PATTERN, [
+        ("pcre2_new", PCRE, "pcre2_compile_8(pattern.as_ptr(), pattern.len(), options", "pcre2_compile_8(pattern.as_ptr(), pattern.len() + 1, options", OUTSIDE),
+        ("pcre2_new", PCRE, "let code = NonNull::new(code).ok_or_else", "if code.is_null() { unsafe { pcre2_compile_context_free_8(compile_context); } } let code = NonNull::new(code).ok_or_else", "handles on failure"),
+        # The tables are gone before the pattern is compiled.
+        ("pcre2_new", PCRE, "pcre2_set_character_tables_8(compile_context, tables);",
+         "pcre2_set_character_tables_8(compile_context, tables);\n                    pcre2_maketables_free_8(null_mut(), tables);",
+         "dereference failure: deallocated dynamic object"),
+        ("pcre2_drop", PCRE, "            pcre2_compile_context_free_8(self.compile_context);\n", "", "all is freed once"),
+    ]),
+    ("U07", "kani", PCRE2 + "u07_pcre2_match", PATTERN | {"pcre2_exec", "pcre2_clone"}, [
+        ("pcre2_exec", PCRE, "line.len(), 0, flags", "line.len() + 1, 0, flags", OUTSIDE),
+        # Without machine code.
+        ("jit_compile", PCRE, "jitsize != 0", "true", "there is machine code"),
+        # Any subject is given to the machine code.
+        ("pcre2_new", PCRE, "PCRE2_UTF | PCRE2_UCP | PCRE2_MATCH_INVALID_UTF", "PCRE2_UTF | PCRE2_UCP", "any subject is allowed"),
+        ("pcre2_new", PCRE, "Ok(Pcre2 { code: Arc::new(code), match_data, jit_on })",
+         "// SAFETY: a broken copy.\n        unsafe { pcre2_code_free_8(code.code.as_ptr()) };\n        Ok(Pcre2 { code: Arc::new(code), match_data, jit_on })",
+         "dereference failure: deallocated dynamic object"),
+    ]),
+    ("U07", "kani", PCRE2 + "u07_pcre2_jit_is_tried", {"try_jit"}, [
+        ("try_jit", PCRE, "        pcre2_code_free_8(code);\n        working", "        working", "all is freed once"),
+    ]),
+    ("U07", "kani", PCRE2 + "u07_pcre2_message", {"pcre2_error_message"}, [
+        ("pcre2_error_message", PCRE, "buf.as_mut_ptr(), buf.len())", "buf.as_mut_ptr(), buf.len() + 1)", OUTSIDE),
+    ]),
+    ("U07", "kani", POSIX + "u07_regex_pattern", EXPRESSION, [
+        ("regex_new", REGEX, "if err != 0 {", "if err != 0 && err != libc::REG_BADPAT {", "there is an expression"),
+        ("regex_drop", REGEX, "unsafe { libc::regfree(&mut *self.preg) };", "{};", "freed once"),
+    ]),
+    ("U07", "kani", POSIX + "u07_regex_match", EXPRESSION | {"try_exec_buf"}, [
+        ("try_exec_buf", REGEX, "buf.len() as libc::regoff_t", "buf.len() as libc::regoff_t + 1", OUTSIDE),
+        ("try_exec_buf", REGEX, "eflags | REG_STARTEND)", "eflags)", "the text has a length"),
+        ("try_exec_buf", REGEX, "pmatch.len(), raw.as_mut_ptr()", "pmatch.len() + 1, raw.as_mut_ptr()", OUTSIDE),
+    ]),
+    ("U07", "kani", POSIX + "u07_regex_message", EXPRESSION | {"regex_error_text"}, [
+        ("regex_error_text", REGEX, "String::from_utf8_lossy(&buf[..len]).into_owned()", "String::from_utf8_lossy(&buf[..len.min(2)]).into_owned()", "exact message before conversion"),
+        ("regex_error_text", REGEX, "buf.as_mut_ptr().cast(), buf.len())", "buf.as_mut_ptr().cast(), buf.len() + 1)", OUTSIDE),
+    ]),
+    ("O07", "verus", "compat/verify/orders.rs", set(), [
+        # The slash is taken for a part of the name.
+        ("", LEVEL, "return (&path[..i], Some(&path[i + 1..]));", "return (&path[..i + 1], Some(&path[i + 1..]));", "postcondition not satisfied"),
+        ("", LEVEL, "Some(&path[i + 1..])", "None", "postcondition not satisfied"),
+    ]),
+    ("O07", "kani", "builtin::mktree::proofs::o07_mktree", {"mktree_sorted_tree", "base_name_compare", "append_tree_entry"}, [
+        ("mktree_sorted_tree", MKTREE, "base_name_compare(&a.name, a.mode, &b.name, b.mode)", "a.name.cmp(&b.name)", "sorted"),
+        ("mktree_sorted_tree", MKTREE, "ent.mode, &ent.name, &ent.oid", "if ent.mode == 0o100755 { 0o100644 } else { ent.mode }, &ent.name, &ent.oid", "each complete entry once"),
+        # Written before they are sorted.
+        ("mktree_sorted_tree", MKTREE, "    qsort_by(entries, |a, b| base_name_compare(&a.name, a.mode, &b.name, b.mode));\n", "", "sorted"),
+    ]),
+    ("O07", "kani", "merge_ort::proofs::o07_merge", {"merge_sorted_tree", "base_name_compare", "append_tree_entry"}, [
+        ("merge_sorted_tree", MERGE_ORT, "version.mode, name, &version.oid", "version.mode, name, &infos[0].result.oid", "each complete entry once"),
+        ("merge_sorted_tree", MERGE_ORT, "base_name_compare(a, infos[*a_at].result.mode, b, infos[*b_at].result.mode)", "a.cmp(b)", "sorted"),
+    ]),
     ("M01", "verus", SPEC + "lock.rs", set(), [
         # No O_EXCL.
         ("", SPEC + "lock.rs", "require(pre.fs.can_create(Name::Lock, file));", "require(!pre.fs.data.dom().contains(file));",

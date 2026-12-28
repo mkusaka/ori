@@ -1609,4 +1609,132 @@ mod proofs {
         assert!(parse_commit_date(&buf[..end]) == 0, "too short for both lines");
         kani::cover!(true, "the end is reached");
     }
+
+    /// Stand for the functions that need a repository, or whose result is any that they can give, as shown for them by themselves.
+    mod lookups {
+        use super::*;
+
+        /// The objects that are found, and how many nodes the list of parents took. A harness has one thread.
+        pub static mut TREE: Option<TreeRef> = None;
+        pub static mut PARENT: Option<CommitRef> = None;
+        pub static mut GRAFT: u8 = 0;
+
+        pub fn hash_algo(_r: &Repository) -> HashAlgo {
+            HashAlgo::Sha1
+        }
+
+        pub fn null() -> ObjectId {
+            ObjectId::from_raw(&[0; 20], HashAlgo::Sha1)
+        }
+
+        pub fn any_name(_hex: &[u8], _algo: HashAlgo) -> Option<ObjectId> {
+            if kani::any() { Some(null()) } else { None }
+        }
+
+        /// `None` if the object is known as one of another type.
+        pub fn tree(_r: &'static Repository, _oid: &ObjectId) -> Option<TreeRef> {
+            // SAFETY: as above.
+            if kani::any() { unsafe { TREE } } else { None }
+        }
+
+        pub fn commit(_r: &'static Repository, _oid: &ObjectId) -> Option<CommitRef> {
+            // SAFETY: as above.
+            if kani::any() { unsafe { PARENT } } else { None }
+        }
+
+        /// Absent, shallow, empty or one parent.
+        pub fn graft(_r: &'static Repository, _oid: &ObjectId) -> Option<Rc<CommitGraft>> {
+            // SAFETY: the harness has one thread.
+            let parents = match unsafe { GRAFT } {
+                0 => return None,
+                1 => None,
+                2 => Some(vec![]),
+                _ => Some(vec![null()]),
+            };
+            Some(Rc::new(CommitGraft { oid: null(), parents }))
+        }
+
+        pub fn date(_buf: &[u8]) -> u64 {
+            kani::any()
+        }
+
+        pub fn graph(_r: &'static Repository, _item: CommitRef) {}
+
+        /// From the allocator, without the reserve of nodes.
+        pub fn node(item: CommitRef, next: CommitList) -> &'static CommitListNode {
+            Box::leak(Box::new(CommitListNode { item: Cell::new(item), next: Cell::new(next) }))
+        }
+    }
+
+    // As for `seen`, keep the covers out of the parser's branches.
+    #[inline(never)]
+    fn graft_cases(three: bool, shallow: bool, retained: bool, replaced: bool) {
+        kani::cover!(three, "two true parents plus graft");
+        kani::cover!(shallow, "shallow hides both");
+        kani::cover!(retained, "empty graft retains both");
+        kani::cover!(replaced, "empty graft replaces both");
+    }
+
+    /// The functions above, put together.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    #[kani::stub(crate::usage::error_msg, crate::proofs::reports::error_msg)]
+    #[kani::stub(crate::gettext::tr_msg, crate::proofs::tr_msg)]
+    #[kani::stub(crate::repository::Repository::hash_algo, lookups::hash_algo)]
+    #[kani::stub(crate::hex::get_oid_hex, lookups::any_name)]
+    #[kani::stub(crate::tree::lookup_tree, lookups::tree)]
+    #[kani::stub(lookup_commit, lookups::commit)]
+    #[kani::stub(lookup_commit_graft, lookups::graft)]
+    #[kani::stub(parse_commit_date, lookups::date)]
+    #[kani::stub(crate::commit_graph::load_commit_graph_info, lookups::graph)]
+    #[kani::stub(node, lookups::node)]
+    fn e12_buffer_is_total() {
+        // Room for the lines of a tree and of two parents, and the beginning of a third.
+        const SIZE: usize = 46 + 2 * 48 + 8;
+        let repo = Box::leak(Box::new(std::mem::MaybeUninit::<Repository>::zeroed()));
+        // SAFETY: only the flag for grafts is used, for which zero is valid; what stands for the other functions does not look at it.
+        let repo: &'static Repository = unsafe { &*repo.as_ptr() };
+        let nodes = crate::alloc::AllocState::default();
+        let commit = nodes.alloc_commit_node(&lookups::null());
+        // SAFETY: a harness has one thread.
+        unsafe {
+            lookups::TREE = Some(nodes.alloc_tree_node(&lookups::null()));
+            lookups::PARENT = Some(nodes.alloc_commit_node(&lookups::null()));
+        }
+        let buf: [u8; SIZE] = kani::any();
+        let end: usize = kani::any_where(|&end| end <= SIZE);
+        let keep = kani::any();
+        GRAFTS_KEEP_TRUE_PARENTS.set(keep);
+        let graft: u8 = kani::any_where(|&g| g <= 3);
+        // SAFETY: as above.
+        unsafe { lookups::GRAFT = graft };
+        let ret = commit.parse_buffer(repo, &buf[..end], kani::any());
+        let mut parents = 0usize;
+        let mut link = commit.parents();
+        while let Some(node) = link {
+            parents += 1;
+            link = node.next.get();
+        }
+        assert!(ret == 0 || ret == -1, "a result");
+        assert!(commit.object.parsed() == (ret == 0), "parsed exactly if there was no error");
+        assert!(ret != 0 || end > 46 && commit.maybe_tree().is_some(), "a tree");
+        if ret == 0 {
+            // A successful SHA-1 parse has at most two 48-byte parent lines after the 46-byte tree.
+            let first = end > 94 && buf[46..].starts_with(b"parent ");
+            let second = first && end > 142 && buf[94..].starts_with(b"parent ");
+            let lines = usize::from(first) + usize::from(second);
+            let visible = graft == 0 || (keep && graft != 1);
+            let expected = if visible { lines } else { 0 };
+            assert!(parents == expected + usize::from(graft == 3), "exact parent list length");
+            graft_cases(
+                parents == 3,
+                keep && lines == 2 && graft == 1,
+                keep && lines == 2 && graft == 2,
+                !keep && lines == 2 && graft == 2,
+            );
+        }
+        // With parents, without them, and refused.
+        seen(ret == 0 && parents == 2, ret == 0 && parents == 0, ret != 0 && end == SIZE);
+        kani::cover!(true, "the end is reached");
+    }
 }

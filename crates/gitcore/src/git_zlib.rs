@@ -4,6 +4,9 @@
 //! C keeps the buffer positions in `git_zstream`; here every call takes the
 //! remaining input and output and reports how much of each was used.
 
+/// In proofs, functions that stand for those of zlib.
+#[cfg(kani)]
+use crate::proofs::libz_sys;
 use crate::usage::set_c_format;
 use libz_sys as z;
 use std::ffi::CStr;
@@ -455,5 +458,203 @@ mod tests {
         let _ = s.deflate(b"abc", &mut [0; 100], Z_NO_FLUSH);
         assert_eq!(s.deflate_abort(), Z_DATA_ERROR);
         assert_eq!(GitZstream::inflate_init().inflate(b"garbage", &mut [0; 9], 0).status, Z_DATA_ERROR);
+    }
+}
+
+/// Harnesses for functions that are private here, see proofs.rs.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::proofs::libz_sys::{Kind, SUMMED, any_msg, open, state_of};
+    use crate::proofs::{any_memory, may_die};
+    use std::ptr::{null, without_provenance_mut};
+
+    fn no_text(_stream: &GitZstream) -> String {
+        String::new()
+    }
+
+    /// What holds between two calls: the mode tells which state there is, and a header that zlib refers to is there.
+    fn sound(s: &GitZstream) -> bool {
+        // SAFETY: Kani checks that the pointers are valid.
+        unsafe {
+            let state = state_of(s.strm.as_ptr().cast_mut());
+            if state.is_null() {
+                return s.mode == Mode::Ended;
+            }
+            let mode = if (*state).kind == Kind::Inflate { Mode::Inflate } else { Mode::Deflate };
+            let head = s.gzhead.as_ref().map_or(null(), |head| head.as_ptr());
+            // The first byte of a header that is gone could not be read.
+            s.mode == mode && (*state).head.cast_const() == head && (head.is_null() || (*head).extra.is_null())
+        }
+    }
+
+    /// Any stream for which `sound()` holds, whatever was done with it before.
+    fn any_stream(mode: Mode) -> GitZstream {
+        let gzip = mode != Mode::Inflate && kani::any();
+        let mut s = match mode {
+            Mode::Inflate => GitZstream::inflate_init(),
+            _ if gzip => GitZstream::deflate_init_gzip(1),
+            _ => GitZstream::deflate_init(1),
+        };
+        let strm = s.strm.as_mut_ptr();
+        if gzip && kani::any() {
+            // As set_gzip_header_os() leaves it, see u06_gzip_header().
+            let mut head = Box::new(MaybeUninit::<z::gz_header>::zeroed());
+            // SAFETY: the stream was opened just now.
+            unsafe { (*state_of(strm)).head = head.as_mut_ptr() };
+            s.gzhead = Some(head);
+        }
+        if mode == Mode::Ended {
+            s.end();
+        }
+        // SAFETY: the stream is there.
+        unsafe {
+            // They are left from the last call, whose buffers may be gone.
+            (*strm).next_in = without_provenance_mut(kani::any());
+            (*strm).next_out = without_provenance_mut(kani::any());
+            (*strm).avail_in = kani::any();
+            (*strm).avail_out = kani::any();
+            (*strm).msg = any_msg();
+        }
+        // Bound the totals at entry, not over an arbitrary sequence of calls.
+        s.total_in = kani::any_where(|&n| n < 1 << 62);
+        s.total_out = kani::any_where(|&n| n < 1 << 62);
+        assert!(sound(&s), "between two calls");
+        s
+    }
+
+    /// The value may move before it is dropped.
+    fn ends(s: GitZstream) {
+        assert!(sound(&s), "after the call");
+        assert!(open() == usize::from(s.mode != Mode::Ended), "one state at most");
+        drop(Box::new(s));
+        assert!(open() == 0, "ended once");
+    }
+
+    fn run(mode: Mode, deflate: bool) {
+        let mut s = any_stream(mode);
+        let (input, output) = (any_memory(1 << 40), any_memory(5 << 29));
+        let flush = kani::any();
+        kani::assume(s.total_in + input.len() < 1 << 62 && s.total_out + output.len() < 1 << 62);
+        let io = if deflate { s.deflate(input, output, flush) } else { s.inflate(input, output, flush) };
+        assert!(io.consumed <= input.len() && io.produced <= output.len(), "within the buffers");
+        assert!(s.total_in < 1 << 62 && s.total_out < 1 << 62, "totals stay in range");
+        kani::cover!(io.produced > 2 << 30 || mode == Mode::Ended, "three rounds");
+        ends(s);
+    }
+
+    /// What the wrapper does to report an error or to end the process is not part of these.
+    macro_rules! streams {
+        ($($(#[$attr:meta])* fn $name:ident() $body:block)*) => {may_die! {$(
+            #[kani::unwind(4)]
+            #[kani::stub(set_c_format, crate::proofs::reports::no_format)]
+            #[kani::stub(GitZstream::msg, no_text)]
+            $(#[$attr])*
+            fn $name() $body
+        )*}};
+    }
+
+    streams! {
+        fn u06_stream_begins() {
+            let level = kani::any();
+            ends(GitZstream::inflate_init());
+            ends(GitZstream::inflate_init_gzip_only());
+            ends(GitZstream::deflate_init(level));
+            ends(GitZstream::deflate_init_gzip(level));
+            ends(GitZstream::deflate_init_raw(level));
+            kani::cover!(true, "the end is reached");
+        }
+
+        fn u06_inflate() {
+            run(Mode::Inflate, false);
+            kani::cover!(true, "the end is reached");
+        }
+
+        fn u06_deflate() {
+            run(Mode::Deflate, true);
+            kani::cover!(true, "the end is reached");
+        }
+
+        fn u06_run_after_the_end() {
+            run(Mode::Ended, kani::any());
+            kani::cover!(true, "the end is reached");
+        }
+
+        fn u06_reset_and_end() {
+            let mode = if kani::any() { Mode::Inflate } else if kani::any() { Mode::Deflate } else { Mode::Ended };
+            let mut s = any_stream(mode);
+            let status = s.reset();
+            assert!((status == Z_OK) == (mode != Mode::Ended), "nothing is left to reset");
+            assert!(sound(&s), "after the call");
+            if mode != Mode::Inflate {
+                let _ = s.deflate_bound(kani::any());
+                assert!(sound(&s), "after the call");
+            }
+            if kani::any() {
+                // The second one finds nothing.
+                if mode == Mode::Inflate { s.inflate_end() } else { s.deflate_end() }
+                if mode == Mode::Inflate { s.inflate_end() } else { s.deflate_end() }
+                assert!(open() == 0, "ended");
+            }
+            ends(s);
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(crate::usage::die_msg, crate::proofs::reports::ends_msg)]
+    #[kani::stub(crate::usage::bug_fl, crate::proofs::reports::ends_bug)]
+    #[kani::stub(set_c_format, crate::proofs::reports::no_format)]
+    #[kani::stub(GitZstream::msg, no_text)]
+    fn u06_gzip_header() {
+        // It has a header already, or not.
+        let mut s = GitZstream::deflate_init_gzip(kani::any());
+        // SAFETY: initialization succeeded.
+        assert!(unsafe { (*state_of(s.strm.as_mut_ptr())).gzip }, "gzip window bits");
+        let again = kani::any();
+        if again {
+            s.set_gzip_header_os(kani::any());
+        }
+        let os = kani::any();
+        s.set_gzip_header_os(os);
+        // SAFETY: Kani checks that the pointers are valid.
+        let known = unsafe { (*(*state_of(s.strm.as_mut_ptr())).head).os };
+        assert!(known == os, "zlib has the header");
+        kani::cover!(again, "replaced header");
+        ends(s);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    #[kani::stub(std::ffi::CStr::from_ptr, crate::proofs::from_ptr)]
+    #[kani::stub(std::string::String::from_utf8_lossy, crate::proofs::from_ascii)]
+    #[kani::stub(crate::usage::die_msg, crate::proofs::reports::ends_msg)]
+    #[kani::stub(crate::usage::bug_fl, crate::proofs::reports::ends_bug)]
+    #[kani::stub(set_c_format, crate::proofs::reports::no_format)]
+    fn u06_message_and_version() {
+        let s = any_stream(Mode::Inflate);
+        let msg = s.msg();
+        assert!(msg == "why" || msg == "no message", "the text");
+        assert!(version() == "1.x", "the version");
+        kani::cover!(msg == "why", "a message");
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn u06_checksums() {
+        let data = any_memory(5 << 29);
+        // SAFETY: a harness has one thread.
+        unsafe { SUMMED = data.as_ptr() };
+        if kani::any() {
+            crc32(kani::any(), data)
+        } else {
+            adler32(kani::any(), data)
+        };
+        // SAFETY: as above.
+        assert!(unsafe { SUMMED } == data.as_ptr_range().end, "each byte once");
+        kani::cover!(data.len() > 2 << 30, "three parts");
+        kani::cover!(true, "the end is reached");
     }
 }

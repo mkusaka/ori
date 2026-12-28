@@ -1,5 +1,8 @@
 //! Perl-compatible regular expressions, through PCRE2 like upstream.
 
+/// In proofs, functions that stand for those of PCRE2.
+#[cfg(kani)]
+use crate::proofs::pcre2_sys;
 use crate::regex::RegMatch;
 use pcre2_sys::*;
 use std::ptr::{NonNull, null, null_mut};
@@ -74,23 +77,25 @@ impl Clone for Pcre2 {
 
 fn jit_functional() -> bool {
     static JIT_WORKING: OnceLock<bool> = OnceLock::new();
+    *JIT_WORKING.get_or_init(try_jit)
+}
+
+fn try_jit() -> bool {
     // Try to JIT compile a simple pattern to probe if the JIT is
     // working in general. It might fail for systems where creating
     // memory mappings for runtime code generation is restricted.
-    *JIT_WORKING.get_or_init(|| {
-        let (mut err, mut off) = (0, 0);
-        // SAFETY: the pattern has the given length, and the result is checked
-        // before use and freed once.
-        unsafe {
-            let code = pcre2_compile_8(b".".as_ptr(), 1, 0, &mut err, &mut off, null_mut());
-            if code.is_null() {
-                return false;
-            }
-            let working = pcre2_jit_compile_8(code, PCRE2_JIT_COMPLETE) == 0;
-            pcre2_code_free_8(code);
-            working
+    let (mut err, mut off) = (0, 0);
+    // SAFETY: the pattern has the given length, and the result is checked
+    // before use and freed once.
+    unsafe {
+        let code = pcre2_compile_8(b".".as_ptr(), 1, 0, &mut err, &mut off, null_mut());
+        if code.is_null() {
+            return false;
         }
-    })
+        let working = pcre2_jit_compile_8(code, PCRE2_JIT_COMPLETE) == 0;
+        pcre2_code_free_8(code);
+        working
+    }
 }
 
 impl Pcre2 {
@@ -208,4 +213,109 @@ fn jit_compile(code: &Code, pattern: &[u8]) -> bool {
         BUG!("pcre2_pattern_info() failed: {}", ret);
     }
     jitsize != 0
+}
+
+/// Harnesses for functions that are private here, see proofs.rs.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::proofs::any_memory;
+    use crate::proofs::pcre2_sys::open;
+
+    fn no_text(_error: i32) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn any_jit() -> bool {
+        kani::any()
+    }
+
+    /// Of a match that was found, the start and the end are in the line. A line may be of any length.
+    fn exec(re: &Pcre2) {
+        let line = any_memory(1 << 40);
+        let found = re.exec(line, kani::any());
+        assert!(found.is_none_or(|m| m.start <= line.len() && m.end <= line.len()), "in the line");
+        kani::cover!(found.is_some_and(|m| m.end > 1 << 30), "a match");
+        kani::cover!(found.is_none(), "none");
+    }
+
+    /// Only for a message.
+    fn not_cut(text: &[u8]) -> &[u8] {
+        text
+    }
+
+    /// For what ends the process, nothing is shown behind it.
+    macro_rules! patterns {
+        ($($(#[$attr:meta])* fn $name:ident() $body:block)*) => {$(
+            #[kani::proof]
+            #[kani::stub(crate::usage::die_msg, crate::proofs::reports::ends_msg)]
+            #[kani::stub(crate::usage::bug_fl, crate::proofs::reports::ends_bug)]
+            #[kani::stub(error_message, no_text)]
+            #[kani::stub(jit_functional, any_jit)]
+            #[kani::stub(crate::cstdlib::c_str, not_cut)]
+            #[kani::unwind(6)]
+            $(#[$attr])*
+            fn $name() $body
+        )*};
+    }
+
+    patterns! {
+        fn u07_pcre2_pattern() {
+            let (ignore_case, locale) = (kani::any(), kani::any());
+            if let Ok(re) = Pcre2::new(any_memory(1 << 40), ignore_case, locale, kani::any()) {
+                assert!(open().0 == 1 && open().3 == 1, "a pattern with a block for matches");
+                kani::cover!(open().2 == 1, "with tables");
+                drop(Box::new(re));
+                assert!(open() == (0, 0, 0, 0), "all is freed once");
+            } else {
+                // The only caller terminates here. No Code took ownership on this path.
+                // SAFETY: one thread per harness.
+                let tables = unsafe { crate::proofs::pcre2_sys::MADE_TABLES };
+                assert!(open() == (0, usize::from(ignore_case && locale), usize::from(tables), 0), "handles on failure");
+                kani::cover!(open() == (0, 1, 1, 0), "context and tables on failure");
+                kani::cover!(true, "refused");
+            }
+            kani::cover!(true, "the end is reached");
+        }
+
+        fn u07_pcre2_match() {
+            let re = Pcre2::new(b"x", kani::any(), kani::any(), kani::any());
+            if let Ok(re) = re {
+                exec(&re);
+                // The code and the tables stay as long as one of them is there.
+                let other = re.clone();
+                if kani::any() {
+                    drop(re);
+                    exec(&other);
+                    drop(other);
+                } else {
+                    drop(other);
+                    exec(&re);
+                    drop(re);
+                }
+                assert!(open() == (0, 0, 0, 0), "all is freed once");
+            }
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    #[kani::proof]
+    fn u07_pcre2_jit_is_tried() {
+        let works = try_jit();
+        assert!(open() == (0, 0, 0, 0), "all is freed once");
+        kani::cover!(works, "it works");
+        kani::cover!(!works, "it does not");
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn u07_pcre2_message() {
+        let text = error_message(kani::any());
+        assert!(text.len() < 4, "up to the NUL");
+        kani::cover!(text.len() == 3 && text[2] > 127, "three bytes including a high byte");
+        kani::cover!(text.len() == 2, "two bytes");
+        kani::cover!(text.is_empty(), "empty message");
+        kani::cover!(true, "the end is reached");
+    }
 }

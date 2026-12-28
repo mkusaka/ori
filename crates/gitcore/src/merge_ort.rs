@@ -2609,6 +2609,20 @@ struct DirectoryVersions {
     offsets: Vec<(Rc<[u8]>, usize)>,
 }
 
+/// The bytes of a tree with these entries, which it sorts.
+fn sorted_tree(infos: &[MergedInfo], versions: &mut [(Vec<u8>, usize)]) -> Vec<u8> {
+    // No need for a stable sort -- filenames must be unique
+    versions.sort_unstable_by(|(a, a_at), (b, b_at)| {
+        base_name_compare(a, infos[*a_at].result.mode, b, infos[*b_at].result.mode)
+    });
+    let mut buf = Vec::new();
+    for (name, at) in versions {
+        let version = &infos[*at].result;
+        append_tree_entry(&mut buf, version.mode, name, &version.oid);
+    }
+    buf
+}
+
 impl Merge<'_> {
     fn read_oid(&mut self, oid: &ObjectId, path: &[u8]) -> Option<Vec<u8>> {
         let (type_, msg) = match self.repo.objects().read_object(oid) {
@@ -2639,16 +2653,7 @@ impl Merge<'_> {
 
     /// `None` after an error.
     fn write_tree(&mut self, versions: &mut [(Vec<u8>, usize)]) -> Option<ObjectId> {
-        let infos = &self.p.infos;
-        // No need for a stable sort -- filenames must be unique
-        versions.sort_unstable_by(|(a, a_at), (b, b_at)| {
-            base_name_compare(a, infos[*a_at].result.mode, b, infos[*b_at].result.mode)
-        });
-        let mut buf = Vec::new();
-        for (name, at) in versions {
-            let version = &infos[*at].result;
-            append_tree_entry(&mut buf, version.mode, name, &version.oid);
-        }
+        let buf = sorted_tree(&self.p.infos, versions);
         self.repo.objects().write_object(&buf, ObjectType::Tree)
     }
 
@@ -3880,5 +3885,35 @@ impl MergeOptions {
             }
         }
         true
+    }
+}
+
+/// Harnesses for functions that are private here, see proofs.rs.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::proofs::tree::{any_entry, check_sorted};
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    #[kani::stub(crate::tree::write::append_tree_entry, crate::proofs::tree::append_record)]
+    fn o07_merge() {
+        let directory_name: Rc<[u8]> = Rc::new([]);
+        use crate::hash::HashAlgo;
+        let algo = if kani::any() { HashAlgo::Sha1 } else { HashAlgo::Sha256 };
+        let entry = |len| {
+            let (mode, name, oid) = any_entry(len, algo);
+            let known = (mode, [name[0], name.get(1).copied().unwrap_or(0)], oid);
+            let (result, directory_name) = (VersionInfo { oid, mode }, directory_name.clone());
+            let info = MergedInfo { result, is_null: false, clean: true, basename_offset: 0, directory_name, ci: None };
+            (info, name, known)
+        };
+        let ((info1, name1, known1), (info2, name2, known2), (info3, name3, known3)) = (entry(1), entry(2), entry(1));
+        let known = [known1, known2, known3];
+        // On the heap, as in `Merge`.
+        let infos = vec![info1, info2, info3];
+        let buf = sorted_tree(&infos, &mut [(name1, 0), (name2, 1), (name3, 2)]);
+        check_sorted(&buf, known);
+        kani::cover!(true, "the end is reached");
     }
 }

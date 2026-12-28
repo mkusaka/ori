@@ -7,7 +7,8 @@ property of docs/verification.md that covers it.
 
 The precondition is the SAFETY comment in the source, which clippy requires. The
 property follows from RULES: the first rule that matches decides. Test code
-(tests/, examples/ and `mod tests`) is counted, but not listed.
+(tests/, examples/ and `mod tests`) and the harnesses of proofs (`proofs` and
+`mod proofs`) are counted, but not listed.
 """
 
 import collections
@@ -112,7 +113,7 @@ def entries(path):
     src = path.read_text()
     code, lines = blank(src), src.split("\n")
     code_lines = code.split("\n")
-    tests = next((i for i, l in enumerate(code_lines) if re.match(r"(pub )?mod tests? \{", l)), len(lines))
+    tests = next((i for i, l in enumerate(code_lines) if re.match(r"(pub )?mod (tests?|proofs) \{", l)), len(lines))
     rel = str(path.relative_to(ROOT))
     above = ""
     for m in UNSAFE.finditer(code):
@@ -151,7 +152,7 @@ def entries(path):
 def main():
     rows, tests = [], 0
     for path in sorted((ROOT / "crates").rglob("*.rs")):
-        if {"tests", "examples", "target"} & set(path.relative_to(ROOT).parts):
+        if {"tests", "examples", "target", "proofs", "proofs.rs"} & set(path.relative_to(ROOT).parts):
             tests += len(UNSAFE.findall(blank(path.read_text())))
             continue
         for e in entries(path):
@@ -161,7 +162,7 @@ def main():
                 tests += 1
     text = "file\titem\tkind\tcalls\tprecondition\tproperty\n" + "".join("\t".join(r) + "\n" for r in rows)
     count = collections.Counter(r[5] for r in rows)
-    print(f"{len(rows)} uses, {tests} more in tests;", " ".join(f"{k}={v}" for k, v in sorted(count.items())))
+    print(f"{len(rows)} uses, {tests} more in tests and proofs;", " ".join(f"{k}={v}" for k, v in sorted(count.items())))
     missing = [r for r in rows if r[4] == "MISSING"]
     for r in missing:
         print("no precondition:", *r[:4], file=sys.stderr)

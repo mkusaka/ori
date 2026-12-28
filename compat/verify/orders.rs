@@ -1,4 +1,4 @@
-//! O01, O02, O05, O06, O10 and O11 of docs/verification.md, for Verus; run by run.py. The
+//! O01, O02, O05 to O07, O10 and O11 of docs/verification.md, for Verus; run by run.py. The
 //! functions are those of gitcore, compiled from their source files.
 
 #![feature(proc_macro_hygiene)]
@@ -6,6 +6,8 @@
 use std::cmp::Ordering;
 use vstd::prelude::*;
 
+#[path = "../../crates/gitcore/src/cache_tree/level.rs"]
+mod cache_tree_level;
 #[path = "../../crates/gitcore/src/object/mode.rs"]
 mod object;
 #[path = "../../crates/gitcore/src/read_cache/order.rs"]
@@ -211,6 +213,104 @@ proof fn tree_order_transitive(n1: Seq<u8>, m1: u32, n2: Seq<u8>, m2: u32, n3: S
         tree_order(n1, m1, n3, m3) == Ordering::Less,
 {
     slice_order_transitive(tree_key(n1, m1), tree_key(n2, m2), tree_key(n3, m3));
+}
+
+// O07, for the trees that are written from the index
+
+/// A path is the name of an entry of the tree, and what is behind its slash if the entry is a directory.
+pub open spec fn is_split(path: Seq<u8>, name: Seq<u8>, dir: bool, rest: Seq<u8>) -> bool {
+    &&& forall|i: int| 0 <= i < name.len() ==> #[trigger] name[i] != 0x2f
+    &&& path =~= if dir { name.push(0x2f) + rest } else { name }
+}
+
+/// What the beginnings of two paths have to do with their order.
+proof fn order_of_beginnings(a: Seq<u8>, rest1: Seq<u8>, b: Seq<u8>, rest2: Seq<u8>)
+    requires
+        slice_order(a + rest1, b + rest2) == Ordering::Less,
+    ensures
+        ({
+            ||| slice_order(a, b) == Ordering::Less
+            ||| b.len() <= a.len() && b =~= a.subrange(0, b.len() as int)
+        }),
+    decreases a.len(),
+{
+    if a.len() > 0 && b.len() > 0 {
+        let (path1, path2) = (a + rest1, b + rest2);
+        assert(path1[0] == a[0] && path2[0] == b[0]);
+        if a[0] == b[0] {
+            assert(path1.drop_first() =~= a.drop_first() + rest1);
+            assert(path2.drop_first() =~= b.drop_first() + rest2);
+            order_of_beginnings(a.drop_first(), rest1, b.drop_first(), rest2);
+            if slice_order(a, b) != Ordering::Less {
+                let (tail1, tail2) = (a.drop_first(), b.drop_first());
+                assert forall|i: int| 0 <= i < b.len() implies b[i] == a[i] by {
+                    if i > 0 {
+                        assert(tail2[i - 1] == tail1.subrange(0, tail2.len() as int)[i - 1]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+proof fn longer_is_not_less(a: Seq<u8>, b: Seq<u8>)
+    requires
+        b.len() <= a.len(),
+        b =~= a.subrange(0, b.len() as int),
+    ensures
+        slice_order(a, b) != Ordering::Less,
+    decreases a.len(),
+{
+    if b.len() > 0 {
+        assert(b[0] == a.subrange(0, b.len() as int)[0]);
+        assert(b.drop_first() =~= a.drop_first().subrange(0, b.len() - 1));
+        longer_is_not_less(a.drop_first(), b.drop_first());
+    }
+}
+
+/// Of two paths in the order of the index, which stand for two entries of a tree, the entry of the first one comes first there.
+proof fn entries_of_a_level_are_sorted(
+    path1: Seq<u8>, name1: Seq<u8>, mode1: u32, rest1: Seq<u8>,
+    path2: Seq<u8>, name2: Seq<u8>, mode2: u32, rest2: Seq<u8>,
+)
+    requires
+        is_split(path1, name1, is_dir(mode1), rest1),
+        is_split(path2, name2, is_dir(mode2), rest2),
+        slice_order(path1, path2) == Ordering::Less,
+        // They are not below the same directory.
+        !(name1 == name2 && is_dir(mode1) && is_dir(mode2)),
+    ensures
+        tree_order(name1, mode1, name2, mode2) == Ordering::Less,
+{
+    let (key1, key2) = (tree_key(name1, mode1), tree_key(name2, mode2));
+    let tail1 = if is_dir(mode1) { rest1 } else { Seq::empty() };
+    let tail2 = if is_dir(mode2) { rest2 } else { Seq::empty() };
+    assert(path1 =~= key1 + tail1);
+    assert(path2 =~= key2 + tail2);
+    order_of_beginnings(key1, tail1, key2, tail2);
+    if slice_order(key1, key2) != Ordering::Less {
+        assert forall|i: int| 0 <= i < key2.len() implies key2[i] == key1[i] by {
+            assert(key2[i] == key1.subrange(0, key2.len() as int)[i]);
+        }
+        if is_dir(mode2) {
+            // The only slash of the first key is its last byte.
+            let last = name2.len() as int;
+            assert(key2[last] == 0x2f && key1[last] == 0x2f);
+            assert(is_dir(mode1) && last == name1.len()) by {
+                if last < name1.len() {
+                    assert(key1[last] == name1[last]);
+                }
+            }
+            assert forall|i: int| 0 <= i < name1.len() implies name1[i] == name2[i] by {
+                assert(key1[i] == name1[i] && key2[i] == name2[i]);
+            }
+            assert(name1 =~= name2);
+        } else {
+            assert(path2 =~= path1.subrange(0, path2.len() as int));
+            longer_is_not_less(path1, path2);
+        }
+        assert(false);
+    }
 }
 
 // O10
