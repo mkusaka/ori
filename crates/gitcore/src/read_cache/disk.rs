@@ -298,21 +298,11 @@ fn create_from_disk(
     let ParsedEntry { flags, copy_len, suffix, size } = parse_entry(ondisk, version, algo, previous)?;
 
     let ce = out.alloc_after(algo.null_oid(), copy_len, &ondisk[suffix]);
-    let field = |i: usize| be32(ondisk, 4 * i);
-    ce.stat_data.set(StatData {
-        ctime_sec: field(0),
-        ctime_nsec: field(1),
-        mtime_sec: field(2),
-        mtime_nsec: field(3),
-        dev: field(4),
-        ino: field(5),
-        uid: field(7),
-        gid: field(8),
-        size: field(9),
-    });
-    ce.set_mode(field(6));
+    let fields = parse_fields(ondisk, algo);
+    ce.stat_data.set(fields.stat_data);
+    ce.set_mode(fields.mode);
     ce.replace_flags(flags & !CE_NAMEMASK);
-    ce.set_oid(&ObjectId::from_raw(&ondisk[ONDISK_DATA..ONDISK_DATA + algo.rawsz()], algo));
+    ce.set_oid(&fields.oid);
     Ok(size)
 }
 
@@ -482,36 +472,94 @@ fn write_extension(f: &mut Hashfile, eoie: Option<&mut HashCtx>, name: &[u8; 4],
     f.write(data);
 }
 
-/// `ce_write_entry()`; `previous_name` is given for version 4.
-fn ce_write_entry(f: &mut Hashfile, ce: &CacheEntry, previous_name: Option<&mut Vec<u8>>, ondisk: &mut Vec<u8>) {
-    let name = if ce.has(CE_STRIP_NAME) { b"" } else { ce.name() };
-    let sd = ce.stat_data.get();
-    ondisk.clear();
+/// The fields of an entry that have a fixed place, but for the flags.
+#[derive(Debug, PartialEq, Eq)]
+struct EntryFields {
+    stat_data: StatData,
+    mode: u32,
+    oid: ObjectId,
+}
+
+/// Appends these fields as the file has them.
+fn append_fields(ondisk: &mut Vec<u8>, EntryFields { stat_data: sd, mode, oid }: &EntryFields) {
     for field in
-        [sd.ctime_sec, sd.ctime_nsec, sd.mtime_sec, sd.mtime_nsec, sd.dev, sd.ino, ce.mode(), sd.uid, sd.gid, sd.size]
+        [sd.ctime_sec, sd.ctime_nsec, sd.mtime_sec, sd.mtime_nsec, sd.dev, sd.ino, *mode, sd.uid, sd.gid, sd.size]
     {
         ondisk.extend_from_slice(&field.to_be_bytes());
     }
-    ondisk.extend_from_slice(ce.oid().raw());
-    let flags = (ce.flags() & !CE_NAMEMASK) as u16 | name.len().min(CE_NAMEMASK as usize) as u16;
-    ondisk.extend_from_slice(&flags.to_be_bytes());
-    if ce.has(CE_EXTENDED) {
-        ondisk.extend_from_slice(&(((ce.flags() & CE_EXTENDED_FLAGS) >> 16) as u16).to_be_bytes());
+    ondisk.extend_from_slice(oid.raw());
+}
+
+/// Reads what `append_fields()` writes.
+fn parse_fields(ondisk: &[u8], algo: HashAlgo) -> EntryFields {
+    let field = |i: usize| be32(ondisk, 4 * i);
+    EntryFields {
+        stat_data: StatData {
+            ctime_sec: field(0),
+            ctime_nsec: field(1),
+            mtime_sec: field(2),
+            mtime_nsec: field(3),
+            dev: field(4),
+            ino: field(5),
+            uid: field(7),
+            gid: field(8),
+            size: field(9),
+        },
+        mode: field(6),
+        oid: ObjectId::from_raw(&ondisk[ONDISK_DATA..ONDISK_DATA + algo.rawsz()], algo),
+    }
+}
+
+/// The flags of an entry in the file: of a name that is too long for its field the length is not there, and the reader looks for the end.
+fn ondisk_flags(flags: u32, name_len: usize) -> u16 {
+    (flags & !CE_NAMEMASK) as u16 | name_len.min(CE_NAMEMASK as usize) as u16
+}
+
+/// How many bytes two names start with that are the same.
+fn common_part(previous: &[u8], name: &[u8]) -> usize {
+    let mut n = 0;
+    while n < previous.len() && n < name.len() && previous[n] == name[n] && name[n] != 0 {
+        n += 1;
+    }
+    n
+}
+
+/// Makes the previous name this one, of which it has the first `common` bytes.
+fn replace_name(previous: &mut Vec<u8>, name: &[u8], common: usize) {
+    previous.truncate(common);
+    previous.extend_from_slice(&name[common..]);
+}
+
+/// Appends the flags and the name of an entry, which end it. For version 4 `previous` has the length of the previous name, and how many
+/// bytes it has in common with this one.
+fn append_name(ondisk: &mut Vec<u8>, flags: u32, name: &[u8], previous: Option<(usize, usize)>) {
+    ondisk.extend_from_slice(&ondisk_flags(flags, name.len()).to_be_bytes());
+    if flags & CE_EXTENDED != 0 {
+        ondisk.extend_from_slice(&(((flags & CE_EXTENDED_FLAGS) >> 16) as u16).to_be_bytes());
     }
 
-    match previous_name {
+    match previous {
         None => {
             ondisk.extend_from_slice(name);
             ondisk.resize((ondisk.len() + 8) & !7, 0);
         }
-        Some(previous) => {
-            let common = previous.iter().zip(name).take_while(|(p, n)| p == n && **n != 0).count();
-            encode_varint((previous.len() - common) as u64, Some(ondisk));
+        Some((len, common)) => {
+            encode_varint((len - common) as u64, Some(ondisk));
             ondisk.extend_from_slice(&name[common..]);
             ondisk.push(0);
-            previous.truncate(common);
-            previous.extend_from_slice(&name[common..]);
         }
+    }
+}
+
+/// `ce_write_entry()`; `previous_name` is given for version 4.
+fn ce_write_entry(f: &mut Hashfile, ce: &CacheEntry, previous_name: Option<&mut Vec<u8>>, ondisk: &mut Vec<u8>) {
+    let name = if ce.has(CE_STRIP_NAME) { b"" } else { ce.name() };
+    ondisk.clear();
+    append_fields(ondisk, &EntryFields { stat_data: ce.stat_data.get(), mode: ce.mode(), oid: ce.oid() });
+    let previous = previous_name.as_deref().map(|previous| (previous.len(), common_part(previous, name)));
+    append_name(ondisk, ce.flags(), name, previous);
+    if let (Some(name_before), Some((_, common))) = (previous_name, previous) {
+        replace_name(name_before, name, common);
     }
     f.write(ondisk);
     ce.clear_flags(CE_STRIP_NAME);
@@ -1381,6 +1429,290 @@ mod proofs {
         fn e15_entry_sha256_is_total() {
             entry::<82>(HashAlgo::Sha256, 4);
             entry::<82>(HashAlgo::Sha256, 3);
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    /// The fields with a fixed place, with anything behind them.
+    fn fields<const SIZE: usize>(algo: HashAlgo) {
+        let stat_data = StatData {
+            ctime_sec: kani::any(),
+            ctime_nsec: kani::any(),
+            mtime_sec: kani::any(),
+            mtime_nsec: kani::any(),
+            dev: kani::any(),
+            ino: kani::any(),
+            uid: kani::any(),
+            gid: kani::any(),
+            size: kani::any(),
+        };
+        let raw: [u8; 32] = kani::any();
+        let written = EntryFields { stat_data, mode: kani::any(), oid: ObjectId::from_raw(&raw[..algo.rawsz()], algo) };
+        let mut ondisk = Vec::with_capacity(128);
+        append_fields(&mut ondisk, &written);
+        assert!(ondisk.len() == SIZE && SIZE == ONDISK_DATA + algo.rawsz(), "length");
+        ondisk.extend_from_slice(&kani::any::<[u8; 8]>());
+        let read = parse_fields(&ondisk, algo);
+        assert!(read.stat_data == written.stat_data && read.mode == written.mode, "the fields");
+        let i: usize = kani::any_where(|&i| i < algo.rawsz());
+        assert!(read.oid.algo() == algo && read.oid.raw()[i] == raw[i], "the name of the object");
+    }
+
+    /// Text without a NUL.
+    fn any_name<const N: usize>() -> [u8; N] {
+        let name: [u8; N] = kani::any();
+        for c in name {
+            kani::assume(c != 0);
+        }
+        name
+    }
+
+    /// An empty name as the start of something: the solver takes a pointer to nothing for one to anything.
+    fn part_of(name: &[u8]) -> &[u8] {
+        if name.is_empty() { &b"none"[..0] } else { name }
+    }
+
+    /// Flags of an entry. They are fixed here, since one of them decides about the size; `e13_all_flags()` has the others.
+    fn some_flags(extended: bool) -> u32 {
+        if extended { CE_EXTENDED | CE_EXTENDED_FLAGS | 0x9000 | 0x123 } else { 0xb000 | 0xfff }
+    }
+
+    /// Those of the flags that the file has.
+    fn kept(flags: u32, extended: bool) -> u32 {
+        flags & (0xf000 | if extended { CE_EXTENDED_FLAGS } else { 0 })
+    }
+
+    /// Flags and name of versions 2 and 3; the fields before them do not count for the reader. With `long` the entry is that of a name whose
+    /// length does not fit, see `e13_length_of_any_name()`.
+    fn name<const N: usize>(algo: HashAlgo, extended: bool, long: bool) {
+        let flags = some_flags(extended);
+        let name = any_name::<N>();
+        let mut ondisk = Vec::with_capacity(128);
+        ondisk.extend_from_slice(&[0; 72][..ONDISK_DATA + algo.rawsz()]);
+        let at = ondisk.len();
+        append_name(&mut ondisk, flags, part_of(&name), None);
+        let size = ondisk.len();
+        assert!(size % 8 == 0 && ondisk[size - 1] == 0, "padding");
+        if long {
+            ondisk[at] |= 0xf;
+            ondisk[at + 1] = 0xff;
+        }
+        ondisk.extend_from_slice(&kani::any::<[u8; 8]>());
+        let Ok(got) = parse_entry(&ondisk, 3, algo, None) else { panic!("refused") };
+        assert!(got.size == size, "length");
+        assert!(got.flags & !CE_NAMEMASK == kept(flags, extended), "the flags");
+        assert!(got.copy_len == 0 && got.suffix.len() == N, "length of the name");
+        let i: usize = kani::any();
+        assert!(i >= N || ondisk[got.suffix.start + i] == name[i], "the name");
+    }
+
+    /// `others` are flags that the file does not have.
+    fn flags_round_trip(flags: u32, others: u32) {
+        let mut ondisk = Vec::with_capacity(128);
+        ondisk.extend_from_slice(&[0; 72][..60]);
+        append_name(&mut ondisk, flags | others, b"ab", None);
+        let Ok(got) = parse_entry(&ondisk, 3, HashAlgo::Sha1, None) else { panic!("refused") };
+        assert!(got.flags & !CE_NAMEMASK == flags && got.suffix.len() == 2, "the flags");
+    }
+
+    reporting! {
+        #[kani::unwind(12)]
+        fn e13_fields_sha1() {
+            fields::<60>(HashAlgo::Sha1);
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(12)]
+        fn e13_fields_sha256() {
+            fields::<72>(HashAlgo::Sha256);
+            kani::cover!(true, "the end is reached");
+        }
+
+        /// One to eight bytes of padding, and nine different lengths.
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e13_name_sha1() {
+            name::<1>(HashAlgo::Sha1, false, false);
+            name::<2>(HashAlgo::Sha1, false, false);
+            name::<3>(HashAlgo::Sha1, false, false);
+            name::<4>(HashAlgo::Sha1, false, false);
+            name::<5>(HashAlgo::Sha1, false, false);
+            name::<6>(HashAlgo::Sha1, false, false);
+            name::<7>(HashAlgo::Sha1, false, false);
+            name::<8>(HashAlgo::Sha1, false, false);
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e13_name_left_out() {
+            name::<0>(HashAlgo::Sha1, false, false);
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e13_name_sha256() {
+            name::<1>(HashAlgo::Sha256, false, false);
+            name::<4>(HashAlgo::Sha256, false, false);
+            name::<5>(HashAlgo::Sha256, false, false);
+            name::<6>(HashAlgo::Sha256, false, false);
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e13_name_with_extended_flags() {
+            name::<1>(HashAlgo::Sha1, true, false);
+            name::<3>(HashAlgo::Sha1, true, false);
+            name::<7>(HashAlgo::Sha1, true, false);
+            name::<1>(HashAlgo::Sha256, true, false);
+            name::<3>(HashAlgo::Sha256, true, false);
+            kani::cover!(true, "the end is reached");
+        }
+
+        /// Each of the flags that the file has, without and with all those that it does not have.
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e13_all_flags() {
+            for i in 0..8 {
+                flags_round_trip((i & 4) << 13 | (i & 3) << 12, 0);
+                flags_round_trip((i & 4) << 13 | (i & 3) << 12, !(0xf000 | CE_EXTENDED));
+            }
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e13_all_extended_flags() {
+            for extended in [0, CE_INTENT_TO_ADD, CE_SKIP_WORKTREE, CE_EXTENDED_FLAGS] {
+                flags_round_trip(CE_EXTENDED | extended, 0);
+                flags_round_trip(CE_EXTENDED | 0xb000 | extended, !(0xf000 | CE_EXTENDED_FLAGS));
+            }
+            kani::cover!(true, "the end is reached");
+        }
+
+        /// The reader does not know the length, and finds the end.
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e13_name_of_unknown_length() {
+            name::<4>(HashAlgo::Sha1, false, true);
+            name::<8>(HashAlgo::Sha1, false, true);
+            name::<8>(HashAlgo::Sha256, true, true);
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    /// The length is in the file if it fits, and the field has its largest value for all others.
+    #[kani::proof]
+    fn e13_length_of_any_name() {
+        let (flags, len): (u32, usize) = (kani::any(), kani::any());
+        let got = u32::from(ondisk_flags(flags, len));
+        assert!(got & !CE_NAMEMASK == flags & 0xf000, "the flags");
+        assert!((got & CE_NAMEMASK) as usize == if len < 4095 { len } else { 4095 }, "length of the name");
+        kani::cover!(len > 1 << 20, "a long name");
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn e14_common_part() {
+        let (old, name): ([u8; 4], [u8; 4]) = (kani::any(), kani::any());
+        let (old_len, len): (usize, usize) = (kani::any_where(|&n| n <= 4), kani::any_where(|&n| n <= 4));
+        let got = common_part(&old[..old_len], &name[..len]);
+        assert!(got <= old_len && got <= len, "within both names");
+        let i: usize = kani::any();
+        assert!(i >= got || old[i] == name[i] && name[i] != 0, "the same bytes");
+        assert!(got == old_len || got == len || old[got] != name[got] || name[got] == 0, "no longer one");
+        kani::cover!(got == 3, "a common part");
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn e14_previous_name() {
+        let (old, name): ([u8; 4], [u8; 3]) = (kani::any(), kani::any());
+        let mut previous = Vec::with_capacity(16);
+        previous.extend_from_slice(&old);
+        let common = common_part(&old, &name);
+        replace_name(&mut previous, &name, common);
+        let i: usize = kani::any_where(|&i| i < 3);
+        assert!(previous.len() == 3 && previous[i] == name[i], "the name");
+        kani::cover!(common == 2, "a common part");
+        kani::cover!(true, "the end is reached");
+    }
+
+    /// One entry of version 4 behind one with a name of `OLD` bytes, of which `COMMON` are the same: the reader gets the same name, and the
+    /// writer goes on with it (`e14_previous_name()`). As both start with no name, they agree on all names of a sequence. The bytes that are compared are fixed, see
+    /// `e14_common_part()`, so that the solver knows the sizes; the others are any.
+    fn compressed<const COMMON: usize, const OLD: usize, const N: usize>(algo: HashAlgo, extended: bool) {
+        let (mut old, mut name, flags) = (any_name::<OLD>(), any_name::<N>(), some_flags(extended));
+        for i in 0..COMMON {
+            old[i] = b'a' + i as u8;
+            name[i] = old[i];
+        }
+        if COMMON < OLD && COMMON < N {
+            old[COMMON] = b'x';
+            name[COMMON] = b'y';
+        }
+        let mut ondisk = Vec::with_capacity(128);
+        ondisk.extend_from_slice(&[0; 72][..ONDISK_DATA + algo.rawsz()]);
+        append_name(&mut ondisk, flags, part_of(&name), Some((OLD, COMMON)));
+        let size = ondisk.len();
+        ondisk.extend_from_slice(b"next");
+        let Ok(got) = parse_entry(&ondisk, 4, algo, Some(&old)) else { panic!("refused") };
+        assert!(got.size == size, "length");
+        assert!(got.flags & !CE_NAMEMASK == kept(flags, extended), "the flags");
+        assert!(got.copy_len == COMMON && got.suffix.len() == N - COMMON, "length of the name");
+        let i: usize = kani::any();
+        if i < N {
+            let c = if i < got.copy_len { old[i] } else { ondisk[got.suffix.start + i - got.copy_len] };
+            assert!(c == name[i], "the name");
+        }
+    }
+
+    reporting! {
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e14_first_name() {
+            compressed::<0, 0, 1>(HashAlgo::Sha1, false);
+            compressed::<0, 0, 3>(HashAlgo::Sha1, true);
+            compressed::<0, 0, 3>(HashAlgo::Sha256, false);
+            kani::cover!(true, "the end is reached");
+        }
+
+        /// The old name is the start of the new one, or a part of it.
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e14_longer_name() {
+            compressed::<1, 1, 3>(HashAlgo::Sha1, false);
+            compressed::<2, 3, 4>(HashAlgo::Sha1, true);
+            compressed::<1, 3, 4>(HashAlgo::Sha256, false);
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e14_name_with_nothing_in_common() {
+            compressed::<0, 3, 3>(HashAlgo::Sha1, false);
+            compressed::<0, 2, 3>(HashAlgo::Sha256, true);
+            kani::cover!(true, "the end is reached");
+        }
+
+        /// As in a split index.
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e14_name_left_out() {
+            compressed::<0, 3, 0>(HashAlgo::Sha1, false);
+            kani::cover!(true, "the end is reached");
+        }
+
+        /// Also the same name again, of another stage.
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e14_shorter_name() {
+            compressed::<1, 4, 2>(HashAlgo::Sha1, false);
+            compressed::<3, 3, 3>(HashAlgo::Sha1, false);
             kani::cover!(true, "the end is reached");
         }
     }

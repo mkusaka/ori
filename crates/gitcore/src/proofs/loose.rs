@@ -39,19 +39,21 @@ reporting! {
         kani::cover!(true, "the end is reached");
     }
 
-    /// Sizes of up to two digits: longer ones take the formatting of the standard library more memory than there is.
-    #[kani::unwind(16)]
+    /// What stands around the digits. All sizes are in compat/verify/decimal.rs, so that some do here.
+    #[kani::unwind(24)]
     fn e28_loose_header_round_trip() {
-        let ty = match kani::any_where(|&ty: &u8| ty < 4) {
-            0 => ObjectType::Commit,
-            1 => ObjectType::Tree,
-            2 => ObjectType::Blob,
-            _ => ObjectType::Tag,
-        };
-        let size: usize = kani::any_where(|&size| size < 100);
-        let text = format_object_header(ty, size);
-        assert!(text.last() == Some(&0), "a NUL at the end");
-        assert!(matches!(parse_loose_header(&text[..text.len() - 1]), Some((Some(got), n)) if got == ty && n == size), "round trip");
+        for (ty, size) in [
+            (ObjectType::Commit, 0),
+            (ObjectType::Tree, 9),
+            (ObjectType::Blob, usize::MAX),
+            (ObjectType::Tag, 4096),
+            (ObjectType::Blob, 10),
+        ] {
+            let text = format_object_header(ty, size);
+            assert!(text.last() == Some(&0), "a NUL at the end");
+            let got = parse_loose_header(&text[..text.len() - 1]);
+            assert!(matches!(got, Some((Some(got), n)) if got == ty && n == size), "round trip");
+        }
         kani::cover!(true, "the end is reached");
     }
 

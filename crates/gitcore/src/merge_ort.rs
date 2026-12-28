@@ -54,7 +54,7 @@ use crate::revision::{RevInfo, reset_revision_walk, setup_revisions};
 use crate::string_list::StringList;
 use crate::strmap::{StrMap, StrSet};
 use crate::trace2;
-use crate::tree::{base_name_compare, lookup_tree, parse_tree_indirect};
+use crate::tree::{append_tree_entry, base_name_compare, lookup_tree, parse_tree_indirect};
 use crate::tree_walk::{TraverseInfo, TreeDesc, fill_tree_descriptor, make_traverse_path, traverse_trees};
 use crate::unpack_trees::{
     UnpackTreesOptions, clear_unpack_trees_porcelain, setup_unpack_trees_porcelain, twoway_merge, unpack_trees,
@@ -2647,8 +2647,7 @@ impl Merge<'_> {
         let mut buf = Vec::new();
         for (name, at) in versions {
             let version = &infos[*at].result;
-            addf!(buf, "{:o} {}\0", version.mode, b(name));
-            buf.extend(version.oid.raw());
+            append_tree_entry(&mut buf, version.mode, name, &version.oid);
         }
         self.repo.objects().write_object(&buf, ObjectType::Tree)
     }

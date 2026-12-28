@@ -13,7 +13,7 @@ use crate::replace_object::lookup_replace_object;
 use crate::repository::Repository;
 use crate::trace::performance_enter;
 use crate::trace2;
-use crate::tree::lookup_tree;
+use crate::tree::{append_tree_entry, lookup_tree};
 use crate::tree_walk::{NameEntry, TraverseInfo, TreeDesc};
 use crate::usage::b;
 use std::cmp::Ordering;
@@ -261,7 +261,7 @@ fn update_one(
         if contains_ita && oid.is_empty_tree() {
             continue;
         }
-        add_tree_entry(&mut buffer, mode, name, &oid);
+        append_tree_entry(&mut buffer, mode, name, &oid);
     }
 
     let algo = r.hash_algo();
@@ -280,11 +280,6 @@ fn update_one(
     }
     it.entry_count = if to_invalidate { -1 } else { i as i32 - *skip_count };
     Some(i)
-}
-
-fn add_tree_entry(buffer: &mut Vec<u8>, mode: u32, name: &[u8], oid: &ObjectId) {
-    addf!(*buffer, "{:o} {}\0", mode, b(name));
-    buffer.extend_from_slice(oid.raw());
 }
 
 fn must_check_existence(ce: &CacheEntry, r: &'static Repository) -> bool {
@@ -659,10 +654,10 @@ impl IndexState {
                     error!("bad subtree '{}'", b(name));
                     return Verified::Failed;
                 };
-                add_tree_entry(&mut tree_buf, S_IFDIR, name, &sub.cache_tree.oid);
+                append_tree_entry(&mut tree_buf, S_IFDIR, name, &sub.cache_tree.oid);
                 i += sub.cache_tree.entry_count as usize;
             } else {
-                add_tree_entry(&mut tree_buf, ce.mode(), name, &ce.oid());
+                append_tree_entry(&mut tree_buf, ce.mode(), name, &ce.oid());
                 i += 1;
             }
         }

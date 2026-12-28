@@ -4,6 +4,8 @@ SRC = "crates/gitcore/src/"
 SPEC = "compat/verify/spec/"
 
 VARINT, RECORD, PKT = SRC + "varint.rs", SRC + "reftable/record.rs", SRC + "pkt_line.rs"
+TREE_WRITE = SRC + "tree/write.rs"
+DECIMAL = SRC + "object_file/decimal.rs"
 WRITE, PACK = SRC + "pack_write.rs", SRC + "packfile.rs"
 SEARCH, SEGMENT, LOG_KEY = SRC + "reftable/search.rs", SRC + "reftable/segment.rs", SRC + "reftable/key.rs"
 REVINDEX = SRC + "pack_revindex/sort.rs"
@@ -74,6 +76,15 @@ PROOFS = [
         ("parse_mode", OBJECT, "&s[i + 1..]", "&s[i..]", "the name follows the mode"),
     ]),
     ("E09", "kani", TREES + "e09_tree_entry_sha256", {"decode_tree_entry", "parse_mode"}, []),
+    ("E10", "kani", TREES + "e10_tree_sha1", {"append_tree_entry", "decode_tree_entry", "parse_mode"}, [
+        ("append_tree_entry", TREE_WRITE, "    buf.extend_from_slice(name);\n    buf.push(0);", "    buf.push(0);\n    buf.extend_from_slice(name);", "refused|the first entry"),
+    ]),
+    ("E10", "kani", TREES + "e10_tree_sha1_of_other_modes", {"append_tree_entry", "decode_tree_entry", "parse_mode"}, []),
+    ("E10", "kani", TREES + "e10_tree_sha256", {"append_tree_entry", "decode_tree_entry", "parse_mode"}, []),
+    ("E10", "kani", TREES + "e10_any_name", {"append_tree_entry", "decode_tree_entry", "parse_mode"}, []),
+    ("E10", "kani", TREES + "e10_any_mode", {"append_octal", "parse_mode"}, [
+        ("append_octal", TREE_WRITE, ".div_ceil(3)", " / 3", "round trip"),
+    ]),
     ("E20", "kani", PACKED_REFS + "e20_records_have_bounds", {"find_start_of_record", "find_end_of_record"}, [
         ("find_start_of_record", PACKED, "while p > start && (buf[p - 1]", "while (buf[p - 1]", "attempt to subtract with overflow|the record has the position"),
         ("find_end_of_record", PACKED, "    p += 1;\n    while p < end", "    while p < end", "the record has the position"),
@@ -120,6 +131,9 @@ PROOFS = [
         ("parse_loose_header", LOOSE, "digits.is_empty() || !digits.iter()", "!digits.iter()", OUT_OF_BOUNDS),
         ("parse_loose_header", LOOSE, "!digits.iter().all(u8::is_ascii_digit) || ", "", "attempt to subtract with overflow|the number is at the end"),
     ]),
+    ("E28", "kani", LOOSE_OBJECTS + "e28_loose_header_round_trip", {"parse_loose_header", "format_object_header"}, [
+        ("format_object_header", LOOSE, "    header.push(b' ');\n", "", "round trip"),
+    ]),
     ("E28", "kani", LOOSE_OBJECTS + "e28_loose_header_too_large", {"parse_loose_header"}, []),
     ("E30", "kani", DELTAS + "e30_patch_delta_is_total", {"patch_delta"}, [
         ("patch_delta", DELTA, "if pos != delta.len() || size != 0 {", "if pos != delta.len() {", "announced size"),
@@ -141,6 +155,38 @@ PROOFS = [
         ("parse_parent_line", COMMIT, ".filter(|_| rest.len() > parent_entry_len + 1 && ", ".filter(|_| ", "the rest"),
         ("parse_parent_line", COMMIT, "if rest.len() <= parent_entry_len || ", "if ", "what is too short is another line"),
     ]),
+    ("E13", "kani", ON_DISK + "e13_fields_sha1", {"append_fields", "parse_fields"}, [
+        ("parse_fields", DISK, "uid: field(7),", "uid: field(8),", "the fields"),
+        ("append_fields", DISK, "*mode, sd.uid,", "sd.uid, *mode,", "the fields"),
+    ]),
+    ("E13", "kani", ON_DISK + "e13_fields_sha256", {"append_fields", "parse_fields"}, []),
+    ("E13", "kani", ON_DISK + "e13_name_sha1", {"append_name", "ondisk_flags", "parse_entry"}, [
+        ("append_name", DISK, "ondisk.resize((ondisk.len() + 8) & !7, 0);", "ondisk.resize((ondisk.len() + 7) & !7, 0);", "padding|refused|length"),
+    ]),
+    ("E13", "kani", ON_DISK + "e13_name_left_out", {"append_name", "ondisk_flags", "parse_entry"}, []),
+    ("E13", "kani", ON_DISK + "e13_name_sha256", {"append_name", "ondisk_flags", "parse_entry"}, []),
+    ("E13", "kani", ON_DISK + "e13_all_extended_flags", {"append_name", "ondisk_flags", "parse_entry"}, [
+        ("append_name", DISK, "((flags & CE_EXTENDED_FLAGS) >> 16) as u16", "(flags >> 16) as u16", "refused|the flags"),
+    ]),
+    ("E13", "kani", ON_DISK + "e13_all_flags", {"append_name", "ondisk_flags", "parse_entry"}, []),
+    ("E13", "kani", ON_DISK + "e13_name_with_extended_flags", {"append_name", "ondisk_flags", "parse_entry"}, []),
+    ("E13", "kani", ON_DISK + "e13_name_of_unknown_length", {"append_name", "ondisk_flags", "parse_entry"}, []),
+    ("E13", "kani", ON_DISK + "e13_length_of_any_name", {"ondisk_flags"}, [
+        ("ondisk_flags", DISK, "name_len.min(CE_NAMEMASK as usize) as u16", "(name_len as u16 & 0xfff)", "length of the name"),
+    ]),
+    ("E14", "kani", ON_DISK + "e14_first_name", {"append_name", "ondisk_flags", "parse_entry"}, []),
+    ("E14", "kani", ON_DISK + "e14_longer_name", {"append_name", "ondisk_flags", "parse_entry"}, [
+        ("append_name", DISK, "encode_varint((len - common) as u64, Some(ondisk));", "encode_varint(common as u64, Some(ondisk));", "refused|length of the name"),
+    ]),
+    ("E14", "kani", ON_DISK + "e14_previous_name", {"replace_name", "common_part"}, [
+        ("replace_name", DISK, "    previous.truncate(common);\n", "", "the name"),
+    ]),
+    ("E14", "kani", ON_DISK + "e14_name_with_nothing_in_common", {"append_name", "ondisk_flags", "parse_entry", "common_part"}, []),
+    ("E14", "kani", ON_DISK + "e14_common_part", {"common_part"}, [
+        ("common_part", DISK, "previous[n] == name[n]", "previous[n] <= name[n]", "the same bytes"),
+    ]),
+    ("E14", "kani", ON_DISK + "e14_shorter_name", {"append_name", "ondisk_flags", "parse_entry"}, []),
+    ("E14", "kani", ON_DISK + "e14_name_left_out", {"append_name", "ondisk_flags", "parse_entry"}, []),
     ("E15", "kani", ON_DISK + "e15_entry_sha1_is_total", {"parse_entry"}, [
         ("parse_entry", DISK, ".filter(|&n| n < rest.len())", ".filter(|&n| n <= rest.len())", SLICE),
         ("parse_entry", DISK, "if rest[..=suffix_len].iter().position(|&c| c == 0) != Some(suffix_len) {", "if rest[suffix_len] != 0 {",
@@ -362,5 +408,10 @@ PROOFS = [
         # A6 does not hold.
         ("", SPEC + "gc.rs", "Gc::Removing(_, marked) => marked.contains(object) || pre.new.contains(object),", "Gc::Removing(_, _) => true,",
          "could not show invariant `gc_keeps_what_is_used` on the `post` state|assertion failed"),
+    ]),
+    ("E28", "verus", "compat/verify/decimal.rs", set(), [
+        ("", DECIMAL, "if rest == 0 {", "if rest < 10 {", ".* not satisfied.*"),
+        ("", DECIMAL, "value.checked_mul(10)", "value.checked_mul(8)", "invariant not satisfied at end of loop body|postcondition not satisfied"),
+        ("", DECIMAL, "b'0' + (rest % 10) as u8", "b'1' + (rest % 10) as u8", ".* not satisfied.*"),
     ]),
 ]

@@ -1,8 +1,10 @@
 //! Trees. Ported from tree.c.
 
 mod order;
+pub(crate) mod write;
 
 pub use self::order::{base_name_compare, df_name_compare, name_compare};
+pub use self::write::append_tree_entry;
 use crate::alloc::TreeRef;
 use crate::commit::lookup_commit;
 use crate::hash::ObjectId;

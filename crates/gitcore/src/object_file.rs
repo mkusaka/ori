@@ -48,6 +48,9 @@ use crate::write_or_die::{batch_fsync_enabled, fsync_or_die};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+mod decimal;
+use decimal::{Overflow, append_decimal, parse_decimal};
+
 /// The maximum size for an object header.
 pub const MAX_HEADER_LEN: usize = 32;
 
@@ -91,7 +94,12 @@ pub fn check_and_freshen_file(path: &[u8], freshen: bool, mtime: Option<i64>) ->
 
 /// `format_object_header()`, including the final NUL.
 pub fn format_object_header(ty: ObjectType, size: usize) -> Vec<u8> {
-    xstrfmt!("{} {}\0", ty.name(), size)
+    let mut header = Vec::with_capacity(32);
+    header.extend_from_slice(ty.name().as_bytes());
+    header.push(b' ');
+    append_decimal(&mut header, size as u64);
+    header.push(0);
+    header
 }
 
 /// `hash_object_file()`: the name of an object.
@@ -185,11 +193,11 @@ pub fn parse_loose_header(hdr: &[u8]) -> Option<(Option<ObjectType>, usize)> {
     if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) || (digits[0] == b'0' && digits.len() > 1) {
         return None;
     }
-    let size = digits.iter().fold(0usize, |size, c| {
-        let c = usize::from(c - b'0');
-        let size = size.checked_mul(10).unwrap_or_else(|| die!(raw "size_t overflow: {} * {}", size, 10));
-        size.checked_add(c).unwrap_or_else(|| die!(raw "size_t overflow: {} + {}", size, c))
-    });
+    let size = match parse_decimal(digits) {
+        Ok(size) => size,
+        Err(Overflow::Mul(size)) => die!(raw "size_t overflow: {} * {}", size, 10),
+        Err(Overflow::Add(size, digit)) => die!(raw "size_t overflow: {} + {}", size, digit),
+    };
 
     // The format is valid, but the type may still be bogus.
     Some((ty, size))

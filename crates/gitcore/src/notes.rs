@@ -12,6 +12,7 @@ use crate::odb::{ODB_HAS_OBJECT_FETCH_PROMISOR, ODB_HAS_OBJECT_RECHECK_PACKED};
 use crate::refs::{RefNamespace, RefsForEachRefOptions, get_main_ref_store, has_glob_specials, update_ref_namespace};
 use crate::repository::{Repository, the_repository};
 use crate::string_list::{STRING_LIST_SPLIT_NONEMPTY, StringList};
+use crate::tree::append_tree_entry;
 use crate::tree_walk::{TreeDesc, fill_tree_descriptor, get_tree_entry};
 use crate::usage::b;
 use crate::utf8::{is_encoding_utf8, reencode_string};
@@ -343,8 +344,7 @@ struct TreeWriteStack(Vec<(Vec<u8>, [u8; 2])>);
 
 impl TreeWriteStack {
     fn add(buf: &mut Vec<u8>, mode: u32, path: &[u8], oid: &ObjectId) {
-        addf!(*buf, "{:o} {}\0", mode, b(path));
-        buf.extend_from_slice(oid.raw());
+        append_tree_entry(buf, mode, path, oid);
     }
 
     /// `tree_write_stack_finish_subtree()`: writes the directories below the

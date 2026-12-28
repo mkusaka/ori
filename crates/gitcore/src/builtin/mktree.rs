@@ -14,7 +14,7 @@ use crate::quote::unquote_c_style;
 use crate::repository::{Repository, the_repository};
 use crate::stdio::{flush_stdout, puts, stdin};
 use crate::strbuf;
-use crate::tree::base_name_compare;
+use crate::tree::{append_tree_entry, base_name_compare};
 use crate::usage::b;
 use std::cell::Cell;
 
@@ -30,8 +30,7 @@ fn write_tree(repo: &'static Repository, entries: &mut [Treeent]) -> ObjectId {
     qsort_by(entries, |a, b| base_name_compare(&a.name, a.mode, &b.name, b.mode));
     let mut buf = Vec::new();
     for ent in entries {
-        addf!(buf, "{:o} {}\0", ent.mode, b(&ent.name));
-        buf.extend_from_slice(ent.oid.raw());
+        append_tree_entry(&mut buf, ent.mode, &ent.name, &ent.oid);
     }
     // As upstream this names the tree even if writing it failed, which was reported.
     let oid = repo.objects().write_object(&buf, ObjectType::Tree);
