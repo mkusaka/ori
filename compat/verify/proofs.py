@@ -424,7 +424,10 @@ PROOFS = [
         # From the restart point behind it.
         ("", ENTRIES, "matches!(needle.cmp(key), Ordering::Less)", "matches!(needle.cmp(key), Ordering::Greater)", "postcondition not satisfied"),
     ]),
-    ("O12", "kani", REFTABLE_BLOCK + "o12_written_block_with_a_shared_byte", {"BlockWriter", "BlockIter::next", "BlockIter::seek", "restart_needle_less", "restart_offset", "encode_key", "decode_key"}, []),
+    ("O12", "kani", REFTABLE_BLOCK + "o12_written_block_with_a_shared_byte", {"BlockWriter", "BlockIter::next", "BlockIter::seek", "restart_needle_less", "restart_offset", "encode_key", "decode_key"}, [
+        ("BlockWriter", BLOCK, "self.restarts.push(self.next as u32);", "self.restarts.push((self.next + n) as u32);",
+         "a restart point is at a record"),
+    ]),
     ("O12", "kani", REFTABLE_BLOCK + "o12_written_block_with_two_restart_points", {"BlockWriter", "BlockIter::next", "BlockIter::seek", "restart_needle_less", "restart_offset", "encode_key", "decode_key"}, [
         ("BlockWriter", BLOCK, "self.restarts.push(self.next as u32);", "self.restarts.push((self.next + n) as u32);",
          "a restart point is at a record"),
@@ -432,8 +435,13 @@ PROOFS = [
     ("O12", "kani", REFTABLE_RECORD + "o12_ref_has_its_key", {"RefRecord::decode", "Decoder::bytes"}, [
         ("RefRecord::decode", RECORD, "assign(&mut self.refname, cstr(key));", "assign(&mut self.refname, &key[1..]);", "its own key"),
     ]),
-    ("O12", "kani", REFTABLE_RECORD + "o12_log_has_its_key", {"LogRecord::decode", "Decoder::bytes"}, []),
-    ("O12", "kani", REFTABLE_RECORD + "o12_index_and_obj_have_their_key", {"IndexRecord", "decode_obj_offsets"}, []),
+    ("O12", "kani", REFTABLE_RECORD + "o12_log_has_its_key", {"LogRecord::decode", "Decoder::bytes"}, [
+        ("LogRecord::decode", RECORD, "assign(&mut self.refname, cstr(name));", "assign(&mut self.refname, &name[1..]);", "its own key"),
+    ]),
+    ("O12", "kani", REFTABLE_RECORD + "o12_index_and_obj_have_their_key", {"IndexRecord", "decode_obj_offsets"}, [
+        ("IndexRecord", RECORD, "assign(&mut self.last_key, key);", "assign(&mut self.last_key, &key[1..]);", "its own key"),
+        ("ObjRecord::decode", RECORD, "assign(&mut self.hash_prefix, key);", "assign(&mut self.hash_prefix, &key[1..]);", "its own key"),
+    ]),
     ("O13", "verus", "compat/verify/merged.rs", set(), [
         # The oldest table first.
         ("", PQ, "Ordering::Equal => a.index > b.index,", "Ordering::Equal => a.index < b.index,", "postcondition not satisfied"),
@@ -443,7 +451,10 @@ PROOFS = [
         ("", MERGE, "self.advance_index = Some(entry.index);", "self.advance_index = None;", "precondition not satisfied"),
         ("", MERGE, "if !(suppress_deletions && rec.is_deletion()) {", "if !rec.is_deletion() {", "invariant not satisfied at end of loop body"),
     ]),
-    ("O13", "kani", "reftable::merged::proofs::o13_refs_are_ordered_by_name", {"Record::compare refs"}, []),
+    ("O13", "kani", "reftable::merged::proofs::o13_refs_are_ordered_by_name", {"Record::compare refs"}, [
+        ("Record::compare refs", RECORD, "(Record::Ref(a), Record::Ref(b)) => a.refname.cmp(&b.refname),", "(Record::Ref(a), Record::Ref(b)) => b.refname.cmp(&a.refname),",
+         "the order of the names"),
+    ]),
     ("O13", "kani", "reftable::merged::proofs::o13_logs_are_ordered_by_key", {"Record::compare"}, [
         ("Record::compare", RECORD, "(b.update_index.wrapping_sub(a.update_index) as i32).cmp(&0)", "(a.update_index.wrapping_sub(b.update_index) as i32).cmp(&0)",
          "the order of the keys"),

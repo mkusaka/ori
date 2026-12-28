@@ -168,6 +168,11 @@ impl BlockWriter {
             ..BlockWriter::default()
         }
     }
+
+    /// Where the next record goes, and one byte of the block.
+    pub(super) fn state(&self, i: usize) -> (usize, u8) {
+        (self.next, self.block[i])
+    }
 }
 
 /// A block, part of a reftable. Contains records as well as some metadata

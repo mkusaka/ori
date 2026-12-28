@@ -181,6 +181,8 @@ fn compare(name: &str, separate_git_dir: bool) {
     // Without all events there is nothing to compare. A daemon that forgets its
     // history for any other reason fails.
     for attempt in 0..10 {
+        // The system loses events when it is busy, which may pass.
+        std::thread::sleep(std::time::Duration::from_secs(attempt));
         let watched = |ours| Watched::new(&format!("{name}-{attempt}-{ours}"), ours, separate_git_dir);
         let [Some(theirs), Some(ours)] = [false, true].map(watched) else { return };
         let logs = std::thread::scope(|s| {
@@ -191,6 +193,8 @@ fn compare(name: &str, separate_git_dir: bool) {
             continue;
         };
         for (theirs, ours) in theirs.iter().zip(&ours) {
+            // There is no name below the top directory to report. What upstream prints then is not fixed.
+            let theirs = if theirs.starts_with("the top directory: ") { "the top directory: {\"/\"}" } else { theirs };
             assert_eq!(ours, theirs);
         }
         assert!(ours.iter().any(|l| l.starts_with("create: {\"new\"")), "no events: {ours:#?}");

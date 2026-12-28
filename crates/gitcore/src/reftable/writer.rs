@@ -634,9 +634,12 @@ mod proofs {
         };
         let (a, b): ([u8; 2], [u8; 2]) = (kani::any(), kani::any());
         assert!(w.add_record(&IndexRecord { offset: 0, last_key: a.to_vec() }).is_ok(), "the first one");
+        let i = kani::any_where(|&i| i < 64);
+        let before = w.block_writer.state(i);
         let got = w.add_record(&IndexRecord { offset: 0, last_key: b.to_vec() });
         assert!(got.is_ok() == (a < b), "a greater key");
         assert!(got.is_ok() || got == Err(Error::Api) && w.block_writer.entries == 1, "refused");
+        assert!(got.is_ok() || w.block_writer.state(i) == before, "the block stays");
         kani::cover!(got.is_ok(), "taken");
         kani::cover!(got.is_err(), "refused");
         kani::cover!(true, "the end is reached");
