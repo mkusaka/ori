@@ -148,7 +148,7 @@ fn identity(raw: &[u8], kind: ObjectKind, key: &[u8], arg: &[u8], out: &mut Vec<
     Ok(())
 }
 
-fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let mut parts = raw.split(|&b| b == b' ');
     let seconds = parts.next().unwrap_or_default();
     match arg {
@@ -166,6 +166,7 @@ fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()> {
                 jiff::Timestamp::new(stamp.checked_add(offset).ok_or_else(invalid)?, 0).map_err(|_| invalid())?;
             let pattern = match arg {
                 b"short" => "%Y-%m-%d",
+                b"rfc" | b"rfc2822" => "%a, %-d %b %Y %H:%M:%S",
                 b"iso" | b"iso8601" => "%Y-%m-%d %H:%M:%S",
                 b"iso-strict" | b"iso8601-strict" => "%Y-%m-%dT%H:%M:%S",
                 _ => "%a %b %-d %H:%M:%S %Y",

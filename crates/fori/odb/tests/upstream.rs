@@ -467,6 +467,12 @@ fn packed<H: HashKind>() -> Test {
         assert_eq!(alt.approximate_count()?, objects.len());
         alternate.compare_all(&alt, "packed alternate + MIDX")?;
         let pack_path = repo.objects().join(format!("pack/pack-{checksum}.pack"));
+        let index = fori_odb::PackIndex::parse(pack_path.clone(), idx)?;
+        let opts = fori_odb::ReceiveOptions { pack_path: Some(pack_path.clone()), ..Default::default() };
+        let stats = store.receive_file(&opts)?.verify(&mut &store)?.verify_index(&index)?;
+        assert_eq!(stats.len(), objects.len());
+        assert_eq!(stats.iter().map(|row| row.depth).max(), Some(depth));
+        assert_eq!(stats.iter().map(|row| row.packed_size).sum::<u64>(), (pack.len() - H::LEN - 12) as u64);
         fs::File::open(&pack_path)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
         let mut out = Vec::new();
         for (id, data) in &objects {

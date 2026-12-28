@@ -63,15 +63,14 @@ pub struct BatchWriter<'a, H: HashKind> {
     workers: usize,
 }
 
-pub struct Written(());
+pub struct Written(Option<Error>);
 
 impl<H: HashKind> BatchWriter<'_, H> {
     pub fn write(self, bodies: &[impl AsRef<[u8]> + Sync]) -> Result<Written> {
         if bodies.len() != self.files.len() {
             return Err(Error::invalid("checkout batch length"));
         }
-        self.tree.write_batch(self.files, bodies, self.stats, self.workers)?;
-        Ok(Written(()))
+        self.tree.write_batch(self.files, bodies, self.stats, self.workers).map(Written)
     }
 }
 
@@ -225,22 +224,30 @@ impl Worktree {
         bodies: &[impl AsRef<[u8]> + Sync],
         stats: &mut [StatData],
         workers: usize,
-    ) -> Result<()> {
+    ) -> Result<Option<Error>> {
         if workers > 1 && files.len() > 1 {
             let mid = files.len() / 2;
             let (a, b) = files.split_at(mid);
             let (left, right) = bodies.split_at(mid);
             let (x, y) = stats.split_at_mut(mid);
-            crate::tracked::split(
+            let (first, second) = crate::tracked::split(
                 || self.write_batch(a, left, x, workers / 2),
                 || self.write_batch(b, right, y, workers.div_ceil(2)),
             )?;
-        } else {
-            for (((name, item), body), stat) in files.iter().zip(bodies).zip(stats) {
-                *stat = self.write(name.as_bytes(), item.mode, body.as_ref())?;
+            return Ok(first.or(second));
+        }
+        // A per-file error must not cancel later checkout-index requests.
+        // Keep the earliest failure in input order regardless of worker count.
+        let mut failure = None;
+        for (((name, item), body), stat) in files.iter().zip(bodies).zip(stats) {
+            match self.write(name.as_bytes(), item.mode, body.as_ref()) {
+                Ok(written) => *stat = written,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
             }
         }
-        Ok(())
+        Ok(failure)
     }
 
     /// `load` reads by pack and converts in request order, never on writer threads.
@@ -271,9 +278,11 @@ impl Worktree {
         }
         let workers =
             if plan.files.len() < self.threshold { 1 } else { fori_core::threads(plan.files.len()).min(self.workers) };
+        let mut failure = None;
         for (files, out) in plan.files.chunks(128).zip(stats.chunks_mut(128)) {
-            load(files, BatchWriter { tree: self, files, stats: out, workers })?;
+            let Written(error) = load(files, BatchWriter { tree: self, files, stats: out, workers })?;
+            failure = failure.or(error);
         }
-        Ok(stats)
+        failure.map_or(Ok(stats), Err)
     }
 }

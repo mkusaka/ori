@@ -1,5 +1,5 @@
 mod format;
-mod object;
+pub(crate) mod object;
 pub(crate) mod tracking;
 
 use crate::{Context, ExitStatus, ranges, revision};

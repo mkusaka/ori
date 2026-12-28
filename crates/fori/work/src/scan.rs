@@ -2,7 +2,6 @@ use crate::tracked::{Directory, FileStat};
 use fori_core::{Error, HashKind, Result};
 use fori_index::Index;
 use fori_repo::{Ignore, Repository};
-#[cfg(target_os = "linux")]
 use rustix::fd::AsFd;
 #[cfg(not(target_os = "linux"))]
 use rustix::fs::Dir;
@@ -205,10 +204,10 @@ impl<H: HashKind> Walk<'_, H> {
             pushed = true;
         }
         #[cfg(not(target_os = "linux"))]
-        let mut entries = Dir::new(fd).map_err(|e| Error::io("opendir", path(&self.prefix), e.into()))?;
+        let mut entries;
         #[cfg(target_os = "linux")]
-        let mut entries = fd;
-        let has_rules = if let Some(cache) = &self.cache
+        let mut fd = fd;
+        let (fd, has_rules) = if let Some(cache) = &self.cache
             && visit.as_ref().is_some_and(|v| v.hit)
         {
             cache.replay(|name, dir| {
@@ -224,14 +223,20 @@ impl<H: HashKind> Walk<'_, H> {
                 self.candidates.push((start..self.pending.len(), dir, false));
                 Ok(())
             })?;
-            false
+            (fd.as_fd(), false)
         } else {
-            self.list(&mut entries, tracked, collapse)?
+            #[cfg(not(target_os = "linux"))]
+            {
+                entries = Dir::new(fd).map_err(|e| Error::io("opendir", path(&self.prefix), e.into()))?;
+                let found = self.list(&mut entries, tracked, collapse)?;
+                (entries.fd().map_err(|e| Error::io("dirfd", ".", e.into()))?, found)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let found = self.list(&mut fd, tracked, collapse)?;
+                (fd.as_fd(), found)
+            }
         };
-        #[cfg(not(target_os = "linux"))]
-        let fd = entries.fd().map_err(|e| Error::io("dirfd", ".", e.into()))?;
-        #[cfg(target_os = "linux")]
-        let fd = entries.as_fd();
         if visit.is_none()
             && !collapse
             && has_rules

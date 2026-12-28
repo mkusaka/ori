@@ -206,11 +206,10 @@ fn check_owner(cwd: &Path, f: &Found, c: &Config) -> Result<()> {
                 let raw = base.unwrap_or(v);
                 let p = if raw.is_empty() {
                     PathBuf::from("/")
-                } else if let Some(s) = raw.strip_prefix(b"~/") {
-                    let Some(home) = setting(cwd, "HOME") else { continue };
-                    home.join(path(s))
+                } else if let Ok(p) = crate::includes::expand_path(raw, false) {
+                    p
                 } else {
-                    path(raw).to_owned()
+                    continue;
                 };
                 if p.is_absolute()
                     && p.canonicalize().is_ok_and(|p| {
@@ -325,6 +324,10 @@ impl Repository {
                         }
                     }
                     b"noop-v1" if version == 1 => (),
+                    b"relativeworktrees" if version == 1 => {
+                        crate::config::boolean(v)?;
+                    }
+                    b"submodulepathconfig" if version == 1 && !crate::config::boolean(v)? => (),
                     b"objectstorage" if version == 1 => {
                         if v != Some(b"files") {
                             return Err(Error::unsupported("object storage"));

@@ -195,7 +195,7 @@ pub(crate) fn remote_head<H: HashKind>(
     let target = [prefix.as_slice(), branch].concat();
     let name = [prefix.as_slice(), b"HEAD"].concat();
     let (name, target) = (RefName::qualified(&name)?, RefName::qualified(&target)?);
-    if refs.read(name)?.is_none() && refs.read(target)?.is_some() {
+    if refs.read(target)?.is_some() {
         let edit = Edit {
             name,
             expected: Expected::Missing,
@@ -203,7 +203,9 @@ pub(crate) fn remote_head<H: HashKind>(
             follow: Follow::NoDeref,
             message: b"fetch",
         };
-        effects::refs::publish(ctx, refs, &[edit], false)?;
+        // Even a create-only attempt that finds an existing HEAD runs preparing.
+        let committer = ctx.repo.config.committer()?;
+        let _ = effects::refs::try_publish_as(ctx, refs, &[edit], &committer)?;
     }
     Ok(())
 }

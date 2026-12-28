@@ -123,7 +123,8 @@ fn fetch<H: HashKind>(
         deletions.push(Edit {
             name,
             change: Change::Delete,
-            expected: Expected::Id(*id),
+            // Pruning names is unconditional; the observed ID is for display only.
+            expected: Expected::Any,
             follow: Follow::NoDeref,
             message: b"fetch: prune",
         });
@@ -135,15 +136,19 @@ fn fetch<H: HashKind>(
             }
         }
     }
-    let _installed = receive::fetch(ctx, session, &*refs, &store, rows.iter().map(|row| row.new))?;
-    let rejected = updates::decide(ctx, &store, &mut rows)?;
     let write_head = !opts.dry_run && !opts.no_head;
-    if write_head {
-        fetch_head(ctx, if opts.atomic { &[] } else { &rows }, &remote.url)?;
-    }
+    // Ordinary pruning has its own transaction, before pack negotiation.
     if !opts.atomic && !opts.dry_run && !deletions.is_empty() {
+        if write_head {
+            fetch_head::<H>(ctx, &[], &remote.url)?;
+        }
         effects::refs::publish(ctx, &*refs, &deletions, false)?;
         deletions.clear();
+    }
+    let _installed = receive::fetch(ctx, session, &*refs, &store, rows.iter().map(|row| row.new))?;
+    let rejected = updates::decide(ctx, &store, &mut rows)?;
+    if write_head {
+        fetch_head(ctx, if opts.atomic { &[] } else { &rows }, &remote.url)?;
     }
     if !(rejected && opts.atomic) {
         updates::publish(ctx, &*refs, args, &rows, &deletions, opts.dry_run)?;

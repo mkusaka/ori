@@ -43,6 +43,17 @@ pub struct UntrackedCache<'a, H: HashKind> {
     pub directories: Vec<UntrackedDir<'a, H>>,
     edges: Vec<(usize, &'a [u8], usize)>,
 }
+// Replayed directory entries must be components, never paths relative to
+// some other directory. Git marks collapsed untracked names with one '/'.
+pub(super) fn component(name: &[u8]) -> Result<()> {
+    if name.is_empty() || matches!(name, b"." | b"..") || memchr::memchr2(b'/', 0, name).is_some() {
+        return Err(bad());
+    }
+    Ok(())
+}
+pub(super) fn listing_name(name: &[u8]) -> Result<()> {
+    component(name.strip_suffix(b"/").unwrap_or(name))
+}
 fn string<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8]> {
     let len = memchr::memchr(0, rest).ok_or_else(bad)?;
     let s = take(rest, len)?;
@@ -107,15 +118,10 @@ impl<'a, H: HashKind> UntrackedCache<'a, H> {
             let children = varint(&mut rest)?;
             let name = string(&mut rest)?;
             if i != 0 {
+                component(name)?;
                 let (parent, left) = parents.last_mut().ok_or_else(bad)?;
-                if name.is_empty() || name.contains(&b'/') || matches!(name, b"." | b"..") {
-                    return Err(bad());
-                }
                 cache.edges.push((*parent, name, i));
-                *left -= 1;
-                if *left == 0 {
-                    parents.pop();
-                }
+                *left = left.checked_sub(1).ok_or_else(bad)?;
             } else if !name.is_empty() {
                 return Err(bad());
             }
@@ -124,12 +130,14 @@ impl<'a, H: HashKind> UntrackedCache<'a, H> {
                     return Err(bad());
                 }
                 parents.push((i, children));
+            } else {
+                while parents.last().is_some_and(|&(_, left)| left == 0) {
+                    parents.pop();
+                }
             }
             let start = rest;
             for _ in 0..nr {
-                if string(&mut rest)?.is_empty() {
-                    return Err(bad());
-                }
+                listing_name(string(&mut rest)?)?;
             }
             let untracked = start.get(..start.len() - rest.len()).ok_or_else(bad)?;
             cache.directories.push(UntrackedDir {

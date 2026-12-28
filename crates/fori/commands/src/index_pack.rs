@@ -36,8 +36,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 opts.strict |= bytes.starts_with(b"--strict=");
                 opts.fsck_objects = true;
                 let settings = bytes.splitn(2, |&b| b == b'=').nth(1).unwrap_or_default();
-                for setting in settings.split(|&b| matches!(b, b',' | b' ')).filter(|s| !s.is_empty()) {
-                    let mut pair = setting.splitn(2, |&b| b == b'=');
+                for setting in settings.split(|&b| matches!(b, b',' | b' ' | b'|')).filter(|s| !s.is_empty()) {
+                    let mut pair = setting.splitn(2, |&b| matches!(b, b'=' | b':'));
                     let key = pair.next().unwrap_or_default();
                     let value = pair.next().ok_or_else(|| Error::invalid("invalid fsck option"))?;
                     fsck.push((key, value));

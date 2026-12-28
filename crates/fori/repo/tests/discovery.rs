@@ -52,7 +52,7 @@ fn layouts() {
         let bare = root.join("bare");
         let repo = Repository::discover(&bare, &[]).unwrap();
         assert_eq!(repo.config.get("probe.value"), Some(git(&bare, &["config", "probe.value"]).trim_ascii_end()));
-        for name in ["normal/sub", "bare", "linked", "separate/sub", "sym"] {
+        for name in ["normal/sub", "bare", "linked", "relative", "separate/sub", "sym"] {
             let cwd = root.join(name);
             let l = Repository::discover(&cwd, &[]).unwrap().layout;
             for (flag, p) in [("--git-dir", &l.git_dir), ("--git-common-dir", &l.common_dir)] {
@@ -86,6 +86,7 @@ fn layouts() {
     std::os::unix::fs::symlink("refs/heads/main", root.join("sym/.git/HEAD")).unwrap();
     git(&root, &["init", "--separate-git-dir=meta", "separate"]);
     git(&root, &["-C", "normal", "worktree", "add", "--orphan", "-b", "other", "../linked"]);
+    git(&root, &["-C", "normal", "worktree", "add", "--relative-paths", "--orphan", "-b", "relative", "../relative"]);
     for p in ["normal/sub", "separate/sub"] {
         fs::create_dir(root.join(p)).unwrap()
     }

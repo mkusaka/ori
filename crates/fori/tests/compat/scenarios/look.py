@@ -128,6 +128,24 @@ def index_diff(r):
     yield step('diff', '--cached', '-p', '--', 'binary')
 
 
+def work_diff(r):
+    fork(r)
+    r.write('odd\tfile', b'new\n')
+    r.write('new', b'new\n')
+    r.setup('add', 'new')
+    r.write('file', b'ita')
+    r.setup('add', '-N', 'file')
+    (r.root / 'binary').unlink()
+    for cmd, rev in [('diff-files', ()), ('diff', ()), ('diff-index', ('HEAD',)), ('diff', ('HEAD',))]:
+        for flags in [(), ('--raw',), ('--name-status', '-z'), ('--name-only',), ('--stat', '--shortstat'),
+                      ('--numstat',), ('-p',), ('--quiet',), ('--exit-code',), ('-U0', '--full-index')]:
+            yield step(cmd, *flags, *rev)
+        yield step(cmd, '-p', *rev, '--', 'odd\tfile')
+    r.setup('rm', '--cached', 'odd\tfile')
+    yield step('diff-index', 'HEAD')
+    yield step('diff', 'HEAD')
+
+
 def files(r):
     yield step('ls-files', '-sz')
     fork(r)
@@ -226,6 +244,26 @@ def references(r):
     yield step('for-each-ref', '--format=%(HEAD)%(refname)', 'refs/heads')
 
 
+def log_show(r):
+    fork(r)
+    for args in [(), ('-10',), ('--oneline', '--decorate'), ('--oneline', '--all', '--decorate'),
+                 ('--abbrev-commit', '--date=iso'), ('--pretty=raw',), ('--pretty=full',),
+                 ('--pretty=fuller',), ('--pretty=short',), ('--pretty=reference',), ('--pretty=email', '-1'),
+                 ('--pretty=oneline',), ('--format=%H%x00%h %P %p %T %t%n%s',),
+                 ('--format=%an <%ae> %at %aD %ai %aI %as %cn %ce %cd %ct %cs',),
+                 ('--pretty=format:%h %d %s %D',), ('--format=%B', '-z'), ('--oneline', '--', 'binary'),
+                 ('-p',), ('--stat',), ('--oneline', '--stat'), ('--format=%s', '-p'),
+                 ('--oneline', '--first-parent', '-2'), ('--format=%s', '--reverse', 'HEAD~2..HEAD')]:
+        yield step('log', *args)
+    for args in [('HEAD^',), ('--stat', 'HEAD^'), ('--oneline', 'HEAD^'), ('-s', 'HEAD'),
+                 ('outer',), ('HEAD:binary',), ('HEAD:',), ('--format=%h%x00%s', 'HEAD^')]:
+        yield step('show', *args)
+    r.setup('notes', 'add', '-m', 'one note', 'HEAD')
+    yield step('log', '-2')
+    yield step('log', '--format=%s%n%N', '-2')
+    yield step('log', '--no-notes', '-2')
+
+
 def random_walk(r):
     rng = random.Random(17301)
     stream = []
@@ -253,4 +291,4 @@ cases = {'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random':
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged,
-         'diff-tree.look': tree_diff, 'diff-index.look': index_diff}
+         'log.show.look': log_show, 'diff-tree.look': tree_diff, 'diff-index.look': index_diff, 'diff-files.look': work_diff}

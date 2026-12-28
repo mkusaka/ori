@@ -53,6 +53,15 @@ impl<H: HashKind> Snapshot<H> {
     }
 
     pub(super) fn read(path: &Path) -> Result<Self> {
+        // Coarse racy slots form a superset; refine under the configured stat policy.
+        Self::read_with(path, |bytes, before| Image::open(bytes, StatData::from(before).mtime, false))
+    }
+
+    pub(super) fn read_for_diff(path: &Path) -> Result<Self> {
+        Self::read_with(path, |bytes, _| Image::open_for_diff(bytes))
+    }
+
+    fn read_with(path: &Path, open: impl FnOnce(Vec<u8>, &Metadata) -> Result<Image<H>>) -> Result<Self> {
         let err = |e| Error::io("read index", path, e);
         for _ in 0..3 {
             let mut file = match File::open(path) {
@@ -71,8 +80,7 @@ impl<H: HashKind> Snapshot<H> {
             if !same(&before, &file.metadata().map_err(err)?) {
                 continue;
             }
-            // Coarse racy slots form a superset; refine under the configured stat policy.
-            let index = Image::open(bytes, StatData::from(&before).mtime, false)?;
+            let index = open(bytes, &before)?;
             if index.extension(b"link").is_some() {
                 return Err(Error::unsupported("split index"));
             }

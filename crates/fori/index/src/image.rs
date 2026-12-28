@@ -41,6 +41,16 @@ impl<H: HashKind> Image<H> {
     pub fn open(bytes: Vec<u8>, timestamp: Timestamp, nanoseconds: bool) -> Result<Self> {
         Self::open_with(bytes, timestamp, nanoseconds, |_| Err(Error::unsupported("split index requires shared base")))
     }
+    /// Read-only cached diff needs neither a worktree timestamp nor an
+    /// eager directory table. Entries and ordering are still validated, and
+    /// directory queries use sorted path boundaries instead. No racy slots.
+    pub fn open_for_diff(bytes: Vec<u8>) -> Result<Self> {
+        let index = Index::<H>::decode::<false>(bytes, Timestamp::default(), false)?;
+        if index.shared_id()?.is_some() {
+            return Err(Error::unsupported("split index requires shared base"));
+        }
+        Ok(Self { index, delta: None })
+    }
     /// `shared` is called only with the checksum requested by a split index.
     pub fn open_with(
         bytes: Vec<u8>,

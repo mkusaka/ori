@@ -13,21 +13,37 @@ use std::{
 fn path(b: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(b))
 }
-fn expand_path(b: &[u8]) -> Result<PathBuf> {
-    if let Some(rest) = b.strip_prefix(b"~/") {
+pub(crate) fn expand_path(b: &[u8], real_home: bool) -> Result<PathBuf> {
+    if b.starts_with(b"%(prefix)/") {
+        return Err(Error::unsupported("config installation prefix"));
+    }
+    let Some(rest) = b.strip_prefix(b"~") else { return Ok(path(b).to_owned()) };
+    let (user, suffix) = rest.split_at(memchr::memchr(b'/', rest).unwrap_or(rest.len()));
+    let mut home = if user.is_empty() {
         let home = env::var_os("HOME").ok_or_else(|| Error::invalid("HOME not set"))?;
-        return Ok(PathBuf::from(home).join(path(rest)));
-    }
-    if b.starts_with(b"~") || b.starts_with(b"%(prefix)/") {
-        return Err(Error::unsupported("config path expansion"));
-    }
-    Ok(path(b).to_owned())
+        if real_home {
+            fs::canonicalize(&home).map_err(|e| Error::io("resolve HOME", &home, e))?.into_os_string()
+        } else {
+            home
+        }
+    } else {
+        let user = std::str::from_utf8(user).map_err(|_| Error::invalid("invalid account name"))?;
+        nix::unistd::User::from_name(user)
+            .ok()
+            .flatten()
+            .ok_or_else(|| Error::invalid("unknown account"))?
+            .dir
+            .into_os_string()
+    };
+    // PathBuf::join would discard HOME when the suffix begins with a slash.
+    home.push(OsStr::from_bytes(suffix));
+    Ok(home.into())
 }
 impl Config {
     pub fn path(&self, key: &str) -> Result<Option<PathBuf>> {
         match self.raw(key) {
             None => Ok(None),
-            Some(Some(b)) => expand_path(b).map(Some),
+            Some(Some(b)) => expand_path(b, false).map(Some),
             _ => Err(Error::invalid("missing path value")),
         }
     }
@@ -93,7 +109,7 @@ impl Includes {
                 prefix.push(b'/');
                 prefix.extend_from_slice(rest)
             } else {
-                let expanded = expand_path(p)?;
+                let expanded = expand_path(p, true)?;
                 if !expanded.is_absolute() {
                     prefix.extend_from_slice(b"**/")
                 }
@@ -170,7 +186,7 @@ impl Includes {
                     validate_only = true;
                 }
             }
-            let mut file = expand_path(v.ok_or_else(|| Error::invalid("missing include path"))?)?;
+            let mut file = expand_path(v.ok_or_else(|| Error::invalid("missing include path"))?, false)?;
             if !file.is_absolute() {
                 file = base(src)?.join(file)
             }

@@ -6,25 +6,32 @@ mod branch;
 mod cat_file;
 mod checkout_index;
 mod commit;
+mod config;
+mod count_objects;
 mod diff;
 mod diff_tree;
 mod effects;
 mod fetch;
 mod for_each_ref;
 mod index_pack;
+mod log;
 mod ls_files;
 mod ls_remote;
 mod merge_base;
+mod merge_file;
 mod options;
 mod pack_objects;
+mod pretty;
 mod ranges;
 mod read_tree;
 mod refs;
 mod remote;
+mod reset;
 mod restore;
 mod rev_list;
 mod rev_parse;
 mod revision;
+mod show;
 mod show_ref;
 mod stage;
 mod status;
@@ -32,7 +39,9 @@ mod switch;
 mod tag;
 mod transfer;
 mod update_ref;
+mod verify_pack;
 mod working;
+mod worktree;
 mod write_tree;
 
 use fori_core::{Error, HashKind, Reason, Result};
@@ -48,6 +57,10 @@ pub enum ExitStatus {
     Success = 0,
     Failure = 1,
     NoMatch = 2,
+    AlreadyExists = 3,
+    ConfigWrite = 4,
+    ConfigNothing = 5,
+    ConfigPattern = 6,
     Fatal = 128,
     Usage = 129,
 }
@@ -108,6 +121,7 @@ const COMMANDS: &[(&[u8], Driver)] = &[
     (b"rev-parse", rev_parse::run),
     (b"rev-list", rev_list::run),
     (b"merge-base", merge_base::run),
+    (b"merge-file", merge_file::run),
     (b"for-each-ref", for_each_ref::run),
     (b"branch", branch::run),
     (b"pack-refs", refs::pack),
@@ -116,9 +130,11 @@ const COMMANDS: &[(&[u8], Driver)] = &[
     (b"status", status::run),
     (b"add", add::run),
     (b"read-tree", read_tree::run),
+    (b"reset", reset::run),
     (b"restore", restore::run),
     (b"switch", switch::run),
     (b"checkout", switch::checkout),
+    (b"worktree", worktree::run),
     (b"write-tree", write_tree::run),
     (b"tag", tag::run),
     (b"update-ref", update_ref::run),
@@ -126,12 +142,18 @@ const COMMANDS: &[(&[u8], Driver)] = &[
     (b"diff", diff_tree::diff),
     (b"diff-tree", diff_tree::run),
     (b"diff-index", diff_tree::index),
+    (b"diff-files", diff_tree::files),
     (b"commit", commit::run),
+    (b"count-objects", count_objects::run),
+    (b"verify-pack", verify_pack::run),
+    (b"config", config::run),
     (b"cat-file", cat_file::run),
     (b"checkout-index", checkout_index::run),
     (b"index-pack", index_pack::run),
     (b"pack-objects", pack_objects::run),
     (b"ls-files", ls_files::run),
+    (b"log", log::run),
+    (b"show", log::show),
     (b"fetch", fetch::run),
     (b"ls-remote", ls_remote::run),
     (b"remote", remote::run),

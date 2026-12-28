@@ -34,6 +34,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let Some(pos) = args.iter().position(|arg| arg == "--") {
+        let (before, rest) = args.split_at(pos);
+        if let Some((_, paths)) = rest.split_first()
+            && !paths.is_empty()
+        {
+            return crate::restore::checkout_paths(ctx, before, paths);
+        }
+    }
     parse(ctx, args, true)
 }
 
@@ -164,11 +172,8 @@ fn resolve<H: HashKind>(
     } else {
         return Err(Error::invalid(format!("invalid reference: {}", String::from_utf8_lossy(&label))));
     };
-    if branch.as_deref().is_some_and(|name| name != old.name)
-        && (ctx.repo.layout.common_dir != ctx.repo.layout.git_dir
-            || ctx.repo.layout.common_dir.join("worktrees").exists())
-    {
-        return Err(Error::unsupported("branch occupancy in linked worktrees"));
+    if let Some(name) = branch.as_deref().filter(|name| *name != old.name) {
+        crate::worktree::check_branch(ctx, store, name)?;
     }
     let id = match (opts.create, existing) {
         (None, Some(id)) => id,
@@ -190,7 +195,8 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let to = revision::tree(&objects, target.id, &mut scratch)?;
     let committer = ctx.repo.config.committer()?;
     refs::log_policy(ctx)?;
-    if !transition(ctx, &objects, from, to, opts.discard, opts.create.is_none())? {
+    let operation = if opts.discard { Operation::Discard } else { Operation::Switch };
+    if !transition(ctx, &objects, from, to, operation, opts.create.is_none())? {
         return Ok(ExitStatus::Failure);
     }
     let old_hex = old.id.unwrap_or_else(Id::null).hex();
@@ -221,8 +227,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         message: &message,
     };
     refs::publish_as(ctx, &*store, &[edit], &committer)?;
-    refs::cleanup_auto_merge(ctx, &*store, &committer)?;
-    refs::cleanup_auto_merge(ctx, &*store, &committer)?;
+    clear_state(ctx, &*store, &committer)?;
     if !opts.quiet {
         let label = String::from_utf8_lossy(&target.label);
         if target.branch.is_none() {
@@ -238,14 +243,33 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     Ok(ExitStatus::Success)
 }
 
-fn transition<H: HashKind>(
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Operation {
+    Switch,
+    Discard,
+    Keep,
+    Merge,
+}
+
+pub(super) fn clear_state<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, committer: &[u8]) -> Result<()> {
+    // sequencer_post_commit_cleanup and remove_merge_branch_state each
+    // issue a deletion, even when AUTO_MERGE is missing.
+    refs::cleanup_auto_merge(ctx, store, committer)?;
+    for file in ["MERGE_LABELS", "MERGE_RR"] {
+        let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join(file));
+    }
+    refs::cleanup_auto_merge(ctx, store, committer)
+}
+
+pub(super) fn transition<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     from: Option<Id<H>>,
     to: Id<H>,
-    discard: bool,
+    operation: Operation,
     force_write: bool,
 ) -> Result<bool> {
+    let discard = operation == Operation::Discard;
     let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let lock = LockedIndex::<H>::take(ctx)?;
     let base = lock.base();
@@ -296,11 +320,26 @@ fn transition<H: HashKind>(
             current = slots.next();
             cached = current.map(|slot| base.index.entry(slot)).transpose()?;
         }
-        let trees = if discard { Trees::One } else { Trees::Two { old: prior, initial: base.metadata.is_none() } };
+        let trees = if discard || operation == Operation::Merge {
+            Trees::One
+        } else {
+            Trees::Two { old: prior, initial: base.metadata.is_none() }
+        };
         let index = entry.map(|e| Item { id: e.id, mode: e.mode });
         let mut state = PathState { path: RepoPath::new(path)?, trees, index, target: next, disk: Disk::Missing };
         if !discard && matches!(state.decide(Mode::IndexOnly), Ok(Change::Keep)) {
-            prime &= index == next;
+            if operation == Operation::Keep && index != next {
+                // reset --keep follows the two-tree checkout with an index-only reset.
+                updates.push(
+                    path,
+                    match next {
+                        Some(item) => Action::Stage(0, item.id, item.mode, Default::default(), Default::default()),
+                        None => Action::Remove,
+                    },
+                );
+            } else {
+                prime &= index == next;
+            }
             continue;
         }
         if !below_removal(path, &paths)

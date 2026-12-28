@@ -17,32 +17,11 @@ pub struct Smudge {
 }
 
 impl Smudge {
-    pub fn select(attrs: &Resolved<'_>, config: &fori_repo::Conversion) -> Result<Option<(Self, bool)>> {
-        if matches!(attrs.get(b"filter"), Attribute::Value(_)) {
-            return Err(Error::unsupported("checkout filter driver"));
-        }
-        let mode = match attrs.get(b"text") {
-            Attribute::Unspecified => attrs.get(b"crlf"),
-            mode => mode,
-        };
-        let explicit = match attrs.get(b"eol") {
-            Attribute::Value(b"lf") => Some(false),
-            Attribute::Value(b"crlf") => Some(true),
-            _ => None,
-        };
-        let crlf = match mode {
-            Attribute::Unset => false,
-            Attribute::Value(b"input") => explicit.unwrap_or(false),
-            Attribute::Set => explicit.unwrap_or(config.crlf),
-            Attribute::Value(b"auto") if explicit.unwrap_or(config.crlf) => {
-                return Err(Error::unsupported("automatic checkout CRLF detection"));
-            }
-            _ if explicit.is_some() => explicit == Some(true),
-            _ if config.auto => return Err(Error::unsupported("automatic checkout CRLF detection")),
-            _ => false,
-        };
+    pub fn select(attrs: &Resolved<'_>, config: &fori_repo::Conversion) -> Result<Option<(Self, crate::CheckoutEol)>> {
+        let eol = crate::CheckoutEol::select(config, attrs);
         let recipe = Self::preflight(attrs)?;
-        Ok((crlf || recipe.ident || !matches!(recipe.encoding, Encoding::Utf8)).then_some((recipe, crlf)))
+        Ok((eol != crate::CheckoutEol::Off || recipe.ident || !matches!(recipe.encoding, Encoding::Utf8))
+            .then_some((recipe, eol)))
     }
 
     pub fn preflight(attrs: &Resolved<'_>) -> Result<Self> {

@@ -1,0 +1,226 @@
+//! Worktree registrations live in the common directory. Read HEAD through
+//! scoped reference names, never by parsing a per-worktree HEAD file.
+use crate::{Context, ExitStatus, effects::refs, output_error};
+use fori_core::{Error, FileMode, Format, HashKind, Id, Result, Sha1, Sha256, TempFile};
+use fori_refs::{RefName, RefStore, Target};
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    io::{ErrorKind, Read, Write},
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
+
+struct Registration {
+    dir: PathBuf,
+    root: PathBuf,
+    head: Vec<u8>,
+    main: bool,
+    bare: bool,
+}
+
+fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::io("open worktree metadata", path, e)),
+    };
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024).read_to_end(&mut bytes).map_err(|e| Error::io("read worktree metadata", path, e))?;
+    if bytes.len() >= 1024 * 1024 || bytes.contains(&0) {
+        return Err(Error::corrupt("invalid worktree metadata"));
+    }
+    bytes.truncate(bytes.trim_ascii_end().len());
+    Ok(Some(bytes))
+}
+
+fn registrations(ctx: &Context<'_>) -> Result<Vec<Registration>> {
+    let layout = &ctx.repo.layout;
+    let dir = layout.common_dir.clone();
+    let bare = ctx.repo.config.boolean("core.bare", layout.worktree.is_none())?;
+    let mut root = dir.clone();
+    if root.file_name() == Some(OsStr::new(".git")) {
+        root.pop();
+    }
+    let main_head = if layout.git_dir == dir { b"HEAD".to_vec() } else { b"main-worktree/HEAD".to_vec() };
+    let directory = dir.join("worktrees");
+    let mut out = vec![Registration { dir, root, head: main_head, main: true, bare }];
+    let entries = match fs::read_dir(&directory) {
+        Ok(items) => items,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(Error::io("list worktrees", &directory, e)),
+    };
+    for item in entries {
+        let item = item.map_err(|e| Error::io("list worktrees", &directory, e))?;
+        let dir = item.path();
+        if !item.file_type().map_err(|e| Error::io("inspect worktree", &dir, e))?.is_dir() {
+            continue;
+        }
+        let Some(link) = read(&dir.join("gitdir"))? else { continue };
+        if link.is_empty() {
+            continue;
+        }
+        let mut root = PathBuf::from(OsStr::from_bytes(&link));
+        if root.file_name() == Some(OsStr::new(".git")) {
+            root.pop();
+        }
+        if root.is_relative() {
+            root = dir.join(root);
+            root = root.canonicalize().map_err(|e| Error::io("resolve worktree path", &root, e))?;
+        }
+        let head = [b"worktrees/".as_slice(), item.file_name().as_bytes(), b"/HEAD"].concat();
+        out.push(Registration { dir, root, head, main: false, bare: false });
+    }
+    if let Some(others) = out.get_mut(1..) {
+        others.sort_unstable_by(|a, b| a.root.as_os_str().cmp(b.root.as_os_str()));
+    }
+    Ok(out)
+}
+
+pub(super) fn check_branch<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, branch: &[u8]) -> Result<()> {
+    for wt in registrations(ctx)? {
+        if wt.bare || wt.dir == ctx.repo.layout.git_dir {
+            continue;
+        }
+        let mut occupied = store.resolve(RefName::new(&wt.head)?)?.name == branch;
+        let short = branch.strip_prefix(b"refs/heads/").unwrap_or(branch);
+        for file in ["rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"] {
+            if read(&wt.dir.join(file))?.is_some_and(|name| name == branch || name == short) {
+                occupied = true;
+            }
+        }
+        if occupied {
+            return Err(Error::invalid(format!(
+                "'{}' is already used by worktree at '{}'",
+                String::from_utf8_lossy(short),
+                wt.root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let Some((cmd, args)) = args.split_first() else { return Ok(ExitStatus::Usage) };
+    match cmd.as_bytes() {
+        b"list" => {
+            let mut porcelain = false;
+            let mut zero = false;
+            for arg in args {
+                match arg.as_bytes() {
+                    b"--porcelain" => porcelain = true,
+                    b"-z" => zero = true,
+                    _ => return Err(Error::unsupported("worktree list option")),
+                }
+            }
+            if !porcelain {
+                return Err(Error::unsupported("human worktree listing"));
+            }
+            match ctx.repo.layout.format {
+                Format::Sha1 => list::<Sha1>(ctx, zero),
+                Format::Sha256 => list::<Sha256>(ctx, zero),
+            }
+        }
+        b"lock" | b"unlock" => lock(ctx, args, cmd == "lock"),
+        _ => Err(Error::unsupported("worktree subcommand")),
+    }
+}
+
+fn list<H: HashKind>(ctx: &mut Context<'_>, zero: bool) -> Result<ExitStatus> {
+    let store = refs::store::<H>(ctx)?;
+    let mut out = Vec::new();
+    let end = if zero { 0 } else { b'\n' };
+    for wt in registrations(ctx)? {
+        out.extend_from_slice(b"worktree ");
+        out.extend_from_slice(wt.root.as_os_str().as_bytes());
+        out.push(end);
+        if wt.bare {
+            out.extend_from_slice(b"bare");
+            out.push(end);
+        } else {
+            let head = RefName::new(&wt.head)?;
+            let raw = store.read(head)?;
+            let resolved = store.resolve(head)?;
+            out.extend_from_slice(b"HEAD ");
+            out.extend_from_slice(resolved.id.unwrap_or_else(Id::null).hex().as_bytes());
+            out.push(end);
+            match raw {
+                Some(Target::Symbolic(_)) => {
+                    out.extend_from_slice(b"branch ");
+                    out.extend_from_slice(&resolved.name);
+                    out.push(end);
+                }
+                Some(Target::Direct(..)) => {
+                    out.extend_from_slice(b"detached");
+                    out.push(end);
+                }
+                None => (),
+            }
+        }
+        if !wt.main {
+            if let Some(reason) = read(&wt.dir.join("locked"))? {
+                let reason = reason.trim_ascii();
+                out.extend_from_slice(b"locked");
+                if !reason.is_empty() {
+                    out.push(b' ');
+                    if zero {
+                        out.extend_from_slice(reason);
+                    } else {
+                        fori_diff::quote_path(&mut out, reason, ctx.repo.config.boolean("core.quotepath", true)?);
+                    }
+                }
+                out.push(end);
+            } else if !wt.root.join(".git").try_exists().map_err(|e| Error::io("inspect worktree", &wt.root, e))? {
+                out.extend_from_slice(b"prunable gitdir file points to non-existent location");
+                out.push(end);
+            }
+        }
+        out.push(end);
+    }
+    ctx.out.write_all(&out).map_err(output_error)?;
+    Ok(ExitStatus::Success)
+}
+
+fn lock(ctx: &Context<'_>, args: &[OsString], acquire: bool) -> Result<ExitStatus> {
+    let (name, reason) = match args {
+        [name] if !name.as_bytes().starts_with(b"-") => (name, b"".as_slice()),
+        [flag, reason, name] if acquire && flag == "--reason" => (name, reason.as_bytes()),
+        [arg, name] if acquire && arg.as_bytes().starts_with(b"--reason=") => {
+            (name, arg.as_bytes().strip_prefix(b"--reason=").unwrap_or_default())
+        }
+        _ => return Ok(ExitStatus::Usage),
+    };
+    let trees = registrations(ctx)?;
+    let mut matches = trees.iter().filter(|wt| wt.root.ends_with(name));
+    let mut selected = matches.next();
+    if selected.is_none() || matches.next().is_some() {
+        let full = ctx.cwd.join(name).canonicalize().ok();
+        selected = trees.iter().find(|wt| Some(&wt.root) == full.as_ref());
+    }
+    let label = name.to_string_lossy();
+    let wt = selected.ok_or_else(|| Error::invalid(format!("'{label}' is not a working tree")))?;
+    if wt.main {
+        return Err(Error::invalid("The main working tree cannot be locked or unlocked"));
+    }
+    let path = wt.dir.join("locked");
+    let old = read(&path)?;
+    if acquire {
+        if let Some(old) = old.as_deref().map(<[u8]>::trim_ascii) {
+            let extra =
+                if old.is_empty() { String::new() } else { format!(", reason: {}", String::from_utf8_lossy(old)) };
+            return Err(Error::invalid(format!("'{label}' is already locked{extra}")));
+        }
+        let mut file = TempFile::new(&wt.dir, FileMode::Normal)?;
+        file.write_all(reason).map_err(|e| Error::io("write worktree lock", &path, e))?;
+        if !reason.is_empty() && !reason.ends_with(b"\n") {
+            file.write_all(b"\n").map_err(|e| Error::io("write worktree lock", &path, e))?;
+        }
+        file.persist_new(&path)?;
+    } else {
+        if old.is_none() {
+            return Err(Error::invalid(format!("'{label}' is not locked")));
+        }
+        fs::remove_file(&path).map_err(|e| Error::io("unlock worktree", &path, e))?;
+    }
+    Ok(ExitStatus::Success)
+}

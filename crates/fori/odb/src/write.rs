@@ -1,3 +1,4 @@
+mod tiny;
 use super::{ObjectStore, loose_path};
 use fori_core::{Error, FileMode, HashKind, Id, ObjectHasher, ObjectKind, Reason, Result, TempFile, hash_object};
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_NOW, utimensat};
@@ -160,23 +161,25 @@ impl<H: HashKind> Transaction<'_, H> {
             return Ok(id);
         }
         let path = self.private_dir()?.join(id.hex().as_str());
-        let z =
-            self.compressor.get_or_insert_with(|| Deflate::new(self.store.options.compression.unwrap_or(1), true, 15));
+        let level = self.store.options.compression.unwrap_or(1);
         let mut temp = TempFile::new(
             path.parent().ok_or_else(|| Error::invalid("missing private directory"))?,
             FileMode::ReadOnly,
         )?;
-        let result = (|| {
-            let mut out = io::BufWriter::new(&mut temp);
-            header(z, kind, data.len() as u64, &mut out)?;
-            if !data.is_empty() {
-                compress(z, data, &mut out)?;
-            }
-            compress(z, &[], &mut out)?;
-            out.flush().map_err(|e| Error::io("write object", &path, e))
-        })();
-        z.reset();
-        result?;
+        if level != 1 || !tiny::encode(kind, data, &mut temp)? {
+            let z = self.compressor.get_or_insert_with(|| Deflate::new(level, true, 15));
+            let result = (|| {
+                let mut out = io::BufWriter::new(&mut temp);
+                header(z, kind, data.len() as u64, &mut out)?;
+                if !data.is_empty() {
+                    compress(z, data, &mut out)?;
+                }
+                compress(z, &[], &mut out)?;
+                out.flush().map_err(|e| Error::io("write object", &path, e))
+            })();
+            z.reset();
+            result?;
+        }
         self.store.finish(&temp)?;
         temp.persist(&path)?;
         self.pending.insert(id, path);

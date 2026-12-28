@@ -61,7 +61,7 @@ impl<H: HashKind> PublishTrees<H> for Repo {
     }
 }
 fn image<H: HashKind>(bytes: Vec<u8>) -> Result<Image<H>> {
-    Image::open(bytes, Default::default(), false)
+    Image::open_for_diff(bytes)
 }
 fn installed<H: HashKind>(index: &Index<H>, payload: &[u8], skip_hash: bool) -> Result<Vec<u8>> {
     let plan = index.splice(&[], &WriteOptions { skip_hash, ..Default::default() })?;

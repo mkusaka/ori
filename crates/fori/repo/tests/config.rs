@@ -67,6 +67,16 @@ fn list() {
         assert!(repo.config.boolean("demo.flag", false).unwrap());
         assert!(!repo.config.boolean("demo.empty", true).unwrap());
         assert_eq!(repo.config.path("demo.path").unwrap(), Some(cwd.join("folder")));
+        for path in ["~", "~//sub", "~root/.config", "~fori-no-such-user/test"] {
+            let setting = format!("demo.path={path}");
+            let result = git().args(["-c", &setting, "config", "--path", "demo.path"]).output().unwrap();
+            let repo = Repository::discover(&cwd, &[setting.into()]).unwrap();
+            let actual = repo.config.path("demo.path");
+            assert_eq!(actual.is_ok(), result.status.success(), "{path}");
+            if let Ok(Some(value)) = actual {
+                assert_eq!(value.as_os_str().as_bytes(), result.stdout.trim_ascii_end())
+            }
+        }
         fs::write(".git/more", b"[remote \"bad\"]\nurl=bad\n").unwrap();
         assert!(Repository::discover(&cwd, &[]).is_err());
         assert!(!git().args(["config", "--list"]).output().unwrap().status.success());

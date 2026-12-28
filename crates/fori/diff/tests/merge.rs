@@ -81,13 +81,19 @@ fn sparse<H: HashKind>() -> Result<()> {
     let old = db.add(0o100644, b"old\n".to_vec())?;
     let left = db.add(0o100644, b"left\n".to_vec())?;
     let right = db.add(0o100644, b"right\n".to_vec())?;
-    let mut large = Vec::new();
-    for i in 0..10000 {
-        append_entry(&mut large, TreeEntry { name: format!("f{i:05}").as_bytes(), item: old })?;
+    // Keep fixture allocation identical for the two allocation-counter runs.
+    use std::fmt::Write;
+    let mut large = Vec::with_capacity(500_000);
+    let mut name = String::with_capacity(6);
+    let count = if std::env::var("FORI_MERGE_SMALL_CONTROL").as_deref() == Ok("1") { 1 } else { 10000 };
+    for i in 0..count {
+        name.clear();
+        write!(name, "f{i:05}").map_err(|_| Error::invalid("name"))?;
+        append_entry(&mut large, TreeEntry { name: name.as_bytes(), item: old })?;
     }
     let dir = db.add(DIRECTORY, large)?;
     // Remove the packed bytes, not just a read counter. All the merger
-    // can see of these 10,000 names is a single fixed-size opaque id.
+    // can see of these names is a single fixed-size opaque id.
     assert!(db.objects.remove(&dir.id).is_some());
     let mut root = |x, y| db.tree(&[(b"d.c", old), (b"d", dir), (b"x", x), (b"y", y)]);
     let base = root(old, old)?;
@@ -105,8 +111,9 @@ fn sparse<H: HashKind>() -> Result<()> {
     assert_eq!(result.plan.checkout, BTreeMap::from([(b"y".to_vec(), Some(right))]));
     let reads = (db.trees.load(Relaxed), db.blobs.load(Relaxed));
     eprintln!(
-        "{}-byte ids, 10003 files, two edits: {} tree reads, {} blob reads; 10000 unchanged entries unavailable, only root rebuilt",
+        "{}-byte ids, {} files, two edits: {} tree reads, {} blob reads; {count} unchanged entries unavailable, only root rebuilt",
         H::LEN,
+        count + 3,
         reads.0,
         reads.1
     );

@@ -18,6 +18,7 @@ struct Options<'a> {
     staged: bool,
     work: bool,
     stage: u8,
+    overlay: bool,
     paths: Vec<OsString>,
 }
 
@@ -48,6 +49,28 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => opts.paths.push(arg.clone()),
         }
     }
+    dispatch(ctx, opts)
+}
+
+pub(super) fn checkout_paths(ctx: &Context<'_>, before: &[OsString], paths: &[OsString]) -> Result<ExitStatus> {
+    let mut opts = Options { work: true, overlay: true, paths: paths.to_vec(), ..Options::default() };
+    for arg in before {
+        match arg.as_bytes() {
+            b"--ours" | b"-2" => opts.stage = 2,
+            b"--theirs" | b"-3" => opts.stage = 3,
+            b"--quiet" | b"-q" => (),
+            b"--no-overlay" => opts.overlay = false,
+            name if !name.starts_with(b"-") && opts.source.is_none() => {
+                opts.source = Some(name);
+                opts.staged = true;
+            }
+            _ => return Err(Error::unsupported("path checkout option")),
+        }
+    }
+    dispatch(ctx, opts)
+}
+
+fn dispatch(ctx: &Context<'_>, mut opts: Options<'_>) -> Result<ExitStatus> {
     opts.work |= !opts.staged;
     if opts.stage != 0 && (opts.staged || opts.source.is_some()) {
         return Err(Error::invalid("cannot combine stage selection and a tree source"));
@@ -136,7 +159,7 @@ fn select<'a, H: HashKind>(
             position = position.checked_add(1).ok_or_else(|| Error::corrupt("tree path count"))?;
             next = source.get(position)?;
         }
-        if !spec.matches(path, None)? {
+        if (opts.overlay && opts.source.is_some() && target.is_none()) || !spec.matches(path, None)? {
             continue;
         }
         for (check, matched) in &mut checks {

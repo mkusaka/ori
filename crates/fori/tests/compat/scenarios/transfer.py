@@ -54,6 +54,28 @@ def urls(r):
     yield step('remote', 'get-url', '--push', 'z')
 
 
+def edit_remote(r):
+    seed(r)
+    yield step('remote', 'add', '--no-tags', 'up', '.')
+    yield step('remote', 'add', 'up', 'duplicate')
+    yield step('remote', 'set-url', 'up', 'first')
+    yield step('remote', 'set-url', '--add', 'up', 'second')
+    yield step('remote', 'set-url', '--push', 'up', 'publish')
+    yield step('remote', 'get-url', '--all', 'up')
+    yield step('remote', 'set-url', '--delete', 'up', '^second$')
+    yield step('remote', 'set-url', 'up', '.', 'first')
+    r.setup('config', 'branch.main.remote', 'up')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    r.setup('config', 'remote.pushDefault', 'up')
+    r.setup('fetch', 'up')
+    yield step('remote', 'rename', 'up', 'peer')
+    yield step('remote', '-v')
+    yield step('config', '--local', '--list')
+    yield step('remote', 'remove', 'peer')
+    yield step('config', '--local', '--list')
+    yield step('remote', 'rm', 'missing')
+
+
 def fetch_branch(r, ssh=False):
     seed(r)
     r.setup('clone', '-q', '--no-local', '.', '../source')
@@ -76,6 +98,20 @@ cat >>hook-log
     yield step('fetch', '--dry-run', '--porcelain', url, 'topic:other')
     yield step('fetch', '--atomic', '--porcelain', url, 'topic:other')
     r.setup('fsck', '--full', '--strict')
+
+
+def prune_order(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', '.')
+    r.setup('fetch', '--no-tags', 'origin')
+    r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+printf '%s\\n' "$1" >>hook-log
+cat >>hook-log
+cat .git/FETCH_HEAD >>hook-log
+''').chmod(0o755)
+    for opts in ([], ['--atomic']):
+        r.setup('update-ref', 'refs/remotes/origin/gone', 'HEAD')
+        yield step('fetch', '--porcelain', '--no-tags', '--prune', *opts, 'origin')
 
 
 def mapped(r, ssh=False):
@@ -113,6 +149,6 @@ def mapped(r, ssh=False):
     r.setup('fsck', '--full', '--strict')
 
 
-cases = {'ls-remote.local': listing, 'ls-remote.ssh': ssh_listing, 'remote.urls': urls,
+cases = {'ls-remote.local': listing, 'ls-remote.ssh': ssh_listing, 'remote.urls': urls, 'remote.edit': edit_remote,
          'fetch.branch': fetch_branch, 'fetch.ssh': lambda r: fetch_branch(r, ssh=True),
-         'fetch.mapping': mapped, 'fetch.mapping-ssh': lambda r: mapped(r, ssh=True)}
+         'fetch.prune-order': prune_order, 'fetch.mapping': mapped, 'fetch.mapping-ssh': lambda r: mapped(r, ssh=True)}

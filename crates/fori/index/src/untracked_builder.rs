@@ -55,21 +55,22 @@ impl<H: HashKind> UntrackedBuilder<H> {
         })
     }
     pub fn push(&mut self, d: UntrackedDir<'_, H>) -> Result<()> {
-        if d.name.is_empty() != (self.count == 0)
-            || matches!(d.name, b"." | b"..")
-            || memchr::memchr2(0, b'/', d.name).is_some()
-            || self.count >= u32::MAX as usize
-        {
+        if self.count >= u32::MAX as usize || (self.count == 0 && !d.name.is_empty()) {
             return Err(bad());
+        }
+        if self.count != 0 {
+            crate::untracked::component(d.name)?;
         }
         let pending = self.pending.checked_sub(1).and_then(|n| n.checked_add(d.children)).ok_or_else(bad)?;
         let names = if d.stat.is_some() { d.untracked } else { b"" };
-        if !names.is_empty()
-            && (!names.ends_with(&[0]) || names.starts_with(&[0]) || memchr::memmem::find(names, b"\0\0").is_some())
-        {
-            return Err(bad());
+        let mut count = 0;
+        if !names.is_empty() {
+            for name in names.strip_suffix(&[0]).ok_or_else(bad)?.split(|&b| b == 0) {
+                crate::untracked::listing_name(name)?;
+                count += 1;
+            }
         }
-        varint(&mut self.dirs, memchr::memchr_iter(0, names).count(), 0);
+        varint(&mut self.dirs, count, 0);
         varint(&mut self.dirs, d.children, 0);
         self.dirs.extend_from_slice(d.name);
         self.dirs.push(0);

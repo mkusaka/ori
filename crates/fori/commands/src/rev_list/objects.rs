@@ -1,0 +1,47 @@
+use super::{Listing,output_error,ranges,revision};
+use crate::Context;
+use fori_core::{Error,HashKind,Id,ObjectKind,Result};
+use fori_diff::TreeIter;
+use fori_history::{Commit,History,Need,Page,Tag};
+use fori_odb::ObjectStore;
+use std::collections::HashSet;
+
+pub(super) struct Objects<H:HashKind>{
+    seen:HashSet<Id<H>>,pub(super) roots:Vec<Id<H>>,tags:Vec<Id<H>>,path:Vec<u8>,bytes:Vec<u8>,names:bool,count:bool,total:usize,
+}
+impl<H:HashKind> Objects<H>{
+    pub(super) fn prepare(ctx:&Context<'_>,store:&ObjectStore<H>,list:&Listing<'_>,negative:&[Id<H>],history:&mut History<'_,H>)->Result<Self>{
+        if list.sides||!list.walk.paths.is_empty(){return Err(Error::unsupported("object traversal with paths or sides"));}
+        let mut result=Self{seen:HashSet::new(),roots:Vec::new(),tags:Vec::new(),path:Vec::new(),bytes:Vec::new(),names:!list.no_names,count:true,total:0};
+        let mut buf=Vec::new();let mut inverted=false;
+        for &arg in &list.revs{
+            if arg==b"--not"{inverted=!inverted;continue;}
+            if inverted||arg.starts_with(b"^"){continue;}
+            match arg{
+                b"--all"|b"--tags"=>{let refs=revision::refs::<H>(&ctx.repo.layout)?;ranges::ref_pages(&*refs,b"refs/tags/",|page|{for row in page.rows(){result.tags.push(row.id);}Ok(())})?;},
+                _ if !arg.starts_with(b"-")&&!arg.windows(2).any(|p|p==b"..")&&!arg.starts_with(b":/")=>result.tags.push(revision::resolve(ctx,arg)?.id),
+                _=>{}
+            }
+        }
+        if !negative.is_empty(){let mut walk=history.walk(negative,Default::default())?;let mut page=Page::default();while walk.read_page(Need::Bodies,64,&mut page)?{for (_,raw) in page.bodies(){result.tree(store,Commit::<H>::parse(raw)?.tree,0,&mut buf)?;}}}
+        result.total=0;result.count=list.count;Ok(result)
+    }
+    fn record(&mut self,id:Id<H>){self.total=self.total.saturating_add(1);if !self.count{self.bytes.extend_from_slice(id.hex().as_bytes());if self.names{self.bytes.push(b' ');self.bytes.extend_from_slice(self.path.split(|&b|b==b'\n').next().unwrap_or_default());}self.bytes.push(b'\n');}}
+    fn tree(&mut self,store:&ObjectStore<H>,id:Id<H>,depth:usize,buf:&mut Vec<u8>)->Result<()>{
+        if !self.seen.insert(id){return Ok(());}
+        if depth>=128{return Err(Error::unsupported("tree depth"));}
+        self.record(id);
+        if store.read(&id,buf)?!=ObjectKind::Tree{return Err(Error::corrupt("expected tree"));}
+        let mut child=Vec::new();let base=self.path.len();
+        for row in TreeIter::<H>::new(buf){let e=row?;if e.item.mode==0o160000{continue;}
+            if base!=0{self.path.push(b'/');}self.path.extend_from_slice(e.name);
+            if e.item.mode==0o040000{self.tree(store,e.item.id,depth.saturating_add(1),&mut child)?;}else if self.seen.insert(e.item.id){self.record(e.item.id);}
+            self.path.truncate(base);
+        }Ok(())
+    }
+    pub(super) fn finish(mut self,store:&ObjectStore<H>,ctx:&mut Context<'_>)->Result<usize>{
+        let mut buf=Vec::new();for mut id in std::mem::take(&mut self.tags){while !self.seen.contains(&id)&&store.header(&id)?.0==ObjectKind::Tag{self.seen.insert(id);store.read(&id,&mut buf)?;let tag=Tag::<H>::parse(&buf)?;self.path.extend_from_slice(tag.name);self.record(id);self.path.clear();id=tag.target;}}
+        for root in std::mem::take(&mut self.roots){self.tree(store,root,0,&mut buf)?;ctx.out.write_all(&self.bytes).map_err(output_error)?;self.bytes.clear();}
+        ctx.out.write_all(&self.bytes).map_err(output_error)?;Ok(self.total)
+    }
+}

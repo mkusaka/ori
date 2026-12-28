@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 jiff.workspace = true
+regex.workspace = true
 fori-core.workspace = true
 fori-diff.workspace = true
 fori-history.workspace = true

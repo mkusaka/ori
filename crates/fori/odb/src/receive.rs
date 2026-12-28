@@ -13,8 +13,10 @@ use std::sync::{Arc, Mutex};
 mod existing;
 mod fsck;
 mod stages;
+mod stats;
 pub use fsck::{Fsck, FsckScope};
 pub use stages::{Received, Verified};
+pub use stats::PackStat;
 #[cfg(test)]
 mod mutations;
 mod publish;

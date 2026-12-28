@@ -1,7 +1,9 @@
-use crate::{Context, ExitStatus, effects::refs, ranges, refs::branch_name, revision};
+mod tracking;
+use crate::{Context, ExitStatus, config, effects::refs, ranges, refs::branch_name, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore, Target};
 use std::{ffi::OsString, fs, io::ErrorKind, os::unix::ffi::OsStrExt, path::Path};
+use tracking::Mode;
 
 pub(super) fn handles(args: &[OsString]) -> bool {
     let mut positional = false;
@@ -38,7 +40,10 @@ struct Options<'a> {
     force: bool,
     log: bool,
     quiet: bool,
-    no_track: bool,
+    track: Mode,
+    upstream: Option<&'a [u8]>,
+    unset: bool,
+    describe: bool,
     names: Vec<&'a [u8]>,
 }
 
@@ -54,7 +59,16 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--delete" => opts.delete = true,
             b"--force" => opts.force = true,
             b"--create-reflog" => opts.log = true,
-            b"--no-track" => opts.no_track = true,
+            b"--no-track" => opts.track = Mode::None,
+            b"--track" | b"--track=direct" => opts.track = Mode::Direct,
+            b"--track=inherit" => opts.track = Mode::Inherit,
+            b"--unset-upstream" => opts.unset = true,
+            b"--edit-description" => opts.describe = true,
+            b"--set-upstream-to" | b"-u" => {
+                opts.upstream = Some(args.next().ok_or_else(|| Error::invalid("missing upstream"))?);
+            }
+            [b'-', b'u', target @ ..] => opts.upstream = Some(target),
+            arg if arg.starts_with(b"--set-upstream-to=") => opts.upstream = arg.strip_prefix(b"--set-upstream-to="),
             b"--quiet" => opts.quiet = true,
             [b'-', flags @ ..] if !flags.is_empty() => {
                 for &flag in flags {
@@ -65,6 +79,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                             opts.delete = true;
                         }
                         b'f' => opts.force = true,
+                        b't' => opts.track = Mode::Direct,
                         b'q' => opts.quiet = true,
                         _ => return Err(Error::unsupported("branch option")),
                     }
@@ -81,6 +96,15 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitStatus> {
     let store = refs::store::<H>(ctx)?;
+    if opts.describe {
+        return description(ctx, &*store, opts);
+    }
+    if opts.upstream.is_some() || opts.unset {
+        if opts.upstream.is_some() && opts.unset {
+            return Ok(ExitStatus::Usage);
+        }
+        return tracking::update(ctx, &*store, opts);
+    }
     if opts.delete {
         return delete(ctx, &*store, opts);
     }
@@ -99,15 +123,8 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
     }
     let head = store.resolve(RefName::new(b"HEAD")?)?;
     let start = rest.first().copied().unwrap_or_else(|| head.name.strip_prefix(b"refs/heads/").unwrap_or(b"HEAD"));
-    if !opts.no_track {
-        let config = &ctx.repo.config;
-        if config.raw("branch.autosetupmerge").is_some()
-            || config.raw("branch.autosetuprebase").is_some()
-            || revision::resolve::<H>(ctx, start)?.name.is_some_and(|n| n.starts_with(b"refs/remotes/"))
-        {
-            return Err(Error::unsupported("automatic branch tracking"));
-        }
-    }
+    let short = full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("invalid branch"))?;
+    let tracking = tracking::plan::<H>(ctx, short, start, opts.track)?;
     let id = ranges::commit(ctx, &ctx.objects::<H>()?, start)?;
     let prefix = if existing { b"branch: Reset to ".as_slice() } else { b"branch: Created from " };
     let edit = Edit {
@@ -118,6 +135,9 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
         message: &[prefix, start].concat(),
     };
     refs::publish(ctx, &*store, &[edit], opts.log)?;
+    if let Some(plan) = tracking {
+        plan.install(ctx, short, opts.quiet)?;
+    }
     Ok(ExitStatus::Success)
 }
 
@@ -131,6 +151,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let mut result = ExitStatus::Success;
     let mut names = Vec::new();
     let mut messages = Vec::new();
+    let mut sections = Vec::new();
     for &short in &opts.names {
         let full = branch_name(ctx, short)?;
         let name = RefName::new(&full)?;
@@ -148,13 +169,14 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
                 continue;
             }
         };
-        let section = [b"branch.".as_slice(), short, b"."].concat();
-        if ctx.repo.config.entries().any(|(_, k, _)| k.starts_with(&section)) {
-            return Err(Error::unsupported("delete configured branch"));
-        }
+        let short = full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("invalid branch"))?;
         if !opts.force
-            && !ranges::history(ctx, &objects)?
-                .is_ancestor(id, head.id.ok_or_else(|| Error::invalid("missing HEAD"))?)?
+            && !ranges::history(ctx, &objects)?.is_ancestor(
+                id,
+                tracking::upstream(&ctx.repo.config, store, short)?
+                    .or(head.id)
+                    .ok_or_else(|| Error::invalid("missing HEAD"))?,
+            )?
         {
             eprintln!("error: the branch '{}' is not fully merged", String::from_utf8_lossy(short));
             result = ExitStatus::Failure;
@@ -165,13 +187,73 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             let abbrev = revision::abbreviated(&objects, id, &hex, minimum)?;
             messages.push([b"Deleted branch ".as_slice(), short, b" (was ", abbrev, b")."].concat());
         }
+        let section = [b"branch.".as_slice(), short].concat();
+        if ctx.repo.config.entries().any(|(_, k, _)| k.rsplitn(2, |&c| c == b'.').nth(1) == Some(&section)) {
+            sections.push(section);
+        }
         names.push(refs::UnconditionalDelete(full));
     }
     refs::delete_names(ctx, store, &names)?;
+    for section in sections {
+        config::remove_local(ctx, &section)?;
+    }
     for message in messages {
         ctx.line(&message)?;
     }
     Ok(result)
+}
+
+fn description<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts: &Options<'_>) -> Result<ExitStatus> {
+    use config::editor;
+    if opts.delete || opts.upstream.is_some() || opts.unset || opts.names.len() > 1 {
+        return Ok(ExitStatus::Usage);
+    }
+    let full = match opts.names.first() {
+        Some(name) => branch_name(ctx, name)?,
+        None => store.resolve(RefName::new(b"HEAD")?)?.name,
+    };
+    let short =
+        full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("cannot give description to detached HEAD"))?;
+    if store.resolve(RefName::new(&full)?)?.id.is_none() {
+        eprintln!("error: no branch named '{}'", String::from_utf8_lossy(short));
+        return Ok(ExitStatus::Failure);
+    }
+    let key = [b"branch.".as_slice(), short, b".description"].concat();
+    let old = ctx.repo.config.entries().rev().find(|(_, k, _)| *k == key).and_then(|(_, _, v)| v);
+    let mut template = old.unwrap_or_default().to_vec();
+    if !template.ends_with(b"\n") {
+        template.push(b'\n');
+    }
+    let c = editor::comment(ctx)?;
+    // Git builtin/branch.c:edit_branch_description.
+    template.extend_from_slice(
+        &[
+            c,
+            b" Please edit the description for the branch\n",
+            c,
+            b"   ",
+            short,
+            b"\n",
+            c,
+            b" Lines starting with '",
+            c,
+            b"' will be stripped.\n",
+        ]
+        .concat(),
+    );
+    let raw = match editor::edit(ctx, "EDIT_DESCRIPTION", &template) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return Ok(ExitStatus::Failure);
+        }
+    };
+    let mut value = Vec::new();
+    editor::strip(&raw, Some(c), &mut value);
+    if !value.is_empty() || old.is_some() {
+        config::set_local(ctx, &key, (!value.is_empty()).then_some(value.as_slice()))?;
+    }
+    Ok(ExitStatus::Success)
 }
 
 fn in_use<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, branch: &[u8]) -> Result<bool> {

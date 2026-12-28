@@ -21,6 +21,7 @@ mod stat;
 #[cfg(test)]
 mod storage_tests;
 mod undo;
+pub use undo::ResolveUndo;
 mod untracked;
 mod untracked_builder;
 use decode::{bad, take, word};
@@ -88,6 +89,9 @@ impl<H: HashKind> Index<H> {
         Self::parse_at(bytes, Timestamp::default(), false)
     }
     fn parse_at(bytes: Vec<u8>, time: Timestamp, nanos: bool) -> Result<Self> {
+        Self::decode::<true>(bytes, time, nanos)
+    }
+    fn decode<const RANGES: bool>(bytes: Vec<u8>, time: Timestamp, nanos: bool) -> Result<Self> {
         let (body, trailer) =
             bytes.split_at_checked(bytes.len().checked_sub(H::LEN).ok_or_else(bad)?).ok_or_else(bad)?;
         let checksum = Id::<H>::from_bytes(trailer).ok_or_else(bad)?;
@@ -100,10 +104,7 @@ impl<H: HashKind> Index<H> {
             return Err(Error::unsupported("index version"));
         }
         let count = word(&mut data)? as usize;
-        let layout = layout::Layout::read::<H>(&mut data, body, count, version, time, nanos)?;
-        if option_env!("FORI_IMAGE_TRACE").is_some() {
-            eprintln!("Index decode: {count} rows checksum={}", checksum.hex().as_str());
-        }
+        let layout = layout::Layout::read::<H, RANGES>(&mut data, body, count, version, time, nanos)?;
         let end = body.len() - data.len();
         let mut extensions = Vec::new();
         while !data.is_empty() {

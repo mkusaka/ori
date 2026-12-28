@@ -24,7 +24,7 @@ pub struct Received<'a, H: HashKind> {
     pub(super) options: ReceiveOptions,
     store: &'a ObjectStore<H>,
 }
-pub struct Verified<'a, H: HashKind>(Received<'a, H>);
+pub struct Verified<'a, H: HashKind>(pub(super) Received<'a, H>);
 
 impl<'a, H: HashKind> Received<'a, H> {
     pub fn verify(self, links: &mut impl Connectivity<H>) -> Result<Verified<'a, H>> {

@@ -14,6 +14,9 @@ use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 #[derive(Default)]
 struct Options<'a> {
     tree: Option<&'a [u8]>,
+    earlier: Vec<&'a [u8]>,
+    update: bool,
+    aggressive: bool,
     merge: bool,
     reset: bool,
     dry_run: bool,
@@ -33,6 +36,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 b"--reset" => opts.reset = true,
                 b"-i" => index_only = true,
                 b"-m" => opts.merge = true,
+                b"--aggressive" => opts.aggressive = true,
+                b"-u" => opts.update = true,
+                b"-mu" | b"-um" => {
+                    opts.update = true;
+                    opts.merge = true;
+                }
                 b"-mi" | b"-im" => {
                     opts.merge = true;
                     index_only = true;
@@ -40,12 +49,23 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 b"--dry-run" | b"-n" => opts.dry_run = true,
                 _ => return Err(Error::unsupported("read-tree option")),
             }
-        } else if opts.tree.replace(arg).is_some() {
-            return Err(Error::unsupported("read-tree with multiple trees"));
+        } else if let Some(previous) = opts.tree.replace(arg) {
+            opts.earlier.push(previous);
         }
     }
     if empty && opts.tree.is_some() {
         return Err(Error::invalid("passing trees as arguments contradicts --empty"));
+    }
+    if opts.update && (index_only || !(opts.merge || opts.reset)) {
+        return Err(Error::invalid("invalid read-tree -u combination"));
+    }
+    if !opts.earlier.is_empty() && (!opts.merge || opts.earlier.len() > 2 || !index_only && !opts.update) {
+        return Err(Error::unsupported("read-tree combination"));
+    }
+    if opts.update
+        && (opts.dry_run || opts.earlier.len() > 1 || ctx.repo.config.boolean("core.sparsecheckout", false)?)
+    {
+        return Err(Error::unsupported("read-tree worktree options"));
     }
     if opts.merge && opts.reset {
         return Err(Error::invalid("which one? -m, --reset, or --prefix?"));
@@ -54,7 +74,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if opts.tree.is_none() {
             return Err(Error::invalid("you must specify at least one tree to merge"));
         }
-        if opts.merge && !index_only {
+        if opts.merge && !index_only && !opts.update {
             return Err(Error::unsupported("read-tree worktree verification"));
         }
     } else if index_only {
@@ -69,8 +89,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
-    let lock = LockedIndex::<H>::take(ctx)?;
-    let base = lock.base();
     let objects = ctx.objects::<H>()?;
     let root = opts
         .tree
@@ -80,7 +98,37 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         })
         .transpose()?;
     let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
+    let mut earlier = opts
+        .earlier
+        .iter()
+        .map(|name| {
+            let id = revision::resolve::<H>(ctx, name)?.id;
+            revision::tree(&objects, id, &mut Vec::new()).map(|id| (id != empty).then_some(id))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if opts.update {
+        use crate::switch::{Operation, transition};
+        let op = if opts.reset {
+            Operation::Discard
+        } else if earlier.is_empty() {
+            Operation::Merge
+        } else {
+            Operation::Switch
+        };
+        let to = root.filter(|id| *id != empty).ok_or_else(|| Error::unsupported("empty tree checkout"))?;
+        return if transition(ctx, &objects, earlier.pop().flatten(), to, op, true)? {
+            Ok(ExitStatus::Success)
+        } else {
+            Err(Error::invalid("read-tree refused"))
+        };
+    }
     let root = root.filter(|id| *id != empty);
+    if !earlier.is_empty() {
+        let ours = earlier.pop().flatten();
+        return multi(ctx, &Store(&objects), earlier.pop(), ours, root, &opts);
+    }
+    let lock = LockedIndex::<H>::take(ctx)?;
+    let base = lock.base();
     let mut updates = Updates::for_image(base);
     updates.force_write = true;
     updates.discard_undo = true;
@@ -110,6 +158,91 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         let mut checked = lock.check(ctx, updates)?;
         checked.prime(ctx, &payload)?;
         checked.publish(ctx)?;
+    }
+    Ok(ExitStatus::Success)
+}
+
+fn multi<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &Store<'_, H>,
+    ancestor: Option<Option<Id<H>>>,
+    ours: Option<Id<H>>,
+    theirs: Option<Id<H>>,
+    opts: &Options<'_>,
+) -> Result<ExitStatus> {
+    use crate::{restore::Leaves, stage::Snapshot};
+    use fori_work::checkout::{Change, Disk, Mode, PathState, Trees};
+    let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if snapshot.index.conflicts().len() != 0 {
+        return Err(Error::invalid("you need to resolve your current index first"));
+    }
+    let mut updates = Updates::for_image(&snapshot);
+    updates.updated_workdir = true;
+    updates.force_write = true;
+    updates.discard_undo = true;
+    let mut cursor = snapshot.index.cursor();
+    let mut entry = cursor.advance()?;
+    let common = Leaves::read(store, ancestor.flatten())?;
+    let left = Leaves::read(store, ours)?;
+    let right = Leaves::read(store, theirs)?;
+    let (mut i, mut j, mut k) = (0, 0, 0);
+    loop {
+        let (a, b, c) = (common.get(i)?, left.get(j)?, right.get(k)?);
+        let Some(path) =
+            [a.map(|e| e.0), b.map(|e| e.0), c.map(|e| e.0), entry.map(|e| e.path)].into_iter().flatten().min()
+        else {
+            break;
+        };
+        let take = |e: Option<(&[u8], Item<H>)>, n: &mut usize| {
+            e.filter(|e| e.0 == path).map(|e| {
+                *n = n.saturating_add(1);
+                e.1
+            })
+        };
+        let base = take(a, &mut i);
+        let old = take(b, &mut j);
+        let target = take(c, &mut k);
+        let cached = entry.filter(|e| e.path == path);
+        if cached.is_some() {
+            entry = cursor.advance()?;
+        }
+        if cached.is_some_and(|e| e.flags.skip_worktree || e.flags.intent_to_add) {
+            return Err(Error::unsupported("read-tree special flags"));
+        }
+        let index = cached.map(|e| Item { id: e.id, mode: e.mode });
+        let directory = |e: Option<(&[u8], Item<H>)>| {
+            e.is_some_and(|(name, _)| name.strip_prefix(path).is_some_and(|tail| tail.starts_with(b"/")))
+        };
+        let trees = if ancestor.is_some() {
+            Trees::Three {
+                base,
+                ours: old,
+                ours_directory: directory(b),
+                theirs_directory: directory(c),
+                aggressive: opts.aggressive,
+            }
+        } else {
+            Trees::Two { old, initial: snapshot.metadata.is_none() }
+        };
+        let state = PathState { path: RepoPath::new(path)?, trees, index, target, disk: Disk::Missing };
+        let stage = |n, item: Item<H>| Action::Stage(n, item.id, item.mode, StatData::default(), Default::default());
+        match state.decide(Mode::IndexOnly).map_err(|_| {
+            Error::invalid(format!("Entry '{}' would be overwritten by merge", String::from_utf8_lossy(path)))
+        })? {
+            Change::Keep => (),
+            Change::Replace(None) => updates.push(path, Action::Remove),
+            Change::Replace(Some(item)) => updates.push(path, stage(0, item)),
+            Change::Conflict { base, ours, theirs } => {
+                for (n, item) in [(1, base), (2, ours), (3, theirs)] {
+                    if let Some(item) = item {
+                        updates.push(path, stage(n, item));
+                    }
+                }
+            }
+        }
+    }
+    if !opts.dry_run {
+        LockedIndex::after_preflight(ctx, snapshot)?.check(ctx, updates)?.publish(ctx)?;
     }
     Ok(ExitStatus::Success)
 }

@@ -1,4 +1,4 @@
-use crate::{Context, ExitStatus, effects::refs, for_each_ref, revision};
+use crate::{Context, ExitStatus, config::editor, effects::refs, for_each_ref, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_odb::ObjectStore;
 use fori_refs::{Change, Edit, Expected, Follow, RefName, Target};
@@ -16,6 +16,7 @@ struct Options<'a> {
     file: Option<&'a [u8]>,
     cleanup: Option<&'a [u8]>,
     annotate: bool,
+    edit: bool,
     force: bool,
     log: bool,
     delete: bool,
@@ -53,6 +54,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             _ if value.is_some() => return Ok(ExitStatus::Usage),
             b"-a" | b"--annotate" => opt.annotate = true,
+            b"-e" | b"--edit" => opt.edit = true,
             b"-d" | b"--delete" => opt.delete = true,
             b"-l" | b"--list" => opt.list = true,
             b"-f" | b"--force" => opt.force = true,
@@ -60,7 +62,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => return Err(Error::unsupported("tag option")),
         }
     }
-    opt.annotate |= opt.file.is_some() || !opt.messages.is_empty();
+    opt.annotate |= opt.edit || opt.file.is_some() || !opt.messages.is_empty();
+    if !matches!(opt.cleanup, None | Some(b"strip" | b"verbatim" | b"whitespace")) {
+        return Err(Error::invalid("invalid cleanup mode"));
+    }
     if opt.file.is_some() && !opt.messages.is_empty() {
         return Err(Error::invalid("only one -F or -m option is allowed"));
     }
@@ -132,7 +137,7 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
             let kind = objects.header(&id)?.0;
             let log = log_message(ctx, &objects, id, kind)?;
             let new = if opt.annotate || ctx.repo.config.boolean("tag.gpgsign", false)? {
-                annotated(ctx, opt, &objects, tag, id, kind)?
+                annotated(ctx, opt, &objects, tag, id, kind, old)?
             } else {
                 id
             };
@@ -144,6 +149,9 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
                 message: &log,
             };
             refs::publish(ctx, &*store, &[edit], opt.log)?;
+            if opt.edit || (opt.annotate && opt.messages.is_empty() && opt.file.is_none()) {
+                let _ = fs::remove_file(ctx.repo.layout.git_dir.join("TAG_EDITMSG"));
+            }
             (Some(new), b"Updated tag '".as_slice())
         };
         if let Some(id) = old
@@ -171,12 +179,13 @@ fn annotated<H: HashKind>(
     tag: &[u8],
     id: Id<H>,
     kind: ObjectKind,
+    old: Option<Id<H>>,
 ) -> Result<Id<H>> {
     let config = &ctx.repo.config;
     if config.boolean("tag.gpgsign", false)? || config.boolean("tag.forcesignannotated", false)? {
         return Err(Error::unsupported("tag signing"));
     }
-    let raw = match opt.file {
+    let mut raw = match opt.file {
         Some(b"-") => {
             let mut buf = Vec::new();
             std::io::stdin().read_to_end(&mut buf).map_err(|e| Error::io("read", "stdin", e))?;
@@ -186,38 +195,64 @@ fn annotated<H: HashKind>(
             let path = ctx.cwd.join(OsStr::from_bytes(file));
             fs::read(&path).map_err(|e| Error::io("read", path, e))?
         }
-        None if opt.messages.is_empty() => return Err(Error::unsupported("tag editor")),
         None => opt.messages.join(b"\n\n".as_slice()),
     };
+    let given = opt.file.is_some() || !opt.messages.is_empty();
+    let comment = editor::comment(ctx)?;
+    if opt.edit || !given {
+        if !raw.is_empty() {
+            if !raw.ends_with(b"\n") {
+                raw.push(b'\n');
+            }
+        } else if let Some(old) = old {
+            let mut buf = Vec::new();
+            if objects.read(&old, &mut buf)? == ObjectKind::Tag {
+                let previous = fori_history::Tag::<H>::parse(&buf)?;
+                if previous.signatures().next().is_some() {
+                    return Err(Error::unsupported("editing signed tag"));
+                }
+                raw.extend_from_slice(previous.message());
+            }
+        } else {
+            // Git builtin/tag.c:tag_template and tag_template_nocleanup.
+            let suffix = if matches!(opt.cleanup, None | Some(b"strip")) {
+                b"' will be ignored.\n".as_slice()
+            } else {
+                b"' will be kept; you may remove them yourself if you want to.\n"
+            };
+            raw = [
+                b"\n".as_slice(),
+                comment,
+                b"\n",
+                comment,
+                b" Write a message for tag:\n",
+                comment,
+                b"   ",
+                tag,
+                b"\n",
+                comment,
+                b" Lines starting with '",
+                comment,
+                suffix,
+            ]
+            .concat();
+        }
+        raw = editor::edit(ctx, "TAG_EDITMSG", &raw)?;
+    }
     let mut body = format!("object {id}\ntype {}\ntag ", kind.name()).into_bytes();
     body.extend_from_slice(tag);
     body.extend_from_slice(b"\ntagger ");
     body.extend_from_slice(&config.committer()?);
     body.extend_from_slice(b"\n\n");
-    let comment = config.get("core.commentstring").or_else(|| config.get("core.commentchar")).unwrap_or(b"#");
+    let start = body.len();
     match opt.cleanup.unwrap_or(b"strip") {
         b"verbatim" => body.extend_from_slice(&raw),
-        b"strip" | b"whitespace" => {
-            let mut blank = false;
-            let start = body.len();
-            for line in raw.split(|&b| b == b'\n') {
-                if opt.cleanup != Some(b"whitespace") && line.starts_with(comment) {
-                    continue;
-                }
-                let line = line.trim_ascii_end();
-                if line.is_empty() {
-                    blank = body.len() != start;
-                    continue;
-                }
-                if blank {
-                    body.push(b'\n');
-                    blank = false;
-                }
-                body.extend_from_slice(line);
-                body.push(b'\n');
-            }
-        }
+        b"strip" => editor::strip(&raw, Some(comment), &mut body),
+        b"whitespace" => editor::strip(&raw, None, &mut body),
         _ => return Err(Error::invalid("invalid cleanup mode")),
+    }
+    if !given && body.len() == start {
+        return Err(Error::invalid("no tag message?"));
     }
     objects.write(ObjectKind::Tag, &body)
 }

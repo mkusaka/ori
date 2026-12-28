@@ -44,9 +44,9 @@ impl<H: HashKind> File<'_, H> {
         if opts.names == Names::Raw {
             let [left, right] = if full { [usize::MAX; 2] } else { self.widths };
             write!(out, ":{:06o} {:06o} ", p.old.mode, p.new.mode).map_err(output_error)?;
-            oid(out, p.old.id, left);
+            oid(out, if p.unknown && opts.reverse { Id::null() } else { p.old.id }, left);
             out.push(b' ');
-            oid(out, p.new.id, right);
+            oid(out, if p.unknown && !opts.reverse { Id::null() } else { p.new.id }, right);
             out.push(b' ');
         }
         let path = |out: &mut Vec<u8>, name: &[u8]| {

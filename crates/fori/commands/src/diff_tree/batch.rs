@@ -28,6 +28,7 @@ fn blob<H: HashKind>(item: Item<H>) -> bool {
 
 fn body<'a, 'p: 'a, H: HashKind>(
     reader: &mut Reader<'_, H>,
+    q: &'a Queue<H>,
     item: Item<H>,
     buf: &'a mut Vec<u8>,
     results: &mut impl Iterator<Item = Result<Body<'p, H>>>,
@@ -39,6 +40,9 @@ fn body<'a, 'p: 'a, H: HashKind>(
         buf.clear();
         writeln!(buf, "Subproject commit {}", item.id).map_err(output_error)?;
         return Ok(buf);
+    }
+    if let Some(data) = q.content(item.id) {
+        return Ok(data);
     }
     match results.next().ok_or_else(|| Error::corrupt("missing object result"))?? {
         Body::Bytes(ObjectKind::Blob, bytes) => Ok(bytes),
@@ -80,7 +84,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 for p in group {
                     if p.old.id != p.new.id {
                         for item in [p.old, p.new] {
-                            if blob(item) {
+                            if blob(item) && q.content(item.id).is_none() {
                                 self.ids.push(item.id);
                             }
                         }
@@ -95,8 +99,8 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 let from = pair.from.clone().map(|r| name(&q.paths, r)).transpose()?;
                 let (old, new) = if opts.bodies() && pair.old.id != pair.new.id {
                     (
-                        body(&mut self.reader, pair.old, &mut self.old, &mut results)?,
-                        body(&mut self.reader, pair.new, &mut self.new, &mut results)?,
+                        body(&mut self.reader, q, pair.old, &mut self.old, &mut results)?,
+                        body(&mut self.reader, q, pair.new, &mut self.new, &mut results)?,
                     )
                 } else {
                     (b"".as_slice(), b"".as_slice())

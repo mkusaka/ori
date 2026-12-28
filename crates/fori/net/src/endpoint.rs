@@ -1,5 +1,5 @@
 //! Resolve the transport before applying protocol policy or launching a child.
-use crate::process::{Ssh, Upload, Version};
+use crate::process::{Service, Ssh, Upload, Version};
 use crate::session::Negotiated;
 use fori_core::{Error, Result};
 use std::process::Command;
@@ -116,14 +116,22 @@ impl Endpoint {
     }
 
     pub fn open(&self, cwd: &Path, ssh: &Ssh, version: Version) -> io::Result<Negotiated> {
+        self.connect(cwd, ssh, Service::Fetch(version))
+    }
+
+    pub fn open_push(&self, cwd: &Path, ssh: &Ssh) -> io::Result<Negotiated> {
+        self.connect(cwd, ssh, Service::Push)
+    }
+
+    fn connect(&self, cwd: &Path, ssh: &Ssh, service: Service) -> io::Result<Negotiated> {
         let upload = match self {
             Self::Local(path) | Self::File(path) => {
-                let mut command = Command::new("git-upload-pack");
+                let mut command = Command::new(service.program());
                 fori_core::child::prepare_path(&mut command);
                 command.current_dir(cwd);
-                Upload::local_version(command, path, version)?
+                Upload::local_version(command, path, service.version())?
             }
-            Self::Ssh { host, port, path } => ssh.connect_version(host, *port, path, version, cwd)?,
+            Self::Ssh { host, port, path } => ssh.service(host, *port, path, service, cwd)?,
         };
         Negotiated::start(upload)
     }

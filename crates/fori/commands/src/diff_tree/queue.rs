@@ -19,12 +19,15 @@ pub(super) struct Pair<H: HashKind> {
     pub new: Item<H>,
     pub status: u8,
     pub score: u16,
+    pub unknown: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Queue<H: HashKind> {
     pub paths: Vec<u8>,
     pub pairs: Vec<Pair<H>>,
+    bodies: Vec<u8>,
+    spans: std::collections::HashMap<Id<H>, Range<usize>>,
 }
 
 pub(super) fn name(bytes: &[u8], span: Range<usize>) -> Result<&[u8]> {
@@ -46,12 +49,27 @@ impl<H: HashKind> Queue<H> {
             new: change.after.unwrap_or(empty),
             status: stage::letter(change),
             score: 0,
+            unknown: false,
         });
     }
 
     pub(super) fn clear(&mut self) {
         self.pairs.clear();
         self.paths.clear();
+        self.spans.clear();
+        self.bodies.clear();
+    }
+
+    pub(super) fn remember(&mut self, id: Id<H>, data: &[u8]) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.spans.entry(id) {
+            let start = self.bodies.len();
+            self.bodies.extend_from_slice(data);
+            e.insert(start..self.bodies.len());
+        }
+    }
+
+    pub(super) fn content(&self, id: Id<H>) -> Option<&[u8]> {
+        self.spans.get(&id).and_then(|s| self.bodies.get(s.clone()))
     }
 
     pub(super) fn detect(&mut self, store: &ObjectStore<H>, mode: Detection, minimum: u16, limit: usize) -> Result<()> {
@@ -86,6 +104,10 @@ impl<H: HashKind> Queue<H> {
             }
             for id in [old.id, new.id] {
                 if let std::collections::hash_map::Entry::Vacant(entry) = signatures.entry(id) {
+                    if let Some(bytes) = self.content(id) {
+                        entry.insert(Signature::new(bytes, is_binary(bytes)));
+                        continue;
+                    }
                     if let Err(e) = reader.read(&id, &mut buf) {
                         failure = Some(e);
                         return 0;

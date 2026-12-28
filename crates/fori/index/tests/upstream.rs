@@ -210,6 +210,11 @@ fn conflicts<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>>
     fs::write(&file, &resolved)?;
     assert_eq!(expected, repo.git(&["ls-files", "--resolve-undo"]));
     let with_undo = Index::<H>::parse(resolved)?;
+    let mut rows = with_undo.resolve_undo();
+    let reuc = rows.next().ok_or("missing conflict")??;
+    assert_eq!(reuc.path, b"conflict");
+    assert_eq!(reuc.stages, [Some((0o100644, id)), Some((0o100755, id)), Some((0o100644, id))]);
+    assert!(rows.next().is_none());
     let mut cleared = Vec::new();
     with_undo.splice(&[], &Default::default())?.discard_undo().write(None, &mut cleared)?;
     assert!(Index::<H>::parse(cleared)?.extension(b"REUC").is_none());
@@ -262,6 +267,15 @@ fn untracked<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>>
     assert_eq!(cache.children(parent).count(), 2);
     let other = cache.directories.get(sibling).ok_or("missing sibling record")?;
     assert!(other.stat.is_some() && other.ignore.is_some() && other.names().any(|s| s == b"other"));
+    let mut unsafe_names = UntrackedBuilder::new(cache.header)?;
+    let root = *cache.directories.first().ok_or("missing cache root")?;
+    for name in [b"../escape\0".as_slice(), b"/absolute\0", b"..\0", b".\0", b"no-terminator"] {
+        assert!(
+            unsafe_names
+                .push(fori_index::UntrackedDir { stat: Some(Default::default()), untracked: name, ..root })
+                .is_err()
+        );
+    }
     let mut builder = UntrackedBuilder::new(cache.header)?;
     for dir in &cache.directories {
         builder.push(*dir)?;
@@ -382,8 +396,21 @@ fn special<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
     );
     assert!(next.cursor().get(b"prefix-0005", 0)?.is_some_and(|e| !e.flags.fsmonitor_valid));
     assert!(next.cursor().get(b"prefix-0006", 0)?.is_some_and(|e| e.flags.fsmonitor_valid));
-    fs::write(repo.0.join(".git/index"), next.as_bytes())?;
-    repo.git(&["ls-files", "-f"]);
+    let file = repo.0.join(".git/index");
+    fs::write(&file, index.as_bytes())?;
+    fs::write(repo.0.join(".git/monitor"), b"#!/bin/sh\nprintf 'token\\000'\n")?;
+    repo.git(&[
+        "update-index",
+        "--force-remove",
+        "prefix-0000",
+        "--cacheinfo",
+        &format!("100644,{},prefix-0005", dirty.id.hex().as_str()),
+    ]);
+    let reference = Index::<H>::parse(fs::read(&file)?)?;
+    assert_eq!(next.extension(b"FSMN"), reference.extension(b"FSMN"));
+    let listed = repo.git(&["ls-files", "-f"]);
+    fs::write(&file, next.as_bytes())?;
+    assert_eq!(repo.git(&["ls-files", "-f"]), listed);
     repo.git(&["config", "--unset", "core.fsmonitor"]);
     repo.git(&["update-index", "--no-fsmonitor"]);
     repo.git(&["config", "index.skipHash", "true"]);

@@ -70,6 +70,12 @@ fn alternate<H: HashKind>(format: &str, mode: Untracked) {
     }
     fs::write("a/b/file", []).expect("tracked");
     run(&["add", "a/b/file"]);
+    run(&["config", "core.untrackedCache", "true"]);
+    run(&["status"]);
+    run(&["status"]);
+    check::<H>(mode, "true", "keep");
+    check::<H>(mode, "false", "remove");
+    run(&["config", "--unset", "core.untrackedCache"]);
     fs::write("new/deep/file", []).expect("nested");
     fs::write("a/untracked", []).expect("untracked");
     fs::write(".gitignore", b"*.tmp\n").expect("rules");
@@ -91,6 +97,20 @@ fn alternate<H: HashKind>(format: &str, mode: Untracked) {
     check::<H>(mode, "true", "replace");
     fs::write(".gitignore", b"a/untracked\n").expect("rule edit");
     check::<H>(mode, "true", "replace");
+    if mode == Untracked::Normal {
+        for sub in ["one", "two"] {
+            fs::create_dir_all(format!("pair/{sub}")).expect("mkdir");
+            fs::write(format!("pair/{sub}/file"), []).expect("leaf");
+        }
+        check::<H>(mode, "true", "replace");
+        let index =
+            Image::<H>::open(fs::read(".git/index").expect("read"), Timestamp::default(), false).expect("image");
+        let cache = index.untracked().expect("valid").expect("cache");
+        let pair = cache.child(0, b"pair").expect("pair");
+        let witness = cache.directories[pair].names().next().expect("cached child");
+        fs::remove_file(format!("pair/{}file", String::from_utf8_lossy(witness))).expect("remove witness");
+        check::<H>(mode, "true", "replace");
+    }
     check::<H>(mode, "false", "remove");
 }
 #[test]

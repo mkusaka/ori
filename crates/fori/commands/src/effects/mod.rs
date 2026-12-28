@@ -2,3 +2,4 @@
 pub(crate) mod hooks;
 pub(crate) mod index;
 pub(crate) mod refs;
+pub(crate) mod state;

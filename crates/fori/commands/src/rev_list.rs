@@ -11,11 +11,11 @@ use std::{
 };
 
 #[derive(Default)]
-struct Listing<'a> {
-    walk: Options,
-    revs: Vec<&'a [u8]>,
-    count: bool,
-    sides: bool,
+pub(crate) struct Listing<'a> {
+    pub(crate) walk: Options,
+    pub(crate) revs: Vec<&'a [u8]>,
+    pub(crate) count: bool,
+    pub(crate) sides: bool,
 }
 
 fn time(value: &[u8]) -> Result<u64> {
@@ -24,7 +24,7 @@ fn time(value: &[u8]) -> Result<u64> {
 }
 
 impl<'a> Listing<'a> {
-    fn parse(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Self> {
+    pub(crate) fn parse(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Self> {
         let prefix = &ctx.repo.layout.prefix;
         let explicit = args.iter().any(|a| a == "--");
         let mut first_path = None;

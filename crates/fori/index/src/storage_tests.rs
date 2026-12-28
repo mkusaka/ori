@@ -55,7 +55,59 @@ fn order_and_directory_bounds() -> Result<()> {
         assert_eq!(img.directory(b"a/b/"), 3..5);
         assert_eq!(img.directory(b"a/c"), 5..5);
         assert_eq!(img.directory(b"z"), 7..7);
+        let diff = Image::<Sha1>::open_for_diff(img.as_bytes().to_vec())?;
+        for dir in [b"".as_slice(), b"a", b"a/b/", b"a/c", b"z"] {
+            assert_eq!(img.directory(dir), diff.directory(dir));
+        }
+        for (a, b) in img.slots().zip(diff.slots()) {
+            assert_eq!(img.entry(a)?, diff.entry(b)?);
+        }
+        assert_eq!(diff.conflicts().map(Slot::index).collect::<Vec<_>>(), [0, 1]);
+        let mut damaged = img.as_bytes().to_vec();
+        let pos = img.offset(0)?.checked_add(62 + usize::from(version == 4)).ok_or_else(bad)?;
+        *damaged.get_mut(pos).ok_or_else(bad)? = b'/';
+        assert!(Image::<Sha1>::open_for_diff(damaged).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn untracked_all_invalidates_only_the_containing_directory() -> Result<()> {
+    let header = UntrackedHeader::<Sha1> {
+        ident: b"fixture\0",
+        dir_flags: 0,
+        exclude_per_dir: b".gitignore",
+        info_exclude: (StatData::default(), Id::null()),
+        excludes_file: (StatData::default(), Id::null()),
+    };
+    let root = UntrackedDir {
+        name: b"",
+        children: 192,
+        stat: Some(StatData::default()),
+        ignore: None,
+        untracked: b"one\0two/\0",
+        check_only: false,
+    };
+    let mut builder = UntrackedBuilder::new(header)?;
+    builder.push(root)?;
+    for i in 0..192 {
+        builder.push(UntrackedDir {
+            name: format!("dir{i:03}").as_bytes(),
+            children: 0,
+            check_only: i > 131,
+            ..root
+        })?;
+    }
+    let data = builder.finish()?;
+    let mut cache = UntrackedCache::<Sha1>::parse(&data)?;
+    assert_eq!(cache.directories.first(), Some(&root));
+    assert_eq!(cache.children(0).count(), 192);
+    let slot = cache.child(0, b"dir176").ok_or_else(bad)?;
+    assert!(cache.directories.get(slot).is_some_and(|d| d.check_only));
+    cache.invalidate(b"dir176/one");
+    assert!(cache.directories.get(slot).is_some_and(|d| !d.check_only && d.stat.is_none() && d.untracked.is_empty()));
+    assert_eq!(cache.directories.iter().filter(|d| d.stat.is_some()).count(), 192);
+    assert_eq!(cache.directories.first(), Some(&root));
     Ok(())
 }
 
@@ -82,6 +134,13 @@ fn reusable_storage() -> Result<()> {
         }
         encode::finish::<Sha1>(&mut bytes, 0, false)?;
         let index = Index::<Sha1>::parse(bytes)?;
+        let mut threaded = Vec::new();
+        index.splice(&[], &Default::default())?.with_acceleration(true, 3).write(None, &mut threaded)?;
+        let threaded = Index::<Sha1>::parse(threaded)?;
+        assert_eq!(threaded.blocks()?, [0, 86, 172]);
+        let mut plain = Vec::new();
+        threaded.splice(&[], &Default::default())?.with_acceleration(false, 0).write(None, &mut plain)?;
+        assert_eq!(plain, index.as_bytes());
         let mut cursor = index.cursor();
         let storage = index.names().as_ptr();
         while let Some(entry) = cursor.advance()? {

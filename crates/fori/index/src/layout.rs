@@ -162,10 +162,16 @@ impl Layout {
         let at = self.rows.partition_point(|s| {
             s.path(names).is_ok_and(|p| p.iter().cmp(dir.iter().chain(std::iter::once(&b'/'))).is_lt())
         });
+        if self.directories.is_empty() {
+            let below = self.rows.get(at..).unwrap_or_default().partition_point(|s| {
+                s.path(names).is_ok_and(|p| p.strip_prefix(dir).is_some_and(|rest| rest.starts_with(b"/")))
+            });
+            return at..at + below;
+        }
         at..at
     }
 
-    pub(super) fn read<H: HashKind>(
+    pub(super) fn read<H: HashKind, const RANGES: bool>(
         data: &mut &[u8],
         bytes: &[u8],
         count: usize,
@@ -185,6 +191,8 @@ impl Layout {
         let mut active = Vec::new();
         let limit = size.saturating_mul(8).min(u32::MAX as usize);
         let mut previous: Option<Span> = None;
+        let mut prefix = 0;
+        let mut depth = 0;
         for i in 0..count as u32 {
             let offset = size - data.len();
             // Keep one bounds check for the fixed header, including the
@@ -238,7 +246,28 @@ impl Layout {
             } {
                 return Err(Error::corrupt("unordered index entries"));
             }
-            directories(&mut layout.directories, &mut active, prev, path, i, count as u32)?;
+            if RANGES {
+                directories(&mut layout.directories, &mut active, prev, path, i, count as u32)?;
+            } else {
+                // Retain only the previous directory's length and depth. Its
+                // bytes were already checked when the prefix first appeared.
+                if path.get(..prefix) != prev.get(..prefix) {
+                    prefix = 0;
+                    depth = 0;
+                }
+                let tail = path.get(prefix..).ok_or_else(bad)?;
+                let base = prefix;
+                for n in memchr::memchr2_iter(0, b'/', tail) {
+                    if tail.get(n) == Some(&0) || n + base == prefix {
+                        return Err(bad());
+                    }
+                    depth += 1;
+                    if depth > 128 {
+                        return Err(Error::unsupported("index nesting exceeds 128 levels"));
+                    }
+                    prefix = base + n + 1;
+                }
+            }
             if row.stage() != 0 {
                 layout.conflicts.push(i);
             }
@@ -253,7 +282,7 @@ impl Layout {
             } else if path.ends_with(b"/") {
                 return Err(bad());
             }
-            if (StatData { mtime, ..StatData::default() }).is_racy(mode, time, nanos) {
+            if RANGES && (StatData { mtime, ..StatData::default() }).is_racy(mode, time, nanos) {
                 layout.racy.push(Slot(layout.owner, i));
             }
             layout.rows.push(row);

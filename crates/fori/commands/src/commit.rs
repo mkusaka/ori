@@ -6,6 +6,7 @@ mod message;
 mod summary;
 
 use crate::effects::refs;
+use crate::effects::{index::Held, state};
 use crate::{
     Context, ExitStatus, add,
     effects::hooks::{Hook, Outcome},
@@ -13,7 +14,7 @@ use crate::{
     stage::{Snapshot, Store},
     status, working,
 };
-use fori_core::{ClosedLock, Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
+use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_diff::trees_from_index;
 use fori_history::Commit;
 use fori_odb::ObjectStore;
@@ -24,7 +25,6 @@ use std::{
     fs,
     io::Write,
     os::unix::ffi::OsStrExt,
-    path::Path,
 };
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -68,7 +68,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 struct Candidate<H: HashKind> {
     tree: Id<H>,
-    lock: Option<ClosedLock>,
+    lock: Option<Held>,
 }
 
 fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bool) -> Result<Candidate<H>> {
@@ -155,7 +155,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     let mut candidate = prepare(ctx, &objects, opts.all)?;
     ctx.author_env = Some(author_environment(&author)?);
     let layout = &ctx.repo.layout;
-    let index = candidate.lock.as_ref().map_or(layout.index_file.as_path(), ClosedLock::path);
+    let index = candidate.lock.as_ref().map_or(layout.index_file.as_path(), Held::path);
     let pre = if opts.verify { ctx.hook(Hook::PreCommit(index))? } else { Outcome::Absent };
     if pre == Outcome::Veto {
         return Ok(ExitStatus::Failure);
@@ -234,12 +234,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         follow: Follow::Dereference,
         message: &log,
     };
-    refs::publish_as(ctx, &*refs, &[edit], &committer)?;
-    refs::cleanup_auto_merge(ctx, &*refs, &committer)?;
-    cleanup(ctx);
-    if let Some(lock) = candidate.lock {
-        lock.commit()?;
-    }
+    state::commit(ctx, &*refs, edit, &committer, candidate.lock)?;
     if let Some(auto) = upkeep {
         auto.notify::<H>(ctx);
     }
@@ -268,10 +263,4 @@ fn author_environment(ident: &[u8]) -> Result<[OsString; 3]> {
     let mut date = OsString::from("@");
     date.push(OsStr::from_bytes(stamp));
     Ok([OsStr::from_bytes(name).to_owned(), OsStr::from_bytes(email).to_owned(), date])
-}
-
-fn cleanup(ctx: &Context<'_>) {
-    for state in ["MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG"] {
-        let _ = fs::remove_file(ctx.repo.layout.git_dir.join(Path::new(state)));
-    }
 }

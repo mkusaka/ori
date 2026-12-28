@@ -1,17 +1,17 @@
-use fori_core::{Error, HashKind, Id, Result};
+use fori_core::{Error, FileDigest, HashKind, Id, Result};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
-pub(super) struct Index<H: HashKind> {
-    pub path: PathBuf,
-    pub freshened: AtomicBool,
-    pub checksum: Id<H>,
+pub struct Index<H: HashKind> {
+    pub(super) path: PathBuf,
+    pub(super) freshened: AtomicBool,
+    pub(super) checksum: Id<H>,
     pub(super) opened: std::sync::OnceLock<(std::fs::File, u64)>,
     bytes: Vec<u8>,
     first: usize,
     stride: usize,
     offsets: Option<usize>,
-    pub count: usize,
+    pub(super) count: usize,
     reverse: std::sync::OnceLock<Vec<(u64, usize)>>,
 }
 fn invalid() -> Error {
@@ -22,7 +22,23 @@ fn word(data: &[u8], at: usize) -> Result<u32> {
     Ok(u32::from_be_bytes(*bytes))
 }
 impl<H: HashKind> Index<H> {
-    pub(super) fn parse(path: PathBuf, bytes: Vec<u8>) -> Result<Self> {
+    pub fn count(&self) -> usize {
+        self.count
+    }
+    pub fn checksum(&self) -> Id<H> {
+        self.checksum
+    }
+    pub fn verify_checksum(&self) -> Result<()> {
+        let (body, trailer) = self.bytes.split_at(self.bytes.len() - H::LEN);
+        let mut digest = H::File::default();
+        digest.update(body);
+        if digest.finish().as_bytes() != trailer {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    /// `path` names the pack, not its index.
+    pub fn parse(path: PathBuf, bytes: Vec<u8>) -> Result<Self> {
         let v2 = bytes.starts_with(b"\xfftOc");
         if v2 && word(&bytes, 4)? != 2 {
             return Err(Error::unsupported("pack index version"));
@@ -64,7 +80,7 @@ impl<H: HashKind> Index<H> {
         }
         Ok(index)
     }
-    pub(super) fn id(&self, i: usize) -> Result<Id<H>> {
+    pub fn id(&self, i: usize) -> Result<Id<H>> {
         Id::from_bytes(self.name(i)?).ok_or_else(invalid)
     }
     fn name(&self, i: usize) -> Result<&[u8]> {
@@ -89,14 +105,14 @@ impl<H: HashKind> Index<H> {
         }
         Ok(lo)
     }
-    pub(super) fn find(&self, id: &Id<H>) -> Result<Option<u64>> {
+    pub fn find(&self, id: &Id<H>) -> Result<Option<u64>> {
         let i = self.lower_bound(id)?;
         if i == self.count || self.name(i)? != id.as_bytes() {
             return Ok(None);
         }
         Ok(Some(self.offset(i)?))
     }
-    pub(super) fn reverse(&self) -> Result<&[(u64, usize)]> {
+    pub fn reverse(&self) -> Result<&[(u64, usize)]> {
         if let Some(order) = self.reverse.get() {
             return Ok(order);
         }
@@ -131,7 +147,7 @@ impl<H: HashKind> Index<H> {
         }
         Ok(self.reverse.get_or_init(|| order))
     }
-    pub(super) fn crc(&self, row: usize) -> Result<Option<u32>> {
+    pub fn crc(&self, row: usize) -> Result<Option<u32>> {
         if row >= self.count {
             return Err(invalid());
         }

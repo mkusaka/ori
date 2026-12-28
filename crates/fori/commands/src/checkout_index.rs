@@ -213,7 +213,13 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     let Decision::Ready(plan) = plan(paths, Mode::Discard)? else {
         return Err(Error::invalid("checkout-index refused"));
     };
-    let stats = materialize(ctx, &store, base, None, &tree, &plan)?;
+    let stats = match materialize(ctx, &store, base, None, &tree, &plan) {
+        Err(error) if matches!(error.reason(), fori_core::Reason::Io { .. }) => {
+            eprintln!("error: {error}");
+            return Ok(ExitStatus::Failure);
+        }
+        result => result?,
+    };
     if opts.update && status == ExitStatus::Success {
         let mut updates = Updates::for_image(base);
         updates.force_write = true;
@@ -245,12 +251,18 @@ pub(super) fn materialize<H: HashKind>(
     let mut recipes = Vec::with_capacity(plan.files.len());
     for (path, item) in &plan.files {
         let recipe = if item.mode & 0o170000 == 0o100000 {
-            Smudge::select(&attrs.query(path.as_bytes(), false)?, config)?
+            let resolved = attrs.query(path.as_bytes(), false)?;
+            let driver = match resolved.get(b"filter") {
+                fori_repo::Attribute::Value(name) if config.driver(name).is_some() => Some(name.to_owned()),
+                _ => None,
+            };
+            (Smudge::select(&resolved, config)?, driver)
         } else {
-            None
+            (None, None)
         };
         recipes.push(recipe);
     }
+    let mut filters = fori_work::SmudgeFilters::default();
     let mut recipes = recipes.into_iter();
     let mut page = Batch::new(8 * 1024 * 1024);
     let mut ids = Vec::new();
@@ -260,7 +272,7 @@ pub(super) fn materialize<H: HashKind>(
         ids.extend(files.iter().filter(|(_, item)| item.mode != 0o160000).map(|(_, item)| item.id));
         let mut objects = reader.read_into(&ids, &mut page);
         let mut bodies = Vec::with_capacity(files.len());
-        for (_, item) in files {
+        for (path, item) in files {
             let mut data = if item.mode == 0o160000 {
                 Cow::Borrowed(b"".as_slice())
             } else {
@@ -276,8 +288,20 @@ pub(super) fn materialize<H: HashKind>(
                     _ => return Err(Error::corrupt("expected blob")),
                 }
             };
-            if let Some((recipe, crlf)) = recipes.next().ok_or_else(|| Error::invalid("missing checkout recipe"))? {
+            let (recipe, driver) = recipes.next().ok_or_else(|| Error::invalid("missing checkout recipe"))?;
+            if let Some((recipe, eol)) = recipe {
+                let crlf = eol.convert(&data);
                 recipe.apply(item.id, data.to_mut(), &mut scratch, crlf)?;
+            }
+            if let Some(driver) = driver {
+                let treeish = source.map(|id| id.hex());
+                let blob = item.id.hex();
+                let meta = fori_work::FilterMeta {
+                    reference: None,
+                    treeish: treeish.as_ref().map(|id| id.as_bytes()),
+                    blob: Some(blob.as_bytes()),
+                };
+                filters.apply(&ctx.repo, &driver, path.as_bytes(), meta, data.to_mut())?;
             }
             bodies.push(data);
         }

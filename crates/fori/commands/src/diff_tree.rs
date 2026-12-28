@@ -5,6 +5,7 @@ mod options;
 mod queue;
 mod render;
 mod stats;
+mod worktree;
 
 use crate::{Context, ExitStatus, output_error, revision, stage};
 use batch::Batches;
@@ -22,11 +23,15 @@ use std::{cmp::Ordering, ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 enum Command {
     Tree,
     Index,
+    Files,
     Diff,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     dispatch(ctx, args, Command::Tree)
+}
+pub(crate) fn files(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    dispatch(ctx, args, Command::Files)
 }
 pub(crate) fn index(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     dispatch(ctx, args, Command::Index)
@@ -79,10 +84,16 @@ impl<H: HashKind> Output<'_, H> {
         if !self.paths.matches(c.path, None)? {
             return Ok(());
         }
+        self.selected(c, false)
+    }
+    fn selected(&mut self, c: Change<'_, H>, unknown: bool) -> Result<()> {
         if c.unmerged && self.opts.bodies() {
             return Err(Error::unsupported("unmerged patch"));
         }
         self.queue.add(c, self.opts.reverse);
+        if let Some(p) = self.queue.pairs.last_mut() {
+            p.unknown = unknown;
+        }
         if self.opts.detection == Detection::Off
             && !self.opts.summary()
             && !(self.opts.patch && self.opts.names != Names::None)
@@ -153,9 +164,9 @@ fn compare<H: HashKind>(
             (parent.map(&mut tree).transpose()?, Some(commit.tree))
         }
         (Command::Tree | Command::Diff, [old, new], false) => (Some(tree(resolve(old)?)?), Some(tree(resolve(new)?)?)),
-        (Command::Index | Command::Diff, [old], true) => (Some(tree(resolve(old)?)?), None),
+        (Command::Index | Command::Diff, [old], _) => (Some(tree(resolve(old)?)?), None),
         (Command::Diff, [], true) => (revision::head::<H>(&ctx.repo.layout)?.id.map(&mut tree).transpose()?, None),
-        (Command::Index | Command::Diff, _, false) => return Err(Error::unsupported("worktree diff")),
+        (Command::Files | Command::Diff, [], false) => (None, None),
         _ => return Ok(ExitStatus::Usage),
     };
     let full_raw = command != Command::Diff && opts.abbrev.is_none();
@@ -164,6 +175,7 @@ fn compare<H: HashKind>(
         _ => revision::minimum(&ctx.repo.config, &store)?,
     };
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
+    let policy = if !opts.cached && after.is_none() { Some(crate::working::policy(ctx)?) } else { None };
     let mut output = Output {
         store: &store,
         opts,
@@ -175,7 +187,9 @@ fn compare<H: HashKind>(
         header,
         changed: false,
     };
-    if opts.cached {
+    if let Some(policy) = policy {
+        worktree::compare(&mut output, &ctx.repo, policy, command, before)?;
+    } else if opts.cached {
         let index = stage::Snapshot::read(&ctx.repo.layout.index_file)?;
         let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
         staged(&stage::Store(&store), before, &index.index, intent, |c| output.push(c))?;
@@ -186,6 +200,41 @@ fn compare<H: HashKind>(
     }
     output.flush()?;
     Ok(if opts.exit && output.changed { ExitStatus::Failure } else { ExitStatus::Success })
+}
+
+pub(crate) struct LogDiff {
+    opts: Options,
+    paths: Pathspec,
+    high: bool,
+}
+impl LogDiff {
+    pub(crate) fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Self> {
+        let (opts, _, paths) = Options::parse(ctx, args, Command::Diff)?;
+        Ok(Self { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? })
+    }
+    pub(crate) fn render<H: HashKind>(
+        &self,
+        store: &ObjectStore<H>,
+        minimum: usize,
+        parent: Option<Id<H>>,
+        tree: Id<H>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let before = parent.map(|p| revision::tree(store, p, &mut Vec::new())).transpose()?;
+        let mut output = Output {
+            store,
+            opts: &self.opts,
+            paths: &self.paths,
+            batches: Batches::new(store, minimum, false, self.high),
+            queue: Queue::default(),
+            render: Render::default(),
+            out,
+            header: None,
+            changed: false,
+        };
+        tree_to_tree(&stage::Store(store), before, Some(tree), |c| output.push(c))?;
+        output.flush()
+    }
 }
 
 fn top_level<H: HashKind>(

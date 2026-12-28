@@ -211,7 +211,36 @@ pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
     let mut helper = repo.command();
     helper.arg("upload-pack");
     let peer = Negotiated::start(Upload::local(helper, &repo.0)?)?;
-    peer.list::<H>(|_| Ok(()))?.finish()
+    peer.list::<H>(|_| Ok(()))?.finish()?;
+    let tip = Id::<H>::from_hex(expected.trim_ascii()).unwrap();
+    push(&repo, tip).await
+}
+
+async fn push<H: HashKind>(repo: &Repo, tip: Id<H>) -> io::Result<()> {
+    use fori_net::{
+        process::Version,
+        session::{
+            Negotiated,
+            push::{Status, Update},
+        },
+    };
+    let connect = || {
+        let mut helper = repo.command();
+        helper.arg("receive-pack");
+        let peer = Negotiated::start(Upload::local_version(helper, &repo.0, Version::V0)?)?;
+        peer.list::<H>(|_| Ok(()))
+    };
+    let name = b"refs/heads/pushed";
+    let empty_pack = repo.run(&["pack-objects", "--stdout"]).await?;
+    let create = Update { old: Id::null(), new: tip, name };
+    let statuses = connect()?.push(&[create], true, |stdin| io::Write::write_all(stdin, &empty_pack))?;
+    assert_eq!(statuses, [Status::Accepted]);
+    assert_eq!(repo.run(&["rev-parse", "refs/heads/pushed"]).await?.trim_ascii(), tip.hex().as_bytes());
+    let delete = Update { old: tip, new: Id::null(), name };
+    let statuses = connect()?.push(&[delete], false, |_| Err(io::Error::other("unexpected pack for deletion")))?;
+    assert_eq!(statuses, [Status::Accepted]);
+    assert!(repo.run(&["for-each-ref", "refs/heads/pushed"]).await?.is_empty());
+    Ok(())
 }
 
 #[derive(Default)]

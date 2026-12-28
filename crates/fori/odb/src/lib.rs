@@ -4,6 +4,7 @@
 mod batch;
 mod delta;
 mod index;
+pub use index::Index as PackIndex;
 mod loose;
 mod midx;
 mod pack;
@@ -14,7 +15,9 @@ pub use pack::Reader;
 pub use page::{Batch, Body};
 pub use produce::PackOptions;
 mod receive;
-pub use receive::{Connectivity, Fsck, FsckScope, KeepGuard, ReceiveOptions, Received, ReceivedPack, Verified};
+pub use receive::{
+    Connectivity, Fsck, FsckScope, KeepGuard, PackStat, ReceiveOptions, Received, ReceivedPack, Verified,
+};
 mod write;
 pub use write::Transaction;
 
@@ -132,7 +135,7 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(Self { root, alternates, options: options.clone(), packs: pack::Packs::default() })
     }
 
-    fn dirs(&self) -> impl Iterator<Item = &Path> {
+    pub fn dirs(&self) -> impl Iterator<Item = &Path> {
         std::iter::once(self.root.as_path()).chain(self.alternates.iter().map(PathBuf::as_path))
     }
 }

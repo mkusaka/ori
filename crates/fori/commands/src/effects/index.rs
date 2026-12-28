@@ -330,7 +330,7 @@ impl<H: HashKind> CheckedIndex<H> {
         if optional { Ok(()) } else { result }
     }
 
-    pub(crate) fn close(mut self, ctx: &Context<'_>) -> Result<fori_core::ClosedLock> {
+    pub(crate) fn close(mut self, ctx: &Context<'_>) -> Result<Held> {
         if self.encoded.is_none() && !self.updates.is_empty() {
             self.encode(ctx, None)?;
         }
@@ -338,6 +338,17 @@ impl<H: HashKind> CheckedIndex<H> {
         let held = self.lock.close()?;
         std::fs::metadata(held.path()).map_err(|e| Error::io("stat index lock", held.path(), e))?;
         ctx.post_index_change(self.updates.updated_workdir, self.updates.updated_skipworktree)?;
-        Ok(held)
+        Ok(Held(held))
+    }
+}
+
+/// Hooks can replace the file at this path. Only a completed move may publish it.
+pub(crate) struct Held(fori_core::ClosedLock);
+impl Held {
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.0.path()
+    }
+    pub(super) fn publish(self) -> Result<()> {
+        self.0.commit()
     }
 }

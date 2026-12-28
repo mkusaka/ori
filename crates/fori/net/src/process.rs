@@ -26,6 +26,26 @@ impl Version {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Service {
+    Fetch(Version),
+    Push,
+}
+impl Service {
+    pub(crate) fn program(self) -> &'static str {
+        match self {
+            Self::Fetch(_) => "git-upload-pack",
+            Self::Push => "git-receive-pack",
+        }
+    }
+    pub(crate) fn version(self) -> Version {
+        match self {
+            Self::Fetch(version) => version,
+            Self::Push => Version::V0,
+        }
+    }
+}
+
 // A failed negotiation must not leave the helper running or unreaped.
 struct Running(Child);
 impl Drop for Running {
@@ -57,7 +77,7 @@ impl Upload {
         drop(self.output);
         let status = self.child.0.wait()?;
         if !status.success() {
-            return Err(io::Error::other(format!("upload-pack: {status}")));
+            return Err(io::Error::other(format!("remote service: {status}")));
         }
         Ok(())
     }
@@ -100,8 +120,9 @@ fn check(value: &OsStr) -> io::Result<()> {
     }
     Ok(())
 }
-fn remote(path: &OsStr) -> OsString {
-    let mut bytes = b"git-upload-pack '".to_vec();
+fn remote(service: Service, path: &OsStr) -> OsString {
+    let mut bytes = service.program().as_bytes().to_vec();
+    bytes.extend_from_slice(b" '");
     for &c in path.as_bytes() {
         if matches!(c, b'\'' | b'!') {
             bytes.extend_from_slice(&[b'\'', b'\\', c, b'\'']);
@@ -156,16 +177,17 @@ pub struct Ssh {
 }
 impl Ssh {
     pub fn connect(&self, host: &OsStr, port: Option<u16>, path: &OsStr) -> io::Result<Upload> {
-        self.connect_version(host, port, path, Version::V2, Path::new("."))
+        self.service(host, port, path, Service::Fetch(Version::V2), Path::new("."))
     }
-    pub fn connect_version(
+    pub(crate) fn service(
         &self,
         host: &OsStr,
         port: Option<u16>,
         path: &OsStr,
-        version: Version,
+        service: Service,
         cwd: &Path,
     ) -> io::Result<Upload> {
+        let version = service.version();
         check(host)?;
         check(path)?;
         let shell = env::var_os("GIT_SSH_COMMAND").or_else(|| self.command.clone());
@@ -237,7 +259,7 @@ impl Ssh {
             return Err(unsupported("simple ssh cannot select port or address family"));
         }
         let mut c = make(kind, false);
-        c.arg(remote(path));
+        c.arg(remote(service, path));
         Upload::spawn(c)
     }
 }

@@ -18,6 +18,7 @@ enum Level {
 #[derive(Clone, Default, Debug)]
 pub struct Fsck {
     levels: HashMap<String, Level>,
+    max_path: Option<usize>,
     skip: HashSet<Vec<u8>>,
     suppress: bool,
     pub modules: Option<CheckModules>,
@@ -28,6 +29,28 @@ impl Fsck {
         let name = name.to_ascii_lowercase();
         if !MESSAGES.contains(&name.as_str()) {
             return Err(Error::unsupported(format!("fsck message {name}")));
+        }
+        let value = if name == "largepathname"
+            && let Some((level, size)) = value.split_once(':')
+        {
+            let (size, shift) = match size.as_bytes().last() {
+                Some(b'k' | b'K') => (&size[..size.len() - 1], 10),
+                Some(b'm' | b'M') => (&size[..size.len() - 1], 20),
+                Some(b'g' | b'G') => (&size[..size.len() - 1], 30),
+                _ => (size, 0),
+            };
+            self.max_path = Some(
+                size.parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_mul(1usize << shift))
+                    .ok_or_else(|| Error::invalid("invalid fsck pathname limit"))?,
+            );
+            level
+        } else {
+            value
+        };
+        if matches!(name.as_str(), "nulinheader" | "unterminatedheader") && value != "error" {
+            return Err(Error::invalid("cannot demote fatal fsck message"));
         }
         let severity = match value {
             "error" => Level::Error,
@@ -43,22 +66,23 @@ impl Fsck {
             return Ok(());
         }
         let level = self.levels.get(name).copied().unwrap_or(match name {
-            "emptyname" | "fullpathname" | "hasdot" | "hasdotdot" | "hasdotgit" | "nullsha1" | "nulincommit"
-            | "zeropaddedfilemode" => Level::Warn,
+            // index-pack selects FSCK_OPTIONS_MISSING_GITMODULES: warnings
+            // become errors, informational diagnostics remain warnings.
+            "extraheaderentry" => Level::Ignore,
             "badfilemode"
             | "missingtaggerentry"
-            | "extraheaderentry"
             | "badtagname"
             | "gitattributessymlink"
             | "gitignoresymlink"
             | "gitmodulesparse"
-            | "mailmapsymlink" => Level::Ignore,
+            | "mailmapsymlink" => Level::Warn,
             _ => Level::Error,
         });
         match level {
             Level::Error => Err(Error::corrupt(name)),
             Level::Warn => {
-                eprintln!("warning: {name}");
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr().lock(), "warning: {name}");
                 Ok(())
             }
             Level::Ignore => Ok(()),
@@ -67,6 +91,28 @@ impl Fsck {
 }
 // Object messages from Git fsck.h, FOREACH_FSCK_MSG_ID.
 const MESSAGES: &[&str] = &[
+    "largepathname",
+    "nulinheader",
+    "unterminatedheader",
+    "badheadercontinuation",
+    "badgpgsig",
+    "badobjectsha1",
+    "badparentsha1",
+    "badtree",
+    "badtreesha1",
+    "badtype",
+    "gitattributesblob",
+    "gitattributesmissing",
+    "gitmodulesblob",
+    "gitmoduleslarge",
+    "gitmodulesmissing",
+    "missingobject",
+    "missingtag",
+    "missingtagentry",
+    "missingtree",
+    "missingtype",
+    "missingtypeentry",
+    "unknowntype",
     "emptyname",
     "fullpathname",
     "hasdot",
@@ -196,7 +242,11 @@ fn tag<H: HashKind>(data: &[u8], policy: &Fsck, mut link: impl FnMut(Id<H>, Obje
     let id = Id::parse(field(lines.next(), b"object ")?)?;
     let kind = ObjectKind::from_name(field(lines.next(), b"type ")?).ok_or_else(invalid)?;
     let name = field(lines.next(), b"tag ")?;
-    if name.is_empty() || name.contains(&b' ') {
+    if name.ends_with(b".")
+        || name.split(|&c| c == b'/').any(|part| part.is_empty() || part.starts_with(b".") || part.ends_with(b".lock"))
+        || name.windows(2).any(|p| matches!(p, b".." | b"@{"))
+        || name.iter().any(|&b| b <= 32 || b == 127 || b"~^:?*[\\".contains(&b))
+    {
         policy.issue("badtagname")?;
     }
     if let Ok(who) = field(lines.next(), b"tagger ") {
@@ -225,6 +275,9 @@ fn tree<H: HashKind>(
         let (entry, rest) = data.split_at(end);
         let (raw, name) = entry.split_at(memchr::memchr(b' ', entry).ok_or_else(invalid)?);
         let name = name.strip_prefix(b" ").ok_or_else(invalid)?;
+        if !raw.iter().all(|b| matches!(b, b'0'..=b'7')) {
+            return Err(invalid());
+        }
         let mode = std::str::from_utf8(raw).ok().and_then(|s| u32::from_str_radix(s, 8).ok()).ok_or_else(invalid)?;
         let (bytes, rest) =
             rest.strip_prefix(&[0]).and_then(|tail| tail.split_at_checked(H::LEN)).ok_or_else(invalid)?;
@@ -238,6 +291,9 @@ fn tree<H: HashKind>(
         }
         if id.is_null() {
             policy.issue("nullsha1")?;
+        }
+        if name.len() > policy.max_path.unwrap_or(4096) {
+            policy.issue("largepathname")?;
         }
         if name.contains(&b'/') {
             policy.issue("fullpathname")?;

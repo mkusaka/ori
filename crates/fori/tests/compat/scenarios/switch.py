@@ -214,6 +214,98 @@ def restore_sides(r):
     yield step('restore', 'a')
 
 
+def read_multi(r):
+    branches(r)
+    yield step('read-tree', '-mi', 'main', 'topic')
+    yield step('read-tree', '-mi', 'topic', 'main')
+    yield step('read-tree', '-mu', 'main', 'topic')
+    yield step('read-tree', '--reset', '-u', 'main')
+
+
+def read_three(r):
+    branches(r)
+    r.setup('switch', '-qc', 'side', 'topic')
+    r.write('a', b'side\n')
+    r.setup('commit', '-qam', 'side')
+    yield step('read-tree', '-mi', 'topic', 'side', 'main')
+
+
+def checkout_paths(r):
+    branches(r)
+    r.write('a', b'unstaged')
+    yield step('checkout', '--', 'a')
+    yield step('checkout', 'topic', '--', 'a')
+    yield step('checkout', '--no-overlay', 'topic', '--', 'nested')
+    yield step('checkout', 'HEAD', '--', 'nested')
+
+
+def resets(r):
+    branches(r)
+    r.setup('branch', 'back')
+    yield step('reset', '--soft', 'topic')
+    yield step('reset', '--hard', 'back')
+    r.write('a', b'local changes')
+    yield step('reset', '--keep', 'topic')
+    yield step('reset', '--merge', 'topic')
+    yield step('reset', '--hard', 'topic')
+    yield step('reset', '--keep', 'back')
+    yield step('reset', '--merge', 'topic')
+
+
+def mixed(r):
+    branches(r)
+    r.write('a', b'staged')
+    r.write('extra', b'extra')
+    r.setup('add', 'a', 'extra')
+    yield step('reset', '--', 'a')
+    yield step('reset', 'HEAD', '--', 'extra')
+    yield step('reset', 'topic')
+    yield step('reset', '-q', '--mixed', 'ORIG_HEAD')
+
+
+def reset_hooks(r):
+    branches(r)
+    r.write('.git/hooks/reference-transaction', b'#!/bin/sh\necho "$@" >> trace\ncat >> trace\n').chmod(0o755)
+    r.write('.git/MERGE_LABELS', b'labels')
+    r.write('.git/MERGE_RR', b'resolve')
+    r.write('.git/ORIG_HEAD.lock', b'busy')
+    yield step('reset', '--soft', 'topic')
+    (r.root / '.git/ORIG_HEAD.lock').unlink()
+    yield step('reset', '--hard', 'topic')
+
+
+def filters(r):
+    seed(r)
+    r.setup('config', 'filter.demo.smudge', 'echo %f >> seen; tr a-z A-Z')
+    r.setup('config', 'filter.demo.required', 'true')
+    r.setup('config', 'filter.demo.clean', 'cat')
+    r.write('.gitattributes', b'*.txt filter=demo text=auto eol=crlf\n')
+    for name in ('plain.txt', 'other.txt', 'binary.txt'):
+        r.write(name, b'ab\0cd\n' if name == 'binary.txt' else b'text\n')
+    r.setup('add', '.')
+    for name in ('plain.txt', 'other.txt', 'binary.txt'):
+        (r.root / name).unlink()
+    yield step('checkout-index', '-au')
+
+
+def worktrees(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '../linked', '-b', 'busy')
+    r.setup('worktree', 'add', '-q', '--detach', '../other')
+    yield step('worktree', 'list', '--porcelain', '-z')
+    yield step('switch', 'busy')
+    yield step('worktree', 'lock', '--reason', '  a\nb  ', 'linked')
+    yield step('worktree', 'list', '--porcelain', '-z')
+    yield step('worktree', 'list', '--porcelain')
+    yield step('worktree', 'lock', 'linked')
+    yield step('worktree', 'unlock', '../linked')
+    yield step('worktree', 'lock', 'linked')
+    yield step('worktree', 'unlock', 'linked')
+    r.cwd = r.base / 'linked'
+    yield step('worktree', 'list', '--porcelain')
+    yield step('switch', 'main')
+
+
 def index_attrs(r):
     seed(r)
     r.setup('config', 'checkout.workers', '2')
@@ -234,6 +326,10 @@ cases = {'write-tree.cache': trees, 'read-tree.index': read_tree, 'read-tree.hea
          'checkout-index.files': checkout_index, 'checkout-index.attrs': index_attrs,
          'checkout-index.refresh': index_refresh, 'restore.paths': restore,
          'read-tree.undo': read_undo, 'restore.sides': restore_sides,
+         'read-tree.multi': read_multi, 'read-tree.three': read_three,
+         'checkout.paths': checkout_paths,
+         'reset.hooks': reset_hooks, 'checkout-index.filters': filters,
+         'worktree.linked': worktrees, 'reset.modes': resets, 'reset.mixed': mixed,
          'switch.same': same, 'switch.directory': directory_change,
          'switch.branches': switch, 'switch.blocks': blocks, 'switch.hooks': branch_hooks, 'switch.ignored': ignored,
          'update-ref.direct': refs, 'symbolic-ref.hooks': ref_hooks}

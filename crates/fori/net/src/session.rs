@@ -11,6 +11,7 @@ use std::io;
 use std::io::{BufReader, Read, Write};
 
 mod fetch;
+pub mod push;
 pub use fetch::Pack;
 
 #[derive(Default)]
@@ -19,6 +20,9 @@ struct Capabilities {
     list: bool,
     fetch: bool,
     sideband: bool,
+    report: bool,
+    atomic: bool,
+    delete: bool,
     unborn: bool,
     head: Option<Vec<u8>>,
 }
@@ -35,6 +39,9 @@ impl Capabilities {
                 }
             }
             b"fetch" => self.fetch = true,
+            b"report-status" => self.report = true,
+            b"atomic" => self.atomic = true,
+            b"delete-refs" => self.delete = true,
             b"side-band-64k" => self.sideband = true,
             b"ls-refs" => {
                 self.list = true;

@@ -105,7 +105,14 @@ pub fn status_scan<H: HashKind>(
     });
     let initialize = stored.as_ref().is_none_or(|c| c.directories.is_empty() || c.header.dir_flags != header.dir_flags);
     let mut cache = Recorder::new(old, time, repo.policies()?.stat.nanoseconds);
-    let result = scan::cached_listing(repo, image, mode, rules, &mut cache)?;
+    let mut result = scan::cached_listing(repo, image, mode, rules.clone(), &mut cache)?;
+    if cache.lost_witness {
+        // A normal-mode directory may have stopped after one child supplied
+        // proof of non-emptiness. If that proof disappeared, siblings that
+        // were never visited may still contain files. Rebuild before output.
+        cache = Recorder::new(None, time, repo.policies()?.stat.nanoseconds);
+        result = scan::cached_listing(repo, image, mode, rules, &mut cache)?;
+    }
     if !cache.changed && !initialize {
         return Ok((result, CacheUpdate::Keep));
     }
@@ -149,6 +156,7 @@ pub(crate) struct Recorder<'a, H: HashKind> {
     nanos: bool,
     rows: Vec<Row<H>>,
     changed: bool,
+    lost_witness: bool,
 }
 pub(crate) struct Visit<H: HashKind> {
     parent: Option<usize>,
@@ -168,13 +176,14 @@ impl<H: HashKind> Visit<H> {
 }
 impl<'a, H: HashKind> Recorder<'a, H> {
     fn new(old: Option<&'a UntrackedCache<'a, H>>, time: Timestamp, nanos: bool) -> Self {
-        Self { old, time, nanos, parent: None, rows: Vec::new(), changed: false }
+        Self { old, time, nanos, parent: None, rows: Vec::new(), changed: false, lost_witness: false }
     }
     pub(crate) fn fork(&self) -> Self {
         Self { parent: self.parent, ..Self::new(self.old, self.time, self.nanos) }
     }
     pub(crate) fn join(&mut self, other: Self) {
         self.changed |= other.changed;
+        self.lost_witness |= other.lost_witness;
         self.rows.extend(other.rows)
     }
     pub(crate) fn enter(&mut self, fd: &OwnedFd, path: &[u8], check_only: bool) -> Result<Visit<H>> {
@@ -217,6 +226,16 @@ impl<'a, H: HashKind> Recorder<'a, H> {
         })
     }
     pub(crate) fn leave(&mut self, mut visit: Visit<H>) {
+        if visit.hit
+            && visit.row.check_only
+            && visit.row.files.is_empty()
+            && self
+                .old
+                .and_then(|old| old.directories.get(self.parent?))
+                .is_some_and(|d| d.names().any(|s| s.ends_with(b"/")))
+        {
+            self.lost_witness = true;
+        }
         self.parent = visit.parent;
         visit.row.children = std::mem::replace(&mut self.rows, visit.siblings);
         self.rows.push(visit.row)

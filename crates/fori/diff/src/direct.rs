@@ -104,9 +104,17 @@ impl<H: HashKind, F: FnMut(Change<'_, H>) -> Result<()>> Comparison<'_, H, F> {
             && cached == id
             && count > 0
         {
-            let range = self.index.directory(&self.path);
-            if range.len() == count && range.start == self.pos {
-                self.pos = range.end;
+            // drain stopped at the first possible child. Two boundary names
+            // prove this count without a directory index or walking the range.
+            if let Some(end) = self.pos.checked_add(count)
+                && let Some(last) = self.index.slot(end - 1)
+                && self.index.path(last)?.starts_with(&self.path)
+                && match self.index.slot(end) {
+                    Some(next) => !self.index.path(next)?.starts_with(&self.path),
+                    None => true,
+                }
+            {
+                self.pos = end;
                 return Ok(());
             }
         }

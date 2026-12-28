@@ -44,6 +44,16 @@ fn check<H: HashKind>() -> Test {
     fs::write(target.0.join("skip"), &id)?;
     opts.fsck.setting::<H>(b"skiplist", b"skip", &target.0)?;
     store.receive_pack(&bad[..], &opts)?;
+    let tree = [b"040000 subtree\0".as_slice(), tree.as_bytes()].concat();
+    let raw = source.git(&["hash-object", "--literally", "-t", "tree", "-w", "--stdin"], &tree);
+    let padded = source.git(&["pack-objects", "--stdout"], &raw);
+    assert!(store.receive_pack(&padded[..], &opts).is_err());
+    opts.fsck.set("zeroPaddedFilemode", "ignore")?;
+    opts.fsck.set("largePathname", "error:6")?;
+    assert!(store.receive_pack(&padded[..], &opts).is_err());
+    opts.fsck.set("largePathname", "error:7")?;
+    store.receive_pack(&padded[..], &opts)?;
+    source.git(&["index-pack", "--stdin", "--strict=zeroPaddedFilemode=ignore,largePathname=error:7"], &padded);
     Ok(())
 }
 #[test]

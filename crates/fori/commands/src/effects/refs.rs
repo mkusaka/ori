@@ -119,18 +119,18 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
         })
     }
 
-    fn apply(mut self, refs: &dyn RefStore<H>) -> Result<Moved> {
+    fn apply<S: FnOnce() -> Result<()>>(mut self, refs: &dyn RefStore<H>, state: S) -> Result<Moved<S>> {
         self.prepare(refs)?.commit()?;
-        Ok(Moved(()))
+        Ok(Moved(state))
     }
 }
 
 #[must_use]
-struct Moved(());
+struct Moved<S>(S);
 
-impl Moved {
-    fn finish(self, state: impl FnOnce() -> Result<()>) -> Result<()> {
-        state()
+impl<S: FnOnce() -> Result<()>> Moved<S> {
+    fn finish(self) -> Result<()> {
+        (self.0)()
     }
 }
 
@@ -140,8 +140,11 @@ pub(crate) fn publish<H: HashKind>(
     edits: &[Edit<'_, H>],
     create_log: bool,
 ) -> Result<()> {
-    let logs = if create_log { LogPolicy::Always } else { log_policy(ctx)? };
-    Move::checked(ctx, edits, &ctx.repo.config.committer()?, logs)?.apply(refs)?.finish(|| Ok(()))
+    let committer = ctx.repo.config.committer()?;
+    if !create_log {
+        return publish_as(ctx, refs, edits, &committer);
+    }
+    Move::checked(ctx, edits, &committer, LogPolicy::Always)?.apply(refs, || Ok(()))?.finish()
 }
 
 /// Git refs.c:refs_delete_refs takes names, not the IDs observed for display or ancestry.
@@ -176,7 +179,34 @@ pub(crate) fn publish_as<H: HashKind>(
     edits: &[Edit<'_, H>],
     committer: &[u8],
 ) -> Result<()> {
-    Move::checked(ctx, edits, committer, log_policy(ctx)?)?.apply(refs)?.finish(|| Ok(()))
+    publish_as_then(ctx, refs, edits, committer, || Ok(()))
+}
+
+pub(crate) fn publish_as_then<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    edits: &[Edit<'_, H>],
+    committer: &[u8],
+    finish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    Move::checked(ctx, edits, committer, log_policy(ctx)?)?.apply(refs, finish)?.finish()
+}
+
+/// Only a backend write error may be treated as best effort. Validation and
+/// the transaction hook's refusal always stop the enclosing operation.
+pub(crate) fn try_publish_as<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    edits: &[Edit<'_, H>],
+    committer: &[u8],
+) -> Result<Result<()>> {
+    let mut proposal = Move::checked(ctx, edits, committer, log_policy(ctx)?)?;
+    let result = proposal.prepare(refs).and_then(PreparedUpdate::commit);
+    if proposal.hook.veto {
+        result?;
+        return Err(Error::invalid("ref update vetoed"));
+    }
+    Ok(result)
 }
 
 pub(crate) fn cleanup_auto_merge<H: HashKind>(
@@ -192,7 +222,6 @@ pub(crate) fn cleanup_auto_merge<H: HashKind>(
         message: b"",
     }];
     // sequencer.c: cleanup is best effort except for a transaction hook veto.
-    let mut removal = Move::checked(ctx, &edits, committer, log_policy(ctx)?)?;
-    let result = removal.prepare(refs).and_then(PreparedUpdate::commit);
-    if removal.hook.veto { result } else { Ok(()) }
+    let _ = try_publish_as(ctx, refs, &edits, committer)?;
+    Ok(())
 }
