@@ -16,8 +16,8 @@ use crate::chdir_notify::{self, reparent_relative_path};
 use crate::ctype::{is_glob_special, isspace};
 use crate::dir::remove_path;
 use crate::environment::FSYNC_COMPONENT_REFERENCE;
-use crate::hash::ObjectId;
-use crate::hex::{get_oid_hex, parse_oid_hex};
+use crate::hash::{HashAlgo, MAX_HEXSZ, ObjectId};
+use crate::hex::{get_oid_hex, parse_oid_hex, to_hex};
 use crate::lockfile::{LockFile, unable_to_lock_message};
 use crate::mmap::Mmap;
 use crate::repository::Repository;
@@ -151,6 +151,46 @@ fn die_invalid_line(path: &[u8], p: &[u8]) -> ! {
 fn cmp_packed_refname(r1: &[u8], r2: &[u8]) -> Ordering {
     let name = |r: &'_ [u8]| next_eol(r).unwrap_or(r.len());
     r1[..name(r1)].cmp(&r2[..name(r2)])
+}
+
+/// Why the line of a reference cannot be read.
+enum BadLine {
+    Invalid,
+    Unterminated,
+}
+
+/// Reads the line of a reference at the start of `record`: its value and its name. The line takes `hexsz + 1 + name.len() + 1` bytes.
+fn parse_ref_line(record: &[u8], algo: HashAlgo) -> Result<(ObjectId, &[u8]), BadLine> {
+    if record.len() < algo.hexsz() + 2 {
+        return Err(BadLine::Invalid);
+    }
+    let (oid, p) = parse_oid_hex(record, algo).ok_or(BadLine::Invalid)?;
+    let (_, p) = p.split_first().filter(|&(&space, _)| isspace(space)).ok_or(BadLine::Invalid)?;
+    let eol = next_eol(p).ok_or(BadLine::Unterminated)?;
+    Ok((oid, &p[..eol]))
+}
+
+/// Reads the line "^<value>" with what the reference before it peels to. It takes `1 + hexsz + 1` bytes.
+fn parse_peeled_line(line: &[u8], algo: HashAlgo) -> Option<ObjectId> {
+    match parse_oid_hex(&line[1..], algo) {
+        Some((peeled, [b'\n', ..])) => Some(peeled),
+        _ => None,
+    }
+}
+
+/// Writes a record; `put` returns whether it could write its part.
+fn write_packed_entry(
+    refname: &[u8],
+    oid: &ObjectId,
+    peeled: Option<&ObjectId>,
+    mut put: impl FnMut(&[u8]) -> bool,
+) -> bool {
+    let mut hex = [0; MAX_HEXSZ];
+    put(to_hex(oid.raw(), &mut hex).as_bytes())
+        && put(b" ")
+        && put(refname)
+        && put(b"\n")
+        && peeled.is_none_or(|peeled| put(b"^") && put(to_hex(peeled.raw(), &mut hex).as_bytes()) && put(b"\n"))
 }
 
 /// The start of the record that contains offset `p`, or `start` if no other
@@ -402,20 +442,15 @@ impl PackedRefIterator {
         }
         self.record_start = self.pos;
         let record = &buf[self.pos..];
-        let invalid = || die_invalid_line(&snapshot.path, record);
         let algo = self.repo.hash_algo();
-        if record.len() < snapshot.hexsz + 2 {
-            invalid();
-        }
-        let Some((oid, p)) = parse_oid_hex(record, algo) else { invalid() };
-        let Some((&space, p)) = p.split_first() else { invalid() };
-        if !isspace(space) {
-            invalid();
-        }
+        let (oid, name) = match parse_ref_line(record, algo) {
+            Ok(line) => line,
+            Err(BadLine::Invalid) => die_invalid_line(&snapshot.path, record),
+            Err(BadLine::Unterminated) => die_unterminated_line(&snapshot.path, record),
+        };
         self.oid = oid;
-        let Some(eol) = next_eol(p) else { die_unterminated_line(&snapshot.path, record) };
         self.refname.clear();
-        self.refname.extend_from_slice(&p[..eol]);
+        self.refname.extend_from_slice(name);
         self.ref_flags = REF_ISPACKED;
         // The format check would not catch this if the truncated name is valid.
         if self.refname.contains(&0) {
@@ -433,13 +468,11 @@ impl PackedRefIterator {
         {
             self.ref_flags |= REF_KNOWS_PEELED;
         }
-        self.pos += snapshot.hexsz + 1 + eol + 1;
+        self.pos += snapshot.hexsz + 1 + name.len() + 1;
         self.peeled = algo.null_oid();
         if buf.get(self.pos) == Some(&b'^') {
             let line = &buf[self.pos..];
-            let Some((peeled, [b'\n', ..])) = parse_oid_hex(&line[1..], algo) else {
-                die_invalid_line(&snapshot.path, line)
-            };
+            let Some(peeled) = parse_peeled_line(line, algo) else { die_invalid_line(&snapshot.path, line) };
             self.pos += 1 + snapshot.hexsz + 1;
             // Regardless of what the header said, we know the value of this
             // reference. But we suppress it if the reference is broken.
@@ -688,10 +721,11 @@ fn merge_updates(refs: Refs, transaction: &mut RefTransaction, out: &mut Tempfil
                 }
                 // A deleted reference is not written.
                 if !update.new_oid.is_null() {
-                    out.printf(format_args!("{} {}\n", update.new_oid, b(&update.refname)));
-                    if update.flags & REF_HAVE_PEELED != 0 {
-                        out.printf(format_args!("^{}\n", update.peeled));
-                    }
+                    let peeled = (update.flags & REF_HAVE_PEELED != 0).then_some(&update.peeled);
+                    write_packed_entry(&update.refname, &update.new_oid, peeled, |part| {
+                        out.write(part);
+                        !out.error()
+                    });
                 }
                 i += 1;
             }
@@ -1085,6 +1119,111 @@ mod proofs {
             kani::cover!(matches!(found, Err(1..=6)), "between two records");
             kani::cover!(true, "the end is reached");
         }
+    }
+
+    /// A function of its own, since the compiler makes copies of a cover property for the ways that lead to it, of which some are dead.
+    #[inline(never)]
+    fn seen(accepted: bool, refused: bool, refused_otherwise: bool) {
+        kani::cover!(accepted, "accepted");
+        kani::cover!(refused, "refused");
+        kani::cover!(refused_otherwise, "refused for another reason");
+    }
+
+    /// A line is within the file, up to and with its newline. `SIZE` leaves room for names of three bytes.
+    fn ref_line<const SIZE: usize>(algo: HashAlgo) {
+        let bytes: [u8; SIZE] = kani::any();
+        let end: usize = kani::any_where(|&end| end <= SIZE);
+        let got = parse_ref_line(&bytes[..end], algo);
+        if let Ok((_, name)) = got {
+            let used = algo.hexsz() + 1 + name.len() + 1;
+            assert!(used <= end && bytes[used - 1] == b'\n', "the end of the line");
+            let i: usize = kani::any();
+            assert!(i >= name.len() || name[i] == bytes[algo.hexsz() + 1 + i] && name[i] != b'\n', "the name");
+        }
+        let accepted = matches!(got, Ok((_, name)) if name.len() == 3);
+        seen(accepted, matches!(got, Err(BadLine::Invalid)), matches!(got, Err(BadLine::Unterminated)));
+    }
+
+    fn peeled_line<const SIZE: usize>(algo: HashAlgo) {
+        let mut bytes: [u8; SIZE] = kani::any();
+        bytes[0] = b'^';
+        let end: usize = kani::any_where(|&end| 1 <= end && end <= SIZE);
+        let got = parse_peeled_line(&bytes[..end], algo);
+        let used = 1 + algo.hexsz() + 1;
+        assert!(got.is_none() || used <= end && bytes[used - 1] == b'\n', "the end of the line");
+        seen(got.is_some(), got.is_none(), got.is_none() && end == SIZE);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn e20_ref_line_sha1_is_total() {
+        ref_line::<45>(HashAlgo::Sha1);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn e20_ref_line_sha256_is_total() {
+        ref_line::<69>(HashAlgo::Sha256);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn e20_peeled_line_is_total() {
+        peeled_line::<43>(HashAlgo::Sha1);
+        peeled_line::<67>(HashAlgo::Sha256);
+        kani::cover!(true, "the end is reached");
+    }
+
+    /// A record is written, and read with anything behind it. `SIZE` has two bytes more than the longest record of a name of `LEN` bytes.
+    fn round_trip<const LEN: usize, const SIZE: usize>(algo: HashAlgo, has_peeled: bool) {
+        let raw: [u8; 32] = kani::any();
+        let oid = ObjectId::from_raw(&raw, algo);
+        let peeled = ObjectId::from_raw(&kani::any::<[u8; 32]>(), algo);
+        let name: [u8; LEN] = kani::any();
+        kani::assume(!name.contains(&b'\n'));
+        let mut out: [u8; SIZE] = kani::any();
+        let mut at = 0;
+        let written = write_packed_entry(&name, &oid, has_peeled.then_some(&peeled), |part| {
+            out[at..at + part.len()].copy_from_slice(part);
+            at += part.len();
+            true
+        });
+        let used = algo.hexsz() + 1 + LEN + 1;
+        assert!(written && at == used + if has_peeled { 1 + algo.hexsz() + 1 } else { 0 }, "length");
+        let Ok((got, got_name)) = parse_ref_line(&out, algo) else { panic!("it is read") };
+        let i: usize = kani::any_where(|&i| i < algo.rawsz());
+        assert!(got.raw()[i] == oid.raw()[i] && got_name == name, "the reference");
+        if has_peeled {
+            let Some(got) = parse_peeled_line(&out[used..], algo) else { panic!("it is read") };
+            assert!(out[used] == b'^' && got.raw()[i] == peeled.raw()[i], "the peeled value");
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    #[kani::stub(std::str::from_utf8, crate::proofs::hex::from_utf8)]
+    fn e19_record_sha1() {
+        round_trip::<3, 47>(HashAlgo::Sha1, false);
+        round_trip::<3, 89>(HashAlgo::Sha1, true);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    #[kani::stub(std::str::from_utf8, crate::proofs::hex::from_utf8)]
+    fn e19_record_sha256() {
+        round_trip::<3, 71>(HashAlgo::Sha256, false);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    #[kani::stub(std::str::from_utf8, crate::proofs::hex::from_utf8)]
+    fn e19_record_with_peeled_value_sha256() {
+        round_trip::<3, 137>(HashAlgo::Sha256, true);
+        kani::cover!(true, "the end is reached");
     }
 
     fn search<const SIZE: usize>() -> Result<usize, usize> {

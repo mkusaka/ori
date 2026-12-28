@@ -7,7 +7,7 @@ use crate::gettext::{Msg, Translated};
 
 mod delta;
 mod ewah;
-mod hex;
+pub(crate) mod hex;
 mod integers;
 mod loose;
 mod pkt_line;

@@ -301,6 +301,38 @@ pub fn lookup_commit_object(r: &'static Repository, oid: &ObjectId) -> Option<Co
     r.parse_object(oid)?.as_type(ObjectType::Commit, false)?.as_commit()
 }
 
+/// Why the first line of a commit cannot be read.
+#[derive(PartialEq, Eq)]
+enum BadTreeLine {
+    Format,
+    Pointer,
+}
+
+/// Reads the line "tree <name>" at the start of a commit, behind which there has to be more. Also returns the rest.
+fn parse_tree_line(buffer: &[u8], algo: HashAlgo) -> Result<(ObjectId, &[u8]), BadTreeLine> {
+    let tree_entry_len = algo.hexsz() + 5;
+    if buffer.len() <= tree_entry_len + 1 || !buffer.starts_with(b"tree ") || buffer[tree_entry_len] != b'\n' {
+        return Err(BadTreeLine::Format);
+    }
+    let tree = get_oid_hex(&buffer[5..], algo).ok_or(BadTreeLine::Pointer)?;
+    Ok((tree, &buffer[tree_entry_len + 1..]))
+}
+
+/// The line "parent <name>" at the start of `rest` is not one, although it begins like it.
+struct BadParentLine;
+
+/// Reads the line "parent <name>" if there is another one. Also returns the rest.
+fn parse_parent_line(rest: &[u8], algo: HashAlgo) -> Result<Option<(ObjectId, &[u8])>, BadParentLine> {
+    let parent_entry_len = algo.hexsz() + 7;
+    if rest.len() <= parent_entry_len || !rest.starts_with(b"parent ") {
+        return Ok(None);
+    }
+    let parent = get_oid_hex(&rest[7..], algo)
+        .filter(|_| rest.len() > parent_entry_len + 1 && rest[parent_entry_len] == b'\n')
+        .ok_or(BadParentLine)?;
+    Ok(Some((parent, &rest[parent_entry_len + 1..])))
+}
+
 fn parse_commit_date(buf: &[u8]) -> u64 {
     if buf.len() <= 6 || !buf.starts_with(b"author") {
         return 0;
@@ -513,8 +545,6 @@ impl CommitRef {
     /// `parse_commit_buffer()`
     pub fn parse_buffer(self, r: &'static Repository, buffer: &[u8], check_graph: bool) -> i32 {
         let algo = r.hash_algo();
-        let tree_entry_len = algo.hexsz() + 5;
-        let parent_entry_len = algo.hexsz() + 7;
         let name = &self.object.oid;
         if self.object.parsed() {
             return 0;
@@ -525,17 +555,15 @@ impl CommitRef {
         // the result cannot be trusted.
         list_free(self.parents_cell().take());
 
-        if buffer.len() <= tree_entry_len + 1 || !buffer.starts_with(b"tree ") || buffer[tree_entry_len] != b'\n' {
-            return error!("bogus commit object {}", name);
-        }
-        let Some(tree_oid) = get_oid_hex(&buffer[5..], algo) else {
-            return error!("bad tree pointer in commit {}", name);
+        let (tree_oid, mut rest) = match parse_tree_line(buffer, algo) {
+            Ok(line) => line,
+            Err(BadTreeLine::Format) => return error!("bogus commit object {}", name),
+            Err(BadTreeLine::Pointer) => return error!("bad tree pointer in commit {}", name),
         };
         let Some(tree) = lookup_tree(r, &tree_oid) else {
             return error!("bad tree pointer {} in commit {}", tree_oid, name);
         };
         self.set_maybe_tree(Some(tree));
-        let mut rest = &buffer[tree_entry_len + 1..];
         let mut tail = self.parents_cell();
 
         let graft = lookup_commit_graft(r, name);
@@ -545,11 +573,15 @@ impl CommitRef {
         // The clone is shallow if the graft has no list of parents, and we
         // must not traverse its real parents even when we unhide them.
         let hide_parents = graft.as_ref().is_some_and(|g| g.parents.is_none() || !GRAFTS_KEEP_TRUE_PARENTS.get());
-        while parent_entry_len < rest.len() && rest.starts_with(b"parent ") {
-            let parent = get_oid_hex(&rest[7..], algo)
-                .filter(|_| rest.len() > parent_entry_len + 1 && rest[parent_entry_len] == b'\n');
-            let Some(parent) = parent else { return error!("bad parents in commit {}", name) };
-            rest = &rest[parent_entry_len + 1..];
+        loop {
+            let parent = match parse_parent_line(rest, algo) {
+                Ok(Some((parent, next))) => {
+                    rest = next;
+                    parent
+                }
+                Ok(None) => break,
+                Err(BadParentLine) => return error!("bad parents in commit {}", name),
+            };
             if hide_parents {
                 continue;
             }
@@ -1501,6 +1533,58 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    /// A function of its own, since the compiler makes copies of a cover property for the ways that lead to it, of which some are dead.
+    #[inline(never)]
+    fn seen(accepted: bool, other: bool, refused: bool) {
+        kani::cover!(accepted, "accepted");
+        kani::cover!(other, "another line");
+        kani::cover!(refused, "refused");
+    }
+
+    fn tree_line<const SIZE: usize>(algo: HashAlgo) {
+        let buf: [u8; SIZE] = kani::any();
+        let end: usize = kani::any_where(|&end| end <= SIZE);
+        let got = parse_tree_line(&buf[..end], algo);
+        if let Ok((_, rest)) = got {
+            let used = algo.hexsz() + 6;
+            assert!(!rest.is_empty() && used + rest.len() == end, "the rest");
+            assert!(rest.as_ptr() == buf[used..].as_ptr() && buf[used - 1] == b'\n', "it begins behind the line");
+        }
+        let accepted = got.as_ref().is_ok_and(|(_, rest)| rest.len() == 2);
+        seen(accepted, matches!(got, Err(BadTreeLine::Format)), matches!(got, Err(BadTreeLine::Pointer)));
+    }
+
+    /// One step: as each of them goes on, the lines end.
+    fn parent_line<const SIZE: usize>(algo: HashAlgo) {
+        let buf: [u8; SIZE] = kani::any();
+        let end: usize = kani::any_where(|&end| end <= SIZE);
+        let got = parse_parent_line(&buf[..end], algo);
+        if let Ok(Some((_, rest))) = got {
+            let used = algo.hexsz() + 8;
+            assert!(!rest.is_empty() && used + rest.len() == end, "the rest");
+            assert!(rest.as_ptr() == buf[used..].as_ptr() && buf[used - 1] == b'\n', "it begins behind the line");
+        }
+        assert!(got.is_ok() || end > algo.hexsz() + 7, "what is too short is another line");
+        let accepted = matches!(got, Ok(Some((_, rest))) if rest.len() == 2);
+        seen(accepted, matches!(got, Ok(None)) && end == SIZE, got.is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn e12_tree_line_is_total() {
+        tree_line::<48>(HashAlgo::Sha1);
+        tree_line::<72>(HashAlgo::Sha256);
+        kani::cover!(true, "the end is reached");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn e12_parent_line_is_total() {
+        parent_line::<50>(HashAlgo::Sha1);
+        parent_line::<74>(HashAlgo::Sha256);
+        kani::cover!(true, "the end is reached");
+    }
 
     /// Where the solver would seldom get by itself: both lines have their first words.
     #[kani::proof]

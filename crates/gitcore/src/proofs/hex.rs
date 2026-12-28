@@ -6,7 +6,7 @@ use crate::hex::{get_oid_hex, hexval, to_hex};
 /// Stands for `str::from_utf8()`, whose loops over words are slow to follow: text in ASCII is valid (T2), and that it is ASCII is
 /// shown here.
 #[allow(dead_code, reason = "only named by attributes")]
-fn from_utf8(text: &[u8]) -> Result<&str, std::str::Utf8Error> {
+pub(crate) fn from_utf8(text: &[u8]) -> Result<&str, std::str::Utf8Error> {
     let i: usize = kani::any();
     assert!(i >= text.len() || text[i].is_ascii(), "ASCII");
     // SAFETY: each byte is ASCII, as `i` stands for every position.
