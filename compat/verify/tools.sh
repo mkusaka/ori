@@ -28,9 +28,9 @@ tools=$PWD
 RUSTUP_HOME=$tools/rustup CARGO_HOME=$tools/cargo KANI_HOME=$tools/kani-home
 export RUSTUP_HOME CARGO_HOME KANI_HOME
 unset RUSTC_WRAPPER RUSTFLAGS RUSTUP_TOOLCHAIN
-download=$tools/download.$$
+# Not below the sources, which cargo would take for the workspace of what is unpacked there.
+download=$(mktemp -d)
 trap 'rm -rf "$download"' EXIT
-mkdir "$download"
 
 fetch() { # URL, name, checksum
 	curl -fsSL --retry 5 --retry-all-errors -o "$download/$2" "$1"
