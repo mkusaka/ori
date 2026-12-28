@@ -4,7 +4,7 @@ use crate::object::ObjectType;
 use crate::object_file::{format_object_header, parse_loose_header};
 use crate::proofs::reporting;
 
-/// A header of at most 26 bytes: "commit" and the 20 digits of 2^64 take 27, which stand in `large_header()`.
+/// A header of at most 27 bytes, including "commit" and the 20 digits of 2^64.
 fn loose_header(large: bool) -> (Option<(Option<ObjectType>, usize)>, [u8; 28], usize) {
     let buf: [u8; 28] = kani::any();
     let end: usize = kani::any_where(|&end| end <= 27);
@@ -56,12 +56,24 @@ reporting! {
         }
         kani::cover!(true, "the end is reached");
     }
+}
 
-    /// Like C, which dies in st_mult() and st_add().
-    #[kani::should_panic]
-    #[kani::unwind(34)]
-    fn e28_loose_header_too_large() {
+fn overflow_exit(_: &str, _: std::fmt::Arguments<'_>) -> ! {
+    kani::cover!(true, "die! reached on overflow");
+    kani::assume(false);
+    unreachable!()
+}
+
+/// Only die! ends an overflowing path. A fitting size must still return.
+#[kani::proof]
+#[kani::stub(crate::usage::bug_fl, crate::proofs::reports::bug_fl)]
+#[kani::stub(crate::usage::die_fl, overflow_exit)]
+#[kani::unwind(34)]
+fn e28_loose_header_too_large() {
+    if kani::any() {
         loose_header(true);
-        kani::cover!(true, "UNREACHABLE");
+        panic!("overflow returned");
     }
+    assert!(matches!(parse_loose_header(b"blob 18446744073709551615"), Some((_, usize::MAX))));
+    kani::cover!(true, "the end is reached");
 }

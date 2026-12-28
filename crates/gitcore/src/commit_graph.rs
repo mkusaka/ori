@@ -2043,6 +2043,24 @@ mod proofs {
         fanout.len() == GRAPH_FANOUT_SIZE && kani::any()
     }
 
+    // Only lengths and read positions matter. The zero-filled vectors supply real slices;
+    // each read returns an independent arbitrary word after checking its entire range.
+    fn chunk_bytes() -> Vec<u8> {
+        let len: usize = kani::any_where(|&n| n <= isize::MAX as usize);
+        vec![0; len]
+    }
+
+    fn word(chunk: &[u8], at: usize) -> u32 {
+        assert!(at + 4 <= chunk.len(), "word in chunk");
+        kani::any()
+    }
+
+    fn wide_word(chunk: &[u8], at: usize) -> u64 {
+        assert!(at + 8 <= chunk.len(), "wide word in chunk");
+        kani::cover!(at == 16 && chunk.len() == 24, "third overflow word");
+        kani::any()
+    }
+
     may_die! {
         #[kani::unwind(6)]
         #[kani::stub(crate::chunk_format::ChunkFile::chunk, any_chunk)]
@@ -2072,13 +2090,17 @@ mod proofs {
 
         /// Any chunks with a place for each of the commits, as the layout has them.
         #[kani::unwind(6)]
+        #[kani::stub(get_be32, word)]
+        #[kani::stub(get_be64, wide_word)]
         fn i03_graph_generation() {
-            let (data, overflow): ([u8; 12], [u8; 20]) = (kani::any(), kani::any());
-            let len: usize = kani::any_where(|&len| len <= overflow.len());
-            let overflow = kani::any::<bool>().then_some(&overflow[..len]);
+            let pos: u32 = kani::any();
+            let data = chunk_bytes();
+            kani::assume((pos as usize) < data.len() / 4);
+            let bytes = chunk_bytes();
+            let overflow = kani::any::<bool>().then_some(bytes.as_slice());
             // A date has 34 bits in the file.
             let date: u64 = kani::any_where(|&date| date < 1 << 34);
-            let got = corrected_date(date, &data, overflow, kani::any_where(|&pos| pos < 3));
+            let got = corrected_date(date, &data, overflow, pos);
             kani::cover!(got > 1 << 40, "from the second chunk");
             kani::cover!(true, "the end is reached");
         }
@@ -2098,13 +2120,16 @@ mod proofs {
     }
 
     #[kani::proof]
+    #[kani::stub(get_be32, word)]
+    #[kani::unwind(6)]
     fn i03_graph_extra_edges() {
-        let edges: [u8; 11] = kani::any();
-        let len: usize = kani::any_where(|&len| len <= edges.len());
+        let edges = chunk_bytes();
+        let len = edges.len();
         let pos: usize = kani::any();
-        let got = extra_edge(&edges[..len], pos);
+        let got = extra_edge(&edges, pos);
         assert!(got.is_some() == (pos < len / 4), "exactly those that are there");
-        kani::cover!(got.is_some() && pos == 1, "an edge");
+        kani::cover!(got.is_some() && pos == 2 && len == 12, "third edge");
+        kani::cover!(got.is_some() && len == isize::MAX as usize, "largest slice");
         kani::cover!(true, "the end is reached");
     }
 

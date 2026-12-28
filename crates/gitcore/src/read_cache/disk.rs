@@ -1515,6 +1515,15 @@ mod proofs {
         assert!(got.flags & !CE_NAMEMASK == flags && got.suffix.len() == 2, "the flags");
     }
 
+    // Keep the flags constant in each unrolled call: reading a symbolic length back from the entry is expensive.
+    fn extended_flags(extended: u32) {
+        for i in 0..8 {
+            let flags = CE_EXTENDED | extended | (i & 4) << 13 | (i & 3) << 12;
+            flags_round_trip(flags, 0);
+            flags_round_trip(flags, !(0xf000 | CE_EXTENDED_FLAGS));
+        }
+    }
+
     reporting! {
         #[kani::unwind(12)]
         fn e13_fields_sha1() {
@@ -1585,10 +1594,28 @@ mod proofs {
         #[kani::unwind(12)]
         #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
         fn e13_all_extended_flags() {
-            for extended in [0, CE_INTENT_TO_ADD, CE_SKIP_WORKTREE, CE_EXTENDED_FLAGS] {
-                flags_round_trip(CE_EXTENDED | extended, 0);
-                flags_round_trip(CE_EXTENDED | 0xb000 | extended, !(0xf000 | CE_EXTENDED_FLAGS));
-            }
+            extended_flags(CE_EXTENDED_FLAGS);
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e13_extended_intent() {
+            extended_flags(CE_INTENT_TO_ADD);
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e13_extended_skip() {
+            extended_flags(CE_SKIP_WORKTREE);
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e13_extended_neither() {
+            extended_flags(0);
             kani::cover!(true, "the end is reached");
         }
 
@@ -1631,13 +1658,17 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(6)]
     fn e14_previous_name() {
-        let (old, name): ([u8; 4], [u8; 3]) = (kani::any(), kani::any());
+        let (old, name): ([u8; 4], [u8; 4]) = (kani::any(), kani::any());
+        let (old_len, len): (usize, usize) = (kani::any_where(|&n| n <= 4), kani::any_where(|&n| n <= 4));
         let mut previous = Vec::with_capacity(16);
-        previous.extend_from_slice(&old);
-        let common = common_part(&old, &name);
-        replace_name(&mut previous, &name, common);
-        let i: usize = kani::any_where(|&i| i < 3);
-        assert!(previous.len() == 3 && previous[i] == name[i], "the name");
+        previous.extend_from_slice(&old[..old_len]);
+        let common = common_part(&previous, &name[..len]);
+        replace_name(&mut previous, &name[..len], common);
+        let i: usize = kani::any();
+        assert!(previous.len() == len && (i >= len || previous[i] == name[i]), "the name");
+        kani::cover!(old_len < len, "longer");
+        kani::cover!(old_len == len && len > 0, "equal length");
+        kani::cover!(old_len > 0 && len == 0, "empty");
         kani::cover!(common == 2, "a common part");
         kani::cover!(true, "the end is reached");
     }

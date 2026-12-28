@@ -140,7 +140,10 @@ PROOFS = [
     ("E28", "kani", LOOSE_OBJECTS + "e28_loose_header_round_trip", {"parse_loose_header", "format_object_header"}, [
         ("format_object_header", LOOSE, "    header.push(b' ');\n", "", "round trip"),
     ]),
-    ("E28", "kani", LOOSE_OBJECTS + "e28_loose_header_too_large", {"parse_loose_header"}, []),
+    ("E28", "kani", LOOSE_OBJECTS + "e28_loose_header_too_large", {"parse_loose_header"}, [
+        ("parse_loose_header", LOOSE, 'die!(raw "size_t overflow: {} + {}", size, digit)', 'panic!("not die")', "not die"),
+        ("parse_loose_header", LOOSE, 'die!(raw "size_t overflow: {} * {}", size, 10)', 'return None', "overflow returned"),
+    ]),
     ("E30", "kani", DELTAS + "e30_patch_delta_is_total", {"patch_delta"}, [
         ("patch_delta", DELTA, "if pos != delta.len() || size != 0 {", "if pos != delta.len() {", "announced size"),
         ("patch_delta", DELTA, "if cp_off + cp_size > src.len() || cp_size > size {", "if cp_size > size {", r"panic in core::slice::index::slice_index_fail\b.*"),
@@ -173,7 +176,11 @@ PROOFS = [
     ("E13", "kani", ON_DISK + "e13_name_sha256", {"append_name", "ondisk_flags", "parse_entry"}, []),
     ("E13", "kani", ON_DISK + "e13_all_extended_flags", {"append_name", "ondisk_flags", "parse_entry"}, [
         ("append_name", DISK, "((flags & CE_EXTENDED_FLAGS) >> 16) as u16", "(flags >> 16) as u16", "refused|the flags"),
+        ("append_name", DISK, "((flags & CE_EXTENDED_FLAGS) >> 16) as u16", "if flags & 0x3000 == 0x1000 { 0 } else { ((flags & CE_EXTENDED_FLAGS) >> 16) as u16 }", "the flags"),
     ]),
+    ("E13", "kani", ON_DISK + "e13_extended_intent", {"append_name", "ondisk_flags", "parse_entry"}, []),
+    ("E13", "kani", ON_DISK + "e13_extended_skip", {"append_name", "ondisk_flags", "parse_entry"}, []),
+    ("E13", "kani", ON_DISK + "e13_extended_neither", {"append_name", "ondisk_flags", "parse_entry"}, []),
     ("E13", "kani", ON_DISK + "e13_all_flags", {"append_name", "ondisk_flags", "parse_entry"}, []),
     ("E13", "kani", ON_DISK + "e13_name_with_extended_flags", {"append_name", "ondisk_flags", "parse_entry"}, []),
     ("E13", "kani", ON_DISK + "e13_name_of_unknown_length", {"append_name", "ondisk_flags", "parse_entry"}, []),
@@ -186,6 +193,7 @@ PROOFS = [
     ]),
     ("E14", "kani", ON_DISK + "e14_previous_name", {"replace_name", "common_part"}, [
         ("replace_name", DISK, "    previous.truncate(common);\n", "", "the name"),
+        ("replace_name", DISK, "    previous.truncate(common);", "    if previous.len() < name.len() { return; } previous.truncate(common);", "the name"),
     ]),
     ("E14", "kani", ON_DISK + "e14_name_with_nothing_in_common", {"append_name", "ondisk_flags", "parse_entry", "common_part"}, []),
     ("E14", "kani", ON_DISK + "e14_common_part", {"common_part"}, [
@@ -317,13 +325,14 @@ PROOFS = [
         ("PrioQueue::put", QUEUE, "        if std::mem::take(&mut self.get_pending) {", "        if self.get_pending {", ".*"),
     ]),
     ("I02", "kani", HASH_SEARCH + "i02_fanout", {"objects_of_fanout"}, [
-        ("objects_of_fanout", LOOKUP, "        if n < nr {\n", "        if n + 1 == nr {\n", "it does not decrease"),
+        ("objects_of_fanout", LOOKUP, "        if n < nr {\n", "        if n.checked_add(1) == Some(nr) {\n", "it does not decrease"),
     ]),
     ("I02", "kani", PACK_INDEX + "i02_index_version_1", {"load_idx", "object_offset", "object_name_at"}, [
         ("load_idx", PACK, "if idx.len() != 4 * 256 + hashsz + hashsz + n * (hashsz + 4) {", "if idx.len() < 4 * 256 + n * (hashsz + 4) {",
          "the name is in front of the hashes"),
     ]),
     ("I02", "kani", PACK_INDEX + "i02_index_version_2", {"load_idx", "object_offset", "object_name_at"}, [
+        ("load_idx", PACK, "if idx.len() < 4 * 256 + hashsz + hashsz {", "if idx.len() < 4 * 256 + hashsz {", "room for the fanout"),
         ("load_idx", PACK, "let min_size = 8 + 4 * 256 + hashsz + hashsz + n * (hashsz + 4 + 4);", "let min_size = 8 + 4 * 256 + hashsz + hashsz + n * (hashsz + 4);",
          "the checksum of the object|the name is in front of the hashes|" + SLICE),
         ("object_offset", PACK, "    index_has_offset_at(at, idx.len()).then(|| get_be64(idx, at) as i64)", "    Some(get_be64(idx, at) as i64)", SLICE),
@@ -349,6 +358,7 @@ PROOFS = [
     ("I03", "kani", MULTI_PACK + "i03_midx_version_2", {"midx_layout", "midx_object_offset", "midx_object_pack"}, [
         ("midx_layout", MIDX, "chunk.len() == n * MIDX_CHUNK_OFFSET_WIDTH", "chunk.len() <= n * MIDX_CHUNK_OFFSET_WIDTH", SLICE),
         ("midx_object_offset", MIDX, "if i >= chunk.len() / 8 {", "if i > chunk.len() / 8 {", SLICE),
+        ("midx_object_offset", MIDX, "let offset32 = get_be32(offsets,", 'if get_be32(offsets, pos as usize * MIDX_CHUNK_OFFSET_WIDTH) == u32::MAX { panic!("bad pack blocks offset"); } let offset32 = get_be32(offsets,', "bad pack blocks offset"),
         ("midx_object_pack", MIDX, "if pack_int_id >= num_packs {", "if pack_int_id > num_packs {", "one of the packs"),
     ]),
     ("I03", "kani", COMMIT_GRAPH + "i03_graph_fanout", {"read_oid_fanout"}, [
@@ -360,7 +370,8 @@ PROOFS = [
         ("commit_fields", GRAPH, "graph_data_width(algo) * lex_index as usize + algo.rawsz()", "(graph_data_width(algo) + 1) * lex_index as usize + algo.rawsz()", SLICE),
     ]),
     ("I03", "kani", COMMIT_GRAPH + "i03_graph_generation", {"corrected_date"}, [
-        ("corrected_date", GRAPH, "if overflow.len() / 8 <= offset_pos {", "if overflow.len() / 8 < offset_pos {", SLICE),
+        ("corrected_date", GRAPH, "if overflow.len() / 8 <= offset_pos {", "if overflow.len() / 8 < offset_pos {", "wide word in chunk"),
+        ("corrected_date", GRAPH, "get_be32(data, 4 * lex_index as usize)", "get_be32(data, 4 * lex_index as usize + 1)", "word in chunk"),
     ]),
     ("I03", "kani", MULTI_PACK + "i03_midx_position_in_layer", {"midx_position_in_layer"}, [
         ("midx_position_in_layer", MIDX, "(pos < total)", "(pos <= total)", "one of the layer"),
@@ -369,7 +380,7 @@ PROOFS = [
         ("graph_position_in_layer", GRAPH, "(u64::from(pos) < u64::from(num_commits) + ", "(u64::from(pos) <= u64::from(num_commits) + ", "a commit of the layer"),
     ]),
     ("I03", "kani", COMMIT_GRAPH + "i03_graph_extra_edges", {"extra_edge"}, [
-        ("extra_edge", GRAPH, "(pos < edges.len() / 4)", "(pos <= edges.len() / 4)", SLICE + "|exactly those that are there"),
+        ("extra_edge", GRAPH, "(pos < edges.len() / 4)", "(pos <= edges.len() / 4)", "word in chunk|exactly those that are there"),
     ]),
     ("I06", "kani", REF_NAMES + "i06_names_of_up_to_4_bytes", {"check_refname", "check_refname_component"}, [
         ("check_refname", REFS, "if len > 0 && refname[len - 1] == b'.' && sanitized.is_none() {", "if false {", "as documented"),

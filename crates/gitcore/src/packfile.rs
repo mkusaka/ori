@@ -1671,7 +1671,7 @@ mod proofs {
         if version == 2 {
             idx[..8].copy_from_slice(&[0xff, b't', b'O', b'c', 0, 0, 0, 2]);
         } else {
-            kani::assume(idx[0] != 0xff);
+            kani::assume(get_be32(&idx, 0) != PACK_IDX_SIGNATURE);
         }
         let end: usize = kani::any_where(|&end| end <= SIZE);
         let idx = &idx[..end];
@@ -1697,7 +1697,8 @@ mod proofs {
     }
 
     /// Any number of objects: more than what `i02_fanout` shows.
-    fn any_fanout(_: &[u8]) -> Result<u32, usize> {
+    fn any_fanout(bytes: &[u8]) -> Result<u32, usize> {
+        assert!(bytes.len() >= 4 * 256, "room for the fanout");
         kani::any::<Option<u32>>().ok_or(1)
     }
 
@@ -1705,14 +1706,14 @@ mod proofs {
         #[kani::unwind(10)]
         #[kani::stub(objects_of_fanout, any_fanout)]
         fn i02_index_version_1() {
-            index::<1040>(2, 1);
+            index::<1048>(4, 1);
             kani::cover!(true, "the end is reached");
         }
 
         #[kani::unwind(10)]
         #[kani::stub(objects_of_fanout, any_fanout)]
         fn i02_index_version_2() {
-            index::<1064>(2, 2);
+            index::<1072>(4, 2);
             kani::cover!(true, "the end is reached");
         }
     }

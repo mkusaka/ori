@@ -957,9 +957,16 @@ mod proofs {
                 let names = &data[m.chunk_oid_lookup.clone()];
                 assert!((pos as usize + 1) * RAW <= names.len(), "the name of the object");
                 let offsets = &data[m.chunk_object_offsets.clone()];
-                assert!(object_pack(offsets, pos, m.num_packs) < m.num_packs, "one of the packs");
-                object_offset(offsets, m.chunk_large_offsets.as_ref().map(|chunk| &data[chunk.clone()]), pos);
-                kani::cover!(pos == 1 && m.num_packs == 2, "an object");
+                if kani::any() {
+                    assert!(object_pack(offsets, pos, m.num_packs) < m.num_packs, "one of the packs");
+                    kani::cover!(pos == 1 && m.num_packs == 2, "an object");
+                } else {
+                    object_offset(offsets, m.chunk_large_offsets.as_ref().map(|chunk| &data[chunk.clone()]), pos);
+                    kani::cover!(
+                        get_be32(offsets, pos as usize * MIDX_CHUNK_OFFSET_WIDTH) >= m.num_packs,
+                        "offset despite bad pack"
+                    );
+                }
             }
         }
         kani::cover!(got.is_none(), "refused");
