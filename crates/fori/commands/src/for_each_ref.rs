@@ -4,7 +4,7 @@ mod tracking;
 
 use crate::{Context, ExitStatus, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
-use fori_refs::{RefName, References, Target};
+use fori_refs::{Peel, RefName, RefPage, RefRow};
 use fori_repo::Pattern;
 use format::Atom;
 use object::Objects;
@@ -102,10 +102,11 @@ struct Row<'a, H: HashKind> {
     id: Id<H>,
     peeled: Option<Id<H>>,
     key_start: usize,
+    width: usize,
 }
 
 struct Reader<'a, H: HashKind> {
-    refs: &'a References<H>,
+    refs: &'a [RefRow<'a, H>],
     head: &'a [u8],
     objects: Objects<'a, H>,
     scratch: Vec<u8>,
@@ -137,7 +138,7 @@ impl<H: HashKind> Reader<'_, H> {
                             self.scratch.clear();
                             self.scratch.extend_from_slice(prefix);
                             self.scratch.extend_from_slice(candidate);
-                            self.scratch != name && self.refs.contains_key(&self.scratch)
+                            self.scratch != name && self.refs.binary_search_by(|r| r.name.cmp(&self.scratch)).is_ok()
                         });
                     if !conflict {
                         short = candidate;
@@ -181,6 +182,11 @@ impl<H: HashKind> Reader<'_, H> {
                 }
             }
             b"HEAD" => out.push(if row.name == self.head { b'*' } else { b' ' }),
+            b"objectname" if !atom.peel && !atom.arg.is_empty() => {
+                let hex = row.id.hex();
+                let width = row.width.max(short_width(atom.arg, self.objects.minimum)?);
+                out.extend_from_slice(hex.as_bytes().get(..width).unwrap_or(hex.as_bytes()));
+            }
             b"upstream" => self.upstream(row.name, row.id, atom.arg, out)?,
             b"worktreepath" => {
                 if row.name == self.head
@@ -211,11 +217,41 @@ impl<H: HashKind> Reader<'_, H> {
     }
 }
 
+fn short_width(arg: &[u8], default: usize) -> Result<usize> {
+    match arg.strip_prefix(b"short=") {
+        Some(n) => Ok(revision::number(n)?.max(4)),
+        None => Ok(default),
+    }
+}
+
+fn abbreviate<H: HashKind>(objects: &Objects<'_, H>, rows: &mut [Row<'_, H>], q: &Query<'_>) -> Result<()> {
+    let mut minimum = usize::MAX;
+    for atom in q.format.atoms().chain(q.sorts.iter().map(|s| s.atom)) {
+        if atom.key == b"objectname" && !atom.peel && !atom.arg.is_empty() {
+            minimum = minimum.min(short_width(atom.arg, objects.minimum)?);
+        }
+    }
+    if minimum != usize::MAX {
+        let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
+        let mut widths = vec![0; ids.len()];
+        objects.store.abbreviations(&ids, minimum, &mut widths)?;
+        for (row, width) in rows.iter_mut().zip(widths) {
+            row.width = width;
+        }
+    }
+    Ok(())
+}
+
 fn list<H: HashKind>(ctx: &mut Context<'_>, mut q: Query<'_>) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let refs = revision::refs::<H>(&ctx.repo.layout)?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
-    let names = refs.scan(b"refs/")?;
+    let mut pages = Vec::new();
+    ranges::ref_pages(refs.as_ref(), b"refs/", |page| {
+        pages.push(std::mem::take(page));
+        Ok(())
+    })?;
+    let names: Vec<_> = pages.iter().flat_map(RefPage::rows).collect();
     let objects =
         Objects { store: &store, minimum: revision::minimum(&ctx.repo.config, &store)?, raw: Vec::new(), loaded: None };
     let needs_tracking = q.format.has(b"upstream") || q.sorts.iter().any(|s| s.atom.key == b"upstream");
@@ -232,7 +268,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, mut q: Query<'_>) -> Result<ExitStat
     };
     let mut points = Vec::new();
     let mut tests = Vec::new();
-    for (test, name) in q.tests {
+    for &(test, name) in &q.tests {
         if test == Test::Point {
             points.push(revision::resolve::<H>(ctx, name)?.id);
         } else {
@@ -243,9 +279,8 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, mut q: Query<'_>) -> Result<ExitStat
         reader.history = Some(ranges::history(ctx, &store)?);
     }
     let mut rows = Vec::new();
-    let mut keys = Vec::new();
-    let mut arena = Vec::new();
-    for (name, target) in &names {
+    for reference in &names {
+        let name = reference.name;
         if !q.patterns.is_empty()
             && !q.patterns.iter().any(|(prefix, pattern)| {
                 pattern.matches(name)
@@ -254,14 +289,14 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, mut q: Query<'_>) -> Result<ExitStat
         {
             continue;
         }
-        let (id, symref) = match target {
-            Target::Direct(id, _) => (*id, b"".as_slice()),
-            Target::Symbolic(sym) => {
-                let Some(id) = refs.resolve(RefName::new(name)?)?.id else { continue };
-                (id, sym.as_slice())
-            }
+        let id = reference.id;
+        let symref = reference.symbolic.unwrap_or_default();
+        let peeled = match reference.peel {
+            Peel::Peeled(tip) => Some(tip),
+            Peel::NotTag => Some(id),
+            Peel::Unknown => None,
         };
-        let mut row = Row { name, symref, id, peeled: None, key_start: keys.len() };
+        let mut row = Row { name, symref, id, peeled, key_start: 0, width: 0 };
         if !points.is_empty() || !tests.is_empty() {
             let (tip, kind, hit) = reader.objects.peel(id, &points)?;
             row.peeled = Some(tip);
@@ -275,17 +310,23 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, mut q: Query<'_>) -> Result<ExitStat
                 continue;
             }
         }
-        for sort in &q.sorts {
-            let start = arena.len();
-            reader.field(&mut row, sort.atom, &mut arena)?;
-            keys.push(start..arena.len());
-        }
         rows.push(row);
         if q.sorts.is_empty() && rows.len() == q.count && !q.omit_empty {
             break;
         }
     }
+    abbreviate(&reader.objects, &mut rows, &q)?;
     if !q.sorts.is_empty() {
+        let mut keys = Vec::new();
+        let mut arena = Vec::new();
+        for row in &mut rows {
+            row.key_start = keys.len();
+            for sort in &q.sorts {
+                let start = arena.len();
+                reader.field(row, sort.atom, &mut arena)?;
+                keys.push(start..arena.len());
+            }
+        }
         rows.sort_unstable_by(|a, b| {
             for (i, sort) in q.sorts.iter().enumerate() {
                 let get = |start: usize| {

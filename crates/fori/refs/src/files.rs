@@ -1,4 +1,4 @@
-use crate::{LockTimeout, PackedRefs, Peel, RefName, RefStore, References, Scope, Target};
+use crate::{LockTimeout, PackedRefs, Peel, RefName, RefStore, Scope, Target};
 use fori_core::{Error, HashKind, Id, Result};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -163,7 +163,7 @@ impl<H: HashKind> Files<H> {
         &self,
         prefix: &[u8],
         current: bool,
-        result: &mut References<H>,
+        result: &mut std::collections::BTreeMap<Vec<u8>, Target<H>>,
         broken: &mut std::collections::BTreeSet<Vec<u8>>,
     ) -> Result<()> {
         self.visit(prefix, current, |name, value| {
@@ -248,28 +248,6 @@ impl<H: HashKind> RefStore<H> for Files<H> {
             return Ok(None);
         }
         Ok(PackedRefs::parse(&self.packed()?)?.get(name).map(|r| Target::Direct(r.id, r.peel)))
-    }
-
-    fn scan(&self, prefix: &[u8]) -> Result<References<H>> {
-        // A concurrent pack publishes before pruning loose files. Look at loose first.
-        let mut result = References::new();
-        let mut broken = std::collections::BTreeSet::new();
-        self.overlay(prefix, false, &mut result, &mut broken)?;
-        if self.git != self.common {
-            self.overlay(prefix, true, &mut result, &mut broken)?;
-        }
-        let data = self.packed()?;
-        let packed = PackedRefs::parse(&data)?;
-        for record in packed.scan(prefix) {
-            if record.name.split_scope().0 == Scope::Shared
-                && record.name.as_bytes().starts_with(b"refs/")
-                && !broken.contains(record.name.as_bytes())
-                && !result.contains_key(record.name.as_bytes())
-            {
-                result.insert(record.name.as_bytes().to_vec(), Target::Direct(record.id, record.peel));
-            }
-        }
-        crate::store::live_refs(self, result)
     }
 }
 

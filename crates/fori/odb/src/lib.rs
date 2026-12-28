@@ -7,7 +7,10 @@ mod index;
 mod loose;
 mod midx;
 mod pack;
+mod page;
+mod probe;
 pub use pack::Reader;
+pub use page::{Batch, Body};
 mod receive;
 pub use receive::{ReceiveOptions, ReceivedPack};
 mod write;
@@ -233,7 +236,9 @@ impl<H: HashKind> ObjectStore<H> {
         full.fill(b'0');
         full.get_mut(..lower.len()).ok_or_else(|| Error::invalid("prefix"))?.copy_from_slice(&lower);
         let start = Id::parse(full)?;
-        for idx in self.indexes(true)?.iter() {
+        let catalog = self.indexes(false)?;
+        let catalog = if catalog.changed() { self.indexes(true)? } else { catalog };
+        for idx in catalog.iter() {
             for i in idx.lower_bound(&start)?..idx.count {
                 let id = idx.id(i)?;
                 if !id.hex().as_str().as_bytes().starts_with(&lower) {

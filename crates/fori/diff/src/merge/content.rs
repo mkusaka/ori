@@ -38,6 +38,46 @@ pub struct DriverInput<'a> {
     pub virtual_base: bool,
 }
 
+pub(super) enum Work {
+    Normal,
+    Nested,
+    Done(Outcome),
+}
+
+struct Job<'a> {
+    data: [Vec<u8>; 3],
+    settings: Settings<'a>,
+    done: Option<Outcome>,
+}
+impl Job<'_> {
+    fn run(&mut self, merger: &mut Merger) {
+        if self.done.is_none() {
+            self.done = Some(merger.merge(&self.data[0], &self.data[1], &self.data[2], self.settings));
+        }
+    }
+}
+
+fn finish<'p>(
+    slots: &mut Vec<(&'p [u8], Job<'_>)>,
+    limit: usize,
+    results: &mut std::collections::BTreeMap<&'p [u8], Outcome>,
+) -> Result<()> {
+    if slots.is_empty() {
+        return Ok(());
+    }
+    let count = super::parallel::workers(slots.len() / 4, limit);
+    super::parallel::run(slots, count, |_, slice| {
+        let mut merger = Merger::default();
+        for (_, job) in slice {
+            job.run(&mut merger);
+        }
+    })?;
+    for (path, job) in slots.drain(..) {
+        results.insert(path, job.done.ok_or_else(crate::bad)?);
+    }
+    Ok(())
+}
+
 impl<H: HashKind> Plan<H> {
     fn load(&self, store: &impl Objects<H>, id: Id<H>) -> Result<Vec<u8>> {
         if let Some(data) = self.blobs.get(&id) {
@@ -59,15 +99,14 @@ impl<H: HashKind> Plan<H> {
         Ok(a == b)
     }
 
-    fn content(
+    fn prepare<'a>(
         &self,
         store: &impl Objects<H>,
-        options: &Options<'_>,
-        merger: &mut Merger,
+        options: &Options<'a>,
         path: &[u8],
         ids: [Option<Id<H>>; 3],
         nested: bool,
-    ) -> Result<Outcome> {
+    ) -> Result<Job<'a>> {
         let mut data = [Vec::new(), Vec::new(), Vec::new()];
         for (buf, id) in data.iter_mut().zip(ids) {
             if let Some(id) = id {
@@ -100,15 +139,16 @@ impl<H: HashKind> Plan<H> {
             settings.driver = Driver::VirtualAncestor;
             settings.favor = Favor::Conflict;
         }
+        let mut done = None;
         match attrs.driver {
             MergeDriver::Binary if depth != 0 => {
-                return Ok(Outcome { data: std::mem::take(&mut data[0]), binary: true, conflicts: 0 });
+                done = Some(Outcome { data: std::mem::take(&mut data[0]), binary: true, conflicts: 0 });
             }
             MergeDriver::Binary => settings.driver = Driver::Binary,
             MergeDriver::Text => {}
             MergeDriver::Union => settings.favor = Favor::Union,
             MergeDriver::Custom(name) => {
-                return store.custom(
+                done = Some(store.custom(
                     name,
                     DriverInput {
                         path,
@@ -117,10 +157,52 @@ impl<H: HashKind> Plan<H> {
                         marker_size,
                         virtual_base: depth != 0,
                     },
-                );
+                )?);
             }
         }
-        Ok(merger.merge(&data[0], &data[1], &data[2], settings))
+        Ok(Job { data, settings, done })
+    }
+
+    /// Queue ordinary independent content work only. Path collisions and
+    /// rename labels still depend on the ordered tree walk. Hold a bounded
+    /// window of input buffers; output slots retain the original path order.
+    pub(super) fn batch<'p>(
+        &self,
+        store: &impl Objects<H>,
+        options: &Options<'_>,
+        scan: &'p super::Scan<H>,
+        moves: &super::rename::Moves,
+    ) -> Result<std::collections::BTreeMap<&'p [u8], Outcome>> {
+        let mut results = std::collections::BTreeMap::new();
+        if options.renormalize || options.workers == 1 || scan.pending.len() < 8 {
+            return Ok(results);
+        }
+        let mut slots = Vec::new();
+        let mut bytes = 0usize;
+        for (path, &stages) in scan.pending.iter().rev() {
+            let [base, Some(a), Some(b)] = stages else {
+                continue;
+            };
+            if a.mode & 0o170000 != 0o100000
+                || b.mode & 0o170000 != 0o100000
+                || super::trivial(stages.map(|s| s.map(|v| v.id))).is_some()
+                || moves.names.contains_key(path)
+                || moves.shared_targets.contains(path)
+                || scan.common.contains_key(path)
+            {
+                continue;
+            }
+            let ancestor = base.filter(|old| old.mode & 0o170000 == 0o100000).map(|v| v.id);
+            let job = self.prepare(store, options, path, [ancestor, Some(a.id), Some(b.id)], false)?;
+            bytes = job.data.iter().fold(bytes, |sum, buf| sum.saturating_add(buf.len()));
+            slots.push((path.as_slice(), job));
+            if slots.len() >= 64 || bytes >= 8 * 1024 * 1024 {
+                finish(&mut slots, options.workers, &mut results)?;
+                bytes = 0;
+            }
+        }
+        finish(&mut slots, options.workers, &mut results)?;
+        Ok(results)
     }
 
     pub(super) fn resolve(
@@ -130,7 +212,7 @@ impl<H: HashKind> Plan<H> {
         merger: &mut Merger,
         path: &[u8],
         stages: Stages<H>,
-        nested: bool,
+        work: Work,
     ) -> Result<Option<Item<H>>> {
         if let Some(selected) = super::trivial(stages) {
             return Ok(selected);
@@ -172,7 +254,20 @@ impl<H: HashKind> Plan<H> {
             selected.unwrap_or(a.id)
         } else {
             let ancestor = base.filter(|v| v.mode & 0o170000 == 0o100000).map(|v| v.id);
-            let result = self.content(store, options, merger, path, [ancestor, Some(a.id), Some(b.id)], nested)?;
+            let result = match work {
+                Work::Done(outcome) => outcome,
+                Work::Normal | Work::Nested => {
+                    let mut job = self.prepare(
+                        store,
+                        options,
+                        path,
+                        [ancestor, Some(a.id), Some(b.id)],
+                        matches!(work, Work::Nested),
+                    )?;
+                    job.run(merger);
+                    job.done.ok_or_else(crate::bad)?
+                }
+            };
             if result.binary && result.conflicts != 0 {
                 self.message(path, Kind::Binary);
             }

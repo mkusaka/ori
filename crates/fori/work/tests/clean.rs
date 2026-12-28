@@ -101,6 +101,19 @@ fn matrix() {
         .unwrap();
     assert!(result.status.success());
     assert_eq!(actual, fs::read_to_string("seen").unwrap());
+    let rewrite = Repository::discover(
+        Path::new("."),
+        &["filter.example.clean=cat; printf xyz >filtered; touch -r reference filtered".into()],
+    )
+    .unwrap();
+    fs::write("reference", b"abc").unwrap();
+    fs::copy("reference", "filtered").unwrap();
+    let mut rewritten = Cleaner::new(&rewrite, &index).unwrap().for_add();
+    let expected = rewritten.stat(b"filtered").unwrap().unwrap();
+    let read = rewritten.read(b"filtered", &expected, &mut data).unwrap();
+    assert_eq!(data, b"abc");
+    assert_eq!(fs::read("filtered").unwrap(), b"xyz");
+    assert_eq!(read.stat.stat.size, 0);
     for mode in ["false", "input", "true"] {
         let setting = format!("core.autocrlf={mode}");
         let filter = "filter.example.clean=sed 's/abc/xyz/g'";

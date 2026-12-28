@@ -1,8 +1,11 @@
 //! Three-way integration. Objects are returned to the caller for publication;
 //! even a conflicted result has a complete tree, including conflict markers.
+mod cache;
+pub use cache::{RenameCache, trees_with_cache};
 mod collision;
 mod content;
 mod directory;
+mod parallel;
 mod recursive;
 pub use recursive::{Base, recursive};
 mod rename;
@@ -118,6 +121,8 @@ pub struct Options<'a> {
     pub style: Style,
     pub whitespace: Whitespace,
     pub renormalize: bool,
+    /// Upper bound on CPU workers. Zero uses the core policy.
+    pub workers: usize,
     /// Some(empty) searches both directions; Some(prefix) restricts the match.
     pub subtree: Option<&'a [u8]>,
 }
@@ -130,6 +135,7 @@ impl Default for Options<'_> {
             style: Style::Merge,
             whitespace: Whitespace::Exact,
             renormalize: false,
+            workers: 0,
             subtree: None,
         }
     }
@@ -143,19 +149,29 @@ pub fn by_path<H: HashKind>(store: &impl Objects<H>, roots: [Id<H>; 3], options:
 
 /// Three-way merge in stage order. The object source is never written to.
 pub fn trees<H: HashKind>(store: &impl Objects<H>, roots: [Id<H>; 3], options: &Options<'_>) -> Result<Merged<H>> {
+    validate(options)?;
+    match options.subtree {
+        Some(prefix) => subtree::shifted(store, roots, prefix, options),
+        None => integrate(store, roots, options, None),
+    }
+}
+
+fn validate(options: &Options<'_>) -> Result<()> {
     if options.favor == Favor::Union {
         return Err(Error::unsupported("union strategy option"));
     }
     if options.renames.is_some_and(|r| r.minimum > crate::text::rename::MAX_SCORE) {
         return Err(Error::invalid("rename similarity exceeds 100%"));
     }
-    match options.subtree {
-        Some(prefix) => subtree::shifted(store, roots, prefix, options),
-        None => integrate(store, roots, options),
-    }
+    Ok(())
 }
 
-fn integrate<H: HashKind>(store: &impl Objects<H>, roots: [Id<H>; 3], options: &Options<'_>) -> Result<Merged<H>> {
+fn integrate<H: HashKind>(
+    store: &impl Objects<H>,
+    roots: [Id<H>; 3],
+    options: &Options<'_>,
+    reuse: Option<&mut cache::Reuse>,
+) -> Result<Merged<H>> {
     let mut plan = Plan::default();
     if let Some(root) = trivial(roots) {
         if root != roots[1] {
@@ -167,7 +183,8 @@ fn integrate<H: HashKind>(store: &impl Objects<H>, roots: [Id<H>; 3], options: &
     scan.open(store, &mut Vec::new(), roots.map(Some))?;
     let mut entries = Entries::new();
     let mut merger = Merger::default();
-    let moves = rename::apply(&mut scan, store, options, &mut merger, &mut plan)?;
+    let moves = rename::apply(&mut scan, store, options, &mut merger, &mut plan, reuse)?;
+    let mut completed = plan.batch(store, options, &scan, &moves)?;
     for (path, &stages) in scan.pending.iter().rev() {
         if let [base, Some(a), Some(b)] = stages
             && a.mode & 0o170000 != b.mode & 0o170000
@@ -205,7 +222,8 @@ fn integrate<H: HashKind>(store: &impl Objects<H>, roots: [Id<H>; 3], options: &
             }
             if store.virtual_depth() != 0 { stages[0] } else { item }
         } else {
-            plan.resolve(store, &opts, &mut merger, &target, stages, false)?
+            let work = completed.remove(path.as_slice()).map_or(content::Work::Normal, content::Work::Done);
+            plan.resolve(store, &opts, &mut merger, &target, stages, work)?
         };
         if let Some(item) = selected {
             if displaced || forced {

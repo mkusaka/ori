@@ -159,7 +159,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     }
     pub fn read(&mut self, name: &[u8], expected: &FileStat, out: &mut Vec<u8>) -> Result<Cleaned> {
         let leaf = self.parent(name)?;
-        let stat = stable_read(self.fd()?, leaf, name, expected, out, self.writing)?;
+        let mut stat = stable_read(self.fd()?, leaf, name, expected, out, self.writing)?;
         let mut filter_ran = false;
         if stat.mode & 0o170000 == 0o100000 {
             let attrs = self.attrs.query(name, false);
@@ -172,6 +172,12 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
                 (self.blobs)(&entry.id, &mut self.scratch)?;
                 Ok(crate::convert::contains_crlf(&self.scratch))
             })?;
+        }
+        // A filter can rewrite its own input and restore its mtime. Compare
+        // the full timestamps, even if index matching ignores nanoseconds.
+        // Keep the bytes already filtered, but don't certify the new file.
+        if filter_ran && self.stat(name)? != Some(stat) {
+            stat.stat.size = 0;
         }
         Ok(Cleaned { filter_ran, stat })
     }

@@ -1,4 +1,4 @@
-use crate::{Files, PackedRefs, Peel, RefName, References, Scope, Target, files::loose, publish::prune};
+use crate::{Files, PackedRefs, Peel, RefName, Scope, Target, files::loose, publish::prune};
 use fori_core::{Error, FileMode, HashKind, Id, Reason, Result, TempFile};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,7 +18,7 @@ impl<H: HashKind> Files<H> {
         for record in packed.scan(b"") {
             records.insert(record.name, (record.id, record.peel));
         }
-        let mut refs = References::new();
+        let mut refs = BTreeMap::new();
         self.overlay(b"refs/", false, &mut refs, &mut BTreeSet::new())?;
         let mut candidates = Vec::new();
         for (key, target) in &refs {

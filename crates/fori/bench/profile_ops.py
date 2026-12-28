@@ -20,7 +20,8 @@ def collect(args):
             bench.git("clean", "-qfdx")
             data = bench.prepare(change, root, tracked)
             restore = bench.snapshot(root, "base")
-            for _ in range(100 if name == "head" else 5):
+            starts = 100 if name == "head" else 5
+            for _ in range(1 if bench.TINY else starts):
                 restore()
                 with data.open("rb") as f:
                     sp.run(

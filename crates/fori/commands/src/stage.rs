@@ -1,7 +1,7 @@
 use crate::revision;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
-use fori_diff::{Change, PublishTrees, ReadTrees, tree_to_index};
-use fori_index::{Image, Index, StatData};
+use fori_diff::{Change, Intent, PublishTrees, ReadTrees, staged};
+use fori_index::{Image, StatData};
 use fori_odb::ObjectStore;
 use std::{
     fs::{File, Metadata},
@@ -81,8 +81,10 @@ impl<H: HashKind> ReadTrees<H> for Store<'_, H> {
 
 impl<H: HashKind> PublishTrees<H> for Store<'_, H> {
     fn verify(&self, ids: &[Id<H>]) -> Result<()> {
-        for id in ids {
-            if !self.0.contains(id)? {
+        let mut present = Vec::new();
+        self.0.probe(ids, &mut present)?;
+        for (id, found) in ids.iter().zip(present) {
+            if !found {
                 return Err(id.missing());
             }
         }
@@ -97,14 +99,14 @@ impl<H: HashKind> PublishTrees<H> for Store<'_, H> {
 pub(super) fn changes<H: HashKind>(
     store: &ObjectStore<H>,
     parent: Option<Id<H>>,
-    index: &Index<H>,
+    index: &Image<H>,
     detect_renames: bool,
     mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
 ) -> Result<()> {
     let old = parent.map(|id| revision::tree(store, id, &mut Vec::new())).transpose()?;
     let mut added = false;
     let mut deleted = false;
-    tree_to_index(&Store(store), old, index, |change| {
+    staged(&Store(store), old, index, Intent::Hide, |change| {
         added |= !change.unmerged && change.before.is_none();
         deleted |= !change.unmerged && change.after.is_none();
         if detect_renames && added && deleted {

@@ -116,7 +116,12 @@ impl<H: HashKind> Updates<H> {
         Ok(())
     }
 
-    fn encode(&self, ctx: &Context<'_>, base: &Snapshot<H>) -> Result<Vec<u8>> {
+    fn splice<T>(
+        &self,
+        ctx: &Context<'_>,
+        base: &Snapshot<H>,
+        consume: impl FnOnce(&fori_index::Splice<'_, H>) -> Result<T>,
+    ) -> Result<T> {
         let mut edits = Vec::with_capacity(self.items.len());
         let mut dirty = Vec::new();
         for (range, action) in &self.items {
@@ -142,9 +147,7 @@ impl<H: HashKind> Updates<H> {
             nanoseconds: ctx.repo.config.boolean("core.usenanosec", false)?,
             racily_dirty: &dirty,
         };
-        let mut bytes = Vec::new();
-        base.index.write(&edits, &options, &mut bytes)?;
-        Ok(bytes)
+        consume(&base.index.splice(&edits, &options)?)
     }
 }
 
@@ -220,39 +223,47 @@ impl<H: HashKind> LockedIndex<H> {
             _ => return Err(Error::invalid("index plan does not belong to locked image")),
         }
         updates.check_racy(ctx, &self.base)?;
-        let changed = !updates.is_empty();
-        let index = if changed {
-            fori_index::Image::open(updates.encode(ctx, &self.base)?, self.base.timestamp(), false)?
-        } else {
-            self.base.index
-        };
-        Ok(CheckedIndex {
-            lock: self.lock,
-            index,
-            changed,
-            workdir: updates.updated_workdir,
-            skip: updates.updated_skipworktree,
-        })
+        Ok(CheckedIndex { lock: self.lock, base: self.base, updates, encoded: None })
     }
 }
 
 pub(crate) struct CheckedIndex<H: HashKind> {
     lock: Lock,
-    index: fori_index::Image<H>,
-    changed: bool,
-    workdir: bool,
-    skip: bool,
+    base: Snapshot<H>,
+    updates: Updates<H>,
+    encoded: Option<Vec<u8>>,
 }
 
 impl<H: HashKind> CheckedIndex<H> {
     pub(crate) fn tree(&mut self, ctx: &Context<'_>, objects: &fori_odb::ObjectStore<H>) -> Result<Id<H>> {
-        let (tree, payload) = fori_diff::trees_with_cache(&crate::stage::Store(objects), &self.index)?;
-        if self.index.extension(b"TREE") != Some(&payload) {
-            let bytes = self.index.with_cache_tree(&payload, ctx.repo.config.boolean("index.skiphash", false)?)?;
-            self.index = fori_index::Image::open(bytes, Timestamp::default(), false)?;
-            self.changed = true;
-        }
+        let (tree, encoded) = self.updates.splice(ctx, &self.base, |plan| {
+            let (tree, payload) = fori_diff::trees_for_splice(&crate::stage::Store(objects), plan)?;
+            let encoded = if !self.updates.is_empty() || self.base.index.extension(b"TREE") != Some(payload.as_slice())
+            {
+                let mut bytes = Vec::new();
+                plan.write(Some(&payload), &mut bytes)?;
+                Some(bytes)
+            } else {
+                None
+            };
+            Ok((tree, encoded))
+        })?;
+        self.encoded = encoded;
         Ok(tree)
+    }
+
+    pub(crate) fn prime(&mut self, ctx: &Context<'_>, payload: &[u8]) -> Result<()> {
+        if !self.updates.is_empty() || self.base.index.extension(b"TREE") != Some(payload) {
+            self.encode(ctx, Some(payload))?;
+        }
+        Ok(())
+    }
+
+    fn encode(&mut self, ctx: &Context<'_>, tree: Option<&[u8]>) -> Result<()> {
+        let mut bytes = Vec::new();
+        self.updates.splice(ctx, &self.base, |plan| plan.write(tree, &mut bytes))?;
+        self.encoded = Some(bytes);
+        Ok(())
     }
 
     pub(crate) fn publish(self, ctx: &Context<'_>) -> Result<()> {
@@ -262,19 +273,28 @@ impl<H: HashKind> CheckedIndex<H> {
         self.finish(ctx, true)
     }
     fn finish(mut self, ctx: &Context<'_>, optional: bool) -> Result<()> {
-        if !self.changed {
-            return Ok(());
+        if self.encoded.is_none() {
+            if self.updates.is_empty() {
+                return Ok(());
+            }
+            self.encode(ctx, None)?;
         }
-        write(ctx, &mut self.lock, self.index.as_bytes())?;
-        let result = self.lock.close()?.commit();
-        ctx.post_index_change(self.workdir, self.skip)?;
+        write(ctx, &mut self.lock, self.encoded.as_deref().ok_or_else(|| Error::corrupt("index encoding"))?)?;
+        let held = self.lock.close()?;
+        std::fs::metadata(held.path()).map_err(|e| Error::io("stat index lock", held.path(), e))?;
+        let result = held.commit();
+        ctx.post_index_change(self.updates.updated_workdir, self.updates.updated_skipworktree)?;
         if optional { Ok(()) } else { result }
     }
 
     pub(crate) fn close(mut self, ctx: &Context<'_>) -> Result<fori_core::ClosedLock> {
-        write(ctx, &mut self.lock, self.index.as_bytes())?;
+        if self.encoded.is_none() && !self.updates.is_empty() {
+            self.encode(ctx, None)?;
+        }
+        write(ctx, &mut self.lock, self.encoded.as_deref().unwrap_or_else(|| self.base.index.as_bytes()))?;
         let held = self.lock.close()?;
-        ctx.post_index_change(self.workdir, self.skip)?;
+        std::fs::metadata(held.path()).map_err(|e| Error::io("stat index lock", held.path(), e))?;
+        ctx.post_index_change(self.updates.updated_workdir, self.updates.updated_skipworktree)?;
         Ok(held)
     }
 }

@@ -5,6 +5,7 @@ mod bitmap;
 mod cache;
 pub use cache::CacheTree;
 mod decode;
+mod emit;
 mod encode;
 mod image;
 pub use image::{Image, MonitorView, Slot};
@@ -12,6 +13,8 @@ mod layout;
 mod merge;
 pub use merge::{Edit, WriteOptions};
 mod rewrite;
+mod splice;
+pub use splice::Splice;
 mod split;
 mod stat;
 #[cfg(test)]

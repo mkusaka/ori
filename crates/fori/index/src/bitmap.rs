@@ -69,6 +69,24 @@ impl Monitor {
     pub(super) fn valid(&self, pos: usize) -> bool {
         !set(&self.dirty, pos)
     }
+    // Copy a run at a new bit offset. Work is proportional to bitmap words,
+    // not to index entries, even for a large clean prefix.
+    pub(super) fn copy(&self, words: &mut Vec<u64>, mut src: usize, mut dst: usize, mut len: usize) {
+        while len > 0 {
+            let Some(&word) = self.dirty.get(src / 64) else { break };
+            let n = len.min(64 - src % 64).min(64 - dst % 64);
+            let bits = (word >> (src % 64)) & (u64::MAX >> (64 - n));
+            if bits != 0 {
+                words.resize(dst / 64 + 1, 0);
+                if let Some(last) = words.last_mut() {
+                    *last |= bits << (dst % 64);
+                }
+            }
+            src += n;
+            dst += n;
+            len -= n;
+        }
+    }
     pub(super) fn write(&self, out: &mut Vec<u8>, dirty: &[u64]) -> Result<()> {
         let n = u32::try_from(dirty.len()).map_err(|_| bad())?;
         let bits = if let Some(last) = dirty.last() {

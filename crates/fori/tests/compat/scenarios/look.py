@@ -71,6 +71,17 @@ def tracking(r):
     r.setup('branch', '--set-upstream-to=origin/main', 'main')
 
 
+def ref_pages(r):
+    seed(r)
+    updates = ''.join(f'create refs/heads/page/{i:04} HEAD\n' for i in range(520))
+    r.setup('update-ref', '--stdin', data=updates.encode())
+    r.setup('pack-refs', '--all')
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/page/0519')
+    yield step('for-each-ref', '--format=%(refname)%00%(symref)%00%(objectname)')
+    yield step('for-each-ref', '--sort=-refname', '--count=10', '--format=%(refname:short)')
+    yield step('rev-list', '--branches=page/*', '--count')
+
+
 def references(r):
     yield step('for-each-ref')
     tracking(r)
@@ -121,4 +132,4 @@ def random_walk(r):
 
 
 cases = {'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
-         'merge-base.bases': bases, 'for-each-ref.list': references}
+         'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages}

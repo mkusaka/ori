@@ -2,8 +2,33 @@ use crate::{Context, revision};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::{Commit, Graph, History, Overrides, Peel};
 use fori_odb::ObjectStore;
-use fori_refs::{RefName, Target};
+use fori_refs::{Next, Query, RefPage, RefStore};
 use std::{io::ErrorKind, path::Path};
+
+pub(crate) fn ref_pages<H: HashKind>(
+    store: &dyn RefStore<H>,
+    prefix: &[u8],
+    mut consume: impl FnMut(&mut RefPage<H>) -> Result<()>,
+) -> Result<()> {
+    let mut page = RefPage::default();
+    let mut cursor = Vec::new();
+    loop {
+        let after = (!cursor.is_empty()).then_some(cursor.as_slice());
+        let next = store.read_batch(Query::Prefix { prefix, after }, &mut page)?;
+        if next == Next::More {
+            let last = page.rows().next_back().ok_or_else(|| Error::corrupt("empty reference page"))?;
+            if last.name <= cursor.as_slice() {
+                return Err(Error::corrupt("unordered reference pages"));
+            }
+            cursor.clear();
+            cursor.extend_from_slice(last.name);
+        }
+        consume(&mut page)?;
+        if next == Next::Done {
+            return Ok(());
+        }
+    }
+}
 
 fn optional(path: &Path) -> Result<Vec<u8>> {
     match std::fs::read(path) {
@@ -23,14 +48,14 @@ pub(crate) fn history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore
     }
     if ctx.repo.config.boolean("core.usereplacerefs", true)? && std::env::var_os("GIT_NO_REPLACE_OBJECTS").is_none() {
         let prefix = b"refs/replace/";
-        for (name, target) in revision::refs::<H>(layout)?.scan(prefix)? {
-            if let Some(id) = name.strip_prefix(prefix).and_then(Id::from_hex) {
-                let Target::Direct(replacement, _) = target else {
-                    return Err(Error::unsupported("symbolic replacement"));
-                };
-                overrides.replace(id, replacement);
+        ref_pages(revision::refs::<H>(layout)?.as_ref(), prefix, |page| {
+            for row in page.rows() {
+                if let Some(id) = row.name.strip_prefix(prefix).and_then(Id::from_hex) {
+                    overrides.replace(id, row.id);
+                }
             }
-        }
+            Ok(())
+        })?;
     }
     let graph = if overrides.allows_graph() && ctx.repo.config.boolean("core.commitgraph", true)? {
         Graph::open(&layout.objects_dir)
@@ -64,21 +89,18 @@ fn refs<H: HashKind>(
     let refs = revision::refs::<H>(&ctx.repo.layout)?;
     let mut tips = Vec::new();
     let mut buf = Vec::new();
-    for (name, target) in refs.scan(prefix)? {
-        if pattern.as_ref().is_some_and(|p| !p.matches(&name)) {
-            continue;
-        }
-        let id = match target {
-            Target::Direct(id, _) => id,
-            Target::Symbolic(_) => {
-                let Some(id) = refs.resolve(RefName::new(&name)?)?.id else { continue };
-                id
+    ref_pages(refs.as_ref(), prefix, |page| {
+        for row in page.rows() {
+            if pattern.as_ref().is_some_and(|p| !p.matches(row.name)) {
+                continue;
             }
-        };
-        if let Some(commit) = peel(store, id, &mut buf)? {
-            tips.push(commit);
+            let id = if let fori_refs::Peel::Peeled(id) = row.peel { id } else { row.id };
+            if let Some(commit) = peel(store, id, &mut buf)? {
+                tips.push(commit);
+            }
         }
-    }
+        Ok(())
+    })?;
     if prefix == b"refs/"
         && let Some(id) = revision::head(&ctx.repo.layout)?.id
     {

@@ -1,0 +1,89 @@
+//! The event determines arguments, input, editor environment and veto policy.
+use crate::Context;
+use fori_core::{Result, child};
+use fori_refs::Phase;
+use fori_repo::Hooks;
+use std::{ffi::OsStr, path::Path, process::Command};
+
+pub(crate) enum Hook<'a> {
+    PreCommit(&'a Path),
+    PrepareMessage(&'a Path, &'a OsStr),
+    CommitMessage(&'a Path, &'a OsStr),
+    Reference(Phase, &'a [u8]),
+    PostIndex(bool, bool),
+    PostCommit,
+    Rewrite(&'a [u8]),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Absent,
+    Passed,
+    Veto,
+}
+impl Context<'_> {
+    pub(crate) fn hook(&self, event: Hook<'_>) -> Result<Outcome> {
+        let flag = |b| OsStr::new(if b { "1" } else { "0" });
+        let (name, args, index, input, veto): (&str, &[&OsStr], Option<&Path>, Option<&[u8]>, bool) = match event {
+            Hook::PreCommit(p) => ("pre-commit", &[], Some(p), None, true),
+            Hook::PrepareMessage(p, m) => ("prepare-commit-msg", &[m, OsStr::new("message")], Some(p), None, true),
+            Hook::CommitMessage(p, m) => ("commit-msg", &[m], Some(p), None, true),
+            Hook::PostCommit => ("post-commit", &[], Some(&self.repo.layout.index_file), None, false),
+            Hook::Rewrite(data) => ("post-rewrite", &[OsStr::new("amend")], None, Some(data), false),
+            Hook::PostIndex(work, skip) => ("post-index-change", &[flag(work), flag(skip)], None, None, false),
+            Hook::Reference(phase, data) => (
+                "reference-transaction",
+                &[OsStr::new(match phase {
+                    Phase::Preparing => "preparing",
+                    Phase::Prepared => "prepared",
+                    Phase::Committed => "committed",
+                    Phase::Aborted => "aborted",
+                })],
+                None,
+                Some(data),
+                matches!(phase, Phase::Preparing | Phase::Prepared),
+            ),
+        };
+        let layout = &self.repo.layout;
+        let hooks = Hooks::new(&self.repo)?;
+        let root = layout.worktree.as_deref().unwrap_or(&layout.git_dir);
+        let mut outcome = Outcome::Absent;
+        let mut run = |mut cmd: Command| -> Result<()> {
+            self.repo.child_env(&mut cmd);
+            if let Some([name, email, date]) = &self.author_env {
+                cmd.env("GIT_AUTHOR_NAME", name).env("GIT_AUTHOR_EMAIL", email).env("GIT_AUTHOR_DATE", date);
+            }
+            cmd.args(args).current_dir(root);
+            if let Some(index) = index {
+                let file = if index == layout.index_file { index.strip_prefix(root).unwrap_or(index) } else { index };
+                cmd.env("GIT_INDEX_FILE", file).env("GIT_EDITOR", ":");
+            }
+            if child::hook(cmd, input)? != 0 && veto {
+                outcome = Outcome::Veto;
+            } else if outcome == Outcome::Absent {
+                outcome = Outcome::Passed;
+            }
+            Ok(())
+        };
+        // Git runs the entire list, preserving a refusal across later successes.
+        for command in hooks.configured(name)? {
+            let mut cmd = Command::new("/bin/sh");
+            let mut script = command.to_owned();
+            if !args.is_empty() {
+                script.push(" \"$@\"");
+            }
+            cmd.arg("-c").arg(script).arg(command);
+            run(cmd)?;
+        }
+        if let Some(path) = hooks.find(name) {
+            run(Command::new(path.strip_prefix(root).unwrap_or(&path)))?;
+        }
+        Ok(outcome)
+    }
+    pub(crate) fn post_index_change(&self, workdir: bool, skip: bool) -> Result<()> {
+        if let Err(e) = self.hook(Hook::PostIndex(workdir, skip)) {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "error: {e}");
+        }
+        Ok(())
+    }
+}

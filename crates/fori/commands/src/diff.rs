@@ -60,6 +60,8 @@ fn compare<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     } else {
         usize::MAX
     };
+    let mut ids = Vec::new();
+    let mut insertions = Vec::new();
     let mut changed = false;
     let mut buf = Vec::new();
     let renames = !opts.quiet && ctx.repo.config.boolean("diff.renames", true)?;
@@ -77,8 +79,8 @@ fn compare<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
                 let b = change.after.unwrap_or(empty);
                 write!(buf, ":{:06o} {:06o} ", a.mode, b.mode).map_err(output_error)?;
                 for id in [a.id, b.id] {
-                    let hex = id.hex();
-                    buf.extend_from_slice(revision::abbreviated(&store, id, &hex, abbrev)?);
+                    ids.push(id);
+                    insertions.push(buf.len());
                     buf.push(b' ');
                 }
             }
@@ -96,6 +98,16 @@ fn compare<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
         }
         Ok(())
     })?;
-    ctx.out.write_all(&buf).map_err(output_error)?;
+    let mut widths = vec![0; ids.len()];
+    store.abbreviations(&ids, abbrev, &mut widths)?;
+    let mut from = 0;
+    for ((id, to), width) in ids.into_iter().zip(insertions).zip(widths) {
+        let segment = buf.get(from..to).ok_or_else(|| Error::corrupt("raw diff span"))?;
+        let hex = id.hex();
+        let short = hex.as_bytes().get(..width).ok_or_else(|| Error::corrupt("abbreviation width"))?;
+        ctx.out.write_all(segment).and_then(|()| ctx.out.write_all(short)).map_err(output_error)?;
+        from = to;
+    }
+    ctx.out.write_all(buf.get(from..).unwrap_or_default()).map_err(output_error)?;
     Ok(if changed && (opts.quiet || opts.exit_code) { ExitStatus::Failure } else { ExitStatus::Success })
 }

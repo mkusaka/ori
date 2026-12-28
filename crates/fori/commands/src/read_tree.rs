@@ -6,9 +6,10 @@ use crate::{
     revision,
     stage::Store,
 };
-use fori_core::{Error, Format, HashKind, RepoPath, Result, Sha1, Sha256};
+use fori_core::{Error, Format, HashKind, Id, RepoPath, Result, Sha1, Sha256};
+use fori_diff::{DIRECTORY, Item, ReadTrees, TreeIter};
 use fori_index::{Cursor, Entry, StatData};
-use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
 #[derive(Default)]
 struct Options<'a> {
@@ -79,18 +80,14 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         })
         .transpose()?;
     let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
-    if !opts.dry_run && root.is_none_or(|id| id == empty) {
-        return Err(Error::unsupported("priming an empty cache tree"));
-    }
+    let root = root.filter(|id| *id != empty);
     let mut updates = Updates::for_image(base);
     updates.force_write = true;
     // unpack_trees marks the result updated even for an index-only read.
     updates.updated_workdir = true;
     let mut cursor = base.index.cursor();
     let mut current = cursor.advance()?;
-    fori_diff::tree_to_tree(&Store(&objects), None, root, |change| {
-        let path = RepoPath::new(change.path)?.as_bytes();
-        let item = change.after.ok_or_else(|| Error::corrupt("missing tree entry"))?;
+    let payload = unpack(&Store(&objects), root, |path, item| {
         remove_until(&mut cursor, &mut current, Some(path), &mut updates, opts.merge)?;
         let matching = current.filter(|e| e.path == path);
         if matching.is_some_and(|e| e.stage != 0) && opts.merge {
@@ -110,13 +107,87 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     remove_until(&mut cursor, &mut current, None, &mut updates, opts.merge)?;
     if !opts.dry_run {
         let mut checked = lock.check(ctx, updates)?;
-        let result = checked.tree(ctx, &objects)?;
-        if root.is_some_and(|id| id != result) {
-            return Err(Error::corrupt("tree does not match reconstructed index"));
-        }
+        checked.prime(ctx, &payload)?;
         checked.publish(ctx)?;
     }
     Ok(ExitStatus::Success)
+}
+
+/// Prime TREE from the input itself: no leaf probes, object writes or second
+/// walk. Rebuilding from the index would also lose explicit empty subtrees.
+fn unpack<H: HashKind>(
+    store: &impl ReadTrees<H>,
+    root: Option<Id<H>>,
+    mut emit: impl FnMut(&[u8], Item<H>) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let Some(root) = root else {
+        let mut payload = Vec::new();
+        let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
+        fori_index::CacheTree { name: b"", valid: Some((0, empty)), children: Vec::new() }.encode(&mut payload)?;
+        return Ok(payload);
+    };
+    let mut scratch = Walk::default();
+    let (_, result) = scratch.directory(store, root, b"", &mut emit, 0)?;
+    Ok(result)
+}
+
+#[derive(Default)]
+struct Walk {
+    path: Vec<u8>,
+    buffers: Vec<Vec<u8>>,
+}
+
+impl Walk {
+    fn directory<H: HashKind>(
+        &mut self,
+        store: &impl ReadTrees<H>,
+        id: Id<H>,
+        name: &[u8],
+        emit: &mut impl FnMut(&[u8], Item<H>) -> Result<()>,
+        depth: u8,
+    ) -> Result<(usize, Vec<u8>)> {
+        if depth >= 128 {
+            return Err(Error::unsupported("tree nesting exceeds 128 levels"));
+        }
+        let mut raw = self.buffers.pop().unwrap_or_default();
+        raw.clear();
+        store.read_tree(id, &mut raw)?;
+        let mut children = Vec::new();
+        let mut count = 0usize;
+        let prefix = self.path.len();
+        for entry in TreeIter::<H>::new(&raw) {
+            let entry = entry?;
+            self.path.truncate(prefix);
+            self.path.extend_from_slice(entry.name);
+            let n = if entry.item.mode == DIRECTORY {
+                self.path.push(b'/');
+                let (n, child) = self.directory(store, entry.item.id, entry.name, emit, depth + 1)?;
+                children.push((entry.name, child));
+                n
+            } else {
+                let path = RepoPath::new(&self.path)?;
+                if entry.item.mode == 0o120000 && entry.name.eq_ignore_ascii_case(b".gitmodules") {
+                    return Err(Error::invalid("invalid symbolic link for .gitmodules"));
+                }
+                emit(path.as_bytes(), entry.item)?;
+                1
+            };
+            count = count.checked_add(n).ok_or_else(|| Error::corrupt("tree entry count"))?;
+        }
+        let mut payload = self.buffers.pop().unwrap_or_default();
+        payload.clear();
+        payload.extend_from_slice(name);
+        payload.push(0);
+        writeln!(payload, "{count} {}", children.len()).map_err(|_| Error::invalid("cache tree header"))?;
+        payload.extend_from_slice(id.as_bytes());
+        children.sort_unstable_by_key(|(key, _)| (key.len(), *key));
+        for (_, child) in children {
+            payload.extend_from_slice(&child);
+            self.buffers.push(child);
+        }
+        self.buffers.push(raw);
+        Ok((count, payload))
+    }
 }
 
 fn remove_until<'a, H: HashKind>(

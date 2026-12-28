@@ -1,5 +1,6 @@
 //! The worktree: scan, filters, checkout.
 #![forbid(unsafe_code)]
+pub mod checkout;
 mod clean;
 mod convert;
 mod filter;

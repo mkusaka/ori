@@ -1,8 +1,8 @@
 //! The index lock protects only the optional TREE write-back (cache-tree.c).
 use crate::{
     Context, ExitStatus,
+    effects::index::{LockedIndex, Updates},
     stage::{Snapshot, Store},
-    working::{LockedIndex, Updates},
 };
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_diff::{DIRECTORY, ReadTrees, TreeIter};
@@ -37,11 +37,12 @@ fn write<H: HashKind>(ctx: &mut Context<'_>, prefix: &[u8]) -> Result<ExitStatus
     let path = &ctx.repo.layout.index_file;
     let snapshot = Snapshot::read(path)?;
     let id = if let Some(lock) = LockedIndex::optional(ctx, snapshot) {
-        let mut checked = lock.check(ctx, Updates::default())?;
+        let updates = Updates::for_image(lock.base());
+        let mut checked = lock.check(ctx, updates)?;
         let root = checked.tree(ctx, &objects)?;
         let id = subtree(&store, root, prefix)?;
         // As in write_index_as_tree, failure to cache a finished tree isn't fatal.
-        let _ = checked.publish(ctx);
+        let _ = checked.refresh(ctx);
         id
     } else {
         let index = Snapshot::<H>::read(path)?;

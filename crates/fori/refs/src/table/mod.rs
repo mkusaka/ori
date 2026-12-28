@@ -5,7 +5,7 @@ mod encode;
 #[cfg(test)]
 mod mutations;
 mod write;
-use crate::{RefName, RefStore, References, Reflog, Scope, Target, name::local};
+use crate::{RefName, RefStore, Reflog, Scope, Target};
 use fori_core::{Error, HashKind, Result};
 use std::{
     collections::BTreeMap,
@@ -155,19 +155,5 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
         }
         let (scope, name) = name.split_scope();
         Ok(self.scoped(scope)?.refs.get(name.as_bytes()).map(|(_, value)| value.clone()))
-    }
-    fn scan(&self, prefix: &[u8]) -> Result<References<H>> {
-        let snapshot = self.snapshot()?;
-        let mut refs: References<H> = snapshot
-            .refs
-            .range::<[u8], _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
-            .take_while(|(name, _)| name.starts_with(prefix))
-            .filter(|(name, _)| name.starts_with(b"refs/") && (self.common.is_none() || local(name)))
-            .map(|(name, (_, target))| (name.clone(), target.clone()))
-            .collect();
-        if let Some(common) = &self.common {
-            refs.extend(common.scan(prefix)?.into_iter().filter(|(name, _)| !local(name)));
-        }
-        crate::store::live_refs(self, refs)
     }
 }

@@ -459,10 +459,23 @@ fn packed<H: HashKind>() -> Test {
         }
         assert_eq!(storage, repo.git(&["cat-file", "--batch-check=%(objectsize:disk) %(deltabase)"], &names));
         ids.reverse();
-        for ((kind, data), (_, expected)) in store.read_many(&ids)?.into_iter().zip(objects.iter().rev()) {
+        let mut reader = store.reader();
+        let mut page = fori_odb::Batch::new(usize::MAX);
+        for (result, (_, expected)) in reader.read_into(&ids, &mut page).zip(objects.iter().rev()) {
+            let fori_odb::Body::Bytes(kind, data) = result? else { panic!("unbounded page") };
             assert_eq!(kind, ObjectKind::Blob);
-            assert_eq!(&data, expected);
+            assert_eq!(data, expected);
         }
+        let requests = [ids[0], Id::null(), ids[0]];
+        let mut present = Vec::new();
+        store.probe(&requests, &mut present)?;
+        assert_eq!(present, [true, false, true]);
+        let mut small = fori_odb::Batch::new(0);
+        let mut results = reader.read_into(&requests, &mut small);
+        assert!(matches!(results.next(),Some(Ok(fori_odb::Body::Stream(id))) if id == ids[0]));
+        assert!(matches!(results.next(),Some(Err(e)) if matches!(e.reason(),fori_core::Reason::Missing(_))));
+        assert!(matches!(results.next(),Some(Ok(fori_odb::Body::Stream(id))) if id == ids[0]));
+        assert!(results.next().is_none());
         ids.sort();
         assert_eq!(store.all_ids()?, ids);
         let id = objects[0].0;
@@ -477,9 +490,9 @@ fn packed<H: HashKind>() -> Test {
         fs::rename(&pack_path, &retired)?;
         fs::write(&pack_path, b"PACK")?;
         let missing = Id::null();
-        assert!(
-            matches!(store.read_many(&[missing,objects[1].0]),Err(e) if matches!(e.reason(),fori_core::Reason::Missing(_)))
-        );
+        let mut results = reader.read_into(&[missing, objects[1].0], &mut page);
+        assert!(matches!(results.next(), Some(Err(e)) if matches!(e.reason(),fori_core::Reason::Missing(_))));
+        assert!(matches!(results.next(), Some(Err(e)) if matches!(e.reason(),fori_core::Reason::Corrupt(_))));
         fs::remove_file(&pack_path)?;
         // A repack can remove a pack known to this store and make its objects loose.
         fs::remove_file(loose.join(&hex[2..]))?;

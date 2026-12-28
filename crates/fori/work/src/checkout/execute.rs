@@ -47,7 +47,18 @@ impl Worktree {
         op(parent.as_ref().unwrap_or(&self.root).as_fd(), leaf)
     }
 
-    fn remove(&self, name: &[u8]) -> Result<()> {
+    /// Observe the same leaf that `execute` will address. A blocking parent
+    /// isn't a missing file: the driver must plan its removal separately.
+    pub fn stat(&self, name: RepoPath<'_>) -> Result<Option<crate::FileStat>> {
+        let bytes = name.as_bytes();
+        match self.at(bytes, |dir, leaf| fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)) {
+            Ok(stat) => Ok(Some(stat.into())),
+            Err(Errno::NOENT) => Ok(None),
+            Err(e) => Err(Error::io("inspect checkout path", path(bytes), e.into())),
+        }
+    }
+
+    fn remove(&self, name: &[u8], prune: bool) -> Result<()> {
         let result = self.at(name, |dir, leaf| match fs::unlinkat(dir, leaf, AtFlags::empty()) {
             Err(Errno::ISDIR | Errno::PERM) => fs::unlinkat(dir, leaf, AtFlags::REMOVEDIR),
             other => other,
@@ -56,6 +67,9 @@ impl Worktree {
             Ok(()) => (),
             Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(()),
             Err(e) => return Err(Error::io("remove", path(name), e.into())),
+        }
+        if !prune {
+            return Ok(());
         }
         let mut parent = name;
         while let Some(i) = parent.iter().rposition(|&b| b == b'/') {
@@ -136,7 +150,8 @@ impl Worktree {
         }
         let mut stats = vec![StatData::default(); plan.files.len()];
         for name in &plan.removals {
-            self.remove(name.as_bytes())?;
+            let deleted = plan.files.binary_search_by_key(name, |(path, _)| *path).is_err();
+            self.remove(name.as_bytes(), deleted)?;
         }
         for name in &plan.directories {
             self.mkdir(name.as_bytes())?;

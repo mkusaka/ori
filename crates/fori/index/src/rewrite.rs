@@ -7,9 +7,14 @@ impl<H: HashKind> Index<H> {
         if self.extension(b"link").is_some() {
             return Err(Error::unsupported("cache-tree requires shared index"));
         }
-        self.decode_cache(payload)?;
-        let len = u32::try_from(payload.len()).map_err(|_| bad())?;
         let mut out = Vec::with_capacity(self.bytes.len());
+        self.replace_cache(payload, skip_hash, &mut out)?;
+        Ok(out)
+    }
+    pub(super) fn replace_cache(&self, payload: &[u8], skip_hash: bool, out: &mut Vec<u8>) -> Result<()> {
+        Self::decode_cache(payload, self.len())?;
+        let len = u32::try_from(payload.len()).map_err(|_| bad())?;
+        let image_start = out.len();
         out.extend_from_slice(self.bytes.get(..self.end).ok_or_else(bad)?);
         let mut pending = true;
         for ext in &self.extensions {
@@ -30,8 +35,7 @@ impl<H: HashKind> Index<H> {
             out.extend_from_slice(&len.to_be_bytes());
             out.extend_from_slice(payload);
         }
-        super::encode::finish::<H>(&mut out, 0, skip_hash)?;
-        Ok(out)
+        super::encode::finish::<H>(out, image_start, skip_hash)
     }
     /// Copy the original records, dropping unknown optional extensions. EOIE
     /// covers extension headers, so discard it if any were omitted.

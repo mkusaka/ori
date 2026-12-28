@@ -2,7 +2,7 @@ use super::{
     ObjectStore, loose_path,
     pack::{self, Entry, Region},
 };
-use fori_core::{Error, HashKind, Id, ObjectKind, Reason, Result};
+use fori_core::{Error, HashKind, Id, Reason, Result};
 use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::os::unix::ffi::OsStrExt;
@@ -41,30 +41,6 @@ impl<H: HashKind> ObjectStore<H> {
         ids.sort_unstable();
         ids.dedup();
         Ok(ids)
-    }
-    pub fn read_many(&self, ids: &[Id<H>]) -> Result<Vec<(ObjectKind, Vec<u8>)>> {
-        let indexes = self.indexes(false)?;
-        let mut plan = Vec::with_capacity(ids.len());
-        for (i, id) in ids.iter().enumerate() {
-            let mut location = (usize::MAX, 0);
-            for (pack, idx) in indexes.iter().enumerate() {
-                // Planning is only a hint. Report any lookup error in request order below.
-                if let Ok(Some(offset)) = idx.find(id) {
-                    location = (pack, offset);
-                    break;
-                }
-            }
-            plan.push((location, i, *id));
-        }
-        plan.sort_unstable();
-        let mut results = Vec::with_capacity(ids.len());
-        for (_, i, id) in plan {
-            let mut bytes = Vec::new();
-            let result = self.read(&id, &mut bytes).map(|kind| (kind, bytes));
-            results.push((i, result));
-        }
-        results.sort_unstable_by_key(|r| r.0);
-        results.into_iter().map(|(_, r)| r).collect()
     }
     pub fn storage(&self, id: &Id<H>) -> Result<(u64, Id<H>)> {
         let bad = || Error::corrupt("invalid pack offset");

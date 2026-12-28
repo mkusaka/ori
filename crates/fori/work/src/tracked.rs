@@ -118,7 +118,6 @@ fn bad() -> Error {
 struct File<'a> {
     name: &'a [u8],
     position: usize,
-    gitlink: bool,
 }
 #[derive(Default)]
 pub(crate) struct Directory<'a> {
@@ -132,17 +131,17 @@ pub(crate) struct Directory<'a> {
 impl<'a> Directory<'a> {
     /// An index is ordered by complete path. Finish a subtree on the first
     /// nonmatching prefix rather than looking up every component for every file.
-    pub(crate) fn build<H: HashKind>(index: &'a Index<H>) -> Result<Self> {
-        let mut cursor = index.cursor();
+    pub(crate) fn build(paths: impl ExactSizeIterator<Item = Result<&'a [u8]>>) -> Result<Self> {
+        let count = paths.len();
         let mut prefix = Vec::new();
         let mut stack = Vec::new();
         let mut dir = Self::default();
-        for position in 0..index.len() {
-            let e = cursor.advance()?.ok_or_else(bad)?;
-            while !e.path.starts_with(&prefix) {
+        for (position, path) in paths.enumerate() {
+            let path = path?;
+            while !path.starts_with(&prefix) {
                 dir = dir.finish(&mut stack, &mut prefix, position)?
             }
-            let mut rest = e.path.strip_prefix(prefix.as_slice()).ok_or_else(bad)?;
+            let mut rest = path.strip_prefix(prefix.as_slice()).ok_or_else(bad)?;
             while let Some(i) = memchr::memchr(b'/', rest) {
                 if stack.len() >= 256 {
                     return Err(Error::unsupported("deep worktree"));
@@ -156,12 +155,12 @@ impl<'a> Directory<'a> {
                 rest = tail.strip_prefix(b"/").ok_or_else(bad)?
             }
             RepoPath::new(rest)?;
-            dir.files.push(File { name: rest, position, gitlink: e.mode == 0o160000 });
+            dir.files.push(File { name: rest, position });
         }
         while !stack.is_empty() {
-            dir = dir.finish(&mut stack, &mut prefix, index.len())?
+            dir = dir.finish(&mut stack, &mut prefix, count)?
         }
-        dir.end = index.len();
+        dir.end = count;
         Ok(dir)
     }
     fn finish(mut self, stack: &mut Vec<(usize, Self)>, prefix: &mut Vec<u8>, end: usize) -> Result<Self> {
@@ -171,7 +170,7 @@ impl<'a> Directory<'a> {
         parent.children.push(self);
         Ok(parent)
     }
-    pub(crate) fn tracked(&self, name: &[u8]) -> Option<bool> {
+    pub(crate) fn tracked(&self, name: &[u8]) -> Option<usize> {
         self.files
             .binary_search_by(|f| {
                 if self.folded {
@@ -181,7 +180,7 @@ impl<'a> Directory<'a> {
                 }
             })
             .ok()
-            .map(|i| self.files[i].gitlink)
+            .map(|i| self.files[i].position)
     }
     pub(crate) fn has_child(&self, name: &[u8], fold: bool) -> bool {
         if fold {

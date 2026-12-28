@@ -13,6 +13,29 @@ mod lifecycle;
 mod transactions;
 
 type Test = Result<(), Box<dyn std::error::Error>>;
+
+fn listing<H: HashKind>(store: &dyn RefStore<H>, prefix: &[u8], ids: bool) -> fori_core::Result<Vec<u8>> {
+    use fori_refs::{Next, Query, RefPage};
+    let mut page = RefPage::default();
+    let mut after = None;
+    let mut out = Vec::new();
+    loop {
+        let next = store.read_batch(Query::Prefix { prefix, after: after.as_deref() }, &mut page)?;
+        for row in page.rows() {
+            out.extend_from_slice(row.name);
+            if ids {
+                out.push(b' ');
+                out.extend_from_slice(row.id.hex().as_bytes());
+            }
+            out.push(b'\n');
+        }
+        if next == Next::Done {
+            return Ok(out);
+        }
+        after =
+            Some(page.rows().next_back().ok_or_else(|| fori_core::Error::invalid("empty continuation"))?.name.to_vec());
+    }
+}
 struct Repo(PathBuf);
 impl Drop for Repo {
     fn drop(&mut self) {
@@ -350,14 +373,7 @@ fn tables<H: HashKind>(algo: &str) -> Test {
         &["pack-refs", "--all"],
     ] {
         repo.git(args);
-        let mut actual = Vec::new();
-        for name in store.scan(b"refs/")?.keys() {
-            let id = store.resolve(RefName::new(name)?)?.id.ok_or("missing ref")?;
-            actual.extend_from_slice(name);
-            actual.push(b' ');
-            actual.extend_from_slice(id.hex().as_bytes());
-            actual.push(b'\n');
-        }
+        let actual = listing(&store, b"refs/", true)?;
         assert_eq!(actual, repo.git(&["for-each-ref", "--format=%(refname) %(objectname)"]));
         let mut log = Vec::new();
         for entry in store.reflog(head)?.entries().rev() {
@@ -374,8 +390,8 @@ fn tables<H: HashKind>(algo: &str) -> Test {
     let linked = fori_refs::Reftable::<H>::with_common_dir(root.join("worktrees/linked"), &root);
     repo.git(&["-C", "linked", "update-ref", "refs/worktree/local", "HEAD"]);
     assert_eq!(linked.resolve(head)?.id, Some(id));
-    assert_eq!(linked.scan(b"refs/worktree/")?.len(), 1);
-    assert!(store.scan(b"refs/worktree/")?.is_empty());
+    assert_eq!(listing(&linked, b"refs/worktree/", false)?, b"refs/worktree/local\n");
+    assert!(listing(&store, b"refs/worktree/", false)?.is_empty());
     let first = Id::parse(repo.git(&["rev-parse", "HEAD^"]).trim_ascii())?;
     let edits = [Edit {
         name: head,
@@ -425,11 +441,14 @@ fn tables<H: HashKind>(algo: &str) -> Test {
         assert_eq!(repo.git(&["reflog", "--format=%H", name]), tip.as_bytes());
     }
     repo.git(&["refs", "verify"]);
-    let listing = repo.git(&["for-each-ref", "--format=%(refname)", "refs/heads/batch"]);
-    assert_eq!(listing, format!("{}\n", names.join("\n")).as_bytes());
+    let upstream = repo.git(&["for-each-ref", "--format=%(refname)", "refs/heads/batch"]);
+    assert_eq!(upstream, format!("{}\n", names.join("\n")).as_bytes());
     repo.git(&["branch", "another"]);
     repo.git(&["pack-refs", "--all"]);
-    assert_eq!(store.scan(b"refs/heads/batch/")?.len(), names.len());
+    assert_eq!(
+        listing(&store, b"refs/heads/batch/", true)?,
+        repo.git(&["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/batch/"])
+    );
     assert_eq!(store.reflog(RefName::new(b"refs/heads/batch/0899")?)?.at_index(0), Some(id));
     eprintln!(
         "{algo}-reftable: symbolic-ref, ordered for-each-ref, HEAD reflog, linked/common reads and writes, 900-ref indexed batch, Git pack-refs and live stack reload matched"
@@ -473,14 +492,7 @@ fn compare<H: HashKind>(algo: &str) -> Test {
         Some(Id::parse(repo.git(&["rev-parse", &format!("HEAD@{{{}}}", latest.timestamp)]).trim_ascii())?)
     );
     assert_eq!(store.read(head)?, Some(Target::Symbolic(repo.git(&["symbolic-ref", "HEAD"]).trim_ascii().to_vec())));
-    let mut actual = Vec::new();
-    for name in store.scan(b"refs/")?.keys() {
-        let id = store.resolve(RefName::new(name)?)?.id.ok_or("missing target")?;
-        actual.extend_from_slice(name);
-        actual.push(b' ');
-        actual.extend_from_slice(id.hex().as_bytes());
-        actual.push(b'\n');
-    }
+    let actual = listing(&store, b"refs/", true)?;
     assert_eq!(actual, repo.git(&["for-each-ref", "--format=%(refname) %(objectname)"]));
     repo.git(&["worktree", "add", "linked", "side"]);
     let linked = Files::<H>::new(common.join("worktrees/linked"), &common);
@@ -505,7 +517,7 @@ fn compare<H: HashKind>(algo: &str) -> Test {
     fs::write(common.join("refs/heads/dangling"), b"ref: refs/heads/absent\n")?;
     fs::write(common.join("refs/heads/side"), b"broken")?;
     assert!(store.read(RefName::new(b"refs/heads/side")?).is_err());
-    assert!(!store.scan(b"refs/heads/")?.contains_key(b"refs/heads/side".as_slice()));
+    assert!(listing(&store, b"refs/heads/side", false)?.is_empty());
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink("refs/heads/main", common.join("refs/heads/link"))?;
@@ -513,11 +525,7 @@ fn compare<H: HashKind>(algo: &str) -> Test {
     }
     fs::write(common.join("refs/heads/loop"), b"ref: refs/heads/loop\n")?;
     assert!(store.resolve(RefName::new(b"refs/heads/loop")?).is_err());
-    let mut actual = Vec::new();
-    for name in store.scan(b"refs/heads/")?.keys() {
-        actual.extend_from_slice(name);
-        actual.push(b'\n');
-    }
+    let actual = listing(&store, b"refs/heads/", false)?;
     assert_eq!(actual, repo.git(&["for-each-ref", "--format=%(refname)", "refs/heads/"]));
     eprintln!(
         "{algo}-files: symbolic-ref, ordered for-each-ref, HEAD reflog index/time, linked HEAD, peeled tag, loose overrides, 4/5-hop boundary, symlink lookup and broken/dangling scan matched"

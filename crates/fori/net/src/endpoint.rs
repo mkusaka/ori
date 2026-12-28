@@ -1,0 +1,154 @@
+//! Resolve the transport before applying protocol policy or launching a child.
+use crate::process::{Ssh, Upload, Version};
+use crate::session::Negotiated;
+use fori_core::{Error, Result};
+use smol::process::Command;
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Endpoint {
+    Local(PathBuf),
+    File(PathBuf),
+    Ssh { host: OsString, port: Option<u16>, path: OsString },
+}
+
+fn decode(bytes: &[u8]) -> Result<OsString> {
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = tail;
+        if let (b'%', [a, b, tail @ ..]) = (b, tail)
+            && let (Some(hi), Some(lo)) = (char::from(*a).to_digit(16), char::from(*b).to_digit(16))
+        {
+            decoded.push(((hi << 4) | lo) as u8);
+            rest = tail;
+        } else {
+            decoded.push(b);
+        }
+    }
+    if decoded.contains(&0) {
+        return Err(Error::invalid("NUL in remote URL"));
+    }
+    Ok(OsString::from_vec(decoded))
+}
+
+fn split(bytes: &[u8], sep: u8) -> Option<(&[u8], &[u8])> {
+    let mut parts = bytes.splitn(2, |&b| b == sep);
+    Some((parts.next()?, parts.next()?))
+}
+
+fn host_part(input: &[u8]) -> Result<(OsString, &[u8])> {
+    let mut host = Vec::new();
+    let mut rest = input;
+    if let Some(open) = input.iter().take_while(|&&b| b != b':').position(|&b| b == b'[') {
+        let (user, bracketed) = input.split_at(open);
+        if !user.is_empty() && !user.ends_with(b"@") {
+            return Err(Error::invalid("invalid bracketed SSH host"));
+        }
+        let Some((addr, tail)) = bracketed.split_first().and_then(|(_, b)| split(b, b']')) else {
+            return Err(Error::invalid("unterminated SSH host"));
+        };
+        host.extend_from_slice(user);
+        host.extend_from_slice(addr);
+        rest = tail;
+    }
+    let (name, after) = split(rest, b':').unwrap_or((rest, &[]));
+    host.extend_from_slice(name);
+    Ok((OsString::from_vec(host), after))
+}
+
+impl Endpoint {
+    pub fn parse(url: &[u8]) -> Result<Self> {
+        if url.is_empty() || url.contains(&0) {
+            return Err(Error::invalid("invalid remote URL"));
+        }
+        let Some((scheme, tail)) = split(url, b':').filter(|(s, _)| !s.contains(&b'/')) else {
+            return Ok(Self::Local(PathBuf::from(OsStr::from_bytes(url))));
+        };
+        if tail.starts_with(b":") && !scheme.contains(&b'[') {
+            return Err(Error::unsupported("remote helpers"));
+        }
+        let Some(uri) = tail.strip_prefix(b"//") else {
+            let (host, path) = host_part(url)?;
+            return Ok(Self::Ssh { host, port: None, path: OsStr::from_bytes(path).to_owned() });
+        };
+        match scheme {
+            b"https" => return Err(Error::unsupported("HTTPS is unavailable: no TLS provider selected")),
+            b"http" => return Err(Error::unsupported("HTTP transport helper is not installed")),
+            b"file" | b"ssh" | b"git+ssh" | b"ssh+git" => {}
+            _ => return Err(Error::unsupported("remote URL scheme")),
+        }
+        let slash = uri.iter().position(|&c| c == b'/').ok_or_else(|| Error::invalid("missing repository path"))?;
+        let (authority, path) = uri.split_at(slash);
+        let path = decode(path)?;
+        if scheme == b"file" {
+            return Ok(Self::File(path.into()));
+        }
+        let authority = decode(authority)?;
+        let (host, port) = host_part(authority.as_bytes())?;
+        let port = if port.is_empty() {
+            None
+        } else {
+            Some(
+                std::str::from_utf8(port)
+                    .ok()
+                    .and_then(|p| p.parse().ok())
+                    .ok_or_else(|| Error::invalid("invalid SSH port"))?,
+            )
+        };
+        let path = match path.as_bytes() {
+            [b'/', tail @ ..] if tail.starts_with(b"~") => OsStr::from_bytes(tail).to_owned(),
+            _ => path,
+        };
+        Ok(Self::Ssh { host, port, path })
+    }
+
+    pub fn protocol(&self) -> &'static str {
+        match self {
+            Self::Local(_) | Self::File(_) => "file",
+            Self::Ssh { .. } => "ssh",
+        }
+    }
+
+    pub async fn open(&self, cwd: &Path, ssh: &Ssh, version: Version) -> io::Result<Negotiated> {
+        let upload = match self {
+            Self::Local(path) | Self::File(path) => {
+                let mut command = Command::new("git-upload-pack");
+                command.current_dir(cwd);
+                Upload::local_version(command, path, version)?
+            }
+            Self::Ssh { host, port, path } => ssh.connect_version(host, *port, path, version, cwd).await?,
+        };
+        Negotiated::start(upload).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls() -> Result<()> {
+        assert_eq!(Endpoint::parse(b"./a:b")?, Endpoint::Local("./a:b".into()));
+        assert_eq!(Endpoint::parse(b"file:///a%20b")?, Endpoint::File("/a b".into()));
+        assert_eq!(
+            Endpoint::parse(b"host:dir/%20")?,
+            Endpoint::Ssh { host: "host".into(), port: None, path: "dir/%20".into() }
+        );
+        assert_eq!(
+            Endpoint::parse(b"ssh://user@[::1]:22/~me/a%20b")?,
+            Endpoint::Ssh { host: "user@::1".into(), port: Some(22), path: "~me/a b".into() }
+        );
+        for url in
+            [b"https://host/repo".as_slice(), b"http://host/repo", b"ext::foo", b"ssh://h:99999/x", b"file:///a%00b"]
+        {
+            assert!(Endpoint::parse(url).is_err());
+        }
+        Ok(())
+    }
+}

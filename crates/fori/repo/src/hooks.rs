@@ -140,7 +140,10 @@ impl<'a> Hooks<'a> {
     }
     /// Run these in order before the traditional executable, passing the same arguments and stdin.
     pub fn configured<'s>(&'s self, event: &'s str) -> Result<impl Iterator<Item = &'a OsStr> + 's> {
-        if self.jobs(event) > 1 && self.commands.iter().any(|(e, _)| *e == event.as_bytes()) {
+        // Git's run_commit_hook forces these calls to run serially regardless
+        // of hook.jobs and the per-command parallel flag.
+        let serial = matches!(event, "pre-commit" | "prepare-commit-msg" | "commit-msg" | "post-commit");
+        if !serial && self.jobs(event) > 1 && self.commands.iter().any(|(e, _)| *e == event.as_bytes()) {
             return Err(Error::unsupported("parallel hook execution"));
         }
         Ok(self.commands.iter().filter_map(move |&(e, cmd)| (e == event.as_bytes()).then_some(cmd)))

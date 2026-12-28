@@ -5,7 +5,9 @@ mod message;
 mod summary;
 
 use crate::{
-    Context, ExitStatus, add, output_error, revision,
+    Context, ExitStatus, add,
+    effects::hooks::{Hook, Outcome},
+    output_error, revision,
     stage::{Snapshot, Store},
     status, working,
 };
@@ -64,14 +66,26 @@ struct Candidate<H: HashKind> {
     lock: Option<ClosedLock>,
 }
 
-fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bool) -> Result<Option<Candidate<H>>> {
+fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bool) -> Result<Candidate<H>> {
     let locked = working::LockedIndex::<H>::take(ctx)?;
     let base = locked.base();
-    let mut cursor = base.index.cursor();
-    while let Some(entry) = cursor.advance()? {
-        if entry.stage != 0 && !all {
+    if !all {
+        let mut previous = None;
+        let mut line = Vec::new();
+        for slot in base.index.slots() {
+            let entry = base.index.entry(slot)?;
+            if entry.stage == 0 || previous == Some(entry.path) {
+                continue;
+            }
+            previous = Some(entry.path);
+            line.clear();
+            line.extend_from_slice(b"U\t");
+            fori_diff::quote_path(&mut line, entry.path, ctx.repo.config.boolean("core.quotepath", true)?);
+            ctx.line(&line)?;
+        }
+        if previous.is_some() {
             let _ = writeln!(std::io::stderr(), "error: Committing is not possible because you have unmerged files.");
-            return Ok(None);
+            return Err(Error::invalid("Exiting because of an unresolved conflict."));
         }
     }
     let updates = if all {
@@ -90,7 +104,7 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<H>, all: bo
         checked.publish(ctx)?;
         None
     };
-    Ok(Some(Candidate { tree, lock: held }))
+    Ok(Candidate { tree, lock: held })
 }
 
 fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
@@ -132,12 +146,12 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     } else {
         current.as_ref().map(|c| c.tree)
     };
-    let Some(mut candidate) = prepare(ctx, &objects, opts.all)? else { return Ok(ExitStatus::Failure) };
+    let mut candidate = prepare(ctx, &objects, opts.all)?;
     ctx.author_env = Some(author_environment(&author)?);
     let layout = &ctx.repo.layout;
     let index = candidate.lock.as_ref().map_or(layout.index_file.as_path(), ClosedLock::path);
-    let pre = if opts.verify { ctx.hook("pre-commit", &[], Some(index), None)? } else { None };
-    if pre.is_some_and(|code| code != 0) {
+    let pre = if opts.verify { ctx.hook(Hook::PreCommit(index))? } else { Outcome::Absent };
+    if pre == Outcome::Veto {
         return Ok(ExitStatus::Failure);
     }
     let path = layout.git_dir.join("COMMIT_EDITMSG");
@@ -145,7 +159,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     fs::write(&path, &message).map_err(|e| Error::io("write", &path, e))?;
     // Git decides emptiness from the original candidate, even when pre-commit replaced it.
     let empty = fori_core::hash_object::<H>(ObjectKind::Tree, b"")?;
-    let compare = if pre.is_some() && !opts.amend && !opts.allow_empty {
+    let compare = if pre == Outcome::Passed && !opts.amend && !opts.allow_empty {
         let now = refs.resolve(RefName::new(b"HEAD")?)?.id;
         if now == head.id {
             old_tree
@@ -159,13 +173,13 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         ctx.out.write_all(b"nothing to commit, working tree clean\n").map_err(output_error)?;
         return Ok(ExitStatus::Failure);
     }
-    if pre.is_some() {
+    if pre == Outcome::Passed {
         let after = Snapshot::<H>::read(index)?;
         candidate.tree = trees_from_index(&Store(&objects), &after.index)?;
     }
     let message_arg = path.strip_prefix(ctx.root()?).unwrap_or(&path).as_os_str();
-    if ctx.hook("prepare-commit-msg", &[message_arg, OsStr::new("message")], Some(index), None)?.is_some_and(|c| c != 0)
-        || opts.verify && ctx.hook("commit-msg", &[message_arg], Some(index), None)?.is_some_and(|c| c != 0)
+    if ctx.hook(Hook::PrepareMessage(index, message_arg))? == Outcome::Veto
+        || opts.verify && ctx.hook(Hook::CommitMessage(index, message_arg))? == Outcome::Veto
     {
         return Ok(ExitStatus::Failure);
     }
@@ -218,12 +232,12 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     if let Some(lock) = candidate.lock {
         lock.commit()?;
     }
-    let _ = ctx.hook("post-commit", &[], Some(&layout.index_file), None);
+    let _ = ctx.hook(Hook::PostCommit);
     if opts.amend
         && let Some(old) = head.id
     {
         let input = format!("{old} {id}\n");
-        let _ = ctx.hook("post-rewrite", &[OsStr::new("amend")], None, Some(input.as_bytes()));
+        let _ = ctx.hook(Hook::Rewrite(input.as_bytes()));
     }
     if !opts.quiet {
         let hex = id.hex();
@@ -249,13 +263,7 @@ struct RefHook<'a, 'b>(&'a Context<'b>, bool);
 
 impl TransactionHook for RefHook<'_, '_> {
     fn run(&mut self, phase: Phase, input: &[u8]) -> Result<()> {
-        let name = match phase {
-            Phase::Preparing => "preparing",
-            Phase::Prepared => "prepared",
-            Phase::Committed => "committed",
-            Phase::Aborted => "aborted",
-        };
-        if self.0.hook("reference-transaction", &[OsStr::new(name)], None, Some(input))?.is_some_and(|c| c != 0) {
+        if self.0.hook(Hook::Reference(phase, input))? == Outcome::Veto {
             if matches!(phase, Phase::Preparing | Phase::Prepared) {
                 self.1 = true;
             }

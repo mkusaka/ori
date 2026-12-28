@@ -195,7 +195,7 @@ pub(super) fn shifted<H: HashKind>(
     let mut layer = Layer { store, depth: store.virtual_depth(), objects: Plan::default() };
     let right = align(store, ours, theirs, prefix, &mut layer.objects)?;
     let ancestor = align(store, ours, base, prefix, &mut layer.objects)?;
-    let mut result = super::integrate(&layer, [ancestor, ours, right], options)?;
+    let mut result = super::integrate(&layer, [ancestor, ours, right], options, None)?;
     result.plan.trees.append(&mut layer.objects.trees);
     Ok(result)
 }

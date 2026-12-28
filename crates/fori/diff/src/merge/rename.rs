@@ -13,7 +13,7 @@ use crate::{
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Renames {
     /// Units of 1/60000; zero selects the default similarity.
     pub minimum: u16,
@@ -102,6 +102,7 @@ fn detect<H: HashKind>(
     config: Renames,
     plan: &mut Plan<H>,
     wanted: &directory::Wanted,
+    mut reuse: Option<&mut super::cache::Reuse>,
 ) -> Result<Pairs> {
     let mut pairs = Pairs::new();
     let empty = hash_object(ObjectKind::Blob, b"")?;
@@ -120,6 +121,30 @@ fn detect<H: HashKind>(
             };
             if file.mode != DIRECTORY && file.id != empty {
                 list.push(File { path, id: file.id, mode: file.mode });
+            }
+        }
+        if let Some(cache) = reuse.as_deref_mut() {
+            let known = &mut cache.sides[side - 1];
+            let mut reserved = BTreeSet::new();
+            for (source, dest) in known.iter() {
+                if let Some(target) = dest
+                    && scan.pending.get(target).is_some_and(|s| s[0].is_none() && s[side].is_some())
+                {
+                    reserved.insert(target.as_slice());
+                    if scan.pending.get(source).is_some_and(|s| s[0].is_some() && s[side].is_none()) {
+                        pairs.entry(source.clone()).or_default()[side - 1] = Some(target.clone());
+                    }
+                }
+            }
+            targets.retain(|f| !reserved.contains(f.path));
+            sources.retain(|f| {
+                let hit =
+                    known.get(f.path).is_some_and(|dest| dest.as_ref().is_none_or(|d| reserved.contains(d.as_slice())));
+                cache.reused = cache.reused.saturating_add(usize::from(hit));
+                !hit
+            });
+            for f in &sources {
+                known.insert(f.path.to_vec(), None);
             }
         }
         if sources.is_empty() || targets.is_empty() {
@@ -177,7 +202,9 @@ impl<H: HashKind> Plan<H> {
         let names_with_labels = labels(options, names);
         let opts = Options { labels: names_with_labels.each_ref().map(Vec::as_slice), ..*options };
         let mut inner = Self::default();
-        let item = inner.resolve(store, &opts, merger, names[0], stages, true)?.ok_or_else(crate::bad)?;
+        let item = inner
+            .resolve(store, &opts, merger, names[0], stages, super::content::Work::Nested)?
+            .ok_or_else(crate::bad)?;
         self.blobs.append(&mut inner.blobs);
         self.messages.extend(inner.messages.into_iter().filter(|m| m.kind != Kind::Contents));
         Ok((item, !inner.conflicts.is_empty()))
@@ -190,6 +217,7 @@ pub(super) fn apply<H: HashKind>(
     options: &Options<'_>,
     merger: &mut Merger,
     plan: &mut Plan<H>,
+    mut reuse: Option<&mut super::cache::Reuse>,
 ) -> Result<Moves> {
     let mut moves = Moves::default();
     let config = options.renames.unwrap_or_default();
@@ -201,9 +229,22 @@ pub(super) fn apply<H: HashKind>(
     if options.renames.is_none() {
         return Ok(moves);
     }
-    let mut pairs = detect(scan, store, config, plan, &wanted)?;
+    let mut pairs = detect(scan, store, config, plan, &wanted, reuse.as_deref_mut())?;
     if config.directories != DirectoryRenames::Disabled {
         directory::apply(scan, &mut pairs, &wanted, config.directories, &mut moves, plan)?;
+    }
+    if let Some(cache) = reuse {
+        for (source, targets) in &pairs {
+            if targets.iter().all(Option::is_some) {
+                cache.invalid = true;
+                break;
+            }
+            for (known, dest) in cache.sides.iter_mut().zip(targets) {
+                if let Some(path) = dest {
+                    known.insert(source.clone(), Some(path.clone()));
+                }
+            }
+        }
     }
     for (source, targets) in pairs {
         let mut old = scan.pending.remove(&source).ok_or_else(crate::bad)?;

@@ -79,11 +79,11 @@ impl<'a, H: HashKind> CacheTree<'a, H> {
 }
 impl<H: HashKind> Index<H> {
     pub fn cache_tree(&self) -> Result<Option<CacheTree<'_, H>>> {
-        self.extension(b"TREE").map(|data| self.decode_cache(data)).transpose()
+        self.extension(b"TREE").map(|data| Self::decode_cache(data, self.len())).transpose()
     }
-    pub(super) fn decode_cache<'a>(&self, mut data: &'a [u8]) -> Result<CacheTree<'a, H>> {
+    pub(super) fn decode_cache(mut data: &[u8], count: usize) -> Result<CacheTree<'_, H>> {
         let root = CacheTree::parse(&mut data, 0)?;
-        if !data.is_empty() || root.valid.is_some_and(|(n, _)| n != self.len()) {
+        if !data.is_empty() || root.valid.is_some_and(|(n, _)| n != count) {
             return Err(bad());
         }
         Ok(root)

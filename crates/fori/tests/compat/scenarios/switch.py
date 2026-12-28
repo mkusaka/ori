@@ -40,6 +40,17 @@ def ref_hooks(r):
     yield step('symbolic-ref', '-q', 'HEAD')
 
 
+def read_head(r):
+    seed(r)
+    r.write('z', b'not committed')
+    r.setup('add', 'z')
+    r.write('.git/hooks/post-index-change', b'#!/bin/sh\necho "$@" >>trace\n').chmod(0o755)
+    yield step('read-tree', 'HEAD')
+    yield step('read-tree', '--reset', 'HEAD')
+    yield step('read-tree', '-mi', 'HEAD')
+    yield step('write-tree')
+
+
 def read_tree(r):
     seed(r)
     r.write('z', b'not committed')
@@ -55,5 +66,5 @@ def read_tree(r):
     yield step('read-tree', '--empty')
 
 
-cases = {'write-tree.cache': trees, 'read-tree.index': read_tree,
+cases = {'write-tree.cache': trees, 'read-tree.index': read_tree, 'read-tree.head': read_head,
          'update-ref.direct': refs, 'symbolic-ref.hooks': ref_hooks}

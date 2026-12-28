@@ -75,6 +75,9 @@ impl<H: HashKind> RefPage<H> {
                 (Some(first), id, peel)
             }
         };
+        self.resolved(name, symbolic.map(Vec::as_slice), id, peel)
+    }
+    pub(crate) fn resolved(&mut self, name: &[u8], symbolic: Option<&[u8]>, id: Id<H>, peel: Peel<H>) -> Result<Next> {
         if id.is_null() {
             return Ok(Next::Done);
         }

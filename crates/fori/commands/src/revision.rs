@@ -52,19 +52,9 @@ pub(super) fn abbreviated<'a, H: HashKind>(
     hex: &'a fori_core::Hex,
     n: usize,
 ) -> Result<&'a [u8]> {
-    let bytes = hex.as_bytes();
-    for len in n.max(4)..bytes.len() {
-        let prefix = bytes.get(..len).ok_or_else(|| Error::invalid("invalid abbreviation length"))?;
-        if id.is_null() {
-            return Ok(prefix);
-        }
-        match store.find_prefix(prefix)? {
-            Prefix::Ambiguous => continue,
-            Prefix::One(other) if other != id => continue,
-            _ => return Ok(prefix),
-        }
-    }
-    Ok(bytes)
+    let mut width = 0;
+    store.abbreviations(&[id], n, std::slice::from_mut(&mut width))?;
+    hex.as_bytes().get(..width).ok_or_else(|| Error::invalid("invalid abbreviation length"))
 }
 
 fn missing() -> Error {

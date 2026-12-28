@@ -227,11 +227,11 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(catalog)
     }
     pub fn reader(&self) -> Reader<'_, H> {
-        Reader { store: self, catalog: None, scratch: Scratch::default() }
+        Reader { store: self, catalog: None, scratch: Scratch::default(), pin: true }
     }
     pub(super) fn with_reader<T>(&self, f: impl FnOnce(&mut Reader<'_, H>) -> Result<T>) -> Result<T> {
         let scratch = self.packs.scratch.lock().map_err(|_| invalid())?.take().unwrap_or_default();
-        let mut reader = Reader { store: self, catalog: None, scratch };
+        let mut reader = Reader { store: self, catalog: None, scratch, pin: false };
         let result = f(&mut reader);
         *self.packs.scratch.lock().map_err(|_| invalid())? = Some(reader.scratch);
         result
@@ -243,6 +243,7 @@ pub struct Reader<'a, H: HashKind> {
     pub(super) store: &'a ObjectStore<H>,
     catalog: Option<Catalog<H>>,
     scratch: Scratch<H>,
+    pin: bool,
 }
 impl<H: HashKind> Reader<'_, H> {
     pub(super) fn packed<const VERIFY: bool, W: Write>(
@@ -271,7 +272,9 @@ impl<H: HashKind> Reader<'_, H> {
             // Bound descriptors per snapshot. A descriptor pinned for batch display stays
             // valid across a rename, without sharing seek positions between readers.
             let local;
-            let opened = if !VERIFY && let Some(opened) = idx.opened.get() {
+            let opened = if (self.pin || !VERIFY)
+                && let Some(opened) = idx.opened.get()
+            {
                 opened
             } else {
                 let file = match File::open(&idx.path) {
@@ -290,7 +293,7 @@ impl<H: HashKind> Reader<'_, H> {
                 if trailer.as_ref() != idx.checksum.as_bytes() {
                     return Err(invalid());
                 }
-                if !VERIFY && i < 16 {
+                if (self.pin || !VERIFY) && i < 16 {
                     idx.opened.get_or_init(|| (file, end))
                 } else {
                     local = (file, end);

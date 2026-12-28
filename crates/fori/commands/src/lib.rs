@@ -7,7 +7,6 @@ mod commit;
 mod diff;
 mod effects;
 mod for_each_ref;
-mod hooks;
 mod index_pack;
 mod merge_base;
 mod options;
@@ -49,6 +48,10 @@ pub(crate) struct Context<'a> {
 }
 
 impl Context<'_> {
+    fn root(&self) -> Result<&std::path::Path> {
+        self.repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("this operation must be run in a work tree"))
+    }
+
     fn storage(&self) -> Result<fori_repo::Storage> {
         if let Some(opts) = self.storage.get() {
             return Ok(*opts);

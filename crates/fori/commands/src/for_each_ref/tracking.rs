@@ -1,7 +1,6 @@
 use super::Reader;
 use crate::output_error;
 use fori_core::{Error, HashKind, Id, Result};
-use fori_refs::Target;
 use fori_repo::Config;
 use std::io::Write;
 
@@ -74,14 +73,16 @@ impl<H: HashKind> Reader<'_, H> {
             b"track" | b"track,nobracket" | b"trackshort" => {
                 let short = arg == b"trackshort";
                 let bracket = arg == b"track";
-                let Some(Target::Direct(id, _)) = self.refs.get(&t.target) else {
+                let Some(upstream) =
+                    self.refs.binary_search_by(|r| r.name.cmp(&t.target)).ok().and_then(|i| self.refs.get(i))
+                else {
                     if !short {
                         out.extend_from_slice(if bracket { b"[gone]" } else { b"gone" });
                     }
                     return Ok(());
                 };
                 let history = self.history.as_mut().ok_or_else(|| Error::invalid("missing tracking walk"))?;
-                let counts = history.ahead_behind(tip, *id)?;
+                let counts = history.ahead_behind(tip, upstream.id)?;
                 let (a, b) = (counts.ahead, counts.behind);
                 if short {
                     out.extend_from_slice(match (a, b) {

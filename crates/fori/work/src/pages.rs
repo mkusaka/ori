@@ -69,12 +69,16 @@ pub fn scan_pages<H: HashKind>(
         return Err(Error::unsupported("sparse worktree scan"));
     }
     let mut slots = Vec::new();
-    // Listing needs the full set of tracked names to suppress index entries.
-    // Keep the existing directory walk during migration of the listing side.
+    // Borrow validated names from the image, without decoding stat or IDs.
+    // Listing still needs every name to distinguish untracked entries.
     if let Selection::All(mode) = selection
         && mode != Untracked::No
     {
-        let result = scan(repo, image, mode)?;
+        let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
+        let fd = open(root, scan::flags() | OFlags::DIRECTORY, Mode::empty())
+            .map_err(|e| Error::io("open worktree", root, e.into()))?;
+        let dirs = crate::tracked::Directory::build(image.slots().map(|slot| image.path(slot)))?;
+        let result = scan::listing(repo, image, mode, dirs, fd, vec![None; image.len()])?;
         let paths = &result.untracked;
         let mut ordinals = image.slots();
         for stats in result.tracked.chunks(PAGE) {

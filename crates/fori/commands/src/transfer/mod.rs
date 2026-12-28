@@ -1,0 +1,45 @@
+pub(crate) mod config;
+
+use fori_core::{Error, Result};
+use fori_net::{endpoint::Endpoint, process::{Ssh, Version}, session::Negotiated};
+use fori_repo::Config;
+use std::{env, ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path};
+
+pub(crate) fn transport_error(e: io::Error) -> Error {
+    match e.kind() {
+        io::ErrorKind::Unsupported => Error::unsupported(e.to_string()),
+        _ => Error::io("communicate with", "remote", e),
+    }
+}
+
+fn allowed(config: &Config, protocol: &str) -> Result<bool> {
+    if let Some(list) = env::var_os("GIT_ALLOW_PROTOCOL") {
+        return Ok(list.as_bytes().split(|&c| c == b':').any(|p| p == protocol.as_bytes()));
+    }
+    let key = format!("protocol.{protocol}.allow");
+    let policy = config.raw(&key).or_else(|| config.raw("protocol.allow"));
+    let user = match policy {
+        None => protocol == "file",
+        Some(Some(value)) if value.eq_ignore_ascii_case(b"always") => false,
+        Some(Some(value)) if value.eq_ignore_ascii_case(b"never") => return Ok(false),
+        Some(Some(value)) if value.eq_ignore_ascii_case(b"user") => true,
+        _ => return Err(Error::invalid("invalid protocol policy")),
+    };
+    Ok(!user || env::var_os("GIT_PROTOCOL_FROM_USER").is_none_or(|v| matches!(v.as_bytes(), b"1" | b"yes" | b"true" | b"on")))
+}
+
+pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negotiated> {
+    let endpoint = Endpoint::parse(url)?;
+    if !allowed(config, endpoint.protocol())? {
+        return Err(Error::invalid(format!("transport '{}' not allowed", endpoint.protocol())));
+    }
+    let version = match config.raw("protocol.version") {
+        Some(Some(b"0")) => Version::V0,
+        Some(Some(b"1")) => Version::V1,
+        Some(Some(b"2")) | None => Version::V2,
+        _ => return Err(Error::invalid("invalid protocol version")),
+    };
+    let setting = |key| config.get(key).map(|bytes| OsStr::from_bytes(bytes).to_owned());
+    let ssh = Ssh { command: setting("core.sshCommand"), variant: setting("ssh.variant"), family: None };
+    fori_net::block_on(endpoint.open(cwd, &ssh, version)).map_err(transport_error)
+}

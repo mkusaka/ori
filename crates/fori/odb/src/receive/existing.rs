@@ -1,7 +1,6 @@
 use super::{Decoder, Entry, Item, Region, Resolver, invalid};
 use crate::{ObjectStore, loose_path};
 use fori_core::{Error, HashKind, Id, ObjectKind, Reason, Result};
-use std::fs;
 use std::io::{self, BufReader, Read, Write};
 
 struct Compare<R>(R);
@@ -33,19 +32,7 @@ impl<H: HashKind> Resolver<'_, H> {
     pub(super) fn check_existing(&self, store: &ObjectStore<H>, items: &[Item<H>]) -> Result<()> {
         let indexes = store.indexes(true)?;
         // An empty receiver has no fanout directories. Avoid one failed stat per incoming object.
-        let mut fanout = [false; 256];
-        for root in store.dirs() {
-            let entries = fs::read_dir(root).map_err(|e| Error::io("list", root, e))?;
-            for entry in entries {
-                let name = entry.map_err(|e| Error::io("list", root, e))?.file_name();
-                if let Some(name) = name.to_str()
-                    && name.len() == 2
-                    && let Ok(byte) = u8::from_str_radix(name, 16)
-                {
-                    fanout[usize::from(byte)] = true;
-                }
-            }
-        }
+        let fanout = store.fanout()?;
         if indexes.iter().len() == 0 && !fanout.contains(&true) {
             return Ok(());
         }

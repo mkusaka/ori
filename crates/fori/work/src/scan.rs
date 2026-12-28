@@ -2,9 +2,13 @@ use crate::tracked::{Directory, FileStat};
 use fori_core::{Error, HashKind, Result};
 use fori_index::Index;
 use fori_repo::{Ignore, Repository};
+#[cfg(target_os = "linux")]
+use rustix::fd::AsFd;
+#[cfg(not(target_os = "linux"))]
+use rustix::fs::Dir;
 use rustix::{
     fd::{BorrowedFd, OwnedFd},
-    fs::{self, AtFlags, Dir, FileType, Mode, OFlags},
+    fs::{self, AtFlags, FileType, Mode, OFlags},
     io::Errno,
 };
 use std::{ffi::OsStr, fs::File, io::Read, os::unix::ffi::OsStrExt, path::Path};
@@ -95,7 +99,8 @@ struct Group<'a, 'image> {
     slots: &'a mut [Option<FileStat>],
     start: usize,
 }
-struct Walk {
+struct Walk<'a, H: HashKind> {
+    index: &'a Index<H>,
     paths: crate::Paths,
     pending: Vec<u8>,
     candidates: Vec<(std::ops::Range<usize>, bool, bool)>,
@@ -104,8 +109,10 @@ struct Walk {
     fold: bool,
     prefix: Vec<u8>,
     scratch: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    dirbuf: Vec<std::mem::MaybeUninit<u8>>,
 }
-impl Walk {
+impl<H: HashKind> Walk<'_, H> {
     fn children(&mut self, fd: BorrowedFd<'_>, group: Group<'_, '_>, depth: usize, budget: usize) -> Result<()> {
         let Group { dirs, slots, start } = group;
         let (Some(first), Some(last)) = (dirs.first(), dirs.last()) else { return Ok(()) };
@@ -121,6 +128,7 @@ impl Walk {
             let (a, b) = dirs.split_at_mut(pivot);
             let (left, right) = slots.split_at_mut(boundary - start);
             let mut other = Self {
+                index: self.index,
                 paths: Default::default(),
                 pending: Vec::new(),
                 candidates: Vec::new(),
@@ -129,6 +137,8 @@ impl Walk {
                 fold: self.fold,
                 prefix: self.prefix.clone(),
                 scratch: Vec::new(),
+                #[cfg(target_os = "linux")]
+                dirbuf: Vec::new(),
             };
             crate::tracked::split(
                 || self.children(fd, Group { dirs: a, slots: left, start }, depth, n),
@@ -163,12 +173,29 @@ impl Walk {
         let len = self.prefix.len();
         let mark = self.candidates.len();
         let offset = self.pending.len();
+        let collapse = len != 0 && self.mode == Untracked::Normal && tracked.start == tracked.end;
+        // A wholly untracked directory can stop after one visible leaf. Read
+        // its rules first, as readdir may return .gitignore after that leaf.
+        let mut pushed = false;
+        if collapse && let Some(data) = read_ignore(rustix::fd::AsFd::as_fd(&fd))? {
+            self.ignore.push(&self.prefix, path(&self.prefix).join(".gitignore"), &data);
+            pushed = true;
+        }
+        #[cfg(not(target_os = "linux"))]
         let mut entries = Dir::new(fd).map_err(|e| Error::io("opendir", path(&self.prefix), e.into()))?;
-        let has_rules = self.list(&mut entries, tracked)?;
+        #[cfg(target_os = "linux")]
+        let mut entries = fd;
+        let has_rules = self.list(&mut entries, tracked, collapse)?;
+        #[cfg(not(target_os = "linux"))]
         let fd = entries.fd().map_err(|e| Error::io("dirfd", ".", e.into()))?;
-        let data = if has_rules { read_ignore(fd)? } else { None };
-        if let Some(data) = &data {
-            self.ignore.push(&self.prefix, path(&self.prefix).join(".gitignore"), data)
+        #[cfg(target_os = "linux")]
+        let fd = entries.as_fd();
+        if !collapse
+            && has_rules
+            && let Some(data) = read_ignore(fd)?
+        {
+            self.ignore.push(&self.prefix, path(&self.prefix).join(".gitignore"), &data);
+            pushed = true;
         }
         if len != 0 {
             self.prefix.push(b'/')
@@ -182,7 +209,6 @@ impl Walk {
         {
             // Normal mode only needs proof that a wholly untracked directory
             // is nonempty. Never stop at the root or in an indexed subtree.
-            let collapse = len != 0 && self.mode == Untracked::Normal && tracked.start == tracked.end;
             let before = self.paths.len();
             for i in mark..self.candidates.len() {
                 let (range, directory, indexed) = &self.candidates[i];
@@ -205,14 +231,39 @@ impl Walk {
         self.candidates.truncate(mark);
         self.pending.truncate(offset);
         self.prefix.truncate(len);
-        if data.is_some() {
+        if pushed {
             self.ignore.pop()
         }
         Ok(())
     }
-    fn list(&mut self, entries: &mut Dir, tracked: &Directory) -> Result<bool> {
+    fn list(
+        &mut self,
+        #[cfg(not(target_os = "linux"))] entries: &mut Dir,
+        #[cfg(target_os = "linux")] entries: &mut OwnedFd,
+        tracked: &Directory,
+        collapse: bool,
+    ) -> Result<bool> {
         let mut has_rules = false;
-        while let Some(entry) = entries.read() {
+        // DirEntry owns a CString on Linux. RawDir lends names from one
+        // getdents buffer per worker, reused before descending.
+        #[cfg(target_os = "linux")]
+        let mut raw = {
+            self.dirbuf.resize(32768, std::mem::MaybeUninit::uninit());
+            fs::RawDir::new(entries.as_fd(), &mut self.dirbuf)
+        };
+        while let Some(entry) = {
+            #[cfg(target_os = "linux")]
+            {
+                raw.next()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                entries.read()
+            }
+        } {
+            #[cfg(target_os = "linux")]
+            let fd = || -> Result<_> { Ok(entries.as_fd()) };
+            #[cfg(not(target_os = "linux"))]
             let fd = || entries.fd().map_err(|e| Error::io("dirfd", ".", e.into()));
             let entry = entry.map_err(|e| Error::io("readdir", path(&self.prefix), e.into()))?;
             let name = entry.file_name().to_bytes();
@@ -238,13 +289,35 @@ impl Walk {
             };
             let directory = kind == FileType::Directory;
             let indexed = tracked.tracked(key);
-            if indexed.is_some_and(|link| link || !directory || self.mode == Untracked::Normal) {
-                continue;
+            if let Some(position) = indexed {
+                if !directory || self.mode == Untracked::Normal {
+                    continue;
+                }
+                // Only a directory in place of a tracked file needs its mode.
+                let mut cursor = self.index.cursor();
+                cursor.seek(position)?;
+                if cursor.advance()?.ok_or_else(|| Error::corrupt("short index"))?.mode == 0o160000 {
+                    continue;
+                }
             }
             if directory && tracked.has_child(name, self.fold) {
                 continue;
             }
             if directory || matches!(kind, FileType::RegularFile | FileType::Symlink) {
+                if collapse && !directory {
+                    let len = self.prefix.len();
+                    self.prefix.push(b'/');
+                    self.prefix.extend_from_slice(name);
+                    let ignored = self.ignore.direct(&self.prefix, false).is_some_and(|m| m.ignored);
+                    self.prefix.truncate(len);
+                    if ignored {
+                        continue;
+                    }
+                    let start = self.pending.len();
+                    self.pending.extend_from_slice(name);
+                    self.candidates.push((start..self.pending.len(), false, false));
+                    break;
+                }
                 let start = self.pending.len();
                 self.pending.extend_from_slice(name);
                 self.candidates.push((start..self.pending.len(), directory, indexed.is_some()))
@@ -281,7 +354,23 @@ pub fn scan<H: HashKind>(repo: &Repository, index: &Index<H>, untracked: Untrack
         crate::tracked::tracked_only(index, &fd, 0, &mut tracked, jobs)?;
         return Ok(Scan { tracked, untracked: Default::default() });
     }
+    let mut cursor = index.cursor();
+    let dirs = Directory::build(
+        (0..index.len()).map(|_| cursor.advance()?.map(|e| e.path).ok_or_else(|| Error::corrupt("short index"))),
+    )?;
+    listing(repo, index, untracked, dirs, fd, tracked)
+}
+pub(crate) fn listing<H: HashKind>(
+    repo: &Repository,
+    index: &Index<H>,
+    untracked: Untracked,
+    mut dirs: Directory<'_>,
+    fd: OwnedFd,
+    mut tracked: Vec<Option<FileStat>>,
+) -> Result<Scan> {
+    let jobs = crate::tracked::workers(index.len());
     let mut walk = Walk {
+        index,
         paths: Default::default(),
         pending: Vec::new(),
         candidates: Vec::new(),
@@ -290,8 +379,10 @@ pub fn scan<H: HashKind>(repo: &Repository, index: &Index<H>, untracked: Untrack
         fold: repo.config.boolean("core.ignorecase", false)?,
         prefix: Vec::new(),
         scratch: Vec::new(),
+        #[cfg(target_os = "linux")]
+        dirbuf: Vec::new(),
     };
-    walk.visit(fd, &mut Directory::build(index)?, &mut tracked, 0, jobs)?;
+    walk.visit(fd, &mut dirs, &mut tracked, 0, jobs)?;
     walk.paths.sort();
     Ok(Scan { tracked, untracked: walk.paths })
 }
