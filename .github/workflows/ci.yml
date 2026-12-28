@@ -19,6 +19,7 @@ on:
       - 'compat/macos/**'
       - '.github/workflows/linux-full.yml'
       - '.github/workflows/macos-full.yml'
+      - '.github/workflows/proofs.yml'
   pull_request:
     paths-ignore: *unused
 permissions:
