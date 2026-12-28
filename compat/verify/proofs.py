@@ -4,6 +4,9 @@ SRC = "crates/gitcore/src/"
 
 VARINT, RECORD, PKT = SRC + "varint.rs", SRC + "reftable/record.rs", SRC + "pkt_line.rs"
 WRITE, PACK = SRC + "pack_write.rs", SRC + "packfile.rs"
+SEARCH, SEGMENT, LOG_KEY = SRC + "reftable/search.rs", SRC + "reftable/segment.rs", SRC + "reftable/key.rs"
+REVINDEX = SRC + "pack_revindex/sort.rs"
+QUEUE, HEAP = SRC + "prio_queue.rs", SRC + "prio_queue/heap.rs"
 INDEX_ORDER, TREE_ORDER, MODE = SRC + "read_cache/order.rs", SRC + "tree/order.rs", SRC + "object/mode.rs"
 
 TREE, OBJECT, HEX, LOOSE = SRC + "tree_walk.rs", SRC + "object.rs", SRC + "hex.rs", SRC + "object_file.rs"
@@ -232,6 +235,15 @@ PROOFS = [
     ("E26", "kani", BITMAPS + "e26_ewah_bits_of_a_literal_word_and_a_run", {"each_bit"}, []),
     ("E26", "kani", BITMAPS + "e26_ewah_bits_of_a_run_and_a_literal_word", {"each_bit"}, []),
     ("E26", "kani", BITMAPS + "e26_ewah_bits_of_a_run", {"each_bit"}, []),
+    ("I05", "kani", "prio_queue::proofs::i05_all_out", {"ByCompare"}, [
+        ("ByCompare", QUEUE, ".then(a.ctr.cmp(&b.ctr))", ".then(b.ctr.cmp(&a.ctr))", "the first one"),
+    ]),
+    ("I05", "kani", "prio_queue::proofs::i05_all_out_after_a_look", {"ByCompare", "flush_get"}, [
+        ("flush_get", QUEUE, "&& std::mem::take(&mut self.get_pending)", "&& self.get_pending", ".*"),
+    ]),
+    ("I05", "kani", "prio_queue::proofs::i05_replaced", {"ByCompare", "PrioQueue::put"}, [
+        ("PrioQueue::put", QUEUE, "        if std::mem::take(&mut self.get_pending) {", "        if self.get_pending {", ".*"),
+    ]),
     ("O01", "verus", "compat/verify/orders.rs", set(), [
         ("", INDEX_ORDER, "stage1.cmp(&stage2)", "stage2.cmp(&stage1)", "postcondition not satisfied"),
         ("", INDEX_ORDER, "match name1.cmp(name2)", "match name2.cmp(name1)", "postcondition not satisfied"),
@@ -251,5 +263,31 @@ PROOFS = [
         ("", TREE_ORDER, "Ordering::Equal if name1.len() == name2.len() => Ordering::Equal",
          "Ordering::Equal if name1.len() == name2.len() => Ordering::Less", "postcondition not satisfied"),
         ("", TREE_ORDER, "(c1, c2) => c1.cmp(&c2)", "(c1, c2) => c2.cmp(&c1)", "postcondition not satisfied"),
+    ]),
+    ("O10", "verus", "compat/verify/orders.rs", set(), [
+        ("", LOG_KEY, "(!update_index).to_be_bytes()", "update_index.to_be_bytes()", "postcondition not satisfied"),
+        ("", LOG_KEY, "dest.push(0);", "dest.push(1);", "postcondition not satisfied"),
+        ("", LOG_KEY, "update_index2.cmp(&update_index1)", "update_index1.cmp(&update_index2)", "postcondition not satisfied"),
+    ]),
+    ("O12", "verus", "compat/verify/reftable.rs", set(), [
+        ("", SEARCH, "if f(mid)? {", "if !f(mid)? {", "invariant not satisfied at end of loop body"),
+        ("", SEARCH, "return Ok(hi);", "return Ok(lo);", "postcondition not satisfied"),
+    ]),
+    ("S12", "verus", "compat/verify/reftable.rs", set(), [
+        ("", SEGMENT, "seg.end = i + 1;", "seg.end = i;", "loop invariant not satisfied"),
+        # The tables that were passed are forgotten.
+        ("", SEGMENT, "bytes = bytes.wrapping_add(sizes[i - 1]);", "bytes = sizes[i - 1];", "invariant not satisfied at end of loop body"),
+    ]),
+    ("I05", "verus", "compat/verify/heap.rs", set(), [
+        ("", HEAP, "            child += 1; // use right child\n", "", "invariant not satisfied at end of loop body"),
+        ("", HEAP, "&array[parent], &array[ix]), Ordering::Greater", "&array[parent], &array[ix]), Ordering::Less", "invariant not satisfied at end of loop body"),
+        ("", HEAP, "    array[0] = entry;\n", "", "postcondition not satisfied"),
+    ]),
+    ("I07", "verus", "compat/verify/revindex.rs", set(), [
+        ("", REVINDEX, "pos[b] += pos[b - 1];", "pos[b] += pos[b - 1] & 0xffff;", "invariant not satisfied at end of loop body"),
+        ("", REVINDEX, "        to[pos[b] as usize] = e;", "        to[pos[bucket(&entries[0], bits)] as usize] = e;",
+         "invariant not satisfied at end of loop body|precondition not met: index in bounds for this access"),
+        # Not all digits.
+        ("", REVINDEX, "while bits < i64::BITS &&", "while bits < 48 &&", "postcondition not satisfied"),
     ]),
 ]

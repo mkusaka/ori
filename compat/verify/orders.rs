@@ -1,4 +1,4 @@
-//! O01, O02, O05 and O06 of docs/verification.md, for Verus; run by run.py. The
+//! O01, O02, O05, O06 and O10 of docs/verification.md, for Verus; run by run.py. The
 //! functions are those of gitcore, compiled from their source files.
 
 #![feature(proc_macro_hygiene)]
@@ -11,6 +11,8 @@ use vstd::std_specs::cmp::OrdSpec;
 mod object;
 #[path = "../../crates/gitcore/src/read_cache/order.rs"]
 mod read_cache_order;
+#[path = "../../crates/gitcore/src/reftable/key.rs"]
+mod reftable_key;
 #[path = "../../crates/gitcore/src/tree/order.rs"]
 mod tree_order;
 
@@ -276,6 +278,143 @@ proof fn tree_order_transitive(n1: Seq<u8>, m1: u32, n2: Seq<u8>, m2: u32, n3: S
         tree_order(n1, m1, n3, m3) == Ordering::Less,
 {
     slice_order_transitive(tree_key(n1, m1), tree_key(n2, m2), tree_key(n3, m3));
+}
+
+// O10
+
+/// The byte of a number at a position, the highest one first.
+pub open spec fn byte_of(n: u64, i: int) -> u8 {
+    (n >> ((56 - 8 * i) as u64)) as u8
+}
+
+// Trusted (T2): the standard library does what it documents.
+pub assume_specification[ u64::to_be_bytes ](n: u64) -> (ret: [u8; 8])
+    ensures
+        ret@ == Seq::new(8, |i: int| byte_of(n, i)),
+;
+
+pub open spec fn without_nul(name: Seq<u8>) -> bool {
+    forall|i: int| 0 <= i < name.len() ==> #[trigger] name[i] != 0
+}
+
+/// The key of a log record: the name, a NUL, and the complement of the update index.
+pub open spec fn log_key(name: Seq<u8>, update_index: u64) -> Seq<u8> {
+    name.push(0) + Seq::new(8, |i: int| byte_of(!update_index, i))
+}
+
+/// By name, then the highest update index first.
+pub open spec fn log_order(name1: Seq<u8>, update_index1: u64, name2: Seq<u8>, update_index2: u64) -> Ordering {
+    if slice_order(name1, name2) == Ordering::Equal {
+        number_order(update_index2 as int, update_index1 as int)
+    } else {
+        slice_order(name1, name2)
+    }
+}
+
+proof fn bytes_have_the_order_of_numbers(a: u64, b: u64)
+    ensures
+        slice_order(Seq::new(8, |i: int| byte_of(a, i)), Seq::new(8, |i: int| byte_of(b, i))) == number_order(a as int, b as int),
+{
+    bytes_from(a, b, 0);
+    let (x, y) = (Seq::new(8, |i: int| byte_of(a, i)), Seq::new(8, |i: int| byte_of(b, i)));
+    assert(x.subrange(0, 8) =~= x);
+    assert(y.subrange(0, 8) =~= y);
+    assert(a & (0xffff_ffff_ffff_ffffu64 >> 0u64) == a) by (bit_vector);
+    assert(b & (0xffff_ffff_ffff_ffffu64 >> 0u64) == b) by (bit_vector);
+}
+
+/// What is left of a number without its first `i` bytes.
+spec fn low_part(n: u64, i: int) -> u64 {
+    if i >= 8 { 0 } else { n & (0xffff_ffff_ffff_ffffu64 >> ((8 * i) as u64)) }
+}
+
+proof fn bytes_from(a: u64, b: u64, i: int)
+    requires
+        0 <= i <= 8,
+    ensures
+        slice_order(
+            Seq::new(8, |i: int| byte_of(a, i)).subrange(i, 8),
+            Seq::new(8, |i: int| byte_of(b, i)).subrange(i, 8),
+        ) == number_order(low_part(a, i) as int, low_part(b, i) as int),
+    decreases 8 - i,
+{
+    let (x, y) = (Seq::new(8, |i: int| byte_of(a, i)), Seq::new(8, |i: int| byte_of(b, i)));
+    if i < 8 {
+        bytes_from(a, b, i + 1);
+        assert(x.subrange(i, 8).drop_first() =~= x.subrange(i + 1, 8));
+        assert(y.subrange(i, 8).drop_first() =~= y.subrange(i + 1, 8));
+        assert(x.subrange(i, 8)[0] == byte_of(a, i) && y.subrange(i, 8)[0] == byte_of(b, i));
+        one_byte(a, b, i);
+    }
+}
+
+proof fn one_byte(a: u64, b: u64, i: int)
+    requires
+        0 <= i < 8,
+    ensures
+        number_order(low_part(a, i) as int, low_part(b, i) as int) == if byte_of(a, i) != byte_of(b, i) {
+            number_order(byte_of(a, i) as int, byte_of(b, i) as int)
+        } else {
+            number_order(low_part(a, i + 1) as int, low_part(b, i + 1) as int)
+        },
+{
+    let s = (8 * i) as u64;
+    let t = (56 - 8 * i) as u64;
+    let all = 0xffff_ffff_ffff_ffffu64;
+    let (p, q) = (a & (all >> s), b & (all >> s));
+    let (x, y) = ((a >> t) as u8, (b >> t) as u8);
+    if i == 7 {
+        assert(s == 56 && t == 0 && all == 0xffff_ffff_ffff_ffffu64 && p == a & (all >> s) && q == b & (all >> s) && x == (a >> t) as u8
+            && y == (b >> t) as u8 ==> (p < q <==> x < y) && (p == q <==> x == y)) by (bit_vector);
+    } else {
+        let u = (8 * (i + 1)) as u64;
+        let (v, w) = (a & (all >> u), b & (all >> u));
+        assert(s <= 48 && s % 8 == 0 && t == 56 - s && u == s + 8 && all == 0xffff_ffff_ffff_ffffu64 && p == a & (all >> s) && q == b & (all >> s)
+            && x == (a >> t) as u8 && y == (b >> t) as u8 && v == a & (all >> u) && w == b & (all >> u)
+            ==> (p < q <==> x < y || x == y && v < w) && (p == q <==> x == y && v == w)) by (bit_vector);
+    }
+}
+
+pub broadcast proof fn log_order_is_by_key(name1: Seq<u8>, update_index1: u64, name2: Seq<u8>, update_index2: u64)
+    requires
+        without_nul(name1),
+        without_nul(name2),
+    ensures
+        #[trigger] slice_order(log_key(name1, update_index1), log_key(name2, update_index2)) == log_order(
+            name1,
+            update_index1,
+            name2,
+            update_index2,
+        ),
+    decreases name1.len(),
+{
+    let (key1, key2) = (log_key(name1, update_index1), log_key(name2, update_index2));
+    let (rest1, rest2) = (name1.drop_first(), name2.drop_first());
+    if name1.len() > 0 && name2.len() > 0 {
+        assert(key1[0] == name1[0] && key2[0] == name2[0]);
+        if name1[0] == name2[0] {
+            assert forall|i: int| 0 <= i < rest1.len() implies #[trigger] rest1[i] != 0 by {
+                assert(rest1[i] == name1[i + 1]);
+            }
+            assert forall|i: int| 0 <= i < rest2.len() implies #[trigger] rest2[i] != 0 by {
+                assert(rest2[i] == name2[i + 1]);
+            }
+            log_order_is_by_key(rest1, update_index1, rest2, update_index2);
+            assert(key1.drop_first() =~= log_key(rest1, update_index1));
+            assert(key2.drop_first() =~= log_key(rest2, update_index2));
+        }
+    } else if name1.len() == 0 && name2.len() == 0 {
+        assert(key1[0] == 0 && key2[0] == 0);
+        assert(key1.drop_first() =~= Seq::new(8, |i: int| byte_of(!update_index1, i)));
+        assert(key2.drop_first() =~= Seq::new(8, |i: int| byte_of(!update_index2, i)));
+        bytes_have_the_order_of_numbers(!update_index1, !update_index2);
+        assert(!update_index1 < !update_index2 <==> update_index2 < update_index1) by (bit_vector);
+        assert(!update_index1 == !update_index2 <==> update_index2 == update_index1) by (bit_vector);
+    } else if name1.len() == 0 {
+        assert(key1[0] == 0 && key2[0] == name2[0]);
+    } else {
+        assert(key2[0] == 0 && key1[0] == name1[0]);
+    }
 }
 
 } // verus!
