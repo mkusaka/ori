@@ -1,5 +1,6 @@
 //! Prototype for measuring only: SHA-1, index v2/v3, regular files and symlinks.
 use std::{collections::HashMap, fs, io::Read, path::{Path, PathBuf}};
+pub mod journal;
 pub type Oid = [u8; 20];
 pub fn hex(s: &[u8]) -> Option<Oid> {
     let mut o = [0; 20];
@@ -157,11 +158,12 @@ impl Index {
         let fl = u16::from_be_bytes([d[60], d[61]]);
         let h = if fl & 0x4000 != 0 { 64 } else { 62 };
         let l = match (fl & 0xfff) as usize { 0xfff => d[h..].iter().position(|b| *b == 0).unwrap(), l => l };
-        Entry { s: &d[..40], oid: d[40..60].try_into().unwrap(), flags: fl, path: &d[h..h + l] }
+        Entry { s: &d[..62], oid: d[40..60].try_into().unwrap(), flags: fl, path: &d[h..h + l] }
     }
 }
 pub struct Entry<'a> { s: &'a [u8], pub oid: &'a Oid, pub flags: u16, pub path: &'a [u8] }
 impl Entry<'_> {
+    pub fn raw(&self) -> &[u8] { &self.s[..] }
     pub fn mode(&self) -> u32 { be32(&self.s[24..]) }
     pub fn mtime(&self) -> (i64, i64) { (be32(&self.s[8..]) as i64, be32(&self.s[12..]) as i64) }
     pub fn same(&self, s: &Stat) -> bool {

@@ -16,3 +16,6 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 io-uring = "0.7"
 [profile.release]
 debug = "line-tables-only"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
