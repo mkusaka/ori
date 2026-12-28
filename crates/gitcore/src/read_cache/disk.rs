@@ -295,15 +295,20 @@ fn create_from_disk(
 ) -> Result<usize, Report> {
     let ondisk = map.get(start..).ok_or_else(|| report!("index file corrupt"))?;
     let previous = out.last().filter(|_| !first_in_block).map(CacheEntry::name);
-    let ParsedEntry { flags, copy_len, suffix, size } = parse_entry(ondisk, version, algo, previous)?;
+    let parsed = parse_entry(ondisk, version, algo, previous)?;
+    Ok(store_entry(out, ondisk, algo, parsed))
+}
 
+/// Store an entry with the prefix length and suffix range checked by `parse_entry`.
+fn store_entry(out: &mut SendEntries, ondisk: &[u8], algo: HashAlgo, parsed: ParsedEntry) -> usize {
+    let ParsedEntry { flags, copy_len, suffix, size } = parsed;
     let ce = out.alloc_after(algo.null_oid(), copy_len, &ondisk[suffix]);
     let fields = parse_fields(ondisk, algo);
     ce.stat_data.set(fields.stat_data);
     ce.set_mode(fields.mode);
     ce.replace_flags(flags & !CE_NAMEMASK);
     ce.set_oid(&fields.oid);
-    Ok(size)
+    size
 }
 
 /// `load_cache_entry_block()`: returns the end of the entries.
@@ -1701,6 +1706,93 @@ mod proofs {
         fn e15_entry_sha256_is_total() {
             entry::<82>(HashAlgo::Sha256, 4);
             entry::<82>(HashAlgo::Sha256, 3);
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    /// An entry behind `others` others, the last one with a name of `OLD` bytes of which the new one has `COMMON`. It is written as
+    /// `ce_write_entry()` does (E13, E14), so that the solver knows the sizes. With `fields` they are any and the
+    /// names fixed, without it the other way round.
+    fn stored<const COMMON: usize, const OLD: usize, const N: usize>(
+        algo: HashAlgo,
+        version: u32,
+        others: usize,
+        fields: bool,
+    ) {
+        let (old, mut name) = if fields { ([b'o'; OLD], [b'n'; N]) } else { (any_name::<OLD>(), any_name::<N>()) };
+        let flags = some_flags(true);
+        name[..COMMON].copy_from_slice(&old[..COMMON]);
+        let mut out = SendEntries::with_capacity(8);
+        if others == 2 {
+            out.alloc_after(algo.null_oid(), 0, &[b'a'; 256]);
+        }
+        out.alloc_after(algo.null_oid(), 0, part_of(&old)).set_mode(7);
+
+        let mut ondisk = Vec::with_capacity(128);
+        let head: [u8; 72] = if fields { kani::any() } else { [0; 72] };
+        ondisk.extend_from_slice(&head[..ONDISK_DATA + algo.rawsz()]);
+        append_name(&mut ondisk, flags, part_of(&name), (version == 4).then_some((OLD, COMMON)));
+        let size = ondisk.len();
+        ondisk.extend_from_slice(b"next");
+        let got = if fields {
+            let Ok(n) = create_from_disk(&mut out, &ondisk, version, algo, 0, false) else { panic!("refused") };
+            n
+        } else {
+            // Version 4, short name: the suffix ends just before its terminating NUL.
+            let suffix = size - 1 - (N - COMMON)..size - 1;
+            let flags = (flags & !CE_NAMEMASK) | N as u32;
+            let parsed = ParsedEntry { flags, copy_len: COMMON, suffix, size };
+            store_entry(&mut out, &ondisk, algo, parsed)
+        };
+        assert!(got == size, "length");
+
+        let entries = out.into_entries();
+        assert!(entries.len() == others + 1, "one more");
+        let (last, ce) = (&entries[others - 1], &entries[others]);
+        let got = parse_fields(&ondisk, algo);
+        assert!(ce.namelen() == N && last.namelen() == OLD, "length of the names");
+        if fields {
+            assert!(ce.mode() == got.mode, "the mode");
+            assert!(ce.stat_data.get() == got.stat_data, "the state of the file");
+            let (oid, expected) = (ce.oid(), got.oid);
+            assert!((0..algo.rawsz()).all(|i| oid.raw()[i] == expected.raw()[i]), "the hash");
+        }
+        assert!((0..N).all(|i| ce.name()[i] == name[i]), "the name");
+        assert!((0..OLD).all(|i| last.name()[i] == old[i]), "the name of the other");
+        assert!(last.mode() == 7, "the mode of the other");
+        assert!(ce.flags() == kept(flags, true), "the flags");
+        std::mem::forget(entries);
+    }
+
+    reporting! {
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e15_name_is_stored() {
+            stored::<2, 3, 4>(HashAlgo::Sha1, 4, 1, false);
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(34)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e15_fields_are_stored_sha1() {
+            stored::<2, 3, 4>(HashAlgo::Sha1, 4, 1, true);
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    reporting! {
+        #[kani::unwind(34)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e15_fields_are_stored_sha256() {
+            stored::<0, 1, 3>(HashAlgo::Sha256, 3, 1, true);
+            kani::cover!(true, "the end is reached");
+        }
+
+        /// There is no room for it in the chunk of the others.
+        #[kani::unwind(12)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e15_name_is_stored_in_a_new_chunk() {
+            stored::<2, 3, 4>(HashAlgo::Sha1, 4, 2, false);
             kani::cover!(true, "the end is reached");
         }
     }

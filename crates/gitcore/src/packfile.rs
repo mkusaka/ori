@@ -4,6 +4,9 @@
 //! read objects; the lock is released while data is inflated. A [`PackCursor`]
 //! keeps its window mapped, so that this is safe.
 
+mod window;
+
+use self::window::{Window, Windows, covers, use_window};
 use crate::bswap::{get_be32, get_be64};
 use crate::commit::list_iter;
 use crate::git_zlib::{GitZstream, Z_BUF_ERROR, Z_FINISH, Z_OK, Z_STREAM_END};
@@ -95,24 +98,84 @@ pub struct PackedGit {
 }
 
 /// `struct pack_window`. It is in use while a cursor refers to it.
-struct PackWindow {
+pub struct PackWindow {
     map: Mmap,
     offset: i64,
     last_used: AtomicU32,
 }
 
 impl PackWindow {
-    /// `in_window()`: we must promise at least one full hash after the offset is
-    /// available from this window, otherwise the offset is not actually in this
-    /// window and a different window (which has that one hash excess) must be
-    /// used. This is to support the object header and delta base parsing
-    /// routines below.
-    fn covers(&self, offset: i64, rawsz: i64) -> bool {
-        self.offset <= offset && offset + rawsz <= self.offset + self.map.len() as i64
-    }
-
     fn in_use(self: &Arc<Self>) -> bool {
         Arc::strong_count(self) > 1
+    }
+}
+
+impl Window for Arc<PackWindow> {
+    fn offset(&self) -> i64 {
+        self.offset
+    }
+    fn data(&self) -> &[u8] {
+        &self.map
+    }
+}
+
+impl Windows for &PackedGit {
+    type Window = Arc<PackWindow>;
+
+    fn size(&self) -> i64 {
+        self.pack_size.get()
+    }
+    fn rawsz(&self) -> i64 {
+        PackedGit::rawsz(self) as i64
+    }
+    fn window_size(&self) -> usize {
+        self.repo.settings().packed_git_window_size
+    }
+    fn open(&mut self) -> bool {
+        self.pack_fd.get() != -1 || self.open_packed_git()
+    }
+    fn find(&mut self, offset: i64) -> Option<Arc<PackWindow>> {
+        let rawsz = Windows::rawsz(self);
+        self.windows.borrow().iter().rev().find(|w| covers(*w, offset, rawsz)).cloned()
+    }
+    fn map(&mut self, offset: i64, len: usize) -> Arc<PackWindow> {
+        let limit = self.repo.settings().packed_git_limit;
+        PACK_MAPPED.fetch_add(len, Relaxed);
+        while limit < PACK_MAPPED.load(Relaxed) {
+            if !unuse_one_window(self.repo) {
+                break;
+            }
+        }
+        let Some(map) = Mmap::map(self.pack_fd.get(), offset, len) else {
+            let hint = if errno() == libc::ENOMEM && cfg!(target_os = "linux") {
+                ", check sys.vm.max_map_count and/or RLIMIT_DATA"
+            } else {
+                ""
+            };
+            die_errno!("packfile {} cannot be mapped{}", b(&self.pack_name), hint);
+        };
+        if offset == 0 && len as i64 == self.pack_size.get() && !self.do_not_close.get() {
+            self.close_pack_fd();
+        }
+        PACK_MMAP_CALLS.fetch_add(1, Relaxed);
+        PACK_OPEN_WINDOWS.fetch_add(1, Relaxed);
+        PEAK_PACK_MAPPED.fetch_max(PACK_MAPPED.load(Relaxed), Relaxed);
+        PEAK_PACK_OPEN_WINDOWS.fetch_max(PACK_OPEN_WINDOWS.load(Relaxed), Relaxed);
+        let win = Arc::new(PackWindow { map, offset, last_used: AtomicU32::new(0) });
+        self.windows.borrow_mut().push(Arc::clone(&win));
+        win
+    }
+    fn was_used(win: &Arc<PackWindow>) {
+        win.last_used.store(PACK_USED_CTR.fetch_add(1, Relaxed), Relaxed);
+    }
+    fn cannot_be_accessed(&self) {
+        die!(raw "packfile {} cannot be accessed", b(&self.pack_name));
+    }
+    fn beyond_the_end() {
+        die!("offset beyond end of packfile (truncated pack?)");
+    }
+    fn before_the_start() {
+        die!("offset before end of packfile (broken .idx?)");
     }
 }
 
@@ -837,67 +900,7 @@ impl PackedGit {
     /// `use_pack()`: the mapped data from `offset`, which has at least the size of
     /// a hash. Dies if it cannot be accessed.
     pub fn use_pack<'c>(&self, cursor: &'c mut PackCursor, offset: i64) -> &'c [u8] {
-        let rawsz = self.rawsz() as i64;
-        // Since packfiles end in a hash of their content and it's
-        // pointless to ask for an offset into the middle of that
-        // hash, and the covers function above wouldn't match
-        // don't allow an offset too close to the end of the file.
-        if self.pack_size.get() == 0 && self.pack_fd.get() == -1 && !self.open_packed_git() {
-            die!(raw "packfile {} cannot be accessed", b(&self.pack_name));
-        }
-        if offset as u64 > (self.pack_size.get() - rawsz) as u64 {
-            die!("offset beyond end of packfile (truncated pack?)");
-        }
-        if offset < 0 {
-            die!("offset before end of packfile (broken .idx?)");
-        }
-
-        if !cursor.0.as_ref().is_some_and(|w| w.covers(offset, rawsz)) {
-            cursor.0 = None;
-            let found = self.windows.borrow().iter().rev().find(|w| w.covers(offset, rawsz)).cloned();
-            let win = found.unwrap_or_else(|| self.map_window(offset));
-            win.last_used.store(PACK_USED_CTR.fetch_add(1, Relaxed), Relaxed);
-            cursor.0 = Some(win);
-        }
-        let win = cursor.0.as_ref().expect("just set");
-        &win.map[(offset - win.offset) as usize..]
-    }
-
-    fn map_window(&self, offset: i64) -> Arc<PackWindow> {
-        let (window_size, limit) = {
-            let s = self.repo.settings();
-            (s.packed_git_window_size, s.packed_git_limit)
-        };
-        let window_align = (window_size / 2) as i64;
-        if self.pack_fd.get() == -1 && !self.open_packed_git() {
-            die!(raw "packfile {} cannot be accessed", b(&self.pack_name));
-        }
-        let win_offset = (offset / window_align) * window_align;
-        let len = (self.pack_size.get() - win_offset).min(window_size as i64) as usize;
-        PACK_MAPPED.fetch_add(len, Relaxed);
-        while limit < PACK_MAPPED.load(Relaxed) {
-            if !unuse_one_window(self.repo) {
-                break;
-            }
-        }
-        let Some(map) = Mmap::map(self.pack_fd.get(), win_offset, len) else {
-            let hint = if errno() == libc::ENOMEM && cfg!(target_os = "linux") {
-                ", check sys.vm.max_map_count and/or RLIMIT_DATA"
-            } else {
-                ""
-            };
-            die_errno!("packfile {} cannot be mapped{}", b(&self.pack_name), hint);
-        };
-        if win_offset == 0 && len as i64 == self.pack_size.get() && !self.do_not_close.get() {
-            self.close_pack_fd();
-        }
-        PACK_MMAP_CALLS.fetch_add(1, Relaxed);
-        PACK_OPEN_WINDOWS.fetch_add(1, Relaxed);
-        PEAK_PACK_MAPPED.fetch_max(PACK_MAPPED.load(Relaxed), Relaxed);
-        PEAK_PACK_OPEN_WINDOWS.fetch_max(PACK_OPEN_WINDOWS.load(Relaxed), Relaxed);
-        let win = Arc::new(PackWindow { map, offset: win_offset, last_used: AtomicU32::new(0) });
-        self.windows.borrow_mut().push(Arc::clone(&win));
-        win
+        use_window(&mut &*self, &mut cursor.0, offset)
     }
 
     /// `get_size_from_delta()`: reads a delta object's header at curpos (already

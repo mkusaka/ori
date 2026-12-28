@@ -1,8 +1,10 @@
 //! The cached tree objects of the index. Ported from cache-tree.c.
 
 mod level;
+mod update;
 
 use self::level::split_at_slash;
+use self::update::{WriteTree, invalid_tree, subtree_name_cmp, update_one};
 use crate::alloc::TreeRef;
 use crate::hash::{HashAlgo, ObjectId};
 use crate::lockfile::LockFile;
@@ -19,7 +21,6 @@ use crate::trace2;
 use crate::tree::{append_tree_entry, lookup_tree};
 use crate::tree_walk::{NameEntry, TraverseInfo, TreeDesc};
 use crate::usage::b;
-use std::cmp::Ordering;
 
 // Flags of `write_as_tree()`
 pub const WRITE_TREE_MISSING_OK: u32 = 1;
@@ -38,36 +39,14 @@ pub enum WriteTreeError {
 const HAS_OBJECT_FLAGS: u32 = ODB_HAS_OBJECT_RECHECK_PACKED | ODB_HAS_OBJECT_FETCH_PROMISOR;
 
 /// `struct cache_tree_sub`
-pub struct CacheTreeSub {
-    pub cache_tree: CacheTree,
-    /// Internally used by `update_one()`.
-    count: usize,
-    used: bool,
-    pub name: Box<[u8]>,
-}
-
+pub type CacheTreeSub = update::CacheTreeSub<ObjectId>;
 /// `struct cache_tree`
-pub struct CacheTree {
-    /// Negative means "invalid".
-    pub entry_count: i32,
-    pub oid: ObjectId,
-    /// Sorted by the length of the name, then by the name.
-    pub down: Vec<CacheTreeSub>,
-}
-
-fn subtree_name_cmp(one: &[u8], two: &[u8]) -> Ordering {
-    one.len().cmp(&two.len()).then_with(|| one.cmp(two))
-}
+pub type CacheTree = update::CacheTree<ObjectId>;
 
 impl CacheTree {
     /// `cache_tree()`
     pub fn new(algo: HashAlgo) -> CacheTree {
-        CacheTree { entry_count: -1, oid: algo.null_oid(), down: Vec::new() }
-    }
-
-    /// `cache_tree_subtree_pos()`
-    pub fn subtree_pos(&self, path: &[u8]) -> Result<usize, usize> {
-        self.down.binary_search_by(|sub| subtree_name_cmp(&sub.name, path))
+        invalid_tree(algo.null_oid())
     }
 
     fn find_subtree(&self, path: &[u8]) -> Option<&CacheTreeSub> {
@@ -76,29 +55,8 @@ impl CacheTree {
 
     /// `cache_tree_sub()`: finds the subtree or creates an invalid one.
     pub fn sub(&mut self, path: &[u8]) -> &mut CacheTreeSub {
-        let pos = self.subtree_pos(path).unwrap_or_else(|pos| {
-            let cache_tree = CacheTree::new(self.oid.algo());
-            self.down.insert(pos, CacheTreeSub { cache_tree, count: 0, used: false, name: path.into() });
-            pos
-        });
+        let pos = self.sub_pos(path, self.oid.algo().null_oid());
         &mut self.down[pos]
-    }
-
-    fn do_invalidate_path(&mut self, path: &[u8]) {
-        // a/b/c
-        // ==> invalidate self
-        // ==> find "a", have it invalidate "b/c"
-        // a
-        // ==> invalidate self
-        // ==> if "a" exists as a subtree, remove it.
-        let (name, rest) = split_at_slash(path);
-        self.entry_count = -1;
-        if let Ok(pos) = self.subtree_pos(name) {
-            match rest {
-                None => _ = self.down.remove(pos),
-                Some(rest) => self.down[pos].cache_tree.do_invalidate_path(rest),
-            }
-        }
     }
 
     fn fully_valid(&self, r: &'static Repository) -> bool {
@@ -142,139 +100,73 @@ impl CacheTree {
     }
 }
 
-/// Returns the number of entries, or `None` if the tree cannot be written.
-fn update_one(
+/// Where `cache_tree_update()` writes trees.
+struct Trees {
     r: &'static Repository,
-    it: &mut CacheTree,
-    cache: &[CeRef],
-    base: &[u8],
-    skip_count: &mut i32,
+    /// `WRITE_TREE_*`
     flags: u32,
-) -> Option<usize> {
-    let missing_ok = flags & WRITE_TREE_MISSING_OK != 0;
-    let dryrun = flags & WRITE_TREE_DRY_RUN != 0;
-    let repair = flags & WRITE_TREE_REPAIR != 0;
-    let mut to_invalidate = false;
-    assert!(!(dryrun && repair));
-    *skip_count = 0;
+}
 
-    // If the first entry of this region is a sparse directory entry
-    // corresponding exactly to 'base', then this cache_tree struct is a "leaf" in
-    // the data structure, pointing to the tree OID specified in the entry.
-    if let Some(ce) = cache.first().filter(|ce| ce.is_sparse_dir() && ce.name() == base) {
-        it.entry_count = 1;
-        it.oid = ce.oid();
-        return Some(1);
+impl WriteTree for Trees {
+    type Oid = ObjectId;
+    type Entry = CeRef;
+
+    fn null_oid(&self) -> ObjectId {
+        self.r.hash_algo().null_oid()
     }
-    if it.entry_count >= 0 && r.objects().has_object(&it.oid, HAS_OBJECT_FLAGS) {
-        return Some(it.entry_count as usize);
+    fn oid(&self, ce: &CeRef) -> ObjectId {
+        ce.oid()
     }
-
-    // We first scan for subtrees and update them; we start by marking existing
-    // subtrees -- the ones that are unmarked should not be in the result.
-    for sub in &mut it.down {
-        sub.used = false;
+    fn intent_to_add(&self, ce: &CeRef) -> bool {
+        ce.intent_to_add()
     }
-
-    // Find the subtrees and update them.
-    let mut i = 0;
-    while let Some(ce) = cache.get(i) {
-        let path = ce.name();
-        let Some(rest) = path.strip_prefix(base).filter(|rest| !rest.is_empty()) else {
-            break; // at the end of this level
-        };
-        let (name, Some(_)) = split_at_slash(rest) else {
-            i += 1;
-            continue;
-        };
-        // a/bbb/c (base = a/, slash = /c)
-        // ==>
-        // path+baselen = bbb/c, sublen = 3
-        let sub = it.sub(name);
-        let mut subskip = 0;
-        let base = &path[..base.len() + name.len() + 1];
-        let subcnt = update_one(r, &mut sub.cache_tree, &cache[i..], base, &mut subskip, flags)?;
-        if subcnt == 0 {
-            die!("index cache-tree records empty sub-tree");
-        }
-        i += subcnt;
-        sub.count = subcnt; // to be used in the next loop
-        *skip_count += subskip;
-        sub.used = true;
+    fn has_tree(&self, oid: &ObjectId) -> bool {
+        self.r.objects().has_object(oid, HAS_OBJECT_FLAGS)
     }
-
-    // discard_unused_subtrees()
-    it.down.retain(|sub| sub.used);
-
-    // Then write out the tree object for this level.
-    let mut buffer = Vec::with_capacity(8192);
-    i = 0;
-    while let Some(ce) = cache.get(i) {
-        let path = ce.name();
-        let Some(rest) = path.strip_prefix(base).filter(|rest| !rest.is_empty()) else {
-            break; // at the end of this level
-        };
-        let (name, slash) = split_at_slash(rest);
-        let (oid, mode, contains_ita);
-        if slash.is_some() {
-            let Some(sub) = it.find_subtree(name) else {
-                die!("cache-tree.c: '{}' in '{}' not found", b(name), b(path));
-            };
-            i += sub.count;
-            (oid, mode) = (sub.cache_tree.oid, S_IFDIR);
-            contains_ita = sub.cache_tree.entry_count < 0;
-            to_invalidate |= contains_ita;
-        } else {
-            (oid, mode, contains_ita) = (ce.oid(), ce.mode(), false);
-            i += 1;
-        }
-
-        let ce_missing_ok = s_isgitlink(mode) || missing_ok || !must_check_existence(ce, r);
-        if oid.is_null() || (!ce_missing_ok && !r.objects().has_object(&oid, HAS_OBJECT_FLAGS)) {
+    fn is_there(&self, ce: &CeRef, tree: Option<&CacheTree>, end: usize) -> bool {
+        let (oid, mode) = tree.map_or_else(|| (ce.oid(), ce.mode()), |tree| (tree.oid, S_IFDIR));
+        let missing_ok = self.flags & WRITE_TREE_MISSING_OK != 0;
+        let ce_missing_ok = s_isgitlink(mode) || missing_ok || !must_check_existence(ce, self.r);
+        if oid.is_null() || (!ce_missing_ok && !self.r.objects().has_object(&oid, HAS_OBJECT_FLAGS)) {
             // It is expected that trees with intent-to-add entries are missing.
-            if !contains_ita {
-                let path = &path[..base.len() + name.len()];
-                error!("invalid object {:06o} {} for '{}'", mode, oid, b(path));
+            if tree.is_none_or(|tree| tree.entry_count >= 0) {
+                error!("invalid object {:06o} {} for '{}'", mode, oid, b(&ce.name()[..end]));
             }
-            return None;
+            return false;
         }
-
-        // CE_REMOVE entries are removed before the index is written to disk. Skip
-        // them to remain consistent with the future on-disk index.
-        if ce.has(CE_REMOVE) {
-            *skip_count += 1;
-            continue;
-        }
-        // CE_INTENT_TO_ADD entries exist in on-disk index but they are not part
-        // of generated trees. Invalidate up to root to force cache-tree users to
-        // read elsewhere.
-        if slash.is_none() && ce.intent_to_add() {
-            to_invalidate = true;
-            continue;
-        }
-        // "sub" can be an empty tree if all subentries are i-t-a.
-        if contains_ita && oid.is_empty_tree() {
-            continue;
-        }
-        append_tree_entry(&mut buffer, mode, name, &oid);
+        true
     }
-
-    let algo = r.hash_algo();
-    if repair {
-        let oid = hash_object_file(algo, &buffer, ObjectType::Tree);
-        if r.objects().has_object(&oid, ODB_HAS_OBJECT_RECHECK_PACKED) {
-            it.oid = oid;
+    fn is_empty_tree(&self, oid: &ObjectId) -> bool {
+        oid.is_empty_tree()
+    }
+    fn append(&self, buffer: &mut Vec<u8>, ce: &CeRef, tree: Option<&CacheTree>, name: &[u8]) {
+        match tree {
+            Some(tree) => append_tree_entry(buffer, S_IFDIR, name, &tree.oid),
+            None => append_tree_entry(buffer, ce.mode(), name, &ce.oid()),
+        }
+    }
+    fn write(&self, buffer: Vec<u8>, oid: &mut ObjectId) -> Option<bool> {
+        let algo = self.r.hash_algo();
+        if self.flags & WRITE_TREE_REPAIR != 0 {
+            let new = hash_object_file(algo, &buffer, ObjectType::Tree);
+            if !self.r.objects().has_object(&new, ODB_HAS_OBJECT_RECHECK_PACKED) {
+                return Some(false);
+            }
+            *oid = new;
+        } else if self.flags & WRITE_TREE_DRY_RUN != 0 {
+            *oid = hash_object_file(algo, &buffer, ObjectType::Tree);
         } else {
-            to_invalidate = true;
+            let silent = if self.flags & WRITE_TREE_SILENT != 0 { ODB_WRITE_OBJECT_SILENT } else { 0 };
+            *oid = self.r.objects().write_object_ext(&buffer, ObjectType::Tree, None, silent)?;
         }
-    } else if dryrun {
-        it.oid = hash_object_file(algo, &buffer, ObjectType::Tree);
-    } else {
-        let silent = if flags & WRITE_TREE_SILENT != 0 { ODB_WRITE_OBJECT_SILENT } else { 0 };
-        it.oid = r.objects().write_object_ext(&buffer, ObjectType::Tree, None, silent)?;
+        Some(true)
     }
-    it.entry_count = if to_invalidate { -1 } else { i as i32 - *skip_count };
-    Some(i)
+    fn empty_subtree(&self) {
+        die!("index cache-tree records empty sub-tree");
+    }
+    fn missing_subtree(&self, name: &[u8], path: &[u8]) {
+        die!("cache-tree.c: '{}' in '{}' not found", b(name), b(path));
+    }
 }
 
 fn must_check_existence(ce: &CacheEntry, r: &'static Repository) -> bool {
@@ -476,7 +368,7 @@ impl IndexState {
     /// `cache_tree_invalidate_path()`
     pub fn cache_tree_invalidate_path(&self, path: &[u8]) {
         if let Some(it) = &mut *self.cache_tree.borrow_mut() {
-            it.do_invalidate_path(path);
+            it.invalidate(path, 0);
             self.mark_changed(CACHE_TREE_CHANGED);
         }
     }
@@ -506,7 +398,8 @@ impl IndexState {
         let transaction = start_transaction.then(|| r.objects().transaction_begin_or_die(0));
         let mut it = self.cache_tree.take().unwrap_or_else(|| Box::new(CacheTree::new(r.hash_algo())));
         let entries = self.entries().to_vec();
-        let written = update_one(r, &mut it, &entries, b"", &mut 0, flags).is_some();
+        assert!(flags & WRITE_TREE_DRY_RUN == 0 || flags & WRITE_TREE_REPAIR == 0);
+        let written = update_one(&Trees { r, flags }, &mut it, &entries, b"", &mut 0).is_some();
         *self.cache_tree.borrow_mut() = Some(it);
         if transaction.is_some() {
             odb_transaction_commit_and_finalize_or_die(transaction);
@@ -700,9 +593,9 @@ mod tests {
         assert_eq!(it.find(b"bb/x").map(|it| it.entry_count), Some(7));
         assert_eq!(it.find(b"bb//x/").map(|it| it.entry_count), Some(7));
         assert!(it.find(b"bb/y").is_none());
-        it.do_invalidate_path(b"bb/x/file");
+        it.invalidate(b"bb/x/file", 0);
         assert_eq!((it.entry_count, it.find(b"bb/x").map(|it| it.entry_count)), (-1, Some(-1)));
-        it.do_invalidate_path(b"bb");
+        it.invalidate(b"bb", 0);
         assert_eq!(names(&it), [&b"a"[..], b"b", b"aa", b"ccc"]);
     }
 

@@ -10,6 +10,7 @@
 //! more than look at entries take one handle at a time with [`IndexState::ce`].
 
 mod disk;
+pub(crate) mod entries;
 pub(crate) mod order;
 
 pub use crate::cache_entry::*;
@@ -17,8 +18,12 @@ pub use disk::{
     COMMIT_LOCK, INDEX_FORMAT_LB, INDEX_FORMAT_UB, SKIP_IF_UNCHANGED, VERIFY_CE_ORDER, VERIFY_INDEX_CHECKSUM,
     set_alternate_index_output,
 };
+pub use entries::{
+    ADD_CACHE_JUST_APPEND, ADD_CACHE_KEEP_CACHE_TREE, ADD_CACHE_NEW_ONLY, ADD_CACHE_OK_TO_ADD, ADD_CACHE_OK_TO_REPLACE,
+    ADD_CACHE_SKIP_DFCHECK,
+};
 
-use self::order::{cache_name_stage_compare, name_stage_search};
+use self::order::cache_name_stage_compare;
 use crate::advice::Advice;
 use crate::alloc::TreeRef;
 use crate::cache_tree::CacheTree;
@@ -77,18 +82,7 @@ pub const SPLIT_INDEX_ORDERED: u32 = 1 << 6;
 pub const UNTRACKED_CHANGED: u32 = 1 << 7;
 pub const FSMONITOR_CHANGED: u32 = 1 << 8;
 
-// Options of `add_entry()`
-pub const ADD_CACHE_OK_TO_ADD: u32 = 1;
-/// Ok to replace file/directory.
-pub const ADD_CACHE_OK_TO_REPLACE: u32 = 2;
-/// Ok to skip DF conflict checks.
-pub const ADD_CACHE_SKIP_DFCHECK: u32 = 4;
-/// Append only.
-pub const ADD_CACHE_JUST_APPEND: u32 = 8;
-/// Do not replace existing ones.
-pub const ADD_CACHE_NEW_ONLY: u32 = 16;
-/// Do not invalidate cache-tree.
-pub const ADD_CACHE_KEEP_CACHE_TREE: u32 = 32;
+// One more option of `add_entry()`, for `add_to_index()`
 /// Pass along `HASH_RENORMALIZE`.
 pub const ADD_CACHE_RENORMALIZE: u32 = 64;
 
@@ -374,11 +368,15 @@ fn verify_dotfile(rest: &[u8], mode: u32) -> bool {
 
 fn verify_path_internal(path: &[u8], mode: u32) -> VerifyPath {
     let r = the_repository();
-    let is_link = mode & S_IFMT == S_IFLNK;
     let (protect_hfs, protect_ntfs) = (r.protect_hfs(), r.protect_ntfs());
     if path.len() > r.cfg().max_ce_namelen.get() as usize {
         return VerifyPath::Invalid;
     }
+    verify_components(path, mode, protect_hfs, protect_ntfs)
+}
+
+fn verify_components(path: &[u8], mode: u32, protect_hfs: bool, protect_ntfs: bool) -> VerifyPath {
+    let is_link = mode & S_IFMT == S_IFLNK;
     let bad_ntfs = |rest: &[u8]| protect_ntfs && (is_ntfs_dotgit(rest) || (is_link && is_ntfs_dotgitmodules(rest)));
     let mut i = 0;
     let mut c = b'/';
@@ -458,6 +456,76 @@ impl ShowFile<'_> {
             printf!("{}\n", b(msg));
         }
         printf!("{}\t{}\n", letter, b(name));
+    }
+}
+
+impl entries::IndexEntry for CeRef {
+    fn name(&self) -> &[u8] {
+        CacheEntry::name(self)
+    }
+    fn stage(&self) -> u32 {
+        CacheEntry::stage(self)
+    }
+    fn is_removed(&self) -> bool {
+        self.has(CE_REMOVE)
+    }
+    fn is_sparse_dir(&self) -> bool {
+        CacheEntry::is_sparse_dir(self)
+    }
+}
+
+impl entries::Entries for &IndexState {
+    type Entry = CeRef;
+
+    fn nr(&self) -> usize {
+        IndexState::nr(self)
+    }
+    fn get(&self, i: usize) -> Option<CeRef> {
+        IndexState::get(self, i)
+    }
+    fn find(&self, name: &[u8], stage: u32, expand_sparse: bool) -> Option<Result<usize, usize>> {
+        entries::find(&self.cache.borrow(), name, stage, expand_sparse && self.is_sparse())
+    }
+    fn ensure_full(&mut self) {
+        self.ensure_full_index();
+    }
+    fn remove_entry_at(&mut self, pos: usize) -> bool {
+        IndexState::remove_entry_at(self, pos)
+    }
+    fn replace_entry_at(&mut self, pos: usize, ce: &CeRef) {
+        IndexState::replace_entry_at(self, pos, ce.clone());
+    }
+    fn insert_entry_at(&mut self, pos: usize, ce: &CeRef) {
+        self.cache.borrow_mut().insert(pos, ce.clone());
+        self.entry_was_set(ce);
+        self.mark_changed(CE_ENTRY_ADDED);
+    }
+    fn invalidate_cache_tree(&mut self, ce: &CeRef) {
+        self.cache_tree_invalidate_path(ce.name());
+    }
+    fn invalidate_untracked(&mut self, ce: &CeRef) {
+        untracked_cache_remove_from_index(self, ce.name());
+    }
+    fn untracked_add(&mut self, ce: &CeRef) {
+        untracked_cache_add_to_index(self, ce.name());
+    }
+    fn is_valid_path(ce: &CeRef) -> bool {
+        verify_path_internal(ce.name(), ce.mode()) != VerifyPath::Invalid
+    }
+    fn invalid_path(ce: &CeRef) {
+        error!("invalid path '{}'", b(ce.name()));
+    }
+    fn both_file_and_directory(ce: &CeRef) {
+        error!("'{}' appears as both a file and as a directory", b(ce.name()));
+    }
+    fn renamed(&self, old: &CeRef, new_name: &[u8]) -> CeRef {
+        let new = self.make_empty_entry(new_name);
+        new.copy_from(old);
+        new.index.set(0);
+        new
+    }
+    fn refreshed(&mut self, ce: CeRef) -> CeRef {
+        self.refresh_cache_entry(ce.clone(), CE_MATCH_REFRESH).unwrap_or(ce)
     }
 }
 
@@ -789,27 +857,7 @@ impl IndexState {
     /// `index_name_stage_pos()`: `Ok` holds the position of an exact match, and
     /// `Err` the position where the entry would be inserted.
     pub(crate) fn name_stage_pos(&self, name: &[u8], stage: u32, expand_sparse: bool) -> Result<usize, usize> {
-        {
-            let cache = self.cache.borrow();
-            let found = name_stage_search(cache.len(), |i| (cache[i].name(), cache[i].stage()), name, stage);
-            let Err(first) = found else { return found };
-            // If we are in a sparse-index _and_ the entry before the insertion
-            // position is a sparse-directory entry that is an ancestor of
-            // 'name', then we need to expand the index and search again. This
-            // will only trigger once, because thereafter the index is fully
-            // expanded.
-            if !(expand_sparse
-                && self.is_sparse()
-                && first > 0
-                && cache[first - 1].is_sparse_dir()
-                && cache[first - 1].namelen() < name.len()
-                && name.starts_with(cache[first - 1].name()))
-            {
-                return Err(first);
-            }
-        }
-        self.ensure_full_index();
-        self.name_stage_pos(name, stage, expand_sparse)
+        entries::name_stage_pos(&mut &*self, name, stage, expand_sparse)
     }
 
     /// `index_name_pos()`: finds the entry with stage 0. `Ok` holds its position
@@ -899,22 +947,8 @@ impl IndexState {
 
     /// `rename_index_entry_at()`
     pub fn rename_entry_at(&self, nr: usize, new_name: &[u8]) {
-        let old = self.ce(nr);
-        let new = self.make_empty_entry(new_name);
-        new.copy_from(&old);
-        new.index.set(0);
-
-        self.cache_tree_invalidate_path(old.name());
-        untracked_cache_remove_from_index(self, old.name());
-        self.remove_entry_at(nr);
-
-        // Refresh the new index entry. Using 'refresh_cache_entry' ensures we
-        // only update stat info if the entry is otherwise up-to-date (i.e., the
-        // contents/mode haven't changed). This ensures that we reflect the
-        // 'ctime' of the rename in the index without (incorrectly) updating the
-        // cached stat info to reflect unstaged changes on disk.
-        let refreshed = self.refresh_cache_entry(new.clone(), CE_MATCH_REFRESH);
-        self.add_entry(refreshed.unwrap_or(new), ADD_CACHE_OK_TO_ADD | ADD_CACHE_OK_TO_REPLACE);
+        assert!(nr < self.nr());
+        entries::rename_entry_at(&mut &*self, nr, new_name);
     }
 
     /// `remove_index_entry_at()`: returns whether there are more entries to go.
@@ -924,23 +958,17 @@ impl IndexState {
         self.remove_name_hash(&ce);
         self.save_or_free_index_entry(&ce);
         self.mark_changed(CE_ENTRY_REMOVED);
-        let mut cache = self.cache.borrow_mut();
-        cache.remove(pos);
-        pos < cache.len()
+        entries::remove_entry(&mut self.cache.borrow_mut(), pos)
     }
 
     /// `remove_marked_cache_entries()`: removes all cache entries where
     /// `CE_REMOVE` is set.  This is much more effective than calling
     /// `remove_entry_at()` for each entry to be removed.
     pub fn remove_marked_entries(&self, invalidate: bool) {
-        let (removed, kept) = {
-            let mut cache = self.cache.borrow_mut();
-            if !cache.iter().any(|ce| ce.has(CE_REMOVE)) {
-                return;
-            }
-            cache.drain(..).partition::<Vec<_>, _>(|ce| ce.has(CE_REMOVE))
-        };
-        *self.cache.borrow_mut() = kept;
+        if !self.cache.borrow().iter().any(|ce| ce.has(CE_REMOVE)) {
+            return;
+        }
+        let removed = entries::take_marked(&mut self.cache.borrow_mut());
         for ce in &removed {
             if invalidate {
                 self.cache_tree_invalidate_path(ce.name());
@@ -1120,198 +1148,9 @@ impl IndexState {
         0
     }
 
-    /// Do we have another file that has the beginning components being a proper
-    /// superset of the name we're trying to add?
-    fn has_file_name(&self, ce: &CacheEntry, mut pos: usize, ok_to_replace: bool) -> bool {
-        let mut found = false;
-        let name = ce.name();
-        while let Some(p) = self.get(pos) {
-            if name.len() >= p.namelen() || !p.name().starts_with(name) {
-                break;
-            }
-            pos += 1;
-            if p.stage() != ce.stage() || p.name()[name.len()] != b'/' || p.has(CE_REMOVE) {
-                continue;
-            }
-            found = true;
-            if !ok_to_replace {
-                break;
-            }
-            pos -= 1;
-            self.remove_entry_at(pos);
-        }
-        found
-    }
-
-    /// Do we have another file with a pathname that is a proper subset of the
-    /// name we're trying to add?
-    ///
-    /// That is, is there another file in the index with a path that matches a
-    /// sub-directory in the given entry?
-    fn has_dir_name(&self, ce: &CacheEntry, ok_to_replace: bool) -> bool {
-        let name = ce.name();
-        let mut found = false;
-
-        // We are frequently called during an iteration on a sorted list of
-        // pathnames and while building a new index.  Therefore, there is a high
-        // probability that this entry will eventually be appended to the index,
-        // rather than inserted in the middle. If we can confirm that, we can
-        // avoid binary searches on the components of the pathname.
-        //
-        // Compare the entry's full path with the last path in the index.
-        match self.cache.borrow().last() {
-            None => return false,
-            Some(last) => {
-                let len_eq_last = name.iter().zip(last.name()).take_while(|(a, b)| a == b).count();
-                if name > last.name() && name[len_eq_last] != b'/' {
-                    // The entry sorts AFTER the last one in the index and their
-                    // paths have no common prefix, so there cannot be a F/D
-                    // conflict.
-                    return false;
-                }
-            }
-        }
-
-        let mut rest = name;
-        while let Some(len) = rest.iter().rposition(|&c| c == b'/') {
-            rest = &name[..len];
-            let pos = match self.name_stage_pos(rest, ce.stage(), true) {
-                // Found one, but not so fast.  This could be a marker that says
-                // "I was here, but I am being removed".  Such an entry is not a
-                // part of the resulting tree, and it is Ok to have a directory
-                // at the same path.
-                Ok(pos) if !self.ce(pos).has(CE_REMOVE) => {
-                    found = true;
-                    if !ok_to_replace {
-                        break;
-                    }
-                    self.remove_entry_at(pos);
-                    continue;
-                }
-                Ok(pos) | Err(pos) => pos,
-            };
-
-            // Trivial optimization: if we find an entry that already matches the
-            // sub-directory, then we know we're ok, and we can exit.
-            for p in &self.cache.borrow()[pos..] {
-                if p.namelen() <= len || p.name()[len] != b'/' || !p.name().starts_with(rest) {
-                    break; // not our subdirectory
-                }
-                if p.stage() == ce.stage() && !p.has(CE_REMOVE) {
-                    // p is at the same stage as our entry, and is a subdirectory
-                    // of what we are looking at, so we cannot have conflicts at
-                    // our level or anything shorter.
-                    return found;
-                }
-            }
-        }
-        found
-    }
-
-    /// We may be in a situation where we already have path/file and path is being
-    /// added, or we already have path and path/file is being added.  Either one
-    /// would result in a nonsense tree that has path twice when git-write-tree
-    /// tries to write it out.  Prevent it.
-    ///
-    /// If ok-to-replace is specified, we remove the conflicting entries from the
-    /// cache so the caller should recompute the insert position. When this
-    /// happens, we return true.
-    fn check_file_directory_conflict(&self, ce: &CacheEntry, pos: usize, ok_to_replace: bool) -> bool {
-        // When ce is an "I am going away" entry, we allow it to be added
-        if ce.has(CE_REMOVE) {
-            return false;
-        }
-        // We check if the path is a sub-path of a subsequent pathname first,
-        // since removing those will not change the position in the array. Then
-        // check if the path might have a clashing sub-directory before it.
-        let file = self.has_file_name(ce, pos, ok_to_replace);
-        let dir = self.has_dir_name(ce, ok_to_replace);
-        file || dir
-    }
-
-    /// Returns where the entry is to be inserted, or whether nothing is left to
-    /// do.
-    fn add_index_entry_with_check(&self, ce: &CeRef, option: u32) -> Result<usize, bool> {
-        let mut ok_to_add = option & ADD_CACHE_OK_TO_ADD != 0;
-        let ok_to_replace = option & ADD_CACHE_OK_TO_REPLACE != 0;
-        let keep_cache_tree = option & ADD_CACHE_KEEP_CACHE_TREE != 0;
-
-        // If this entry's path sorts after the last entry in the index, we can
-        // avoid searching for it.
-        let after = {
-            let cache = self.cache.borrow();
-            cache.last().filter(|last| ce.name() > last.name()).map(|_| cache.len())
-        };
-        let pos = match after {
-            Some(nr) => Err(nr),
-            None => self.name_stage_pos(ce.name(), ce.stage(), true),
-        };
-
-        // Cache tree path should be invalidated only after index_name_stage_pos,
-        // in case it expands a sparse index.
-        if !keep_cache_tree {
-            self.cache_tree_invalidate_path(ce.name());
-        }
-
-        // existing match? Just replace it.
-        let pos = match pos {
-            Ok(pos) => {
-                if option & ADD_CACHE_NEW_ONLY == 0 {
-                    self.replace_entry_at(pos, ce.clone());
-                }
-                return Err(true);
-            }
-            Err(pos) => pos,
-        };
-
-        if !keep_cache_tree {
-            untracked_cache_add_to_index(self, ce.name());
-        }
-
-        // Inserting a merged entry ("stage 0") into the index will always
-        // replace all non-merged entries..
-        if ce.stage() == 0 {
-            while self.get(pos).is_some_and(|other| other.same_name(ce)) {
-                ok_to_add = true;
-                if !self.remove_entry_at(pos) {
-                    break;
-                }
-            }
-        }
-
-        if !ok_to_add {
-            return Err(false);
-        }
-        if verify_path_internal(ce.name(), ce.mode()) == VerifyPath::Invalid {
-            error!("invalid path '{}'", b(ce.name()));
-            return Err(false);
-        }
-
-        if option & ADD_CACHE_SKIP_DFCHECK == 0 && self.check_file_directory_conflict(ce, pos, ok_to_replace) {
-            if !ok_to_replace {
-                error!("'{}' appears as both a file and as a directory", b(ce.name()));
-                return Err(false);
-            }
-            let (Ok(pos) | Err(pos)) = self.name_stage_pos(ce.name(), ce.stage(), true);
-            return Ok(pos);
-        }
-        Ok(pos)
-    }
-
     /// `add_index_entry()`: returns whether it succeeded.
     pub fn add_entry(&self, ce: CeRef, option: u32) -> bool {
-        let pos = if option & ADD_CACHE_JUST_APPEND != 0 {
-            self.nr()
-        } else {
-            match self.add_index_entry_with_check(&ce, option) {
-                Ok(pos) => pos,
-                Err(done) => return done,
-            }
-        };
-        self.cache.borrow_mut().insert(pos, ce.clone());
-        self.entry_was_set(&ce);
-        self.mark_changed(CE_ENTRY_ADDED);
-        true
+        entries::add_entry(&mut &*self, &ce, option)
     }
 
     /// `overlay_tree_on_index()`: reads the tree specified with --with-tree option
@@ -1368,7 +1207,7 @@ impl IndexState {
 
     /// Brings entries that were added with `ADD_CACHE_JUST_APPEND` into order.
     pub fn sort_entries(&self) {
-        self.cache.borrow_mut().sort_by(|a, b| cmp_cache_name_compare(a, b));
+        entries::sort_entries(&mut self.cache.borrow_mut());
     }
 
     /// `index_state_unmerged_to_stage0()`: returns -1 on failure and otherwise
@@ -1767,5 +1606,142 @@ impl Repository {
             ret = -1;
         }
         ret
+    }
+}
+
+/// What `entries.rs` expects of the index (O03, O04): the functions change its list as they say, and nothing else does.
+#[cfg(kani)]
+mod proofs {
+    use super::entries::Entries;
+    use super::*;
+    use crate::fsmonitor_settings::FsmonitorMode;
+    use crate::hash::HashAlgo;
+    use crate::proofs::reporting;
+
+    fn index_of(names: &[&[u8]]) -> IndexState {
+        let repo = Repository::alloc();
+        repo.set_hash_algo(HashAlgo::Sha1);
+        let index = IndexState::new(repo);
+        let mut cache = Vec::with_capacity(4);
+        for name in names {
+            cache.push(index.make_empty_entry(name));
+        }
+        *index.cache.borrow_mut() = cache;
+        index
+    }
+
+    /// Stands for the random seed of the hash tables, which Kani cannot compile.
+    #[allow(dead_code, reason = "only named by attributes")]
+    fn no_random_state() -> std::hash::RandomState {
+        // SAFETY: it has two numbers, and any will do.
+        unsafe { std::mem::transmute([0u64; 2]) }
+    }
+
+    /// The entries are those of `expected`, in this order.
+    fn has(index: &IndexState, expected: &[&CeRef]) -> bool {
+        index.nr() == expected.len() && (0..expected.len()).all(|i| index.get(i).is_some_and(|ce| ce.is(expected[i])))
+    }
+
+    /// It would read the configuration.
+    #[allow(dead_code, reason = "only named by attributes")]
+    fn no_fsmonitor(_: &'static Repository) -> FsmonitorMode {
+        FsmonitorMode::Disabled
+    }
+
+    #[allow(dead_code, reason = "only named by attributes")]
+    fn any_check(_: &[u8]) -> bool {
+        kani::any()
+    }
+
+    reporting! {
+        #[kani::unwind(6)]
+        #[kani::stub(std::hash::RandomState::new, no_random_state)]
+        fn o03_an_entry_is_put_in_its_place() {
+            let index = index_of(&[b"b"]);
+            let b = index.ce(0);
+            let [a, c, d] = [b"a", b"c", b"d"].map(|name| index.make_empty_entry(name));
+            Entries::insert_entry_at(&mut &index, 0, &a);
+            assert!(has(&index, &[&a, &b]), "in its place, and nothing else has changed");
+            Entries::insert_entry_at(&mut &index, 2, &d);
+            assert!(has(&index, &[&a, &b, &d]), "at the end, and nothing else has changed");
+            Entries::insert_entry_at(&mut &index, 2, &c);
+            assert!(has(&index, &[&a, &b, &c, &d]), "in the middle, and nothing else has changed");
+            std::mem::forget((index, a, b, c, d));
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(6)]
+        #[kani::stub(std::hash::RandomState::new, no_random_state)]
+        #[kani::stub(Repository::fsmonitor_mode, no_fsmonitor)]
+        fn o03_an_entry_is_replaced() {
+            let index = index_of(&[b"a", b"b"]);
+            let (a, b) = (index.ce(0), index.ce(1));
+            let [new_a, new_b] = [b"a", b"b"].map(|name| index.make_empty_entry(name));
+            Entries::replace_entry_at(&mut &index, 1, &new_b);
+            assert!(has(&index, &[&a, &new_b]), "in the place of the old one, and nothing else has changed");
+            Entries::replace_entry_at(&mut &index, 0, &new_a);
+            assert!(has(&index, &[&new_a, &new_b]), "the first one, and nothing else has changed");
+            std::mem::forget((index, a, b, new_a, new_b));
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    reporting! {
+        #[kani::unwind(6)]
+        #[kani::stub(std::hash::RandomState::new, no_random_state)]
+        fn o04_an_entry_is_removed() {
+            let index = index_of(&[b"a", b"b", b"c"]);
+            let [a, b, c] = [0, 1, 2].map(|i| index.ce(i));
+            assert!(Entries::remove_entry_at(&mut &index, 0), "there are more");
+            assert!(has(&index, &[&b, &c]), "only this one is gone");
+            std::mem::forget((index, a, b, c));
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(6)]
+        #[kani::stub(std::hash::RandomState::new, no_random_state)]
+        fn o04_an_unmerged_entry_is_removed() {
+            let index = index_of(&[b"a", b"b", b"c"]);
+            let [a, b, c] = [0, 1, 2].map(|i| index.ce(i));
+            b.set_flags(create_ce_flags(2));
+            assert!(Entries::remove_entry_at(&mut &index, 1), "there are more");
+            assert!(has(&index, &[&a, &c]), "only this one is gone");
+            std::mem::forget((index, a, b, c));
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    reporting! {
+        /// The functions for the cache tree and the untracked files leave the entries alone.
+        #[kani::unwind(6)]
+        #[kani::stub(std::hash::RandomState::new, no_random_state)]
+        fn o03_entries_are_left_alone() {
+            let index = index_of(&[b"a", b"d/b"]);
+            let (first, last) = (index.ce(0), index.ce(1));
+            let mut tree = CacheTree::new(HashAlgo::Sha1);
+            tree.entry_count = 2;
+            std::mem::forget(index.cache_tree.replace(Some(Box::new(tree))));
+            Entries::invalidate_cache_tree(&mut &index, &last);
+            Entries::invalidate_untracked(&mut &index, &last);
+            Entries::untracked_add(&mut &index, &last);
+            assert!(has(&index, &[&first, &last]), "nothing has changed");
+            assert!(index.cache_tree.borrow().as_ref().is_some_and(|tree| tree.entry_count == -1), "the cache tree is invalid");
+            std::mem::forget((index, first, last));
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    /// No component of a valid path is empty, whatever the other checks say.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::stub(crate::path::is_ntfs_dotgit, any_check)]
+    #[kani::stub(crate::utf8::is_hfs_dotgit, any_check)]
+    fn o03_valid_path_has_no_empty_component() {
+        let path: [u8; 5] = kani::any();
+        let valid = verify_components(&path, S_IFREG, kani::any(), kani::any()) != VerifyPath::Invalid;
+        let i: usize = kani::any_where(|&i| 0 < i && i < path.len());
+        assert!(!valid || path[i] != b'/' || path[i - 1] != b'/', "no empty component");
+        kani::cover!(valid && path[2] == b'/', "a valid path");
+        kani::cover!(true, "the end is reached");
     }
 }

@@ -12,6 +12,8 @@ PQ, MERGE, MERGED, WRITER = (SRC + f"reftable/{name}.rs" for name in ("pq", "mer
 ENTRIES = SRC + "reftable/entries.rs"
 REVINDEX = SRC + "pack_revindex/sort.rs"
 QUEUE, HEAP = SRC + "prio_queue.rs", SRC + "prio_queue/heap.rs"
+ENTRY = SRC + "cache_entry.rs"
+INDEX, INDEX_ENTRIES = SRC + "read_cache.rs", SRC + "read_cache/entries.rs"
 INDEX_ORDER, TREE_ORDER, MODE = SRC + "read_cache/order.rs", SRC + "tree/order.rs", SRC + "object/mode.rs"
 
 TREE, OBJECT, HEX, LOOSE = SRC + "tree_walk.rs", SRC + "object.rs", SRC + "hex.rs", SRC + "object_file.rs"
@@ -26,9 +28,11 @@ BLOCK, DISK, COMMIT = SRC + "reftable/block.rs", SRC + "read_cache/disk.rs", SRC
 INTEGERS, PACKETS, TREES, NAMES = "proofs::integers::", "proofs::pkt_line::", "proofs::tree::", "proofs::hex::"
 LOOSE_OBJECTS, BITMAPS, DELTAS = "proofs::loose::", "proofs::ewah::", "proofs::delta::"
 REFTABLE_RECORD, REFTABLE_BLOCK = "reftable::record::proofs::", "reftable::block::proofs::"
+IN_CORE = "read_cache::proofs::"
 ON_DISK, COMMITS, PACKED_REFS = "read_cache::disk::proofs::", "commit::proofs::", "refs::packed_backend::proofs::"
 
 LOOKUP, CHUNKS, MIDX, GRAPH, REFS = (SRC + name for name in ("hash_lookup.rs", "chunk_format.rs", "midx.rs", "commit_graph.rs", "refs.rs"))
+WINDOW, TREE_COUNTS = SRC + "packfile/window.rs", SRC + "cache_tree/update.rs"
 PACK_INDEX, HASH_SEARCH, CHUNK_TABLE = "packfile::proofs::", "hash_lookup::proofs::", "chunk_format::proofs::"
 MULTI_PACK, COMMIT_GRAPH, REF_NAMES = "midx::proofs::", "commit_graph::proofs::", "refs::proofs::"
 LEVEL, MKTREE, MERGE_ORT = SRC + "cache_tree/level.rs", SRC + "builtin/mktree.rs", SRC + "merge_ort.rs"
@@ -435,7 +439,22 @@ PROOFS = [
         ("parse_entry", DISK, "if rest[..=suffix_len].iter().position(|&c| c == 0) != Some(suffix_len) {", "if rest[suffix_len] != 0 {",
          "no NUL in the name"),
     ]),
-    ("E15", "kani", ON_DISK + "e15_entry_sha256_is_total", {"parse_entry"}, []),
+    ("E15", "kani", ON_DISK + "e15_entry_sha256_is_total", {"parse_entry"}, [
+        ("parse_entry", DISK, ".filter(|&n| n < rest.len())", ".filter(|&n| n <= rest.len())", SLICE),
+    ]),
+    ("E15", "kani", ON_DISK + "e15_fields_are_stored_sha1", {"create_from_disk", "store_entry", "CePool::alloc", "parse_entry", "parse_fields"}, [
+        ("store_entry", DISK, "    ce.set_oid(&fields.oid);\n    size", "    size", "the hash"),
+    ]),
+    ("E15", "kani", ON_DISK + "e15_fields_are_stored_sha256", {"create_from_disk", "store_entry", "CePool::alloc", "parse_entry", "parse_fields"}, [
+        ("store_entry", DISK, "    ce.set_oid(&fields.oid);\n    size", "    size", "the hash"),
+    ]),
+    ("E15", "kani", ON_DISK + "e15_name_is_stored", {"store_entry", "CePool::alloc", "parse_fields"}, [
+        ("CePool::alloc", ENTRY, "dst.add(base.len()).copy_from_nonoverlapping(", "dst.copy_from_nonoverlapping(", "the name"),
+    ]),
+    ("E15", "kani", ON_DISK + "e15_name_is_stored_in_a_new_chunk", {"store_entry", "CePool::alloc", "parse_fields"}, [
+        ("CePool::alloc", ENTRY, "_ => self.new_chunk(size),", 'Some(_) => panic!("no room for another entry"), None => self.new_chunk(size),',
+         "no room for another entry"),
+    ]),
     ("E16", "kani", ON_DISK + "e16_offset_table_is_total", {"read_ieot_extension"}, [
         ("read_ieot_extension", DISK, "break &map[start..map.len().min(start + size)];", "break &map[start..start + size];", r"panic in core::slice::index::slice_index_fail\b.*"),
     ]),
@@ -629,6 +648,47 @@ PROOFS = [
         ("", INDEX_ORDER, "Err(first)\n", "Err(last + 1)\n", "postcondition not satisfied"),
         ("", INDEX_ORDER, "first = next + 1,", "first = next,", "decreases not satisfied at end of loop"),
     ]),
+    ("O03", "verus", "compat/verify/index.rs", set(), [
+        # Higher stages stay beside stage 0.
+        ("", INDEX_ENTRIES, "    if ce.stage() == 0 {\n", "    if ce.stage() == 1 {\n", "postcondition not satisfied"),
+        # After expansion, insert at the start instead of searching again.
+        ("", INDEX_ENTRIES, "    index.ensure_full();\n    name_stage_pos(index, name, stage, expand_sparse)",
+         "    index.ensure_full();\n    Err(0)", "postcondition not satisfied"),
+        # Another stage of the last entry is put behind it.
+        ("", INDEX_ENTRIES, "matches!(ce.name().cmp(last.name()), Ordering::Greater)", "!matches!(ce.name().cmp(last.name()), Ordering::Less)",
+         "precondition not satisfied"),
+        ("", INDEX_ENTRIES, "if ce.is_sparse_dir() && ce.name().len()", "if ce.name().len()", "postcondition not satisfied"),
+    ]),
+    ("O04", "verus", "compat/verify/index.rs", set(), [
+        ("", INDEX_ENTRIES, "    cache.remove(pos);\n", "    cache.swap_remove(pos);\n", "postcondition not satisfied"),
+        ("", INDEX_ENTRIES, "        if ce.is_removed() {\n            removed.push(ce);", "        if !ce.is_removed() {\n            removed.push(ce);",
+         "invariant not satisfied at end of loop body"),
+        ("", INDEX_ENTRIES, "cache_name_stage_compare(a.name(), a.stage(), b.name(), b.stage())",
+         "cache_name_stage_compare(b.name(), b.stage(), a.name(), a.stage())", "postcondition not satisfied"),
+        # The entry with the old name stays.
+        ("", INDEX_ENTRIES, "    index.remove_entry_at(nr);\n", "", "postcondition not satisfied"),
+    ]),
+    ("O03", "kani", IN_CORE + "o03_an_entry_is_put_in_its_place", {"insert_entry_at"}, [
+        ("insert_entry_at", INDEX, "self.cache.borrow_mut().insert(pos, ce.clone());", "self.cache.borrow_mut().push(ce.clone());",
+         "in its place, and nothing else has changed"),
+    ]),
+    ("O03", "kani", IN_CORE + "o03_an_entry_is_replaced", {"replace_entry_at"}, [
+        ("replace_entry_at", INDEX, "self.cache.borrow_mut()[nr] = ce.clone();", "self.cache.borrow_mut()[0] = ce.clone();",
+         "in the place of the old one, and nothing else has changed"),
+    ]),
+    ("O03", "kani", IN_CORE + "o03_entries_are_left_alone", {"invalidate_cache_tree", "CacheTree::invalidate"}, [
+        ("invalidate_cache_tree", INDEX, "        self.cache_tree_invalidate_path(ce.name());\n    }",
+         "        self.cache_tree_invalidate_path(ce.name());\n        self.cache.borrow_mut().reverse();\n    }", "nothing has changed"),
+    ]),
+    ("O03", "kani", IN_CORE + "o03_valid_path_has_no_empty_component", {"verify_components"}, [
+        ("verify_components", INDEX, "                Some(b'/') => return VerifyPath::Invalid,\n", "", "no empty component"),
+    ]),
+    ("O04", "kani", IN_CORE + "o04_an_entry_is_removed", {"IndexState::remove_entry_at"}, [
+        ("IndexState::remove_entry_at", INDEX_ENTRIES, "    cache.remove(pos);\n", "    cache.swap_remove(pos);\n", "only this one is gone"),
+    ]),
+    ("O04", "kani", IN_CORE + "o04_an_unmerged_entry_is_removed", {"IndexState::remove_entry_at", "record_resolve_undo"}, [
+        ("IndexState::remove_entry_at", INDEX_ENTRIES, "    cache.remove(pos);\n", "    cache.remove(0);\n", "only this one is gone"),
+    ]),
     ("O05", "verus", "compat/verify/orders.rs", set(), [
         ("", TREE_ORDER, "None if s_isdir(mode) => b'/'", "None if s_isdir(mode) => b'.'", "postcondition not satisfied"),
         ("", TREE_ORDER, ".cmp(&next_byte(name2, len, mode2))", ".cmp(&next_byte(name2, len, mode1))",
@@ -759,6 +819,26 @@ PROOFS = [
         # The tables that were passed are forgotten.
         ("", SEGMENT, "bytes = bytes.wrapping_add(sizes[i - 1]);", "bytes = sizes[i - 1];", "invariant not satisfied at end of loop body"),
     ]),
+    ("I01", "verus", "compat/verify/window.rs", set(), [
+        # No room for a hash.
+        ("", WINDOW, "rawsz <= win.data().len() as i64 - (offset - start)", "0 < win.data().len() as i64 - (offset - start)", "postcondition not satisfied"),
+        ("", WINDOW, "let window_align = (window_size / 2) as i64;", "let window_align = window_size as i64;",
+         "postcondition not satisfied"),
+        ("", WINDOW, "[(offset - win.offset()) as usize..]", "[(win.offset() - win.offset()) as usize..]",
+         "postcondition not satisfied"),
+    ]),
+    ("I04", "verus", "compat/verify/index.rs", set(), [
+        # The parts above the path stay valid.
+        ("", TREE_COUNTS, "        self.entry_count = -1;\n", "", "precondition not satisfied"),
+        ("", TREE_COUNTS, "                    self.down.remove(pos);\n", "", "precondition not satisfied"),
+        ("", TREE_COUNTS, "        it.down[pos].count = subcnt; // to be used in the next loop\n", "        it.down[pos].count = 1;\n",
+         "invariant not satisfied at end of loop body"),
+        ("", TREE_COUNTS, "self.down[pos].cache_tree.invalidate(path, end + 1)", "self.down[pos].cache_tree.entry_count = -1",
+         "precondition not satisfied"),
+        # The cache tree is not told of the change.
+        ("", INDEX_ENTRIES, "    if !keep_cache_tree {\n        index.invalidate_cache_tree(ce);", "    if keep_cache_tree {\n        index.invalidate_cache_tree(ce);",
+         "postcondition not satisfied"),
+    ]),
     ("I05", "verus", "compat/verify/heap.rs", set(), [
         ("", HEAP, "            child += 1; // use right child\n", "", "invariant not satisfied at end of loop body"),
         ("", HEAP, "&array[parent], &array[ix]), Ordering::Greater", "&array[parent], &array[ix]), Ordering::Less", "invariant not satisfied at end of loop body"),
@@ -874,8 +954,8 @@ PROOFS = [
     ]),
     ("O07", "verus", "compat/verify/orders.rs", set(), [
         # The slash is taken for a part of the name.
-        ("", LEVEL, "return (&path[..i], Some(&path[i + 1..]));", "return (&path[..i + 1], Some(&path[i + 1..]));", "postcondition not satisfied"),
-        ("", LEVEL, "Some(&path[i + 1..])", "None", "postcondition not satisfied"),
+        ("", LEVEL, "Some(i) => (&path[..i], Some(&path[i + 1..])),", "Some(i) => (&path[..i + 1], Some(&path[i + 1..])),", "postcondition not satisfied"),
+        ("", LEVEL, "Some(i) => (&path[..i], Some(&path[i + 1..])),", "Some(i) => (&path[..i], None),", "postcondition not satisfied"),
     ]),
     ("O07", "kani", "builtin::mktree::proofs::o07_mktree", {"mktree_sorted_tree", "base_name_compare", "append_tree_entry"}, [
         ("mktree_sorted_tree", MKTREE, "base_name_compare(&a.name, a.mode, &b.name, b.mode)", "a.name.cmp(&b.name)", "sorted"),
