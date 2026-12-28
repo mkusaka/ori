@@ -445,6 +445,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fori-watch"
+version = "0.1.0"
+dependencies = [
+ "fori-core",
+]
+
+[[package]]
 name = "fori-work"
 version = "0.1.0"
 dependencies = [
