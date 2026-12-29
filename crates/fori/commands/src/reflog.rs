@@ -2,7 +2,7 @@ pub(super) mod expire;
 mod stale;
 use crate::{Context, ExitStatus, effects::refs, log::show_reflog as show, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
-use fori_refs::{RefName, RefStore};
+use fori_refs::{LogCut, RefName, RefStore, Reflog};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -152,6 +152,74 @@ enum Prune {
     Drop,
 }
 
+enum Plan<H: HashKind> {
+    Ready(LogCut<H>),
+    Delete(Selection),
+}
+
+enum Selection {
+    Index(usize),
+    Date(u64),
+}
+
+impl Selection {
+    fn index<H: HashKind>(&self, log: &Reflog<H>) -> Result<usize> {
+        match *self {
+            Self::Index(index) => Ok(index),
+            Self::Date(time) => {
+                // Git counts older entries even with non-monotonic timestamps.
+                let mut newer = 0;
+                for entry in log.checked_entries() {
+                    if entry?.timestamp >= time && time != 0 {
+                        newer += 1;
+                    }
+                }
+                Ok(newer)
+            }
+        }
+    }
+}
+
+// A later selector sees the preceding deletion, not an append or replacement
+// by a different writer. Compare parsed rows because files can add a tab.
+struct Deleted<H: HashKind> {
+    log: Reflog<H>,
+    ordinal: Option<usize>,
+    rewrite: bool,
+}
+
+impl<H: HashKind> Deleted<H> {
+    fn new(log: Reflog<H>, index: usize, rewrite: bool) -> Self {
+        let ordinal = log.checked_entries().count().checked_sub(index).and_then(|n| n.checked_sub(1));
+        Self { log, ordinal, rewrite }
+    }
+
+    fn check(&self, current: &Reflog<H>, files: bool) -> Result<()> {
+        let changed = || Error::invalid("reflog changed between deletions");
+        let mut actual = current.checked_entries();
+        let mut previous = files.then(fori_core::Id::null);
+        for (pos, row) in self.log.checked_entries().enumerate() {
+            let mut row = row?;
+            if self.ordinal == Some(pos) {
+                continue;
+            }
+            if self.rewrite
+                && let Some(id) = previous
+            {
+                row.old = id;
+            }
+            if actual.next().transpose()?.ok_or_else(changed)? != row {
+                return Err(changed());
+            }
+            previous = Some(row.new);
+        }
+        if actual.next().transpose()?.is_some() {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
 fn prune<H: HashKind>(
     ctx: &mut Context<'_>,
     refs: &dyn RefStore<H>,
@@ -229,20 +297,30 @@ fn prune<H: HashKind>(
                     Some(policy) => policy.cut_with_history(ctx, &**store, key, &mut history)?,
                     None => fori_refs::LogCut::Drop,
                 };
-                work.push((&**store, name, cut));
+                work.push((&**store, name, Plan::Ready(cut)));
             }
         }
     }
     if delete && names.is_empty() {
-        return Ok(ExitStatus::Usage);
+        eprintln!("error: no reflog specified to delete");
+        return Ok(ExitStatus::Negative);
     }
+    let mut last_delete = std::collections::HashMap::new();
     for input in names {
         let (name, pos, before) = if delete { selector(input, absolute_date)? } else { (input, None, None) };
+        if delete && pos.is_none() && before.is_none() {
+            eprintln!("error: not a reflog: {}", String::from_utf8_lossy(input));
+            status = ExitStatus::Negative;
+            continue;
+        }
         let full = match resolve(refs, name) {
             Ok(full) => full,
-            Err(e)
-                if !delete && matches!(e.reason(), fori_core::Reason::Invalid(s) if s.starts_with("no reflog for")) =>
-            {
+            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(s) if s.starts_with("no reflog for")) => {
+                if delete {
+                    eprintln!("error: no reflog for '{}'", String::from_utf8_lossy(input));
+                    status = ExitStatus::Negative;
+                    continue;
+                }
                 eprintln!("error: reflog could not be found: '{}'", String::from_utf8_lossy(input));
                 if drop_log {
                     status = ExitStatus::Negative;
@@ -252,46 +330,30 @@ fn prune<H: HashKind>(
             }
             Err(e) => return Err(e),
         };
+        let key = RefName::new(&full)?;
+        if delete {
+            if !refs.reflog_exists(key)? {
+                eprintln!("error: no reflog for '{}'", String::from_utf8_lossy(input));
+                status = ExitStatus::Negative;
+                continue;
+            }
+            last_delete.insert(full.clone(), work.len());
+        }
         let cut = match (pos, before, &policy) {
-            (Some(index), None, None) => {
-                let key = RefName::new(&full)?;
-                if !refs.reflog_exists(key)? {
-                    eprintln!("error: no reflog for '{}'", String::from_utf8_lossy(input));
-                    status = ExitStatus::Negative;
-                    continue;
-                }
-                refs.reflog(key)?.delete_cut(index)?
-            }
-            (None, Some(time), None) => {
-                let log = refs.reflog(RefName::new(&full)?)?;
-                // Git counts older entries, even for non-monotonic timestamps.
-                // Capture the selected line from the same snapshot for locked revalidation.
-                let mut newer = 0;
-                let mut matched = false;
-                for entry in log.checked_entries() {
-                    if entry?.timestamp < time || time == 0 {
-                        matched = true;
-                    } else {
-                        newer += 1;
-                    }
-                }
-                if !matched {
-                    continue;
-                }
-                log.delete_cut(newer)?
-            }
-            (None, None, Some(policy)) => policy.cut_with_history(ctx, refs, RefName::new(&full)?, &mut history)?,
+            (Some(index), None, None) => Plan::Delete(Selection::Index(index)),
+            (None, Some(time), None) => Plan::Delete(Selection::Date(time)),
+            (None, None, Some(policy)) => Plan::Ready(policy.cut_with_history(ctx, refs, key, &mut history)?),
             (None, None, None) if drop_log => {
-                if !refs.reflog_exists(RefName::new(&full)?)? || work.iter().any(|(_, name, _)| *name == full) {
+                if !refs.reflog_exists(key)? || work.iter().any(|(_, name, _)| *name == full) {
                     eprintln!("error: reflog could not be found: '{}'", String::from_utf8_lossy(input));
                     status = ExitStatus::Negative;
                     continue;
                 }
-                fori_refs::LogCut::Drop
+                Plan::Ready(LogCut::Drop)
             }
             _ => return Err(Error::invalid("invalid reflog selector")),
         };
-        if matches!(RefName::new(&full)?.split_scope().0, fori_refs::Scope::Linked(_) | fori_refs::Scope::Main) {
+        if matches!(key.split_scope().0, fori_refs::Scope::Linked(_) | fori_refs::Scope::Main) {
             return Err(Error::unsupported("explicit cross-worktree log selector"));
         }
         work.push((refs, full, cut));
@@ -302,8 +364,37 @@ fn prune<H: HashKind>(
     if stale_fix && verbose {
         ctx.line(b"Marking reachable objects...")?;
     }
-    for (refs, name, cut) in work {
+    // Preflight every distinct log before writing any of them. Only repeated
+    // selectors need a full witness of the rows left by the preceding command.
+    let mut prior = std::collections::HashMap::<Vec<u8>, Deleted<H>>::new();
+    for (step, (refs, name, plan)) in work.iter_mut().enumerate() {
+        let Plan::Delete(selection) = plan else { continue };
+        if prior.contains_key(name) {
+            continue;
+        }
+        let log = refs.reflog(RefName::new(name)?)?;
+        let index = selection.index(&log)?;
+        *plan = Plan::Ready(log.delete_cut(index)?);
+        if !dry_run && last_delete.get(name) != Some(&step) {
+            prior.insert(name.clone(), Deleted::new(log, index, rewrite));
+        }
+    }
+    for (step, (refs, name, plan)) in work.into_iter().enumerate() {
         let name = RefName::new(&name)?;
+        let cut = match plan {
+            Plan::Ready(cut) => cut,
+            Plan::Delete(selection) => {
+                let log = refs.reflog(name)?;
+                let last = prior.remove(name.as_bytes()).ok_or_else(|| Error::invalid("missing prior reflog"))?;
+                last.check(&log, ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files)?;
+                let index = selection.index(&log)?;
+                let cut = log.delete_cut(index)?;
+                if last_delete.get(name.as_bytes()) != Some(&step) {
+                    prior.insert(name.as_bytes().to_vec(), Deleted::new(log, index, rewrite));
+                }
+                cut
+            }
+        };
         let cut = match &mut stale {
             Some(check) => check.cut(refs, name, cut)?,
             None => cut,
@@ -334,12 +425,20 @@ fn prune<H: HashKind>(
                 if update { refs.prune_log_update(name, cut, rewrite) } else { refs.prune_log(name, cut, rewrite) };
             if let Err(e) = result {
                 let fori_core::Reason::Locked(path) = e.reason() else { return Err(e) };
-                if mode != Prune::Expire {
+                if drop_log {
                     return Err(e);
+                }
+                if let Some(last) = prior.get_mut(name.as_bytes()) {
+                    last.ordinal = None;
+                    last.rewrite = false;
                 }
                 if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
                     // Git propagates REFTABLE_LOCK_ERROR (-5) as the process status.
-                    return Ok(ExitStatus::Code(251));
+                    if !delete {
+                        return Ok(ExitStatus::Code(251));
+                    }
+                    status = ExitStatus::Code(status.code() | 251);
+                    continue;
                 }
                 let (private, shared) = ctx.repo.layout.ref_dirs();
                 let prefix = if path.starts_with(shared.join("logs")) || path.starts_with(private.join("logs")) {
