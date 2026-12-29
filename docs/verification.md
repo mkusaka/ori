@@ -62,17 +62,17 @@ In GitHub Actions (`.github/workflows/proofs.yml`), the proofs run on Linux x86_
 `FORI_LINUX_X64` names a runner, otherwise on Linux arm64. The tools cache is keyed by
 architecture and the contents of `tools.sh`. The weekly schedule runs all items; a manual run
 runs all of them or those named. The workflow's path filters decide which main pushes qualify.
-With `BEFORE` empty, each qualifying push that runs checks the full inventory. This is necessary
-when only the latest pending push is kept: its immediate predecessor may never have run.
+Main pushes share a queue without cancelling the running job. A newer pending push can replace
+an earlier pending push, so the workflow leaves `BEFORE` empty and checks the full inventory
+on each surviving push. Check the actual head SHA: arrival order need not match commit order.
+Manual and scheduled runs have independent queues.
 
 For a local comparison, `BEFORE=<commit> sh compat/verify/ci.sh list` selects new or changed
-proof rows and items whose recorded inputs in `compat/verify/costs.tsv` changed. The same
-selection applies to a workflow that supplies a base commit. For Verus the runner also reads
+proof rows and items whose recorded inputs in `compat/verify/costs.tsv` changed. For Verus the runner also reads
 each current harness's direct `#[path]` and sibling modules, so adding a module does not require
 refreshing the timing table. Keep those imports at the root: the runner selects the harness on
 every comparison if it finds nested file imports or an unsupported include. Kani builds `gitcore`.
-Without a recorded
-file list, it runs unless the changes are confined to `crates/fori`, Verus Rust sources under
+Without a recorded file list, it runs unless the changes are confined to `crates/fori`, Verus Rust sources under
 `compat/verify`, the proof table and this document. Changed rows and mutation targets still run.
 Recorded Kani lists can miss files used only for types or constants. Run everything for each candidate.
 
@@ -505,6 +505,32 @@ proof of heap order, requeuing, graph validity, termination or the final set of 
 five-commit graph where stale paint must pass through an intermediate parent.
 Controls change the join, candidate and inherited marks, stopping goals, counts and
 strict generation comparisons.
+
+### F14 — three-way merge regions
+
+`compat/verify/fori_region.rs` imports the production helpers in
+`crates/fori/diff/src/text/merge/region.rs`. They operate on half-open **line** ranges,
+not byte offsets. Verus checks the following arithmetic in `merge.rs`:
+
+* `combine` uses `extend` to accept an edit starting at or before the current end.
+  A contained edit cannot shrink the component, a gap leaves it unchanged, and a
+  touching edit can bridge the gap to a previously ineligible edit on the other side.
+* `project` preserves the unchanged gap from the preceding component on each side.
+  With no edit it preserves the entire base length. Otherwise the unchanged tail starts
+  at the last edit's postimage end and has the length remaining after its base end.
+  The harness checks consecutive components, insertion and deletion boundaries, and
+  derives both output bounds for a one-sided change from available line counts.
+* `refine` uses `absolute` to translate a relative edit into its enclosing conflict.
+  Translation preserves lengths, ordering and the gap between two edits, including
+  empty edits at either boundary.
+
+The contracts require ordered ranges, accurate cursors and last-edit coordinates,
+representable postimage endpoints and refinement edits contained in the local input.
+They do not prove the diff scripts satisfy these conditions, that `combine` consumes
+exactly the right edits, or that rendering selects the right bytes. Controls alter
+boundary inclusion, growth, cursor and tail arithmetic, and refinement offsets.
+The `touching_edits_bridge_a_conflict_after_an_insertion` test checks the full diff3
+output, including the following independent edit, against a Git 2.98.0 example.
 
 ## Properties
 

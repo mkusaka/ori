@@ -3,6 +3,8 @@
 use super::{Edit, Options, Side, Whitespace, Workspace, is_binary};
 use std::ops::Range;
 
+mod region;
+
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Style {
     #[default]
@@ -120,13 +122,6 @@ struct Block {
 
 // A connected component of touching base intervals is one tentative
 // replacement. Project its unchanged gaps through each side independently.
-fn projection(start: usize, base: &Range<usize>, edits: &[Edit]) -> Range<usize> {
-    let end = match edits.last() {
-        Some(e) => e.new.end + (base.end - e.old.end),
-        None => start + base.len(),
-    };
-    start..end
-}
 fn combine(mut left: &[Edit], mut right: &[Edit], images: &Images<'_>, settings: Settings<'_>, out: &mut Vec<Block>) {
     let (mut prev, mut i, mut j) = (0, 0, 0);
     out.clear();
@@ -135,22 +130,21 @@ fn combine(mut left: &[Edit], mut right: &[Edit], images: &Images<'_>, settings:
         let (mut x, mut y) = (0, 0);
         loop {
             if let Some(e) = left.get(x)
-                && e.old.start <= end
+                && region::extend(&mut end, &e.old)
             {
-                end = end.max(e.old.end);
                 x += 1;
             } else if let Some(e) = right.get(y)
-                && e.old.start <= end
+                && region::extend(&mut end, &e.old)
             {
-                end = end.max(e.old.end);
                 y += 1;
             } else {
                 break;
             }
         }
         let base = start..end;
-        let a = projection(i + (start - prev), &base, &left[..x]);
-        let b = projection(j + (start - prev), &base, &right[..y]);
+        let anchor = |e: &Edit| (e.old.end, e.new.end);
+        let a = region::project(prev, i, &base, left[..x].last().map(anchor));
+        let b = region::project(prev, j, &base, right[..y].last().map(anchor));
         (prev, i, j) = (end, a.end, b.end);
         let take = match (x, y) {
             (0, _) => Favor::Theirs,
@@ -235,8 +229,8 @@ fn refine(
             continue;
         }
         for edit in parts {
-            let a = block.a.start + edit.old.start..block.a.start + edit.old.end;
-            let b = block.b.start + edit.new.start..block.b.start + edit.new.end;
+            let a = region::absolute(&block.a, &edit.old);
+            let b = region::absolute(&block.b, &edit.new);
             push(out, Block { a, b, base: 0..0, take: Favor::Conflict }, images, settings.level);
         }
     }
@@ -345,6 +339,22 @@ impl Merger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touching_edits_bridge_a_conflict_after_an_insertion() {
+        let settings = Settings { style: Style::Diff3, ours: b"O", base: b"B", theirs: b"T", ..Settings::default() };
+        let result = Merger::default().merge(
+            b"start\nanchor\na\nb\nc\nd\nmid\ne\nend\n",
+            b"start\nextra\nanchor\nA\nb\nC\nd\nmid\ne\nend\n",
+            b"start\nanchor\na\nB\nc\nd\nmid\nE\nend\n",
+            settings,
+        );
+        assert_eq!(result.conflicts, 1);
+        assert_eq!(
+            result.data,
+            b"start\nextra\nanchor\n<<<<<<< O\nA\nb\nC\n||||||| B\na\nb\nc\n=======\na\nB\nc\n>>>>>>> T\nd\nmid\nE\nend\n"
+        );
+    }
 
     #[test]
     fn refinement_levels() {
