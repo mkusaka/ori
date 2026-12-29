@@ -39,6 +39,8 @@ struct Capabilities {
     detailed: bool,
     no_done: bool,
     no_progress: bool,
+    progress: Option<bool>,
+    local_progress: bool,
     thin: bool,
     export: Option<push::Export>,
     report: bool,
@@ -262,6 +264,12 @@ impl Negotiated {
         }
     }
 
+    /// Forced server counters and quiet local indexing are independent in fetch-pack.
+    pub fn set_progress(&mut self, progress: bool, quiet: bool) {
+        self.caps.progress = Some(progress);
+        self.caps.local_progress = progress && !quiet;
+    }
+
     pub fn set_diagnostics(&mut self, style: push::Diagnostics) {
         self.caps.diagnostics = style;
     }
@@ -387,12 +395,13 @@ impl Negotiated {
 
     fn into_session<H: HashKind>(mut self, shallow: Vec<Id<H>>) -> Session<H> {
         let uri_origin = self.caps.uri_origin.take().map(Vec::from);
+        let progress = self.caps.progress;
         Session {
             certificate: None,
             upload: self.upload,
             caps: Box::new(self.caps),
             legacy: !matches!(self.greeting, Greeting::V2 { .. }),
-            pack: protocol::PackOptions { uri_origin, ..Default::default() },
+            pack: protocol::PackOptions { progress, uri_origin, ..Default::default() },
             advertised: Default::default(),
             shallow,
         }

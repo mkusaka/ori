@@ -1699,6 +1699,48 @@ def clone_source(r):
     return refs
 
 
+def transfer_progress(r, command, version, flags, enabled, ssh=False):
+    clone_source(r)
+    if ssh:
+        ssh_script(r)
+    url = 'fixture:'+str(r.cwd) if ssh else r.cwd.as_uri()
+    args = ['-c', 'protocol.version='+str(version)]
+    if command == 'clone':
+        args.extend(['clone', *flags, url, '../progress'])
+    else:
+        r.setup('init', '-q', '-b', 'main', '../progress')
+        args.extend(['-C', '../progress', command, *flags, url, 'HEAD'])
+    trace = yield from fetch_packets(r, *args)
+    # Check the transmitted request, not the server's advertised capabilities.
+    lines = [line for line in trace.splitlines() if b'> want ' in line or b'> no-progress' in line]
+    assert any(b'> want ' in line for line in lines)
+    assert any(b'no-progress' in line for line in lines) == (not enabled)
+    oid = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('-C', '../progress', 'cat-file', '-e', oid+':a')
+    if command == 'clone':
+        assert r.setup('-C', '../progress', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+        assert (r.base/'progress/a').read_bytes() == b'first\n'
+    elif command == 'fetch-pack':
+        assert not (r.base/'progress/.git/FETCH_HEAD').exists()
+    else:
+        assert r.setup('-C', '../progress', 'rev-parse', 'FETCH_HEAD') == r.setup('rev-parse', 'HEAD')
+    r.setup('-C', '../progress', 'fsck', '--strict')
+
+
+def clone_verbosity(r):
+    clone_source(r)
+    r.setup('branch', 'other')
+    r.setup('tag', 'first')
+    r.setup('commit', '-qm', 'next', '--allow-empty')
+    for name, flags in [('all', ['-vv']), ('one', ['-qvv', '--single-branch', '-bother']),
+                        ('quiet', ['-vnq']), ('normal', ['-q', '--no-quiet', '-v', '--no-verbose'])]:
+        dest = '../'+name
+        yield step('clone', *flags, '--no-progress', r.cwd.as_uri(), dest)
+        assert r.setup('-C', dest, 'rev-parse', 'HEAD') == r.setup('rev-parse', 'other' if name == 'one' else 'HEAD')
+        assert (r.base/name/'a').exists() == (name != 'quiet')
+        r.setup('-C', dest, 'fsck', '--strict')
+
+
 def recursive_clone(r, options=None):
     refs = clone_source(r)
     r.setup('clone', '-q', '.', 'sub')
@@ -4015,6 +4057,18 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.unpack-keep': unpack_keep, 'fetch.unpack-override': unpack_override,
          'fetch.unpack-zero': unpack_zero, 'fetch.unpack-strict': unpack_strict, 'fetch.unpack-threshold': unpack_threshold,
          'fetch.existing-tag-targets': existing_tag_targets, 'fetch.ext': external_transport,
+         'clone.progress': lambda r: transfer_progress(r, 'clone', 2, ['--progress'], True),
+         'clone.progress-quiet': lambda r: transfer_progress(r, 'clone', 2, ['-q', '--progress'], True),
+         'clone.progress-reset': lambda r: transfer_progress(r, 'clone', 2, ['--progress', '--no-progress'], False),
+         'clone.progress-ssh': lambda r: transfer_progress(r, 'clone', 2, ['-v', '--progress'], True, True),
+         'clone.progress-legacy': lambda r: transfer_progress(r, 'clone', 0, ['--no-progress', '--progress'], True),
+         'clone.progress-v1': lambda r: transfer_progress(r, 'clone', 1, ['-v', '--no-progress'], False),
+         'clone.verbosity': clone_verbosity,
+         'fetch.progress': lambda r: transfer_progress(r, 'fetch', 2, ['--progress', '-q'], True),
+         'fetch.progress-reset': lambda r: transfer_progress(r, 'fetch', 0, ['--progress', '--no-progress'], False),
+         'fetch-pack.progress': lambda r: transfer_progress(r, 'fetch-pack', 2, [], True),
+         'fetch-pack.progress-quiet': lambda r: transfer_progress(r, 'fetch-pack', 0, ['-q'], True),
+         'fetch-pack.progress-off': lambda r: transfer_progress(r, 'fetch-pack', 2, ['--no-progress'], False),
          'clone.shallow-both': lambda r: shallow_children(r, True, True),
          'clone.shallow-child': lambda r: shallow_children(r, False, True),
          'clone.shallow-parent': lambda r: shallow_children(r, True, False),

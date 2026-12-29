@@ -18,6 +18,12 @@ pub(crate) struct Controls<'a> {
     pub atomic: bool,
 }
 
+impl Controls<'_> {
+    pub(crate) fn show_progress(&self) -> bool {
+        self.progress.unwrap_or_else(|| !self.quiet && io::IsTerminal::is_terminal(&io::stderr()))
+    }
+}
+
 struct Listed {
     name: Vec<u8>,
     hex: Vec<u8>,
@@ -49,8 +55,7 @@ impl Helper {
     }
     pub(crate) fn list(mut self, push: bool, controls: Controls<'_>) -> Result<Box<Batch>> {
         // transport-helper.c: standard_options sends the transport verbosity plus one.
-        let progress =
-            controls.progress.unwrap_or_else(|| !controls.quiet && io::IsTerminal::is_terminal(&io::stderr()));
+        let progress = controls.show_progress();
         self.option(&format!("progress {progress}"), controls.progress.is_some())?;
         let verbosity = if controls.quiet { 0 } else { u16::from(controls.verbose) + 1 };
         self.option(&format!("verbosity {verbosity}"), verbosity != 1)?;

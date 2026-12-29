@@ -236,9 +236,6 @@ pub(super) fn contact(
 ) -> Result<Option<Peer>> {
     let vcs = config::vcs_url(config, alias, url)?;
     let (mut endpoint, mut ssh) = connection(config, vcs.as_deref().unwrap_or(url))?;
-    if controls.progress.is_some() && !matches!(endpoint, Endpoint::Helper { .. }) {
-        return Err(Error::unsupported("explicit progress without batch helper"));
-    }
     if let Endpoint::Git(git) = &mut endpoint {
         git.verbose = controls.verbose != 0;
     }
@@ -251,6 +248,7 @@ pub(super) fn contact(
     }
     let version = version(config)?;
     let wire = |mut peer: Negotiated| {
+        peer.set_progress(controls.show_progress(), controls.quiet);
         peer.set_diagnostics(diagnostics::fetch_style(config, url));
         promisor::negotiate(config, &mut peer, None)?;
         Ok(Some(Peer::Wire(peer)))

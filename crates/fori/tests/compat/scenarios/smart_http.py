@@ -198,6 +198,20 @@ def get_resource(r):
         assert (r.cwd / 'received').read_bytes() == RESOURCE
 
 
+def progress(r, version):
+    peer(r)
+    with backend(r) as url:
+        for enabled in (False, True):
+            flag = '--progress' if enabled else '--no-progress'
+            dest = '../shown' if enabled else '../hidden'
+            r.requests = []
+            yield step('-c', 'protocol.version='+version, 'clone', flag, url, dest)
+            wants = [body for body in r.requests if b'want ' in body]
+            assert len(wants) == 1 and (b'no-progress' in wants[0]) == (not enabled)
+            assert r.setup('-C', dest, 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+            r.setup('-C', dest, 'fsck', '--strict')
+
+
 def direct(r):
     peer(r)
     with backend(r) as url:
@@ -487,6 +501,8 @@ def bad_refs(r):
 
 
 cases = {'http.smart': smart, 'http.login': login, 'http.cookies': cookies, 'http.shallow': shallow, 'http.revisions': revisions,
+         'http.progress': lambda r: progress(r, '2'),
+         'http.progress-legacy': lambda r: progress(r, '0'),
          'http.archive-zip': lambda r: archive(r, 'zip'),
          'http.archive-redirect': lambda r: archive(r, 'redirect'),
          'http.archive-error': lambda r: archive(r, 'error'),

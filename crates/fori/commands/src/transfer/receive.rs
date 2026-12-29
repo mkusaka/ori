@@ -264,6 +264,12 @@ pub(crate) enum Receipt<H: HashKind> {
     Incomplete(Error),
 }
 
+pub(crate) fn report_want<H: HashKind>(store: &ObjectStore<H>, name: &[u8], id: &Id<H>) -> Result<()> {
+    let state = if store.stored(id)? { "already have" } else { "want" };
+    eprintln!("{state} {id} ({})", String::from_utf8_lossy(name));
+    Ok(())
+}
+
 pub(crate) fn unadvertised<H: HashKind>(id: Id<H>) -> Error {
     Error::invalid(format!("Server does not allow request for unadvertised object {id}"))
 }
@@ -822,6 +828,7 @@ fn install<'a, H: HashKind>(
     } else {
         &options.receive
     };
+    let report = stream.local_progress && keep && count != 0;
     let uris = std::mem::take(&mut stream.uris);
     let incoming = store.receive(header.as_slice().chain(&mut stream), receive)?;
     stream.finish().map_err(|e| match e.kind() {
@@ -873,6 +880,11 @@ fn install<'a, H: HashKind>(
         incoming.verify_with_bases(links, Some(wants), recover)
     }
     .map_err(fetch_diagnostic::<H>)?;
+    if report {
+        // Report the verified wire count, not any local bases appended to a thin pack.
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "Receiving objects: 100% ({count}/{count}), done.");
+    }
     if loose {
         verified.install_loose()?;
         Ok(Installation::InstalledLoose)
