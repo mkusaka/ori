@@ -23,28 +23,45 @@ pub(crate) fn steps(n: usize) -> u32 {
     if (n - base).saturating_mul(3) > base { power } else { power - 1 }
 }
 
-pub(super) type Edges = HashMap<Position, Vec<Position>>;
+#[derive(Default)]
+pub(crate) struct Edges {
+    pub parents: HashMap<Position, (Vec<Position>, bool)>,
+    pub last_hidden: Option<Position>,
+}
 
 fn parents<'a, H: HashKind>(
     history: &'a mut History<'_, H>,
     pos: Position,
     edges: &'a Edges,
 ) -> Result<&'a [Position]> {
-    match edges.get(&pos) {
-        Some(rewritten) => Ok(rewritten),
+    match edges.parents.get(&pos) {
+        Some((rewritten, _)) => Ok(rewritten),
         None => Ok(history.get(pos)?.parents),
     }
 }
 
-pub(crate) fn measure_walk<H: HashKind>(
+// Weight the projected graph, not just edges between adjacent original commits.
+pub(crate) fn walk<H: HashKind>(
     history: &mut History<'_, H>,
-    ids: &[Id<H>],
-    first_parent: bool,
-) -> Result<Weights> {
-    measure(history, ids, first_parent, &Edges::new())
+    tips: &[Id<H>],
+    negative: &[Id<H>],
+    options: fori_history::Options,
+) -> Result<(Vec<Id<H>>, Edges)> {
+    let limited = options.rewrite_parents;
+    let mut walk = history.excluding(tips, negative, options)?;
+    let ids = walk.by_ref().collect::<Result<Vec<_>>>()?;
+    let mut edges = Edges::default();
+    if limited {
+        edges.last_hidden = walk.last_hidden();
+        for &id in &ids {
+            let (pos, parents, hidden) = walk.path_parents(id)?;
+            edges.parents.insert(pos, (parents.to_vec(), hidden));
+        }
+    }
+    Ok((ids, edges))
 }
 
-pub(super) fn measure<H: HashKind>(
+pub(crate) fn measure<H: HashKind>(
     history: &mut History<'_, H>,
     ids: &[Id<H>],
     first_parent: bool,
@@ -67,9 +84,13 @@ pub(super) fn measure<H: HashKind>(
         let limit = if first_parent { 1 } else { links.len() };
         let mut links = links.iter().take(limit).filter_map(|p| positions.get(p));
         let weight = match (links.next(), links.next()) {
+            (None, _) if matches!(edges.parents.get(&pos), Some((_, true))) => {
+                chains.push((i, None));
+                continue;
+            }
             (None, _) => 1,
             (Some(&parent), None) => {
-                chains.push((i, parent));
+                chains.push((i, Some(parent)));
                 continue;
             }
             _ => {
@@ -96,7 +117,13 @@ pub(super) fn measure<H: HashKind>(
     while !chains.is_empty() {
         let previous = chains.len();
         chains.retain(|&(i, parent)| {
-            let Some(&n) = reaches.get(parent).filter(|n| **n != 0) else { return true };
+            let n = match parent {
+                None => 0,
+                Some(parent) => {
+                    let Some(&n) = reaches.get(parent).filter(|n| **n != 0) else { return true };
+                    n
+                }
+            };
             let Some(slot) = reaches.get_mut(i) else { return true };
             *slot = n.saturating_add(1);
             if near(total, *slot) {

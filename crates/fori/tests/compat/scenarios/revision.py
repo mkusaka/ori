@@ -220,10 +220,18 @@ def bisect_gitlink(r):
     yield step('bisect', 'reset')
 
 
+def refresh_rename(r, path):
+    import os
+    # Git can miss a ctime-only change within one second. Force a content check.
+    os.utime(r.root / path, (1550000000, 1550000000))
+    r.setup('update-index', '--refresh')
+
+
 def everyday(r):
     seed(r)
     r.setup('mv', 'a', 'new.txt')
     r.setup('commit', '-qm', 'café')
+    refresh_rename(r, 'new.txt')
     yield step('log', '--follow', '--format=%s', '--', '*.txt')
     yield step('log', '--encoding=ISO-8859-1', '--format=%s', '--grep=.*é')
     yield step('blame', '--date=short', 'new.txt')
@@ -242,6 +250,7 @@ def release_history(r):
     r.setup('merge', '--no-ff', '-qm', 'integrate', 'topic')
     r.setup('mv', 'feature', 'renamed')
     r.setup('commit', '-qm', 'rename')
+    refresh_rename(r, 'renamed')
     yield step('log', '--first-parent', '-Sfeature', '--format=%s', '--', 'feature')
     yield step('log', '--reverse', '-Gfeature', '--format=%s', '--', 'feature')
     yield step('log', '--follow', '--diff-filter=R', '--oneline', '--', 'renamed')
@@ -266,6 +275,7 @@ def historical_lines(r):
     r.setup('merge', '-qm', 'merge', 'topic')
     r.setup('mv', 'old', 'new')
     r.setup('commit', '-qm', 'move')
+    refresh_rename(r, 'new/code.c')
     yield step('log', '--summary', '-1', 'topic')
     yield step('log', '-L1,1:old/code.c', '-L3,3:old/code.c', '--format=%h', 'topic')
     yield step('log', '-L:value:old/code.c', '--oneline', 'HEAD^')
@@ -365,6 +375,46 @@ def graph_tips(r):
     r.setup('commit', '--allow-empty', '-qm', 'tip')
     yield step('log', '--graph', '--first-parent', '--oneline', 'main', 'topic')
     yield step('-c', 'core.commitGraph=false', 'log', '--graph', '--first-parent', '--oneline', 'main', 'topic')
+
+
+def graph_layer_spelling(r):
+    seed(r)
+    r.setup('commit-graph', 'write', '--split=replace', '--reachable')
+    directory = r.root / '.git/objects/info/commit-graphs'
+    chain = directory / 'commit-graph-chain'
+    original = chain.read_text().strip()
+    upper = original.upper()
+    assert upper != original
+    chain.unlink()
+    chain.write_text(upper + '\n')
+    yield step('commit-graph', 'verify')
+    lower_path = directory / ('graph-' + original + '.graph')
+    upper_path = directory / ('graph-' + upper + '.graph')
+    if not upper_path.exists():
+        lower_path.rename(upper_path)
+    yield step('commit-graph', 'verify', '--shallow')
+    yield step('rev-list', '--parents', 'HEAD')
+
+
+def bisect_paths(r):
+    for n in range(9):
+        r.write('dir/a' if n % 2 else 'b', f'{n}\n'.encode())
+        r.setup('add', '.')
+        r.setup('commit', '-qm', f'change {n}')
+    for path in ('dir', 'b', 'missing', 'dir/*', ':(exclude)b'):
+        for mode in ('--bisect', '--bisect-vars', '--bisect-all'):
+            yield step('rev-list', mode, 'HEAD', '^HEAD~7', '--', path)
+    yield step('rev-list', '--bisect-all', '--bisect-vars', 'HEAD', '--', 'missing')
+    yield step('rev-list', '--bisect-vars', 'HEAD..HEAD', '--', 'dir')
+    r.setup('switch', '-qc', 'side', 'HEAD~3')
+    r.write('dir/side', b'side\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'side')
+    r.setup('switch', '-q', 'main')
+    r.setup('merge', '-qm', 'merge', 'side')
+    for flags in ((), ('--first-parent',)):
+        yield step('rev-list', '--bisect-vars', *flags, 'HEAD', '^HEAD~8', '--', 'dir')
+        yield step('rev-list', '--bisect-vars', '--bisect-all', *flags, 'HEAD', '^HEAD~8', '--', 'dir')
 
 
 def shared_graph(r):
@@ -501,6 +551,47 @@ def reflog_patches(r):
     yield step('log', '-g', '-p', 'main', 'repeated')
     yield step('log', '-g', '--abbrev=12', '--format=%gD %h', 'repeated@{1}', 'main')
     yield step('reset', 'HEAD^{tree}', '--', 'a')
+
+
+def pretty_rows(r):
+    seed(r)
+    r.setup('switch', '-qc', 'side')
+    r.setup('commit', '--allow-empty', '--allow-empty-message', '-qm', '')
+    r.setup('switch', '-q', 'main')
+    r.setup('commit', '--allow-empty', '-qm', 'title\n\nbody\ttext')
+    r.setup('merge', '-qm', 'merge', 'side')
+    for style in ('short', 'raw', 'medium', 'full', 'fuller', 'oneline', 'reference'):
+        yield step('rev-list', '--pretty=' + style, '--parents', '--abbrev-commit', 'HEAD')
+    yield step('rev-list', '--pretty', '--timestamp', 'HEAD')
+    yield step('rev-list', '--pretty=fuller', '--date=iso-strict', '--header', 'HEAD')
+    yield step('rev-list', '--format=%s', '--timestamp', '--no-commit-header', 'HEAD')
+    yield step('rev-list', '--format=%-b', 'HEAD')
+    yield step('rev-list', '--format=%s', '--parents', '--no-commit-header', 'HEAD')
+    yield step('log', '--pretty=raw', 'side')
+    yield step('show', '-s', 'side')
+
+
+def object_rows(r):
+    seed(r)
+    for n in range(1, 6):
+        r.write('a' if n % 2 else 'b', f'{n}\n'.encode())
+        r.setup('add', '.')
+        r.setup('commit', '-qm', f'change {n}')
+    yield step('rev-list', '--objects', '--parents', '--timestamp', '--header', 'HEAD')
+    yield step('rev-list', '--objects', '--parents', '--format=%h:%P', 'HEAD', '--', 'a')
+    yield step('rev-list', '--objects', '--filter=blob:none', '--oneline', '--parents', 'HEAD')
+    yield step('rev-list', '--objects', '--filter=object:type=blob', '--format=%H:%s', 'HEAD', 'HEAD~3')
+    yield step('rev-list', '--objects', '--in-commit-order', '--no-object-names', '--pretty=short', 'HEAD')
+    for extra in ((), ('--in-commit-order',)):
+        yield step('rev-list', '--objects', *extra, '--grep=change', '--skip=1', '-2', '--reverse', '--format=%s', 'HEAD')
+    yield step('rev-list', '--objects', '--count', '--grep=first', 'HEAD')
+    yield step('rev-list', '--objects', '--timestamp', '-z', 'HEAD')
+    yield step('rev-list', '--objects', '--format=%s', '-z', 'HEAD')
+    yield step('rev-list', '--objects', '--parents', '-z', 'HEAD')
+    yield step('rev-list', '--objects', '--timestamp', '--use-bitmap-index', 'HEAD')
+    r.setup('repack', '-adb')
+    yield step('rev-list', '--objects', '--timestamp', '--use-bitmap-index', 'HEAD')
+    yield step('rev-list', '--objects', '--pretty=short', '--use-bitmap-index', 'HEAD')
 
 
 def pretty_headers(r):
@@ -838,6 +929,8 @@ cases = {
     'revision.explicit-child': explicit_child,
     'revision.quiet-output': quiet_output,
     'revision.shared-graph': shared_graph,
+    'revision.graph-layer-spelling': graph_layer_spelling,
+    'revision.bisect-paths': bisect_paths,
     'revision.gitlink-heading': gitlink_heading,
     'rev-parse.prefix': parse_prefix,
     'rev-parse.verify-options': verify_options,
@@ -859,6 +952,8 @@ cases = {
     'revision.history-options': history_options,
     'revision.bisect-mailmap': bisect_mailmap,
     'revision.pretty-headers': pretty_headers,
+    'revision.pretty-rows': pretty_rows,
+    'revision.object-rows': object_rows,
     'revision.graph-tracking': graph_tracking,
     'revision.split-failure': split_failure,
     'revision.short-reverse': short_reverse,

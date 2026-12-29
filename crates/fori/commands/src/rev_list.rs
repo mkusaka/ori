@@ -577,6 +577,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         matches!(
             arg.as_bytes(),
             b"--default"
+                | b"--commit-header"
+                | b"--no-commit-header"
                 | b"-z"
                 | b"--in-commit-order"
                 | b"--verify-objects"
@@ -609,6 +611,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         while let Some(arg) = words.next() {
             match arg.as_bytes() {
                 _ if query.option(arg.as_bytes()) => (),
+                b"--pretty" => modes.pretty = Some(crate::pretty::Format::default()),
                 value
                     if let Some(style) =
                         value.strip_prefix(b"--pretty=").or_else(|| value.strip_prefix(b"--format=")) =>
@@ -618,7 +621,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     if format.custom().is_some() && !format.decorations() {
                         // Unlike log, rev-list leaves the source placeholder literal.
                         format.source = b"%S".to_vec();
-                    } else if !matches!(format.style.as_slice(), b"oneline" | b"short" | b"raw") {
+                    } else if !matches!(
+                        format.style.as_slice(),
+                        b"oneline" | b"short" | b"raw" | b"medium" | b"full" | b"fuller" | b"reference"
+                    ) {
                         return Err(Error::unsupported("rev-list pretty style"));
                     }
                     modes.pretty = Some(format);
@@ -708,28 +714,26 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     list.search = query.compile(ctx, false)?;
     list.pretty = modes.pretty;
     if let Some(fmt) = &mut list.pretty {
-        fmt.abbrev = abbrev_commit;
+        // rev-list owns the row prefix, even for built-in pretty formats.
+        fmt.body_only = true;
+        fmt.tabs = Some(0);
         fmt.date = date.unwrap_or_default().to_vec();
-        fmt.show_parents = parents;
-        list.no_commit_header = modes.no_commit_header || fmt.custom().is_none();
+        list.no_commit_header = modes.no_commit_header && fmt.custom().is_some();
         if let Some(enabled) = colour {
             fmt.colour = ctx.colour("diff")?.force(enabled);
         }
-    } else if modes.no_commit_header || colour.is_some() || date.is_some() {
+    } else if colour.is_some() || date.is_some() {
         return Err(Error::unsupported("rev-list formatting without pretty"));
     }
     if (list.search.is_some() || list.pretty.is_some())
         && (children
-            || list.objects
             || modes.verify
             || modes.boundary
             || modes.cherry_mark
             || modes.cherry_pick
             || modes.only_left.is_some()
             || test_bitmap
-            || bitmap
-            || modes.nul
-            || list.pretty.is_some() && header)
+            || bitmap && list.search.is_some())
     {
         return Err(Error::unsupported("modified message or pretty walk"));
     }
@@ -766,8 +770,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     {
         return Err(Error::unsupported("marked revision output with modified walk"));
     }
-    if list.nul && (header || children || bitmap || list.sides || list.cherry_mark) {
-        return Err(Error::invalid("incompatible NUL-delimited revision output"));
+    if list.nul
+        && (header
+            || children
+            || timestamp
+            || list.pretty.is_some()
+            || bitmap
+            || list.sides
+            || list.cherry_mark
+            || disk_usage)
+    {
+        return Err(Error::invalid("-z option used with unsupported option"));
     }
     if test_bitmap && (list.revs.len() != 1 || list.has_paths()) {
         return Err(Error::invalid("you must specify exactly one commit to test"));
@@ -790,8 +803,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         && list.walk == Options::default()
         && !list.in_order
         && list.no_walk.is_none();
-    if (list.bitmap || disk_usage || test_bitmap)
-        && (header || parents || children || missing != objects::Missing::Error || list.sides || abbrev_commit || quiet)
+    if (disk_usage || test_bitmap) && (header || parents || abbrev_commit)
+        || (list.bitmap || disk_usage || test_bitmap)
+            && (children || missing != objects::Missing::Error || list.sides || quiet)
     {
         return Err(Error::unsupported("modified bitmap or disk usage walk"));
     }
@@ -813,8 +827,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Ok(ExitStatus::Usage);
         }
     }
-    if (header || parents) && (list.objects || incremental) {
-        return Err(Error::refused("rev-list --header or --parents with object traversal"));
+    if (header || parents) && incremental {
+        return Err(Error::refused("rev-list --header or --parents with incremental connectivity"));
     }
     if children && list.walk.simplify_merges {
         return Err(Error::invalid("options '--parents' and '--children' cannot be used together"));
@@ -835,16 +849,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     list.children = children && !list.count;
     list.parents = parents;
-    if timestamp
-        && (list.objects
-            || children
-            || list.cherry_mark
-            || list.cherry_pick
-            || list.boundary
-            || bitmap
-            || disk_usage
-            || list.pretty.is_some())
-    {
+    if timestamp && (children || list.cherry_mark || list.cherry_pick || list.boundary || test_bitmap || disk_usage) {
         return Err(Error::unsupported("timestamp with alternate revision output"));
     }
     list.timestamp = timestamp;
@@ -1072,8 +1077,7 @@ fn show<H: HashKind>(
     } else {
         (0, usize::MAX)
     };
-    let reverse_selected = (skip != 0 || remaining != usize::MAX) && std::mem::take(&mut list.walk.reverse);
-    let mut selected = Vec::new();
+    let reverse_selected = (skip != 0 || remaining != usize::MAX) && list.walk.reverse;
     let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
     if list.children {
         // A later tip may add another child to an already visited parent.
@@ -1133,19 +1137,31 @@ fn show<H: HashKind>(
     }
     let mut limit = if list.count && !list.unpacked && list.search.is_none() { 256 } else { 1 };
     let mut grep_line = Vec::new();
-    let plain = crate::pretty::Format::default();
+    let mut plain = crate::pretty::Format::default();
+    if list.header.is_some() && list.pretty.is_none() {
+        // --header is the raw body with a NUL terminator, not --pretty's prefix.
+        plain.style = b"raw".to_vec();
+        plain.body_only = true;
+    }
+    if reverse_selected && let Some(search) = list.search.take() {
+        walk.reverse_matching(skip, remaining, |raw| {
+            search.matches(raw, fori_history::Commit::<H>::parse(raw)?.message(), &plain, &mut grep_line)
+        })?;
+    }
     let short = match (&list.pretty, list.abbrev) {
         (None, _) => 0,
         (_, Some(n)) => n.min(H::LEN * 2),
         _ => revision::minimum(&ctx.repo.config, &store)?,
     };
     let mut rewritten = Vec::new();
-    let verbose = list.header.is_some() || list.parents || list.timestamp || list.pretty.is_some();
+    let verbose = list.header.is_some() || list.timestamp;
     let need = if list.objects || verbose || list.search.is_some() {
         fori_history::Need::Bodies
     } else {
         fori_history::Need::Ids
     };
+    let oneline = list.pretty.as_ref().is_some_and(|fmt| fmt.style == b"oneline");
+    let mut formatted = Vec::new();
     let mut converted = Vec::new();
     let mut accepted = Vec::new();
     while remaining != 0 && walk.read_page(need, limit, &mut page)? {
@@ -1213,9 +1229,10 @@ fn show<H: HashKind>(
             abbreviations.widths(commits, minimum, &mut widths)?;
         }
         for (index, id) in commits.iter().enumerate() {
-            let start = bytes.len();
             let body = if verbose {
-                let (_, raw) = bodies.next().ok_or_else(|| Error::corrupt("missing rev-list commit body"))?;
+                // Object filters can discard rows in the middle of a page.
+                let (_, raw) =
+                    bodies.find(|(oid, _)| oid == id).ok_or_else(|| Error::corrupt("missing rev-list commit body"))?;
                 let commit = fori_history::Commit::<H>::parse(raw)?;
                 if list.timestamp {
                     bytes.extend_from_slice(commit.time.to_string().as_bytes());
@@ -1225,20 +1242,18 @@ fn show<H: HashKind>(
             } else {
                 None
             };
-            if list.pretty.is_some() {
-                bytes.extend_from_slice(b"commit ");
+            if !list.no_commit_header {
+                if list.pretty.is_some() && !oneline {
+                    bytes.extend_from_slice(b"commit ");
+                }
+                if list.sides {
+                    bytes.push(if left.contains(id) { b'<' } else { b'>' });
+                }
+                let hex = id.hex();
+                let raw = hex.as_bytes();
+                let width = widths.get(index).copied().unwrap_or(raw.len());
+                bytes.extend_from_slice(raw.get(..width).ok_or_else(|| Error::invalid("invalid abbreviation length"))?);
             }
-            if list.sides {
-                bytes.push(if left.contains(id) { b'<' } else { b'>' });
-            }
-            let hex = id.hex();
-            let raw = hex.as_bytes();
-            let width = widths.get(index).copied().unwrap_or(raw.len());
-            bytes.extend_from_slice(raw.get(..width).ok_or_else(|| Error::invalid("invalid abbreviation length"))?);
-            let Some((raw, commit)) = body else {
-                bytes.push(if list.nul { 0 } else { b'\n' });
-                continue;
-            };
             if list.parents {
                 walk.rewritten_parents(*id, &mut rewritten)?;
                 for parent in &rewritten {
@@ -1246,11 +1261,18 @@ fn show<H: HashKind>(
                     bytes.extend_from_slice(parent.hex().as_bytes());
                 }
             }
-            bytes.push(if list.nul { 0 } else { b'\n' });
-            if let (Some(fmt), Some(codec)) = (&list.pretty, &list.header) {
-                if list.no_commit_header {
-                    bytes.truncate(start);
-                }
+            if !list.no_commit_header {
+                bytes.push(if oneline {
+                    b' '
+                } else if list.nul {
+                    0
+                } else {
+                    b'\n'
+                });
+            }
+            let Some((raw, commit)) = body else { continue };
+            if let Some(codec) = &list.header {
+                let fmt = list.pretty.as_ref().unwrap_or(&plain);
                 let encoding = commit.encoding();
                 let raw = codec.convert(encoding, raw, &mut converted)?;
                 let entry = crate::pretty::Entry {
@@ -1264,44 +1286,21 @@ fn show<H: HashKind>(
                     refs: &[],
                     notes: &[],
                 };
-                let body = bytes.len();
-                entry.render_with_parents(fmt, &mut bytes, list.parents.then_some(rewritten.as_slice()))?;
-                if bytes.len() != body {
-                    bytes.push(b'\n');
+                // Format modifiers must not trim the prefix or a preceding record.
+                formatted.clear();
+                entry.render_with_parents(fmt, &mut formatted, list.parents.then_some(rewritten.as_slice()))?;
+                if oneline || !formatted.is_empty() {
+                    bytes.extend_from_slice(&formatted);
+                    bytes.push(if list.pretty.is_some() { b'\n' } else { 0 });
                 }
-            } else if let Some(encoding) = &list.header {
-                let raw = encoding.convert(commit.encoding(), raw, &mut converted)?;
-                let (headers, message) = raw.split_at(memchr::memmem::find(raw, b"\n\n").unwrap_or(raw.len()));
-                bytes.extend_from_slice(headers.trim_ascii_end());
-                bytes.push(b'\n');
-                let mut message = message;
-                while let Some(end) = memchr::memchr(b'\n', message) {
-                    let (line, rest) = message.split_at(end);
-                    if !line.trim_ascii().is_empty() {
-                        break;
-                    }
-                    message = rest.strip_prefix(b"\n").unwrap_or_default();
-                }
-                if !message.trim_ascii().is_empty() {
-                    bytes.push(b'\n');
-                    crate::pretty::indent(message, 0, &mut bytes);
-                }
-                bytes.push(0);
             }
         }
-        if reverse_selected {
-            selected.push(std::mem::take(&mut bytes));
-        } else {
-            ctx.out.write_all(&bytes).map_err(output_error)?;
-        }
+        ctx.out.write_all(&bytes).map_err(output_error)?;
         if list.in_order
             && let Some(o) = &mut objects
         {
             o.finish(&store, ctx)?;
         }
-    }
-    for row in selected.into_iter().rev() {
-        ctx.out.write_all(&row).map_err(output_error)?;
     }
     if list.count && index.is_some() {
         total = ids.len();

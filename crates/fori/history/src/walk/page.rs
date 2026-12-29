@@ -34,6 +34,35 @@ impl<H: HashKind> Page<H> {
 }
 
 impl<H: HashKind> Walk<'_, '_, H> {
+    /// Apply message limits in traversal order before reversing. Retain only
+    /// matching IDs, so bodies and trees can be streamed together on output.
+    pub fn reverse_matching(
+        &mut self,
+        mut skip: usize,
+        mut remaining: usize,
+        mut matches: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        self.options.reverse = false;
+        let mut page = Page::default();
+        let mut selected = Vec::new();
+        while remaining != 0 && self.read_page(Need::Bodies, 1, &mut page)? {
+            for (id, raw) in page.bodies() {
+                if !matches(raw)? {
+                    continue;
+                }
+                if skip != 0 {
+                    skip -= 1;
+                } else {
+                    selected.push(id);
+                    remaining -= 1;
+                }
+            }
+        }
+        self.finished = true;
+        self.backwards = selected;
+        Ok(())
+    }
+
     /// No lookahead beyond `limit`. A failure following a valid prefix belongs
     /// to the next call, so the caller can publish that prefix first.
     pub fn read_page(&mut self, need: Need, limit: usize, page: &mut Page<H>) -> Result<bool> {

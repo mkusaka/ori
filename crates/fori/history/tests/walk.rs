@@ -13,6 +13,22 @@ use fori_odb::ObjectStore;
 type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
 struct Repo(PathBuf);
 
+#[test]
+fn split_graph_opens_the_validated_chain_spelling() {
+    let line = "aB".repeat(32);
+    let mut opened = Vec::new();
+    for input in [line.clone(), line.replacen('B', "/", 1)] {
+        assert!(
+            Graph::<Sha256>::open_split_for_write(input.as_bytes(), |id, name| {
+                opened.push((id.to_string(), name.to_owned()));
+                Ok(Vec::new())
+            })
+            .is_err()
+        );
+    }
+    assert_eq!(opened, [(line.to_ascii_lowercase(), format!("graph-{line}.graph"))]);
+}
+
 impl Drop for Repo {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);

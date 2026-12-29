@@ -8,6 +8,12 @@ use fori_core::{Format, HashKind, Id};
 mod bloom;
 mod pages;
 mod write;
+
+// The chain names a file, not just a checksum. Case can distinguish two layers.
+fn layer_name<H: HashKind>(line: &[u8]) -> Option<(Id<H>, String)> {
+    let id = Id::from_hex(line)?;
+    Some((id, format!("graph-{}.graph", std::str::from_utf8(line).ok()?)))
+}
 pub use bloom::Filter;
 pub use write::{BloomWrite, GraphCheck, GraphImage};
 
@@ -504,8 +510,8 @@ impl<H: HashKind> Graph<H> {
         let list = fs::read(chain).ok()?;
         let mut layers = Vec::new();
         for line in list.strip_suffix(b"\n").unwrap_or(&list).split(|&b| b == b'\n') {
-            let id = Id::<H>::from_hex(line)?;
-            let path = dir.join(format!("graph-{id}.graph"));
+            let (id, name) = layer_name::<H>(line)?;
+            let path = dir.join(name);
             let layer = Layer::load_reporting(image(&path)?, &layers, warn, path)?;
             if id != layer.checksum {
                 return None;

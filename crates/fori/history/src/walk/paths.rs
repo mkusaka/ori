@@ -20,6 +20,7 @@ pub(super) struct Paths<H: HashKind> {
     trie: trie::Trie<H>,
     choices: HashMap<Position, Choice>,
     pub skipped: usize,
+    pub(super) last_hidden: Option<Position>,
     bloom: Option<fori_core::trace::Bloom>,
     pub(super) rewritten: HashMap<Position, std::ops::Range<usize>>,
     pub(super) edges: Vec<Position>,
@@ -197,6 +198,29 @@ impl<H: HashKind> Paths<H> {
 }
 
 impl<H: HashKind> super::Walk<'_, '_, H> {
+    /// A path-limited range can have visited commits but no visible changes.
+    pub fn last_hidden(&self) -> Option<Position> {
+        self.paths.last_hidden
+    }
+
+    /// Bisection weights use simplified edges, but a hidden predecessor still
+    /// distinguishes a zero-weight chain from a root at the range boundary.
+    pub fn path_parents(&mut self, id: Id<H>) -> Result<(Position, &[Position], bool)> {
+        let pos = self.history.position(id)?;
+        let range =
+            self.paths.rewritten.get(&pos).ok_or_else(|| fori_core::Error::corrupt("missing path projection"))?;
+        let parents =
+            self.paths.edges.get(range.clone()).ok_or_else(|| fori_core::Error::corrupt("invalid parent range"))?;
+        let hidden = self
+            .history
+            .get(pos)?
+            .parents
+            .first()
+            .and_then(|p| self.paths.choices.get(p))
+            .is_some_and(|choice| !choice.show);
+        Ok((pos, parents, hidden))
+    }
+
     /// A rename changes the literal path for the next commit, so probe it
     /// here rather than compiling one fixed path at the start of the walk.
     pub fn follow_change(

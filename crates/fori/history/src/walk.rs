@@ -349,8 +349,11 @@ impl<H: HashKind> Walk<'_, '_, H> {
                     }
                 }
             }
-            if !choice.show
-                || self.options.maximal_only && !self.maximal.remove(&pos)
+            if !choice.show {
+                self.paths.last_hidden = Some(pos);
+                continue;
+            }
+            if self.options.maximal_only && !self.maximal.remove(&pos)
                 || self.options.since_as_filter.is_some_and(|min| time < min)
                 || self.options.until.is_some_and(|max| time > max)
             {
