@@ -131,15 +131,27 @@ def harness_controls(git):
     assert io_errors.descriptor_free('apply-link', [('rename', 1, 'pointer')])
     assert not io_errors.descriptor_free('apply-link', [('rename', 1, 'other')])
 
+    # A successful shell is not evidence that the writer was still interposed.
+    with tempfile.TemporaryDirectory() as td, patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)):
+        trace = {'DYLD_INSERT_LIBRARIES': 'probe'}
+        for writer, missing in [('push', 'receiver object link'), ('external-diff', 'external diff input write')]:
+            try:
+                io_errors.run(trace, Path(td), Path(td), [], {}, b'', None, writer)
+            except RuntimeError as exc:
+                assert missing in str(exc)
+            else:
+                raise AssertionError(f'accepted untraced {writer}')
+
     os.environ['FORI_GIT'] = str(git)
     opts = argparse.Namespace(upstream=git, fori=git, io_errors=False, probe=False)
-    for writer in ('sparse-set', 'multi-pick', 'rebase-ff', 'merge-driver', *getattr(faults.writers, 'STASH_POP', ())):
+    for writer in ('sparse-set', 'multi-pick', 'rebase-ff', 'merge-driver', 'quiltimport',
+                   *getattr(faults.writers, 'STASH_POP', ())):
         with patch('os.utime', wraps=os.utime) as touch:
             faults.effect_trial(opts, writer, probe=True)
         aged = {Path(call.args[0]).name for call in touch.call_args_list
                 if call.args[1:] == ((1000000000, 1000000000),)}
         assert {'one', 'two'} <= aged and (writer != 'sparse-set' or 'file' in aged), writer
-    for writer in ('sparse-set', 'multi-pick'):
+    for writer in ('sparse-set', 'multi-pick', 'merge-driver', 'quiltimport', 'rebase-ff'):
         opts.effects = [writer]
         missed = RuntimeError(('missed kill', ('openat', 138)))
         for fresh, result, status in [('openat', None, 0), ('openat', missed, 1), ('rename', None, 1)]:

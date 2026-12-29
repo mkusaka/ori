@@ -281,7 +281,7 @@ EFFECT_TRACE = TRACE + ',pwritev2,copy_file_range,sendfile,fallocate,fchown'
 
 
 # An index refresh can add read-only opens before the next lock.
-RACY_OPENS = ('merge-one-file', 'sparse-set', 'multi-pick')
+RACY_OPENS = ('merge-one-file', 'merge-driver', 'sparse-set', 'multi-pick', 'quiltimport', 'rebase-ff')
 
 
 def write_sites(trace, *, transport=False):
@@ -474,7 +474,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         cmd, data = stack.enter_context(writers.fixture(r, writer))
         if writer == 'sparse-set':
             refresh('one', 'two', 'outside/file')
-        elif writer in ('pop-untracked', 'pop-quiet', 'rebase-ff', 'multi-pick', 'merge-driver'):
+        elif writer in ('pop-untracked', 'pop-quiet', 'rebase-ff', 'multi-pick', 'merge-driver', 'quiltimport'):
             refresh('one', 'two')
         tip = r.oid()
         if writer in writers.CHECKOUT_HEAD:
@@ -529,7 +529,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             # Only the writer may fetch. Recovery must not heal missing objects.
             env.pop('GIT_NO_LAZY_FETCH')
         if io:
-            if oracle and writer in ('module-deinit', 'module-absorb', 'quiltimport') and sys.platform == 'darwin':
+            script = writer in ('module-deinit', 'module-absorb', 'quiltimport', 'filter-branch', 'mergetool')
+            if oracle and script and sys.platform == 'darwin':
                 # System sh drops DYLD variables. Keep Git's script, reinject only its Git children.
                 helpers = r.git('--exec-path').decode()
                 shim = base / 'git'
@@ -538,13 +539,15 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 shim.write_text('#!/bin/sh\nexec ' + invoke + ' "$@"\n')
                 shim.chmod(0o755)
                 env.update(GIT_EXEC_PATH=str(base), PATH=helpers + os.pathsep + env['PATH'], OV_PARENT_ONLY='1')
-            if sys.platform == 'darwin' and (editor or (writer == 'difftool' and not oracle)
-                                              or (writer == 'clone-claimed' and oracle)):
+            shell = writer in ('difftool', 'difftool-writeback', 'merge-driver', 'smudge', 'mergetool')
+            if sys.platform == 'darwin' and (editor or writer == 'external-diff' or (shell and not oracle)
+                                              or (writer in ('clone-claimed', 'push') and oracle)):
                 # Keep system shell tools uninstrumented. io_errors.run reinjects the editor.
                 env['OV_PARENT_ONLY'] = '1'
             if oracle and writer == 'push' and sys.platform == 'darwin':
-                # Git starts receive-pack via a system shell that drops DYLD variables.
-                receiver = shlex.join(['env', *(f'{k}={v}' for k, v in opts.trace_env.items()), 'git-receive-pack'])
+                # Skip the system shell, then trace both receive-pack and its object writers.
+                receiver = shlex.join(['env', '-u', 'OV_PARENT_ONLY', *(f'{k}={v}' for k, v in opts.trace_env.items()),
+                                       'git-receive-pack'])
                 args[1:1] = ['-c', 'remote.origin.receivepack=' + receiver]
             if writer in ('difftool', 'difftool-writeback', 'merge-driver') and volume is None:
                 # macOS system shells strip loader variables; pass them to the checked child explicitly.
@@ -635,7 +638,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         print(query, diagnostic.returncode, diagnostic.stdout[:320], diagnostic.stderr[:160], flush=True)
                 if p.returncode:
                     raise RuntimeError(('Git baseline', p.returncode, p.stderr[:160]))
-                if writer in ('module-deinit', 'module-absorb', 'quiltimport') and not events:
+                if script and not events:
                     raise RuntimeError('no interposed Git helper sites')
                 return events
         elif mac and fault:

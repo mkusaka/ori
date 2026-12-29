@@ -77,6 +77,8 @@ def case_move(r):
     r.setup('add', 'camelcase')
     r.setup('commit', '-qm', 'base')
     yield step('mv', '-n', 'camelcase', 'CamelCase')
+    # Force both moves to refresh rather than sometimes reuse the pre-rename ctime.
+    os.utime(file, (1550000001,) * 2)
     yield step('mv', 'camelcase', 'CamelCase')
     assert 'CamelCase' in os.listdir(r.root)
     yield step('ls-files', '-s', '-z')

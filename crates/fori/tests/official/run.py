@@ -132,6 +132,7 @@ def compare(script, baseline, candidate, trace, expected):
     alerts = collections.defaultdict(list)
     native = set()
     assisted = set()
+    fallback = set()
     reasons = collections.Counter()
     for case, cmd, reason, detail in calls(trace):
         counts[cmd][reason] += 1
@@ -139,6 +140,8 @@ def compare(script, baseline, candidate, trace, expected):
             native.add(case)
         elif reason != 'server':
             assisted.add(case)
+        if reason == 'unsupported':
+            fallback.add(case)
         if reason == 'unsupported' and cmd not in HELPERS:
             # Parse only the final Rust-debug field, never a matching argument.
             message = detail.rsplit('\t', 1)[-1].strip('"').split(r'\n', 1)[0]
@@ -149,7 +152,7 @@ def compare(script, baseline, candidate, trace, expected):
         if reason in ('panic', 'signal', 'changed', 'unverified', 'interrupted'):
             alerts[case].append([cmd, reason, detail])
     differences = []
-    passed = alone = 0
+    passed = alone = passed_with_fallback = 0
     for n, ref in baseline['cases'].items():
         if ref['status'] != 'pass':
             continue
@@ -157,6 +160,7 @@ def compare(script, baseline, candidate, trace, expected):
         ok = got == 'pass'
         passed += ok
         alone += ok and n in native and n not in assisted
+        passed_with_fallback += ok and n in fallback
         for cmd in used[n]:
             counts[cmd]['passed' if ok else 'failed'] += 1
         if not ok:
@@ -169,7 +173,7 @@ def compare(script, baseline, candidate, trace, expected):
             differences.append(dict(case=n, title=ref['title'], status=got, category=category,
                                     reason=why if category == 'wording' else None))
     return dict(script=script, baseline=baseline, candidate=candidate, commands=counts,
-                passed=passed, passed_by_fori_alone=alone, reasons=reasons,
+                passed=passed, passed_by_fori_alone=alone, passed_with_fallback=passed_with_fallback, reasons=reasons,
                 failed=len(differences), findings=differences,
                 alerts={n: rows for n, rows in alerts.items() if rows})
 
@@ -199,6 +203,21 @@ def coverage(totals):
     return 'done', 0, 0
 
 
+def recount(row, trace):
+    """Verify a stored comparison without depending on today's wording exceptions."""
+    stats = compare(row['script'], row['baseline'], row['candidate'], trace, {})
+    fields = ['passed', 'failed', 'commands']
+    fields.extend(k for k in ('passed_by_fori_alone', 'passed_with_fallback') if k in row)
+    if any(stats[k] != row[k] for k in fields):
+        raise ValueError(f'count mismatch: {trace}')
+    # The same totals can conceal a guard violation attributed to another case.
+    if row['alerts'] != stats['alerts']:
+        raise ValueError(f'alert mismatch: {trace}')
+    if sorted(f['case'] for f in row['findings']) != sorted(f['case'] for f in stats['findings']):
+        raise ValueError(f'failed case mismatch: {trace}')
+    return stats
+
+
 def table(results):
     totals = collections.defaultdict(collections.Counter)
     reasons = collections.Counter()
@@ -222,10 +241,12 @@ def table(results):
     summary = dict(by_fori=all_calls['fori'], passed_on=all_calls['unsupported'] + all_calls['server'],
                    counted_calls=counted, excluded_helpers=call_count(excluded),
                    passed=sum(r['passed'] for r in results), failed=sum(r['failed'] for r in results),
-                   passed_by_fori_alone=sum(r['passed_by_fori_alone'] for r in results), reasons=reasons)
+                   passed_by_fori_alone=sum(r['passed_by_fori_alone'] for r in results),
+                   passed_with_fallback=sum(r['passed_with_fallback'] for r in results), reasons=reasons)
     print('Calls: {by_fori} by fori, {passed_on} passed on'.format(**summary),
           f"({percent} by fori of {counted} counted; {summary['excluded_helpers']} helper calls excluded)")
     print('Cases: {passed} passed, {failed} failed, {passed_by_fori_alone} passed by fori alone'.format(**summary))
+    print('Cases passed with explicit unsupported fallback:', summary['passed_with_fallback'])
     print('Top reasons for passing on:')
     for reason, count in reasons.most_common(10):
         print(f'{count:9}  {reason}')

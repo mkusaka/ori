@@ -31,6 +31,14 @@ Both runs must use the same upstream revision and scope. The check joins by form
 
 Exit 1 means review the printed transitions, missing cases, incomplete plans, timeouts, lost calls or new alerts. Even an unchanged incomplete run needs review. Invalid or missing evidence raises an error. Exit 0 means no such regression was found, **not** that all tests passed. Existing failures and alerts still require the normal workflow and `report.py` checks.
 
+### Offline run tables (`run_table.py`)
+
+For offline analysis add `--cache DIR`. Supply the complete Actions `jobs.json` and `artifacts.json` responses for that run and one `official-FORMAT-PART.zip` per finished comparison in `DIR`. The command does not use `gh` in this mode. The refresh checks each ZIP against its SHA-256 digest when provided. Missing archives, mismatched revisions, duplicate ZIP entries or inconsistent calls, alerts or failed case numbers stop the refresh before the table is replaced. Incomplete TAP plans and wrapper alerts appear above the case differences, even when both clients passed the same cases.
+
+For rows present in both tables, the summary distinguishes previous failures that now pass on both clients from cases no longer compared (for example, when a prerequisite is missing). Neither a missing row nor a skipped case counts as a fix. A paired pass can still involve fallback.
+
+The explicit fallback count is the number of paired passes with at least one `unsupported` handoff in that case. Count each case once even if the wrapper handed off several calls. The difference between all passes and native-only passes is not the fallback count: it can also include server-only cases, cases without calls and blocked calls.
+
 ### Choosing coverage
 
 Branch pushes and manual runs default to `focused`: all scripts on SHA-1/files, plus hash, ref and pack tests on the three other kinds. The manual `scope` input also accepts `full` (everything on all four) and `sha1-files` (only the full primary kind). `plan.py` selects by plumbing family, filename and explicit format probes or storage commands in the script, not ordinary setup commands. It is a heuristic; choose `full` to catch dependencies hidden in helpers or unrelated scripts. The comparison matrix uses at most 14 runners at once. For the pinned suite, `focused` creates 14 comparison jobs (five primary and three per secondary kind), `full` creates 20 and `sha1-files` creates five.
