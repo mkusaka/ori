@@ -12,7 +12,7 @@ pub(super) fn write<H: HashKind>(
     plan: &Plan,
     prefix: &OsStr,
     mut selection: Selection<H>,
-) -> Result<PackStats<H>> {
+) -> Result<(PackStats<H>, u64)> {
     let storage = ctx.storage()?;
     let mut options = ReceiveOptions {
         index_v1: plan.index_v1,
@@ -40,6 +40,7 @@ pub(super) fn write<H: HashKind>(
     };
     let mut remaining = selection.ids.as_slice();
     let mut total = PackStats::default();
+    let mut written = 0;
     let mut encoding = plan.opts.clone();
     loop {
         let mut count = remaining.len();
@@ -75,11 +76,8 @@ pub(super) fn write<H: HashKind>(
             output.flush().map_err(|e| Error::io("flush pack", &ctx.repo.layout.objects_dir, e))?;
             drop(output);
             // Never publish an oversized result unless the object cannot be split.
-            if plan.limit != 0
-                && count > 1
-                && file.file_mut().stream_position().map_err(|e| Error::io("measure pack", file.path(), e))?
-                    > plan.limit
-            {
+            let size = file.file_mut().stream_position().map_err(|e| Error::io("measure pack", file.path(), e))?;
+            if plan.limit != 0 && count > 1 && size > plan.limit {
                 count /= 2;
                 continue;
             }
@@ -112,6 +110,7 @@ pub(super) fn write<H: HashKind>(
                 }
             }
             ctx.line(checksum.hex().as_bytes())?;
+            written += size;
             total.objects += stats.objects;
             total.candidates += stats.candidates;
             total.deltas += stats.deltas;
@@ -121,7 +120,7 @@ pub(super) fn write<H: HashKind>(
             break;
         }
         if remaining.is_empty() {
-            return Ok(total);
+            return Ok((total, written));
         }
     }
 }

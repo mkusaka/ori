@@ -35,7 +35,7 @@ impl Fsck {
     pub fn set(&mut self, name: &str, value: &str) -> Result<()> {
         let name = name.to_ascii_lowercase();
         if !MESSAGES.contains(&name.as_str()) {
-            return Err(Error::unsupported(format!("fsck message {name}")));
+            return Err(Error::invalid(format!("Unhandled message id: {name}")));
         }
         let value = if name == "largepathname"
             && let Some((level, size)) = value.split_once(':')
@@ -57,13 +57,13 @@ impl Fsck {
             value
         };
         if matches!(name.as_str(), "nulinheader" | "unterminatedheader") && value != "error" {
-            return Err(Error::invalid("cannot demote fatal fsck message"));
+            return Err(Error::invalid(format!("Cannot demote {name} to {value}")));
         }
         let severity = match value {
             "error" => Level::Error,
             "warn" => Level::Warn,
             "ignore" => Level::Ignore,
-            _ => return Err(Error::invalid("invalid fsck severity")),
+            _ => return Err(Error::invalid(format!("Unknown fsck message type: '{value}'"))),
         };
         self.levels.insert(name, severity);
         Ok(())
@@ -190,17 +190,18 @@ const MESSAGES: &[&str] = &[
     "gitattributeslinelength",
 ];
 
-// Only an fsck inspection owns the object context for diagnostics.
-// Receiving a pack still reports the original policy keys verbatim.
+// Pack diagnostics identify the incoming object; local fsck also names its kind.
 struct Report<'a, H: HashKind> {
     policy: &'a Fsck,
     object: Option<(&'a Id<H>, ObjectKind)>,
+    received: bool,
 }
 impl<H: HashKind> Report<'_, H> {
     fn issue(&self, name: &'static str) -> Result<()> {
         let Some((id, kind)) = self.object else { return self.policy.issue(name) };
         match self.policy.level(name) {
             Level::Ignore => (),
+            Level::Warn if self.received => eprintln!("warning: object {id}: {}", inspect::special_description(name)),
             Level::Warn if id.is_null() && kind == ObjectKind::Tag => {
                 eprintln!("warning: tag input does not pass fsck: {}", inspect::description(name));
             }
@@ -327,7 +328,7 @@ fn tag<H: HashKind>(
     if let Err(error) = identity {
         // Only local inspection reports both headers and takes the final
         // header status. Pack validation and new tag input fail on identity.
-        let Some((inspected, _)) = policy.object.filter(|(oid, _)| extra && !oid.is_null()) else {
+        let Some((inspected, _)) = policy.object.filter(|(oid, _)| !policy.received && extra && !oid.is_null()) else {
             return Err(error);
         };
         eprintln!("error in tag {inspected}: {}", inspect::Inspection::<H>::diagnostic(&error, data));
@@ -453,13 +454,18 @@ impl<H: HashKind> Resolver<'_, H> {
             links.received(id, kind, Some(&data));
             let source = (kind == ObjectKind::Commit).then_some(&id);
             let mut link = |target, expected| check(links, source, target, expected);
-            let policy = &Report { policy, object: None };
+            let policy = &Report { policy, object: Some((&id, kind)), received: true };
             match kind {
-                ObjectKind::Tree => tree(&data, policy, &mut special, &mut link)?,
-                ObjectKind::Commit => commit(&data, policy, &mut link)?,
-                ObjectKind::Tag => tag(&data, policy, &mut link)?,
-                ObjectKind::Blob => (),
+                ObjectKind::Tree => tree(&data, policy, &mut special, &mut link),
+                ObjectKind::Commit => commit(&data, policy, &mut link),
+                ObjectKind::Tag => tag(&data, policy, &mut link),
+                ObjectKind::Blob => Ok(()),
             }
+            .inspect_err(|error| {
+                if fsck && matches!(error.reason(), fori_core::Reason::Corrupt(_)) {
+                    eprintln!("error: object {id}: {}", Inspection::<H>::diagnostic(error, &data));
+                }
+            })?;
         }
         if fsck {
             self.check_special(store, items, special, &options.fsck, options.promisor.is_some())?;

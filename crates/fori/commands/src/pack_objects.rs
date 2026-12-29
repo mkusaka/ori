@@ -27,6 +27,7 @@ struct Plan {
     cruft: Option<u64>,
     follow: bool,
     path_walk: bool,
+    name_hash_v2: bool,
     missing: Missing,
     exclude_promisor: bool,
     unpacked: bool,
@@ -120,6 +121,7 @@ pub(super) fn run_with_boundary(
             bytes if let Some(value) = bytes.strip_prefix(b"--cruft-expiration=") => {
                 plan.cruft = Some(crate::prune::expiry(value)?);
             }
+            b"--stdin" => return Err(Error::invalid("disallowed abbreviated or ambiguous option 'stdin'")),
             b"--stdin-packs" => plan.stdin_packs = true,
             b"--stdin-packs=follow" => {
                 plan.stdin_packs = true;
@@ -157,6 +159,19 @@ pub(super) fn run_with_boundary(
             bytes if let Some(raw) = bytes.strip_prefix(b"--index-version=") => {
                 plan.index_v1 = crate::index_pack::index_version(raw, true, &mut plan.index_offset_limit)?;
             }
+            bytes if let Some(value) = bytes.strip_prefix(b"--name-hash-version=") => {
+                let version = std::str::from_utf8(value).ok().and_then(|v| v.parse::<i32>().ok());
+                plan.name_hash_v2 = match version {
+                    Some(2) => true,
+                    Some(1 | ..=-1) => false,
+                    _ => {
+                        return Err(Error::invalid(format!(
+                            "invalid --name-hash-version option: {}",
+                            String::from_utf8_lossy(value)
+                        )));
+                    }
+                };
+            }
             b"--path-walk" => plan.path_walk = true,
             b"--no-path-walk" => plan.path_walk = false,
             bytes if let Some(value) = bytes.strip_prefix(b"--window=") => opts.window = nonnegative(value)?,
@@ -172,6 +187,10 @@ pub(super) fn run_with_boundary(
             _ if plan.prefix.is_none() => plan.prefix = Some(arg.clone()),
             _ => return Ok(ExitStatus::Usage),
         }
+    }
+    if write_bitmap && !plan.stdout && plan.name_hash_v2 {
+        eprintln!("warning: currently, --write-bitmap-index requires --name-hash-version=1");
+        plan.name_hash_v2 = false;
     }
     plan.write_bitmap = write_bitmap && !plan.stdout && plan.all;
     if plan.write_bitmap {
@@ -260,18 +279,26 @@ struct Selection<H: HashKind> {
 }
 
 #[derive(Default)]
-struct Hints<H: HashKind> {
-    names: HashMap<Id<H>, u32>,
+pub(crate) struct Hints<H: HashKind> {
+    name_hash_v2: bool,
+    pub(crate) names: HashMap<Id<H>, u32>,
     paths: Option<HashMap<(u32, Vec<u8>), u32>>,
 }
 
 impl<H: HashKind> Hints<H> {
+    pub(crate) fn by_path() -> Self {
+        Self { paths: Some(HashMap::new()), ..Default::default() }
+    }
+
     // Nonzero IDs keep whole path groups in the same compression window
     // even when different directories collide under the rolling name hash.
     fn child(&mut self, prefix: u32, name: &[u8], tree: bool) -> Result<u32> {
         if let Some(paths) = &mut self.paths {
             let next = u32::try_from(paths.len() + 1).map_err(|_| Error::invalid("too many pack paths"))?;
             return Ok(*paths.entry((prefix, name.to_vec())).or_insert(next));
+        }
+        if self.name_hash_v2 {
+            return Ok(name_hash_v2(prefix, name));
         }
         let hash = name_hash(prefix, name);
         Ok(if tree { name_hash(hash, b"/") } else { hash })
@@ -284,6 +311,23 @@ pub(super) fn name_hash(prefix: u32, path: &[u8]) -> u32 {
     path.iter()
         .filter(|b| !b.is_ascii_whitespace())
         .fold(prefix, |hash, &b| (hash >> 2).wrapping_add(u32::from(b) << 24))
+}
+
+// Version 2 folds each directory into the prefix separately from the leaf.
+fn name_hash_v2(prefix: u32, path: &[u8]) -> u32 {
+    path.split(|&b| b == b'/').fold(prefix, |base, component| {
+        let hash = component
+            .iter()
+            .filter(|b| !b.is_ascii_whitespace())
+            .fold(0u32, |hash, b| (hash >> 2).wrapping_add(u32::from(b.reverse_bits()) << 24));
+        (base >> 6) ^ hash
+    })
+}
+
+#[test]
+fn version_two_hash_carries_directories() {
+    assert_eq!(name_hash_v2(0, b"a/b"), 0x4418_0000);
+    assert_eq!(name_hash_v2(name_hash_v2(0, b"a"), b"b"), name_hash_v2(0, b"a /b"));
 }
 
 fn produce<H: HashKind>(ctx: &mut Context<'_>, mut plan: Plan) -> Result<ExitStatus> {
@@ -319,17 +363,26 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, mut plan: Plan) -> Result<ExitSta
         progress("Counting", count);
     }
     let write = fori_core::trace::region("pack-objects", "write-pack-file");
-    let stats = if let Some(name) = &plan.prefix {
+    let (stats, bytes) = if let Some(name) = &plan.prefix {
         named::write(ctx, &store, &plan, name, selection)?
     } else {
-        store
-            .write_named_pack_stats(&selection.ids, &selection.bases, &selection.hints.names, &plan.opts, &mut ctx.out)?
-            .1
+        let mut output = PackOutput { sink: &mut ctx.out, bytes: 0 };
+        let (_, stats) = store.write_named_pack_stats(
+            &selection.ids,
+            &selection.bases,
+            &selection.hints.names,
+            &plan.opts,
+            &mut output,
+        )?;
+        (stats, output.bytes)
     };
+    fori_core::trace::number("pack-objects", "write_pack_file/wrote_bytes", bytes);
     fori_core::trace::number("pack-objects", "write_pack_file/wrote", stats.objects);
     drop(write);
     if plan.progress || metrics {
-        if plan.progress && stats.candidates > 1 {
+        if plan.progress && plan.path_walk {
+            eprintln!("Compressing objects by path: {}, done.", stats.objects);
+        } else if plan.progress && stats.candidates > 1 {
             progress("Compressing", stats.candidates);
         }
         // Whole-pack reuse is disjoint from ordinary compressed entry
@@ -380,8 +433,9 @@ fn select<H: HashKind>(
         return Ok(selection);
     }
     if plan.path_walk {
-        selection.hints.paths = Some(HashMap::new());
+        selection.hints = Hints::by_path();
     }
+    selection.hints.name_hash_v2 = plan.name_hash_v2;
     let mut sources = sources::Sources::load(ctx, store, plan, &mut input, &mut selection)?;
     let packed =
         ((plan.unpacked && !plan.stdin_packs) || plan.incremental).then(|| store.pack_membership()).transpose()?;
@@ -485,7 +539,11 @@ fn select<H: HashKind>(
                 continue;
             }
             if !name.is_empty() {
-                selection.hints.names.entry(id).or_insert_with(|| name_hash(0, name));
+                selection
+                    .hints
+                    .names
+                    .entry(id)
+                    .or_insert_with(|| if plan.name_hash_v2 { name_hash_v2(0, name) } else { name_hash(0, name) });
             }
             if base.is_some() {
                 selection.bases.push(id);
@@ -554,6 +612,9 @@ fn select<H: HashKind>(
         } else {
             excluded
         };
+        if plan.opts.thin {
+            available_bases(store, &mut selection.bases)?;
+        }
         let mode = match &plan.filter {
             Some(filter) => Walk::Filtered(filter),
             None if plan.unpacked => Walk::Unpacked,
@@ -569,7 +630,33 @@ fn select<H: HashKind>(
     Ok(selection)
 }
 
-fn progress(phase: &str, count: usize) {
+// A negative tree excludes its entries even if the sender cannot use them as delta bases.
+pub(crate) fn available_bases<H: HashKind>(store: &ObjectStore<H>, bases: &mut Vec<Id<H>>) -> Result<()> {
+    let mut present = Vec::new();
+    store.probe(bases, &mut present)?;
+    let mut present = present.into_iter();
+    bases.retain(|_| present.next() == Some(true));
+    Ok(())
+}
+
+pub(crate) struct PackOutput<W> {
+    pub sink: W,
+    pub bytes: u64,
+}
+
+impl<W: io::Write> io::Write for PackOutput<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.sink.write(buf)?;
+        self.bytes += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sink.flush()
+    }
+}
+
+pub(crate) fn progress(phase: &str, count: usize) {
     if count == 0 {
         return;
     }
@@ -635,7 +722,17 @@ pub(crate) fn closure<H: HashKind>(
     roots: &[Id<H>],
     seen: &mut HashSet<Id<H>>,
 ) -> Result<Vec<Id<H>>> {
-    walk(store, history, roots, seen, None, |_| Ok(true), Walk::Required)
+    closure_with_hints(store, history, roots, seen, None)
+}
+
+pub(crate) fn closure_with_hints<H: HashKind>(
+    store: &ObjectStore<H>,
+    history: &mut History<'_, H>,
+    roots: &[Id<H>],
+    seen: &mut HashSet<Id<H>>,
+    hints: Option<&mut Hints<H>>,
+) -> Result<Vec<Id<H>>> {
+    walk(store, history, roots, seen, hints, |_| Ok(true), Walk::Required)
 }
 
 enum Walk<'a> {
@@ -774,8 +871,8 @@ fn walk<H: HashKind>(
             && (depth.is_none() || filter.is_none_or(|f| f.accepts(ObjectKind::Tree, 0)))
         {
             result.push(tree);
-            if prefix != 0
-                && let Some(hints) = &mut names
+            if let Some(hints) = &mut names
+                && (prefix != 0 || hints.paths.is_some())
             {
                 hints.names.insert(tree, prefix);
             }

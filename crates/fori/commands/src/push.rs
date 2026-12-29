@@ -39,6 +39,9 @@ struct Options<'a> {
     dry: bool,
     force: bool,
     tags: bool,
+    follow_tags: Option<bool>,
+    prune: bool,
+    progress: Option<bool>,
     mirror: bool,
     all: bool,
     delete: bool,
@@ -111,6 +114,9 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             b"--no-force-if-includes" => opts.includes = Some(false),
             b"--dry-run" | b"-n" => opts.dry = true,
             b"--tags" => opts.tags = true,
+            b"--follow-tags" | b"--no-follow-tags" if !plumbing => opts.follow_tags = Some(arg == b"--follow-tags"),
+            b"--prune" | b"--no-prune" if !plumbing => opts.prune = arg == b"--prune",
+            b"--progress" | b"--no-progress" => opts.progress = Some(arg == b"--progress"),
             b"--delete" | b"-d" => opts.delete = true,
             b"--porcelain" => opts.porcelain = true,
             b"--quiet" | b"-q" => {
@@ -438,10 +444,8 @@ fn push_url<H: HashKind>(
     {
         return Err(Error::invalid("--mirror can't be combined with refspecs"));
     }
-    if !remote.field(config, b".receivepack")?.is_empty()
-        || !mirror.is_empty()
-        || config.boolean("push.followtags", false)?
-    {
+    let follow_tags = !opts.plumbing && opts.follow_tags.unwrap_or(config.boolean("push.followtags", false)?);
+    if !remote.field(config, b".receivepack")?.is_empty() || !mirror.is_empty() {
         return Err(Error::unsupported("push configuration"));
     }
     let mut configured_options = Vec::new();
@@ -481,6 +485,7 @@ fn push_url<H: HashKind>(
         }
     }
     let negotiate = config.boolean("push.negotiate", false)?;
+    let by_path = config.boolean("pack.usepathwalk", false)?;
     let includes = opts.includes.unwrap_or(config.boolean("push.useforceifincludes", false)?);
     let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;
     let diagnostics = transfer::diagnostics::style(config);
@@ -520,7 +525,7 @@ fn push_url<H: HashKind>(
             b"nothing" => return Err(Error::invalid("push.default is nothing")),
             _ => return Err(Error::unsupported("push default or missing upstream")),
         };
-        plan.expand(ctx, &*refs, &advertised, spec, false)?;
+        plan.expand(ctx, &*refs, &advertised, spec, false, opts.prune)?;
     }
     let child_specs = (opts.recursion != Recursion::No).then(|| specs.clone());
     let mut specs = specs.into_iter();
@@ -528,17 +533,20 @@ fn push_url<H: HashKind>(
         if explicit && spec == b"tag" {
             let name = specs.next().ok_or_else(|| Error::invalid("tag shorthand without <tag>"))?;
             let full = [b"refs/tags/".as_slice(), name].concat();
-            plan.expand(ctx, &*refs, &advertised, &full, opts.delete)?;
+            plan.expand(ctx, &*refs, &advertised, &full, opts.delete, false)?;
             continue;
         }
         let index = plan.rows.len();
-        plan.expand(ctx, &*refs, &advertised, spec, opts.delete)?;
+        plan.expand(ctx, &*refs, &advertised, spec, opts.delete, opts.prune)?;
         if explicit && !opts.delete && !spec.contains(&b':') && !spec.contains(&b'*') && !spec.starts_with(b"+") {
             plan.remap(index, &configured, ctx)?;
         }
     }
     if opts.tags {
-        plan.expand(ctx, &*refs, &advertised, b"refs/tags/*:refs/tags/*", false)?;
+        plan.expand(ctx, &*refs, &advertised, b"refs/tags/*:refs/tags/*", false, opts.prune)?;
+    }
+    if follow_tags && !opts.mirror {
+        plan.follow_tags(ctx, &store, &*refs, &advertised)?;
     }
     let mut order = HashMap::with_capacity(plan.rows.len());
     for candidate in &plan.rows {
@@ -644,7 +652,7 @@ fn push_url<H: HashKind>(
     if check_partial || (child_specs.is_some() && (opts.preview || opts.dry || opts.recursion == Recursion::Only)) {
         let tips: Vec<_> =
             rows.iter().filter(|r| r.decision.send() && !r.change.new.is_null()).map(|r| r.change.new).collect();
-        let mut objects = send::objects(&store, &shallow, &tips, &bases, &session.shallow, false)?;
+        let mut objects = send::objects(&store, &shallow, &tips, &bases, &session.shallow, false, by_path)?;
         if check_partial {
             // A child cannot install a promisor pack while siblings are still being checked.
             objects.ids.extend(objects.bases);
@@ -742,7 +750,7 @@ fn push_url<H: HashKind>(
                 Err(e) => eprintln!("warning: {e}\nwarning: push negotiation failed; proceeding anyway with push"),
             }
         }
-        let mut objects = match send::objects(&store, &shallow, &tips, &bases, &session.shallow, negotiated) {
+        let mut objects = match send::objects(&store, &shallow, &tips, &bases, &session.shallow, negotiated, by_path) {
             Ok(objects) => objects,
             Err(error) => {
                 session.finish().map_err(transfer::transport_error)?;
@@ -750,10 +758,7 @@ fn push_url<H: HashKind>(
             }
         };
         if partial {
-            let mut present = Vec::new();
-            store.probe(&objects.bases, &mut present)?;
-            let mut present = present.into_iter();
-            objects.bases.retain(|_| present.next() == Some(true));
+            crate::pack_objects::available_bases(&store, &mut objects.bases)?;
             if opts.depth == 0 && transfer::promisor::ensure(ctx, &store, objects.ids.clone())? {
                 refreshed = Some(ctx.objects::<H>()?);
             }
@@ -779,7 +784,7 @@ fn push_url<H: HashKind>(
     }
     let reports;
     let mut exit_failed = false;
-    if let Some(send::Objects { ids, bases }) = selected {
+    if let Some(send::Objects { ids, bases, names }) = selected {
         let store = refreshed.as_ref().unwrap_or(&store);
         let options = PackOptions {
             thin: opts.thin,
@@ -790,15 +795,43 @@ fn push_url<H: HashKind>(
         let exit;
         (reports, exit) = session
             .push_outcome(diagnostics, &changes, opts.atomic, push_options, &shallow, |stdin| {
-                let mut writer = io::BufWriter::new(stdin);
-                let (_, stats) = store.write_pack_stats(&ids, &bases, &options, &mut writer).map_err(|error| {
-                    match error.reason() {
-                        fori_core::Reason::Io { source, .. } => io::Error::new(source.kind(), error),
-                        _ => io::Error::other(error),
-                    }
-                })?;
+                let progress =
+                    opts.progress.unwrap_or_else(|| !opts.quiet && io::IsTerminal::is_terminal(&io::stderr()));
+                if progress {
+                    let count = ids.len() + if opts.thin { bases.len() } else { 0 };
+                    eprintln!("Enumerating objects: {count}, done.");
+                    crate::pack_objects::progress("Counting", count);
+                }
+                let mut writer = crate::pack_objects::PackOutput { sink: io::BufWriter::new(stdin), bytes: 0 };
+                let (_, stats) =
+                    store.write_named_pack_stats(&ids, &bases, &names, &options, &mut writer).map_err(|error| {
+                        match error.reason() {
+                            fori_core::Reason::Io { source, .. } => io::Error::new(source.kind(), error),
+                            _ => io::Error::other(error),
+                        }
+                    })?;
                 writer.flush()?;
-                fori_core::trace::number("pack-objects", "write_pack_file/wrote", stats.objects);
+                let count = stats.objects;
+                if progress && count != 0 {
+                    if by_path {
+                        eprintln!("Compressing objects by path: {count}, done.");
+                    } else if stats.candidates > 1 {
+                        crate::pack_objects::progress("Compressing", stats.candidates);
+                    }
+                    let bytes = writer.bytes;
+                    let size = if bytes > 1024 {
+                        format!("{:.2} KiB", bytes as f64 / 1024.0)
+                    } else {
+                        format!("{bytes} bytes")
+                    };
+                    eprintln!("Writing objects: 100% ({count}/{count}), {size}, done.");
+                    eprintln!(
+                        "Total {count} (delta {}), reused {} (delta {})",
+                        stats.deltas, stats.reused, stats.reused_deltas
+                    );
+                }
+                fori_core::trace::number("pack-objects", "write_pack_file/wrote_bytes", writer.bytes);
+                fori_core::trace::number("pack-objects", "write_pack_file/wrote", count);
                 Ok(())
             })
             .map_err(transfer::transport_error)?;

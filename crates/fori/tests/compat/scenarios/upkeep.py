@@ -129,6 +129,48 @@ def reverse_reader(r):
     r.setup('fsck', '--full')
 
 
+def fsck_settings(r):
+    seed(r)
+    r.write('skip', b'# comment\n\n' + r.setup('rev-parse', 'HEAD').strip() + b' # commit\n')
+    yield step('-c', 'fsck.skipList=skip', 'fsck')
+    r.write('skip', r.setup('rev-parse', '--short', 'HEAD'))
+    for setting in ('skipList=skip', 'skipList=absent', 'skipList', 'unterminatedHeader=warn', 'unknown=ignore'):
+        yield step('-c', 'fsck.' + setting, 'fsck')
+
+
+def pack_missing_base(r):
+    # A negative tree promises the receiver already has the blobs. They need
+    # not be locally readable unless they are actually chosen as delta bases.
+    blob = r.setup('hash-object', '-w', '--stdin', data=b'base').strip()
+    def tree(names):
+        return r.setup('mktree', data=b''.join(b'100644 blob '+blob+b'\t'+name+b'\n' for name in names))
+    base = tree((b'a', b'b'))
+    tip = tree((b'x', b'y'))
+    path = r.root/'.git/objects'/blob[:2].decode()/blob[2:].decode()
+    path.unlink()
+    yield step('pack-objects', '--thin', '--stdout', '--revs', data=tip+b'^'+base)
+    r.setup('hash-object', '-w', '--stdin', data=b'base')
+
+
+def pack_trace_bytes(r):
+    import json
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    seed(r)
+    oid = r.setup('rev-parse', 'HEAD:a')
+    with TemporaryDirectory() as directory:
+        for destination in ('--stdout', 'named'):
+            trace = Path(directory)/destination
+            r.env['GIT_TRACE2_EVENT'] = str(trace)
+            yield step('pack-objects', '--quiet', destination, data=oid)
+            del r.env['GIT_TRACE2_EVENT']
+            sizes = [int(event['value']) for event in map(json.loads, trace.read_bytes().splitlines())
+                     if event.get('key') == 'write_pack_file/wrote_bytes']
+            assert sizes == [len(r.setup('pack-objects', '--stdout', data=oid))], sizes
+    yield step('pack-objects', 'rejected', '--stdin', data=oid)
+    yield step('pack-objects', '--name-hash-version=0', 'rejected', data=oid)
+
+
 def fsck(r):
     seed(r)
     yield step('fsck', '--full', '--strict')
@@ -944,4 +986,7 @@ cases = {'upkeep.count': count, 'upkeep.verify': verify, 'upkeep.reverse-reader'
          'upkeep.attributes-tree': special_file(b'.gitattributes', 'gitattributesBlob'),
          'upkeep.modules-parse': special_file(b'.gitmodules', 'gitmodulesParse', b'[broken\n'),
          'upkeep.attributes-line': special_file(b'.gitattributes', 'gitattributesLineLength', b'*' * 2048 + b'\n'),
+         'upkeep.fsck-settings': fsck_settings,
+         'upkeep.pack-trace-bytes': pack_trace_bytes,
+         'upkeep.pack-missing-base': pack_missing_base,
          'upkeep.fsck': fsck, 'upkeep.missing': missing, 'upkeep.promised': promised}

@@ -104,6 +104,54 @@ impl<H: HashKind> Plan<H> {
         Ok(())
     }
 
+    pub(crate) fn follow_tags(
+        &mut self,
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        refs: &dyn RefStore<H>,
+        remote: &HashMap<&[u8], Id<H>>,
+    ) -> Result<()> {
+        // Walk from the tips the destination would have, not every local head.
+        let mut tips = remote.clone();
+        for row in &self.rows {
+            if !row.id.is_null() {
+                tips.insert(self.name(&row.dest)?, row.id);
+            }
+        }
+        let mut buf = Vec::new();
+        let mut tags = Vec::new();
+        crate::ranges::ref_pages(refs, b"refs/tags/", |page| {
+            for row in page.rows() {
+                if !tips.contains_key(row.name)
+                    && store.header(&row.id)?.0 == ObjectKind::Tag
+                    && let Some(commit) = crate::ranges::peel(store, row.id, &mut buf)?
+                {
+                    tags.push((row.name.to_vec(), row.id, commit));
+                }
+            }
+            Ok(())
+        })?;
+        if tags.is_empty() {
+            return Ok(());
+        }
+        let mut roots = Vec::new();
+        for id in tips.into_values() {
+            if store.stored(&id)?
+                && let Some(commit) = crate::ranges::peel(store, id, &mut buf)?
+            {
+                roots.push(commit);
+            }
+        }
+        let mut history = crate::ranges::history(ctx, store)?;
+        let seen = history.ancestors(&roots, None)?;
+        for (name, id, commit) in tags {
+            if seen.contains(&history.position(commit)?) {
+                self.add(&name, &name, id, false)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn expand(
         &mut self,
         ctx: &Context<'_>,
@@ -111,6 +159,7 @@ impl<H: HashKind> Plan<H> {
         remote: &HashMap<&[u8], Id<H>>,
         raw: &[u8],
         delete: bool,
+        prune: bool,
     ) -> Result<()> {
         let force = raw.starts_with(b"+");
         let value = raw.strip_prefix(b"+").unwrap_or(raw);
@@ -124,6 +173,22 @@ impl<H: HashKind> Plan<H> {
             let spec = Spec::fetch(if value == b":" { b"refs/heads/*:refs/heads/*" } else { value })?;
             if spec.mode == Mode::Exclude {
                 return Err(Error::unsupported("negative push refspec"));
+            }
+            if prune {
+                let Some(source) = spec.destination else { return Err(Error::invalid("missing prune destination")) };
+                if !source.starts_with(b"refs/") || !spec.source.starts_with(b"refs/") {
+                    return Err(Error::unsupported("unqualified prune pattern"));
+                }
+                let reverse = Spec { source, destination: Some(spec.source), mode: Mode::Normal };
+                let mut destinations: Vec<_> = remote.keys().copied().filter(|name| reverse.matches(name)).collect();
+                destinations.sort_unstable();
+                let mut local = Vec::new();
+                for name in destinations {
+                    reverse.expand(name, &mut local)?;
+                    if refs.read(RefName::qualified(&local)?)?.is_none() {
+                        self.add(b"", name, Id::null(), false)?;
+                    }
+                }
             }
             let mut dst = Vec::new();
             return crate::ranges::ref_pages(refs, b"refs/", |page| {

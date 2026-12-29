@@ -127,7 +127,11 @@ impl<H: HashKind> Inspection<H> {
         let policy = if self.policy.skipped(id) { &silent } else { &self.policy };
         // mktag validates input before an object exists, so its warnings
         // identify the input rather than a synthetic all-zero object ID.
-        let policy = &Report { policy, object: (!id.is_null() || kind == ObjectKind::Tag).then_some((id, kind)) };
+        let policy = &Report {
+            policy,
+            object: (!id.is_null() || kind == ObjectKind::Tag).then_some((id, kind)),
+            received: false,
+        };
         match kind {
             ObjectKind::Commit => commit(bytes, policy, link),
             ObjectKind::Tree => tree(bytes, policy, &mut self.files, link),
@@ -155,7 +159,7 @@ impl<H: HashKind> Inspection<H> {
             let result = (|| {
                 let (kind, size) = reader.header(&id)?;
                 if kind != ObjectKind::Blob {
-                    let check = Report { policy: &self.policy, object: Some((&id, kind)) };
+                    let check = Report { policy: &self.policy, object: Some((&id, kind)), received: false };
                     return check.issue(match special {
                         Special::Modules => "gitmodulesblob",
                         Special::Attributes => "gitattributesblob",
@@ -163,7 +167,7 @@ impl<H: HashKind> Inspection<H> {
                 }
                 // Do not allocate an over-limit attribute file just to reject it.
                 if special == Special::Attributes && size > 100 * 1024 * 1024 {
-                    let check = Report { policy: &self.policy, object: Some((&id, kind)) };
+                    let check = Report { policy: &self.policy, object: Some((&id, kind)), received: false };
                     return check.issue("gitattributeslarge");
                 }
                 if reader.read(&id, &mut data)? != kind {

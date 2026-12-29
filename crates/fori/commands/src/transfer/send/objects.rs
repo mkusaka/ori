@@ -1,11 +1,14 @@
 //! Limit push object selection to the change in the common fast-forward case.
+use crate::pack_objects::{Hints, closure_with_hints};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::{DIRECTORY, TreeIter, base_name_compare};
 use fori_history::History;
 use fori_odb::ObjectStore;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+#[derive(Default)]
 pub(crate) struct Objects<H: HashKind> {
+    pub names: HashMap<Id<H>, u32>,
     pub ids: Vec<Id<H>>,
     pub bases: Vec<Id<H>>,
 }
@@ -17,9 +20,10 @@ pub(crate) fn objects<H: HashKind>(
     bases: &[Id<H>],
     remote_shallow: &[Id<H>],
     negotiated: bool,
+    by_path: bool,
 ) -> Result<Objects<H>> {
     if tips.is_empty() {
-        return Ok(Objects { ids: Vec::new(), bases: Vec::new() });
+        return Ok(Objects::default());
     }
     // Refspecs resolve through replacements, but a pack must contain the
     // parents and trees named by the actual commits, up to the announced roots.
@@ -31,6 +35,7 @@ pub(crate) fn objects<H: HashKind>(
     // A negotiated common commit excludes its whole closure, including
     // identical content at a different path that the linear diff would send.
     if !negotiated
+        && !by_path
         && let ([tip], [base]) = (tips, bases)
         && store.header(tip)?.0 == ObjectKind::Commit
         && store.header(base)?.0 == ObjectKind::Commit
@@ -55,7 +60,9 @@ pub(crate) fn objects<H: HashKind>(
         remote = History::new(store, overrides);
         &mut remote
     };
-    let bases = match crate::pack_objects::closure(store, exclusions, bases, &mut seen) {
+    let _walk = by_path.then(|| fori_core::trace::region("pack-objects", "path-walk"));
+    let mut hints = by_path.then(Hints::by_path);
+    let mut bases = match closure_with_hints(store, exclusions, bases, &mut seen, hints.as_mut()) {
         Ok(bases) => bases,
         Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
             seen.clear();
@@ -63,8 +70,16 @@ pub(crate) fn objects<H: HashKind>(
         }
         Err(e) => return Err(e),
     };
-    let ids = crate::pack_objects::closure(store, history, tips, &mut seen)?;
-    Ok(Objects { ids, bases })
+    let ids = closure_with_hints(store, history, tips, &mut seen, hints.as_mut())?;
+    let names = if let Some(hints) = hints {
+        // Only offer external delta bases for paths present in the outgoing pack.
+        let paths: HashSet<_> = ids.iter().filter_map(|id| hints.names.get(id)).collect();
+        bases.retain(|id| hints.names.get(id).is_some_and(|path| paths.contains(path)));
+        hints.names
+    } else {
+        HashMap::new()
+    };
+    Ok(Objects { ids, bases, names })
 }
 
 // Each commit needs its own snapshot, not just the final diff. Compare to
@@ -80,7 +95,7 @@ fn linear<H: HashKind>(
     let mut pos = history.position(tip)?;
     let stop = history.position(base)?;
     let boundary = history.get(stop)?.tree;
-    let mut plan = Objects { ids: Vec::new(), bases: Vec::new() };
+    let mut plan = Objects::default();
     let mut trees = Vec::new();
     while pos != stop {
         if plan.ids.len() == 1024 {

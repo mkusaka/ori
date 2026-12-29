@@ -400,7 +400,7 @@ impl<H: HashKind> Inventory<H> {
                 eprintln!("error: unable to unpack contents of {}", display.display());
                 eprintln!("error: {id}: object corrupt or missing: {}", display.display());
             }
-            fori_core::Reason::Corrupt(message) if message.ends_with(": hash-path mismatch") => {
+            fori_core::Reason::Corrupt(message) if err.is_hash_path_mismatch() => {
                 eprintln!("error: {message}, found at: {}", display.display());
             }
             fori_core::Reason::Io { source, .. }

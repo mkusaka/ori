@@ -1872,6 +1872,43 @@ def push_negotiate(r, wildcard=False):
     yield step('push', '--porcelain', 'up', ':main')
 
 
+def push_prune(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    r.setup('remote', 'add', 'up', '../sink')
+    r.setup('push', '-q', 'up', 'main', 'main:refs/heads/stale', 'main:refs/tmp/stale', 'main:refs/other/keep')
+    r.setup('branch', 'topic')
+    yield step('push', '--porcelain', '--prune', 'up', ':')
+    assert r.setup('-C', '../sink', 'for-each-ref', '--format=%(refname)', 'refs/heads') == b'refs/heads/main\n'
+    yield step('push', '--porcelain', '--prune', 'up', 'refs/heads/*:refs/tmp/*')
+    assert r.setup('-C', '../sink', 'for-each-ref', '--format=%(refname)', 'refs/tmp', 'refs/other').splitlines() == [
+        b'refs/other/keep', b'refs/tmp/main', b'refs/tmp/topic']
+
+
+def push_follow(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    r.setup('tag', '-am', 'reachable', 'release')
+    r.setup('tag', 'light')
+    r.setup('branch', 'published')
+    r.setup('commit', '--allow-empty', '-qm', 'later')
+    r.setup('tag', '-am', 'unreachable', 'future')
+    yield step('push', '--porcelain', '--follow-tags', '../sink', 'published')
+    assert r.setup('-C', '../sink', 'tag') == b'release\n'
+    yield step('-c', 'push.followTags=true', 'push', '--no-follow-tags', '../sink', 'main')
+    assert r.setup('-C', '../sink', 'tag') == b'release\n'
+    yield step('-c', 'push.followTags=true', 'push', '../sink', 'main')
+    assert r.setup('-C', '../sink', 'tag') == b'future\nrelease\n'
+
+
+def push_progress(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    yield step('push', '--progress', '--porcelain', '../sink', 'main')
+    r.setup('commit', '--allow-empty', '-qm', 'later')
+    yield step('push', '--no-progress', '--porcelain', '../sink', 'main')
+
+
 def push_invalid_family(r):
     for flag in ('--no-ipv4', '--no-ipv6'):
         yield step('push', flag)
@@ -2202,6 +2239,9 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.refmaps': push_refmaps, 'push.tracking-lease': push_tracking_lease,
          'push.group': push_group, 'push.partial': push_partial, 'push.selection': push_selection,
          'push.physical': push_physical, 'push.urls': push_urls, 'push.negotiate': push_negotiate,
+         'push.prune': push_prune,
+         'push.follow-tags': push_follow,
+         'push.progress': push_progress,
          'push.negotiate-glob': lambda r: push_negotiate(r, True), 'push.invalid-family': push_invalid_family,
          'push.wrong-name': push_wrong_name, 'push.nested': push_nested, 'push.only-rejection': push_only_rejection,
          'push.recursive-partial': lambda r: push_partial(r, True),
