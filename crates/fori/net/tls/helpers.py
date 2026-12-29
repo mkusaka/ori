@@ -62,7 +62,10 @@ case "$2" in
     printf 'import\\n\\n'
     read -r cmd && test "$cmd" = list || exit 1
     printf '? refs/heads/main\\n@refs/heads/main HEAD\\n\\n'
-    read -r cmd && test "$cmd" = 'import refs/heads/main' || exit 1
+    read -r cmd || exit 1
+    test -n "$cmd" || exit 0
+    test "$cmd" = 'import refs/heads/main' || exit 1
+    echo "$2" >>"$HOME/imports"
     read -r end && test -z "$end" || exit 1
     case "$2" in
       cut) printf 'feature done\\n';;
@@ -92,6 +95,7 @@ esac
             assert not (root / 'failed').exists()
             assert guard.read_bytes() == b'unchanged'
             print('refused', reason, flush=True)
+        (root / 'imports').write_bytes(b'')
         cases = {
             'connect': 'sample::wire',
             'import': 'sample::snapshot',
@@ -99,7 +103,15 @@ esac
         for label, url in cases.items():
             (root / 'stream').write_bytes(run('-C', 'source', 'fast-export', '--use-done-feature', 'main', exe=cli))
             tip = run('-C', 'source', 'rev-parse', 'HEAD').strip()
-            assert tip in client('ls-remote', url)
+            if label == 'import':
+                # A list-only operation must not import to replace the advertised unknown IDs.
+                before = (root / 'imports').read_bytes()
+                expected = run('-c', 'protocol.sample.allow=always', 'ls-remote', url)
+                assert expected == b'0'*40 + b'\trefs/heads/main\n' + b'0'*40 + b'\tHEAD\n'
+                assert client('ls-remote', url) == expected
+                assert (root / 'imports').read_bytes() == before
+            else:
+                assert tip in client('ls-remote', url)
             client('clone', url, label)
             assert run('-C', label, 'rev-parse', 'HEAD').strip() == tip
             assert (root / label / 'a').read_bytes() == (root / 'source/a').read_bytes()
@@ -110,6 +122,7 @@ esac
             assert run('-C', label, 'rev-parse', 'origin/main') == run('-C', 'source', 'rev-parse', 'HEAD')
             run('-C', label, 'fsck', '--strict')
             print(label, 'ls-remote, clone, fetch and fsck passed', flush=True)
+        assert (root / 'imports').read_text().splitlines().count('snapshot') == 2
         seen = (root / 'seen').read_text().splitlines()
         for address in ('wire', 'snapshot'):
             assert f'sample::{address} {address}' in seen and seen.count(f'origin {address}') == 2

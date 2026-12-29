@@ -262,9 +262,8 @@ fn execute(
     let server = transfer::server::Options::select(config, remote.name, &server)?;
     let configured = remote.field(config, b".uploadpack")?;
     let upload = upload.or_else(|| configured.last().copied().map(OsStr::from_bytes));
-    let peer =
-        transfer::contact(config, cwd, (remote.name, &remote.url), upload, None, None, transfer::Controls::default())?
-            .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;
+    let peer = transfer::contact(config, cwd, (remote.name, &remote.url), upload, None, None, transfer::Request::List)?
+        .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;
     let mut peer = server.apply(peer)?;
     if let Peer::Wire(wire) = &mut peer {
         if opts.tags {

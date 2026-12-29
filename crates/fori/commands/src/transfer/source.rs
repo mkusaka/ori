@@ -31,7 +31,7 @@ impl Peer {
         match self {
             Self::Wire(peer) => peer.format(),
             Self::Bundle(source) => source.header.format,
-            Self::Helper(_) => Format::Sha1,
+            Self::Helper(batch) => batch.format,
         }
     }
     pub(crate) fn list<H: HashKind>(
@@ -41,8 +41,8 @@ impl Peer {
         match self {
             Self::Wire(peer) => peer.list(emit).map(Transport::Wire),
             Self::Helper(batch) => {
-                if H::FORMAT != Format::Sha1 {
-                    return Err(io::Error::other("helper requires SHA-1"));
+                if H::FORMAT != batch.format {
+                    return Err(io::Error::other("remote helper uses a different object format"));
                 }
                 batch.emit(emit)?;
                 Ok(Transport::Helper(batch))

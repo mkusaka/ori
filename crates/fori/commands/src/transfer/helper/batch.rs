@@ -1,5 +1,5 @@
 use super::{Helper, line, native, transport_error};
-use fori_core::{Error, HashKind, Id, Result};
+use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_net::{
     protocol::{Depth, Reference},
     session::push::{Reports, Status, Update},
@@ -24,8 +24,16 @@ impl Controls<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Operation {
+    List,
+    Fetch,
+    Push,
+}
+
 struct Listed {
     name: Vec<u8>,
+    symref: Option<Vec<u8>>,
     hex: Vec<u8>,
     peeled: Option<Vec<u8>>,
 }
@@ -33,13 +41,19 @@ struct Listed {
 pub(crate) struct Batch {
     helper: Helper,
     refs: Vec<Listed>,
-    head: Option<Vec<u8>>,
+    pub(crate) format: Format,
+    operation: Operation,
     force: HashSet<Vec<u8>>,
 }
 
 impl Helper {
-    pub(crate) fn batch(&self, push: bool) -> bool {
-        !self.connect && if push { self.push } else { self.fetch }
+    pub(crate) fn batch(&self, operation: Operation) -> bool {
+        !self.connect
+            && match operation {
+                Operation::List => self.fetch || self.import,
+                Operation::Fetch => self.fetch,
+                Operation::Push => self.push,
+            }
     }
     fn option(&mut self, value: &str, required: bool) -> Result<()> {
         if !self.option {
@@ -53,7 +67,9 @@ impl Helper {
         }
         Ok(())
     }
-    pub(crate) fn list(mut self, push: bool, controls: Controls<'_>) -> Result<Box<Batch>> {
+    pub(crate) fn list(mut self, operation: Operation, controls: Controls<'_>) -> Result<Box<Batch>> {
+        let inspect = operation == Operation::List;
+        let push = operation == Operation::Push;
         // transport-helper.c: standard_options sends the transport verbosity plus one.
         let progress = controls.show_progress();
         self.option(&format!("progress {progress}"), controls.progress.is_some())?;
@@ -72,9 +88,8 @@ impl Helper {
         self.upload.input.write_all(if push { b"list for-push\n" } else { b"list\n" }).map_err(transport_error)?;
         let mut input = BufReader::new(&mut self.upload.output);
         let mut refs: Vec<Listed> = Vec::new();
-        let mut format_seen = false;
-        let mut head = None;
-        let mut names = HashSet::new();
+        let mut advertised = None;
+        let mut names = HashMap::new();
         let mut remaining = 16 << 20;
         let mut rows = 0;
         loop {
@@ -91,10 +106,17 @@ impl Helper {
             let value = fields.next().unwrap_or_default();
             if value.starts_with(b":") {
                 if value == b":object-format" {
-                    if format_seen || !names.is_empty() || row != b":object-format sha1" {
-                        return Err(Error::unsupported("expected one initial SHA-1 helper format"));
+                    if advertised.is_some() || !names.is_empty() {
+                        return Err(Error::invalid("expected one initial helper format"));
                     }
-                    format_seen = true;
+                    let format = row
+                        .strip_prefix(b":object-format ")
+                        .and_then(Format::from_name)
+                        .ok_or_else(|| Error::invalid("unknown helper object format"))?;
+                    if !inspect && format != Format::Sha1 {
+                        return Err(Error::unsupported("expected SHA-1 helper format for transfer"));
+                    }
+                    advertised = Some(format);
                 }
                 continue;
             }
@@ -103,50 +125,81 @@ impl Helper {
             if fields.any(|attr| attr == b"unchanged") {
                 return Err(Error::unsupported("unchanged helper ref"));
             }
-            if !names.insert(name.to_vec()) {
-                return Err(Error::invalid("duplicate helper ref"));
-            }
-            if name == b"HEAD"
-                && let Some(target) = value.strip_prefix(b"@")
-            {
+            let symref = value.strip_prefix(b"@");
+            if let Some(target) = symref {
+                if !inspect && name != b"HEAD" {
+                    return Err(Error::unsupported("symbolic helper transfer ref"));
+                }
                 fori_refs::RefName::qualified(target)?;
-                head = Some(target.to_vec());
-            } else {
-                if Id::<fori_core::Sha1>::parse(value)?.is_null() {
+            }
+            // Unknown values are display-only. A literal null object is never a valid offer.
+            let unknown = symref.is_some() || inspect && value == b"?";
+            if !unknown {
+                let null = match advertised.unwrap_or(Format::Sha1) {
+                    Format::Sha1 => Id::<Sha1>::parse(value)?.is_null(),
+                    Format::Sha256 => Id::<Sha256>::parse(value)?.is_null(),
+                };
+                if null {
                     return Err(Error::invalid("null helper ref"));
                 }
-                if let Some(tag) = name.strip_suffix(b"^{}") {
-                    // A peel describes the preceding tag, never a separate fetch target.
-                    let Some(last) = refs.last_mut().filter(|r| r.name == tag && tag.starts_with(b"refs/tags/")) else {
-                        return Err(Error::invalid("unmatched peeled helper tag"));
-                    };
-                    last.peeled = Some(value.to_vec());
-                    continue;
-                }
-                if name != b"HEAD" {
-                    fori_refs::RefName::qualified(name)?;
-                }
-                refs.push(Listed { name: name.to_vec(), hex: value.to_vec(), peeled: None });
             }
+            if let Some(tag) = name.strip_suffix(b"^{}") {
+                // A peel describes the preceding tag, never a separate fetch target.
+                let Some(last) = refs.last_mut().filter(|r| r.name == tag && tag.starts_with(b"refs/tags/")) else {
+                    return Err(Error::invalid("unmatched peeled helper tag"));
+                };
+                if unknown || last.hex.is_empty() || last.peeled.is_some() {
+                    return Err(Error::invalid("invalid peeled helper tag"));
+                }
+                last.peeled = Some(value.to_vec());
+                continue;
+            }
+            if name != b"HEAD" {
+                fori_refs::RefName::qualified(name)?;
+            }
+            if names.insert(name.to_vec(), refs.len()).is_some() {
+                return Err(Error::invalid("duplicate helper ref"));
+            }
+            refs.push(Listed {
+                name: name.to_vec(),
+                symref: symref.map(<[u8]>::to_vec),
+                hex: if unknown { Vec::new() } else { value.to_vec() },
+                peeled: None,
+            });
         }
         if !input.buffer().is_empty() {
             return Err(Error::invalid("trailing helper list data"));
         }
-        if let Some(target) = &head {
-            let row =
-                refs.iter().find(|r| &r.name == target).ok_or_else(|| Error::invalid("missing helper HEAD target"))?;
-            refs.insert(0, Listed { name: b"HEAD".to_vec(), hex: row.hex.clone(), peeled: None });
+        // Git remote.c:resolve_remote_symref copies the target's current ID in advertisement order.
+        for i in 0..refs.len() {
+            let Some(target) = &refs[i].symref else { continue };
+            if let Some(&index) = names.get(target) {
+                refs[i].hex = refs[index].hex.clone();
+            }
+            if !inspect {
+                if refs[i].hex.is_empty() {
+                    return Err(Error::invalid("missing helper HEAD target"));
+                }
+                refs[..=i].rotate_right(1);
+                break;
+            }
         }
-        Ok(Box::new(Batch { helper: self, refs, head, force: HashSet::new() }))
+        let format = advertised.unwrap_or(Format::Sha1);
+        Ok(Box::new(Batch { helper: self, refs, format, operation, force: HashSet::new() }))
     }
 }
 
 impl Batch {
     pub(crate) fn emit<H: HashKind>(&self, mut emit: impl FnMut(Reference<'_, H>) -> io::Result<()>) -> io::Result<()> {
-        for Listed { name, hex, peeled } in &self.refs {
-            let symref = if name == b"HEAD" { self.head.as_deref() } else { None };
+        for Listed { name, hex, symref, peeled } in &self.refs {
+            let symref = symref.as_deref();
             let peeled = peeled.as_deref().map(Id::parse).transpose().map_err(io::Error::other)?;
-            emit(Reference { name, id: Some(Id::parse(hex).map_err(io::Error::other)?), symref, peeled })?;
+            let id = if hex.is_empty() && self.operation == Operation::List {
+                Id::null()
+            } else {
+                Id::parse(hex).map_err(io::Error::other)?
+            };
+            emit(Reference { name, id: Some(id), symref, peeled })?;
         }
         Ok(())
     }
@@ -155,6 +208,9 @@ impl Batch {
         self.helper.upload.finish()
     }
     pub(crate) fn fetch<H: HashKind>(mut self, wants: &[Id<H>]) -> Result<(std::fs::File, Vec<Id<H>>)> {
+        if self.operation != Operation::Fetch {
+            return Err(Error::invalid("helper not opened for fetch"));
+        }
         let mut missing: HashSet<_> = wants.iter().copied().collect();
         let mut commands = Vec::new();
         for Listed { name, hex, .. } in self.refs.iter().rev() {
@@ -204,6 +260,9 @@ impl Batch {
         force: bool,
         lease: Option<Id<H>>,
     ) -> Result<()> {
+        if self.operation != Operation::Push {
+            return Err(Error::invalid("helper not opened for push"));
+        }
         fori_refs::RefName::qualified(change.name)?;
         if let Some(expected) = lease {
             let name = std::str::from_utf8(change.name).map_err(|_| Error::unsupported("non-UTF8 helper lease"))?;
@@ -219,6 +278,9 @@ impl Batch {
         changes: &[Update<'_, H>],
         atomic: bool,
     ) -> Result<(Reports<H>, io::Result<()>)> {
+        if self.operation != Operation::Push {
+            return Err(Error::invalid("helper not opened for push"));
+        }
         let mut commands = Vec::new();
         let mut pending = HashMap::new();
         for (i, change) in changes.iter().enumerate() {
