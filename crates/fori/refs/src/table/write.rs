@@ -1,3 +1,4 @@
+mod pair;
 mod publication;
 use super::{Reftable, Settings, Snapshot, encode::Delta};
 use crate::{
@@ -140,18 +141,29 @@ impl Installed {
         Ok(())
     }
 
+    fn check(&self, original: &[u8]) -> Result<()> {
+        self.check_tables(original)?;
+        check_draft(&self.lock_path, &self.owner)
+    }
+
     fn commit(&mut self, original: &[u8]) -> Result<()> {
+        self.commit_with(original, |_| Ok(()))
+    }
+
+    fn commit_with(&mut self, original: &[u8], restore: impl Fn(&Self) -> Result<()>) -> Result<()> {
         let list = self.list.take().ok_or_else(|| Error::invalid("missing table list lock"))?;
+        // Restore while both locks are held; clean up unadopted tables even if restoration fails.
+        let rollback = || restore(self).and(self.rollback());
         publication::finish(
             self.check_tables(original),
             || check_draft(&self.lock_path, &self.owner),
             |cause| {
-                if let Err(error) = self.rollback() {
+                if let Err(error) = rollback() {
                     eprintln!("warning: rollback failed: {error}");
                 }
                 cause
             },
-            || list.commit_or_rollback(|| self.rollback()),
+            || list.commit_or_rollback(rollback),
         )?;
         crate::published();
         Ok(())
@@ -182,15 +194,22 @@ impl TablePrepared<'_> {
                 }
             }
         }
-        for (installed, prefix, _) in additions.iter().skip(1) {
-            installed.check_tables(prefix)?;
-            check_draft(&installed.lock_path, &installed.owner)?;
-        }
-        for (installed, prefix, _) in &mut additions {
-            installed.commit(prefix)?;
+
+        let mut late = Ok(());
+        match additions.as_mut_slice() {
+            [] => (),
+            [(stack, original, _)] => stack.commit(original)?,
+            [(first, original, _), (second, other, _)] => {
+                late = pair::commit(first, original, second, other, self.settings)?.discard(original).inspect_err(
+                    |error| {
+                        eprintln!("warning: both reference stacks were published; do not repeat the update: {error}");
+                    },
+                );
+                drop(first.list.take());
+            }
+            _ => return Err(Error::invalid("too many reftable stacks")),
         }
         drop(guards);
-        let mut late = Ok(());
         for (_, _, dir) in additions {
             late = late.and((self.auto_compact)(&dir, self.settings));
         }

@@ -539,8 +539,8 @@ fn linked_reftable_validates_both_stacks_before_publishing_either() -> Test {
     let logs = || repo.git(&["-C", "linked", "reflog", "show", "--all", "--format=%gD:%H:%gs"]);
     let original = logs();
     // HEAD publishes private first; naming the checked-out branch reverses the order.
-    for (name, second) in [(head, &common), (RefName::new(b"refs/heads/topic")?, &private)] {
-        for replace_lock in [false, true] {
+    for name in [head, RefName::new(b"refs/heads/topic")?] {
+        for (affected, replace_lock) in [(&common, false), (&private, false), (&common, true), (&private, true)] {
             let edits = [Edit {
                 name,
                 expected: Expected::Id(old),
@@ -555,7 +555,7 @@ fn linked_reftable_validates_both_stacks_before_publishing_either() -> Test {
                 logs: LogPolicy::Normal,
                 hook: Some(&mut hook),
             })?;
-            let dir = second.join("reftable");
+            let dir = affected.join("reftable");
             let list = dir.join("tables.list");
             let lock = dir.join("tables.list.lock");
             let saved = repo.0.join("displaced");

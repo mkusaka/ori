@@ -322,13 +322,40 @@ def linked_publication(base, trace, branch_first):
     check(image() == {**before, table: peer.read_bytes()}, name)
     table.unlink()
 
-    # If the first rename fails, neither stack may retain an unpublished member.
-    events, hit = base / 'events', base / 'hit-rename'
-    events.touch()
-    with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP='rename', OV_IO_NTH='1',
-                    OV_IO_LEAF=str(first / 'tables.list'), OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit)):
+    # A same-size edit to the closed candidate can preserve its inode and mtime.
+    def corrupt():
+        draft = first / 'tables.list.new'
+        stat = draft.stat()
+        draft.write_bytes(b'X' + draft.read_bytes()[1:])
+        os.utime(draft, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    (base / 'hit').rmdir()
+    (base / 'go').unlink()
+    r.overlap(command, 'after-link tables.list.prev', 'rev-parse HEAD', pause_candidate=True,
+              held=locks, receipt=corrupt, success=(False, True))
+    check(not r.errors and image() == before and receipt() == old, (name, r.errors))
+
+    # The second rename used to leave a log-only or tip-only update. Compare
+    # both raw stacks, not just the new IDs shown by a reflog reader.
+    listing = first / 'tables.list'
+    stamp = listing.stat()
+    for i, (op, path) in enumerate((('rename', listing), ('rename', second / 'tables.list'),
+                                    ('write', first / 'tables.list.new'), ('close', first / 'tables.list.new'),
+                                    ('link', first / 'tables.list.prev'))):
+        events, hit = base / f'events-{i}', base / f'hit-{i}'
+        events.touch()
+        with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP=op, OV_IO_NTH='1',
+                        OV_IO_LEAF=str(path), OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit)):
+            p = r.run(command, exe=FORI)
+        check(hit.is_dir() and p.returncode == 128 and image() == before and receipt() == old, (op, path, p))
+        check(os.path.samestat(listing.stat(), stamp) and listing.stat().st_mode == stamp.st_mode, path)
+    for leaf in ('tables.list.new', 'tables.list.prev'):
+        obstruction = first / leaf
+        obstruction.hardlink_to(peer)
         p = r.run(command, exe=FORI)
-    check(hit.is_dir() and p.returncode == 128 and image() == before and receipt() == old, p)
+        check(p.returncode and obstruction.samefile(peer) and receipt() == old, p)
+        check(image() == {**before, obstruction: peer.read_bytes()}, leaf)
+        obstruction.unlink()
     r.run(command, exe=FORI).check_returncode()
     check(receipt()[:2] == (r.a, r.a.encode()), name)
     for ref in ('HEAD', 'refs/heads/topic'):
@@ -339,6 +366,59 @@ def linked_publication(base, trace, branch_first):
         check({p.name for p in d.iterdir()} == {'tables.list', *listed}, name)
     r.git('fsck --full --strict')
     r.git('-C ../linked fsck --full --strict')
+
+
+def paired_peer(base, trace, target):
+    r = Repo(base, FORI, trace, True)
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    r.git('worktree add -qb topic ../linked')
+    private = r.dot / 'worktrees/linked/reftable'
+    common = r.dot / 'reftable'
+    listing, saved = private / 'tables.list', private / 'tables.list.prev'
+    path = private / target
+    old = listing.read_bytes()
+    before = {p: p.read_bytes() for p in common.iterdir()}
+    peer = base / 'replacement'
+    held = ['worktrees/linked/reftable/tables.list.lock', 'reftable/tables.list.lock']
+
+    def replace():
+        check(listing.read_bytes() != old and saved.read_bytes() == old, target)
+        stat = path.stat()
+        peer.write_bytes(path.read_bytes())
+        os.utime(peer, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        path.unlink()
+        path.hardlink_to(peer)
+
+    # A same-byte substitution after the first rename must not be overwritten
+    # or cleaned up, even if it leaves a visible split for manual recovery.
+    r.overlap('-C ../linked update-ref HEAD HEAD~', 'after-rename reftable/tables.list',
+              'rev-parse HEAD', pause_candidate=True, held=held, receipt=replace, success=(False, True))
+    check(not r.errors and path.samefile(peer) and path.read_bytes() == peer.read_bytes(), (target, r.errors))
+    check(saved.read_bytes() == old and listing.read_bytes() != old, target)
+    check({p: p.read_bytes() for p in common.iterdir()} == before and r.oid('topic') == r.b, target)
+    check(set(private.glob('*.ref')) == {private / n for n in listing.read_text().splitlines()}, target)
+
+
+def paired_cleanup(base, trace):
+    r = Repo(base, FORI, trace, True)
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    r.git('worktree add -qb topic ../linked')
+    directory = r.dot / 'worktrees/linked/reftable'
+    saved = directory / 'tables.list.prev'
+    old = (directory / 'tables.list').read_bytes()
+    events, hit = base / 'events', base / 'hit'
+    events.touch()
+    with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP='unlink', OV_IO_UNLINK='1', OV_IO_NTH='1',
+                    OV_IO_LEAF=str(saved), OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit)):
+        p = r.run('-C ../linked update-ref HEAD HEAD~', exe=FORI)
+    check(hit.is_dir() and p.returncode == 128 and os.fsencode(saved) in p.stderr, p)
+    check(b'do not repeat' in p.stderr and saved.read_bytes() == old and r.oid('topic') == r.a, p)
+    for ref in ('HEAD', 'refs/heads/topic'):
+        check(r.git(f'-C ../linked rev-parse {ref}@{{0}}') == r.a.encode(), ref)
+        check(r.git(f'-C ../linked rev-parse {ref}@{{1}}') == r.b.encode(), ref)
+    check(not list(r.dot.rglob('*.lock')), 'left list lock')
+    saved.unlink()
+    r.git('fsck --full --strict')
 
 
 def failed_list(base, trace, command):
@@ -864,6 +944,9 @@ if __name__ == '__main__':
         faults.mkdir()
         injection = build_trace(faults, io_errors=True)
         cleanup_error(root / 'cleanup', injection)
+        for target in ('tables.list', 'tables.list.lock', 'tables.list.prev'):
+            paired_peer(root / 'paired-peer' / target, injection, target)
+        paired_cleanup(root / 'paired-cleanup', injection)
         for branch_first in (False, True):
             linked_publication(root / f'linked-{branch_first}', injection, branch_first)
         append_chain(root / 'append-chain', injection)
