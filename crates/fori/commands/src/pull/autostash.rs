@@ -25,7 +25,7 @@ pub(crate) fn report_rebase(ctx: &Context<'_>, result: Result<ExitStatus>) -> Re
     for path in ["rebase-merge/autostash", "rebase-apply/autostash"] {
         if ctx.repo.layout.git_dir.join(path).is_file() {
             eprintln!(
-                "Changes saved in {path}. Read the commit from that file in the Git directory; recover with 'git stash apply <commit>' in a clean worktree."
+                "Verify that {path} in the Git directory matches the original commit ID before running 'git stash apply <commit>' in a clean worktree. Do not use a changed receipt."
             );
         }
     }

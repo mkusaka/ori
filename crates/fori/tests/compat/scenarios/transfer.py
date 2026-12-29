@@ -76,6 +76,76 @@ def listing_sort(r):
     yield step('-C', '..', 'ls-remote', '--sort=refname:lstrip=2', 'repo')
 
 
+def listing_short_names(r):
+    seed(r)
+    for name in ('a', 'g', 'v10', 'v2'):
+        r.setup('branch', name)
+    r.setup('tag', 'a')
+    r.setup('tag', '-am', 'tag', 'b')
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/a')
+    r.setup('symbolic-ref', 'refs/heads/other', 'refs/heads/g')
+    r.setup('update-ref', 'refs/remotes/g/HEAD', 'HEAD')
+    r.setup('update-ref', 'refs/tags/heads/a', 'HEAD')
+    r.setup('pack-refs', '--all')
+    r.setup('init', '-q', '--object-format='+r.algo, '../empty')
+    for key in ('refname:short', '-v:refname:short', 'symref:short'):
+        args = ('ls-remote', '--symref', '--sort='+key)
+        yield step(*args, '.')
+        yield step('-c', 'core.warnAmbiguousRefs=false', *args, '.')
+        yield step('-C', '../empty', *args, '../repo')
+    yield step('ls-remote', '--branches', '--sort=refname:short', '.')
+
+
+def listing_local_head(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('tag', 'v1')
+    r.setup('clone', '-q', '--no-local', '.', '../peer')
+    r.setup('-C', '../peer', 'switch', '-qc', 'side')
+    r.setup('pack-refs', '--all')
+    for key in ('HEAD', '-HEAD', '-flag', 'worktreepath', 'HEAD:bad'):
+        yield step('ls-remote', '--sort=-refname', '--sort='+key, '../peer')
+    r.setup('switch', '--detach', '-q')
+    yield step('ls-remote', '--sort=HEAD', '../peer')
+    r.setup('switch', '--orphan', 'unborn')
+    r.setup('-C', '../peer', 'branch', 'unborn')
+    yield step('ls-remote', '--sort=-HEAD', '../peer')
+
+
+def listing_short_ids(r):
+    seed(r)
+    oid = r.setup('rev-parse', 'HEAD').strip()
+    # The server advertises two unknown IDs with a common prefix. Only local
+    # object names can force an extension beyond the requested minimum.
+    def advertise(n):
+        lo = oid[:n]+b'0'*(len(oid)-n)
+        hi = oid[:n]+b'f'*(len(oid)-n)
+        lines = [hi+b' refs/tags/a\0object-format='+r.algo.encode(), lo+b' refs/tags/z']
+        r.write('input', b''.join(b'%04x'%(len(line)+5)+line+b'\n' for line in lines)+b'0000')
+    advertise(5)
+    r.write('send', b'#!/bin/sh\ncat ../repo/input\ncat\n').chmod(0o755)
+    r.setup('init', '-q', '--object-format='+r.algo, '../empty')
+    for cwd in ('.', '../empty'):
+        args = ('-C', cwd, 'ls-remote', '--upload-pack=../repo/send')
+        for key in ('objectname:short=1', 'objectname:short=+5', '-objectname:short=6',
+                    'objectname:short=100', 'v:objectname:short=4'):
+            yield step(*args, '--sort='+key, '.')
+        yield step(*args, '--sort=objectname:short=8', '--sort=objectname:short=4', '.')
+        for width in ('4', 'auto', 'false'):
+            yield step('-c', 'core.abbrev='+width, *args, '--sort=objectname:short', '.')
+    assert not list((r.base/'empty/.git/objects/pack').glob('*.pack'))
+    r.setup('repack', '-adq')
+    yield step('ls-remote', '--sort=objectname:short=4', '--upload-pack=./send', '.')
+    other = 'sha1' if r.algo == 'sha256' else 'sha256'
+    r.setup('init', '-q', '--object-format='+other, '../other')
+    args = ('-C', '../other', 'ls-remote', '--upload-pack=../repo/send')
+    yield step(*args, '--sort=objectname:short=4', '.')
+    yield step(*args, '--sort=objectname:short', '.')
+    advertise(7)
+    yield step('-c', 'core.abbrev=false', *args, '--sort=objectname:short', '.')
+    yield step(*args, '--sort=objectname:short=2147483648', '.')
+
+
 def listing_versions(r):
     seed(r)
     for name in ('v1', 'v1-pre', 'v1-rc2', 'v1-rc10', 'v1-r', 'v1-post', 'v2', 'v10', 'v01', 'v001'):
@@ -4747,6 +4817,9 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'ls-remote.prefixes': listing_prefixes,
          'ls-remote.reset': listing_reset,
          'ls-remote.sort': listing_sort,
+         'ls-remote.short-names': listing_short_names,
+         'ls-remote.local-head': listing_local_head,
+         'ls-remote.short-ids': listing_short_ids,
          'ls-remote.versions': listing_versions,
          'ls-remote.sort-errors': listing_sort_errors,
          'push.snapshots': push_snapshots, 'push.snapshots-ssh': lambda r: push_snapshots(r, ssh=True),

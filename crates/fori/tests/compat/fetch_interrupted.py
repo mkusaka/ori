@@ -154,7 +154,26 @@ def shallow_retry(base, cli):
         print('shallow retry', name, site, 'PASS', flush=True)
 
 
+def recovery_advice(base, cli):
+    from run import Repo
+    from scenarios.transfer import seed
+    r = Repo(base, overlap.GIT, 'sha1-files')
+    seed(r)
+    replacement = r.setup('rev-parse', 'HEAD').strip()
+    for backend in ('rebase-merge', 'rebase-apply'):
+        path = backend+'/autostash'
+        receipt = r.write('.git/'+path, replacement+b'\n')
+        code, _, err = r.call(cli, ('pull', '--rebase', '--autostash', '.', 'missing'))
+        assert code and err.count(path.encode()) == err.count(b'git stash apply') == 1, err
+        assert b'original commit ID' in err and b'Changes saved in' not in err and replacement not in err, err
+        assert receipt.read_bytes() == replacement+b'\n'
+        receipt.unlink()
+        receipt.parent.rmdir()
+        print(backend, 'unverified receipt not recommended PASS', flush=True)
+
+
 def check(base, cli):
+    recovery_advice(base/'recovery', cli)
     shallow_retry(base/'shallow', cli)
     trace = overlap.build_trace(base)
     overlap.require_dynamic(cli, trace, base)

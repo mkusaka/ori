@@ -113,12 +113,14 @@ struct Row<H: HashKind> {
     name: Range<usize>,
     target: Option<Range<usize>>,
     id: Id<H>,
+    width: usize,
 }
 
 fn list<H: HashKind>(
     peer: Peer,
     opts: &Options,
     config: &Config,
+    layout: Option<&Layout>,
     keys: Result<Vec<sort::Key>>,
     out: &mut dyn Write,
 ) -> io::Result<bool> {
@@ -136,12 +138,12 @@ fn list<H: HashKind>(
         let name_start = arena.len();
         arena.extend_from_slice(item.name);
         if opts.matches(&arena[start..]) {
-            rows.push(Row { name: name_start..arena.len(), target, id });
+            rows.push(Row { name: name_start..arena.len(), target, id, width: 0 });
         }
         if let Some(id) = item.peeled {
             arena.extend_from_slice(b"^{}");
             if opts.matches(&arena[start..]) {
-                rows.push(Row { name: name_start..arena.len(), target: None, id });
+                rows.push(Row { name: name_start..arena.len(), target: None, id, width: 0 });
             }
         }
         Ok(())
@@ -150,7 +152,8 @@ fn list<H: HashKind>(
     if opts.format {
         writeln!(out, "object-format: {}", H::FORMAT.name())?;
     }
-    sort::apply(config, &keys.map_err(io::Error::other)?, &mut rows, &arena);
+    let mut keys = keys.map_err(io::Error::other)?;
+    sort::apply(config, layout, &mut keys, &mut rows, &arena).map_err(io::Error::other)?;
     for row in &rows {
         let name = &arena[row.name.clone()];
         if opts.symref
@@ -275,8 +278,8 @@ fn execute(
         let _ = writeln!(io::stderr().lock(), "From {}", String::from_utf8_lossy(&remote.url));
     }
     let found = match peer.format() {
-        Format::Sha1 => list::<Sha1>(peer, &opts, config, keys, out),
-        Format::Sha256 => list::<Sha256>(peer, &opts, config, keys, out),
+        Format::Sha1 => list::<Sha1>(peer, &opts, config, layout, keys, out),
+        Format::Sha256 => list::<Sha256>(peer, &opts, config, layout, keys, out),
     }
     .map_err(transport_error)?;
     Ok(if opts.exit_code && !found { ExitStatus::NoMatch } else { ExitStatus::Success })
