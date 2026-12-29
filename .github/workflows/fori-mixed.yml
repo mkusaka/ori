@@ -465,20 +465,31 @@ jobs:
             test -x "$HOME/fori-work/$exe"
           done
           echo "FORI=$HOME/fori-work/fori" >> "$GITHUB_ENV"
-      - &volume
+      - &volume-setup
+        id: volume
         if: matrix.shard == 'volume'
         shell: bash
         run: |
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          test -x "$FORI_GIT"
+          test -x "$FORI"
           command -v strace || sudo apt-get install -y strace
-          image=$(mktemp)
-          volume=$(mktemp -d)
-          truncate -s 64M "$image"
-          mkfs.ext4 -q -m 0 -b 4096 "$image"
-          sudo mount -o loop,nodev,nosuid "$image" "$volume"
-          trap 'sudo umount "$volume" && rmdir "$volume" && rm "$image"' EXIT
-          sudo chown "$(id -u):$(id -g)" "$volume"
-          python3 -u "$SUITE/blob_faults.py" --volume "$volume" 2>&1 | tee blobs.log
-          python3 -u "$SUITE/full_volume.py" --upstream "$FORI_GIT" --fori "$FORI" --volume "$volume" 2>&1 | tee volume.log
+      - &volume-kernel
+        name: Recover from kernel ENOSPC on a private filesystem
+        if: &on-volume ${{ !cancelled() && steps.volume.outcome == 'success' }}
+        run: bash crates/fori/ci/volume.sh kernel
+      - &volume-add
+        name: Interrupt add blob workers and publication
+        if: *on-volume
+        run: bash crates/fori/ci/volume.sh add
+      - &volume-commit
+        name: Interrupt commit blob workers and publication
+        if: *on-volume
+        run: bash crates/fori/ci/volume.sh commit
+      - &volume-stash
+        name: Interrupt stash blob workers and publication
+        if: *on-volume
+        run: bash crates/fori/ci/volume.sh stash
       - if: matrix.shard != 'volume'
         shell: bash
         env:
@@ -526,7 +537,11 @@ jobs:
       - *checkout
       - *io-setup
       - *io-build
-      - *volume
+      - *volume-setup
+      - *volume-kernel
+      - *volume-add
+      - *volume-commit
+      - *volume-stash
       - *io-results
   series-x64-tools:
     needs: plan

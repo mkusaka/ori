@@ -4,6 +4,7 @@ from itertools import combinations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -150,6 +151,123 @@ raise SystemExit(3 if seed == 54 else 0)
                        log.replace('sha1-files', 'sha256-files'), log.replace('100 steps', '99 steps')):
             with self.assertRaises(ValueError):
                 audit(broken, members)
+
+
+class VolumeTrials(unittest.TestCase):
+    SCRIPT = Path(__file__).resolve().parents[2] / 'ci/volume.sh'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='volume trials ')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        tools = self.root / 'bin'
+        tools.mkdir()
+        # A private PATH keeps real privilege and filesystem tools out of reach.
+        for name in ('mktemp', 'mkdir', 'id', 'rm', 'rmdir', 'tee'):
+            (tools / name).symlink_to(shutil.which(name))
+        mock = tools / 'mock'
+        mock.write_text('''#!/bin/sh
+set -eu
+name=${0##*/}
+if [ "$name" = sudo ]; then name=$1; shift; fi
+echo "$name" >> events
+case $name in
+  truncate) test "$1 $2" = '-s 64M'; : > "$3" ;;
+  mkfs.ext4) test "$1 $2 $3 $4 $5" = '-q -m 0 -b 4096'; test -f "$6" ;;
+  mount) test "$1 $2" = '-o loop,nodev,nosuid'; test -f "$3"; test -d "$4"; echo "$4" >> mounts ;;
+  mountpoint) test "$1" = -q; test -d "$2" ;;
+  chown) test -d "$2" ;;
+  python3) printf '%s\\n' "$@" >> args; echo "$*" ;;
+  umount) test -d "$1" ;;
+  *) exit 2 ;;
+esac
+if [ "$name" = "$FAIL" ]; then exit 17; fi
+''')
+        mock.chmod(0o755)
+        for name in ('truncate', 'mkfs.ext4', 'sudo', 'mountpoint', 'python3'):
+            (tools / name).symlink_to(mock)
+        self.env = dict(PATH=str(tools), RUNNER_TEMP=str(self.root), FORI_GIT='upstream client',
+                        FORI='native client', SUITE='test suite')
+
+    def trial(self, mode, fail=''):
+        return subprocess.run(['/bin/bash', self.SCRIPT, mode], cwd=self.root,
+                              env=dict(self.env, FAIL=fail), capture_output=True)
+
+    def test_all_commands_get_private_mounts_and_kept_logs(self):
+        from blob_faults import COMMANDS
+
+        commands = [cmd.split()[0] for cmd in COMMANDS]
+        workflow = (self.SCRIPT.parents[3] / '.github/workflows/fori-mixed.yml').read_text()
+        shared = workflow.split('steps: &io-shard', 1)[1].split('  io-macos:', 1)[0]
+        standalone = workflow.split('  io-volume:', 1)[1].split('  series-x64-tools:', 1)[0]
+        self.assertIn("if: matrix.shard == 'volume'", shared)
+        self.assertIn("!cancelled() && steps.volume.outcome == 'success'", shared)
+        self.assertEqual(shared.count('if: *on-volume'), len(commands))
+        self.assertIn('      - *volume-setup\n', standalone)
+        for mode in ['kernel', *commands]:
+            self.assertIn(f'      - &volume-{mode}\n', shared)
+            self.assertIn(f'run: bash crates/fori/ci/volume.sh {mode}\n', shared)
+            self.assertIn(f'      - *volume-{mode}\n', standalone)
+            result = self.trial(mode, 'python3' if mode == 'add' else '')
+            self.assertEqual(result.returncode, 17 if mode == 'add' else 0, result.stderr)
+        mounts = (self.root / 'mounts').read_text().splitlines()
+        self.assertEqual(len(set(mounts)), len(commands) + 1)
+        for mount in mounts:
+            self.assertFalse(Path(mount).parent.exists())
+        expected = ['-u', 'test suite/full_volume.py', '--upstream', 'upstream client', '--fori',
+                    'native client', '--volume', mounts[0]]
+        for mode, mount in zip(commands, mounts[1:]):
+            expected.extend(['-u', 'test suite/blob_faults.py', '--only', mode, '--volume', mount])
+        self.assertEqual((self.root / 'args').read_text().splitlines(), expected)
+        self.assertIn('full_volume.py', (self.root / 'volume.log').read_text())
+        self.assertEqual((self.root / 'blobs.log').read_text().count('blob_faults.py'), len(commands))
+
+    def test_split_commands_request_the_same_blob_sites_as_one_invocation(self):
+        import blob_faults
+
+        # Exercise the harness selector, not the workers, mounts or fault injector.
+        def sites(*args):
+            selected = []
+
+            def record(seed, command, site, trace, volume):
+                self.assertEqual(volume, self.root)
+                selected.append((command, site))
+
+            with patch.object(sys, 'argv', ['blob_faults.py', '--volume', str(self.root), *args]), \
+                    patch.object(blob_faults, 'trial', record), redirect_stdout(StringIO()):
+                blob_faults.main()
+            return selected
+
+        with patch.object(blob_faults.overlap, 'Repo'), patch.object(blob_faults.overlap, 'build_trace'), \
+                patch.object(blob_faults.overlap, 'require_dynamic'):
+            for workers in (2, 3, 4):
+                with self.subTest(workers=workers), patch.object(os, 'sched_getaffinity', create=True,
+                                                                return_value=range(workers)):
+                    original = sites()
+                    split = [trial for mode in ('add', 'commit', 'stash') for trial in sites('--only', mode)]
+                    self.assertEqual(split, original)
+                    self.assertEqual(len(set(split)), len(split))
+                    self.assertEqual([cmd for cmd, site in split if site == 'volume'], list(blob_faults.COMMANDS))
+
+    def test_failed_setup_never_runs_a_trial_on_the_host_filesystem(self):
+        self.assertEqual(self.trial('unknown').returncode, 2)
+        self.assertFalse((self.root / 'events').exists())
+        for stage in ('truncate', 'mkfs.ext4', 'mount', 'mountpoint', 'chown'):
+            with self.subTest(stage=stage):
+                (self.root / 'events').write_text('')
+                result = self.trial('kernel', stage)
+                self.assertEqual(result.returncode, 17, result.stderr)
+                events = (self.root / 'events').read_text().splitlines()
+                self.assertNotIn('python3', events)
+                self.assertEqual('umount' in events, stage in ('mountpoint', 'chown'))
+                self.assertFalse(list(self.root.glob('volume.*')))
+
+    def test_failed_unmount_fails_the_job_and_preserves_the_backing_file(self):
+        result = self.trial('kernel', 'umount')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        mount = Path((self.root / 'mounts').read_text().strip())
+        self.assertTrue(mount.is_dir())
+        self.assertTrue((mount.parent / 'image').is_file())
 
 
 class MixedJobs(unittest.TestCase):
@@ -366,7 +484,9 @@ class MixedJobs(unittest.TestCase):
                 self.assertEqual({row['os'] for row in groups['io_macos']['include']}, {'macos-26'})
                 volume = [row for row in all_rows if row['shard'] == 'volume']
                 self.assertEqual(volume, [dict(os='ubuntu-24.04', shard='volume', writers='')])
-                if not x64:
+                if x64:
+                    self.assertEqual(groups['io_linux']['include'][0], volume[0])
+                else:
                     self.assertEqual(groups['io_volume']['include'], volume)
 
     def test_io_writer_and_durability_coverage_after_rebalancing(self):
