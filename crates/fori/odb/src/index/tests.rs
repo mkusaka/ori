@@ -59,8 +59,18 @@ fn lookup<H: HashKind>(v2: bool) -> Test {
     assert_eq!(index.find(&key)?, Some(pos));
     let first = index.bytes.bytes_read();
     assert!(first < 8192);
+    // Abbreviation checks read both neighbors of the lower bound.
+    for neighbor in [row - 1, row + 1] {
+        assert_eq!(index.id(neighbor as usize)?, id::<H>(neighbor)?);
+    }
+    assert_eq!(index.bytes.bytes_read(), first);
     assert_eq!(index.find(&key)?, Some(pos));
     assert_eq!(index.bytes.bytes_read(), first + 4);
+    // A neighbor in the next bucket still needs exactly one scalar read.
+    let bucket = COUNT / 256;
+    let outside = (row / bucket + 1) * bucket;
+    assert_eq!(index.id(outside as usize)?, id::<H>(outside)?);
+    assert_eq!(index.bytes.bytes_read(), first + 4 + H::LEN);
     assert_eq!(index.crc(row as usize)?, v2.then_some(row));
     assert_eq!(index.physical(pos)?, (row as usize, Some(pos + 32)));
     let rev_bytes = index.rev.get().and_then(Option::as_ref).ok_or("missing rev")?.bytes_read();

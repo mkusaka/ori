@@ -96,6 +96,12 @@ with a 25-minute timeout. Immutable packs are cached by size, OS and Git base;
 bump the workflow cache version when changing fixture revisions. Use a
 case-sensitive volume for the kernel. `--cold` also drops Linux file caches
 on a disposable runner. It requires sudo; don't use it on a shared machine.
+For HEAD and clean status with a cold control, both warm and cold `samples.json`
+pairs include per-start `wait4` means: minor and major faults, system CPU seconds
+(part of total CPU), input blocks and voluntary and involuntary context switches.
+Input blocks are filesystem accounting units, not read calls or distinct pages.
+Switch counts do not measure time blocked. Compare like jobs and reference modes;
+these diagnostics do not enter the speed ratio.
 
 All three scripts accept `--ops` followed by operation names, e.g.
 `--ops diff log-20 fetch-ssh-little`. See `python3 shards.py bench` for the

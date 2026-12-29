@@ -492,8 +492,29 @@ class Measurement(unittest.TestCase):
             )
             self.assertGreater(sample["minor_faults"], 0)
             self.assertGreaterEqual(sample["major_faults"], 0)
+            self.assertLessEqual(0, sample['system_cpu_s'])
+            self.assertLessEqual(sample['system_cpu_s'], sample['cpu_s'])
+            for key in ('input_blocks', 'voluntary_switches', 'involuntary_switches'):
+                self.assertGreaterEqual(sample[key], 0)
             row = bench.measure(exe, command, Path(os.devnull), 1, False)
             self.assertEqual(set(row), {"wall_ns", "cpu_s", "rss_bytes"})
+
+    def test_cold_pair_resources(self):
+        # Simulate both the launcher and the privileged drop; never drop host caches here.
+        from types import SimpleNamespace
+        args = SimpleNamespace(exe='launcher', pairs=1)
+        ok = sp.CompletedProcess([], 0, b'', b'')
+        sample = sp.CompletedProcess([], 0, b'0 500 0.003 4096 12 3 0.002 24 5 2', b'')
+        for cold, starts in [(False, 2), (True, 1)]:
+            row = dict(name='go/head/plain', cold=cold, starts=starts)
+            replies = [ok, ok] + ([ok, sample] if cold else [sample, sample]) * 2
+            with patch.object(bench.os, 'sync') as sync, patch.object(bench.sp, 'run', side_effect=replies):
+                bench.run(row, [['git'], ['fori']], Path(os.devnull), [lambda: None] * 2, args, faults=True)
+            self.assertEqual(sync.call_count, 2 if cold else 0)
+            for side in 'ab':
+                self.assertEqual(row['pairs'][0][side], dict(
+                    wall_ns=500, cpu_s=0.003, rss_bytes=4096, minor_faults=12, major_faults=3,
+                    system_cpu_s=0.002, input_blocks=24, voluntary_switches=5, involuntary_switches=2))
 
     def test_diagnostics(self):
         rows = []

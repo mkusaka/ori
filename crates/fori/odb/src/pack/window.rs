@@ -48,6 +48,13 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         if skip < used as u64 {
             return Ok(&w.bytes[skip as usize..]);
         }
+        if let Some((start, bytes)) = &mut w.previous
+            && pos.wrapping_sub(*start) < bytes.len() as u64
+        {
+            std::mem::swap(bytes, &mut w.bytes);
+            std::mem::swap(start, &mut w.start);
+            return Ok(&w.bytes[(pos - w.start) as usize..]);
+        }
         // Consecutive reads are a scan or a large object. A jump is often
         // a tree followed by its parent just before it in the same page.
         const PAGE: usize = 4096;
@@ -66,7 +73,18 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         } else {
             pos
         };
-        if scan {
+        let mut capacity = if scan { SCAN } else { PAGE };
+        if backward && tail && used == PAGE && self.region.end <= SCAN as u64 {
+            // The whole pack fits. Keep the tail and read only its missing prefix.
+            capacity = w.start as usize;
+            w.previous = Some((w.start, std::mem::take(&mut w.bytes)));
+        } else if w.start == 0 && used == SCAN && self.region.end <= (2 * SCAN) as u64 {
+            // A backward scan reached the beginning. Batch queries can now
+            // alternate between this prefix and the rest of a two-window pack.
+            start = SCAN as u64;
+            capacity = self.region.end as usize - SCAN;
+            w.previous = Some((w.start, std::mem::take(&mut w.bytes)));
+        } else if scan {
             w.previous = None;
         } else if used == PAGE && (pos < w.start || w.previous.is_some()) {
             // Comparing two trees can alternate repeatedly between two pages.
@@ -74,13 +92,10 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
             let (old_start, old) = w.previous.get_or_insert_with(|| (0, Vec::new()));
             std::mem::swap(old, &mut w.bytes);
             std::mem::swap(old_start, &mut w.start);
-            if w.bytes.len() == PAGE && pos.wrapping_sub(w.start) < PAGE as u64 {
-                return Ok(&w.bytes[(pos - w.start) as usize..]);
-            }
         }
         loop {
             w.bytes.clear();
-            w.bytes.reserve_exact(if scan { SCAN } else { PAGE });
+            w.bytes.reserve_exact(capacity);
             rustix::io::pread(self.region.file, rustix::buffer::spare_capacity(&mut w.bytes), start)?;
             // Never expose trailer bytes or growth past the pinned end.
             w.bytes.truncate(usize::try_from(self.region.end - start).unwrap_or(usize::MAX));
@@ -97,6 +112,54 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         self.region.pos = self.region.pos.saturating_add(n as u64);
     }
 }
+#[test]
+fn small_backward_scan_keeps_the_final_page() -> io::Result<()> {
+    use fori_core::Sha1;
+    use std::os::unix::fs::FileExt;
+
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let mut window = Window::<Sha1>::default();
+    let end = 44060;
+    let split = end - 4096;
+    let mut expected = [0; 64];
+    let mut actual = [0; 64];
+    for pos in [end - 127, end - 300, split - 100, split - 20, 12, split, 12] {
+        file.read_exact_at(&mut expected, pos)?;
+        window.cursor(Id::null(), Region { file: &file, pos, end }).read_exact(&mut actual)?;
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(window.bytes.len(), split as usize);
+    assert_eq!(window.previous.as_ref().map(|(start, bytes)| (*start, bytes.len())), Some((split, 4096)));
+    let other = Id::from_bytes(&[1; 20]).ok_or(io::ErrorKind::InvalidData)?;
+    let mut cursor = window.cursor(other, Region { file: &file, pos: split, end: split + 1 });
+    assert_eq!(cursor.fill_buf()?.len(), 1);
+    assert!(window.previous.is_none());
+    Ok(())
+}
+
+#[test]
+fn alternating_batch_reads_keep_the_promoted_prefix() -> io::Result<()> {
+    use fori_core::Sha1;
+    use std::os::unix::fs::FileExt;
+
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    for end in [92800, 131072, 131073] {
+        let mut window = Window::<Sha1>::default();
+        let mut expected = [0; 64];
+        let mut actual = [0; 64];
+        // Alternate between distant objects, then cross the window boundary.
+        for pos in [8192, 12422, 12, 69488, 112, 73285, 65520, 12] {
+            file.read_exact_at(&mut expected, pos)?;
+            window.cursor(Id::null(), Region { file: &file, pos, end }).read_exact(&mut actual)?;
+            assert_eq!(actual, expected);
+        }
+        assert_eq!((window.start, window.bytes.len()), (0, 65536));
+        let tail = window.previous.as_ref().map(|(start, bytes)| (*start, bytes.len()));
+        assert_eq!(tail, (end <= 131072).then_some((65536, end as usize - 65536)));
+    }
+    Ok(())
+}
+
 #[test]
 fn random_probes_share_a_page_before_scanning() -> io::Result<()> {
     use fori_core::Sha1;
