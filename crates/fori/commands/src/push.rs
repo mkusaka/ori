@@ -92,6 +92,10 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             b"--signed" => signed = true,
             b"--no-signed" => signed = false,
             _ if let Some(value) = arg.strip_prefix(b"--signed=") => signed = signing(Some(value))?,
+            b"--no-ipv4" | b"--no-ipv6" if !plumbing => {
+                eprintln!("error: unknown option `{}'", String::from_utf8_lossy(&arg[2..]));
+                return Ok(ExitStatus::Code(129));
+            }
             b"--thin" => opts.thin = true,
             b"--no-thin" => opts.thin = false,
             b"--helper-status" if plumbing => opts.helper_status = true,
@@ -418,8 +422,8 @@ fn push_url<H: HashKind>(
     if opts.depth != 0 && config.raw("push.gpgsign").map(signing).transpose()?.unwrap_or(false) {
         return Err(Error::unsupported("signed push certificates"));
     }
-    if partial && (opts.preview || opts.depth != 0) {
-        return Err(Error::unsupported("partial push in a group or submodule"));
+    if partial && opts.preview && opts.depth == 0 {
+        return Err(Error::unsupported("partial push in a group"));
     }
     let shallow = transfer::shallow::read::<H>(&layout.common_dir.join("shallow"))?;
     let store = ctx.objects::<H>()?;
@@ -636,12 +640,22 @@ fn push_url<H: HashKind>(
     if !required.is_empty() {
         children::verify(ctx, required, &rows, &bases)?;
     }
-    let child_plan = if let Some(specs) = child_specs {
-        if opts.preview || opts.dry || opts.recursion == Recursion::Only {
-            let tips: Vec<_> =
-                rows.iter().filter(|r| r.decision.send() && !r.change.new.is_null()).map(|r| r.change.new).collect();
-            send::objects(&store, &shallow, &tips, &bases, &session.shallow, false)?;
+    let check_partial = partial && opts.preview;
+    if check_partial || (child_specs.is_some() && (opts.preview || opts.dry || opts.recursion == Recursion::Only)) {
+        let tips: Vec<_> =
+            rows.iter().filter(|r| r.decision.send() && !r.change.new.is_null()).map(|r| r.change.new).collect();
+        let mut objects = send::objects(&store, &shallow, &tips, &bases, &session.shallow, false)?;
+        if check_partial {
+            // A child cannot install a promisor pack while siblings are still being checked.
+            objects.ids.extend(objects.bases);
+            let mut present = Vec::new();
+            store.probe(&objects.ids, &mut present)?;
+            if present.contains(&false) {
+                return Err(Error::unsupported("lazy fetch during submodule push"));
+            }
         }
+    }
+    let child_plan = if let Some(specs) = child_specs {
         // A previous nonrecursive push may already have sent the parent
         // commit but not its child. Include up-to-date tips in the check.
         let inspect: Vec<_> = rows
@@ -740,7 +754,7 @@ fn push_url<H: HashKind>(
             store.probe(&objects.bases, &mut present)?;
             let mut present = present.into_iter();
             objects.bases.retain(|_| present.next() == Some(true));
-            if transfer::promisor::ensure(ctx, &store, objects.ids.clone())? {
+            if opts.depth == 0 && transfer::promisor::ensure(ctx, &store, objects.ids.clone())? {
                 refreshed = Some(ctx.objects::<H>()?);
             }
         }
@@ -866,8 +880,8 @@ fn push_url<H: HashKind>(
     Ok(result)
 }
 
-// Never send loose contents under a mismatched name. Leave the missing link
-// for receive-pack to assess per ref, including its own strict fsck policy.
+// A streamed pack commits its count before writing any payload. Verify loose
+// names first so the receiver can assess missing links per ref without a short pack.
 fn verify_loose<H: HashKind>(store: &ObjectStore<H>, ids: &mut Vec<Id<H>>) -> Result<()> {
     let packed = store.pack_membership()?;
     let mut reader = store.reader();
@@ -876,8 +890,7 @@ fn verify_loose<H: HashKind>(store: &ObjectStore<H>, ids: &mut Vec<Id<H>>) -> Re
         if !packed(id)?
             && let Err(error) = reader.stream(id, &mut io::sink())
         {
-            if !matches!(error.reason(), fori_core::Reason::Corrupt(reason) if reason.ends_with(": hash-path mismatch"))
-            {
+            if !error.is_hash_path_mismatch() {
                 return Err(error);
             }
             eprintln!("error: {id}: {error}");
@@ -897,11 +910,11 @@ fn negotiate_push<H: HashKind>(
     outgoing: &[Id<H>],
 ) -> Result<std::collections::BTreeSet<Id<H>>> {
     let config = &ctx.repo.config;
-    let mut tips = remote.field(config, b".negotiationrestrict")?;
+    let tips = remote.field(config, b".negotiationrestrict")?;
     let outgoing = if tips.is_empty() { outgoing } else { &[] };
-    tips.extend(remote.field(config, b".negotiationinclude")?);
+    let include = remote.field(config, b".negotiationinclude")?;
     // Probe the actual push endpoint, not the fetch URL of a split remote.
-    transfer::negotiate::probe(ctx, &config::Remote::new(url, url.to_vec()), &tips, outgoing)
+    transfer::negotiate::probe(ctx, &config::Remote::new(url, url.to_vec()), &tips, &include, outgoing)
 }
 
 fn selection_failure(error: Error, partial: bool) -> Result<ExitStatus> {

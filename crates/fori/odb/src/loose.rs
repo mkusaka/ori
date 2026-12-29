@@ -155,7 +155,7 @@ pub(super) fn decode_with<H: HashKind, W: Write>(
     }
     let actual = hash.finish()?;
     if actual != *id {
-        return Err(Error::corrupt(format!("{actual}: hash-path mismatch")));
+        return Err(Error::hash_path_mismatch(actual));
     }
     *state = Some(decoder.state());
     Ok((kind, size))
@@ -178,6 +178,11 @@ fn reset_inflater_after_partial_header_and_full_read() -> Result<()> {
             assert!(state.is_some());
         }
         assert_eq!(out, data);
+        let wrong = Id::<fori_core::Sha1>::null();
+        let error = decode(encoded.as_slice(), Path::new("blob"), &wrong, Some(&mut io::sink())).unwrap_err();
+        assert!(error.is_hash_path_mismatch());
+        assert!(matches!(error.reason(), fori_core::Reason::Corrupt(_)));
+        assert!(!Error::corrupt(format!("{id}: hash-path mismatch")).is_hash_path_mismatch());
     }
     Ok(())
 }

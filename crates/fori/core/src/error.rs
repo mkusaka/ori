@@ -3,7 +3,13 @@ use std::path::{Path, PathBuf};
 use std::{fmt, io};
 
 /// An error with what is needed to report it and to choose the exit status. One pointer wide, so that results stay small in inner loops.
-pub struct Error(Box<Reason>);
+pub struct Error(Box<Detail>);
+
+// Keep the broad Corrupt classification for callers handling damaged objects.
+enum Detail {
+    General(Reason),
+    HashPathMismatch(Reason),
+}
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -34,6 +40,14 @@ impl Error {
         Reason::Corrupt(what.into()).into()
     }
 
+    pub fn hash_path_mismatch(actual: impl fmt::Display) -> Self {
+        Self(Box::new(Detail::HashPathMismatch(Reason::Corrupt(format!("{actual}: hash-path mismatch").into()))))
+    }
+
+    pub fn is_hash_path_mismatch(&self) -> bool {
+        matches!(*self.0, Detail::HashPathMismatch(_))
+    }
+
     pub fn invalid(what: impl Into<String>) -> Self {
         Reason::Invalid(what.into()).into()
     }
@@ -54,25 +68,27 @@ impl Error {
     }
 
     pub fn reason(&self) -> &Reason {
-        &self.0
+        match &*self.0 {
+            Detail::General(reason) | Detail::HashPathMismatch(reason) => reason,
+        }
     }
 
     /// Whether a file or directory was not there.
     pub fn is_not_found(&self) -> bool {
-        matches!(&*self.0, Reason::Io { source, .. } if source.kind() == io::ErrorKind::NotFound)
+        matches!(self.reason(), Reason::Io { source, .. } if source.kind() == io::ErrorKind::NotFound)
     }
 }
 
 impl From<Reason> for Error {
     #[cold]
     fn from(reason: Reason) -> Self {
-        Self(Box::new(reason))
+        Self(Box::new(Detail::General(reason)))
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &*self.0 {
+        match self.reason() {
             Reason::Io { action, path, source } => write!(f, "cannot {action} '{}': {source}", path.display()),
             Reason::Locked(path) => write!(f, "'{}' exists: another Git process may be at work", path.display()),
             Reason::Corrupt(what) => write!(f, "corrupt data: {what}"),
@@ -86,13 +102,13 @@ impl fmt::Display for Error {
 
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.reason().fmt(f)
     }
 }
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &*self.0 {
+        match self.reason() {
             Reason::Io { source, .. } => Some(source),
             _ => None,
         }

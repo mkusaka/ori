@@ -385,12 +385,15 @@ def recursive_names(r):
     yield step('-C', '../copy', 'ls-files', '--recurse-submodules', '-s')
 
 
-def recursive_push(r):
+def recursive_push(r, partial=False):
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
     r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo)
     r.setup('init', '-qb', 'main', 'sub')
     r.write('sub/file', b'base\n')
     r.setup('-C', 'sub', 'add', 'file')
+    if partial:
+        r.write('sub/other', b'unchanged\n')
+        r.setup('-C', 'sub', 'add', 'other')
     r.setup('-C', 'sub', 'commit', '-qm', 'base')
     r.setup('submodule', 'add', './sub', 'sub')
     r.setup('commit', '-qm', 'initial')
@@ -401,6 +404,11 @@ def recursive_push(r):
     r.write('sub/file', b'next\n')
     r.setup('-C', 'sub', 'commit', '-qam', 'child')
     r.setup('commit', '-qam', 'parent')
+    if partial:
+        r.setup('-C', 'sub', 'config', 'remote.origin.promisor', 'true')
+        # The receiver already has this blob; the outgoing child does not need it.
+        blob = r.setup('-C', 'sub', 'rev-parse', 'HEAD^:other').strip().decode()
+        (r.root/'sub/.git/objects'/blob[:2]/blob[2:]).unlink()
     yield step('push', '--recurse-submodules=check', 'origin', 'HEAD:main')
     yield step('push', '--dry-run', '--recurse-submodules=on-demand', 'origin', 'HEAD:main')
     yield step('-C', '../child.git', 'rev-parse', 'main')
@@ -440,6 +448,7 @@ cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.reade
          'nested.tracked-add': tracked_add, 'nested.mixed-storage': mixed_storage,
          'nested.relative-add': relative_add, 'nested.file-add': file_add,
          'nested.partial-mapping': partial_mapping, 'nested.reconnect': reconnect,
+         'push.partial-child': lambda r: recursive_push(r, True),
          'nested.recursive-names': recursive_names, 'nested.recursive-push': recursive_push, 'nested.recursive-pull': lambda r: recursive_fetch(r, True),
          'nested.merge-resolution': lambda r: merge_links(r, resolution=True),
          'nested.merge-links': merge_links, 'nested.merge-no-base': lambda r: merge_links(r, True),

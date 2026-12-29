@@ -140,7 +140,7 @@ pub(crate) fn only<H: HashKind>(ctx: &crate::Context<'_>, remote: Option<&[u8]>,
     let layout = &ctx.repo.layout;
     let remote = super::config::fetch_remote(config, Some(layout), remote)?;
     let mut output = Vec::new();
-    for id in probe::<H>(ctx, &remote, tips, &[])? {
+    for id in probe::<H>(ctx, &remote, tips, &[], &[])? {
         output.extend_from_slice(id.hex().as_bytes());
         output.push(b'\n');
     }
@@ -151,6 +151,7 @@ pub(crate) fn probe<H: HashKind>(
     ctx: &crate::Context<'_>,
     remote: &super::config::Remote<'_>,
     tips: &[&[u8]],
+    include: &[&[u8]],
     outgoing: &[Id<H>],
 ) -> Result<std::collections::BTreeSet<Id<H>>> {
     let config = &ctx.repo.config;
@@ -166,13 +167,44 @@ pub(crate) fn probe<H: HashKind>(
         let pos = history.position(id)?;
         queue.enqueue(&mut history, pos, State::default())?;
     }
-    for tip in tips {
-        if tip.iter().any(|c| matches!(c, b'*' | b'?' | b'[')) {
-            return Err(Error::unsupported("negotiation tip pattern"));
+    let mut buf = Vec::new();
+    let mut extra = std::collections::BTreeSet::new();
+    for (index, tip) in tips.iter().chain(include).enumerate() {
+        let unconditional = index >= tips.len();
+        let mut add = |id| -> Result<()> {
+            if unconditional {
+                if store.header(&id)?.0 == fori_core::ObjectKind::Commit {
+                    extra.insert(id);
+                } else {
+                    eprintln!("error: Object {id} not a commit");
+                }
+            } else if let Some(commit) = crate::ranges::peel(&store, id, &mut buf)? {
+                let pos = history.position(commit)?;
+                queue.enqueue(&mut history, pos, State::default())?;
+            }
+            Ok(())
+        };
+        if !tip.iter().any(|c| matches!(c, b'*' | b'?' | b'[')) {
+            add(crate::revision::resolve::<H>(ctx, tip)?.id)?;
+            continue;
         }
-        let id = crate::revision::resolve::<H>(ctx, tip)?.id;
-        let pos = history.position(id)?;
-        queue.enqueue(&mut history, pos, State::default())?;
+        let refs = crate::effects::refs::store::<H>(ctx)?;
+        let pattern = crate::ranges::groups::pattern(b"refs/", tip);
+        let mut matched = false;
+        crate::ranges::ref_pages(refs.as_ref(), b"refs/", |page| {
+            for row in page.rows().filter(|row| pattern.matches(row.name)) {
+                matched = true;
+                add(row.id)?;
+            }
+            Ok(())
+        })?;
+        if !matched {
+            let option = if unconditional { "include" } else { "restrict" };
+            eprintln!(
+                "warning: ignoring --negotiation-{option}={} because it does not match any refs",
+                String::from_utf8_lossy(tip)
+            );
+        }
     }
     let options = super::server::Options::select(config, remote.name, &[])?;
     let peer = options.apply(super::open_remote(config, &ctx.cwd, remote)?)?;
@@ -190,13 +222,15 @@ pub(crate) fn probe<H: HashKind>(
     let mut rounds = 0usize;
     loop {
         haves.clear();
+        // Includes are unconditional offers, not roots for a walk through their parents.
+        haves.extend(extra.iter().copied());
         for _ in 0..batch {
             let Some(id) = queue.next(&mut history, algorithm, &session)? else { break };
-            if store.stored(&id)? {
+            if !extra.contains(&id) && store.stored(&id)? {
                 haves.push(id);
             }
         }
-        if haves.is_empty() {
+        if haves.is_empty() || (rounds != 0 && haves.len() == extra.len()) {
             break;
         }
         session.probe(&haves, &mut reply).map_err(transport_error)?;

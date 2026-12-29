@@ -1840,7 +1840,7 @@ def push_urls(r):
         assert r.setup('-C', '../'+name, 'rev-parse', 'topic') == r.setup('rev-parse', expected)
 
 
-def push_negotiate(r):
+def push_negotiate(r, wildcard=False):
     import json
     from pathlib import Path
     from tempfile import TemporaryDirectory
@@ -1850,6 +1850,11 @@ def push_negotiate(r):
     r.setup('push', '-q', 'up', 'main:refs/heads/hidden')
     r.setup('-C', '../sink', 'config', 'receive.hideRefs', 'refs/heads/hidden')
     r.setup('config', 'push.negotiate', 'true')
+    if wildcard:
+        r.setup('branch', 'base/one')
+        r.setup('tag', '-am', 'base', 'annotated')
+        r.setup('config', 'remote.up.negotiationRestrict', 'tags/annot*')
+        r.setup('config', 'remote.up.negotiationInclude', 'refs/heads/base/?n[e]')
     # A second path reuses the blob already present in the hidden base.
     r.write('b', b'first\n')
     r.setup('add', 'b')
@@ -1865,6 +1870,11 @@ def push_negotiate(r):
     yield step('-c', 'protocol.version=0', 'push', '--porcelain', 'up', 'main')
     assert r.setup('-C', '../sink', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
     yield step('push', '--porcelain', 'up', ':main')
+
+
+def push_invalid_family(r):
+    for flag in ('--no-ipv4', '--no-ipv6'):
+        yield step('push', flag)
 
 
 def push_wrong_name(r):
@@ -2192,6 +2202,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.refmaps': push_refmaps, 'push.tracking-lease': push_tracking_lease,
          'push.group': push_group, 'push.partial': push_partial, 'push.selection': push_selection,
          'push.physical': push_physical, 'push.urls': push_urls, 'push.negotiate': push_negotiate,
+         'push.negotiate-glob': lambda r: push_negotiate(r, True), 'push.invalid-family': push_invalid_family,
          'push.wrong-name': push_wrong_name, 'push.nested': push_nested, 'push.only-rejection': push_only_rejection,
          'push.recursive-partial': lambda r: push_partial(r, True),
          'fetch.legacy-unadvertised': legacy_unadvertised,
