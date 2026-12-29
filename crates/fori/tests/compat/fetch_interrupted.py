@@ -1,9 +1,12 @@
 """Stop native fetch before publication and check the receipt with upstream Git."""
+import errno
 from pathlib import Path
 import sys
 import tempfile
 
+import io_errors
 import overlap
+import writers
 
 
 def competing_tracking(base, cli, trace, table, peer):
@@ -31,10 +34,59 @@ def competing_tracking(base, cli, trace, table, peer):
     assert not r.errors, r.errors
     accepted()
     r.git('fsck --full --strict')
-    print('reftable' if table else 'files', peer, 'tracking update retained')
+    print('reftable' if table else 'files', peer, 'tracking update retained', flush=True)
+
+
+def shallow_retry(base, cli):
+    base.mkdir()
+    trace = overlap.build_trace(base, io_errors=True)
+    seed = overlap.Repo(base/'seed', cli, {}, True, algorithm='sha1')
+    writer = 'fetch-shallow'
+
+    def trial(name, site=None):
+        r = overlap.Repo(base/name, cli, {}, True, seed=seed)
+        cmd, data = writers.prepare(r, writer)
+        p, events = io_errors.run(trace, r.base, r.root, overlap.argv(cli, cmd), r.env,
+                                  data, site, writer, full=bool(site))
+        if site:
+            assert p.returncode, (site, p.stderr)
+            assert (r.dot/'shallow').read_text().splitlines() == [r.incoming]
+            tracking = r.git('for-each-ref --format=%(objectname) refs/remotes/origin/main')
+            assert tracking == (b'' if name == 'publish' else r.incoming.encode()), (site, tracking)
+            if tracking:
+                assert r.git('reflog show --format=%H origin/main') == tracking
+            else:
+                assert r.run('reflog exists refs/remotes/origin/main').returncode == 1
+            writers.check_locks(r)
+            tables = r.dot/'reftable'
+            assert {p.name for p in tables.glob('*.ref')} == set((tables/'tables.list').read_text().splitlines())
+            r.git('fsck --full --strict')
+            r.git(cmd, data)
+        else:
+            p.check_returncode()
+        writers.check_publication(r, writer)
+        writers.check_locks(r)
+        r.git('fsck --full --strict')
+        # Compare every active ref and log across compaction layouts; unlisted files remain in the image.
+        return writers.logical_refs(writers.retry_state(r, 'sha1')), events
+
+    expected, events = trial('control')
+    # Each new table separates runs of list writes. Target both sides of tracking publication.
+    groups = []
+    for op, nth, path in events:
+        if op == 'write' and path == '.git/reftable/tables.list.lock':
+            if not groups or groups[-1][-1][1] + 1 != nth:
+                groups.append([])
+            groups[-1].append((op, nth, path, errno.ENOSPC))
+    assert len(groups) >= 2, groups
+    for name, site in [('publish', groups[0][0]), ('compact', groups[1][-1])]:
+        actual, _ = trial(name, site)
+        assert actual == expected, (site, [k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k)])
+        print('shallow retry', name, site, 'PASS', flush=True)
 
 
 def check(base, cli):
+    shallow_retry(base/'shallow', cli)
     trace = overlap.build_trace(base)
     overlap.require_dynamic(cli, trace, base)
     for table in (False, True):
@@ -93,7 +145,7 @@ def check(base, cli):
         assert (r.dot/'FETCH_HEAD').read_bytes().startswith(tip+b'\t')
         assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
         r.git('fsck --full --strict')
-        print(name, status, 'PASS')
+        print(name, status, 'PASS', flush=True)
 
 
 if __name__ == '__main__':

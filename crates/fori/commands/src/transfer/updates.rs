@@ -85,6 +85,22 @@ fn tracking_edits_require_the_original_tip_or_absence() -> Result<()> {
     Ok(())
 }
 
+// An incomplete candidate lookup is not evidence that the remaining destinations are absent.
+fn complete_destinations<H: HashKind>(page: &RefPage<H>, next: fori_refs::Next) -> Result<&RefPage<H>> {
+    if next == fori_refs::Next::More {
+        return Err(Error::invalid("incomplete fetch destination lookup"));
+    }
+    Ok(page)
+}
+
+#[test]
+fn only_complete_lookups_can_establish_missing_destinations() -> Result<()> {
+    let page = RefPage::<fori_core::Sha1>::default();
+    assert!(complete_destinations(&page, fori_refs::Next::More).is_err());
+    assert!(complete_destinations(&page, fori_refs::Next::Done)?.rows().next().is_none());
+    Ok(())
+}
+
 pub(crate) fn prepare<'a, H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
@@ -146,8 +162,9 @@ pub(crate) fn prepare<'a, H: HashKind>(
         });
     }
     let mut page = RefPage::default();
-    refs.read_batch(Query::Candidates(&targets), &mut page)?;
-    let old: HashMap<_, _> = page.rows().map(|r| (r.name, (r.id, r.symbolic.is_some()))).collect();
+    let next = refs.read_batch(Query::Candidates(&targets), &mut page)?;
+    let old: HashMap<_, _> =
+        complete_destinations(&page, next)?.rows().map(|r| (r.name, (r.id, r.symbolic.is_some()))).collect();
     let mut explicit_symref = false;
     rows.retain_mut(|row| {
         let Some(&(id, symbolic)) = row.dest.and_then(|name| old.get(name.as_bytes())) else { return true };

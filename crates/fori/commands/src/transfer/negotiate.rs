@@ -288,6 +288,63 @@ pub(crate) fn probe<H: HashKind>(
     Ok(common)
 }
 
+// fetch-pack.c:mark_tips visits refs, not detached HEAD. Restrictions replace
+// local refs only; alternate refs are independent negotiation hints.
+pub(super) fn offers<H: HashKind>(
+    ctx: &crate::Context<'_>,
+    store: &ObjectStore<H>,
+    refs: &dyn fori_refs::RefStore<H>,
+    restricted: Option<Vec<Id<H>>>,
+    seeds: Vec<Id<H>>,
+) -> Result<Vec<Id<H>>> {
+    let mut tips = if let Some(tips) = restricted {
+        tips
+    } else {
+        let mut tips = seeds;
+        crate::ranges::ref_pages(refs, b"refs/", |page| {
+            tips.extend(page.rows().map(|row| row.id));
+            Ok(())
+        })?;
+        tips
+    };
+    let config = &ctx.repo.config;
+    if store.dirs().nth(1).is_some()
+        && config.raw("core.alternaterefscommand").is_none()
+        && !config.get("core.alternaterefsprefixes").is_some_and(|s| s.iter().any(|b| b"*?[".contains(b)))
+    {
+        crate::rev_list::alternate_refs(ctx, store, &mut tips)?;
+    }
+    tips.sort_unstable();
+    tips.dedup();
+    let mut reader = store.reader();
+    let mut buf = Vec::new();
+    let mut peeled = false;
+    let mut commits = Vec::with_capacity(tips.len());
+    for id in tips {
+        // Like deref_without_lazy_fetch, ignore missing hints and never hydrate them.
+        match reader.stored_header(&id) {
+            Ok((fori_core::ObjectKind::Commit, _)) => commits.push(id),
+            Ok((fori_core::ObjectKind::Tag, _)) => match crate::ranges::peel(store, id, &mut buf) {
+                Ok(Some(commit)) if store.stored(&commit)? => {
+                    peeled = true;
+                    commits.push(commit);
+                }
+                Ok(_) => (),
+                Err(error) if matches!(error.reason(), fori_core::Reason::Missing(_)) => (),
+                Err(error) => return Err(error),
+            },
+            Ok(_) => (),
+            Err(error) if matches!(error.reason(), fori_core::Reason::Missing(_)) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    if peeled {
+        commits.sort_unstable();
+        commits.dedup();
+    }
+    Ok(commits)
+}
+
 pub(super) fn start_with<H: HashKind>(
     mut session: Session<H>,
     store: &ObjectStore<H>,

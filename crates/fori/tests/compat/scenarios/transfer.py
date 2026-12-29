@@ -136,9 +136,9 @@ def rename_progress(r):
     r.setup('config', 'branch.main.pushRemote', 'parent')
     yield step('-c', 'remote.pushDefault=parent', 'remote', 'rename', '--progress', 'parent', 'other')
     yield step('remote', 'rename', '--no-progress', 'other', 'parent')
-    if r.setup('rev-parse', '--show-ref-format').strip() == b'files':
-        yield step('remote', 'rename', 'parent', 'parent/child')
-        r.setup('rev-parse', '--verify', 'refs/remotes/parent/child')
+    yield step('remote', 'rename', 'parent', 'parent/child')
+    assert r.setup('rev-parse', '--verify', 'refs/remotes/parent/child') == r.setup('rev-parse', 'HEAD')
+    assert not r.setup('for-each-ref', 'refs/remotes/parent/child/child')
 
 
 def remote_remove_mirror(r):
@@ -330,6 +330,37 @@ def filtered(r, ssh=False):
     r.setup('-C', '../client', 'remote', 'add', 'origin', 'fixture:../repo' if ssh else '../repo')
     yield step('-C', '../client', 'fetch', '--porcelain', '--filter=blob:none', 'origin')
     r.setup('-C', '../client', 'fsck', '--full', '--strict')
+
+
+def filter_promisor(r):
+    seed(r)
+    r.write('second', b'another blob\n')
+    r.setup('add', 'second')
+    r.setup('commit', '-qm', 'two files')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    client = ['-C', '../client']
+    r.setup('init', '-q', '-b', 'main', '--ref-format='+refs, '--object-format='+r.algo, '../client')
+    r.setup(*client, 'remote', 'add', 'origin', '../repo')
+    r.setup(*client, 'config', 'remote.origin.partialCloneFilter', 'blob:none')
+    config = r.base/'client/.git/config'
+    before = config.read_bytes()
+    yield step(*client, 'fetch', 'origin')
+    ids = r.setup('rev-parse', 'HEAD:a', 'HEAD:second').splitlines()
+
+    def missing():
+        objects = r.setup(*client, 'rev-list', '--objects', '--missing=print', 'origin/main')
+        return {line[1:] for line in objects.splitlines() if line.startswith(b'?')}
+
+    assert missing() == set(ids) and config.read_bytes() == before
+    receipt = (r.base/'client/.git/FETCH_HEAD').read_bytes()
+    yield step(*client, '-c', 'remote.origin.promisor=false', 'cat-file', '-p', ids[0].decode())
+    assert missing() == {ids[1]}
+    yield step(*client, 'backfill', 'origin/main')
+    assert not missing() and config.read_bytes() == before
+    assert (r.base/'client/.git/FETCH_HEAD').read_bytes() == receipt
+    r.setup(*client, 'fsck', '--full', '--strict')
 
 
 def partial_upgrade(r):
@@ -974,7 +1005,7 @@ def incomplete_tip(r):
     r.setup('-C', '../client', 'fsck', '--full', '--strict')
 
 
-def external_tree(r, partial=False, shallow=False):
+def external_tree(r, partial=False, shallow=False, referenced=False):
     seed(r)
     r.setup('clone', '-q', '--no-hardlinks', '.', '../client')
     if partial:
@@ -987,6 +1018,9 @@ def external_tree(r, partial=False, shallow=False):
     oid = r.setup('rev-parse', 'HEAD:dir').decode().strip()
     path = f'.git/objects/{oid[:2]}/{oid[2:]}'
     r.write('../client/'+path, (r.cwd/path).read_bytes())
+    if referenced:
+        # Deepening must not stop at a local ref to this incomplete tree.
+        r.setup('-C', '../client', 'update-ref', 'refs/remotes/other/tree', oid)
     ids = r.setup('rev-parse', 'HEAD', 'HEAD:')
     r.write('.git/partial.pack', r.setup('pack-objects', '--stdout', data=ids))
     r.write('.git/send-pack', b'#!/bin/sh\ncat >/dev/null\ncat partial.pack\n').chmod(0o755)
@@ -1078,6 +1112,63 @@ def fetch_packets(r, *args):
             return path.read_bytes()
         finally:
             del r.env['GIT_TRACE_PACKET']
+
+
+def negotiation_objects(r):
+    seed(r)
+    r.setup('tag', '-am', 'inner', 'inner')
+    r.setup('tag', '-am', 'outer', 'outer', 'inner')
+    r.setup('tag', '-am', 'blob', 'blob', 'HEAD:a')
+    base = r.setup('rev-parse', 'HEAD').strip()
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('commit', '-qm', 'next', '--allow-empty')
+    for name, targets, extra, offered in [
+            ('noncommit', [('remotes/up/file', 'HEAD:a'), ('remotes/up/tree', 'HEAD:'),
+                           ('tags/blob', 'blob')], [], False),
+            ('tracking', [('remotes/up/tag', 'outer')], [], True),
+            ('tag', [('tags/outer', 'outer'), ('tags/inner', 'inner')], ['--depth=2'], True),
+            ('custom', [('custom/tip', 'HEAD^')], [], True),
+            ('restricted', [('custom/tip', 'HEAD^')], ['--negotiation-tip=missing'], False),
+            ('detached', [], [], False)]:
+        client = ['-C', '../'+name]
+        r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '--ref-format='+refs, client[1])
+        r.setup(*client, 'fetch', '-q', '--no-tags', '../repo', 'refs/tags/outer', 'refs/tags/blob')
+        for ref, obj in targets:
+            oid = r.setup('rev-parse', obj).decode().strip()
+            r.setup(*client, 'update-ref', 'refs/'+ref, oid)
+        if name == 'detached':
+            r.setup(*client, 'update-ref', '--no-deref', 'HEAD', base.decode())
+        packets = yield from fetch_packets(r, *client, 'fetch', '--no-tags', *extra, '../repo',
+                                           'main:refs/remotes/new/main')
+        haves = [line.split(b'fetch> have ')[1] for line in packets.splitlines() if b'fetch> have ' in line]
+        assert haves == ([base] if offered else []), (name, haves)
+        assert r.setup(*client, 'rev-parse', 'new/main') == r.setup('rev-parse', 'HEAD')
+        r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def negotiation_alternate(r):
+    seed(r)
+    base = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('tag', '-am', 'alternate', 'only')
+    r.setup('clone', '-q', '--bare', '.', '../alt')
+    r.setup('-C', '../alt', 'config', 'remote.origin.url', '../repo')
+    r.setup('-C', '../alt', 'update-ref', '-d', 'refs/heads/main')
+    r.setup('commit', '-qm', 'next', '--allow-empty')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    for name, prefix, args, offered in [
+            ('normal', 'refs/tags', [], True),
+            ('restricted', 'refs/tags', ['--negotiation-restrict=missing'], True),
+            ('depth', 'refs/tags', ['--depth=2'], True),
+            ('excluded', 'refs/heads', [], False)]:
+        client = ['-C', '../'+name]
+        r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '--ref-format='+refs, client[1])
+        r.write(client[1]+'/.git/objects/info/alternates', b'../../../alt/objects\n')
+        packets = yield from fetch_packets(r, *client, '-c', 'core.alternateRefsPrefixes='+prefix,
+                                           'fetch', '--no-tags', *args, '../repo', 'main:refs/heads/new')
+        haves = [line.split(b'fetch> have ')[1] for line in packets.splitlines() if b'fetch> have ' in line]
+        assert haves == ([base] if offered else []), (name, haves)
+        assert r.setup(*client, 'rev-parse', 'new') == r.setup('rev-parse', 'HEAD')
+        r.setup(*client, 'fsck', '--full', '--strict')
 
 
 def refetch_changed(r):
@@ -3569,6 +3660,8 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.parallel-receipts': parallel_receipts,
          'fetch.custom-prune': custom_prune,
          'fetch.negotiation-include': negotiation_include,
+         'fetch.negotiation-objects': negotiation_objects,
+         'fetch.negotiation-alternate': negotiation_alternate,
          'ls-remote.legacy': legacy_listing,
          'push.snapshots': push_snapshots, 'push.snapshots-ssh': lambda r: push_snapshots(r, ssh=True),
          'push.mirror': push_mirror, 'push.late-exit': push_late_exit, 'transfer.disconnect': transfer_disconnect, 'push.shallow': push_shallow,
@@ -3580,6 +3673,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'clone.dissociate': clone_dissociate,
          'clone.corrupt-ref': clone_corrupt_ref, 'clone.implicit-suffix': clone_implicit_suffix,
          'clone.inferred': clone_detached_source, 'clone.shared': clone_shared, 'clone.attributes': clone_attributes, 'clone.blob-limit': blob_limit,
+         'fetch.filter-promisor': filter_promisor,
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),
          'clone.shallow-source': shallow_source, 'clone.shallow-source-ssh': lambda r: shallow_source(r, ssh=True),
          'fetch.depth': depth, 'fetch.depth-ssh': lambda r: depth(r, ssh=True),
@@ -3658,6 +3752,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.incomplete-tip': incomplete_tip, 'fetch.external-tree': external_tree,
          'fetch.external-tree-promisor': lambda r: external_tree(r, partial=True),
          'fetch.depth-external-tree': lambda r: external_tree(r, shallow=True),
+         'fetch.depth-referenced-tree': lambda r: external_tree(r, shallow=True, referenced=True),
          'fetch.shallow-date': shallow_date,
          'fetch.hidden-parent': hidden_parent,
          'fetch.recursive-branch': recursive_branch,

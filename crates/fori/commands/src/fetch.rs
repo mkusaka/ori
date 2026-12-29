@@ -605,7 +605,7 @@ fn remote_policy(ctx: &Context<'_>, remote: &Remote<'_>, opts: &mut Options) -> 
     let name = std::str::from_utf8(remote.name).ok();
     let configured_filter = remote.field(config, b".partialclonefilter")?.last().copied().filter(|_| !opts.no_filter);
     let promisor = ctx.repo.layout.partial_clone.as_deref() == Some(remote.name)
-        || name.map(|name| config.boolean(&format!("remote.{name}.promisor"), false)).transpose()?.unwrap_or(false);
+        || name.map(|name| transfer::promisor::configured(config, name)).transpose()?.unwrap_or(false);
     // Git uses the literal URL as the promisor subsection. Never persist userinfo or query credentials.
     if (opts.filter.is_some() || opts.auto_filter)
         && !config::names(config).contains(remote.name)

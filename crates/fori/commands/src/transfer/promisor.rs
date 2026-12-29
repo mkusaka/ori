@@ -6,6 +6,19 @@ use fori_core::{Error, HashKind, Id, Reason, Result};
 use fori_odb::ObjectStore;
 use std::os::unix::ffi::OsStrExt;
 
+// Git promisor-remote.c: a default filter independently registers a promisor.
+pub(crate) fn configured(config: &fori_repo::Config, name: &str) -> Result<bool> {
+    if name.starts_with('/') {
+        return Ok(false);
+    }
+    let enabled = config.boolean(&format!("remote.{name}.promisor"), false)?;
+    match config.raw(&format!("remote.{name}.partialclonefilter")) {
+        Some(None) => Err(Error::invalid("missing partial clone filter")),
+        Some(Some(_)) => Ok(true),
+        None => Ok(enabled),
+    }
+}
+
 pub(crate) fn literal_url(url: &[u8]) -> bool {
     (url.starts_with(b"./") || url.starts_with(b"../") || url.starts_with(b"/") || absolute_url(url)) && safe_name(url)
 }
@@ -252,7 +265,7 @@ pub(crate) fn download_from<H: HashKind>(
             continue;
         }
         let Ok(key) = std::str::from_utf8(name) else { continue };
-        if config.boolean(&format!("remote.{key}.promisor"), false)? {
+        if configured(config, key)? {
             remotes.push(name);
         }
     }
