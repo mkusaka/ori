@@ -139,6 +139,100 @@ def replaced_table(base, trace, target):
     r.git('fsck --full --strict')
 
 
+def changed_stack(base, trace, command, *, adopt=False):
+    r = Repo(base, FORI, trace, True)
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    r.git('branch topic')
+    directory = r.dot / 'reftable'
+    listing = directory / 'tables.list'
+    lock = directory / 'tables.list.lock'
+    original = listing.read_bytes()
+    before = set(directory.glob('*.ref'))
+    saved = base / 'held'
+    expected = base / 'peer-list'
+
+    def publish_peer():
+        # Simulate a displaced lock restored with its original inode and bytes.
+        lock.rename(saved)
+        try:
+            if adopt:
+                table, = set(directory.glob('*.ref')) - before
+                peer = base / 'peer'
+                peer.write_bytes(original + os.fsencode(table.name) + b'\n')
+                peer.replace(listing)
+            else:
+                r.git('update-ref refs/heads/peer HEAD')
+            expected.write_bytes(listing.read_bytes())
+        finally:
+            saved.rename(lock)
+
+    r.overlap(command, 'after-link ref', 'show-ref --verify refs/heads/main', pause_candidate=True,
+              held=('reftable/tables.list.lock',), receipt=publish_peer, success=(False, True))
+    check(not r.errors and listing.read_bytes() == expected.read_bytes(), (command, r.errors))
+    check(r.oid('topic') == r.b and r.oid('new' if adopt else 'peer') == r.b, command)
+    if not adopt:
+        check(not r.git('for-each-ref refs/heads/new'), command)
+    check({p.name for p in directory.glob('*.ref')} == set(listing.read_text().splitlines()), command)
+    check(not list(directory.glob('*.lock')), command)
+    r.git('fsck --full --strict')
+
+
+def compaction_input(base, trace, target):
+    r = Repo(base, FORI, trace, True)
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    r.git('branch topic')
+    directory = r.dot / 'reftable'
+    listing = directory / 'tables.list'
+    original = listing.read_bytes()
+    member = directory / original.decode().splitlines()[-1]
+    path = member if target == 'member' else member.with_name(member.name + '.lock')
+    peer = base / 'peer'
+
+    def replace():
+        stat = path.stat()
+        peer.write_bytes(path.read_bytes())
+        os.utime(peer, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        path.unlink()
+        path.hardlink_to(peer)
+
+    r.overlap('pack-refs --all', 'after-link ref', 'show-ref --verify refs/heads/main',
+              pause_candidate=True, held=('reftable/tables.list.lock',), receipt=replace, success=(False, True))
+    check(not r.errors and listing.read_bytes() == original and path.samefile(peer), (target, r.errors))
+    check({p.name for p in directory.glob('*.ref')} == set(listing.read_text().splitlines()), target)
+    if target == 'lock':
+        path.unlink()  # Our fixture owns the replacement, not the compactor.
+    check(not list(directory.glob('*.lock')) and r.oid('topic') == r.b, target)
+    r.run('pack-refs --all', exe=FORI).check_returncode()
+    r.git('fsck --full --strict')
+
+
+def compaction_suffix(base, trace, duplicate):
+    r = Repo(base, FORI, trace, True)
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    r.git('branch topic')
+    directory = r.dot / 'reftable'
+    listing = directory / 'tables.list'
+    original = listing.read_bytes()
+    last = original.splitlines(keepends=True)[-1]
+
+    def repeat():
+        listing.write_bytes(original + last)
+
+    # A real append while the list is unlocked must remain eligible for compaction.
+    r.overlap('pack-refs --all', 'after-unlink tables.list.lock',
+              'show-ref --verify refs/heads/main' if duplicate else 'update-ref refs/heads/peer HEAD',
+              pause_candidate=True, receipt=repeat if duplicate else None, success=(not duplicate, True))
+    check(not r.errors, r.errors)
+    if duplicate:
+        check(listing.read_bytes() == original + last, 'compacted a repeated member')
+        listing.write_bytes(original)
+    else:
+        check(r.oid('peer') == r.b and len(listing.read_bytes().splitlines()) == 2, 'lost appended table')
+    check({p.name for p in directory.glob('*.ref')} == set(listing.read_text().splitlines()), 'stale tables')
+    check(not list(directory.glob('*.lock')) and r.oid('topic') == r.b, 'lost compaction input')
+    r.git('fsck --full --strict')
+
+
 def nested_failure(base, trace, source, dest, *, packed=False):
     r = Repo(base, FORI, trace, False)
     r.git(f'branch {source}')
@@ -317,6 +411,14 @@ if __name__ == '__main__':
             replaced_table(root / 'replacement' / target, injection, target)
         trace = build_trace(root)
         require_dynamic(FORI, trace, root)
+        update = 'update-ref refs/heads/new HEAD'
+        changed_stack(root / 'append-peer', trace, update)
+        changed_stack(root / 'adopt-peer', trace, update, adopt=True)
+        changed_stack(root / 'compact-peer', trace, 'pack-refs --all')
+        for target in ('member', 'lock'):
+            compaction_input(root / 'input' / target, trace, target)
+        for duplicate in (False, True):
+            compaction_suffix(root / f'suffix-{duplicate}', trace, duplicate)
         collapse_replacement(root / 'collapse-peer', trace)
         expansion_replacement(root / 'expand-peer', trace)
         expansion_obstruction(root / 'obstruct', trace)

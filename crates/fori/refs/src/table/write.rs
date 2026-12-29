@@ -33,6 +33,11 @@ pub(super) struct Publication {
 }
 use crate::publish::{adjust, check_draft};
 
+pub(super) enum ListEdit<'a> {
+    Append(Option<Publication>),
+    Compact { prefix: &'a [u8], suffix: &'a [&'a str], check_inputs: &'a dyn Fn() -> Result<()> },
+}
+
 impl Publication {
     fn install(self) -> Result<(PathBuf, fs::Metadata)> {
         let expected = self.table.file().metadata().map_err(|e| Error::io("inspect table", self.table.path(), e))?;
@@ -41,14 +46,11 @@ impl Publication {
         Ok((self.path, expected))
     }
 
-    pub(super) fn publish(
-        self,
-        mut list: Lock,
-        prefix: &[u8],
-        suffix: &[&str],
-        deletion: Option<Publication>,
-        settings: Settings,
-    ) -> Result<()> {
+    pub(super) fn publish(self, mut list: Lock, original: &[u8], edit: ListEdit<'_>, settings: Settings) -> Result<()> {
+        let (prefix, suffix, deletion, validate) = match edit {
+            ListEdit::Append(delete) => (original, &[][..], delete, None),
+            ListEdit::Compact { prefix, suffix, check_inputs } => (prefix, suffix, None, Some(check_inputs)),
+        };
         let sync = settings.sync;
         adjust(self.table.file(), self.table.path(), settings.shared)?;
         adjust(list.file(), list.path(), settings.shared)?;
@@ -64,11 +66,17 @@ impl Publication {
         // A failed list write or close must not strand an unlisted immutable table.
         let owner = list.file().metadata().map_err(|e| Error::io("inspect list lock", list.path(), e))?;
         let lock_path = list.path().to_owned();
+        let list_path = lock_path.with_file_name("tables.list");
         let list = list.close()?;
         let mut installed = Vec::new();
         // Only undo our successful links, while the same list lock still excludes other writers.
         let rollback = |installed: &[(PathBuf, fs::Metadata)]| {
             for (path, expected) in installed {
+                // Never roll back a link already adopted by another list.
+                let current = super::read_list(&list_path)?;
+                if super::list_names(&current, false)?.any(|name| path.file_name() == Some(name.as_ref())) {
+                    continue;
+                }
                 check_draft(&lock_path, &owner)?;
                 if let Err(error) = check_draft(path, expected) {
                     eprintln!("warning: leaving unpublished table in place: {error}");
@@ -81,6 +89,13 @@ impl Publication {
         let install = || {
             for draft in std::iter::once(self).chain(deletion) {
                 installed.push(draft.install()?);
+            }
+            if let Some(check_inputs) = validate {
+                check_inputs()?;
+            }
+            // Even an intact lock may have been displaced and put back during a peer update.
+            if super::read_list(&list_path)? != original {
+                return Err(Error::invalid("tables.list changed during reference publication"));
             }
             // A replaced table or list lock must never become the new visible stack.
             for (path, expected) in &installed {
@@ -117,7 +132,7 @@ impl TablePrepared<'_> {
                 Pending::Verify(lock) => late = late.and(lock.close().map(drop)),
                 Pending::Write { dir, list, prefix, min, index, bytes } => {
                     let publication = stage(&dir, min, index, &bytes, self.settings.sync)?;
-                    publication.publish(list, &prefix, &[], None, self.settings)?;
+                    publication.publish(list, &prefix, ListEdit::Append(None), self.settings)?;
                     late = late.and((self.auto_compact)(&dir, self.settings));
                 }
             }
@@ -456,10 +471,10 @@ impl<H: HashKind> Reftable<H> {
             let delete = stage(&backend.dir, last, last, &data, self.settings.sync)?;
             adjust(delete.table.file(), delete.table.path(), self.settings.shared)?;
             let deletion = delete.name.clone();
-            publication.publish(list, &snapshot.list, &[], Some(delete), self.settings)?;
+            publication.publish(list, &snapshot.list, ListEdit::Append(Some(delete)), self.settings)?;
             super::compact::before_deletion::<H>(&backend.dir, self.settings, &deletion)?;
         } else {
-            publication.publish(list, &snapshot.list, &[], None, self.settings)?;
+            publication.publish(list, &snapshot.list, ListEdit::Append(None), self.settings)?;
         }
         super::compact::auto::<H>(&backend.dir, self.settings)
     }

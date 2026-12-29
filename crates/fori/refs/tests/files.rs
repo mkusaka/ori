@@ -187,14 +187,20 @@ fn failed_stack_open_is_empty_only_for_display() -> Test {
         logs: LogPolicy::Normal,
         hook: None,
     };
-    for suffix in [b"missing.ref\n".as_slice(), b"../bad.ref\n", b"\xff.ref\n"] {
-        let damaged = [bytes.as_slice(), suffix].concat();
+    for damaged in [
+        [bytes.as_slice(), b"missing.ref\n"].concat(),
+        [bytes.as_slice(), b"../bad.ref\n"].concat(),
+        [bytes.as_slice(), b"\xff.ref\n"].concat(),
+        bytes.strip_suffix(b"\n").ok_or("unterminated fixture")?.to_vec(),
+    ] {
         fs::write(&list, &damaged)?;
         let display = backend().for_display()?;
         assert!(display.resolve(head)?.id.is_none());
         assert!(display.prepare(transaction()).is_err());
         assert!(backend().verify(std::path::Path::new(""), |_| {}).is_err());
         assert!(backend().prepare(transaction()).is_err());
+        assert!(backend().optimize(false).is_err());
+        assert!(backend().optimize_required().is_err());
         assert_eq!(fs::read(&list)?, damaged);
         assert!(!list.with_extension("list.lock").exists());
     }

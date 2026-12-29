@@ -17,6 +17,30 @@ use std::{
 };
 pub use write::TablePrepared;
 
+fn read_list(path: &std::path::Path) -> Result<Vec<u8>> {
+    let bytes = fs::read(path).map_err(|e| Error::io("read tables.list", path, e))?;
+    // Appending to an incomplete record would concatenate two table names.
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        return Err(Error::corrupt("unterminated reftable list"));
+    }
+    Ok(bytes)
+}
+
+fn list_names(bytes: &[u8], verify: bool) -> Result<impl Iterator<Item = &str>> {
+    let invalid = || Error::corrupt("invalid table name");
+    let list = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    let names = list.split('\n').filter(|name| !name.is_empty());
+    for name in names.clone() {
+        if (!verify && !name.ends_with(".ref"))
+            || matches!(name, "." | ".." | "tables.list")
+            || name.contains(['/', '\\', ':', '\0'])
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(names)
+}
+
 // Git reftable/stack.c:reftable_stack_reload_maybe_reuse gives concurrent compaction
 // three seconds. Only a missing member with a changed list warrants another read.
 fn reload<T>(mut attempt: impl FnMut() -> Result<Option<T>>) -> Result<T> {
@@ -159,19 +183,12 @@ impl<H: HashKind> Reftable<H> {
         let path = self.dir.join("tables.list");
         let mut cache = self.cache.lock().map_err(|_| Error::invalid("reftable cache unavailable"))?;
         reload(|| {
-            let list = fs::read(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
+            let list = read_list(&path)?;
             if !verify && cache.list == list {
                 return Ok(Some(Arc::clone(&cache)));
             }
             let mut next = Snapshot::default();
-            for line in list.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
-                let name = std::str::from_utf8(line).map_err(|_| Error::corrupt("invalid table name"))?;
-                if (!verify && !name.ends_with(".ref"))
-                    || matches!(name, "." | ".." | "tables.list")
-                    || name.contains(['/', '\\', ':', '\0'])
-                {
-                    return Err(Error::corrupt("invalid table name"));
-                }
+            for name in list_names(&list, verify)? {
                 let file = self.dir.join(name);
                 if verify && file.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
                     return Err(Error::corrupt("invalid table file type"));
