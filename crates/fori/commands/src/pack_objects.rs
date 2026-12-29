@@ -33,6 +33,7 @@ struct Plan {
     name_hash_v2: bool,
     missing: Missing,
     exclude_promisor: bool,
+    best_effort: bool,
     unpacked: bool,
     incremental: bool,
     include_tag: bool,
@@ -159,7 +160,12 @@ pub(super) fn run_with_boundary(
             b"--missing=allow-any" => plan.missing = Missing::Any,
             b"--missing=allow-promisor" => plan.missing = Missing::Promisor,
             bytes if bytes.starts_with(b"--missing=") => return Err(Error::invalid("invalid value for --missing")),
-            b"--exclude-promisor-objects" => plan.exclude_promisor = true,
+            b"--exclude-promisor-objects" | b"--no-exclude-promisor-objects" => {
+                plan.exclude_promisor = arg == "--exclude-promisor-objects";
+            }
+            b"--exclude-promisor-objects-best-effort" | b"--no-exclude-promisor-objects-best-effort" => {
+                plan.best_effort = arg == "--exclude-promisor-objects-best-effort";
+            }
             b"--unpacked" => plan.unpacked = true,
             b"--pack-loose-unreachable" | b"--no-pack-loose-unreachable" => {
                 plan.pack_loose = arg == "--pack-loose-unreachable"
@@ -232,6 +238,24 @@ pub(super) fn run_with_boundary(
     if plan.write_bitmap {
         plan.bitmaps = false;
     }
+    if plan.best_effort {
+        if plan.exclude_promisor {
+            return Err(Error::invalid("incompatible promisor exclusion modes"));
+        }
+        if plan.loosen.is_some()
+            || plan.pack_loose
+            || plan.write_bitmap
+            || plan.filter.is_some()
+            || plan.unpacked
+            || plan.shallow
+            || opts.thin
+        {
+            return Err(Error::unsupported("partial best-effort pack selection"));
+        }
+        plan.revs = true;
+        plan.bitmaps = false;
+        plan.missing = Missing::Any;
+    }
     if plan.loosen.is_some() {
         if plan.stdout
             || plan.write_bitmap
@@ -267,6 +291,9 @@ pub(super) fn run_with_boundary(
                 && ctx.repo.config.boolean("pack.usepathwalk", false)?
         }
     };
+    if plan.path_walk && plan.best_effort {
+        return Err(Error::unsupported("best-effort exclusion with path walk"));
+    }
     if plan.path_walk && !plan.revs {
         return Err(Error::unsupported("path walk without revisions"));
     }
@@ -706,6 +733,7 @@ fn select<H: HashKind>(
         // The sparse walk only supplies negative marks, not a list of
         // external bases. Keep the complete walk for thin and filtered packs.
         let sparse = plan.sparse
+            && !plan.best_effort
             && !haves.is_empty()
             && !plan.opts.thin
             && !plan.unpacked
@@ -742,7 +770,12 @@ fn select<H: HashKind>(
         if plan.opts.thin {
             available_bases(store, &mut selection.bases)?;
         }
+        let marked;
         let mode = match &plan.filter {
+            None if plan.best_effort => {
+                marked = marked_members(store)?;
+                Walk::BestEffort(&marked)
+            }
             Some(filter) => Walk::Filtered(filter),
             None if plan.unpacked => Walk::Unpacked,
             None if sparse => Walk::Sparse,
@@ -950,8 +983,41 @@ pub(super) fn cruft_closure<H: HashKind>(
     walk(store, &mut history, roots, fresh, None, |id| store.contains(id), Walk::Have)
 }
 
-enum Walk<'a> {
+// Best-effort exclusion uses physical membership, not the missing edges
+// promised by a pack. A marker is meaningful even without remote config.
+fn marked_members<H: HashKind>(store: &ObjectStore<H>) -> Result<HashSet<Id<H>>> {
+    let mut marked = HashSet::new();
+    for dir in store.dirs() {
+        for mut pack in crate::prune_packed::midx_catalogs::<H>(&dir.join("pack"))? {
+            let path = pack.path.with_extension("promisor");
+            if let Some(marker) = crate::prune_packed::Stamp::get(&path)? {
+                pack.verify_source()?;
+                pack.mark(&mut marked)?;
+                if !marker.matches(&path) || !pack.source_unchanged() {
+                    return Err(Error::invalid("promisor source changed during enumeration"));
+                }
+            }
+        }
+    }
+    Ok(marked)
+}
+
+pub(super) fn local_dependencies<H: HashKind>(
+    store: &ObjectStore<H>,
+    incoming: impl Iterator<Item = Id<H>>,
+    mut roots: Vec<Id<H>>,
+) -> Result<Vec<Id<H>>> {
+    let marked = marked_members(store)?;
+    // index-pack only feeds local, unmarked outgoing links to pack-objects.
+    roots.retain(|id| !marked.contains(id));
+    let mut seen = incoming.collect();
+    let mut history = History::new(store, Default::default());
+    walk(store, &mut history, &roots, &mut seen, None, |_| Ok(true), Walk::BestEffort(&marked))
+}
+
+enum Walk<'a, H: HashKind> {
     Required,
+    BestEffort(&'a HashSet<Id<H>>),
     Filtered(&'a Filters),
     Unpacked,
     Sparse,
@@ -960,7 +1026,7 @@ enum Walk<'a> {
     Follow(&'a mut dyn FnMut(&[u8]) -> Result<()>),
     Boundary,
 }
-impl Walk<'_> {
+impl<H: HashKind> Walk<'_, H> {
     // A peer's negative tip need not have a complete local closure. Do
     // not nominate an absent ancestor as a thin base, or suppress errors
     // if the same object is required by a positive traversal.
@@ -992,7 +1058,7 @@ fn sparse_edges<H: HashKind>(store: &ObjectStore<H>, roots: Vec<Id<H>>, seen: &m
             match reader.read(&tree, &mut bytes) {
                 Ok(ObjectKind::Tree) => (),
                 Ok(_) => return Err(Error::corrupt("expected tree")),
-                Err(err) if excluded && Walk::Have.unavailable(&err) => continue,
+                Err(err) if excluded && Walk::<H>::Have.unavailable(&err) => continue,
                 Err(err) => return Err(err),
             }
             for entry in fori_diff::TreeIter::<H>::new(&bytes) {
@@ -1017,7 +1083,7 @@ fn walk<H: HashKind>(
     seen: &mut HashSet<Id<H>>,
     mut names: Option<&mut Hints<H>>,
     include: impl Fn(&Id<H>) -> Result<bool>,
-    mut mode: Walk<'_>,
+    mut mode: Walk<'_, H>,
 ) -> Result<Vec<Id<H>>> {
     let filter = match mode {
         Walk::Filtered(f) => Some(f),
@@ -1096,7 +1162,9 @@ fn walk<H: HashKind>(
         if show || !matches!(mode, Walk::Unpacked) {
             trees.push_back((commit.tree, 0, Some(0usize), Vec::new()));
         }
-        if !matches!(mode, Walk::Boundary) {
+        // Git's commit inclusion callback gates parent expansion, not the
+        // commit itself or its tree. The tree callback gates the whole subtree.
+        if !matches!(mode, Walk::Boundary) && !matches!(mode, Walk::BestEffort(marked) if marked.contains(&id)) {
             commits.extend(commit.parents.iter().copied());
         }
     }
@@ -1118,6 +1186,9 @@ fn walk<H: HashKind>(
             continue;
         }
         let first = seen.insert(tree);
+        if matches!(mode, Walk::BestEffort(marked) if marked.contains(&tree)) {
+            continue;
+        }
         if !first && !sparse_trees.contains_key(&tree) {
             continue;
         }
@@ -1195,6 +1266,14 @@ fn walk<H: HashKind>(
                                 Err(e) if !matches!(e.reason(), fori_core::Reason::Missing(_)) => return Err(e),
                                 _ => (),
                             }
+                        }
+                    }
+                    if matches!(mode, Walk::BestEffort(_)) {
+                        match reader.stored_header(&item.id) {
+                            Ok((ObjectKind::Blob, _)) => (),
+                            Ok(_) => return Err(Error::corrupt("expected blob")),
+                            Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => continue,
+                            Err(e) => return Err(e),
                         }
                     }
                     if let Walk::Follow(check) = &mut mode {

@@ -70,20 +70,7 @@ fn protect_links<H: HashKind>(
     if local.is_empty() {
         return Ok(None);
     }
-    let mut seen = incoming.collect();
-    for dir in store.dirs() {
-        for mut pack in crate::prune_packed::midx_catalogs::<H>(&dir.join("pack"))? {
-            let path = pack.path.with_extension("promisor");
-            if let Some(marker) = crate::prune_packed::Stamp::get(&path)? {
-                pack.verify_source()?;
-                pack.mark(&mut seen)?;
-                if !marker.matches(&path) || !pack.source_unchanged() {
-                    return Err(Error::invalid("promisor source changed while indexing"));
-                }
-            }
-        }
-    }
-    let ids = crate::prune::mark(store, local, &mut seen)?;
+    let ids = crate::pack_objects::local_dependencies(store, incoming, local)?;
     if ids.is_empty() {
         return Ok(None);
     }
