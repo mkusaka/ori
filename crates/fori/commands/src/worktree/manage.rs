@@ -1,6 +1,6 @@
 use super::{Context, Error, ExitStatus, HashKind, Registration, Result, fs, read, registrations};
 use crate::effects::registration::{
-    LinkedRoot, OwnedRegistration, Repair, canonical, link_data, linked_dir, ownership, pin,
+    LinkedRoot, OwnedRegistration, Repair, Retirement, canonical, link_data, linked_dir, ownership, pin,
 };
 use crate::stage::Snapshot;
 use std::{
@@ -125,7 +125,7 @@ fn misplaced_link<H: HashKind>(ctx: &Context<'_>, root: &Path, dir: &Path, other
 // directory exists on disk. A missing worktree still owns its registration.
 pub(super) struct Candidate<'a> {
     existing: Option<fs::Metadata>,
-    stale: Option<(&'a Registration, fs::File)>,
+    stale: Option<Retirement<'a>>,
     force: u8,
 }
 
@@ -168,7 +168,7 @@ impl<'a> Candidate<'a> {
             if wt.dir == ctx.repo.layout.git_dir || canonical(&wt.dir)? != wt.dir {
                 return Err(Error::invalid("unsafe worktree registration"));
             }
-            Some((wt, pin(&wt.dir)?))
+            Some(Retirement::plan(wt, pin(&wt.dir)?, ctx.repo.layout.ref_storage)?)
         } else {
             None
         };
@@ -176,8 +176,8 @@ impl<'a> Candidate<'a> {
     }
 
     pub(super) fn clear(self) -> Result<Option<fs::Metadata>> {
-        let Some((wt, registration)) = self.stale else { return Ok(self.existing) };
-        OwnedRegistration::take(wt, registration, self.force)?.erase()?;
+        let Some(stale) = self.stale else { return Ok(self.existing) };
+        stale.reserve(self.force)?.erase()?;
         Ok(self.existing)
     }
 }
@@ -283,7 +283,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
                     );
                 }
                 if !dry {
-                    OwnedRegistration::take(wt, pin(&wt.dir)?, 0)?.prune(expected)?;
+                    Retirement::plan(wt, pin(&wt.dir)?, ctx.repo.layout.ref_storage)?.prune(expected)?;
                 }
             }
         }
@@ -461,7 +461,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
     }
     let registration = pin(&wt.dir)?;
     if !exists(&wt.root)? && dest.is_none() {
-        OwnedRegistration::take(wt, registration, force)?.erase()?;
+        Retirement::plan(wt, registration, ctx.repo.layout.ref_storage)?.reserve(force)?.erase()?;
         return Ok(ExitStatus::Success);
     }
     if canonical(&wt.root)? != wt.root || linked_dir(&wt.root)? != wt.dir || canonical(&wt.dir)? != wt.dir {
@@ -513,13 +513,17 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
             ))
         })?;
     } else {
-        if force == 0 && dirty(ctx, wt, true)? {
-            return Err(Error::invalid(format!(
-                "'{}' contains modified or untracked files, use --force to delete it",
-                src.to_string_lossy()
-            )));
+        let mut retirement = Retirement::plan(wt, registration, ctx.repo.layout.ref_storage)?;
+        if force == 0 {
+            if dirty(ctx, wt, true)? {
+                return Err(Error::invalid(format!(
+                    "'{}' contains modified or untracked files, use --force to delete it",
+                    src.to_string_lossy()
+                )));
+            }
+            retirement.refreshed()?;
         }
-        let source = OwnedRegistration::take(wt, registration, force)?;
+        let source = retirement.reserve(force)?;
         // The first refresh can run a hook or race an edit. Recheck without writing another index.
         source.remove(pins, || {
             if force == 0 && dirty(ctx, wt, false)? {

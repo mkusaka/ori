@@ -241,12 +241,66 @@ pub(crate) fn linked_dir(root: &Path) -> Result<PathBuf> {
     let dir = data.strip_prefix(b"gitdir: ").ok_or_else(|| Error::invalid("invalid worktree gitfile"))?;
     canonical(&root.join(OsStr::from_bytes(dir)))
 }
-// The backlink is the stable end of a move, even for relative links.
-enum Retirement {
-    Remove,
-    Prune(Option<Stamp>),
+
+// A moved checkout can still use its gitfile. An index reservation alone does
+// not protect a detached HEAD, private refs, reflogs or in-progress operations.
+#[derive(PartialEq, Eq)]
+enum Entry {
+    Directory(u64, u64),
+    File(Stamp),
 }
 
+#[derive(PartialEq, Eq)]
+struct Inventory(std::collections::HashMap<PathBuf, Entry>);
+
+impl Inventory {
+    fn capture(root: &Path) -> Result<Self> {
+        let mut entries = std::collections::HashMap::new();
+        let mut pending = vec![PathBuf::new()];
+        while let Some(relative) = pending.pop() {
+            let dir = root.join(&relative);
+            let inspect = |e| Error::io("inspect worktree registration", &dir, e);
+            for item in fs::read_dir(&dir).map_err(inspect)? {
+                let item = item.map_err(inspect)?;
+                let name = relative.join(item.file_name());
+                if name == Path::new("modules") {
+                    return Err(Error::invalid("worktree registration contains submodules"));
+                }
+                let meta = item.metadata().map_err(inspect)?;
+                let entry = if meta.is_dir() {
+                    pending.push(name.clone());
+                    // Taking a reftable lock changes the containing directory's times.
+                    Entry::Directory(meta.dev(), meta.ino())
+                } else if meta.is_file() {
+                    Entry::File(Stamp::from_metadata(&meta))
+                } else {
+                    return Err(Error::invalid("unexpected worktree registration entry"));
+                };
+                entries.insert(name, entry);
+            }
+        }
+        Ok(Self(entries))
+    }
+
+    fn check_file(&self, root: &Path, file: &Path) -> Result<()> {
+        let name = file.strip_prefix(root).map_err(|_| Error::invalid("unexpected worktree file"))?;
+        if self.0.get(name) != Stamp::get(file)?.map(Entry::File).as_ref() {
+            return Err(Error::invalid("worktree registration changed during retirement"));
+        }
+        Ok(())
+    }
+
+    fn include(&mut self, root: &Path, lock: &Lock) -> Result<()> {
+        let name = lock.path().strip_prefix(root).map_err(|_| Error::invalid("unexpected worktree lock"))?;
+        let meta = lock.file().metadata().map_err(|e| Error::io("inspect", lock.path(), e))?;
+        if self.0.insert(name.to_owned(), Entry::File(Stamp::from_metadata(&meta))).is_some() {
+            return Err(Error::invalid("worktree registration is busy"));
+        }
+        Ok(())
+    }
+}
+
+// The backlink is the stable end of a move, even for relative links.
 pub(crate) struct OwnedRegistration<'a> {
     wt: &'a Registration,
     directory: fs::File,
@@ -286,32 +340,7 @@ impl<'a> OwnedRegistration<'a> {
         Ok(())
     }
 
-    // Removing a registration also removes private refs and index files.
-    // A busy child must stop removal before the working tree disappears.
-    fn removable(&self) -> Result<()> {
-        self.check()?;
-        let dir = &self.wt.dir;
-        if link_data(&dir.join("HEAD"))?.is_none_or(|head| head.is_empty()) {
-            return Err(Error::invalid("missing worktree HEAD"));
-        }
-        let mut pending = vec![dir.clone()];
-        while let Some(path) = pending.pop() {
-            let inspect = |e| Error::io("inspect worktree registration", &path, e);
-            for item in fs::read_dir(&path).map_err(inspect)? {
-                let item = item.map_err(inspect)?;
-                if item.file_name().as_bytes().ends_with(b".lock") && item.path() != self.pointer.path() {
-                    return Err(Error::invalid("worktree registration is busy"));
-                }
-                if item.file_type().map_err(inspect)?.is_dir() {
-                    pending.push(item.path());
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn disconnected(&self) -> Result<()> {
-        self.removable()?;
         if !self
             .wt
             .root
@@ -323,60 +352,117 @@ impl<'a> OwnedRegistration<'a> {
         }
         self.check()
     }
+}
 
-    pub(crate) fn erase(self) -> Result<()> {
-        self.retire(Retirement::Remove)
+pub(crate) struct Retirement<'a> {
+    wt: &'a Registration,
+    directory: fs::File,
+    expected: Inventory,
+    storage: fori_repo::RefStorage,
+}
+
+pub(crate) struct Reserved<'a> {
+    source: OwnedRegistration<'a>,
+    expected: Inventory,
+    locks: [fori_core::ClosedLock; 2],
+}
+
+impl<'a> Retirement<'a> {
+    pub(crate) fn plan(wt: &'a Registration, directory: fs::File, storage: fori_repo::RefStorage) -> Result<Self> {
+        let dir = &wt.dir;
+        if !unchanged(dir, &directory) || canonical(dir)? != *dir {
+            return Err(Error::invalid("unsafe worktree registration"));
+        }
+        let expected = Inventory::capture(dir)?;
+        if expected.0.keys().any(|path| path.as_os_str().as_bytes().ends_with(b".lock")) {
+            return Err(Error::invalid("worktree registration is busy"));
+        }
+        if link_data(&dir.join("HEAD"))?.is_none_or(|head| head.is_empty()) {
+            return Err(Error::invalid("missing worktree HEAD"));
+        }
+        Ok(Self { wt, directory, expected, storage })
+    }
+
+    // Status may publish refreshed stat data and run post-index-change. Only
+    // the index gets a new baseline; check cleanliness again under reservation.
+    pub(crate) fn refreshed(&mut self) -> Result<()> {
+        if let Some(index) = Stamp::get(&self.wt.dir.join("index"))? {
+            self.expected.0.insert(PathBuf::from("index"), Entry::File(index));
+        }
+        Ok(())
     }
 
     pub(crate) fn prune(self, index: Option<Stamp>) -> Result<()> {
-        self.retire(Retirement::Prune(index))
+        if self.expected.0.get(Path::new("index")) != index.map(Entry::File).as_ref() {
+            return Err(Error::invalid("worktree index changed during prune"));
+        }
+        self.reserve(0)?.erase()
     }
 
-    fn retire(self, reason: Retirement) -> Result<()> {
-        self.disconnected()?;
+    pub(crate) fn reserve(self, force: u8) -> Result<Reserved<'a>> {
         let dir = &self.wt.dir;
+        let source = OwnedRegistration::take(self.wt, self.directory, force)?;
+        let mut expected = self.expected;
+        expected.include(dir, &source.pointer)?;
+        let mut reserve = |name: &str| {
+            let lock = Lock::take(&dir.join(name), FileMode::Private)?;
+            expected.include(dir, &lock)?;
+            lock.close()
+        };
+        let index = reserve("index")?;
+        let refs = match self.storage {
+            fori_repo::RefStorage::Files => "HEAD",
+            fori_repo::RefStorage::Reftable => {
+                if canonical(&dir.join("reftable"))? != dir.join("reftable") {
+                    return Err(Error::invalid("unsafe worktree reference storage"));
+                }
+                "reftable/tables.list"
+            }
+        };
+        let locks = [index, reserve(refs)?];
+        Ok(Reserved { source, expected, locks })
+    }
+}
+
+impl Reserved<'_> {
+    fn check(&self) -> Result<()> {
+        if Inventory::capture(&self.source.wt.dir)? != self.expected {
+            return Err(Error::invalid("worktree registration changed during removal"));
+        }
+        self.source.check()
+    }
+
+    pub(crate) fn erase(self) -> Result<()> {
+        self.source.disconnected()?;
+        let dir = &self.source.wt.dir;
         // Never expose a half-deleted reftable stack to readers of worktrees/.
         let common = dir.parent().and_then(Path::parent).ok_or_else(|| Error::invalid("invalid registration"))?;
         let stage = super::claim::Claimed::create(common)?;
         let retired = stage.path().join("retired");
-        self.disconnected()?;
-        // A moved checkout can still write through its gitfile. Reserve the
-        // index across retirement, including when the expiry check found none.
-        let index = match reason {
-            Retirement::Remove => None,
-            Retirement::Prune(expected) => {
-                let lock = Lock::take(&dir.join("index"), FileMode::Normal)?;
-                let meta = lock.file().metadata().map_err(|e| Error::io("inspect", lock.path(), e))?;
-                self.check()?;
-                Some((lock.close()?, Stamp::from_metadata(&meta), expected))
-            }
-        };
-        let meta = self.pointer.file().metadata().map_err(|e| Error::io("inspect", self.pointer.path(), e))?;
-        let pointer = Stamp::from_metadata(&meta);
-        let guard = self.pointer.close()?;
-        let matches = |root: &Path| {
-            pointer.matches(&root.join("gitdir.lock"))
-                && index.as_ref().is_none_or(|(_, lock, expected)| {
-                    lock.matches(&root.join("index.lock"))
-                        && Stamp::get(&root.join("index")).is_ok_and(|now| now == *expected)
-                })
-        };
-        if !matches(dir) {
-            return Err(Error::invalid("worktree registration changed during retirement"));
+        self.check()?;
+        self.source.disconnected()?;
+        let guard = self.source.pointer.close()?;
+        // Check the closed locks and expiry input again after the directory walk.
+        for lock in self.locks.iter().chain([&guard]) {
+            self.expected.check_file(dir, lock.path())?;
         }
+        self.expected.check_file(dir, &dir.join("index"))?;
         fs::rename(dir, &retired).map_err(|e| Error::io("retire worktree registration", dir, e))?;
         guard.parent_removed();
-        let owned = unchanged(&retired, &self.directory) && matches(&retired);
-        if let Some((lock, _, _)) = index {
+        for lock in self.locks {
             lock.parent_removed();
         }
-        if !owned {
+        // Files-backed private refs have independent locks. A writer may
+        // have completed between the last scan and the directory rename.
+        if !unchanged(&retired, &self.source.directory)
+            || !Inventory::capture(&retired).is_ok_and(|actual| actual == self.expected)
+        {
             stage.retain();
             return Err(Error::invalid(format!("worktree registration changed; retained {}", retired.display())));
         }
         // Retirement is already visible. Retry cleanup here, never re-register partial metadata.
         if let Err(error) = fs::remove_dir_all(&retired)
-            && (!unchanged(&retired, &self.directory) || fs::remove_dir_all(&retired).is_err())
+            && (!unchanged(&retired, &self.source.directory) || fs::remove_dir_all(&retired).is_err())
         {
             stage.retain();
             return Err(Error::invalid(format!(
@@ -486,13 +572,14 @@ impl<'a> OwnedRegistration<'a> {
         fs::rename(&wt.root, target).map_err(|e| Error::io("move worktree", target, e))?;
         Ok(MovedRoot { source: self, target: target.to_owned(), pins })
     }
+}
+impl Reserved<'_> {
     pub(crate) fn remove(self, pins: LinkedRoot, check: impl FnOnce() -> Result<()>) -> Result<()> {
-        let wt = self.wt;
-        self.removable()?;
+        let wt = self.source.wt;
+        self.check()?;
         pins.check(wt)?;
         let dir = pins.root.try_clone().map_err(|e| Error::io("pin", &wt.root, e))?.into();
-        let contents = super::clean::Contents::linked(&dir, &self.directory)?;
-        let index = Lock::take(&wt.dir.join("index"), FileMode::Private)?;
+        let contents = super::clean::Contents::linked(&dir, &self.source.directory)?;
         check()?;
         self.check()?;
         pins.check(wt)?;
@@ -519,7 +606,6 @@ impl<'a> OwnedRegistration<'a> {
                 wt.root.display()
             ))
         })?;
-        super::submodule::unlock(index)?;
         self.erase()
     }
 }
