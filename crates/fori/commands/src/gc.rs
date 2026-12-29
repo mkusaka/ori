@@ -214,6 +214,11 @@ fn collect<H: HashKind>(
         }
     }
     if active(&path, host.as_bytes(), opts.auto)? {
+        // The due maintenance task still runs its scheduling hook under the
+        // maintenance lock. Never plan or start a second collector here.
+        if let Some(task) = invocation {
+            drop(task.acquire(ctx)?);
+        }
         return Ok(ExitStatus::Success);
     }
     finish_collection::<H>(ctx, opts, invocation, full, host, log, old_log)

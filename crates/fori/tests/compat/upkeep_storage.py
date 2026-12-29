@@ -1499,6 +1499,25 @@ def check_import_sources(repo, tool):
     git('fsck', '--full')
 
 
+def check_small_history(repo, tool):
+    seed(repo)
+    for i in range(150):
+        repo.write(f'tiny/{i:03}', b'common line\n' * 32 + str(i).encode())
+    repo.setup('add', 'tiny')
+    repo.setup('commit', '-qm', 'tiny')
+    expected = objects(repo)
+    # A small indexed pack should have one delta window, including the trees.
+    other = repo.base / 'serial'
+    shutil.copytree(repo.root, other)
+    candidate(repo, tool, '-C', str(other), '-c', 'pack.threads=1', 'repack', '-ad')
+    candidate(repo, tool, 'repack', '-ad')
+    serial, = (other / '.git/objects/pack').glob('*.pack')
+    packed, = (repo.root / '.git/objects/pack').glob('*.pack')
+    assert serial.read_bytes() == packed.read_bytes()
+    assert objects(repo) == expected
+    repo.setup('fsck', '--full')
+
+
 def check_tiny_gc(repo, tool):
     seed(repo)
     repo.setup('repack', '-ad')
@@ -2672,6 +2691,7 @@ def main():
                   'filter-kept',
                   'filter-pack-kept',
                   'small-repack',
+                  'small-history',
                   'tiny-gc',
                   'resurrected',
                   'kept-geometry',
@@ -2774,6 +2794,8 @@ def main():
                 check_gc_worktrees(repo, args.fori.resolve())
             elif case == 'partial-bitmap':
                 check_partial_bitmap(repo, args.fori.resolve())
+            elif case == 'small-history':
+                check_small_history(repo, args.fori.resolve())
             elif case == 'tiny-gc':
                 check_tiny_gc(repo, args.fori.resolve())
             elif case == 'resurrected':

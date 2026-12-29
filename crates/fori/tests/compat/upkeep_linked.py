@@ -77,6 +77,11 @@ def publish(repo, writer, action, turn, receipts):
         receipts.update(repo.git('rev-list --objects --no-object-names ' + tip.decode()).splitlines())
 
 
+def check_stops(expected, stops):
+    for path in expected | stops.keys():
+        check(stops.get(path) == ['before', 'after'], ('missed object stop', path, stops.get(path)))
+
+
 def scenario(base, trace, algorithm, table, collector, action, native):
     tool, writer = (FORI, GIT) if native else (GIT, FORI)
     repo = Repo(base, tool, trace, table, algorithm=algorithm)
@@ -99,6 +104,14 @@ def scenario(base, trace, algorithm, table, collector, action, native):
     if collector == 'prune':
         dead = repo.git('hash-object -w --stdin', b'expire').decode()
         os.utime(repo.dot / 'objects' / dead[:2] / dead[2:], (1000000000, 1000000000))
+    objects = repo.dot / 'objects'
+    expected = [loose]
+    if collector == 'prune':
+        expected.append(objects / dead[:2] / dead[2:])
+    if collector in ('gc', 'repack'):
+        expected = list(objects.glob('??/*')) + list(repo.packs.glob('pack-*'))
+    expected = {str(p.relative_to(objects)) for p in expected}
+    stops = {}
     gates = base / 'gates'
     gates.mkdir()
     env = dict(repo.env, **trace, OV_DELETE_DIR=str(gates))
@@ -122,6 +135,8 @@ def scenario(base, trace, algorithm, table, collector, action, native):
                     # Audit receipts at housekeeping unlinks too, but do not
                     # start a writer partway through a ref lock transaction.
                     if kind:
+                        key = str(Path(*Path(path).parts[-2:]))
+                        stops.setdefault(key, []).append(phase)
                         turns += 1
                         publish(repo, writer, action, turns, receipts)
                         verify(repo, receipts)
@@ -133,6 +148,7 @@ def scenario(base, trace, algorithm, table, collector, action, native):
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, 9)
+    check_stops(expected, stops)
     check(events['after', 'loose'] and not loose.exists(), ('missed duplicate', events))
     for (phase, kind), count in events.items():
         if phase == 'before':
@@ -160,6 +176,17 @@ def main():
         trace = build_trace(base)
         for exe in (GIT, FORI):
             require_dynamic(exe, trace, base)
+        for phases in (None, ['before'], ['after']):
+            try:
+                stops = {'one': ['before', 'after']}
+                if phases:
+                    stops['two'] = phases
+                check_stops({'one', 'two'}, stops)
+            except AssertionError as error:
+                check('missed object stop' in str(error), error)
+            else:
+                raise AssertionError('missing stop went undetected')
+        print('PASS negative: detected missed before, after and both stops', flush=True)
         control = Repo(base / 'control', FORI, trace, refs == 'reftable', algorithm=algorithm)
         missing = control.git('hash-object --stdin', b'not installed')
         try:

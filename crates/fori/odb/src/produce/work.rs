@@ -45,12 +45,12 @@ pub(super) fn write<H: HashKind>(
     // descendants. Keep large unnamed objects together too: there is no
     // path boundary at which to split their delta family safely.
     let hint = |r: &Request<'_, H>| names.get(&r.id).copied().filter(|&h| h != 0);
-    // For a small batch of cached, non-delta leaves the extra compression
-    // windows and per-worker output buffers can exceed the entire input.
+    // Don't allocate several compression windows for less than one window's
+    // worth of input, even when the tiny blobs come with trees and commits.
     let tiny = options.threads == 0
         && out.rows.is_some()
         && plan.len() <= 4096
-        && plan.iter().all(|r| r.data.is_some() && r.size < 50);
+        && plan.iter().try_fold(256u64 << 10, |left, r| left.checked_sub(r.size)).is_some();
     let mut serial = || encode(&mut Window::new(options), &mut store.reader(), plan, families, options, out);
     if workers < 2
         || tiny
