@@ -140,6 +140,21 @@ fn link(temp: TempFile, path: &Path, keep: bool) -> Result<bool> {
         Err(e) => Err(Error::io("link", path, e)),
     }
 }
+// Advisory locking only orders cooperating receivers. Filesystems without
+// flock still have atomic link publication and the first-publisher rule.
+fn coordinate(result: io::Result<()>) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e)
+            if e.kind() == io::ErrorKind::Unsupported
+                || e.raw_os_error() == Some(rustix::io::Errno::NOLCK.raw_os_error()) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(io_error(e)),
+    }
+}
+
 pub(super) fn install<H: HashKind>(
     temp: Option<TempFile>,
     batch: Batch<H>,
@@ -173,7 +188,7 @@ pub(super) fn install<H: HashKind>(
     if !opts.no_reverse_index {
         files.push((sidecar(&rev, reverse, checksum)?, rev));
     }
-    files.push((sidecar(&idx, index, checksum)?, idx));
+    files.push((sidecar(&idx, index, checksum)?, idx.clone()));
     for (i, (file, _)) in files.iter_mut().enumerate() {
         shared(file.path(), mode)?;
         if if installing && i == 0 { opts.fsync_pack } else { opts.fsync_index } {
@@ -211,8 +226,9 @@ pub(super) fn install<H: HashKind>(
     } else {
         None
     };
-    let mut guard = None;
-    if let Some(message) = &opts.keep {
+    let pending_keep = if let Some(message) = &opts.keep
+        && (installing || opts.explicit_keep)
+    {
         let mut keep = TempFile::new(pack.parent().ok_or_else(invalid)?, FileMode::Private)?;
         if !message.is_empty() {
             keep.write_all(message).map_err(io_error)?;
@@ -221,11 +237,58 @@ pub(super) fn install<H: HashKind>(
         shared(keep.path(), mode)?;
         close_writer(&mut keep)?;
         let path = pack.with_extension("keep");
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.is_file()
+        {
+            return Err(Error::invalid("invalid keep marker"));
+        }
+        Some((keep, path))
+    } else {
+        None
+    };
+    // Never temporarily change an existing pack's eligibility during a concurrent
+    // repack: the parent may already have scheduled it for deletion while
+    // its pack-objects child would skip a newly kept pack. Only the first
+    // publisher may install a keep, before the index makes the pack visible.
+    let mut files = files.into_iter();
+    let mut guard = None;
+    let mut publishing = None;
+    let mut published = false;
+    if installing {
+        let (file, path) = files.next().ok_or_else(invalid)?;
+        // Synchronize the gap between the pack link and the keep link
+        // with another receiver of the same pack. Lock the private inode
+        // before anyone can open it by its final name.
+        if pending_keep.is_some() {
+            let fd = file.file().try_clone().map_err(io_error)?;
+            coordinate(fd.lock())?;
+            publishing = Some(fd);
+        }
+        published = link(file, &path, false)?;
+        if !published && exclusive {
+            return Err(Error::invalid("pack already exists"));
+        }
+    }
+    if !published && !idx.try_exists().map_err(io_error)? {
+        // A concurrent first publisher must finish its keep decision
+        // before this receiver can expose the pack through its index.
+        let fd = fs::File::open(&pack).map_err(io_error)?;
+        coordinate(fd.lock_shared())?;
+    }
+    // A user's explicit index-pack --keep is a persistent request, not
+    // a temporary guard for a transport or maintenance operation.
+    if let Some((keep, path)) = pending_keep
+        && (opts.explicit_keep
+            || published
+                && !idx.try_exists().map_err(io_error)?
+                && !pack.with_extension("idx").try_exists().map_err(io_error)?)
+    {
         let file = keep.file().try_clone().map_err(io_error)?;
         if link(keep, &path, true)? {
             guard = Some(KeepGuard { path: Some(path), file });
         }
     }
+    drop(publishing);
     if let Some((file, path)) = marker {
         // Another fetch can adopt this promise as soon as the link is visible.
         // Preserve an existing marker even when the requested tips differ.
@@ -234,8 +297,8 @@ pub(super) fn install<H: HashKind>(
     for (file, path) in files {
         if !installing && path.try_exists().map_err(io_error)? {
             file.persist(&path)?;
-        } else if !link(file, &path, false)? && exclusive && path == pack {
-            return Err(Error::invalid("pack already exists"));
+        } else {
+            link(file, &path, false)?;
         }
     }
     Ok(ReceivedPack { checksum, count, kept: guard.is_some(), guard, tail })

@@ -117,11 +117,13 @@ impl<H: HashKind> Transaction<'_, H> {
                         break;
                     }
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(Error::io("create", dir, e)),
+                    Err(e) => return Err(Error::io("create temporary object directory", &self.store.root, e)),
                 }
             }
         }
-        self.dir.as_deref().ok_or_else(|| Error::invalid("cannot create temporary object directory"))
+        self.dir.as_deref().ok_or_else(|| {
+            Error::io("create temporary object directory", &self.store.root, io::ErrorKind::AlreadyExists.into())
+        })
     }
     fn existing(&mut self, id: &Id<H>) -> Result<bool> {
         if self.catalog.is_none() {

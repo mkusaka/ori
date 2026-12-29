@@ -51,6 +51,9 @@ pub struct ReceiveOptions {
     pub fsck_objects: bool,
     pub fsck: Fsck,
     pub keep: Option<Vec<u8>>,
+    /// Only a user's persistent --keep may mark an existing pack. An
+    /// internal pin could make a concurrent repack skip its replacement.
+    pub explicit_keep: bool,
     /// Raw marker contents for a blob:none transfer. No other link may be missing.
     pub promisor: Option<Vec<u8>>,
     pub output: Option<PathBuf>,

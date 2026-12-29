@@ -221,7 +221,7 @@ fn finish_collection<H: HashKind>(
     prune::check_layout(ctx)?;
     crate::maintenance::preflight_refs::<H>(ctx)?;
     let mut horizon = prune::Horizon::<H>::capture(ctx, opts.expiry)?;
-    let mut prepared = repack::gc::<H>(ctx, full, opts.cruft, opts.aggressive, opts.expiry, expire_logs)?;
+    let prepared = repack::gc::<H>(ctx, full, opts.cruft, opts.aggressive, opts.expiry, expire_logs)?;
     let _maintenance = if let Some(task) = invocation {
         let Some(lock) = task.acquire(ctx)? else { return Ok(ExitStatus::Success) };
         Some(lock)
@@ -234,7 +234,7 @@ fn finish_collection<H: HashKind>(
     let Some(_pid) = Guard::take(&ctx.repo.layout.common_dir.join("gc.pid"), host.as_bytes(), opts.auto)? else {
         return Ok(ExitStatus::Success);
     };
-    prepared.protect_sources()?;
+    prepared.check_sources()?;
     if opts.auto && !opts.quiet {
         let where_ = if opts.detach.unwrap_or(cfg.boolean("gc.autodetach", true)?) { " in background" } else { "" };
         eprintln!(

@@ -35,6 +35,8 @@ pub struct PackOptions {
     pub delta_base_offset: bool,
     pub reuse_deltas: bool,
     pub reuse_objects: bool,
+    /// Keep the caller's enumeration order, even for already packed objects.
+    pub preserve_order: bool,
     pub thin: bool,
 }
 impl Default for PackOptions {
@@ -47,6 +49,7 @@ impl Default for PackOptions {
             delta_base_offset: false,
             reuse_deltas: true,
             reuse_objects: true,
+            preserve_order: false,
             thin: false,
         }
     }
@@ -249,7 +252,7 @@ impl<H: HashKind> ObjectStore<H> {
         let count = wanted.len();
         let catalog = self.indexes(false)?;
         let mut sources = Vec::new();
-        if options.reuse_objects && options.reuse_deltas {
+        if !options.preserve_order && options.reuse_objects && options.reuse_deltas {
             for index in catalog.iter() {
                 if wanted.is_empty() {
                     break;
@@ -330,11 +333,18 @@ impl<H: HashKind> ObjectStore<H> {
         if options.window != 0 && options.depth != 0 {
             out.stats.candidates = plan.iter().filter(|r| !r.external && r.size >= 50).count();
         }
-        // Let a preferred base precede slightly larger descendants in the same window.
-        plan.sort_by_key(|r| {
-            let rank = if r.external { r.size.saturating_add(r.size / 4) } else { r.size };
-            (r.kind, std::cmp::Reverse(rank), !r.external)
-        });
+        if options.preserve_order {
+            // External bases feed the window but have no output position.
+            if let Some(first) = plan.iter().position(|r| r.external) {
+                plan.rotate_left(first);
+            }
+        } else {
+            // Let a preferred base precede slightly larger descendants in the same window.
+            plan.sort_by_key(|r| {
+                let rank = if r.external { r.size.saturating_add(r.size / 4) } else { r.size };
+                (r.kind, std::cmp::Reverse(rank), !r.external)
+            });
+        }
         let mut window = Window::new(options);
         let workers = fori_core::threads(plan.len() / 128).min(if options.threads == 0 { 4 } else { options.threads });
         let mut reader = self.reader();

@@ -43,13 +43,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     fsck.push((key, value));
                 }
             }
-            b"--keep" => opts.keep = Some(Vec::new()),
+            b"--keep" => {
+                opts.keep = Some(Vec::new());
+                opts.explicit_keep = true;
+            }
             b"--rev-index" => opts.no_reverse_index = false,
             b"--index-version=1" => opts.index_v1 = true,
             b"--index-version=2" => opts.index_v1 = false,
             b"--no-rev-index" => opts.no_reverse_index = true,
             b"-o" => opts.output = Some(ctx.cwd.join(args.next().ok_or_else(|| Error::invalid("missing index path"))?)),
-            _ if bytes.starts_with(b"--keep=") => opts.keep = Some(bytes[7..].to_vec()),
+            _ if let Some(message) = bytes.strip_prefix(b"--keep=") => {
+                opts.keep = Some(message.to_vec());
+                opts.explicit_keep = true;
+            }
             _ if bytes.starts_with(b"--object-format=") => {
                 format = Some(Format::from_name(&bytes[16..]).ok_or_else(|| Error::invalid("unknown object format"))?)
             }

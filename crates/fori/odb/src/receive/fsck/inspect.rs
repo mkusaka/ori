@@ -47,6 +47,9 @@ pub(super) fn description(key: &str) -> &str {
         "hasdotdot" => "hasDotdot: contains '..'",
         "hasdotgit" => "hasDotgit: contains '.git'",
         "largepathname" => "largePathname: contains excessively large pathname",
+        "gitattributeslinelength" => "gitattributesLineLength: .gitattributes has too long lines to parse",
+        "gitattributeslarge" => "gitattributesLarge: .gitattributes too large to parse",
+        "gitmoduleslarge" => "gitmodulesLarge: .gitmodules too large to parse",
         "gitmodulessymlink" => "gitmodulesSymlink: .gitmodules is a symbolic link",
         "gitattributessymlink" => "gitattributesSymlink: .gitattributes is a symlink",
         "gitignoresymlink" => "gitignoreSymlink: .gitignore is a symlink",
@@ -123,16 +126,35 @@ impl<H: HashKind> Inspection<H> {
     }
 
     pub fn finish(self, store: &ObjectStore<H>) -> Result<()> {
+        self.finish_with(store, |_, err| Err(err))
+    }
+
+    /// A bad special file must not prevent fsck from checking the others.
+    pub fn finish_with(self, store: &ObjectStore<H>, mut report: impl FnMut(Id<H>, Error) -> Result<()>) -> Result<()> {
         let mut data = Vec::new();
         let mut reader = store.reader();
         for (id, special) in self.files {
             if self.policy.skipped(&id) {
                 continue;
             }
-            if reader.read(&id, &mut data)? != ObjectKind::Blob {
-                return Err(Error::corrupt("expected a blob for a special file"));
+            let result = (|| {
+                let (kind, size) = reader.header(&id)?;
+                if kind != ObjectKind::Blob {
+                    return Err(Error::corrupt("expected a blob for a special file"));
+                }
+                // Do not allocate an over-limit attribute file just to reject it.
+                if special == Special::Attributes && size > 100 * 1024 * 1024 {
+                    let check = Report { policy: &self.policy, object: Some((&id, kind)) };
+                    return check.issue("gitattributeslarge");
+                }
+                if reader.read(&id, &mut data)? != kind {
+                    return Err(Error::corrupt("special file changed type"));
+                }
+                special.check(&self.policy, &data)
+            })();
+            if let Err(err) = result {
+                report(id, err)?;
             }
-            special.check(&self.policy, &data)?;
         }
         Ok(())
     }

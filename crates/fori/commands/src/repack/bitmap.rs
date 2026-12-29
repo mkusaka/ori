@@ -121,10 +121,20 @@ impl Bitmaps {
         encode_bitmap(sum, &kinds, &masks, &self.commits)
     }
 
-    pub(super) fn publish<H: HashKind>(&self, dir: &Path, index: &PackIndex<H>, sync: bool) -> Result<()> {
+    pub(super) fn publish<H: HashKind>(
+        &self,
+        dir: &Path,
+        index: &PackIndex<H>,
+        sync: bool,
+        prior: Option<super::Stamp>,
+    ) -> Result<()> {
         let sum = index.checksum();
         let bytes = self.encode(sum, index.reverse()?.iter().map(|&(_, row)| row))?;
-        install(&dir.join(format!("pack-{sum}.bitmap")), &bytes, sync)
+        let path = dir.join(format!("pack-{sum}.bitmap"));
+        match prior {
+            Some(stamp) => replace(&path, &bytes, sync, stamp),
+            None => install(&path, &bytes, sync),
+        }
     }
 }
 
@@ -135,7 +145,7 @@ pub(crate) fn install(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
 pub(crate) fn replace(path: &Path, bytes: &[u8], sync: bool, stamp: super::Stamp) -> Result<()> {
     let staged = stage(path, bytes, sync)?;
     if !stamp.matches(path) {
-        return Err(Error::invalid("MIDX bitmap changed"));
+        return Err(Error::invalid("bitmap changed"));
     }
     staged.persist(path)
 }

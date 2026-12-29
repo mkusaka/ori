@@ -288,6 +288,19 @@ fn loose<H: HashKind>() -> Test {
         format!("{empty}\n").as_bytes(),
     );
     assert_eq!(answer, b"tree 0 0\n");
+    // Privileged runners may still be able to write the directory.
+    let root = repo.objects().canonicalize()?;
+    let permissions = fs::metadata(&root)?.permissions();
+    let mut readonly = permissions.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&root, readonly)?;
+    let attempted = store.transaction().write(ObjectKind::Blob, b"filtered");
+    fs::set_permissions(&root, permissions)?;
+    if let Err(error) = attempted {
+        assert!(matches!(error.reason(), fori_core::Reason::Io {
+            action: "create temporary object directory", path, source
+        } if path == &root && source.kind() == std::io::ErrorKind::PermissionDenied));
+    }
     let mut tx = store.transaction();
     let staged = tx.write(ObjectKind::Blob, b"filtered")?;
     assert!(!store.contains(&staged)?);
@@ -400,6 +413,47 @@ impl std::io::Read for One<'_> {
         self.0.read(&mut buf[..n])
     }
 }
+fn competing_receivers<H: HashKind>() -> Test {
+    let repo = Repo::new::<H>("competing-receivers")?;
+    let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+    let pack = repo.git(&["pack-objects", "--stdout"], b"");
+    let opts = fori_odb::ReceiveOptions { keep: Some(b"transport".to_vec()), ..Default::default() };
+    for _ in 0..32 {
+        let gate = std::sync::Barrier::new(2);
+        let (left, right) = std::thread::scope(|scope| {
+            let install = || {
+                let input = store.receive(pack.as_slice(), &opts)?;
+                let verified = input.verify(&mut &store)?;
+                gate.wait();
+                verified.install()
+            };
+            let peer = scope.spawn(install);
+            let local = install();
+            (local, peer.join())
+        });
+        let left = left?;
+        let right = right.map_err(|_| "receiver stopped")??;
+        assert_eq!(left.checksum, right.checksum);
+        assert_ne!(left.kept, right.kept);
+        let path = repo.objects().join(format!("pack/pack-{}.pack", left.checksum));
+        let marker = path.with_extension("keep");
+        assert_eq!(fs::read(&marker)?, b"transport\n");
+        drop((left, right));
+        assert!(!marker.exists());
+        let reused = store.receive_pack(pack.as_slice(), &opts)?;
+        assert!(!reused.kept && !marker.exists());
+        for ext in ["idx", "rev", "pack"] {
+            fs::remove_file(path.with_extension(ext))?;
+        }
+    }
+    Ok(())
+}
+#[test]
+fn simultaneous_keep_publication() -> Test {
+    competing_receivers::<Sha1>()?;
+    competing_receivers::<Sha256>()
+}
+
 fn receive<H: HashKind>(pack: &[u8]) -> Test {
     let oracle = Repo::new::<H>("oracle")?;
     fs::remove_dir(oracle.objects().join("pack"))?;
@@ -453,15 +507,23 @@ fn receive<H: HashKind>(pack: &[u8]) -> Test {
         fs::remove_file(occupied)?;
         assert_eq!(fs::read_dir(&dir)?.count(), 0, "left files after failure publishing {ext}");
     }
-    let result = store.receive_pack(One(pack), &strict)?;
     let marker = existing.with_extension("keep");
-    let owned = store.receive_pack(pack, &keep)?;
+    let owned = store.receive_pack(One(pack), &fori_odb::ReceiveOptions { strict: true, ..keep.clone() })?;
     assert!(owned.guard.is_some() && marker.is_file());
     let peer = store.receive_pack(pack, &keep)?;
     assert!(peer.guard.is_none());
     drop(peer);
     assert!(marker.is_file());
     drop(owned);
+    assert!(!marker.exists());
+    // Existing packs can already be in another repacker's deletion set.
+    // A late keep would exclude them from that repacker's replacement.
+    let result = store.receive_pack(pack, &keep)?;
+    assert!(!result.kept && result.guard.is_none() && !marker.exists());
+    let user = fori_odb::ReceiveOptions { explicit_keep: true, ..keep };
+    let requested = store.receive_pack(pack, &user)?;
+    assert!(requested.kept && marker.is_file());
+    drop(requested);
     assert!(!marker.exists());
     let explicit = fori_odb::ReceiveOptions { pack_path: Some(existing.clone()), ..Default::default() };
     assert!(store.receive_pack(pack, &explicit).is_err());

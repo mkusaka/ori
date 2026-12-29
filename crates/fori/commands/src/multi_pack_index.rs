@@ -490,13 +490,13 @@ fn maintain<H: HashKind>(
         return Err(Error::corrupt("MIDX omits required pack entries"));
     }
     let old = unused.into_iter().map(repack::Old::for_expiry).collect::<Result<Vec<_>>>()?;
-    if !retained.iter_mut().all(Pack::pin) {
-        return Err(Error::invalid("cannot protect remaining packs"));
+    if !retained.iter().all(Pack::verified_unchanged) {
+        return Err(Error::invalid("remaining packs changed"));
     }
     let published = writer.publish(&retained, None)?;
     for entry in old {
-        if !retained.iter().all(Pack::pinned) {
-            break;
+        if !retained.iter().all(Pack::verified_unchanged) {
+            return Err(Error::invalid("remaining packs changed during expiry"));
         }
         entry.retire(&pack_dir, Some(published))?;
     }

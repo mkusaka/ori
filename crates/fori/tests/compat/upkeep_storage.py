@@ -59,6 +59,22 @@ def check_bitmap(repo, tool, case):
         def walk(*flags):
             return sorted(repo.setup('rev-list', *flags, '--objects', '--no-object-names', *args).splitlines())
         assert walk() == walk('--use-bitmap-index'), args
+    if case == 'pack':
+        packdir = repo.root / '.git/objects/pack'
+        for change in (False, True):
+            if change:
+                repo.write('a', b'another commit\n')
+                repo.setup('commit', '-qam', 'another')
+                before = objects(repo)
+            candidate(repo, tool, 'repack', '-adbn')
+            assert len(list(packdir.glob('*.bitmap'))) == 1
+            assert len(list(packdir.glob('*.pack'))) == 1
+            assert objects(repo) == before
+            repo.setup('rev-list', '--test-bitmap', 'HEAD')
+        candidate(repo, tool, 'repack', '-adn', '--no-write-bitmap-index')
+        assert not list(packdir.glob('*.bitmap'))
+        assert objects(repo) == before
+        repo.setup('fsck', '--full')
 
 
 def check_strategy(repo, tool):
@@ -221,18 +237,66 @@ def check_cruft_expiry(repo, tool):
     repo.setup('fsck', '--full')
 
 
+def wait_for(child, ready):
+    end = monotonic() + 30
+    while not ready():
+        assert child.poll() is None and monotonic() < end, child.args
+        sleep(.01)
+
+
 def check_source_pin(repo, tool):
     seed(repo)
-    repo.write('a', b'19\n')
-    repo.setup('add', 'a')
-    tree = repo.setup('write-tree').strip().decode()
-    repo.setup('commit-tree', tree, '-p', 'HEAD', '-m', 'unpublished index commit')
-    repo.setup('gc', '--no-detach')
+    repo.setup('repack', '-adbn')
+    for n in (1, 2):
+        repo.write('a', f'change {n}\n'.encode())
+        repo.setup('commit', '-qam', str(n))
+        if n == 1:
+            repo.setup('repack', '-dn')
     before = objects(repo)
     directory = repo.root / '.git/objects/pack'
-    ages, = directory.glob('*.mtimes')
-    # Block the foreground auto-GC notice, after claiming the source
-    # packs but before writing replacements. No timing-dependent sleep.
+    # Git's parent has already selected the non-kept packs for deletion.
+    # Stop its child before --honor-pack-keep makes a second selection.
+    shim = repo.base / 'git'
+    shim.write_text('''#!/bin/sh
+if test "$1" = pack-objects; then
+    : > "$HOME/stopped"
+    while ! test -f "$HOME/go"; do sleep 0.01; done
+fi
+exec "$REAL" "$@"
+''')
+    shim.chmod(0o755)
+    env = dict(repo.env, GIT_EXEC_PATH=str(repo.base), REAL=str(repo.git))
+    saved = repo.base / 'saved'
+    shutil.copytree(repo.root, saved)
+    for cmd in [None, 'prune-packed', 'prune', 'repack -adn', 'repack -Adn', 'repack --cruft -dn',
+                'repack --geometric=2 -dn', 'repack -adbn --write-midx', 'multi-pack-index write',
+                'multi-pack-index expire', 'multi-pack-index repack', 'commit-graph write --reachable',
+                'maintenance run --task=loose-objects', 'gc --no-detach']:
+        shutil.rmtree(repo.root)
+        shutil.copytree(saved, repo.root)
+        if cmd in ('multi-pack-index expire', 'multi-pack-index repack'):
+            repo.setup('multi-pack-index', 'write')
+        (repo.base / 'stopped').unlink(missing_ok=True)
+        go = repo.base / 'go'
+        go.unlink(missing_ok=True)
+        with subprocess.Popen([repo.git, 'repack', '-adn'], cwd=repo.root, env=env, stderr=subprocess.PIPE) as git:
+            try:
+                wait_for(git, (repo.base / 'stopped').exists)
+                if cmd is None:
+                    blocked_gc(repo, tool, git, go)
+                else:
+                    candidate(repo, tool, *cmd.split())
+            finally:
+                go.touch()
+                _, err = git.communicate(timeout=30)
+            assert git.returncode == 0, (cmd, err)
+        assert objects(repo) == before, (cmd, before - objects(repo))
+        assert not list(directory.glob('*.keep'))
+        repo.setup('fsck', '--full')
+
+
+def blocked_gc(repo, tool, git, go):
+    # Hold the auto-GC notice after planning, across the entire Git repack.
     read, write = os.pipe()
     try:
         os.set_blocking(write, False)
@@ -245,12 +309,11 @@ def check_source_pin(repo, tool):
         cmd = [tool, '-c', 'gc.auto=1', '-c', 'gc.autoPackLimit=1', 'gc', '--auto', '--no-detach']
         with subprocess.Popen(cmd, cwd=repo.root, env=repo.env, stderr=write) as child:
             try:
-                end = monotonic() + 15
-                while not ages.with_suffix('.keep').exists():
-                    assert child.poll() is None and monotonic() < end, 'missing source pin'
-                    sleep(.01)
-                repo.setup('repack', '-adn')
-                assert objects(repo) == before
+                wait_for(child, (repo.root / '.git/gc.pid').exists)
+                wait_for(child, lambda: subprocess.check_output(
+                    ['ps', '-o', 'state=', '-p', str(child.pid)]).strip().startswith(b'S'))
+                go.touch()
+                git.wait(timeout=30)
             finally:
                 os.read(read, 4096)
                 try:
@@ -258,13 +321,11 @@ def check_source_pin(repo, tool):
                 except subprocess.TimeoutExpired:
                     child.kill()
                     raise
-            assert child.returncode == 0, child.returncode
+            # Stale plans must fail without retiring any new source.
+            assert child.returncode in (0, 128), child.returncode
     finally:
         os.close(write)
         os.close(read)
-    assert not list(directory.glob('*.keep'))
-    assert objects(repo) == before
-    repo.setup('fsck', '--full')
 
 
 def check_filter_preflight(repo, tool):

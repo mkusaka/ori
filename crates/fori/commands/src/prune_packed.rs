@@ -3,7 +3,7 @@ use crate::{Context, ExitStatus, count_objects};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
 use fori_odb::{Inspection, ObjectStore, PackIndex};
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -79,31 +79,8 @@ impl Stamp {
     }
 }
 
-// A crash can leave an extra keep, never a pack that was intentionally
-// unprotected. Do not adopt an existing keep or remove another writer's.
-struct Pin {
-    path: PathBuf,
-    stamp: Stamp,
-    ours: bool,
-}
-impl Pin {
-    fn take(path: PathBuf) -> Option<Self> {
-        let (stamp, ours) = match File::create_new(&path) {
-            Ok(file) => (Stamp::from_metadata(&file.metadata().ok()?), true),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (Stamp::get(&path).ok()??, false),
-            Err(_) => return None,
-        };
-        Some(Self { path, stamp, ours })
-    }
-}
-impl Drop for Pin {
-    fn drop(&mut self) {
-        if self.ours && self.stamp.matches(&self.path) {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
+// Never add a .keep to an advertised pack. Git repack may already have
+// selected it for deletion but its pack-objects would then skip its IDs.
 pub(super) struct Pack<H: HashKind> {
     pub(super) path: PathBuf,
     pack: Stamp,
@@ -111,7 +88,6 @@ pub(super) struct Pack<H: HashKind> {
     index_path: PathBuf,
     pub(super) catalog: PackIndex<H>,
     verified: bool,
-    pin: Option<Pin>,
 }
 impl<H: HashKind> Pack<H> {
     pub(super) fn seconds(&self) -> i64 {
@@ -123,20 +99,8 @@ impl<H: HashKind> Pack<H> {
     pub(super) fn unchanged(&self) -> bool {
         self.same_pack() && self.index.matches(&self.index_path)
     }
-    pub(super) fn pin(&mut self) -> bool {
-        if self.verified && self.unchanged() && self.pin.is_none() {
-            self.pin = Pin::take(self.path.with_extension("keep"));
-        }
-        self.pinned()
-    }
-    pub(super) fn release_pin(&mut self) -> bool {
-        let Some(pin) = self.pin.take() else { return true };
-        // A borrowed keep is never ours to release, even if its owner
-        // removed it after we started using the pack.
-        pin.ours && pin.stamp.matches(&pin.path)
-    }
-    pub(super) fn pinned(&self) -> bool {
-        self.pin.as_ref().is_some_and(|pin| pin.stamp.matches(&pin.path)) && self.unchanged()
+    pub(super) fn verified_unchanged(&self) -> bool {
+        self.verified && self.unchanged()
     }
     pub(super) fn verify(&mut self) -> Result<()> {
         if !self.verified {
@@ -182,11 +146,10 @@ fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, custom_nam
         let Some(pack) = Stamp::get(&path)? else { continue };
         let Some(index) = Stamp::get(&idx)? else { continue };
         // Repack already inflated and verified the installed replacement.
-        // Reuse that proof only for the identical, still pinned file pair.
-        if let Some(slot) = replacements
-            .iter()
-            .position(|prior| prior.path == path && prior.pack == pack && prior.index == index && prior.pinned())
-        {
+        // Reuse that proof only for the identical file pair.
+        if let Some(slot) = replacements.iter().position(|prior| {
+            prior.path == path && prior.pack == pack && prior.index == index && prior.verified_unchanged()
+        }) {
             packs.push(replacements.swap_remove(slot));
             continue;
         }
@@ -202,7 +165,7 @@ fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, custom_nam
         if name != Some(catalog.checksum().hex().as_str().as_bytes()) {
             continue;
         }
-        packs.push(Pack { path, pack, index, index_path: idx, catalog, verified: false, pin: None });
+        packs.push(Pack { path, pack, index, index_path: idx, catalog, verified: false });
     }
     Ok(packs)
 }
@@ -265,11 +228,6 @@ pub(super) fn duplicates_with<H: HashKind>(
         Ok(())
     })?;
     let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
-    for pack in packs.iter_mut().filter(|p| !dry && p.verified) {
-        if directory(&pack_dir) {
-            pack.pin();
-        }
-    }
     let mut path = PathBuf::new();
     let mut marker = PathBuf::new();
     for (id, stamp, slot) in candidates {
@@ -294,9 +252,9 @@ pub(super) fn duplicates_with<H: HashKind>(
         let Some(pack) = packs.get(slot) else { continue };
         if directory(&pack_dir)
             && path.parent().is_some_and(directory)
-            && pack.pinned()
             && Stamp::get(&marker).is_ok_and(|m| m.is_none())
             && stamp.matches(&path)
+            && pack.verified_unchanged()
             && let Err(err) = fs::remove_file(&path)
         {
             eprintln!("warning: cannot remove {}: {err}", path.display());

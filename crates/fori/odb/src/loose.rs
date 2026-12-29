@@ -141,8 +141,15 @@ pub(super) fn decode_with<H: HashKind, W: Write>(
         }
         chunk = buf.get(..n).ok_or_else(invalid)?;
     }
-    if remaining != 0 || !decoder.into_inner().fill_buf().map_err(io)?.is_empty() || hash.finish()? != *id {
+    if remaining != 0 {
         return Err(invalid());
+    }
+    if !decoder.into_inner().fill_buf().map_err(io)?.is_empty() {
+        return Err(Error::corrupt("garbage at end of loose object"));
+    }
+    let actual = hash.finish()?;
+    if actual != *id {
+        return Err(Error::corrupt(format!("{actual}: hash-path mismatch")));
     }
     Ok((kind, size))
 }

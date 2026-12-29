@@ -174,21 +174,15 @@ pub(super) struct Prepared<H: HashKind> {
     plan: Plan<H>,
 }
 impl<H: HashKind> Prepared<H> {
-    /// A concurrent all-objects repack may discard unreachable packed
-    /// objects, even recent ones. Pin their source before GC expires logs
-    /// or detaches. A changed source invalidates this plan, not its roots.
-    pub(super) fn protect_sources(&mut self) -> Result<()> {
-        let preserve = !self.plan.loose.is_empty() || self.plan.cruft.as_ref().is_some_and(|c| !c.ids.is_empty());
-        for old in &mut self.plan.old {
-            if (preserve || old.ages.is_some()) && !old.pack.pin() {
-                return Err(Error::invalid("source pack changed before repack"));
-            }
+    pub(super) fn check_sources(&self) -> Result<()> {
+        if self.plan.old.iter().any(|old| !old.pack.verified_unchanged() || !unmarked(&old.pack.path)) {
+            return Err(Error::invalid("source pack changed before repack"));
         }
         Ok(())
     }
 
-    pub(super) fn run(mut self, ctx: &mut Context<'_>, horizon: Option<&mut prune::Horizon<H>>) -> Result<ExitStatus> {
-        self.protect_sources()?;
+    pub(super) fn run(self, ctx: &mut Context<'_>, horizon: Option<&mut prune::Horizon<H>>) -> Result<ExitStatus> {
+        self.check_sources()?;
         // Unlike GC, repack has no mandate to expire pre-existing loose
         // objects. Only consider copies created by this repack itself.
         let expiry = self.options.expiry;
@@ -326,15 +320,18 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, opts: Options) -> Result<Prepared<H>>
 }
 
 pub(super) fn plain(path: &Path) -> bool {
-    ["keep", "promisor", "bitmap"]
-        .iter()
-        .all(|suffix| Stamp::get(&path.with_extension(suffix)).is_ok_and(|s| s.is_none()))
+    unmarked(path) && Stamp::get(&path.with_extension("bitmap")).is_ok_and(|s| s.is_none())
+}
+
+fn unmarked(path: &Path) -> bool {
+    ["keep", "promisor"].iter().all(|suffix| Stamp::get(&path.with_extension(suffix)).is_ok_and(|s| s.is_none()))
 }
 
 pub(super) struct Old<H: HashKind> {
     pub(super) pack: Pack<H>,
     reverse: Option<Stamp>,
     ages: Option<Stamp>,
+    bitmap: Option<Stamp>,
 }
 struct Plan<H: HashKind> {
     ids: Vec<Id<H>>,
@@ -380,14 +377,14 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     let mut ids = prune::mark(store, prune::plan_roots(ctx, opts.expire_logs)?, &mut seen)?;
     for mut pack in packs {
         let times = Stamp::get(&pack.path.with_extension("mtimes"))?;
+        let bitmap = Stamp::get(&pack.path.with_extension("bitmap"))?;
         if (times.is_some() && opts.selection == Selection::Incremental)
-            || ["promisor", "bitmap"]
-                .iter()
-                .any(|ext| !Stamp::get(&pack.path.with_extension(ext)).is_ok_and(|s| s.is_none()))
+            || Stamp::get(&pack.path.with_extension("promisor"))?.is_some()
+            || (bitmap.is_some() && !retire && opts.bitmap)
         {
             return Err(Error::unsupported("special pack sidecars"));
         }
-        if opts.selection == Selection::Incremental || !plain(&pack.path) {
+        if opts.selection == Selection::Incremental || !unmarked(&pack.path) {
             for i in 0..pack.catalog.count() {
                 skip.insert(pack.catalog.id(i)?);
             }
@@ -403,7 +400,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             if retire {
                 let reverse = Stamp::get(&pack.path.with_extension("rev"))?;
                 pack.verify()?;
-                old.push(Old { pack, reverse, ages: times });
+                old.push(Old { pack, reverse, ages: times, bitmap });
             }
         }
     }
@@ -669,7 +666,11 @@ fn apply<H: HashKind>(
         if !pack.unchanged() {
             return Err(Error::invalid("bitmap pack changed"));
         }
-        bitmap.publish(&dir, &pack.catalog, ctx.storage()?.fsync_pack_metadata)?;
+        let prior = plan.old.iter().find(|old| old.pack.path == pack.path);
+        if prior.is_some_and(|old| !old.pack.verified_unchanged() || !unmarked(&old.pack.path)) {
+            return Err(Error::invalid("bitmap source changed"));
+        }
+        bitmap.publish(&dir, &pack.catalog, ctx.storage()?.fsync_pack_metadata, prior.and_then(|old| old.bitmap))?;
     }
     let mut copies = Vec::new();
     let cruft_pack = if let Some(cruft) = &mut plan.cruft
@@ -726,10 +727,20 @@ fn apply<H: HashKind>(
                 .position(|p| p.catalog.checksum() == sum)
                 .ok_or_else(|| Error::invalid("missing replacement pack"))?;
             let mut new = inventory.swap_remove(slot);
-            // An identical output can reuse the source's verified index and
-            // must inherit its keep until all other retirements finish.
+            // An identical output is already installed. Reuse the verified
+            // index without changing the pack's eligibility for other writers.
             if let Some(slot) = plan.old.iter().position(|old| old.pack.path == new.path && old.pack.unchanged()) {
-                new = plan.old.swap_remove(slot).pack;
+                let old = plan.old.swap_remove(slot);
+                if plan.bitmap.is_none()
+                    && unmarked(&old.pack.path)
+                    && let Some(stamp) = old.bitmap
+                {
+                    let path = old.pack.path.with_extension("bitmap");
+                    if stamp.matches(&path) && Stamp::get(&path.with_extension("promisor"))?.is_none() {
+                        fs::remove_file(&path).map_err(|e| Error::io("remove old bitmap", &path, e))?;
+                    }
+                }
+                new = old.pack;
             }
             new.verify()?;
             for id in ids {
@@ -737,8 +748,8 @@ fn apply<H: HashKind>(
                     return Err(Error::corrupt("replacement missing object"));
                 }
             }
-            if !new.pin() {
-                return Err(Error::invalid("replacement pack not protected"));
+            if !new.verified_unchanged() {
+                return Err(Error::invalid("replacement pack changed"));
             }
             replacements.push(new);
         }
@@ -750,8 +761,10 @@ fn apply<H: HashKind>(
             if replacements.iter().any(|p| p.path == prior.pack.path) {
                 continue;
             }
-            if replacements.iter().any(|p| !p.pinned()) || copies.iter().any(|(path, stamp)| !stamp.matches(path)) {
-                break;
+            if replacements.iter().any(|p| !p.verified_unchanged())
+                || copies.iter().any(|(path, stamp)| !stamp.matches(path))
+            {
+                return Err(Error::invalid("replacement changed during repack"));
             }
             prior.retire(&dir, published)?;
         }
@@ -770,24 +783,32 @@ fn apply<H: HashKind>(
 impl<H: HashKind> Old<H> {
     pub(super) fn for_expiry(pack: Pack<H>) -> Result<Self> {
         let reverse = Stamp::get(&pack.path.with_extension("rev"))?;
-        Ok(Self { pack, reverse, ages: None })
+        Ok(Self { pack, reverse, ages: None, bitmap: None })
     }
-    pub(super) fn retire(mut self, dir: &Path, midx: Option<Stamp>) -> Result<()> {
-        if !self.pack.release_pin() {
-            return Ok(());
-        }
+    pub(super) fn retire(self, dir: &Path, midx: Option<Stamp>) -> Result<()> {
         let path = &self.pack.path;
         let rev = path.with_extension("rev");
         let ages = path.with_extension("mtimes");
+        let bitmap = path.with_extension("bitmap");
         if Stamp::get(&dir.join("multi-pack-index"))? != midx
             || Stamp::get(&dir.join("multi-pack-index.lock"))?.is_some()
             || Stamp::get(&dir.join("multi-pack-index.d/multi-pack-index-chain"))?.is_some()
             || Stamp::get(&rev)? != self.reverse
             || Stamp::get(&ages)? != self.ages
-            || !plain(path)
-            || !self.pack.unchanged()
+            || Stamp::get(&bitmap)? != self.bitmap
+            || !unmarked(path)
+            || !self.pack.verified_unchanged()
         {
             return Ok(());
+        }
+        if let Some(stamp) = self.bitmap {
+            if !stamp.matches(&bitmap) {
+                return Ok(());
+            }
+            fs::remove_file(&bitmap).map_err(|e| Error::io("remove old bitmap", &bitmap, e))?;
+            if !plain(path) || !self.pack.unchanged() {
+                return Ok(());
+            }
         }
         // Stop advertising the old copy first. A crash leaves at worst an
         // unindexed pack whose entire contents have already been replaced.
