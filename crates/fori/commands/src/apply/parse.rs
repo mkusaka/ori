@@ -476,9 +476,8 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
             // A metadata-only change can be followed by non-patch text.
             // Only the unified old-range introducer starts a fragment.
             while input.starts_with(b"@@ -") {
-                let start = input;
                 let mut hunk = hunk::parse(&mut input, opts.reverse, opts.recount)
-                    .map_err(|_| Error::invalid(format!("corrupt patch at {}", at(start))))?;
+                    .map_err(|_| Error::invalid(format!("corrupt patch at {}", at(input))))?;
                 if opts.inaccurate_eof {
                     // Trim both final records or neither. A context record can end both sides.
                     let last = |skip| {

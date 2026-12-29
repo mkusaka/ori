@@ -56,6 +56,8 @@ pub(super) fn parse<'a>(input: &mut &'a [u8], reverse: bool, recount: bool) -> R
         if recount && (rest.starts_with(b"-- \n") || !matches!(rest.first(), Some(b' ' | b'\n' | b'-' | b'+'))) {
             break;
         }
+        // Retain the offending line for the caller's source:line diagnostic.
+        *input = rest;
         let (line, tail) = next(rest)?;
         let (&prefix, mut bytes) = line.split_first().ok_or_else(corrupt)?;
         rest = tail;

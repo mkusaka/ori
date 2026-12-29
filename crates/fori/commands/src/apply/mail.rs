@@ -63,7 +63,7 @@ pub(crate) enum MailResult {
 pub(crate) struct MailPatch<'a> {
     opts: Options,
     fallback: Option<Options>,
-    patches: Vec<parse::Patch<'a>>,
+    patches: Result<Vec<parse::Patch<'a>>>,
 }
 impl<'a> MailPatch<'a> {
     pub(crate) fn check<H: HashKind>(ctx: &Context<'_>, raw: &'a [u8]) -> Result<Self> {
@@ -101,7 +101,18 @@ impl<'a> MailPatch<'a> {
         // A nonempty mail part with no diff fails at application, leaving am resumable.
         let parser = fallback.as_mut().unwrap_or(&mut opts);
         parser.allow_empty = resumable;
-        let mut patches = parse::parse(raw, parser)?;
+        let mut patches = if resumable {
+            match parse::named(raw, parser, b".git/rebase-apply/patch") {
+                Ok(patches) => patches,
+                // Malformed input, unlike an unsupported operation, leaves an abortable session.
+                Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
+                    return Ok(Self { opts, fallback, patches: Err(e) });
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            parse::parse(raw, parser)?
+        };
         if (!resumable || parser.reject) && patches.iter().any(parse::Patch::gitlink) {
             return Err(Error::unsupported("am gitlink transition"));
         }
@@ -171,7 +182,7 @@ impl<'a> MailPatch<'a> {
         if let Some(fallback) = &fallback {
             super::preflight(ctx, fallback, &patches, &index, &store, after_skip)?;
         }
-        Ok(Self { opts, fallback, patches })
+        Ok(Self { opts, fallback, patches: Ok(patches) })
     }
     pub(crate) fn apply<H: HashKind>(self, ctx: &Context<'_>) -> Result<ExitStatus> {
         match self.apply_mail::<H>(ctx, b"")? {
@@ -179,17 +190,24 @@ impl<'a> MailPatch<'a> {
         }
     }
     pub(crate) fn apply_mail<H: HashKind>(self, ctx: &Context<'_>, subject: &[u8]) -> Result<MailResult> {
-        if self.patches.is_empty() {
+        let patches = match self.patches {
+            Ok(patches) => patches,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return Ok(MailResult::Direct(ExitStatus::Failure));
+            }
+        };
+        if patches.is_empty() {
             eprintln!("error: No valid patches in input (allow with \"--allow-empty\")");
             return Ok(MailResult::Direct(ExitStatus::Failure));
         }
-        let status = execute::<H>(ctx, self.opts, &self.patches)?;
+        let status = execute::<H>(ctx, self.opts, &patches)?;
         if status == ExitStatus::Failure
             && let Some(mut opts) = self.fallback
         {
             opts.mail_subject = Some(subject.to_vec());
             opts.quiet = true;
-            return execute::<H>(ctx, opts, &self.patches).map(MailResult::ThreeWay);
+            return execute::<H>(ctx, opts, &patches).map(MailResult::ThreeWay);
         }
         Ok(MailResult::Direct(status))
     }

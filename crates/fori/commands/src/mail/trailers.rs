@@ -1,10 +1,13 @@
 use crate::{ExitStatus, output_error};
 use fori_core::{Error, Result};
-use fori_repo::Config;
+use fori_repo::{Config, Scope};
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 #[derive(Clone, Copy, Default)]
 enum Place {
@@ -74,9 +77,53 @@ struct Options<'a> {
     aliases: Vec<(&'a [u8], &'a [u8])>,
     rules: Vec<(&'a [u8], &'a [u8], &'a [u8])>,
     add: Vec<(&'a [u8], Policy)>,
+    commands: Vec<Driver<'a>>,
+    cwd: Option<&'a Path>,
 }
 
-fn configured(config: &Config) -> Result<(Options<'_>, Policy)> {
+#[derive(Default)]
+struct Driver<'a> {
+    alias: &'a [u8],
+    cmd: Option<&'a [u8]>,
+    legacy: Option<&'a [u8]>,
+}
+impl Driver<'_> {
+    fn run(&self, cwd: &Path, value: &[u8]) -> Result<Vec<u8>> {
+        let program = self.cmd.or(self.legacy).ok_or_else(|| Error::invalid("missing trailer command"))?;
+        let mut script = program.to_vec();
+        if self.cmd.is_some() {
+            script.extend_from_slice(b" \"$@\"");
+        } else if let Some(i) = program.windows(4).position(|s| s == b"$ARG") {
+            // Legacy .command substitutes into shell source. Never let message
+            // bytes introduce shell syntax; .cmd passes the value as argv.
+            if !value.iter().all(|b| b.is_ascii_alphanumeric() || b" _-./:@+".contains(b)) {
+                return Err(Error::invalid("unsafe legacy trailer argument; use trailer.<key>.cmd"));
+            }
+            script.splice(i..i + 4, value.iter().copied());
+        }
+        let mut child = Command::new("/bin/sh");
+        child
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .arg("-c")
+            .arg(OsStr::from_bytes(&script))
+            .arg(OsStr::from_bytes(program));
+        if self.cmd.is_some() {
+            child.arg(OsStr::from_bytes(value));
+        }
+        for name in crate::rev_parse::LOCAL_ENV.split(|&b| b == b'\n').filter(|name| !name.is_empty()) {
+            child.env_remove(OsStr::from_bytes(name));
+        }
+        let result = fori_core::child::output(&mut child).map_err(|e| Error::io("run trailer command", cwd, e))?;
+        if !result.status.success() {
+            eprintln!("error: running trailer command '{}' failed", String::from_utf8_lossy(program));
+            return Ok(Vec::new());
+        }
+        Ok(result.stdout.trim_ascii().to_vec())
+    }
+}
+fn configured<'a>(config: &'a Config, cwd: Option<&'a Path>) -> Result<(Options<'a>, Policy)> {
     let mut o = Options {
         trim: false,
         only: false,
@@ -87,9 +134,11 @@ fn configured(config: &Config) -> Result<(Options<'_>, Policy)> {
         aliases: Vec::new(),
         rules: Vec::new(),
         add: Vec::new(),
+        commands: Vec::new(),
+        cwd,
     };
     let mut default = Policy::default();
-    for (_, key, value) in config.entries() {
+    for (source, key, value) in config.entries() {
         if matches!(key, b"core.commentchar" | b"core.commentstring") {
             let v = value
                 .filter(|v| !v.is_empty() && !v.contains(&b'\n'))
@@ -110,6 +159,25 @@ fn configured(config: &Config) -> Result<(Options<'_>, Policy)> {
                 let (alias, suffix) = key.split_at(dot);
                 match suffix {
                     b".key" => o.aliases.push((alias, value)),
+                    b".cmd" | b".command" => {
+                        if cwd.is_none() || !matches!(source.scope, Scope::System | Scope::Global | Scope::Command) {
+                            return Err(Error::unsupported(
+                                "trailer command outside protected configuration or interpret-trailers",
+                            ));
+                        }
+                        let driver =
+                            if let Some(i) = o.commands.iter().position(|c| c.alias.eq_ignore_ascii_case(alias)) {
+                                &mut o.commands[i]
+                            } else {
+                                o.commands.push(Driver { alias, ..Driver::default() });
+                                o.commands.last_mut().ok_or_else(|| Error::invalid("missing trailer command"))?
+                            };
+                        if suffix == b".cmd" {
+                            driver.cmd = Some(value);
+                        } else {
+                            driver.legacy = Some(value);
+                        }
+                    }
                     b".where" | b".ifexists" | b".ifmissing" => o.rules.push((alias, &suffix[1..], value)),
                     _ => return Err(Error::unsupported("trailer configuration")),
                 }
@@ -122,12 +190,12 @@ fn configured(config: &Config) -> Result<(Options<'_>, Policy)> {
 /// Check for unsupported policies (notably external commands) without reading
 /// the commit message, which may not exist until after the pre-commit hook.
 pub(crate) fn check_commit(config: &Config) -> Result<()> {
-    configured(config).map(|_| ())
+    configured(config, None).map(|_| ())
 }
 
 /// Apply commit's --trailer arguments in memory using the same config snapshot.
 pub(crate) fn commit(config: &Config, args: &[Vec<u8>], message: &mut Vec<u8>) -> Result<()> {
-    let (mut opts, default) = configured(config)?;
+    let (mut opts, default) = configured(config, None)?;
     opts.no_divider = true;
     for arg in args {
         opts.add.push((arg, opts.policy(arg, default)?));
@@ -136,7 +204,8 @@ pub(crate) fn commit(config: &Config, args: &[Vec<u8>], message: &mut Vec<u8>) -
 }
 
 pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
-    let (mut o, default) = configured(config)?;
+    let (mut o, default) = configured(config, Some(cwd))?;
+    let mut in_place = false;
     let mut overrides = [None; 3];
     let mut only_input = false;
     let mut files = Vec::new();
@@ -161,7 +230,7 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
             b"--no-where" => overrides[0] = None,
             b"--no-if-exists" => overrides[1] = None,
             b"--no-if-missing" => overrides[2] = None,
-            b"--in-place" => return Err(Error::unsupported("in-place trailer editing")),
+            b"--in-place" | b"--no-in-place" => in_place = arg == b"--in-place",
             _ if arg.starts_with(b"--") => {
                 let mut fields = arg.strip_prefix(b"--").unwrap_or_default().splitn(2, |&b| b == b'=');
                 let key = fields.next().unwrap_or_default();
@@ -192,7 +261,46 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
     if only_input && !o.add.is_empty() {
         return Ok(ExitStatus::Usage);
     }
-    if files.is_empty() {
+    if !only_input {
+        let mut automatic = Vec::new();
+        for driver in &o.commands {
+            if driver.legacy.is_some() {
+                automatic.push((driver.alias, o.policy(driver.alias, default)?));
+            }
+        }
+        automatic.extend(o.add);
+        o.add = automatic;
+    }
+    if in_place {
+        if files.is_empty() {
+            return Err(Error::invalid("no input file given for in-place editing"));
+        }
+        let mut inputs = Vec::new();
+        for name in files {
+            let path = cwd.join(OsStr::from_bytes(name));
+            let input = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+                .open(&path)
+                .map_err(|e| Error::io("open", &path, e))?;
+            let meta = input.metadata().map_err(|e| Error::io("stat", &path, e))?;
+            // Only the single-link regular-file branch of the shared writer is atomic.
+            if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o7000 != 0 {
+                return Err(Error::unsupported("non-regular or shared trailer input"));
+            }
+            if meta.mode() & 0o200 == 0 {
+                return Err(Error::invalid("trailer input is not writable"));
+            }
+            inputs.push((path, meta, input));
+        }
+        for (path, meta, mut input) in inputs {
+            let mut result = Vec::new();
+            let mut data = Vec::new();
+            input.read_to_end(&mut data).map_err(|e| Error::io("read", &path, e))?;
+            process(&o, data, &mut result)?;
+            crate::effects::merge_file::replace(&path, Some(meta), &result)?;
+        }
+    } else if files.is_empty() {
         let mut data = Vec::new();
         io::stdin().lock().read_to_end(&mut data).map_err(|e| Error::io("read", "stdin", e))?;
         process(&o, data, out)?;
@@ -205,10 +313,9 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
     Ok(ExitStatus::Success)
 }
 
-#[derive(Clone, Copy)]
 struct Field<'a> {
     key: &'a [u8],
-    value: &'a [u8],
+    value: Cow<'a, [u8]>,
 }
 impl<'a> Options<'a> {
     fn policy(&self, arg: &'a [u8], mut policy: Policy) -> Result<Policy> {
@@ -229,7 +336,10 @@ impl<'a> Options<'a> {
                     return None;
                 }
                 let (_, value) = value.split_first()?;
-                return Some(Field { key: self.canonical(key.trim_ascii_end()), value: value.trim_ascii() });
+                return Some(Field {
+                    key: self.canonical(key.trim_ascii_end()),
+                    value: Cow::Borrowed(value.trim_ascii()),
+                });
             }
             if !spaces && (b.is_ascii_alphanumeric() || b == b'-') {
                 continue;
@@ -325,7 +435,7 @@ fn process(o: &Options<'_>, mut data: Vec<u8>, out: &mut dyn Write) -> Result<()
                 recognized = true;
                 trailers += 1;
             }
-            fields.push(Field { key: b"", value: text });
+            fields.push(Field { key: b"", value: Cow::Borrowed(text) });
         }
     }
     if trailers == 0 || trailers < fields.len() && (!recognized || trailers.saturating_mul(4) < fields.len()) {
@@ -333,9 +443,12 @@ fn process(o: &Options<'_>, mut data: Vec<u8>, out: &mut dyn Write) -> Result<()
         start = end;
     }
     for &(arg, policy) in &o.add {
-        let field = o.field(arg, true).unwrap_or_else(|| Field { key: o.canonical(arg.trim_ascii()), value: b"" });
+        let field = o
+            .field(arg, true)
+            .unwrap_or_else(|| Field { key: o.canonical(arg.trim_ascii()), value: Cow::Borrowed(b"") });
         if !field.key.is_empty() {
-            insert(&mut fields, field, policy);
+            let driver = o.commands.iter().find(|driver| o.canonical(driver.alias).eq_ignore_ascii_case(field.key));
+            insert(&mut fields, field, policy, driver.zip(o.cwd))?;
         }
     }
     let mut output = Vec::new();
@@ -348,7 +461,7 @@ fn process(o: &Options<'_>, mut data: Vec<u8>, out: &mut dyn Write) -> Result<()
     for field in fields {
         if field.key.is_empty() {
             if !o.only {
-                output.extend_from_slice(field.value);
+                output.extend_from_slice(&field.value);
             }
             continue;
         }
@@ -368,7 +481,7 @@ fn process(o: &Options<'_>, mut data: Vec<u8>, out: &mut dyn Write) -> Result<()
                 output.extend_from_slice(line.trim_ascii_start());
             }
         } else {
-            output.extend_from_slice(field.value);
+            output.extend_from_slice(&field.value);
         }
         output.push(b'\n');
     }
@@ -378,7 +491,12 @@ fn process(o: &Options<'_>, mut data: Vec<u8>, out: &mut dyn Write) -> Result<()
     out.write_all(&output).map_err(output_error)
 }
 
-fn insert<'a>(fields: &mut Vec<Field<'a>>, arg: Field<'a>, policy: Policy) {
+fn insert<'a>(
+    fields: &mut Vec<Field<'a>>,
+    mut arg: Field<'a>,
+    policy: Policy,
+    driver: Option<(&Driver<'_>, &Path)>,
+) -> Result<()> {
     let forward = matches!(policy.place, Place::Start | Place::Before);
     // Trailer tokens match up to the shorter name, excluding trailing separators.
     let token_len = |key: &[u8]| key.iter().rposition(u8::is_ascii_alphanumeric).map_or(0, |i| i + 1);
@@ -387,17 +505,23 @@ fn insert<'a>(fields: &mut Vec<Field<'a>>, arg: Field<'a>, policy: Policy) {
         let n = len.min(token_len(f.key));
         !f.key.is_empty() && f.key[..n].eq_ignore_ascii_case(&arg.key[..n])
     };
-    let equal = |f: &Field<'_>| same(f) && f.value.eq_ignore_ascii_case(arg.value);
     let matched = if forward { fields.iter().position(same) } else { fields.iter().rposition(same) };
+    if matched.is_some() && matches!(policy.existing, Existing::Skip) || matched.is_none() && policy.skip_missing {
+        return Ok(());
+    }
+    if let Some((driver, cwd)) = driver {
+        let value =
+            if arg.value.is_empty() { matched.map_or(&[][..], |i| fields[i].value.as_ref()) } else { &arg.value };
+        arg.value = Cow::Owned(driver.run(cwd, value)?);
+    }
+    let equal = |f: &Field<'_>| same(f) && f.value.eq_ignore_ascii_case(&arg.value);
     let Some(index) = matched else {
-        if !policy.skip_missing {
-            if forward {
-                fields.insert(0, arg);
-            } else {
-                fields.push(arg);
-            }
+        if forward {
+            fields.insert(0, arg);
+        } else {
+            fields.push(arg);
         }
-        return;
+        return Ok(());
     };
     let mut at = match policy.place {
         Place::Start => 0,
@@ -406,12 +530,12 @@ fn insert<'a>(fields: &mut Vec<Field<'a>>, arg: Field<'a>, policy: Policy) {
         Place::End => fields.len(),
     };
     match policy.existing {
-        Existing::Skip => return,
-        Existing::Different if fields.iter().any(equal) => return,
+        Existing::Skip => return Ok(()),
+        Existing::Different if fields.iter().any(equal) => return Ok(()),
         Existing::Neighbor => {
             let neighbor = if forward { fields.get(at) } else { at.checked_sub(1).and_then(|i| fields.get(i)) };
             if neighbor.is_some_and(equal) {
-                return;
+                return Ok(());
             }
         }
         Existing::Replace => {
@@ -423,4 +547,16 @@ fn insert<'a>(fields: &mut Vec<Field<'a>>, arg: Field<'a>, policy: Policy) {
         _ => (),
     }
     fields.insert(at, arg);
+    Ok(())
+}
+
+#[test]
+fn commands_require_protected_scope() -> Result<()> {
+    for scope in [Scope::System, Scope::Global, Scope::Command, Scope::Local, Scope::Worktree] {
+        let mut config = Config::default();
+        config.parse(fori_repo::Source { scope, file: None }, b"[trailer \"test\"]\ncmd = echo\n")?;
+        assert_eq!(configured(&config, Some(Path::new("."))).is_ok(), !matches!(scope, Scope::Local | Scope::Worktree));
+        assert!(check_commit(&config).is_err());
+    }
+    Ok(())
 }

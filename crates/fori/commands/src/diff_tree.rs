@@ -770,7 +770,7 @@ fn compare<H: HashKind>(
     if opts.harder
         && opts.detection == Detection::Copies
         && command != Command::Files
-        && (blobs.is_some() || policy.is_some() || !opts.recursive || opts.cached && opts.reverse)
+        && (blobs.is_some() || !opts.recursive || before.is_some() && after.is_none() && opts.reverse)
     {
         return Err(Error::unsupported("unchanged copies require a recursive tree or staged comparison"));
     }
@@ -781,24 +781,36 @@ fn compare<H: HashKind>(
     let mut fetched = false;
     if standalone
         && command == Command::Diff
-        && opts.patch
+        && (opts.patch || opts.break_rewrites || opts.detection != Detection::Off)
         && opts.recursive
         && before.is_some()
         && after.is_some()
         && crate::submodule::children::partial(&ctx.repo)
     {
         let mut ids = Vec::new();
+        let mut moves = std::collections::BTreeMap::new();
         tree_to_tree_with_limit(&stage::Store(&store), before, after, opts.max_depth, |change| {
             if paths.matches(change.path, None)? && change.before.map(|i| i.id) != change.after.map(|i| i.id) {
-                for item in [change.before, change.after].into_iter().flatten() {
+                for (item, side) in [(change.before, -1i64), (change.after, 1)] {
+                    let Some(item) = item else { continue };
+                    // A gitlink names a commit in another object store.
                     if item.mode == 0o160000 {
-                        return Err(Error::unsupported("partial diff with gitlinks"));
+                        continue;
                     }
-                    ids.push(item.id);
+                    if opts.patch || opts.break_rewrites {
+                        ids.push(item.id);
+                    } else if change.before.is_none() || change.after.is_none() {
+                        *moves.entry(item.id).or_insert(0) += side;
+                    }
                 }
             }
             Ok(())
         })?;
+        // Raw exact renames are resolved entirely by ID. Only unmatched
+        // additions and deletions need similarity signatures.
+        if moves.values().any(|n| *n < 0) && moves.values().any(|n| *n > 0) {
+            ids.extend(moves.into_iter().filter_map(|(id, n)| (n != 0).then_some(id)));
+        }
         fetched = crate::transfer::promisor::ensure(ctx, &store, ids)?;
     }
     let after_fetch = |err: Error| {
@@ -874,14 +886,6 @@ fn compare<H: HashKind>(
             .map_err(after_fetch)?;
     } else {
         top_level(&store, before, after, |c| output.push(c))?;
-    }
-    // A tracked-only comparison needs unchanged copy sources only if it found an addition.
-    if command == Command::Files
-        && opts.harder
-        && opts.detection == Detection::Copies
-        && output.queue.pairs.iter().any(|pair| pair.status == b'A')
-    {
-        return Err(Error::unsupported("worktree copy sources for additions"));
     }
     output.queue.unchanged(&store, if opts.reverse { after } else { before }, paths, opts).map_err(after_fetch)?;
     output.flush().map_err(after_fetch)?;

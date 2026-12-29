@@ -271,6 +271,22 @@ def am_messages(r):
     assert r.setup('show', ':staged') == b'preserve\n'
 
 
+def am_selection(r):
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    r.write('series/list', b'# This series applies on GIT commit HEAD\nparts/first\n')
+    r.write('series/parts/first', b'topic\n\nAuthor: A <a@example.org>\nDate: @1234567890 +0000\n\n'
+            b'---\ndiff --git a/f b/f\nnew file mode 100644\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+one\n')
+    yield step('am', '-i', 'series/list', data=b'n\n')
+    yield step('am', '-i', 'series/list', data=b'y\n')
+    yield step('show', 'HEAD:f')
+    r.write('bad', b'From: A <a@example.org>\ndiff --git a/f b/f\nindex 7898192..6178079 100644\n'
+            b'--- a/f\n@@ -1 +1 @@\n-a\n+b\n')
+    yield step('am', 'bad')
+    yield step('am', '--abort')
+    yield step('format-patch', '-s', '--cc=One <one@example.org>', '--cc=two@example.org', '-n', 'HEAD^1')
+    yield step('format-patch', '-o', 'threaded', '--thread=shallow', '-s', '--in-reply-to=format', 'HEAD^1')
+
+
 def am_resume(r):
     r.write('f', b'base\n')
     r.setup('add', 'f')
@@ -491,6 +507,8 @@ def apply_operands(r):
     r.write('one', b'--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+one\n')
     r.write('two', b'--- a/f\n+++ b/f\n@@ -1 +1 @@\n-one\n+two\n')
     yield step('apply', '-v', 'one', 'two')
+    yield step('apply', '--reject', '--3way', 'one')
+    yield step('apply', '--check', '--cached', '--unsafe-paths', 'one')
     r.write('end', b'1\n')
     delta = b'--- a/end\n+++ b/end\n@@ -1 +1 @@\n-1\n+2\n'
     yield step('apply', '--ignore-space-change', '--inaccurate-eof', data=delta)
@@ -505,6 +523,28 @@ def apply_operands(r):
     yield step('apply', data=header + b'literal 1\n')
     yield step('apply', data=b'diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-two\n+three\n'
                b'diff --git a/f b/g\nsimilarity index 100%\ncopy from f\ncopy to g\n')
+
+
+def diff_sources(r):
+    r.write('a', b'base\n')
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'base')
+    r.write('b', b'base\n')
+    r.setup('add', 'b')
+    yield step('diff-index', '-C', '--find-copies-harder', 'HEAD')
+    r.setup('commit', '-qm', 'copy')
+    tip = r.setup('rev-parse', 'HEAD')
+    for flag in ('--quiet', '--exit-code'):
+        yield step('diff-tree', flag, '--stdin', data=tip)
+    (r.root/'a').unlink()
+    yield step('diff-files', '-R', '-C', '--find-copies-harder')
+    r.write('b', b'long\n' * 80)
+    yield step('diff', '--stat', '--stat-count=1')
+    r.setup('commit', '-qam', 'rewrite')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('clone', '-q', '--bare', '--no-local', '--filter=blob:none', '.', '../filtered')
+    r.setup('-C', '../filtered', 'remote', 'set-url', 'origin', '../repo')
+    yield step('-C', '../filtered', 'diff', '--break-rewrites', '--raw', '-M', 'HEAD^', 'HEAD')
 
 
 def diff_pair_options(r):
@@ -702,6 +742,11 @@ def apply_three(r):
     r.write('f', base.replace(b'two', b'local'))
     r.setup('add', 'f')
     yield step('apply', '-3', data=patch)
+    r.setup('reset', '--hard', '-q')
+    r.write('.gitattributes', b'f merge=union\n')
+    r.write('f', base.replace(b'two', b'local'))
+    r.setup('add', 'f')
+    yield step('apply', '--3way', '--union', data=patch)
 
 
 def apply_binary(r):
@@ -802,6 +847,14 @@ def identities(r):
                  ('--format=%h %s', '-e')]:
         yield step('shortlog', *opts, 'HEAD')
     yield step('shortlog', '-nse', data=r.setup('log'))
+
+
+def trailer_edit(r):
+    r.write('msg', b'Subject\n\nKey: old\n')
+    yield step('-c', 'trailer.key.cmd=echo value', 'interpret-trailers', '--in-place', '--trailer', 'key=a b', 'msg')
+    yield step('interpret-trailers', '--parse', 'msg')
+    yield step('-c', 'trailer.note.command=echo default', 'interpret-trailers', 'msg')
+    yield step('-c', 'trailer.key.cmd=echo "$1" is', 'interpret-trailers', '--trailer', 'key=two', 'msg')
 
 
 def trailers(r):
@@ -905,6 +958,9 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-details': mail_details,
          'patches.mail-outputs': mail_outputs,
          'patches.am-messages': am_messages,
+         'patches.am-selection': am_selection,
+         'patches.diff-sources': diff_sources,
+         'patches.trailer-edit': trailer_edit,
          'patches.am-resume': am_resume,
          'patches.am-abort': am_abort,
          'patches.apply-ancestor': apply_ancestor,

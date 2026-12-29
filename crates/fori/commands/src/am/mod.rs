@@ -35,6 +35,7 @@ struct Options<'a> {
     action: Action,
     quiet: bool,
     no_verify: bool,
+    interactive: bool,
     three: Option<bool>,
     files: Vec<&'a OsString>,
     mail: mail::Options,
@@ -84,6 +85,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--continue" | b"--resolved" | b"-r" => Action::Continue,
             b"--skip" => Action::Skip,
             b"--retry" => Action::Retry,
+            b"-i" | b"--interactive" | b"--no-interactive" => {
+                opts.interactive = arg != "--no-interactive";
+                continue;
+            }
             b"--allow-empty" => Action::AllowEmpty,
             b"--utf8" | b"-u" | b"--no-utf8" => {
                 opts.mail.no_convert = arg == "--no-utf8";
@@ -121,7 +126,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 else {
                     return Ok(ExitStatus::Usage);
                 };
-                if !matches!(value, b"mbox" | b"mboxrd" | b"stgit" | b"hg") {
+                if !matches!(value, b"mbox" | b"mboxrd" | b"stgit" | b"stgit-series" | b"hg") {
                     return Err(Error::unsupported("am patch format"));
                 }
                 opts.format = value;
@@ -200,6 +205,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.action != Action::Start && !opts.files.is_empty() {
         return Ok(ExitStatus::Usage);
     }
+    if opts.interactive
+        && opts.action == Action::Start
+        && (opts.files.is_empty() || opts.files.iter().any(|f| *f == "-"))
+    {
+        return Err(Error::invalid("interactive mode requires patches on the command line"));
+    }
     crate::apply::validate_mail_options(ctx, &opts.apply)?;
     match ctx.repo.layout.format {
         Format::Sha1 => execute::<Sha1>(ctx, opts, current, saved),
@@ -248,7 +259,48 @@ fn input(ctx: &Context<'_>, opts: &Options<'_>) -> Result<Option<Vec<Vec<u8>>>> 
                 return Err(Error::invalid(format!("empty mbox: '{}'", file.to_string_lossy())));
             }
         }
-        if let Some(converted) = letter::convert(&data, opts.format)? {
+        if opts.format == b"stgit-series"
+            || opts.format.is_empty() && data.starts_with(b"# This series applies on GIT commit")
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+            use std::io::Read;
+            if files.len() != 1 || file == "-" {
+                return Err(Error::invalid("expected a single StGit series file"));
+            }
+            let path = ctx.cwd.join(file);
+            let dir = path.parent().ok_or_else(|| Error::invalid("missing series directory"))?;
+            for name in data.split_inclusive(|&b| b == b'\n').map(|s| s.strip_suffix(b"\n").unwrap_or(s)) {
+                if name.starts_with(b"#") {
+                    continue;
+                }
+                // Resolve every component relative to an open directory; the manifest is untrusted.
+                let p = crate::work_path::parent(dir, name)?;
+                let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+                let input = std::fs::File::from(
+                    openat(&p.dir, p.leaf, flags, Mode::empty())
+                        .map_err(|e| Error::io("open series patch", p.leaf, e.into()))?,
+                );
+                let meta = input.metadata().map_err(|e| Error::io("stat series patch", p.leaf, e))?;
+                if !meta.is_file() {
+                    return Err(Error::invalid("expected a regular series patch"));
+                }
+                let size = usize::try_from(meta.len()).map_err(|_| Error::invalid("series patch too large"))?;
+                budget.charge(size)?;
+                let mut patch = Vec::new();
+                input
+                    .take(meta.len() + 1)
+                    .read_to_end(&mut patch)
+                    .map_err(|e| Error::io("read series patch", p.leaf, e))?;
+                if patch.len() != size {
+                    return Err(Error::invalid("series patch changed"));
+                }
+                append(letter::convert(&patch, b"stgit")?.ok_or_else(|| Error::invalid("invalid series patch"))?)?;
+            }
+            if letters.is_empty() {
+                return Err(Error::invalid("empty StGit series"));
+            }
+            break;
+        } else if let Some(converted) = letter::convert(&data, opts.format)? {
             append(converted)?;
         } else {
             for message in mail::messages(&data, opts.keep_cr, opts.format == b"mboxrd", false) {
@@ -521,6 +573,50 @@ impl<H: HashKind> Session<'_, H> {
             }
         }
     }
+    fn prompt(
+        &self,
+        ctx: &mut Context<'_>,
+        message: &mut std::borrow::Cow<'_, [u8]>,
+        interactive: &mut bool,
+    ) -> Result<bool> {
+        use std::{
+            io::{BufRead, Read},
+            os::unix::ffi::OsStringExt,
+        };
+        while *interactive {
+            ctx.line(b"Commit Body is:\n--------------------------")?;
+            ctx.out.write_all(message).map_err(output_error)?;
+            ctx.line(b"--------------------------")?;
+            ctx.out.write_all(b"Apply? [y]es/[n]o/[e]dit/[v]iew patch/[a]ccept all: ").map_err(output_error)?;
+            ctx.out.flush().map_err(output_error)?;
+            let mut reply = Vec::new();
+            std::io::stdin()
+                .lock()
+                .take(63)
+                .read_until(b'\n', &mut reply)
+                .map_err(|e| Error::io("read", "stdin", e))?;
+            match reply.first().map(u8::to_ascii_lowercase) {
+                None => return Err(Error::invalid("unable to read from stdin; aborting")),
+                Some(b'y') => return Ok(true),
+                Some(b'n') => return Ok(false),
+                Some(b'a') => *interactive = false,
+                Some(b'v') => ctx.out.write_all(&self.state.patch()?).map_err(output_error)?,
+                Some(b'e') => {
+                    let editor = crate::var::editor(&ctx.repo.config)
+                        .ok_or_else(|| Error::invalid("Terminal is dumb, but EDITOR unset"))?;
+                    let path = ctx.repo.layout.git_dir.join("rebase-apply/final-commit");
+                    crate::config::editor::launch(OsString::from_vec(editor), ctx.root()?, &path, Some(ctx))?;
+                    let edited = self.state.final_message()?;
+                    if edited.contains(&0) {
+                        return Err(Error::invalid("a NUL byte in commit log message not allowed"));
+                    }
+                    *message = std::borrow::Cow::Owned(edited);
+                }
+                _ => (),
+            }
+        }
+        Ok(true)
+    }
     fn play(
         mut self,
         ctx: &mut Context<'_>,
@@ -532,11 +628,20 @@ impl<H: HashKind> Session<'_, H> {
             restore(ctx, self.objects, self.refs, self.head)?;
             self.state.advance(ctx, self.head)?;
         }
+        let mut interactive = opts.interactive;
         for (i, (letter, patch)) in steps.into_iter().enumerate() {
             let quiet = if i == 0 && opts.action != Action::Skip { opts.quiet } else { self.state.quiet };
             let mut message = std::borrow::Cow::Borrowed(letter.message.as_slice());
             let keep_empty = matches!(patch, Step::KeepEmpty)
                 || matches!(patch, Step::Resume) && opts.action == Action::AllowEmpty && letter.info.patch.is_empty();
+            let resume = matches!(patch, Step::Resume);
+            if !resume && !matches!(patch, Step::FolderMetadata) {
+                self.state.prepare(ctx, letter)?;
+                if !self.prompt(ctx, &mut message, &mut interactive)? {
+                    self.state.advance(ctx, self.head)?;
+                    continue;
+                }
+            }
             let patch = match patch {
                 Step::FolderMetadata => {
                     self.state.advance(ctx, self.head)?;
@@ -549,12 +654,8 @@ impl<H: HashKind> Session<'_, H> {
                     self.state.advance(ctx, self.head)?;
                     continue;
                 }
-                Step::KeepEmpty => {
-                    self.state.prepare(ctx, letter)?;
-                    None
-                }
+                Step::KeepEmpty => None,
                 Step::Empty => {
-                    self.state.prepare(ctx, letter)?;
                     ctx.line(b"Patch is empty.")?;
                     self.advise(ctx, true);
                     return Ok(ExitStatus::Fatal);
@@ -563,7 +664,6 @@ impl<H: HashKind> Session<'_, H> {
                 Step::Patch(patch) => Some(patch),
             };
             if let Some(patch) = patch {
-                self.state.prepare(ctx, letter)?;
                 if self.verify {
                     let path = ctx.repo.layout.git_dir.join("rebase-apply/final-commit");
                     let arg = path.strip_prefix(ctx.root()?).unwrap_or(&path);
@@ -644,6 +744,13 @@ impl<H: HashKind> Session<'_, H> {
                     b"Applying: "
                 };
                 ctx.line(&[label, letter.subject()].concat())?;
+            }
+            if resume && !self.prompt(ctx, &mut message, &mut interactive)? {
+                self.state.advance(ctx, self.head)?;
+                if self.state.next <= self.state.last {
+                    return Err(Error::invalid("Dirty index: cannot apply patches"));
+                }
+                continue;
             }
             if self.verify && ctx.hook(Hook::PreApplyPatch)? == Outcome::Veto {
                 return Ok(ExitStatus::Failure);

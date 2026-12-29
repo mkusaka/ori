@@ -109,16 +109,22 @@ impl Stats {
         let display = self.names.get(offset..).unwrap_or_default();
         let width =
             std::str::from_utf8(display).map_or(display.len(), |s| s.chars().count()).saturating_add(note.len());
-        self.longest = self.longest.max(width);
+        // Hidden rows contribute to totals and --numstat, not histogram widths.
+        let visible = opts.stat_count == 0 || self.rows.len() < opts.stat_count;
+        if visible {
+            self.longest = self.longest.max(width);
+        }
         match stat.unwrap_or(Stat::Text { added: 0, deleted: 0 }) {
             Stat::Text { added, deleted } => {
-                self.largest = self.largest.max(added.saturating_add(deleted));
+                if visible {
+                    self.largest = self.largest.max(added.saturating_add(deleted));
+                }
                 if opts.numstat {
                     write!(self.numbers, "{added}\t{deleted}\t").map_err(output_error)?;
                 }
             }
             Stat::Binary { .. } => {
-                self.binary = true;
+                self.binary |= visible;
                 if opts.numstat {
                     self.numbers.extend_from_slice(b"-\t-\t");
                 }

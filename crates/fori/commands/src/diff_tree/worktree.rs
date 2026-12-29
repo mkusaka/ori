@@ -345,6 +345,28 @@ pub(super) fn compare<H: HashKind>(
             unmerged: false,
         })?;
     }
+    // In a files-to-index comparison the unchanged tracked side is the
+    // index minus the changed paths, including when deletions reverse to adds.
+    if tree.is_none()
+        && output.opts.harder
+        && output.opts.detection == super::Detection::Copies
+        && output.queue.pairs.iter().any(|p| p.status == b'A')
+    {
+        let mut changed = std::collections::HashSet::new();
+        for pair in &output.queue.pairs {
+            changed.insert(name(&output.queue.paths, pair.path.clone())?.to_vec());
+        }
+        for slot in base.index.slots() {
+            let entry = base.index.entry(slot)?;
+            if entry.stage == 0
+                && !entry.flags.intent_to_add
+                && !changed.contains(entry.path)
+                && output.paths.matches(entry.path, None)?
+            {
+                output.queue.copy_source(entry.path, Item { mode: entry.mode, id: entry.id });
+            }
+        }
+    }
     if updates.is_empty() || base.index.extension(b"link").is_some() || base.index.extension(b"sdir").is_some() {
         return Ok(plans);
     }

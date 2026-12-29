@@ -84,7 +84,8 @@ impl Letter {
         };
         let name = field(b"Author: ")?;
         let email = field(b"Email: ")?;
-        let date = field(b"Date: ")?;
+        // A missing Date is passed to the identity parser as an empty date.
+        let date = field(b"Date: ").unwrap_or_default();
         let title = info
             .metadata
             .split(|&b| b == b'\n')
@@ -109,7 +110,9 @@ impl Letter {
         let date = fori_repo::parse_date(date)?;
         let author = [name, b" <", email, b"> ", date.as_bytes()].concat();
         let mut message = title;
-        message.push(b'\n');
+        if !message.is_empty() {
+            message.push(b'\n');
+        }
         let mut blank = true;
         for line in info.message.split(|&b| b == b'\n') {
             let text = line.trim_ascii_end();
@@ -117,10 +120,10 @@ impl Letter {
                 blank = true;
                 continue;
             }
-            if blank {
+            if blank && !message.is_empty() {
                 message.push(b'\n');
-                blank = false;
             }
+            blank = false;
             message.extend_from_slice(text);
             message.push(b'\n');
         }

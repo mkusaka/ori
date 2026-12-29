@@ -154,6 +154,7 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
         };
     }
     let mut files = Vec::new();
+    let mut unsafe_paths = false;
     let explicit_space = args.iter().any(|arg| arg.as_bytes().starts_with(b"--whitespace="));
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -177,6 +178,7 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
             b"--cached" => opts.target = Target::Cached,
             b"-N" | b"--intent-to-add" => opts.intent = true,
             b"-3" | b"--3way" => opts.three = true,
+            b"--unsafe-paths" | b"--no-unsafe-paths" => unsafe_paths = arg == "--unsafe-paths",
             b"--ours" => opts.favor = Favor::Ours,
             b"--theirs" => opts.favor = Favor::Theirs,
             b"--union" => opts.favor = Favor::Union,
@@ -255,6 +257,12 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
         }
     } else if opts.favor != Favor::Conflict {
         return Err(Error::invalid("merge variant requires --3way"));
+    }
+    if unsafe_paths && opts.target == Target::Worktree {
+        return Err(Error::unsupported("worktree apply outside the repository"));
+    }
+    if opts.reject && opts.three {
+        return Err(Error::invalid("options '--reject' and '--3way' cannot be used together"));
     }
     if opts.reject && opts.target != Target::Worktree {
         return Err(Error::unsupported("reject with index"));
@@ -778,9 +786,9 @@ fn preflight<H: HashKind>(
             };
             style = opts.rules.style.resolve(attrs.get(b"whitespace"))?;
             if opts.three
-                && [b"merge".as_slice(), b"conflict-marker-size"]
-                    .iter()
-                    .any(|k| !matches!(attrs.get(k), Attribute::Unspecified))
+                && (!matches!(attrs.get(b"conflict-marker-size"), Attribute::Unspecified)
+                    || !matches!(attrs.get(b"merge"), Attribute::Unspecified)
+                        && !(opts.favor == Favor::Union && matches!(attrs.get(b"merge"), Attribute::Value(b"union"))))
             {
                 return Err(Error::unsupported("three-way attributes"));
             }

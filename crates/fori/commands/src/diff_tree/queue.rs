@@ -104,6 +104,21 @@ impl<H: HashKind> Queue<H> {
         self.copy_sources(store, tree, Some(paths), opts.max_depth)
     }
 
+    pub(super) fn copy_source(&mut self, path: &[u8], item: Item<H>) {
+        let start = self.paths.len();
+        self.paths.extend_from_slice(path);
+        self.pairs.push(Pair {
+            path: start..self.paths.len(),
+            from: None,
+            old: item,
+            new: item,
+            status: b'=',
+            score: 0,
+            unknown: false,
+            dirty: *b"..",
+        });
+    }
+
     pub(crate) fn copy_sources(
         &mut self,
         store: &ObjectStore<H>,
@@ -123,18 +138,7 @@ impl<H: HashKind> Queue<H> {
                 && paths.map_or(Ok(true), |spec| spec.matches(c.path, None))?
                 && let Some(item) = c.before
             {
-                let start = self.paths.len();
-                self.paths.extend_from_slice(c.path);
-                self.pairs.push(Pair {
-                    path: start..self.paths.len(),
-                    from: None,
-                    old: item,
-                    new: item,
-                    status: b'=',
-                    score: 0,
-                    unknown: false,
-                    dirty: *b"..",
-                });
+                self.copy_source(c.path, item);
             }
             Ok(())
         })

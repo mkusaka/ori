@@ -35,7 +35,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--stdin" => (),
             b"--always" => always = true,
             b"-r" | b"-z" | b"--root" | b"--raw" | b"--no-commit-id" | b"--name-only" | b"--name-status"
-            | b"--no-abbrev" => flags.push(arg.clone()),
+            | b"--no-abbrev" | b"--quiet" | b"--exit-code" => flags.push(arg.clone()),
             _ => return Err(Error::unsupported("diff-tree --stdin option, revision or pathspec")),
         }
     }
@@ -159,7 +159,7 @@ fn render<H: HashKind>(
             heading(&mut output, id)?;
         }
     }
-    Ok(ExitStatus::Success)
+    Ok(if opts.exit && output.changed { ExitStatus::Failure } else { ExitStatus::Success })
 }
 fn heading<H: HashKind>(output: &mut Output<'_, H>, id: Id<H>) -> Result<()> {
     output
