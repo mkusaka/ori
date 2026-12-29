@@ -61,7 +61,10 @@ STREAM = {"zstream_new", "zstream_end"}
 PATTERN, EXPRESSION = {"pcre2_new", "pcre2_drop", "jit_compile"}, {"regex_new", "regex_drop"}
 
 CE = SRC + 'cache_entry.rs'
-CE_POOL = {'entry_size', 'chunk_size', 'fits', 'chunk_layout', 'alloc', 'new_chunk', 'close', 'release_chunk', 'deref', 'drop'}
+CE_POOL = {'entry_size', 'chunk_size', 'fits', 'chunk_layout', 'CePool::alloc', 'new_chunk', 'close', 'release_chunk', 'deref', 'drop'}
+STORED_ENTRY = CE_POOL | {'alloc_after', 'store_entry', 'parse_fields'}
+DISK_ENTRY = STORED_ENTRY | {'create_from_disk', 'parse_entry'}
+INDEX_REFS = CE_POOL | {'clone'}
 FILES_ORDER = SRC + "refs/files_backend/order.rs"
 PACKED_PUBLISH = SRC + "refs/packed_backend/publish.rs"
 DECISION = SRC + "prune_packed/decision.rs"
@@ -529,23 +532,23 @@ PROOFS = [
     ("E15", "kani", ON_DISK + "e15_entry_sha256_is_total", {"parse_entry"}, [
         ("parse_entry", DISK, ".filter(|&n| n < rest.len())", ".filter(|&n| n <= rest.len())", SLICE),
     ]),
-    ("E15", "kani", ON_DISK + "e15_fields_are_stored_sha1", {"create_from_disk", "store_entry", "CePool::alloc", "parse_entry", "parse_fields"}, [
+    ("E15", "kani", ON_DISK + "e15_fields_are_stored_sha1", DISK_ENTRY, [
         ("store_entry", DISK, "    ce.set_oid(&fields.oid);\n    size", "    size", "the hash"),
     ]),
-    ("E15", "kani", ON_DISK + "e15_fields_are_stored_sha256", {"create_from_disk", "store_entry", "CePool::alloc", "parse_entry", "parse_fields"}, [
+    ("E15", "kani", ON_DISK + "e15_fields_are_stored_sha256", DISK_ENTRY, [
         ("store_entry", DISK, "    ce.set_oid(&fields.oid);\n    size", "    size", "the hash"),
     ]),
-    *[("E15", "kani", ON_DISK + "e15_prefix_" + layout, {"create_from_disk", "store_entry", "CePool::alloc", "parse_entry", "parse_fields"}, [
+    *[("E15", "kani", ON_DISK + "e15_prefix_" + layout, DISK_ENTRY, [
         ("store_entry", DISK, "    let ce = out.alloc_after(algo.null_oid(), copy_len, &ondisk[suffix]);\n"
          "    let fields = parse_fields(ondisk, algo);\n    ce.stat_data.set(fields.stat_data);\n    ce.set_mode(fields.mode);",
          "    let fields = parse_fields(ondisk, algo);\n    out.last().unwrap().set_mode(fields.mode);\n"
          "    let ce = out.alloc_after(algo.null_oid(), copy_len, &ondisk[suffix]);\n    ce.stat_data.set(fields.stat_data);",
          "previous mode unchanged"),
     ]) for layout in ("same", "roll")],
-    ("E15", "kani", ON_DISK + "e15_name_is_stored", {"store_entry", "CePool::alloc", "parse_fields"}, [
+    ("E15", "kani", ON_DISK + "e15_name_is_stored", STORED_ENTRY, [
         ("CePool::alloc", ENTRY, "dst.add(base.len()).copy_from_nonoverlapping(", "dst.copy_from_nonoverlapping(", "the name"),
     ]),
-    ("E15", "kani", ON_DISK + "e15_name_is_stored_in_a_new_chunk", {"store_entry", "CePool::alloc", "parse_fields"}, [
+    ("E15", "kani", ON_DISK + "e15_name_is_stored_in_a_new_chunk", STORED_ENTRY, [
         ("CePool::alloc", ENTRY, "_ => self.new_chunk(size),", 'Some(_) => panic!("no room for another entry"), None => self.new_chunk(size),',
          "no room for another entry"),
     ]),
@@ -762,28 +765,28 @@ PROOFS = [
         # The entry with the old name stays.
         ("", INDEX_ENTRIES, "    index.remove_entry_at(nr);\n", "", "postcondition not satisfied"),
     ]),
-    ("O03", "kani", IN_CORE + "o03_an_entry_is_put_in_its_place", {"insert_entry_at"}, [
+    ("O03", "kani", IN_CORE + "o03_an_entry_is_put_in_its_place", INDEX_REFS | {"insert_entry_at"}, [
         ("insert_entry_at", INDEX, "self.cache.borrow_mut().insert(pos, ce.clone());", "self.cache.borrow_mut().push(ce.clone());",
          "in its place, and nothing else has changed"),
     ]),
-    ("O03", "kani", IN_CORE + "o03_an_entry_is_replaced", {"replace_entry_at"}, [
+    ("O03", "kani", IN_CORE + "o03_an_entry_is_replaced", INDEX_REFS | {"replace_entry_at"}, [
         ("replace_entry_at", INDEX, "self.cache.borrow_mut()[nr] = ce.clone();", "self.cache.borrow_mut()[0] = ce.clone();",
          "in the place of the old one, and nothing else has changed"),
     ]),
-    ("O03", "kani", IN_CORE + "o03_entries_are_left_alone", {"invalidate_cache_tree", "CacheTree::invalidate"}, [
+    ("O03", "kani", IN_CORE + "o03_entries_are_left_alone", INDEX_REFS | {"invalidate_cache_tree", "CacheTree::invalidate"}, [
         ("invalidate_cache_tree", INDEX, "        self.cache_tree_invalidate_path(ce.name());\n    }",
          "        self.cache_tree_invalidate_path(ce.name());\n        self.cache.borrow_mut().reverse();\n    }", "nothing has changed"),
     ]),
     ("O03", "kani", IN_CORE + "o03_valid_path_has_no_empty_component", {"verify_components"}, [
         ("verify_components", INDEX, "                Some(b'/') => return VerifyPath::Invalid,\n", "", "no empty component"),
     ]),
-    ("O04", "kani", IN_CORE + "o04_dense_rename", {"refresh_cache_ent", "renamed", "refreshed", "clone"}, [
+    ("O04", "kani", IN_CORE + "o04_dense_rename", INDEX_REFS | {"refresh_cache_ent", "renamed", "refreshed"}, [
         ("refresh_cache_ent", INDEX, "let updated = self.make_empty_entry(ce.name());", 'let updated = self.make_empty_entry(b"aaa");', "rename key"),
     ]),
-    ("O04", "kani", IN_CORE + "o04_an_entry_is_removed", {"IndexState::remove_entry_at"}, [
+    ("O04", "kani", IN_CORE + "o04_an_entry_is_removed", INDEX_REFS | {"IndexState::remove_entry_at"}, [
         ("IndexState::remove_entry_at", INDEX_ENTRIES, "    cache.remove(pos);\n", "    cache.swap_remove(pos);\n", "only this one is gone"),
     ]),
-    ("O04", "kani", IN_CORE + "o04_an_unmerged_entry_is_removed", {"IndexState::remove_entry_at", "record_resolve_undo"}, [
+    ("O04", "kani", IN_CORE + "o04_an_unmerged_entry_is_removed", INDEX_REFS | {"IndexState::remove_entry_at", "record_resolve_undo"}, [
         ("IndexState::remove_entry_at", INDEX_ENTRIES, "    cache.remove(pos);\n", "    cache.remove(0);\n", "only this one is gone"),
     ]),
     ("O05", "verus", "compat/verify/orders.rs", set(), [

@@ -20,7 +20,9 @@ run() {
 case $1 in
 list) run --list ;;
 # About 20 minutes of proofs for each machine, which needs some minutes to compile.
-shares) run --shares 1200 ;;
+shares)
+	python3 -B -m unittest discover -s compat/verify -p test_rounds.py
+	run --shares 1200 ;;
 # As for the build. Kani makes no program, but the build scripts look for them.
 libraries)
 	sudo apt-get update -q
