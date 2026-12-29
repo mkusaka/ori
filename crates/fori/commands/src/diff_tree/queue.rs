@@ -101,7 +101,7 @@ impl<H: HashKind> Queue<H> {
         if !opts.harder || opts.detection != Detection::Copies {
             return Ok(());
         }
-        self.copy_sources(store, tree, Some(paths), opts.max_depth)
+        self.copy_sources(&stage::Store(store), tree, |path| paths.matches(path, None), opts.max_depth)
     }
 
     pub(super) fn copy_source(&mut self, path: &[u8], item: Item<H>) {
@@ -121,9 +121,9 @@ impl<H: HashKind> Queue<H> {
 
     pub(crate) fn copy_sources(
         &mut self,
-        store: &ObjectStore<H>,
+        trees: &impl fori_diff::ReadTrees<H>,
         tree: Option<Id<H>>,
-        paths: Option<&fori_repo::Pathspec>,
+        includes: impl Fn(&[u8]) -> Result<bool>,
         max_depth: usize,
     ) -> Result<()> {
         if tree.is_none() || !self.pairs.iter().any(|p| p.status == b'A') {
@@ -133,9 +133,9 @@ impl<H: HashKind> Queue<H> {
         for p in &self.pairs {
             changed.insert(name(&self.paths, p.path.clone())?.to_vec());
         }
-        fori_diff::tree_to_tree_with_limit(&stage::Store(store), tree, None, max_depth, |c| {
+        fori_diff::tree_to_tree_with_limit(trees, tree, None, max_depth, |c| {
             if !changed.contains(c.path)
-                && paths.map_or(Ok(true), |spec| spec.matches(c.path, None))?
+                && includes(c.path)?
                 && let Some(item) = c.before
             {
                 self.copy_source(c.path, item);

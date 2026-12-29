@@ -39,14 +39,15 @@ impl Bodies {
 // Never evict that root for a subtree encountered during descent.
 pub(super) struct Roots<'a, H: HashKind> {
     trees: Trees<'a, H>,
+    replacements: &'a fori_history::Overrides<H>,
     target: Cell<Option<Id<H>>>,
     last: Cell<Option<Id<H>>>,
     bytes: RefCell<Vec<u8>>,
 }
 
 impl<'a, H: HashKind> Roots<'a, H> {
-    pub(super) fn new(trees: Trees<'a, H>) -> Self {
-        Self { trees, target: Cell::new(None), last: Cell::new(None), bytes: RefCell::default() }
+    pub(super) fn new(trees: Trees<'a, H>, replacements: &'a fori_history::Overrides<H>) -> Self {
+        Self { trees, replacements, target: Cell::new(None), last: Cell::new(None), bytes: RefCell::default() }
     }
     pub(super) fn retain(&self, id: Id<H>) {
         self.target.set(Some(id));
@@ -60,7 +61,7 @@ impl<H: HashKind> ReadTrees<H> for Roots<'_, H> {
             out.extend_from_slice(&self.bytes.try_borrow().map_err(|_| invalid())?);
             return Ok(());
         }
-        self.trees.read_tree(id, out)?;
+        self.trees.read_tree(self.replacements.resolve(id)?, out)?;
         if self.target.get() == Some(id) && out.len() <= 1 << 20 {
             self.bytes.try_borrow_mut().map_err(|_| invalid())?.clone_from(out);
             self.last.set(Some(id));

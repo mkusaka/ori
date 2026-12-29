@@ -237,6 +237,18 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
                 opts.create = Some(branch.as_bytes());
                 opts.orphan = true;
             }
+            value
+                if !checkout
+                    && let Some(at) = value.iter().position(|&b| b == b'=')
+                    && matches!(&value[..at], b"--orphan" | b"--create" | b"--force-create") =>
+            {
+                if opts.create.is_some() {
+                    return Ok(ExitStatus::Usage);
+                }
+                opts.create = Some(&value[at + 1..]);
+                opts.orphan = &value[..at] == b"--orphan";
+                opts.replace = &value[..at] == b"--force-create";
+            }
             b"--no-merge" => {
                 opts.merge = false;
                 opts.style = None;
@@ -1368,7 +1380,8 @@ fn install_checked<H: HashKind>(
                     && !(force
                         && next.is_none()
                         && !entry.flags.skip_worktree
-                        && sparse_rules.as_ref().is_some_and(|rules| !rules.includes(path))))
+                        && !incremental
+                        && sparse_rules.as_ref().is_none_or(|rules| !rules.includes(path))))
                 || entry.flags.assume_valid
             {
                 return Err(Error::unsupported("checkout special index flags"));

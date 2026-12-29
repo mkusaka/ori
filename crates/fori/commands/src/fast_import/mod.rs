@@ -31,6 +31,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 struct Objects<'a, H: HashKind> {
     store: &'a ObjectStore<H>,
+    replacements: fori_history::Overrides<H>,
     pack: OpenPack<'a, H>,
     stats: Statistics<H>,
     // Tree children finish before their parents, and the commit comes last.
@@ -39,10 +40,14 @@ struct Objects<'a, H: HashKind> {
 }
 impl<H: HashKind> Objects<'_, H> {
     fn header(&mut self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
-        if self.pack.contains(id)? { self.pack.header(id) } else { self.store.header(id) }
+        if self.pack.contains(id)? { self.pack.header(id) } else { self.store.header(&self.replacements.resolve(*id)?) }
     }
     fn read(&mut self, id: &Id<H>, data: &mut Vec<u8>) -> Result<ObjectKind> {
-        if self.pack.contains(id)? { self.pack.read(id, data) } else { self.store.read(id, data) }
+        if self.pack.contains(id)? {
+            self.pack.read(id, data)
+        } else {
+            self.store.read(&self.replacements.resolve(*id)?, data)
+        }
     }
     fn tree(&mut self, id: Id<H>) -> Result<Id<H>> {
         let mut data = Vec::new();
@@ -124,6 +129,7 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Inpu
     }
     let opts = Options::parse(ctx, args, &mut input)?;
     let store = ctx.objects::<H>()?;
+    let replacements = ranges::display_replacements(ctx, &*refs)?;
     refs::log_policy(ctx)?;
     let mut marks = Marks::new(&ctx.repo.layout.git_dir);
     for (path, optional) in &opts.import {
@@ -166,7 +172,7 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Inpu
     let mut state = Import {
         opts,
         edges,
-        objects: Objects { store: &store, pack, stats, encoded: Vec::new() },
+        objects: Objects { store: &store, replacements, pack, stats, encoded: Vec::new() },
         message: Vec::new(),
         branches: BTreeMap::new(),
         serial: 0,
@@ -467,7 +473,7 @@ impl<H: HashKind> Import<'_, H> {
             if self.objects.pack.contains(&id)? {
                 self.objects.pack.copy_blob(&id, &mut self.reply)?;
             } else {
-                self.objects.store.stream(&id, &mut self.reply)?;
+                self.objects.store.stream(&self.objects.replacements.resolve(id)?, &mut self.reply)?;
             }
             self.reply.write_all(b"\n").map_err(output_error)?;
         } else if let Some(args) = line.strip_prefix(b"ls ") {

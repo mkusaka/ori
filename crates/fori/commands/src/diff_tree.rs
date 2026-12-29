@@ -1281,7 +1281,7 @@ impl LogDiff {
             let q = &mut output.queue;
             // Only a newly added target needs the full parent source set.
             // Its source may still exist, even outside the current pathspec.
-            q.copy_sources(store, before, None, self.opts.max_depth)?;
+            q.copy_sources(&stage::Store(store), before, |_| Ok(true), self.opts.max_depth)?;
             q.detect(store, Detection::Copies, self.opts.threshold, self.opts.limit)?;
             let Some(i) = q.pairs.iter().position(|p| q.paths.get(p.path.clone()) == Some(path.as_slice())) else {
                 return Ok(false);

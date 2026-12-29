@@ -417,6 +417,27 @@ def export_replacement(r):
     yield step('-c', 'core.useReplaceRefs=false', 'fast-export', 'HEAD')
 
 
+def replacement_objects(r):
+    r.write('dir/old', b'old\n')
+    r.write('other/new', b'longer replacement\n')
+    r.write('original', b'old\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    base, tree, blob = r.setup('rev-parse', 'HEAD', 'HEAD:dir', 'HEAD:dir/old').decode().split()
+    r.setup('replace', tree, 'HEAD:other')
+    yield step('fast-export', 'HEAD')
+    r.setup('replace', blob, 'HEAD:other/new')
+    yield step('fast-export', 'HEAD')
+    query = f'cat-blob {blob}\nls {tree} old\nls {base} dir/new\ndone\n'.encode()
+    yield step('fast-import', '--quiet', data=query)
+    yield step('-c', 'core.useReplaceRefs=false', 'fast-import', '--quiet', data=query)
+    yield step('fast-import', '--quiet', data=b'blob\nmark :1\ndata 4\nold\n\ncat-blob :1\ndone\n')
+    yield step('fast-import', '--quiet', data=(
+        'commit refs/heads/imported\ncommitter Test <test@example.org> 1234567901 +0000\n'
+        f'data 3\nmsg\nfrom {base}\nM 100644 {blob} dir/added\n\ndone\n').encode())
+    yield step('--no-replace-objects', 'ls-tree', '-r', 'imported')
+
+
 def export_moves(r):
     r.write('from here', b'old\n')
     r.write('unchanged', b'other\n')
@@ -434,6 +455,8 @@ def export_moves(r):
     yield step('fast-export', '-M', 'HEAD')
     yield step('fast-export', '-C', '--all')
     yield step('fast-export', '-C', '-C', '--all')
+    yield step('fast-export', '-C', '-C', 'HEAD', '--', 'extra')
+    yield step('fast-export', '-C', '-C', 'HEAD', '--', 'unchanged', 'extra')
 
 
 def export_anonymous(r):
@@ -526,6 +549,7 @@ def pairs(r):
 cases = {'streams.export-tagger': export_tagger, 'streams.modified': modified, 'streams.ingest': ingest,
          'streams.export-replacement': export_replacement,
          'streams.export-moves': export_moves,
+         'streams.replacement-objects': replacement_objects,
          'streams.export-anonymous': export_anonymous,
          'streams.import-policy': import_policy,
          'streams.import-edges': import_edges,

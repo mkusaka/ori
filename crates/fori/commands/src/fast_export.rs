@@ -204,9 +204,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::invalid("the option '--anonymize-map' requires '--anonymize'"));
     }
     if opts.detection != Detection::Off {
-        if opts.harder && !opts.paths.is_empty() {
-            return Err(Error::unsupported("path-limited unchanged copy sources"));
-        }
         opts.limit = usize::try_from(ctx.repo.config.integer("diff.renamelimit", 1000)?).map_err(|_| invalid())?;
         opts.depth = usize::try_from(ctx.repo.config.integer("core.maxtreedepth", 2048)?).map_err(|_| invalid())?;
     }
@@ -400,8 +397,9 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
     bypass.prune(&mut history, &sources, &opts.paths, &mut commits)?;
     // Reuse the pinned pack descriptor and decompression buffers across
     // all tree walks, including both sides of each parent comparison.
-    let trees = cache::Roots::new(Trees::new(&store));
+    let trees = cache::Roots::new(Trees::new(&store), &replacements);
     let mut stream = Stream {
+        replacements: &replacements,
         reader: store.reader(),
         out: BufWriter::with_capacity(65536, &mut *ctx.out),
         opts,
@@ -483,6 +481,7 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
 }
 
 struct Stream<'a, H: HashKind> {
+    replacements: &'a fori_history::Overrides<H>,
     reader: Reader<'a, H>,
     out: BufWriter<&'a mut dyn Write>,
     opts: Options<'a>,
@@ -524,6 +523,10 @@ impl<H: HashKind> Stream<'_, H> {
     fn blob(&mut self, id: Id<H>) -> Result<()> {
         if self.opts.no_data || self.marks.contains_key(&id) {
             return Ok(());
+        }
+        // fast-export checks the payload against the logical ID before assigning a mark.
+        if self.opts.anonymous.is_none() && self.replacements.resolve(id)? != id {
+            return Err(Error::invalid(format!("oid mismatch in blob {id}")));
         }
         self.send(b"blob\n")?;
         self.mark(id, ObjectKind::Blob)?;
@@ -579,7 +582,12 @@ impl<H: HashKind> Stream<'_, H> {
             Ok(())
         })?;
         if self.opts.harder && self.opts.detection == Detection::Copies {
-            self.changes.copy_sources(store, base, None, self.opts.depth)?;
+            self.changes.copy_sources(
+                trees,
+                base,
+                |path| Ok(filter::includes(&self.opts.paths, path)),
+                self.opts.depth,
+            )?;
         }
         self.changes.detect(store, self.opts.detection, 0, self.opts.limit)?;
         if commit.parents().find_map(|p| self.bypass.target(p)).is_none() {

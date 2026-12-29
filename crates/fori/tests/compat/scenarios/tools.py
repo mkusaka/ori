@@ -86,6 +86,16 @@ def directory_diff(r):
     yield step('difftool', '-d', '--symlinks', '-t', 'probe')
 
 
+def diff_intent(r):
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    r.write('intent', b'added\n')
+    r.setup('add', '-N', 'intent')
+    r.setup('config', 'difftool.probe.cmd', 'cat "$REMOTE/intent"')
+    yield step('difftool', '--dir-diff', '-t', 'probe')
+    yield step('reset', '--hard')
+    yield step('status', '--porcelain')
+
+
 def diff_unmerged(r):
     r.setup('commit', '--allow-empty', '-qm', 'base')
     lines = []
@@ -274,6 +284,7 @@ cases = {'tools.browser': browser, 'tools.substitution': substitution, 'tools.co
          'tools.build-details': build_details,
          'tools.directory-diff': directory_diff,
          'tools.diff-unmerged': diff_unmerged,
+         'tools.diff-intent': diff_intent,
          'tools.merge-choices': merge_choices,
          'tools.merge-policy': merge_policy,
          'tools.request': request, 'tools.remote-metadata': remote_metadata,

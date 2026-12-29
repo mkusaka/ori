@@ -14,6 +14,14 @@ def init_branch(r):
     yield step('init', '-qb')
 
 
+def attached_switch(r):
+    seed(r)
+    yield step('switch', '--create=topic')
+    yield step('switch', '--force-create=topic')
+    yield step('switch', '--orphan=empty')
+    yield step('symbolic-ref', 'HEAD')
+
+
 def attached_tag(r):
     seed(r)
     yield step('tag', '-mrelease', 'v1')
@@ -525,6 +533,7 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.shell-filter': shell_filter,
          'ordinary.filter-refs': filter_refs,
          'ordinary.init-branch': init_branch,
+         'ordinary.attached-switch': attached_switch,
          'ordinary.filter-all': filter_all,
          'ordinary.mixed-notes': mixed_notes,
          'ordinary.convert-grafts': convert_grafts,
