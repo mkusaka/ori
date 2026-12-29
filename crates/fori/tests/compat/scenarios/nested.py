@@ -419,12 +419,15 @@ def recursive_update(r):
     yield step('-C', '../copy', 'status', '-su')
 
 
-def recursive_autostash(r):
+def recursive_autostash(r, configured=False):
     r.write('local', b'base\n')
     r.setup('add', 'local')
     steps = recursive_fetch(r, True)
     args, _ = next(steps)
     r.write('../copy/local', b'edited\n')
+    if configured:
+        r.setup('-C', '../copy', 'config', 'submodule.recurse', 'true')
+        args = [arg for arg in args if arg != '--recurse-submodules']
     yield step(*args, '--autostash')
     assert (r.root/'../copy/local').read_bytes() == b'edited\n'
     assert (r.root/'../copy/a/file').read_bytes() == b'second\n'
@@ -552,6 +555,7 @@ cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.reade
          'nested.partial-mapping': partial_mapping, 'nested.reconnect': reconnect,
          'push.partial-child': lambda r: recursive_push(r, True),
          'nested.recursive-autostash': recursive_autostash,
+         'nested.configured-autostash': lambda r: recursive_autostash(r, True),
          'nested.recursive-names': recursive_names, 'nested.recursive-push': recursive_push, 'nested.recursive-pull': lambda r: recursive_fetch(r, True),
          'nested.merge-resolution': lambda r: merge_links(r, resolution=True),
          'nested.merge-links': merge_links, 'nested.merge-no-base': lambda r: merge_links(r, True),

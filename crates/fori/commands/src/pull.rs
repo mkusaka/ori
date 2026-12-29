@@ -153,9 +153,6 @@ impl Options {
             let fallback = if opts.rebase == Some(true) { "rebase.autostash" } else { "merge.autostash" };
             opts.autostash = Some(config.boolean("pull.autostash", config.boolean(fallback, false)?)?);
         }
-        if opts.autostash == Some(true) {
-            autostash::check(ctx)?;
-        }
         if let Some(ff) = opts.ff {
             opts.merge.push(
                 match ff {
@@ -299,6 +296,17 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let Some(mut opts) = Options::parse(ctx, args, head.name.strip_prefix(b"refs/heads/"))? else {
         return Ok(ExitStatus::Usage);
     };
+    if opts.autostash == Some(true) {
+        if opts.recurse && ctx.repo.config.boolean("submodule.recurse", false)? {
+            // Pull owns child checkout. Stash only the parent, as with explicit recursion.
+            opts.fetch.insert(0, "--recurse-submodules".into());
+            ctx.repo.config.parse(
+                fori_repo::Source { scope: fori_repo::Scope::Command, file: None },
+                b"[submodule]\nrecurse = false\n",
+            )?;
+        }
+        autostash::check(ctx)?;
+    }
     let action = fetch::action(b"pull", args);
     let advise = ctx.repo.config.boolean("advice.diverging", true)?;
     let colors = ctx.colour("advice")?;
@@ -359,8 +367,17 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             fetch::Integration::MergeGitlinks
         }
     } else if apply {
-        if update_current || opts.recurse || head.id.is_none() || opts.autostash == Some(true) {
+        if update_current || opts.recurse || head.id.is_none() {
             return Err(Error::unsupported("combined apply-backend pull"));
+        }
+        if opts.autostash == Some(true) {
+            let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+            for slot in image.index.slots() {
+                let entry = image.index.entry(slot)?;
+                if entry.flags != Default::default() || entry.mode == 0o160000 {
+                    return Err(Error::unsupported("apply autostash with special index entry"));
+                }
+            }
         }
         fetch::Integration::Apply
     } else if !opts.recurse {

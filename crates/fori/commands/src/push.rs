@@ -434,16 +434,14 @@ fn push<'a, H: HashKind>(
         .ok_or_else(|| Error::invalid("no remote configured"))?;
     let urls = remote.push_urls(config)?;
     if let [url] = urls.as_slice() {
-        return push_url(ctx, opts, (&remote, url), &head.name, specs, out, required);
+        return push_url(ctx, opts, (&remote, url), &head, specs, out, required);
     }
     if urls.is_empty() || opts.plumbing || opts.receive.is_some() {
         return Err(Error::unsupported("multiple push URLs with plumbing or custom receiver"));
     }
     // Keep the named remote's refspecs and tracking rules for every URL.
     push_many(opts, urls.iter().map(Vec::as_slice), out, false, |url, opts, out| {
-        // An earlier URL's hook may have changed HEAD.
-        let head = revision::head::<H>(layout)?;
-        push_url(ctx, opts, (&remote, url), &head.name, specs.clone(), out, required)
+        push_url(ctx, opts, (&remote, url), &head, specs.clone(), out, required)
     })
 }
 
@@ -451,7 +449,7 @@ fn push_url<H: HashKind>(
     ctx: &Context<'_>,
     mut opts: Options<'_>,
     (remote, url): (&config::Remote<'_>, &[u8]),
-    head: &[u8],
+    selected: &fori_refs::Resolved<H>,
     mut specs: Vec<&[u8]>,
     out: &mut Vec<u8>,
     required: &[Id<H>],
@@ -468,6 +466,7 @@ fn push_url<H: HashKind>(
     let shallow = transfer::shallow::read::<H>(&layout.common_dir.join("shallow"))?;
     let store = ctx.objects::<H>()?;
     let refs = refs::store::<H>(ctx)?;
+    let head = selected.name.as_slice();
     let branch = head.strip_prefix(b"refs/heads/");
     let mirror = remote.field(config, b".mirror")?;
     if !opts.plumbing
@@ -561,6 +560,63 @@ fn push_url<H: HashKind>(
             return Ok(ExitStatus::Failure);
         }
     }
+    let upstream;
+    let default_spec = if !opts.mirror && specs.is_empty() && !opts.tags {
+        let default = config.get("push.default").unwrap_or(b"simple");
+        if matches!(default, b"current" | b"simple" | b"upstream" | b"tracking")
+            && branch.is_some()
+            && config.boolean("push.autosetupremote", false)?
+            && !remote.has_merge
+        {
+            setup = true;
+        }
+        let other = || {
+            config::remote_for_head(config, Some((layout, head)), None)
+                .map(|r| r.is_some_and(|r| r.name != remote.name))
+        };
+        let spec = match default {
+            b"upstream" | b"tracking" if branch.is_some() && other()? => {
+                return Err(Error::invalid(format!(
+                    "You are pushing to remote '{}', which is not the upstream of\nyour current branch '{}', without telling me what to push\nto update which remote branch.",
+                    String::from_utf8_lossy(remote.name),
+                    String::from_utf8_lossy(branch.unwrap_or_default())
+                )));
+            }
+            b"upstream" | b"tracking" if setup && branch.is_some() && !remote.has_merge => head,
+            b"matching" => b":".as_slice(),
+            b"current" if branch.is_some() => head,
+            b"simple"
+                if branch.is_some()
+                    && (setup && !remote.has_merge || remote.merge.as_slice() == [head] || other()?) =>
+            {
+                head
+            }
+            b"upstream" | b"tracking" if branch.is_some() && remote.merge.len() == 1 => {
+                let target = remote.merge.first().ok_or_else(|| Error::invalid("missing upstream"))?;
+                upstream = [head, b":", *target].concat();
+                &upstream
+            }
+            b"nothing" => {
+                return Err(Error::invalid(
+                    "You didn't specify any refspecs to push, and push.default is \"nothing\".",
+                ));
+            }
+            b"simple" | b"upstream" | b"tracking"
+                if let Some(branch) = branch
+                    && !remote.has_merge =>
+            {
+                let branch = String::from_utf8_lossy(branch);
+                return Err(Error::invalid(format!(
+                    "The current branch {branch} has no upstream branch.\nTo push the current branch and set the remote as upstream, use\n\n    git push --set-upstream {} {branch}\n\nTo have this happen automatically for branches without a tracking\nupstream, see 'push.autoSetupRemote' in 'git help config'.\n",
+                    String::from_utf8_lossy(remote.name)
+                )));
+            }
+            _ => return Err(Error::unsupported("push default or missing upstream")),
+        };
+        Some(spec)
+    } else {
+        None
+    };
     let peer = transfer::open_push(config, &ctx.cwd, url, receive, opts.verbosity)?;
     let mut bases = Vec::new();
     let (listing, session) = Listing::<H>::read_with_haves(transfer::source::Peer::Wire(peer), Some(&mut bases))?;
@@ -572,42 +628,7 @@ fn push_url<H: HashKind>(
     let advertised: HashMap<_, _> = listing.advertised().collect();
     if opts.mirror {
         plan.mirror(&*refs, &advertised)?;
-    } else if specs.is_empty() && !opts.tags {
-        let default = config.get("push.default").unwrap_or(b"simple");
-        let upstream;
-        if matches!(default, b"current" | b"simple" | b"upstream" | b"tracking")
-            && branch.is_some()
-            && config.boolean("push.autosetupremote", false)?
-            && !remote.has_merge
-        {
-            setup = true;
-        }
-        let spec = match default {
-            b"upstream" | b"tracking" if setup && branch.is_some() && !remote.has_merge => {
-                if config::fetch_remote(config, Some(layout), None)?.name != remote.name {
-                    return Err(Error::invalid("not pushing to the upstream remote"));
-                }
-                head
-            }
-            b"matching" => b":".as_slice(),
-            b"current" if branch.is_some() => head,
-            b"simple"
-                if branch.is_some()
-                    && (setup && !remote.has_merge
-                        || remote.merge.as_slice() == [head]
-                        || config::remote_for_head(config, Some((layout, head)), None)
-                            .is_ok_and(|r| r.is_some_and(|r| r.name != remote.name))) =>
-            {
-                head
-            }
-            b"upstream" | b"tracking" if branch.is_some() && remote.merge.len() == 1 => {
-                let target = remote.merge.first().ok_or_else(|| Error::invalid("missing upstream"))?;
-                upstream = [head, b":", *target].concat();
-                &upstream
-            }
-            b"nothing" => return Err(Error::invalid("push.default is nothing")),
-            _ => return Err(Error::unsupported("push default or missing upstream")),
-        };
+    } else if let Some(spec) = default_spec {
         plan.expand(ctx, &*refs, &advertised, spec, false, opts.prune)?;
     }
     let child_specs = (opts.recursion != Recursion::No).then(|| specs.clone());
@@ -627,6 +648,15 @@ fn push_url<H: HashKind>(
     }
     if opts.tags {
         plan.expand(ctx, &*refs, &advertised, b"refs/tags/*:refs/tags/*", false, opts.prune)?;
+    }
+    // A receiver can block on advertisement while another writer advances HEAD.
+    if let Some(tip) = selected.id {
+        for index in 0..plan.rows.len() {
+            let source = plan.name(&plan.rows[index].source)?;
+            if source == head || source == b"HEAD" {
+                plan.rows[index].id = tip;
+            }
+        }
     }
     if follow_tags && !opts.mirror {
         plan.follow_tags(ctx, &store, &*refs, &advertised)?;
@@ -767,7 +797,11 @@ fn push_url<H: HashKind>(
     }
     if !opts.no_verify {
         let mut input = Vec::new();
-        for row in rows.iter().filter(|r| r.decision.send()) {
+        // Git transport.c:pre_push_hook_feed_stdin also reports some local rejections.
+        for row in rows.iter().filter(|r| {
+            r.decision.send()
+                || matches!(r.decision, Decision::Reject(b"fetch first" | b"already exists" | b"needs force"))
+        }) {
             let src = if row.source.is_empty() { b"(delete)" } else { row.source };
             for part in [
                 src,
@@ -970,6 +1004,7 @@ fn push_url<H: HashKind>(
             }
         }
     }
+    let mut tracked = Vec::new();
     if !opts.dry && !opts.plumbing {
         // --atomic applies to receive-pack. Each local tracking update has
         // its own reference transaction, including hook and reflog effects.
@@ -988,6 +1023,9 @@ fn push_url<H: HashKind>(
                     message: b"update by push",
                 };
                 refs::publish(ctx, &*refs, &[edit], false)?;
+                if opts.verbosity > 0 {
+                    tracked.push(name.as_bytes().to_vec());
+                }
             }
         }
     }
@@ -996,6 +1034,9 @@ fn push_url<H: HashKind>(
         return Ok(if exit_failed { ExitStatus::Failure } else { status });
     }
     let result = report(minimum, &store, &transfer::anonymize(url), &rows, &opts, out, exit_failed)?;
+    for name in tracked {
+        eprintln!("updating local tracking ref '{}'", String::from_utf8_lossy(&name));
+    }
     // Git transport.c: a per-ref hook rejection completes the protocol;
     // an unpack failure does not get the final porcelain marker.
     if opts.porcelain && !exit_failed {
@@ -1004,9 +1045,19 @@ fn push_url<H: HashKind>(
     if opts.plumbing {
         return Ok(result);
     }
-    if let Some(row) = rows.iter().find(|r| r.decision == Decision::Reject(b"non-fast-forward")) {
-        let current = row.change.name == head;
-        let key = if current { "advice.pushnonffcurrent" } else { "advice.pushnonffmatching" };
+    let rejected = rows.iter().find(|r| r.decision == Decision::Reject(b"non-fast-forward"));
+    let fetch_first = rejected.is_none()
+        && rows.iter().any(|r| r.decision == Decision::Reject(b"fetch first"))
+        && !rows.iter().any(|r| r.decision == Decision::Reject(b"already exists"));
+    if rejected.is_some() || fetch_first {
+        let current = rejected.is_some_and(|row| row.change.name == head);
+        let key = if fetch_first {
+            "advice.pushfetchfirst"
+        } else if current {
+            "advice.pushnonffcurrent"
+        } else {
+            "advice.pushnonffmatching"
+        };
         if config.boolean(key, true)?
             && config.boolean("advice.pushupdaterejected", true)?
             && config.boolean("advice.pushnonfastforward", true)?
@@ -1019,7 +1070,11 @@ fn push_url<H: HashKind>(
                     eprintln!("{colour}{line}{reset}");
                 }
             };
-            if current {
+            if fetch_first {
+                hint(
+                    "hint: Updates were rejected because the remote contains work that you do not\nhint: have locally. This is usually caused by another repository pushing to\nhint: the same ref. If you want to integrate the remote changes, use\nhint: 'git pull' before pushing again.",
+                );
+            } else if current {
                 hint(
                     "hint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart. If you want to integrate the remote changes,\nhint: use 'git pull' before pushing again.",
                 );

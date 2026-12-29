@@ -1979,7 +1979,7 @@ def pull_pending_after_fetch(r):
     assert not (r.root/'.git/ORIG_HEAD').exists()
 
 
-def pull_apply_replay(r):
+def pull_apply_replay(r, autostash=False):
     seed(r)
     r.setup('clone', '-q', '--no-local', '.', '../source')
     r.setup('remote', 'add', 'peer', '../source')
@@ -1990,7 +1990,13 @@ def pull_apply_replay(r):
     r.write('../source/new', b'incoming\n')
     r.setup('-C', '../source', 'add', 'new')
     r.setup('-C', '../source', 'commit', '-qm', 'incoming')
+    if autostash:
+        r.write('a', b'unsaved\n')
+        r.setup('config', 'rebase.autoStash', 'true')
     yield step('-c', 'rebase.backend=apply', 'pull', '--rebase', 'peer', 'main')
+    if autostash:
+        assert (r.root/'a').read_bytes() == b'unsaved\n'
+        assert not (r.root/'.git/rebase-apply').exists()
     assert r.setup('rev-parse', 'HEAD~2') == r.setup('rev-parse', 'peer/main')
     assert r.setup('log', '-2', '--format=%s') == b'two\none\n'
     r.setup('fsck', '--full', '--strict')
@@ -2231,6 +2237,45 @@ def push_shallow(r):
     yield step('push', '--porcelain', '../short', 'HEAD:refs/heads/next')
     for peer in ('../short', '../sink'):
         r.setup('-C', peer, 'fsck', '--full', '--strict')
+
+
+def push_fetch_first(r):
+    seed(r)
+    r.setup('clone', '-q', '--no-local', '.', '../peer')
+    r.setup('-C', '../peer', 'commit', '-qm', 'incoming', '--allow-empty')
+    r.setup('commit', '-qm', 'local', '--allow-empty')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >observed\n').chmod(0o755)
+    yield step('push', '../peer', 'main')
+    assert (r.root/'observed').read_bytes().split() == [
+        b'refs/heads/main', r.setup('rev-parse', 'HEAD').strip(),
+        b'refs/heads/main', r.setup('-C', '../peer', 'rev-parse', 'HEAD').strip()]
+    yield step('-c', 'advice.pushFetchFirst=false', 'push', '../peer', 'main')
+
+
+def push_default_errors(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
+    for remote in ('origin', 'other'):
+        r.setup('remote', 'add', remote, '../peer')
+        r.setup('config', 'remote.'+remote+'.receivepack', 'touch contacted; git-receive-pack')
+    for mode in ('nothing', 'simple', 'upstream'):
+        yield step('-c', 'push.default='+mode, 'push', 'origin')
+    r.setup('config', 'branch.main.remote', 'origin')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    yield step('-c', 'branch.main.pushRemote=other', '-c', 'push.default=upstream', 'push')
+    assert not (r.root/'contacted').exists()
+
+
+def push_snapshot(r):
+    seed(r)
+    selected = r.setup('rev-parse', 'HEAD')
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
+    r.setup('remote', 'add', 'peer', '../peer')
+    r.setup('config', 'remote.peer.receivepack', 'git commit -qm newer --allow-empty && git-receive-pack')
+    yield step('push', '--verbose', 'peer', 'main')
+    assert r.setup('rev-parse', 'HEAD') != selected
+    assert r.setup('rev-parse', 'peer/main') == selected
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == selected
 
 
 def push_receiver(r):
@@ -2860,6 +2905,10 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'transfer.usage': transfer_usage,
          'pull.apply-forward': pull_apply_forward,
          'pull.apply-replay': pull_apply_replay,
+         'pull.apply-autostash': lambda r: pull_apply_replay(r, True),
+         'push.snapshot': push_snapshot,
+         'push.default-errors': push_default_errors,
+         'push.fetch-first': push_fetch_first,
          'fetch.staged-branch': staged_branch,
          'fetch.legacy-depth': legacy_depth,
          'fetch.unadvertised': unadvertised,
