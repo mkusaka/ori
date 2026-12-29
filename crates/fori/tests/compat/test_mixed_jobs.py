@@ -153,6 +153,107 @@ raise SystemExit(3 if seed == 54 else 0)
                 audit(broken, members)
 
 
+class StoppedClients(unittest.TestCase):
+    workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()
+
+    def test_kills_never_wait_for_the_optional_linux_build(self):
+        regular = self.workflow.split('steps: &writer-build', 1)[1].split('  writer-arm-tools:', 1)[0]
+        self.assertNotIn('dynamic:', regular)
+        self.assertIn('transfer.sh pack writers.tar fori', regular)
+        for arch in ('arm', 'x64'):
+            tools = self.workflow.split(f'\n  stopped-{arch}-tools:', 1)[1].split('    timeout-minutes:', 1)[0]
+            self.assertIn(f"if: contains(needs.plan.outputs.races_{arch}, 'sha256-reftable')", tools)
+            self.assertIn(f'runs-on: *{arch}', tools)
+            name = 'races' if arch == 'x64' else 'races-arm'
+            race = self.workflow.split(f'\n  {name}:', 1)[1].split('    name:', 1)[0]
+            self.assertIn(f'needs: [plan, writer-{arch}-tools, stopped-{arch}-tools]', race)
+            self.assertIn(f"!cancelled() && needs.plan.result == 'success' && needs.writer-{arch}-tools.result "
+                          f"== 'success' && needs.plan.outputs.races_{arch} != ''", race)
+            name = 'kills' if arch == 'x64' else 'kills-arm'
+            kill = self.workflow.split(f'\n  {name}:', 1)[1].split('    name:', 1)[0]
+            self.assertIn(f'needs: [plan, writer-{arch}-tools]\n', kill)
+        self.assertNotIn('stopped-macos-tools', self.workflow)
+        self.assertIn("if: runner.os == 'Linux' && matrix.kind == 'sha256-reftable'", self.workflow)
+        self.assertEqual(self.workflow.count('name: stopped-tools-${{ runner.os }}-${{ runner.arch }}'), 2)
+        self.assertIn('mode: interpose', self.workflow.split('steps: &stopped-build', 1)[1].split('  races:', 1)[0])
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='race clients ')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.release = self.root / 'fori-work/fori'
+        self.dynamic = self.root / 'crates/fori/target-dynamic/native/release/fori'
+        for path, content in ((self.release, 'release'), (self.dynamic, 'dynamic'),
+                              (self.root / 'rustc', '#!/bin/sh\necho host: native\n')):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+            path.chmod(0o755)
+        (self.root / 'concurrent_mixed.py').write_text('''from pathlib import Path
+import os
+import sys
+
+args = sys.argv[1:]
+assert args[:5] == ['--stopped-stash', '--kind', 'sha256-reftable', '--upstream', 'pinned Git']
+assert args[5] == '--fori' and args[7:] == ['--log', '2002/stopped.jsonl']
+assert Path(os.environ['FORI']).read_text() == 'release'
+Path(args[-1]).write_text(Path(args[6]).read_text())
+''')
+        build = self.workflow.split('steps: &stopped-build', 1)[1].split('      - uses: actions/upload', 1)[0]
+        self.pack = build.split('        run: |\n', 1)[1]
+        race = self.workflow.split("      - if: matrix.kind == 'sha256-reftable'\n", 1)[1]
+        self.probe = race.split('        run: |\n', 1)[1].split('      - &trace', 1)[0]
+        self.log = self.root / '2002/stopped.jsonl'
+
+    def step(self, script, client, *, system='Linux', success=True):
+        env = dict(os.environ, HOME=str(self.root), FORI=str(client), FORI_GIT='pinned Git',
+                   PATH=str(self.root) + os.pathsep + os.environ['PATH'], RUNNER_OS=system, SUITE=str(self.root))
+        result = subprocess.run(['bash', '-eo', 'pipefail', '-c', script], cwd=self.root, env=env,
+                                capture_output=True)
+        self.assertEqual(result.returncode == 0, success, result.stderr)
+
+    def test_linux_probe_uses_only_the_dynamic_archive_and_never_exports_it(self):
+        self.step(self.pack, self.dynamic)
+        members = subprocess.check_output(['tar', '-tf', 'stopped.tar'], cwd=self.root, text=True)
+        self.assertEqual(members.splitlines(), ['fori'])
+        self.dynamic.unlink()
+        self.step(self.probe, self.release)
+        self.assertEqual(self.log.read_text(), 'dynamic')
+        self.assertEqual(self.release.read_text(), 'release')
+        self.assertNotIn('GITHUB_ENV', self.probe)
+        self.log.unlink()
+        self.step(self.probe, self.release, success=False)
+        self.assertFalse(self.log.exists())
+
+    def test_no_archive_is_required_on_mac_but_linux_never_falls_back(self):
+        self.step(self.probe, self.release, success=False)
+        self.assertFalse(self.log.exists())
+        self.step(self.probe, self.release, system='macOS')
+        self.assertEqual(self.log.read_text(), 'release')
+
+    def test_wrong_producer_or_invalid_executable_cannot_publish(self):
+        self.step(self.pack, self.release, success=False)
+        self.step(self.pack, self.dynamic, system='macOS', success=False)
+        self.dynamic.chmod(0o644)
+        self.step(self.pack, self.dynamic, success=False)
+        self.dynamic.unlink()
+        self.dynamic.symlink_to(self.release)
+        self.step(self.pack, self.dynamic, success=False)
+        self.assertFalse((self.root / 'stopped.tar').exists())
+
+    def test_archive_with_symlink_or_non_executable_is_not_used(self):
+        fake = self.root / 'fori'
+        for link in (True, False):
+            if link:
+                fake.symlink_to(self.release)
+            else:
+                fake.write_text('bad')
+            subprocess.run(['tar', '-cf', 'stopped.tar', 'fori'], cwd=self.root, check=True)
+            self.step(self.probe, self.release, success=False)
+            self.assertFalse(self.log.exists())
+            shutil.rmtree(self.root / 'fori-work/stopped')
+            fake.unlink()
+
+
 class VolumeTrials(unittest.TestCase):
     SCRIPT = Path(__file__).resolve().parents[2] / 'ci/volume.sh'
 

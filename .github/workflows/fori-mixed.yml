@@ -83,26 +83,14 @@ jobs:
     if: needs.plan.outputs.races_x64 != '' || needs.plan.outputs.kills_x64 != ''
     runs-on: &x64 ${{ vars.FORI_LINUX_X64 || 'ubuntu-24.04' }}
     timeout-minutes: 45
-    env:
-      RACES: ${{ needs.plan.outputs.races_x64 }}
     steps: &writer-build
       - *checkout
       - uses: ./crates/fori/ci
-        with:
-          dynamic: ${{ runner.os == 'Linux' && contains(env.RACES, 'sha256-reftable') }}
-      - name: Keep the interposable client separate from the regular release
+      - name: Pack the regular release for timed races and interruptions
         shell: bash
         run: |
-          work="$HOME/fori-work"
-          cp -L crates/fori/target/release/fori "$work/fori"
-          files=(fori)
-          if [[ $RUNNER_OS == Linux && $RACES == *sha256-reftable* ]]; then
-            test ! "$FORI" -ef crates/fori/target/release/fori
-            mkdir -p "$work/stopped"
-            cp -L "$FORI" "$work/stopped/fori"
-            files+=(stopped/fori)
-          fi
-          bash crates/fori/ci/transfer.sh pack writers.tar "${files[@]}"
+          cp -L crates/fori/target/release/fori "$HOME/fori-work/fori"
+          bash crates/fori/ci/transfer.sh pack writers.tar fori
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: writer-tools-${{ runner.os }}-${{ runner.arch }}
@@ -113,8 +101,6 @@ jobs:
     if: needs.plan.outputs.races_arm != '' || needs.plan.outputs.kills_arm != ''
     runs-on: &arm ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 45
-    env:
-      RACES: ${{ needs.plan.outputs.races_arm }}
     steps: *writer-build
   writer-macos-tools:
     needs: plan
@@ -122,9 +108,42 @@ jobs:
     runs-on: &macos ${{ vars.FORI_MACOS || 'macos-26' }}
     timeout-minutes: 45
     steps: *writer-build
+  # Only stopped stash needs an interposable Linux client. Build it beside
+  # the regular release so kills need not wait for both compilations.
+  stopped-x64-tools:
+    needs: plan
+    if: contains(needs.plan.outputs.races_x64, 'sha256-reftable')
+    runs-on: *x64
+    timeout-minutes: 45
+    steps: &stopped-build
+      - *checkout
+      - uses: ./crates/fori/ci
+        with:
+          mode: interpose
+      - name: Pack only the interposable executable
+        shell: bash
+        run: |
+          test "$RUNNER_OS" = Linux
+          host=$(rustc -vV | awk '/^host:/ {print $2}')
+          [[ -n $host && -f $FORI && -x $FORI && ! -L $FORI ]] || exit 1
+          test "$FORI" -ef "crates/fori/target-dynamic/$host/release/fori"
+          tar -cf stopped.tar -C "${FORI%/*}" fori
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: stopped-tools-${{ runner.os }}-${{ runner.arch }}
+          path: stopped.tar
+          if-no-files-found: error
+  stopped-arm-tools:
+    needs: plan
+    if: contains(needs.plan.outputs.races_arm, 'sha256-reftable')
+    runs-on: *arm
+    timeout-minutes: 45
+    steps: *stopped-build
   races:
-    needs: [plan, writer-x64-tools]
-    if: needs.plan.outputs.races_x64 != ''
+    needs: [plan, writer-x64-tools, stopped-x64-tools]
+    # The optional producer can be skipped. A missing artifact fails the one
+    # row that requires it, not unrelated kinds or the interruption matrix.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.writer-x64-tools.result == 'success' && needs.plan.outputs.races_x64 != '' }}
     name: &race-name concurrent ${{ matrix.os }} ${{ matrix.kind }} seeds 2002 2001
     timeout-minutes: 60
     strategy:
@@ -151,12 +170,22 @@ jobs:
           test -x "$work/fori"
           if [[ $RUNNER_OS == Linux ]]; then bash crates/fori/ci/static.sh "$work/fori"; fi
           echo "FORI=$work/fori" >> "$GITHUB_ENV"
+      - if: runner.os == 'Linux' && matrix.kind == 'sha256-reftable'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: stopped-tools-${{ runner.os }}-${{ runner.arch }}
       - if: matrix.kind == 'sha256-reftable'
         shell: bash
         run: |
           mkdir -p 2002
           stopped="$FORI"
-          if [[ $RUNNER_OS == Linux ]]; then stopped="$HOME/fori-work/stopped/fori"; fi
+          if [[ $RUNNER_OS == Linux ]]; then
+            dir="$HOME/fori-work/stopped"
+            mkdir "$dir"
+            tar -xkf stopped.tar -C "$dir" fori
+            stopped="$dir/fori"
+            [[ -f $stopped && -x $stopped && ! -L $stopped && ! $stopped -ef $FORI ]] || exit 1
+          fi
           python3 "$SUITE/concurrent_mixed.py" --stopped-stash --kind sha256-reftable --upstream "$FORI_GIT" --fori "$stopped" --log 2002/stopped.jsonl
       - &trace
         if: runner.os == 'Linux'
@@ -182,8 +211,8 @@ jobs:
           name: concurrent-${{ matrix.os }}-${{ matrix.kind }}-seed-2001
           path: 2001/
   races-arm:
-    needs: [plan, writer-arm-tools]
-    if: needs.plan.outputs.races_arm != ''
+    needs: [plan, writer-arm-tools, stopped-arm-tools]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.writer-arm-tools.result == 'success' && needs.plan.outputs.races_arm != '' }}
     name: *race-name
     timeout-minutes: 60
     strategy:
