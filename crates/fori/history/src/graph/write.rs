@@ -4,7 +4,7 @@ use super::{Graph, HIGH, Layer, NONE};
 use crate::Commit;
 use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
 use fori_odb::ObjectStore;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
@@ -310,7 +310,13 @@ impl<H: HashKind> Plan<'_, H> {
         self.order.iter().filter_map(|&i| self.rows.get(i))
     }
 
-    fn filters(&self, store: &ObjectStore<H>, version: u32) -> Result<Filters> {
+    fn filters(
+        &self,
+        store: &ObjectStore<H>,
+        version: u32,
+        corrected: bool,
+        budget: Option<(usize, &HashSet<Id<H>>)>,
+    ) -> Result<Filters> {
         if !matches!(version, 1 | 2) {
             return Err(Error::unsupported("Bloom filter version"));
         }
@@ -318,9 +324,34 @@ impl<H: HashKind> Plan<'_, H> {
         for value in [version, 7, 10] {
             put(&mut filters.data, value);
         }
+        // The budget applies to new filters only. Recompute previously
+        // filtered rows from trees rather than trusting old filter bits.
+        // Git commit-graph.c:commit_gen_cmp prioritizes low generations,
+        // then old dates; equal rows started in object ID order.
+        let key = |row: &Row<H>| {
+            let generation = if corrected { row.generation.date } else { u64::from(row.generation.level) };
+            (generation, row.time, row.id)
+        };
+        let cutoff = budget.and_then(|(limit, known)| {
+            if limit >= self.rows.len() {
+                return None;
+            }
+            let mut candidates: Vec<_> = self.rows.iter().filter(|r| !known.contains(&r.id)).map(key).collect();
+            if candidates.len() <= limit {
+                return None;
+            }
+            let (_, first_skipped, _) = candidates.select_nth_unstable(limit);
+            Some((*first_skipped, known))
+        });
         let mut paths = Paths::default();
         let trees = Trees(std::cell::RefCell::new(store.reader()));
         for row in self.sorted() {
+            if cutoff.is_some_and(|(first, known)| key(row) >= first && !known.contains(&row.id)) {
+                // A repeated BIDX end offset denotes an absent filter, not
+                // a negative answer for every path.
+                put(&mut filters.ends, u32::try_from(filters.data.len() - 12).map_err(|_| too_large())?);
+                continue;
+            }
             let first = self.edges.get(row.parents.clone()).ok_or_else(invalid)?.first();
             let old = if let Some(&position) = first {
                 let pos = position as usize;
@@ -485,6 +516,19 @@ impl<H: HashKind> Graph<H> {
         corrected: bool,
         changed_paths: Option<u32>,
     ) -> Result<Option<GraphImage<H>>> {
+        Self::encode_layer_with_budget(store, tips, base, corrected, changed_paths, None)
+    }
+
+    /// For commit input, bound new Bloom filters without dropping coverage
+    /// from prior layers absorbed by the write.
+    pub fn encode_layer_with_budget(
+        store: &ObjectStore<H>,
+        tips: &[Id<H>],
+        base: Option<&Self>,
+        corrected: bool,
+        changed_paths: Option<u32>,
+        budget: Option<(usize, &HashSet<Id<H>>)>,
+    ) -> Result<Option<GraphImage<H>>> {
         if let Some(graph) = base
             && !graph.verify_checksums()
         {
@@ -494,8 +538,9 @@ impl<H: HashKind> Graph<H> {
         if plan.rows.is_empty() {
             return Ok(None);
         }
-        let filters = changed_paths.map(|version| plan.filters(store, version)).transpose()?;
-        plan.encode(corrected && base.is_none_or(Graph::corrected_dates), filters).map(Some)
+        let corrected = corrected && base.is_none_or(Graph::corrected_dates);
+        let filters = changed_paths.map(|version| plan.filters(store, version, corrected, budget)).transpose()?;
+        plan.encode(corrected, filters).map(Some)
     }
 }
 

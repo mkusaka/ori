@@ -33,20 +33,16 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
         b"reject" => "erase",
         _ => return Ok(ExitStatus::Usage),
     };
-    for (_, key, value) in config.entries() {
-        if let Some(rest) = key.strip_prefix(b"credential.") {
-            if rest.contains(&b'*') || (rest.contains(&b'.') && !rest.windows(3).any(|w| w == b"://")) {
-                return Err(Error::unsupported("partial credential URL pattern"));
-            }
-            if (rest == b"helper" || rest.ends_with(b".helper"))
-                && value.is_some_and(|v| v.split(u8::is_ascii_whitespace).next() == Some(b"cache"))
-            {
-                return Err(Error::unsupported("credential cache"));
-            }
+    for (_, key, _) in config.entries() {
+        if let Some(rest) = key.strip_prefix(b"credential.")
+            && rest.contains(&b'*')
+        {
+            return Err(Error::unsupported("wildcard credential URL pattern"));
         }
     }
     let mut c = Credential::read(&mut io::stdin().lock())?;
     let fill = action == "get";
+    let mut protect = true;
     if action == "store" && (!c.full() || c.meta.expired()) {
         return Ok(ExitStatus::Success);
     }
@@ -85,6 +81,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 b"username" => username = value,
                 b"usehttppath" => path = fori_repo::config_boolean(value)?,
                 b"sanitizeprompt" => sanitize = fori_repo::config_boolean(value)?,
+                b"protectprotocol" => protect = fori_repo::config_boolean(value)?,
                 _ => (),
             }
         }
@@ -95,7 +92,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             c.path = None;
         }
         for h in helpers {
-            let request = c.serialize(false)?;
+            let request = c.serialize(false, protect)?;
             let mut cmd = helper(h, action)?;
             cmd.current_dir(cwd);
             let result = child::capture(cmd, &request)?;
@@ -139,7 +136,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
     }
     if fill {
         c.meta.next();
-        out.write_all(&c.serialize(true)?).map_err(output_error)?;
+        out.write_all(&c.serialize(true, protect)?).map_err(output_error)?;
     }
     Ok(ExitStatus::Success)
 }
@@ -147,7 +144,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
 fn helper(h: &[u8], action: &str) -> Result<Command> {
     let mut cmd = Command::new("/bin/sh");
     let mut script = Vec::new();
-    let builtin = h.split(u8::is_ascii_whitespace).next() == Some(b"store");
+    let builtin = matches!(h.split(u8::is_ascii_whitespace).next(), Some(b"store" | b"cache"));
     if let Some(raw) = h.strip_prefix(b"!") {
         script.extend_from_slice(raw);
     } else if h.starts_with(b"/") {
@@ -182,9 +179,29 @@ impl Credential {
     }
     fn in_scope(&self, scope: &[u8]) -> bool {
         let mut pattern = Self::default();
-        pattern.parse_url(scope)
-            && pattern.protocol == self.protocol
-            && pattern.host.as_deref().zip(self.host.as_deref()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        let partial = !scope.windows(3).any(|w| w == b"://");
+        let expanded;
+        let url = if partial {
+            expanded = [b"partial://".as_slice(), scope].concat();
+            &expanded[..]
+        } else {
+            scope
+        };
+        if !pattern.parse_url(url) {
+            eprintln!("warning: skipping credential lookup for key: invalid credential URL");
+            return false;
+        }
+        // Partial config URLs use the helper's exact match, not the
+        // directory-prefix matching of normalized, absolute URLs.
+        if pattern.host.as_deref() == Some(b"") {
+            pattern.host = None;
+        }
+        if partial {
+            pattern.protocol = None;
+            return pattern.matches(self, false);
+        }
+        pattern.protocol == self.protocol
+            && pattern.host.as_deref().is_none_or(|a| self.host.as_deref().is_some_and(|b| a.eq_ignore_ascii_case(b)))
             && (pattern.username.is_none() || pattern.username == self.username)
             && pattern.path.as_deref().is_none_or(|p| {
                 self.path
@@ -193,13 +210,19 @@ impl Credential {
                     .is_some_and(|tail| tail.is_empty() || tail.starts_with(b"/"))
             })
     }
-    fn serialize(&self, response: bool) -> Result<Vec<u8>> {
+    fn serialize(&self, response: bool, protect: bool) -> Result<Vec<u8>> {
         let m = &self.meta;
         let auth = m.initial.auth && (!response || m.helper.auth);
         let state = m.initial.state && (!response || m.helper.state);
         let mut bytes = Vec::new();
         let mut item = |key: &[u8], value: Option<&[u8]>| -> Result<()> {
             if let Some(v) = value {
+                if protect && v.contains(&b'\r') {
+                    return Err(Error::invalid(format!(
+                        "credential value for {} contains carriage return\nIf this is intended, set `credential.protectProtocol=false`",
+                        String::from_utf8_lossy(key)
+                    )));
+                }
                 if v.contains(&b'\n') || v.contains(&0) {
                     return Err(Error::invalid("invalid credential field"));
                 }
@@ -279,5 +302,47 @@ fn append(out: &mut Vec<u8>, value: &[u8], sanitize: bool, safe: &[u8]) {
         } else {
             let _ = write!(out, "%{b:02X}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Credential;
+    use fori_core::Result;
+
+    #[test]
+    fn delimiters_and_record_boundary() -> Result<()> {
+        for raw in [
+            b"url=https://a%0ab@host/".as_slice(),
+            b"url=https://x%00y/",
+            b"url=https://x/p%0ahost=z",
+            b"username=a\0b",
+        ] {
+            let mut input = raw;
+            assert!(Credential::read(&mut input).is_err());
+        }
+        let mut input = b"url=https://bad%0dhost/path\n\nhost=next\n".as_slice();
+        let c = Credential::read(&mut input)?;
+        assert!(c.serialize(false, true).is_err());
+        assert_eq!(input, b"host=next\n");
+        Ok(())
+    }
+
+    #[test]
+    fn scope_is_component_bounded() -> Result<()> {
+        let c = Credential::read(&mut b"url=https://user@example.org/org/repo".as_slice())?;
+        for scope in [b"https://example.org/org".as_slice(), b"https://", b"user@example.org", b"/org/repo"] {
+            assert!(c.in_scope(scope));
+        }
+        for scope in [
+            b"https://example.org/o".as_slice(),
+            b"http://example.org",
+            b"other@example.org",
+            b"/org",
+            b"example.org%0a",
+        ] {
+            assert!(!c.in_scope(scope));
+        }
+        Ok(())
     }
 }

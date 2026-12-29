@@ -26,6 +26,10 @@ const TRAILER: &str = "'git help -a' and 'git help -g' list available subcommand
 const NO_PARSE: &str = "check-ref-format credential diff diff-files diff-index diff-tree fetch-pack get-tar-commit-id index-pack mailsplit merge-index merge-ours merge-recursive merge-recursive-ours merge-recursive-theirs merge-subtree pack-redundant remote-ext remote-fd rev-list rev-parse unpack-file unpack-objects upload-archive upload-archive--writer";
 
 pub(super) fn list(out: &mut dyn Write, kind: &[u8]) -> Result<ExitStatus> {
+    if kind == b"deprecated" {
+        out.write_all(b"pack-redundant\nwhatchanged\n").map_err(output_error)?;
+        return Ok(ExitStatus::Success);
+    }
     if !matches!(kind, b"builtins" | b"parseopt") {
         return Err(Error::unsupported("command list category"));
     }
@@ -38,6 +42,41 @@ pub(super) fn list(out: &mut dyn Write, kind: &[u8]) -> Result<ExitStatus> {
         out.write_all(name).and_then(|()| out.write_all(b"\n")).map_err(output_error)?;
     }
     Ok(ExitStatus::Success)
+}
+
+// Reserved names have no executable fallback. Keep short usage available
+// before discovery, independently of whether the driver is present yet.
+pub(super) fn reserved_usage(name: &[u8]) -> Option<&'static str> {
+    Some(match name {
+        b"annotate" => "[<options>] [<rev-opts>] [<rev>] [--] <file>",
+        b"backfill" => "[--min-batch-size=<n>] [--[no-]sparse]",
+        b"bisect" => "<subcommand> [<options>]",
+        b"bugreport" | b"diagnose" => "[--output-directory <path>] [--suffix <format>]",
+        b"checkout--worker" => "[<options>]",
+        b"credential-cache" => "[--timeout <seconds>] [--socket <path>] <action>",
+        b"credential-cache--daemon" => "[--debug] <socket-path>",
+        b"diff-pairs" => "[<options>]",
+        b"difftool" => "[--tool=<tool>] [--dir-diff] [<diff-options>] [<commit>...] [--] [<path>...]",
+        b"fast-export" => "[<options>] <rev-list-opts>",
+        b"fast-import" => "[<options>] < <fast-import-stream>",
+        b"filter-branch" => "[<options>] [--] [<rev-list-options>...]",
+        b"fsmonitor--daemon" => "[<options>] <start|run|stop|status>",
+        b"history" | b"repo" => "<subcommand> [<options>]",
+        b"imap-send" => "[-v] [-q] [--[no-]curl] < <mbox>",
+        b"last-modified" => "[<options>] [<revision>] [--] [<path>...]",
+        b"merge-octopus"
+        | b"merge-resolve"
+        | b"merge-recursive"
+        | b"merge-recursive-ours"
+        | b"merge-recursive-theirs"
+        | b"merge-subtree" => "[<base>...] -- <head> <remote>...",
+        b"mergetool" => "[--tool=<tool>] [--no-prompt] [--] [<file>...]",
+        b"pack-redundant" => "[--verbose] [--alt-odb] (--all | <pack-filename>...)",
+        b"remote-ext" | b"remote-fd" => "<remote> <url>",
+        b"show-branch" => "[<options>] [<rev>...]",
+        b"web--browse" => "[--browser=<browser>] <url-or-file>...",
+        _ => return None,
+    })
 }
 
 pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
@@ -59,7 +98,7 @@ pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
         b"instaweb" => "[options] (--start | --stop | --restart)",
         b"request-pull" => "[options] start url [end]",
         b"quiltimport" => "[options]",
-        _ => "[<options>] [<args>...]",
+        _ => reserved_usage(name).unwrap_or("[<options>] [<args>...]"),
     };
     writeln!(out, "usage: git {} {args}", String::from_utf8_lossy(name)).map_err(output_error)?;
     Ok(ExitStatus::Success)
@@ -117,6 +156,8 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
     let mut format = None;
     let mut exclude = false;
     let mut modifiers = false;
+    let mut aliases = true;
+    let mut verbose = true;
     for arg in args {
         match arg.as_bytes() {
             k @ (b"-a"
@@ -137,7 +178,15 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             b"-i" | b"--info" => format = Some(b"info"),
             b"-m" | b"--man" => format = Some(b"man"),
             b"--exclude-guides" => exclude = true,
-            b"--no-verbose" | b"--verbose" | b"--no-aliases" | b"--no-external-commands" => modifiers = true,
+            b"--aliases" | b"--no-aliases" => {
+                modifiers = true;
+                aliases = arg == "--aliases";
+            }
+            b"--no-verbose" | b"--verbose" => {
+                modifiers = true;
+                verbose = arg == "--verbose";
+            }
+            b"--no-external-commands" | b"--external-commands" => modifiers = true,
             k if k.starts_with(b"-") => return Err(Error::unsupported("help option")),
             k => {
                 if topic.replace(k).is_some() {
@@ -157,7 +206,25 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             b"-a" | b"--all" => {
                 writeln!(out, "See 'git help <command>' to read about a specific subcommand\n\nAvailable commands\n")
                     .map_err(output_error)?;
-                return list(out, b"builtins");
+                list(out, b"builtins")?;
+                if aliases && verbose {
+                    let mut names = std::collections::BTreeMap::new();
+                    for (_, key, value) in config.entries() {
+                        let Some(raw) = key.strip_prefix(b"alias.") else { continue };
+                        let name = raw
+                            .strip_suffix(b".command")
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| raw.strip_prefix(b".").unwrap_or(raw));
+                        names.insert(name, value.unwrap_or_default());
+                    }
+                    if !names.is_empty() {
+                        out.write_all(b"\nCommand aliases\n").map_err(output_error)?;
+                    }
+                    for (name, value) in names {
+                        write!(out, "   {:23} ", String::from_utf8_lossy(name)).map_err(output_error)?;
+                        out.write_all(value).and_then(|()| out.write_all(b"\n")).map_err(output_error)?;
+                    }
+                }
             }
             b"-g" | b"--guides" => {
                 writeln!(out, "The Git concept guides are:\n").map_err(output_error)?;

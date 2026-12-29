@@ -242,6 +242,22 @@ def format_patch(r):
     yield step('format-patch', '--stdout', '--root')
     yield step('format-patch', '--stdout', '--no-stat', '--no-signature', '-1')
     yield step('format-patch', '-o', 'out', 'HEAD~2..HEAD')
+    r.write('binary', b'abc\0def')
+    r.setup('add', 'binary')
+    r.setup('commit', '-qm', 'add binary')
+    # git mv may reuse the old cached ctime when both operations land
+    # within one second. Stage both sides from their actual worktree state.
+    (r.cwd/'binary').rename(r.cwd/'moved')
+    r.setup('add', '-A', '--', 'binary', 'moved')
+    r.setup('commit', '-qm', 'move binary')
+    yield step('format-patch', '-1', '--stdout', '--no-signature')
+    yield step('diff', '--stat', '--numstat', 'HEAD^', 'HEAD')
+    # Replace, rather than overwrite, so even coarse timestamps cannot
+    # leave the old index entry looking clean after a same-size edit.
+    r.write('replacement', b'abc\0xyz').replace(r.cwd/'moved')
+    r.setup('add', 'moved')
+    r.setup('commit', '-qm', 'edit without resizing')
+    yield step('diff', '--stat', '--numstat', 'HEAD^', 'HEAD')
 
 
 def mailinfo(r):

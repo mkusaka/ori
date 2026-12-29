@@ -66,6 +66,24 @@ fn lookup<H: HashKind>(v2: bool) -> Test {
     let rev_bytes = index.rev.get().and_then(Option::as_ref).ok_or("missing rev")?.bytes_read();
     assert!(rev_bytes < 16384);
     let eager = Index::<H>::parse(pack, raw.clone())?;
+    eager.verify_names()?;
+    for damage in 0..3 {
+        let mut broken = raw.clone();
+        broken.truncate(broken.len() - 2 * H::LEN);
+        let (first, next) = (eager.first, eager.first + eager.stride);
+        match damage {
+            0 => broken.copy_within(first..first + H::LEN, next),
+            1 => broken.swap(first + 1, next + 1),
+            _ => {
+                let fan = if v2 { 8 } else { 0 };
+                broken.get_mut(fan..fan + 4).ok_or_else(invalid)?.copy_from_slice(&127u32.to_be_bytes());
+            }
+        }
+        checksum::<H>(&mut broken);
+        let corrupted = Index::<H>::parse(path.clone(), broken)?;
+        corrupted.verify_checksum()?;
+        assert!(corrupted.verify_names().is_err());
+    }
     let midx = Index::encode_multi_pack_index(std::iter::once(&eager), 1, None)?;
     fs::write(dir.join("multi-pack-index"), &midx)?;
     let multi = MultiIndex::load(&dir, std::slice::from_ref(&index))?.ok_or("missing midx")?;
@@ -93,6 +111,37 @@ fn lookup<H: HashKind>(v2: bool) -> Test {
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+#[test]
+fn verify_pinned_pack_ignores_path_replacement_and_cursor() -> Test {
+    use fori_core::{FileMode, TempFile};
+    use std::io::{Seek, Write};
+
+    let mut file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let content = b"PACK\0\0\0\x02\0\0\0\0";
+    let mut hash = <Sha256 as HashKind>::File::default();
+    hash.update(content);
+    let id = hash.finish();
+    file.write_all(content)?;
+    file.write_all(id.as_bytes())?;
+    let mut raw = vec![0; 1024];
+    raw.extend_from_slice(id.as_bytes());
+    let mut hash = <Sha256 as HashKind>::File::default();
+    hash.update(&raw);
+    raw.extend_from_slice(hash.finish().as_bytes());
+    let replacement = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let index = Index::<Sha256>::parse(replacement.path().to_owned(), raw)?;
+    let before = file.file_mut().stream_position()?;
+    index.verify_file(file.file())?;
+    assert!(index.verified.get().is_some());
+    index.verify_file(file.file())?;
+    assert_eq!(file.file_mut().stream_position()?, before);
+    assert!(index.verify_file(replacement.file()).is_err());
+    assert!(index.verify_contents().is_err());
+    file.write_all(b"unexpected trailing byte")?;
+    assert!(index.verify_file(file.file()).is_err());
+    Ok(())
+}
+
 #[test]
 fn sparse_and_bulk_index_reads() -> Test {
     lookup::<Sha1>(false)?;

@@ -119,7 +119,34 @@ pub(crate) fn plan<H: HashKind>(
     Ok(Some(Tracking { remote: remote.to_vec(), merge, rebase, inherited: mode == Mode::Inherit }))
 }
 
+fn locked(ctx: &Context<'_>) {
+    let path = ctx.repo.layout.common_dir.join("config");
+    eprintln!(
+        "error: could not lock config file {}: File exists",
+        path.strip_prefix(&ctx.cwd).unwrap_or(&path).display()
+    );
+}
+
 impl Tracking {
+    pub(super) fn install_branch(self, ctx: &mut Context<'_>, name: &[u8], quiet: bool) -> Result<ExitStatus> {
+        let branch = self.merge.strip_prefix(b"refs/heads/").unwrap_or(&self.merge);
+        let upstream =
+            if self.remote == b"." { branch.to_vec() } else { [self.remote.as_slice(), b"/", branch].concat() };
+        match self.install(ctx, name, quiet) {
+            Ok(()) => Ok(ExitStatus::Success),
+            Err(e) if matches!(e.reason(), fori_core::Reason::Locked(_)) => {
+                locked(ctx);
+                eprintln!("error: unable to write upstream branch configuration");
+                eprintln!(
+                    "hint:\nhint: After fixing the error cause you may try to fix up\nhint: the remote tracking information by invoking:\nhint:   git branch --set-upstream-to={}",
+                    String::from_utf8_lossy(&upstream)
+                );
+                Ok(ExitStatus::Failure)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub(crate) fn install(self, ctx: &mut Context<'_>, name: &[u8], quiet: bool) -> Result<()> {
         let key = |suffix: &[u8]| [b"branch.".as_slice(), name, suffix].concat();
         config::set_local(ctx, &key(b".remote"), Some(&self.remote))?;
@@ -147,7 +174,14 @@ pub(super) fn update<H: HashKind>(
     store: &dyn RefStore<H>,
     opts: &super::Options<'_>,
 ) -> Result<ExitStatus> {
-    if opts.names.len() > 1 || opts.delete || opts.force || opts.track != Mode::Auto {
+    if opts.names.len() > 1 {
+        return Err(Error::invalid(if opts.unset {
+            "too many arguments to unset upstream"
+        } else {
+            "too many arguments to set new upstream"
+        }));
+    }
+    if opts.delete || opts.force || opts.track != Mode::Auto {
         return Ok(ExitStatus::Usage);
     }
     let full = match opts.names.first() {
@@ -155,21 +189,58 @@ pub(super) fn update<H: HashKind>(
         None => store.resolve(RefName::new(b"HEAD")?)?.name,
     };
     let short = full.strip_prefix(b"refs/heads/").ok_or_else(|| {
-        Error::invalid("could not set upstream of HEAD to a branch when it does not point to any branch")
+        let operation = opts.upstream.map_or_else(
+            || "unset upstream of HEAD".to_owned(),
+            |target| format!("set upstream of HEAD to {}", String::from_utf8_lossy(target)),
+        );
+        Error::invalid(format!("could not {operation} when it does not point to any branch"))
     })?;
-    if store.read(RefName::new(&full)?)?.is_none() {
-        return Err(Error::invalid("branch does not exist"));
-    }
     if let Some(target) = opts.upstream {
-        if let Some(plan) = plan::<H>(ctx, short, target, Mode::Direct)? {
-            plan.install(ctx, short, opts.quiet)?;
+        let advice = ctx.repo.config.boolean("advice.setupstreamfailure", true)?;
+        if store.read(RefName::new(&full)?)?.is_none() {
+            let remote = [b"refs/remotes/".as_slice(), target, b"/", short].concat();
+            if let Ok(remote) = RefName::new(&remote)
+                && store.read(remote)?.is_some()
+            {
+                let mut message = "--set-upstream-to takes a single <remote>/<branch> argument".to_owned();
+                if advice {
+                    message.push_str(&format!("\nhint: Did you mean to use: git branch --set-upstream-to={}/{}?\nhint: Disable this message with \"git config set --global advice.setUpstreamFailure false\"", String::from_utf8_lossy(target), String::from_utf8_lossy(short)));
+                }
+                return Err(Error::invalid(message));
+            }
+            return Err(Error::invalid(format!("branch '{}' does not exist", String::from_utf8_lossy(short))));
+        }
+        let planned = plan::<H>(ctx, short, target, Mode::Direct).map_err(|e| {
+            if !matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision") { return e; }
+            let mut message = format!("the requested upstream branch '{}' does not exist", String::from_utf8_lossy(target));
+            if advice {
+                message.push_str(concat!("\nhint:\nhint: If you are planning on basing your work on an upstream\n",
+                    "hint: branch that already exists at the remote, you may need to\nhint: run \"git fetch\" to retrieve it.\nhint:\n",
+                    "hint: If you are planning to push out a new local branch that\nhint: will track its remote counterpart, you may want to use\n",
+                    "hint: \"git push -u\" to set the upstream config as you push.\nhint: Disable this message with \"git config set --global advice.setUpstreamFailure false\""));
+            }
+            Error::invalid(message)
+        })?;
+        if let Some(plan) = planned {
+            return plan.install_branch(ctx, short, opts.quiet);
         }
     } else {
         if field(&ctx.repo.config, short, b".merge").is_none() {
-            return Err(Error::invalid("no upstream configured for branch"));
+            return Err(Error::invalid(format!(
+                "branch '{}' has no upstream information",
+                String::from_utf8_lossy(short)
+            )));
         }
         for suffix in [b".remote".as_slice(), b".merge"] {
-            config::set_local(ctx, &[b"branch.".as_slice(), short, suffix].concat(), None)?;
+            let key = [b"branch.".as_slice(), short, suffix].concat();
+            config::set_local(ctx, &key, None).map_err(|e| {
+                if matches!(e.reason(), fori_core::Reason::Locked(_)) {
+                    locked(ctx);
+                    Error::invalid(format!("could not unset '{}'", String::from_utf8_lossy(&key)))
+                } else {
+                    e
+                }
+            })?;
         }
     }
     Ok(ExitStatus::Success)

@@ -125,6 +125,31 @@ fn compare<H: HashKind>(backend: &str) -> Test {
         }
         fs::remove_file(&single)?;
     }
+    let mut known = std::collections::HashSet::new();
+    for limit in [0, 2, 1] {
+        repo.git(
+            &["commit-graph", "write", "--reachable", "--changed-paths", &format!("--max-new-filters={limit}")],
+            early,
+        )?;
+        let bytes = Graph::encode_layer_with_budget(
+            &store,
+            &[Id::parse(paths.as_bytes())?],
+            None,
+            true,
+            Some(1),
+            Some((limit, &known)),
+        )?
+        .ok_or("missing limited graph")?
+        .bytes;
+        let expected = fs::read(&single)?;
+        assert_eq!(expected.len(), bytes.len());
+        assert_eq!(expected.iter().zip(&bytes).position(|(a, b)| a != b), None, "limit {limit}");
+        let graph = Graph::<H>::parse(bytes).ok_or("invalid limited graph")?;
+        let prior = known.len();
+        known.extend(graph.commit_ids().filter(|&id| graph.filter(id).is_some()));
+        assert_eq!(known.len(), prior + limit);
+    }
+    fs::remove_file(&single)?;
     repo.git(&["update-ref", "HEAD", &root], early)?;
     repo.git(&["commit-graph", "write", "--reachable", "--split=no-merge"], early)?;
     let base = Graph::open(&objects).ok_or("missing base")?;

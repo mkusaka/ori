@@ -24,6 +24,8 @@ struct Capabilities {
     sideband: bool,
     thin: bool,
     report: bool,
+    report_v2: bool,
+    push_options: bool,
     atomic: bool,
     delete: bool,
     unborn: bool,
@@ -47,6 +49,8 @@ impl Capabilities {
                 self.filter = value.split(|&b| b == b' ').any(|feature| feature == b"filter");
             }
             b"report-status" => self.report = true,
+            b"report-status-v2" => self.report_v2 = true,
+            b"push-options" => self.push_options = true,
             b"atomic" => self.atomic = true,
             b"delete-refs" => self.delete = true,
             b"side-band-64k" => self.sideband = true,

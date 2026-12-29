@@ -76,11 +76,25 @@ fn compaction_range<H: HashKind>(
 }
 
 fn compact<H: HashKind>(dir: &Path, geometric: bool, settings: Settings) -> Result<()> {
+    compact_prefix::<H>(dir, geometric, settings, None)
+}
+
+/// Replay the first geometric decision of a two-table publication. A concurrent
+/// compaction may already have consumed the boundary; never guess by position.
+pub(super) fn before_deletion<H: HashKind>(dir: &Path, settings: Settings, deletion: &str) -> Result<()> {
+    compact_prefix::<H>(dir, true, settings, Some(deletion))
+}
+
+fn compact_prefix<H: HashKind>(dir: &Path, geometric: bool, settings: Settings, stop: Option<&str>) -> Result<()> {
     let path = dir.join("tables.list");
     let lock = settings.timeout.take(&path)?;
     let list = fs::read_to_string(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
     let invalid = || Error::corrupt("invalid reftable stack");
-    let names: Vec<_> = list.lines().collect();
+    let mut names: Vec<_> = list.lines().collect();
+    if let Some(stop) = stop {
+        let Some(end) = names.iter().position(|&name| name == stop) else { return Ok(()) };
+        names.truncate(end);
+    }
     let Some(range) = compaction_range::<H>(dir, &names, geometric, settings.factor)? else {
         return Ok(());
     };

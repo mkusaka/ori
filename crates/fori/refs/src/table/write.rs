@@ -379,6 +379,7 @@ impl<H: HashKind> Reftable<H> {
             delete.table.persist_new(&delete.path)?;
             crate::published();
             publication.publish(list, &snapshot.list, &[&delete.name], self.settings)?;
+            let _ = super::compact::before_deletion::<H>(&backend.dir, self.settings, &delete.name);
         } else {
             publication.publish(list, &snapshot.list, &[], self.settings)?;
         }

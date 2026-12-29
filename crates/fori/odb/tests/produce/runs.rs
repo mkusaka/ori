@@ -77,6 +77,74 @@ fn copy_complete_and_gapped_runs() -> Test {
     runs::<Sha1>()?;
     runs::<Sha256>()
 }
+fn repack<H: HashKind>(ofs: bool) -> Test {
+    use fori_odb::ReceiveOptions;
+    let (repo, _, mut ids) = fixture::<H>("repack-rows")?;
+    let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+    ids.remove(5);
+    for suffix in *b"ab" {
+        let mut bytes = vec![42; 4096];
+        bytes.push(suffix);
+        ids.push(store.write(ObjectKind::Blob, &bytes)?);
+    }
+    let opts = PackOptions { delta_base_offset: ofs, ..Default::default() };
+    let receive = ReceiveOptions { keep: Some(b"internal repack".to_vec()), ..Default::default() };
+    let dir = repo.objects().join("pack");
+    let before = fs::read_dir(&dir)?.count();
+    assert!(store.install_repack(&ids, &PackOptions { thin: true, ..opts.clone() }, &receive).is_err());
+    assert!(store.install_repack(&ids, &opts, &ReceiveOptions { explicit_keep: true, ..Default::default() }).is_err());
+    ids.push(*ids.first().ok_or("empty fixture")?);
+    assert!(store.install_repack(&ids, &opts, &receive).is_err());
+    ids.pop();
+    assert_eq!(fs::read_dir(&dir)?.count(), before);
+    let installed = store.install_repack(&ids, &opts, &receive)?;
+    assert_eq!(installed.count as usize, ids.len());
+    let sum = installed.checksum;
+    let name = dir.join(format!("pack-{sum}.idx"));
+    // Check the producer's actual index, then independently rebuild it
+    // from just the pack in a repository with none of the original bases.
+    repo.git(&["verify-pack", "-v", name.to_str().ok_or("path")?], b"");
+    repo.git(&["fsck", "--full", "--strict", "--no-dangling"], b"");
+    properties::validate(&fs::read(name.with_extension("pack"))?, sum, &ids, opts.depth)
+}
+
+#[test]
+fn matching_crc_does_not_authorize_a_false_repack_id() -> Test {
+    use fori_core::FileDigest;
+    let (repo, _, _) = fixture::<Sha1>("repack-false-name")?;
+    let dir = repo.objects().join("pack");
+    let idx = fs::read_dir(&dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "idx"))
+        .ok_or("missing index")?;
+    let mut bytes = fs::read(&idx)?;
+    let first = bytes.get_mut(1032..1032 + Sha1::LEN).ok_or("short index")?;
+    *first.last_mut().ok_or("no ID")? ^= 1;
+    let forged = Id::<Sha1>::from_bytes(first).ok_or("invalid ID")?;
+    let end = bytes.len() - Sha1::LEN;
+    let (body, tail) = bytes.split_at_mut(end);
+    let mut hash = <Sha1 as HashKind>::File::default();
+    hash.update(body);
+    tail.copy_from_slice(hash.finish().as_bytes());
+    fs::remove_file(&idx)?;
+    fs::write(idx, bytes)?;
+    let store = ObjectStore::<Sha1>::open(repo.objects(), &Default::default())?;
+    let before = fs::read_dir(&dir)?.count();
+    assert!(store.install_repack(&[forged], &Default::default(), &Default::default()).is_err());
+    assert_eq!(fs::read_dir(&dir)?.count(), before);
+    Ok(())
+}
+
+#[test]
+fn installed_rows_cover_rewritten_headers_and_new_entries() -> Test {
+    for ofs in [false, true] {
+        repack::<Sha1>(ofs)?;
+        repack::<Sha256>(ofs)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn missing_base_and_corrupt_crc() -> Test {
     let (repo, _, ids) = fixture::<Sha1>("reuse-corrupt")?;

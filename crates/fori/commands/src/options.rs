@@ -11,13 +11,26 @@ use std::{
 
 fn config_env(pair: &[u8]) -> Result<OsString> {
     let mut parts = pair.rsplitn(2, |&b| b == b'=');
-    let variable =
-        parts.next().filter(|s| !s.is_empty()).ok_or_else(|| Error::invalid("missing config environment variable"))?;
-    let key = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| Error::invalid("missing config key"))?;
-    let value = env::var_os(OsStr::from_bytes(variable))
-        .ok_or_else(|| Error::invalid("missing environment variable for config"))?;
+    let variable = parts.next().unwrap_or_default();
+    let key = parts
+        .next()
+        .ok_or_else(|| Error::invalid(format!("invalid config format: {}", String::from_utf8_lossy(pair))))?;
+    if variable.is_empty() {
+        return Err(Error::invalid(format!(
+            "missing environment variable name for configuration '{}'",
+            String::from_utf8_lossy(key)
+        )));
+    }
+    let value = env::var_os(OsStr::from_bytes(variable)).ok_or_else(|| {
+        Error::invalid(format!(
+            "missing environment variable '{}' for configuration '{}'",
+            String::from_utf8_lossy(variable),
+            String::from_utf8_lossy(key)
+        ))
+    })?;
     let mut setting = OsStr::from_bytes(key).to_owned();
-    setting.push("=");
+    // Keep the key boundary unambiguous for repo::parameters and shell aliases.
+    setting.push(if key.contains(&b'=') { "\0" } else { "=" });
     setting.push(value);
     Ok(setting)
 }
@@ -26,6 +39,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     // Consumers parse these streams. Refuse before discovery rather than
     // silently running a command with a missing or partial trace. GIT_TRACE_BARE
     // and GIT_TRACE2_EVENT_NESTING only modify streams, never enable them.
+    let mut trace = false;
     for key in [
         "GIT_TRACE2_EVENT",
         "GIT_TRACE2_PERF",
@@ -38,9 +52,12 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
         "GIT_TRACE_FSMONITOR",
         "GIT_TRACE_WORKING_TREE_ENCODING",
     ] {
-        if env::var_os(key).is_some_and(|v| {
-            !matches!(v.as_bytes().to_ascii_lowercase().as_slice(), b"" | b"0" | b"false" | b"off" | b"no")
-        }) {
+        let Some(value) = env::var_os(key) else { continue };
+        if key == "GIT_TRACE" && matches!(value.as_bytes(), b"1" | b"2") {
+            trace = true;
+            continue;
+        }
+        if !matches!(value.as_bytes().to_ascii_lowercase().as_slice(), b"" | b"0" | b"false" | b"off" | b"no") {
             return Err(Error::unsupported("Git tracing"));
         }
     }
@@ -68,6 +85,22 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             b"--help" | b"-h" => b"help",
             other => other,
         };
+        if matches!(name, b"pack-redundant" | b"whatchanged") && attr_source.is_none() {
+            let options = DiscoverOptions {
+                git_dir: git_dir.as_deref().map(Path::new),
+                worktree: worktree.as_deref(),
+                overrides: &overrides,
+            };
+            match crate::alias::configured(arg, args.as_slice(), &cwd, &options, &mut seen, exec_path.as_deref())? {
+                Some(crate::alias::Resolution::Done(status)) => return Ok(status),
+                Some(crate::alias::Resolution::Expand(words)) => {
+                    expanded = words;
+                    args = expanded.iter();
+                    continue;
+                }
+                None => (),
+            }
+        }
         match name {
             value if value.starts_with(b"--list-cmds=") => {
                 return crate::help::list(out, value.strip_prefix(b"--list-cmds=").unwrap_or_default());
@@ -94,7 +127,10 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
                 return Ok(ExitStatus::Success);
             }
             b"--config-env" => {
-                let Some(pair) = args.next() else { return Ok(ExitStatus::Usage) };
+                let Some(pair) = args.next() else {
+                    eprintln!("no config key given for --config-env");
+                    return Ok(ExitStatus::Usage);
+                };
                 overrides.push(config_env(pair.as_bytes())?);
             }
             value if value.starts_with(b"--config-env=") => {
@@ -140,6 +176,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("global option")),
             name if matches!(args.as_slice(),[arg] if arg=="-h" || arg=="--help-all")
                 && (matches!(name, b"instaweb" | b"quiltimport" | b"request-pull")
+                    || crate::help::reserved_usage(name).is_some()
                     || COMMANDS.iter().any(|(key, _)| *key == name)) =>
             {
                 return crate::help::usage(out, name);
@@ -173,6 +210,14 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             },
         }
     };
+    if trace {
+        crate::alias::trace(
+            "built-in",
+            [OsStr::new("git"), OsStr::from_bytes(name)]
+                .into_iter()
+                .chain(args.as_slice().iter().map(OsString::as_os_str)),
+        );
+    }
     if attr_source.is_some() && !matches!(name, b"check-attr" | b"grep") {
         return Err(Error::unsupported("global attribute source"));
     }
@@ -188,6 +233,9 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     }
     if exec_path.is_some() {
         return Err(Error::unsupported("exec-path override for builtin children"));
+    }
+    if name == b"for-each-repo" && overrides.iter().any(|arg| arg.as_bytes().contains(&0)) {
+        return Err(Error::unsupported("forwarding config keys containing equals via -c"));
     }
     let init = matches!(name, b"init" | b"init-db");
     if bare && !init {
@@ -235,6 +283,13 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
         Needs::Repository(run) => (run, Repository::discover_with(&cwd, &options)?),
         Needs::RepositoryIfThere(run, fallback) => match Repository::discover_with(&cwd, &options) {
             Ok(repo) => (run, repo),
+            Err(error)
+                if name == b"config"
+                    && worktree.is_none()
+                    && matches!(error.reason(), fori_core::Reason::Invalid(message) if message == "invalid GIT_DIR") =>
+            {
+                return standalone(fallback, out);
+            }
             Err(error)
                 if git_dir.is_none()
                     && worktree.is_none()

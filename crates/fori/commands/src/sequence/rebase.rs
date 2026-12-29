@@ -250,8 +250,15 @@ fn prepare<H: HashKind>(
     if ids.iter().any(|s| s.mode.edits_fold() || s.mode == fold::Mode::Reword) || journal.edits_merge() {
         continue_pick::check_editor(ctx)?;
     }
-    let links = topology::links(journal, machine.refs)?;
     let mut slots = Vec::new();
+    let links = topology::links(journal, machine.refs, machine.objects, &mut slots)?;
+    let slot = |slots: &[Option<Ready<H>>], pos: usize| {
+        slots
+            .get(pos)
+            .and_then(Option::as_ref)
+            .map(|s| (s.tip, s.tree))
+            .ok_or_else(|| Error::corrupt("missing label tip"))
+    };
     let attr_index = fori_index::Image::empty();
     let mut integrate = merge::replay_trees(&ctx.repo, machine.objects, &attr_index, disk)?;
     let mut scratch = Vec::new();
@@ -264,8 +271,8 @@ fn prepare<H: HashKind>(
     for (pos, &fold::Step { id: source, mode }) in ids.iter().enumerate() {
         let link = links.get(pos);
         if let Some(link) = link {
-            slots.push((tip, tree));
-            (tip, tree) = *slots.get(link.parent).ok_or_else(|| Error::corrupt("missing label tip"))?;
+            slots.push(Some(Ready { tip, tree }));
+            (tip, tree) = slot(&slots, link.parent)?;
         }
         let folding = !matches!(mode, fold::Mode::Pick | fold::Mode::Reword | fold::Mode::Merge);
         machine.objects.read(&source, &mut scratch)?;
@@ -277,8 +284,8 @@ fn prepare<H: HashKind>(
         }
         if mode == fold::Mode::Merge {
             let (base, other) = link.and_then(|l| l.merge).ok_or_else(|| Error::invalid("missing merge target"))?;
-            let (_, base_tree) = *slots.get(base).ok_or_else(|| Error::corrupt("missing merge base"))?;
-            let (parent, side) = *slots.get(other).ok_or_else(|| Error::corrupt("missing merge side"))?;
+            let (_, base_tree) = slot(&slots, base)?;
+            let (parent, side) = slot(&slots, other)?;
             let merged = integrate([base_tree, tree, side], &machine.strategy, &pending)?;
             if !merged.plan.clean() {
                 return Err(Error::unsupported("conflicting rebase merge"));
@@ -662,8 +669,39 @@ impl<H: HashKind> Chain<H> {
     /// A resolution editor can change the first parent after preflight.
     /// Descendant trees are unchanged; re-encode only their parent links.
     fn reparent(&mut self, tip: Id<H>) -> Result<()> {
+        if self.picks.iter().any(|p| p.mode == fold::Mode::Merge) {
+            // The resolution replaced a placeholder in a private DAG. A reset
+            // can return to an earlier parent, and a join must be rewritten
+            // on both sides before the old private objects are discarded.
+            let mut rewritten = std::collections::BTreeMap::from([(self.start.tip, tip)]);
+            for pick in &mut self.picks {
+                let Outcome::Commit(id, body) = &mut pick.commit else { continue };
+                for line in body.split_mut(|b| *b == b'\n').skip(1) {
+                    let Some(field) = line.strip_prefix(b"parent ") else { break };
+                    if let Some(parent) = rewritten.get(&Id::<H>::parse(field)?) {
+                        Self::set_parent(line, *parent)?;
+                    }
+                }
+                let old = *id;
+                *id = hash_object(ObjectKind::Commit, body)?;
+                rewritten.insert(old, *id);
+            }
+            if let Some(end) = rewritten.get(&self.end.tip) {
+                self.end.tip = *end;
+            }
+        } else {
+            self.end.tip = Self::relink(&mut self.picks, tip)?;
+        }
         self.start.tip = tip;
-        self.end.tip = Self::relink(&mut self.picks, tip)?;
+        Ok(())
+    }
+    fn set_parent(line: &mut [u8], parent: Id<H>) -> Result<()> {
+        let field = line.get_mut(b"parent ".len()..).ok_or_else(|| Error::corrupt("invalid parent field"))?;
+        let hex = parent.hex();
+        if field.len() != hex.as_bytes().len() {
+            return Err(Error::corrupt("invalid parent length"));
+        }
+        field.copy_from_slice(hex.as_bytes());
         Ok(())
     }
     fn relink(picks: &mut [Pick<H>], tip: Id<H>) -> Result<Id<H>> {
@@ -675,12 +713,7 @@ impl<H: HashKind> Chain<H> {
                     group_parent = parent;
                 }
                 let line = body.split_mut(|b| *b == b'\n').nth(1).ok_or_else(|| Error::corrupt("missing parent"))?;
-                let field = line.get_mut(b"parent ".len()..).ok_or_else(|| Error::corrupt("invalid parent field"))?;
-                let hex = group_parent.hex();
-                if field.len() != hex.as_bytes().len() {
-                    return Err(Error::corrupt("invalid parent length"));
-                }
-                field.copy_from_slice(hex.as_bytes());
+                Self::set_parent(line, group_parent)?;
                 *id = hash_object(ObjectKind::Commit, body)?;
                 parent = *id;
             }
@@ -701,6 +734,7 @@ impl<H: HashKind> Chain<H> {
         let Original { before, branch, mut updates, mut labels } = original;
         let advice = ctx.repo.config.boolean("advice.mergeconflict", true)?;
         let observed = journal.observed()
+            || journal.edits_merge()
             || request.commit_hook
             || (resume.is_none() && (request.checkout_hook || request.detach_first));
         // Git folds an unchanged prefix of literal picks into the start checkout.
@@ -1023,6 +1057,7 @@ impl<H: HashKind> Chain<H> {
                 if matches!(line.split(u8::is_ascii_whitespace).nth(1), Some(b"-c")) {
                     let Some(edited) = amend(ctx, head, None)? else { return Ok(ExitStatus::Failure) };
                     head = edited;
+                    Self::relink(picks.as_mut_slice(), head)?;
                 }
                 rewrite(&mut rewritten, pick.source, head);
                 continue;

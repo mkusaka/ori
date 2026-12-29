@@ -136,7 +136,10 @@ def observe(repo, args, data):
             if '--format=tgz' in args:
                 return gzip_records(data)
         if args[:2] == ('bundle', 'create') and '-' in args:
-            return bundle_records(data, repo.algo), verify_bundle(repo, data)
+            # Validate each record, but compare the objects Git received.
+            # Delta bases and physical ordering depend on pack construction.
+            header, pack, _ = bundle_records(data, repo.algo)
+            return header, pack, verify_bundle(repo, data)
     except (ValueError, struct.error, zlib.error, RuntimeError):
         pass
     return data

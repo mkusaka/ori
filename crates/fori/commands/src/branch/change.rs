@@ -187,7 +187,7 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
     };
     refs::publish_named(ctx, &*store, edit, opts.log)?;
     if let Some(plan) = tracking {
-        plan.install(ctx, short, opts.quiet)?;
+        return plan.install_branch(ctx, short, opts.quiet);
     }
     Ok(ExitStatus::Success)
 }

@@ -274,7 +274,10 @@ impl Fixture {
         let edited = self.command(true)?.env("GIT_EDITOR", ":").args(["add", "-e", "a"]).output()?;
         assert!(edited.status.success(), "{edited:?}");
         assert_eq!(self.setup(&["show", ":a"])?.stdout, modified);
-        assert!(self.setup(&["diff-files", "--exit-code"])?.stdout.is_empty());
+        // Standalone -e behaves like apply --cached (zero stat), unlike
+        // the refresh after accepting an entire file through -p.
+        let unstatted = self.command(false)?.args(["diff-files", "--exit-code"]).output()?;
+        assert_eq!(unstatted.status.code(), Some(1), "{unstatted:?}");
         self.write("empty", b"")?;
         self.setup(&["add", "empty"])?;
         fs::remove_file(self.dir.join("empty"))?;

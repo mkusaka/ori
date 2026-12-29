@@ -156,6 +156,42 @@ def sparse_reapply(r):
     yield step('ls-files', '-t')
 
 
+def repo_info(r):
+    yield step('repo', 'info', '--keys')
+    yield step('repo', 'info', '-z', '--keys')
+    yield step('repo', 'info', 'layout.bare', 'references.storageFormat', 'layout.bare',
+               'layout.shallow', 'object.format', 'objects.storageFormat')
+    yield step('repo', 'info', '--format=nul', 'path.workingtree.relative',
+               'path.index.relative', 'path.gitdir.relative', 'path.superprojectworkingtree.relative')
+    yield step('repo', 'info', '--format=nul', '--format=lines', 'path.prefix')
+    yield step('repo', 'info', 'unknown', 'layout.bare', 'also.unknown')
+    yield step('repo', 'info', '--keys', '--all')
+    yield step('repo', 'info', '--format=table', 'layout.shallow')
+    yield step('repo', 'info', '-h')
+    r.write('a/b/c', b'')
+    yield step('-C', 'a/b', 'repo', 'info', 'path.prefix', 'path.commondir.relative',
+               'path.index.relative', 'path.gitdir.relative', 'path.workingtree.relative')
+
+
+def credential(r):
+    key = b'protocol=https\nhost=example.org\npath=repo.git\n'
+    yield step('credential', 'capability')
+    yield step('credential', 'fill', data=b'url=https://name:pass%23@example.org/repo.git\n')
+    store = ('-c', 'credential.helper=store --file=creds', 'credential')
+    yield step(*store, 'approve', data=key + b'username=foo\npassword=bar\n')
+    yield step(*store, 'fill', data=key)
+    yield step(*store, 'reject', data=key + b'username=foo\n')
+    yield step(*store, 'approve', data=key + b'username=foo\npassword=bar\npassword_expiry_utc=1\n')
+    first = "!f() { printf '%s\\n' username=user; }; f"
+    second = "!f() { printf '%s\\n' password=secret; }; f"
+    yield step('-c', 'credential.helper=' + first, '-c', 'credential.helper=' + second,
+               '-c', 'credential.useHttpPath=true', 'credential', 'fill', data=key)
+    token = "!f() { printf '%s\\n' 'capability[]=authtype' 'capability[]=state' authtype=Bearer credential=token 'state[]=next'; }; f"
+    yield step('-c', 'credential.helper=' + token, 'credential', 'fill',
+               data=b'capability[]=authtype\ncapability[]=state\n' + key + b'state[]=previous\n')
+    yield step('credential-cache', 'capability')
+
+
 def credential_store(r):
     args = ('credential-store', '--file=creds')
     key = b'protocol=https\nhost=example.org:9443\n'
@@ -330,6 +366,33 @@ def merge_index(r):
     r.write('fail', b'#!/bin/sh\necho "$4" >>attempts\nexit 1\n').chmod(0o755)
     yield step('merge-index', '-o', '-q', './fail', '-a')
     assert (r.root / 'attempts').read_bytes() == b'one\ntwo\n'
+
+
+def merge_recursive(r):
+    base = b'one\ntwo\nthree\nfour\nfive\nsix\n'
+    def commit(data, name):
+        r.write('a', data)
+        r.setup('add', 'a')
+        r.setup('commit', '-m', name)
+        r.setup('tag', name)
+    commit(base, 'base')
+    commit(base.replace(b'one', b'ours'), 'left')
+    r.setup('checkout', '--detach', 'base')
+    commit(base.replace(b'six', b'theirs'), 'clean')
+    r.setup('checkout', '--detach', 'base')
+    commit(base.replace(b'one', b'conflict'), 'right')
+    for strategy, args in [('merge-recursive', ('base', '--', 'HEAD', 'clean')),
+                           ('merge-recursive-ours', ('--ours', 'base', '--', 'HEAD', 'right')),
+                           ('merge-recursive-theirs', ('--theirs', '--', 'HEAD', 'right')),
+                           ('merge-subtree', ('base', '--', 'HEAD', 'clean')),
+                           ('merge-recursive', ('--', 'HEAD', 'right'))]:
+        r.setup('reset', '--hard', 'left')
+        yield step(strategy, *args)
+    assert r.setup('ls-files', '-u')
+    r.setup('reset', '--hard', 'left')
+    r.write('staged', b'keep me')
+    r.setup('add', 'staged')
+    yield step('merge-recursive', 'base', '--', 'HEAD', 'right')
 
 
 def merge_ours(r):
@@ -545,7 +608,8 @@ esac
 
 cases = {'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
          'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
-         'rest.credential-store': credential_store,
-         'rest.url-parse': url_parse, 'rest.fmt-merge-msg': fmt_merge_msg, 'rest.merge-one-file': merge_one_file, 'rest.format-rev': format_rev, 'rest.graft': graft, 'rest.replace': replace, 'rest.merge-index': merge_index, 'rest.mktag': mktag, 'rest.whatchanged': whatchanged, 'rest.merge-ours': merge_ours,
+         'rest.repo-info': repo_info,
+         'rest.credential': credential, 'rest.credential-store': credential_store,
+         'rest.url-parse': url_parse, 'rest.fmt-merge-msg': fmt_merge_msg, 'rest.merge-one-file': merge_one_file, 'rest.format-rev': format_rev, 'rest.graft': graft, 'rest.replace': replace, 'rest.merge-index': merge_index, 'rest.mktag': mktag, 'rest.whatchanged': whatchanged, 'rest.merge-ours': merge_ours, 'rest.merge-recursive': merge_recursive,
          'rest.sparse-index': sparse_index, 'rest.sparse-rules': sparse_rules, 'rest.sparse-reapply': sparse_reapply,
          'rest.sparse-modify': sparse_modify, 'rest.sparse-cleanup': sparse_cleanup}

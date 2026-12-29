@@ -355,6 +355,26 @@ while read old new ref; do echo "$1:$ref:$state" >>hook-log; done
         r.setup('fsck', '--full', '--strict')
 
 
+def external_transport(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
+    script = r.write('../service', b'''#!/bin/sh
+printf '%s|%s|%s|%s|%s|%s\n' "$GIT_EXT_SERVICE" "$GIT_EXT_SERVICE_NOPREFIX" "$1" "$2" "$3" "$4" >>../invocations
+exec "$1" ../peer
+''')
+    script.chmod(0o755)
+    url = 'ext::../service %S %s %% a% b'
+    yield step('ls-remote', url)
+    assert not (r.base/'invocations').exists()
+    r.setup('config', 'protocol.ext.allow', 'always')
+    yield step('push', '--porcelain', url, 'main:refs/heads/main')
+    yield step('ls-remote', '--refs', url)
+    yield step('fetch', '-q', url, 'main:refs/remotes/peer/main')
+    assert r.setup('rev-parse', 'peer/main') == r.setup('rev-parse', 'main')
+    assert 'git-receive-pack|receive-pack|git-receive-pack|receive-pack|%|a b' in (r.base/'invocations').read_text()
+    r.setup('-C', '../peer', 'fsck', '--full', '--strict')
+
+
 def existing_tag_targets(r):
     # Git t5515: br-config-explicit fetches into a clone after dropping
     # its branches and tags, not into an empty object database.
@@ -391,6 +411,12 @@ def existing_tag_targets(r):
     for ref in dst('for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes/rem', 'refs/tags').splitlines():
         dst('update-ref', '-d', ref.decode())
     yield step('-C', 'cloned', 'fetch')
+    dst('config', '--add', 'branch.br-config-explicit.merge', 'refs/heads/one')
+    dst('config', '--add', 'branch.br-config-explicit.merge', 'two')
+    yield step('-C', 'cloned', 'fetch', 'config-explicit')
+    for ref in dst('for-each-ref', '--format=%(refname)', 'refs/tags').splitlines():
+        dst('update-ref', '-d', ref.decode())
+    yield step('-C', 'cloned', 'fetch', '../.git', 'one', 'tag', 'tag-one-tree', 'tag', 'tag-three-file')
     dst('fsck', '--full', '--strict')
 
 
@@ -946,6 +972,39 @@ def push_defaults(r):
     r.setup('-C', '../new-peer', 'fsck', '--full', '--strict')
 
 
+def push_rewrites(r, ssh=False):
+    seed(r)
+    first = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '-qm', 'next', '--allow-empty')
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
+    if ssh:
+        ssh_script(r)
+    r.setup('remote', 'add', 'origin', 'fixture:../peer' if ssh else '../peer')
+    r.setup('-C', '../peer', 'config', 'receive.procReceiveRefs', 'refs/for/')
+    r.write('../peer/hooks/proc-receive', b'''#!/usr/bin/env python3
+import sys
+reader, writer = sys.stdin.buffer, sys.stdout.buffer
+def receive():
+    while (n := int(reader.read(4), 16)):
+        yield reader.read(n-4)
+def send(*lines):
+    for line in lines:
+        writer.write(b'%04x' % (len(line)+4) + line)
+    writer.write(b'0000')
+    writer.flush()
+list(receive())
+send(b'version=1')
+command, = receive()
+old, new, name = command.strip().split()
+send(b'ok ' + name, b'option refname refs/heads/first', b'option new-oid '''+first+b'''',
+     b'ok ' + name, b'option refname refs/heads/second', b'option old-oid '''+first+b'''', b'option forced-update')
+''').chmod(0o755)
+    yield step('push', '--porcelain', 'origin', 'HEAD:refs/for/main')
+    assert r.setup('rev-parse', 'origin/first').strip() == first
+    assert r.setup('rev-parse', 'origin/second') == r.setup('rev-parse', 'HEAD')
+    r.setup('-C', '../peer', 'fsck', '--full', '--strict')
+
+
 def remote_diagnostics(r, ssh=False):
     seed(r)
     r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
@@ -1024,6 +1083,7 @@ if test -f veto; then exit 1; fi
 
 
 cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.phases': clone_phases, 'clone.bundle': clone_bundle, 'fetch.bundle': fetch_bundle, 'fetch.linked-bundle': linked_bundle, 'clone.worktree': clone_worktree, 'clone.ssh-arguments': clone_ssh_arguments, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
+         'push.rewrites': push_rewrites, 'push.rewrites-ssh': lambda r: push_rewrites(r, ssh=True),
          'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),
          'clone.shallow-source': shallow_source, 'clone.shallow-source-ssh': lambda r: shallow_source(r, ssh=True),
@@ -1033,7 +1093,7 @@ cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.
          'clone.filtered-branch': filtered_branch, 'clone.filtered-branch-ssh': lambda r: filtered_branch(r, ssh=True),
          'fetch.unpack-keep': unpack_keep, 'fetch.unpack-override': unpack_override,
          'fetch.unpack-zero': unpack_zero, 'fetch.unpack-strict': unpack_strict, 'fetch.unpack-threshold': unpack_threshold,
-         'fetch.existing-tag-targets': existing_tag_targets,
+         'fetch.existing-tag-targets': existing_tag_targets, 'fetch.ext': external_transport,
          'fetch.lock-hooks': fetch_lock_hooks, 'fetch.all': fetch_all, 'fetch.legacy': legacy_remote, 'clone.separate': separate_clone, 'clone.recursive': recursive_clone,
          'fetch.dwim': fetch_dwim, 'fetch.lock': fetch_lock, 'fetch.options': fetch_options, 'push.local': push_roundtrip, 'push.ssh': lambda r: push_roundtrip(r, ssh=True),
          'pull.local': pull_changes, 'pull.ssh': lambda r: pull_changes(r, ssh=True),

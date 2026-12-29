@@ -116,7 +116,7 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             }
             b"--upload-pack" | b"-u" => opts.upload = Some(OsStr::from_bytes(required()?)),
             b"--ref-storage-format" | b"--ref-format" => opts.init.refs = Some(init::storage(required()?)?),
-            b"--object-storage-format" => opts.init.object_storage = Some(required()?),
+            b"--object-storage-format" => opts.init.object_storage = Some(init::object_storage(required()?)?),
             _ if value.is_some() => return Err(Error::unsupported("clone option value")),
             b"--" => break,
             b"--bare" => opts.init.bare = true,
@@ -143,6 +143,8 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
         }
     }
     let Some(raw) = args.next() else { return Ok(ExitStatus::Usage) };
+    // Refuse unsupported storage URIs before even launching a service.
+    opts.init.refs = Some(init::clone_storage(config, opts.init.refs)?);
     let bundle = transfer::source::is_bundle(&cwd.join(path(raw)));
     let display = match args.next() {
         Some(value) => path(value).to_owned(),
@@ -186,6 +188,9 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
         opts.init.git_dir = Some(dest.clone());
         opts.init.worktree = Some(worktree);
     }
+    if opts.local == Some(true) && opts.init.object_storage.is_some_and(|v| !matches!(v, b"files" | b"files://")) {
+        return Err(Error::invalid("cannot perform local clone with non-default object storage format"));
+    }
     let name = opts.origin.or_else(|| config.get("clone.defaultremotename")).unwrap_or(b"origin");
     RefName::qualified(&[b"refs/remotes/", name, b"/HEAD"].concat())?;
     // An existing repository named `foo:bar` is local, not scp syntax.
@@ -199,6 +204,7 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
         transfer::config::fetch_url(config, None, Some(raw))?
     };
     let mut local = None;
+    let mut direct = None;
     if let Endpoint::Local(dir) = Endpoint::parse(&url)? {
         let dir = cwd.join(dir);
         url = dir.as_os_str().as_bytes().to_vec();
@@ -256,6 +262,22 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             } else {
                 opts.depth = None;
                 local = Some(layout.objects_dir.clone());
+                // No service process is necessary for an ordinary local
+                // copy. Leave filtered advertisements and custom protocol
+                // or upload-pack behavior to the requested service.
+                if opts.upload.is_none()
+                    && !opts.filter
+                    && std::env::var_os("GIT_NAMESPACE").is_none()
+                    && std::env::var_os("GIT_TEST_PROTOCOL_VERSION").is_none()
+                    && config.raw("protocol.version").is_none()
+                    && !repo
+                        .config
+                        .entries()
+                        .any(|(_, k, _)| k.starts_with(b"uploadpack.") || k == b"transfer.hiderefs")
+                {
+                    transfer::check_url(config, &url)?;
+                    direct = Some(repo.layout);
+                }
             }
         }
     }
@@ -263,9 +285,14 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
     if !opts.init.quiet {
         eprintln!("Cloning into {}'{}'...", if opts.init.bare { "bare repository " } else { "" }, display.display());
     }
-    let peer = transfer::open_upload(config, cwd, &remote.url, opts.upload, opts.family)?;
+    let (format, peer) = if let Some(layout) = direct {
+        (layout.format, Source::Local(Box::new(layout)))
+    } else {
+        let peer = transfer::open_upload(config, cwd, &remote.url, opts.upload, opts.family)?;
+        (peer.format(), Source::Remote(peer))
+    };
     let request = Request { cwd, config, dest, local, opts, remote, overrides };
-    match peer.format() {
+    match format {
         Format::Sha1 => create::<Sha1>(request, peer, out),
         Format::Sha256 => create::<Sha256>(request, peer, out),
     }
@@ -281,10 +308,21 @@ struct Request<'a> {
     overrides: &'a [OsString],
 }
 
-fn create<H: HashKind>(request: Request<'_>, peer: Peer, out: &mut dyn Write) -> Result<ExitStatus> {
+enum Source {
+    Local(Box<fori_repo::Layout>),
+    Remote(Peer),
+}
+
+fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) -> Result<ExitStatus> {
     let Request { cwd, config, dest, local, opts, remote, overrides } = request;
-    let (mut listing, session) = Listing::<H>::read(peer)?;
-    if let transfer::source::Download::Bundle(source) = &session {
+    let (mut listing, session) = match peer {
+        Source::Local(layout) => (Listing::<H>::local(&layout)?, None),
+        Source::Remote(peer) => {
+            let (listing, session) = Listing::<H>::read(peer)?;
+            (listing, Some(session))
+        }
+    };
+    if let Some(transfer::source::Download::Bundle(source)) = &session {
         if !source.header.prerequisites.is_empty() {
             return Err(Error::invalid("Repository lacks these prerequisite commits"));
         }
@@ -299,10 +337,10 @@ fn create<H: HashKind>(request: Request<'_>, peer: Peer, out: &mut dyn Write) ->
             listing.head = inferred;
         }
     }
-    if opts.depth.is_some() && !session.supports_depth() {
+    if opts.depth.is_some() && !session.as_ref().is_some_and(|s| s.supports_depth()) {
         return Err(Error::unsupported("server lacks v2 shallow support"));
     }
-    if opts.reject_shallow && session.shallow() {
+    if opts.reject_shallow && session.as_ref().is_some_and(|s| s.shallow()) {
         return Err(Error::invalid("source repository is shallow, reject to clone."));
     }
     let find = |name: &[u8]| listing.advertised().find_map(|(key, id)| (key == name).then_some(id));
@@ -383,7 +421,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Peer, out: &mut dyn Write) ->
     options.clone_source(opts.reject_shallow);
     if opts.filter {
         receive::register(&ctx, remote.name)?;
-        if local.is_none() && !session.supports_filter() {
+        if local.is_none() && !session.as_ref().is_some_and(|s| s.supports_filter()) {
             eprintln!("warning: filtering not recognized by server, ignoring");
         }
         let mut marker = Vec::new();
@@ -404,7 +442,9 @@ fn create<H: HashKind>(request: Request<'_>, peer: Peer, out: &mut dyn Write) ->
         options.promisor(marker);
     }
     let installed = if let Some(src) = local.as_deref() {
-        session.finish().map_err(transfer::transport_error)?;
+        if let Some(session) = session {
+            session.finish().map_err(transfer::transport_error)?;
+        }
         local::clone_objects(src, &ctx.repo.layout.objects_dir, !opts.copy, opts.local == Some(true))?;
         if !init.quiet {
             eprintln!("done.");
@@ -418,6 +458,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Peer, out: &mut dyn Write) ->
         }
         None
     } else {
+        let session = session.ok_or_else(|| Error::invalid("missing clone service"))?;
         receive::fetch(&options, session, opts.depth, &*refs, &store, tips.drain(..))?
     };
     if opts.filter {
@@ -474,6 +515,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Peer, out: &mut dyn Write) ->
             ids.sort_unstable();
             let peer = transfer::open_upload(config, cwd, &remote.url, opts.upload, opts.family)?;
             let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
+            options.missing_blobs();
             checkout_pack = receive::fetch(&options, session, None, &*refs, &store, ids.into_iter())?;
         }
     }
@@ -538,6 +580,12 @@ fn create<H: HashKind>(request: Request<'_>, peer: Peer, out: &mut dyn Write) ->
     {
         config::set_local(&ctx, &[b"branch.", short, b".remote"].concat(), Some(remote.name))?;
         config::set_local(&ctx, &[b"branch.", short, b".merge"].concat(), Some(full))?;
+        if config
+            .get("branch.autosetuprebase")
+            .is_some_and(|mode| mode.eq_ignore_ascii_case(b"remote") || mode.eq_ignore_ascii_case(b"always"))
+        {
+            config::set_local(&ctx, &[b"branch.", short, b".rebase"].concat(), Some(b"true"))?;
+        }
     }
     // Git builtin/clone.c releases transport keeps after refs protect the
     // pack but before post-index-change and post-checkout can observe it.

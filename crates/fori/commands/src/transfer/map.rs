@@ -29,6 +29,36 @@ struct Tip<N, H: HashKind> {
 }
 
 impl<H: HashKind> Listing<H> {
+    /// A checked local clone copies the object database directly. It needs
+    /// only the ref names and IDs, not a pack negotiation or peeled tags.
+    pub(crate) fn local(layout: &fori_repo::Layout) -> Result<Self> {
+        let refs = crate::revision::refs::<H>(layout)?;
+        let head = refs.resolve(RefName::new(b"HEAD")?)?;
+        let mut list = Self::default();
+        if head.name != b"HEAD" {
+            list.head = Some(head.name);
+        }
+        if let Some(id) = head.id {
+            list.record(b"HEAD", id, None);
+        }
+        crate::ranges::ref_pages(&*refs, b"refs/", |page| {
+            for row in page.rows() {
+                if row.id.is_null() {
+                    return Err(Error::corrupt("invalid local reference"));
+                }
+                list.record(row.name, row.id, None);
+            }
+            Ok(())
+        })?;
+        Ok(list)
+    }
+
+    fn record(&mut self, name: &[u8], id: Id<H>, peeled: Option<Id<H>>) {
+        let start = self.names.len();
+        self.names.extend_from_slice(name);
+        self.rows.push(Tip { name: start..self.names.len(), id, peeled });
+    }
+
     pub(crate) fn read(peer: Peer) -> Result<(Self, Download<H>)> {
         let mut list = Self::default();
         let session = peer
@@ -48,13 +78,18 @@ impl<H: HashKind> Listing<H> {
                 if id.is_null() || RefName::new(item.name).is_err() {
                     return Err(io::Error::other("invalid advertised reference"));
                 }
-                let start = list.names.len();
-                list.names.extend_from_slice(item.name);
-                list.rows.push(Tip { name: start..list.names.len(), id, peeled: item.peeled });
+                list.record(item.name, id, item.peeled);
                 Ok(())
             })
             .map_err(transport_error)?;
         Ok((list, session))
+    }
+
+    fn resolve(&self, source: &[u8]) -> Option<Tip<&[u8], H>> {
+        self.tips()
+            .filter_map(|tip| Some((precedence(tip.name, source)?, tip)))
+            .min_by_key(|&(rank, _)| rank)
+            .map(|(_, tip)| tip)
     }
 
     pub(crate) fn stale(&self, refs: &dyn fori_refs::RefStore<H>, specs: &[Spec<'_>]) -> Result<Vec<(Vec<u8>, Id<H>)>> {
@@ -227,6 +262,9 @@ impl<'a, H: HashKind> Plan<'a, H> {
         } else {
             &default
         };
+        // Git builtin/fetch.c:add_merge_config resolves each branch.merge,
+        // including short names in multi-head (octopus) configurations.
+        let merges: Vec<_> = remote.merge.iter().filter_map(|name| list.resolve(name)).collect();
         for (i, &spec) in specs.iter().enumerate() {
             if spec.mode == Mode::Exclude {
                 continue;
@@ -245,19 +283,14 @@ impl<'a, H: HashKind> Plan<'a, H> {
             let selected = if spec.wildcard() {
                 None
             } else {
-                let (_, name) = list
-                    .tips()
-                    .filter_map(|tip| Some((precedence(tip.name, spec.source)?, tip.name)))
-                    .min_by_key(|&(rank, _)| rank)
-                    .ok_or_else(|| Error::invalid("couldn't find remote ref"))?;
-                Some(name)
+                Some(list.resolve(spec.source).ok_or_else(|| Error::invalid("couldn't find remote ref"))?.name)
             };
             for tip in list.tips() {
                 if !selected.map_or_else(|| spec.matches(tip.name), |name| name == tip.name) {
                     continue;
                 }
                 let merge = !explicit.is_empty()
-                    || remote.merge.contains(&tip.name)
+                    || merges.iter().any(|target| target.name == tip.name)
                     || (i == 0 && !spec.wildcard() && remote.merge.is_empty());
                 if !excluded(specs, tip.name) {
                     plan.add(spec, tip.name, tip.id, if merge { Entry::Merge } else { Entry::Other })?;
@@ -268,12 +301,9 @@ impl<'a, H: HashKind> Plan<'a, H> {
             }
         }
         if explicit.is_empty() {
-            for &name in &remote.merge {
-                if !plan.rows.iter().any(|row| row.source == name)
-                    && let Some(tip) = list.tips().find(|tip| tip.name == name)
-                    && !excluded(specs, name)
-                {
-                    plan.add(Spec::fetch(name)?, tip.name, tip.id, Entry::Merge)?;
+            for tip in merges {
+                if !plan.rows.iter().any(|row| row.source == tip.name) && !excluded(specs, tip.name) {
+                    plan.add(Spec::fetch(tip.name)?, tip.name, tip.id, Entry::Merge)?;
                 }
             }
         }

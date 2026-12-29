@@ -467,6 +467,34 @@ def merge_hook(r):
     yield step('merge', '--no-stat', '--no-edit', 'topic')
 
 
+def branch_options(r):
+    divergence(r, False)
+    for invalid in ('echo "', 'echo \\'):
+        r.setup('config', 'branch.main.mergeoptions', invalid)
+        yield step('merge', 'main')
+        assert not (r.root / '.git/ORIG_HEAD').exists()
+    r.setup('config', 'branch.main.mergeoptions', '"--ff-only" --no-stat')
+    yield step('merge', 'topic')
+    yield step('merge', '--no-ff', '--no-edit', 'topic')
+    assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'topic')
+
+
+def merge_hook_changes(r):
+    divergence(r, False)
+    r.env['TEST_GIT'] = str(r.git)
+    for hook, script in (
+        ('pre-merge-commit', b'echo staged >file && "$TEST_GIT" add file'),
+        ('post-merge', b'echo unstaged >file'),
+    ):
+        path = '.git/hooks/' + hook
+        r.write(path, b'#!/bin/sh\n' + script + b'\n')
+        (r.root / path).chmod(0o755)
+    yield step('merge', '--no-stat', '--no-edit', 'topic')
+    assert r.setup('show', 'HEAD:file') == b'main\n'
+    assert r.setup('show', ':file') == b'staged\n'
+    assert (r.root / 'file').read_bytes() == b'unstaged\n'
+
+
 def veto(r):
     divergence(r, False)
     r.write('.git/hooks/pre-merge-commit', b'#!/bin/sh\nexit 1\n')
@@ -822,6 +850,32 @@ def rebase_labels(control):
     return run
 
 
+def rebase_fork_resolve(where):
+    def run(r):
+        divergence(r, where == 'common')
+        for branch in ('side', 'main'):
+            if branch == 'side':
+                r.setup('switch', '-qc', 'side')
+            else:
+                r.setup('switch', '-q', 'main')
+            path = 'topic' if branch == where else branch + '-file'
+            r.write(path, (branch + '\n').encode())
+            r.setup('add', path)
+            r.setup('commit', '-qm', branch + ' work')
+        r.setup('merge', '-q', '--no-edit', 'side')
+        interrupted(r, 'rebase', '--rebase-merges', 'topic')
+        path = 'file' if where == 'common' else 'topic'
+        r.write(path, b'resolved\n')
+        r.setup('add', path)
+        yield step('rebase', '--continue')
+        assert r.setup('rev-parse', 'HEAD^1~') == r.setup('rev-parse', 'HEAD^2~')
+        assert r.setup('rev-parse', 'HEAD^2~2') == r.setup('rev-parse', 'topic')
+        assert r.setup('show', 'HEAD:' + path) == b'resolved\n'
+        assert not r.setup('for-each-ref', 'refs/rewritten')
+        r.setup('fsck', '--full', '--strict')
+    return run
+
+
 def rebase_graph(r, edit=False, tail=False):
     divergence(r, False)
     r.setup('switch', '-qc', 'side')
@@ -836,14 +890,14 @@ def rebase_graph(r, edit=False, tail=False):
     if tail:
         r.write('more', b'after merge\n')
         r.setup('commit', '-qam', 'after merge')
+    merge = 'HEAD~' if tail else 'HEAD'
     if edit:
         r.env['GIT_SEQUENCE_EDITOR'] = 'sed "s/^merge -C /merge -c /" "$1" >new && mv new "$1"; :'
         r.env['GIT_EDITOR'] = 'cat "$1" >view; echo edited >"$1"; :'
         yield step('rebase', '-i', '--rebase-merges', 'topic')
-        assert r.setup('log', '-1', '--format=%s').strip() == b'edited'
+        assert r.setup('log', '-1', '--format=%s', merge).strip() == b'edited'
     else:
         yield step('rebase', '--rebase-merges', 'topic')
-    merge = 'HEAD~' if tail else 'HEAD'
     assert r.setup('rev-parse', merge + '^1~') == r.setup('rev-parse', merge + '^2~')
     assert r.setup('rev-parse', merge + '^1~2') == r.setup('rev-parse', 'topic')
 
@@ -1242,7 +1296,9 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-dots': rebase_dots, 'sequence.deferred': deferred,
          **{'sequence.rebase-labels-' + op: rebase_labels(op) for op in ('start', 'abort', 'quit', 'continue', 'skip', 'detached')},
          'sequence.rebase-graph': rebase_graph, 'sequence.rebase-graph-edit': lambda r: rebase_graph(r, True),
+         **{'sequence.rebase-fork-resolve-' + pos: rebase_fork_resolve(pos) for pos in ('common', 'side', 'main')},
          'sequence.rebase-graph-tail': lambda r: rebase_graph(r, tail=True),
+         'sequence.rebase-graph-amend': lambda r: rebase_graph(r, edit=True, tail=True),
          'sequence.rebase-reword': rebase_message(None), 'sequence.rebase-squash': rebase_message('squash'),
          'sequence.rebase-fixup-edit': rebase_message('fixup -c'),
          'sequence.rebase-fixup': rebase_fixup(False), 'sequence.rebase-autosquash': rebase_fixup(True),
@@ -1291,6 +1347,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'merge.abort': abort_merge, 'sequence.replay': replay, 'sequence.conflict': replay_conflict, 'sequence.range': replay_range,
          'merge.pending-hooks': pending_hooks, 'merge.refused': ff_refused, 'merge.forced': forced_merge,
          'merge.auto': auto_merge, 'merge.hook': merge_hook, 'merge.veto': veto,
+         'merge.hook-changes': merge_hook_changes, 'merge.branch-options': branch_options,
          'merge.pending': pending, 'merge.conflict': conflict, 'merge.quit': quit_merge,
          'merge.forward': forward, 'merge-file.text': merge_file, 'merge-tree.conflicts': merge_tree,
          'merge-tree.attributes': tree_attributes, 'merge-tree.dir-rename': tree_dir_rename,

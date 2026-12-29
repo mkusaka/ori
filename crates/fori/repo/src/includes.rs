@@ -195,19 +195,21 @@ impl Includes {
         }
         let mut previous = None;
         let mut id = 0;
-        for (index, src, k, v) in c.indexed() {
+        for (position, (index, src, k, v)) in c.indexed().enumerate() {
             let origin = scope.unwrap_or(src.scope);
             if previous != Some(index) {
                 id = out.source(Source { scope: origin, file: src.file.clone() });
                 previous = Some(index)
             }
-            out.push(id, k, v);
+            out.push_at(id, c.entry_line(position).unwrap_or(0), k, v);
             if urls.is_some() {
                 if depth == 0 && !k.starts_with(URL) {
                     continue;
                 }
                 if depth != 0 && remote(k) {
-                    return Err(Error::invalid("remote URL in hasconfig include"));
+                    return Err(Error::invalid(
+                        "remote URLs cannot be configured in file directly or indirectly included by includeIf.hasconfig:remote.*.url",
+                    ));
                 }
             }
             let mut validate_only = false;

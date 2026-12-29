@@ -82,6 +82,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         ..Default::default()
     };
     let mut mode = None;
+    let mut settings = patch::Settings::default();
     let mut literal = false;
     let mut from_file = None;
     let mut nul = false;
@@ -109,6 +110,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 mode.get_or_insert(patch::Mode::Menu);
             }
             b"-p" | b"--patch" => mode = Some(patch::Mode::Patch),
+            b"--no-auto-advance" | b"--auto-advance" => settings.manual = arg == "--no-auto-advance",
             b"-e" | b"--edit" => mode = Some(patch::Mode::Edit),
             b"-N" | b"--intent-to-add" => opts.intent = true,
             b"-f" | b"--force" => opts.force = true,
@@ -128,10 +130,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             bytes if bytes.starts_with(b"--pathspec-from-file=") => {
                 from_file = bytes.strip_prefix(b"--pathspec-from-file=").map(OsStr::from_bytes);
             }
+            option if settings.option(option, &mut args)? => (),
             option if option.starts_with(b"-") => return Err(Error::unsupported("add option")),
             path => opts.paths.push(path),
         }
     }
+    settings.check(mode == Some(patch::Mode::Patch))?;
     if !opts.sparse {
         opts.rules = crate::sparse_checkout::Rules::open(ctx)?;
     }
@@ -163,8 +167,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 Format::Sha256 => interactive::run::<Sha256>(ctx, &paths),
             };
         }
-        let specs =
-            opts.paths.iter().map(|path| normalize(&ctx.repo.layout.prefix, path)).collect::<Result<Vec<_>>>()?;
+        let (specs, mode) = if mode == patch::Mode::Patch {
+            (opts.paths.iter().map(|path| path.to_vec()).collect::<Vec<_>>(), patch::Mode::Configured(settings))
+        } else {
+            (opts.paths.iter().map(|path| normalize(&ctx.repo.layout.prefix, path)).collect::<Result<Vec<_>>>()?, mode)
+        };
         return match ctx.repo.layout.format {
             Format::Sha1 => patch::select(ctx, Snapshot::<Sha1>::read(&ctx.repo.layout.index_file)?, &specs, mode),
             Format::Sha256 => patch::select(ctx, Snapshot::<Sha256>::read(&ctx.repo.layout.index_file)?, &specs, mode),

@@ -43,6 +43,7 @@ struct Options {
     since: Option<u64>,
     show_root: bool,
     blank_boundary: bool,
+    annotate: bool,
     path: Vec<u8>,
     ranges: Vec<Vec<u8>>,
 }
@@ -64,9 +65,11 @@ impl Options {
         }
         let mut args = args.iter();
         let mut words = Vec::new();
+        let mut separator = false;
         while let Some(arg) = args.next() {
             match arg.as_bytes() {
                 b"--" => {
+                    separator = true;
                     words.extend(args.map(|arg| arg.as_bytes()));
                     break;
                 }
@@ -142,6 +145,7 @@ impl Options {
                     for key in bytes.iter().skip(1) {
                         match key {
                             b'b' => opts.blank_boundary = true,
+                            b'c' => opts.annotate = true,
                             b'w' => opts.whitespace = true,
                             b'e' => opts.email = true,
                             b'f' => opts.filename = true,
@@ -154,6 +158,19 @@ impl Options {
                     }
                 }
                 bytes => words.push(bytes),
+            }
+        }
+        // The historical annotate spelling puts the revision after the file.
+        if opts.annotate
+            && !separator
+            && let [_, last] = words.as_slice()
+        {
+            let revision = match ctx.repo.layout.format {
+                Format::Sha1 => crate::revision::resolve::<Sha1>(ctx, last).is_ok(),
+                Format::Sha256 => crate::revision::resolve::<Sha256>(ctx, last).is_ok(),
+            };
+            if revision {
+                words.reverse();
             }
         }
         let path = match words.as_slice() {

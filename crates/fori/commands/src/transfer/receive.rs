@@ -62,6 +62,14 @@ impl Options<'_> {
         self.source = if reject_shallow { Source::RejectShallow } else { Source::Clone };
     }
 
+    /// A missing-blob request cannot use the commit tips as proof that
+    /// their trees are complete. Fetch only the specified raw IDs.
+    pub(crate) fn missing_blobs(&mut self) {
+        self.algorithm = Algorithm::Noop;
+        self.keep = Keep::Always;
+        self.promisor(Vec::new());
+    }
+
     pub(crate) fn promisor(&mut self, marker: Vec<u8>) {
         self.receive.promisor = Some(marker);
     }

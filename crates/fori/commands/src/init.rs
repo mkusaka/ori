@@ -58,8 +58,36 @@ pub(crate) fn storage(value: &[u8]) -> Result<RefStorage> {
     match value {
         b"files" => Ok(RefStorage::Files),
         b"reftable" => Ok(RefStorage::Reftable),
+        _ if value.windows(3).any(|part| part == b"://") => Err(Error::unsupported("reference storage URI")),
         _ => Err(Error::invalid(format!("unknown ref storage format '{}'", String::from_utf8_lossy(value)))),
     }
+}
+
+fn required_storage(refs: Option<RefStorage>) -> Result<Option<RefStorage>> {
+    if refs.is_some() {
+        return Ok(refs);
+    }
+    env::var_os("GIT_REF_STORAGE_FORMAT")
+        .or_else(|| env::var_os("GIT_REFERENCE_BACKEND"))
+        .as_deref()
+        .map(|v| storage(v.as_bytes()))
+        .transpose()
+}
+
+fn default_storage(config: &Config) -> Result<RefStorage> {
+    let default = env::var_os("GIT_DEFAULT_REF_STORAGE_FORMAT").or_else(|| env::var_os("GIT_DEFAULT_REF_FORMAT"));
+    storage(
+        default
+            .as_deref()
+            .map(OsStrExt::as_bytes)
+            .or_else(|| config.get("init.defaultrefstorageformat"))
+            .or_else(|| config.get("init.defaultrefformat"))
+            .unwrap_or(if config.boolean("feature.experimental", false)? { b"reftable" } else { b"files" }),
+    )
+}
+
+pub(crate) fn clone_storage(config: &Config, refs: Option<RefStorage>) -> Result<RefStorage> {
+    required_storage(refs)?.map_or_else(|| default_storage(config), Ok)
 }
 
 pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -100,14 +128,17 @@ pub(super) fn explicit(
             _ => return Err(Error::unsupported("init option")),
         }
     }
-    let mut root = args.next().map_or_else(|| cwd.to_owned(), |name| cwd.join(path(name)));
+    let destination = args.next();
+    let mut root = destination.map_or_else(|| cwd.to_owned(), |name| cwd.join(path(name)));
     if args.next().is_some() {
         return Ok(ExitStatus::Usage);
     }
-    if let Some(dir) = dir {
-        if options.bare && tree.is_some() {
-            return Err(invalid_worktree());
-        }
+    if options.bare && tree.is_some() {
+        return Err(invalid_worktree());
+    }
+    // Git builtin/init-db.c sets GIT_DIR to the new cwd for `init --bare
+    // <dir>`. Without a destination it leaves an explicit GIT_DIR intact.
+    if let Some(dir) = dir.filter(|_| !options.bare || destination.is_none()) {
         let git = root.join(dir);
         if options.bare || (tree.is_none() && !git.ends_with(".git")) {
             options.bare = true;
@@ -398,14 +429,9 @@ impl Options<'_> {
         let old = existing_config(&git)?;
         let shared = self.shared.map(shared).transpose()?.unwrap_or(0);
         let hash_env = env::var_os("GIT_DEFAULT_HASH");
-        let ref_env = env::var_os("GIT_DEFAULT_REF_STORAGE_FORMAT").or_else(|| env::var_os("GIT_DEFAULT_REF_FORMAT"));
         // Git setup.c: explicit storage overrides apply even on reinit;
         // environment defaults only apply to newly created repositories.
-        let required = env::var_os("GIT_REF_STORAGE_FORMAT").or_else(|| env::var_os("GIT_REFERENCE_BACKEND"));
-        let requested = match self.refs {
-            Some(refs) => Some(refs),
-            None => required.as_deref().map(|v| storage(v.as_bytes())).transpose()?,
-        };
+        let requested = required_storage(self.refs)?;
         let object_env = env::var_os("GIT_OBJECT_STORAGE_FORMAT");
         let object_default = env::var_os("GIT_DEFAULT_OBJECT_STORAGE_FORMAT");
         let objects = self.object_storage.or_else(|| object_env.as_deref().map(OsStrExt::as_bytes)).or_else(|| {
@@ -439,14 +465,7 @@ impl Options<'_> {
         } else if let Some(refs) = requested {
             refs
         } else {
-            storage(
-                ref_env
-                    .as_deref()
-                    .map(OsStrExt::as_bytes)
-                    .or_else(|| config.get("init.defaultrefstorageformat"))
-                    .or_else(|| config.get("init.defaultrefformat"))
-                    .unwrap_or(if config.boolean("feature.experimental", false)? { b"reftable" } else { b"files" }),
-            )?
+            default_storage(config)?
         };
         if self.hash.is_some_and(|h| h != format) || requested.is_some_and(|r| r != refs) {
             return Err(Error::invalid("cannot change the object or reference format when reinitializing"));

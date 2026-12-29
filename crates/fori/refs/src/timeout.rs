@@ -20,7 +20,8 @@ impl LockTimeout {
         Ok(Self(Some(Duration::from_millis(ms))))
     }
 
-    pub(crate) fn take(self, path: &Path) -> Result<Lock> {
+    /// Acquire a normal lock using Git's bounded quadratic backoff, also used for config files.
+    pub fn take(self, path: &Path) -> Result<Lock> {
         let start = Instant::now();
         let mut step = 1u64;
         loop {

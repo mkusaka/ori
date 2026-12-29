@@ -1,3 +1,4 @@
+mod install;
 mod matches;
 mod open;
 pub use open::OpenPack;
@@ -7,7 +8,7 @@ mod runs;
 use crate::{ObjectStore, Reader, write::compress};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use matches::Seeds;
-use output::Output;
+use output::{Finished, Output};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use zlib_rs::Deflate;
@@ -213,8 +214,13 @@ impl<H: HashKind> Window<H> {
                     }
                 }
             }
-            location.pos = Some(out.pos);
+            let offset = out.pos;
+            if out.rows.is_some() && hash_object(req.kind, &data)? != req.id {
+                return Err(Error::corrupt("object ID mismatch during repack"));
+            }
+            location.pos = Some(offset);
             out.entry(req.kind, base, size, &whole, options)?;
+            out.encoded_row(req.id, offset, &whole);
             out.stats.record(base.is_some(), copied);
         }
         if options.reuse_deltas {
@@ -244,6 +250,18 @@ impl<H: HashKind> ObjectStore<H> {
         options: &PackOptions,
         out: impl Write,
     ) -> Result<(Id<H>, PackStats)> {
+        let result = self.pack_ids(ids, bases, options, out, None)?;
+        Ok((result.checksum, result.stats))
+    }
+    fn pack_ids(
+        &self,
+        ids: &[Id<H>],
+        bases: &[Id<H>],
+        options: &PackOptions,
+        out: impl Write,
+        prior: Option<&[&crate::PackIndex<H>]>,
+    ) -> Result<Finished<H>> {
+        let indexed = prior.is_some();
         if !(-1..=9).contains(&options.compression) {
             return Err(Error::invalid("invalid compression level"));
         }
@@ -252,10 +270,15 @@ impl<H: HashKind> ObjectStore<H> {
         let catalog = self.indexes(false)?;
         let mut sources = Vec::new();
         if !options.preserve_order && options.reuse_objects && options.reuse_deltas {
+            // Reuse the exact index from the retirement check when it is
+            // still in the catalog. Source::copy checks the pinned file.
+            let checked: HashMap<_, _> = prior.unwrap_or_default().iter().map(|&idx| (&idx.path, idx)).collect();
             for index in catalog.iter() {
                 if wanted.is_empty() {
                     break;
                 }
+                let index =
+                    checked.get(&index.path).copied().filter(|p| p.checksum() == index.checksum()).unwrap_or(index);
                 if let Some(source) = runs::Source::select(index, &mut wanted)? {
                     sources.push(source);
                 }
@@ -269,7 +292,13 @@ impl<H: HashKind> ObjectStore<H> {
                 plan.push(Request { id, kind, size, external: false, data: None });
             }
         }
+        if indexed && count != ids.len() {
+            return Err(Error::invalid("duplicate object in repack"));
+        }
         let mut out = Output::start(out, count)?;
+        if indexed {
+            out.rows = Some(Vec::with_capacity(count));
+        }
         if !sources.is_empty() {
             let mut buf = runs::buffer();
             let mut fallback = Vec::new();
@@ -305,7 +334,15 @@ impl<H: HashKind> ObjectStore<H> {
                 }
             }
         }
-        self.produce(plan, options, out)
+        // Only runs come from verified, pinned repack sources. A fallback
+        // was resolved by ID, possibly using another pack after a refresh.
+        // Re-encode that checked body rather than copying from that pack.
+        let mut resolved = options.clone();
+        if indexed {
+            resolved.reuse_objects = false;
+            resolved.reuse_deltas = false;
+        }
+        self.produce(plan, &resolved, out)
     }
     /// Pack unstored data without publishing any loose objects.
     pub fn pack_new(&self, objects: &[(ObjectKind, &[u8])], options: &PackOptions, out: impl Write) -> Result<Id<H>> {
@@ -321,14 +358,14 @@ impl<H: HashKind> ObjectStore<H> {
             return Err(Error::invalid("invalid compression level"));
         }
         let out = Output::start(out, plan.len())?;
-        self.produce(plan, options, out).map(|(id, _)| id)
+        self.produce(plan, options, out).map(|result| result.checksum)
     }
     fn produce(
         &self,
         mut plan: Vec<Request<'_, H>>,
         options: &PackOptions,
         mut out: Output<H, impl Write>,
-    ) -> Result<(Id<H>, PackStats)> {
+    ) -> Result<Finished<H>> {
         if options.window != 0 && options.depth != 0 {
             out.stats.candidates = plan.iter().filter(|r| !r.external && r.size >= 50).count();
         }

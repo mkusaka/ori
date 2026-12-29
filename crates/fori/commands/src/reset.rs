@@ -50,6 +50,11 @@ fn report_ref(name: &str, error: &Error) {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let Some((option, rest)) = args.split_first()
+        && matches!(option.as_bytes(), b"-p" | b"--patch")
+    {
+        return crate::restore::patch::run(ctx, crate::restore::patch::Target::Reset, rest);
+    }
     match ctx.repo.layout.format {
         Format::Sha1 => apply::<Sha1>(ctx, args),
         Format::Sha256 => apply::<Sha256>(ctx, args),

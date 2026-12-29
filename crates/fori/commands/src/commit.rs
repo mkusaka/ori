@@ -349,12 +349,8 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     let (mut candidate, temporary) = if opts.patch || opts.interactive {
         let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let selected = if opts.patch {
-            let specs = opts
-                .paths
-                .iter()
-                .map(|p| add::normalize(&ctx.repo.layout.prefix, p.as_bytes()))
-                .collect::<Result<Vec<_>>>()?;
-            add::patch::plan(ctx, base, &specs, add::patch::Mode::Patch)?
+            let specs = opts.paths.iter().map(|p| p.as_bytes().to_vec()).collect::<Vec<_>>();
+            add::patch::plan(ctx, base, &specs, add::patch::Mode::Configured(opts.patch_settings))?
         } else {
             add::interactive::plan(ctx, base, &opts.paths)?
         };
@@ -598,6 +594,9 @@ pub(super) fn author_environment(ident: &[u8]) -> Result<[OsString; 3]> {
     let name = fields.next().ok_or_else(invalid)?.trim_ascii_end();
     let mut tail = fields.next().ok_or_else(invalid)?.splitn(2, |b| *b == b'>');
     let email = tail.next().ok_or_else(invalid)?;
+    if name.is_empty() {
+        return Err(Error::invalid(format!("empty ident name (for <{}>) not allowed", String::from_utf8_lossy(email))));
+    }
     let stamp = tail.next().ok_or_else(invalid)?.trim_ascii_start();
     let mut date = OsString::from("@");
     date.push(OsStr::from_bytes(stamp));

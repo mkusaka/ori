@@ -13,7 +13,7 @@ use crate::{
     },
 };
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
-use fori_net::session::push::{Status, Update};
+use fori_net::session::push::{Rewrite, Status, Update};
 use fori_odb::{ObjectStore, PackOptions};
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use std::{
@@ -39,6 +39,7 @@ struct Options<'a> {
     no_verify: bool,
     lease_all: bool,
     leases: Vec<&'a [u8]>,
+    push_options: Option<Vec<&'a [u8]>>,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -54,7 +55,8 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     let mut stdin = false;
     let mut positional = Vec::new();
     let mut options = true;
-    for arg in args.iter().map(|a| a.as_bytes()) {
+    let mut args = args.iter().map(|a| a.as_bytes());
+    while let Some(arg) = args.next() {
         if !options || !arg.starts_with(b"-") {
             positional.push(arg);
             continue;
@@ -75,6 +77,14 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             b"--porcelain" => opts.porcelain = true,
             b"--quiet" | b"-q" => opts.quiet = true,
             b"--no-verify" => opts.no_verify = true,
+            b"--no-push-option" => opts.push_options = Some(Vec::new()),
+            b"--push-option" | b"-o" => {
+                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                opts.push_options.get_or_insert_default().push(value);
+            }
+            _ if let Some(value) = arg.strip_prefix(b"--push-option=").or_else(|| arg.strip_prefix(b"-o")) => {
+                opts.push_options.get_or_insert_default().push(value);
+            }
             _ if let Some(lease) = arg.strip_prefix(b"--force-with-lease=") => opts.leases.push(lease),
             _ => return Err(Error::unsupported("push option")),
         }
@@ -114,9 +124,61 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
 struct Row<'a, H: HashKind> {
     source: &'a [u8],
     change: Update<'a, H>,
-    tracking: Option<RefName<'a>>,
     decision: Decision,
     refusal: Option<Vec<u8>>,
+}
+
+fn tracking_name<'a>(specs: &[Spec<'_>], name: &[u8], scratch: &'a mut Vec<u8>) -> Result<Option<RefName<'a>>> {
+    if !specs.iter().any(|s| s.mode == Mode::Exclude && s.matches(name))
+        && let Some(spec) = specs.iter().find(|s| s.destination.is_some() && s.matches(name))
+    {
+        spec.expand(name, scratch)?;
+        return RefName::qualified(scratch).map(Some);
+    }
+    Ok(None)
+}
+
+// Git transport.c:print_ok_ref_status and transport_update_tracking_ref.
+// One submitted ref may have several successful destinations. Expand only
+// after the entire response and child exit have been checked.
+fn rewritten<'a, H: HashKind>(
+    rows: Vec<Row<'a, H>>,
+    reports: &'a HashMap<usize, Vec<Rewrite<H>>>,
+) -> Result<Vec<Row<'a, H>>> {
+    if reports.is_empty() {
+        return Ok(rows);
+    }
+    let mut expanded = Vec::with_capacity(rows.len());
+    let mut sent = 0;
+    for row in rows {
+        if !row.decision.send() {
+            expanded.push(row);
+            continue;
+        }
+        let reports = reports.get(&sent);
+        sent += 1;
+        let Some(reports) = reports else {
+            expanded.push(row);
+            continue;
+        };
+        for report in reports {
+            let name = report.name.as_deref().unwrap_or(row.change.name);
+            RefName::qualified(name)?;
+            let old = report.old.unwrap_or(row.change.old);
+            let new = report.new.unwrap_or(row.change.new);
+            let decision = if row.change.new.is_null() {
+                Decision::Delete
+            } else if old.is_null() {
+                Decision::Create
+            } else if report.forced || row.decision == Decision::Force {
+                Decision::Force
+            } else {
+                Decision::Advance
+            };
+            expanded.push(Row { source: row.source, change: Update { old, new, name }, decision, refusal: None });
+        }
+    }
+    Ok(expanded)
 }
 
 fn push<'a, H: HashKind>(
@@ -152,11 +214,26 @@ fn push<'a, H: HashKind>(
     if !remote.field(config, b".receivepack")?.is_empty()
         || !remote.field(config, b".mirror")?.is_empty()
         || config.get("push.gpgsign").is_some()
-        || config.get("push.pushoption").is_some()
         || config.boolean("push.negotiate", false)?
         || config.boolean("push.followtags", false)?
     {
         return Err(Error::unsupported("push configuration"));
+    }
+    let mut configured_options = Vec::new();
+    if opts.push_options.is_none() && !opts.plumbing {
+        for (_, key, value) in config.entries() {
+            if key == b"push.pushoption" {
+                match value {
+                    Some(b"") => configured_options.clear(),
+                    Some(value) => configured_options.push(value),
+                    None => return Err(Error::invalid("missing value for 'push.pushoption'")),
+                }
+            }
+        }
+    }
+    let push_options = opts.push_options.as_deref().unwrap_or(&configured_options);
+    if push_options.iter().any(|v| v.contains(&b'\n')) {
+        return Err(Error::invalid("push options must not have new line characters"));
     }
     if opts.all {
         specs.push(b"refs/heads/*:refs/heads/*");
@@ -169,6 +246,10 @@ fn push<'a, H: HashKind>(
     let peer = transfer::open_push(config, &ctx.cwd, url)?;
     let (listing, session) = Listing::<H>::read(transfer::source::Peer::Wire(peer))?;
     let session = session.wire()?;
+    if !push_options.is_empty() && !session.supports_push_options() {
+        session.finish().map_err(transfer::transport_error)?;
+        return Err(Error::invalid("the receiving end does not support push options"));
+    }
     let advertised: HashMap<_, _> = listing.advertised().collect();
     if specs.is_empty() && !opts.tags {
         let default = config.get("push.default").unwrap_or(b"simple");
@@ -207,28 +288,15 @@ fn push<'a, H: HashKind>(
     let mut present = present.into_iter();
     bases.retain(|_| present.next() == Some(true));
     let mut history = ranges::history(ctx, &store)?;
-    let mut tracking = Vec::new();
-    let mut ranges = Vec::new();
     let mut scratch = Vec::new();
-    let mut seen = HashSet::new();
+    let mut order = HashMap::new();
+    let mut rows = Vec::new();
     for candidate in &plan.rows {
         let name = plan.name(&candidate.dest)?;
-        if !seen.insert(name) {
+        if order.insert(name, usize::MAX).is_some() {
             return Err(Error::invalid("duplicate push destination"));
         }
-        let start = tracking.len();
-        if !fetch.iter().any(|s| s.mode == Mode::Exclude && s.matches(name))
-            && let Some(spec) = fetch.iter().find(|s| s.destination.is_some() && s.matches(name))
-        {
-            spec.expand(name, &mut scratch)?;
-            tracking.extend_from_slice(&scratch);
-        }
-        ranges.push(start..tracking.len());
-    }
-    let mut rows = Vec::new();
-    for (candidate, range) in plan.rows.iter().zip(ranges) {
-        let local = tracking.get(range).filter(|r| !r.is_empty()).map(RefName::qualified).transpose()?;
-        let name = plan.name(&candidate.dest)?;
+        let local = tracking_name(&fetch, name, &mut scratch)?;
         let old = advertised.get(name).copied().unwrap_or_else(Id::null);
         let change = Update { old, new: candidate.id, name };
         let expected = leases.expected(&*refs, name, local)?;
@@ -240,7 +308,17 @@ fn push<'a, H: HashKind>(
             opts.force || candidate.force,
             expected,
         )?;
-        rows.push(Row { source: plan.name(&candidate.source)?, change, tracking: local, decision, refusal: None });
+        rows.push(Row { source: plan.name(&candidate.source)?, change, decision, refusal: None });
+    }
+    // Git remote.c:match_push_refs updates advertised refs in place and
+    // appends new destinations in the order given on the command line.
+    if rows.len() > 1 {
+        for (i, (name, _)) in listing.advertised().enumerate() {
+            if let Some(slot) = order.get_mut(name) {
+                *slot = i;
+            }
+        }
+        rows.sort_by_key(|r| order.get(r.change.name).copied().unwrap_or(usize::MAX));
     }
     let storage = ctx.storage()?;
     let minimum = revision::minimum(&ctx.repo.config, &store)?;
@@ -297,6 +375,7 @@ fn push<'a, H: HashKind>(
         .filter(|r| r.decision.send())
         .map(|r| Update { old: r.change.old, new: r.change.new, name: r.change.name })
         .collect();
+    let reports;
     let mut unpack_failed = false;
     if opts.dry || changes.is_empty() {
         session.finish().map_err(transfer::transport_error)?;
@@ -311,14 +390,14 @@ fn push<'a, H: HashKind>(
             threads: storage.pack_threads.unwrap_or_default(),
             ..Default::default()
         };
-        let statuses = session
-            .push_with(diagnostics, &changes, opts.atomic, |stdin| {
+        reports = session
+            .push_options(diagnostics, &changes, opts.atomic, push_options, |stdin| {
                 let mut writer = io::BufWriter::new(stdin);
                 store.write_pack(&ids, &bases, &options, &mut writer).map_err(io::Error::other)?;
                 writer.flush()
             })
             .map_err(transfer::transport_error)?;
-        for (row, status) in rows.iter_mut().filter(|r| r.decision.send()).zip(statuses) {
+        for (row, status) in rows.iter_mut().filter(|r| r.decision.send()).zip(reports.statuses) {
             row.refusal = match status {
                 Status::Accepted => None,
                 Status::Rejected(reason) => Some(reason),
@@ -328,12 +407,13 @@ fn push<'a, H: HashKind>(
                 }
             };
         }
+        rows = rewritten(rows, &reports.rewrites)?;
     }
     if !opts.dry && !opts.plumbing {
         // --atomic applies to receive-pack. Each local tracking update has
         // its own reference transaction, including hook and reflog effects.
         for row in &rows {
-            if let Some(name) = row.tracking
+            if let Some(name) = tracking_name(&fetch, row.change.name, &mut scratch)?
                 && row.refusal.is_none()
                 && !matches!(row.decision, Decision::Reject(_))
             {

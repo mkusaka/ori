@@ -25,6 +25,7 @@ fn check<H: HashKind>() -> Test {
     assert_eq!(id, hash_object(ObjectKind::Blob, &large)?);
     assert_eq!(id, pack.append(ObjectKind::Blob, &large)?);
     let mut bytes = Vec::new();
+    assert_eq!(pack.header(&id)?, (ObjectKind::Blob, large.len() as u64));
     assert_eq!(pack.copy_blob(&id, &mut bytes)?, large.len() as u64);
     assert_eq!(bytes, large);
     let mut data = large.get(..16000).ok_or("short data")?.to_vec();
@@ -34,6 +35,7 @@ fn check<H: HashKind>() -> Test {
     let mut source = data.as_slice();
     let delta = pack.append_reader(ObjectKind::Blob, Some(data.len() as u64), &mut source)?;
     assert!(source.is_empty());
+    assert_eq!(pack.header(&delta)?, (ObjectKind::Blob, data.len() as u64));
     assert_eq!(pack.read(&delta, &mut bytes)?, ObjectKind::Blob);
     assert_eq!(bytes, data);
     assert!(store.all_ids()?.is_empty());

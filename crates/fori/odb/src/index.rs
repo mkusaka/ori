@@ -13,6 +13,7 @@ pub struct Index<H: HashKind> {
     pub(super) freshened: AtomicBool,
     pub(super) checksum: Id<H>,
     pub(super) opened: OnceLock<(std::fs::File, u64)>,
+    pub(super) verified: OnceLock<PackStamp>,
     bytes: Table,
     fan: Fanout,
     first: usize,
@@ -21,6 +22,27 @@ pub struct Index<H: HashKind> {
     pub(super) count: usize,
     reverse: OnceLock<Vec<(u64, usize)>>,
     rev: OnceLock<Option<Table>>,
+}
+/// Identity of the pack whose contents were checked against this index.
+#[derive(PartialEq, Eq)]
+pub(super) struct PackStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+impl From<std::fs::Metadata> for PackStamp {
+    fn from(meta: std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
 }
 fn invalid() -> Error {
     Error::corrupt("bad pack index")
@@ -42,6 +64,25 @@ impl<H: HashKind> Index<H> {
         digest.update(body);
         if digest.finish().as_bytes() != trailer {
             return Err(invalid());
+        }
+        Ok(())
+    }
+    /// Strict ordering within each exact fanout bucket proves that every
+    /// name is searchable without a binary search per physical pack entry.
+    pub(super) fn verify_names(&self) -> Result<()> {
+        let data = self.bytes.all()?.get(self.first..).ok_or_else(invalid)?;
+        let mut rows = data.chunks_exact(self.stride);
+        let mut start = 0;
+        for (bucket, end) in self.fan.buckets() {
+            let mut previous = None;
+            for _ in start..end {
+                let name = rows.next().and_then(|row| row.get(..H::LEN)).ok_or_else(invalid)?;
+                if name.first() != Some(&bucket) || previous.is_some_and(|prev| prev >= name) {
+                    return Err(invalid());
+                }
+                previous = Some(name);
+            }
+            start = end;
         }
         Ok(())
     }
@@ -87,6 +128,7 @@ impl<H: HashKind> Index<H> {
             checksum: Id::from_bytes(checksum.as_ref()).ok_or_else(invalid)?,
             freshened: AtomicBool::new(false),
             opened: Default::default(),
+            verified: Default::default(),
             reverse: Default::default(),
             rev: Default::default(),
         })

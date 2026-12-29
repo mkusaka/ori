@@ -103,7 +103,7 @@ impl Render {
         let p = file.pair;
         if p.status == b'U' && !opts.quiet {
             if opts.summary() {
-                self.stats.record(opts, None, None, file.path, file.high)?;
+                self.stats.record(opts, None, None, file.path, file.high, false)?;
             }
             if opts.patch {
                 self.patch.extend_from_slice(b"* Unmerged path ");
@@ -116,7 +116,10 @@ impl Render {
             return Ok(true);
         }
         self.hunks.clear();
-        let stat = if opts.patch {
+        let identical_move = file.from.is_some() && p.old.id == p.new.id;
+        let stat = if identical_move && !opts.unified.force_text && fori_diff::text::is_binary(file.old) {
+            Stat::Binary { old: file.old.len(), new: file.new.len() }
+        } else if opts.patch {
             self.text.unified(file.old, file.new, opts.unified, &mut self.hunks)?
         } else if opts.bodies() {
             self.text.stat(file.old, file.new, opts.unified)?
@@ -136,7 +139,7 @@ impl Render {
                 // recorded gitlink. Diffstat counts only commit movement.
                 let counts =
                     if p.old.id == p.new.id && p.dirty != *b".." { Stat::Text { added: 0, deleted: 0 } } else { stat };
-                self.stats.record(opts, Some(counts), file.from, file.path, file.high)?;
+                self.stats.record(opts, Some(counts), file.from, file.path, file.high, identical_move)?;
             }
             if opts.patch {
                 let start = self.patch.len();

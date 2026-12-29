@@ -25,7 +25,13 @@ pub(crate) fn pull(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) -> R
 }
 
 pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<()> {
-    let opts = options::parse(ctx, args)?;
+    let head = RefName::new(b"HEAD")?;
+    let branch = match ctx.repo.layout.format {
+        Format::Sha1 => refs::store::<Sha1>(ctx)?.resolve(head)?.name,
+        Format::Sha256 => refs::store::<Sha256>(ctx)?.resolve(head)?.name,
+    };
+    let defaults = options::branch(ctx, &branch)?;
+    let opts = options::parse(ctx, &defaults, args)?;
     if opts.commit
         && (ctx.repo.config.boolean("commit.gpgsign", false)? || ctx.repo.config.get("i18n.commitencoding").is_some())
     {
@@ -120,6 +126,9 @@ fn check_index<H: HashKind>(ctx: &Context<'_>, pull: bool) -> Result<stage::Snap
 }
 fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option<&[u8]>) -> Result<ExitStatus> {
     let store = refs::store::<H>(ctx)?;
+    let head = RefName::new(b"HEAD")?;
+    let resolved = store.resolve(head)?;
+    let defaults = options::branch(ctx, &resolved.name)?;
     if let [arg] = args
         && arg == "--continue"
     {
@@ -157,7 +166,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         }
         return Ok(ExitStatus::Success);
     }
-    let mut opts = options::parse(ctx, args)?;
+    let mut opts = options::parse(ctx, &defaults, args)?;
     opts.action = action;
     let autostash = opts.autostash;
     let rerere = crate::rerere::enabled(ctx)?;
@@ -170,8 +179,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
     }
     let name = opts.name;
     let objects = ctx.objects::<H>()?;
-    let head = RefName::new(b"HEAD")?;
-    let resolved = store.resolve(head)?;
     let before = resolved.id.ok_or_else(|| Error::unsupported("merge into unborn branch"))?;
     let next = ranges::commit(ctx, &objects, name)?;
     let snapshot = check_index::<H>(ctx, action.is_some())?;

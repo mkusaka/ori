@@ -10,7 +10,7 @@ fn name(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'-'
 }
 
-struct Input<'a>(&'a [u8]);
+struct Input<'a>(&'a [u8], usize);
 impl Input<'_> {
     fn peek(&self) -> Option<u8> {
         self.0.first().copied()
@@ -20,6 +20,9 @@ impl Input<'_> {
         self.0 = rest;
         if c == b'\r' && self.peek() == Some(b'\n') {
             return self.pop();
+        }
+        if c == b'\n' {
+            self.1 += 1;
         }
         Some(c)
     }
@@ -69,6 +72,9 @@ impl Input<'_> {
         let stop = memchr::memchr3(b'\n', b'"', b'\\', self.0).unwrap_or(self.0.len());
         let (line, rest) = self.0.split_at(stop);
         if rest.is_empty() || rest.starts_with(b"\n") {
+            if !rest.is_empty() {
+                self.1 += 1;
+            }
             self.0 = rest.strip_prefix(b"\n").unwrap_or(rest);
             let value = line.split_at(memchr::memchr2(b'#', b';', line).unwrap_or(line.len())).0;
             let end = value.iter().rposition(|b| !space(*b)).map_or(0, |i| i + 1);
@@ -132,17 +138,23 @@ fn visible(bytes: &[u8]) -> &[u8] {
 
 /// Plain values borrow the input. Reusable buffers hold keys and decoded values.
 pub fn parse(bytes: &[u8], mut entry: impl FnMut(&[u8], Option<&[u8]>) -> Result<()>) -> Result<()> {
-    let mut input = Input(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes));
+    located(bytes, |_, key, value| entry(key, value))
+}
+
+pub(crate) fn located(bytes: &[u8], mut entry: impl FnMut(usize, &[u8], Option<&[u8]>) -> Result<()>) -> Result<()> {
+    let mut input = Input(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes), 1);
     let mut key = Vec::new();
     let mut section = 0;
     let mut value = Vec::new();
     loop {
         input.spaces();
+        let line = input.1;
+        let bad = || Error::invalid(format!("bad config line {line}"));
         match input.peek() {
             None => return Ok(()),
             Some(b'#' | b';' | b'\n' | b'\r') => input.comment(),
             Some(b'[') => {
-                input.section(&mut key)?;
+                input.section(&mut key).map_err(|_| bad())?;
                 section = key.len()
             }
             Some(c) if c.is_ascii_alphabetic() => {
@@ -154,12 +166,14 @@ pub fn parse(bytes: &[u8], mut entry: impl FnMut(&[u8], Option<&[u8]>) -> Result
                     input.pop();
                 }
                 match input.pop() {
-                    None | Some(b'\n') => entry(visible(&key), None)?,
-                    Some(b'=') => entry(visible(&key), Some(visible(input.value(&mut value)?)))?,
-                    _ => return Err(syntax()),
+                    None | Some(b'\n') => entry(line, visible(&key), None)?,
+                    Some(b'=') => {
+                        entry(line, visible(&key), Some(visible(input.value(&mut value).map_err(|_| bad())?)))?
+                    }
+                    _ => return Err(bad()),
                 }
             }
-            _ => return Err(syntax()),
+            _ => return Err(bad()),
         }
     }
 }

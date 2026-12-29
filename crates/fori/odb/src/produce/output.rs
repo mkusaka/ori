@@ -1,8 +1,16 @@
-use super::{PackOptions, invalid};
+use super::{PackOptions, PackStats, invalid};
+use crate::receive::Row;
 use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
 use std::io::Write;
 
+pub(super) struct Finished<H: HashKind> {
+    pub(super) checksum: Id<H>,
+    pub(super) stats: PackStats,
+    pub(super) rows: Option<Vec<Row<H>>>,
+}
+
 pub(super) struct Output<H: HashKind, W> {
+    pub(super) rows: Option<Vec<Row<H>>>,
     pub(super) sink: W,
     pub(super) hash: Option<H::File>,
     header: Vec<u8>,
@@ -16,6 +24,7 @@ impl<H: HashKind, W: Write> Output<H, W> {
     pub(super) fn start(sink: W, count: usize) -> Result<Self> {
         let count = u32::try_from(count).map_err(|_| Error::unsupported("too many objects for one pack"))?;
         let mut output = Self {
+            rows: None,
             sink,
             hash: Some(Default::default()),
             header: Vec::with_capacity(12 + H::LEN),
@@ -69,11 +78,31 @@ impl<H: HashKind, W: Write> Output<H, W> {
         self.header = header;
         Ok(())
     }
-    pub(super) fn finish(mut self) -> Result<(Id<H>, super::PackStats)> {
+    pub(super) fn row(&mut self, id: Id<H>, offset: u64, crc: u32) {
+        if let Some(rows) = &mut self.rows {
+            rows.push(Row { id, offset, crc, order: rows.len(), redundant: false });
+        }
+    }
+    // Only rewritten and fresh entries need a new checksum. The header
+    // buffer still holds exactly the bytes sent, including the base.
+    pub(super) fn header_crc(&self) -> Option<crc32fast::Hasher> {
+        self.rows.as_ref().map(|_| {
+            let mut crc = crc32fast::Hasher::new();
+            crc.update(&self.header);
+            crc
+        })
+    }
+    pub(super) fn encoded_row(&mut self, id: Id<H>, offset: u64, payload: &[u8]) {
+        if let Some(mut crc) = self.header_crc() {
+            crc.update(payload);
+            self.row(id, offset, crc.finalize());
+        }
+    }
+    pub(super) fn finish(mut self) -> Result<Finished<H>> {
         let id = self.hash.ok_or_else(invalid)?.finish();
         self.sink.write_all(id.as_bytes()).map_err(io)?;
         self.sink.flush().map_err(io)?;
-        Ok((id, self.stats))
+        Ok(Finished { checksum: id, stats: self.stats, rows: self.rows })
     }
 }
 fn offset(mut distance: u64, out: &mut Vec<u8>) {

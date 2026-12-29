@@ -182,6 +182,9 @@ impl Fanout {
     pub(super) fn count(&self) -> usize {
         self.0[256]
     }
+    pub(super) fn buckets(&self) -> impl Iterator<Item = (u8, usize)> + '_ {
+        (0..=u8::MAX).zip(self.0.iter().skip(1).copied())
+    }
     pub(super) fn search(&self, data: &Table, key: &[u8], first: usize, stride: usize) -> Result<(usize, bool)> {
         let bucket = usize::from(*key.first().ok_or_else(bad)?);
         let &[lo, hi] = self.0.get(bucket..).and_then(|tail| tail.first_chunk::<2>()).ok_or_else(bad)?;

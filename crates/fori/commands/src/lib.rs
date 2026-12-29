@@ -4,8 +4,10 @@
 mod add;
 mod alias;
 mod am;
+mod annotate;
 mod apply;
 mod archive;
+mod backfill;
 mod blame;
 mod branch;
 mod bundle;
@@ -29,6 +31,7 @@ mod describe;
 mod diff;
 mod diff_tree;
 mod effects;
+mod fast_import;
 mod fetch;
 mod fetch_pack;
 mod fmt_merge_msg;
@@ -45,6 +48,7 @@ mod help;
 mod hook;
 mod index_pack;
 mod init;
+mod last_modified;
 mod log;
 mod ls_files;
 mod ls_remote;
@@ -57,6 +61,7 @@ mod merge_file;
 mod merge_index;
 mod merge_one_file;
 mod merge_ours;
+mod merge_recursive;
 mod merge_tree;
 mod mktag;
 mod mktree;
@@ -82,6 +87,7 @@ mod refs;
 mod remote;
 mod repack;
 mod replace;
+mod repo;
 mod rerere;
 mod reset;
 mod restore;
@@ -258,6 +264,10 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"merge-index", merge_index::run),
     (b"merge-one-file", merge_one_file::run),
     (b"merge-ours", merge_ours::run),
+    (b"merge-recursive", merge_recursive::recursive),
+    (b"merge-recursive-ours", merge_recursive::recursive),
+    (b"merge-recursive-theirs", merge_recursive::recursive),
+    (b"merge-subtree", merge_recursive::subtree),
     (b"merge-tree", merge_tree::run),
     (b"merge", merge::run),
     (b"cherry-pick", sequence::cherry_pick),
@@ -269,11 +279,15 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"for-each-repo", for_each_repo::run, RepositoryIfThere(for_each_repo::standalone)),
     (b"credential", credential::run, RepositoryIfThere(credential::standalone)),
     (b"credential-store", credential::store::run, RepositoryIfThere(credential::store::standalone)),
+    (b"credential-cache", credential::cache::run, Nothing),
+    (b"credential-cache--daemon", credential::cache::serve, Nothing),
     (b"gc", gc::run),
     (b"get-tar-commit-id", get_tar_commit_id::run, RepositoryIfThere(get_tar_commit_id::standalone)),
     (b"grep", grep::run, RepositoryIfThere(grep::standalone)),
     (b"fsck", fsck::run),
     (b"fsck-objects", fsck::run),
+    (b"annotate", annotate::run),
+    (b"backfill", backfill::run),
     (b"blame", blame::run),
     (b"pickaxe", blame::run),
     (b"branch", branch::run),
@@ -353,11 +367,14 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"prune", prune::run),
     (b"prune-packed", prune_packed::run),
     (b"repack", repack::run),
+    (b"repo", repo::run),
     (b"replace", replace::run),
     (b"ls-files", ls_files::run),
+    (b"last-modified", last_modified::run),
     (b"ls-tree", ls_tree::run),
     (b"log", log::run),
     (b"show", log::show),
+    (b"fast-import", fast_import::run),
     (b"fetch", fetch::run),
     (b"fetch-pack", fetch_pack::run),
     (b"send-pack", push::send_pack),

@@ -49,6 +49,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let Some((option, rest)) = args.split_first()
+        && matches!(option.as_bytes(), b"-p" | b"--patch")
+    {
+        return crate::restore::patch::run(ctx, crate::restore::patch::Target::Checkout, rest);
+    }
     if let Some(pos) = args.iter().position(|arg| arg == "--") {
         let (before, rest) = args.split_at(pos);
         if before.len() > 1 && before.iter().all(|arg| !arg.as_bytes().starts_with(b"-")) {

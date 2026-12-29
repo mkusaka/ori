@@ -47,6 +47,7 @@ fn execute(ctx: &mut Command<'_>, args: &[OsString]) -> Result<ExitStatus> {
     };
     if matches!(action, Action::Get | Action::Set | Action::Unset)
         && !args.regexp
+        && !args.color_raw
         && let Some(key) = args.operands.first()
         && canonical(key).is_err()
     {
@@ -62,20 +63,31 @@ fn execute(ctx: &mut Command<'_>, args: &[OsString]) -> Result<ExitStatus> {
         Some(file) => file.path,
         None => ctx.layout.ok_or_else(|| Error::invalid("not in a git directory"))?.common_dir.join("config"),
     };
+    if action == Action::Edit {
+        editor::edit_config(ctx.config, ctx.cwd, &path)?;
+        return Ok(ExitStatus::Success);
+    }
     let Some(&key) = args.operands.first() else { return Ok(ExitStatus::Usage) };
     let other = args.operands.get(1).copied();
     let value;
     let request = match action {
         Action::Rename | Action::Remove => Request::Section { old: key, new: other },
         _ => {
+            if args.color
+                && let Some(v) = other
+            {
+                crate::colour::parse(v)
+                    .map_err(|_| Error::invalid(format!("cannot parse color '{}'", String::from_utf8_lossy(v))))?;
+            }
             value = other.map(|v| convert(args.kind, Some(v), true)).transpose()?;
             Request::Pair { key, value: value.as_deref(), matcher, all: args.all, append: args.append }
         }
     };
-    let outcome = match edit::apply(&path, request) {
+    let timeout = ctx.config.integer("core.configlocktimeout", 1000)?;
+    let display = path.strip_prefix(ctx.cwd).unwrap_or(&path);
+    let outcome = match edit::apply_with(&path, request, timeout, display) {
         Ok(outcome) => outcome,
         Err(e) if matches!(e.reason(), fori_core::Reason::Locked(_)) => {
-            let display = path.strip_prefix(ctx.cwd).unwrap_or(&path);
             eprintln!("error: could not lock config file {}: File exists", display.display());
             return Ok(ExitStatus::Negative);
         }
@@ -106,7 +118,9 @@ fn execute(ctx: &mut Command<'_>, args: &[OsString]) -> Result<ExitStatus> {
 }
 
 pub(crate) fn edit_local(ctx: &Context<'_>, request: Request<'_>) -> Result<Outcome> {
-    edit::apply(&ctx.repo.layout.common_dir.join("config"), request)
+    let path = ctx.repo.layout.common_dir.join("config");
+    let timeout = ctx.repo.config.integer("core.configlocktimeout", 1000)?;
+    edit::apply_with(&path, request, timeout, path.strip_prefix(&ctx.cwd).unwrap_or(&path))
 }
 
 pub(crate) fn set_local(ctx: &Context<'_>, key: &[u8], value: Option<&[u8]>) -> Result<()> {
@@ -254,12 +268,19 @@ fn convert(kind: Option<args::Kind>, input: Option<&[u8]>, write: bool) -> Resul
         None => return Ok(Cow::Borrowed(value)),
         Some(Kind::Path) => {
             if !write && let Some(rest) = value.strip_prefix(b"~/") {
-                let home = env::var_os("HOME").ok_or_else(|| Error::invalid("HOME not set"))?;
+                let home = env::var_os("HOME").ok_or_else(|| {
+                    Error::invalid(format!("failed to expand user dir in: '{}'", String::from_utf8_lossy(value)))
+                })?;
                 return Ok(Cow::Owned([home.as_bytes(), b"/", rest].concat()));
             }
             return Ok(Cow::Borrowed(value));
         }
         Some(Kind::Bool | Kind::BoolOrInt | Kind::BoolOrStr | Kind::Int) => (),
+    }
+    if kind == Some(Kind::BoolOrStr)
+        && let Ok(boolean) = fori_repo::config_boolean(input)
+    {
+        return Ok(Cow::Borrowed(if boolean { b"true" } else { b"false" }));
     }
     if input.is_none() && kind != Some(Kind::Int) {
         return Ok(Cow::Borrowed(b"true"));
@@ -272,5 +293,9 @@ fn convert(kind: Option<args::Kind>, input: Option<&[u8]>, write: bool) -> Resul
     if kind == Some(Kind::BoolOrStr) {
         return Ok(Cow::Borrowed(value));
     }
-    Ok(Cow::Owned(fori_repo::config_integer(value)?.to_string().into_bytes()))
+    let number = fori_repo::config_integer(value)?;
+    if kind == Some(Kind::BoolOrInt) && i32::try_from(number).is_err() {
+        return Err(Error::invalid("invalid config number"));
+    }
+    Ok(Cow::Owned(number.to_string().into_bytes()))
 }

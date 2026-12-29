@@ -1,7 +1,9 @@
+mod render;
 use super::{Args, File, Matcher, canonical, convert};
 use crate::{ExitStatus, output_error};
 use fori_core::{Error, Result};
 use fori_repo::{Config, Scope, Source};
+use render::Row;
 use std::{
     fs,
     io::{ErrorKind, Write},
@@ -29,6 +31,14 @@ pub(super) fn run(
         ctx.config
     };
     let key = args.operands.first().copied();
+    if args.color_raw {
+        let value =
+            key.and_then(|name| std::str::from_utf8(name).ok()).and_then(|name| config.get(name)).or(args.default);
+        if let Some(value) = value {
+            ctx.out.write_all(&crate::colour::parse(value)?).map_err(output_error)?;
+        }
+        return Ok(ExitStatus::Success);
+    }
     let pattern = if args.regexp {
         let mut expression = key.unwrap_or_default().to_vec();
         for b in expression.iter_mut().take_while(|c| **c != b'.') {
@@ -51,25 +61,41 @@ pub(super) fn run(
     let mut output = Output { args, out: ctx.out, cwd: ctx.cwd, explicit, list: key.is_none() };
     let mut found = false;
     let mut last = None;
-    for (source, name, value) in config.entries() {
+    for (index, (source, name, value)) in config.entries().enumerate() {
         if exact.as_deref().is_some_and(|k| k != name) || !pattern.accepts(Some(name)) || !matcher.accepts(value) {
             continue;
         }
+        let Row::Value(rendered) = output.render(source, name, value).map_err(|error| {
+            if (args.color || args.kind == Some(super::args::Kind::Path) && value.is_none())
+                && let Some(path) = output.path(source)
+                && let Some(line) = config.entry_line(index)
+            {
+                eprintln!("error: {error}");
+                return Error::invalid(format!("bad config line {line} in file {}", path.display()));
+            }
+            error
+        })?
+        else {
+            continue;
+        };
         found = true;
         if args.all || output.list {
-            output.write(source, name, value)?;
+            output.write(source, name, rendered.as_deref())?;
         } else {
-            last = Some((source, name, value));
+            last = Some((source, name, rendered));
         }
     }
     if let Some((source, name, value)) = last {
-        output.write(source, name, value)?;
+        output.write(source, name, value.as_deref())?;
     }
     if found || output.list {
         return Ok(ExitStatus::Success);
     }
     if let Some(default) = args.default {
-        output.write(&Source { scope: Scope::Command, file: None }, key.unwrap_or_default(), Some(default))?;
+        let source = Source { scope: Scope::Command, file: None };
+        let key = key.unwrap_or_default();
+        let Row::Value(value) = output.render(&source, key, Some(default))? else { return Ok(ExitStatus::Failure) };
+        output.write(&source, key, value.as_deref())?;
         return Ok(ExitStatus::Success);
     }
     Ok(ExitStatus::Failure)
@@ -84,6 +110,15 @@ struct Output<'a, 'b> {
 }
 
 impl Output<'_, '_> {
+    fn path<'a>(&self, source: &'a Source) -> Option<&'a Path> {
+        let path = source.file.as_deref()?;
+        Some(if !self.explicit && matches!(source.scope, Scope::Local | Scope::Worktree) {
+            path.strip_prefix(self.cwd).unwrap_or(path)
+        } else {
+            path
+        })
+    }
+
     fn put(&mut self, data: &[u8]) -> Result<()> {
         self.out.write_all(data).map_err(output_error)
     }
@@ -102,14 +137,16 @@ impl Output<'_, '_> {
             self.put(separator)?;
         }
         if args.origin {
-            if let Some(path) = &source.file {
+            if let Some(path) = self.path(source) {
                 self.put(b"file:")?;
-                let path = if !self.explicit && matches!(source.scope, Scope::Local | Scope::Worktree) {
-                    path.strip_prefix(self.cwd).unwrap_or(path)
+                let raw = path.as_os_str().as_bytes();
+                if args.null {
+                    self.put(raw)?;
                 } else {
-                    path
-                };
-                self.put(path.as_os_str().as_bytes())?;
+                    let mut quoted = Vec::new();
+                    fori_diff::quote_path(&mut quoted, raw, true);
+                    self.put(&quoted)?;
+                }
             } else {
                 self.put(b"command line:")?;
             }
@@ -119,7 +156,9 @@ impl Output<'_, '_> {
         if named {
             self.put(name)?;
         }
-        if !args.only_names && (value.is_some() || args.kind.is_some()) {
+        if !args.only_names
+            && let Some(value) = value
+        {
             if named {
                 self.put(if args.null {
                     b"\n"
@@ -129,7 +168,7 @@ impl Output<'_, '_> {
                     b" "
                 })?;
             }
-            self.put(&convert(args.kind, value, false)?)?;
+            self.put(value)?;
         }
         self.put(if args.null { b"\0" } else { b"\n" })
     }

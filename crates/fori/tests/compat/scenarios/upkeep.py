@@ -181,6 +181,11 @@ def write_graph(r):
     r.write('a', b'next\n')
     r.setup('commit', '-qam', 'next')
     oid = r.setup('rev-parse', 'HEAD')
+    for limit in (0, 1):
+        yield step('commit-graph', 'write', '--reachable', '--changed-paths', f'--max-new-filters={limit}')
+        r.setup('commit-graph', 'verify')
+    yield step('-c', 'commitGraph.maxNewFilters=1', 'commit-graph', 'write', '--reachable', '--changed-paths')
+    r.setup('commit-graph', 'verify')
     yield step('commit-graph', 'write', '--stdin-commits', '--append', '--changed-paths', data=oid)
     r.setup('commit-graph', 'verify')
     r.setup('repack', '-ad')

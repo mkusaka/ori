@@ -1,6 +1,6 @@
 //! A reset moves the replay cursor to an earlier private commit. Resolve
 //! labels to slots before publishing anything. Slot zero is the onto tip.
-use super::{Journal, message, update};
+use super::{Journal, Ready, message, update};
 use crate::{Context, effects::sequence as state};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::Commit;
@@ -18,23 +18,45 @@ pub(super) struct Link {
     pub parent: usize,
     pub merge: Option<(usize, usize)>,
 }
-pub(super) fn links<H: HashKind>(journal: &Journal, store: &dyn RefStore<H>) -> Result<Vec<Link>> {
+pub(super) fn links<H: HashKind>(
+    journal: &Journal,
+    store: &dyn RefStore<H>,
+    objects: &ObjectStore<H>,
+    slots: &mut Vec<Option<Ready<H>>>,
+) -> Result<Vec<Link>> {
     if !journal.has_labels() {
         return Ok(Vec::new());
     }
     let mut labels = BTreeMap::new();
     let mut links: Vec<Link> = Vec::new();
     let mut point: usize = 0;
-    for i in journal.completed..journal.count() {
+    let mut edited_join = false;
+    // Recover ancestry from done, but obtain the already published tips
+    // from their labels, not the pre-rebase object names in done.
+    let mut published = BTreeMap::new();
+    for i in 0..journal.count() {
         let mut words = journal.line(i)?.split(u8::is_ascii_whitespace).filter(|x| !x.is_empty());
         let mut arg = || words.next().ok_or_else(|| Error::invalid("missing rebase argument"));
         let op = arg()?;
+        // An amendment changes the parent of each subsequent pick. The
+        // linear relinker cannot follow a second fork or join.
+        if edited_join && matches!(op, b"reset" | b"t" | b"merge" | b"m") {
+            return Err(Error::unsupported("branching after an edited merge"));
+        }
         let merge = match op {
             b"label" | b"l" => {
                 let key = arg()?;
                 let full = name(key)?;
-                if labels.insert(key, point).is_some() || store.read(RefName::new(&full)?)?.is_some() {
+                if labels.insert(key, point).is_some() {
                     return Err(Error::invalid("rebase label already exists"));
+                }
+                match (i < journal.completed, store.read(RefName::new(&full)?)?) {
+                    (true, Some(fori_refs::Target::Direct(tip, _))) => {
+                        published.insert(point, tip);
+                    }
+                    (true, _) => return Err(Error::invalid("missing rebase label")),
+                    (false, Some(_)) => return Err(Error::invalid("rebase label already exists")),
+                    (false, None) => (),
                 }
                 continue;
             }
@@ -45,8 +67,7 @@ pub(super) fn links<H: HashKind>(journal: &Journal, store: &dyn RefStore<H>) -> 
             b"merge" | b"m" => {
                 match arg()? {
                     b"-C" => (),
-                    b"-c" if i.saturating_add(1) == journal.count() => (),
-                    b"-c" => return Err(Error::unsupported("reworded merge below branch tip")),
+                    b"-c" => edited_join = true,
                     _ => return Err(Error::unsupported("merge without original message")),
                 }
                 arg()?;
@@ -72,12 +93,22 @@ pub(super) fn links<H: HashKind>(journal: &Journal, store: &dyn RefStore<H>) -> 
             _ => return Err(Error::unsupported("observed rebase graph")),
         };
         links.push(Link { parent: point, merge });
+        if i < journal.completed {
+            slots.push(None);
+        }
         point = links.len();
     }
     if point != links.len() {
         return Err(Error::unsupported("final rebase reset"));
     }
-    Ok(links)
+    let mut scratch = Vec::new();
+    for (pos, tip) in published {
+        if let Some(slot) = slots.get_mut(pos) {
+            let tree = crate::revision::tree(objects, tip, &mut scratch)?;
+            *slot = Some(Ready { tip, tree });
+        }
+    }
+    Ok(links.into_iter().skip(slots.len()).collect())
 }
 
 pub(super) struct Labels<H: HashKind> {

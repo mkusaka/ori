@@ -50,17 +50,30 @@ pub(crate) fn format_lock(path: &Path, tables: bool, version_one: bool) -> Resul
 }
 
 pub(crate) fn apply(path: &Path, request: Request<'_>) -> Result<Outcome> {
-    let target = match fs::canonicalize(path) {
-        Ok(p) => p,
-        Err(e) if e.kind() == ErrorKind::NotFound && !path.is_symlink() => path.to_owned(),
-        Err(e) => return Err(Error::io("resolve config", path, e)),
-    };
-    if let Ok(meta) = fs::metadata(&target)
-        && !meta.is_file()
-    {
-        return Err(Error::unsupported("non-regular config file"));
+    apply_with(path, request, 1000, path)
+}
+
+pub(super) fn apply_with(path: &Path, request: Request<'_>, timeout: i64, display: &Path) -> Result<Outcome> {
+    let mut target = path.to_owned();
+    for _ in 0..5 {
+        if !target.is_symlink() {
+            break;
+        }
+        let link = fs::read_link(&target).map_err(|e| Error::io("resolve config", path, e))?;
+        target = target.with_file_name(link);
     }
-    let mut lock = Lock::take(&target, FileMode::Normal)?;
+    if target.is_symlink() {
+        return Err(Error::invalid("too many symbolic links in config path"));
+    }
+    if let Ok(meta) = fs::metadata(&target) {
+        if !meta.is_file() {
+            return Err(Error::unsupported("non-regular config file"));
+        }
+        if matches!(request, Request::Pair { .. }) {
+            fs::OpenOptions::new().write(true).open(&target).map_err(|e| Error::io("write config", display, e))?;
+        }
+    }
+    let mut lock = fori_refs::LockTimeout::from_millis(timeout)?.take(&target)?;
     let bytes = match fs::read(&target) {
         Ok(bytes) => {
             let permissions = fs::metadata(&target).map_err(|e| Error::io("stat config", path, e))?.permissions();
@@ -70,6 +83,15 @@ pub(crate) fn apply(path: &Path, request: Request<'_>) -> Result<Outcome> {
         Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(Error::io("read config", path, e)),
     };
+    if !matches!(request, Request::Pair { .. })
+        && let Some(index) = bytes.split_inclusive(|&b| b == b'\n').position(|line| line.len() >= 512 * 1024)
+    {
+        return Err(Error::invalid(format!(
+            "refusing to work with overly long line in '{}' on line {}",
+            display.display(),
+            index + 1
+        )));
+    }
     let mut output = Vec::with_capacity(bytes.len());
     let result = rewrite(&bytes, request, &mut output)?;
     if result == Outcome::Changed {
@@ -82,6 +104,7 @@ pub(crate) fn apply(path: &Path, request: Request<'_>) -> Result<Outcome> {
 
 struct Section {
     name: Vec<u8>,
+    dotted: bool,
     header: Range<usize>,
     inline: Option<usize>,
     end: usize,
@@ -160,6 +183,7 @@ fn sections(bytes: &[u8], mut matches: impl FnMut(&[u8], Option<&[u8]>) -> bool)
             let inline = (!rest.is_empty()).then_some(offset.checked_sub(rest.len()).ok_or_else(invalid)?);
             result.push(Section {
                 name: header_name(head)?,
+                dotted: head.contains(&b'.') && !head.contains(&b'"'),
                 header: start..if inline.is_some() { end } else { offset },
                 inline,
                 end: bytes.len(),
@@ -220,7 +244,8 @@ pub(crate) fn rewrite(bytes: &[u8], request: Request<'_>, out: &mut Vec<u8>) -> 
     }
     let mut cursor = 0;
     if count == 0 {
-        let existing = spans.iter().rev().find(|s| s.name == section);
+        let existing =
+            spans.iter().rev().find(|s| s.name == section || s.dotted && s.name.eq_ignore_ascii_case(section));
         cursor = existing.map_or(bytes.len(), |s| s.insertion);
         out.extend_from_slice(bytes.get(..cursor).ok_or_else(invalid)?);
         newline(out);
@@ -228,14 +253,19 @@ pub(crate) fn rewrite(bytes: &[u8], request: Request<'_>, out: &mut Vec<u8>) -> 
             header(raw_section, out);
         }
     } else {
-        for span in &spans {
-            if span.matches.is_empty() {
+        // Git's maybe_remove_section treats adjacent headers for the same
+        // section as one run, including empty headers on either side.
+        for group in spans.chunk_by(|a, b| a.name == b.name) {
+            if group.iter().all(|span| span.matches.is_empty()) {
                 continue;
             }
-            if value.is_none() && !span.comments && span.entries == span.matches.len() {
-                out.extend_from_slice(bytes.get(cursor..span.header.start).ok_or_else(invalid)?);
-                cursor = span.end;
-            } else {
+            if value.is_none() && group.iter().all(|s| !s.comments && s.entries == s.matches.len()) {
+                let first = group.first().ok_or_else(invalid)?;
+                out.extend_from_slice(bytes.get(cursor..first.header.start).ok_or_else(invalid)?);
+                cursor = group.last().ok_or_else(invalid)?.end;
+                continue;
+            }
+            for span in group {
                 for range in &span.matches {
                     out.extend_from_slice(bytes.get(cursor..range.start).ok_or_else(invalid)?);
                     if span.inline.is_some() && range.start == span.header.end {

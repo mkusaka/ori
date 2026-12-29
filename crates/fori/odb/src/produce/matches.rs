@@ -1,13 +1,25 @@
-// Git's delta search consumes a 16-byte window before testing for a
-// copy. A match can then extend back into the pending literal.
-const WINDOW: usize = 16;
+// Sample one word per block of the base, then slide over the target.
+// The match must cover more than the seed to pay for a copy instruction.
+const WINDOW: usize = 8;
+const MIN_COPY: usize = 16;
 #[derive(Default)]
 pub(super) struct Seeds(Vec<u32>);
 
-fn slot(bytes: &[u8], mask: usize) -> Option<usize> {
-    let (a, rest) = bytes.split_first_chunk::<8>()?;
-    let word = u64::from_le_bytes(*a) ^ u64::from_le_bytes(*rest.first_chunk()?).rotate_left(19);
-    Some((word.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & mask)
+fn slot(bytes: &[u8; WINDOW], mask: usize) -> usize {
+    (u64::from_le_bytes(*bytes).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & mask
+}
+
+fn common(mut a: &[u8], mut b: &[u8]) -> usize {
+    let length = a.len();
+    while let (Some((x, left)), Some((y, right))) = (a.split_first_chunk::<8>(), b.split_first_chunk::<8>()) {
+        let diff = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
+        if diff != 0 {
+            return length - a.len() + diff.trailing_zeros() as usize / 8;
+        }
+        a = left;
+        b = right;
+    }
+    length - a.len() + a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 fn varint(mut n: usize, out: &mut Vec<u8>) {
     while n >= 128 {
@@ -45,10 +57,14 @@ impl Seeds {
             return;
         }
         let capacity = (source.len() / 4).clamp(16, 1 << 20).next_power_of_two();
-        self.0.resize(capacity, u32::MAX);
+        self.0.resize(capacity, 0);
         let Some((_, tail)) = source.split_first() else { return };
-        for (i, block) in tail.as_chunks::<WINDOW>().0.iter().enumerate().rev() {
-            if let Some(entry) = slot(block, capacity - 1).and_then(|at| self.0.get_mut(at)) {
+        // A single extra match on a short tree can turn an otherwise
+        // self-contained pack into a thin one. Keep Git's 16-byte spacing
+        // and initial literal budget for these small objects.
+        let stride = if source.len() < 256 { 2 } else { 1 };
+        for (i, block) in tail.as_chunks::<WINDOW>().0.iter().enumerate().step_by(stride).rev() {
+            if let Some(entry) = self.0.get_mut(slot(block, capacity - 1)) {
                 *entry = (i * WINDOW + 1) as u32;
             }
         }
@@ -62,31 +78,38 @@ impl Seeds {
         varint(source.len(), out);
         varint(target.len(), out);
         let mut pending = 0;
-        let mut at = 0;
-        while let Some(tail) = target.get(at..) {
-            if tail.len() < WINDOW + 4 {
-                break;
-            }
-            let literal = at.saturating_sub(pending).saturating_add(WINDOW - 1);
-            // The initial 16 bytes are tentative. Git tests the first
-            // rolling window (source[1..=16]) before enforcing max_size:
-            // a match can absorb the entire leading literal. In SHA-256
-            // even the initial window can exceed the budget for a short blob.
-            if at > 1 && out.len().saturating_add(literal).saturating_add(literal.div_ceil(127)) > limit {
-                return false;
-            }
-            let Some(index) = slot(tail, self.0.len() - 1) else { break };
-            let Some(&offset) = self.0.get(index) else { return false };
-            let mut start = offset as usize;
-            let Some(base) = source.get(start..) else {
-                at += 1;
-                continue;
+        loop {
+            let Some(budget) = limit.checked_sub(out.len()) else { return false };
+            // Each 127 literal bytes cost one opcode. A copy can extend
+            // backwards, including over the first tentative literal.
+            let literal_room = budget - budget.div_ceil(128);
+            let probes = if source.len() < 256 {
+                literal_room.saturating_sub(MIN_COPY - 2).max(2)
+            } else {
+                literal_room.saturating_add(WINDOW)
             };
-            let same = base.iter().zip(tail).take_while(|(a, b)| a == b).count();
-            if same < WINDOW + 4 {
-                at += 1;
-                continue;
+            let Some(tail) = target.get(pending..) else { return false };
+            let mut found = None;
+            for (skip, key) in tail.array_windows::<WINDOW>().take(probes).enumerate() {
+                let Some(&offset) = self.0.get(slot(key, self.0.len() - 1)) else { return false };
+                if offset == 0 {
+                    continue;
+                }
+                let Some(base) = source.get(offset as usize..) else { return false };
+                let Some(rest) = tail.get(skip..) else { return false };
+                let same = common(base, rest);
+                if same >= MIN_COPY {
+                    found = Some((offset as usize, pending + skip, same));
+                    break;
+                }
             }
+            let Some((mut start, mut at, same)) = found else {
+                if tail.len() > literal_room {
+                    return false;
+                }
+                literals(tail, out);
+                return true;
+            };
             let end = at + same;
             let Some(prefix) = source.get(..start) else { return false };
             let Some(literal) = target.get(pending..at) else { return false };
@@ -96,12 +119,8 @@ impl Seeds {
             let Some(bytes) = target.get(pending..at) else { return false };
             literals(bytes, out);
             copy(start, end - at, out);
-            at = end;
-            pending = at;
+            pending = end;
         }
-        let Some(bytes) = target.get(pending..) else { return false };
-        literals(bytes, out);
-        out.len() <= limit
     }
 }
 
@@ -117,6 +136,41 @@ mod tests {
         let mut actual = Vec::new();
         crate::delta::apply(&base, &delta, &mut actual)?;
         assert_eq!(actual, target);
+        Ok(())
+    }
+    #[test]
+    fn bounded_random_edits_round_trip() -> fori_core::Result<()> {
+        let mut state = 0x77ab_53efu32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        };
+        let mut delta = Vec::new();
+        let mut actual = Vec::new();
+        for n in [0, 1, 7, 8, 16, 17, 49, 50, 126, 127, 128, 255, 256, 257, 16384, 65535, 65536, 65537] {
+            for repeated in [false, true] {
+                let base: Vec<_> = (0..n).map(|_| if repeated { 0 } else { next() }).collect();
+                let mut seeds = Seeds::default();
+                for prefix in [0, 1, 17, 128] {
+                    let mut target = vec![next(); prefix];
+                    target.extend_from_slice(&base);
+                    if let Some(byte) = target.get_mut(n / 2) {
+                        *byte ^= next();
+                    }
+                    for limit in [0, 1, 11, n / 2, usize::MAX] {
+                        let encoded = seeds.delta(&base, &target, &mut delta, limit);
+                        assert!(encoded || limit != usize::MAX);
+                        if encoded {
+                            assert!(delta.len() <= limit);
+                            crate::delta::apply(&base, &delta, &mut actual)?;
+                            assert_eq!(actual, target);
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
     #[test]

@@ -422,7 +422,7 @@ fn group_refs<H: HashKind>(
     }
 }
 
-fn superproject(ctx: &Context<'_>) -> Result<Option<std::path::PathBuf>> {
+pub(super) fn superproject(ctx: &Context<'_>) -> Result<Option<std::path::PathBuf>> {
     fn tracked<H: HashKind>(index: &Path, name: &[u8]) -> Result<bool> {
         let base = crate::stage::Snapshot::<H>::read(index)?;
         let mut cursor = base.index.cursor();

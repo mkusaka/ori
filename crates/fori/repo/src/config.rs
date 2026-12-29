@@ -17,6 +17,7 @@ pub struct Source {
 #[derive(Debug)]
 struct Entry {
     source: usize,
+    line: usize,
     key: Range<usize>,
     collision: usize,
     // A ring lets the last-value lookup also yield all values in file order.
@@ -39,7 +40,7 @@ impl Config {
         let base = self.sources.len();
         self.sources.extend(other.sources);
         for e in other.entries {
-            self.push(base + e.source, &other.data[e.key], e.value.map(|r| &other.data[r]))
+            self.push_at(base + e.source, e.line, &other.data[e.key], e.value.map(|r| &other.data[r]))
         }
     }
     pub(crate) fn indexed(&self) -> impl Iterator<Item = (usize, &Source, &[u8], Option<&[u8]>)> {
@@ -52,10 +53,24 @@ impl Config {
     }
     pub fn parse(&mut self, source: Source, bytes: &[u8]) -> Result<()> {
         let id = self.source(source);
-        super::parse(bytes, |k, v| {
-            self.push(id, k, v);
+        super::parse::located(bytes, |line, k, v| {
+            self.push_at(id, line, k, v);
             Ok(())
         })
+        .map_err(|error| match &self.sources[id].file {
+            Some(path) => Error::invalid(format!("{error} in file {}", path.display())),
+            None => error,
+        })
+    }
+    /// Physical line of the last value for a normalized key. Overrides have no file line.
+    pub fn line(&self, key: &[u8]) -> Option<usize> {
+        let hash = self.last.hasher().hash_one(key);
+        let index = self.find(*self.last.get(&hash)?, key)?;
+        self.entry_line(index)
+    }
+    pub fn entry_line(&self, index: usize) -> Option<usize> {
+        let line = self.entries.get(index)?.line;
+        (line != 0).then_some(line)
     }
     fn store(&mut self, b: &[u8]) -> Range<usize> {
         let start = self.data.len();
@@ -63,6 +78,9 @@ impl Config {
         start..self.data.len()
     }
     pub(crate) fn push(&mut self, source: usize, key: &[u8], value: Option<&[u8]>) {
+        self.push_at(source, 0, key, value);
+    }
+    pub(crate) fn push_at(&mut self, source: usize, line: usize, key: &[u8], value: Option<&[u8]>) {
         let i = self.entries.len();
         let hash = self.last.hasher().hash_one(key);
         let head = self.last.insert(hash, i).unwrap_or(usize::MAX);
@@ -74,7 +92,7 @@ impl Config {
             (self.store(key), head, i)
         };
         let value = value.map(|v| self.store(v));
-        self.entries.push(Entry { source, key, collision, next, value });
+        self.entries.push(Entry { source, line, key, collision, next, value });
     }
     fn value(&self, e: &Entry) -> Option<&[u8]> {
         e.value.clone().map(|r| &self.data[r])
@@ -126,6 +144,23 @@ impl Config {
         }
     }
 }
+#[test]
+fn physical_lines_survive_merge_and_syntax_errors() -> Result<()> {
+    let source = || Source { scope: Scope::Local, file: Some("cfg".into()) };
+    let mut config = Config::default();
+    config.parse(source(), b"[x]a=old\n")?;
+    let mut next = Config::default();
+    next.parse(source(), b"# note\r\n[x]\r\nb=plain\na=one\\\ntwo\nflag\n")?;
+    config.append(next);
+    assert_eq!(config.line(b"x.a"), Some(4));
+    assert_eq!(config.line(b"x.flag"), Some(6));
+    assert_eq!(config.entry_line(0), Some(1));
+    for data in [b"# note\n[x\n".as_slice(), b"[x]\na = \"bad\n", b"[x]\na garbage\n"] {
+        assert_eq!(Config::default().parse(source(), data).unwrap_err().to_string(), "bad config line 2 in file cfg");
+    }
+    Ok(())
+}
+
 #[test]
 fn unqueried_entries_share_key_and_value_storage() {
     let mut config = Config::default();

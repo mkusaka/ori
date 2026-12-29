@@ -192,6 +192,18 @@ impl<H: HashKind> OpenPack<'_, H> {
         self.out.sink.flush().map_err(failure)?;
         Ok(Region { file: self.out.sink.file.get_ref().file(), pos, end: self.out.pos })
     }
+    /// Queries must not inflate a large whole blob just to announce its size.
+    pub fn header(&mut self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
+        let mut region = self.region(id)?;
+        let offset = region.pos;
+        let (entry, size) = pack::header::<H>(&mut region, offset)?;
+        if let Entry::Whole(kind) = entry {
+            return Ok((kind, size));
+        }
+        let mut bytes = Vec::new();
+        let kind = self.read(id, &mut bytes)?;
+        Ok((kind, bytes.len() as u64))
+    }
     pub fn read(&mut self, id: &Id<H>, out: &mut Vec<u8>) -> Result<ObjectKind> {
         let mut region = self.region(id)?;
         let mut chain = Vec::new();

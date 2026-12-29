@@ -1,13 +1,6 @@
 use crate::Context;
 use fori_core::{Error, FileMode, Result, TempFile};
-use std::{
-    env,
-    ffi::{OsStr, OsString},
-    fs,
-    io::Write,
-    os::unix::ffi::OsStrExt,
-    process::Command,
-};
+use std::{ffi::OsString, fs, io::Write, os::unix::ffi::OsStringExt, path::Path, process::Command};
 
 pub(crate) fn comment<'a>(ctx: &'a Context<'_>) -> Result<&'a [u8]> {
     let config = &ctx.repo.config;
@@ -18,34 +11,41 @@ pub(crate) fn comment<'a>(ctx: &'a Context<'_>) -> Result<&'a [u8]> {
     Ok(if prefix.eq_ignore_ascii_case(b"auto") { b"#" } else { prefix })
 }
 
-fn program(ctx: &Context<'_>) -> Result<OsString> {
-    let dumb = env::var_os("TERM").is_none_or(|s| s == "dumb");
-    env::var_os("GIT_EDITOR")
-        .or_else(|| ctx.repo.config.get("core.editor").map(|s| OsStr::from_bytes(s).to_owned()))
-        .or_else(|| if dumb { None } else { env::var_os("VISUAL") })
-        .or_else(|| env::var_os("EDITOR"))
-        .or_else(|| (!dumb).then(|| OsString::from("vi")))
+fn program(config: &fori_repo::Config) -> Result<OsString> {
+    crate::var::editor(config)
+        .map(OsString::from_vec)
         .ok_or_else(|| Error::invalid("Terminal is dumb, but EDITOR unset"))
 }
 
+pub(super) fn edit_config(config: &fori_repo::Config, cwd: &Path, path: &Path) -> Result<()> {
+    launch(program(config)?, cwd, path, None)
+}
+
+fn launch(editor: OsString, cwd: &Path, path: &Path, ctx: Option<&Context<'_>>) -> Result<()> {
+    if editor == ":" {
+        return Ok(());
+    }
+    let mut command = Command::new("/bin/sh");
+    let mut script = editor.clone();
+    script.push(" \"$@\"");
+    command.arg("-c").arg(script).arg(editor).arg(path).current_dir(cwd);
+    if let Some(ctx) = ctx {
+        ctx.repo.child_env(&mut command);
+    }
+    if !command.status().map_err(|e| Error::io("run editor", path, e))?.success() {
+        return Err(Error::invalid("there was a problem with the editor"));
+    }
+    Ok(())
+}
+
 pub(crate) fn edit(ctx: &Context<'_>, file: &str, template: &[u8]) -> Result<Vec<u8>> {
-    let editor = program(ctx)?;
+    let editor = program(&ctx.repo.config)?;
     let dir = &ctx.repo.layout.git_dir;
     let path = dir.join(file);
     let mut temp = TempFile::new(dir, if file == "TAG_EDITMSG" { FileMode::Private } else { FileMode::Normal })?;
     temp.write_all(template).map_err(|e| Error::io("write", &path, e))?;
     temp.persist(&path)?;
-    if editor != ":" {
-        let mut command = Command::new("/bin/sh");
-        let mut script = editor.clone();
-        script.push(" \"$@\"");
-        command.arg("-c").arg(script).arg(editor).arg(&path);
-        command.current_dir(ctx.repo.layout.worktree.as_deref().unwrap_or(dir));
-        ctx.repo.child_env(&mut command);
-        if !command.status().map_err(|e| Error::io("run editor", &path, e))?.success() {
-            return Err(Error::invalid("there was a problem with the editor"));
-        }
-    }
+    launch(editor, ctx.repo.layout.worktree.as_deref().unwrap_or(dir), &path, Some(ctx))?;
     fs::read(&path).map_err(|e| Error::io("read", path, e))
 }
 

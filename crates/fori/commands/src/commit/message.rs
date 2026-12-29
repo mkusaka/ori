@@ -43,6 +43,7 @@ pub(super) struct Options {
     pub(super) all: bool,
     pub(super) interactive: bool,
     pub(super) patch: bool,
+    pub(super) patch_settings: crate::add::patch::Settings,
     pub(super) edit: bool,
     pub(super) include_status: bool,
     pub(super) verbose: u8,
@@ -96,6 +97,7 @@ impl Options {
                 b"--all" => opts.all = true,
                 b"--interactive" => opts.interactive = true,
                 b"--patch" => opts.patch = true,
+                option if opts.patch_settings.option(option, &mut iter)? => (),
                 b"--pathspec-file-nul" => nul = true,
                 b"--pathspec-from-file" => {
                     let Some(value) = iter.next() else { return Ok(None) };
@@ -253,6 +255,7 @@ impl Options {
                 _ => opts.paths.push(arg.clone()),
             }
         }
+        opts.patch_settings.check(opts.patch)?;
         if (opts.interactive || opts.patch) && (only || opts.include || opts.all || path_file.is_some() || opts.dry) {
             return Err(Error::unsupported("combined interactive commit"));
         }
@@ -320,8 +323,14 @@ impl Options {
         if opts.message.is_some() && opts.file.is_some() {
             return Err(Error::invalid("options '-m' and '-F' cannot be used together"));
         }
-        if opts.reset_author && (opts.author.is_some() || (!opts.amend && opts.reuse.is_none())) {
-            return Err(Error::invalid("incompatible --reset-author"));
+        if opts.reset_author && opts.author.is_some() {
+            return Err(Error::invalid("options '--reset-author' and '--author' cannot be used together"));
+        }
+        if opts.reset_author && !opts.amend && opts.reuse.is_none() {
+            let pick = ctx.repo.layout.git_dir.join("CHERRY_PICK_HEAD");
+            if !pick.try_exists().map_err(|e| Error::io("stat", &pick, e))? {
+                return Err(Error::invalid("--reset-author can be used only with -C, -c or --amend."));
+            }
         }
         if let Some((kind, _)) = &opts.autosquash
             && *kind != Autosquash::Squash

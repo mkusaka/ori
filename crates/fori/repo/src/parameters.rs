@@ -42,7 +42,10 @@ fn pair(c: &mut Config, id: usize, key: &[u8], value: Option<&[u8]>) -> Result<(
     Ok(())
 }
 fn assignment(c: &mut Config, id: usize, arg: &[u8]) -> Result<()> {
-    let mut parts = arg.splitn(2, |b| *b == b'=');
+    // --config-env can carry '=' in both halves. Its in-memory separator
+    // cannot occur in an argv element or environment value.
+    let separator = if arg.contains(&0) { 0 } else { b'=' };
+    let mut parts = arg.splitn(2, |b| *b == separator);
     pair(c, id, parts.next().ok_or_else(invalid)?, parts.next())
 }
 fn parameters(c: &mut Config, id: usize, mut input: &[u8]) -> Result<()> {
@@ -62,17 +65,29 @@ fn parameters(c: &mut Config, id: usize, mut input: &[u8]) -> Result<()> {
     }
     Ok(())
 }
+fn command_error(message: &str) -> Error {
+    eprintln!("error: {message}");
+    Error::invalid("unable to parse command-line config")
+}
+
 pub(crate) fn command(args: &[OsString]) -> Result<Config> {
     let mut c = Config::default();
     let id = c.source(Source { scope: Scope::Command, file: None });
     if let Some(count) = env::var_os("GIT_CONFIG_COUNT").filter(|v| !v.is_empty()) {
-        let n = count.to_str().ok_or_else(invalid)?.trim_ascii_start().parse::<i32>().map_err(|_| invalid())?;
+        let bogus = || command_error("bogus count in GIT_CONFIG_COUNT");
+        let excessive = || command_error("too many entries in GIT_CONFIG_COUNT");
+        let n = count.to_str().ok_or_else(bogus)?.trim_ascii_start().parse::<i32>().map_err(|e| match e.kind() {
+            std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => excessive(),
+            _ => bogus(),
+        })?;
         if n < 0 {
-            return Err(invalid());
+            return Err(excessive());
         }
         for i in 0..n {
-            let k = env::var_os(format!("GIT_CONFIG_KEY_{i}")).ok_or_else(invalid)?;
-            let v = env::var_os(format!("GIT_CONFIG_VALUE_{i}")).ok_or_else(invalid)?;
+            let k = env::var_os(format!("GIT_CONFIG_KEY_{i}"))
+                .ok_or_else(|| command_error(&format!("missing config key GIT_CONFIG_KEY_{i}")))?;
+            let v = env::var_os(format!("GIT_CONFIG_VALUE_{i}"))
+                .ok_or_else(|| command_error(&format!("missing config value GIT_CONFIG_VALUE_{i}")))?;
             pair(&mut c, id, k.as_bytes(), Some(v.as_bytes()))?
         }
     }

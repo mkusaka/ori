@@ -1,4 +1,5 @@
 //! Project paths from the index or a tree onto the index, worktree, or both.
+pub(crate) mod patch;
 use crate::{
     Context, ExitStatus, checkout_index,
     effects::index::{Action, LockedIndex, Updates},
@@ -24,6 +25,11 @@ struct Options<'a> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let Some((option, rest)) = args.split_first()
+        && matches!(option.as_bytes(), b"-p" | b"--patch")
+    {
+        return patch::run(ctx, patch::Target::Restore, rest);
+    }
     let mut opts = Options::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {

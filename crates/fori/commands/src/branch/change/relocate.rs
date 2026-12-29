@@ -10,7 +10,13 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
     let head = store.resolve(RefName::new(b"HEAD")?)?;
     let (from, to) = match opts.names.as_slice() {
         [to] => {
-            (head.name.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("cannot rename detached HEAD"))?, *to)
+            let verb = if opts.copy { "copy" } else { "rename" };
+            (
+                head.name
+                    .strip_prefix(b"refs/heads/")
+                    .ok_or_else(|| Error::invalid(format!("cannot {verb} the current branch while not on any")))?,
+                *to,
+            )
         }
         [from, to] => (*from, *to),
         _ => return Ok(ExitStatus::Usage),

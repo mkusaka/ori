@@ -1,17 +1,71 @@
 //! Select changes against the exact bytes used to generate each hunk. Do
 //! not hold an index lock while waiting for a user or an external editor.
+mod manual;
+pub(crate) mod pieces;
 use super::{Context, ExitStatus, Snapshot, working};
 use crate::{output_error, revision};
 use fori_core::{Error, HashKind, ObjectKind, Result, hash_object};
 use fori_diff::text::{Workspace, is_binary};
 use fori_work::{Cleaner, Untracked};
+use pieces::{Pieces, Step};
 use std::io::{self, BufRead, Write};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
     Menu,
     Patch,
+    Configured(Settings),
     Edit,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+pub(crate) struct Settings {
+    context: Option<usize>,
+    inter_hunk: Option<usize>,
+    pub(super) manual: bool,
+}
+impl Settings {
+    pub(crate) fn option(&mut self, flag: &[u8], args: &mut std::slice::Iter<'_, std::ffi::OsString>) -> Result<bool> {
+        use std::os::unix::ffi::OsStrExt;
+        let (slot, name, inline) = match flag {
+            b"-U" | b"--unified" => (&mut self.context, "--unified", None),
+            b"--inter-hunk-context" => (&mut self.inter_hunk, "--inter-hunk-context", None),
+            _ if flag.starts_with(b"-U") => (&mut self.context, "--unified", flag.strip_prefix(b"-U")),
+            _ if flag.starts_with(b"--unified=") => (&mut self.context, "--unified", flag.strip_prefix(b"--unified=")),
+            _ if flag.starts_with(b"--inter-hunk-context=") => {
+                (&mut self.inter_hunk, "--inter-hunk-context", flag.strip_prefix(b"--inter-hunk-context="))
+            }
+            _ => return Ok(false),
+        };
+        let n = inline
+            .or_else(|| args.next().map(|s| s.as_bytes()))
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .and_then(|s| s.parse::<i32>().ok())
+            .ok_or_else(|| Error::invalid(format!("'{name}' expects a number")))?;
+        *slot = Some(usize::try_from(n).map_err(|_| Error::invalid(format!("'{name}' cannot be negative")))?);
+        Ok(true)
+    }
+    pub(crate) fn check(self, patch: bool) -> Result<()> {
+        if !patch && self != Self::default() {
+            let flag = if self.manual {
+                "--no-auto-advance"
+            } else if self.context.is_some() {
+                "--unified"
+            } else {
+                "--inter-hunk-context"
+            };
+            return Err(Error::invalid(format!("'{flag}' requires '--interactive/--patch'")));
+        }
+        Ok(())
+    }
+    pub(crate) fn apply(self, unified: &mut fori_diff::text::Unified<'_>) {
+        if let Some(n) = self.context {
+            unified.context = n;
+        }
+        if let Some(n) = self.inter_hunk {
+            unified.inter_hunk = n;
+        }
+    }
 }
 
 struct Selection<'a> {
@@ -39,10 +93,26 @@ pub(crate) fn plan<H: HashKind>(
     specs: &[Vec<u8>],
     mode: Mode,
 ) -> Result<Option<working::CheckedIndex<H>>> {
-    if base.index.extension(b"sdir").is_some() || base.index.conflicts().next().is_some() {
-        return Err(Error::unsupported("patch on sparse or unmerged index"));
+    if base.index.extension(b"sdir").is_some() {
+        return Err(Error::unsupported("patch on sparse index"));
     }
-    let unified = crate::diff_tree::options::configured_patch(&ctx.repo.config)?;
+    let mut unified = crate::diff_tree::options::configured_patch(&ctx.repo.config)?;
+    if let Mode::Configured(settings) = mode {
+        settings.apply(&mut unified);
+    }
+    // Menu selections are already literal repository-relative names. Only
+    // compile user-supplied pathspecs; do not reinterpret a selected filename.
+    let patterns = if matches!(mode, Mode::Configured(_)) && !specs.is_empty() {
+        use std::os::unix::ffi::OsStrExt;
+        let args: Vec<_> = specs.iter().map(|s| std::ffi::OsStr::from_bytes(s).to_owned()).collect();
+        let spec = fori_repo::Pathspec::parse(&ctx.repo.layout.prefix, &args)?;
+        if spec.needs_attributes() {
+            return Err(Error::unsupported("attribute patch pathspec"));
+        }
+        Some(spec)
+    } else {
+        None
+    };
     crate::effects::index::check_write_config(ctx)?;
     let policy = working::policy(ctx)?;
     let store = ctx.objects::<H>()?;
@@ -52,10 +122,25 @@ pub(crate) fn plan<H: HashKind>(
     let mut files = Vec::new();
     for (slot, file) in base.index.slots().zip(&scan.tracked) {
         let e = base.index.entry(slot)?;
-        if e.flags.assume_valid
+        if e.stage != 0
+            || e.flags.assume_valid
             || e.flags.skip_worktree
-            || (!specs.is_empty() && !specs.iter().any(|p| super::matches(p, e.path)))
+            || match &patterns {
+                Some(p) => !p.matches(e.path, None)?,
+                None => !specs.is_empty() && !specs.iter().any(|p| super::matches(p, e.path)),
+            }
         {
+            continue;
+        }
+        if e.mode == 0o160000 && file.is_some_and(|f| f.mode & 0o170000 == 0o040000) {
+            if let Some(tip) = super::gitlink::<H>(ctx, e.path)?
+                && tip != e.id
+            {
+                if mode == Mode::Edit || matches!(mode,Mode::Configured(s) if s.manual) {
+                    return Err(Error::unsupported("manual gitlink patch"));
+                }
+                files.push((e, file, Some(tip)));
+            }
             continue;
         }
         if e.mode & 0o170000 != 0o100000 || file.is_some_and(|f| f.mode & 0o170000 != 0o100000) {
@@ -70,7 +155,7 @@ pub(crate) fn plan<H: HashKind>(
             }
             cleaner.preflight(e.path)?;
         }
-        files.push((e, file));
+        files.push((e, file, None));
     }
     if mode == Mode::Edit && files.len() > 1 {
         return Err(Error::unsupported("multi-file patch editor"));
@@ -79,13 +164,34 @@ pub(crate) fn plan<H: HashKind>(
     let mut workspace = Workspace::default();
     let (mut old, mut new, mut patch) = (Vec::new(), Vec::new(), Vec::new());
     let mut selected = Vec::new();
+    let manual = matches!(mode, Mode::Configured(settings) if settings.manual);
+    let mut pending = Vec::new();
+    let mut retained = 0usize;
     let mut input = io::stdin().lock();
     let mut shown = false;
     let mut binary = false;
     let mut quit = false;
-    for (e, file) in files {
+    let mut links = Vec::new();
+    for (e, file, tip) in files {
         if quit {
             break;
+        }
+        if let Some(tip) = tip {
+            // Only the child HEAD is stageable. Never invent a blob for the
+            // synthetic 'Subproject commit' lines, or stage a dirty suffix.
+            shown = true;
+            let path = String::from_utf8_lossy(e.path);
+            writeln!(ctx.out,"diff --git a/{path} b/{path}\nindex {:.7}..{:.7} 160000\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-Subproject commit {}\n+Subproject commit {tip}",e.id.hex().as_str(),tip.hex().as_str(),e.id).map_err(output_error)?;
+            let decision = answer(ctx.out, &mut input, b"(1/1) Stage this hunk [y,n,q,a,d,?]? ")?;
+            ctx.out.write_all(b"\n").map_err(output_error)?;
+            if matches!(decision, b'y' | b'a') {
+                let stat = file.as_ref().ok_or_else(|| Error::invalid("missing submodule"))?.stat;
+                links.push((e.path, tip, stat));
+            }
+            if decision == b'q' {
+                break;
+            }
+            continue;
         }
         old.clear();
         new.clear();
@@ -140,7 +246,7 @@ pub(crate) fn plan<H: HashKind>(
         header.push(b'\n');
         // Empty additions and deletions have no @@ lines, but the file
         // header is still a selectable change. Never infer assent from EOF.
-        if patch.is_empty() && (file.is_none() || e.flags.intent_to_add) && mode != Mode::Edit {
+        if !manual && patch.is_empty() && (file.is_none() || e.flags.intent_to_add) && mode != Mode::Edit {
             shown = true;
             ctx.out.write_all(&header).map_err(output_error)?;
             let prompt = if file.is_none() {
@@ -185,81 +291,60 @@ pub(crate) fn plan<H: HashKind>(
                 .ok_or_else(|| Error::invalid("no patch hunks"))?;
             chosen.extend_from_slice(edited.get(start..).ok_or_else(|| Error::invalid("edited patch"))?);
         } else {
+            let change_mode = (file.is_some() && !e.flags.intent_to_add && work_mode != e.mode)
+                .then(|| format!("old mode {:o}\nnew mode {work_mode:o}\n", e.mode).into_bytes());
+            let prompt = if file.is_none() {
+                "Stage deletion"
+            } else if e.flags.intent_to_add {
+                "Stage addition"
+            } else {
+                "Stage this hunk"
+            };
+            let mut pieces = Pieces::new(&patch, change_mode, prompt, file.is_some());
+            if manual {
+                retained = retained.saturating_add(header.len()).saturating_add(patch.len());
+                if retained > 128 * 1024 * 1024 {
+                    return Err(Error::invalid("interactive diff too large"));
+                }
+                pending.push(manual::Pending {
+                    path: e.path,
+                    old: (!e.flags.intent_to_add).then_some(e.id),
+                    new: id,
+                    mode: e.mode,
+                    work_mode,
+                    stat,
+                    header,
+                    pieces: pieces.manual(),
+                });
+                continue;
+            }
             ctx.out.write_all(&header).map_err(output_error)?;
-            if file.is_some() && work_mode != e.mode {
-                writeln!(ctx.out, "old mode {:o}\nnew mode {work_mode:o}", e.mode).map_err(output_error)?;
-                match answer(ctx.out, &mut input, b"Stage mode change [y,n,q,?]? ")? {
-                    b'y' => new_mode = work_mode,
-                    b'q' => break,
-                    _ => (),
-                }
-            }
-            let mut offsets = Vec::new();
-            let mut pos = 0usize;
-            for line in patch.split_inclusive(|&c| c == b'\n') {
-                if line.starts_with(b"@@ ") {
-                    offsets.push(pos);
-                }
-                pos = pos.saturating_add(line.len());
-            }
-            let count = offsets.len();
-            offsets.push(patch.len());
-            'hunks: for (i, bounds) in offsets.windows(2).enumerate() {
-                let [start, end] = bounds else { continue };
-                let hunk = patch.get(*start..*end).ok_or_else(|| Error::corrupt("hunk offsets"))?;
-                let action = if file.is_none() {
-                    "deletion [y,n,q,a,d,p,P,?]"
-                } else if e.flags.intent_to_add {
-                    "addition [y,n,q,a,d,e,p,P,?]"
-                } else {
-                    "this hunk [y,n,q,a,d,e,p,P,?]"
-                };
-                let prompt = format!("({}/{count}) Stage {action}? ", i.saturating_add(1));
-                loop {
-                    ctx.out.write_all(hunk).map_err(output_error)?;
-                    match answer(ctx.out, &mut input, prompt.as_bytes())? {
-                        b'y' => chosen.extend_from_slice(hunk),
-                        b'n' => (),
-                        b'a' => {
-                            chosen.extend_from_slice(patch.get(*start..).ok_or_else(|| Error::corrupt("hunk offset"))?);
-                            break 'hunks;
-                        }
-                        b'q' => {
-                            quit = true;
-                            break 'hunks;
-                        }
-                        b'd' => break 'hunks,
-                        b'e' => {
-                            let mut draft = hunk.to_vec();
-                            let accepted = loop {
-                                draft = crate::config::editor::edit(ctx, "addp-hunk-edit.diff", &draft)?;
-                                if draft.is_empty() {
-                                    break false;
-                                }
-                                if edit_hunk(&old, &mut chosen, &draft)? {
-                                    break true;
-                                }
-                                if answer(
-                                    ctx.out,
-                                    &mut input,
-                                    b"Your edited hunk does not apply. Edit again (saying \"no\" discards!) [y/n]? ",
-                                )? != b'y'
-                                {
-                                    break false;
-                                }
-                            };
-                            if !accepted {
-                                continue;
-                            }
-                        }
-                        b'p' | b'P' => continue,
-                        _ => {
-                            ctx.out.write_all(b"y - stage this hunk\nn - skip this hunk\nq - stop selecting\na - stage the rest of this file\nd - skip the rest of this file\ne - edit this hunk\n").map_err(output_error)?;
-                            continue;
-                        }
+            loop {
+                match pieces.ask(ctx.out, &mut input)? {
+                    Step::Done => break,
+                    Step::Quit => {
+                        quit = true;
+                        break;
                     }
-                    break;
+                    Step::Edit(mut draft) => loop {
+                        draft = crate::config::editor::edit(ctx, "addp-hunk-edit.diff", &draft)?;
+                        if draft.is_empty() || pieces.edited(&old, &draft)? {
+                            break;
+                        }
+                        if answer(
+                            ctx.out,
+                            &mut input,
+                            b"Your edited hunk does not apply. Edit again (saying \"no\" discards!) [y/n]? ",
+                        )? != b'y'
+                        {
+                            break;
+                        }
+                    },
                 }
+            }
+            chosen = pieces.assemble()?;
+            if pieces.mode_selected() || e.flags.intent_to_add && !chosen.is_empty() {
+                new_mode = work_mode;
             }
             ctx.out.write_all(b"\n").map_err(output_error)?;
         }
@@ -278,20 +363,32 @@ pub(crate) fn plan<H: HashKind>(
         }
         // Only the full, unchanged worktree image can vouch for stat data.
         // A partial or edited hunk must remain visible to diff-files.
-        let stat = if new_mode == work_mode && data == new { stat } else { Default::default() };
+        let stat = if mode != Mode::Edit && new_mode == work_mode && data == new { stat } else { Default::default() };
         selected.push(Selection { path: e.path, mode: new_mode, data, stat });
+    }
+    drop(cleaner);
+    if !pending.is_empty() {
+        selected = manual::choose(ctx, pending, &mut input)?;
     }
     if !shown {
         ctx.out
             .write_all(if binary { b"Only binary files changed.\n" } else { b"No changes.\n" })
             .map_err(output_error)?;
     }
-    if selected.is_empty() {
+    if selected.is_empty() && links.is_empty() {
         return Ok(None);
+    }
+    for &(path, tip, _) in &links {
+        if super::gitlink::<H>(ctx, path)? != Some(tip) {
+            return Err(Error::invalid("submodule HEAD changed during selection"));
+        }
     }
     let held = working::LockedIndex::reserve(ctx, &base)?;
     let mut tx = store.transaction();
     let mut updates = working::Updates::for_image(&base);
+    for (path, tip, stat) in links {
+        updates.push(path, working::Action::Stage(0, tip, 0o160000, stat, Default::default()));
+    }
     for file in selected {
         let action = if file.mode == 0 {
             working::Action::Remove
@@ -302,7 +399,6 @@ pub(crate) fn plan<H: HashKind>(
         updates.push(file.path, action);
     }
     tx.commit()?;
-    drop(cleaner);
     held.bind(base)?.check(ctx, updates).map(Some)
 }
 

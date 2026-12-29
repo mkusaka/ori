@@ -30,7 +30,32 @@ pub(super) struct Options<'a> {
     pub strategy: fori_diff::merge::Options<'a>,
 }
 
-pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Options<'a>> {
+pub(super) fn branch(ctx: &Context<'_>, head: &[u8]) -> Result<Vec<OsString>> {
+    let Some(name) = head.strip_prefix(b"refs/heads/") else { return Ok(Vec::new()) };
+    let key = [b"branch.".as_slice(), name, b".mergeoptions"].concat();
+    let Some((_, _, raw)) = ctx.repo.config.entries().rev().find(|(_, k, _)| *k == key) else {
+        return Ok(Vec::new());
+    };
+    let key = String::from_utf8_lossy(&key);
+    let raw = raw.ok_or_else(|| Error::invalid(format!("missing value for '{key}'")))?;
+    let defaults = crate::alias::split(raw).map_err(|e| Error::invalid(format!("Bad {key} string: {e}")))?;
+    // The two option lists have separate argument boundaries. Never let a
+    // setting consume a positional argument from the command line.
+    let mut words = defaults.iter();
+    while let Some(arg) = words.next() {
+        match arg.as_bytes() {
+            b"-m" | b"--message" | b"-F" | b"--file" | b"--into-name" | b"-s" | b"--strategy" | b"-X" => {
+                words.next().ok_or_else(|| Error::invalid("missing branch merge option value"))?;
+            }
+            b"--" => return Err(Error::unsupported("branch merge option delimiter")),
+            s if !s.starts_with(b"-") => return Err(Error::unsupported("branch merge operand")),
+            _ => (),
+        }
+    }
+    Ok(defaults)
+}
+
+pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [OsString]) -> Result<Options<'a>> {
     let config = &ctx.repo.config;
     // The last spelling wins. Git treats future style names as diffstat,
     // and parses only textual booleans here, not arbitrary integers.
@@ -70,7 +95,7 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Optio
     let mut into = None;
     let mut message: Option<Vec<u8>> = None;
     let mut options = true;
-    let mut args = args.iter().map(|arg| arg.as_bytes());
+    let mut args = defaults.iter().chain(args).map(|arg| arg.as_bytes());
     while let Some(arg) = args.next() {
         if !options || !arg.starts_with(b"-") {
             if name.replace(arg).is_some() {

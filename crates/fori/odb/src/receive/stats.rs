@@ -1,7 +1,7 @@
 use super::{Batch, Entry, Resolver, Verified, invalid, scan};
-use crate::PackIndex;
+use crate::{PackIndex, index::PackStamp, pack::Region};
 use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
-use std::collections::HashMap;
+use std::{collections::HashMap, fs::File};
 
 #[derive(Debug)]
 pub struct PackStat<H: HashKind> {
@@ -18,7 +18,7 @@ impl<H: HashKind> PackStat<H> {
     /// Standalone verification has no local object database for collision checks.
     /// Never treat the caller's working directory as an object store.
     pub fn verify_file(index: &PackIndex<H>, diagnostic: Option<&mut Option<Vec<Self>>>) -> Result<Vec<Self>> {
-        let batch = index.scan_file()?;
+        let batch = index.scan_file(&index.open_for_scan()?)?;
         let result = batch.verify_index(index);
         if result.is_err()
             && let Some(out) = diagnostic
@@ -34,14 +34,40 @@ impl<H: HashKind> PackIndex<H> {
     /// deltas. Unlike receiving a foreign pack, this must not compare every
     /// existing object to itself or allocate per-object display statistics.
     pub fn verify_contents(&self) -> Result<()> {
-        self.scan_file()?.check_index(self)
+        self.check_file(&self.open_for_scan()?, false)
     }
 
-    fn scan_file(&self) -> Result<Batch<H>> {
-        let file = std::fs::File::open(&self.path).map_err(|e| Error::io("open", &self.path, e))?;
-        let mut batch = scan::<H>(&file, std::io::sink(), false)?;
+    fn open_for_scan(&self) -> Result<File> {
+        File::open(&self.path).map_err(|e| Error::io("open", &self.path, e))
+    }
+
+    /// Check exactly the inode selected for compressed reuse, without
+    /// disturbing any cursor held by another reader of the descriptor.
+    pub(crate) fn verify_file(&self, file: &File) -> Result<()> {
+        self.check_file(file, true)
+    }
+
+    fn check_file(&self, file: &File, reuse: bool) -> Result<()> {
+        let stamp = || file.metadata().map(PackStamp::from).map_err(|e| Error::io("stat", &self.path, e));
+        let before = stamp()?;
+        // Only the producer can reuse a completed check. Explicit checks and
+        // retirement verification still read, inflate and hash every entry.
+        if reuse && self.verified.get() == Some(&before) {
+            return Ok(());
+        }
+        self.scan_file(file)?.check_index(self)?;
+        if before != stamp()? {
+            return Err(Error::corrupt("pack changed during verification"));
+        }
+        let _ = self.verified.set(before);
+        Ok(())
+    }
+
+    fn scan_file(&self, file: &File) -> Result<Batch<H>> {
+        let end = file.metadata().map_err(|e| Error::io("stat", &self.path, e))?.len();
+        let mut batch = scan::<H>(Region { file, pos: 0, end }, std::io::sink(), false)?;
         let mut resolver = Resolver {
-            file: &file,
+            file,
             offsets: Default::default(),
             ids: Default::default(),
             cache: Default::default(),
@@ -78,15 +104,12 @@ impl<H: HashKind> Batch<H> {
         if batch.checksum != index.checksum() || batch.items.len() != index.count() {
             return Err(invalid());
         }
+        index.verify_names()?;
         let order = index.reverse()?;
         verify_reverse(index)?;
         for (item, &(offset, row)) in batch.items.iter().zip(order) {
             let (id, _) = item.resolved.ok_or_else(invalid)?;
-            if item.offset != offset
-                || index.id(row)? != id
-                || index.find(&id)? != Some(offset)
-                || index.crc(row)?.is_some_and(|crc| crc != item.crc)
-            {
+            if item.offset != offset || index.id(row)? != id || index.crc(row)?.is_some_and(|crc| crc != item.crc) {
                 return Err(invalid());
             }
         }

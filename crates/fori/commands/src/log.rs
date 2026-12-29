@@ -85,6 +85,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                 diff.extend_from_slice(iter.as_slice());
                 break;
             }
+            b"--graph" => return Err(Error::unsupported("--graph history drawing")),
             b"--oneline" => {
                 fmt.style = b"oneline".to_vec();
                 fmt.abbrev = true;

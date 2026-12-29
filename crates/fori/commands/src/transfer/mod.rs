@@ -61,7 +61,8 @@ pub(super) fn allowed(config: &Config, protocol: &str, from_user: bool) -> Resul
     let key = format!("protocol.{protocol}.allow");
     let policy = config.raw(&key).or_else(|| config.raw("protocol.allow"));
     let user = match policy {
-        None => protocol == "file",
+        None if protocol == "ext" => return Ok(false),
+        None => matches!(protocol, "file" | "fd"),
         Some(Some(value)) if value.eq_ignore_ascii_case(b"always") => false,
         Some(Some(value)) if value.eq_ignore_ascii_case(b"never") => return Ok(false),
         Some(Some(value)) if value.eq_ignore_ascii_case(b"user") => true,

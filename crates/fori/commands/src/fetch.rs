@@ -219,7 +219,21 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
             _ => return Err(Error::unsupported("remote tag policy")),
         };
     }
-    let mut specs = rest.map(Spec::fetch).collect::<Result<Vec<_>>>()?;
+    // The two arguments `tag NAME` are one explicit, updating refspec.
+    let mut expanded = Vec::new();
+    let mut specs = if rest.as_slice().contains(&b"tag".as_slice()) {
+        while let Some(arg) = rest.next() {
+            expanded.push(if arg == b"tag" {
+                let name = rest.next().ok_or_else(|| Error::invalid("You need to specify a tag name."))?;
+                std::borrow::Cow::Owned([b"refs/tags/".as_slice(), name, b":refs/tags/", name].concat())
+            } else {
+                std::borrow::Cow::Borrowed(arg)
+            });
+        }
+        expanded.iter().map(|s| Spec::fetch(s)).collect::<Result<Vec<_>>>()?
+    } else {
+        rest.map(Spec::fetch).collect::<Result<Vec<_>>>()?
+    };
     let mut input = Vec::new();
     if stdin {
         const LIMIT: u64 = 64 * 1024 * 1024;

@@ -47,6 +47,20 @@ def config_file(r):
     yield step('config', 'remove-section', '--file', 'cfg', 'unchanged')
 
 
+def config_types(r):
+    r.write('cfg', b'[sec]\nflag\nx=2\nsize=1M\ncolour=red\npath=:(optional)cfg\npath=:(optional)missing\n')
+    for kind in ('int', 'bool', 'bool-or-int', 'bool-or-str', 'path', 'color'):
+        yield step('config', 'list', '-f', 'cfg', '--type=' + kind, '--show-origin', '-z')
+    yield step('config', 'get', '-f', 'cfg', '--path', '--show-scope', 'sec.path')
+    yield step('config', '-f', 'cfg', '--int', 'sec.colour')
+    yield step('config', '-f', 'cfg', '--path', 'sec.flag')
+    yield step('config', '-f', 'cfg', '--bool', '--type=int', 'sec.x')
+    yield step('config', 'get', '--type=color', '--default=red', '')
+    yield step('config', '--default=x', '--unset', 'sec.x')
+    yield step('config', 'a.b=false')
+    yield step('config')
+
+
 def config_inline(r):
     r.write('cfg', b'bare = keep\n[sec] key = old\n\tother = x\n[next]   value = line\n')
     yield step('config', '--file', 'cfg', 'sec.key', 'new')
@@ -506,7 +520,10 @@ def notes(r):
     yield step('notes', 'append', '-m', 'more')
     yield step('notes', 'list', 'HEAD')
     r.setup('commit', '-qm', 'next', '--allow-empty')
-    yield step('notes', 'copy', 'HEAD~', 'HEAD')
+    yield step('notes', 'copy', 'HEAD~')
+    yield step('notes', '--ref', 'commits^{tree}', 'show')
+    yield step('notes', '--ref', 'commits@{1}', 'show', 'HEAD~')
+    yield step('notes', 'prune', '-n')
     yield step('notes')
     yield step('notes', 'add', '-f', '-m', 'new')
     yield step('notes', 'remove', 'HEAD~')
@@ -517,6 +534,10 @@ def notes(r):
     r.write('message', b'file note\n')
     yield step('notes', '--ref=other', 'add', '-F', 'message')
     yield step('notes', '--ref=notes/other', 'show')
+    yield step('notes', '--ref=other', 'copy', '--stdin', data=b'HEAD HEAD~\n')
+    yield step('notes', '--ref=other', 'show', 'HEAD~')
+    yield step('notes', 'add', '-f', '-m', '\n', '-m', 'first', '-m', '\n\n', '-m', 'second', '-m', '\n')
+    yield step('notes', 'show')
 
 
 def migration(r):
@@ -691,7 +712,7 @@ def tags(r):
     yield step('tag', '-d', 'v1', 'v2')
 
 
-cases = {'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
+cases = {'names.config-types': config_types, 'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
          'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.migration': migration, 'names.update-log': update_log,
          'names.orphan': orphan, 'names.repairs': repairs, 'names.packed-header': packed_header, 'names.table-options': table_options,
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,

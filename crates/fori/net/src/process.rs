@@ -1,5 +1,7 @@
 //! Caller supplies already parsed endpoints, after checking protocol policy.
+mod external;
 use crate::invalid;
+pub use external::external_command;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::{
     env,

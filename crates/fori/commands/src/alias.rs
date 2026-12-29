@@ -20,22 +20,28 @@ pub(super) enum Resolution {
 }
 
 fn lookup<'a>(config: &'a Config, name: &[u8]) -> Result<Option<&'a [u8]>> {
-    for (_, key, value) in config.entries().rev() {
+    for (source, key, value) in config.entries().rev() {
         let Some(alias) = key.strip_prefix(b"alias.") else { continue };
         let matches = match alias.strip_suffix(b".command") {
             Some(sub) if !sub.is_empty() => sub == name,
             _ => alias.strip_prefix(b".").unwrap_or(alias).eq_ignore_ascii_case(name),
         };
         if matches {
-            return value
-                .map(Some)
-                .ok_or_else(|| Error::invalid(format!("missing value for '{}'", String::from_utf8_lossy(key))));
+            return value.map(Some).ok_or_else(|| {
+                let missing = format!("missing value for '{}'", String::from_utf8_lossy(key));
+                if let (Some(path), Some(line)) = (&source.file, config.line(key)) {
+                    eprintln!("error: {missing}");
+                    Error::invalid(format!("bad config line {line} in file {}", path.display()))
+                } else {
+                    Error::invalid(missing)
+                }
+            });
         }
     }
     Ok(None)
 }
 
-fn split(value: &[u8]) -> Result<Vec<OsString>> {
+pub(super) fn split(value: &[u8]) -> Result<Vec<OsString>> {
     let mut quote = None;
     let mut args = Vec::new();
     let mut word = Vec::new();
@@ -70,7 +76,8 @@ fn inherit_config(cmd: &mut Command, overrides: &[OsString]) -> Result<()> {
         .parse::<usize>()
         .map_err(|_| Error::invalid("invalid GIT_CONFIG_COUNT"))?;
     for arg in overrides {
-        let mut split = arg.as_bytes().splitn(2, |&b| b == b'=');
+        let separator = if arg.as_bytes().contains(&0) { 0 } else { b'=' };
+        let mut split = arg.as_bytes().splitn(2, |&b| b == separator);
         let key = split.next().unwrap_or_default();
         let value = split.next().unwrap_or(b"true");
         cmd.env(format!("GIT_CONFIG_KEY_{n}"), OsStr::from_bytes(key));
@@ -79,6 +86,35 @@ fn inherit_config(cmd: &mut Command, overrides: &[OsString]) -> Result<()> {
     }
     cmd.env("GIT_CONFIG_COUNT", n.to_string());
     Ok(())
+}
+
+// The human GIT_TRACE stream quotes empty arguments and shell punctuation.
+// Keep it separate from trace2's machine-readable event and perf streams.
+pub(super) fn trace<'a>(label: &str, args: impl Iterator<Item = &'a OsStr>) {
+    let mut line = format!("trace: {label}:").into_bytes();
+    for arg in args {
+        let word = arg.as_bytes();
+        line.push(b' ');
+        if !word.is_empty() && word.iter().all(|c| c.is_ascii_alphanumeric() || b"+,-./:=@_^".contains(c)) {
+            line.extend_from_slice(word);
+        } else {
+            line.push(b'\'');
+            for &c in word {
+                if matches!(c, b'\'' | b'!') {
+                    line.extend_from_slice(&[b'\'', b'\\', c, b'\'']);
+                } else {
+                    line.push(c);
+                }
+            }
+            line.push(b'\'');
+        }
+    }
+    line.push(b'\n');
+    let _ = io::stderr().write_all(&line);
+}
+
+fn tracing() -> bool {
+    std::env::var_os("GIT_TRACE").is_some_and(|v| matches!(v.as_bytes(), b"1" | b"2"))
 }
 
 fn run(cmd: &mut Command) -> Result<Option<Resolution>> {
@@ -126,10 +162,34 @@ pub(super) fn resolve(
         if let Some(tree) = options.worktree {
             cmd.env("GIT_WORK_TREE", tree);
         }
-        if let Some(done) = run(cmd.current_dir(cwd).args(args))? {
+        cmd.current_dir(cwd).args(args);
+        if tracing() {
+            for label in ["exec", "run_command"] {
+                trace(label, std::iter::once(cmd.get_program()).chain(cmd.get_args()));
+            }
+        }
+        if let Some(done) = run(&mut cmd)? {
             return Ok(done);
         }
     }
+    if let Some(alias) = configured(name, args, cwd, options, seen, exec)? {
+        return Ok(alias);
+    }
+    let _ = writeln!(io::stderr(), "git: '{}' is not a git command. See 'git --help'.", name.to_string_lossy());
+    Ok(Resolution::Done(ExitStatus::Code(1)))
+}
+
+// Deprecated builtins are the sole exception to builtin-first dispatch. Do
+// not run a dashed helper when looking up a possible shadowing alias.
+pub(super) fn configured(
+    name: &OsStr,
+    args: &[OsString],
+    cwd: &Path,
+    options: &DiscoverOptions<'_>,
+    seen: &mut Vec<OsString>,
+    exec: Option<&OsStr>,
+) -> Result<Option<Resolution>> {
+    let key = name.as_bytes();
     let repo = match Repository::discover_with(cwd, options) {
         Ok(repo) => Some(repo),
         Err(e) if matches!(e.reason(),Reason::Invalid(msg) if msg=="not a git repository") => None,
@@ -143,18 +203,11 @@ pub(super) fn resolve(
         &standalone
     };
     let Some(value) = lookup(config, key)? else {
-        let _ = writeln!(io::stderr(), "git: '{}' is not a git command. See 'git --help'.", name.to_string_lossy());
-        return Ok(Resolution::Done(ExitStatus::Code(1)));
+        return Ok(None);
     };
     if matches!(args,[arg] if arg=="-h") {
         let _ =
             writeln!(io::stderr(), "'{}' is aliased to '{}'", name.to_string_lossy(), String::from_utf8_lossy(value));
-    }
-    if seen.iter().any(|alias| alias == name) {
-        return Err(Error::invalid(format!(
-            "alias loop detected: expansion of '{}' does not terminate",
-            name.to_string_lossy()
-        )));
     }
     seen.push(name.to_owned());
     if let Some(script) = value.strip_prefix(b"!") {
@@ -174,7 +227,14 @@ pub(super) fn resolve(
             inherit_config(&mut cmd, options.overrides)?;
         }
         helper_path(&mut cmd, exec);
-        return run(&mut cmd)?.ok_or_else(|| Error::invalid("cannot run shell alias"));
+        if tracing() {
+            trace(
+                "run_command",
+                std::iter::once(OsStr::from_bytes(script)).chain(args.iter().map(OsString::as_os_str)),
+            );
+            trace("start_command", std::iter::once(cmd.get_program()).chain(cmd.get_args()));
+        }
+        return run(&mut cmd)?.map(Some).ok_or_else(|| Error::invalid("cannot run shell alias"));
     }
     let mut expanded = split(value)?;
     let mut words = expanded.iter();
@@ -186,11 +246,31 @@ pub(super) fn resolve(
             }
             None | Some(b"") => return Err(Error::invalid("empty alias")),
             Some(word) if word.starts_with(b"-") => return Err(Error::invalid("alias changes environment variables")),
-            _ => break,
+            Some(word) => {
+                if word == key {
+                    return Err(Error::invalid(format!("recursive alias: {}", name.to_string_lossy())));
+                }
+                if let Some(start) = seen.iter().position(|a| a.as_bytes() == word) {
+                    let first = seen.first().ok_or_else(|| Error::invalid("empty alias chain"))?;
+                    let mut message =
+                        format!("alias loop detected: expansion of '{}' does not terminate:", first.to_string_lossy());
+                    for (i, a) in seen.iter().enumerate() {
+                        message.push_str("\n  ");
+                        message.push_str(&a.to_string_lossy());
+                        if i == start {
+                            message.push_str(" <==");
+                        } else if i.saturating_add(1) == seen.len() {
+                            message.push_str(" ==>");
+                        }
+                    }
+                    return Err(Error::invalid(message));
+                }
+                break;
+            }
         }
     }
     expanded.extend_from_slice(args);
-    Ok(Resolution::Expand(expanded))
+    Ok(Some(Resolution::Expand(expanded)))
 }
 
 #[cfg(test)]

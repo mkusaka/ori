@@ -80,5 +80,13 @@ fn ten_of_twenty_thousand() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(out.bytes, run(&["show"], b"")?);
     println!("show / 20,000: {} additional history object reads after classifying the tip", READS.get());
     assert_eq!(READS.get(), 0);
+    let mut graph = Output::default();
+    let result = crate::options::dispatch(
+        &["-C".into(), root.0.clone().into_os_string(), "log".into(), "--graph".into()],
+        &mut graph,
+    );
+    assert!(matches!(result, Err(ref e) if matches!(e.reason(), fori_core::Reason::Unsupported(_))));
+    assert!(graph.bytes.is_empty());
+    println!("log --graph: explicitly unsupported before any stdout");
     Ok(())
 }

@@ -1,6 +1,6 @@
 use super::{
     options::{Names, Options},
-    queue::{Queue, name},
+    queue::{Pair, Queue, name},
     render::{File, Render},
 };
 use crate::output_error;
@@ -20,6 +20,10 @@ pub(super) struct Batches<'a, H: HashKind> {
     pub minimum: usize,
     pub full_raw: bool,
     pub high: bool,
+}
+
+fn identical_move<H: HashKind>(opts: &Options, p: &Pair<H>) -> bool {
+    (opts.stat || opts.numstat) && !opts.unified.force_text && p.from.is_some() && p.old.id == p.new.id && blob(p.old)
 }
 
 fn blob<H: HashKind>(item: Item<H>) -> bool {
@@ -92,6 +96,9 @@ impl<'a, H: HashKind> Batches<'a, H> {
                     if p.status == b'U' {
                         continue;
                     }
+                    if identical_move(opts, p) && q.content(p.old.id).is_none() {
+                        self.ids.push(p.old.id);
+                    }
                     for item in [p.old, p.new] {
                         if !blob(item) {
                             continue;
@@ -114,7 +121,11 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 let path = name(&q.paths, pair.path.clone())?;
                 let from = pair.from.clone().map(|r| name(&q.paths, r)).transpose()?;
                 let dirty = pair.dirty != *b"..";
-                let (old, new) = if opts.bodies() && pair.status != b'U' && (pair.old.id != pair.new.id || dirty) {
+                let (old, new) = if identical_move(opts, pair) {
+                    // Stat needs the binary classification even for an exact rename.
+                    let data = body(&mut self.reader, q, pair.old, false, &mut self.old, &mut results)?;
+                    (data, data)
+                } else if opts.bodies() && pair.status != b'U' && (pair.old.id != pair.new.id || dirty) {
                     (
                         body(&mut self.reader, q, pair.old, dirty && opts.reverse, &mut self.old, &mut results)?,
                         body(&mut self.reader, q, pair.new, dirty && !opts.reverse, &mut self.new, &mut results)?,
@@ -122,6 +133,8 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 } else {
                     (b"".as_slice(), b"".as_slice())
                 };
+                #[cfg(test)]
+                tests::observe(new);
                 changed |=
                     out.file(opts, File { pair, from, path, old, new, widths, high: self.high }, self.full_raw, links)?;
             }
@@ -129,3 +142,6 @@ impl<'a, H: HashKind> Batches<'a, H> {
         Ok(changed)
     }
 }
+
+#[cfg(test)]
+mod tests;

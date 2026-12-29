@@ -2,6 +2,7 @@
 use fori_core::{Error, Result};
 use std::io::{BufRead, Read};
 
+pub(crate) mod cache;
 mod client;
 pub(crate) mod store;
 pub(crate) use client::{run, standalone};

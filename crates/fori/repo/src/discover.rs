@@ -344,6 +344,21 @@ fn explicit_bare_only(config: &Config) -> Result<bool> {
     }
     Ok(explicit)
 }
+fn reference_backend(value: &[u8]) -> Result<RefStorage> {
+    match value {
+        b"files" => Ok(RefStorage::Files),
+        b"reftable" => Ok(RefStorage::Reftable),
+        _ => Err(Error::unsupported("reference storage URI or backend")),
+    }
+}
+
+#[test]
+fn alternate_reference_stores_never_fall_back_to_local_refs() {
+    for uri in [b"files://elsewhere".as_slice(), b"reftable://.", b"unknown:", b"files:", b""] {
+        assert!(matches!(reference_backend(uri), Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_))));
+    }
+}
+
 impl Repository {
     /// Probe only the supplied directory or gitfile, without reading config
     /// or searching parents. A literal directory retains its input spelling.
@@ -422,11 +437,10 @@ impl Repository {
                         format = Format::from_name(v.unwrap_or_default())
                             .ok_or_else(|| Error::unsupported("object format"))?
                     }
-                    b"refstorage" if version == 1 => {
-                        ref_storage = match v {
-                            Some(b"files") => RefStorage::Files,
-                            Some(b"reftable") => RefStorage::Reftable,
-                            _ => return Err(Error::unsupported("reference storage")),
+                    b"refstorage" => {
+                        ref_storage = reference_backend(v.unwrap_or_default())?;
+                        if version == 0 {
+                            return Err(Error::invalid("extension requires version 1"));
                         }
                     }
                     b"noop-v1" if version == 1 => (),
@@ -441,7 +455,6 @@ impl Repository {
                     }
                     b"noop-v1"
                     | b"objectformat"
-                    | b"refstorage"
                     | b"objectstorage"
                     | b"compatobjectformat"
                     | b"relativeworktrees"
@@ -454,6 +467,13 @@ impl Repository {
                     _ => return Err(Error::unsupported("repository extension")),
                 }
             }
+        }
+        // Never publish to the default stack when an alternate backend was requested.
+        if !nested
+            && let Some(value) = env::var_os("GIT_REF_STORAGE_FORMAT").or_else(|| env::var_os("GIT_REFERENCE_BACKEND"))
+            && reference_backend(value.as_bytes())? != ref_storage
+        {
+            return Err(Error::unsupported("reference storage override"));
         }
         let precious_objects = local.boolean("extensions.preciousobjects", false)?;
         let partial_clone = local.get("extensions.partialclone").map(Vec::from);

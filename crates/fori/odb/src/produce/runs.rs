@@ -106,6 +106,11 @@ impl<'a, H: HashKind> Source<'a, H> {
         fallback: &mut Vec<Id<H>>,
         buf: &mut [u8],
     ) -> Result<()> {
+        // Only an index checked against resolved IDs can supply rows to
+        // the installer. A valid CRC alone authenticates no object name.
+        if out.rows.is_some() {
+            self.index.verify_file(&self.file)?;
+        }
         let mut written = HashMap::with_capacity(self.records.len());
         let mut rest = self.records.as_slice();
         while let Some(first) = rest.first() {
@@ -156,6 +161,9 @@ impl<'a, H: HashKind> Source<'a, H> {
                     flush(out, bytes, &mut span)?;
                     out.delta_header(delta.id, delta.pos, delta.size)?;
                     span.start = a.checked_add(delta.skip).ok_or_else(invalid)?;
+                    out.encoded_row(rec.id, pos, raw.get(delta.skip..).ok_or_else(invalid)?);
+                } else {
+                    out.row(rec.id, pos, rec.crc);
                 }
                 span.end = b;
                 out.stats.record(item.location.depth != 0, true);
@@ -206,6 +214,8 @@ impl<'a, H: HashKind> Source<'a, H> {
         buf: &mut [u8],
     ) -> Result<()> {
         let mut crc = crc32fast::Hasher::new();
+        let pos = out.pos;
+        let mut rewritten = None;
         let mut at = rec.start;
         while at < rec.end {
             let n = (rec.end - at).min(buf.len() as u64) as usize;
@@ -220,17 +230,23 @@ impl<'a, H: HashKind> Source<'a, H> {
                 };
                 if let Some(delta) = item.rewrite {
                     out.delta_header(delta.id, delta.pos, delta.size)?;
+                    rewritten = out.header_crc();
                     skip = delta.skip;
                 }
                 out.stats.record(item.location.depth != 0, true);
                 written.insert(at, item.location);
             }
-            out.send(bytes.get(skip..).ok_or_else(invalid)?)?;
+            let payload = bytes.get(skip..).ok_or_else(invalid)?;
+            if let Some(hash) = &mut rewritten {
+                hash.update(payload);
+            }
+            out.send(payload)?;
             at += n as u64;
         }
         if crc.finalize() != rec.crc {
             return Err(Error::corrupt("bad packed object CRC"));
         }
+        out.row(rec.id, pos, rewritten.map_or(rec.crc, crc32fast::Hasher::finalize));
         Ok(())
     }
 }

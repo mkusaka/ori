@@ -9,6 +9,7 @@ pub(super) enum Action {
     Unset,
     Rename,
     Remove,
+    Edit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,7 +30,7 @@ impl Kind {
             b"bool-or-int" => Ok(Self::BoolOrInt),
             b"bool-or-str" => Ok(Self::BoolOrStr),
             b"path" => Ok(Self::Path),
-            b"color" | b"expiry-date" => Err(Error::unsupported("config value type")),
+            b"expiry-date" => Err(Error::unsupported("config value type")),
             _ => Err(Error::invalid(format!("unrecognized --type argument, {}", String::from_utf8_lossy(name)))),
         }
     }
@@ -62,6 +63,8 @@ pub(super) struct Args<'a> {
     pub origin: bool,
     pub kind: Option<Kind>,
     pub default: Option<&'a [u8]>,
+    pub color: bool,
+    pub color_raw: bool,
 }
 
 impl<'a> Args<'a> {
@@ -70,6 +73,7 @@ impl<'a> Args<'a> {
         let mut args = args.iter().map(|s| s.as_bytes()).peekable();
         let mut action = match args.peek().copied() {
             Some(b"get") => Some(Get),
+            Some(b"edit") => Some(Edit),
             Some(b"set") => Some(Set),
             Some(b"unset") => Some(Unset),
             Some(b"list") => Some(List),
@@ -82,6 +86,7 @@ impl<'a> Args<'a> {
             args.next();
         }
         let mut opts = Self::default();
+        let mut selected = None;
         while let Some(arg) = args.next() {
             if arg == b"--" {
                 opts.operands.extend(args);
@@ -113,14 +118,37 @@ impl<'a> Args<'a> {
                 continue;
             }
             match key {
-                b"--type" => opts.kind = Some(Kind::parse(required()?)?),
+                b"--type" | b"--bool" | b"--int" | b"--bool-or-int" | b"--bool-or-str" | b"--path"
+                | b"--expiry-date" => {
+                    let name = if key == b"--type" {
+                        required()?
+                    } else if value.is_none() {
+                        key.strip_prefix(b"--").unwrap_or_default()
+                    } else {
+                        return Err(Error::unsupported("config option value"));
+                    };
+                    if selected.replace(name).is_some_and(|old| old != name) {
+                        eprintln!("error: only one type at a time");
+                        return Ok(None);
+                    }
+                    opts.color = name == b"color";
+                    if !opts.color {
+                        opts.kind = Some(Kind::parse(name)?);
+                    }
+                }
                 b"--default" => opts.default = Some(required()?),
                 b"--value" => opts.pattern = Some(required()?),
                 _ if value.is_some() => return Err(Error::unsupported("config option value")),
-                b"--bool" | b"--int" | b"--bool-or-int" | b"--bool-or-str" | b"--path" | b"--expiry-date" => {
-                    opts.kind = Some(Kind::parse(key.strip_prefix(b"--").unwrap_or_default())?);
+                b"--no-type" => {
+                    selected = None;
+                    opts.kind = None;
+                    opts.color = false;
                 }
-                b"--no-type" => opts.kind = None,
+                b"--get-color" if action.is_none() => {
+                    action = Some(Get);
+                    opts.color = true;
+                    opts.color_raw = true;
+                }
                 b"--show-origin" => opts.origin = true,
                 b"--show-scope" => opts.scope = true,
                 b"--show-names" => opts.names = true,
@@ -138,6 +166,7 @@ impl<'a> Args<'a> {
                 _ => {
                     action = Some(match key {
                         b"--get" => Get,
+                        b"--edit" | b"-e" => Edit,
                         b"--get-all" => {
                             opts.all = true;
                             Get
@@ -169,17 +198,36 @@ impl<'a> Args<'a> {
                 }
             }
         }
-        let action = action.unwrap_or(if opts.operands.len() == 1 { Get } else { Set });
+        if action.is_none() && opts.operands.is_empty() {
+            eprintln!("error: no action specified");
+            return Ok(None);
+        }
+        let implicit_set = action.is_none()
+            && matches!(opts.operands.as_slice(), [key] if key.contains(&b'=') && super::canonical(key).is_err());
+        let action = action.unwrap_or(if opts.operands.len() == 1 && !implicit_set { Get } else { Set });
+        if opts.color_raw && opts.operands.len() == 2 {
+            opts.default = opts.operands.pop();
+        }
+        if modern && opts.color && opts.operands.first().is_some_and(|k| k.is_empty()) && opts.default.is_some() {
+            opts.color_raw = true;
+        }
+        if opts.default.is_some() && (action != Get || opts.all) {
+            if modern {
+                return Err(Error::invalid("--default= cannot be used with --all or --url="));
+            }
+            eprintln!("error: --default is only applicable to --get");
+            return Ok(None);
+        }
         let count = match action {
             Set | Rename => 2,
-            List => 0,
+            List | Edit => 0,
             _ => 1,
         };
         if !modern && matches!(action, Set | Get | Unset) && opts.operands.len() == count + 1 && opts.pattern.is_none()
         {
             opts.pattern = opts.operands.pop();
         }
-        if modern
+        if (modern || implicit_set)
             && action == Set
             && let [key] = opts.operands.as_slice()
         {
@@ -189,11 +237,11 @@ impl<'a> Args<'a> {
         if opts.operands.len() != count
             || opts.fixed && opts.pattern.is_none()
             || opts.append && (action != Set || opts.all || opts.pattern.is_some())
-            || opts.default.is_some() && (action != Get || opts.all)
             || opts.regexp && action != Get
-            || matches!(action, Set | Unset | Rename | Remove)
+            || matches!(action, Set | Unset | Rename | Remove | Edit)
                 && (opts.origin || opts.scope || opts.null || opts.names || opts.only_names)
-            || matches!(action, Rename | Remove | List) && (opts.pattern.is_some() || opts.all)
+            || action == Edit && (opts.color || opts.kind.is_some())
+            || matches!(action, Rename | Remove | List | Edit) && (opts.pattern.is_some() || opts.all)
         {
             return Err(Error::invalid("invalid config arguments"));
         }
@@ -219,10 +267,8 @@ fn missing_value(arg: &[u8]) {
 #[test]
 fn unsupported_types_are_refused_before_query_dispatch() {
     for action in ["list", "--list"] {
-        for kind in ["color", "expiry-date"] {
-            let args = [OsString::from(action), OsString::from(format!("--type={kind}"))];
-            assert!(matches!(Args::parse(&args), Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_))));
-        }
+        let args = [OsString::from(action), OsString::from("--type=expiry-date")];
+        assert!(matches!(Args::parse(&args), Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_))));
     }
 }
 

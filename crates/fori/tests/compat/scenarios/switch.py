@@ -161,6 +161,32 @@ def pin_replaced(fn):
 
 
 @pin_replaced
+def patch_hunks(r, command):
+    before = b''.join(b'%02d\n' % n for n in range(24))
+    after = before.replace(b'03', b'first').replace(b'19', b'second')
+    r.write('a', before)
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'base')
+    r.write('a', after)
+    if command == 'reset':
+        r.setup('add', 'a')
+    with (r.root / 'a').open('rb'):
+        yield step(command, '-p', '-U', '4', '--inter-hunk-context', '2', '--', 'a', data=b'y\nn\n')
+    yield step('status', '--porcelain=v2', '-z')
+    yield step('show', ':a')
+    if command == 'stash':
+        yield step('show', 'stash:a')
+        yield step('show', 'stash^2:a')
+
+
+def patch_addition(r):
+    seed(r)
+    r.write('new', b'added\n')
+    r.setup('add', 'new')
+    yield step('reset', '-p', '--', 'new', data=b'y\n')
+    yield step('status', '--porcelain=v2', '-z')
+
+
 def checkout_index(r):
     seed(r)
     r.write('a', b'changed')
@@ -1229,6 +1255,30 @@ def worktree_repair(r):
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def worktree_relocated(r):
+    seed(r)
+    r.setup('worktree', 'add', '--detach', '-q', '../linked')
+    link = r.base / 'linked'
+    (link / '.git').write_bytes(b'gitdir: ' + os.fsencode(r.base / 'old/.git/worktrees/linked') + b'\n')
+    link.rename(r.base / 'moved')
+    yield step('worktree', 'repair', '../moved')
+    (r.root / '.git/worktrees/linked/gitdir').unlink()
+    yield step('worktree', 'repair', '../moved')
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
+def worktree_replaced(r):
+    import shutil
+    seed(r)
+    r.setup('worktree', 'add', '--detach', '-q', '../linked')
+    root = r.base / 'linked'
+    shutil.rmtree(root)
+    root.write_bytes(b'replacement')
+    yield step('worktree', 'repair')
+    yield step('worktree', 'prune')
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
 def worktree_prune(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '../linked')
@@ -1489,6 +1539,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.staged': stash_staged, 'stash.staged-paths': stash_staged_paths, 'stash.paths': stash_paths, 'stash.multiple': stash_multiple,
          'stash.branch': stash_branch, 'stash.status': stash_status,
          'checkout.dirty': checkout_dirty, 'checkout-index.blocker': checkout_blocker,
+         'checkout.patch': lambda r: patch_hunks(r, 'checkout'),
+         'stash.patch': lambda r: patch_hunks(r, 'stash'),
+         'restore.patch': lambda r: patch_hunks(r, 'restore'),
+         'reset.patch': lambda r: patch_hunks(r, 'reset'), 'reset.patch-addition': patch_addition,
          'checkout.implicit': checkout_implicit,
          'checkout.cwd': checkout_cwd, 'reset.abort': abort_merge, 'stash.locked': stash_locked, 'stash.refresh': stash_refresh, 'stash.extras': stash_extras, 'stash.extra-paths': stash_extra_paths,
          'stash.apply': stash_apply, 'stash.drop': stash_drop,
@@ -1507,6 +1561,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'switch.cwd-replace': cwd_replace, 'switch.undo': switch_undo, 'stash.unmerged': stash_unmerged, 'stash.missing-add': stash_missing_add,
          'stash.conflict-extras': stash_conflict_extras, 'stash.empty-dirs': stash_empty_dirs,
          'worktree.remote': worktree_remote, 'worktree.failure': worktree_failure, 'worktree.reuse': worktree_reuse, 'switch.sparse': sparse, 'worktree.repair': worktree_repair,
+         'worktree.relocated': worktree_relocated, 'worktree.replaced': worktree_replaced,
          'checkout.detached-messages': checkout_detached_messages, 'checkout.detach-paths': checkout_detach_paths, 'checkout.log': checkout_log, 'checkout.bisect': checkout_bisect, 'worktree.relative': worktree_relative,
          'worktree.relative-manage': relative_manage, 'worktree.relative-move': relative_move,
          'worktree.relative-repair': relative_repair,

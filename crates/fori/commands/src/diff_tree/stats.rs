@@ -10,7 +10,7 @@ use std::{io::Write, ops::Range};
 #[derive(Default)]
 pub(super) struct Stats {
     names: Vec<u8>,
-    rows: Vec<(Range<usize>, Option<Stat>, usize)>,
+    rows: Vec<(Range<usize>, Option<Stat>, usize, bool)>,
     total: ShortStat,
     longest: usize,
     largest: usize,
@@ -69,6 +69,7 @@ impl Stats {
         old: Option<&[u8]>,
         path: &[u8],
         high: bool,
+        identical_move: bool,
     ) -> Result<()> {
         if let Some(stat) = stat {
             self.total.record(stat);
@@ -109,7 +110,7 @@ impl Stats {
             }
             self.numbers.push(opts.term());
         }
-        self.rows.push((offset..self.names.len(), stat, width));
+        self.rows.push((offset..self.names.len(), stat, width, identical_move));
         Ok(())
     }
 
@@ -133,7 +134,7 @@ impl Stats {
             let red = opts.colour.slot("old", b"\x1b[31m");
             let green = opts.colour.slot("new", b"\x1b[32m");
             let reset = opts.colour.reset();
-            for (range, stat, width) in &self.rows {
+            for (range, stat, width, identical_move) in &self.rows {
                 let path = self.names.get(range.clone()).unwrap_or_default();
                 out.push(b' ');
                 if *width > longest {
@@ -152,7 +153,12 @@ impl Stats {
                 };
                 match stat {
                     Stat::Binary { old, new } => {
-                        write!(out, "{:>digits$} ", "Bin").map_err(output_error)?;
+                        write!(out, "{:>digits$}", "Bin").map_err(output_error)?;
+                        if *identical_move {
+                            out.push(b'\n');
+                            continue;
+                        }
+                        out.push(b' ');
                         out.extend_from_slice(red);
                         write!(out, "{old}").map_err(output_error)?;
                         out.extend_from_slice(reset);

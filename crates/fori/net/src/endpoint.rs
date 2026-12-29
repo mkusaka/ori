@@ -14,6 +14,7 @@ use std::{
 pub enum Endpoint {
     Local(PathBuf),
     File(PathBuf),
+    External(OsString),
     Ssh { host: OsString, port: Option<u16>, path: OsString },
 }
 
@@ -105,6 +106,9 @@ impl Endpoint {
         let Some((scheme, tail)) = split(url, b':').filter(|(s, _)| !s.contains(&b'/')) else {
             return Ok(Self::Local(PathBuf::from(OsStr::from_bytes(url))));
         };
+        if let Some(command) = url.strip_prefix(b"ext::") {
+            return Ok(Self::External(OsStr::from_bytes(command).to_owned()));
+        }
         if tail.starts_with(b":") && !scheme.contains(&b'[') {
             return Err(Error::unsupported("remote helpers"));
         }
@@ -131,6 +135,7 @@ impl Endpoint {
         match self {
             Self::Local(_) | Self::File(_) => "file",
             Self::Ssh { .. } => "ssh",
+            Self::External(_) => "ext",
         }
     }
 
@@ -165,6 +170,7 @@ impl Endpoint {
                 Upload::local_version(command, path, service.version())?
             }
             Self::Ssh { host, port, path } => ssh.service(host, *port, path, service, cwd)?,
+            Self::External(command) => Upload::external(cwd, command, service.program())?,
         };
         Negotiated::start(upload)
     }
@@ -196,9 +202,13 @@ mod tests {
             Endpoint::parse(b"ssh://user@[::1]:22/~me/a%20b")?,
             Endpoint::Ssh { host: "user@::1".into(), port: Some(22), path: "~me/a b".into() }
         );
-        for url in
-            [b"https://host/repo".as_slice(), b"http://host/repo", b"ext::foo", b"ssh://h:99999/x", b"file:///a%00b"]
-        {
+        for url in [
+            b"https://host/repo".as_slice(),
+            b"http://host/repo",
+            b"unknown::foo",
+            b"ssh://h:99999/x",
+            b"file:///a%00b",
+        ] {
             assert!(Endpoint::parse(url).is_err());
         }
         Ok(())

@@ -77,6 +77,7 @@ struct Options {
     changed_paths: Option<bool>,
     multiple: usize,
     max_commits: usize,
+    max_filters: i64,
     expire: Option<u64>,
     maintenance: Option<crate::maintenance::GraphTask>,
 }
@@ -124,6 +125,7 @@ fn write(
         changed_paths: None,
         multiple: 2,
         max_commits: 0,
+        max_filters: ctx.repo.config.integer("commitgraph.maxnewfilters", -1)?,
         expire: None,
     };
     let mut dir = ctx.repo.layout.objects_dir.clone();
@@ -138,6 +140,7 @@ fn write(
             b"--no-append" => opts.append = false,
             b"--changed-paths" => opts.changed_paths = Some(true),
             b"--no-changed-paths" => opts.changed_paths = Some(false),
+            b"--no-max-new-filters" => opts.max_filters = -1,
             b"--split" => opts.shape = Shape::Split,
             b"--split=no-merge" => opts.shape = Shape::KeepLayers,
             b"--split=replace" => opts.shape = Shape::Replace,
@@ -173,7 +176,13 @@ fn write(
                         };
                         opts.expire = (cutoff != 0).then_some(cutoff);
                     }
-                    b"--max-new-filters" => return Err(Error::unsupported("commit-graph option")),
+                    b"--max-new-filters" => {
+                        let Some(n) = std::str::from_utf8(value).ok().and_then(|s| s.parse::<i32>().ok()) else {
+                            eprintln!("error: option `max-new-filters' expects a numerical value");
+                            return Ok(ExitStatus::Usage);
+                        };
+                        opts.max_filters = n.into();
+                    }
                     _ => return Ok(ExitStatus::Usage),
                 }
             }
@@ -391,10 +400,25 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
             }
         }
     }
+    let mut known = std::collections::HashSet::new();
+    let budget = if filters.is_some() && opts.max_filters >= 0 {
+        if !opts.reachable && !opts.stdin_commits {
+            return Err(Error::unsupported("pack-ordered Bloom filter budget"));
+        }
+        if let Some(graph) = &base {
+            known.extend(
+                graph.commit_ids().filter(|&id| graph.filter(id).is_some_and(|f| Some(f.version()) == filters)),
+            );
+        }
+        Some((usize::try_from(opts.max_filters).map_err(|_| Error::invalid("invalid filter limit"))?, &known))
+    } else {
+        None
+    };
     if matches!(opts.shape, Shape::Replace | Shape::Whole) {
         base = None;
     }
-    let Some(mut layer) = Graph::encode_layer(&store, &tips, base.as_ref(), corrected, filters)? else {
+    let Some(mut layer) = Graph::encode_layer_with_budget(&store, &tips, base.as_ref(), corrected, filters, budget)?
+    else {
         return Ok(ExitStatus::Success);
     };
     let new_commits = layer.count;
@@ -410,7 +434,7 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
         }
         if count != layer.count {
             drop(layer);
-            layer = Graph::encode_layer(&store, &tips, base.as_ref(), corrected, filters)?
+            layer = Graph::encode_layer_with_budget(&store, &tips, base.as_ref(), corrected, filters, budget)?
                 .ok_or_else(|| Error::corrupt("empty merged graph"))?;
         }
     }

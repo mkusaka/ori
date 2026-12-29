@@ -112,12 +112,21 @@ impl Widths {
             padded(out, b"", self.hash);
         } else {
             let mut width = self.hash;
-            if credit.boundary {
+            if credit.boundary && !opts.annotate {
                 out.push(b'^');
                 width = width.saturating_sub(1);
             }
             let hash = credit.id.hex();
             out.extend_from_slice(hash.as_bytes().get(..width).unwrap_or(hash.as_bytes()));
+        }
+        if opts.annotate {
+            out.extend_from_slice(b"\t(");
+            for value in [&meta.who, &meta.when] {
+                out.extend(std::iter::repeat_n(b' ', 10usize.saturating_sub(value.len())));
+                out.extend_from_slice(value);
+                out.push(b'\t');
+            }
+            return write!(out, "{number})").map_err(output_error);
         }
         if self.filename {
             out.push(b' ');
@@ -204,7 +213,7 @@ pub(super) fn render<H: HashKind>(
         let mut lengths = vec![0; ids.len()];
         store.abbreviations(&ids, revision::minimum(&ctx.repo.config, store)?, &mut lengths)?;
         let full = Id::<H>::null().hex().as_bytes().len();
-        let extra = usize::from(!opts.blank_boundary && credits.iter().any(|c| c.boundary));
+        let extra = usize::from(!opts.annotate && !opts.blank_boundary && credits.iter().any(|c| c.boundary));
         widths.hash =
             if opts.long { full } else { lengths.into_iter().max().unwrap_or(0).saturating_add(extra).min(full) };
     }

@@ -184,13 +184,21 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     } else {
         crate::sequence::plan::preview_index(ctx, &objects, &snapshot.index)?
     };
-    if !skip && tree != base && ids.first().is_some_and(|s| s.mode != super::fold::Mode::Pick) {
+    if !skip
+        && tree != base
+        && ids.first().is_some_and(|s| !matches!(s.mode, super::fold::Mode::Pick | super::fold::Mode::Merge))
+    {
         return Err(Error::unsupported("fixup of unresolved commit"));
     }
     if !skip && tree != base && amend.is_some() {
         return Err(Error::unsupported("staged amendment"));
     }
-    let mut chain = prepare(ctx, &machine, &request, Ready { tip, tree: base }, pending, (&ids, &journal), base)?;
+    // The real HEAD can also name the fork point. Keep the pending
+    // resolution distinct so that reparenting doesn't rewrite that label.
+    let placeholder =
+        if !skip && tree != base && ids.iter().any(|s| s.mode == super::fold::Mode::Merge) { Id::null() } else { tip };
+    let mut chain =
+        prepare(ctx, &machine, &request, Ready { tip: placeholder, tree: base }, pending, (&ids, &journal), base)?;
     merge::preflight::target(ctx, &objects, base, chain.end.tree, Some(&chain.pending))?;
     if !skip && tree != base {
         let resolution = super::continue_pick::Resolution::prepare(

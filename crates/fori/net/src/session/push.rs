@@ -28,7 +28,44 @@ pub enum Status {
     UnpackFailed(Vec<u8>),
 }
 
-fn report<H: HashKind>(input: impl Read, changes: &[Update<'_, H>]) -> io::Result<Vec<Status>> {
+/// A proc-receive hook can turn a single command into several updates.
+/// Absent fields inherit the corresponding field of the submitted command.
+pub struct Rewrite<H: HashKind> {
+    pub name: Option<Vec<u8>>,
+    pub old: Option<Id<H>>,
+    pub new: Option<Id<H>>,
+    pub forced: bool,
+}
+
+impl<H: HashKind> Rewrite<H> {
+    fn option(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut fields = bytes.splitn(2, |&b| b == b' ');
+        let key = fields.next().unwrap_or_default();
+        let value = fields.next().unwrap_or_default();
+        let oid = || Id::from_hex(value).ok_or_else(|| invalid("invalid reported object ID"));
+        match key {
+            b"refname" => {
+                super::check_name(value)?;
+                if !value.starts_with(b"refs/") {
+                    return Err(invalid("invalid reported refname"));
+                }
+                self.name = Some(value.to_vec());
+            }
+            b"old-oid" => self.old = Some(oid()?),
+            b"new-oid" => self.new = Some(oid()?),
+            b"forced-update" => self.forced = true,
+            _ => (),
+        }
+        Ok(())
+    }
+}
+
+pub struct Reports<H: HashKind> {
+    pub statuses: Vec<Status>,
+    pub rewrites: HashMap<usize, Vec<Rewrite<H>>>,
+}
+
+fn report<H: HashKind>(input: impl Read, changes: &[Update<'_, H>], v2: bool) -> io::Result<Reports<H>> {
     let mut packets = Reader::new(input);
     let unpack = line(&mut packets)?
         .and_then(|v| v.strip_prefix(b"unpack "))
@@ -38,11 +75,24 @@ fn report<H: HashKind>(input: impl Read, changes: &[Update<'_, H>]) -> io::Resul
     if failed {
         eprintln!("error: remote unpack failed: {}", String::from_utf8_lossy(unpack));
     }
-    let mut positions: HashMap<_, _> = changes.iter().enumerate().map(|(i, c)| (c.name, i)).collect();
+    let positions: HashMap<_, _> = changes.iter().enumerate().map(|(i, c)| (c.name, i)).collect();
+    let mut rewrites: HashMap<usize, Vec<Rewrite<H>>> = HashMap::new();
+    let mut current = None;
+    let mut start = true;
     let mut results: Vec<Option<Status>> = (0..changes.len()).map(|_| None).collect();
     while let Some(reply) = line(&mut packets)? {
         if reply.contains(&b'\n') || reply.contains(&b'\r') {
             return Err(invalid("invalid push status line"));
+        }
+        if v2 && let Some(option) = reply.strip_prefix(b"option ") {
+            let index = current.ok_or_else(|| invalid("push option without accepted command"))?;
+            let list = rewrites.entry(index).or_default();
+            if start {
+                list.push(Rewrite { name: None, old: None, new: None, forced: false });
+                start = false;
+            }
+            list.last_mut().ok_or_else(|| invalid("missing push report"))?.option(option)?;
+            continue;
         }
         let (name, status) = if let Some(name) = reply.strip_prefix(b"ok ") {
             if failed {
@@ -57,17 +107,26 @@ fn report<H: HashKind>(input: impl Read, changes: &[Update<'_, H>]) -> io::Resul
         } else {
             return Err(invalid("invalid push status"));
         };
-        let slot =
-            positions.remove(name).and_then(|i| results.get_mut(i)).ok_or_else(|| invalid("unexpected push status"))?;
+        let index = *positions.get(name).ok_or_else(|| invalid("unexpected push status"))?;
+        let slot = results.get_mut(index).ok_or_else(|| invalid("unexpected push status"))?;
+        if slot.is_some() && !(v2 && *slot == Some(Status::Accepted) && status == Status::Accepted) {
+            return Err(invalid("conflicting push status"));
+        }
+        current = (status == Status::Accepted).then_some(index);
+        start = true;
         *slot = Some(status);
     }
-    results.into_iter().map(|s| s.ok_or_else(|| invalid("remote omitted a push status"))).collect()
+    let statuses = results
+        .into_iter()
+        .map(|s| s.ok_or_else(|| invalid("remote omitted a push status")))
+        .collect::<io::Result<_>>()?;
+    Ok(Reports { statuses, rewrites })
 }
 
 impl<H: HashKind> Session<H> {
     /// Validate the peer before running a possibly effectful pre-push hook.
     pub fn check_push(&self, atomic: bool, deleting: bool) -> io::Result<()> {
-        if !self.legacy || !self.caps.report {
+        if !self.legacy || !(self.caps.report || self.caps.report_v2) {
             return Err(unsupported("receive-pack without report-status"));
         }
         if atomic && !self.caps.atomic {
@@ -94,15 +153,43 @@ impl<H: HashKind> Session<H> {
     }
 
     pub fn push_with(
-        mut self,
+        self,
         diagnostics: Diagnostics,
         changes: &[Update<'_, H>],
         atomic: bool,
         write_pack: impl FnOnce(&mut ChildStdin) -> io::Result<()>,
     ) -> io::Result<Vec<Status>> {
+        Ok(self.push_reports(diagnostics, changes, atomic, write_pack)?.statuses)
+    }
+
+    pub fn push_reports(
+        self,
+        diagnostics: Diagnostics,
+        changes: &[Update<'_, H>],
+        atomic: bool,
+        write_pack: impl FnOnce(&mut ChildStdin) -> io::Result<()>,
+    ) -> io::Result<Reports<H>> {
+        self.push_options(diagnostics, changes, atomic, &[], write_pack)
+    }
+
+    pub fn supports_push_options(&self) -> bool {
+        self.caps.push_options
+    }
+
+    pub fn push_options(
+        mut self,
+        diagnostics: Diagnostics,
+        changes: &[Update<'_, H>],
+        atomic: bool,
+        options: &[&[u8]],
+        write_pack: impl FnOnce(&mut ChildStdin) -> io::Result<()>,
+    ) -> io::Result<Reports<H>> {
+        if !options.is_empty() && !self.supports_push_options() {
+            return Err(invalid("the receiving end does not support push options"));
+        }
         if changes.is_empty() {
             self.finish()?;
-            return Ok(Vec::new());
+            return Ok(Reports { statuses: Vec::new(), rewrites: HashMap::new() });
         }
         self.check_push(atomic, changes.iter().any(|c| c.new.is_null()))?;
         let mut commands = Vec::new();
@@ -120,12 +207,15 @@ impl<H: HashKind> Session<H> {
             buf.push(b' ');
             buf.extend_from_slice(change.name);
             if i == 0 {
-                buf.extend_from_slice(b"\0 report-status");
+                buf.extend_from_slice(if self.caps.report_v2 { b"\0 report-status-v2" } else { b"\0 report-status" });
                 if self.caps.sideband {
                     buf.extend_from_slice(b" side-band-64k");
                 }
                 if atomic {
                     buf.extend_from_slice(b" atomic");
+                }
+                if !options.is_empty() {
+                    buf.extend_from_slice(b" push-options");
                 }
                 if self.caps.format.is_some() {
                     buf.extend_from_slice(b" object-format=");
@@ -135,6 +225,15 @@ impl<H: HashKind> Session<H> {
             Packet::Data(&buf).encode(&mut commands)?;
         }
         Packet::Flush.encode(&mut commands)?;
+        if !options.is_empty() {
+            for option in options {
+                if option.contains(&0) || option.contains(&b'\n') {
+                    return Err(invalid("invalid push option"));
+                }
+                Packet::Data(option).encode(&mut commands)?;
+            }
+            Packet::Flush.encode(&mut commands)?;
+        }
         self.upload.input.write_all(&commands)?;
         if changes.iter().any(|c| !c.new.is_null()) {
             write_pack(&mut self.upload.input)?;
@@ -142,11 +241,11 @@ impl<H: HashKind> Session<H> {
         let input = BufReader::new(&mut self.upload.output);
         let statuses = if self.caps.sideband {
             let mut stream = sideband::Sideband::new(input, io::stderr().lock(), diagnostics);
-            let statuses = report(&mut stream, changes)?;
+            let statuses = report(&mut stream, changes, self.caps.report_v2)?;
             stream.finish()?;
             statuses
         } else {
-            report(input, changes)?
+            report(input, changes, self.caps.report_v2)?
         };
         self.upload.finish()?;
         Ok(statuses)
@@ -158,6 +257,32 @@ mod tests {
     use super::*;
     use fori_core::Sha1;
     #[test]
+    fn multiple_reports_for_one_command() -> io::Result<()> {
+        let changes = [Update { old: Id::<Sha1>::null(), new: Id::null(), name: b"refs/for/main" }];
+        let mut wire = Vec::new();
+        for packet in [
+            b"unpack ok\n".as_slice(),
+            b"ok refs/for/main\n",
+            b"option refname refs/heads/first\n",
+            b"option forced-update\n",
+            b"ok refs/for/main\n",
+            b"option new-oid 1111111111111111111111111111111111111111\n",
+        ] {
+            Packet::Data(packet).encode(&mut wire)?;
+        }
+        Packet::Flush.encode(&mut wire)?;
+        assert!(report(wire.as_slice(), &changes, false).is_err());
+        let replies = report(wire.as_slice(), &changes, true)?;
+        assert_eq!(replies.statuses, [Status::Accepted]);
+        let Some([first, second]) = replies.rewrites.get(&0).map(Vec::as_slice) else {
+            return Err(invalid("expected two reports"));
+        };
+        assert!(first.forced && first.name.as_deref() == Some(b"refs/heads/first"));
+        assert!(second.name.is_none() && second.new.is_some() && !second.forced);
+        Ok(())
+    }
+
+    #[test]
     fn all_statuses_required_in_command_order() -> io::Result<()> {
         let changes =
             [b"refs/heads/a", b"refs/heads/b"].map(|name| Update { old: Id::<Sha1>::null(), new: Id::null(), name });
@@ -166,11 +291,14 @@ mod tests {
         Packet::Data(b"ng refs/heads/b denied\n").encode(&mut wire)?;
         let mut missing = wire.clone();
         Packet::Flush.encode(&mut missing)?;
-        assert!(report(missing.as_slice(), &changes).is_err());
+        assert!(report(missing.as_slice(), &changes, false).is_err());
         Packet::Data(b"ok refs/heads/a\n").encode(&mut wire)?;
-        assert!(report(wire.as_slice(), &changes).is_err());
+        assert!(report(wire.as_slice(), &changes, false).is_err());
         Packet::Flush.encode(&mut wire)?;
-        assert_eq!(report(wire.as_slice(), &changes)?, [Status::Accepted, Status::Rejected(b"denied".to_vec())]);
+        assert_eq!(
+            report(wire.as_slice(), &changes, false)?.statuses,
+            [Status::Accepted, Status::Rejected(b"denied".to_vec())]
+        );
         Ok(())
     }
 }
