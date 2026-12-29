@@ -147,7 +147,7 @@ impl Nested {
     }
 }
 struct PackedDelete {
-    _lock: Lock,
+    _lock: ClosedLock,
     replacement: Option<TempFile>,
     path: PathBuf,
     lines: Vec<u8>,
@@ -344,7 +344,7 @@ fn append(path: &Path, depth: usize, create: bool, line: &[u8], shared: i32) -> 
             }
             // Reserve the parent before creating a visible log. A failed path
             // recheck then drops only our lock, not an empty log at a peer's path.
-            let _guard = create_in(path, depth, true, shared, || Lock::take(path, FileMode::Normal))?;
+            let _guard = create_in(path, depth, true, shared, || Lock::take(path, FileMode::Normal))?.close()?;
             if e.kind() == io::ErrorKind::IsADirectory {
                 remove_empty_tree(path)?;
             }
@@ -1170,7 +1170,7 @@ impl<H: HashKind> Files<H> {
 
     fn stage_deletes(&self, deletes: &[Vec<u8>], hook: &mut Option<&mut dyn TransactionHook>) -> Result<PackedDelete> {
         let path = self.packed_destination()?;
-        let lock = self.packed_timeout.take(&path)?;
+        let lock = self.packed_timeout.take(&path)?.close()?;
         let bytes = Self::packed_at(&path)?;
         let packed = PackedRefs::<H>::parse(&bytes)?;
         let mut lines = Vec::new();

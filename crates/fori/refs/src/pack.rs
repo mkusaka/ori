@@ -54,7 +54,7 @@ impl<H: HashKind> Files<H> {
         phase(Phase::Preparing)?;
         phase(Phase::Prepared)?;
         let path = self.common.join("packed-refs");
-        let _lock = self.packed_timeout.take(&path)?;
+        let _lock = self.packed_timeout.take(&path)?.close()?;
         let mut loose = BTreeMap::new();
         let mut broken = BTreeSet::new();
         self.overlay(b"refs/", false, &mut loose, &mut broken)?;
@@ -107,7 +107,7 @@ impl<H: HashKind> Files<H> {
             return Ok(());
         }
         let path = self.packed_destination()?;
-        let packed_lock = self.packed_timeout.take(&path)?;
+        let packed_lock = self.packed_timeout.take(&path)?.close()?;
         let data = Self::packed_at(&path)?;
         let packed = PackedRefs::<H>::parse_in(&data, Some(&self.common))?;
         let mut records = BTreeMap::new();

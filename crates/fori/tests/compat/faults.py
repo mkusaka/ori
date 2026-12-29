@@ -464,6 +464,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             # Only the writer may fetch. Recovery must not heal missing objects.
             env.pop('GIT_NO_LAZY_FETCH')
         if io:
+            if oracle and writer == 'push' and sys.platform == 'darwin':
+                # Git starts receive-pack via a system shell that drops DYLD variables.
+                receiver = shlex.join(['env', *(f'{k}={v}' for k, v in opts.trace_env.items()), 'git-receive-pack'])
+                args[1:1] = ['-c', 'remote.origin.receivepack=' + receiver]
             if editor:
                 env['GIT_EDITOR'] = shlex.quote(str(opts.io_editor))
             if not oracle:
@@ -471,6 +475,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if writer == 'refs-migrate':
                 before = migration_state(r)
             p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer)
+            if io_site and writer == 'fetch' and not p.returncode and (
+                    (writer, io_site[0], io_site[2]) in io_errors.EQUIVALENT
+                    or io_site[2] == '.git/refs/remotes/origin/HEAD'):
+                writers.check_publication(r, writer)
+                if r.git('for-each-ref refs/remotes/origin/HEAD'):
+                    raise RuntimeError('expected only the optional remote HEAD to be absent')
             if oracle:
                 if io_site:
                     return p.returncode
@@ -528,6 +538,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 raise RuntimeError(('lost stage or work', phase))
             if io:
                 writers.check_acknowledged(r, receipts, writer)
+                if not interrupted or phase == 'after':
+                    writers.check_publication(r, writer)
                 if writer == 'graph-expire':
                     r.git('commit-graph verify')
             r.git('fsck --full --strict')
@@ -537,7 +549,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
                     if retry.returncode:
-                        raise RuntimeError(('retry', retry.returncode, retry.stderr[:200], 'initial', p.returncode, p.stderr[:160]))
+                        # Keep the retry failure, but also compare an initial zero exit with Git.
+                        return p.returncode, ('retry', retry.returncode, retry.stderr[:200], 'initial', p.returncode, p.stderr[:160])
                     if r.oid() != published:
                         raise RuntimeError('retry did not publish expected tip')
                     observed = published
@@ -555,7 +568,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         writers.check_peer(r, writer, tip, site)
         if io:
             writers.check_locks(r)
-            return p.returncode if io_site else events
+            return (p.returncode, None) if io_site else events
         if kind and (foreign / 'HEAD').read_bytes() != b'untouched':
             raise RuntimeError('foreign stage changed')
         sites = list(write_sites(trace, transport=writer == 'send-pack'))
@@ -621,7 +634,7 @@ if __name__=='__main__':
     parser.add_argument('--sample', type=int, default=0, help='seeded kills across writers and file calls')
     parser.add_argument('--seed',type=int,default=42)
     parser.add_argument('--trials',type=int,default=3)
-    parser.add_argument('--effects', nargs='+', choices=writers.WRITERS,
+    parser.add_argument('--effects', nargs='+', choices=writers.IO_WRITERS,
                         help='Linux writer kills and migration errors; macOS migration errors')
     parser.add_argument('--io-errors', action='store_true', help='replay each --effects I/O site with ENOSPC and EIO')
     parser.add_argument('--probe', action='store_true', help='only run effects fixtures and upstream recovery')
@@ -629,6 +642,8 @@ if __name__=='__main__':
     if options.io_errors and (not options.effects or options.probe):
         parser.error('--io-errors requires --effects without --probe')
     if options.effects:
+        if not options.io_errors and set(options.effects) & writers.IO_COMMANDS.keys():
+            parser.error('additional I/O fixtures require --io-errors')
         mac = sys.platform == 'darwin' and (options.io_errors or options.effects == ['refs-migrate'])
         if len(set(options.effects)) != len(options.effects) or (not options.probe and sys.platform != 'linux' and not mac):
             parser.error('expected unique writer names and Linux, macOS refs-migrate or --probe')

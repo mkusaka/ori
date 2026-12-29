@@ -135,6 +135,9 @@ impl<H: HashKind> Verified<'_, H> {
                 return Err(super::invalid());
             }
         }
+        if let Source::Incoming(temp) = source {
+            temp.discard()?;
+        }
         loose.commit()?;
         Ok(batch.tail)
     }
@@ -224,7 +227,7 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(Received {
             source: Source::Incoming(temp),
             batch,
-            pending: producer.close(),
+            pending: producer.close()?,
             options: options.clone(),
             store: self,
         })

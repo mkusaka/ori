@@ -26,9 +26,9 @@ def select(value, allowed):
 def plan(event, part, kinds, systems, seeds, ref=''):
     parts = ('races', 'kills', 'series')
     if event == 'push' and ref.startswith('fori-ci/mixed-io-'):
-        from writers import WRITERS
+        from writers import IO_WRITERS
         # Keep baselines on their replay host. Each shard runs all four kinds.
-        return {'io': {'include': [dict(os=os_name, shard=i, writers=' '.join(WRITERS[i::6]))
+        return {'io': {'include': [dict(os=os_name, shard=i, writers=' '.join(IO_WRITERS[i::6]))
                                   for os_name in SYSTEMS[:2] for i in range(6)]}}
     if (event == 'push' and ref.startswith('fori-ci/mixed-effects-')) or (event != 'push' and part == 'effects'):
         from writers import WRITERS

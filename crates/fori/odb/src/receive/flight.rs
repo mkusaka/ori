@@ -107,6 +107,7 @@ impl<H: HashKind> Producer<H> {
                                 let _ = sender.send(work.ids.len());
                             }
                         }
+                        fori_core::close(file).map_err(io_error)?;
                         Ok(work)
                     })
                     .map_err(io_error)?,
@@ -119,7 +120,8 @@ impl<H: HashKind> Producer<H> {
         }
         Ok(())
     }
-    pub(super) fn close(self) -> Pending<H> {
-        self.pending
+    pub(super) fn close(self) -> Result<Pending<H>> {
+        fori_core::close(self.file).map_err(io_error)?;
+        Ok(self.pending)
     }
 }

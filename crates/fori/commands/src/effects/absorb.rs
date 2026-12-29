@@ -59,7 +59,7 @@ impl Prepared {
             stderr.write_all(part).map_err(output_error)?;
         }
         // The source lock owns a path inside the directory being moved.
-        drop(guard);
+        drop(guard.close()?);
         renameat_with(CWD, &self.source, CWD, &self.target, RenameFlags::NOREPLACE)
             .map_err(|e| Error::io("relocate", &self.source, e.into()))?;
         gitfile.persist_new(&self.source)?;

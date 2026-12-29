@@ -1,5 +1,6 @@
+use crate::effects::bitmap::Sidecar;
 use crate::prune_packed::{Pack, Stamp, midx_catalogs as catalogs};
-use crate::repack::bitmap::{self, Bitmaps};
+use crate::repack::bitmap::Bitmaps;
 use crate::{Context, ExitStatus, repack};
 use fori_core::{Error, FileDigest, FileMode, Format, HashKind, Lock, Reason, Result, Sha1, Sha256};
 use fori_odb::{ObjectStore, PackIndex, PackOptions};
@@ -252,7 +253,7 @@ fn write_layer<H: HashKind>(
                 return Err(Error::invalid("existing MIDX layer differs"));
             }
         } else {
-            bitmap::install(&path, data, sync)?;
+            Sidecar::stage(&path, None, data, sync)?.publish()?;
         }
         Ok(())
     };
@@ -811,18 +812,10 @@ impl Writer {
         if let Some((file, data, reverse)) = sidecar {
             if let Some(reverse) = reverse {
                 let rev = file.with_extension("rev");
-                if let Some(stamp) = Stamp::get(&rev)? {
-                    bitmap::replace(&rev, &reverse, sync, stamp)?;
-                } else {
-                    bitmap::install(&rev, &reverse, sync)?;
-                }
+                Sidecar::stage(&rev, Stamp::get(&rev)?, &reverse, sync)?.publish()?;
             }
-            if old_bitmap.as_ref().is_some_and(|(old, _)| *old == file) {
-                let (_, stamp) = old_bitmap.take().ok_or_else(|| Error::invalid("missing bitmap"))?;
-                bitmap::replace(&file, &data, sync, stamp)?;
-            } else {
-                bitmap::install(&file, &data, sync)?;
-            }
+            let prior = old_bitmap.take_if(|(old, _)| *old == file).map(|(_, stamp)| stamp);
+            Sidecar::stage(&file, prior, &data, sync)?.publish()?;
             if !packs.iter().all(|p| p.unchanged()) {
                 return Err(Error::invalid("pack changed while publishing bitmap"));
             }

@@ -57,7 +57,9 @@ pub(crate) fn apply(
             return Err(Error::unsupported("non-regular config file"));
         }
         if matches!(request, Request::Pair { .. }) {
-            fs::OpenOptions::new().write(true).open(&target).map_err(|e| Error::io("write config", display, e))?;
+            let probe =
+                fs::OpenOptions::new().write(true).open(&target).map_err(|e| Error::io("write config", display, e))?;
+            fori_core::close(probe).map_err(|e| Error::io("close config", display, e))?;
         }
     }
     let mut lock = fori_refs::LockTimeout::from_millis(timeout)?.take(&target)?;

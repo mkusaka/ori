@@ -34,6 +34,7 @@ impl FetchHead {
 
     // Submit all records together so two fetches cannot interleave rows.
     pub(crate) fn publish(mut self, data: &[u8]) -> Result<()> {
-        self.file.write_all(data).map_err(|e| Error::io("write", &self.path, e))
+        self.file.write_all(data).map_err(|e| Error::io("write", &self.path, e))?;
+        fori_core::close(self.file).map_err(|e| Error::io("close", &self.path, e))
     }
 }

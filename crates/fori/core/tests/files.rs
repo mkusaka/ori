@@ -59,6 +59,22 @@ fn closed_private_name_is_retained_without_rename() -> Test {
 }
 
 #[test]
+fn removed_registration_does_not_unlink_a_new_lock() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-registration-{}", std::process::id()));
+    let target = dir.join("gitdir");
+    fs::create_dir(&dir)?;
+    let old = Lock::take(&target, FileMode::Normal)?.close()?;
+    fs::remove_dir_all(&dir)?;
+    fs::create_dir(&dir)?;
+    let peer = Lock::take(&target, FileMode::Normal)?;
+    old.parent_removed();
+    assert!(peer.path().exists());
+    drop(peer);
+    fs::remove_dir(dir)?;
+    Ok(())
+}
+
+#[test]
 fn signal_cleanup() -> Test {
     if let Some(dir) = std::env::var_os("FORI_TEST_SIGNAL_DIR") {
         let dir = std::path::Path::new(&dir);

@@ -2,6 +2,7 @@
 #include <sys/uio.h>
 #include <sys/socket.h>
 #include <limits.h>
+#include <fnmatch.h>
 
 /* One independent O_APPEND description per event. Its offset after write
  * gives a unique ordinal even when several threads or helpers race. */
@@ -9,6 +10,8 @@ static int event(const char *op, const char *path) {
     int saved = errno;
     const char *log = getenv("OV_IO_LOG"), *wanted = getenv("OV_IO_OP");
     if (!log || (wanted && strcmp(op,wanted))) return 0;
+    const char *leaf = getenv("OV_IO_LEAF");
+    if (leaf && fnmatch(leaf,path,FNM_PATHNAME)) return 0;
     char row[1024] = {0};
     int n = snprintf(row,sizeof row,"%s %s",op,path);
     if (n < 0 || n >= sizeof row) _exit(125);

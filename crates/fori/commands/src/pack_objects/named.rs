@@ -1,5 +1,5 @@
 use super::{Plan, Selection};
-use crate::{Context, prune_packed::Stamp, repack::bitmap};
+use crate::{Context, effects::bitmap::Sidecar, prune_packed::Stamp, repack::bitmap};
 use fori_core::{Error, FileMode, HashKind, Result, TempFile};
 use fori_odb::{ObjectStore, PackStats, ReceiveOptions};
 use std::collections::HashSet;
@@ -104,11 +104,7 @@ pub(super) fn write<H: HashKind>(
                 }
                 let data = maps.encode(checksum, index.reverse()?.iter().map(|&(_, row)| row))?;
                 let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
-                if let Some(stamp) = prior {
-                    bitmap::replace(&sidecar, &data, sync, stamp)?;
-                } else {
-                    bitmap::install(&sidecar, &data, sync)?;
-                }
+                Sidecar::stage(&sidecar, prior, &data, sync)?.publish()?;
             }
             ctx.line(checksum.hex().as_bytes())?;
             written += size;

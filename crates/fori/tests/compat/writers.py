@@ -85,6 +85,20 @@ for table in (PATH_WRITERS, REF_WRITERS, OBJECT_WRITERS, OUTPUT_WRITERS, MERGE_W
     DRIVER.update((case, args.split()[0]) for case, args in table.items())
 WRITERS = tuple(DRIVER)
 
+# Additional error replays. Unlike the paired overlaps these use no peer gate.
+IO_COMMANDS = {
+    'commit-amend': 'commit --amend -qm amended',
+    'stash-pop': 'stash pop',
+    'stash-drop': 'stash drop',
+    'reset-hard': 'reset --hard HEAD',
+    'packed-refs': 'update-ref -d refs/heads/packed',
+    'fetch': 'fetch origin',
+    'linked-add': 'worktree add --detach ../linked HEAD',
+    'config-set': 'config trial.value saved',
+    'repack-bitmap': 'repack -ad --write-bitmap-index',
+}
+IO_WRITERS = WRITERS + tuple(IO_COMMANDS)
+
 # Deletion-only fixtures have no data or rename site to interrupt.
 UNLINK_ONLY = {'clean', 'prune-loose', 'prune-duplicate', 'linked-remove', 'expire-midx'}
 
@@ -124,6 +138,14 @@ def fixture(r, name):
         yield ['remote-http', url], f'get {url} received\n\n'.encode()
 
 
+def references(r):
+    rows = r.git('for-each-ref --format=%(refname)%09%(objectname)').splitlines()
+    refs = dict(line.split(b'\t') for line in rows)
+    if b'refs/heads/keep-tip' not in refs:
+        raise RuntimeError('empty or incomplete reference receipt')
+    return refs
+
+
 def acknowledged(r):
     # Preserve objects that existed before this command, even if it moves a
     # branch or replaces an index entry. A promisor fixture starts with a hole.
@@ -132,28 +154,65 @@ def acknowledged(r):
     for entry in r.git('ls-files -s -z').split(b'\0'):
         if entry and not entry.startswith(b'160000 '):
             ids.add(entry.split()[1])
-    refs = dict(line.split() for line in r.git('for-each-ref --format=%(refname) %(objectname)').splitlines())
-    return sorted(ids), refs
+    return sorted(ids), references(r)
 
 
 def check_acknowledged(r, receipts, writer):
     ids, refs = receipts
-    current = dict(line.split() for line in r.git('for-each-ref --format=%(refname) %(objectname)').splitlines())
+    current = references(r)
     # HEAD is checked against the fixture's expected old and new tips separately.
     moving = {b'refs/heads/main'}
     if writer == 'filter-branch':
         moving.add(b'refs/heads/topic')
     if writer == 'notes-merge':
         moving.add(b'refs/notes/commits')
+    if writer in ('stash-pop', 'stash-drop'):
+        top = current.get(b'refs/stash')
+        if top == r.older:
+            if writer == 'stash-pop' and (r.root/'two').read_bytes() != b'saved\n':
+                raise RuntimeError('dropped stash before restoring work')
+            moving.add(b'refs/stash')
+        elif r.git('reflog show --format=%H stash').splitlines() != [refs[b'refs/stash'], r.older]:
+            raise RuntimeError('stash reference and reflog disagree after deletion')
     for name, oid in refs.items():
+        if writer == 'packed-refs' and name == b'refs/heads/packed' and name not in current:
+            continue
         if name not in current or (name not in moving and current[name] != oid):
             raise RuntimeError(('lost acknowledged reference', name, oid, current.get(name)))
     actual = r.git('--no-replace-objects cat-file --batch-check=%(objectname)', b'\n'.join(ids) + b'\n')
     if actual.splitlines() != ids:
         raise RuntimeError(('lost acknowledged objects', sorted(set(ids) - set(actual.splitlines()))))
+    if writer == 'merge-file' and (r.root/'out/local').read_bytes() not in (b'old\n', b'new\n'):
+        raise RuntimeError('truncated merge input')
     if writer == 'stash-save' and (r.root/'two').read_bytes() != b'saved\n':
-        if r.git('show refs/stash:two') != b'saved':
+        # Retrying a failed checkout can push a second entry above the saved work.
+        stack = r.git('reflog show --format=%H stash').decode().splitlines()
+        if not any(r.oid(oid + ':two') == r.saved for oid in stack):
             raise RuntimeError('lost stashed work')
+
+
+def check_publication(r, writer):
+    if writer in ('stash-pop', 'stash-drop'):
+        if r.git('rev-parse refs/stash') != r.older or r.git('reflog show --format=%H stash') != r.older:
+            raise RuntimeError('did not remove exactly the selected stash')
+    elif writer == 'reset-hard':
+        if (r.root/'two').read_bytes() != b'two\n' or r.oid(':two') != r.oid('HEAD:two'):
+            raise RuntimeError('incomplete hard reset')
+    elif writer == 'packed-refs':
+        if r.git('for-each-ref refs/heads/packed'):
+            raise RuntimeError('packed branch still present')
+    elif writer == 'fetch':
+        if r.oid('refs/remotes/origin/main') != r.incoming or r.oid('FETCH_HEAD') != r.incoming:
+            raise RuntimeError('did not publish fetched tip')
+    elif writer == 'linked-add':
+        if r.git('rev-parse HEAD', cwd=r.base/'linked').decode() != r.b:
+            raise RuntimeError('wrong linked HEAD')
+    elif writer == 'merge-file' and (r.root/'out/local').read_bytes() != b'new\n':
+        raise RuntimeError('missing merge result')
+    elif writer == 'repack-bitmap':
+        r.git('rev-list --test-bitmap HEAD')
+    elif writer == 'config-set' and r.git('config trial.value') != b'saved':
+        raise RuntimeError('missing config update')
 
 
 def check_locks(r):
@@ -193,7 +252,7 @@ def transfer(r, name):
     r.git('remote add origin ../source')
     if name in ('push', 'send-pack'):
         r.commit('three')
-    elif name in ('pull', 'fetch-pack'):
+    elif name in ('pull', 'fetch-pack', 'fetch'):
         (source / 'three').write_text('three\n')
         r.git('add three', cwd=source)
         r.git('commit -qm three', cwd=source)
@@ -210,14 +269,31 @@ def transfer(r, name):
         r.git('pack-objects .git/objects/pack/pack', b'\n'.join(present) + b'\n')
         next(r.packs.glob('*.pack')).with_suffix('.promisor').touch()
         (r.dot / 'objects' / r.missing[:2] / r.missing[2:]).unlink()
-    return TRANSFER_WRITERS[name], b''
+    return (IO_COMMANDS if name == 'fetch' else TRANSFER_WRITERS)[name], b''
 
 
 def prepare(r, name):
     """Return command and stdin. All setup is done by upstream."""
     data = b''
-    if name in TRANSFER_WRITERS:
+    if name in TRANSFER_WRITERS or name == 'fetch':
         return transfer(r, name)
+    if name in IO_COMMANDS:
+        if name == 'commit-amend':
+            r.published = r.git('commit-tree HEAD^{tree} -p HEAD~ -m amended').decode()
+        elif name in ('stash-pop', 'stash-drop'):
+            for text in ('older', 'saved'):
+                (r.root/'two').write_text(text + '\n')
+                r.git('stash push -qm ' + text)
+            r.older = r.git('rev-parse stash@{1}')
+        elif name == 'reset-hard':
+            (r.root/'two').write_text('dirty\n')
+            r.git('add two')
+        elif name == 'repack-bitmap':
+            r.git('config core.fsync pack-metadata')
+        elif name == 'packed-refs':
+            r.git('branch packed')
+            r.git('pack-refs --all')
+        return IO_COMMANDS[name], data
     if name in HISTORY_WRITERS:
         cmd = HISTORY_WRITERS[name]
         if name == 'filter-branch':
@@ -264,6 +340,7 @@ def prepare(r, name):
         cmd = MERGE_WRITERS[name]
         if name == 'stash-save':
             (r.root / 'two').write_bytes(b'saved\n')
+            r.saved = r.git('hash-object two').decode()
         elif name in ('merge-index', 'merge-one-file'):
             theirs = r.oid(':two')
             r.git('update-index --index-info', f'100644 {theirs} 3\tthree\n'.encode())

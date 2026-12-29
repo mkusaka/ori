@@ -1276,7 +1276,7 @@ fn install_checked<H: HashKind>(
     let mut data = Vec::new();
     let mut cleaner = None;
     // Clean, stat-matching checkouts do not need a second attribute stack.
-    let mut content_id = |path: &[u8], file: &fori_work::FileStat| -> Result<Id<H>> {
+    let mut content_id = |path: &[u8], file: &fori_work::FileStat, plain_only: bool| -> Result<Option<Id<H>>> {
         let reader = match &mut cleaner {
             Some(reader) => reader,
             None => {
@@ -1284,9 +1284,12 @@ fn install_checked<H: HashKind>(
                 cleaner.insert(fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, blobs)?)
             }
         };
+        if plain_only && reader.would_convert(path)? {
+            return Ok(None);
+        }
         data.clear();
         reader.read(path, file, &mut data)?;
-        hash_object::<H>(ObjectKind::Blob, &data)
+        hash_object::<H>(ObjectKind::Blob, &data).map(Some)
     };
     let mut slots = base.index.slots();
     let mut current = slots.next();
@@ -1508,7 +1511,7 @@ fn install_checked<H: HashKind>(
                             && ((!reapply && (operation != Operation::Switch || index != prior || index == next))
                                 || (reapply && (index != next || e.flags.skip_worktree))
                                 || crate::effects::index::mode(&file, Some(e.mode), policy)? != e.mode
-                                || content_id(path, &file)? != e.id)
+                                || content_id(path, &file, false)? != Some(e.id))
                     {
                         return Err(Error::unsupported("sparse checkout with materialized or stale skip bits"));
                     }
@@ -1590,8 +1593,8 @@ fn install_checked<H: HashKind>(
                             let clean = e.stat.compare(e.mode, &f.stat, f.mode, policy, e.id == empty, false)
                                 == Comparison::Clean
                                 && !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds);
-                            let id = if clean { e.id } else { content_id(path, &f)? };
-                            Some(Item { mode, id })
+                            let id = if clean { Some(e.id) } else { content_id(path, &f, false)? };
+                            id.map(|id| Item { mode, id })
                         }
                     }
                 } else {
@@ -1760,11 +1763,17 @@ fn install_checked<H: HashKind>(
                 match comparison {
                     Comparison::Clean if !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds) => Disk::Clean,
                     Comparison::Clean | Comparison::CheckContent
-                        if comparison == Comparison::Clean || (!discard && !unrefreshed) =>
+                        if comparison == Comparison::Clean
+                            || (!discard && !unrefreshed)
+                            || (force
+                                && index == next
+                                && e.mode & 0o170000 == 0o100000
+                                && file.stat.size == e.stat.size) =>
                     {
-                        let actual = content_id(path, &file)?;
+                        // A stat-only change must not expose unchanged bytes to a failed reset write.
+                        let actual = content_id(path, &file, discard && comparison == Comparison::CheckContent)?;
                         updates.compared(position.ok_or_else(|| Error::corrupt("missing checkout slot"))?);
-                        if actual == e.id { Disk::Clean } else { Disk::Modified }
+                        if actual == Some(e.id) { Disk::Clean } else { Disk::Modified }
                     }
                     _ => Disk::Modified,
                 }

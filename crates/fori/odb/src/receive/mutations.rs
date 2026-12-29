@@ -154,7 +154,7 @@ fn deltas_finish_while_the_sender_is_paused() -> Result<()> {
         data: &pack[second..],
     });
     super::scan_pages(input, &mut file, false, Some(&mut sender))?;
-    let work = sender.close().finish()?.ok_or_else(|| Error::invalid("missing resolver"))?;
+    let work = sender.close()?.finish()?.ok_or_else(|| Error::invalid("missing resolver"))?;
     assert!(work.items.iter().all(|item| item.resolved.is_some()));
     assert!(work.cache.into_inner().map_err(|_| super::invalid())?.bytes <= 512);
     Ok(())

@@ -148,6 +148,7 @@ pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> 
 
 fn files(cwd: &std::path::Path, out: &mut dyn std::io::Write, opts: Options<'_>) -> Result<ExitStatus> {
     let mut inputs = [Vec::new(), Vec::new(), Vec::new()];
+    let original = if opts.stdout { None } else { cwd.join(opts.names[0]).symlink_metadata().ok() };
     for (name, buf) in opts.names.into_iter().zip(&mut inputs) {
         let path = cwd.join(name);
         *buf = match std::fs::read(&path) {
@@ -167,8 +168,7 @@ fn files(cwd: &std::path::Path, out: &mut dyn std::io::Write, opts: Options<'_>)
         }
     }
     finish(out, opts, inputs, |dest, bytes| {
-        let path = cwd.join(dest);
-        std::fs::write(&path, bytes).map_err(|e| Error::io("write", path, e))?;
+        crate::effects::merge_file::replace(&cwd.join(dest), original, bytes)?;
         Ok(None)
     })
 }

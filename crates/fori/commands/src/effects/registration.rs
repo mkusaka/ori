@@ -249,8 +249,21 @@ impl<'a> OwnedRegistration<'a> {
         {
             return Err(Error::invalid("worktree link still present"));
         }
-        fs::remove_dir_all(dir).map_err(|e| Error::io("remove worktree registration", dir, e))?;
-        drop(self.pointer);
+        // Never expose a half-deleted reftable stack to readers of worktrees/.
+        let common = dir.parent().and_then(Path::parent).ok_or_else(|| Error::invalid("invalid registration"))?;
+        let stage = super::claim::Claimed::create(common)?;
+        let retired = stage.path().join("retired");
+        self.check()?;
+        let guard = self.pointer.close()?;
+        fs::rename(dir, &retired).map_err(|e| Error::io("retire worktree registration", dir, e))?;
+        guard.parent_removed();
+        if !unchanged(&retired, &self.directory) {
+            stage.retain();
+            return Err(Error::invalid(format!("worktree registration changed; retained {}", retired.display())));
+        }
+        fs::remove_dir_all(&retired).map_err(|e| Error::io("remove worktree registration", &retired, e))?;
+        fs::remove_dir(stage.path()).map_err(|e| Error::io("remove staging directory", stage.path(), e))?;
+        stage.retain();
         if let Some(parent) = dir.parent() {
             let _ = fs::remove_dir(parent);
         }

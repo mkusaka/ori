@@ -862,6 +862,7 @@ fn series<H: HashKind>(
             let path = directory.join(std::ffi::OsStr::from_bytes(&name));
             let mut file = crate::diff_tree::output_file(&path)?;
             file.write_all(&header).map_err(|e| Error::io("write patch", &path, e))?;
+            fori_core::close(file).map_err(|e| Error::io("close patch", &path, e))?;
             if !opts.quiet {
                 if let Some(dir) = opts.dir {
                     ctx.out.write_all(dir).map_err(output_error)?;
@@ -877,6 +878,7 @@ fn series<H: HashKind>(
         let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(name));
         let mut file = crate::diff_tree::output_file(&path)?;
         file.write_all(&stream).map_err(|e| Error::io("write patch series", &path, e))?;
+        fori_core::close(file).map_err(|e| Error::io("close patch series", &path, e))?;
     }
     Ok(ExitStatus::Success)
 }

@@ -1,9 +1,8 @@
-use crate::{Context, fsck};
-use fori_core::{Error, FileMode, HashKind, Id, ObjectKind, Result, TempFile};
+use crate::{Context, effects::bitmap::Sidecar, fsck};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::{Commit, Peel, peel};
 use fori_odb::{ObjectStore, PackIndex, encode_bitmap};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::Path;
 
 fn invalid() -> Error {
@@ -421,37 +420,8 @@ impl Bitmaps {
         let sum = index.checksum();
         let bytes = self.encode(sum, index.reverse()?.iter().map(|&(_, row)| row))?;
         let path = dir.join(format!("pack-{sum}.bitmap"));
-        match prior {
-            Some(stamp) => replace(&path, &bytes, sync, stamp),
-            None => install(&path, &bytes, sync),
-        }
+        Sidecar::stage(&path, prior, &bytes, sync)?.publish()
     }
-}
-
-pub(crate) fn install(path: &Path, bytes: &[u8], sync: Option<fori_core::FsyncMethod>) -> Result<()> {
-    stage(path, bytes, sync)?.persist_new(path)
-}
-
-pub(crate) fn replace(
-    path: &Path,
-    bytes: &[u8],
-    sync: Option<fori_core::FsyncMethod>,
-    stamp: super::Stamp,
-) -> Result<()> {
-    let staged = stage(path, bytes, sync)?;
-    if !stamp.matches(path) {
-        return Err(Error::invalid("bitmap changed"));
-    }
-    staged.persist(path)
-}
-
-fn stage(path: &Path, bytes: &[u8], sync: Option<fori_core::FsyncMethod>) -> Result<TempFile> {
-    let mut file = TempFile::new(path.parent().ok_or_else(invalid)?, FileMode::ReadOnly)?;
-    file.write_all(bytes).map_err(|e| Error::io("write bitmap", path, e))?;
-    if let Some(method) = sync {
-        fori_core::fsync_with(file.file(), method).map_err(|e| Error::io("sync bitmap", path, e))?;
-    }
-    Ok(file)
 }
 
 #[cfg(test)]

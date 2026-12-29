@@ -227,6 +227,11 @@ impl TempFile {
         Ok(path)
     }
 
+    /// Check delayed errors before publishing data derived from this file.
+    pub fn discard(self) -> Result<()> {
+        self.close().map(drop)
+    }
+
     pub fn persist(self, to: &Path) -> Result<()> {
         self.close()?.publish(to, false)
     }
@@ -321,6 +326,12 @@ pub struct ClosedLock {
 impl ClosedLock {
     pub fn path(&self) -> &Path {
         &self.guard.0
+    }
+
+    /// The containing registration was removed with its lock. The same path
+    /// may already belong to a different registration.
+    pub fn parent_removed(self) {
+        live().retain(|path| !Arc::ptr_eq(path, &self.guard.0));
     }
 
     pub fn commit(self) -> Result<()> {
