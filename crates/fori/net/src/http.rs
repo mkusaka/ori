@@ -144,7 +144,19 @@ enum Sender {
     Two(http2::SendRequest<Data>),
 }
 
+fn status_line<T>(response: &Response<T>) -> String {
+    let status = response.status();
+    if let Some(phrase) = response.extensions().get::<hyper::ext::ReasonPhrase>() {
+        return format!("{:?} {} {}", response.version(), status.as_u16(), String::from_utf8_lossy(phrase.as_bytes()));
+    }
+    format!("{:?} {status}", response.version())
+}
+
 fn trace_header(outgoing: bool, first: String, headers: &hyper::HeaderMap) {
+    fori_core::trace::curl(outgoing, true, &redacted_headers(first, headers));
+}
+
+fn redacted_headers(first: String, headers: &hyper::HeaderMap) -> Vec<u8> {
     let mut data = first.into_bytes();
     data.extend_from_slice(b"\r\n");
     for (key, value) in headers {
@@ -155,7 +167,11 @@ fn trace_header(outgoing: bool, first: String, headers: &hyper::HeaderMap) {
         }
         data.extend_from_slice(b": ");
         // Never pass credentials to tracing, even when trace redaction is disabled.
-        if value.is_sensitive()
+        if matches!(key.as_str(), "authorization" | "proxy-authorization")
+            && value.as_bytes().get(..6).is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"basic "))
+        {
+            data.extend_from_slice(b"Basic <redacted>");
+        } else if value.is_sensitive()
             || matches!(
                 key.as_str(),
                 "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "location" | "www-authenticate"
@@ -167,7 +183,24 @@ fn trace_header(outgoing: bool, first: String, headers: &hyper::HeaderMap) {
         }
         data.extend_from_slice(b"\r\n");
     }
-    fori_core::trace::curl(outgoing, true, &data);
+    data
+}
+
+#[test]
+fn trace_status_and_basic_scheme() -> io::Result<()> {
+    let mut response = Response::builder()
+        .status(500)
+        .header("proxy-authorization", "Basic example")
+        .header("authorization", "Bearer example")
+        .body(())
+        .map_err(io::Error::other)?;
+    response.extensions_mut().insert(hyper::ext::ReasonPhrase::from_static(b"Intentional Breakage"));
+    let trace = redacted_headers(status_line(&response), response.headers());
+    let trace = String::from_utf8(trace).map_err(io::Error::other)?;
+    assert!(trace.starts_with("HTTP/1.1 500 Intentional Breakage\r\n"));
+    assert!(trace.contains("Proxy-Authorization: Basic <redacted>"));
+    assert!(!trace.contains("example"));
+    Ok(())
 }
 
 // Hyper unfolds each continuation with a space. Empty continuations
@@ -596,7 +629,7 @@ where
                 }
                 let response = tx.send_request(request).await.map_err(io::Error::other)?;
                 if self.strict {
-                    trace_header(false, format!("{:?} {}", response.version(), response.status()), response.headers());
+                    trace_header(false, status_line(&response), response.headers());
                 }
                 Ok(response)
             }

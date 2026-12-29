@@ -1,4 +1,4 @@
-//! The line-oriented remote-helper `get` command. This is distinct from
+//! The remote-helper `get` and `stateless-connect` commands. This is distinct from
 //! the private binary protocol between fori and its HTTP process.
 use crate::{Context, ExitStatus, Standalone, output_error, transfer};
 use fori_core::{Error, Result};
@@ -19,7 +19,17 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
 }
 
 fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
-    let [url] = args else { return Err(Error::unsupported("remote-http transport commands")) };
+    let (url, named) = match args {
+        [url] => (url, false),
+        [name, url] => {
+            let proxy = [b"remote.".as_slice(), name.as_bytes(), b".proxy"].concat();
+            if config.entries().any(|(_, key, _)| key == proxy) {
+                return Err(Error::unsupported("remote-specific HTTP proxy"));
+            }
+            (url, true)
+        }
+        _ => return Err(Error::unsupported("remote-http transport commands")),
+    };
     let url = url.as_bytes();
     if !(url.starts_with(b"http://") || url.starts_with(b"https://")) || url.iter().any(u8::is_ascii_whitespace) {
         return Err(Error::unsupported("remote-http URL"));
@@ -37,7 +47,15 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             return Err(Error::invalid("invalid remote-http request"));
         }
         if line == b"capabilities" {
+            if named {
+                out.write_all(b"stateless-connect\n").map_err(output_error)?;
+            }
             out.write_all(b"get\n\n").map_err(output_error)?;
+        } else if named && line == b"stateless-connect git-upload-pack" {
+            transfer::http::authenticated(config, cwd, url)?
+                .stateless_connect(cwd, &transfer::anonymize(url), &mut input, out)
+                .map_err(transfer::transport_error)?;
+            return Ok(ExitStatus::Success);
         } else {
             // Bind each operation to the explicit command-line URL. A line
             // read from stdin cannot select another host or replace a file.

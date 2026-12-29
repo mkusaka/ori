@@ -434,6 +434,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"remote", remote::run),
     (b"remote-ext", remote_ext::run, Nothing),
     (b"remote-http", remote_http::run, RepositoryIfThere(remote_http::standalone)),
+    (b"remote-https", remote_http::run, RepositoryIfThere(remote_http::standalone)),
 ];
 
 pub fn run(args: &[OsString]) -> ExitStatus {

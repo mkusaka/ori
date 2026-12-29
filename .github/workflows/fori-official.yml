@@ -37,10 +37,21 @@ jobs:
           bash compat/upstream/build.sh
           cargo build --manifest-path crates/fori/Cargo.toml --locked --release -p fori
           cargo build --manifest-path crates/fori/Cargo.toml --locked --release -p fori-net --features plain-http --bin fori-http
-          cp crates/fori/target/release/fori crates/fori/target/release/fori-http "$ORI_WORK/"
+          cargo build --manifest-path crates/fori/net/tls/Cargo.toml --target-dir crates/fori/target --locked --release -p fori-tls
+          cp crates/fori/target/release/{fori,fori-http,fori-tls} "$ORI_WORK/"
           rustc --edition 2024 -Dwarnings -O "$SUITE/wrapper.rs" -o "$ORI_WORK/git"
           python3 -B "$SUITE/controls.py" "$ORI_WORK/git" "$ORI_WORK/upstream"
-          tar -C "$ORI_WORK" -cf build.tar upstream git fori fori-http
+          tar -C "$ORI_WORK" -cf build.tar upstream git fori fori-http fori-tls
+      - name: Check Git using the HTTP and HTTPS remote helpers
+        run: |
+          export GIT_EXEC_PATH="$ORI_WORK/upstream" GIT_TEMPLATE_DIR="$ORI_WORK/upstream/templates/blt"
+          FORI_GIT="$ORI_WORK/upstream/git" python3 -B crates/fori/net/tls/remote.py "$ORI_WORK/fori"
+      - name: Compare five pairs of 200 MB loopback TLS clones
+        if: startsWith(github.ref_name, 'fori-ci/official-tls-')
+        timeout-minutes: 8
+        run: |
+          export GIT_EXEC_PATH="$ORI_WORK/upstream" GIT_TEMPLATE_DIR="$ORI_WORK/upstream/templates/blt"
+          FORI_GIT="$ORI_WORK/upstream/git" python3 -B crates/fori/net/tls/clone_cost.py "$ORI_WORK/fori"
       - id: plan
         run: |
           matrix=$(python3 -B "$SUITE/plan.py" "$ORI_WORK/upstream" "$SCOPE")
@@ -67,6 +78,7 @@ jobs:
       - run: |
           mkdir "$ORI_WORK"
           tar -xf build.tar -C "$ORI_WORK"
+          test -x "$ORI_WORK/fori-tls"
           python3 "$SUITE/run.py" --upstream "$ORI_WORK/upstream" --wrapper "$ORI_WORK/git" \
             --fori "$ORI_WORK/fori" --out results --kind '${{ matrix.kind }}' --scope "$SCOPE" \
             --share '${{ matrix.part }}/${{ matrix.parts }}'

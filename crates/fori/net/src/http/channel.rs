@@ -2,12 +2,13 @@
 //! consumes complete requests and must finish each response before the next.
 use crate::{
     http_frames::{Entity, Frames},
+    packet::{Packet, Reader},
     process::{Upload, Version},
     unsupported,
 };
 use std::{
     env,
-    io::{self, Read, Write},
+    io::{self, BufRead, Read, Write},
     path::Path,
     process::Command,
 };
@@ -24,7 +25,61 @@ fn start_response(
     crate::http_frames::start_response(&mut child.output, &mut child.input, login)
 }
 
+// Only the helper may emit the response-end packet between HTTP entities.
+fn relay(mut reader: Reader<impl Read>, out: &mut dyn Write, advertisement: bool) -> io::Result<()> {
+    let mut buf = Vec::new();
+    if advertisement {
+        let version = reader.read()?;
+        if !matches!(version, Packet::Data(b"version 2\n" | b"version 2")) {
+            return Err(unsupported("stateless-connect requires protocol v2"));
+        }
+        buf.push(b'\n');
+        version.encode(&mut buf)?;
+    }
+    loop {
+        let packet = reader.read()?;
+        if packet == Packet::ResponseEnd {
+            return Err(crate::invalid("unexpected response-end packet"));
+        }
+        packet.encode(&mut buf)?;
+        out.write_all(&buf)?;
+        if packet == Packet::Flush {
+            return Ok(());
+        }
+        buf.clear();
+    }
+}
+
 impl crate::http_settings::Settings {
+    /// Remote-helper protocol v2 (Git remote-curl.c:stateless_connect).
+    pub fn stateless_connect(
+        self,
+        cwd: &Path,
+        url: &[u8],
+        input: &mut impl BufRead,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let mut channel = Channel::http(cwd, url, Version::V2, false, self)?;
+        let mut advertisement = true;
+        loop {
+            relay(Reader::new(&mut channel), out, advertisement)?;
+            if channel.read(&mut [0])? != 0 {
+                return Err(crate::invalid("trailing HTTP response data"));
+            }
+            if advertisement {
+                channel = channel.streaming_pack();
+                advertisement = false;
+            } else {
+                out.write_all(b"0002")?;
+            }
+            out.flush()?;
+            if input.fill_buf()?.is_empty() {
+                return channel.finish();
+            }
+            channel.send(|body| relay(Reader::new(input.by_ref().take(64 << 20)), body, false))?;
+        }
+    }
+
     /// Download a single resource without service discovery or a Git preamble.
     pub fn download(self, cwd: &Path, url: &[u8], out: &mut impl Write) -> io::Result<()> {
         let mut input = Channel::start(cwd, url, Version::V0, 2, self)?.streaming_pack();
@@ -32,6 +87,20 @@ impl crate::http_settings::Settings {
         io::copy(&mut input.by_ref().take(1 << 30), out)?;
         input.finish()
     }
+}
+
+#[test]
+fn stateless_packets() -> io::Result<()> {
+    let mut out = Vec::new();
+    let mut input = b"000eversion 2\n00000001".as_slice();
+    relay(Reader::new(&mut input), &mut out, true)?;
+    assert_eq!(out, b"\n000eversion 2\n0000");
+    assert_eq!(input, b"0001");
+    for bad in [b"0002".as_slice(), b"0005x", b"0006x"] {
+        assert!(relay(Reader::new(bad), &mut io::sink(), false).is_err());
+    }
+    assert!(relay(Reader::new(b"0000".as_slice()), &mut io::sink(), true).is_err());
+    Ok(())
 }
 
 impl Read for Upload {
