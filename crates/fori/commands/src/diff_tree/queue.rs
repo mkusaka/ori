@@ -77,8 +77,8 @@ impl<H: HashKind> Queue<H> {
     }
 
     pub(super) fn filter(&mut self, opts: &super::Options) {
-        // A match on a filtered-out file can select the whole changeset.
-        if opts.pickaxe_all {
+        // Whole-queue decisions need the pickaxe results before filtering by status.
+        if opts.pickaxe_all || opts.pickaxe.is_some() && opts.statuses.all_or_none() {
             return;
         }
         let matches = |p: &Pair<H>| opts.statuses.matches(p.filter_status());
@@ -262,15 +262,44 @@ impl<H: HashKind> Queue<H> {
         // Select exact moves without opening any blobs. The score callback
         // discovers candidates after exact matches and rename limits, so a
         // large exact-only rename never populates a signature cache.
+        let threshold = if minimum == 0 { MAX_SCORE / 2 } else { minimum };
+        let mut sizes = std::collections::HashMap::new();
+        let mut size = |id| -> Result<u64> {
+            if let Some(bytes) = self.content(id) {
+                return Ok(bytes.len() as u64);
+            }
+            if let Some(&len) = sizes.get(&id) {
+                return Ok(len);
+            }
+            let (kind, len) = store.ok_or_else(|| Error::corrupt("missing rename input"))?.header(&id)?;
+            if kind != ObjectKind::Blob {
+                return Err(Error::corrupt("expected rename blob"));
+            }
+            sizes.insert(id, len);
+            Ok(len)
+        };
         let mut needed = std::collections::HashSet::new();
         let mut ids = Vec::new();
         let mut signatures = std::collections::HashMap::<Id<H>, Signature>::new();
         let matches = loop {
             ids.clear();
+            let mut failure = None;
             let mut score = |a: usize, b: usize| {
                 let (Some(old), Some(new)) = (src.get(a), dst.get(b)) else { return 0 };
                 if let (Some(x), Some(y)) = (signatures.get(&old.id), signatures.get(&new.id)) {
-                    return x.score_at(y, if minimum == 0 { MAX_SCORE / 2 } else { minimum });
+                    return x.score_at(y, threshold);
+                }
+                // Reject impossible pairs before scheduling either body, including streamed blobs.
+                if failure.is_some() {
+                    return 0;
+                }
+                match size(old.id).and_then(|a| size(new.id).map(|b| rename::possible(a, b, threshold))) {
+                    Ok(true) => (),
+                    Ok(false) => return 0,
+                    Err(err) => {
+                        failure = Some(err);
+                        return 0;
+                    }
                 }
                 for id in [old.id, new.id] {
                     if needed.insert(id) {
@@ -282,6 +311,9 @@ impl<H: HashKind> Queue<H> {
             let mut matches = rename::select(&src, &dst, minimum, limit, &mut score);
             if mode == Detection::Copies && matches.pairs.len() < dst.len() && !matches.pairs.is_empty() {
                 copies(&src, &dst, minimum, limit, score, &mut matches);
+            }
+            if let Some(err) = failure {
+                return Err(err);
             }
             if ids.is_empty() {
                 if matches.needed_limit != 0 && mode == Detection::Copies {

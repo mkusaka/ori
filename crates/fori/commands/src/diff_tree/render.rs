@@ -17,7 +17,8 @@ pub(super) struct Render {
     pub clipped: Option<Vec<u8>>,
     pub external_failed: bool,
     pub check_failed: bool,
-    pub picked: bool,
+    picked: bool,
+    status_hit: bool,
     pub omitted: std::collections::HashSet<usize>,
     pub rewrites: Vec<u8>,
     pub moves: super::colour::moved::Buffer,
@@ -114,6 +115,10 @@ fn label(out: &mut Vec<u8>, scratch: &mut Vec<u8>, prefix: &[u8], base: &[u8], n
 }
 
 impl Render {
+    pub(super) fn discard(&self, opts: &Options) -> bool {
+        opts.pickaxe_all && !self.picked || opts.pickaxe.is_some() && opts.statuses.all_or_none() && !self.status_hit
+    }
+
     pub(super) fn finish_patch(&mut self, opts: &Options) {
         self.moves.finish(opts.moved, &opts.colour, opts.highlight, &mut self.patch);
         let Some([plus, minus, context]) = opts.indicators else { return };
@@ -216,7 +221,13 @@ impl Render {
         if let Some(search) = &opts.pickaxe {
             let hit = search.matches(&mut self.text, file.old, file.new, unified.diff, unified.force_text)?;
             self.picked |= hit;
-            let selected = if opts.pickaxe_all { opts.statuses.matches(p.filter_status()) } else { hit };
+            // With --pickaxe-all the search hit and the matching status may be on different paths.
+            let mut selected = hit || opts.pickaxe_all;
+            if opts.statuses.all_or_none() {
+                self.status_hit |= selected && opts.statuses.matches(p.filter_status());
+            } else if opts.pickaxe_all && opts.statuses.active() {
+                selected = opts.statuses.matches(p.filter_status());
+            }
             if !selected {
                 if opts.merge_summary.is_some() {
                     self.omitted.insert(p.path.start);

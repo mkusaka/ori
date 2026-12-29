@@ -858,7 +858,8 @@ impl<H: HashKind> Session<'_, H> {
             eprintln!("error: a NUL byte in commit log message not allowed.");
             return Err(Error::invalid("failed to write commit object"));
         }
-        let bytes = fori_history::encode_commit(tree, self.head.as_slice(), &letter.author, &committer, body);
+        let mut bytes = fori_history::encode_commit(tree, self.head.as_slice(), &letter.author, &committer, body);
+        crate::commit::repair_utf8(&mut bytes);
         let id = self.objects.write(ObjectKind::Commit, &bytes)?;
         let message = [b"am: ".as_slice(), body.split(|&b| b == b'\n').next().unwrap_or_default()].concat();
         let edit = Edit {
