@@ -85,9 +85,7 @@ struct Options {
 }
 
 pub(super) fn check_layout(ctx: &Context<'_>, dir: &Path) -> Result<()> {
-    if ctx.storage()?.shared_repository != 0 {
-        return Err(Error::unsupported("shared commit-graph permissions"));
-    }
+    ctx.storage()?;
     let info = dir.join("info");
     let split = info.join("commit-graphs");
     for path in [&info, &split] {
@@ -533,7 +531,7 @@ fn generate<H: HashKind>(
     }
     // A failed explicit split write leaves the directory, never a lock or layer.
     if split && opts.maintenance.is_none() && updated.is_none() && (!tips.is_empty() || missing_tip.is_some()) {
-        crate::effects::commit_graph::ensure_directory(&split_dir)?;
+        crate::effects::commit_graph::ensure_directory(dir, true, storage.shared_repository)?;
     }
     if let Some(err) = missing_tip {
         return Err(err);
@@ -581,7 +579,15 @@ fn generate<H: HashKind>(
     };
     let _task = opts.maintenance.map(|_| fori_core::trace::region("maintenance", "commit-graph"));
     let sync = storage.fsync_commit_graph.then_some(storage.fsync_method);
-    let prepared = crate::effects::commit_graph::Prepared::take(&store, dir, split, old_single, old_chain, files)?;
+    let prepared = crate::effects::commit_graph::Prepared::take(
+        &store,
+        dir,
+        split,
+        old_single,
+        old_chain,
+        files,
+        storage.shared_repository,
+    )?;
     prepared.publish(base.as_ref(), &layer, sync, opts.expire, stale)?;
     Ok(ExitStatus::Success)
 }

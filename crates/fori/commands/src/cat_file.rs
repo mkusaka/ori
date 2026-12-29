@@ -1,5 +1,6 @@
 pub(crate) mod compat;
 mod filter;
+mod links;
 mod mailmap;
 mod remote;
 use crate::{Context, ExitStatus, output_error, revision};
@@ -24,6 +25,7 @@ enum Request {
 struct Batch<'a> {
     mapping: mailmap::Mapping,
     textconv: bool,
+    follow: bool,
     mode: Mode,
     format: Vec<Field<'a>>,
     filter: Option<Filter>,
@@ -147,7 +149,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     for arg in args.iter().take_while(|arg| arg.as_bytes() != b"--") {
         if matches!(
             arg.as_bytes().split(|&b| b == b'=').next(),
-            Some(b"--allow-unknown-type" | b"--filters" | b"--follow-symlinks" | b"--path")
+            Some(b"--allow-unknown-type" | b"--filters" | b"--path")
         ) {
             return Err(Error::unsupported(format!("cat-file {}", arg.to_string_lossy())));
         }
@@ -295,6 +297,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     let mut opts = Batch {
         mapping,
         textconv: false,
+        follow: false,
         mode: Mode::Check,
         format: Vec::new(),
         filter: None,
@@ -331,6 +334,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             }
             _ if value.is_some() => return Ok(ExitStatus::Usage),
             b"--textconv" => opts.textconv = true,
+            b"--follow-symlinks" => opts.follow = true,
             b"--batch-all-objects" => opts.all = true,
             b"--buffer" => opts.buffer = true,
             b"--no-buffer" => opts.buffer = false,
@@ -352,7 +356,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         }
         return Ok(ExitStatus::Usage);
     }
-    if opts.textconv && (opts.all || opts.mode != Mode::Contents || opts.mapping.active()) {
+    if opts.textconv && (opts.all || opts.follow || opts.mode != Mode::Contents || opts.mapping.active()) {
         return Err(Error::unsupported("cat-file textconv batch combination"));
     }
     opts.process(ctx, &store)?;
@@ -638,6 +642,11 @@ impl Batch<'_> {
         } else {
             let resolved = match spec.strip_prefix(b":") {
                 Some(path) => revision::index_path(ctx, path, &mut answers.index),
+                None if self.follow => match links::resolve(ctx, answers, spec, self.output) {
+                    Ok(None) => return Ok(()),
+                    Ok(Some(rev)) => Ok(rev),
+                    Err(e) => Err(e),
+                },
                 None => revision::resolve_as::<H>(ctx, spec, revision::ambiguity::Hint::Any, true),
             };
             match resolved {

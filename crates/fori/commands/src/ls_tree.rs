@@ -161,9 +161,18 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSta
     let specs = specs(ctx, prefix, &opts.paths)?;
     let fields = opts.fields()?;
     let objects = ctx.objects::<H>()?;
-    let target = revision::resolve::<H>(ctx, opts.tree.ok_or_else(|| Error::invalid("missing tree"))?)?.id;
+    let mut loaded = false;
+    let name = opts.tree.ok_or_else(|| Error::invalid("missing tree"))?;
+    let target = revision::parse_arg::<H>(ctx, name, revision::ambiguity::Hint::Any, true, &mut loaded)?.id;
     let mut scratch = Vec::new();
-    let (tree, _) = peel(&objects, target, Peel::To(ObjectKind::Tree), &mut scratch)?;
+    let (id, kind) = peel(&objects, target, Peel::Tags, &mut scratch)?;
+    let tree = if !loaded && kind == ObjectKind::Commit {
+        let mut history = crate::ranges::history(ctx, &objects)?;
+        let pos = history.position(id)?;
+        history.get(pos)?.tree
+    } else {
+        peel(&objects, id, Peel::To(ObjectKind::Tree), &mut scratch)?.0
+    };
     let width = match opts.abbrev {
         Some(None) => revision::minimum(&ctx.repo.config, &objects)?,
         Some(Some(n)) => n,

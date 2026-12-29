@@ -80,4 +80,4 @@
 -O<file> --rotate-to=<path> --skip-to=<path>|control path order
 -R -t -z|reverse diffs, show trees or use NUL records
 --exclude-promisor-objects|omit promised objects
---quiet --output=<file>|suppress or redirect output
+-q --quiet --output=<file>|suppress patches with show or redirect output

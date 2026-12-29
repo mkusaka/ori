@@ -81,6 +81,7 @@ impl StatusFilter {
 pub(super) struct Options {
     pub statuses: StatusFilter,
     pub merge_base: bool,
+    pub direct_revisions: bool,
     pub rotate: Option<(Vec<u8>, bool, bool)>,
     pub irreversible: bool,
     pub anchors: Vec<Vec<u8>>,

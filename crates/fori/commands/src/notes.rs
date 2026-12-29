@@ -286,7 +286,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, spec: &[u8], opts: Options<'_>) -
     }
     let arg = opts.operands.last().copied().unwrap_or(b"HEAD");
     if matches!(opts.action, b"list" | b"show") {
-        let target = revision::resolve::<H>(ctx, arg)?.id;
+        let target = revision::parse_arg::<H>(ctx, arg, revision::ambiguity::Hint::Any, true, &mut false)?.id;
         let Some(&note) = notes.get(&target) else {
             eprintln!("error: no note found for object {target}.");
             return Ok(ExitStatus::Failure);
@@ -294,7 +294,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, spec: &[u8], opts: Options<'_>) -
         if opts.action == b"list" {
             ctx.line(note.hex().as_bytes())?;
         } else {
-            ctx.out.write_all(&blob(&objects, note)?).map_err(crate::output_error)?;
+            return crate::log::show(ctx, &[note.hex().as_str().into()]);
         }
         return Ok(ExitStatus::Success);
     }

@@ -33,8 +33,12 @@ enum Input {
 }
 
 enum Engine {
-    Literal(Finder<'static>),
+    Literal(Box<Finder<'static>>),
     Posix(Vec<Branch>),
+    #[cfg(not(feature = "pcre2"))]
+    Double {
+        utf: bool,
+    },
     #[cfg(feature = "pcre2")]
     Perl(pcre2::bytes::Regex),
 }
@@ -74,7 +78,7 @@ impl Pattern {
                 // tables below are valid only on ASCII input.
                 if bytes
                     .windows(2)
-                    .any(|s| s == b"\\p" || settings.utf && matches!(s, [b'\\', c] if b"dDwWsS".contains(c)))
+                    .any(|s| s == b"\\p" || settings.utf && matches!(s, [b'\\', c] if b"dDwW".contains(c)))
                 {
                     input = Input::Ascii;
                 }
@@ -82,7 +86,7 @@ impl Pattern {
             };
             perl(bytes, settings)?
         } else if literal && !settings.fold {
-            Engine::Literal(Finder::new(bytes).into_owned())
+            Engine::Literal(Box::new(Finder::new(bytes).into_owned()))
         } else {
             let text = std::str::from_utf8(bytes).map_err(|_| Error::unsupported("non-UTF-8 regular expression"))?;
             if literal && settings.utf && settings.fold && settings.word && cfg!(feature = "pcre2") {
@@ -116,6 +120,8 @@ impl Pattern {
         match &self.engine {
             Engine::Literal(finder) => finder.find(data).is_some(),
             Engine::Posix(branches) => branches.iter().any(|b| b.possible(data)),
+            #[cfg(not(feature = "pcre2"))]
+            Engine::Double { .. } => data.len() >= 2,
             #[cfg(feature = "pcre2")]
             Engine::Perl(_) => true,
         }
@@ -145,6 +151,20 @@ impl Pattern {
                     let begin = start.saturating_add(at);
                     begin..begin.saturating_add(finder.needle().len())
                 }),
+                #[cfg(not(feature = "pcre2"))]
+                Engine::Double { utf: false } => {
+                    rest.windows(2).position(|p| p.first() == p.last()).map(|i| start + i..start + i + 2)
+                }
+                #[cfg(not(feature = "pcre2"))]
+                Engine::Double { utf: true } => {
+                    let text = std::str::from_utf8(line)
+                        .map_err(|_| Error::unsupported("UTF-8 backreference on binary input"))?;
+                    let offset = text.ceil_char_boundary(start);
+                    let text = text.get(offset..).unwrap_or_default();
+                    text.char_indices()
+                        .zip(text.chars().skip(1))
+                        .find_map(|((i, c), next)| (c == next).then_some(offset + i..offset + i + 2 * c.len_utf8()))
+                }
                 Engine::Posix(branches) => branches
                     .iter()
                     .filter(|b| b.possible(rest))
@@ -185,7 +205,24 @@ fn perl(bytes: &[u8], settings: Settings) -> Result<Engine> {
     // Use one leftmost-first regex, never the POSIX longest-alternative split.
     let unsupported = || Error::unsupported("Perl regular expressions without PCRE2");
     let bytes = bytes.strip_prefix(b"(*NO_JIT)").unwrap_or(bytes);
-    let mut text = std::str::from_utf8(bytes).map_err(|_| unsupported())?;
+    let latin = !settings.utf && !bytes.is_ascii() && super::locale().ends_with(".iso88591");
+    let decoded;
+    let mut text = if latin {
+        decoded = bytes.iter().copied().map(char::from).collect::<String>();
+        decoded.as_str()
+    } else {
+        std::str::from_utf8(bytes).map_err(|_| unsupported())?
+    };
+    // A repeated single character needs no general backtracking engine.
+    let named = text.strip_prefix("(?P<").and_then(|s| s.split_once(">.)(?P=")).is_some_and(|(name, tail)| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.bytes().all(|b| word(&b))
+            && tail.strip_suffix(')') == Some(name)
+    });
+    if !settings.fold && (text == r"(.)\1" || named) {
+        return Ok(Engine::Double { utf: settings.utf });
+    }
     let mut pattern = String::new();
     let mut class = false;
     while !text.is_empty() {
@@ -209,8 +246,19 @@ fn perl(bytes: &[u8], settings: Settings) -> Result<Engine> {
             if !escaped.is_ascii_punctuation() && !"dDwWsSnrt".contains(escaped) {
                 return Err(unsupported());
             }
-            pattern.push('\\');
-            pattern.push(escaped);
+            if settings.utf && matches!(escaped, 's' | 'S') {
+                if class {
+                    return Err(unsupported());
+                }
+                // Unicode White_Space, without requiring the optional Unicode Perl tables.
+                pattern.push_str(if escaped == 's' { "[" } else { "[^" });
+                pattern.push_str(
+                    r"\x09-\x0d \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]",
+                );
+            } else {
+                pattern.push('\\');
+                pattern.push(escaped);
+            }
             text = chars.as_str();
         } else {
             let mut chars = text.chars();
@@ -227,6 +275,16 @@ fn perl(bytes: &[u8], settings: Settings) -> Result<Engine> {
             }
             if settings.utf || c.is_ascii() {
                 pattern.push(c);
+            } else if latin {
+                if class {
+                    return Err(unsupported());
+                }
+                let byte = c as u8;
+                if settings.fold && matches!(byte, 0xc0..=0xd6 | 0xd8..=0xde | 0xe0..=0xf6 | 0xf8..=0xfe) {
+                    pattern.push_str(&format!(r"[\x{byte:02x}\x{:02x}]", byte ^ 0x20));
+                } else {
+                    pattern.push_str(&format!(r"\x{byte:02x}"));
+                }
             } else {
                 // In byte mode a bracket expression sees each encoded byte separately.
                 for byte in c.encode_utf8(&mut [0; 4]).as_bytes() {
@@ -457,6 +515,10 @@ fn branches(text: &str, fold: bool, utf: bool) -> Result<Vec<Branch>> {
 #[test]
 fn perl_character_boundaries() -> Result<()> {
     let settings = Settings { syntax: Syntax::Perl, utf: true, fold: true, ..Default::default() };
+    let sensitive = Settings { fold: false, ..settings };
+    let spaced = "\u{2003}éé".as_bytes();
+    assert_eq!(Pattern::compile(br"^\s", sensitive)?.find(spaced, 0)?, Some(0..3));
+    assert_eq!(Pattern::compile(br"(.)\1", sensitive)?.find(spaced, 0)?, Some(3..7));
     let line = "Halló".as_bytes();
     assert_eq!(Pattern::compile(b"ll.", settings)?.find(line, 0)?, Some(2..6));
     assert_eq!(Pattern::compile("H.LLÓ".as_bytes(), settings)?.find(line, 0)?, Some(0..6));

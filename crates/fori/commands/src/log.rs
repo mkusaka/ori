@@ -537,7 +537,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             b"--root" => root = true,
             b"--no-root" => root = false,
             b"-s" | b"--no-patch" => no_patch = true,
-            b"--quiet" if show => no_patch = true,
+            b"-q" | b"--quiet" if show => no_patch = true,
             b"-p"
             | b"--patch"
             | b"--patch-with-stat"
@@ -1423,7 +1423,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let mut ahead = Page::default();
     let mut left = std::collections::HashSet::new();
     let first_parent = list.walk.first_parent;
+    // Generation-based topo walks count only first-parent edges, even with uncovered tips.
     let order_all = graph.is_some()
+        && history.as_ref().is_none_or(|h| h.graph().is_none())
         && first_parent
         && range.tips.len() > 1
         && list.walk.max_count.is_none()

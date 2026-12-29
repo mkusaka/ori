@@ -208,6 +208,10 @@ fn find(cwd: &Path, git_dir: Option<&Path>) -> Result<(Found, bool)> {
     if let Some(dir) = git_dir.map(|p| cwd.join(p)).or_else(|| setting(cwd, "GIT_DIR")) {
         return probe(cwd, &dir, None)?.map(|f| (f, true)).ok_or_else(|| Error::invalid("invalid GIT_DIR"));
     }
+    find_implicit(cwd, Some(cwd)).map(|f| (f, false))
+}
+
+fn find_implicit(cwd: &Path, env_base: Option<&Path>) -> Result<Found> {
     let ceilings = env::var_os("GIT_CEILING_DIRECTORIES")
         .map(|v| {
             let mut resolve = true;
@@ -251,11 +255,11 @@ fn find(cwd: &Path, git_dir: Option<&Path>) -> Result<(Found, bool)> {
             device = Some(current);
         }
         let candidate = root.join(".git");
-        if let Some(f) = probe(cwd, &candidate, Some(root))? {
-            return Ok((f, false));
+        if let Some(f) = probe_from(env_base, &candidate, Some(root))? {
+            return Ok(f);
         }
-        if let Some(f) = probe(cwd, root, None)? {
-            return Ok((f, false));
+        if let Some(f) = probe_from(env_base, root, None)? {
+            return Ok(f);
         }
     }
     Err(Error::invalid("not a git repository"))
@@ -661,6 +665,11 @@ impl Repository {
     /// Read the existing store before applying a requested init or clone destination format.
     pub fn discover_before_init(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
         Self::open(cwd, options, false, Selection::default(), Extensions::Bootstrap)
+    }
+    /// Search above a child checkout without inheriting its repository paths or index.
+    pub fn discover_superproject(cwd: &Path, args: &[OsString]) -> Result<Option<Self>> {
+        let found = find_implicit(&real(cwd)?, None)?;
+        found.root.map(|root| Self::discover_child(&root, args)).transpose()
     }
     /// A submodule has its own .git or gitfile. Never search its parents or
     /// borrow the superproject's paths, even when supplied via environment.

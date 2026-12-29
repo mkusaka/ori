@@ -54,6 +54,7 @@ pub(crate) struct Listing<'a> {
     pretty: Option<crate::pretty::Format>,
     no_commit_header: bool,
     parents: bool,
+    timestamp: bool,
     abbrev_commit: bool,
     abbrev: Option<usize>,
     children: bool,
@@ -557,6 +558,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let header = flags.clone().any(|arg| arg == "--header");
     let parents = flags.clone().any(|arg| arg == "--parents");
+    let timestamp = flags.clone().any(|arg| arg == "--timestamp");
     let children = flags.clone().any(|arg| arg == "--children");
     if children && parents {
         return Err(Error::invalid("options '--parents' and '--children' cannot be used together"));
@@ -593,6 +595,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         || flags.clone().any(|a| a.as_bytes().starts_with(b"--abbrev") || a.as_bytes().starts_with(b"--no-abbrev"))
         || children
         || parents
+        || timestamp
         || incremental
         || missing_only
         || filter_provided
@@ -652,7 +655,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     stdin = true;
                     input_paths = input::read(ctx, &mut expanded)?;
                 }
-                b"--header" | b"--parents" | b"--children" | b"--filter-provided-objects" => (),
+                b"--header" | b"--parents" | b"--timestamp" | b"--children" | b"--filter-provided-objects" => (),
                 b"--use-bitmap-index" | b"--test-bitmap" | b"--disk-usage" | b"--disk-usage=human" => (),
                 b"--no-commit-header" => modes.no_commit_header = true,
                 b"--commit-header" => modes.no_commit_header = false,
@@ -818,6 +821,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     list.children = children && !list.count;
     list.parents = parents;
+    if timestamp
+        && (list.objects
+            || children
+            || list.cherry_mark
+            || list.cherry_pick
+            || list.boundary
+            || bitmap
+            || disk_usage
+            || list.pretty.is_some())
+    {
+        return Err(Error::unsupported("timestamp with alternate revision output"));
+    }
+    list.timestamp = timestamp;
     list.abbrev_commit = abbrev_commit;
     list.abbrev = abbrev;
     if header || list.pretty.is_some() {
@@ -1110,7 +1126,7 @@ fn show<H: HashKind>(
         _ => revision::minimum(&ctx.repo.config, &store)?,
     };
     let mut rewritten = Vec::new();
-    let verbose = list.header.is_some() || list.parents || list.pretty.is_some();
+    let verbose = list.header.is_some() || list.parents || list.timestamp || list.pretty.is_some();
     let need = if list.objects || verbose || list.search.is_some() {
         fori_history::Need::Bodies
     } else {
@@ -1184,6 +1200,17 @@ fn show<H: HashKind>(
         }
         for (index, id) in commits.iter().enumerate() {
             let start = bytes.len();
+            let body = if verbose {
+                let (_, raw) = bodies.next().ok_or_else(|| Error::corrupt("missing rev-list commit body"))?;
+                let commit = fori_history::Commit::<H>::parse(raw)?;
+                if list.timestamp {
+                    bytes.extend_from_slice(commit.time.to_string().as_bytes());
+                    bytes.push(b' ');
+                }
+                Some((raw, commit))
+            } else {
+                None
+            };
             if list.pretty.is_some() {
                 bytes.extend_from_slice(b"commit ");
             }
@@ -1194,12 +1221,10 @@ fn show<H: HashKind>(
             let raw = hex.as_bytes();
             let width = widths.get(index).copied().unwrap_or(raw.len());
             bytes.extend_from_slice(raw.get(..width).ok_or_else(|| Error::invalid("invalid abbreviation length"))?);
-            if !verbose {
+            let Some((raw, commit)) = body else {
                 bytes.push(if list.nul { 0 } else { b'\n' });
                 continue;
-            }
-            let (_, raw) = bodies.next().ok_or_else(|| Error::corrupt("missing rev-list commit body"))?;
-            let commit = fori_history::Commit::<H>::parse(raw)?;
+            };
             if list.parents {
                 walk.rewritten_parents(*id, &mut rewritten)?;
                 for parent in &rewritten {

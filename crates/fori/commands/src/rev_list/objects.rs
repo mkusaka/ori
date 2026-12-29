@@ -595,11 +595,19 @@ impl<H: HashKind> Objects<H> {
     }
     fn tree(&mut self, store: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<()> {
         self.path.clear();
-        self.tree_at_path(store, id, buf)
+        self.tree_at_path(store, id, buf, None)
     }
-    fn tree_at_path(&mut self, store: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<()> {
+    fn tree_at_path(
+        &mut self,
+        store: &ObjectStore<H>,
+        id: Id<H>,
+        buf: &mut Vec<u8>,
+        lazy: Option<&Context<'_>>,
+    ) -> Result<()> {
         self.names_buf.clear();
-        self.descend(store, id, 0, buf)?;
+        let mut refreshed = None;
+        self.fetch(lazy, store, id, &mut refreshed)?;
+        self.descend(refreshed.as_ref().unwrap_or(store), id, 0, buf)?;
         while let Some(e) = self.pending.pop() {
             let base = e.base;
             self.path.truncate(base);
@@ -628,6 +636,8 @@ impl<H: HashKind> Objects<H> {
                 self.path.truncate(base);
                 continue;
             }
+            self.fetch(lazy, store, e.item.id, &mut refreshed)?;
+            let store = refreshed.as_ref().unwrap_or(store);
             if e.item.mode == 0o040000 {
                 self.descend(store, e.item.id, e.depth.saturating_add(1), buf)?;
                 continue;
@@ -695,45 +705,26 @@ impl<H: HashKind> Objects<H> {
     }
 
     // Each lazy request creates a separately observable promisor pack.
-    fn fetch(&self, ctx: &Context<'_>) -> Result<ObjectStore<H>> {
-        let mut store = ctx.display_objects::<H>()?;
-        let mut seen = HashSet::new();
-        let mut trees = self.roots.clone();
-        let mut blobs = Vec::new();
-        let mut buf = Vec::new();
-        let mut depth = 0;
-        while !trees.is_empty() || !blobs.is_empty() {
-            if depth > self.max_depth && !trees.is_empty() {
-                return Err(Error::invalid("exceeded maximum allowed tree depth"));
-            }
-            trees.retain(|id| !self.seen.contains_key(id) && seen.insert(*id));
-            blobs.extend_from_slice(&trees);
-            for &id in &blobs {
-                if !present(&store, &id)? && crate::transfer::promisor::ensure(ctx, &store, vec![id])? {
-                    store = ctx.display_objects()?;
-                }
-            }
-            blobs.clear();
-            for id in std::mem::take(&mut trees) {
-                if store.read(&id, &mut buf)? != ObjectKind::Tree {
-                    return Err(Error::corrupt("expected tree"));
-                }
-                crate::fsck::links::<H>(ObjectKind::Tree, &buf, false, |child, kind| {
-                    if kind == ObjectKind::Tree {
-                        trees.push(child);
-                    } else if !self.seen.contains_key(&child) && seen.insert(child) {
-                        blobs.push(child);
-                    }
-                })?;
-            }
-            depth += 1;
+    // Fetch in display order so a failed fetch preserves the preceding rows.
+    fn fetch(
+        &self,
+        lazy: Option<&Context<'_>>,
+        store: &ObjectStore<H>,
+        id: Id<H>,
+        refreshed: &mut Option<ObjectStore<H>>,
+    ) -> Result<()> {
+        let store = refreshed.as_ref().unwrap_or(store);
+        if let Some(ctx) = lazy
+            && !self.seen.contains_key(&id)
+            && !present(store, &id)?
+            && crate::transfer::promisor::ensure(ctx, store, vec![id])?
+        {
+            *refreshed = Some(ctx.display_objects()?);
         }
-        Ok(store)
+        Ok(())
     }
 
     pub(super) fn finish(&mut self, store: &ObjectStore<H>, ctx: &mut Context<'_>) -> Result<usize> {
-        let fetched = self.fetch_missing.then(|| self.fetch(ctx)).transpose()?;
-        let store = fetched.as_ref().unwrap_or(store);
         let mut buf = Vec::new();
         for mut id in std::mem::take(&mut self.tags) {
             while !self.seen.contains_key(&id) {
@@ -761,13 +752,14 @@ impl<H: HashKind> Objects<H> {
         for (id, kind, path) in std::mem::take(&mut self.direct) {
             self.path = path;
             if kind == ObjectKind::Tree {
-                self.tree_at_path(store, id, &mut buf)?;
+                self.tree_at_path(store, id, &mut buf, self.fetch_missing.then_some(ctx))?;
             } else {
                 self.blob(store, id, 0)?;
             }
         }
         for root in std::mem::take(&mut self.roots) {
-            let result = self.tree(store, root, &mut buf);
+            self.path.clear();
+            let result = self.tree_at_path(store, root, &mut buf, self.fetch_missing.then_some(ctx));
             ctx.out.write_all(&self.bytes).map_err(output_error)?;
             result?;
             self.bytes.clear();

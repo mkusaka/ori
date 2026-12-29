@@ -331,6 +331,8 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         if opts.prefixes == Some((b"c/", b"w/")) && revs.len() != 1 {
             opts.prefixes = revs.is_empty().then_some((b"i/", b"w/"));
         }
+    } else {
+        opts.direct_revisions = command == Command::Diff && !opts.merge_base;
     }
     if opts.merge_base {
         if revs.iter().any(|rev| rev.windows(2).any(|p| p == b"..")) {
@@ -754,6 +756,14 @@ fn compare<H: HashKind>(
     let mut tree = |id| peel(&store, id, Peel::To(ObjectKind::Tree), &mut buf).map(|r| r.0);
     let mut header = None;
     let mut blobs = None;
+    // Prepare direct revisions only after resolving the first operand. Ranges
+    // and parent expansions already have a walk; worktree-only diffs have none.
+    let prepare = || {
+        if opts.direct_revisions {
+            crate::ranges::display_history(ctx, &store)?;
+        }
+        Ok::<_, Error>(())
+    };
     let mut work_blob = None;
     let (before, after) = match (command, revs, opts.cached) {
         (_, [first, rest @ ..], _) if opts.merge_base => {
@@ -792,6 +802,7 @@ fn compare<H: HashKind>(
         (Command::Tree | Command::Diff, [old, new], false) => {
             let empty = fori_core::hash_object::<H>(ObjectKind::Tree, b"")?;
             let left = revision::resolve_in(ctx, old, &store)?;
+            prepare()?;
             let right = revision::resolve_in(ctx, new, &store)?;
             if command == Command::Diff && left.id != empty && store.header(&left.id)?.0 == ObjectKind::Blob {
                 if right.id == empty || store.header(&right.id)?.0 != ObjectKind::Blob {
@@ -837,6 +848,7 @@ fn compare<H: HashKind>(
         }
         (Command::Diff, [old], false) if paths.patterns().next().is_some() => {
             let left = revision::resolve_in(ctx, old, &store)?;
+            prepare()?;
             if store.header(&left.id)?.0 == ObjectKind::Blob {
                 let mut files = paths.patterns();
                 let Some(path) = files.next() else { return Ok(ExitStatus::Usage) };
@@ -859,9 +871,16 @@ fn compare<H: HashKind>(
                 (Some(tree(left.id)?), None)
             }
         }
-        (Command::Index | Command::Diff, [old], _) => (Some(tree(resolve(old)?)?), None),
+        (Command::Index | Command::Diff, [old], _) => {
+            let id = resolve(old)?;
+            prepare()?;
+            (Some(tree(id)?), None)
+        }
         (Command::Diff, [], true) => {
             let head = revision::initial_head(ctx, &*revision::refs::<H>(&ctx.repo.layout)?)?;
+            if head.id.is_some() {
+                prepare()?;
+            }
             (head.id.map(&mut tree).transpose()?, None)
         }
         (Command::Files | Command::Diff, [], false) => (None, None),

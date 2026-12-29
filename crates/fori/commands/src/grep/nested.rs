@@ -14,7 +14,7 @@ pub(super) struct Revision<'a, H: HashKind> {
     pub pending: &'a mut Vec<Pending<H>>,
 }
 
-pub(super) struct Download<H: HashKind> {
+pub(crate) struct Download<H: HashKind> {
     pack: ReceivedPack<H>,
     scratch: Claimed,
 }
@@ -48,7 +48,19 @@ impl<H: HashKind> Pending<H> {
 }
 
 impl<H: HashKind> Download<H> {
-    fn install(self, ctx: &Context<'_>) -> Result<()> {
+    pub(crate) fn stage(ctx: &Context<'_>, store: &mut ObjectStore<H>, wants: Vec<Id<H>>) -> Result<Self> {
+        let scratch = Claimed::scratch(ctx.repo.layout.worktree.as_deref())?;
+        scratch.packs()?;
+        let opts =
+            StoreOptions { alternates: store.dirs().map(std::path::Path::to_owned).collect(), ..Default::default() };
+        let staged = ObjectStore::open(scratch.path(), &opts)?;
+        let pack =
+            promisor::download(ctx, &staged, wants)?.ok_or_else(|| Error::invalid("missing promised objects"))?;
+        *store = ObjectStore::open(scratch.path(), &opts)?;
+        Ok(Self { pack, scratch })
+    }
+
+    pub(crate) fn install(self, ctx: &Context<'_>) -> Result<()> {
         let store = ctx.objects::<H>()?;
         let mut opts = receive::options::<H>(ctx, false)?;
         opts.missing_blobs();
@@ -84,17 +96,7 @@ impl<H: HashKind> Search<'_, H> {
         if wants.is_empty() {
             return Ok(None);
         }
-        let scratch = Claimed::scratch(ctx.repo.layout.worktree.as_deref())?;
-        scratch.packs()?;
-        let opts = StoreOptions {
-            alternates: self.store.dirs().map(std::path::Path::to_owned).collect(),
-            ..Default::default()
-        };
-        let staged = ObjectStore::open(scratch.path(), &opts)?;
-        let pack =
-            promisor::download(ctx, &staged, wants)?.ok_or_else(|| Error::invalid("missing promised grep objects"))?;
-        self.store = ObjectStore::open(scratch.path(), &opts)?;
-        Ok(Some(Download { pack, scratch }))
+        Download::stage(ctx, &mut self.store, wants).map(Some)
     }
 }
 

@@ -2,6 +2,7 @@ mod colour;
 mod directory;
 mod lines;
 mod nested;
+pub(crate) use nested::Download;
 mod open;
 pub(crate) use directory::standalone;
 mod options;
@@ -21,13 +22,18 @@ use options::{Options, Source};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
-pub(crate) fn utf_locale() -> bool {
-    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+fn locale() -> String {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
         .into_iter()
         .filter_map(|k| std::env::var(k).ok())
         .find(|v| !v.is_empty())
-        .unwrap_or_default();
-    locale.to_ascii_lowercase().replace('-', "").contains("utf8")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .replace('-', "")
+}
+
+pub(crate) fn utf_locale() -> bool {
+    locale().contains("utf8")
 }
 
 pub(crate) fn basic(bytes: &[u8]) -> Result<impl Fn(&[u8]) -> Result<bool>> {

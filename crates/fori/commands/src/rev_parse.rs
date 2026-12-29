@@ -134,7 +134,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut short = None;
     let mut pending = None;
     let mut fallback = None;
-    let (mut sha1_index, mut sha256_index) = (None, None);
+    let (mut sha1_index, mut sha256_index) = (Lookup::default(), Lookup::default());
     let separator = args.iter().any(|arg| arg == "--");
     let mut paths = false;
     let mut output_prefix = None;
@@ -566,8 +566,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         let mut parts = spec.splitn(2, |&b| b == b':');
                         if let (Some(name), Some(path)) = (parts.next(), parts.next()) {
                             let diagnosis = match ctx.repo.layout.format {
-                                Format::Sha1 => diagnose::<Sha1>(ctx, name, path, sha1_index.as_ref()),
-                                Format::Sha256 => diagnose::<Sha256>(ctx, name, path, sha256_index.as_ref()),
+                                Format::Sha1 => diagnose::<Sha1>(ctx, name, path, sha1_index.index.as_ref()),
+                                Format::Sha256 => diagnose::<Sha256>(ctx, name, path, sha256_index.index.as_ref()),
                             };
                             if diagnosis
                                 .as_ref()
@@ -672,7 +672,7 @@ fn group_refs<H: HashKind>(
                     Names::Id => row.id.hex().as_bytes().to_vec(),
                     Names::Full => row.name.to_vec(),
                     Names::Symbolic => name.to_vec(),
-                    Names::Abbrev => render::<H>(ctx, row.name, None, names, Hint::Any, false, &mut None)?,
+                    Names::Abbrev => render::<H>(ctx, row.name, None, names, Hint::Any, false, &mut Lookup::default())?,
                 };
                 if exclude != negate {
                     value.insert(0, b'^');
@@ -712,8 +712,9 @@ pub(super) fn superproject(ctx: &Context<'_>) -> Result<Option<std::path::PathBu
     }
     let Some(worktree) = ctx.repo.layout.worktree.as_ref() else { return Ok(None) };
     let Some(parent) = worktree.parent() else { return Ok(None) };
-    let repo = match fori_repo::Repository::discover(parent, &ctx.overrides) {
-        Ok(repo) => repo,
+    let repo = match fori_repo::Repository::discover_superproject(parent, &ctx.overrides) {
+        Ok(Some(repo)) => repo,
+        Ok(None) => return Ok(None),
         Err(e) if matches!(e.reason(),fori_core::Reason::Invalid(s) if s=="not a git repository") => return Ok(None),
         Err(e) => return Err(e),
     };
@@ -879,9 +880,15 @@ fn resolve(
     report: bool,
 ) -> Result<Vec<u8>> {
     match ctx.repo.layout.format {
-        Format::Sha1 => render::<Sha1>(ctx, spec, short, names, hint, report, &mut None),
-        Format::Sha256 => render::<Sha256>(ctx, spec, short, names, hint, report, &mut None),
+        Format::Sha1 => render::<Sha1>(ctx, spec, short, names, hint, report, &mut Lookup::default()),
+        Format::Sha256 => render::<Sha256>(ctx, spec, short, names, hint, report, &mut Lookup::default()),
     }
+}
+
+#[derive(Default)]
+struct Lookup<H: HashKind> {
+    index: Option<crate::stage::Snapshot<H>>,
+    graph_loaded: bool,
 }
 
 fn render<H: HashKind>(
@@ -891,12 +898,11 @@ fn render<H: HashKind>(
     names: Names,
     hint: Hint,
     report: bool,
-    index: &mut Option<crate::stage::Snapshot<H>>,
+    lookup: &mut Lookup<H>,
 ) -> Result<Vec<u8>> {
     let rev = match spec.strip_prefix(b":") {
-        Some(path) => revision::index_path(ctx, path, index)?,
-        None if report => revision::resolve_as::<H>(ctx, spec, hint, true)?,
-        None => revision::quiet::<H>(ctx, spec, hint)?,
+        Some(path) => revision::index_path(ctx, path, &mut lookup.index)?,
+        None => revision::parse_arg::<H>(ctx, spec, hint, report, &mut lookup.graph_loaded)?,
     };
     if report
         && spec.len() >= 4

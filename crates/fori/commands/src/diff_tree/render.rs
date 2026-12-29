@@ -335,8 +335,8 @@ impl Render {
                     && let Some(links) = links
                 {
                     links.patch(file.path, p, opts, &mut self.patch)?;
-                    // Inline patches are coloured in the child, outside the parent's move detection.
-                    if opts.submodule == super::options::Submodule::Diff && opts.words.is_none() {
+                    // Gitlink headings are plain; the child patch or log colours its own lines.
+                    if opts.words.is_none() {
                         return Ok(true);
                     }
                 } else {
