@@ -1,7 +1,7 @@
 //! Housekeeping. Resolve settings and prepare replacements before
 //! advertising a PID; a competing collector must not inherit our cleanup.
 use crate::effects::hooks::{Hook, Outcome};
-use crate::maintenance::background;
+use crate::maintenance::{GcGraph, background};
 use crate::prune_packed::{Stamp, catalogs};
 use crate::{Context, ExitStatus, commit_graph, prune, reflog, refs, repack};
 use fori_core::{Error, FileMode, Format, HashKind, Lock, Result, Sha1, Sha256};
@@ -206,8 +206,8 @@ fn collect<H: HashKind>(
     let cfg = &ctx.repo.config;
     let full = if opts.auto {
         let Some(full) = automatic::<H>(ctx)? else {
-            return match invocation.and_then(|run| run.graph_before_gc) {
-                Some(threshold) => write_graph(ctx, threshold, invocation),
+            return match invocation.and_then(|run| run.graph) {
+                Some(graph) => write_graph(ctx, graph.threshold, invocation),
                 None => Ok(ExitStatus::Success),
             };
         };
@@ -251,7 +251,7 @@ fn collect<H: HashKind>(
             if task.child {
                 background::release(None)?;
             }
-            if let Some(threshold) = task.graph_before_gc {
+            if let Some(GcGraph { threshold, after: false }) = task.graph {
                 let status = write_graph(ctx, threshold, None)?;
                 if status != ExitStatus::Success {
                     return Ok(status);
@@ -259,6 +259,9 @@ fn collect<H: HashKind>(
             }
             if automatic::<H>(ctx)?.is_some() {
                 ctx.hook(Hook::PreAutoGc)?;
+            }
+            if let Some(GcGraph { threshold, after: true }) = task.graph {
+                return write_graph(ctx, threshold, None);
             }
         }
         return Ok(ExitStatus::Success);
@@ -500,11 +503,11 @@ fn finish_collection<H: HashKind>(
             .iter()
             .all(|key| matches!(cfg.get(key), Some(b"never" | b"false" | b"0")));
     let graph = cfg.boolean("gc.writecommitgraph", true)? && !incomplete && !external;
-    let graph_before_gc = invocation.and_then(|run| run.graph_before_gc);
-    if (incomplete && graph_before_gc.is_some()) || (retain && cfg.raw("gc.recentobjectshook").is_some()) {
+    let graph_task = invocation.and_then(|run| run.graph);
+    if (incomplete && graph_task.is_some()) || (retain && cfg.raw("gc.recentobjectshook").is_some()) {
         return Err(Error::unsupported("additional tasks with incomplete gc roots"));
     }
-    if graph || graph_before_gc.is_some() {
+    if graph || graph_task.is_some() {
         commit_graph::check_layout(ctx, &ctx.repo.layout.objects_dir)?;
     }
     if !precious && !retain {
@@ -549,7 +552,7 @@ fn finish_collection<H: HashKind>(
     };
     let auto_task = opts.auto && invocation.is_some();
     let pid_path = ctx.repo.layout.common_dir.join("gc.pid");
-    let _pid = if auto_task {
+    let foreground_pid = if auto_task {
         None
     } else {
         let Some(pid) = Guard::take(&pid_path, host.as_bytes(), opts.auto)? else { return Ok(ExitStatus::Success) };
@@ -601,26 +604,35 @@ fn finish_collection<H: HashKind>(
         None
     };
     let start = std::time::Instant::now();
-    if let Some(threshold) = graph_before_gc {
+    if let Some(GcGraph { threshold, after: false }) = graph_task {
         let status = write_graph(ctx, threshold, None)?;
         if status != ExitStatus::Success {
             return Ok(status);
         }
     }
-    // Background gc --auto checks pressure and can be vetoed independently
-    // after foreground refs and the optional graph. A skip must keep gc.log.
+    // Replan after GC: its monolithic graph may already cover every tip,
+    // or a hook may have introduced a new tip since preflight.
+    let after_gc = |ctx: &Context<'_>| match graph_task {
+        Some(GcGraph { threshold, after: true }) => write_graph(ctx, threshold, None),
+        _ => Ok(ExitStatus::Success),
+    };
+    // A skipped background GC must keep gc.log and still allow the next task.
     if auto_task && automatic::<H>(ctx)?.is_none() {
-        return Ok(ExitStatus::Success);
+        return after_gc(ctx);
     }
-    let _background = invocation.map(|_| fori_core::trace::region("maintenance", "gc"));
-    let _auto_pid = if auto_task {
+    let background = invocation.map(|_| fori_core::trace::region("maintenance", "gc"));
+    let background_pid = if auto_task {
         if ctx.hook(Hook::PreAutoGc)? == Outcome::Veto {
-            return Ok(ExitStatus::Success);
+            drop(background);
+            return after_gc(ctx);
         }
         if !opts.quiet {
             announce(false);
         }
-        let Some(pid) = Guard::take(&pid_path, host.as_bytes(), true)? else { return Ok(ExitStatus::Success) };
+        let Some(pid) = Guard::take(&pid_path, host.as_bytes(), true)? else {
+            drop(background);
+            return after_gc(ctx);
+        };
         Some(pid)
     } else {
         None
@@ -669,7 +681,14 @@ fn finish_collection<H: HashKind>(
         }
         Ok(ExitStatus::Success)
     })();
-    background::finish(log_lock, result, &log, old_log)
+    let status = background::finish(log_lock, result, &log, old_log)?;
+    if status != ExitStatus::Success {
+        return Ok(status);
+    }
+    drop(background_pid);
+    drop(foreground_pid);
+    drop(background);
+    after_gc(ctx)
 }
 
 fn open_state(path: &Path, stamp: Stamp) -> Result<fs::File> {
