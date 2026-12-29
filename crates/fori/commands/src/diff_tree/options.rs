@@ -35,7 +35,9 @@ pub(super) struct Options {
     pub names: Names,
     pub filesystem: bool,
     pub patch: bool,
+    pub non_dense: bool,
     pub stat: bool,
+    pub compact_summary: bool,
     pub stat_width: usize,
     pub stat_name: usize,
     pub stat_graph: usize,
@@ -45,6 +47,7 @@ pub(super) struct Options {
     pub dirstat: Option<super::dirstat::Settings>,
     pub pickaxe: Option<super::pickaxe::Search>,
     pub words: Option<Box<super::words::Words>>,
+    pub drivers: Option<Box<super::drivers::Drivers>>,
     pub whitespace: Option<Box<super::colour::Rules>>,
     pub z: bool,
     pub exit: bool,
@@ -210,10 +213,16 @@ impl Options {
                 }
                 _ if let Some(value) = arg.strip_prefix(b"--src-prefix=") => options.source = Some(value.to_vec()),
                 _ if let Some(value) = arg.strip_prefix(b"--dst-prefix=") => options.destination = Some(value.to_vec()),
+                // A single raw tree comparison has no history lanes to draw.
+                b"--graph" | b"--no-graph" if command == Command::Tree => (),
                 b"--raw" => options.names = Names::Raw,
                 b"--name-only" => options.names = Names::Only,
                 b"--name-status" => options.names = Names::Status,
                 b"--stat" => options.stat = true,
+                b"--compact-summary" => {
+                    options.stat = true;
+                    options.compact_summary = true;
+                }
                 b"--summary" => options.merge_summary = Some(config.boolean("core.quotepath", true)?),
                 b"--numstat" => options.numstat = true,
                 b"--shortstat" => options.shortstat = true,
@@ -336,29 +345,21 @@ impl Options {
                 options.names = Names::Raw;
             }
         }
-        if external
-            && options.patch
-            && !options.quiet
-            && (std::env::var_os("GIT_EXTERNAL_DIFF").is_some() || config.get("diff.external").is_some())
-        {
-            return Err(Error::unsupported("external diff command"));
+        if options.bodies() {
+            options.drivers = super::drivers::Drivers::open(
+                ctx,
+                external && options.patch,
+                textconv && (options.patch || options.pickaxe.is_some()),
+            )?;
         }
         if options.bodies()
             && config.entries().any(|(_, key, _)| {
                 key.strip_prefix(b"diff.").is_some_and(|tail| {
-                    [b".algorithm".as_slice(), b".binary", b".funcname", b".xfuncname", b".command"]
-                        .iter()
-                        .any(|suffix| tail.ends_with(suffix))
+                    [b".algorithm".as_slice(), b".funcname", b".xfuncname"].iter().any(|suffix| tail.ends_with(suffix))
                 })
             })
         {
             return Err(Error::unsupported("custom diff driver"));
-        }
-        if textconv
-            && options.bodies()
-            && config.entries().any(|(_, key, _)| key.starts_with(b"diff.") && key.ends_with(b".textconv"))
-        {
-            return Err(Error::unsupported("textconv diff driver"));
         }
         options.recursive |= options.patch || options.summary();
         if matches!(options.names, Names::Only | Names::Status) && (options.patch || options.summary()) {

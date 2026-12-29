@@ -7,6 +7,7 @@ mod files;
 mod hash;
 mod object;
 mod path;
+pub mod trace;
 pub mod watch;
 
 pub use files::{ClosedLock, FileMode, Lock, TempFile, broken_pipe};

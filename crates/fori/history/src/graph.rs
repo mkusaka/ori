@@ -109,6 +109,8 @@ struct Layer<H: HashKind> {
     checksum: Id<H>,
     start: usize,
     end: usize,
+    warn: fn(&str),
+    bad_edges: std::sync::Once,
 }
 
 pub(crate) struct Entry<'a, H: HashKind> {
@@ -142,18 +144,36 @@ impl<H: HashKind> Layer<H> {
     }
 
     fn load(bytes: Image, bases: &[Self]) -> Option<Self> {
+        Self::load_reporting(bytes, bases, |_| {})
+    }
+
+    fn load_reporting(bytes: Image, bases: &[Self], warn: fn(&str)) -> Option<Self> {
         let len = bytes.len().checked_sub(H::LEN)?;
         let [b'C', b'G', b'P', b'H', 1, hash, count, depth] = *bytes.get(0..8)?.first_chunk()? else { return None };
         let expected = match H::FORMAT {
             Format::Sha1 => 1,
             Format::Sha256 => 2,
         };
-        if hash != expected || usize::from(depth) != bases.len() {
+        if hash != expected {
+            warn(&format!("error: commit-graph hash version {hash:X} does not match version {expected}"));
+            return None;
+        }
+        if usize::from(depth) != bases.len() {
             return None;
         }
         let chunks = Chunks::parse(bytes.get(0..8 + 12 * (usize::from(count) + 1))?, count, len)?;
         let checksum = Id::from_bytes(bytes.get(len..bytes.len())?)?;
-        if chunks.base.len() != bases.len().checked_mul(H::LEN)? {
+        let required = bases.len().checked_mul(H::LEN)?;
+        if chunks.base.len() < required {
+            warn(if chunks.base.start == 0 {
+                "warning: commit-graph has no base graphs chunk"
+            } else {
+                "warning: commit-graph base graphs chunk is too small"
+            });
+            warn("warning: unable to find all commit-graph files");
+            return None;
+        }
+        if chunks.base.len() > required {
             return None;
         }
         for (index, layer) in bases.iter().enumerate() {
@@ -162,13 +182,31 @@ impl<H: HashKind> Layer<H> {
             }
         }
         let fanout = bytes.get(chunks.fanout.clone())?;
+        if fanout.len() != 1024 || !fanout.as_chunks::<4>().0.is_sorted() {
+            warn(if fanout.len() != 1024 {
+                "error: commit-graph oid fanout chunk is wrong size"
+            } else {
+                "error: commit-graph fanout values out of order"
+            });
+            warn("error: commit-graph required OID fanout chunk missing or corrupted");
+            return None;
+        }
         let n = word(fanout, 255)? as usize;
-        if fanout.len() != 1024
-            || n == 0
-            || chunks.ids.len() != n.checked_mul(H::LEN)?
-            || chunks.data.len() != n.checked_mul(H::LEN + 16)?
-            || (!chunks.dates.is_empty() && chunks.dates.len() != n.checked_mul(4)?)
-        {
+        if chunks.ids.len() != n.checked_mul(H::LEN)? {
+            warn("error: commit-graph OID lookup chunk is the wrong size");
+            warn("error: commit-graph required OID lookup chunk missing or corrupted");
+            return None;
+        }
+        if chunks.data.len() != n.checked_mul(H::LEN + 16)? {
+            warn("error: commit-graph commit data chunk is wrong size");
+            warn("error: commit-graph required commit data chunk missing or corrupted");
+            return None;
+        }
+        if chunks.dates.start != 0 && chunks.dates.len() != n.checked_mul(4)? {
+            warn("error: commit-graph generations chunk is wrong size");
+            return None;
+        }
+        if n == 0 {
             return None;
         }
         let start = bases.last().map_or(0, |b| b.end);
@@ -176,11 +214,9 @@ impl<H: HashKind> Layer<H> {
         if end > NONE as usize {
             return None;
         }
-        let layer = Self { bytes, chunks, checksum, start, end };
+        let layer = Self { bytes, chunks, checksum, start, end, warn, bad_edges: std::sync::Once::new() };
         if matches!(layer.bytes, Image::Full(_)) {
             layer.validate()?;
-        } else if !layer.chunk(&layer.chunks.fanout)?.as_chunks::<4>().0.is_sorted() {
-            return None;
         }
         Some(layer)
     }
@@ -275,6 +311,9 @@ impl<H: HashKind> Layer<H> {
             loop {
                 end = end.checked_add(4)?;
                 if end > c.extra.end {
+                    // A walk may retry the same damaged row for generation
+                    // and parent lookups before falling back to the object.
+                    self.bad_edges.call_once(|| (self.warn)("error: commit-graph extra-edges pointer out of bounds"));
                     return None;
                 }
                 let edges = self.bytes.get(start..end)?;
@@ -316,23 +355,28 @@ impl<H: HashKind> Graph<H> {
 
     /// A graph is optional. Never expose part of an inconsistent chain.
     pub fn open(objects: &Path) -> Option<Self> {
-        Self::read(objects, false)
+        Self::read(objects, false, |_| {})
     }
 
     /// Walks touch only selected rows. Maintenance and explicit verification
     /// keep the eager open above, including its full structural validation.
     pub fn open_for_walk(objects: &Path) -> Option<Self> {
-        Self::read(objects, true)
+        Self::open_for_walk_with_warnings(objects, |_| {})
     }
 
-    fn read(objects: &Path, paged: bool) -> Option<Self> {
+    /// Keep graph diagnostics separate from the object-backed walk fallback.
+    pub fn open_for_walk_with_warnings(objects: &Path, warn: fn(&str)) -> Option<Self> {
+        Self::read(objects, true, warn)
+    }
+
+    fn read(objects: &Path, paged: bool, warn: fn(&str)) -> Option<Self> {
         let image = |path: &Path| {
             if paged { Some(Image::Paged(pages::Pages::open(path)?)) } else { Some(Image::Full(fs::read(path).ok()?)) }
         };
         let info = objects.join("info");
         let single = info.join("commit-graph");
         if single.exists() {
-            return Self::from_layers(vec![Layer::load(image(&single)?, &[])?]);
+            return Self::from_layers(vec![Layer::load_reporting(image(&single)?, &[], warn)?]);
         }
         let dir = info.join("commit-graphs");
         let chain = dir.join("commit-graph-chain");
@@ -343,7 +387,7 @@ impl<H: HashKind> Graph<H> {
         let mut layers = Vec::new();
         for line in list.strip_suffix(b"\n").unwrap_or(&list).split(|&b| b == b'\n') {
             let id = Id::<H>::from_hex(line)?;
-            let layer = Layer::load(image(&dir.join(format!("graph-{id}.graph")))?, &layers)?;
+            let layer = Layer::load_reporting(image(&dir.join(format!("graph-{id}.graph")))?, &layers, warn)?;
             if id != layer.checksum {
                 return None;
             }

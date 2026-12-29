@@ -237,6 +237,12 @@ impl<'a, H: HashKind> History<'a, H> {
         Ok(())
     }
 
+    /// Classify a starting point without opening a second pack window for
+    /// the header. The walk will usually consume its body immediately.
+    pub fn tip_kind(&mut self, id: Id<H>) -> Result<ObjectKind> {
+        self.reader.header(&id).map(|(kind, _)| kind)
+    }
+
     pub fn object_reads(&self) -> usize {
         self.reads
     }

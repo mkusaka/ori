@@ -23,7 +23,13 @@ pub(crate) struct Settings {
 pub(crate) struct Pattern {
     engine: Engine,
     word: bool,
-    ascii_only: bool,
+    input: Input,
+}
+
+enum Input {
+    Bytes,
+    Ascii,
+    Utf8,
 }
 
 enum Engine {
@@ -51,7 +57,7 @@ impl Pattern {
                 "given pattern contains NULL byte (via -f <file>). This is only supported with -P under PCRE v2",
             ));
         }
-        let mut ascii_only = false;
+        let mut input = Input::Bytes;
         let engine = if settings.syntax == Syntax::Perl {
             perl(bytes, settings)?
         } else if literal && !settings.fold {
@@ -63,15 +69,21 @@ impl Pattern {
             if literal && settings.utf && settings.fold && cfg!(feature = "pcre2") {
                 perl(regex::escape(text).as_bytes(), settings)?
             } else {
-                ascii_only = settings.utf && (settings.fold || !literal && text.contains(['.', '[']));
-                if ascii_only && !text.is_ascii() {
-                    return Err(Error::unsupported("locale-dependent regular expression"));
+                if settings.utf && (settings.fold || !literal && text.contains('[')) {
+                    if !text.is_ascii() {
+                        return Err(Error::unsupported("locale-dependent regular expression"));
+                    }
+                    input = Input::Ascii;
+                } else if settings.utf && !literal && text.contains('.') {
+                    // In a UTF-8 locale a dot consumes one character, not a byte.
+                    // No folding or bracket collation is involved in this case.
+                    input = Input::Utf8;
                 }
                 let translated = if literal { regex::escape(text) } else { translate(text, settings)? };
-                Engine::Posix(branches(&translated, settings.fold)?)
+                Engine::Posix(branches(&translated, settings.fold, matches!(input, Input::Utf8))?)
             }
         };
-        Ok(Self { engine, word: settings.word, ascii_only })
+        Ok(Self { engine, word: settings.word, input })
     }
 
     pub(super) fn possible(&self, data: &[u8]) -> bool {
@@ -84,8 +96,17 @@ impl Pattern {
     }
 
     pub(crate) fn find(&self, line: &[u8], mut start: usize) -> Result<Option<Range<usize>>> {
-        if self.ascii_only && !line.is_ascii() {
-            return Err(Error::unsupported("locale-dependent pattern on non-ASCII input"));
+        // Highlighting and -o resume a line already checked at offset zero.
+        if start == 0 {
+            match self.input {
+                Input::Ascii if !line.is_ascii() => {
+                    return Err(Error::unsupported("locale-dependent pattern on non-ASCII input"));
+                }
+                Input::Utf8 if std::str::from_utf8(line).is_err() || memchr::memchr(0, line).is_some() => {
+                    return Err(Error::unsupported("UTF-8 regular expression on binary input"));
+                }
+                _ => (),
+            }
         }
         while let Some(rest) = line.get(start..) {
             let hit = match &self.engine {
@@ -222,10 +243,43 @@ pub(crate) fn translate(text: &str, settings: Settings) -> Result<String> {
     Ok(out)
 }
 
+// Captures are not observable. Distribute a single unquantified group
+// over its alternatives, without parsing escapes or bracket expressions a
+// second time. Keep the common affixes from multiplying pattern storage.
+fn distribute(text: &str) -> Option<String> {
+    let (prefix, rest) = text.split_once('(')?;
+    let (group, suffix) = rest.split_once(')')?;
+    if !group.contains('|')
+        || group.contains(['(', ')'])
+        || text.contains(['\\', '['])
+        || prefix.contains([')', '|'])
+        || suffix.contains(['(', ')', '|'])
+        || suffix.starts_with(['*', '+', '?', '{'])
+        || group.split('|').any(|part| part.is_empty() || part.starts_with(['*', '+', '?', '{']))
+    {
+        return None;
+    }
+    let mut result = String::new();
+    for part in group.split('|') {
+        if !result.is_empty() {
+            result.push('|');
+        }
+        result.push_str(prefix);
+        result.push_str(part);
+        result.push_str(suffix);
+        if result.len() > text.len().saturating_mul(4) {
+            return None;
+        }
+    }
+    Some(result)
+}
+
 // With a single greedy repetition and no nested alternatives, every
 // successful path at a given start has fixed length except for that repeat.
 // Compare top-level alternatives ourselves, preferring the longest tie.
-fn branches(text: &str, fold: bool) -> Result<Vec<Branch>> {
+fn branches(text: &str, fold: bool, utf: bool) -> Result<Vec<Branch>> {
+    let expanded = distribute(text);
+    let text = expanded.as_deref().unwrap_or(text);
     let mut result = Vec::new();
     let mut begin = 0;
     let mut variable = false;
@@ -256,7 +310,7 @@ fn branches(text: &str, fold: bool) -> Result<Vec<Branch>> {
             '|' => {
                 let part = text.get(begin..at).ok_or_else(|| Error::invalid("invalid regular expression"))?;
                 let re = RegexBuilder::new(part)
-                    .unicode(false)
+                    .unicode(utf)
                     .case_insensitive(fold)
                     .build()
                     .map_err(|_| Error::invalid("invalid regular expression"))?;
@@ -288,7 +342,13 @@ fn longest_at_first_position() -> Result<()> {
     let optional = Pattern::compile(b"abc?", settings)?;
     assert!(optional.possible(b"ab"));
     assert_eq!(optional.find(b"ab", 0)?, Some(0..2));
+    let grouped = Pattern::compile(b"^n(e|eed)le$", settings)?;
+    assert_eq!(grouped.find(b"needle", 0)?, Some(0..6));
+    assert_eq!(grouped.find(b"needle!", 0)?, None);
+    assert_eq!(Pattern::compile(b"(a|ab)", settings)?.find(b"ab", 0)?, Some(0..2));
     assert!(Pattern::compile(b"(a|ab)+", settings).is_err());
+    assert!(Pattern::compile(b"(a|ab)?", settings).is_err());
+    assert!(Pattern::compile(b"x(a|ab)(c|d)", settings).is_err());
     let suffix = Pattern::compile(b".*needle$", settings)?;
     assert!(!suffix.possible(b"haystack"));
     assert_eq!(suffix.find(b"the needle", 0)?, Some(0..10));
@@ -305,6 +365,18 @@ fn posix_class_backslash_is_literal() -> Result<()> {
         assert!(Pattern::compile(br"[a-\d]", settings).is_err());
         assert!(Pattern::compile(br"[\]]", settings).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn dot_respects_character_boundaries() -> Result<()> {
+    let utf = Settings { utf: true, syntax: Syntax::Extended, ..Default::default() };
+    let pattern = Pattern::compile(b"a.z|a..z", utf)?;
+    assert_eq!(pattern.find("a🌴z".as_bytes(), 0)?, Some(0..6));
+    assert_eq!(pattern.find("a長長z".as_bytes(), 0)?, Some(0..8));
+    assert!(pattern.find(b"a\xffz", 0).is_err());
+    let bytes = Pattern::compile(b"a.z", Settings { utf: false, ..utf })?;
+    assert_eq!(bytes.find("aéz".as_bytes(), 0)?, None);
     Ok(())
 }
 

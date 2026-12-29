@@ -26,6 +26,7 @@ enum Kind {
     Merge,
 }
 struct Options<'a> {
+    recurse: bool,
     kind: Kind,
     quiet: bool,
     refresh: bool,
@@ -77,8 +78,8 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
                 quiet = true;
                 None
             }
-            b"--no-recurse-submodules" => {
-                recurse = false;
+            b"--recurse-submodules" | b"--no-recurse-submodules" => {
+                recurse = arg == "--recurse-submodules";
                 None
             }
             b"--no-refresh" => {
@@ -100,8 +101,8 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
         }
         args = rest;
     }
-    if recurse || ctx.repo.config.boolean("core.sparsecheckout", false)? {
-        return Err(Error::unsupported("sparse or recursive reset"));
+    if recurse && matches!(kind, Some(Kind::Merge | Kind::Keep)) {
+        return Err(Error::unsupported("recursive merge or keep reset"));
     }
     let mut rev = b"HEAD".as_slice();
     if let Some((arg, rest)) = args.split_first() {
@@ -120,7 +121,7 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
     if !args.is_empty() && kind.is_some_and(|k| k != Kind::Mixed) {
         return Err(Error::invalid("Cannot do this reset with paths."));
     }
-    Ok(Options { kind: kind.unwrap_or(Kind::Mixed), quiet, refresh, rev, paths: args })
+    Ok(Options { recurse, kind: kind.unwrap_or(Kind::Mixed), quiet, refresh, rev, paths: args })
 }
 
 fn apply<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -237,7 +238,9 @@ fn checked<H: HashKind>(
                 _ => switch::Operation::Discard,
             };
             let applied = match scanned {
+                Some(_) if opts.recurse => return Err(Error::unsupported("recursive stash reset")),
                 Some(scanned) => switch::discard_scanned(ctx, &objects, tree, scanned)?,
+                None if opts.recurse => switch::recursive_transition(ctx, &objects, from, tree, op)?,
                 None => switch::transition(ctx, &objects, from, tree, (op, switch::Ignored::Overwrite), true)?,
             };
             if !applied {
@@ -343,11 +346,23 @@ fn mixed<H: HashKind>(
     tree: Option<Id<H>>,
     opts: &Options<'_>,
 ) -> Result<()> {
-    let spec = Pathspec::parse(&ctx.repo.layout.prefix, opts.paths)?;
+    let sparse = crate::sparse_checkout::Rules::open(ctx)?;
+    let (base, collapsed) = if sparse.is_some() {
+        crate::sparse_checkout::read_expanded::<H>(ctx)?
+    } else {
+        (Snapshot::<H>::read(&ctx.repo.layout.index_file)?, false)
+    };
+    if collapsed && base.index.conflicts().len() != 0 {
+        return Err(Error::unsupported("unmerged sparse-index reset"));
+    }
+    let sparse_work =
+        sparse.as_ref().map(|_| fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
+    let prefix = &ctx.repo.layout.prefix;
+    let paths = crate::ls_files::gitlink_paths(prefix, &base, opts.paths)?;
+    let spec = Pathspec::parse(prefix, &paths)?;
     if spec.needs_attributes() {
         return Err(Error::unsupported("reset attribute pathspec"));
     }
-    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     // The cache-tree proves entire unchanged subtrees. Keep only the
     // target side of differences, including explicit absent entries.
     let mut names = Vec::new();
@@ -358,6 +373,41 @@ fn mixed<H: HashKind>(
         changes.push((start..names.len(), change.before));
         Ok(())
     })?;
+    // Git applies the diff in order. Looking up the first affected
+    // collapsed directory expands the index, writing the cache tree of
+    // the prefix already applied, not just the final reset tree.
+    let mut prefix_edits = Vec::new();
+    let mut expands = false;
+    if collapsed {
+        let rules = sparse.as_ref().ok_or_else(|| Error::invalid("missing sparse rules"))?;
+        for (range, target) in &changes {
+            let path = names.get(range.clone()).ok_or_else(|| Error::corrupt("reset path offset"))?;
+            if !opts.paths.is_empty() && !spec.matches(path, None)? {
+                continue;
+            }
+            if !rules.includes(path) {
+                expands = true;
+                break;
+            }
+            prefix_edits.push(match target {
+                Some(item) => fori_index::Edit::Put(fori_index::Entry {
+                    path,
+                    stage: 0,
+                    mode: item.mode,
+                    id: item.id,
+                    flags: Default::default(),
+                    stat: Default::default(),
+                }),
+                None => fori_index::Edit::Remove(path),
+            });
+        }
+        if expands && ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+            crate::sparse_checkout::expansion_advice(ctx);
+        }
+        let mut reader =
+            fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
+        index::preflight_racy(&base, &mut reader)?;
+    }
     let mut changes = changes.into_iter().map(|(range, target)| {
         names.get(range).map(|path| (path, target)).ok_or_else(|| Error::corrupt("reset path offset"))
     });
@@ -381,7 +431,11 @@ fn mixed<H: HashKind>(
             current = slots.next();
             entry = current.map(|slot| base.index.entry(slot)).transpose()?;
         }
-        if cached.is_some_and(|e| e.flags.skip_worktree || e.flags.assume_valid) {
+        if cached.is_some_and(|e| {
+            (e.flags.skip_worktree && sparse.is_none())
+                || e.flags.assume_valid
+                || (sparse.is_some() && e.flags.intent_to_add)
+        }) {
             return Err(Error::unsupported("reset special index flags"));
         }
         let target = if let Some((_, item)) = leaf.filter(|e| e.0 == path) {
@@ -403,6 +457,27 @@ fn mixed<H: HashKind>(
         };
         let same =
             cached.is_some_and(|e| e.stage == 0 && e.id == item.id && e.mode == item.mode && !e.flags.intent_to_add);
+        // An absent excluded file is not a working-tree deletion. Preserve
+        // its skip bit and stage changed tree entries without reading blobs.
+        let outside = sparse.as_ref().is_some_and(|rules| !rules.includes(path));
+        if outside && cached.is_none_or(|entry| entry.flags.skip_worktree) {
+            let present = match (&scan, position) {
+                (Some(scan), Some(slot)) => scan.tracked.get(slot.index()).is_some_and(Option::is_some),
+                _ => sparse_work
+                    .as_ref()
+                    .ok_or_else(|| Error::invalid("missing sparse worktree"))?
+                    .stat(fori_core::RepoPath::new(path)?)?
+                    .is_some(),
+            };
+            if !present {
+                if !same {
+                    let flags = fori_index::Flags { skip_worktree: true, ..Default::default() };
+                    updates.push(path, Action::Stage(0, item.id, item.mode, StatData::default(), flags));
+                }
+                continue;
+            }
+        }
+        let same = same && !cached.is_some_and(|entry| entry.flags.skip_worktree);
         let mut stat = StatData::default();
         if let Some(scan) = &scan {
             let observed = position
@@ -429,7 +504,11 @@ fn mixed<H: HashKind>(
                 None => reader.stat(path)?,
             };
             let change = if let Some(file) = actual {
-                if file.mode & 0o170000 == 0o040000 {
+                if item.mode == 0o160000 && file.mode & 0o170000 == 0o040000 {
+                    crate::ls_files::gitlink::<H>(&ctx.repo, &ctx.overrides, path)?
+                        .filter(|head| *head != item.id)
+                        .map(|_| b'M')
+                } else if file.mode & 0o170000 == 0o040000 {
                     Some(b'D')
                 } else if index::mode(&file, Some(item.mode), policy)? != item.mode {
                     Some(b'M')
@@ -470,8 +549,19 @@ fn mixed<H: HashKind>(
         }
     }
     drop(cleaner);
-    let lock = LockedIndex::after_preflight(ctx, base)?;
-    lock.check(ctx, updates)?.publish(ctx)?;
+    if let Some(rules) = sparse.filter(|_| collapsed) {
+        let reservation = LockedIndex::reserve(ctx, &base)?;
+        if expands && !prefix_edits.is_empty() {
+            let partial = base.index.splice(&prefix_edits, &Default::default())?;
+            crate::stage::build_trees(objects, &partial)?;
+        }
+        let mut checked = reservation.bind(base)?.check(ctx, updates)?;
+        checked.recollapse(ctx, &rules)?;
+        checked.publish(ctx)?;
+    } else {
+        let lock = LockedIndex::after_preflight(ctx, base)?;
+        lock.check(ctx, updates)?.publish(ctx)?;
+    }
     if !report.is_empty() {
         ctx.line(b"Unstaged changes after reset:")?;
         for row in report {

@@ -95,6 +95,7 @@ impl<H: HashKind> Session<'_, H> {
         drop(integrate);
         let mut tip = before.tip;
         if skip {
+            crate::rerere::run(ctx, &["clear".into()])?;
             if !switch::transition(
                 ctx,
                 objects,

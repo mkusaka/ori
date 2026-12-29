@@ -13,6 +13,7 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
+pub(crate) mod cache;
 mod conflict;
 mod merge;
 mod tree;

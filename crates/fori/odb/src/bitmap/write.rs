@@ -39,18 +39,28 @@ fn ewah(out: &mut Vec<u8>, count: usize, words: &[u64]) -> Result<()> {
     put(out, last)
 }
 
-/// The caller has traversed the full stored graph. Bit i of each mask
-/// identifies membership in the closure of `commits[i]` (up to 64 tips).
+/// Request closures in batches of at most 64 commits. The callback gets
+/// one cleared word per object in bitmap order. Bit i marks membership in
+/// the closure of batch[i], whose value is the commit's index position.
 pub fn encode_bitmap<H: HashKind>(
     checksum: Id<H>,
     kinds: &[ObjectKind],
-    masks: &[u64],
     commits: &[u32],
+    lookup: bool,
+    hashes: Option<&[u32]>,
+    mut propagate: impl FnMut(&[u32], &mut [u64]) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    if kinds.len() != masks.len() || commits.len() > 64 || u32::try_from(kinds.len()).is_err() {
+    if commits.len() > kinds.len() || u32::try_from(kinds.len()).is_err() {
         return Err(invalid());
     }
-    let mut out = b"BITM\0\x01\0\x01".to_vec();
+    if hashes.is_some_and(|values| values.len() != kinds.len()) {
+        return Err(invalid());
+    }
+    let options = 1 | (u16::from(lookup) << 4) | (u16::from(hashes.is_some()) << 2);
+    let mut out = b"BITM\0\x01".to_vec();
+    out.extend_from_slice(&options.to_be_bytes());
+    let mut table = Vec::new();
+    let mut prior = None;
     put(&mut out, commits.len())?;
     out.extend_from_slice(checksum.as_bytes());
     let mut words = Vec::with_capacity(kinds.len().div_ceil(64));
@@ -61,17 +71,65 @@ pub fn encode_bitmap<H: HashKind>(
         }
         ewah(&mut out, kinds.len(), &words)?;
     }
-    for (i, &row) in commits.iter().enumerate() {
-        if row as usize >= kinds.len() {
+    // Keep just one uncompressed predecessor across propagation batches.
+    // An XOR row refers to the decoded predecessor, never its encoded delta.
+    let mut previous = Vec::new();
+    let mut delta = Vec::new();
+    let mut encoded = Vec::new();
+    let mut masks = vec![0u64; kinds.len()];
+    for batch in commits.chunks(64) {
+        if batch.iter().any(|&row| row as usize >= kinds.len()) {
             return Err(invalid());
         }
-        out.extend_from_slice(&row.to_be_bytes());
-        out.extend_from_slice(&[0, 1]);
-        words.clear();
-        for block in masks.chunks(64) {
-            words.push(block.iter().rev().fold(0u64, |bits, &mask| bits << 1 | ((mask >> i) & 1)));
+        masks.fill(0);
+        propagate(batch, &mut masks)?;
+        for (i, &row) in batch.iter().enumerate() {
+            let offset = out.len();
+            out.extend_from_slice(&row.to_be_bytes());
+            let flags = out.len();
+            out.extend_from_slice(&[0, 1]);
+            let start = out.len();
+            words.clear();
+            for block in masks.chunks(64) {
+                words.push(block.iter().rev().fold(0u64, |bits, &mask| bits << 1 | ((mask >> i) & 1)));
+            }
+            ewah(&mut out, kinds.len(), &words)?;
+            // Three 32-bit fields and one 64-bit header are the minimum.
+            if !previous.is_empty() && out.len() - start > 20 {
+                delta.clear();
+                delta.extend(words.iter().zip(&previous).map(|(&a, &b)| a ^ b));
+                encoded.clear();
+                ewah(&mut encoded, kinds.len(), &delta)?;
+                if encoded.len() < out.len() - start {
+                    *out.get_mut(flags).ok_or_else(invalid)? = 1;
+                    out.truncate(start);
+                    out.extend_from_slice(&encoded);
+                }
+            }
+            if lookup {
+                let base = if *out.get(flags).ok_or_else(invalid)? == 0 { None } else { prior };
+                table.push((row, offset, base));
+                prior = Some(row);
+            }
+            std::mem::swap(&mut previous, &mut words);
         }
-        ewah(&mut out, kinds.len(), &words)?;
+    }
+    // The lookup index is sorted by commit OID position. Its XOR column
+    // refers to a table row, not to a file offset or an object position.
+    table.sort_unstable_by_key(|entry| entry.0);
+    for &(row, offset, base) in &table {
+        let xor = match base {
+            Some(pos) => table.binary_search_by_key(&pos, |entry| entry.0).map_err(|_| invalid())? as u32,
+            None => u32::MAX,
+        };
+        out.extend_from_slice(&row.to_be_bytes());
+        out.extend_from_slice(&(offset as u64).to_be_bytes());
+        out.extend_from_slice(&xor.to_be_bytes());
+    }
+    if let Some(values) = hashes {
+        for hash in values {
+            out.extend_from_slice(&hash.to_be_bytes());
+        }
     }
     let mut digest = H::File::default();
     digest.update(&out);
@@ -81,6 +139,35 @@ pub fn encode_bitmap<H: HashKind>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn xor_across_batches() -> fori_core::Result<()> {
+        use fori_core::{Id, ObjectKind, Sha1};
+        let kinds = [ObjectKind::Commit; 128];
+        let commits = (0..65).collect::<Vec<_>>();
+        let mut batches = Vec::new();
+        let data = super::encode_bitmap(Id::<Sha1>::null(), &kinds, &commits, false, None, |batch, masks| {
+            batches.push(batch.len());
+            for mask in masks.iter_mut().step_by(2) {
+                *mask = u64::MAX;
+            }
+            Ok(())
+        })?;
+        assert_eq!(batches, [64, 1]);
+        // Four uniform type rows, then one literal closure. Every subsequent
+        // closure equals its decoded predecessor, even in the final batch.
+        let mut rows = data.get(32 + 4 * 20 + 6 + 36..).ok_or_else(super::invalid)?;
+        for i in 1u32..65 {
+            let (row, rest) = rows.split_at_checked(26).ok_or_else(super::invalid)?;
+            let mut expected = i.to_be_bytes().to_vec();
+            expected.extend_from_slice(&[1, 1]);
+            super::ewah(&mut expected, 128, &[0, 0])?;
+            assert_eq!(row, expected);
+            rows = rest;
+        }
+        assert_eq!(rows.len(), 20);
+        Ok(())
+    }
+
     #[test]
     fn mixed_runs() -> fori_core::Result<()> {
         let mut out = Vec::new();

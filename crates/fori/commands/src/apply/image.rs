@@ -28,7 +28,6 @@ pub(super) struct Image<'a> {
     pub errors: usize,
     pub violations: Vec<(&'a [u8], bool)>,
     pub blank_eof: bool,
-    pub incomplete: bool,
     pub position: usize,
     pub reduced: Option<(usize, usize)>,
 }
@@ -121,7 +120,6 @@ impl<'a> Image<'a> {
             errors: 0,
             violations: Vec::new(),
             blank_eof: false,
-            incomplete: false,
             position: 0,
             reduced: None,
         }
@@ -210,7 +208,6 @@ impl<'a> Image<'a> {
                         if self.errors < 5 && rules.whitespace != Whitespace::Ignore {
                             self.violations.push((line.bytes, crlf));
                         }
-                        self.incomplete |= !line.bytes.ends_with(b"\n") && fixed.ends_with(b"\n");
                         self.errors = self.errors.saturating_add(1);
                     }
                     if rules.whitespace == Whitespace::Fix { fixed } else { Cow::Borrowed(line.bytes) }

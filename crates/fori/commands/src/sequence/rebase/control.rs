@@ -24,6 +24,7 @@ pub(super) struct Resume<H: HashKind> {
     pub completed: usize,
     pub skip: bool,
     pub rewritten: Vec<u8>,
+    pub folding: Vec<Id<H>>,
     pub resolved: Option<Id<H>>,
 }
 
@@ -104,6 +105,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         let old = revision::tree(&objects, original, &mut Vec::new())?;
         merge::preflight::target(ctx, &objects, tree, old, None)?;
         let restore = saved.map(|id| merge::restore::Restore::plan(ctx, &objects, id, old)).transpose()?;
+        // A held MERGE_RR lock must leave the conflict and journal intact.
+        crate::rerere::run(ctx, &["clear".into()])?;
         if !switch::transition(
             ctx,
             &objects,
@@ -138,9 +141,18 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         return session.resume(ctx, &objects, &*refs, &snapshot.index, command == b"--skip");
     }
     let amend = read(&dir, "amend")?.map(|v| Id::<H>::parse(v.trim_ascii_end())).transpose()?;
+    let mut folding = Vec::new();
+    if let Some(pending) = read(&dir, "rewritten-pending")? {
+        for line in pending.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
+            folding.push(Id::<H>::parse(line)?);
+        }
+    }
+    if (read(&dir, "message-squash")?.is_some() || read(&dir, "message-fixup")?.is_some())
+        && (amend.is_none() || folding.is_empty() || read(&dir, "current-fixups")?.is_none())
+    {
+        return Err(Error::unsupported("incomplete fixup metadata"));
+    }
     for name in [
-        "message-squash",
-        "message-fixup",
         "strategy",
         "strategy_opts",
         "gpg_sign_opt",
@@ -155,7 +167,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     }
     let (journal, ids, completed) = Journal::resume::<H>(required("done")?, &required("git-rebase-todo")?)?;
     let updates = super::updates::Updates::prepare(ctx, &*refs, &journal, read(&dir, "update-refs")?.as_deref())?;
-    let request = Request {
+    let mut request = Request {
         action: b"rebase",
         commit_hook: super::has_hook(ctx, "post-commit")?,
         quiet: read(&dir, "quiet")?.is_some(),
@@ -167,7 +179,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         } else {
             super::Redundant::Stop
         },
-        force: true,
         ..Default::default()
     };
     let machine = Replay {
@@ -181,21 +192,36 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     };
     let skip = command == b"--skip";
     let rewritten = read(&dir, "rewritten-list")?.unwrap_or_default();
-    let resolved =
-        if skip { None } else { read(&dir, "stopped-sha")?.map(|s| Id::<H>::parse(s.trim_ascii_end())).transpose()? };
+    // Skipping still maps the stopped commit to the unchanged HEAD.
+    let resolved = read(&dir, "stopped-sha")?.map(|s| Id::<H>::parse(s.trim_ascii_end())).transpose()?;
     let (base, pending) = if skip {
         (tree, Default::default())
     } else {
         crate::sequence::plan::preview_index(ctx, &objects, &snapshot.index)?
     };
+    if tree != base && read(&dir, "message")?.is_none() {
+        // Git sequencer.c: staged_changes_advice after a stopped exec.
+        eprintln!(
+            "error: you have staged changes in your working tree\nIf these changes are meant to be squashed into the previous commit, run:\n\n  git commit --amend \n\nIf they are meant to go into a new commit, run:\n\n  git commit \n\nIn both cases, once you're done, continue with:\n\n  git rebase --continue\n"
+        );
+        return Ok(ExitStatus::Failure);
+    }
+    // Only a pending resolution replaces the tip used during planning.
+    // After an exec failure unchanged descendants still fast-forward.
+    request.force = tree != base;
+    let final_fixup = matches!(ids.as_slice(), [step] if step.mode == super::fold::Mode::Fixup);
+    let edit_resolution =
+        ids.first().is_some_and(|s| s.mode.edits_fold()) && !ids.iter().any(|s| s.mode == super::fold::Mode::Merge);
     if !skip
         && tree != base
+        && !edit_resolution
+        && !final_fixup
         && ids.first().is_some_and(|s| !matches!(s.mode, super::fold::Mode::Pick | super::fold::Mode::Merge))
     {
         return Err(Error::unsupported("fixup of unresolved commit"));
     }
-    if !skip && tree != base && amend.is_some() {
-        return Err(Error::unsupported("staged amendment"));
+    if !skip && tree != base && amend.is_some_and(|id| id != tip) {
+        return Err(Error::unsupported("staged amendment after HEAD changed"));
     }
     // The real HEAD can also name the fork point. Keep the pending
     // resolution distinct so that reparenting doesn't rewrite that label.
@@ -204,20 +230,46 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     let mut chain =
         prepare(ctx, &machine, &request, Ready { tip: placeholder, tree: base }, pending, (&ids, &journal), base)?;
     merge::preflight::target(ctx, &objects, base, chain.end.tree, Some(&chain.pending))?;
-    if !skip && tree != base {
+    if skip {
+        crate::rerere::run(ctx, &["clear".into()])?;
+    } else if tree != base {
         let resolution = super::continue_pick::Resolution::prepare(
             ctx,
             &machine,
             Ready { tip, tree: base },
-            branch,
-            onto,
-            &journal,
-            completed,
+            super::continue_pick::Position { branch, onto, journal: &journal, completed },
+            amend,
         )?;
         let Some(new_tip) = resolution.commit(ctx, &machine, Ready { tip, tree })? else {
             return Ok(ExitStatus::Failure);
         };
-        chain.reparent(new_tip)?;
+        if final_fixup
+            && let [pick] = chain.picks.as_mut_slice()
+            && matches!(pick.commit, super::Outcome::Commit(..))
+        {
+            // The conflict editor may have changed the message or author.
+            // Rebuild this amendment using the published resolution as base.
+            let body = super::fold::amend(
+                &objects,
+                None,
+                new_tip,
+                pick.plan.merged.root,
+                pick.mode,
+                &mut pick.plan.text,
+                &ctx.repo.config.committer()?,
+            )?;
+            let id = fori_core::hash_object(fori_core::ObjectKind::Commit, &body)?;
+            pick.commit = super::Outcome::Commit(id, body);
+            chain.start.tip = new_tip;
+            chain.end.tip = id;
+        } else if edit_resolution && chain.picks.first().is_some_and(|p| matches!(p.commit, super::Outcome::Commit(..)))
+        {
+            // The next editor will amend this resolution, not create a
+            // descendant. Its actual result relinks the remaining picks.
+            chain.start.tip = new_tip;
+        } else {
+            chain.reparent(new_tip)?;
+        }
     }
     chain.publish(
         ctx,
@@ -225,6 +277,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         &request,
         super::Original { original, checkout: Ready { tip, tree: base }, branch, updates, labels },
         journal,
-        Some(Resume { onto, completed, skip, rewritten, resolved }),
+        Some(Resume { onto, completed, skip, rewritten, folding, resolved }),
     )
 }

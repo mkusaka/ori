@@ -1,3 +1,5 @@
+import re
+
 from . import seed, step
 
 
@@ -48,6 +50,15 @@ def describe_options(r):
     yield step('describe', '--contains', '--match=v*', '--exclude=v1', 'HEAD^')
     yield step('describe', '--contains', '--all', '--match=main', 'HEAD^')
     yield step('describe', '--contains', '--match=none', '--no-match', 'v1')
+    yield step('describe', 'HEAD:a')
+    yield step('describe', 'HEAD^:a')
+    yield step('tag', 'tagged-file', 'v1:a')
+    yield step('describe', 'tagged-file')
+    yield step('tag', 'tagged-object', '-amnote', 'v1:a')
+    yield step('describe', 'tagged-object')
+    r.setup('tag', 'blob', 'HEAD:a')
+    yield step('describe', 'blob')
+    yield step('describe', 'HEAD^{tree}')
 
 
 def unborn(r):
@@ -95,7 +106,123 @@ def clone_reference(r):
     yield step(*args, '--reference-if-able', '../absent', '.', '../optional')
 
 
-cases = {'ordinary.clone-reference': clone_reference, 'ordinary.reset-unborn': unborn,
+def interactive_clean(r):
+    seed(r)
+    for path in ('bar', 'foo', 'keep.txt', 'dir/drop', 'dir/save.txt'):
+        r.write(path, b'untracked\n')
+    yield step('clean', '--interactive', data=b'')
+    yield step('clean', '-id', data=b'q\n')
+    yield step('clean', '-nd', '-e', '*.txt')
+    yield step('clean', '-nde*.txt', '--exclude=f?o')
+    yield step('clean', '-ind', data=b's\n1-2\n\na\ny\nn\n')
+    yield step('clean', '-i', data=b'f\n*.txt\n\nc\n')
+    yield step('clean', '-id', '-e', '*.txt', data=b'c\n')
+    assert (r.root/'keep.txt').exists() and (r.root/'dir/save.txt').exists()
+    assert not (r.root/'dir/drop').exists()
+
+
+def stash_show(r):
+    seed(r)
+    r.write('a', b'tracked change\n')
+    r.write('0', b'untracked\n')
+    r.write('sub/untracked', b'another\n')
+    r.setup('stash', 'push', '-u', '-m', 'with untracked')
+    yield step('stash', 'list', '-1')
+    yield step('stash', 'show', '--include-untracked')
+    yield step('stash', 'show', '-u', '-p')
+    yield step('stash', 'show', '--only-untracked', '--stat')
+    yield step('stash', 'show', '--only-untracked', '--no-include-untracked')
+    yield step('stash', 'show', '--src-prefix=foo/', '--dst-prefix=bar/')
+    yield step('-c', 'stash.showIncludeUntracked=true', 'stash', 'show', '0', '-p')
+    yield step('-c', 'stash.showStat=false', '-c', 'stash.showPatch=true', 'stash', 'show')
+    r.setup('stash', 'clear')
+    r.write('a', b'staged\n')
+    r.setup('add', 'a')
+    r.write('a', b'working\n')
+    r.setup('stash', 'push')
+    yield step('stash', 'list', '--format=%gd', '-p')
+    yield step('stash', 'list', '--format=%gd', '-p', '--cc')
+    yield step('stash', 'list', '--max-count=1')
+
+
+def redundant(r):
+    seed(r)
+    cmd = ('pack-redundant', '--i-still-use-this')
+    yield step('pack-redundant')
+    yield step(*cmd, '--all')
+    blob = r.setup('rev-parse', 'HEAD:a')
+    small = r.setup('pack-objects', '.git/objects/pack/pack', data=blob).strip().decode()
+    yield step(*cmd, '--all')
+    yield step(*cmd, '--all', data=blob)
+    large = r.setup('pack-objects', '--all', '.git/objects/pack/pack').strip().decode()
+    yield step(*cmd, '--all', '--verbose')
+    yield step(*cmd, small, large)
+    r.setup('clone', '-qs', '.', '../shared')
+    r.setup('-C', '../shared', 'pack-objects', '.git/objects/pack/pack', data=blob)
+    yield step('-C', '../shared', *cmd, '--all', '--alt-odb')
+
+
+def quilt(r):
+    seed(r)
+    yield step('quiltimport', '-n')
+    r.write('stack/series', b'# name and level\nmissing\na.patch -p1\n')
+    r.write('stack/a.patch', b'From: Author <author@example.org>\n'
+            b'Date: Thu, 7 Apr 2005 22:13:13 +0200\nSubject: [PATCH] [extra] update a\n\n'
+            b'body\n\n---\ndiff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-first\n+second\n')
+    yield step('quiltimport', '--dry-run', '--patches=stack', '--series', 'stack/series')
+    yield step('quiltimport', '--patches', 'stack', '--keep-non-patch')
+    yield step('cat-file', 'commit', 'HEAD')
+
+
+def dirty_filter_branch(r):
+    seed(r)
+    r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+    r.setup('branch', 'other')
+    cmd = ('filter-branch', '--prune-empty', '--', 'other')
+    r.write('a', b'edited\n')
+    yield step(*cmd)
+    r.setup('add', 'a')
+    yield step(*cmd)
+    # Both layers differ even though the worktree now matches HEAD.
+    r.write('a', b'first\n')
+    yield step(*cmd)
+    yield step('rev-parse', 'HEAD', 'other')
+
+
+def prune_empty(r):
+    seed(r)
+    r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+    r.setup('branch', 'side')
+    yield step('filter-branch', 'side')
+    r.setup('commit', '-qm', 'empty', '--allow-empty')
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'after')
+    yield step('filter-branch', '--prune-empty', '--', 'HEAD')
+    yield step('rev-parse', 'HEAD', 'refs/original/refs/heads/main')
+    yield step('filter-branch', '-f', '--prune-empty', 'HEAD')
+
+
+def elapsed_time(r, args, data):
+    # The position and ETA are sampled together. A slower run can repeat
+    # the last sample on later commits. Compare every oid, total and result.
+    sample = rb'\((\d+)/(\d+)\) \(\d+ seconds passed, remaining \d+ predicted\)'
+    readings = re.findall(sample, data)
+    previous = 0
+    for position, (count, total) in enumerate(readings, 1):
+        assert max(previous, 1) <= int(count) <= position
+        assert int(total) == len(readings)
+        previous = int(count)
+    return re.sub(sample, rb'(sample/\2) (elapsed)', data)
+
+
+prune_empty.observe = elapsed_time
+
+
+cases = {'ordinary.dirty-filter-branch': dirty_filter_branch,
+         'ordinary.filter-branch': prune_empty,
+         'ordinary.quilt': quilt, 'ordinary.pack-redundant': redundant,
+         'ordinary.stash-show': stash_show, 'ordinary.clean': interactive_clean,
+         'ordinary.clone-reference': clone_reference, 'ordinary.reset-unborn': unborn,
          'ordinary.reset-pick': operation('cherry-pick', False),
          'ordinary.reset-revert': operation('revert', False),
          'ordinary.reset-sequence': operation('cherry-pick', True),

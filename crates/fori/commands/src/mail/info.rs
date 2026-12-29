@@ -193,6 +193,9 @@ pub(crate) struct Mail {
     pub(crate) patch: Vec<u8>,
 }
 impl Mail {
+    pub(crate) fn for_quilt(input: &[u8], brackets: bool) -> Result<Self> {
+        Self::parse(input, &Options { brackets, ..Default::default() })
+    }
     pub(crate) fn for_am(input: &[u8]) -> Result<Self> {
         Self::parse(input, &Options::default())
     }

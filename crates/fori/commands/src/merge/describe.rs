@@ -10,6 +10,40 @@ use std::io::Write;
 pub(super) struct Source<H: HashKind> {
     pub head: Id<H>,
     pub parent: Id<H>,
+    pub signed_tag: Option<Vec<u8>>,
+    signature_at: Option<usize>,
+}
+
+impl<H: HashKind> Source<H> {
+    /// Run the configured provider only after the merge preflights. Unlike
+    /// --verify-signatures on the tip, a bad tag is reported in the draft.
+    pub(super) fn annotate(&self, ctx: &Context<'_>, title: &mut Vec<u8>) -> Result<()> {
+        let (Some(raw), Some(at)) = (&self.signed_tag, self.signature_at) else { return Ok(()) };
+        let tag = Tag::<H>::parse(raw)?;
+        let mut unsigned = Vec::new();
+        let (payload, armor) = crate::verify_signature::split_tag(&tag, raw, &mut unsigned)?;
+        let mut diagnostics = armor.to_vec();
+        if !crate::signature::verify_to(ctx, payload, armor, tag.time, &mut diagnostics)?
+            && diagnostics.len() == armor.len()
+        {
+            diagnostics.extend_from_slice(b"gpg verification failed.\n");
+        }
+        let prefix = crate::config::editor::comment(ctx)?;
+        let mut text = b"\n".to_vec();
+        for line in diagnostics.strip_suffix(b"\n").unwrap_or(&diagnostics).split(|&b| b == b'\n') {
+            text.push(b'\n');
+            text.extend_from_slice(prefix);
+            if !line.is_empty() && !line.starts_with(b"\t") {
+                text.push(b' ');
+            }
+            text.extend_from_slice(line);
+        }
+        if at > title.len() {
+            return Err(Error::corrupt("missing signed tag message"));
+        }
+        title.splice(at..at, text);
+        Ok(())
+    }
 }
 
 // Git recognizes only a run of carets or one trailing ~[0-9]*, and
@@ -99,18 +133,28 @@ pub(super) fn describe<H: HashKind>(
         super::append_destination(&ctx.repo.config, dest, &mut title);
         title
     };
+    let mut signed_tag = None;
+    let mut signature_at = None;
     if source.id != next {
         let mut raw = Vec::new();
         if objects.read(&source.id, &mut raw)? != ObjectKind::Tag {
             return Err(Error::unsupported("non-commit merge source"));
         }
         let tag = Tag::<H>::parse(&raw)?;
-        if tag.signatures().next().is_some() || tag.message().windows(11).any(|part| part == b"-----BEGIN ") {
-            return Err(Error::unsupported("signed merge tag"));
-        }
-        if opts.message.is_none() && !tag.message().is_empty() {
+        let mut unsigned = Vec::new();
+        let (payload, armor) = crate::verify_signature::split_tag(&tag, &raw, &mut unsigned)?;
+        let message = Tag::<H>::parse(payload)?.message();
+        if opts.message.is_none() && !message.is_empty() {
             title.extend_from_slice(b"\n\n");
-            title.extend_from_slice(tag.message().trim_ascii_end());
+            title.extend_from_slice(message.trim_ascii_end());
+        }
+        if !armor.is_empty() {
+            if opts.message.is_none() && !opts.squash {
+                crate::signature::check_verification(ctx)?;
+                crate::config::editor::comment(ctx)?;
+                signature_at = Some(title.len());
+            }
+            signed_tag = Some(raw);
         }
     }
     if opts.log != 0 && !opts.squash {
@@ -159,5 +203,5 @@ pub(super) fn describe<H: HashKind>(
     if opts.squash {
         title.clear();
     }
-    Ok((Source { head: source.id, parent: next }, title))
+    Ok((Source { head: source.id, parent: next, signed_tag, signature_at }, title))
 }

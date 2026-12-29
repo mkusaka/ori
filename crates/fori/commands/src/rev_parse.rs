@@ -168,6 +168,26 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     line(&relative(&ctx.cwd, &layout.common_dir));
                 }
             }
+            b"--shared-index-path" => {
+                fn shared<H: HashKind>(ctx: &Context<'_>) -> Result<Option<std::path::PathBuf>> {
+                    let snapshot = crate::ls_files::snapshot::<H>(&ctx.repo)?;
+                    Ok(snapshot
+                        .index
+                        .shared_base()
+                        .map(|base| ctx.repo.layout.git_dir.join(format!("sharedindex.{}", base.checksum()))))
+                }
+                let path = match layout.format {
+                    Format::Sha1 => shared::<Sha1>(ctx)?,
+                    Format::Sha256 => shared::<Sha256>(ctx)?,
+                };
+                if let Some(path) = path {
+                    if absolute == Some(true) {
+                        line(path.as_os_str().as_bytes());
+                    } else {
+                        line(&relative(&ctx.cwd, &path));
+                    }
+                }
+            }
             b"--git-dir" if absolute == Some(true) => line(layout.git_dir.as_os_str().as_bytes()),
             b"--git-dir" if absolute == Some(false) => line(&relative(&ctx.cwd, &layout.git_dir)),
             b"--local-env-vars" if !end => line(LOCAL_ENV.trim_ascii_end()),

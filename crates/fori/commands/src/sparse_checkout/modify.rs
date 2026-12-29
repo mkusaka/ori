@@ -30,11 +30,14 @@ struct Options<'a> {
 
 pub(super) fn run(ctx: &Context<'_>, op: Operation, args: &[OsString]) -> Result<ExitStatus> {
     ctx.root()?;
+    if op == Operation::Add && !ctx.repo.config.boolean("core.sparsecheckout", false)? {
+        return Err(Error::invalid("no sparse-checkout to add to"));
+    }
     let mut options = Options::default();
     let mut flags = true;
     for arg in args {
         match arg.as_bytes() {
-            b"--" if flags => flags = false,
+            b"--" | b"--end-of-options" if flags => flags = false,
             b"--cone" | b"--no-cone"
                 if flags && matches!(op, Operation::Set | Operation::Init | Operation::Reapply) =>
             {
@@ -47,6 +50,24 @@ pub(super) fn run(ctx: &Context<'_>, op: Operation, args: &[OsString]) -> Result
             }
             b"--stdin" if flags && matches!(op, Operation::Set | Operation::Add) => options.stdin = true,
             b"--skip-checks" if flags && matches!(op, Operation::Set | Operation::Add) => options.skip_checks = true,
+            b"--no-stdin" if flags && op == Operation::Add => options.stdin = false,
+            [b'-', b'-', name @ ..]
+                if flags
+                    && op == Operation::Add
+                    && !name.contains(&b'=')
+                    && ![b"skip-checks".as_slice(), b"stdin", b"no-stdin", b"end-of-options", b"help", b"help-all"]
+                        .iter()
+                        .any(|option| option.starts_with(name)) =>
+            {
+                // Usage text from builtin/sparse-checkout.c:sparse_checkout_add.
+                let mut err = io::stderr().lock();
+                let _ = writeln!(
+                    err,
+                    "error: unknown option `{}'\nusage: git sparse-checkout add [--skip-checks] (--stdin | <patterns>)\n\n    --skip-checks         skip some sanity checks on the given paths that might give false positives\n    --[no-]stdin          read patterns from standard in\n",
+                    String::from_utf8_lossy(name)
+                );
+                return Ok(ExitStatus::Usage);
+            }
             path if flags && path.starts_with(b"-") => return Err(Error::unsupported("sparse-checkout option")),
             path if matches!(op, Operation::Set | Operation::Add) => options.paths.push(path),
             _ => return Ok(ExitStatus::Usage),
@@ -64,9 +85,6 @@ pub(super) fn run(ctx: &Context<'_>, op: Operation, args: &[OsString]) -> Result
 fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> Result<ExitStatus> {
     let config = &ctx.repo.config;
     let active = config.boolean("core.sparsecheckout", false)?;
-    if !active && op == Operation::Add {
-        return Err(Error::invalid("no sparse-checkout to add to"));
-    }
     let cone = opts.cone.unwrap_or(!active || config.boolean("core.sparsecheckoutcone", false)?);
     if !active && op == Operation::Reapply {
         return Err(Error::invalid("must be in a sparse-checkout to reapply sparsity patterns"));
@@ -76,7 +94,10 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
         return Err(Error::unsupported("non-cone sparse index"));
     }
     let (base, expanded) = super::read_expanded::<H>(ctx)?;
-    reapply::preflight(ctx, &base)?;
+    if base.index.conflicts().len() != 0 && (sparse || expanded) {
+        return Err(Error::unsupported("sparse index conversion with conflicts"));
+    }
+    crate::effects::index::check_write_config(ctx)?;
     let conversion = (sparse || expanded).then_some(sparse);
     let mut update = if op == Operation::Disable || !active || opts.cone.is_some() || opts.sparse.is_some() {
         Update::configure(ctx, op != Operation::Disable, cone, opts.sparse)?

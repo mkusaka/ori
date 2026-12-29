@@ -161,10 +161,41 @@ impl<H: HashKind> Plan<H> {
             }
             _ if base.starts_with(b"refs/tags/") => &tag,
             _ if base.starts_with(b"refs/heads/") => &branch,
-            _ => return Err(Error::invalid("push destination must be fully qualified")),
+            _ => {
+                self.errors.push(unqualified(ctx, id, source, dst)?);
+                return Ok(());
+            }
         };
         self.add(source, target, id, force)
     }
+}
+
+// Git remote.c:show_push_unqualified_ref_name_error. Keep this in the
+// ordinary rejection list so a bad destination cancels the entire send.
+fn unqualified<H: HashKind>(ctx: &Context<'_>, id: Id<H>, src: &[u8], dst: &[u8]) -> Result<String> {
+    let src = String::from_utf8_lossy(src);
+    let dst = String::from_utf8_lossy(dst);
+    let mut text = format!(
+        "The destination you provided is not a full refname (i.e.,\n\
+         starting with \"refs/\"). We tried to guess what you meant by:\n\n\
+         - Looking for a ref that matches '{dst}' on the remote side.\n\
+         - Checking if the <src> being pushed ('{src}')\n  is a ref in \"refs/{{heads,tags}}/\". If so we add a corresponding\n  refs/{{heads,tags}}/ prefix on the remote side.\n\n\
+         Neither worked, so we gave up. You must fully qualify the ref."
+    );
+    if ctx.repo.config.boolean("advice.pushunqualifiedrefname", true)? {
+        let (kind, action, prefix) = match ctx.objects::<H>()?.reader().header(&id)?.0 {
+            ObjectKind::Commit => ("commit", "create a new branch", "heads"),
+            ObjectKind::Tag => ("tag", "create a new tag", "tags"),
+            ObjectKind::Tree => ("tree", "tag a new tree", "tags"),
+            ObjectKind::Blob => ("blob", "tag a new blob", "tags"),
+        };
+        text.push_str(&format!(
+            "\nhint: The <src> part of the refspec is a {kind} object.\n\
+             hint: Did you mean to {action} by pushing to\n\
+             hint: '{src}:refs/{prefix}/{dst}'?"
+        ));
+    }
+    Ok(text)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

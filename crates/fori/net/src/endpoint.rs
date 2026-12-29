@@ -15,6 +15,7 @@ pub enum Endpoint {
     Local(PathBuf),
     File(PathBuf),
     External(OsString),
+    Http,
     Ssh { host: OsString, port: Option<u16>, path: OsString },
 }
 
@@ -118,7 +119,7 @@ impl Endpoint {
         };
         match scheme {
             b"https" => return Err(Error::unsupported("HTTPS is unavailable: no TLS provider selected")),
-            b"http" => return Err(Error::unsupported("HTTP transport helper is not installed")),
+            b"http" => return Ok(Self::Http),
             b"file" | b"ssh" | b"git+ssh" | b"ssh+git" => {}
             _ => return Err(Error::unsupported("remote URL scheme")),
         }
@@ -136,6 +137,7 @@ impl Endpoint {
             Self::Local(_) | Self::File(_) => "file",
             Self::Ssh { .. } => "ssh",
             Self::External(_) => "ext",
+            Self::Http => "http",
         }
     }
 
@@ -198,6 +200,7 @@ impl Endpoint {
             }
             Self::Ssh { host, port, path } => ssh.service(host, *port, path, service, cwd)?,
             Self::External(command) => Upload::external(cwd, command, service.program())?,
+            Self::Http => return Err(crate::unsupported("HTTP transport requires configured session")),
         };
         Negotiated::start(upload)
     }
@@ -229,13 +232,7 @@ mod tests {
             Endpoint::parse(b"ssh://user@[::1]:22/~me/a%20b")?,
             Endpoint::Ssh { host: "user@::1".into(), port: Some(22), path: "~me/a b".into() }
         );
-        for url in [
-            b"https://host/repo".as_slice(),
-            b"http://host/repo",
-            b"unknown::foo",
-            b"ssh://h:99999/x",
-            b"file:///a%00b",
-        ] {
+        for url in [b"https://host/repo".as_slice(), b"unknown::foo", b"ssh://h:99999/x", b"file:///a%00b"] {
             assert!(Endpoint::parse(url).is_err());
         }
         Ok(())

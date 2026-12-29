@@ -469,7 +469,8 @@ fn interact<H: HashKind>(
         let path = &file.name;
         let old = file.old.map_or_else(Id::<H>::null, |v| v.id);
         let new = file.new.map_or_else(Id::<H>::null, |v| v.id);
-        let mut header = [b"diff --git a/".as_slice(), path, b" b/", path, b"\n"].concat();
+        let (from, to) = if destination == Destination::Apply { (b"b/", b"a/") } else { (b"a/", b"b/") };
+        let mut header = [b"diff --git ".as_slice(), from, path, b" ", to, path, b"\n"].concat();
         if let (None, Some(item)) = (file.old, file.new) {
             writeln!(header, "new file mode {:o}", item.mode).map_err(output_error)?;
         }
@@ -485,14 +486,14 @@ fn interact<H: HashKind>(
         }
         header.extend_from_slice(b"\n--- ");
         if file.old.is_some() {
-            header.extend_from_slice(b"a/");
+            header.extend_from_slice(from);
             header.extend_from_slice(path);
         } else {
             header.extend_from_slice(b"/dev/null");
         }
         header.extend_from_slice(b"\n+++ ");
         if file.new.is_some() {
-            header.extend_from_slice(b"b/");
+            header.extend_from_slice(to);
             header.extend_from_slice(path);
         } else {
             header.extend_from_slice(b"/dev/null");

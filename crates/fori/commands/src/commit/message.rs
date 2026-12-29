@@ -439,6 +439,31 @@ impl Options {
         }
     }
 
+    /// Squash conflicts leave two pieces: the commit list, followed by
+    /// MERGE_MSG's conflict block. An explicit message wins over both.
+    pub(super) fn squash_message(&self, ctx: &Context<'_>) -> Result<Option<Vec<u8>>> {
+        if self.supplied || self.reuse.is_some() {
+            return Ok(None);
+        }
+        let dir = &ctx.repo.layout.git_dir;
+        let path = dir.join("SQUASH_MSG");
+        let mut text = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io("read", path, e)),
+        };
+        let path = dir.join("MERGE_MSG");
+        match fs::read(&path) {
+            Ok(extra) => text.extend_from_slice(&extra),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(Error::io("read", path, e)),
+        }
+        if self.cleanup != Cleanup::Verbatim {
+            clean(&mut text)?;
+        }
+        Ok(Some(text))
+    }
+
     pub(super) fn read(&self, ctx: &Context<'_>) -> Result<Vec<u8>> {
         let mut bytes = if let Some(file) = &self.file {
             if file == std::path::Path::new("-") {

@@ -230,8 +230,19 @@ pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()
             let hours = revision::number(&[*a, *b])? as i64;
             let minutes = revision::number(&[*c, *d])? as i64;
             let offset = (hours * 60 + minutes) * if *sign == b'-' { -60 } else { 60 };
-            let local =
-                jiff::Timestamp::new(stamp.checked_add(offset).ok_or_else(invalid)?, 0).map_err(|_| invalid())?;
+            let seconds = stamp.checked_add(offset).ok_or_else(invalid)?;
+            // Commit timestamps can exceed jiff's four-digit year range.
+            // Gregorian weekdays and leap days repeat every 400 years;
+            // use a representable cycle for the fixed-offset calendar.
+            let (local, year_shift) = match jiff::Timestamp::new(seconds, 0) {
+                Ok(time) => (time, 0),
+                Err(_) if seconds > 0 => {
+                    const CYCLE: i64 = 146_097 * 86_400;
+                    let time = jiff::Timestamp::new(seconds % CYCLE, 0).map_err(|_| invalid())?;
+                    (time, seconds / CYCLE * 400)
+                }
+                Err(_) => return Err(invalid()),
+            };
             if let Some(pattern) = arg.strip_prefix(b"format:") {
                 let tz = jiff::tz::Offset::from_seconds(i32::try_from(offset).map_err(|_| invalid())?)
                     .map_err(|_| invalid())?;
@@ -262,6 +273,14 @@ pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()
                 b"iso-strict" | b"iso8601-strict" => "%Y-%m-%dT%H:%M:%S",
                 b"" | b"default" | b"normal" => "%a %b %-d %H:%M:%S %Y",
                 _ => return Err(Error::unsupported("date format")),
+            };
+            let expanded;
+            let pattern = if year_shift != 0 {
+                let year = i64::from(local.to_zoned_datetime(jiff::tz::TimeZone::UTC).year()) + year_shift;
+                expanded = pattern.replace("%Y", &year.to_string());
+                expanded.as_str()
+            } else {
+                pattern
             };
             write!(out, "{}", local.strftime(pattern)).map_err(output_error)?;
             match arg {

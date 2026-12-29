@@ -184,8 +184,15 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
         eprintln!("error: Invalid path '{name}'");
         return Err(Error::invalid(format!("git update-index: --cacheinfo cannot add {name}")));
     }
-    if base.index.extension(b"sdir").is_some() {
-        return Err(Error::unsupported("update-index sparse index"));
+    let sparse = base.index.extension(b"sdir").is_some();
+    if sparse
+        && (!matches!(opts.op, Operation::Work | Operation::Cache | Operation::Remove)
+            || opts.version.is_some()
+            || opts.clear
+            || opts.cache_enabled.is_some()
+            || opts.monitor_enabled.is_some())
+    {
+        return Err(Error::unsupported("update-index sparse index operation"));
     }
     crate::effects::index::check_write_config(ctx)?;
     let mut updates = Updates::for_image(&base);
@@ -212,6 +219,13 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
         }
         paths.sort_unstable();
         paths.dedup();
+    }
+    if sparse {
+        for path in paths.iter().map(Vec::as_slice).chain(opts.cache.iter().map(|&(_, _, path)| path)) {
+            if !base.materialized(path)? {
+                return Err(Error::unsupported("update-index path needs sparse index expansion"));
+            }
+        }
     }
     match opts.op {
         Operation::Info => input::info(&input, opts.nul, &mut updates)?,

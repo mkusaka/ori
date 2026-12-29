@@ -19,6 +19,36 @@ on:
 permissions:
   contents: read
 jobs:
+  transfer:
+    if: startsWith(github.ref_name, 'fori-ci/profile-transfer-')
+    strategy:
+      fail-fast: false
+      matrix:
+        size: [small, go, go-200]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./crates/fori/ci
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/fori-packs
+          key: fori-packs-v2-${{ matrix.size }}-${{ runner.os }}-${{ hashFiles('compat/upstream/BASE') }}
+      - shell: bash
+        env:
+          SIZE: ${{ matrix.size }}
+        run: |
+          python3 crates/fori/bench/transfer_profile.py --a "$FORI_GIT" --b crates/fori/target/release/fori --size "$SIZE" --out profiles | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: transfer-profile-${{ matrix.size }}
+          path: profiles/transfer-*.json
+          if-no-files-found: error
   streams:
     if: startsWith(github.ref_name, 'fori-ci/profile-streams')
     runs-on: ubuntu-24.04
@@ -115,7 +145,7 @@ jobs:
           name: startup-profile-${{ matrix.os }}
           path: startup/
   plan:
-    if: ${{ !inputs.startup && !startsWith(github.ref_name, 'fori-ci/profile-start') && !startsWith(github.ref_name, 'fori-ci/profile-streams') }}
+    if: ${{ !inputs.startup && !startsWith(github.ref_name, 'fori-ci/profile-start') && !startsWith(github.ref_name, 'fori-ci/profile-streams') && !startsWith(github.ref_name, 'fori-ci/profile-transfer-') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

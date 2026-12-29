@@ -31,6 +31,13 @@ def aliases(r):
     yield step('--version')
     yield step('-v')
     yield step('version', '--build-options', '--no-build-options')
+    r.env['GIT_DIR'] = 'missing'
+    yield step('version')
+    del r.env['GIT_DIR']
+    r.env['GIT_CONFIG_COUNT'] = '1'
+    yield step('--version')
+    yield step('-v')
+    del r.env['GIT_CONFIG_COUNT']
     yield step('pickaxe', '--line-porcelain', 'HEAD', '--', 'a')
     r.write('a', b'second\n')
     yield step('stage', '--', 'a')
@@ -181,6 +188,40 @@ def sparse_modify(r):
     yield step('sparse-checkout', 'disable')
     yield step('sparse-checkout', 'set', '--no-cone', '/one/', '!/one/child/')
     yield step('sparse-checkout', 'add', '/three/')
+    yield step('sparse-checkout', 'disable')
+
+
+def sparse_conflicts(r):
+    for path in ('one/keep', 'two/conflict', 'two/dirty', 'two/clean'):
+        r.write(path, path.encode() + b'\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'sparse conflicts')
+    oid = r.setup('rev-parse', 'HEAD:two/conflict').strip()
+    r.setup('update-index', '--index-info', data=b'0 ' + b'0' * len(oid) + b'\ttwo/conflict\n' +
+            b''.join(b'100644 ' + oid + b' %d\ttwo/conflict\n' % s for s in (1, 2, 3)))
+    r.write('two/dirty', b'local\n')
+    yield step('sparse-checkout', 'init', '--cone')
+    yield step('sparse-checkout', 'add', '--unrecognized', 'one')
+    yield step('sparse-checkout', 'add', '--end-of-options', 'one')
+    yield step('sparse-checkout', 'reapply')
+    assert (r.root / 'two/conflict').read_bytes() == b'two/conflict\n'
+    assert (r.root / 'two/dirty').read_bytes() == b'local\n'
+    assert not (r.root / 'two/clean').exists()
+    yield step('sparse-checkout', 'disable')
+
+
+def sparse_child(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
+    r.setup('init', '-q', '-b', 'main', '--object-format=' + r.algo, '--ref-format=' + refs, 'lib/one')
+    r.write('lib/one/local', b'private\n')
+    r.setup('-C', 'lib/one', '-c', 'maintenance.auto=false', 'commit', '--allow-empty', '-qm', 'base')
+    r.write('.gitmodules', b'[submodule "child"]\n path = lib/one\n url = https://example.org/child\n')
+    r.setup('add', '.gitmodules', 'lib/one')
+    r.setup('commit', '-qm', 'child')
+    yield step('sparse-checkout', 'init', '--cone')
+    yield step('sparse-checkout', 'reapply')
+    assert (r.root / 'lib/one/local').read_bytes() == b'private\n'
     yield step('sparse-checkout', 'disable')
 
 
@@ -622,6 +663,61 @@ def submodule_foreach(r):
     yield step('submodule', 'foreach', '--recursive', show)
 
 
+def submodule_helper_clone(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
+    template = r.root / 'empty-template'
+    template.mkdir()
+    r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo, GIT_TEMPLATE_DIR=str(template))
+    r.setup('init', '-q', '-b', 'main', 'source')
+    r.write('source/one', b'blob\n')
+    r.setup('-C', 'source', 'add', 'one')
+    r.setup('-C', 'source', '-c', 'maintenance.auto=false', 'commit', '-qm', 'first')
+    oid = r.setup('-C', 'source', 'rev-parse', 'HEAD').strip().decode('ascii')
+    r.setup('config', 'remote.origin.url', str(r.root))
+    r.write('.gitmodules', b'[submodule "child"]\n path = nested/sub\n url = ./source\n')
+    r.setup('add', '.gitmodules')
+    r.setup('update-index', '--add', '--cacheinfo', '160000', oid, 'nested/sub')
+    yield step('-c', 'protocol.file.allow=always', 'submodule--helper', 'clone', '--path', 'nested/sub',
+               '--name', 'child', '--url', str(r.root / 'source'), '--require-init', '--quiet')
+    assert not (r.root / 'nested/sub/one').exists()
+    assert (r.root / 'nested/sub/.git').read_bytes().startswith(b'gitdir: ../')
+    assert r.setup('-C', 'nested/sub', 'rev-parse', 'HEAD').strip().decode('ascii') == oid
+    r.setup('-C', 'nested/sub', 'fsck', '--strict')
+
+
+def submodule_clone(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
+    template = r.root / 'empty-template'
+    template.mkdir()
+    r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo, GIT_TEMPLATE_DIR=str(template))
+    for name in ('two', 'one'):
+        path = 'sources/' + name
+        r.setup('init', '-q', '-b', 'main', '--object-format=' + r.algo, '--ref-format=' + refs, path)
+        r.write(path + '/tracked', name.encode() + b'\n')
+        r.setup('-C', path, 'add', 'tracked')
+        if name == 'one':
+            r.write(path + '/.gitmodules', b'[submodule "leaf"]\n path = nested/sub\n url = ../two\n')
+            r.setup('-C', path, 'add', '.gitmodules')
+            r.setup('-C', path, 'update-index', '--add', '--cacheinfo', '160000', oid, 'nested/sub')
+        r.setup('-C', path, '-c', 'maintenance.auto=false', 'commit', '-qm', name)
+        oid = r.setup('-C', path, 'rev-parse', 'HEAD').strip().decode('ascii')
+    r.setup('config', 'remote.origin.url', str(r.root))
+    r.write('.gitmodules', b'[submodule "child"]\n path = lib/one\n url = ./sources/one\n')
+    r.setup('add', '.gitmodules')
+    r.setup('update-index', '--add', '--cacheinfo', '160000', oid, 'lib/one')
+    r.setup('commit', '-qm', 'outer')
+    yield step('-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--recursive')
+    for path, name in [('lib/one', 'one'), ('lib/one/nested/sub', 'two')]:
+        assert (r.root / path / 'tracked').read_bytes() == name.encode() + b'\n'
+        assert (r.root / path / '.git').read_bytes().startswith(b'gitdir: ../')
+        assert r.setup('-C', path, 'rev-parse', '--abbrev-ref', 'HEAD') == b'HEAD\n'
+        r.setup('-C', path, 'fsck', '--strict')
+    yield step('submodule', 'status', '--recursive')
+    yield step('submodule', 'update', '--init', '--recursive', '--no-fetch')
+
+
 def submodule_add(r):
     seed(r)
     refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
@@ -727,6 +823,10 @@ def submodule_update(r):
     yield step('submodule', 'update', '--init', '--recursive')
     r.write('lib/one/tracked', b'next\n')
     r.setup('-C', 'lib/one', '-c', 'maintenance.auto=false', 'commit', '-qam', 'next')
+    r.write('lib/one/tracked', b'local changes\n')
+    yield step('submodule', 'update', '--no-fetch', 'lib/one')
+    assert (r.root / 'lib/one/tracked').read_bytes() == b'local changes\n'
+    r.write('lib/one/tracked', b'next\n')
     yield step('submodule', 'update', '--no-fetch', '--checkout', '--', 'lib/one')
     assert r.setup('-C', 'lib/one', 'rev-parse', 'HEAD') == first
     assert (r.root / 'lib/one/tracked').read_bytes() == b'base\n'
@@ -922,10 +1022,11 @@ esac
     yield step('commit-tree', '-S', '-m', 'plumbing', 'HEAD^{tree}')
 
 
-cases = {'rest.history-fixup': history_fixup, 'rest.submodule-add': submodule_add, 'rest.submodule-summary': submodule_summary, 'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
+cases = {'rest.history-fixup': history_fixup, 'rest.submodule-helper-clone': submodule_helper_clone, 'rest.submodule-clone': submodule_clone, 'rest.submodule-add': submodule_add, 'rest.submodule-summary': submodule_summary, 'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
          'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
          'rest.remote-ext': remote_ext, 'rest.difftool': difftool, 'rest.backfill': backfill, 'rest.repo-info': repo_info, 'rest.repo-structure': repo_structure,
          'rest.credential': credential, 'rest.credential-store': credential_store,
          'rest.url-parse': url_parse, 'rest.fmt-merge-msg': fmt_merge_msg, 'rest.merge-one-file': merge_one_file, 'rest.format-rev': format_rev, 'rest.graft': graft, 'rest.replace': replace, 'rest.merge-index': merge_index, 'rest.mktag': mktag, 'rest.whatchanged': whatchanged, 'rest.merge-ours': merge_ours, 'rest.merge-recursive': merge_recursive, 'rest.merge-resolve': merge_resolve, 'rest.merge-octopus': merge_octopus,
+         'rest.sparse-conflicts': sparse_conflicts, 'rest.sparse-child': sparse_child,
          'rest.sparse-index': sparse_index, 'rest.sparse-rules': sparse_rules, 'rest.sparse-reapply': sparse_reapply,
          'rest.sparse-modify': sparse_modify, 'rest.sparse-cleanup': sparse_cleanup, 'rest.sparse-clean': sparse_clean}

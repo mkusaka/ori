@@ -27,6 +27,16 @@ pub(crate) struct Listing<'a> {
     patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
 }
 
+// Revision limits are signed int options. Any negative ceiling is
+// unlimited; negative skip and minimum-parent counts have no effect.
+fn limit(value: &[u8]) -> Result<Option<usize>> {
+    let n = std::str::from_utf8(value)
+        .ok()
+        .and_then(|s| s.parse::<i32>().ok())
+        .ok_or_else(|| Error::invalid(format!("'{}': not an integer", String::from_utf8_lossy(value))))?;
+    Ok(usize::try_from(n).ok())
+}
+
 fn time(value: &[u8]) -> Result<u64> {
     let seconds = value.strip_prefix(b"@").ok_or_else(|| Error::unsupported("non-epoch date"))?;
     Ok(number(seconds)? as u64)
@@ -58,27 +68,43 @@ impl<'a> Listing<'a> {
                 b"--merges" => opts.parents.min = 2,
                 b"--no-merges" => opts.parents.max = Some(1),
                 b"--no-min-parents" => opts.parents.min = 0,
-                b"--no-max-parents" | b"--max-parents=-1" => opts.parents.max = None,
-                b"-n" => opts.max_count = Some(number(args.next().ok_or_else(|| Error::invalid("missing count"))?)?),
-                [b'-', b'n', n @ ..] | [b'-', n @ ..] if n.first().is_some_and(u8::is_ascii_digit) => {
-                    opts.max_count = Some(number(n)?)
+                b"--no-max-parents" => opts.parents.max = None,
+                b"-n" | b"--max-count" | b"--skip" | b"--min-parents" | b"--max-parents" => {
+                    let n = limit(args.next().ok_or_else(|| Error::invalid("missing count"))?)?;
+                    match arg {
+                        b"--skip" => opts.skip = n.unwrap_or_default(),
+                        b"--min-parents" => opts.parents.min = n.unwrap_or_default(),
+                        b"--max-parents" => opts.parents.max = n,
+                        _ => opts.max_count = n,
+                    }
                 }
+                [b'-', b'n', n @ ..] => opts.max_count = limit(n)?,
+                [b'-', n @ ..] if n.first().is_some_and(u8::is_ascii_digit) => opts.max_count = limit(n)?,
                 _ if arg.starts_with(b"--") && arg.contains(&b'=') => {
                     let mut pair = arg.splitn(2, |&b| b == b'=');
                     let key = pair.next().unwrap_or_default();
                     let value = pair.next().unwrap_or_default();
                     match key {
                         b"--branches" | b"--tags" | b"--remotes" => list.revs.push(arg),
-                        b"--max-count" => opts.max_count = Some(number(value)?),
-                        b"--skip" => opts.skip = number(value)?,
-                        b"--min-parents" => opts.parents.min = number(value)?,
-                        b"--max-parents" => opts.parents.max = Some(number(value)?),
+                        b"--max-count" => opts.max_count = limit(value)?,
+                        b"--skip" => opts.skip = limit(value)?.unwrap_or_default(),
+                        b"--min-parents" => opts.parents.min = limit(value)?.unwrap_or_default(),
+                        b"--max-parents" => opts.parents.max = limit(value)?,
                         b"--since" | b"--after" => opts.since = Some(time(value)?),
                         b"--until" | b"--before" => opts.until = Some(time(value)?),
                         b"--max-age" => opts.since = Some(number(value)? as u64),
                         b"--min-age" => opts.until = Some(number(value)? as u64),
                         _ => return Err(Error::unsupported("rev-list option")),
                     }
+                }
+                _ if !explicit
+                    && (arg.starts_with(b":(")
+                        || arg.iter().any(|&c| b"*?[".contains(&c))
+                            && !arg.starts_with(b"-")
+                            && !arg.contains(&b':')) =>
+                {
+                    first_path = Some(arg);
+                    break;
                 }
                 _ if !explicit
                     && ctx.repo.layout.worktree.is_some()
@@ -235,7 +261,11 @@ fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>) -> Result<ExitSta
     let mut history = ranges::history(ctx, &store)?;
     let mut range = ranges::Range::default();
     for &arg in &list.revs {
-        range.add(ctx, &store, &mut history, arg)?;
+        if list.objects || list.patterns.is_some() || list.quiet {
+            range.add(ctx, &store, &mut history, arg)?;
+        } else {
+            range.add_display_tip(ctx, &store, &mut history, arg)?;
+        }
     }
     let mut left = HashSet::new();
     if list.sides && !range.left.is_empty() {

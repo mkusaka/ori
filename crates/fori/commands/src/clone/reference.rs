@@ -60,9 +60,11 @@ pub(super) fn resolve(
 }
 
 fn check(dir: &Path) -> Result<()> {
-    if !dir.is_absolute()
-        || dir.as_os_str().as_bytes().iter().any(|b| matches!(b, b'\r' | b'\n'))
-        || !dir.symlink_metadata().map_err(|e| Error::io("inspect", dir, e))?.is_dir()
+    let metadata = dir.symlink_metadata().map_err(|e| Error::io("inspect", dir, e))?;
+    if metadata.is_symlink() {
+        return Err(Error::invalid(format!("'{}' is a symlink, refusing to clone with --local", dir.display())));
+    }
+    if !dir.is_absolute() || dir.as_os_str().as_bytes().iter().any(|b| matches!(b, b'\r' | b'\n')) || !metadata.is_dir()
     {
         return Err(Error::invalid("invalid alternate object directory"));
     }
@@ -100,7 +102,11 @@ pub(super) fn inherited(src: &Path, dest: &mut Vec<PathBuf>) -> Result<()> {
             return Err(Error::unsupported("quoted local alternate"));
         }
         let name = src.join(OsStr::from_bytes(line));
-        let dir = name.canonicalize().map_err(|e| Error::io("resolve", &name, e))?;
+        let dir = if line.starts_with(b"/") {
+            name
+        } else {
+            name.canonicalize().map_err(|e| Error::io("resolve", &name, e))?
+        };
         check(&dir)?;
         dest.push(dir);
     }

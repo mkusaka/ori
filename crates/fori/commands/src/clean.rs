@@ -1,6 +1,7 @@
 //! Plan only from the untracked listing. Never recursively unlink a directory:
 //! a nested repository or an ignored file may survive inside it.
 mod dirs;
+mod interactive;
 use crate::{Context, ExitStatus, add, output_error, stage::Snapshot, work_path};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_work::{FileStat, Untracked, scan};
@@ -16,8 +17,8 @@ struct Options {
     ignored: bool,
     force: bool,
     specs: Vec<Vec<u8>>,
-    excludes: Vec<Vec<u8>>,
-    fold: bool,
+    excludes: Vec<fori_repo::Pattern>,
+    interactive: bool,
     patterns: Option<fori_repo::Pathspec>,
 }
 
@@ -33,9 +34,16 @@ impl Options {
     }
     fn excluded(&self, path: &[u8]) -> bool {
         !self.excludes.is_empty()
-            && path.split(|&b| b == b'/').any(|part| {
-                self.excludes.iter().any(|name| if self.fold { part.eq_ignore_ascii_case(name) } else { part == name })
-            })
+            && path.split(|&b| b == b'/').any(|part| self.excludes.iter().any(|pattern| pattern.matches(part)))
+    }
+    fn exclude(&mut self, ctx: &Context<'_>, pattern: &[u8]) -> Result<()> {
+        // Keep exclusions component-local: a path-relative or negative rule
+        // would require descending into otherwise excluded directories.
+        if pattern.is_empty() || !pattern.iter().all(|b| b.is_ascii_alphanumeric() || b"._-*?".contains(b)) {
+            return Err(Error::unsupported("clean exclude pattern"));
+        }
+        self.excludes.push(fori_repo::Pattern::new(pattern, false, ctx.repo.config.boolean("core.ignorecase", false)?));
+        Ok(())
     }
 }
 
@@ -53,21 +61,29 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 b"--force" if !opts.force => opts.force = true,
                 b"--dry-run" => opts.dry = true,
                 b"--quiet" => opts.quiet = true,
-                b"-e" | b"--exclude" => {
-                    let pattern = args.next().ok_or_else(|| Error::invalid("missing clean exclude"))?.as_bytes();
-                    // Only literal basenames. Never silently weaken a wildcard
-                    // or negated exclusion when planning destructive work.
-                    if pattern.is_empty() || !pattern.iter().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b)) {
-                        return Err(Error::unsupported("clean exclude pattern"));
-                    }
-                    opts.fold = ctx.repo.config.boolean("core.ignorecase", false)?;
-                    opts.excludes.push(pattern.to_vec());
+                b"--interactive" => opts.interactive = true,
+                b"--no-interactive" => opts.interactive = false,
+                b"--exclude" => {
+                    opts.exclude(ctx, args.next().ok_or_else(|| Error::invalid("missing clean exclude"))?.as_bytes())?
                 }
+                _ if let Some(pattern) = word.strip_prefix(b"--exclude=") => opts.exclude(ctx, pattern)?,
                 _ => {
-                    for ch in word.strip_prefix(b"-").unwrap_or_default() {
+                    let mut flags = word.iter().skip(1);
+                    while let Some(ch) = flags.next() {
                         match ch {
                             b'f' if !opts.force => opts.force = true,
                             b'q' => opts.quiet = true,
+                            b'i' => opts.interactive = true,
+                            b'e' => {
+                                let rest: Vec<_> = flags.copied().collect();
+                                let pattern = if rest.is_empty() {
+                                    args.next().ok_or_else(|| Error::invalid("missing clean exclude"))?.as_bytes()
+                                } else {
+                                    &rest
+                                };
+                                opts.exclude(ctx, pattern)?;
+                                break;
+                            }
                             b'n' => opts.dry = true,
                             b'd' => opts.dirs = true,
                             b'x' => opts.all = true,
@@ -105,7 +121,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.all && opts.ignored {
         return Err(Error::invalid("-x and -X cannot be used together"));
     }
-    if !opts.dry && !opts.force && ctx.repo.config.boolean("clean.requireforce", true)? {
+    if !opts.dry && !opts.interactive && !opts.force && ctx.repo.config.boolean("clean.requireforce", true)? {
         return Err(Error::invalid("clean requires -f, -n or -i"));
     }
     if protected && opts.implicit() {
@@ -128,6 +144,7 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     // explicit root with ignores disabled, rmdir can still prove emptiness
     // atomically. Never infer that descendants are safe to remove.
     if opts.all
+        && !opts.interactive
         && opts.excludes.is_empty()
         && opts.patterns.is_none()
         && !opts.dry
@@ -228,12 +245,27 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     if !base.unchanged(&ctx.repo.layout.index_file) {
         return Err(Error::invalid("index changed during clean"));
     }
+    let picks = if opts.interactive {
+        let selected = interactive::choose(ctx, &root, &reports, quote)?;
+        if !base.unchanged(&ctx.repo.layout.index_file) {
+            return Err(Error::invalid("index changed during clean"));
+        }
+        Some(selected)
+    } else {
+        None
+    };
+    let chosen = |name: &[u8]| picks.as_ref().is_none_or(|selected| interactive::contains(selected, name));
+    reports.retain(|(name, _)| chosen(name));
     if !opts.dry {
         for (name, file) in plan {
-            work_path::remove(&root, name, file, name)?;
+            if chosen(name) {
+                work_path::remove(&root, name, file, name)?;
+            }
         }
         for directory in &dirs {
-            directory.remove(&root)?;
+            if chosen(&directory.name) {
+                directory.remove(&root)?;
+            }
         }
     }
     if !opts.quiet {

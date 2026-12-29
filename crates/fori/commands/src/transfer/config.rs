@@ -69,6 +69,27 @@ pub(crate) fn urls(config: &Config, name: &[u8], push: bool, literal_fallback: b
     raw.into_iter().map(|url| Ok(rewrite(config, url, b".insteadof")?.unwrap_or_else(|| url.to_vec()))).collect()
 }
 
+/// Git remote.c:repo_remote_for_push_tracking. A URL is not a named
+/// remote for transport or leases. Only the local tracking update can
+/// borrow the mapping of a unique matching configured push destination.
+pub(crate) fn push_tracking<'a>(config: &'a Config, name: &[u8]) -> Result<Option<&'a [u8]>> {
+    if let Some(named) = ordered_names(config).find(|candidate| *candidate == name) {
+        return Ok(Some(named));
+    }
+    let destinations = urls(config, name, true, true)?;
+    let [url] = destinations.as_slice() else { return Ok(None) };
+    let mut found = None;
+    for candidate in ordered_names(config) {
+        if urls(config, candidate, true, false)?.contains(url) {
+            if found.is_some() {
+                return Ok(None);
+            }
+            found = Some(candidate);
+        }
+    }
+    Ok(found)
+}
+
 pub(crate) struct Remote<'a> {
     pub name: &'a [u8],
     pub url: Vec<u8>,
@@ -80,6 +101,16 @@ pub(crate) struct Remote<'a> {
 impl<'r> Remote<'r> {
     pub(crate) fn new(name: &'r [u8], url: Vec<u8>) -> Self {
         Self { name, url, merge: Vec::new(), has_merge: false, legacy: None }
+    }
+
+    pub(crate) fn alias_fetch<'a>(&self, config: &'a Config) -> Result<Vec<&'a [u8]>> {
+        if self.legacy.is_none()
+            && let Some(alias) = push_tracking(config, self.name)?
+            && alias != self.name
+        {
+            return values(config, alias, b".fetch");
+        }
+        Ok(Vec::new())
     }
 
     pub(crate) fn push_urls(&self, config: &Config) -> Result<Vec<Vec<u8>>> {
@@ -118,6 +149,14 @@ pub(crate) fn fetch_remote<'a>(
     layout: Option<&Layout>,
     requested: Option<&'a [u8]>,
 ) -> Result<Remote<'a>> {
+    optional_remote(config, layout, requested)?.ok_or_else(|| Error::invalid("no remote configured"))
+}
+
+pub(crate) fn optional_remote<'a>(
+    config: &'a Config,
+    layout: Option<&Layout>,
+    requested: Option<&'a [u8]>,
+) -> Result<Option<Remote<'a>>> {
     let mut branch_remote = None;
     let mut merge = Vec::new();
     let mut has_merge = false;
@@ -168,11 +207,8 @@ pub(crate) fn fetch_remote<'a>(
         && let Some(raw) = legacy.urls.first()
     {
         let url = rewrite(config, raw, b".insteadof")?.unwrap_or_else(|| raw.clone());
-        return Ok(Remote { name: remote, url, merge, has_merge, legacy: Some(legacy) });
+        return Ok(Some(Remote { name: remote, url, merge, has_merge, legacy: Some(legacy) }));
     }
-    let url = urls(config, remote, false, name.is_some())?
-        .into_iter()
-        .next()
-        .ok_or_else(|| Error::invalid("no remote configured"))?;
-    Ok(Remote { name: remote, url, merge, has_merge, legacy: None })
+    let url = urls(config, remote, false, name.is_some())?.into_iter().next();
+    Ok(url.map(|url| Remote { name: remote, url, merge, has_merge, legacy: None }))
 }

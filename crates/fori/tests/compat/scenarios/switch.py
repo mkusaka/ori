@@ -1363,6 +1363,70 @@ def worktree_prune(r):
     yield step('worktree', 'list', '--porcelain')
 
 
+def stash_nested_untracked(r):
+    seed(r)
+    r.setup('init', '-q', 'child')
+    r.write('child/canary', b'keep me\n')
+    yield step('stash', 'push', '-u')
+    yield step('ls-tree', '-r', 'stash^3')
+    r.write('a', b'changed\n')
+    r.write('extra', b'extra\n')
+    yield step('stash', 'push', '--include-untracked')
+    yield step('stash', 'show', '--include-untracked')
+    assert (r.root / 'child/canary').read_bytes() == b'keep me\n'
+
+
+def stash_exchange(r):
+    seed(r)
+    yield step('stash', 'export', '--print')
+    for msg in ('change one', 'change two'):
+        r.write('a', msg.encode() + b'\n')
+        r.setup('stash', 'push', '-m', msg)
+    yield step('stash', 'export', '--print')
+    yield step('stash', 'export', '--to-ref', 'refs/heads/transfer')
+    yield step('stash', 'clear')
+    yield step('stash', 'import', 'transfer')
+    yield step('stash', 'list')
+    yield step('stash', 'export', '--print', 'stash@{1}', 'stash@{0}')
+    yield step('stash', 'import', 'HEAD')
+    yield step('stash', 'list')
+
+
+def reset_patch_source(r):
+    seed(r)
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'second')
+    r.write('a', b'third\n')
+    r.setup('add', 'a')
+    yield step('reset', '-p', 'HEAD^', '--', 'a', data=b'y\n')
+    yield step('show', ':a')
+    yield step('reset', '-p', '@', data=b'y\n')
+    yield step('show', ':a')
+
+
+def sparse_transition(r, collapsed, operation):
+    for path in ('root', 'in/a', 'out/sub/b', 'out/c'):
+        r.write(path, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('switch', '-qc', 'topic')
+    for path in ('in/a', 'out/sub/b', 'out/d'):
+        r.write(path, b'branch\n')
+    r.setup('rm', '-q', 'out/c')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'topic')
+    r.setup('switch', '-q', 'main')
+    r.setup('sparse-checkout', 'set', '--cone', '--sparse-index' if collapsed else '--no-sparse-index', 'in')
+    if operation == 'switch':
+        yield step('switch', 'topic')
+    else:
+        r.write('in/a', b'local\n')
+        yield step('reset', operation, 'topic')
+    yield step('ls-files', '-t', '--sparse', '-s')
+    yield step('status', '--porcelain=v2', '-z')
+    assert not (r.root / 'out').exists()
+
+
 def sparse(r):
     branches(r)
     r.setup('sparse-checkout', 'set', '--cone', 'other')
@@ -1641,6 +1705,14 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.dirty': checkout_dirty, 'checkout-index.blocker': checkout_blocker,
          'checkout.overlay-shape': checkout_overlay_shape,
          'checkout.patch': lambda r: patch_hunks(r, 'checkout'),
+         'stash.exchange': stash_exchange, 'reset.patch-source': reset_patch_source,
+         'stash.nested-untracked': stash_nested_untracked,
+         'switch.sparse-index': lambda r: sparse_transition(r, True, 'switch'),
+         'switch.sparse-full': lambda r: sparse_transition(r, False, 'switch'),
+         'reset.sparse-hard': lambda r: sparse_transition(r, False, '--hard'),
+         'reset.sparse-index-hard': lambda r: sparse_transition(r, True, '--hard'),
+         'reset.sparse-mixed': lambda r: sparse_transition(r, False, '--mixed'),
+         'reset.sparse-index-mixed': lambda r: sparse_transition(r, True, '--mixed'),
          'stash.patch': lambda r: patch_hunks(r, 'stash'),
          'stash.patch-keep': lambda r: stash_patch_index(r, 'keep'),
          'stash.patch-unstage': lambda r: stash_patch_index(r, 'unstage'),

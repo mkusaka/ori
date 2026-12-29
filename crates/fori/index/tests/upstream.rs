@@ -422,6 +422,22 @@ fn special<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(image.original_bytes(), split.as_bytes());
     assert_eq!(image.as_bytes(), expanded.as_bytes());
     assert_eq!(image.slots().len(), expanded.len());
+    let listing = ["ls-files", "--stage", "-v"];
+    let before = repo.git(&listing);
+    for percent in [100, 20, 0] {
+        let write = expanded.split_write(Some(&base), percent)?;
+        assert_eq!(write.base.is_some(), percent == 0);
+        if let Some(shared) = &write.base {
+            shared.verify_checksum()?;
+            fs::write(repo.0.join(format!(".git/sharedindex.{}", shared.checksum())), shared.as_bytes())?;
+        }
+        let delta = Index::<H>::parse(write.delta)?;
+        delta.verify_checksum()?;
+        let logical = delta.expand_split(write.base.as_ref().unwrap_or(&base))?;
+        assert_eq!(logical.as_bytes(), expanded.as_bytes());
+        fs::write(repo.0.join(".git/index"), delta.as_bytes())?;
+        assert_eq!(repo.git(&listing), before);
+    }
     repo.git(&["update-index", "--no-split-index"]);
     let list = ["ls-files", "--stage", "--debug", "-v"];
     let expected = repo.git(&list);

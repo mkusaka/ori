@@ -32,7 +32,7 @@ impl Source {
         }
         let empty = Self { identity: None, mode: None, bytes: Vec::new() };
         let Some(old) = &patch.old else { return Ok(Some(empty)) };
-        let Some(id) = files::stat(root, old)? else { return Ok(patch.may_create.then_some(empty)) };
+        let Some(id) = preimage(root, old, patch)? else { return Ok(patch.may_create.then_some(empty)) };
         Ok(Some(Self { identity: Some(id), mode: Some(id.mode()), bytes: files::read(root, old, id)? }))
     }
     pub(super) fn load<H: HashKind>(
@@ -51,14 +51,15 @@ impl Source {
         if !vacated
             && patch.old != patch.new
             && let Some(new) = &patch.new
-            && (target != Target::Cached && files::stat(root, new)?.is_some() || cursor.get(new, 0)?.is_some())
+            && (target != Target::Cached && files::stat(root, new)?.is_some()
+                || cursor.get(new, 0)?.is_some_and(|entry| target != Target::Cached || !entry.flags.intent_to_add))
         {
             return Ok(None);
         }
         let mut source = Self { identity: None, mode: None, bytes: Vec::new() };
         let Some(name) = &patch.old else { return Ok(Some(source)) };
         if target != Target::Cached
-            && let Some(id) = files::stat(root, name)?
+            && let Some(id) = preimage(root, name, patch)?
         {
             source.bytes = files::read(root, name, id)?;
             source.identity = Some(id);
@@ -67,7 +68,11 @@ impl Source {
         let Some(entry) = cursor.get(name, 0)? else {
             return Ok((patch.may_create && source.identity.is_none()).then_some(source));
         };
-        if entry.flags.skip_worktree || entry.flags.intent_to_add || !matches!(entry.mode, 0o100644 | 0o100755) {
+        if entry.flags.intent_to_add && target == Target::Both {
+            return Ok(None);
+        }
+        let link = entry.mode == 0o120000 && patch.before == Some(0o120000);
+        if entry.flags.skip_worktree || !link && !matches!(entry.mode, 0o100644 | 0o100755) {
             return Err(Error::unsupported("nonregular patch index entry"));
         }
         if source.identity.is_none() {
@@ -88,9 +93,27 @@ impl Source {
         Ok(Some(source))
     }
 }
+fn preimage(root: &Path, name: &[u8], patch: &Patch<'_>) -> Result<Option<files::Identity>> {
+    if patch.before == Some(0o120000) {
+        let id = files::reject_target(root, name)?;
+        if id.is_some_and(|id| id.mode() != 0o120000) {
+            return Err(Error::invalid("patch preimage is not a symbolic link"));
+        }
+        Ok(id)
+    } else {
+        files::stat(root, name)
+    }
+}
 pub(super) fn worktree(root: &Path, changes: &[Change], refresh: bool) -> Result<Vec<(Vec<u8>, fori_index::StatData)>> {
     let mut written = Vec::new();
-    for change in changes {
+    // A file and its former children cannot coexist, regardless of patch order.
+    for change in changes.iter().filter(|change| change.result.is_none()) {
+        if change.expected.is_some() {
+            files::write(root, &change.name, change.expected, None)?;
+            files::prune_parents(root, &change.name)?;
+        }
+    }
+    for change in changes.iter().filter(|change| change.result.is_some()) {
         let stat = files::write(
             root,
             &change.name,
@@ -114,11 +137,33 @@ pub(super) fn publish<H: HashKind>(
     changes: &[Change],
 ) -> Result<()> {
     let root = ctx.root()?;
-    if opts.target == Target::Worktree {
+    if opts.target == Target::Worktree && !opts.intent {
         return worktree(root, changes, false).map(|_| ());
     }
     let locked = locked.ok_or_else(|| Error::corrupt("missing patch index lock"))?;
     let mut updates = Updates::for_image(locked.base());
+    if opts.intent {
+        let mut cursor = locked.base().index.cursor();
+        let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
+        let mut added = false;
+        for change in changes {
+            if change.expected.is_none()
+                && let Some((_, mode)) = change.result.as_ref()
+                && cursor.get(&change.name, 0)?.is_none()
+            {
+                let flags = fori_index::Flags { intent_to_add: true, ..Default::default() };
+                updates.push(&change.name, Action::Stage(0, empty, *mode, Default::default(), flags));
+                added = true;
+            }
+        }
+        let checked = locked.check(ctx, updates)?;
+        return checked.publish_after(ctx, || {
+            if added {
+                store.write(ObjectKind::Blob, b"")?;
+            }
+            worktree(root, changes, false).map(|_| ())
+        });
+    }
     let mut blobs = Vec::new();
     for change in changes {
         let action = if let Some((data, mode)) = &change.result {

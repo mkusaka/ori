@@ -194,7 +194,7 @@ fn installed_template() -> Option<PathBuf> {
     template.is_dir().then_some(template)
 }
 
-fn copy_template(source: &Path, dest: &Path) -> Result<()> {
+fn copy_template(source: &Path, dest: &Path, shared: i32) -> Result<()> {
     for entry in fs::read_dir(source).map_err(|e| Error::io("read template", source, e))? {
         let entry = entry.map_err(|e| Error::io("read template", source, e))?;
         let name = entry.file_name();
@@ -206,19 +206,25 @@ fn copy_template(source: &Path, dest: &Path) -> Result<()> {
         let kind = entry.file_type().map_err(|e| Error::io("stat", &from, e))?;
         if kind.is_dir() {
             directory(&to)?;
-            copy_template(&from, &to)?;
+            adjust(&to, shared)?;
+            copy_template(&from, &to, shared)?;
         } else if !to.is_symlink() && !to.try_exists().map_err(|e| Error::io("stat", &to, e))? {
             if kind.is_symlink() {
                 let link = fs::read_link(&from).map_err(|e| Error::io("read link", &from, e))?;
                 symlink(link, &to).map_err(|e| Error::io("create link", &to, e))?;
             } else if kind.is_file() {
                 let mut file = fs::File::open(&from).map_err(|e| Error::io("open", &from, e))?;
-                let mut temp = TempFile::new(dest, FileMode::Normal)?;
+                // Git copy.c: only executability comes from the source; creation applies the umask.
+                let mode = file.metadata().map_err(|e| Error::io("stat", &from, e))?.permissions().mode();
+                let create = if mode & 0o111 == 0 { FileMode::Normal } else { FileMode::Custom(0o777) };
+                let mut temp = TempFile::new(dest, create)?;
                 io::copy(&mut file, &mut temp).map_err(|e| Error::io("copy template", &from, e))?;
-                let mode = file.metadata().map_err(|e| Error::io("stat", &from, e))?.permissions().mode() & 0o777;
-                temp.file()
-                    .set_permissions(fs::Permissions::from_mode(mode))
-                    .map_err(|e| Error::io("chmod", &to, e))?;
+                if shared != 0 {
+                    let perms = temp.file().metadata().map_err(|e| Error::io("stat", &to, e))?.permissions();
+                    temp.file()
+                        .set_permissions(adjusted(perms, shared, false))
+                        .map_err(|e| Error::io("chmod", &to, e))?;
+                }
                 temp.persist_new(&to)?;
             }
         }
@@ -226,21 +232,22 @@ fn copy_template(source: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn shared(value: &[u8]) -> Result<u32> {
+fn shared(value: &[u8]) -> Result<i32> {
     match value {
         b"umask" | b"false" | b"0" => Ok(0),
-        b"group" | b"true" | b"1" => Ok(1),
-        b"all" | b"world" | b"everybody" | b"2" => Ok(2),
+        b"group" | b"true" | b"yes" | b"on" | b"1" => Ok(0o660),
+        b"no" | b"off" | b"" => Ok(0),
+        b"all" | b"world" | b"everybody" | b"2" => Ok(0o664),
         _ => std::str::from_utf8(value)
             .ok()
-            .and_then(|s| u32::from_str_radix(s, 8).ok())
+            .and_then(|s| i32::from_str_radix(s, 8).ok())
             .filter(|m| m & 0o600 == 0o600)
-            .map(|m| m & 0o666)
+            .map(|m| -(m & 0o666))
             .ok_or_else(|| Error::invalid("invalid shared mode")),
     }
 }
 
-fn adjust(file: &Path, shared: u32) -> Result<()> {
+pub(super) fn adjust(file: &Path, shared: i32) -> Result<()> {
     if shared == 0 {
         return Ok(());
     }
@@ -248,16 +255,28 @@ fn adjust(file: &Path, shared: u32) -> Result<()> {
     if metadata.is_symlink() {
         return Err(Error::invalid("symbolic link in shared repository"));
     }
-    let mode = metadata.permissions().mode();
-    let mut bits = match shared {
-        1 => mode | 0o660,
-        2 => mode | 0o664,
-        m => m,
-    };
-    if metadata.is_dir() {
-        bits |= 0o2000 | (bits & 0o444) >> 2;
+    let permissions = adjusted(metadata.permissions(), shared, metadata.is_dir());
+    fs::set_permissions(file, permissions).map_err(|e| Error::io("chmod", file, e))
+}
+
+// Git path.c: calc_shared_perm and adjust_shared_perm.
+pub(super) fn adjusted(perms: fs::Permissions, shared: i32, directory: bool) -> fs::Permissions {
+    let mode = perms.mode();
+    let mut grant = shared.unsigned_abs();
+    if mode & 0o200 == 0 {
+        grant &= !0o222;
     }
-    fs::set_permissions(file, fs::Permissions::from_mode(bits)).map_err(|e| Error::io("chmod", file, e))
+    if mode & 0o100 != 0 {
+        grant |= (grant & 0o444) >> 2;
+    }
+    let mut bits = if shared >= 0 { mode | grant } else { (mode & !0o777) | grant };
+    if directory {
+        bits |= (bits & 0o444) >> 2;
+        if bits & 0o060 != 0 {
+            bits |= 0o2000;
+        }
+    }
+    fs::Permissions::from_mode(bits)
 }
 
 // Git compat/precompose_utf8.c: probe_utf8_pathname_composition. The
@@ -431,7 +450,11 @@ impl Options<'_> {
         let full = [b"refs/heads/".as_slice(), branch].concat();
         let head = RefName::qualified(&full)?;
         let old = existing_config(&git)?;
-        let shared = self.shared.map(shared).transpose()?.unwrap_or(0);
+        let configured = |cfg: &Config| cfg.raw("core.sharedrepository").map(|v| shared(v.unwrap_or(b"group")));
+        let explicit = self.shared.map(shared).transpose()?;
+        let inherited = configured(&old).or_else(|| configured(config)).transpose()?.unwrap_or(0);
+        let template_mode = explicit.unwrap_or(inherited);
+        let mut shared = template_mode;
         let hash_env = env::var_os("GIT_DEFAULT_HASH");
         // Git setup.c: explicit storage overrides apply even on reinit;
         // environment defaults only apply to newly created repositories.
@@ -494,6 +517,10 @@ impl Options<'_> {
             if source.join("config").is_symlink() {
                 return Err(Error::unsupported("symbolic template config"));
             }
+            // The template's own config takes effect only after copying, never over a local config.
+            if explicit.is_none() && !git.join("config").exists() && source.join("config").is_file() {
+                shared = configured(&existing_config(&source)?).transpose()?.unwrap_or(inherited);
+            }
         }
         let mut pending = Vec::new();
         if self.origin.is_some() {
@@ -524,7 +551,7 @@ impl Options<'_> {
                 if source.join("config").is_symlink() {
                     return Err(Error::invalid("template config changed during init"));
                 }
-                copy_template(&source, &git)?;
+                copy_template(&source, &git, template_mode)?;
             } else {
                 eprintln!("warning: templates not found in {}", source.display());
             }
@@ -561,6 +588,8 @@ impl Options<'_> {
             RefStorage::Reftable => (),
         }
         let file = git.join("config");
+        // Config edits preserve the mode of an existing or freshly copied config.
+        let new_config = shared != 0 && !file.try_exists().map_err(|e| Error::io("stat", &file, e))?;
         let set = |key: &[u8], value: &[u8]| {
             config::edit::apply(
                 &file,
@@ -632,10 +661,16 @@ impl Options<'_> {
             }
         }
         if shared != 0 {
-            let text = if shared <= 2 { shared.to_string() } else { format!("0{shared:o}") };
+            let text = match shared {
+                0o660 => "1".to_owned(),
+                0o664 => "2".to_owned(),
+                mode => format!("0{:o}", mode.unsigned_abs()),
+            };
             set(b"core.sharedrepository", text.as_bytes())?;
             set(b"receive.denyNonFastforwards", b"true")?;
-            adjust(&file, shared)?;
+            if new_config {
+                adjust(&file, shared)?;
+            }
             adjust(&git, shared)?;
         }
         if !existing {

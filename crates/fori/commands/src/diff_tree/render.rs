@@ -13,6 +13,7 @@ use std::io::Write;
 
 #[derive(Default)]
 pub(super) struct Render {
+    pub external_failed: bool,
     pub raw: Vec<u8>,
     pub patch: Vec<u8>,
     pub stats: Stats,
@@ -104,14 +105,46 @@ impl Render {
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
         let p = file.pair;
+        let mut unified = opts.unified;
+        let mut binary = false;
+        let (old, new);
+        let file = if let Some(drivers) = &opts.drivers {
+            let choice = drivers.choose(file.from.unwrap_or(file.path));
+            if let Some(changed) =
+                choice.external(opts, &file, &mut self.patch).inspect_err(|_| self.external_failed = true)?
+            {
+                return Ok(changed);
+            }
+            old = choice.convert_blob(
+                file.from.unwrap_or(file.path),
+                file.old,
+                p.old.mode,
+                p.unknown && opts.reverse,
+                (!opts.filesystem).then_some(p.old.id.hex().as_bytes()),
+            )?;
+            new = choice.convert_blob(
+                file.path,
+                file.new,
+                p.new.mode,
+                p.unknown && !opts.reverse,
+                (!opts.filesystem).then_some(p.new.id.hex().as_bytes()),
+            )?;
+            unified.force_text |= choice.binary == Some(false)
+                || matches!(old, std::borrow::Cow::Owned(_))
+                || matches!(new, std::borrow::Cow::Owned(_));
+            binary = choice.binary == Some(true) && !unified.force_text;
+            File { old: &old, new: &new, ..file }
+        } else {
+            file
+        };
         if let Some(search) = &opts.pickaxe
-            && !search.matches(&mut self.text, file.old, file.new, opts.unified.diff, opts.unified.force_text)?
+            && !search.matches(&mut self.text, file.old, file.new, unified.diff, unified.force_text)?
         {
             return Ok(false);
         }
         if p.status == b'U' && !opts.quiet {
             if opts.summary() {
-                self.stats.record(opts, None, None, file.path, file.high, false)?;
+                self.stats.record(opts, None, &file, false)?;
             }
             if opts.patch {
                 self.patch.extend_from_slice(b"* Unmerged path ");
@@ -125,16 +158,16 @@ impl Render {
         }
         self.hunks.clear();
         let unchanged_blob = super::batch::unchanged_blob_stat(opts, p);
-        let stat = if unchanged_blob && fori_diff::text::is_binary(file.old) {
+        let stat = if binary || unchanged_blob && fori_diff::text::is_binary(file.old) {
             Stat::Binary { old: file.old.len(), new: file.new.len() }
         } else if opts.patch
             && let Some(words) = &opts.words
         {
-            words.unified(&mut self.text, &file, opts.unified, &mut self.hunks)?
+            words.unified(&mut self.text, &file, unified, &mut self.hunks)?
         } else if opts.patch {
-            self.text.unified(file.old, file.new, opts.unified, &mut self.hunks)?
+            self.text.unified(file.old, file.new, unified, &mut self.hunks)?
         } else if opts.bodies() {
-            self.text.stat(file.old, file.new, opts.unified)?
+            self.text.stat(file.old, file.new, unified)?
         } else {
             Stat::Text { added: 0, deleted: 0 }
         };
@@ -155,20 +188,18 @@ impl Render {
                     self.directories.record(settings, file.path, counts, file.old, file.new);
                 }
                 if opts.stat || opts.shortstat || opts.numstat {
-                    self.stats.record(opts, Some(counts), file.from, file.path, file.high, unchanged_blob)?;
+                    self.stats.record(opts, Some(counts), &file, unchanged_blob)?;
                 }
             }
             if opts.patch {
                 let start = self.patch.len();
-                if opts.submodule != super::options::Submodule::Short
-                    && (p.old.mode == 0o160000 || p.new.mode == 0o160000)
+                let links = links.filter(|_| opts.submodule != super::options::Submodule::Short);
+                if p.old.mode != 0 && p.new.mode != 0 && p.old.mode & 0o170000 != p.new.mode & 0o170000 {
+                    self.split_type(&file, opts, links)?;
+                } else if (p.old.mode == 0o160000 || p.new.mode == 0o160000)
                     && let Some(links) = links
                 {
-                    if p.old.mode != 0 && p.new.mode != 0 && p.old.mode != p.new.mode {
-                        self.split_gitlink(&file, opts, links)?;
-                    } else {
-                        links.patch(file.path, p, opts, &mut self.patch)?;
-                    }
+                    links.patch(file.path, p, opts, &mut self.patch)?;
                 } else {
                     self.patch(&file, opts, stat)?;
                 }
@@ -195,17 +226,19 @@ impl Render {
 
     // A type change is one raw/stat record, but a deletion and an addition
     // in patch output. Only the gitlink half belongs to the submodule log.
-    fn split_gitlink<H: HashKind>(
+    fn split_type<H: HashKind>(
         &mut self,
         file: &File<'_, H>,
         opts: &Options,
-        links: &super::gitlinks::Links<'_>,
+        links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<()> {
         let empty = fori_diff::Item { mode: 0, id: Id::null() };
         let deleted = Pair { new: empty, status: b'D', ..file.pair.clone() };
         let added = Pair { old: empty, status: b'A', ..file.pair.clone() };
         for part in [File { pair: &deleted, new: b"", ..*file }, File { pair: &added, old: b"", ..*file }] {
-            if part.pair.old.mode == 0o160000 || part.pair.new.mode == 0o160000 {
+            if (part.pair.old.mode == 0o160000 || part.pair.new.mode == 0o160000)
+                && let Some(links) = links
+            {
                 links.patch(part.path, part.pair, opts, &mut self.patch)?;
             } else {
                 self.hunks.clear();

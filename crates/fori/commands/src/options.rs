@@ -35,47 +35,6 @@ fn config_env(pair: &[u8]) -> Result<OsString> {
     Ok(setting)
 }
 
-// Internal calls share the outer command's trace. Defer every file write
-// until dispatch knows that the command did not refuse the operation.
-pub(super) enum Trace<'a> {
-    Off,
-    Stderr,
-    Deferred(&'a mut Vec<u8>),
-}
-
-impl Trace<'_> {
-    pub(super) fn builtin(&mut self, name: &str, args: &[OsString]) {
-        let words = [OsStr::new("git"), OsStr::new(name)].into_iter().chain(args.iter().map(OsString::as_os_str));
-        match self {
-            Self::Off => (),
-            Self::Stderr => crate::alias::trace("built-in", words),
-            Self::Deferred(buf) => buf.extend_from_slice(&crate::alias::trace_line("built-in", words)),
-        }
-    }
-}
-
-pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitStatus> {
-    // Do not create or append a trace file on a refusal. In particular an
-    // in-tree trace must not change the set of paths seen by the fallback.
-    let mut deferred = None;
-    let result = execute(args, out, &mut deferred);
-    if let Some((path, line)) = deferred
-        && !matches!(&result,Err(e) if matches!(e.reason(),fori_core::Reason::Unsupported(_)))
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Err(e) = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o666)
-            .open(&path)
-            .and_then(|mut f| f.write_all(&line))
-        {
-            eprintln!("warning: could not write trace file '{}': {e}", path.to_string_lossy());
-        }
-    }
-    result
-}
-
 // Include object/checkout policies, tracking and sort-dependent fields,
 // not just the keys consumed directly by the top-level listing command.
 fn ref_config(key: &[u8]) -> bool {
@@ -100,18 +59,9 @@ fn ref_config(key: &[u8]) -> bool {
     )
 }
 
-fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsString, Vec<u8>)>) -> Result<ExitStatus> {
-    // Consumers parse these streams. Refuse before discovery rather than
-    // silently running a command with a missing or partial trace. GIT_TRACE_BARE
-    // and GIT_TRACE2_EVENT_NESTING only modify streams, never enable them.
-    let mut trace = false;
-    let mut trace_path = None;
+pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitStatus> {
     for key in [
-        "GIT_TRACE2_EVENT",
-        "GIT_TRACE2_PERF",
-        "GIT_TRACE2",
-        "GIT_TRACE_SETUP",
-        "GIT_TRACE",
+        "GIT_TRACE_REFS",
         "GIT_TRACE_PACKET",
         "GIT_TRACE_PACKFILE",
         "GIT_TRACE_CURL",
@@ -119,30 +69,27 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
         "GIT_TRACE_WORKING_TREE_ENCODING",
     ] {
         let Some(value) = env::var_os(key) else { continue };
-        if key == "GIT_TRACE" && Path::new(&value).is_absolute() {
-            trace_path = Some(value);
-            continue;
-        }
-        if key == "GIT_TRACE" && matches!(value.as_bytes(), b"1" | b"2") {
-            trace = true;
-            continue;
-        }
         if !matches!(value.as_bytes().to_ascii_lowercase().as_slice(), b"" | b"0" | b"false" | b"off" | b"no") {
             return Err(Error::unsupported("Git tracing"));
         }
     }
+    // A plain version query reads early config files, not command parameters
+    // or repository settings. It also works after unlinking the current dir.
+    let plain_version = matches!(args, [arg] if matches!(arg.as_bytes(), b"version" | b"-v" | b"--version"));
+    let mut cwd = match env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(_) if plain_version => ".".into(),
+        Err(e) => return Err(Error::io("get working directory", ".", e)),
+    };
+    if plain_version {
+        let config = fori_repo::Config::early(&cwd)?;
+        crate::trace::begin(&config, None, "version");
+        fori_core::trace::builtin("version", &[]);
+        return crate::version::print(out);
+    }
     let mut expanded;
     let mut seen = Vec::new();
     let mut args = args.iter();
-    // A plain version query needs neither discovery nor an absolute cwd.
-    // Keep dispatch (including tracing) intact even if cwd has been unlinked.
-    let mut cwd = match env::current_dir() {
-        Ok(cwd) => cwd,
-        Err(_) if matches!(args.as_slice(), [arg] if matches!(arg.as_bytes(), b"version" | b"-v" | b"--version")) => {
-            ".".into()
-        }
-        Err(e) => return Err(Error::io("get working directory", ".", e)),
-    };
     let mut overrides = Vec::new();
     let mut git_dir = env::var_os("GIT_DIR");
     let mut worktree = None;
@@ -152,6 +99,7 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
     let mut pagination = None;
     let mut bare = false;
     let mut exec_path = None;
+    let mut no_replace_objects = false;
     let mut attr_source = None;
     let (name, driver) = loop {
         let Some(arg) = args.next() else {
@@ -169,7 +117,14 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
                 worktree: worktree.as_deref(),
                 overrides: &overrides,
             };
-            match crate::alias::configured(arg, args.as_slice(), &cwd, &options, &mut seen, exec_path.as_deref())? {
+            match crate::alias::configured(
+                arg,
+                args.as_slice(),
+                &cwd,
+                &options,
+                &mut seen,
+                crate::alias::Helpers { exec: exec_path.as_deref(), no_replace_objects },
+            )? {
                 Some(crate::alias::Resolution::Done(status)) => return Ok(status),
                 Some(crate::alias::Resolution::Expand(words)) => {
                     expanded = words;
@@ -249,6 +204,7 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
             }
             b"--bare" => bare = true,
             b"--no-optional-locks" => optional_locks = false,
+            b"--no-replace-objects" => no_replace_objects = true,
             b"--no-pager" | b"-P" => pagination = Some(false),
             b"--paginate" | b"-p" => pagination = Some(true),
             bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("global option")),
@@ -276,8 +232,14 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
                         worktree: worktree.as_deref(),
                         overrides: &overrides,
                     };
-                    match crate::alias::resolve(arg, args.as_slice(), &cwd, &options, &mut seen, exec_path.as_deref())?
-                    {
+                    match crate::alias::resolve(
+                        arg,
+                        args.as_slice(),
+                        &cwd,
+                        &options,
+                        &mut seen,
+                        crate::alias::Helpers { exec: exec_path.as_deref(), no_replace_objects },
+                    )? {
                         crate::alias::Resolution::Done(status) => return Ok(status),
                         crate::alias::Resolution::Expand(words) => {
                             expanded = words;
@@ -288,20 +250,12 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
             },
         }
     };
-    if trace || trace_path.is_some() {
-        let words = [OsStr::new("git"), OsStr::from_bytes(name)]
-            .into_iter()
-            .chain(args.as_slice().iter().map(OsString::as_os_str));
-        if let Some(path) = trace_path {
-            *deferred = Some((path, crate::alias::trace_line("built-in", words)));
-        } else {
-            crate::alias::trace("built-in", words);
+    let trace = |config: &fori_repo::Config, layout: Option<&fori_repo::Layout>, words: &[OsString]| {
+        if let Ok(command) = std::str::from_utf8(name) {
+            crate::trace::begin(config, layout, command);
+            fori_core::trace::builtin(command, words);
         }
-    }
-    // Config discovery also canonicalizes cwd, which cannot work after unlink.
-    if name == b"version" && cwd == Path::new(".") && args.as_slice().is_empty() {
-        return crate::version::print(out);
-    }
+    };
     if attr_source.is_some() && !matches!(name, b"check-attr" | b"grep") {
         return Err(Error::unsupported("global attribute source"));
     }
@@ -327,6 +281,7 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
     }
     let standalone = |run: crate::StandaloneDriver, out: &mut dyn Write| {
         let config = fori_repo::Config::standalone(&cwd, &overrides)?;
+        trace(&config, None, args.as_slice());
         let mut init_args = Vec::new();
         let mut words = args.as_slice();
         let env_tree = env::var_os("GIT_WORK_TREE");
@@ -361,7 +316,7 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
     // aliases that expand to a different shape, and non-ASCII keys subject
     // to worktree precomposition keep full configuration.
     let discover = || {
-        let pager = |k: &[u8]| k == b"core.pager" || k.starts_with(b"pager.");
+        let pager = |k: &[u8]| k == b"core.pager" || k.starts_with(b"pager.") || k.starts_with(b"trace2.");
         match (name, args.as_slice()) {
             (b"config", [op, key])
                 if op == "--get" && key.as_bytes().is_ascii() && !key.as_bytes().starts_with(b"-") =>
@@ -415,6 +370,7 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
             Err(error) => return Err(error),
         },
     };
+    trace(&repo.config, Some(&repo.layout), args.as_slice());
     // Git git.c:run_builtin normalizes argv after discovery, using the local policy.
     let mut sourced;
     let words = if let Some(source) = attr_source {
@@ -429,6 +385,7 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
     };
     let args = fori_repo::precompose_args(&repo.config, words)?;
     repo.optional_locks = optional_locks;
+    repo.no_replace_objects = no_replace_objects;
     let root = repo.layout.worktree.as_deref().filter(|root| cwd.starts_with(root)).unwrap_or(&cwd);
     let pager = crate::pager::select(&repo.config, name, &args, pagination, root)?;
     let paging = pager.is_some();
@@ -444,16 +401,6 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
             author_env: None,
             paging,
         };
-        match driver {
-            crate::Driver::Plain(run) => run(&mut ctx, &args),
-            crate::Driver::Traced(run) => {
-                let inner = match deferred {
-                    Some((_, buf)) => Trace::Deferred(buf),
-                    None if trace => Trace::Stderr,
-                    None => Trace::Off,
-                };
-                run(&mut ctx, &args, inner)
-            }
-        }
+        driver(&mut ctx, &args)
     })
 }

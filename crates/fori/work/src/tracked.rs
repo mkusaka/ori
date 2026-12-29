@@ -143,6 +143,10 @@ impl Parents {
 fn bad() -> Error {
     Error::corrupt("invalid index path")
 }
+fn bucket(name: &[u8]) -> usize {
+    let hash = name.iter().fold(0u32, |h, &b| h.wrapping_mul(16777619) ^ u32::from(b));
+    (hash ^ (hash >> 16)) as usize
+}
 struct File<'a> {
     name: &'a [u8],
     position: usize,
@@ -201,14 +205,39 @@ impl<'a> Directory<'a> {
         parent.children.push(self);
         Ok(parent)
     }
-    /// Directory entries arrive in filesystem order. For wide directories
-    /// avoid a binary search (and many prefix comparisons) for every name.
+    /// Accelerate wide, sorted directories with a small table of ordinals.
+    /// Always compare the actual name. Four probes followed by binary search
+    /// bound collision costs even for deliberately clustered worktree names.
     pub(crate) fn lookup(&self) -> impl Fn(&[u8]) -> Option<usize> + '_ {
-        let table = (!self.folded && self.files.len() >= 32)
-            .then(|| self.files.iter().map(|f| (f.name, f.position)).collect::<std::collections::HashMap<_, _>>());
-        move |name| match &table {
-            Some(table) => table.get(name).copied(),
-            None => self.tracked(name),
+        let size = self.files.len().checked_mul(2).and_then(usize::checked_next_power_of_two);
+        let table = size
+            .filter(|_| !self.folded && self.files.len() >= 32 && self.files.len() < u32::MAX as usize)
+            .map(|size| {
+                let mut slots = vec![0u32; size];
+                for (i, file) in self.files.iter().enumerate() {
+                    let start = bucket(file.name);
+                    for probe in 0..4 {
+                        let slot = &mut slots[start.wrapping_add(probe) & (size - 1)];
+                        if *slot == 0 {
+                            *slot = (i + 1) as u32;
+                            break;
+                        }
+                    }
+                }
+                slots
+            });
+        move |name| {
+            if let Some(slots) = &table {
+                let start = bucket(name);
+                for probe in 0..4 {
+                    let slot = slots[start.wrapping_add(probe) & (slots.len() - 1)];
+                    let file = self.files.get(slot.checked_sub(1)? as usize)?;
+                    if file.name == name {
+                        return Some(file.position);
+                    }
+                }
+            }
+            self.tracked(name)
         }
     }
     #[cfg(target_os = "macos")]
@@ -269,6 +298,22 @@ impl<'a> Directory<'a> {
         Ok(())
     }
 }
+#[test]
+fn wide_lookup_collisions() -> Result<()> {
+    // 64 tracked entries put the first bucket at the end of a 128-slot
+    // table. Force wraparound, probe exhaustion, and colliding misses.
+    let mut names: Vec<_> =
+        (0..65536).map(|i| format!("file-{i}")).filter(|s| bucket(s.as_bytes()) & 127 == 127).take(128).collect();
+    names.sort_unstable();
+    assert_eq!(names.len(), 128);
+    let dir = Directory::build(names.iter().step_by(2).map(|s| Ok(s.as_bytes())), false)?;
+    let lookup = dir.lookup();
+    for (i, name) in names.iter().enumerate().rev() {
+        assert_eq!(lookup(name.as_bytes()), (i % 2 == 0).then_some(i / 2));
+    }
+    Ok(())
+}
+
 fn measure_files(
     fd: &OwnedFd,
     files: &[File<'_>],

@@ -30,6 +30,35 @@ impl<H: HashKind> Snapshot<H> {
     pub(crate) fn identity(&self) -> std::rc::Rc<()> {
         self.identity.clone()
     }
+    /// Existing non-skipped leaves can be replaced or removed by the normal
+    /// splice without exposing an entry hidden below a sparse directory.
+    pub(super) fn materialized(&self, path: &[u8]) -> Result<bool> {
+        Ok(self.index.cursor().get(path, 0)?.is_some_and(|e| !e.flags.skip_worktree && e.mode != fori_diff::DIRECTORY))
+    }
+    /// Expand only an explicit sparse edit. The image retains the original
+    /// bytes for lock-time comparison; no physical change happens here.
+    pub(super) fn for_sparse_edit(
+        ctx: &crate::Context<'_>,
+        expand: bool,
+    ) -> Result<(Self, Option<crate::sparse_checkout::Rules>)> {
+        if !expand {
+            return Ok((Self::read(&ctx.repo.layout.index_file)?, None));
+        }
+        let (base, sparse) = crate::sparse_checkout::read_expanded::<H>(ctx)?;
+        if !sparse {
+            return Ok((base, None));
+        }
+        // Expansion has already validated every row and extension with
+        // SparseWriter. Do not introduce incompatible extensions on write.
+        if ctx.repo.config.raw("core.fsmonitor").is_some()
+            || !ctx.repo.config.boolean("core.sparsecheckoutcone", false)?
+        {
+            return Err(Error::unsupported("sparse index edit with monitor or non-cone rules"));
+        }
+        let rules = crate::sparse_checkout::Rules::open(ctx)?
+            .ok_or_else(|| Error::unsupported("sparse index without checkout rules"))?;
+        Ok((base, Some(rules)))
+    }
     pub(super) fn unchanged(&self, path: &Path) -> bool {
         let Some(before) = &self.metadata else {
             return matches!(path.try_exists(), Ok(false));

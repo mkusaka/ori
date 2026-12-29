@@ -20,9 +20,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => return Ok(ExitStatus::Usage),
         }
     }
-    if ctx.storage()?.shared_repository != 0 {
-        return Err(Error::unsupported("shared server info permissions"));
-    }
     match ctx.repo.layout.format {
         Format::Sha1 => update::<Sha1>(ctx, force),
         Format::Sha256 => update::<Sha256>(ctx, force),
@@ -53,8 +50,9 @@ fn update<H: HashKind>(ctx: &Context<'_>, force: bool) -> Result<ExitStatus> {
     }
     data.push(b'\n');
     let info = layout.common_dir.join("info");
-    let refs_result = repack::write_info(info.join("refs"), &refs, force);
-    let packs_result = repack::write_info(pack_info, &data, force);
+    let shared = ctx.storage()?.shared_repository;
+    let refs_result = repack::write_info(info.join("refs"), &refs, force, shared);
+    let packs_result = repack::write_info(pack_info, &data, force, shared);
     if let Err(e) = fs::remove_file(info.join("rev-cache"))
         && e.kind() != io::ErrorKind::NotFound
     {

@@ -17,6 +17,7 @@ use fori_work::{
 pub(super) struct Extras {
     paths: Paths,
     stats: Vec<Option<FileStat>>,
+    nested: Vec<Vec<u8>>,
     empty_dirs: Vec<(Vec<u8>, FileStat)>,
 }
 impl Extras {
@@ -28,6 +29,7 @@ impl Extras {
         directories: Paths,
     ) -> Result<Self> {
         let mut stats = Vec::with_capacity(paths.len());
+        let mut nested = Vec::new();
         if !paths.is_empty() {
             let mut cleaner = Cleaner::<H>::new(&ctx.repo, image)?;
             for path in paths.iter() {
@@ -38,7 +40,12 @@ impl Extras {
                     continue;
                 }
                 if path.ends_with(b"/") {
-                    return Err(Error::unsupported("stash nested repository"));
+                    // The untracked scan stops at repository boundaries.
+                    // Git counts them when deciding to stash, but never
+                    // stages a gitlink or cleans files beneath that root.
+                    nested.push(path.to_vec());
+                    stats.push(None);
+                    continue;
                 }
                 cleaner.preflight(path)?;
                 let file = cleaner.stat(path)?.ok_or_else(|| Error::invalid("untracked path vanished"))?;
@@ -62,10 +69,10 @@ impl Extras {
                 }
             }
         }
-        Ok(Self { paths, stats, empty_dirs })
+        Ok(Self { paths, stats, nested, empty_dirs })
     }
     pub(super) fn is_empty(&self) -> bool {
-        !self.stats.iter().any(Option::is_some)
+        self.nested.is_empty() && !self.stats.iter().any(Option::is_some)
     }
     pub(super) fn selected(&self) -> impl Iterator<Item = (&[u8], &FileStat)> {
         self.paths.iter().zip(&self.stats).filter_map(|(name, stat)| Some((name, stat.as_ref()?)))
@@ -78,6 +85,9 @@ impl Extras {
     ) -> Result<Id<H>> {
         let mut cleaner = Cleaner::with_blobs(&ctx.repo, image, |id, data| objects.read(id, data).map(|_| ()))?;
         let mut edits = Vec::with_capacity(self.paths.len());
+        for path in &self.nested {
+            eprintln!("Ignoring path {}", String::from_utf8_lossy(path));
+        }
         let mut data = Vec::new();
         let policy = index::policy(ctx)?;
         for (path, file) in self.selected() {

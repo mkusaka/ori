@@ -81,6 +81,43 @@ fn runs<H: HashKind>() -> Test {
     );
     Ok(())
 }
+fn whole_span<H: HashKind>() -> Test {
+    let repo = Repo::new::<H>("whole-span")?;
+    let bodies: Vec<_> = (0..130u8).map(|n| vec![n; usize::from(n)]).collect();
+    let objects: Vec<_> = bodies.iter().map(|v| (ObjectKind::Blob, v.as_slice())).collect();
+    let mut ids = objects.iter().map(|&(k, b)| hash_object::<H>(k, b)).collect::<fori_core::Result<Vec<_>>>()?;
+    let opts = PackOptions { window: 0, ..Default::default() };
+    let mut pack = Vec::new();
+    let sum = ObjectStore::<H>::open(repo.objects(), &Default::default())?.pack_new(&objects, &opts, &mut pack)?;
+    repo.git(&["index-pack", "--strict", "--stdin"], &pack);
+    let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+    let mut out = Vec::new();
+    let (actual, stats) = store.write_pack_stats(&ids, &[], &opts, &mut out)?;
+    assert_eq!((actual, stats.reused, stats.deltas), (sum, ids.len(), 0));
+    assert!(out == pack);
+    properties::validate(&out, actual, &ids, 0)?;
+    // A missing interior entry must not slip through the copied span.
+    let omitted = ids.remove(80);
+    out.clear();
+    let actual = store.write_pack(&ids, &[], &opts, &mut out)?;
+    properties::validate(&out, actual, &ids, 0)?;
+    // Even the last CRC of a contiguous run must be checked.
+    let path = repo.objects().join(format!("pack/pack-{sum}.pack"));
+    let last = pack.len() - H::LEN - 1;
+    *pack.get_mut(last).ok_or("short pack")? ^= 1;
+    fs::remove_file(&path)?;
+    fs::write(path, pack)?;
+    ids.push(omitted);
+    assert!(store.write_pack(&ids, &[], &opts, std::io::sink()).is_err());
+    Ok(())
+}
+
+#[test]
+fn copy_checked_whole_span() -> Test {
+    whole_span::<Sha1>()?;
+    whole_span::<Sha256>()
+}
+
 #[test]
 fn copy_complete_and_gapped_runs() -> Test {
     runs::<Sha1>()?;

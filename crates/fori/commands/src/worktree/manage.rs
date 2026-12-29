@@ -45,6 +45,41 @@ fn link_data(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(e) => Err(Error::io("inspect worktree link", path, e)),
     }
 }
+// An explicit repair may name a copy of both worktrees. In that case
+// neither original link points at the copy. Require the original pair to
+// be intact, the duplicate metadata to agree, and both copies to have the
+// same layout. A matching registration id alone is not evidence of a copy.
+fn copied_pair(old: &Path, registered: &Path, dir: &Path, root: &Path) -> Result<bool> {
+    if registered == root || canonical(old)? != old || canonical(registered)? != registered {
+        return Ok(false);
+    }
+    let Some(from) = registered.parent() else { return Ok(false) };
+    let Some(to) = root.parent() else { return Ok(false) };
+    if from == to
+        || registered.file_name() != root.file_name()
+        || !old.starts_with(from)
+        || old.strip_prefix(from).ok() != dir.strip_prefix(to).ok()
+    {
+        return Ok(false);
+    }
+    let source = registered.join(".git");
+    let Some(back) = link_data(&old.join("gitdir"))? else { return Ok(false) };
+    if Path::new(OsStr::from_bytes(&back)) != source
+        || linked_dir(registered)? != old
+        || link_data(&dir.join("gitdir"))?.as_ref() != Some(&back)
+        || link_data(&source)? != link_data(&root.join(".git"))?
+    {
+        return Ok(false);
+    }
+    for name in ["HEAD", "commondir"] {
+        let Some(data) = link_data(&old.join(name))? else { return Ok(false) };
+        if link_data(&dir.join(name))?.as_ref() != Some(&data) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn linked_dir(root: &Path) -> Result<PathBuf> {
     let file = root.join(".git");
     if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
@@ -258,7 +293,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
                         let Some(wt) = trees.iter().find(|wt| wt.dir == dir) else {
                             return Err(Error::invalid("unrelated worktree gitfile"));
                         };
-                        if exists(&old)? || exists(&wt.root)? {
+                        if (exists(&old)? || exists(&wt.root)?) && !copied_pair(&old, &wt.root, &dir, &root)? {
                             return Err(Error::invalid("unrelated worktree gitfile"));
                         }
                     }

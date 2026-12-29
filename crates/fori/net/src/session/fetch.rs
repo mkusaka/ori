@@ -1,18 +1,33 @@
 //! A pack reader borrows no command buffers. The receiver must check finish
 //! after resolution: a good trailer alone says nothing about the final status.
-use super::{Session, line};
+use super::{Channel, Session, line};
 use crate::{
     invalid,
     packet::{self, Band, Packet, Reader},
-    process::Upload,
     protocol::{self, Event, Round, Section},
     unsupported,
 };
 use fori_core::{HashKind, Id};
 use std::{
-    io::{self, Read, Write},
+    io::{self, Read},
     ops::Range,
 };
+
+fn response<'a, H: HashKind>(section: &mut Section, packet: Packet<'a>) -> io::Result<Event<'a, H>> {
+    match section.accept(packet)? {
+        Event::RemoteError(message) => Err(super::remote_error(message)),
+        event => Ok(event),
+    }
+}
+
+#[test]
+fn remote_refusal_is_not_a_missing_pack() {
+    let packet = Packet::Data(b"ERR filter 'blob:none' not supported\n");
+    let Err(error) = response::<fori_core::Sha1>(&mut Section::Header, packet) else {
+        panic!("accepted a remote refusal");
+    };
+    assert_eq!(error.to_string(), "remote error: filter 'blob:none' not supported");
+}
 
 fn legacy<H: HashKind>(wants: &[Id<H>], haves: &[Id<H>], thin: bool) -> io::Result<Vec<u8>> {
     if wants.is_empty() {
@@ -83,21 +98,21 @@ impl<H: HashKind> Session<H> {
             return Err(unsupported("server lacks v2 shallow support"));
         }
         let request = protocol::fetch_with(wants, haves, Round::Done, shallow, depth, filter, self.thin)?;
-        self.upload.input.write_all(&request)?;
-        let mut reader = Reader::new(&mut self.upload.output);
+        self.upload.request(&request)?;
+        let mut reader = Reader::new(&mut self.upload);
         let mut section = Section::Header;
-        if matches!(section.accept::<H>(reader.read()?)?, Event::Section(Section::Shallow)) {
+        if matches!(response::<H>(&mut section, reader.read()?)?, Event::Section(Section::Shallow)) {
             // A shallow server can send this section even to a full
             // clone. The caller decides which boundaries it can accept.
             loop {
-                match section.accept::<H>(reader.read()?)? {
+                match response::<H>(&mut section, reader.read()?)? {
                     Event::Shallow(id) => change(id, true)?,
                     Event::Unshallow(id) => change(id, false)?,
                     Event::Section(Section::Header) => break,
                     _ => return Err(invalid("malformed shallow-info")),
                 }
             }
-            section.accept::<H>(reader.read()?)?;
+            response::<H>(&mut section, reader.read()?)?;
         }
         if section != Section::Pack {
             return Err(invalid("missing shallow packfile"));
@@ -113,25 +128,17 @@ impl<H: HashKind> Session<H> {
         if !self.supports_rounds() {
             return Err(unsupported("protocol v2 fetch round"));
         }
-        self.upload.input.write_all(&protocol::fetch_with(
-            wants,
-            haves,
-            Round::Negotiate,
-            &[],
-            None,
-            None,
-            self.thin,
-        )?)?;
-        let mut reader = Reader::new(&mut self.upload.output);
+        self.upload.request(&protocol::fetch_with(wants, haves, Round::Negotiate, &[], None, None, self.thin)?)?;
+        let mut reader = Reader::new(&mut self.upload);
         let mut section = Section::Header;
-        if !matches!(section.accept::<H>(reader.read()?)?, Event::Section(Section::Acks)) {
+        if !matches!(response::<H>(&mut section, reader.read()?)?, Event::Section(Section::Acks)) {
             return Err(invalid("expected acknowledgments"));
         }
         common.clear();
         let mut nak = false;
         let mut ready = false;
         loop {
-            match section.accept::<H>(reader.read()?)? {
+            match response::<H>(&mut section, reader.read()?)? {
                 Event::Ack(id) if !ready && !nak && common.len() < haves.len() && haves.contains(&id) => {
                     common.push(id)
                 }
@@ -144,7 +151,7 @@ impl<H: HashKind> Session<H> {
                 _ => return Err(invalid("unexpected acknowledgment")),
             }
         }
-        if !matches!(section.accept::<H>(reader.read()?)?, Event::Section(Section::Pack)) {
+        if !matches!(response::<H>(&mut section, reader.read()?)?, Event::Section(Section::Pack)) {
             return Err(invalid("expected negotiated pack"));
         }
         Ok(Progress::Ready(Pack::new(self.upload)))
@@ -165,8 +172,8 @@ impl<H: HashKind> Session<H> {
             }
             protocol::fetch_with(wants, haves, Round::Done, &[], None, None, self.thin)?
         };
-        self.upload.input.write_all(&request)?;
-        let mut reader = Reader::new(&mut self.upload.output);
+        self.upload.request(&request)?;
+        let mut reader = Reader::new(&mut self.upload);
         let response = line(&mut reader)?.ok_or_else(|| invalid("missing fetch response"))?;
         if self.legacy {
             if response != b"NAK"
@@ -184,21 +191,21 @@ impl<H: HashKind> Session<H> {
 }
 
 pub struct Pack {
-    upload: Upload,
+    upload: Channel,
     storage: Vec<u8>,
     pending: Range<usize>,
     finished: bool,
 }
 
 impl Pack {
-    fn new(upload: Upload) -> Self {
+    fn new(upload: Channel) -> Self {
         Self { upload, storage: vec![0; packet::MAX_DATA], pending: 0..0, finished: false }
     }
 
     fn advance(&mut self) -> io::Result<()> {
         while self.pending.is_empty() && !self.finished {
             let mut prefix = [0; 4];
-            self.upload.output.read_exact(&mut prefix)?;
+            self.upload.read_exact(&mut prefix)?;
             let len = packet::header(&prefix)?;
             if len == 0 {
                 self.finished = true;
@@ -206,7 +213,7 @@ impl Pack {
             }
             let size = len.checked_sub(4).ok_or_else(|| invalid("unexpected marker in pack"))?;
             let buf = self.storage.get_mut(..size).ok_or_else(|| invalid("packet too large"))?;
-            self.upload.output.read_exact(buf)?;
+            self.upload.read_exact(buf)?;
             match packet::sideband(buf)? {
                 Band::Pack(_) => self.pending = 1..size,
                 Band::Fatal(_) => return Err(invalid("remote failed while sending pack")),
@@ -249,7 +256,7 @@ mod tests {
     fn fixture(tail: &str, code: u8) -> io::Result<Pack> {
         let mut helper = Command::new("/bin/sh");
         helper.arg("-c").arg(format!(r"printf '0009\001PACK0006\002.{tail}'; exit {code}"));
-        Ok(Pack::new(Upload::local(helper, Path::new("."))?))
+        Ok(Pack::new(Channel::Stream(crate::process::Upload::local(helper, Path::new("."))?)))
     }
 
     #[test]

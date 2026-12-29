@@ -452,7 +452,7 @@ pub(super) fn resolve_as<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint,
     }
     if let Some(path) = path {
         let path = revision_path(ctx, path)?;
-        rev.id = tree(&objects, rev.id, &mut buf)?;
+        rev.id = peel(&objects, rev.id, b"tree", &mut buf)?;
         let mut parts = path.split(|b| *b == b'/').peekable();
         while let Some(part) = parts.next() {
             if part.is_empty() {

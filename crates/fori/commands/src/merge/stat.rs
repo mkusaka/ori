@@ -7,8 +7,10 @@ use fori_core::{Error, HashKind, Id, Result};
 use fori_odb::ObjectStore;
 use std::io::Write;
 
-pub(super) fn prepare(ctx: &Context<'_>) -> Result<LogDiff> {
-    Ok(LogDiff::parse(ctx, &["--stat".into(), "--find-renames".into()])?.with_merge_summary())
+pub(super) fn prepare(ctx: &Context<'_>, compact: bool) -> Result<LogDiff> {
+    let style = if compact { "--compact-summary" } else { "--stat" };
+    let diff = LogDiff::parse(ctx, &[style.into(), "--find-renames".into()])?;
+    Ok(if compact { diff } else { diff.with_merge_summary() })
 }
 
 pub(super) fn render<H: HashKind>(

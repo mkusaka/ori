@@ -1,5 +1,6 @@
 //! Move the index entry, not the worktree contents: unstaged edits must
 //! remain unstaged at the new path.
+mod sparse;
 use crate::{Context, ExitStatus, add, output_error, stage::Snapshot, work_path, working};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use rustix::{
@@ -14,6 +15,7 @@ struct Options {
     force: bool,
     verbose: bool,
     destination_dir: bool,
+    keep_going: bool,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -32,6 +34,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     for ch in word.strip_prefix(b"-").unwrap_or_default() {
                         match ch {
                             b'f' => opts.force = true,
+                            b'k' => opts.keep_going = true,
                             b'v' => opts.verbose = true,
                             b'n' => opts.dry = true,
                             _ => return Err(Error::unsupported("mv option")),
@@ -58,6 +61,12 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
     let root = ctx.root()?;
     if from.is_empty() {
         return Err(Error::invalid("bad source"));
+    }
+    if let Some(status) = sparse::check::<H>(ctx, from, to, opts.keep_going)? {
+        return Ok(status);
+    }
+    if opts.keep_going {
+        return Err(Error::unsupported("mv -k"));
     }
     let src = work_path::parent(root, from)?;
     let stat =

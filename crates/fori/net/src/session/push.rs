@@ -12,7 +12,6 @@ use fori_core::{HashKind, Id};
 use std::{
     collections::HashMap,
     io::{self, BufReader, Read, Write},
-    process::ChildStdin,
 };
 
 pub struct Update<'a, H: HashKind> {
@@ -147,7 +146,7 @@ impl<H: HashKind> Session<H> {
         self,
         changes: &[Update<'_, H>],
         atomic: bool,
-        write_pack: impl FnOnce(&mut ChildStdin) -> io::Result<()>,
+        write_pack: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<Vec<Status>> {
         self.push_with(Diagnostics::default(), changes, atomic, write_pack)
     }
@@ -157,7 +156,7 @@ impl<H: HashKind> Session<H> {
         diagnostics: Diagnostics,
         changes: &[Update<'_, H>],
         atomic: bool,
-        write_pack: impl FnOnce(&mut ChildStdin) -> io::Result<()>,
+        write_pack: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<Vec<Status>> {
         Ok(self.push_reports(diagnostics, changes, atomic, write_pack)?.statuses)
     }
@@ -167,7 +166,7 @@ impl<H: HashKind> Session<H> {
         diagnostics: Diagnostics,
         changes: &[Update<'_, H>],
         atomic: bool,
-        write_pack: impl FnOnce(&mut ChildStdin) -> io::Result<()>,
+        write_pack: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<Reports<H>> {
         self.push_options(diagnostics, changes, atomic, &[], write_pack)
     }
@@ -182,7 +181,7 @@ impl<H: HashKind> Session<H> {
         changes: &[Update<'_, H>],
         atomic: bool,
         options: &[&[u8]],
-        write_pack: impl FnOnce(&mut ChildStdin) -> io::Result<()>,
+        write_pack: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<Reports<H>> {
         if !options.is_empty() && !self.supports_push_options() {
             return Err(invalid("the receiving end does not support push options"));
@@ -239,11 +238,14 @@ impl<H: HashKind> Session<H> {
             }
             Packet::Flush.encode(&mut commands)?;
         }
-        self.upload.input.write_all(&commands)?;
-        if changes.iter().any(|c| !c.new.is_null()) {
-            write_pack(&mut self.upload.input)?;
-        }
-        let input = BufReader::new(&mut self.upload.output);
+        self.upload.send(|out| {
+            out.write_all(&commands)?;
+            if changes.iter().any(|c| !c.new.is_null()) {
+                write_pack(out)?;
+            }
+            Ok(())
+        })?;
+        let input = BufReader::new(&mut self.upload);
         let statuses = if self.caps.sideband {
             let mut stream = sideband::Sideband::new(input, io::stderr().lock(), diagnostics);
             let statuses = report(&mut stream, changes, self.caps.report_v2)?;

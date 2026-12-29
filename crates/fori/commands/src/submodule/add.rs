@@ -67,6 +67,15 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("submodule add path syntax"));
     }
     let path = path.strip_suffix(b"/").unwrap_or(path);
+    // The command-line path is normalized by Git before becoming a
+    // manifest entry. Never use its raw spelling for filesystem access.
+    if path.contains(&b'\\')
+        || path.contains(&b':')
+        || name.is_some_and(|n| n.contains(&b':'))
+        || path.split(|b| *b == b'/').any(|part| matches!(part, b"" | b"." | b".."))
+    {
+        return Err(Error::unsupported("submodule add path normalization"));
+    }
     let name = name.unwrap_or(path);
     mapping::validate(name)?;
     mapping::validate(path)?;

@@ -6,7 +6,7 @@ use fori_diff::text::{
     merge::{Merger, Settings},
     rerere::Normalizer,
 };
-use fori_repo::Attribute;
+use fori_refs::LockTimeout;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -108,9 +108,16 @@ fn conflicts<H: HashKind>(index: &fori_index::Image<H>) -> Result<BTreeMap<&[u8]
     Ok(paths)
 }
 
+fn timeout(ctx: &Context<'_>) -> Result<LockTimeout> {
+    LockTimeout::from_millis(ctx.repo.config.integer("rerere.locktimeout", 1000)?)
+}
+
 pub(crate) fn enabled(ctx: &Context<'_>) -> Result<bool> {
     let cache = ctx.repo.layout.common_dir.join("rr-cache");
     let enabled = ctx.repo.config.boolean("rerere.enabled", regular(&cache, true)?)?;
+    if enabled {
+        timeout(ctx)?;
+    }
     if enabled && ctx.repo.config.boolean("rerere.autoupdate", false)? {
         crate::working::check_write_config(ctx)?;
     }
@@ -125,11 +132,23 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         }
         return Ok(ExitStatus::Success);
     }
-    let command = match args {
-        [] => b"".as_slice(),
-        [arg] => arg.as_bytes(),
-        _ => return Err(Error::unsupported("rerere arguments")),
-    };
+    let mut skip_locked = false;
+    let mut auto = None;
+    let mut command = None;
+    for arg in args {
+        match arg.as_bytes() {
+            b"--skip-locked" => skip_locked = true,
+            b"--no-skip-locked" => skip_locked = false,
+            b"--rerere-autoupdate" => auto = Some(true),
+            b"--no-rerere-autoupdate" => auto = Some(false),
+            value if command.is_none() => command = Some(value),
+            _ => return Err(Error::unsupported("rerere arguments")),
+        }
+    }
+    let command = command.unwrap_or_default();
+    if skip_locked && command != b"gc" {
+        return Err(Error::invalid("the option '--skip-locked' requires 'gc'"));
+    }
     if !matches!(command, b"" | b"status" | b"remaining" | b"clear" | b"gc") {
         return Err(Error::unsupported("rerere command"));
     }
@@ -151,8 +170,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
                 ctx.line(name)?;
             }
         }
-        b"clear" | b"gc" => prune(ctx, &path, entries, command == b"clear")?,
-        _ => record::<H>(ctx)?,
+        b"clear" | b"gc" => prune(ctx, &path, entries, command == b"clear", skip_locked)?,
+        _ => {
+            if auto == Some(true) {
+                crate::working::check_write_config(ctx)?;
+            }
+            record_inner::<H>(ctx, auto)?;
+        }
     }
     Ok(ExitStatus::Success)
 }
@@ -194,12 +218,7 @@ fn forget<H: HashKind>(ctx: &Context<'_>, paths: &[OsString]) -> Result<()> {
             continue;
         }
         let attrs = cleaner.attributes(name, false)?;
-        let width = match attrs.get(b"conflict-marker-size") {
-            Attribute::Value(v) => {
-                u16::try_from(revision::number(v)?).map_err(|_| Error::invalid("invalid marker size"))?
-            }
-            _ => 7,
-        };
+        let width = marker(ctx, &attrs)?;
         for (side, blob) in sides.into_iter().zip(&mut blobs) {
             blob.clear();
             if let Some((_, id)) = side
@@ -229,7 +248,7 @@ fn forget<H: HashKind>(ctx: &Context<'_>, paths: &[OsString]) -> Result<()> {
         }
         plans.push((name, selected, current));
     }
-    let lock = Lock::take(&path, FileMode::Normal)?;
+    let lock = timeout(ctx)?.take(&path)?;
     let mut entries = load::<H>(&path)?;
     for (name, selected, current) in plans {
         let display = String::from_utf8_lossy(name);
@@ -269,8 +288,22 @@ fn variants(dir: &Path) -> Result<BTreeSet<usize>> {
     }
     Ok(found)
 }
-fn prune<H: HashKind>(ctx: &Context<'_>, path: &Path, entries: Pending<H>, clear: bool) -> Result<()> {
+fn prune<H: HashKind>(
+    ctx: &Context<'_>,
+    path: &Path,
+    entries: Pending<H>,
+    clear: bool,
+    skip_locked: bool,
+) -> Result<()> {
     let cache = ctx.repo.layout.common_dir.join("rr-cache");
+    let wait = if skip_locked { LockTimeout::from_millis(0)? } else { timeout(ctx)? };
+    let _lock = match wait.take(path) {
+        Err(e) if skip_locked && matches!(e.reason(), fori_core::Reason::Locked(_)) => return Ok(()),
+        result => result?,
+    };
+    if load::<H>(path)? != entries {
+        return Err(Error::invalid("MERGE_RR changed"));
+    }
     let mut delete = Vec::new();
     if clear {
         for key in entries.into_values() {
@@ -280,11 +313,16 @@ fn prune<H: HashKind>(ctx: &Context<'_>, path: &Path, entries: Pending<H>, clear
             }
         }
     } else if regular(&cache, true)? {
-        let days = |key, default| {
-            ctx.repo
-                .config
-                .integer(key, default)
-                .and_then(|n| u64::try_from(n).map_err(|_| Error::invalid("negative rerere expiry")))
+        let days = |key: &str, default| {
+            let n = match ctx.repo.config.get(key) {
+                Some(b"now") => 0,
+                Some(b"never") => return Ok(u64::MAX),
+                Some(v) if v.ends_with(b".days.ago") || v.ends_with(b".day.ago") => {
+                    fori_repo::config_integer(v.split(|&b| b == b'.').next().unwrap_or_default())?
+                }
+                _ => ctx.repo.config.integer(key, default)?,
+            };
+            u64::try_from(n).map_err(|_| Error::invalid("negative rerere expiry"))
         };
         let resolved = days("gc.rerereresolved", 60)?;
         let unresolved = days("gc.rerereunresolved", 15)?;
@@ -303,7 +341,6 @@ fn prune<H: HashKind>(ctx: &Context<'_>, path: &Path, entries: Pending<H>, clear
             }
         }
     }
-    let _lock = Lock::take(path, FileMode::Normal)?;
     for key in delete {
         for kind in ["preimage", "postimage", "thisimage"] {
             remove(&key.file(&cache, kind))?;
@@ -366,51 +403,56 @@ pub(crate) fn preflight_commit<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
     let mut cleaner =
         fori_work::Cleaner::with_blobs(&ctx.repo, &image.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
     for name in entries.keys() {
-        marker(&cleaner.checkout_attributes(name)?)?;
+        marker(ctx, &cleaner.checkout_attributes(name)?)?;
         if auto && cleaner.stat(name)?.is_some() {
             cleaner.preflight(name)?;
         }
     }
     Ok(())
 }
-fn marker(attrs: &fori_repo::Resolved<'_>) -> Result<u16> {
-    match attrs.get(b"conflict-marker-size") {
-        Attribute::Value(v) => u16::try_from(revision::number(v)?).map_err(|_| Error::invalid("invalid marker size")),
-        _ => Ok(7),
+fn marker(ctx: &Context<'_>, attrs: &fori_repo::Resolved<'_>) -> Result<u16> {
+    let selection = crate::merge::select(attrs, &ctx.repo.config)?;
+    if !matches!(selection.driver, fori_diff::merge::MergeDriver::Text) {
+        return Err(Error::unsupported("non-text rerere merge driver"));
     }
+    Ok(selection.marker_size)
 }
 
 pub(crate) fn record<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
+    record_with::<H>(ctx, None)
+}
+
+pub(crate) fn record_with<H: HashKind>(ctx: &Context<'_>, auto: Option<bool>) -> Result<()> {
     // A hook may have changed attributes after preflight. The command
     // has already published state and cannot be handed off for retry.
-    record_inner::<H>(ctx).map_err(|e| match e.reason() {
+    record_inner::<H>(ctx, auto).map_err(|e| match e.reason() {
         fori_core::Reason::Unsupported(reason) => Error::invalid(format!("cannot record resolution: {reason}")),
         _ => e,
     })
 }
-fn record_inner<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
+fn record_inner<H: HashKind>(ctx: &Context<'_>, auto: Option<bool>) -> Result<()> {
     let path = ctx.repo.layout.git_dir.join("MERGE_RR");
     let cache = ctx.repo.layout.common_dir.join("rr-cache");
     let mut entries = load::<H>(&path)?;
     let before = entries.clone();
     let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let auto = ctx.repo.config.boolean("rerere.autoupdate", false)?;
+    let auto = auto.unwrap_or(ctx.repo.config.boolean("rerere.autoupdate", false)?);
     let mut resolved = Vec::new();
     let conflicts = conflicts(&image.index)?;
     let mut names: BTreeSet<_> = before.keys().map(Vec::as_slice).collect();
-    names.extend(conflicts.into_iter().filter_map(|(name, mask)| (mask == 3).then_some(name)));
+    names.extend(conflicts.iter().filter_map(|(&name, &mask)| (mask == 3).then_some(name)));
     let objects = ctx.objects::<H>()?;
     let mut cleaner =
         fori_work::Cleaner::with_blobs(&ctx.repo, &image.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
     let mut files = Vec::new();
     for name in names {
-        let width = marker(&cleaner.checkout_attributes(name)?)?;
+        let width = marker(ctx, &cleaner.checkout_attributes(name)?)?;
         if auto && cleaner.stat(name)?.is_some() {
             cleaner.preflight(name)?;
         }
         files.push((RepoPath::new(name)?, width));
     }
-    let lock = Lock::take(&path, FileMode::Normal)?;
+    let lock = timeout(ctx)?.take(&path)?;
     if load::<H>(&path)? != before {
         return Err(Error::invalid("MERGE_RR changed"));
     }
@@ -428,7 +470,23 @@ fn record_inner<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
         }
         let previous = entries.get(name).copied();
         let Ok(current) = normalizer.image::<H>(&raw, width, &mut canonical) else { continue };
-        let Some(id) = previous.map(|k| k.id).or(current) else { continue };
+        // A later merge can nest a previously unresolved hunk in a new
+        // conflict. The outer conflict has its own cache key; never write
+        // its postimage into the old conflict's directory.
+        let previous = if let (Some(old), Some(new)) = (previous, current)
+            && old.id != new
+            && conflicts.get(name) == Some(&3)
+        {
+            // Discard only an unfinished preimage. A completed variant can
+            // be shared by another path or linked worktree.
+            if !regular(&old.file(&cache, "postimage"), false)? {
+                remove(&old.file(&cache, "preimage"))?;
+            }
+            None
+        } else {
+            previous
+        };
+        let Some(id) = previous.map(|key| key.id).or(current) else { continue };
         let dir = cache.join(id.hex().as_str());
         let used = variants(&dir)?;
         if !regular(&dir, true)? {
@@ -479,7 +537,12 @@ fn record_inner<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
         }
     }
     if !resolved.is_empty() {
-        autoupdate(ctx, image, &resolved)?;
+        // Replay has already replaced worktree files. A changed filter or
+        // attribute policy now fails the operation, never requests fallback.
+        autoupdate(ctx, image, &resolved).map_err(|e| match e.reason() {
+            fori_core::Reason::Unsupported(reason) => Error::invalid(format!("cannot stage resolution: {reason}")),
+            _ => e,
+        })?;
     }
     save(lock, &entries)
 }

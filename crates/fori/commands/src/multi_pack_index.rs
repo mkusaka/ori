@@ -83,7 +83,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
         return Err(Error::unsupported("unknown object directory"));
     }
     if matches!(action, Action::Verify) {
-        return verify(&store, dir, progress);
+        return verify(ctx, &store, dir, progress);
     }
     let Action::Write { preferred, bitmap, stdin_packs } = action else {
         let writer = Writer::prepare(ctx, dir, false)?;
@@ -140,21 +140,22 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
         return Ok(ExitStatus::Success);
     }
     if bitmap {
-        if ctx.repo.config.boolean("pack.writebitmaplookuptable", false)? || ctx.repo.layout.partial_clone.is_some() {
+        if crate::fsck::has_promisor(ctx)? {
             return Err(Error::unsupported("bitmap settings"));
         }
         let mut ids = Vec::new();
         for pack in &packs {
-            if Stamp::get(&pack.path.with_extension("bitmap"))?.is_some() {
-                return Err(Error::unsupported("existing pack bitmap"));
-            }
             for pos in 0..pack.catalog.count() {
                 ids.push(pack.catalog.id(pos)?);
             }
         }
         ids.sort_unstable();
         ids.dedup();
-        writer.bitmap = Some(Bitmaps::prepare(ctx, &store, &ids)?);
+        writer.bitmap = Bitmaps::for_midx(ctx, &store, &ids, &packs)?;
+        if writer.bitmap.is_none() {
+            eprintln!("error: could not write multi-pack bitmap");
+            return Ok(ExitStatus::Code(255));
+        }
     }
     let prior = writer.prior;
     // A corrupt prior index is not a source of rows. Rebuild independently
@@ -221,7 +222,12 @@ fn cleanup_sidecars<H: HashKind>(dir: &Path, installed: Stamp, files: Vec<(std::
     }
 }
 
-pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, progress: bool) -> Result<ExitStatus> {
+pub(super) fn verify<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    dir: &Path,
+    progress: bool,
+) -> Result<ExitStatus> {
     let mut count = 0u64;
     match store.visit_multi_pack_index(dir, |_, _| count += 1) {
         Ok(packs) => {
@@ -259,7 +265,11 @@ pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, progress: 
                 Ok(ExitStatus::Failure)
             }
             Reason::Corrupt(message) => {
-                eprintln!("{message}");
+                if let Some(file) = message.strip_prefix("invalid bitmap checksum: ") {
+                    crate::fsck::bitmap_error(ctx, &dir.join("pack").join(file));
+                } else {
+                    eprintln!("{message}");
+                }
                 Ok(ExitStatus::Failure)
             }
             _ => {

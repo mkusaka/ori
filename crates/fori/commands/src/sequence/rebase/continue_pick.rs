@@ -122,6 +122,8 @@ impl<H: HashKind> Position<'_, H> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
     Continue,
+    ContinueEdit,
+    ContinueFold,
     Reword,
     Fixup,
     Squash,
@@ -139,31 +141,42 @@ impl<H: HashKind> Resolution<H> {
         ctx: &Context<'_>,
         machine: &Replay<'_, H>,
         ready: Ready<H>,
-        branch: &[u8],
-        onto: Id<H>,
-        journal: &Journal,
-        completed: usize,
+        position: Position<'_, H>,
+        amend: Option<Id<H>>,
     ) -> Result<Self> {
         let dir = ctx.repo.layout.git_dir.join("rebase-merge");
         let required =
             |name| crate::sequence::resume::read(&dir, name)?.ok_or_else(|| Error::invalid("missing replay metadata"));
-        let source = Id::<H>::parse(required("stopped-sha")?.trim_ascii_end())?;
+        let source = match amend {
+            Some(id) => id,
+            None => Id::<H>::parse(required("stopped-sha")?.trim_ascii_end())?,
+        };
         let mut raw = Vec::new();
         machine.objects.read(&source, &mut raw)?;
-        let author = Commit::<H>::parse(&raw)?
-            .headers()
-            .find_map(|h| h.value(b"author"))
-            .ok_or_else(|| Error::corrupt("missing author"))?
-            .to_vec();
-        let edit = Self {
-            tree: ready.tree,
-            author,
-            template: required("message")?,
-            purpose: Purpose::Continue,
-            parent: ready.tip,
-            second: None,
+        let commit = Commit::<H>::parse(&raw)?;
+        let author =
+            commit.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing author"))?.to_vec();
+        let (parent, purpose) = if amend.is_some() {
+            let mut parents = commit.parents();
+            let parent = parents.next().ok_or_else(|| Error::unsupported("root amendment"))?;
+            if parents.next().is_some() {
+                return Err(Error::unsupported("merge amendment"));
+            }
+            let purpose = if crate::sequence::resume::read(&dir, "current-fixups")?.is_some() {
+                Purpose::ContinueFold
+            } else {
+                Purpose::ContinueEdit
+            };
+            (parent, purpose)
+        } else {
+            (ready.tip, Purpose::Continue)
         };
-        edit.describe(ctx, machine, Position { branch, onto, journal, completed })
+        let mut template = required("message")?;
+        if amend.is_some() {
+            let raw = std::mem::take(&mut template);
+            editor::strip(&raw, None, &mut template);
+        }
+        Self { tree: ready.tree, author, template, purpose, parent, second: None }.describe(ctx, machine, position)
     }
     pub(super) fn amend(
         ctx: &mut Context<'_>,
@@ -179,7 +192,12 @@ impl<H: HashKind> Resolution<H> {
         let author =
             base.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing author"))?.to_vec();
         let parent = base.parents().next().ok_or_else(|| Error::invalid("cannot amend root in rebase"))?;
-        let (template, purpose) = if let Some((super::fold::Mode::EditFixup, text)) = squash {
+        use super::fold::Mode;
+        let (template, purpose) = if let Some((Mode::CombinedSquash, text)) = squash {
+            (text.to_vec(), Purpose::Squash)
+        } else if let Some((Mode::CombinedFixup, text)) = squash {
+            (text.to_vec(), Purpose::Fixup)
+        } else if let Some((Mode::EditFixup, text)) = squash {
             // Git sequencer.c: fixup -c comments out the previous message.
             let mut template =
                 b"# This is a combination of 2 commits.\n# The 1st commit message will be skipped:\n\n".to_vec();
@@ -256,7 +274,7 @@ impl<H: HashKind> Resolution<H> {
             if branch == b"detached HEAD" {
                 template.extend_from_slice(b"# You are currently rebasing.\n#\n");
             } else {
-                if purpose == Purpose::Reword {
+                if matches!(purpose, Purpose::Reword | Purpose::ContinueEdit) {
                     template.extend_from_slice(b"# You are currently editing a commit while rebasing branch '");
                 } else {
                     template.extend_from_slice(b"# You are currently rebasing branch '");
@@ -276,6 +294,13 @@ impl<H: HashKind> Resolution<H> {
         machine: &Replay<'_, H>,
         before: Ready<H>,
     ) -> Result<Option<Id<H>>> {
+        let old = if self.second.is_some() {
+            self.tree
+        } else if matches!(self.purpose, Purpose::ContinueEdit | Purpose::ContinueFold) {
+            revision::tree(machine.objects, self.parent, &mut Vec::new())?
+        } else {
+            before.tree
+        };
         let candidate = commit::prepare(ctx, machine.objects, false)?;
         if candidate.tree != self.tree {
             return Err(Error::invalid("index changed during rebase"));
@@ -301,7 +326,7 @@ impl<H: HashKind> Resolution<H> {
         };
         let id = record::write(ctx, machine.objects, self.tree, parents, &self.author, &text)?;
         let action: &[u8] = match self.purpose {
-            Purpose::Continue => b"rebase (continue): ",
+            Purpose::Continue | Purpose::ContinueEdit | Purpose::ContinueFold => b"rebase (continue): ",
             Purpose::Reword if self.second.is_some() => b"rebase (merge): ",
             Purpose::Reword => b"rebase (reword): ",
             Purpose::Squash => b"rebase (squash): ",
@@ -310,14 +335,20 @@ impl<H: HashKind> Resolution<H> {
         let log = [action, title].concat();
         update(ctx, machine.refs, b"HEAD", Expected::Id(before.tip), Change::Set(id), &log)?;
         state::finish_resolution(ctx, machine.refs)?;
+        if self.purpose == Purpose::ContinueFold {
+            let path = ctx.repo.layout.git_dir.join("SQUASH_MSG");
+            if let Err(err) = std::fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(Error::io("remove", path, err));
+            }
+        }
         if machine.rerere {
             crate::rerere::record::<H>(ctx)?;
         }
         ctx.hook(Hook::PostCommit)?;
         ctx.author_env = None;
         let author = if self.purpose == Purpose::Continue { b"".as_slice() } else { &self.author };
-        // Merge amendments print a header without a first-parent diffstat.
-        let old = if self.second.is_some() { self.tree } else { before.tree };
         record::summary(ctx, machine.objects, old, self.tree, id, author, title)?;
         Ok(Some(id))
     }

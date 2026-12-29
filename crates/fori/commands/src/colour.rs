@@ -30,11 +30,24 @@ impl Context<'_> {
         };
         let mut slots = Vec::new();
         for (_, name, value) in config.entries() {
-            let Some(slot) = name
-                .strip_prefix(key.as_bytes())
-                .and_then(|v| v.strip_prefix(b"."))
-                .or_else(|| if group == "diff" { name.strip_prefix(b"diff.color.") } else { None })
-            else {
+            let Some(slot) = name.strip_prefix(key.as_bytes()).and_then(|v| v.strip_prefix(b".")).or_else(|| {
+                // The legacy alias shares its namespace with a driver named "color".
+                let slot = name.strip_prefix(b"diff.color.")?;
+                (group == "diff"
+                    && matches!(
+                        slot,
+                        b"meta"
+                            | b"frag"
+                            | b"old"
+                            | b"new"
+                            | b"context"
+                            | b"plain"
+                            | b"commit"
+                            | b"whitespace"
+                            | b"func"
+                    ))
+                .then_some(slot)
+            }) else {
                 continue;
             };
             let value = value

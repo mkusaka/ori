@@ -38,6 +38,7 @@ struct Options {
     long: bool,
     raw: bool,
     mode: Mode,
+    encoding: Option<crate::log::Encoding>,
     revision: Option<Vec<u8>>,
     contents: Option<OsString>,
     since: Option<u64>,
@@ -64,6 +65,12 @@ impl Options {
             opts.algorithm(value)?;
         }
         let mut args = args.iter();
+        let mut encoding = ctx
+            .repo
+            .config
+            .get("i18n.logoutputencoding")
+            .or_else(|| ctx.repo.config.get("i18n.commitencoding"))
+            .unwrap_or(b"UTF-8");
         let mut words = Vec::new();
         let mut separator = false;
         while let Some(arg) = args.next() {
@@ -86,6 +93,7 @@ impl Options {
                 b"--reverse" => opts.reverse = true,
                 b"--root" => opts.show_root = true,
                 b"--no-root" => opts.show_root = false,
+                b"--no-ignore-revs-file" => opts.ignore_files.push(OsString::new()),
                 b"--ignore-rev" => opts
                     .ignore
                     .push(args.next().ok_or_else(|| Error::invalid("missing ignored revision"))?.as_bytes().to_vec()),
@@ -117,6 +125,10 @@ impl Options {
                 b"--porcelain" => opts.mode = Mode::Porcelain,
                 b"--line-porcelain" => opts.mode = Mode::Line,
                 b"--incremental" => opts.mode = Mode::Incremental,
+                b"--encoding" => encoding = args.next().ok_or_else(|| Error::invalid("missing encoding"))?.as_bytes(),
+                value if value.starts_with(b"--encoding=") => {
+                    encoding = value.strip_prefix(b"--encoding=").unwrap_or_default();
+                }
                 b"--show-email" => opts.email = true,
                 bytes if bytes.starts_with(b"-M") || bytes.starts_with(b"-C") => {
                     let mut rest = bytes.strip_prefix(b"-").unwrap_or_default();
@@ -194,6 +206,9 @@ impl Options {
         opts.path.extend_from_slice(&ctx.repo.layout.prefix);
         opts.path.extend_from_slice(path.strip_prefix(b"./").unwrap_or(path));
         RepoPath::new(&opts.path)?;
+        if !encoding.eq_ignore_ascii_case(b"none") {
+            opts.encoding = Some(crate::log::Encoding::parse(encoding)?);
+        }
         Ok(opts)
     }
 

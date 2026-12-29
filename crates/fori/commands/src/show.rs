@@ -4,9 +4,44 @@ use fori_diff::TreeIter;
 use fori_history::Tag;
 use fori_odb::ObjectStore;
 
+/// A short show usually reads the tip, its parent and both root trees
+/// from one pack. Keep that pack open across the tree walk callbacks.
+pub(crate) struct Trees<'a, H: HashKind> {
+    pub(crate) store: &'a ObjectStore<H>,
+    reader: std::cell::RefCell<fori_odb::Reader<'a, H>>,
+}
+
+impl<'a, H: HashKind> Trees<'a, H> {
+    pub(crate) fn new(store: &'a ObjectStore<H>) -> Self {
+        Self { store, reader: std::cell::RefCell::new(store.reader()) }
+    }
+
+    fn read(&self, id: &Id<H>, out: &mut Vec<u8>) -> Result<ObjectKind> {
+        self.reader.try_borrow_mut().map_err(|_| Error::invalid("recursive tree read"))?.read(id, out)
+    }
+
+    pub(crate) fn parent_tree(&self, id: Id<H>) -> Result<Id<H>> {
+        let mut bytes = Vec::new();
+        match self.read(&id, &mut bytes)? {
+            ObjectKind::Tree => Ok(id),
+            ObjectKind::Commit => Ok(fori_history::Commit::<H>::parse(&bytes)?.tree),
+            _ => Err(Error::invalid("expected a tree or commit")),
+        }
+    }
+}
+
+impl<H: HashKind> fori_diff::ReadTrees<H> for Trees<'_, H> {
+    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        if self.read(&id, out)? != ObjectKind::Tree {
+            return Err(Error::corrupt("expected tree"));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn object<H: HashKind>(
     ctx: &mut Context<'_>,
-    store: &ObjectStore<H>,
+    store: &Trees<'_, H>,
     mut id: Id<H>,
     arg: &[u8],
     date: &[u8],

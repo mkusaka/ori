@@ -61,7 +61,13 @@ impl Identity {
         }
     }
     pub(super) fn mode(self) -> u32 {
-        if self.mode & 0o100 != 0 { 0o100755 } else { 0o100644 }
+        if self.mode & 0o170000 == 0o120000 {
+            0o120000
+        } else if self.mode & 0o100 != 0 {
+            0o100755
+        } else {
+            0o100644
+        }
     }
 }
 fn inspect(p: &Parent<'_>, allow_link: bool) -> Result<Option<Identity>> {
@@ -97,6 +103,15 @@ pub(super) fn symlink(root: &Path, name: &[u8]) -> Result<bool> {
 }
 pub(super) fn read(root: &Path, name: &[u8], expected: Identity) -> Result<Vec<u8>> {
     let Some(p) = parent(root, name, false)? else { return Err(changed()) };
+    if expected.mode() == 0o120000 {
+        let bytes = fs::readlinkat(&p.dir, p.leaf, Vec::new())
+            .map_err(|e| Error::io("read patch symlink", p.leaf, e.into()))?
+            .into_bytes();
+        if inspect(&p, true)? != Some(expected) {
+            return Err(changed());
+        }
+        return Ok(bytes);
+    }
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let mut file = File::from(
         fs::openat(&p.dir, p.leaf, flags, Mode::empty())
@@ -125,7 +140,8 @@ pub(super) fn write(
     result: Option<(&[u8], u32)>,
 ) -> Result<Option<fori_index::StatData>> {
     let Some(p) = parent(root, name, result.is_some())? else { return Err(changed()) };
-    if inspect(&p, name.ends_with(b".rej"))? != expected {
+    let link = expected.is_some_and(|id| id.mode() == 0o120000);
+    if inspect(&p, link)? != expected {
         return Err(changed());
     }
     if expected.is_some() {
@@ -133,6 +149,11 @@ pub(super) fn write(
             .map_err(|e| Error::io("unlink patch target", p.leaf, e.into()))?;
     }
     if let Some((bytes, mode)) = result {
+        if mode == 0o120000 {
+            fs::symlinkat(bytes, &p.dir, p.leaf).map_err(|e| Error::io("create patch symlink", p.leaf, e.into()))?;
+            let current = inspect(&p, true)?.filter(|id| id.mode() == mode).ok_or_else(changed)?;
+            return Ok(Some(current.stat));
+        }
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mode = Mode::from_raw_mode(if mode & 0o100 != 0 { 0o777 } else { 0o666 });
         let mut file = File::from(
@@ -143,4 +164,50 @@ pub(super) fn write(
         return Ok(Some(fori_work::FileStat::from(stat).stat));
     }
     Ok(None)
+}
+
+// Check all contents before deleting any leaf. Never remove an untracked
+// obstruction or follow a link which has replaced a directory.
+pub(super) fn check_directory(
+    root: &Path,
+    name: &[u8],
+    deleted: &std::collections::HashSet<&[u8]>,
+    dirs: &std::collections::HashSet<&[u8]>,
+) -> Result<()> {
+    let mut todo = vec![name.to_vec()];
+    while let Some(path) = todo.pop() {
+        let Some(p) = parent(root, &path, false)? else { continue };
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let dir = match fs::openat(&p.dir, p.leaf, flags, Mode::empty()) {
+            Err(Errno::NOENT) => continue,
+            other => other.map_err(|e| Error::io("open patch directory", p.leaf, e.into()))?,
+        };
+        let fail = |e: Errno| Error::io("read patch directory", p.leaf, e.into());
+        for entry in fs::Dir::read_from(&dir).map_err(fail)? {
+            let entry = entry.map_err(fail)?;
+            let leaf = entry.file_name().to_bytes();
+            if matches!(leaf, b"." | b"..") {
+                continue;
+            }
+            let child = [path.as_slice(), b"/", leaf].concat();
+            if dirs.contains(child.as_slice()) {
+                todo.push(child);
+            } else if !deleted.contains(child.as_slice()) {
+                return Err(Error::invalid("patch would overwrite directory contents"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn prune_parents(root: &Path, mut name: &[u8]) -> Result<()> {
+    while let Some(slash) = name.iter().rposition(|&b| b == b'/') {
+        name = name.split_at(slash).0;
+        if let Some(p) = parent(root, name, false)?
+            && fs::unlinkat(&p.dir, p.leaf, AtFlags::REMOVEDIR).is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
 }

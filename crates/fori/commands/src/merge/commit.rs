@@ -83,7 +83,17 @@ pub(super) fn record<H: HashKind>(
     body.extend_from_slice(&ctx.repo.config.author()?);
     body.extend_from_slice(b"\ncommitter ");
     body.extend_from_slice(&ctx.repo.config.committer()?);
-    body.extend_from_slice(b"\n\n");
+    if let Some(raw) = source.signed_tag {
+        body.extend_from_slice(b"\nmergetag");
+        for line in raw.strip_suffix(b"\n").unwrap_or(&raw).split(|&b| b == b'\n') {
+            body.push(b' ');
+            body.extend_from_slice(line);
+            body.push(b'\n');
+        }
+    } else {
+        body.push(b'\n');
+    }
+    body.push(b'\n');
     body.extend_from_slice(&message);
     objects.write(ObjectKind::Commit, &body).map(Some)
 }

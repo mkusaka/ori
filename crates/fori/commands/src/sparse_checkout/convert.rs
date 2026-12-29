@@ -113,8 +113,12 @@ impl SparseTree {
 
 pub(super) fn cache<H: HashKind>(ctx: &Context<'_>, base: &Snapshot<H>) -> Result<SparseTree> {
     base.index.sparse_writer(true)?;
-    let store = ctx.objects::<H>()?;
     let plan = base.index.splice(&[], &Default::default())?.discard_tree();
-    let (_, tree) = fori_diff::trees_for_splice(&Existing(Store(&store)), &plan)?;
-    Ok(SparseTree { image: base.identity(), payload: tree })
+    Ok(SparseTree { image: base.identity(), payload: cache_for_splice(ctx, &plan)? })
+}
+
+pub(crate) fn cache_for_splice<H: HashKind>(ctx: &Context<'_>, plan: &fori_index::Splice<'_, H>) -> Result<Vec<u8>> {
+    let store = ctx.objects::<H>()?;
+    let (_, tree) = fori_diff::trees_for_splice(&Existing(Store(&store)), plan)?;
+    Ok(tree)
 }

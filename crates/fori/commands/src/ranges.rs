@@ -65,7 +65,7 @@ pub(crate) fn history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore
         overrides.read_shallow(&shallow)?;
     }
     let graph = if overrides.allows_graph() && ctx.repo.config.boolean("core.commitgraph", true)? {
-        Graph::open_for_walk(&layout.objects_dir)
+        Graph::open_for_walk_with_warnings(&layout.objects_dir, |message| eprintln!("{message}"))
     } else {
         None
     };
@@ -184,6 +184,43 @@ pub(crate) struct Range<H: HashKind> {
 impl<H: HashKind> Range<H> {
     fn side(&mut self, negative: bool) -> &mut Vec<Id<H>> {
         if self.inverted ^ negative { &mut self.negative } else { &mut self.tips }
+    }
+
+    /// An ID-only rev-list can use a cached commit even after its object
+    /// disappeared. Never take this path for connectivity or object walks,
+    /// or for users of `add` which may act on the resolved IDs.
+    pub(crate) fn add_display_tip(
+        &mut self,
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        history: &mut History<'_, H>,
+        arg: &[u8],
+    ) -> Result<()> {
+        let Err(err) = self.add(ctx, store, history, arg) else { return Ok(()) };
+        let fori_core::Reason::Missing(oid) = err.reason() else { return Err(err) };
+        if arg.starts_with(b"-")
+            || arg.windows(2).any(|w| w == b"..")
+            || arg.iter().any(|b| matches!(b, b'^' | b'~' | b':'))
+        {
+            return Err(err);
+        }
+        let Some(id) = Id::<H>::from_hex(oid.as_bytes()) else { return Err(err) };
+        if !history.graph().is_some_and(Graph::verify_checksums)
+            || !revision::resolve::<H>(ctx, arg).is_ok_and(|rev| rev.id == id)
+        {
+            return Err(err);
+        }
+        let pos = history.position(id)?;
+        if history.get(pos).is_err() {
+            return Err(err);
+        }
+        if let Some(value) = ctx.repo.local_env("GIT_COMMIT_GRAPH_PARANOIA")
+            && fori_repo::config_boolean(Some(value.as_encoded_bytes()))?
+        {
+            return Err(Error::invalid(format!("bad object {}", String::from_utf8_lossy(arg))));
+        }
+        self.side(false).push(id);
+        Ok(())
     }
 
     pub(crate) fn add(

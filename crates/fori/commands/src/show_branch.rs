@@ -64,6 +64,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     if (show.list || show.more != 0) && (show.bases || show.independent) {
+        writeln!(
+            std::io::stderr(),
+            "usage: git show-branch [--more=<n> | --list | --independent | --merge-base] [<rev>...]"
+        )
+        .map_err(output_error)?;
         return Ok(ExitStatus::Usage);
     }
     match ctx.repo.layout.format {

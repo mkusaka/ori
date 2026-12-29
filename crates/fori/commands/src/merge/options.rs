@@ -21,10 +21,13 @@ pub(super) struct Options<'a> {
     pub edit: bool,
     pub verify: bool,
     pub verify_signatures: bool,
+    pub rerere_auto: Option<bool>,
     pub quiet: bool,
     pub stat: bool,
+    pub compact: bool,
     pub log: usize,
     pub ours: bool,
+    pub recursive: bool,
     pub unrelated: bool,
     pub into: Option<&'a [u8]>,
     pub message: Option<Vec<u8>>,
@@ -63,8 +66,9 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
     }
     // The last spelling wins. Git treats future style names as diffstat,
     // and parses only textual booleans here, not arbitrary integers.
-    let mut stat = match config.entries().rev().find(|(_, k, _)| matches!(*k, b"merge.stat" | b"merge.diffstat")) {
-        Some((_, _, Some(b"compact"))) => return Err(Error::unsupported("compact merge summary")),
+    let setting = config.entries().rev().find(|(_, k, _)| matches!(*k, b"merge.stat" | b"merge.diffstat"));
+    let mut compact = matches!(setting, Some((_, _, Some(b"compact"))));
+    let mut stat = match setting {
         Some((_, _, Some(value))) => {
             ![b"".as_slice(), b"off", b"false", b"no"].iter().any(|word| value.eq_ignore_ascii_case(word))
         }
@@ -72,6 +76,7 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
     };
     let mut quiet = false;
     let mut ours = false;
+    let mut recursive = false;
     let mut log = match config.get("merge.log") {
         None => 0,
         Some(raw) if raw.iter().all(u8::is_ascii_digit) => crate::revision::number(raw)?,
@@ -102,6 +107,7 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
     let mut edit = None;
     let mut verify = true;
     let mut verify_signatures = config.boolean("merge.verifysignatures", false)?;
+    let mut rerere_auto = None;
     let mut unrelated = false;
     let mut into = None;
     let mut message: Option<Vec<u8>> = None;
@@ -121,8 +127,11 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
             b"--ff" => ff = FastForward::Allow,
             b"--no-ff" => ff = FastForward::Never,
             b"-q" | b"--quiet" => quiet = true,
-            b"-n" | b"--no-stat" | b"--no-summary" => stat = false,
-            b"--stat" | b"--summary" => stat = true,
+            b"-n" | b"--no-stat" | b"--no-summary" | b"--no-compact-summary" => stat = false,
+            b"--stat" | b"--summary" | b"--compact-summary" => {
+                stat = true;
+                compact = arg == b"--compact-summary";
+            }
             b"--log" => log = 20,
             b"--no-log" => log = 0,
             _ if arg.starts_with(b"--log=") => {
@@ -142,6 +151,8 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
             b"--no-verify" => verify = false,
             b"--verify" => verify = true,
             b"--verify-signatures" => verify_signatures = true,
+            b"--rerere-autoupdate" => rerere_auto = Some(true),
+            b"--no-rerere-autoupdate" => rerere_auto = Some(false),
             b"--no-verify-signatures" => verify_signatures = false,
             b"-v" | b"--verbose" => quiet = false,
             b"--into-name" => into = Some(next()?),
@@ -164,12 +175,16 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
                 message = Some(text);
             }
             b"-s" | b"--strategy" => match next()? {
-                b"ort" if !ours => (),
+                // The two strategies share the ort engine, but the spelling
+                // survives in diagnostics and the publication reflog.
+                b"ort" if !ours => recursive = false,
+                b"recursive" if !ours => recursive = true,
                 b"ours" => ours = true,
                 _ => return Err(Error::unsupported("merge strategy")),
             },
             b"--strategy=ours" | b"-sours" => ours = true,
-            b"--strategy=ort" | b"-sort" if !ours => (),
+            b"--strategy=ort" | b"-sort" if !ours => recursive = false,
+            b"--strategy=recursive" | b"-srecursive" if !ours => recursive = true,
             _ if arg.starts_with(b"--into-name=") => into = arg.strip_prefix(b"--into-name="),
             _ if arg.starts_with(b"-X") => {
                 let value = match arg.strip_prefix(b"-X") {
@@ -224,10 +239,13 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
         edit,
         verify,
         verify_signatures,
+        rerere_auto,
         quiet,
         stat,
+        compact,
         log,
         ours,
+        recursive,
         unrelated,
         into,
         message,

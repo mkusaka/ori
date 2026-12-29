@@ -140,7 +140,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 struct Name {
     text: Vec<u8>,
     rank: (u8, u64),
-    renamed: bool,
+    renamed: Option<Vec<u8>>,
 }
 
 fn names<H: HashKind>(ctx: &Context<'_>, o: &Options<'_>, store: &ObjectStore<H>) -> Result<HashMap<Id<H>, Name>> {
@@ -179,12 +179,16 @@ fn names<H: HashKind>(ctx: &Context<'_>, o: &Options<'_>, store: &ObjectStore<H>
                     text.extend_from_slice(b"tags/");
                 }
                 text.extend_from_slice(parsed.name);
-                Name { text, rank: (2, parsed.time), renamed: tag != Some(parsed.name) }
+                Name {
+                    text,
+                    rank: (2, parsed.time),
+                    renamed: tag.filter(|name| *name != parsed.name).map(<[u8]>::to_vec),
+                }
             } else {
                 Name {
                     text: if o.all { path } else { tag.unwrap_or(path) }.to_vec(),
                     rank: (u8::from(tag.is_some()), 0),
-                    renamed: false,
+                    renamed: None,
                 }
             };
             if names.get(&id).is_none_or(|old| name.rank > old.rank) {
@@ -237,6 +241,40 @@ fn nearest<'a, H: HashKind>(
     Ok(best)
 }
 
+// The first reverse-walk occurrence must be in the delta from the
+// preceding snapshot. This skips identical subtrees even across merges.
+fn introduction<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    history: &mut History<'_, H>,
+    blob: Id<H>,
+) -> Result<(Id<H>, Vec<u8>)> {
+    let Some(head) = revision::head::<H>(&ctx.repo.layout)?.id else {
+        return Err(Error::invalid(format!("cannot search for blob '{blob}' on an unborn branch")));
+    };
+    let mut buf = Vec::new();
+    let (tip, kind) = peel(store, head, Peel::Tags, &mut buf)?;
+    if kind == ObjectKind::Commit {
+        let mut previous = None;
+        let mut path = Vec::new();
+        for commit in history.walk(&[tip], fori_history::Options { reverse: true, ..Default::default() })? {
+            let commit = commit?;
+            let tree = revision::tree(store, commit, &mut buf)?;
+            fori_diff::tree_to_tree(&crate::stage::Store(store), previous, Some(tree), |change| {
+                if path.is_empty() && change.after.is_some_and(|item| item.id == blob && item.mode != 0o160000) {
+                    path.extend_from_slice(change.path);
+                }
+                Ok(())
+            })?;
+            if !path.is_empty() {
+                return Ok((commit, path));
+            }
+            previous = Some(tree);
+        }
+    }
+    Err(Error::invalid(format!("blob '{blob}' not reachable from HEAD")))
+}
+
 fn describe<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let map = names(ctx, &o, &store)?;
@@ -247,13 +285,34 @@ fn describe<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitSt
     };
     let mut line = Vec::new();
     for arg in &o.commits {
-        let id = ranges::commit(ctx, &store, arg)?;
+        let (id, path) = match ranges::commit(ctx, &store, arg) {
+            Ok(id) => (id, Vec::new()),
+            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
+                let id = revision::resolve::<H>(ctx, arg)?.id;
+                if store.header(&id)?.0 != ObjectKind::Blob {
+                    return Err(Error::invalid(format!(
+                        "{} is neither a commit nor blob",
+                        String::from_utf8_lossy(arg)
+                    )));
+                }
+                introduction(ctx, &store, &mut history, id)?
+            }
+            Err(e) => return Err(e),
+        };
         let hex = id.hex();
         let abbrev = || revision::abbreviated(&store, id, &hex, width.clamp(4, H::LEN * 2));
         line.clear();
         if let Some((name, depth)) = nearest(&mut history, &map, id, &o)? {
             line.extend_from_slice(&name.text);
-            if name.renamed || o.long || depth > 0 && width != 0 {
+            if let Some(external) = &name.renamed {
+                let internal = if o.all { name.text.strip_prefix(b"tags/").unwrap_or(&name.text) } else { &name.text };
+                eprintln!(
+                    "warning: tag '{}' is externally known as '{}'",
+                    String::from_utf8_lossy(external),
+                    String::from_utf8_lossy(internal)
+                );
+            }
+            if name.renamed.is_some() || o.long || depth > 0 && width != 0 {
                 write!(line, "-{depth}-g").map_err(output_error)?;
                 line.extend_from_slice(abbrev()?);
             }
@@ -261,6 +320,10 @@ fn describe<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitSt
             line.extend_from_slice(abbrev()?);
         } else {
             return Err(Error::invalid("no tags can describe this commit"));
+        }
+        if !path.is_empty() {
+            line.push(b':');
+            line.extend_from_slice(&path);
         }
         line.extend_from_slice(o.suffix);
         ctx.line(&line)?;

@@ -61,16 +61,30 @@ pub(crate) fn compact(out: &mut Vec<u8>, old: &[u8], new: &[u8], high: bool) {
     out.extend_from_slice(end);
 }
 
+fn mode_note(old: u32, new: u32) -> &'static [u8] {
+    match (old, new) {
+        (0, 0o120000) => b" (new +l)",
+        (0, 0o100755) => b" (new +x)",
+        (0, _) => b" (new)",
+        (_, 0) => b" (gone)",
+        _ if old == new => b"",
+        (0o120000, _) => b" (mode -l)",
+        (_, 0o120000) => b" (mode +l)",
+        (0o100644, 0o100755) => b" (mode +x)",
+        (0o100755, 0o100644) => b" (mode -x)",
+        _ => b"",
+    }
+}
+
 impl Stats {
-    pub(super) fn record(
+    pub(super) fn record<H: fori_core::HashKind>(
         &mut self,
         opts: &Options,
         stat: Option<Stat>,
-        old: Option<&[u8]>,
-        path: &[u8],
-        high: bool,
+        file: &super::render::File<'_, H>,
         identical_move: bool,
     ) -> Result<()> {
+        let (old, path, high) = (file.from, file.path, file.high);
         if let Some(stat) = stat {
             self.total.record(stat);
         }
@@ -80,8 +94,14 @@ impl Stats {
         } else {
             quote_path(&mut self.names, path, high);
         }
+        let note = if opts.compact_summary && stat.is_some() {
+            mode_note(file.pair.old.mode, file.pair.new.mode)
+        } else {
+            b""
+        };
         let display = self.names.get(offset..).unwrap_or_default();
-        let width = std::str::from_utf8(display).map_or(display.len(), |s| s.chars().count());
+        let width =
+            std::str::from_utf8(display).map_or(display.len(), |s| s.chars().count()).saturating_add(note.len());
         self.longest = self.longest.max(width);
         match stat.unwrap_or(Stat::Text { added: 0, deleted: 0 }) {
             Stat::Text { added, deleted } => {
@@ -110,6 +130,8 @@ impl Stats {
             }
             self.numbers.push(opts.term());
         }
+        // Compact comments belong to the histogram, never to --numstat.
+        self.names.extend_from_slice(note);
         self.rows.push((offset..self.names.len(), stat, width, identical_move));
         Ok(())
     }

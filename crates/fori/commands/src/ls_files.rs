@@ -12,6 +12,7 @@ pub(crate) use worktree::gitlink;
 #[derive(Default)]
 struct Options {
     cached: bool,
+    debug: bool,
     recurse: bool,
     deleted: bool,
     modified: bool,
@@ -45,6 +46,7 @@ impl Options {
                     break;
                 }
                 b"--cached" => opts.cached = true,
+                b"--debug" | b"--no-debug" => opts.debug = bytes == b"--debug",
                 b"--recurse-submodules" => opts.recurse = true,
                 b"--no-recurse-submodules" => opts.recurse = false,
                 b"--deleted" => opts.deleted = true,
@@ -233,6 +235,22 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
             self.bytes.extend_from_slice(&self.name);
         }
         self.bytes.push(if self.opts.zero { 0 } else { b'\n' });
+        if self.opts.debug {
+            // Git read-cache-ll.h: in-memory flags shown by ls-files --debug.
+            let f = entry.flags;
+            let flags = (u32::from(entry.stage) << 12)
+                | (u32::from(f.skip_worktree || f.intent_to_add) << 14)
+                | (u32::from(f.assume_valid) << 15)
+                | (u32::from(f.fsmonitor_valid) << 21)
+                | (u32::from(f.intent_to_add) << 29)
+                | (u32::from(f.skip_worktree) << 30);
+            let s = entry.stat;
+            writeln!(self.bytes, "  ctime: {}:{}", s.ctime.sec, s.ctime.nsec).map_err(output_error)?;
+            writeln!(self.bytes, "  mtime: {}:{}", s.mtime.sec, s.mtime.nsec).map_err(output_error)?;
+            writeln!(self.bytes, "  dev: {}\tino: {}", s.dev, s.ino).map_err(output_error)?;
+            writeln!(self.bytes, "  uid: {}\tgid: {}", s.uid, s.gid).map_err(output_error)?;
+            writeln!(self.bytes, "  size: {}\tflags: {flags:x}", s.size).map_err(output_error)?;
+        }
         Ok(())
     }
 
@@ -266,8 +284,17 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
 pub(crate) fn snapshot<H: HashKind>(repo: &fori_repo::Repository) -> Result<Snapshot<H>> {
     Snapshot::read_with(&repo.layout.index_file, |bytes, meta| {
         fori_index::Image::open_with(bytes, fori_index::StatData::from(meta).mtime, false, |id| {
-            let path = repo.layout.git_dir.join(format!("sharedindex.{id}"));
-            std::fs::read(&path).map_err(|e| Error::io("read shared index", path, e))
+            let name = format!("sharedindex.{id}");
+            let path = repo.layout.git_dir.join(&name);
+            match std::fs::read(&path) {
+                Ok(bytes) => Ok(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // GIT_INDEX_FILE may point at another repository's split index.
+                    let sibling = repo.layout.index_file.with_file_name(name);
+                    std::fs::read(&sibling).map_err(|e| Error::io("read shared index", sibling, e))
+                }
+                Err(e) => Err(Error::io("read shared index", path, e)),
+            }
         })
     })
 }
@@ -292,11 +319,20 @@ pub(super) fn within<'a>(root: &std::path::Path, path: &'a std::path::Path) -> R
 // A trailing slash normally requires a descendant. A gitlink instead
 // names the directory itself, even when it isn't checked out. Do not
 // relax the pathspec for ordinary files or wildcard matches.
-fn gitlink_paths<H: HashKind>(prefix: &[u8], base: &Snapshot<H>, args: &mut [OsString]) -> Result<()> {
+pub(super) fn gitlink_paths<'a, H: HashKind>(
+    prefix: &[u8],
+    base: &Snapshot<H>,
+    args: &'a [OsString],
+) -> Result<std::borrow::Cow<'a, [OsString]>> {
+    let mut result = std::borrow::Cow::Borrowed(args);
     let mut cursor = base.index.cursor();
-    for arg in args {
+    for (index, arg) in args.iter().enumerate() {
         let raw = arg.as_bytes();
-        if raw.starts_with(b":") || !(raw.ends_with(b"/") || raw.ends_with(b"/.")) {
+        if !(raw.ends_with(b"/") || raw.ends_with(b"/."))
+            || raw.starts_with(b":")
+            || raw.starts_with(b"/")
+            || raw.iter().any(|b| b"*?[\\".contains(b))
+        {
             continue;
         }
         let path = revision::prefix_path(prefix, raw)?;
@@ -307,9 +343,10 @@ fn gitlink_paths<H: HashKind>(prefix: &[u8], base: &Snapshot<H>, args: &mut [OsS
         while let Some(shorter) = name.strip_suffix(b"/").or_else(|| name.strip_suffix(b"/.")) {
             name = shorter;
         }
-        *arg = std::ffi::OsStr::from_bytes(name).to_owned();
+        let dest = result.to_mut().get_mut(index).ok_or_else(|| Error::invalid("missing gitlink pathspec"))?;
+        *dest = std::ffi::OsStr::from_bytes(name).to_owned();
     }
-    Ok(())
+    Ok(result)
 }
 
 fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
@@ -343,10 +380,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     let store = ctx.objects::<H>()?;
     let prefix = &ctx.repo.layout.prefix;
     let mut normalized = Vec::new();
-    let path_args = if opts.paths.iter().any(|arg| {
-        let raw = arg.as_bytes();
-        raw.starts_with(b"/") || raw.ends_with(b"/") || raw.ends_with(b"/.")
-    }) {
+    let path_args = if opts.paths.iter().any(|arg| arg.as_bytes().starts_with(b"/")) {
         for arg in &opts.paths {
             let path = std::path::Path::new(arg);
             if path.is_absolute() {
@@ -362,7 +396,6 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
                 normalized.push(arg.clone());
             }
         }
-        gitlink_paths(prefix, &base, &mut normalized)?;
         &normalized
     } else {
         &opts.paths
@@ -370,6 +403,8 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     if prefix.is_empty() && path_args.iter().any(|arg| arg == ".." || arg.as_bytes().starts_with(b"../")) {
         return Err(Error::invalid("path outside repository"));
     }
+    let gitlinks = gitlink_paths(prefix, &base, path_args)?;
+    let path_args = gitlinks.as_ref();
     let paths = Pathspec::parse(prefix, path_args)?;
     let attributes = if paths.needs_attributes() {
         if opts.recurse {

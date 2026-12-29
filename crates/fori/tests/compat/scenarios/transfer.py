@@ -60,6 +60,26 @@ def urls(r):
     yield step('remote', 'get-url', '--push', 'z')
 
 
+def remote_unborn(r):
+    seed(r)
+    r.setup('remote', 'add', 'unborn', '.')
+    r.setup('symbolic-ref', 'refs/remotes/unborn/HEAD', 'refs/remotes/unborn/nonexistent')
+    yield step('remote', 'rename', 'unborn', 'renamed')
+    assert r.setup('symbolic-ref', 'refs/remotes/renamed/HEAD') == b'refs/remotes/renamed/nonexistent\n'
+    r.setup('update-ref', 'refs/remotes/renamed/nonexistent', 'HEAD')
+
+
+def remote_names(r):
+    seed(r)
+    yield step('remote', 'add', 'invalid...name', '.')
+    yield step('remote', 'add', 'outer', '.')
+    yield step('remote', 'rename', 'outer', 'invalid...name')
+    yield step('remote', 'add', 'outer/inner', '.')
+    yield step('-c', 'remote.target.prune=true', 'remote', 'rename', 'outer', 'target')
+    yield step('remote', 'add', 'outer/inner', '.')
+    yield step('remote', 'add', 'outer', '.')
+
+
 def remote_track(r):
     seed(r)
     r.setup('branch', 'side')
@@ -238,9 +258,12 @@ def manual_wants(r):
     # A partial client may have a commit but none of its referenced blobs.
     seed(r)
     blob = r.setup('rev-parse', 'HEAD:a')
-    for negative in ('HEAD', 'HEAD^{tree}', 'HEAD:a'):
-        yield step('pack-objects', '--revs', '--stdout', '--delta-base-offset',
-                   data=blob+b'--not\n'+r.setup('rev-parse', negative)+b'\n')
+    for index, target in enumerate(('HEAD', 'HEAD^{tree}', 'HEAD:a')):
+        tag = f'negative-{index}'
+        r.setup('tag', '-am', 'negative', tag, target)
+        for negative in (target, tag):
+            yield step('pack-objects', '--revs', '--stdout', '--delta-base-offset',
+                       data=blob+b'--not\n'+r.setup('rev-parse', negative)+b'\n')
 
 
 def lazy_diff(r):
@@ -540,6 +563,24 @@ def legacy_remote(r):
     yield step('fetch', '--porcelain', 'nick')
     yield step('push', '--porcelain', 'nick')
     r.setup('-C', '../source', 'fsck', '--full', '--strict')
+
+
+def fetch_description(r):
+    seed(r)
+    r.setup('update-ref', 'refs/others/crazy', 'HEAD')
+    r.setup('init', '-q', '-b', 'client', '--object-format='+r.algo, '../description')
+    yield step('-C', '../description', 'fetch', '../repo',
+               'refs/heads/*:refs/crazyheads/*', 'refs/others/*:refs/heads/*')
+
+
+def fetch_no_default(r):
+    seed(r)
+    r.setup('checkout', '--detach', '-q')
+    r.setup('remote', 'add', 'upstream', '../missing')
+    r.setup('remote', 'add', 'fork', '../also-missing')
+    r.write('.git/FETCH_HEAD', b'old\n')
+    yield step('fetch', '--append')
+    yield step('fetch')
 
 
 def fetch_all(r):
@@ -959,6 +1000,19 @@ def fetch_conflicts(r):
     yield step('fetch', '-q', 'up', 'main:refs/remotes/up/other', 'other:refs/remotes/up/main')
 
 
+def prune_mixed(r):
+    seed(r)
+    r.setup('branch', 'stale')
+    r.setup('init', '-q', '-b', 'client', '--object-format='+r.algo, '../display')
+    for name in ('origin', 'other'):
+        r.setup('-C', '../display', 'remote', 'add', name, '../repo')
+    r.setup('-C', '../display', 'config', '--add', 'remote.origin.fetch',
+            'refs/heads/main:refs/heads/upstream')
+    r.setup('-C', '../display', 'fetch', '--all', '-q')
+    r.setup('branch', '-D', 'stale')
+    yield step('-C', '../display', 'fetch', '--prune', '--multiple', '--all')
+
+
 def prune_display(r):
     seed(r)
     r.setup('branch', 'stale')
@@ -1062,6 +1116,21 @@ def push_alternates(r):
     r.setup('commit', '-qm', 'again', '--allow-empty')
     yield step('push', '--porcelain', '../receiver', 'main')
     r.setup('-C', '../receiver', 'fsck', '--full', '--strict')
+
+
+def pull_partial(r):
+    seed(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('clone', '-q', '--no-local', '--template=', '--ref-format='+refs,
+            '--filter=blob:none', '.', '../partial')
+    r.setup('-C', '../partial', 'remote', 'set-url', 'origin', '../repo')
+    r.write('a', b'partial fast-forward\n')
+    r.setup('commit', '-qam', 'changed')
+    yield step('-C', '../partial', 'pull')
+    assert (r.cwd.parent / 'partial/a').read_bytes() == b'partial fast-forward\n'
+    r.setup('-C', '../partial', 'fsck', '--full', '--strict')
 
 
 def pull_current(r, dirty=False):
@@ -1237,6 +1306,36 @@ def plumbing(r, ssh=False):
     yield step('fetch-pack', '--no-progress', '--all', url)
     yield step('fetch-pack', '--no-progress', url, 'missing')
     r.setup('fsck', '--full', '--strict')
+
+
+def push_url_tracking(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--template=', '--object-format='+r.algo, '../fork')
+    r.setup('remote', 'add', 'named', '../other')
+    r.setup('remote', 'set-url', '--push', 'named', '../fork')
+    r.setup('config', 'branch.main.pushRemote', '../fork')
+    r.setup('config', 'push.default', 'current')
+    yield step('push')
+    assert r.setup('rev-parse', 'named/main') == r.setup('rev-parse', 'HEAD')
+    r.setup('commit', '-qm', 'advance', '--allow-empty')
+    r.setup('-C', '../fork', 'fetch', '-q', '../repo', 'main:main')
+    yield step('push')
+    assert r.setup('rev-parse', 'named/main') == r.setup('rev-parse', 'HEAD')
+    r.setup('remote', 'add', 'duplicate', '../fork')
+    r.setup('commit', '-qm', 'ambiguous', '--allow-empty')
+    yield step('push')
+    assert r.setup('rev-parse', 'named/main') == r.setup('rev-parse', 'HEAD^')
+
+
+def push_unqualified(r):
+    seed(r)
+    r.setup('tag', '-am', 'annotated', 'annotated')
+    r.setup('init', '-q', '--bare', '--template=', '--object-format='+r.algo, '../new-peer')
+    r.setup('remote', 'add', 'origin', '../new-peer')
+    for target in ('HEAD', 'annotated', 'HEAD^{tree}', 'HEAD:a'):
+        oid = r.setup('rev-parse', target).strip().decode()
+        yield step('push', 'origin', oid+':dst')
+        yield step('-c', 'advice.pushUnqualifiedRefName=false', 'push', 'origin', oid+':dst')
 
 
 def push_defaults(r):
@@ -1497,10 +1596,13 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.unborn': lambda r: pull_changes(r, unborn=True), 'pull.unborn-destination': pull_into_unborn,
          'pull.unborn-ignored': lambda r: initial_obstruction(r, ignored=True), 'pull.unborn-untracked': initial_obstruction,
          'fetch.uploadpack': custom_upload,
-         'pull.dirty': pull_dirty, 'pull.dirty-ssh': lambda r: pull_dirty(r, ssh=True),
+         'pull.partial': pull_partial, 'pull.dirty': pull_dirty, 'pull.dirty-ssh': lambda r: pull_dirty(r, ssh=True),
          'push.plumbing': plumbing, 'push.plumbing-ssh': lambda r: plumbing(r, ssh=True),
          'push.diagnostics': remote_diagnostics, 'push.diagnostics-ssh': lambda r: remote_diagnostics(r, ssh=True),
-         'remote.track': remote_track, 'push.defaults': push_defaults,
+         'fetch.no-default': fetch_no_default, 'fetch.description': fetch_description,
+         'remote.unborn': remote_unborn, 'remote.names': remote_names, 'fetch.prune-mixed': prune_mixed,
+         'push.url-tracking': push_url_tracking,
+         'remote.track': remote_track, 'push.defaults': push_defaults, 'push.unqualified': push_unqualified,
          'ls-remote.local': listing, 'ls-remote.ssh': ssh_listing, 'remote.urls': urls, 'remote.edit': edit_remote,
          'remote.order': remote_order, 'remote.rename-veto': lambda r: remote_order(r, 'rename'),
          'remote.remove-veto': lambda r: remote_order(r, 'remove'),

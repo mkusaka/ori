@@ -1,4 +1,7 @@
 //! Materialize a plain index only when the caller supplies the named shared index.
+mod write;
+pub use write::SplitWrite;
+
 use super::{
     Entry, Index,
     bitmap::{bitmap, set},

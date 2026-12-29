@@ -5,7 +5,7 @@ use fori_work::Cleaner;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Default)]
 struct Options<'a> {
@@ -81,6 +81,21 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
     process::<Sha1>(&o, &ctx.cwd, ctx.out, None, |_, _| Ok(()))
 }
 
+// Use the path as spelled for the file read. Attribute lookups use the
+// worktree-relative path, even for ../ operands from a subdirectory.
+fn attribute_path(cwd: &Path, path: &[u8]) -> PathBuf {
+    let mut full = cwd.to_path_buf();
+    for part in Path::new(OsStr::from_bytes(path)).components() {
+        match part {
+            Component::ParentDir => {
+                full.pop();
+            }
+            Component::CurDir => (),
+            _ => full.push(part),
+        }
+    }
+    full
+}
 fn repository<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let target = o.write.then_some(&store);
@@ -118,35 +133,15 @@ fn repository<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<Exit
         cleaner = cleaner.for_add();
         let paths = o.path.as_slice().iter().chain(o.files.iter().filter(|_| o.path.is_none()));
         for path in paths {
-            let absolute = ctx.cwd.join(OsStr::from_bytes(path));
+            let absolute = attribute_path(&ctx.cwd, path);
             let Ok(relative) = absolute.strip_prefix(root) else { continue };
-            let name = relative.as_os_str().as_bytes();
-            if cleaner.would_convert(name)? {
-                if o.path.is_some() {
-                    return Err(Error::unsupported("clean filter with a virtual path"));
-                }
-                cleaner.preflight(name)?;
-                if cleaner.stat(name)?.is_some_and(|stat| stat.mode & 0o170000 != 0o100000) {
-                    return Err(Error::unsupported("filter on nonregular file"));
-                }
-            }
+            cleaner.preflight_input(relative.as_os_str().as_bytes())?;
         }
     }
     process::<H>(&o, &ctx.cwd, ctx.out, target, |path, buf| {
-        let absolute = ctx.cwd.join(OsStr::from_bytes(path));
+        let absolute = attribute_path(&ctx.cwd, path);
         let Ok(relative) = absolute.strip_prefix(root) else { return Ok(()) };
-        let name = relative.as_os_str().as_bytes();
-        if !cleaner.would_convert(name)? {
-            return Ok(());
-        }
-        if o.path.is_some() {
-            return Err(Error::unsupported("clean filter with a virtual path"));
-        }
-        let stat = cleaner.stat(name)?.ok_or_else(|| Error::invalid("missing filter input"))?;
-        if stat.mode & 0o170000 != 0o100000 {
-            return Err(Error::invalid("filter input is not a regular file"));
-        }
-        cleaner.read(name, &stat, buf)?;
+        cleaner.convert_input(relative.as_os_str().as_bytes(), buf)?;
         Ok(())
     })
 }

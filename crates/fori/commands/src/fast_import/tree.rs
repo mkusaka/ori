@@ -153,10 +153,10 @@ impl<H: HashKind> Tree<H> {
             sorted.push(TreeEntry { name, item });
         }
         sorted.sort_unstable_by(|a, b| base_name_compare(a.name, a.item.mode, b.name, b.item.mode));
-        let mut data = Vec::new();
+        objects.encoded.clear();
         for entry in sorted {
-            append_entry(&mut data, entry)?;
+            append_entry(&mut objects.encoded, entry)?;
         }
-        objects.pack.append(ObjectKind::Tree, &data)
+        objects.pack.append(ObjectKind::Tree, &objects.encoded)
     }
 }

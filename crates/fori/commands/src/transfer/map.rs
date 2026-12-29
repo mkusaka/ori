@@ -106,20 +106,25 @@ impl<H: HashKind> Listing<H> {
     }
 
     pub(crate) fn stale(&self, refs: &dyn fori_refs::RefStore<H>, specs: &[Spec<'_>]) -> Result<Vec<(Vec<u8>, Id<H>)>> {
+        let advertised: HashSet<_> = self.tips().map(|tip| tip.name).collect();
         let mut inverse = Vec::new();
         for spec in specs {
             let Some(dst) = spec.destination else { continue };
             if !spec.source.starts_with(b"refs/")
                 || ![b"refs/remotes/".as_slice(), b"refs/tags/", b"refs/prefetch/"].iter().any(|p| dst.starts_with(p))
             {
-                return Err(Error::unsupported("prune outside tracking and tag namespaces"));
+                // An explicit branch mapping whose source was advertised
+                // cannot cause a deletion. Keep it in the inverse mapping
+                // so overlapping refspecs also see that it is live.
+                if !dst.starts_with(b"refs/heads/") || spec.wildcard() || !advertised.contains(spec.source) {
+                    return Err(Error::unsupported("prune outside tracking and tag namespaces"));
+                }
             }
             inverse.push(Spec { mode: Mode::Normal, source: dst, destination: Some(spec.source) });
         }
         if inverse.is_empty() {
             return Ok(Vec::new());
         }
-        let advertised: HashSet<_> = self.tips().map(|tip| tip.name).collect();
         let mut stale = Vec::new();
         let mut source = Vec::new();
         crate::ranges::ref_pages(refs, b"refs/", |page| {

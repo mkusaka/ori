@@ -23,6 +23,7 @@ pub(crate) fn autostash_conflict() {
         "Your local changes are stashed, however applying them\nresulted in conflicts.  You can either resolve the conflicts\nand then discard the stash with \"git stash drop\", or, if you\ndo not want to resolve them now, run \"git reset --hard\" and\napply the local changes later by running \"git stash pop\"."
     );
 }
+mod exchange;
 mod staged;
 mod untracked;
 
@@ -48,7 +49,7 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     } else {
         op
     };
-    if matches!(op, b"push" | b"create") {
+    if matches!(op, b"push" | b"create" | b"export") {
         // Stash commits can be made before the user has configured an
         // identity. Role-specific config and environment still take priority.
         // Only augment this top-level command, never an enclosing rebase.
@@ -74,6 +75,8 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         }
     }
     match op {
+        b"export" => return exchange::export(ctx, &*store, args),
+        b"import" => return exchange::import(ctx, &*store, args),
         b"branch" if args.is_empty() => {
             eprintln!("No branch name specified");
             return Ok(ExitStatus::Fatal);
@@ -91,24 +94,62 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             return result;
         }
         b"list" => {
-            let limit = match args {
-                [] => usize::MAX,
-                [arg] => {
-                    let digits = arg
-                        .as_bytes()
-                        .strip_prefix(b"-")
-                        .filter(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
-                        .ok_or_else(|| Error::unsupported("stash list options"))?;
-                    revision::number(digits)?
+            let (mut limit, mut selector_only, mut patch, mut combined) = (usize::MAX, false, false, false);
+            for arg in args {
+                match arg.as_bytes() {
+                    b"--format=%gd" => selector_only = true,
+                    b"-p" | b"--patch" => patch = true,
+                    b"--cc" => {
+                        combined = true;
+                        patch = true;
+                    }
+                    word => {
+                        let digits = word
+                            .strip_prefix(b"--max-count=")
+                            .or_else(|| word.strip_prefix(b"-"))
+                            .filter(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
+                            .ok_or_else(|| Error::unsupported("stash list options"))?;
+                        limit = revision::number(digits)?;
+                    }
                 }
-                _ => return Err(Error::unsupported("stash list options")),
-            };
+            }
             if store.resolve(name)?.id.is_none() {
                 return Ok(ExitStatus::Success);
             }
+            let render = if patch {
+                let objects = ctx.objects::<H>()?;
+                let min = revision::minimum(&ctx.repo.config, &objects)?;
+                Some((objects, min, LogDiff::parse(ctx, &[OsString::from("-p")])?))
+            } else {
+                None
+            };
+            let mut out = Vec::new();
+            let mut buf = Vec::new();
             for (n, entry) in store.reflog(name)?.entries().rev().take(limit).enumerate() {
-                ctx.line(&[format!("stash@{{{n}}}: ").as_bytes(), entry.message].concat())?;
+                if n != 0 && patch {
+                    out.push(b'\n');
+                }
+                out.extend_from_slice(format!("stash@{{{n}}}").as_bytes());
+                if !selector_only {
+                    out.extend_from_slice(b": ");
+                    out.extend_from_slice(entry.message);
+                }
+                out.push(b'\n');
+                if let Some((objects, min, diff)) = &render {
+                    let commit = validate(objects, entry.new, &mut buf)?;
+                    let mut patch = Vec::new();
+                    if combined {
+                        diff.merge(objects, *min, &commit, &mut patch)?;
+                    } else {
+                        diff.render(objects, *min, commit.parents().next(), commit.tree, &mut patch)?;
+                    }
+                    if !patch.is_empty() {
+                        out.push(b'\n');
+                        out.extend_from_slice(&patch);
+                    }
+                }
             }
+            ctx.out.write_all(&out).map_err(crate::output_error)?;
         }
         b"clear" if args.is_empty() => {
             if let Some(id) = store.resolve(name)?.id {
@@ -133,13 +174,26 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             save(ctx, &*store, id, msg)?;
         }
         b"show" => {
-            let mut options = args;
+            enum Untracked {
+                None,
+                Include,
+                Only,
+            }
+            let mut untracked = if ctx.repo.config.boolean("stash.showincludeuntracked", false)? {
+                Untracked::Include
+            } else {
+                Untracked::None
+            };
+            let mut options = Vec::new();
             let mut selector = None;
-            if let Some((last, rest)) = args.split_last()
-                && !last.as_bytes().starts_with(b"-")
-            {
-                selector = Some(last.as_bytes());
-                options = rest;
+            for arg in args {
+                match arg.as_bytes() {
+                    b"-u" | b"--include-untracked" => untracked = Untracked::Include,
+                    b"--no-include-untracked" => untracked = Untracked::None,
+                    b"--only-untracked" => untracked = Untracked::Only,
+                    value if !value.starts_with(b"-") => selector = Some(value),
+                    _ => options.push(arg.clone()),
+                }
             }
             let Some((id, _)) = select(ctx, &*store, selector)? else {
                 return Ok(ExitStatus::Fatal);
@@ -147,16 +201,35 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             let objects = ctx.objects::<H>()?;
             let mut buf = Vec::new();
             let commit = validate(&objects, id, &mut buf)?;
-            let default = [OsString::from("--stat")];
-            let diff = LogDiff::parse(ctx, if options.is_empty() { &default } else { options })?;
+            if options.is_empty() {
+                if ctx.repo.config.boolean("stash.showstat", true)? {
+                    options.push(OsString::from("--stat"));
+                }
+                if ctx.repo.config.boolean("stash.showpatch", false)? {
+                    options.push(OsString::from("-p"));
+                }
+                if options.is_empty() {
+                    return Ok(ExitStatus::Success);
+                }
+            }
+            let diff = LogDiff::parse(ctx, &options)?;
             let mut out = Vec::new();
-            diff.render(
-                &objects,
-                revision::minimum(&ctx.repo.config, &objects)?,
-                commit.parents().next(),
-                commit.tree,
-                &mut out,
-            )?;
+            let minimum = revision::minimum(&ctx.repo.config, &objects)?;
+            let mut parents = commit.parents();
+            let base = parents.next().ok_or_else(|| Error::invalid("missing stash base"))?;
+            match (untracked, parents.nth(1)) {
+                (Untracked::Only, None) => (),
+                (Untracked::Only, Some(extra)) => {
+                    diff.render(&objects, minimum, None, revision::tree(&objects, extra, &mut Vec::new())?, &mut out)?
+                }
+                (Untracked::Include, Some(extra)) => diff.render_stash(
+                    &objects,
+                    minimum,
+                    [base, commit.tree, revision::tree(&objects, extra, &mut Vec::new())?],
+                    &mut out,
+                )?,
+                _ => diff.render(&objects, minimum, Some(base), commit.tree, &mut out)?,
+            }
             ctx.out.write_all(&out).map_err(crate::output_error)?;
         }
         b"create" | b"push" => return create(ctx, &*store, op == b"push", args, None),
@@ -472,6 +545,16 @@ pub(crate) fn create<H: HashKind>(
     })?;
     for (slot, actual) in index.slots().zip(scan.tracked.iter().copied()) {
         let e = index.entry(slot)?;
+        // Autostash concerns the superproject only. An unchanged gitlink
+        // need not be read as a blob or inspect its nested dirty files.
+        if capture.is_some()
+            && e.mode == 0o160000
+            && exact
+            && e.flags == Default::default()
+            && actual.is_none_or(|file| file.mode & 0o170000 == 0o040000)
+        {
+            continue;
+        }
         if e.flags.skip_worktree || e.flags.assume_valid || e.flags.intent_to_add || e.mode == 0o160000 {
             return Err(Error::unsupported("stash special index entry"));
         }

@@ -13,8 +13,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-struct Options<'a> {
-    trace: crate::options::Trace<'a>,
+struct Options {
     auto: bool,
     keep_largest: Option<bool>,
     quiet: bool,
@@ -24,25 +23,23 @@ struct Options<'a> {
     expiry: u64,
 }
 
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], trace: crate::options::Trace<'_>) -> Result<ExitStatus> {
-    start(ctx, args, None, trace)
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    start(ctx, args, None)
 }
 
 pub(super) fn maintenance(ctx: &mut Context<'_>, invocation: crate::maintenance::Invocation) -> Result<ExitStatus> {
-    start(ctx, &[], Some(invocation), crate::options::Trace::Off)
+    start(ctx, &[], Some(invocation))
 }
 
 fn start(
     ctx: &mut Context<'_>,
     args: &[OsString],
     invocation: Option<crate::maintenance::Invocation>,
-    trace: crate::options::Trace<'_>,
 ) -> Result<ExitStatus> {
     let (child, args) = background::enter(args)?;
     let cfg = &ctx.repo.config;
     let mut date = cfg.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago");
     let mut opts = Options {
-        trace,
         auto: false,
         keep_largest: None,
         quiet: false,
@@ -134,7 +131,7 @@ pub(super) fn too_many_loose<H: HashKind>(root: &Path, threshold: usize) -> bool
 
 fn collect<H: HashKind>(
     ctx: &mut Context<'_>,
-    opts: Options<'_>,
+    opts: Options,
     invocation: Option<crate::maintenance::Invocation>,
 ) -> Result<ExitStatus> {
     let cfg = &ctx.repo.config;
@@ -196,7 +193,7 @@ pub(super) fn check_auxiliary(ctx: &Context<'_>) -> Result<()> {
 
 fn finish_collection<H: HashKind>(
     ctx: &mut Context<'_>,
-    mut opts: Options<'_>,
+    opts: Options,
     invocation: Option<crate::maintenance::Invocation>,
     full: bool,
     host: OsString,
@@ -262,7 +259,7 @@ fn finish_collection<H: HashKind>(
         if opts.auto {
             args.push("--auto".into());
         }
-        opts.trace.builtin("pack-refs", &args);
+        fori_core::trace::builtin("pack-refs", &args);
         let status = refs::pack(ctx, &args)?;
         if status != ExitStatus::Success {
             return Ok(status);
@@ -270,7 +267,7 @@ fn finish_collection<H: HashKind>(
     }
     if expire_logs {
         let args = ["expire".into(), "--all".into()];
-        opts.trace.builtin("reflog", &args);
+        fori_core::trace::builtin("reflog", &args);
         let status = reflog::run(ctx, &args)?;
         if status != ExitStatus::Success {
             return Ok(status);

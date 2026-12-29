@@ -41,6 +41,9 @@ impl Repository {
     /// A repository-local override in the process environment belongs only
     /// to the top-level command, not to its in-process submodule operations.
     pub fn local_env(&self, key: &str) -> Option<OsString> {
+        if self.no_replace_objects && key == "GIT_NO_REPLACE_OBJECTS" {
+            return Some("1".into());
+        }
         if self.nested { None } else { env::var_os(key) }
     }
 
@@ -73,6 +76,9 @@ impl Repository {
         }
         if self.child_worktree {
             cmd.env("GIT_WORK_TREE", ".");
+        }
+        if self.no_replace_objects {
+            cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
         }
         if let Some(parameters) = &self.child_parameters {
             cmd.env("GIT_CONFIG_PARAMETERS", parameters);

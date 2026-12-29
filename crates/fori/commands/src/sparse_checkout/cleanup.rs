@@ -3,12 +3,13 @@ use crate::{Context, stage::Snapshot};
 use fori_core::{Error, HashKind, RepoPath, Result};
 use fori_repo::Ignore;
 use fori_work::{FileStat, checkout::Worktree};
-use std::io::{self, Write};
+use std::io::Write;
 
 #[derive(Default)]
 pub(super) struct Cleanup {
     pub(super) names: Vec<Vec<u8>>,
     pub(super) before: Vec<FileStat>,
+    pub(super) warnings: Vec<u8>,
 }
 
 pub(super) fn excluded<'a>(cone: &super::Cone, path: &'a [u8]) -> Option<&'a [u8]> {
@@ -26,6 +27,7 @@ impl Cleanup {
         base: &Snapshot<H>,
         rules: &Rules,
         tree: &Worktree,
+        protected: &[&[u8]],
     ) -> Result<Self> {
         let mut result = Self::default();
         let Matcher::Cone(cone) = &rules.0 else { return Ok(result) };
@@ -44,6 +46,12 @@ impl Cleanup {
                 continue;
             };
             previous = dir;
+            // Never enumerate an embedded repository or treat an ignored
+            // conflict as an untracked file eligible for removal.
+            let first = protected.partition_point(|p| *p < dir);
+            if protected.get(first).is_some_and(|path| path.starts_with(dir)) {
+                continue;
+            }
             let Some(root) = dir.strip_suffix(b"/") else { continue };
             let root = RepoPath::new(root)?;
             let Some(stat) = tree.stat(root)? else { continue };
@@ -79,7 +87,7 @@ impl Cleanup {
             }
             if untracked {
                 let _ = writeln!(
-                    io::stderr(),
+                    result.warnings,
                     "warning: directory '{}' contains untracked files, but is not in the sparse-checkout cone",
                     String::from_utf8_lossy(dir)
                 );

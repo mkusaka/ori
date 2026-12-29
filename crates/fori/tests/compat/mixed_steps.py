@@ -174,6 +174,8 @@ mergetool --tool=mixed --no-prompt -- a
 history fixup --dry-run HEAD
 merge-resolve initial -- HEAD initial
 merge-octopus initial -- HEAD other
+filter-branch --prune-empty -- other
+quiltimport --dry-run --patches=../quilt
 '''.strip().splitlines() if s.split()[0] in DRIVERS]
 
 PATCH = 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-first\n+patched\n'
@@ -213,6 +215,11 @@ def fixture(r, kind):
         # Never start a desktop tool or wait for confirmation during a replay.
         r.setup('config', 'mergetool.mixed.cmd', 'cp "$REMOTE" "$MERGED"')
         r.setup('config', 'mergetool.mixed.trustExitCode', 'true')
+    if 'filter-branch' in DRIVERS:
+        r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+    if 'quiltimport' in DRIVERS:
+        r.write('../quilt/series', b'a.patch\n')
+        r.write('../quilt/a.patch', MAIL.encode())
     r.write('../base', b'first\n')
     r.write('../theirs', b'theirs\n')
     pack, _ = incoming(r)
@@ -228,7 +235,14 @@ def coverage():
     missing = DRIVERS - {s.split()[0] for s in COMMANDS+EXTRA}
     if missing:
         raise ValueError(('missing command recipes', sorted(missing)))
-    print(len(DRIVERS), 'registered commands covered')
+    scheduled = {True: set(), False: set()}
+    for seed in range(170):
+        for step in series(seed, 100):
+            scheduled[step['fori']].add(step['args'][0])
+    for client, commands in scheduled.items():
+        if DRIVERS - commands:
+            raise ValueError(('unscheduled commands', 'fori' if client else 'git', sorted(DRIVERS - commands)))
+    print(len(DRIVERS), 'registered commands covered by both clients')
 
 
 def invocation(command, n):

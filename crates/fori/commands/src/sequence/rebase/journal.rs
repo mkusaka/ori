@@ -283,14 +283,16 @@ impl Journal {
         let todo = if todo.ends_with(b"\n\n") { todo.strip_suffix(b"\n").unwrap_or(todo) } else { todo };
         Ok((self.text.get(..offset).ok_or_else(|| Error::corrupt("missing rebase history"))?, todo))
     }
-    pub(super) fn advance(&self, ctx: &Context<'_>, number: usize) -> Result<()> {
+    pub(super) fn advance(&self, ctx: &Context<'_>, number: usize) -> Result<bool> {
         let (done, todo) = self.split(number)?;
-        write(ctx, "git-rebase-todo", todo)?;
+        if !state::save_todo(ctx, "rebase-merge/git-rebase-todo", todo)? {
+            return Ok(false);
+        }
         if number != 0 {
             write(ctx, "done", done)?;
             write(ctx, "msgnum", format!("{number}\n").as_bytes())?;
         }
-        Ok(())
+        Ok(true)
     }
     pub(super) fn finish(self, ctx: &Context<'_>) -> Result<()> {
         let dir = ctx.repo.layout.git_dir.join("rebase-merge");

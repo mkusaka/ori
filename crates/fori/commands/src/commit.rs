@@ -149,8 +149,18 @@ fn partial<H: HashKind>(
         .map(|arg| add::normalize(&ctx.repo.layout.prefix, arg.as_bytes()))
         .collect::<Result<Vec<_>>>()?;
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    if base.index.extension(b"sdir").is_some() || base.index.conflicts().next().is_some() {
-        return Err(Error::unsupported("partial commit with sparse or unmerged index"));
+    if base.index.conflicts().next().is_some() {
+        return Err(Error::unsupported("partial commit with unmerged index"));
+    }
+    if base.index.extension(b"sdir").is_some() {
+        if !opts.include {
+            return Err(Error::unsupported("private commit index with sparse directories"));
+        }
+        for path in &specs {
+            if !base.materialized(path)? {
+                return Err(Error::unsupported("commit path needs sparse index expansion"));
+            }
+        }
     }
     let mut undo = working::Updates::for_image(&base);
     let mut removed = Vec::new();
@@ -274,7 +284,11 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     } else {
         parents.extend(head.id);
     }
-    let mut reused = None;
+    let mut reused = opts.squash_message(ctx)?;
+    let squash = reused.is_some();
+    if squash && let Some(editor) = &mut editor {
+        editor.template = None;
+    }
     if let Some(rev) = &opts.reuse {
         let spec = [rev.as_bytes(), b"^{commit}"].concat();
         let source = revision::resolve::<H>(ctx, &spec)?;
@@ -302,9 +316,15 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         let mut bytes = Vec::new();
         objects.read(&id, &mut bytes)?;
         let commit = Commit::<H>::parse(&bytes)?;
-        if commit.headers().any(|h| h.value(b"encoding").is_some()) {
-            return Err(Error::unsupported("encoded autosquash target"));
-        }
+        // Autosquash subjects use the new commit's encoding, not logOutputEncoding.
+        let output = encoding.as_deref().unwrap_or(b"UTF-8");
+        let mut converted = Vec::new();
+        let commit = if commit.encoding().unwrap_or(b"UTF-8").eq_ignore_ascii_case(output) {
+            commit
+        } else {
+            let codec = crate::log::Encoding::parse(output)?;
+            Commit::<H>::parse(codec.convert(commit.encoding(), &bytes, &mut converted)?)?
+        };
         use message::Autosquash;
         prefix.extend_from_slice(match fixup {
             Autosquash::Fixup => b"fixup! ",
@@ -450,6 +470,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     let prepare_message = match &opts.reuse {
         Some(rev) => Hook::ReuseMessage(index, message_arg, rev),
         None if opts.supplied => Hook::PrepareMessage(index, message_arg),
+        None if squash => Hook::SquashMessage(index, message_arg),
         None => Hook::Draft(index, message_arg, editor.as_ref().is_some_and(|e| e.template.is_some())),
     };
     if ctx.commit_hook(prepare_message, opts.edit)? == Outcome::Veto {

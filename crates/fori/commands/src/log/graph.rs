@@ -1,0 +1,401 @@
+//! A lane names the next commit awaited by an edge. Each step replaces one
+//! lane with its parents, then routes duplicate edges back to their lane.
+use fori_core::{Error, HashKind, Id, Result};
+
+#[derive(Default)]
+pub(super) struct Settings {
+    pub enabled: bool,
+    pub limit: usize,
+    pub prefix: Vec<u8>,
+    pub linear: Option<Vec<u8>>,
+    pub boundary: bool,
+    pub oldest: Option<usize>,
+}
+
+struct Lane<H: HashKind> {
+    id: Id<H>,
+    color: usize,
+}
+
+pub(super) struct Graph<H: HashKind> {
+    lanes: Vec<Lane<H>>,
+    colors: Vec<Vec<u8>>,
+    color: usize,
+    limit: usize,
+    prior: usize,
+    spreading: bool,
+    last: Vec<Option<usize>>,
+    separate: bool,
+    header: Option<usize>,
+}
+
+#[derive(Default)]
+struct Row {
+    bytes: Vec<u8>,
+    width: usize,
+}
+impl Row {
+    fn push(&mut self, c: u8) {
+        self.bytes.push(c);
+        self.width += 1;
+    }
+    fn spaces(&mut self, n: usize) {
+        self.bytes.extend(std::iter::repeat_n(b' ', n));
+        self.width += n;
+    }
+    fn truncate(&mut self) {
+        self.push(b'~');
+        self.push(b' ');
+    }
+    fn finish(mut self, width: usize) -> Vec<u8> {
+        self.spaces(width.saturating_sub(self.width));
+        self.bytes
+    }
+}
+
+impl<H: HashKind> Graph<H> {
+    pub(super) fn new(settings: &Settings, paint: bool, config: Option<&[u8]>) -> Self {
+        let mut colors = Vec::new();
+        if paint {
+            let palette = config.unwrap_or(
+                b"red,green,yellow,blue,magenta,cyan,bold red,bold green,bold yellow,bold blue,bold magenta,bold cyan",
+            );
+            for word in palette.split(|&c| c == b',').map(<[u8]>::trim_ascii).filter(|w| !w.is_empty()) {
+                if let Ok(code) = crate::colour::parse(word) {
+                    colors.push(code);
+                }
+            }
+        }
+        Self {
+            lanes: Vec::new(),
+            color: colors.len().saturating_sub(1),
+            colors,
+            limit: if settings.limit == 0 { usize::MAX } else { settings.limit },
+            prior: 0,
+            spreading: false,
+            last: Vec::new(),
+            separate: false,
+            header: None,
+        }
+    }
+    fn edge(&self, row: &mut Row, color: usize, c: u8) {
+        if let Some(code) = self.colors.get(color) {
+            row.bytes.extend_from_slice(code);
+            row.push(c);
+            row.bytes.extend_from_slice(b"\x1b[m");
+        } else {
+            row.push(c);
+        }
+    }
+    pub(super) fn separator(&mut self) {
+        self.separate = true;
+    }
+
+    pub(super) fn end_header(&mut self, len: usize) {
+        self.header = Some(len);
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        id: Id<H>,
+        parents: &[Id<H>],
+        mark: u8,
+        prefix: &[u8],
+        body: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let at = self.lanes.iter().position(|l| l.id == id).unwrap_or(self.lanes.len());
+        let size = self.lanes.len().max(at + 1);
+        let merge = parents.len() > 1;
+        let mut next: Vec<Lane<H>> = Vec::new();
+        let mut route = Vec::new();
+        let mut width = 0usize;
+        let mut left = false;
+        let mut added = 0usize;
+        let mut joined = false;
+        let mut destinations = Vec::new();
+        for i in 0..size {
+            let ids = if i == at {
+                parents
+            } else if let Some(lane) = self.lanes.get(i) {
+                std::slice::from_ref(&lane.id)
+            } else {
+                continue;
+            };
+            if ids.is_empty() {
+                width += 2;
+            }
+            for (j, &target) in ids.iter().enumerate() {
+                if i == at && (merge || at == self.lanes.len()) {
+                    self.color = (self.color + 1) % self.colors.len().max(1);
+                }
+                let color = self.lanes.iter().find(|l| l.id == target).map_or(self.color, |l| l.color);
+                let dest = next.iter().position(|l| l.id == target).unwrap_or_else(|| {
+                    next.push(Lane { id: target, color });
+                    next.len() - 1
+                });
+                if i == at {
+                    destinations.push(dest);
+                }
+                let mut pos = width;
+                if merge && i == at && j == 0 {
+                    left = dest < i;
+                    added = parents.len() - 1 - usize::from(left);
+                    if left {
+                        pos = width.saturating_sub(((i - dest) * 2).saturating_sub(3).max(1));
+                    } else {
+                        width += 2;
+                    }
+                } else if i != at && added > 0 && width >= 2 && route.get(width - 2) == Some(&Some(dest)) {
+                    pos = width - 2;
+                    added = 0;
+                    joined = true;
+                } else {
+                    width += 2;
+                }
+                if route.len() <= pos {
+                    route.resize(pos + 1, None);
+                }
+                if let Some(slot) = route.get_mut(pos) {
+                    *slot = Some(dest);
+                }
+            }
+        }
+        width = width.min(self.limit.saturating_mul(2).saturating_add(2));
+        let dashes = parents.len().saturating_sub(2 + usize::from(left));
+        if std::mem::take(&mut self.separate) && (at + 1 >= size || dashes == 0) {
+            self.last.clear();
+            self.spreading = false;
+            let mut row = Row::default();
+            for (i, lane) in self.lanes.iter().enumerate() {
+                if i >= self.limit {
+                    row.truncate();
+                    break;
+                }
+                self.edge(&mut row, lane.color, b'|');
+                row.spaces(if i == at && parents.len() > 2 { (parents.len() - 2) * 2 } else { 1 });
+            }
+            out.extend_from_slice(prefix);
+            out.extend(row.finish(width));
+            out.push(b'\n');
+        }
+        if at + 1 < size {
+            for n in 0..dashes * 2 {
+                let mut row = Row::default();
+                for (i, lane) in self.lanes.iter().enumerate() {
+                    if i > at && i >= self.limit {
+                        row.truncate();
+                        break;
+                    }
+                    let slant = i > at && (n > 0 || self.spreading && i > self.prior);
+                    self.edge(&mut row, lane.color, if slant { b'\\' } else { b'|' });
+                    row.spaces(1 + if i == at { n } else { 0 });
+                }
+                out.extend_from_slice(prefix);
+                out.extend(row.finish(width));
+                out.push(b'\n');
+            }
+        }
+        let mut row = Row::default();
+        for i in 0..size {
+            if i == at {
+                row.push(mark);
+                if i >= self.limit {
+                    row.push(b' ');
+                    break;
+                }
+                for j in 0..dashes {
+                    if let Some(lane) = destinations.get(j + 2 + usize::from(left)).and_then(|&k| next.get(k)) {
+                        self.edge(&mut row, lane.color, b'-');
+                        if i + j + 1 >= self.limit {
+                            row.truncate();
+                            break;
+                        }
+                        self.edge(&mut row, lane.color, if j + 1 == dashes { b'.' } else { b'-' });
+                    }
+                }
+            } else if i >= self.limit {
+                row.truncate();
+                break;
+            } else if let Some(lane) = self.lanes.get(i) {
+                let c = if i > at && added > 0 {
+                    if added > 1 || self.spreading && i > self.prior { b'\\' } else { b'|' }
+                } else if self.last.get(i * 2 + 1) == Some(&Some(i))
+                    && route.get(i * 2).copied().flatten().is_none_or(|n| n < i)
+                {
+                    b'/'
+                } else {
+                    b'|'
+                };
+                self.edge(&mut row, lane.color, c);
+            }
+            row.push(b' ');
+        }
+        let (heading, patch) = body.split_at(self.header.take().unwrap_or(body.len()).min(body.len()));
+        let mut lines = heading.split_inclusive(|&c| c == b'\n');
+        let mut newline = false;
+        let mut emit = |row: Vec<u8>| {
+            if newline {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(prefix);
+            out.extend(row);
+            let text = lines.next().unwrap_or(b"\n");
+            out.extend_from_slice(text);
+            newline = !text.ends_with(b"\n");
+        };
+        emit(row.finish(width));
+        self.prior = at;
+        self.last.clear();
+        self.spreading = merge && added > 0;
+        if merge && (at < self.limit || destinations.first().is_some_and(|&n| n < self.limit)) {
+            let mut row = Row::default();
+            let mut bridge = None;
+            'outer: for i in 0..size {
+                if i == at {
+                    for (j, &dest) in destinations.iter().enumerate() {
+                        let Some(lane) = next.get(dest) else { continue };
+                        let c = match j + usize::from(!left) {
+                            0 => b'/',
+                            1 => b'|',
+                            _ => b'\\',
+                        };
+                        self.edge(&mut row, lane.color, c);
+                        if i + j / 2 >= self.limit && i + j / 2 <= self.lanes.len() {
+                            row.spaces(j % 2);
+                            row.truncate();
+                            break 'outer;
+                        }
+                        if c == b'\\' {
+                            if i + j.div_ceil(2) >= self.limit && j + 1 < parents.len() {
+                                row.truncate();
+                                break 'outer;
+                            }
+                            if added > 0 || j + 1 < parents.len() {
+                                row.push(b' ');
+                            }
+                        }
+                    }
+                    if added == 0 && !joined {
+                        row.push(b' ');
+                    }
+                } else if i >= self.limit {
+                    row.truncate();
+                    break;
+                } else if let Some(lane) = self.lanes.get(i) {
+                    self.edge(&mut row, lane.color, if i > at && added > 0 { b'\\' } else { b'|' });
+                    if i > at {
+                        if i + 1 < self.limit {
+                            row.push(b' ');
+                        }
+                    } else if !left || i + 1 != at {
+                        if let Some(color) = bridge {
+                            self.edge(&mut row, color, b'_');
+                        } else {
+                            row.push(b' ');
+                        }
+                    }
+                    if parents.first() == Some(&lane.id) {
+                        bridge = Some(lane.color);
+                    }
+                }
+            }
+            emit(row.finish(width));
+        }
+        self.lanes = next;
+        let mut budget = route.len();
+        while route.iter().enumerate().any(|(pos, &d)| d.is_some_and(|n| n != pos / 2)) {
+            if budget == 0 {
+                return Err(Error::invalid("invalid graph routing"));
+            }
+            budget -= 1;
+            let jump = self.collapse(&mut route)?;
+            self.last.clone_from(&route);
+            self.spreading = false;
+            let mut row = Row::default();
+            let mut horizontal = false;
+            for (pos, slot) in route.iter_mut().enumerate() {
+                if pos == self.limit.saturating_mul(2) {
+                    row.truncate();
+                }
+                let visible = pos / 2 < self.limit;
+                let Some(dest) = *slot else {
+                    if visible {
+                        row.push(b' ');
+                    }
+                    continue;
+                };
+                let c = if pos == 2 * dest {
+                    b'|'
+                } else if jump.is_some_and(|(to, end)| to == dest && pos != end) {
+                    horizontal = true;
+                    if pos != dest * 2 + 3 {
+                        *slot = None;
+                    }
+                    b'_'
+                } else {
+                    if horizontal && jump.is_some_and(|(_, end)| pos <= end) {
+                        *slot = None;
+                    }
+                    b'/'
+                };
+                if visible && let Some(lane) = self.lanes.get(dest) {
+                    self.edge(&mut row, lane.color, c);
+                }
+            }
+            emit(row.finish(width));
+        }
+        let mut pad = Row::default();
+        for (i, lane) in self.lanes.iter().enumerate() {
+            if i >= self.limit {
+                pad.truncate();
+                break;
+            }
+            self.edge(&mut pad, lane.color, b'|');
+            pad.push(b' ');
+        }
+        let padding = pad.finish(width);
+        for line in lines.chain(patch.split_inclusive(|&c| c == b'\n')) {
+            out.extend_from_slice(prefix);
+            out.extend_from_slice(&padding);
+            out.extend_from_slice(line);
+        }
+        Ok(())
+    }
+
+    // Advance all edges one cell left. Only one edge per row can span
+    // several columns horizontally without obscuring another crossing.
+    fn collapse(&self, route: &mut Vec<Option<usize>>) -> Result<Option<(usize, usize)>> {
+        let mut cells = vec![None; route.len()];
+        let mut jump = None;
+        for (i, &slot) in route.iter().enumerate() {
+            let Some(dest) = slot else { continue };
+            let mut pos = i;
+            if dest * 2 < i {
+                pos -= 1;
+                if let Some(other) = cells.get(pos).copied().flatten() {
+                    if other == dest {
+                        continue;
+                    }
+                    pos = pos.checked_sub(1).ok_or_else(|| Error::invalid("invalid graph edge"))?;
+                }
+                if jump.is_none() {
+                    jump = Some((dest, pos));
+                    for n in (dest * 2 + 3..i.saturating_sub(2)).step_by(2) {
+                        if let Some(cell) = cells.get_mut(n) {
+                            *cell = Some(dest);
+                        }
+                    }
+                }
+            }
+            if let Some(cell) = cells.get_mut(pos) {
+                *cell = Some(dest);
+            }
+        }
+        if cells.last() == Some(&None) {
+            cells.pop();
+        }
+        *route = cells;
+        Ok(jump)
+    }
+}

@@ -5,6 +5,7 @@ pub(crate) mod colour;
 mod combined;
 pub(crate) mod diff_pairs;
 mod dirstat;
+mod drivers;
 mod gitlinks;
 pub(crate) mod no_index;
 pub(crate) mod options;
@@ -12,6 +13,7 @@ mod pickaxe;
 pub(crate) mod queue;
 mod render;
 pub(crate) mod stats;
+mod stream;
 mod words;
 mod worktree;
 
@@ -38,6 +40,9 @@ enum Command {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let flags = args.iter().take_while(|s| s.as_bytes() != b"--");
+    if flags.clone().any(|s| s == "--stdin") {
+        return stream::run(ctx, args);
+    }
     if flags.clone().any(|s| matches!(s.as_bytes(), b"-s" | b"--no-patch"))
         && let Some(format) =
             flags.clone().find(|s| s.as_bytes().starts_with(b"--format=") || s.as_bytes().starts_with(b"--pretty="))
@@ -156,12 +161,34 @@ pub(crate) fn capture_diff(ctx: &mut Context<'_>, args: &[OsString], dest: &mut 
 }
 
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Result<ExitStatus> {
+    let mut dest = None;
+    let mut filtered;
+    let args = if command == Command::Diff
+        && args.iter().take_while(|a| *a != "--").any(|a| a.as_bytes().starts_with(b"--output="))
+    {
+        filtered = Vec::new();
+        let mut flags = true;
+        for arg in args {
+            if arg == "--" {
+                flags = false;
+            }
+            if flags && let Some(name) = arg.as_bytes().strip_prefix(b"--output=") {
+                dest = Some(ctx.cwd.join(std::ffi::OsStr::from_bytes(name)));
+            } else {
+                filtered.push(arg.clone());
+            }
+        }
+        filtered.as_slice()
+    } else {
+        args
+    };
     let (opts, revs, paths) = Options::parse(ctx, args, command)?;
     if command == Command::Diff && revs.len() >= 3 {
         let [result, left, right] = revs.as_slice() else {
             return Err(Error::unsupported("octopus combined diff"));
         };
-        if opts.cached
+        if dest.is_some()
+            || opts.cached
             || opts.reverse
             || opts.exit
             || opts.summary()
@@ -182,13 +209,29 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     }
     // A later child can refuse. Keep recursive output private and skip the
     // optional index refresh until every nested comparison has succeeded.
-    let mut buffered = (opts.patch && opts.submodule == options::Submodule::Diff).then(Vec::new);
+    let mut buffered = (dest.is_some() || opts.patch && opts.submodule == options::Submodule::Diff).then(Vec::new);
     let status = match ctx.repo.layout.format {
         Format::Sha1 => compare::<Sha1>(ctx, command, &opts, &revs, &paths, buffered.as_mut()),
         Format::Sha256 => compare::<Sha256>(ctx, command, &opts, &revs, &paths, buffered.as_mut()),
     }?;
     if let Some(bytes) = buffered {
-        ctx.out.write_all(&bytes).map_err(output_error)?;
+        if let Some(path) = dest {
+            use rustix::fs::{Mode, OFlags};
+            // Do not create or truncate a destination before the comparison succeeds.
+            let fd = rustix::fs::open(
+                &path,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::from_raw_mode(0o666),
+            )
+            .map_err(|e| Error::io("open diff output", &path, e.into()))?;
+            let mut file = std::fs::File::from(fd);
+            if !file.metadata().map_err(output_error)?.is_file() {
+                return Err(Error::invalid("expected regular diff output file"));
+            }
+            file.set_len(0).and_then(|()| file.write_all(&bytes)).map_err(output_error)?;
+        } else {
+            ctx.out.write_all(&bytes).map_err(output_error)?;
+        }
     }
     Ok(status)
 }
@@ -229,6 +272,7 @@ impl<H: HashKind> Output<'_, H> {
         }
         if self.opts.detection == Detection::Off
             && !self.opts.summary()
+            && self.opts.drivers.is_none()
             && !(self.opts.patch && self.opts.names != Names::None)
             && self.queue.pairs.len() >= 64
         {
@@ -242,7 +286,16 @@ impl<H: HashKind> Output<'_, H> {
         }
         let opts = self.opts;
         self.queue.detect(self.store, opts.detection, opts.threshold, opts.limit)?;
-        let changed = self.batches.render(&self.queue, opts, &mut self.render, self.links.as_ref())?;
+        if let Some(drivers) = &opts.drivers {
+            drivers.total.set(self.queue.pairs.len());
+        }
+        let changed = match self.batches.render(&self.queue, opts, &mut self.render, self.links.as_ref()) {
+            Err(error) if self.render.external_failed => {
+                self.out.write_all(&self.render.patch).map_err(output_error)?;
+                return Err(error);
+            }
+            result => result?,
+        };
         if (changed || opts.pickaxe.is_none())
             && let Some(id) = self.header.take()
         {
@@ -466,6 +519,9 @@ fn compare<H: HashKind>(
     {
         locked.check(ctx, plan.updates)?.refresh(ctx)?;
     }
+    if let Some(drivers) = &opts.drivers {
+        drivers.publish(ctx);
+    }
     Ok(if opts.exit && changed { ExitStatus::Failure } else { ExitStatus::Success })
 }
 
@@ -475,8 +531,25 @@ pub(crate) struct LogDiff {
     high: bool,
 }
 impl LogDiff {
+    pub(crate) fn converted<'a>(&self, path: &[u8], bytes: &'a [u8], mode: u32) -> Result<std::borrow::Cow<'a, [u8]>> {
+        if let Some(drivers) = &self.opts.drivers {
+            drivers.choose(path).convert(path, bytes, mode, false)
+        } else {
+            Ok(std::borrow::Cow::Borrowed(bytes))
+        }
+    }
+    pub(crate) fn publish_cache(&self, ctx: &Context<'_>) {
+        if let Some(drivers) = &self.opts.drivers {
+            drivers.publish(ctx);
+        }
+    }
     pub(crate) fn child_patches(&self) -> bool {
         self.opts.patch && self.opts.submodule != options::Submodule::Short
+    }
+
+    pub(crate) fn non_dense(mut self, enabled: bool) -> Self {
+        self.opts.non_dense = enabled;
+        self
     }
 
     pub(crate) fn stat_patch(&self) -> bool {
@@ -499,7 +572,59 @@ impl LogDiff {
         tree: Id<H>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        self.render_follow(None, store, minimum, (parent, tree), out, None).map(|_| ())
+        self.render_follow(None, &crate::show::Trees::new(store), minimum, (parent, tree), out, None).map(|_| ())
+    }
+    /// A stash with a third parent presents one virtual worktree, not two
+    /// diffs. Merge the changed paths before rename detection and stats;
+    /// never materialize the union in the index or write a tree to the ODB.
+    pub(crate) fn render_stash<H: HashKind>(
+        &self,
+        store: &ObjectStore<H>,
+        minimum: usize,
+        [base, work, extra]: [Id<H>; 3],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let reader = stage::Store(store);
+        let mut changes = std::collections::BTreeMap::new();
+        fori_diff::tree_to_tree(&reader, None, Some(extra), |c| {
+            changes.insert(c.path.to_vec(), (None, c.after));
+            Ok(())
+        })?;
+        if changes.is_empty() {
+            return self.render(store, minimum, Some(base), work, out);
+        }
+        fori_diff::tree_to_tree(&reader, None, Some(work), |c| {
+            if changes.contains_key(c.path) {
+                return Err(Error::invalid(format!(
+                    "worktree and untracked commit have duplicate entries: {}",
+                    String::from_utf8_lossy(c.path)
+                )));
+            }
+            Ok(())
+        })?;
+        let before = revision::tree(store, base, &mut Vec::new())?;
+        fori_diff::tree_to_tree(&reader, Some(before), Some(work), |c| {
+            changes.entry(c.path.to_vec()).and_modify(|(old, _)| *old = c.before).or_insert((c.before, c.after));
+            Ok(())
+        })?;
+        let mut output = Output {
+            store,
+            opts: &self.opts,
+            paths: &self.paths,
+            batches: Batches::new(store, minimum, false, self.high),
+            links: None,
+            queue: Queue::default(),
+            render: Render::default(),
+            out,
+            header: None,
+            changed: false,
+        };
+        for (path, (before, after)) in changes {
+            if before != after {
+                output.push(Change { path: &path, before, after, unmerged: false })?;
+            }
+        }
+        output.flush()
     }
     fn three<H: HashKind>(&self, ctx: &mut Context<'_>, [result, left, right]: [&[u8]; 3]) -> Result<ExitStatus> {
         let store = ctx.objects::<H>()?;
@@ -586,6 +711,7 @@ impl LogDiff {
                 patch: false,
                 names: Names::None,
                 pickaxe: None,
+                drivers: None,
                 words: None,
                 whitespace: None,
                 source: None,
@@ -623,13 +749,14 @@ impl LogDiff {
     pub(crate) fn render_follow<H: HashKind>(
         &self,
         ctx: Option<&Context<'_>>,
-        store: &ObjectStore<H>,
+        trees: &crate::show::Trees<'_, H>,
         minimum: usize,
         (parent, tree): (Option<Id<H>>, Id<H>),
         out: &mut Vec<u8>,
         follow: Option<&mut Vec<u8>>,
     ) -> Result<bool> {
-        let before = parent.map(|p| revision::tree(store, p, &mut Vec::new())).transpose()?;
+        let store = trees.store;
+        let before = parent.map(|p| trees.parent_tree(p)).transpose()?;
         let mut output = Output {
             store,
             opts: &self.opts,
@@ -643,7 +770,7 @@ impl LogDiff {
             changed: false,
         };
         if let Some(path) = follow {
-            tree_to_tree_with_limit(&stage::Store(store), before, Some(tree), self.opts.max_depth, |c| {
+            tree_to_tree_with_limit(trees, before, Some(tree), self.opts.max_depth, |c| {
                 if c.path == path || c.after.is_none() {
                     output.queue.add(c, false);
                 }
@@ -662,7 +789,7 @@ impl LogDiff {
             q.pairs.clear();
             q.pairs.push(selected);
         } else {
-            tree_to_tree_with_limit(&stage::Store(store), before, Some(tree), self.opts.max_depth, |c| output.push(c))?;
+            tree_to_tree_with_limit(trees, before, Some(tree), self.opts.max_depth, |c| output.push(c))?;
         }
         output.flush()?;
         Ok(output.changed)

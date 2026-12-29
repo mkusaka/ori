@@ -473,8 +473,14 @@ impl<H: HashKind> Inventory<H> {
                     }
                 }
                 if !connectivity {
-                    if let Err(err) = fori_odb::verify_bitmap_checksum::<H>(&pack.with_extension("bitmap")) {
-                        self.corrupt(err);
+                    let bitmap = pack.with_extension("bitmap");
+                    if let Err(err) = fori_odb::verify_bitmap_checksum::<H>(&bitmap) {
+                        if matches!(err.reason(), fori_core::Reason::Corrupt(_)) {
+                            bitmap_error(ctx, &bitmap);
+                            self.errors |= 1;
+                        } else {
+                            self.corrupt(err);
+                        }
                     }
                     if !opts.full {
                         if pack.with_extension("rev").try_exists().map_err(|e| Error::io("stat", &pack, e))? {
@@ -697,6 +703,10 @@ impl<H: HashKind> Inventory<H> {
     }
 }
 
+pub(super) fn bitmap_error(ctx: &Context<'_>, path: &Path) {
+    eprintln!("error: bitmap file '{}' has invalid checksum", diagnose::location(ctx, path).display());
+}
+
 fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let mut policy = Fsck::default();
@@ -741,7 +751,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         let check_graph = ctx.repo.config.boolean("core.commitgraph", true)?;
         let check_midx = ctx.repo.config.boolean("core.multipackindex", true)?;
         for dir in store.dirs().take(if opts.full { usize::MAX } else { 1 }) {
-            if check_midx && crate::multi_pack_index::verify(&store, dir, opts.progress)? != ExitStatus::Success {
+            if check_midx && crate::multi_pack_index::verify(ctx, &store, dir, opts.progress)? != ExitStatus::Success {
                 inventory.errors |= 1;
             }
             if check_graph

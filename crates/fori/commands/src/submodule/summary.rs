@@ -130,6 +130,7 @@ impl Summary {
             })?;
         }
         let mut out = Vec::new();
+        let mut diagnostics = Vec::new();
         for (path, (old, index, kind)) in links {
             if !selection.selected(&path)? {
                 continue;
@@ -147,6 +148,15 @@ impl Summary {
                         return Err(Error::unsupported("submodule summary with modified replacement blob"));
                     }
                 }
+                // The old gitlink's abbreviation is looked up from the
+                // child directory; a replacement file prevents that lookup.
+                diagnostics.extend_from_slice(b"fatal: exec 'rev-parse': cd to '");
+                diagnostics.extend_from_slice(&path);
+                diagnostics.extend_from_slice(if file.is_some() {
+                    b"' failed: Not a directory\n"
+                } else {
+                    b"' failed: No such file or directory\n"
+                });
                 let dir = root.join(std::ffi::OsStr::from_bytes(&path));
                 out.extend_from_slice(b"* ");
                 out.extend_from_slice(&rev_parse::relative(&ctx.cwd, &dir));
@@ -200,6 +210,7 @@ impl Summary {
             };
             self.describe(&child, old, new, kind, &display, &mut out)?;
         }
+        io::stderr().write_all(&diagnostics).map_err(output_error)?;
         ctx.out.write_all(&out).map_err(output_error)?;
         Ok(ExitStatus::Success)
     }

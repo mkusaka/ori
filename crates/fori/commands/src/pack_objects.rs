@@ -89,7 +89,7 @@ struct Selection<H: HashKind> {
 
 // Git pack-objects.h, pack_name_hash v1. Carry the prefix through the
 // tree stack so hashing a leaf never needs the complete path.
-fn name_hash(prefix: u32, path: &[u8]) -> u32 {
+pub(super) fn name_hash(prefix: u32, path: &[u8]) -> u32 {
     path.iter()
         .filter(|b| !b.is_ascii_whitespace())
         .fold(prefix, |hash, &b| (hash >> 2).wrapping_add(u32::from(b) << 24))
@@ -240,8 +240,20 @@ fn select<H: HashKind>(
                 }
             }
             if direct {
-                // Keep unreadable IDs for the normal walk to diagnose.
-                selection.bases.retain(|id| !matches!(reader.header(id), Ok((ObjectKind::Commit, _))));
+                let mut bytes = Vec::new();
+                let mut kept = 0;
+                for i in 0..selection.bases.len() {
+                    let id = selection.bases[i];
+                    let kind = match reader.header(&id)?.0 {
+                        ObjectKind::Tag => fori_history::peel(store, id, fori_history::Peel::Tags, &mut bytes)?.1,
+                        kind => kind,
+                    };
+                    if kind != ObjectKind::Commit {
+                        selection.bases[kept] = id;
+                        kept += 1;
+                    }
+                }
+                selection.bases.truncate(kept);
             }
         }
         let mut seen = HashSet::new();

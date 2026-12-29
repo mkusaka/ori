@@ -1,5 +1,6 @@
 pub(crate) mod config;
 pub(crate) mod diagnostics;
+mod http;
 pub(crate) mod local;
 pub(crate) mod map;
 mod negotiate;
@@ -51,7 +52,7 @@ pub(crate) fn transport_error(e: io::Error) -> Error {
             Ok(error) => error,
             Err(other) => Error::unsupported(other.to_string()),
         },
-        _ => Error::io("communicate with", "remote", e),
+        _ => e.downcast::<Error>().unwrap_or_else(|e| Error::io("communicate with", "remote", e)),
     }
 }
 
@@ -80,6 +81,9 @@ fn connection(config: &Config, url: &[u8]) -> Result<(Endpoint, Ssh)> {
     if !allowed(config, endpoint.protocol(), true)? {
         return Err(Error::invalid(format!("transport '{}' not allowed", endpoint.protocol())));
     }
+    if endpoint == Endpoint::Http {
+        http::settings(config, url)?;
+    }
     let setting = |key| config.get(key).map(|bytes| OsStr::from_bytes(bytes).to_owned());
     let ssh = Ssh { command: setting("core.sshCommand"), variant: setting("ssh.variant"), family: None };
     Ok((endpoint, ssh))
@@ -91,6 +95,9 @@ pub(crate) fn check_url(config: &Config, url: &[u8]) -> Result<()> {
 
 pub(crate) fn open_push(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negotiated> {
     let (endpoint, ssh) = connection(config, url)?;
+    if endpoint == Endpoint::Http {
+        return Negotiated::http(cwd, url, Version::V0, true, http::settings(config, url)?).map_err(transport_error);
+    }
     endpoint.open_push(cwd, &ssh).map_err(transport_error)
 }
 
@@ -137,6 +144,14 @@ fn open_at_depth(
         Some(Some(b"2")) | None => Version::V2,
         _ => return Err(Error::invalid("invalid protocol version")),
     };
+    if endpoint == Endpoint::Http {
+        if upload.is_some() || family.is_some() {
+            return Err(Error::unsupported("custom HTTP upload service or address family"));
+        }
+        return Negotiated::http(cwd, url, version, false, http::settings(config, url)?)
+            .map(Peer::Wire)
+            .map_err(transport_error);
+    }
     match (upload, depth) {
         (_, Some(depth)) => endpoint.open_lazy(cwd, &ssh, version, upload, depth),
         (Some(program), None) => endpoint.open_upload(cwd, &ssh, version, program),

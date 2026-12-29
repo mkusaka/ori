@@ -281,6 +281,11 @@ fn push<'a, H: HashKind>(
     let specs = if specs.is_empty() && !opts.tags { configured.clone() } else { specs };
     let mut plan = Plan::default();
     let fetch = remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
+    let alias_specs = if fetch.is_empty() && !opts.dry && !opts.plumbing {
+        remote.alias_fetch(config)?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     for lease in &opts.leases {
         let name = lease.split(|&b| b == b':').next().unwrap_or_default();
         if RefName::new(name).is_err() {
@@ -497,8 +502,9 @@ fn push<'a, H: HashKind>(
     if !opts.dry && !opts.plumbing {
         // --atomic applies to receive-pack. Each local tracking update has
         // its own reference transaction, including hook and reflog effects.
+        let tracking = if fetch.is_empty() { &alias_specs } else { &fetch };
         for row in &rows {
-            if let Some(name) = tracking_name(&fetch, row.change.name, &mut scratch)?
+            if let Some(name) = tracking_name(tracking, row.change.name, &mut scratch)?
                 && row.refusal.is_none()
                 && !matches!(row.decision, Decision::Reject(_))
             {

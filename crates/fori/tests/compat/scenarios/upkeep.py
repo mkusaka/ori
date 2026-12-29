@@ -249,6 +249,14 @@ def write_graph(r):
     yield step('-c', 'commitGraph.generationVersion=1', 'commit-graph', 'write')
     r.setup('commit-graph', 'verify')
     yield step('commit-graph', 'verify')
+    graph = r.root / '.git/objects/info/commit-graph'
+    graph.unlink()
+    r.setup('replace', 'HEAD', 'HEAD^')
+    yield step('commit-graph', 'write', '--reachable')
+    assert graph.is_file()
+    r.setup('--no-replace-objects', 'commit-graph', 'verify')
+    expected = r.setup('--no-replace-objects', '-c', 'core.commitGraph=false', 'rev-list', 'HEAD')
+    assert r.setup('--no-replace-objects', '-c', 'core.commitGraph=true', 'rev-list', 'HEAD') == expected
 
 
 def write_split(r):
@@ -323,6 +331,24 @@ def repack(r):
     r.setup('fsck', '--full')
     assert r.setup('cat-file', 'blob', oid.strip().decode()) == b'loosen from pack'
     yield step('fsck', '--unreachable')
+
+
+def bitmap_errors(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    directory = r.root / '.git/objects/pack'
+    r.setup('pack-objects', '.git/objects/pack/pack', data=r.setup('rev-parse', 'HEAD'))
+    before = set(directory.iterdir())
+    yield step('multi-pack-index', 'write', '--bitmap')
+    assert set(directory.iterdir()) == before
+    for cmd in (('repack', '-adbn'), ('multi-pack-index', 'write', '--bitmap')):
+        r.setup(*cmd)
+        bitmap, = directory.glob('*.bitmap')
+        data = bitmap.read_bytes()
+        bitmap.chmod(0o644)
+        bitmap.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        yield step('fsck')
+        bitmap.unlink()
 
 
 def midx(r):
@@ -489,6 +515,18 @@ def maintain_graph(r):
     assert not lock.exists()
 
 
+def graph_chunk(data, name, replacement):
+    chunk = next(i for i in range(8, 8 + data[6] * 12, 12) if data[i:i + 4] == name)
+    start = int.from_bytes(data[chunk + 4:chunk + 12], 'big')
+    end = int.from_bytes(data[chunk + 16:chunk + 24], 'big')
+    damaged = bytearray(data)
+    damaged[start:end] = replacement
+    for p in range(chunk + 16, 8 + (data[6] + 1) * 12, 12):
+        offset = int.from_bytes(data[p:p + 8], 'big') + len(replacement) - (end - start)
+        damaged[p:p + 8] = offset.to_bytes(8, 'big')
+    return damaged
+
+
 def graph_check(r):
     seed(r)
     yield step('commit-graph')
@@ -509,6 +547,8 @@ def graph_check(r):
         damaged[position] = 1 if position == 6 else 0
         graph.write_bytes(damaged)
         yield step('commit-graph', 'verify')
+        if position == 5:
+            yield step('log', '-1', '--format=%H')
     chunks = {data[i:i + 4]: int.from_bytes(data[i + 4:i + 12], 'big') for i in range(8, 8 + 12 * data[6], 12)}
     record = chunks[b'CDAT']
     width = 20 if r.algo == 'sha1' else 32
@@ -517,6 +557,8 @@ def graph_check(r):
         damaged[position] ^= 1
         graph.write_bytes(damaged)
         yield step('commit-graph', 'verify')
+        if position < record:
+            yield step('log', '-1', '--format=%H')
     parent = record + width
     graph.write_bytes(data[:parent] + (42).to_bytes(4, 'big') + data[parent + 4:])
     yield step('commit-graph', 'verify')
@@ -550,15 +592,33 @@ def graph_check(r):
         layer.chmod(0o644)
         layer.write_bytes(b'garbage\n')
         yield step('commit-graph', 'verify')
+        if digest == tip:
+            # Shorten only BASE, leaving the chunk directory well formed.
+            layer.write_bytes(graph_chunk(contents, b'BASE', b'ABCD'))
+            yield step('-c', 'core.commitGraph=true', 'log', '--format=%H')
+        layer.write_bytes(contents + b'\0' * 50 + b'\1')
+        yield step('commit-graph', 'verify', '--shallow')
         layer.write_bytes(contents)
     graph = directory / ('graph-' + base + '.graph')
     data = graph.read_bytes()
     graph.unlink()
-    graph.write_bytes(data + b'\0' * 50 + b'\1')
-    yield step('commit-graph', 'verify', '--shallow')
     graph.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
     yield step('commit-graph', 'verify')
     yield step('fsck', '--full')
+    graph.write_bytes(data)
+    parents = []
+    for name in ('left', 'middle', 'right'):
+        oid = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', name).strip().decode()
+        parents.extend(['-p', oid])
+    merge = r.setup('commit-tree', 'HEAD^{tree}', *parents, '-m', 'octopus').strip().decode()
+    r.setup('update-ref', 'HEAD', merge)
+    r.setup('commit-graph', 'write', '--reachable')
+    single = r.root / '.git/objects/info/commit-graph'
+    single.chmod(0o644)
+    single.write_bytes(graph_chunk(single.read_bytes(), b'EDGE', b''))
+    # A lazy walk of an unaffected parent must not diagnose an unused row.
+    for rev in (parents[1], 'HEAD'):
+        yield step('-c', 'core.commitGraph=true', 'log', '--format=%H', rev)
 
 
 cases = {'upkeep.count': count, 'upkeep.verify': verify,
@@ -566,7 +626,8 @@ cases = {'upkeep.count': count, 'upkeep.verify': verify,
          'upkeep.worktrees': worktree_roots, 'upkeep.named': named,
          'upkeep.write-whole': write_graph, 'upkeep.write-split': write_split,
          'upkeep.write-layout': write_layout, 'upkeep.prune-packed': prune_packed,
-         'upkeep.midx': midx, 'upkeep.repack': repack, 'upkeep.prune': prune,
+         'upkeep.midx': midx, 'upkeep.bitmap-errors': bitmap_errors,
+         'upkeep.repack': repack, 'upkeep.prune': prune,
          'upkeep.cruft': cruft, 'upkeep.maintain-graph': maintain_graph,
          'upkeep.gc': garbage_collect, 'upkeep.gc-expiry': gc_expiry,
          'upkeep.maintain-refs': maintain_refs, 'upkeep.maintain-register': register,

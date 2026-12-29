@@ -130,6 +130,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Requ
             b"--interactive" | b"-i" => interactive = true,
             b"-x" | b"--exec" => exec.push(args.next().ok_or_else(|| Error::invalid("missing exec command"))?),
             _ if arg.starts_with(b"--exec=") => exec.push(arg.strip_prefix(b"--exec=").unwrap_or_default()),
+            _ if arg.starts_with(b"-x") => exec.push(arg.strip_prefix(b"-x").unwrap_or_default()),
             b"--root" => root = true,
             b"--keep-base" => keep_base = true,
             b"--fork-point" => fork_point = Some(true),
@@ -176,8 +177,8 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Requ
     if interactive || autosquash == Some(true) {
         continue_pick::check_editor(ctx)?;
     }
-    if exec.iter().any(|s| s.trim_ascii().is_empty() || s.contains(&b'\n')) {
-        return Err(Error::invalid("invalid exec command"));
+    if !warn && let Some(message) = invalid_exec(&exec) {
+        return Err(Error::invalid(message));
     }
     if autostash {
         crate::pull::autostash::check(ctx)?;
@@ -347,13 +348,19 @@ fn prepare<H: HashKind>(
                 return Err(Error::unsupported("rebase conflict with modified identity"));
             }
             let pause = Pause::prepare(ctx, machine.objects, &scratch, step.base, original.tree, machine.minimum)?;
-            if folding {
-                return Err(Error::unsupported("fixup conflict"));
+            if folding
+                && (!matches!(mode, fold::Mode::Fixup | fold::Mode::Squash)
+                    || !picks.last().is_some_and(|p| p.mode == fold::Mode::Pick))
+            {
+                return Err(Error::unsupported("conflict within a fixup chain"));
             }
             picks.push(Pick { source, mode, plan: step, commit: Outcome::Conflict(pause) });
             break;
         }
-        let commit = if folding {
+        let redundant = step.merged.root == tree && original.tree != step.base;
+        let commit = if folding && redundant && request.redundant == Redundant::Drop {
+            Outcome::Drop
+        } else if folding {
             tree = step.merged.root;
             let body = fold::amend(machine.objects, picks.last(), tip, tree, mode, &mut step.text, &committer)?;
             tip = hash_object(ObjectKind::Commit, &body)?;
@@ -366,7 +373,7 @@ fn prepare<H: HashKind>(
             tree = original.tree;
             tip = source;
             Outcome::FastForward
-        } else if step.merged.root == tree && original.tree != step.base && request.redundant != Redundant::Keep {
+        } else if redundant && request.redundant != Redundant::Keep {
             if request.redundant == Redundant::Stop {
                 let pause = Pause::prepare(ctx, machine.objects, &scratch, step.base, original.tree, machine.minimum)?;
                 picks.push(Pick { source, mode, plan: step, commit: Outcome::Empty(pause) });
@@ -401,6 +408,7 @@ fn prepare<H: HashKind>(
         dynamic |= mode == fold::Mode::Reword || mode.edits_fold();
         picks.push(Pick { source, mode, plan: step, commit });
     }
+    fold::combine(machine.objects, &mut picks)?;
     Ok(Chain { pending, picks, start, end: Ready { tip, tree } })
 }
 
@@ -477,6 +485,18 @@ fn tracking(ctx: &mut Context<'_>, branch: Option<&[u8]>) -> Result<Option<Vec<u
     Ok(None)
 }
 
+fn invalid_exec(commands: &[&[u8]]) -> Option<&'static str> {
+    commands.iter().find_map(|cmd| {
+        if cmd.contains(&b'\n') {
+            Some("exec commands cannot contain newlines")
+        } else if cmd.iter().all(|c| c.is_ascii_whitespace() || *c == 0x0b) {
+            Some("empty exec command")
+        } else {
+            None
+        }
+    })
+}
+
 fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) -> Result<ExitStatus> {
     if let [arg] = args
         && matches!(
@@ -487,6 +507,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         return control::run::<H>(ctx, arg.as_bytes());
     }
     let mut request = parse(ctx, args, true)?;
+    if let Some(message) = invalid_exec(&request.exec) {
+        eprintln!("error: {message}");
+        return Ok(ExitStatus::Failure);
+    }
     let env = std::env::var_os("GIT_REFLOG_ACTION");
     request.action =
         if action.is_empty() { env.as_deref().map_or(b"rebase".as_slice(), OsStrExt::as_bytes) } else { action };
@@ -712,8 +736,38 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         eprintln!("error: The pre-rebase hook refused to rebase.");
         return Ok(ExitStatus::Failure);
     }
+    // Capture can reject an unsupported index. Do this before creating
+    // rebase-merge so that a refusal never leaves a live journal.
+    let mut captured = None;
+    if request.autostash
+        && crate::stash::create(ctx, &*refs, false, &["autostash".into()], Some(&mut captured))? != ExitStatus::Success
+    {
+        return Err(Error::invalid("cannot create autostash"));
+    }
     if request.interactive || request.autostash {
         journal.open(ctx, branch, before, onto, &request)?;
+    }
+    // The sequence editor is an external program: it can change tracked
+    // files even when it exits unsuccessfully. Record the receipt and put
+    // the worktree at the original tree before giving it control.
+    if let Some(id) = captured {
+        let hex = id.hex();
+        state::state(ctx, "rebase-merge/autostash", format!("{id}\n").as_bytes())?;
+        if !image.unchanged(&ctx.repo.layout.index_file) || refs.resolve(RefName::new(b"HEAD")?)?.id != Some(before) {
+            return Err(Error::invalid("repository changed while stashing"));
+        }
+        if !switch::transition(
+            ctx,
+            &objects,
+            None,
+            old,
+            (switch::Operation::Discard, switch::Ignored::Overwrite),
+            true,
+        )? {
+            return Ok(ExitStatus::Failure);
+        }
+        let short = revision::abbreviated(&objects, id, &hex, machine.minimum)?;
+        ctx.line(&[b"Created autostash: ".as_slice(), short].concat())?;
     }
     if request.interactive {
         let edited = (|| -> Result<_> {
@@ -728,6 +782,16 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
             }
             Ok(Some(next))
         })();
+        if !matches!(&edited, Ok(Some(_)))
+            && let Some(id) = captured
+        {
+            // Restore against the current index, preserving an editor's
+            // conflicting edits. If publication itself fails, keep the
+            // journal (including the autostash id) for recovery.
+            crate::pull::autostash::Saved::resume(ctx, id)
+                .and_then(|saved| saved.apply_detached(ctx))
+                .map_err(|err| Error::invalid(format!("cannot restore autostash after editor failure: {err}")))?;
+        }
         journal = match edited {
             Ok(Some(next)) => next,
             Ok(None) => {
@@ -750,33 +814,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
     {
         return Err(Error::corrupt("root rebase id mismatch"));
     }
-    if request.autostash {
-        let mut captured = None;
-        if crate::stash::create(ctx, &*refs, false, &["autostash".into()], Some(&mut captured))? != ExitStatus::Success
-        {
-            return Err(Error::invalid("cannot create autostash"));
-        }
-        if let Some(id) = captured {
-            let hex = id.hex();
-            state::state(ctx, "rebase-merge/autostash", format!("{id}\n").as_bytes())?;
-            if !image.unchanged(&ctx.repo.layout.index_file) || refs.resolve(RefName::new(b"HEAD")?)?.id != Some(before)
-            {
-                return Err(Error::invalid("repository changed while stashing"));
-            }
-            if !switch::transition(
-                ctx,
-                &objects,
-                None,
-                old,
-                (switch::Operation::Discard, switch::Ignored::Overwrite),
-                true,
-            )? {
-                return Ok(ExitStatus::Failure);
-            }
-            let short = revision::abbreviated(&objects, id, &hex, machine.minimum)?;
-            ctx.line(&[b"Created autostash: ".as_slice(), short].concat())?;
-        }
-    }
     let original = Original {
         original: before,
         checkout: Ready { tip: current, tree: old },
@@ -785,6 +822,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         labels: topology::Labels::new(),
     };
     chain.publish(ctx, &machine, &request, original, journal, None)
+}
+
+fn starts_fold(journal: &Journal, pos: usize) -> Result<bool> {
+    Ok(pos < journal.count()
+        && matches!(journal.line(pos)?.split(u8::is_ascii_whitespace).next(), Some(b"fixup" | b"f" | b"squash" | b"s")))
 }
 
 fn rewrite<H: HashKind>(data: &mut Vec<u8>, old: Id<H>, new: Id<H>) {
@@ -873,7 +915,11 @@ impl<H: HashKind> Chain<H> {
         let objects = machine.objects;
         let Original { original, checkout, branch, mut updates, mut labels } = original;
         let advice = ctx.repo.config.boolean("advice.mergeconflict", true)?;
-        let observed = journal.observed()
+        // A resumed journal is already public. In particular --skip resets
+        // the conflict before locking the todo, but must not check out the
+        // next pick until its todo update succeeds.
+        let observed = resume.is_some()
+            || journal.observed()
             || journal.edits_merge()
             || request.commit_hook
             || (resume.is_none() && (request.checkout_hook || request.detach_first));
@@ -945,12 +991,28 @@ impl<H: HashKind> Chain<H> {
             return Ok(ExitStatus::Failure);
         }
         let mut rewritten = Vec::new();
+        // Every member of a fixup chain maps to its final commit, not the
+        // temporary HEAD published while applying each intermediate patch.
+        let mut folding = Vec::new();
         let (onto, completed) = if let Some(saved) = resume {
             rewritten = saved.rewritten;
-            if let Some(source) = saved.resolved {
-                rewrite(&mut rewritten, source, self.start.tip);
+            folding = saved.folding;
+            folding.extend(saved.resolved);
+            if !starts_fold(&journal, saved.completed)? {
+                for source in folding.drain(..) {
+                    rewrite(&mut rewritten, source, self.start.tip);
+                }
             }
-            for name in ["message", "patch", "stopped-sha", "amend"] {
+            for name in [
+                "message",
+                "patch",
+                "stopped-sha",
+                "amend",
+                "message-fixup",
+                "message-squash",
+                "current-fixups",
+                "rewritten-pending",
+            ] {
                 let path = ctx.repo.layout.git_dir.join("rebase-merge").join(name);
                 if let Err(e) = std::fs::remove_file(&path)
                     && e.kind() != std::io::ErrorKind::NotFound
@@ -965,7 +1027,9 @@ impl<H: HashKind> Chain<H> {
                 journal.open(ctx, branch, original, self.start.tip, request)?;
             }
             updates.save(ctx)?;
-            journal.advance(ctx, 0)?;
+            if !journal.advance(ctx, 0)? {
+                return Ok(ExitStatus::Failure);
+            }
             let previous = refs.resolve(RefName::new(b"ORIG_HEAD")?)?.id;
             update(
                 ctx,
@@ -993,6 +1057,9 @@ impl<H: HashKind> Chain<H> {
         for _ in 0..skipped {
             picks.next();
         }
+        if skipped != 0 && starts_fold(&journal, skipped)? {
+            folding.push(initial);
+        }
         let mut cursor = completed;
         while cursor < journal.count() {
             let count = journal.count();
@@ -1001,10 +1068,20 @@ impl<H: HashKind> Chain<H> {
             cursor = number;
             // A post-commit hook can interrupt this pick. Keep all completed
             // mappings visible for upstream's --continue and post-rewrite.
-            if request.commit_hook && !rewritten.is_empty() {
+            if (request.commit_hook || pos == completed) && !rewritten.is_empty() {
                 state::state(ctx, "rebase-merge/rewritten-list", &rewritten)?;
             }
-            journal.advance(ctx, number)?;
+            if request.commit_hook && !folding.is_empty() {
+                let mut pending = Vec::new();
+                for id in &folding {
+                    pending.extend_from_slice(id.hex().as_bytes());
+                    pending.push(b'\n');
+                }
+                state::state(ctx, "rebase-merge/rewritten-pending", &pending)?;
+            }
+            if !journal.advance(ctx, number)? {
+                return Ok(ExitStatus::Failure);
+            }
             let line = journal.line(pos)?;
             if !request.quiet && line != b"noop" {
                 eprint!("Rebasing ({number}/{count})\r");
@@ -1079,6 +1156,27 @@ impl<H: HashKind> Chain<H> {
                     visible = tree;
                 }
             }
+            let next_folds = starts_fold(&journal, number)?;
+            let mut mapped = |ctx: &Context<'_>, rewritten: &mut Vec<u8>, head: Id<H>| -> Result<()> {
+                let pending = !folding.is_empty();
+                if !matches!(pick.commit, Outcome::Drop) {
+                    folding.push(pick.source);
+                }
+                if !next_folds {
+                    for source in folding.drain(..) {
+                        rewrite(rewritten, source, head);
+                    }
+                    if request.commit_hook && pending {
+                        let path = ctx.repo.layout.git_dir.join("rebase-merge/rewritten-pending");
+                        if let Err(err) = std::fs::remove_file(&path)
+                            && err.kind() != std::io::ErrorKind::NotFound
+                        {
+                            return Err(Error::io("remove", path, err));
+                        }
+                    }
+                }
+                Ok(())
+            };
             let editing = line.starts_with(b"edit ") || line.starts_with(b"e ");
             let reword = pick.mode == fold::Mode::Reword;
             let amend = |ctx: &mut Context<'_>, head: Id<H>, squash: Option<&[u8]>| {
@@ -1115,7 +1213,7 @@ impl<H: HashKind> Chain<H> {
                 if editing {
                     return stop(ctx, head, &rewritten);
                 }
-                rewrite(&mut rewritten, pick.source, head);
+                mapped(ctx, &mut rewritten, head)?;
                 continue;
             }
             if let Outcome::Empty(pause) = pick.commit {
@@ -1147,8 +1245,16 @@ impl<H: HashKind> Chain<H> {
                     return Ok(ExitStatus::Failure);
                 }
                 ctx.out.write_all(&step.output).map_err(crate::output_error)?;
-                state::state(ctx, "MERGE_MSG", &step.text)?;
-                state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
+                let combined = if matches!(pick.mode, fold::Mode::Fixup | fold::Mode::Squash) {
+                    Some(fold::stop(ctx, objects, head, pick.source, pick.mode, &folding, !next_folds)?)
+                } else {
+                    None
+                };
+                let text = combined.as_deref().unwrap_or(&step.text);
+                state::state(ctx, "MERGE_MSG", text)?;
+                if combined.is_none() {
+                    state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
+                }
                 let hex = pick.source.hex();
                 let short = revision::abbreviated(objects, pick.source, &hex, machine.minimum)?;
                 let short = String::from_utf8_lossy(short);
@@ -1164,19 +1270,26 @@ impl<H: HashKind> Chain<H> {
                 if machine.rerere {
                     crate::rerere::record::<H>(ctx)?;
                 }
-                pause.save(ctx, pick.source, &step.text)?;
+                pause.save(ctx, pick.source, text)?;
                 state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
-                eprintln!("Could not apply {short}... # {title}");
+                if combined.is_some() {
+                    // Git sequencer.c:error_with_patch for a failed fixup.
+                    eprintln!(
+                        "You can amend the commit now, with\n\n  git commit --amend \n\nOnce you are satisfied with your changes, run\n\n  git rebase --continue"
+                    );
+                } else {
+                    eprintln!("Could not apply {short}... # {title}");
+                }
                 return Ok(ExitStatus::Failure);
             }
             state::auto_merge(ctx, pick.plan.merged.root, None)?;
-            if pick.mode.edits_fold() {
+            if pick.mode.edits_fold() && !matches!(pick.commit, Outcome::Drop) {
                 state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
                 let Some(id) = amend(ctx, head, Some(&pick.plan.text))? else { return Ok(ExitStatus::Failure) };
                 head = id;
                 Self::relink(picks.as_mut_slice(), head)?;
                 state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
-                rewrite(&mut rewritten, pick.source, head);
+                mapped(ctx, &mut rewritten, head)?;
                 continue;
             }
             if matches!(pick.mode, fold::Mode::Pick | fold::Mode::Reword) {
@@ -1199,7 +1312,7 @@ impl<H: HashKind> Chain<H> {
                     head = edited;
                     Self::relink(picks.as_mut_slice(), head)?;
                 }
-                rewrite(&mut rewritten, pick.source, head);
+                mapped(ctx, &mut rewritten, head)?;
                 continue;
             }
             if let Outcome::Commit(id, _) = pick.commit {
@@ -1207,6 +1320,8 @@ impl<H: HashKind> Chain<H> {
                     b" (edit): "
                 } else if reword {
                     b" (reword): "
+                } else if pick.mode == fold::Mode::PartialSquash {
+                    b" (squash): "
                 } else if pick.mode != fold::Mode::Pick {
                     b" (fixup): "
                 } else {
@@ -1239,7 +1354,6 @@ impl<H: HashKind> Chain<H> {
                 if editing {
                     return stop(ctx, head, &rewritten);
                 }
-                rewrite(&mut rewritten, pick.source, head);
             } else {
                 state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", None)?;
                 state::finish_merge(ctx, refs)?;
@@ -1249,6 +1363,7 @@ impl<H: HashKind> Chain<H> {
                     String::from_utf8_lossy(title)
                 );
             }
+            mapped(ctx, &mut rewritten, head)?;
         }
         if branch != b"detached HEAD" {
             let log = [request.action, b" (finish): ", branch, b" onto ", onto.hex().as_bytes()].concat();

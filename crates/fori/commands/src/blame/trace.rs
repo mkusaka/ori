@@ -84,7 +84,7 @@ fn blob<'s, H: HashKind>(
     }
 }
 
-fn lookup<H: HashKind>(
+pub(super) fn lookup<H: HashKind>(
     store: &mut Reader<'_, H>,
     mut tree: Id<H>,
     path: &[u8],

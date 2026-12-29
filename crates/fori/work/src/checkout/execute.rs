@@ -75,6 +75,7 @@ fn inspect(
 /// scoped writes. Only a successful writer produces a completion token.
 pub struct BatchWriter<'a, H: HashKind> {
     tree: &'a Worktree,
+    directories: &'a std::collections::HashSet<Vec<u8>>,
     files: &'a WriteSet<'a, H>,
     stats: &'a mut [StatData],
     workers: usize,
@@ -90,7 +91,7 @@ impl<H: HashKind> BatchWriter<'_, H> {
         let bad = || Error::invalid("checkout batch length");
         let (files, rest) = self.files.split_at_checked(bodies.len()).ok_or_else(bad)?;
         let (stats, remaining) = self.stats.split_at_mut_checked(bodies.len()).ok_or_else(bad)?;
-        let error = self.tree.write_batch(files, bodies, stats, self.workers, self.workers > 1)?;
+        let error = self.tree.write_batch(files, bodies, stats, self.workers, self.workers > 1, self.directories)?;
         self.failure = self.failure.or(error);
         self.files = rest;
         self.stats = remaining;
@@ -113,7 +114,7 @@ impl<H: HashKind> BatchWriter<'_, H> {
             let files = self.files.get(range.clone()).ok_or_else(bad)?;
             let data = bodies.get(range.clone()).ok_or_else(bad)?;
             let stats = self.stats.get_mut(range).ok_or_else(bad)?;
-            let error = self.tree.write_batch(files, data, stats, self.workers, self.workers > 1)?;
+            let error = self.tree.write_batch(files, data, stats, self.workers, self.workers > 1, self.directories)?;
             failure = failure.or(error);
             start = end.saturating_add(1);
         }
@@ -132,6 +133,17 @@ impl Worktree {
     /// reports collisions only after checking actual disk identities.
     pub fn for_clone(mut self) -> Self {
         self.cloning = true;
+        // A clone may explicitly disable ignoreCase for attribute matching
+        // even on a case-insensitive volume. Detect aliasing independently;
+        // replace_alias still verifies the actual file identities.
+        if !self.ignore_case
+            && let (Ok(a), Ok(b)) = (
+                fs::statat(&self.root, ".git", AtFlags::SYMLINK_NOFOLLOW),
+                fs::statat(&self.root, ".GIT", AtFlags::SYMLINK_NOFOLLOW),
+            )
+        {
+            self.ignore_case = (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino);
+        }
         self
     }
 
@@ -505,6 +517,7 @@ impl Worktree {
         stats: &mut [StatData],
         workers: usize,
         parallel: bool,
+        directories: &std::collections::HashSet<Vec<u8>>,
     ) -> Result<Option<Error>> {
         if workers > 1 && files.len() > 1 {
             let mid = files.len() / 2;
@@ -512,8 +525,8 @@ impl Worktree {
             let (left, right) = bodies.split_at(mid);
             let (x, y) = stats.split_at_mut(mid);
             let (first, second) = crate::tracked::split(
-                || self.write_batch(a, left, x, workers / 2, parallel),
-                || self.write_batch(b, right, y, workers.div_ceil(2), parallel),
+                || self.write_batch(a, left, x, workers / 2, parallel, directories),
+                || self.write_batch(b, right, y, workers.div_ceil(2), parallel, directories),
             )?;
             return Ok(first.or(second));
         }
@@ -522,8 +535,8 @@ impl Worktree {
         let mut failure = None;
         let mut parent = None;
         for (((name, item), body), stat) in files.iter().zip(bodies).zip(stats) {
-            if self.cloning
-                && item.mode == 0o120000
+            if item.mode == 0o120000
+                && (self.cloning || (self.ignore_case && directories.contains(&self.fold(*name))))
                 && self.stat(*name)?.is_some_and(|file| file.mode & 0o170000 == 0o040000)
             {
                 continue;
@@ -664,7 +677,10 @@ impl Worktree {
             if begin < i && (i - begin == page_size || prior.is_some() || directory) {
                 let files = plan.files.get(begin..i).ok_or_else(|| Error::invalid("checkout batch"))?;
                 let out = stats.get_mut(begin..i).ok_or_else(|| Error::invalid("checkout stats"))?;
-                let Written(error) = load(files, BatchWriter { tree: self, files, stats: out, workers, failure })?;
+                let Written(error) = load(
+                    files,
+                    BatchWriter { tree: self, directories: &directories, files, stats: out, workers, failure },
+                )?;
                 failure = error;
                 begin = i;
             }
@@ -676,7 +692,7 @@ impl Worktree {
                     collisions
                         .extend(plan.files.iter().map(|pair| pair.0).filter(|p| self.fold(*p).starts_with(&prefix)));
                 }
-                if !self.cloning || item.mode != 0o120000 {
+                if item.mode != 0o120000 {
                     self.replace_directory(
                         *name,
                         plan,
@@ -699,7 +715,10 @@ impl Worktree {
         if begin < plan.files.len() {
             let files = plan.files.get(begin..).ok_or_else(|| Error::invalid("checkout batch"))?;
             let out = stats.get_mut(begin..).ok_or_else(|| Error::invalid("checkout stats"))?;
-            let Written(error) = load(files, BatchWriter { tree: self, files, stats: out, workers, failure })?;
+            let Written(error) = load(
+                files,
+                BatchWriter { tree: self, directories: &directories, files, stats: out, workers, failure },
+            )?;
             failure = error;
         }
         if !collisions.is_empty() {

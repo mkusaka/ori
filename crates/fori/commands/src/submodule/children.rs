@@ -96,6 +96,74 @@ pub(crate) fn merge_child<'a>(ctx: &Context<'_>, path: &[u8], out: &'a mut dyn W
     open(ctx, path, name, out)
 }
 
+/// A manifest supplies a name and policy, never a fetch destination. Only
+/// a previously cloned repository's own remote configuration supplies URLs.
+pub(crate) struct FetchLink {
+    pub name: Vec<u8>,
+    pub path: Vec<u8>,
+    pub policy: Option<Vec<u8>>,
+    url: Option<Vec<u8>>,
+}
+
+pub(crate) fn fetch_manifest<H: HashKind>(ctx: &Context<'_>, image: &Snapshot<H>) -> Result<fori_repo::Config> {
+    mapping::load_from(ctx.repo.layout.worktree.as_deref(), image, || ctx.objects::<H>())
+}
+
+pub(crate) fn historical_manifest(bytes: &[u8]) -> Result<fori_repo::Config> {
+    mapping::parse(bytes)
+}
+
+impl FetchLink {
+    pub(crate) fn new(ctx: &Context<'_>, cfg: &fori_repo::Config, path: &[u8]) -> Result<Self> {
+        mapping::validate(path)?;
+        let modules = mapping::by_path(cfg)?;
+        let module = modules.get(path);
+        let name = module.map_or(path, |m| m.name);
+        let key = [b"submodule.".as_slice(), name, b".fetchrecursesubmodules"].concat();
+        let policy = cfg
+            .entries()
+            .chain(ctx.repo.config.entries())
+            .filter(|(_, k, _)| *k == key)
+            .map(|(_, _, v)| v.unwrap_or(b"true").to_vec())
+            .next_back();
+        Ok(Self {
+            name: name.to_vec(),
+            path: path.to_vec(),
+            policy,
+            url: module.and_then(|m| m.url).map(<[u8]>::to_vec),
+        })
+    }
+
+    pub(crate) fn open(&self, ctx: &Context<'_>, indexed: bool) -> Result<Option<Repository>> {
+        if let Some(root) = &ctx.repo.layout.worktree {
+            if !indexed && !Selection::new(ctx, &[])?.active(ctx, &self.name, &self.path)? {
+                return Ok(None);
+            }
+            if let Some(cwd) = foreach::populated(&ctx.repo, root, &self.path, &self.name)? {
+                let child = Repository::discover_child(&cwd, &ctx.overrides)?;
+                if child.layout.worktree.as_ref() != Some(&cwd) || child.layout.common_dir != child.layout.git_dir {
+                    return Err(Error::unsupported("redirected submodule fetch"));
+                }
+                return Ok(Some(child));
+            }
+            let dot = mapping::directory(root, &self.path)?.join(".git");
+            if dot.try_exists().map_err(|e| Error::io("inspect", &dot, e))? {
+                return Err(Error::invalid("invalid submodule repository"));
+            }
+        }
+        let modules = mapping::directory(&ctx.repo.layout.common_dir, b"modules")?;
+        let dir = mapping::directory(&modules, &self.name)?;
+        if !dir.try_exists().map_err(|e| Error::io("inspect", &dir, e))? {
+            return Ok(None);
+        }
+        Ok(Some(Repository::discover_absorbed(&dir, &ctx.overrides)?))
+    }
+
+    pub(crate) fn remote<'a>(&self, ctx: &Context<'_>, child: &'a Repository) -> Result<&'a [u8]> {
+        super::remote::name(ctx, child, self.url.as_deref())
+    }
+}
+
 impl Children {
     pub(crate) fn active<H: HashKind>(ctx: &Context<'_>, snapshot: &Snapshot<H>) -> Result<Self> {
         let config = mapping::load(ctx, snapshot)?;

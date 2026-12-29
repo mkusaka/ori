@@ -92,8 +92,11 @@ pub(super) fn repository(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Opt
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let input = split(args);
     let mut opts = Options { unified: super::options::configured_patch(&ctx.config)?, ..Options::default() };
+    let (mut external, mut textconv) = (true, true);
     for arg in &input.flags {
         match arg.as_bytes() {
+            b"--ext-diff" | b"--no-ext-diff" => external = arg == "--ext-diff",
+            b"--textconv" | b"--no-textconv" => textconv = arg == "--textconv",
             b"--exit-code" => (),
             b"--quiet" => opts.quiet = true,
             b"-R" => opts.reverse = true,
@@ -113,13 +116,10 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
     if input.paths.len() < 2 {
         return Ok(usage());
     }
-    if ctx.config.get("diff.external").is_some()
-        || std::env::var_os("GIT_EXTERNAL_DIFF").is_some()
-        || ctx.config.entries().any(|(_, key, _)| key.ends_with(b".textconv"))
-    {
-        return Err(Error::unsupported("standalone diff driver"));
-    }
     opts.patch = opts.names == Names::None && !opts.summary();
+    if opts.patch {
+        opts.drivers = super::drivers::Drivers::build(None, &ctx.config, &ctx.cwd, external, textconv)?;
+    }
     if ctx.config.boolean("diff.renames", true)? {
         opts.detection = super::Detection::Renames;
     }

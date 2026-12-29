@@ -724,6 +724,25 @@ def interrupted(r, command, *args):
     assert code == 1
 
 
+def scissors_continue(mode):
+    def run(r):
+        divergence(r, mode != 'clean')
+        if mode != 'late':
+            r.setup('config', 'commit.cleanup', 'scissors')
+        if mode == 'clean':
+            r.setup('merge', '--no-commit', 'topic')
+        else:
+            interrupted(r, 'merge', 'topic')
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+        if mode == 'late':
+            r.setup('config', 'commit.cleanup', 'scissors')
+        yield step('merge', '--continue')
+        assert (r.root / '.git/COMMIT_EDITMSG').read_bytes().count(b' >8 ') == 1
+        assert (b'# Conflicts:' in r.setup('log', '-1', '--format=%B')) == (mode == 'late')
+    return run
+
+
 def resolved(command):
     def run(r):
         divergence(r, True)
@@ -817,6 +836,40 @@ def blocked_replay(r):
     assert (r.root / 'file').read_bytes() == dirty
     assert (r.root / '.git/sequencer/todo').is_file()
     r.setup('cherry-pick', '--quit')
+
+
+def invalid_exec(r):
+    divergence(r, False)
+    for command in ('', ' ', 'a\nb'):
+        yield step('rebase', '-x', command, '@')
+        assert not (r.root / '.git/rebase-merge').exists()
+
+
+def locked_todo(command):
+    def run(r):
+        divergence(r, True)
+        r.setup('switch', '-q', 'topic')
+        r.write('b', b'next\n')
+        r.setup('add', 'b')
+        r.setup('commit', '-qm', 'second')
+        if command == 'rebase':
+            interrupted(r, command, 'main')
+            name = '.git/rebase-merge/git-rebase-todo'
+        else:
+            r.setup('switch', '-q', 'main')
+            interrupted(r, command, 'main..topic')
+            name = '.git/sequencer/todo'
+        tip = r.setup('rev-parse', 'HEAD')
+        todo = (r.root / name).read_bytes()
+        r.write(name + '.lock', b'other writer\n')
+        yield step(command, '--skip')
+        assert r.setup('rev-parse', 'HEAD') == tip and not (r.root / 'b').exists()
+        assert (r.root / name).read_bytes() == todo
+        assert (r.root / (name + '.lock')).read_bytes() == b'other writer\n'
+        (r.root / (name + '.lock')).unlink()
+        yield step(command, '--continue')
+        assert (r.root / 'b').read_bytes() == b'next\n'
+    return run
 
 
 def locked_replay(r):
@@ -1097,15 +1150,136 @@ def rebase_message(fold):
     return run
 
 
+def capture_rewrites(r):
+    r.write('.git/hooks/post-rewrite', b'#!/bin/sh\nif test "$1" = rebase; then cat >rewrites; fi\n')
+    (r.root / '.git/hooks/post-rewrite').chmod(0o755)
+
+
+def rebase_rerere_lock(action):
+    def run(r):
+        divergence(r, True)
+        r.setup('config', 'rerere.enabled', 'true')
+        r.setup('config', 'rerere.lockTimeout', '0')
+        interrupted(r, 'rebase', 'topic')
+        git = r.root / '.git'
+        rr = (git / 'MERGE_RR').read_bytes()
+        stages = r.setup('ls-files', '-u')
+        assert rr and stages
+        r.write('.git/MERGE_RR.lock', b'held\n')
+        yield step('rebase', '--' + action)
+        assert (git / 'rebase-merge').is_dir() and (git / 'MERGE_RR').read_bytes() == rr
+        assert r.setup('ls-files', '-u') == stages
+        (git / 'MERGE_RR.lock').unlink()
+        yield step('rebase', '--' + action)
+        assert not (git / 'rebase-merge').exists() and not (git / 'MERGE_RR').exists()
+    return run
+
+
+def rebase_amend_staged(target):
+    def run(r):
+        divergence(r, False)
+        capture_rewrites(r)
+        source = r.setup('rev-parse', 'HEAD').strip()
+        r.env['GIT_SEQUENCE_EDITOR'] = ('read -r a < "$1"; '
+                                        'printf "edit %s\\n" "${a#pick }" > "$1"; :')
+        r.setup('rebase', '-i', target)
+        parent = r.setup('rev-parse', 'HEAD^')
+        r.write('more', b'new content\n')
+        r.setup('add', 'more')
+        yield step('rebase', '--continue')
+        assert r.setup('rev-parse', 'HEAD^') == parent
+        assert r.setup('show', 'HEAD:more') == b'new content\n'
+        assert (r.root / 'rewrites').read_bytes() == source + b' ' + r.setup('rev-parse', 'HEAD')
+    return run
+
+
+def rebase_fold_conflict(pattern):
+    def run(r):
+        r.setup('commit', '-qm', 'base', '--allow-empty')
+        capture_rewrites(r)
+        for name in ('one', 'two', 'three', 'four'):
+            r.write('conflict', name.encode() + b'\n')
+            r.setup('add', 'conflict')
+            r.setup('commit', '-qm', name)
+        commands = ''.join(('squash ' if x == 's' else 'fixup ') + '%s\\n' for x in pattern)
+        r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; read -r c; read -r d; } < "$1"; '
+                                        'printf "%s\\n' + commands + '" "$a" "${c#pick }"' +
+                                        (' "${d#pick }"' if len(pattern) > 1 else '') + ' > "$1"; :')
+        r.env['GIT_EDITOR'] = 'echo edit >> calls; echo ONCE >> "$1"; :'
+        yield step('rebase', '-i', 'HEAD~4')
+        assert (r.root / '.git/rebase-merge/current-fixups').is_file()
+        r.write('conflict', b'three\n')
+        r.setup('add', 'conflict')
+        yield step('rebase', '--continue')
+        assert r.setup('log', '-1', '--format=%B').count(b'ONCE') == (2 if pattern == 'fs' else 1)
+        mappings = (r.root / 'rewrites').read_bytes().splitlines()
+        assert len(mappings) == len(pattern) + 1 and {row.split()[1] for row in mappings} == {r.setup('rev-parse', 'HEAD').strip()}
+    return run
+
+
+def rebase_multi_fold(pattern):
+    def run(r):
+        divergence(r, False)
+        capture_rewrites(r)
+        for name in ('b', 'c', 'd'):
+            r.write(name, b'new\n')
+            r.setup('add', name)
+            r.setup('commit', '-qm', name)
+        commands = ''.join(('squash ' if x == 's' else 'fixup ') + '%s\\n' for x in pattern)
+        r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; read -r c; read -r d; } < "$1"; '
+                                        'printf "%s\\n' + commands + '" "$a" "${b#pick }" "${c#pick }" "${d#pick }" > "$1"; :')
+        r.env['GIT_EDITOR'] = 'echo edit >> calls; echo ONCE >> "$1"; :'
+        yield step('rebase', '-i', 'HEAD~4')
+        calls = r.root / 'calls'
+        if 's' in pattern:
+            assert calls.read_bytes() == b'edit\n'
+            assert (r.root / '.git/COMMIT_EDITMSG').read_bytes().startswith(b'# This is a combination of 4 commits.\n')
+        else:
+            assert not calls.exists()
+        mappings = (r.root / 'rewrites').read_bytes().splitlines()
+        assert len(mappings) == 4 and {row.split()[1] for row in mappings} == {r.setup('rev-parse', 'HEAD').strip()}
+    return run
+
+
+def rebase_squash_resolution(r):
+    divergence(r, True)
+    capture_rewrites(r)
+    r.write('more', b'next\n')
+    r.setup('add', 'more')
+    r.setup('commit', '-qm', 'next')
+    commits = r.setup('rev-list', '--reverse', 'topic..HEAD').splitlines()
+    r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; } < "$1"; '
+                                    'printf "%s\\nsquash %s\\n" "$a" "${b#pick }" > "$1"; :')
+    interrupted(r, 'rebase', '-i', 'topic')
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    yield step('rebase', '--continue')
+    new = r.setup('rev-parse', 'HEAD').strip()
+    assert (r.root / 'rewrites').read_bytes().splitlines() == [old + b' ' + new for old in commits]
+    assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'topic')
+
+
+def rebase_skip_mapping(r):
+    divergence(r, True)
+    capture_rewrites(r)
+    source = r.setup('rev-parse', 'HEAD').strip()
+    interrupted(r, 'rebase', 'topic')
+    yield step('rebase', '--skip')
+    assert (r.root / 'rewrites').read_bytes() == source + b' ' + r.setup('rev-parse', 'topic')
+
+
 def rebase_fixup(autosquash):
     def run(r):
         divergence(r, False)
+        capture_rewrites(r)
+        first = r.setup('rev-parse', 'HEAD').strip()
         if autosquash:
             r.write('more', b'more\n')
             r.setup('add', 'more')
             r.setup('commit', '-qm', 'more')
         r.write('file', b'fixed main\n')
         r.setup('commit', '-qam', 'fixup! main')
+        fixup = r.setup('rev-parse', 'HEAD').strip()
         if autosquash:
             yield step('rebase', '--autosquash', 'topic')
         else:
@@ -1113,6 +1287,8 @@ def rebase_fixup(autosquash):
                                             'printf "%s\\nfixup %s\\n" "$a" "${b#pick }" > "$1"; :')
             yield step('rebase', '-i', 'HEAD~2')
         assert r.setup('log', '-1', '--format=%s', '--', 'file') == b'main\n'
+        new = r.setup('rev-parse', 'HEAD^' if autosquash else 'HEAD').strip()
+        assert (r.root / 'rewrites').read_bytes().splitlines()[:2] == [first + b' ' + new, fixup + b' ' + new]
     return run
 
 
@@ -1166,6 +1342,32 @@ def rebase_exec_reload(mode):
             expect = [b'edited', b'edited'] if mode == 'amend' else [b'more', b'extra']
             assert r.setup('log', '-2', '--format=%s').splitlines() == expect
     return run
+
+
+def rebase_exec_staged(r):
+    divergence(r, False)
+    interrupted(r, 'rebase', '--exec', 'false', 'HEAD^')
+    r.write('added', b'local\n')
+    r.setup('add', 'added')
+    tip = r.setup('rev-parse', 'HEAD')
+    yield step('rebase', '--continue')
+    assert r.setup('rev-parse', 'HEAD') == tip and r.setup('show', ':added') == b'local\n'
+    assert (r.root / '.git/rebase-merge').is_dir()
+
+
+def rebase_exec_fast_forward(r):
+    divergence(r, False)
+    r.write('more', b'more\n')
+    r.setup('add', 'more')
+    r.setup('commit', '-qm', 'more')
+    old = r.setup('rev-parse', 'HEAD')
+    r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; } < "$1"; '
+                                    'printf "%s\\nexec false\\n%s\\n" "$a" "$b" > "$1"; :')
+    interrupted(r, 'rebase', '-i', 'HEAD~2')
+    r.env['GIT_COMMITTER_DATE'] = '1700000800 +0000'
+    yield step('rebase', '--continue')
+    assert r.setup('rev-parse', 'HEAD') == old
+    yield step('rebase', '-xecho one', '@^')
 
 
 def rebase_exec_dirty(r):
@@ -1499,6 +1701,14 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-reword': rebase_message(None), 'sequence.rebase-squash': rebase_message('squash'),
          'sequence.rebase-fixup-edit': rebase_message('fixup -c'),
          'sequence.rebase-fixup': rebase_fixup(False), 'sequence.rebase-autosquash': rebase_fixup(True),
+         'sequence.rebase-skip-mapping': rebase_skip_mapping,
+         'sequence.rebase-squash-resolution': rebase_squash_resolution,
+         **{'sequence.rebase-fold-' + k: rebase_multi_fold(k) for k in ('sss', 'fsf', 'sff', 'fff')},
+         **{'sequence.rebase-fold-conflict-' + k: rebase_fold_conflict(k) for k in ('ff', 'fs', 'f', 's')},
+         'sequence.rebase-amend-staged': rebase_amend_staged('topic'),
+         'sequence.rebase-amend-fast': rebase_amend_staged('HEAD~'),
+         'sequence.rebase-rr-abort': rebase_rerere_lock('abort'),
+         'sequence.rebase-rr-skip': rebase_rerere_lock('skip'),
          'sequence.rebase-resolve-undo': rebase_resolve_undo,
          'sequence.rebase-updates': rebase_updates(False), 'sequence.rebase-updates-stop': rebase_updates(True),
          'sequence.rebase-autostash': rebase_autostash(False),
@@ -1514,6 +1724,10 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.random-rebase': random_history('rebase'), 'sequence.random-merge': random_history('merge'),
          'sequence.rerere-commit': rerere_commit, 'sequence.staged': staged_replay,
          'sequence.linked': linked_replay, 'sequence.dirty': dirty_replay, 'sequence.blocked': blocked_replay, 'sequence.lock': locked_replay,
+         'sequence.todo-lock': locked_todo('cherry-pick'), 'sequence.rebase-todo-lock': locked_todo('rebase'),
+         'sequence.rebase-invalid-exec': invalid_exec,
+         'sequence.rebase-exec-fast-forward': rebase_exec_fast_forward,
+         'sequence.rebase-exec-staged': rebase_exec_staged,
          'merge.described': described_merge, 'merge.ours': ours_merge,
          'merge.conflict-cache': conflict_cache,
          'merge.unrelated': unrelated_merge, 'merge.favor': merge_favor, 'sequence.mainline': replay_mainline, 'sequence.editor': replay_editor,
@@ -1545,6 +1759,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'merge.squash-conflict': squash('conflict'), 'merge.rename': rename_merge, 'merge.editor': edit_merge,
          'sequence.continue': resolved('cherry-pick'), 'sequence.range-continue': range_continue,
          'sequence.revert-continue': resolved('revert'), 'merge.continue': resolved('merge'),
+         **{'merge.continue-scissors-' + k: scissors_continue(k) for k in ('clean', 'conflict', 'late')},
          'sequence.abort': replay_abort, 'sequence.range-abort': range_abort, 'sequence.range-skip': range_skip,
          'merge.abort': abort_merge, 'sequence.replay': replay, 'sequence.conflict': replay_conflict, 'sequence.range': replay_range,
          'merge.pending-hooks': pending_hooks, 'merge.refused': ff_refused, 'merge.forced': forced_merge,

@@ -112,7 +112,13 @@ impl Style {
         if self.has(TAB) && prefix.contains(&b'\t') {
             errors.push("tab in indent");
         }
+        if self.has(INCOMPLETE) && !line.ends_with(b"\n") {
+            errors.push("no newline at the end of file");
+        }
         errors.join(", ")
+    }
+    pub(super) fn symlink(self) -> Self {
+        Self { mask: self.mask & !INCOMPLETE, ..self }
     }
     pub(crate) fn eof(self) -> bool {
         self.has(EOF)

@@ -82,11 +82,11 @@ fn ten_of_twenty_thousand() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(READS.get(), 0);
     let mut graph = Output::default();
     let result = crate::options::dispatch(
-        &["-C".into(), root.0.clone().into_os_string(), "log".into(), "--graph".into()],
+        &["-C".into(), root.0.clone().into_os_string(), "log".into(), "--graph".into(), "-35".into()],
         &mut graph,
-    );
-    assert!(matches!(result, Err(ref e) if matches!(e.reason(), fori_core::Reason::Unsupported(_))));
-    assert!(graph.bytes.is_empty());
-    println!("log --graph: explicitly unsupported before any stdout");
+    )?;
+    assert!(matches!(result, crate::ExitStatus::Success));
+    assert_eq!(graph.bytes, run(&["log", "--graph", "-35"], b"")?);
+    assert_eq!(graph.first, run(&["log", "--graph", "-1"], b"")?.len());
     Ok(())
 }

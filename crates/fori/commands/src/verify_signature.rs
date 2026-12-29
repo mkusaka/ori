@@ -112,21 +112,16 @@ fn verify<H: HashKind>(
     Ok(status)
 }
 
-pub(crate) fn verify_tag<H: HashKind>(
-    ctx: &mut Context<'_>,
-    raw: &[u8],
-    verbose: bool,
-    raw_status: bool,
-    name: &[u8],
-    id: fori_core::Id<H>,
-    format: Option<&mut VerifiedFormat<'_>>,
-) -> Result<bool> {
-    let tag = Tag::<H>::parse(raw)?;
+pub(crate) fn split_tag<'a, H: HashKind>(
+    tag: &Tag<'_, H>,
+    raw: &'a [u8],
+    unsigned: &'a mut Vec<u8>,
+) -> Result<(&'a [u8], &'a [u8])> {
     // A compatibility-hash signature is a folded header, not part of the
     // detached signature's payload (Git parse_signature/remove_signature).
     let invalid = || Error::corrupt("tag signature range");
     let mut offset = raw.len();
-    let mut unsigned = Vec::new();
+    unsigned.clear();
     let mut start = 0;
     for (_, span) in tag.signatures() {
         if span.end == raw.len() {
@@ -143,6 +138,21 @@ pub(crate) fn verify_tag<H: HashKind>(
         unsigned.extend_from_slice(body.get(start..).ok_or_else(invalid)?);
         unsigned.as_slice()
     };
+    Ok((payload, armor))
+}
+
+pub(crate) fn verify_tag<H: HashKind>(
+    ctx: &mut Context<'_>,
+    raw: &[u8],
+    verbose: bool,
+    raw_status: bool,
+    name: &[u8],
+    id: fori_core::Id<H>,
+    format: Option<&mut VerifiedFormat<'_>>,
+) -> Result<bool> {
+    let tag = Tag::<H>::parse(raw)?;
+    let mut unsigned = Vec::new();
+    let (payload, armor) = split_tag(&tag, raw, &mut unsigned)?;
     if verbose {
         ctx.out.write_all(payload).map_err(output_error)?;
     }

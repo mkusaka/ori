@@ -10,6 +10,9 @@ use fori_core::{Format, HashKind, Id};
 use std::io;
 use std::io::{BufReader, Read, Write};
 
+#[path = "http/channel.rs"]
+mod channel;
+use channel::Channel;
 mod fetch;
 mod object_info;
 pub mod push;
@@ -84,14 +87,20 @@ enum Greeting {
 }
 
 pub struct Negotiated {
-    upload: Upload,
+    upload: Channel,
     caps: Capabilities,
     greeting: Greeting,
 }
 
+fn remote_error(bytes: &[u8]) -> io::Error {
+    let text = String::from_utf8_lossy(bytes.strip_suffix(b"\n").unwrap_or(bytes));
+    let text: String = text.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+    io::Error::new(io::ErrorKind::InvalidData, fori_core::Error::invalid(format!("remote error: {text}")))
+}
+
 fn line<R: Read>(reader: &mut Reader<R>) -> io::Result<Option<&[u8]>> {
     match reader.read()? {
-        Packet::Data(bytes) if bytes.starts_with(b"ERR ") => Err(invalid("remote service refused request")),
+        Packet::Data(bytes) if let Some(message) = bytes.strip_prefix(b"ERR ") => Err(remote_error(message)),
         Packet::Data(bytes) => Ok(Some(bytes.strip_suffix(b"\n").unwrap_or(bytes))),
         Packet::Flush => Ok(None),
         _ => Err(invalid("unexpected marker in advertisement")),
@@ -122,8 +131,22 @@ fn discover<R: Read>(reader: &mut Reader<R>) -> io::Result<(Capabilities, Greeti
 }
 
 impl Negotiated {
-    pub fn start(mut upload: Upload) -> io::Result<Self> {
-        let (caps, greeting) = discover(&mut Reader::new(&mut upload.output))?;
+    pub fn start(upload: Upload) -> io::Result<Self> {
+        Self::begin(Channel::Stream(upload))
+    }
+
+    pub fn http(
+        cwd: &std::path::Path,
+        url: &[u8],
+        version: crate::process::Version,
+        push: bool,
+        settings: crate::http_settings::Settings,
+    ) -> io::Result<Self> {
+        Self::begin(Channel::http(cwd, url, version, push, settings)?)
+    }
+
+    fn begin(mut upload: Channel) -> io::Result<Self> {
+        let (caps, greeting) = discover(&mut Reader::new(&mut upload))?;
         Ok(Self { upload, caps, greeting })
     }
 
@@ -138,11 +161,13 @@ impl Negotiated {
         if self.format() != H::FORMAT {
             return Err(invalid("remote uses a different object format"));
         }
-        let mut reader = Reader::new(BufReader::new(&mut self.upload.output));
+        if matches!(self.greeting, Greeting::V2) {
+            self.upload.request(&protocol::ls_refs::<H>(self.caps.unborn)?)?;
+        }
+        let mut reader = Reader::new(BufReader::new(&mut self.upload));
         let mut shallow = Vec::new();
         match self.greeting {
             Greeting::V2 => {
-                self.upload.input.write_all(&protocol::ls_refs::<H>(self.caps.unborn)?)?;
                 while let Some(bytes) = line(&mut reader)? {
                     let item = protocol::reference(bytes)?;
                     check_name(item.name)?;
@@ -189,7 +214,7 @@ fn check_name(name: &[u8]) -> io::Result<()> {
 }
 
 pub struct Session<H: HashKind> {
-    upload: Upload,
+    upload: Channel,
     caps: Capabilities,
     legacy: bool,
     thin: bool,
@@ -202,8 +227,10 @@ impl<H: HashKind> Session<H> {
     }
 
     pub fn finish(mut self) -> io::Result<()> {
-        if self.legacy {
-            self.upload.input.write_all(b"0000")?;
+        if self.legacy
+            && let Channel::Stream(child) = &mut self.upload
+        {
+            child.input.write_all(b"0000")?;
         }
         self.upload.finish()
     }

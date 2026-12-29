@@ -148,6 +148,24 @@ pub(crate) fn edit_todo(ctx: &Context<'_>, editor: std::ffi::OsString, template:
     std::fs::read(&path).map(Some).map_err(|e| Error::io("read", path, e))
 }
 
+/// The named lock is the sequencer's exclusion protocol. An anonymous
+/// temporary file plus rename would bypass another writer's reservation.
+pub(crate) fn save_todo(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<bool> {
+    let path = ctx.repo.layout.git_dir.join(name);
+    let mut lock = match fori_core::Lock::take(&path, 0o666) {
+        Ok(lock) => lock,
+        Err(err) if matches!(err.reason(), fori_core::Reason::Locked(_)) => {
+            let relative = path.strip_prefix(ctx.root()?).unwrap_or(&path);
+            eprintln!("error: could not lock '{}': File exists", relative.display());
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
+    lock.write_all(data).map_err(|e| Error::io("write", &path, e))?;
+    lock.commit()?;
+    Ok(true)
+}
+
 pub(crate) fn state(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {
     let path = ctx.repo.layout.git_dir.join(name);
     let mut file = fori_core::TempFile::new(&ctx.repo.layout.git_dir, 0o666)?;

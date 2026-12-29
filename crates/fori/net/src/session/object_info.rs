@@ -1,7 +1,7 @@
 use super::{Greeting, Negotiated, invalid, line, protocol};
 use crate::packet::{Packet, Reader};
 use fori_core::{HashKind, Id, ObjectKind};
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader};
 
 impl Negotiated {
     /// A metadata query must never fetch the objects or trust a reordered reply.
@@ -27,8 +27,8 @@ impl Negotiated {
             Packet::Data(&oid).encode(&mut request)?;
         }
         Packet::Flush.encode(&mut request)?;
-        self.upload.input.write_all(&request)?;
-        let mut reader = Reader::new(BufReader::new(&mut self.upload.output));
+        self.upload.request(&request)?;
+        let mut reader = Reader::new(BufReader::new(&mut self.upload));
         if line(&mut reader)? != Some(b"size") || line(&mut reader)? != Some(b"type") {
             return Err(invalid("unexpected object-info fields"));
         }

@@ -26,8 +26,11 @@ impl Codec {
             Self::Latin1
         } else if is(b"ascii") || is(b"us-ascii") {
             Self::Ascii
+        } else if is(b"eucjp") {
+            Self::Legacy(encoding_rs::EUC_JP)
         } else if let Some(codec) = encoding_rs::Encoding::for_label_no_replacement(label)
-            && codec.is_ascii_compatible()
+            // ISO-2022-JP shifts back to ASCII for Git's header delimiters.
+            && (codec.is_ascii_compatible() || codec == encoding_rs::ISO_2022_JP)
         {
             Self::Legacy(codec)
         } else {

@@ -306,16 +306,9 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
             return Ok(ExitStatus::Success);
         }
     }
-    if cfg.boolean("core.usereplacerefs", true)? && ctx.repo.local_env("GIT_NO_REPLACE_OBJECTS").is_none() {
-        let mut replacements = false;
-        crate::ranges::ref_pages(refs.as_ref(), b"refs/replace/", |page| {
-            replacements |= page.rows().next().is_some();
-            Ok(())
-        })?;
-        if replacements {
-            return Ok(ExitStatus::Success);
-        }
-    }
+    // Like Git's commit-graph builtin, write from the physical objects
+    // even when replacement refs exist. Graph construction uses the raw
+    // store, and walks applying replacements bypass the graph.
     let mut tips = Vec::new();
     let mut scratch = Vec::new();
     let packs = dir.join("pack");

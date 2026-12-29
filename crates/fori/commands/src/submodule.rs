@@ -5,6 +5,7 @@ pub(crate) mod children;
 mod deinit;
 mod edit;
 mod foreach;
+mod fresh;
 mod mapping;
 mod remote;
 mod selection;
@@ -117,6 +118,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 pub(crate) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let [action, rest @ ..] = args
+        && action == "clone"
+    {
+        return fresh::helper(ctx, rest);
+    }
     if let [action, rest @ ..] = args
         && action == "update"
     {
@@ -244,8 +250,15 @@ fn execute<H: HashKind>(
                         io::stderr(),
                         "Submodule '{}' ({}) registered for path '{}'",
                         String::from_utf8_lossy(module.name),
-                        String::from_utf8_lossy(&value),
-                        String::from_utf8_lossy(entry.path)
+                        String::from_utf8_lossy(if value.contains(&b'@') && value.windows(3).any(|s| s == b"://") {
+                            b"<redacted>"
+                        } else {
+                            &value
+                        }),
+                        String::from_utf8_lossy(&crate::rev_parse::relative(
+                            &ctx.cwd,
+                            &root.join(std::ffi::OsStr::from_bytes(entry.path))
+                        ))
                     );
                 }
             }

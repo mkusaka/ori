@@ -36,7 +36,7 @@ pub(crate) struct Update<'a, H: HashKind> {
     pub entry: Entry,
     pub action: Action,
     pub failed: bool,
-    force: bool,
+    pub(crate) force: bool,
 }
 
 pub(crate) fn prepare<'a, H: HashKind>(

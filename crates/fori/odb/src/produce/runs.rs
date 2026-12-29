@@ -18,6 +18,15 @@ struct Record {
     row: u32,
     crc: u32,
 }
+impl Record {
+    fn checked<'a>(&self, bytes: &'a [u8], from: usize, to: usize) -> Result<&'a [u8]> {
+        let raw = bytes.get(from..to).ok_or_else(invalid)?;
+        if crc32fast::hash(raw) != self.crc {
+            return Err(Error::corrupt("bad packed object CRC"));
+        }
+        Ok(raw)
+    }
+}
 pub(super) struct Source<'a, H: HashKind> {
     index: &'a PackIndex<H>,
     file: File,
@@ -119,7 +128,7 @@ impl<'a, H: HashKind> Source<'a, H> {
         }
         // Rows are already in physical order. Only a delta needs a
         // lookup, and its base must precede it in the destination.
-        let mut written = Vec::with_capacity(self.records.len());
+        let mut written = Vec::new();
         let mut rest = self.records.as_slice();
         while let Some(first) = rest.first() {
             let start = first.start;
@@ -138,6 +147,7 @@ impl<'a, H: HashKind> Source<'a, H> {
             if count == 0 {
                 // A single large entry is streamed instead of sizing a
                 // buffer from a pair of offsets in an untrusted index.
+                written.reserve(rest.len());
                 self.large(first, opts, out, &mut written, fallback, buf)?;
                 rest = rest.get(1..).ok_or_else(invalid)?;
                 continue;
@@ -147,14 +157,18 @@ impl<'a, H: HashKind> Source<'a, H> {
             let size = group.last().ok_or_else(invalid)?.end.checked_sub(start).ok_or_else(invalid)?;
             let bytes = buf.get_mut(..size as usize).ok_or_else(invalid)?;
             self.file.read_exact_at(bytes, start).map_err(|e| Error::io("read pack", &self.index.path, e))?;
+            // A contiguous selection of whole objects can be sent in
+            // one write without building a table of destination offsets.
+            if group.len() == self.records.len() && out.rows.is_none() && self.whole_span(bytes, start)? {
+                out.stats.reused += group.len();
+                return out.send(bytes);
+            }
+            written.reserve(group.len() + rest.len());
             let mut span = 0..0;
             for rec in group {
                 let a = (rec.start - start) as usize;
                 let b = (rec.end - start) as usize;
-                let raw = bytes.get(a..b).ok_or_else(invalid)?;
-                if crc32fast::hash(raw) != rec.crc {
-                    return Err(Error::corrupt("bad packed object CRC"));
-                }
+                let raw = rec.checked(bytes, a, b)?;
                 if a != span.end {
                     flush(out, bytes, &mut span)?;
                     span = a..a;
@@ -184,6 +198,20 @@ impl<'a, H: HashKind> Source<'a, H> {
             flush(out, bytes, &mut span)?;
         }
         Ok(())
+    }
+    fn whole_span(&self, bytes: &[u8], start: u64) -> Result<bool> {
+        let mut at = start;
+        for rec in &self.records {
+            if rec.start != at {
+                return Ok(false);
+            }
+            let mut raw = rec.checked(bytes, (at - start) as usize, (rec.end - start) as usize)?;
+            if !matches!(pack::header::<H>(&mut raw, at)?.0, Entry::Whole(_)) {
+                return Ok(false);
+            }
+            at = rec.end;
+        }
+        Ok(true)
     }
     fn locate(
         &self,

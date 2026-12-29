@@ -27,6 +27,7 @@ impl Slot {
 pub struct Image<H: HashKind> {
     index: Index<H>,
     delta: Option<Vec<u8>>,
+    shared: Option<Box<Index<H>>>,
 }
 impl<H: HashKind> Deref for Image<H> {
     type Target = Index<H>;
@@ -36,7 +37,7 @@ impl<H: HashKind> Deref for Image<H> {
 }
 impl<H: HashKind> Image<H> {
     pub fn empty() -> Self {
-        Self { index: Index::empty(), delta: None }
+        Self { index: Index::empty(), delta: None, shared: None }
     }
     pub fn open(bytes: Vec<u8>, timestamp: Timestamp, nanoseconds: bool) -> Result<Self> {
         Self::open_with(bytes, timestamp, nanoseconds, |_| Err(Error::unsupported("split index requires shared base")))
@@ -49,7 +50,11 @@ impl<H: HashKind> Image<H> {
         if index.shared_id()?.is_some() {
             return Err(Error::unsupported("split index requires shared base"));
         }
-        Ok(Self { index, delta: None })
+        Ok(Self { index, delta: None, shared: None })
+    }
+    /// Keep the base for subsequent delta writes, distinct from sparse expansion.
+    pub fn shared_base(&self) -> Option<&Index<H>> {
+        self.shared.as_deref()
     }
     /// `shared` is called only with the checksum requested by a split index.
     pub fn open_with(
@@ -62,9 +67,9 @@ impl<H: HashKind> Image<H> {
         if let Some(id) = index.shared_id()? {
             let base = Index::parse(shared(id)?)?;
             let expanded = index.expand_at(&base, timestamp, nanoseconds)?;
-            Ok(Self { index: expanded, delta: Some(index.bytes) })
+            Ok(Self { index: expanded, delta: Some(index.bytes), shared: Some(Box::new(base)) })
         } else {
-            Ok(Self { index, delta: None })
+            Ok(Self { index, delta: None, shared: None })
         }
     }
     /// Expand sparse directories before issuing slots. The lock still has to
@@ -91,7 +96,7 @@ impl<H: HashKind> Image<H> {
             }
         }
         let index = Index::parse_at(writer.finish(None, false)?, timestamp, nanoseconds)?;
-        Ok(Self { index, delta: Some(self.index.bytes) })
+        Ok(Self { index, delta: Some(self.index.bytes), shared: None })
     }
     /// Bytes read from the index path, not the materialized logical index.
     pub fn original_bytes(&self) -> &[u8] {

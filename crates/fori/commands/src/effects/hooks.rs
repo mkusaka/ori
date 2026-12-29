@@ -11,6 +11,7 @@ pub(crate) enum Hook<'a> {
     PreCommit(&'a Path),
     PrePush(&'a OsStr, &'a OsStr, &'a [u8]),
     PrepareMessage(&'a Path, &'a OsStr),
+    SquashMessage(&'a Path, &'a OsStr),
     Draft(&'a Path, &'a OsStr, bool),
     ReuseMessage(&'a Path, &'a OsStr, &'a OsStr),
     CommitMessage(&'a Path, &'a OsStr),
@@ -58,6 +59,7 @@ impl Context<'_> {
             Hook::PreCommit(p) => ("pre-commit", &[], Some(p), None, true),
             Hook::PrePush(name, url, data) => ("pre-push", &[name, url], None, Some(data), true),
             Hook::PrepareMessage(p, m) => ("prepare-commit-msg", &[m, OsStr::new("message")], Some(p), None, true),
+            Hook::SquashMessage(p, m) => ("prepare-commit-msg", &[m, OsStr::new("squash")], Some(p), None, true),
             Hook::Draft(p, m, false) => ("prepare-commit-msg", &[m], Some(p), None, true),
             Hook::Draft(p, m, true) => ("prepare-commit-msg", &[m, OsStr::new("template")], Some(p), None, true),
             Hook::ReuseMessage(p, m, rev) => {

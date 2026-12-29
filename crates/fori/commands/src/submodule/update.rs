@@ -1,6 +1,10 @@
 //! Inspect all selected repositories before moving a checkout. At present
 //! the switch driver preflights one transition, not a group of them.
-use super::{Selection, foreach, mapping};
+use super::{
+    Selection, foreach,
+    fresh::{Fresh, Request},
+    mapping,
+};
 use crate::{Context, ExitStatus, output_error, rev_parse, revision, sparse_checkout, switch};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
 use fori_repo::Repository;
@@ -30,6 +34,7 @@ struct Move<H: HashKind> {
 struct Plan<H: HashKind> {
     opts: Options,
     change: Option<Move<H>>,
+    clones: Vec<Fresh<H>>,
     register: bool,
     warnings: Vec<u8>,
 }
@@ -62,14 +67,21 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Resu
 }
 
 fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]) -> Result<ExitStatus> {
-    let mut plan = Plan::<H> { opts, change: None, register: false, warnings: Vec::new() };
+    let mut plan = Plan::<H> { opts, change: None, clones: Vec::new(), register: false, warnings: Vec::new() };
     plan.visit(ctx, paths, 0)?;
+    if plan.change.is_some() && !plan.clones.is_empty() {
+        return Err(Error::unsupported("mixed submodule update and clone"));
+    }
     if plan.register {
         if plan.change.is_some() {
             return Err(Error::unsupported("submodule registration with checkout"));
         }
         let mut listing = super::status::Listing { quiet: plan.opts.quiet, ..Default::default() };
         super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0)?;
+    }
+    let top = ctx.cwd.clone();
+    for clone in plan.clones {
+        clone.install(ctx, plan.opts.quiet, true, &top)?;
     }
     if let Some(change) = plan.change {
         let Move { repo, dir, target, display } = change;
@@ -91,7 +103,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         args.push(target.to_string().into());
         let status = switch::checkout(&mut child, &args)?;
         if status != ExitStatus::Success {
-            return Ok(ExitStatus::Fatal);
+            let _ = writeln!(
+                io::stderr(),
+                "fatal: Unable to checkout '{target}' in submodule path '{}'",
+                String::from_utf8_lossy(&display)
+            );
+            return Ok(status);
         }
         if !plan.opts.quiet {
             ctx.out
@@ -184,7 +201,23 @@ impl<H: HashKind> Plan<H> {
                 return Err(Error::invalid(format!("cannot clone submodule '{name}' without a URL")));
             }
             if foreach::populated(&ctx.repo, root, entry.path, module.name)?.is_none() {
-                return Err(Error::unsupported("submodule clone or reconnect"));
+                if depth != 0 || self.opts.remote || self.opts.recursive && !self.opts.init {
+                    return Err(Error::unsupported("nested or remote initial checkout"));
+                }
+                let source = match known {
+                    Some(value) => std::borrow::Cow::Borrowed(value),
+                    None => {
+                        super::url::resolve(ctx, module.url.ok_or_else(|| Error::invalid("missing submodule URL"))?)?
+                    }
+                };
+                let plan = Fresh::prepare(
+                    ctx,
+                    Request { path: entry.path, name: module.name, source: &source, target: entry.id },
+                    self.opts.recursive,
+                )?;
+                plan.check_siblings(&self.clones)?;
+                self.clones.push(plan);
+                continue;
             }
             let repo = Repository::discover_child(&dir, &ctx.overrides)?;
             if repo.layout.format != H::FORMAT

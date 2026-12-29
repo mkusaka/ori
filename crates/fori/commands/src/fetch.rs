@@ -17,8 +17,15 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
-#[derive(Default)]
+mod submodules;
+use submodules::Mode;
+
+#[derive(Clone, Default)]
 struct Options {
+    recursion: Option<Mode>,
+    default_mode: Option<Mode>,
+    jobs: Option<usize>,
+    prefix: Vec<u8>,
     depth: Option<fori_net::protocol::Depth>,
     atomic: bool,
     filter: Option<fori_net::protocol::BlobFilter>,
@@ -91,7 +98,6 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
 }
 
 fn execute(ctx: &mut Context<'_>, args: &[OsString], action: &[u8], inherited: bool) -> Result<ExitStatus> {
-    let mut recurse = None;
     let mut opts = Options::default();
     let mut all = None;
     let mut many = false;
@@ -164,10 +170,24 @@ fn execute(ctx: &mut Context<'_>, args: &[OsString], action: &[u8], inherited: b
             b"--write-commit-graph" => write_graph = Some(true),
             b"--no-write-commit-graph" => write_graph = Some(false),
             b"--no-auto-maintenance" | b"--no-auto-gc" => (),
-            b"--no-recurse-submodules" => recurse = Some(false),
-            b"--recurse-submodules" | b"--recurse-submodules=on-demand" => recurse = Some(true),
+            b"--no-recurse-submodules" => opts.recursion = Some(Mode::No),
+            b"--recurse-submodules" => opts.recursion = Some(Mode::Yes),
             _ if let Some(value) = opt.strip_prefix(b"--recurse-submodules=") => {
-                recurse = Some(fori_repo::config_boolean(Some(value))?);
+                opts.recursion = Some(Mode::parse(Some(value))?);
+            }
+            b"--recurse-submodules-default" => {
+                opts.default_mode =
+                    Some(Mode::parse(Some(argv.next().ok_or_else(|| Error::invalid("missing recursion mode"))?))?);
+            }
+            _ if let Some(value) = opt.strip_prefix(b"--recurse-submodules-default=") => {
+                opts.default_mode = Some(Mode::parse(Some(value))?);
+            }
+            _ if let Some(value) = opt.strip_prefix(b"--submodule-prefix=") => opts.prefix = value.to_vec(),
+            b"-j" | b"--jobs" => {
+                opts.jobs = Some(crate::revision::number(argv.next().ok_or_else(|| Error::invalid("missing jobs"))?)?)
+            }
+            _ if let Some(value) = opt.strip_prefix(b"--jobs=").or_else(|| opt.strip_prefix(b"-j")) => {
+                opts.jobs = Some(crate::revision::number(value)?)
             }
             b"--quiet" | b"-q" => {
                 opts.quiet = true;
@@ -182,11 +202,11 @@ fn execute(ctx: &mut Context<'_>, args: &[OsString], action: &[u8], inherited: b
     }
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
-    if opts.porcelain && recurse == Some(true) {
+    if opts.porcelain && matches!(opts.recursion, Some(Mode::Yes | Mode::Demand)) {
         return Err(Error::invalid("options '--porcelain' and '--recurse-submodules' cannot be used together"));
     }
-    opts.no_recurse = recurse == Some(false) || opts.porcelain;
-    preflight_recursion(ctx, if opts.no_recurse { Some(false) } else { recurse })?;
+    opts.no_recurse = opts.recursion == Some(Mode::No) || opts.porcelain;
+    opts.default_mode = Some(submodules::configured(ctx, opts.default_mode)?);
     if write_graph.unwrap_or(config.boolean("fetch.writecommitgraph", false)?) {
         return Err(Error::unsupported("fetch.writeCommitGraph"));
     }
@@ -254,7 +274,11 @@ fn execute(ctx: &mut Context<'_>, args: &[OsString], action: &[u8], inherited: b
         }
     }
     let mut rest = positional.into_iter();
-    let remote = config::fetch_remote(config, Some(layout), rest.next())?;
+    let Some(remote) = config::optional_remote(config, Some(layout), rest.next())? else {
+        // Git dispatches an empty fetch_multiple when remote_get(NULL)
+        // finds no default, e.g. detached HEAD with no origin or sole peer.
+        return multiple(ctx, &opts, &[], inherited.then_some(action));
+    };
     let configured_filter = remote.field(config, b".partialclonefilter")?.last().copied();
     let configured_filter = configured_filter.filter(|_| !opts.no_filter).map(receive::blob_filter).transpose()?;
     let promisor = layout.partial_clone.as_deref() == Some(remote.name)
@@ -362,6 +386,17 @@ fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString], inherited
     if opts.atomic || opts.depth.is_some() || opts.filter.is_some() || opts.set_upstream {
         return Err(Error::invalid("incompatible options for multiple fetch"));
     }
+    if !names.is_empty() {
+        match ctx.repo.layout.format {
+            Format::Sha1 if submodules::needed::<Sha1>(ctx, opts)? => {
+                return submodules::multiple::<Sha1>(ctx, opts, names, inherited);
+            }
+            Format::Sha256 if submodules::needed::<Sha256>(ctx, opts)? => {
+                return submodules::multiple::<Sha256>(ctx, opts, names, inherited);
+            }
+            _ => (),
+        }
+    }
     // Git builtin/fetch.c:fetch_multiple clears the head once; each
     // child appends and keeps its own reflog action and transaction.
     if !opts.append && !opts.dry_run && !opts.no_head {
@@ -449,6 +484,9 @@ fn fetch<H: HashKind>(
     peer: transfer::source::Peer,
     out: &mut Vec<u8>,
 ) -> Result<ExitStatus> {
+    if submodules::needed::<H>(ctx, &request.opts)? {
+        return submodules::fetch::<H>(ctx, request, peer, out);
+    }
     let Request { action, opts, remote, specs, configured } = request;
     let refs = effects::refs::store::<H>(ctx)?;
     let store = ctx.objects::<H>()?;
@@ -808,7 +846,7 @@ fn report<H: HashKind>(
             hash_range.clear();
             let summary = match row.action {
                 Action::New if row.dest.is_none() => kind,
-                Action::New if kind == "branch" => "[new branch]",
+                Action::New if row.source.starts_with(b"refs/heads/") => "[new branch]",
                 Action::New if kind == "tag" => "[new tag]",
                 Action::New => "[new ref]",
                 Action::Tag => "[tag update]",

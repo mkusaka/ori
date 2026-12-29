@@ -15,10 +15,13 @@ pub(super) enum Mode {
     Fixup,
     Replace,
     EditFixup,
+    PartialSquash,
+    CombinedSquash,
+    CombinedFixup,
 }
 impl Mode {
     pub(super) fn edits_fold(self) -> bool {
-        matches!(self, Self::Squash | Self::EditFixup)
+        matches!(self, Self::Squash | Self::EditFixup | Self::CombinedSquash | Self::CombinedFixup)
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,8 +35,8 @@ impl<H: HashKind> Step<H> {
             Mode::Pick => b"pick ",
             Mode::Reword => b"reword ",
             Mode::Merge => b"merge -C ",
-            Mode::Squash => b"squash ",
-            Mode::Fixup => b"fixup ",
+            Mode::Squash | Mode::PartialSquash | Mode::CombinedSquash => b"squash ",
+            Mode::Fixup | Mode::CombinedFixup => b"fixup ",
             Mode::Replace => b"fixup -C ",
             Mode::EditFixup => b"fixup -c ",
         }
@@ -89,6 +92,123 @@ pub(super) fn order<H: HashKind>(objects: &ObjectStore<H>, ids: &[Id<H>], autosq
         groups.push(vec![Step { id, mode: Mode::Pick }]);
     }
     Ok(groups.into_iter().flatten().collect())
+}
+
+/// A failed amendment exposes a combined message even for a plain fixup.
+/// The next commit editor consumes it and amends HEAD, not the failed pick.
+pub(super) fn stop<H: HashKind>(
+    ctx: &crate::Context<'_>,
+    objects: &ObjectStore<H>,
+    head: Id<H>,
+    source: Id<H>,
+    mode: Mode,
+    pending: &[Id<H>],
+    last: bool,
+) -> Result<Vec<u8>> {
+    use crate::effects::sequence::state;
+    use std::io::Write;
+    let mut raw = Vec::new();
+    objects.read(&head, &mut raw)?;
+    let message = Commit::<H>::parse(&raw)?.message();
+    // Git sequencer.c:update_squash_messages.
+    let mut text = b"# This is a combination of 2 commits.\n# This is the 1st commit message:\n\n".to_vec();
+    text.extend_from_slice(message.trim_ascii_end());
+    let fixup = mode == Mode::Fixup;
+    if fixup {
+        state(ctx, "rebase-merge/message-fixup", message)?;
+    }
+    objects.read(&source, &mut raw)?;
+    let incoming = Commit::<H>::parse(&raw)?.message().trim_ascii_end();
+    if fixup {
+        text.extend_from_slice(b"\n\n# The commit message #2 will be skipped:\n\n");
+        for line in incoming.split(|&b| b == b'\n') {
+            text.extend_from_slice(if line.is_empty() { b"#" } else { b"# " });
+            text.extend_from_slice(line);
+            text.push(b'\n');
+        }
+    } else {
+        text.extend_from_slice(b"\n\n# This is the commit message #2:\n\n");
+        text.extend_from_slice(incoming);
+        text.push(b'\n');
+        if last {
+            state(ctx, "SQUASH_MSG", &text)?;
+        }
+    }
+    let mut mappings = Vec::new();
+    for id in pending {
+        writeln!(mappings, "{id}").map_err(crate::output_error)?;
+    }
+    state(ctx, "rebase-merge/rewritten-pending", &mappings)?;
+    let verb = if fixup { "fixup" } else { "squash" };
+    state(ctx, "rebase-merge/current-fixups", format!("{verb} {source}").as_bytes())?;
+    state(ctx, "rebase-merge/message-squash", &text)?;
+    state(ctx, "rebase-merge/amend", format!("{head}\n").as_bytes())?;
+    Ok(text)
+}
+
+/// Intermediate amendments use the commented combination message verbatim.
+/// They have the same parents as the final amendment, so replacing their
+/// messages does not change any of the precomputed descendant links.
+pub(super) fn combine<H: HashKind>(objects: &ObjectStore<H>, picks: &mut [Pick<H>]) -> Result<()> {
+    use std::io::Write;
+    let mut raw = Vec::new();
+    for group in picks.chunk_by_mut(|_, next| matches!(next.mode, Mode::Squash | Mode::Fixup)) {
+        let [base, rest @ ..] = group else { continue };
+        if rest.len() < 2 || !matches!(base.mode, Mode::Pick | Mode::Reword) {
+            continue;
+        }
+        let count = rest.iter().filter(|p| matches!(p.commit, Outcome::Commit(..))).count();
+        if count < 2 {
+            continue;
+        }
+        // Git sequencer.c: update_squash_messages and add_squash_message_header.
+        let mut parts = b"# This is the 1st commit message:\n\n".to_vec();
+        parts.extend_from_slice(base.plan.text.trim_ascii_end());
+        parts.push(b'\n');
+        let mut edit = false;
+        let mut number = 1usize;
+        for pick in rest {
+            let Outcome::Commit(id, body) = &mut pick.commit else { continue };
+            number = number.saturating_add(1);
+            let last = number > count;
+            edit |= pick.mode == Mode::Squash;
+            if last && !edit {
+                // An all-fixup run ends with the original message, as
+                // already encoded by amend(). No editor is invoked.
+                break;
+            }
+            if pick.mode == Mode::Fixup {
+                writeln!(parts, "\n# The commit message #{number} will be skipped:\n").map_err(crate::output_error)?;
+                objects.read(&pick.source, &mut raw)?;
+                let original = Commit::<H>::parse(&raw)?;
+                for line in original.message().trim_ascii_end().split(|&b| b == b'\n') {
+                    parts.extend_from_slice(if line.is_empty() { b"#" } else { b"# " });
+                    parts.extend_from_slice(line);
+                    parts.push(b'\n');
+                }
+            } else {
+                writeln!(parts, "\n# This is the commit message #{number}:\n").map_err(crate::output_error)?;
+                parts.extend_from_slice(pick.plan.text.trim_ascii_end());
+                parts.push(b'\n');
+            }
+            let text = &mut pick.plan.text;
+            text.clear();
+            writeln!(text, "# This is a combination of {number} commits.").map_err(crate::output_error)?;
+            text.extend_from_slice(&parts);
+            if last {
+                pick.mode = if pick.mode == Mode::Squash { Mode::CombinedSquash } else { Mode::CombinedFixup };
+            } else {
+                if pick.mode == Mode::Squash {
+                    pick.mode = Mode::PartialSquash;
+                }
+                let size = Commit::<H>::parse(body)?.message().len();
+                body.truncate(body.len().saturating_sub(size));
+                body.extend_from_slice(text);
+                *id = fori_core::hash_object(fori_core::ObjectKind::Commit, body)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn amend<H: HashKind>(

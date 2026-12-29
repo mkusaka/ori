@@ -77,8 +77,18 @@ fn missing(name: &[u8]) -> ExitStatus {
 }
 
 fn validate(name: &[u8]) -> Result<()> {
-    fori_refs::RefName::qualified(&[b"refs/remotes/", name, b"/HEAD"].concat())?;
-    Ok(())
+    fori_refs::RefName::qualified(&[b"refs/remotes/", name, b"/HEAD"].concat())
+        .map(|_| ())
+        .map_err(|_| Error::invalid(format!("'{}' is not a valid remote name", String::from_utf8_lossy(name))))
+}
+
+// Like remote_is_configured(remote, 1), only repository configuration
+// establishes ownership. A global remote.<name>.prune is just a default.
+fn configured(ctx: &Context<'_>, name: &[u8]) -> bool {
+    ctx.repo.config.entries().any(|(source, key, _)| {
+        matches!(source.scope, fori_repo::Scope::Local | fori_repo::Scope::Worktree)
+            && key.strip_prefix(b"remote.").and_then(|k| k.rsplitn(2, |&b| b == b'.').nth(1)) == Some(name)
+    })
 }
 
 fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
@@ -107,9 +117,24 @@ fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
         }
     }
     let &[name, url] = positional.as_slice() else { return Ok(ExitStatus::Usage) };
-    validate(name)?;
-    if names(&ctx.repo.config).contains(name) {
+    if configured(ctx, name) {
         return Ok(exists(name));
+    }
+    validate(name)?;
+    let nested = |a: &[u8], b: &[u8]| a.strip_prefix(b).is_some_and(|rest| rest.starts_with(b"/"));
+    for other in crate::transfer::config::ordered_names(&ctx.repo.config) {
+        let relation = if nested(name, other) {
+            "subset"
+        } else if nested(other, name) {
+            "superset"
+        } else {
+            continue;
+        };
+        return Err(Error::invalid(format!(
+            "remote name '{}' is a {relation} of existing remote '{}'",
+            String::from_utf8_lossy(name),
+            String::from_utf8_lossy(other)
+        )));
     }
     let prefix = [b"refs/remotes/", name, b"/"].concat();
     let symbolic = [prefix.as_slice(), b"HEAD"].concat();
@@ -244,15 +269,14 @@ fn set_url(ctx: &Context<'_>, mut args: &[&[u8]]) -> Result<ExitStatus> {
 }
 
 fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>) -> Result<ExitStatus> {
-    let remotes = names(&ctx.repo.config);
-    if !remotes.contains(old) {
+    if !configured(ctx, old) {
         eprintln!("error: No such remote: '{}'", String::from_utf8_lossy(old));
         return Ok(ExitStatus::NoMatch);
     }
     validate(old)?;
     if let Some(new) = new {
         validate(new)?;
-        if remotes.contains(new) {
+        if configured(ctx, new) {
             return Ok(exists(new));
         }
     }
@@ -362,33 +386,45 @@ fn move_tracking<H: fori_core::HashKind>(
     let store = refs::store::<H>(ctx)?;
     let mut arena = Vec::new();
     let mut rows = Vec::new();
+    let mut record = |raw: &[u8], sym: Option<&[u8]>, id| -> Result<()> {
+        let mut save = |name: &[u8]| -> Result<_> {
+            let suffix =
+                name.strip_prefix(prefix).ok_or_else(|| Error::unsupported("external remote symbolic target"))?;
+            let start = arena.len();
+            arena.extend_from_slice(name);
+            let end = arena.len();
+            if let Some(target) = target {
+                arena.extend_from_slice(target);
+                arena.extend_from_slice(suffix);
+            }
+            Ok((start..end, end..arena.len()))
+        };
+        let symbolic = if target.is_some() { sym.map(&mut save).transpose()? } else { None };
+        let (old, new) = save(raw)?;
+        let start = arena.len();
+        if target.is_some() {
+            arena.extend_from_slice(b"remote: renamed ");
+            arena.extend_from_within(old.clone());
+            arena.extend_from_slice(b" to ");
+            arena.extend_from_within(new.clone());
+        }
+        rows.push(((old, new), symbolic, id, start..arena.len()));
+        Ok(())
+    };
+    let head = [prefix, b"HEAD"].concat();
+    let mut listed_head = false;
     crate::ranges::ref_pages(&*store, prefix, |page| {
         for row in page.rows() {
-            let mut save = |name: &[u8]| -> Result<_> {
-                let suffix =
-                    name.strip_prefix(prefix).ok_or_else(|| Error::unsupported("external remote symbolic target"))?;
-                let start = arena.len();
-                arena.extend_from_slice(name);
-                let end = arena.len();
-                if let Some(target) = target {
-                    arena.extend_from_slice(target);
-                    arena.extend_from_slice(suffix);
-                }
-                Ok((start..end, end..arena.len()))
-            };
-            let symbolic = if target.is_some() { row.symbolic.map(&mut save).transpose()? } else { None };
-            let (old, new) = save(row.name)?;
-            let start = arena.len();
-            if target.is_some() {
-                arena.extend_from_slice(b"remote: renamed ");
-                arena.extend_from_within(old.clone());
-                arena.extend_from_slice(b" to ");
-                arena.extend_from_within(new.clone());
-            }
-            rows.push(((old, new), symbolic, row.id, start..arena.len()));
+            listed_head |= row.name == head;
+            record(row.name, row.symbolic, row.id)?;
         }
         Ok(())
     })?;
+    // The resolved enumeration omits an unborn remote HEAD. Move the
+    // symbolic ref itself, guarded by its immediate target, without an ID.
+    if !listed_head && let Some(fori_refs::Target::Symbolic(sym)) = store.read(RefName::qualified(&head)?)? {
+        record(&head, Some(&sym), fori_core::Id::<H>::null())?;
+    }
     let name = |range| RefName::qualified(arena.get(range).ok_or_else(|| Error::invalid("invalid tracking name"))?);
     let mut edits = Vec::new();
     for ((old, new), symbolic, id, message) in rows {

@@ -117,7 +117,7 @@ pub(super) fn read_blob<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, out: &
     }
 }
 
-fn select(resolved: &fori_repo::Resolved<'_>, config: &Config) -> Result<Attributes<'static>> {
+pub(super) fn select(resolved: &fori_repo::Resolved<'_>, config: &Config) -> Result<Attributes<'static>> {
     let driver = match resolved.get(b"merge") {
         Attribute::Unset => MergeDriver::Binary,
         Attribute::Set => MergeDriver::Text,

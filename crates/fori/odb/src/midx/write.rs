@@ -94,7 +94,11 @@ impl<H: HashKind> ObjectStore<H> {
         if checksum != sum.as_bytes() {
             return Err(Error::corrupt("incorrect checksum"));
         }
-        crate::bitmap::verify_checksum::<H>(&dir.join(format!("multi-pack-index-{sum}.bitmap")))?;
+        let bitmap = format!("multi-pack-index-{sum}.bitmap");
+        crate::bitmap::verify_checksum::<H>(&dir.join(&bitmap)).map_err(|err| match err.reason() {
+            fori_core::Reason::Corrupt(_) => Error::corrupt(format!("invalid bitmap checksum: {bitmap}")),
+            _ => err,
+        })?;
         midx.packs
             .iter()
             .map(|slot| {

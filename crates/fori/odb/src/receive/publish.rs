@@ -178,10 +178,26 @@ pub(crate) fn install_rows<H: HashKind>(
     mode: i32,
 ) -> Result<ReceivedPack<H>> {
     let count = u32::try_from(rows.len()).map_err(|_| invalid())?;
+    let (index, reverse) = indexes(rows, opts.index_v1)?;
+    install_index_files(temp, count, checksum, dir, opts, mode, |idx, rev| {
+        let reverse = if opts.no_reverse_index { None } else { Some(sidecar(rev, reverse, checksum)?) };
+        Ok((sidecar(idx, index, checksum)?, reverse))
+    })
+}
+
+/// Both in-memory and spilled indexes enter the same publication protocol.
+pub(crate) fn install_index_files<H: HashKind>(
+    temp: Option<TempFile>,
+    count: u32,
+    checksum: Id<H>,
+    dir: &Path,
+    opts: &ReceiveOptions,
+    mode: i32,
+    build: impl FnOnce(&Path, &Path) -> Result<(TempFile, Option<TempFile>)>,
+) -> Result<ReceivedPack<H>> {
     let pack = opts.pack_path.clone().unwrap_or_else(|| dir.join(format!("pack-{checksum}.pack")));
     let idx = opts.output.clone().unwrap_or_else(|| pack.with_extension("idx"));
     let rev = idx.with_extension("rev");
-    let (index, reverse) = indexes(rows, opts.index_v1)?;
     if idx == pack
         || (!opts.no_reverse_index && (rev == idx || rev == pack))
         || (opts.keep.is_some() && pack.with_extension("keep") == idx)
@@ -197,10 +213,11 @@ pub(crate) fn install_rows<H: HashKind>(
     if let Some(temp) = temp {
         files.push((temp, pack.clone()));
     }
-    if !opts.no_reverse_index {
-        files.push((sidecar(&rev, reverse, checksum)?, rev));
+    let (index, reverse) = build(&idx, &rev)?;
+    if let Some(reverse) = reverse {
+        files.push((reverse, rev));
     }
-    files.push((sidecar(&idx, index, checksum)?, idx.clone()));
+    files.push((index, idx.clone()));
     for (i, (file, _)) in files.iter_mut().enumerate() {
         shared(file.path(), mode)?;
         if if installing && i == 0 { opts.fsync_pack } else { opts.fsync_index } {

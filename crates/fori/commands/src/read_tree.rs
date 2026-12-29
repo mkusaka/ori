@@ -13,6 +13,7 @@ use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
 #[derive(Default)]
 struct Options<'a> {
+    recurse: bool,
     tree: Option<&'a [u8]>,
     earlier: Vec<&'a [u8]>,
     update: bool,
@@ -59,9 +60,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if empty && opts.tree.is_some() {
         return Err(Error::invalid("passing trees as arguments contradicts --empty"));
     }
-    if opts.update && recurse {
-        return Err(Error::unsupported("recursive read-tree worktree update"));
-    }
+    opts.recurse = recurse;
     if opts.update && (index_only || !(opts.merge || opts.reset)) {
         return Err(Error::invalid("invalid read-tree -u combination"));
     }
@@ -131,12 +130,13 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             Operation::ReadTree
         };
         let to = root.ok_or_else(|| Error::invalid("missing checkout tree"))?;
-        return if transition(ctx, &objects, earlier.pop().flatten(), to, (op, crate::switch::Ignored::Overwrite), true)?
-        {
-            Ok(ExitStatus::Success)
+        let from = earlier.pop().flatten();
+        let applied = if opts.recurse {
+            crate::switch::recursive_transition(ctx, &objects, from, to, op)?
         } else {
-            Ok(ExitStatus::Fatal)
+            transition(ctx, &objects, from, to, (op, crate::switch::Ignored::Overwrite), true)?
         };
+        return if applied { Ok(ExitStatus::Success) } else { Ok(ExitStatus::Fatal) };
     }
     let root = root.filter(|id| *id != empty);
     if !earlier.is_empty() {

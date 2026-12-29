@@ -1,0 +1,421 @@
+//! Recursive fetch is planned against private object stores. Negotiation,
+//! connectivity and gitlink discovery for every descendant precede publication.
+use super::{Context, ExitStatus, Options, Request, config, effects, fetch_head, receive, report, transfer, updates};
+use crate::{
+    revision,
+    stage::Snapshot,
+    submodule::children::{self, FetchLink},
+};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_odb::ObjectStore;
+use fori_repo::Repository;
+use std::{
+    collections::{BTreeMap, HashSet},
+    ffi::OsString,
+    io::{self, Write},
+};
+
+mod stage;
+use stage::Pending;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Yes,
+    Demand,
+    No,
+}
+impl Mode {
+    pub(super) fn parse(raw: Option<&[u8]>) -> Result<Self> {
+        if raw.is_some_and(|s| s.eq_ignore_ascii_case(b"on-demand")) {
+            return Ok(Self::Demand);
+        }
+        Ok(if fori_repo::config_boolean(raw)? { Self::Yes } else { Self::No })
+    }
+}
+
+pub(super) fn configured(ctx: &Context<'_>, inherited: Option<Mode>) -> Result<Mode> {
+    let mut mode = inherited.unwrap_or(Mode::Demand);
+    for (_, key, value) in ctx.repo.config.entries() {
+        match key {
+            b"fetch.recursesubmodules" => mode = Mode::parse(value)?,
+            b"submodule.recurse" => mode = if fori_repo::config_boolean(value)? { Mode::Yes } else { Mode::No },
+            _ => (),
+        }
+    }
+    Ok(mode)
+}
+
+pub(super) fn needed<H: HashKind>(ctx: &Context<'_>, opts: &Options) -> Result<bool> {
+    if opts.no_recurse || ctx.repo.layout.worktree.is_none() {
+        return Ok(false);
+    }
+    let modules = ctx.repo.layout.common_dir.join("modules");
+    if modules.try_exists().map_err(|e| Error::io("inspect", &modules, e))? {
+        return Ok(true);
+    }
+    let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    for slot in snapshot.index.slots() {
+        if snapshot.index.entry(slot)?.mode == 0o160000 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn jobs(ctx: &Context<'_>, opts: &Options) -> Result<usize> {
+    let config = &ctx.repo.config;
+    let value = match opts.jobs {
+        Some(n) => n,
+        None => usize::try_from(config.integer("submodule.fetchjobs", config.integer("fetch.parallel", 1)?)?)
+            .map_err(|_| Error::invalid("invalid submodule fetch jobs"))?,
+    };
+    Ok(if value == 0 { std::thread::available_parallelism().map_or(1, usize::from) } else { value })
+}
+
+struct Changed<H: HashKind> {
+    link: FetchLink,
+    at: Id<H>,
+    commits: Vec<Id<H>>,
+}
+
+fn manifest<H: HashKind>(store: &ObjectStore<H>, tree: Id<H>) -> Result<fori_repo::Config> {
+    let mut buf = Vec::new();
+    if store.read(&tree, &mut buf)? != ObjectKind::Tree {
+        return Err(Error::corrupt("invalid commit tree"));
+    }
+    for entry in fori_diff::TreeIter::<H>::new(&buf) {
+        let entry = entry?;
+        if entry.name != b".gitmodules" {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if entry.item.mode & 0o170000 != 0o100000 || store.read(&entry.item.id, &mut bytes)? != ObjectKind::Blob {
+            return Err(Error::corrupt("invalid .gitmodules"));
+        }
+        return children::historical_manifest(&bytes);
+    }
+    Ok(fori_repo::Config::default())
+}
+
+// Inspect intermediate commits, not just the two endpoint trees. Names,
+// rather than paths, identify a submodule across a recorded rename.
+fn changes<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    mut tips: Vec<Id<H>>,
+) -> Result<BTreeMap<Vec<u8>, Changed<H>>> {
+    let existing = ctx.objects::<H>()?;
+    let mut changed = BTreeMap::new();
+    let mut seen = HashSet::new();
+    let mut buf = Vec::new();
+    while let Some(id) = tips.pop() {
+        if !seen.insert(id) || existing.contains(&id)? {
+            continue;
+        }
+        let (id, kind) = fori_history::peel(store, id, fori_history::Peel::Tags, &mut buf)?;
+        if kind != ObjectKind::Commit {
+            continue;
+        }
+        store.read(&id, &mut buf)?;
+        let commit = fori_history::Commit::<H>::parse(&buf)?;
+        let tree = commit.tree;
+        let parents = commit.parents().collect::<Vec<_>>();
+        tips.extend_from_slice(&parents);
+        let before = parents.first().map(|p| revision::tree(store, *p, &mut buf)).transpose()?;
+        let mut cfg = None;
+        fori_diff::tree_to_tree(&crate::stage::Store(store), before, Some(tree), |change| {
+            let Some(item) = change.after.filter(|item| item.mode == 0o160000) else { return Ok(()) };
+            let cfg = match &cfg {
+                Some(c) => c,
+                None => cfg.insert(manifest(store, tree)?),
+            };
+            let link = FetchLink::new(ctx, cfg, change.path)?;
+            let row = changed.entry(link.name.clone()).or_insert_with(|| Changed { link, at: id, commits: Vec::new() });
+            row.commits.push(item.id);
+            Ok(())
+        })?;
+    }
+    Ok(changed)
+}
+
+// The task's actual options also form the reflog action. Keep the
+// inherited default separate from an explicit recursion override.
+fn task_args(opts: &Options, mode: Mode) -> Vec<OsString> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut args = Vec::new();
+    for (enabled, flag) in [
+        (opts.dry_run, "--dry-run"),
+        (true, "--no-prune"),
+        (true, "--no-prune-tags"),
+        (opts.update_head, "--update-head-ok"),
+        (opts.force, "--force"),
+        (opts.keep, "--keep"),
+        (opts.recursion == Some(Mode::Yes), "--recurse-submodules"),
+        (opts.recursion == Some(Mode::Demand), "--recurse-submodules=on-demand"),
+        (opts.tags == super::Tags::All, "--tags"),
+        (opts.tags == super::Tags::None, "--no-tags"),
+        (opts.verbose, "-v"),
+        (opts.quiet, "-q"),
+        (opts.no_head || opts.dry_run, "--no-write-fetch-head"),
+    ] {
+        if enabled {
+            args.push(OsString::from(flag));
+        }
+    }
+    args.push("--recurse-submodules-default".into());
+    args.push(if mode == Mode::Yes { "yes" } else { "on-demand" }.into());
+    args.push(OsString::from_vec([b"--submodule-prefix=".as_slice(), &opts.prefix].concat()));
+    args
+}
+
+struct Task<H: HashKind> {
+    repo: Repository,
+    overrides: Vec<OsString>,
+    opts: Options,
+    wants: Vec<Id<H>>,
+    remote: Option<Vec<u8>>,
+    label: Vec<u8>,
+}
+
+impl<H: HashKind> Task<H> {
+    fn context<'a>(repo: Repository, overrides: Vec<OsString>, out: &'a mut dyn Write) -> Context<'a> {
+        let cwd = repo.layout.worktree.as_ref().unwrap_or(&repo.layout.git_dir).clone();
+        Context {
+            repo,
+            cwd,
+            out,
+            optional_locks: false,
+            overrides,
+            git_dir: None,
+            storage: Default::default(),
+            author_env: None,
+            paging: false,
+        }
+    }
+
+    fn plan(self, depth: usize) -> Result<Child<H>> {
+        let mut sink = io::sink();
+        let mut ctx = Self::context(self.repo, self.overrides, &mut sink);
+        let mut opts = self.opts;
+        let args = task_args(&opts, opts.default_mode.unwrap_or(Mode::Demand));
+        fori_core::trace::builtin("fetch", &args);
+        let action = super::action(b"fetch", &args);
+        opts.default_mode = Some(configured(&ctx, opts.default_mode)?);
+        let config = &ctx.repo.config;
+        if config.boolean("fetch.writecommitgraph", false)?
+            || config.boolean("fetch.prune", false)?
+            || children::partial(&ctx.repo)
+        {
+            return Err(Error::unsupported("recursive child fetch policy"));
+        }
+        let remote = config::fetch_remote(config, Some(&ctx.repo.layout), None)?;
+        if !config::names(config).contains(remote.name) {
+            return Err(Error::invalid("missing configured submodule remote"));
+        }
+        let configured = remote.field(config, b".fetch")?.into_iter().map(super::Spec::fetch).collect::<Result<_>>()?;
+        let peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
+        let request = Request { action: &action, opts, remote: &remote, specs: Vec::new(), configured };
+        let pending = stage::prepare(&ctx, request, peer, self.wants, self.remote.as_deref(), depth)?;
+        Ok(Child { repo: ctx.repo, overrides: std::mem::take(&mut ctx.overrides), label: self.label, pending })
+    }
+}
+
+pub(super) struct Child<H: HashKind> {
+    repo: Repository,
+    overrides: Vec<OsString>,
+    label: Vec<u8>,
+    pending: Pending<H>,
+}
+
+impl<H: HashKind> Child<H> {
+    fn publish(self, out: &mut Vec<u8>) -> Result<()> {
+        if !self.pending.opts.quiet {
+            let _ = writeln!(io::stderr(), "Fetching submodule {}", String::from_utf8_lossy(&self.label));
+        }
+        let mut sink = io::sink();
+        let ctx = Task::<H>::context(self.repo, self.overrides, &mut sink);
+        self.pending.publish(&ctx, out)
+    }
+}
+
+fn children<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    tips: Vec<Id<H>>,
+    opts: &Options,
+    depth: usize,
+) -> Result<Vec<Child<H>>> {
+    if depth >= 32 {
+        return Err(Error::unsupported("submodule fetch depth"));
+    }
+    let image = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let cfg = children::fetch_manifest(ctx, &image)?;
+    let mut changed = changes(ctx, store, tips)?;
+    let mut links = Vec::new();
+    let mut seen = HashSet::new();
+    for slot in image.index.slots() {
+        let entry = image.index.entry(slot)?;
+        if entry.mode != 0o160000 {
+            continue;
+        }
+        let link = FetchLink::new(ctx, &cfg, entry.path)?;
+        if seen.insert(link.name.clone()) {
+            let commits = changed.remove(&link.name).map_or_else(Vec::new, |row| row.commits);
+            links.push((link, commits, None));
+        }
+    }
+    links.extend(changed.into_values().map(|row| (row.link, row.commits, Some(row.at))));
+    let mut tasks = Vec::new();
+    for (link, mut wants, at) in links {
+        let mode = match (opts.recursion, link.policy.as_deref()) {
+            (Some(mode), _) => mode,
+            (_, Some(v)) => Mode::parse(Some(v))?,
+            _ => opts.default_mode.unwrap_or(Mode::Demand),
+        };
+        if mode == Mode::No || mode == Mode::Demand && wants.is_empty() {
+            continue;
+        }
+        let Some(repo) = link.open(ctx, at.is_none())? else { continue };
+        if repo.layout.format != H::FORMAT {
+            return Err(Error::unsupported("submodule fetch object format"));
+        }
+        if !wants.is_empty() {
+            let objects = ObjectStore::<H>::open(
+                &repo.layout.objects_dir,
+                &fori_odb::StoreOptions { alternates: repo.layout.alternates.clone(), ..Default::default() },
+            )?;
+            let mut present = Vec::new();
+            objects.probe(&wants, &mut present)?;
+            let mut present = present.into_iter();
+            wants.retain(|_| !present.next().unwrap_or(false));
+            if wants.is_empty() && (mode == Mode::Demand || at.is_some()) {
+                continue;
+            }
+        }
+        let remote = if wants.is_empty() {
+            None
+        } else {
+            use std::os::unix::ffi::OsStringExt;
+            fori_core::trace::builtin(
+                "submodule--helper",
+                &["get-default-remote".into(), OsString::from_vec(link.path.clone())],
+            );
+            Some(link.remote(ctx, &repo)?.to_vec())
+        };
+        let mut label = [opts.prefix.as_slice(), &link.path].concat();
+        let prefix = [label.as_slice(), b"/"].concat();
+        if let Some(id) = at {
+            label.extend_from_slice(b" at commit ");
+            label.extend_from_slice(revision::abbreviated(
+                store,
+                id,
+                &id.hex(),
+                revision::minimum(&ctx.repo.config, store)?,
+            )?);
+        }
+        let child = Options {
+            recursion: opts.recursion.or_else(|| {
+                if ctx.repo.config.raw("fetch.recursesubmodules").is_some()
+                    || ctx.repo.config.raw("submodule.recurse").is_some()
+                {
+                    opts.default_mode
+                } else {
+                    None
+                }
+            }),
+            default_mode: Some(mode),
+            tags: opts.tags,
+            force: opts.force,
+            keep: opts.keep,
+            update_head: opts.update_head,
+            quiet: opts.quiet,
+            verbose: opts.verbose,
+            dry_run: opts.dry_run,
+            no_head: opts.no_head,
+            prefix,
+            ..Default::default()
+        };
+        tasks.push(Task { repo, overrides: ctx.overrides.clone(), opts: child, wants, remote, label });
+    }
+    let parallel = jobs(ctx, opts)?;
+    fori_core::trace::parallel(parallel);
+    let mut planned = Vec::with_capacity(tasks.len());
+    let mut tasks = tasks.into_iter();
+    while tasks.len() > 0 {
+        if parallel == 1 || tasks.len() == 1 {
+            if let Some(task) = tasks.next() {
+                planned.push(task.plan(depth + 1)?);
+            }
+        } else {
+            std::thread::scope(|scope| -> Result<()> {
+                let workers = tasks
+                    .by_ref()
+                    .take(parallel.min(32))
+                    .map(|task| scope.spawn(move || task.plan(depth + 1)))
+                    .collect::<Vec<_>>();
+                for worker in workers {
+                    planned.push(worker.join().map_err(|_| Error::invalid("submodule fetch worker stopped"))??);
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(planned)
+}
+
+/// --multiple must not truncate FETCH_HEAD or print the first remote
+/// until every child of every selected remote has been checked.
+pub(super) fn multiple<H: HashKind>(
+    ctx: &mut Context<'_>,
+    opts: &Options,
+    names: &[OsString],
+    inherited: Option<&[u8]>,
+) -> Result<ExitStatus> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut plans = Vec::new();
+    for name in names {
+        let config = &ctx.repo.config;
+        let remote = config::fetch_remote(config, Some(&ctx.repo.layout), Some(name.as_bytes()))?;
+        if opts.prune.unwrap_or(config.boolean("fetch.prune", false)?)
+            || !remote.field(config, b".prune")?.is_empty()
+            || !remote.field(config, b".partialclonefilter")?.is_empty()
+            || !remote.field(config, b".tagopt")?.is_empty()
+        {
+            return Err(Error::unsupported("recursive multiple fetch policy"));
+        }
+        let configured = remote.field(config, b".fetch")?.into_iter().map(super::Spec::fetch).collect::<Result<_>>()?;
+        let mut child = opts.clone();
+        child.append = opts.append || !plans.is_empty();
+        let args = ["--append".into(), "--no-auto-gc".into(), "--no-write-commit-graph".into(), name.clone()];
+        let action = super::action(b"fetch", &args);
+        let request = Request {
+            action: inherited.unwrap_or(&action),
+            opts: child,
+            remote: &remote,
+            specs: Vec::new(),
+            configured,
+        };
+        let peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
+        plans.push(stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0)?);
+    }
+    let mut out = Vec::new();
+    for (plan, name) in plans.into_iter().zip(names) {
+        if !opts.quiet {
+            ctx.line(&[b"Fetching ".as_slice(), name.as_bytes()].concat())?;
+        }
+        plan.publish(ctx, &mut out)?;
+    }
+    ctx.out.write_all(&out).map_err(crate::output_error)?;
+    Ok(ExitStatus::Success)
+}
+
+pub(super) fn fetch<H: HashKind>(
+    ctx: &Context<'_>,
+    request: Request<'_>,
+    peer: transfer::source::Peer,
+    out: &mut Vec<u8>,
+) -> Result<ExitStatus> {
+    let pending = stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0)?;
+    pending.publish(ctx, out)?;
+    Ok(ExitStatus::Success)
+}

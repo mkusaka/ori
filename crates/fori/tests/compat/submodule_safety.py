@@ -149,7 +149,66 @@ def check(kind, git, fori):
             tracked.write_bytes(b'base\n')
             setup('-C', 'first', 'add', 'tracked')
             count += 1
+        count += clone_rejections(root, other, setup, flags, env, kind, fori)
         print(kind, count, 'rejections without publication', flush=True)
+
+
+def clone_rejections(root, outside, setup, flags, env, kind, fori):
+    """Preflight even descendants before registering the first child."""
+    setup('init', *flags, 'source')
+    setup('init', *flags, 'parent')
+    parent = root / 'parent'
+    source = root / 'source'
+    marker = outside / 'ran'
+    (source / 'tracked').write_text('child\n')
+    setup('-C', 'source', 'add', 'tracked')
+    setup('-C', 'source', '-c', 'maintenance.auto=false', 'commit', '-qm', 'child')
+    oid = setup('-C', 'source', 'rev-parse', 'HEAD').decode()
+    setup('-C', 'parent', 'update-index', '--add', '--cacheinfo', '160000', oid, 'nested/sub')
+    file = parent / '.gitmodules'
+    config = parent / '.git/config'
+    before = config.read_bytes()
+    count = 0
+
+    def rejected(*args):
+        nonlocal count
+        original = file.read_bytes()
+        dirs = [outside, parent, parent / '.git']
+        times = [d.stat().st_mtime_ns for d in dirs]
+        p = subprocess.run([fori, *args], cwd=parent, env=env, capture_output=True, timeout=15)
+        assert p.returncode and not p.stdout and b'panic' not in p.stderr, (kind, args, p)
+        assert times == [d.stat().st_mtime_ns for d in dirs], (kind, args, p)
+        assert config.read_bytes() == before and file.read_bytes() == original
+        assert not marker.exists() and not list(parent.rglob('*.lock'))
+        assert not (parent / 'nested/sub').exists() and not (parent / '.git/modules/child').exists()
+        count += 1
+
+    def write(url):
+        file.write_text(f'[submodule "child"]\n path = nested/sub\n url = {url}\n')
+
+    update = ['submodule', 'update', '--init', '--recursive']
+    permit = ['-c', 'protocol.file.allow=always']
+    write(source)
+    rejected(*update)
+    for url in (f'ext::touch {marker}', f'!touch {marker}', '-bad', 'ssh://example.invalid/x'):
+        write(url)
+        rejected(*permit, *update)
+    write(source)
+    for path in (parent / 'nested', parent / '.git/modules'):
+        path.symlink_to(outside)
+        rejected(*permit, *update)
+        rejected(*permit, 'submodule--helper', 'clone', '--name', 'child', '--path', 'nested/sub', '--url', source)
+        path.unlink()
+    rejected(*permit, 'submodule--helper', 'clone', '--name', '../outside', '--path', 'nested/sub', '--url', source)
+    rejected(*permit, 'submodule--helper', 'clone', '--name', 'child', '--path', '../outside', '--url', source)
+    (source / '.gitmodules').write_text(f'[submodule "bad"]\n path = bad\n url = ../bad\n update = !touch {marker}\n')
+    setup('-C', 'source', 'add', '.gitmodules')
+    setup('-C', 'source', 'update-index', '--add', '--cacheinfo', '160000', oid, 'bad')
+    setup('-C', 'source', '-c', 'maintenance.auto=false', 'commit', '-qm', 'bad nested update')
+    oid = setup('-C', 'source', 'rev-parse', 'HEAD').decode()
+    setup('-C', 'parent', 'update-index', '--add', '--cacheinfo', '160000', oid, 'nested/sub')
+    rejected(*permit, *update)
+    return count
 
 
 if __name__ == '__main__':

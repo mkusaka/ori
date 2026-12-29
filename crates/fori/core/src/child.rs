@@ -23,35 +23,54 @@ pub fn exit_code(status: ExitStatus) -> i32 {
 }
 
 pub fn capture(command: Command, input: &[u8]) -> Result<Output> {
-    run(command, input, Stdio::piped(), Stdio::piped())
+    run(command, input, Stdio::piped(), Stdio::piped(), "?")
 }
 
 /// Hook stdout also goes to the parent's stderr. An absent input means /dev/null.
 pub fn hook(mut command: Command, input: Option<&[u8]>) -> Result<i32> {
     let stderr = rustix::io::dup(io::stderr()).map_err(|e| Error::io("duplicate", "stderr", e.into()))?;
     let Some(input) = input else {
-        let status = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stderr))
-            .stderr(Stdio::inherit())
-            .status()
-            .map_err(|e| Error::io("run", command.get_program(), e))?;
+        command.stdin(Stdio::null()).stdout(Stdio::from(stderr)).stderr(Stdio::inherit());
+        let status = status(&mut command, "hook").map_err(|e| Error::io("run", command.get_program(), e))?;
         return Ok(exit_code(status));
     };
-    let output = run(command, input, stderr.into(), Stdio::inherit())?;
+    let output = run(command, input, stderr.into(), Stdio::inherit(), "hook")?;
     Ok(exit_code(output.status))
 }
 
-fn run(command: Command, input: &[u8], stdout: Stdio, stderr: Stdio) -> Result<Output> {
-    let mut command = smol::process::Command::from(command);
+pub fn status(command: &mut Command, class: &str) -> io::Result<ExitStatus> {
+    let trace = crate::trace::Child::start(command, class);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            trace.finish(None, -1);
+            return Err(e);
+        }
+    };
+    let result = child.wait()?;
+    trace.finish(Some(child.id()), exit_code(result));
+    Ok(result)
+}
+
+fn run(mut command: Command, input: &[u8], stdout: Stdio, stderr: Stdio, class: &str) -> Result<Output> {
     let program = command.get_program().to_owned();
     let (reader, writer) = socket_input().map_err(|e| Error::io("pipe", &program, e))?;
     let writer = Async::new(writer.0).map_err(|e| Error::io("poll", &program, e))?;
+    let trace = crate::trace::Child::start(&mut command, class);
+    let mut command = smol::process::Command::from(command);
     command.stdin(reader).stdout(stdout).stderr(stderr).kill_on_drop(true);
-    let child = command.spawn().map_err(|e| Error::io("start", &program, e))?;
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            trace.finish(None, -1);
+            return Err(Error::io("start", &program, e));
+        }
+    };
+    let pid = child.id();
     drop(command);
     let (_, output) =
         block_on(future::try_zip(feed(writer, input), child.output())).map_err(|e| Error::io("run", &program, e))?;
+    trace.finish(Some(pid), exit_code(output.status));
     Ok(output)
 }
 

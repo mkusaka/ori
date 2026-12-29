@@ -22,6 +22,127 @@ def objects(repo):
     return set(repo.setup('cat-file', '--batch-all-objects', '--batch-check=%(objectname)').splitlines())
 
 
+def bitmap_history(repo, length):
+    data = bytearray()
+    for i in range(length):
+        data.extend(f'commit refs/heads/main\ncommitter A <a@b> {1100000000+i} +0000\ndata 1\nx\n'.encode())
+        if i == 0:
+            data.extend(b'M 100644 inline f\ndata 1\na\n')
+        data.extend(b'\n')
+    repo.setup('fast-import', '--quiet', data=bytes(data))
+    repo.setup('symbolic-ref', 'HEAD', 'refs/heads/main')
+
+
+def check_bitmap_hashes(repo, tool):
+    seed(repo)
+    for name in ('dir/child', 'dir/deep/file', 'with space/end', 'z'):
+        repo.write(name, name.encode())
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'names')
+    directory = repo.root / '.git/objects/pack'
+    def hashes(bitmap):
+        data = bitmap.read_bytes()
+        assert data[7] & 4
+        stop = len(data) - (20 if repo.algo == 'sha1' else 32)
+        ids = sorted(objects(repo))
+        cache = data[stop - len(ids) * 4:stop]
+        return {oid: cache[i * 4:i * 4 + 4] for i, oid in enumerate(ids)}
+    repo.setup('repack', '-adbn')
+    old, = directory.glob('pack-*.bitmap')
+    expected = hashes(old)
+    assert sum(v != bytes(4) for v in expected.values()) >= 7
+    old.unlink()
+    for enabled in ('false', 'true'):
+        candidate(repo, tool, '-c', 'pack.writeBitmapHashCache=' + enabled, 'repack', '-adbn')
+        pack, = directory.glob('pack-*.bitmap')
+        if enabled == 'false':
+            assert not pack.read_bytes()[7] & 4
+        else:
+            assert hashes(pack) == expected
+    original = pack.read_bytes()
+    repo.write('new', b'new name')
+    repo.setup('add', 'new')
+    repo.setup('commit', '-qm', 'another pack')
+    repo.setup('repack', '-dn')
+    candidate(repo, tool, 'multi-pack-index', 'write', '--bitmap')
+    midx, = directory.glob('multi-pack-index-*.bitmap')
+    inherited = hashes(midx)
+    assert all(inherited[oid] == value for oid, value in expected.items())
+    assert all(value == bytes(4) for oid, value in inherited.items() if oid not in expected)
+    assert pack.read_bytes() == original
+    repo.setup('multi-pack-index', 'verify')
+    repo.setup('rev-list', '--test-bitmap', 'HEAD')
+    repo.setup('fsck', '--full')
+
+
+def check_bitmap_preferred(repo, tool):
+    bitmap_history(repo, 103)
+    repo.setup('tag', '-am', 'preferred', 'release/one', 'HEAD~101')
+    directory = repo.root / '.git/objects/pack'
+    for prefix, chosen in [('refs/tags/release/one', 102), ('refs/tags/rel', 102),
+                           ('refs/tags/release', 101), ('refs/tags/release/', 101)]:
+        for path in directory.glob('multi-pack-index*'):
+            path.unlink()
+        candidate(repo, tool, '-c', 'pack.preferBitmapTips=' + prefix, 'repack', '-adbn', '--write-midx')
+        repo.setup('multi-pack-index', 'verify')
+        repo.setup('rev-list', '--test-bitmap', f'HEAD~{chosen}')
+        code, _, err = repo.call(repo.git, ['rev-list', '--test-bitmap', f'HEAD~{203-chosen}'])
+        assert code != 0 and b'bitmap' in err, (prefix, code, err)
+    repo.setup('fsck', '--full')
+
+
+def check_bitmap_batches(repo, tool):
+    # Distinct dates, enough commits for three full batches and a tail.
+    bitmap_history(repo, 10000)
+    directory = repo.root / '.git/objects/pack'
+    repo.setup('repack', '-adbn')
+    def count():
+        bitmap, = directory.glob('*.bitmap')
+        with bitmap.open('rb') as stream:
+            return int.from_bytes(stream.read(12)[8:], 'big')
+    expected = count()
+    assert expected > 192, expected
+    for extra in ([], ['--write-midx']):
+        for path in directory.glob('*.bitmap'):
+            path.unlink()
+        candidate(repo, tool, '-c', 'pack.writeBitmapLookupTable=true', 'repack', '-adbn', *extra)
+        assert count() == expected, (count(), expected)
+        bitmap, = directory.glob('*.bitmap')
+        data = bitmap.read_bytes()
+        flags = int.from_bytes(data[6:8], 'big')
+        assert flags & 16, flags
+        stop = len(data) - (20 if repo.algo == 'sha1' else 32)
+        if flags & 4:
+            stop -= 4 * len(objects(repo))
+        table = data[stop - expected * 16:stop]
+        offsets = {}
+        last = -1
+        for i in range(expected):
+            entry = table[i * 16:(i + 1) * 16]
+            row = int.from_bytes(entry[:4], 'big')
+            offset = int.from_bytes(entry[4:12], 'big')
+            assert row > last and data[offset:offset + 4] == entry[:4]
+            last = row
+            offsets[offset] = i
+        order = sorted(offsets)
+        for i, offset in enumerate(order):
+            distance = data[offset + 4]
+            assert distance <= i
+            base = offsets[order[i - distance]] if distance else 0xffffffff
+            start = offsets[offset] * 16 + 12
+            assert int.from_bytes(table[start:start + 4], 'big') == base
+        if extra:
+            repo.setup('multi-pack-index', 'verify')
+        for n in (0, 63, 64, 100, 102, 2347, 2448, 8811, 8912, 9922):
+            repo.setup('rev-list', '--test-bitmap', f'HEAD~{n}')
+        for span in ('HEAD', 'HEAD~7000', 'HEAD~7100..HEAD~50'):
+            args = ['--objects', '--no-object-names', span]
+            plain = repo.setup('rev-list', *args).splitlines()
+            fast = repo.setup('rev-list', '--use-bitmap-index', *args).splitlines()
+            assert sorted(plain) == sorted(fast), span
+        repo.setup('fsck', '--full')
+
+
 def check_bitmap(repo, tool, case):
     seed(repo)
     repo.setup('branch', 'base')
@@ -676,7 +797,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
-    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers']
+    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes']
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
@@ -687,6 +808,12 @@ def main():
                 check_named_bases(repo, args.fori.resolve())
             elif case == 'bases':
                 check_bases(repo, args.fori.resolve())
+            elif case == 'bitmap-hashes':
+                check_bitmap_hashes(repo, args.fori.resolve())
+            elif case == 'bitmap-preferred':
+                check_bitmap_preferred(repo, args.fori.resolve())
+            elif case == 'bitmap-batches':
+                check_bitmap_batches(repo, args.fori.resolve())
             elif case == 'borrowed-layers':
                 check_borrowed_layers(repo, args.fori.resolve())
             elif case == 'foreign-publication':

@@ -15,11 +15,17 @@ fn token(line: &[u8]) -> Result<(&[u8], &[u8])> {
 
 fn message(_: Option<u64>, input: &mut dyn Read) -> Result<Vec<u8>> {
     let mut data = Vec::new();
-    input.take((64 << 20) + 1).read_to_end(&mut data).map_err(|e| Error::io("read message", "stdin", e))?;
+    read_message(input, &mut data)?;
+    Ok(data)
+}
+
+fn read_message(input: &mut dyn Read, data: &mut Vec<u8>) -> Result<()> {
+    data.clear();
+    input.take((64 << 20) + 1).read_to_end(data).map_err(|e| Error::io("read message", "stdin", e))?;
     if data.len() > 64 << 20 {
         return Err(Error::invalid("fast-import message too large"));
     }
-    Ok(data)
+    Ok(())
 }
 
 fn path_end(input: &[u8]) -> Result<usize> {
@@ -150,7 +156,7 @@ impl<H: HashKind> Import<'_, H> {
             input.unread();
             None
         };
-        let msg = input.data(message)?;
+        input.data(|_, body| read_message(body, &mut self.message))?;
         let mut base = self.branches.get(&name).and_then(|branch| branch.tip);
         let mut merges = Vec::new();
         let mut from = false;
@@ -197,8 +203,7 @@ impl<H: HashKind> Import<'_, H> {
                 input.unread();
                 break;
             }
-            let line = line.to_vec();
-            self.change(ctx, input, &mut tree, &line)?;
+            input.with_line(|input, line| self.change(ctx, input, &mut tree, line))?;
         }
         if let Some((_, notes)) = &mut self.notes {
             notes.finish(&mut tree, &mut self.objects)?;
@@ -207,7 +212,8 @@ impl<H: HashKind> Import<'_, H> {
         if let Some((id, _)) = &mut self.notes {
             *id = root;
         }
-        let mut bytes = Vec::new();
+        let bytes = &mut self.objects.encoded;
+        bytes.clear();
         writeln!(bytes, "tree {root}").map_err(output_error)?;
         for parent in base.map(|tip| tip.id).into_iter().chain(merges) {
             writeln!(bytes, "parent {parent}").map_err(output_error)?;
@@ -233,8 +239,8 @@ impl<H: HashKind> Import<'_, H> {
             }
         }
         bytes.extend_from_slice(b"\n\n");
-        bytes.extend_from_slice(&msg);
-        let id = self.objects.pack.append(ObjectKind::Commit, &bytes)?;
+        bytes.extend_from_slice(&self.message);
+        let id = self.objects.pack.append(ObjectKind::Commit, bytes)?;
         if let Some(mark) = mark {
             self.marks.define(&mark, id)?;
         }

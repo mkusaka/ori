@@ -46,6 +46,15 @@ esac
     yield step('merge', '--verbose', '--ff-only', 'side')
     r.setup('reset', '--hard', 'HEAD~2')
     yield step('merge', '--no-verify-signatures', 'unsigned')
+    r.setup('config', 'merge.verifySignatures', 'false')
+    r.setup('tag', '-s', '-m', 'tag message', 'original', 'side')
+    raw = r.setup('cat-file', 'tag', 'original')
+    extra = b'gpgsig -----BEGIN PGP SIGNATURE-----\n fixture\n -----END PGP SIGNATURE-----'
+    raw = raw.replace(b'\n\n', b'\n' + extra + b'\n\n', 1)
+    tag = r.setup('hash-object', '-t', 'tag', '-w', '--stdin', data=raw).strip().decode()
+    r.setup('update-ref', 'refs/tags/renamed', tag)
+    yield step('merge', '--no-edit', 'renamed')
+    yield step('cat-file', 'commit', 'HEAD')
 
 
 def scissors(r):
@@ -57,6 +66,9 @@ def scissors(r):
     r.write('a', b'main\n')
     r.setup('commit', '-qam', 'main')
     r.setup('config', 'commit.cleanup', 'scissors')
+    yield step('merge', 'side')
+    yield step('merge', 'side')
+    r.setup('add', 'a')
     yield step('merge', 'side')
     yield step('merge', '--abort')
     yield step('merge', '--squash', 'side')
@@ -81,6 +93,110 @@ def early(r):
     yield step('merge', 'other')
 
 
+def far_date(r):
+    seed(r)
+    tree = r.setup('rev-parse', 'HEAD^{tree}').strip()
+    ident = b'Example <committer@example.com> 9223372036854775 +0000\n'
+    body = b'tree ' + tree + b'\nauthor ' + ident + b'committer ' + ident + b'\nWeird commit date\n'
+    oid = r.setup('hash-object', '-t', 'commit', '-w', '--stdin', data=body).strip().decode()
+    r.setup('update-ref', 'refs/heads/future', oid)
+    yield step('log', '-1', 'future')
+    yield step('for-each-ref', '--format=%(authordate) %(committerdate:short) %(authordate:iso)', 'refs/heads/future')
+
+
+def cache(r):
+    import os
+    seed(r)
+    r.setup('config', 'rerere.enabled', 'true')
+    key = '0' * len(r.setup('rev-parse', 'HEAD').strip())
+    for image in ('preimage', 'postimage'):
+        path = r.write('.git/rr-cache/' + key + '/' + image, b'old\n')
+        os.utime(path, (1, 1))
+    lock = r.write('.git/MERGE_RR.lock', b'held\n')
+    yield step('rerere', 'gc', '--skip-locked')
+    lock.unlink()
+    yield step('rerere', '--skip-locked', 'clear')
+    yield step('-c', 'gc.rerereResolved=5.days.ago', '-c', 'gc.rerereUnresolved=now', 'rerere', 'gc', '--skip-locked')
+    r.setup('checkout', '-qb', 'side')
+    r.write('a', b'one\n')
+    r.setup('commit', '-qam', 'one')
+    r.write('a', b'two\n')
+    r.setup('commit', '-qam', 'two')
+    r.setup('checkout', '-q', 'main')
+    r.write('a', b'three\n')
+    r.setup('commit', '-qam', 'three')
+    yield step('merge', 'side~')
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'keep markers')
+    yield step('merge', 'side')
+    r.write('a', b'resolved\n')
+    yield step('rerere')
+    r.setup('reset', '--hard')
+    yield step('merge', '--rerere-autoupdate', 'side')
+    r.setup('reset', '--hard')
+    yield step('-c', 'rerere.autoupdate=true', 'merge', '--no-rerere-autoupdate', 'side')
+
+
+def driver(r):
+    seed(r)
+    r.setup('config', 'rerere.enabled', 'true')
+    r.setup('config', 'rerere.autoupdate', 'true')
+    r.setup('checkout', '-qb', 'side')
+    r.write('a', b'one\n')
+    r.setup('commit', '-qam', 'one')
+    r.setup('checkout', '-q', 'main')
+    r.write('a', b'two\n')
+    r.setup('commit', '-qam', 'two')
+    yield step('merge', 'side')
+    r.write('a', b'resolved\n')
+    r.setup('rerere')
+    r.setup('reset', '--hard')
+    yield step('-c', 'rerere.enabled=false', 'merge', 'side')
+    r.write('.gitattributes', b'a merge=custom\n')
+    r.setup('config', 'merge.custom.driver', 'rm %A')
+    yield step('rerere')
+
+
+def compact(r):
+    seed(r)
+    r.setup('checkout', '-qb', 'side')
+    r.setup('rm', 'a')
+    r.write('regular', b'one\ntwo\n')
+    r.write('exec', b'#! /bin/sh\n').chmod(0o755)
+    (r.cwd / 'link').symlink_to('regular')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'modes')
+    r.setup('checkout', '-q', 'main')
+    yield step('-c', 'merge.stat=compact', 'merge', 'side')
+    r.setup('reset', '--hard', 'HEAD^')
+    yield step('merge', '--compact-summary', 'side')
+
+
+def recursive(r):
+    seed(r)
+    r.setup('checkout', '-qb', 'side')
+    r.setup('mv', 'a', 'moved')
+    r.setup('commit', '-qm', 'rename')
+    r.setup('checkout', '-q', 'main')
+    r.write('a', b'changed\n')
+    r.setup('commit', '-qam', 'modify')
+    yield step('merge', '--no-edit', '--strategy=recursive', 'side')
+    r.setup('reset', '--hard', 'HEAD^')
+    r.write('a', b'staged\n')
+    r.setup('add', 'a')
+    yield step('merge', '-s', 'recursive', 'side')
+
+
+def divergent(r):
+    seed(r)
+    r.setup('checkout', '-qb', 'side')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('checkout', '-q', 'main')
+    r.setup('commit', '--allow-empty', '-qm', 'third')
+    yield step('-c', 'color.advice=always', 'pull', '.', 'side')
+    yield step('pull', '.', 'side', 'main')
+
+
 def fetched_tag(r):
     seed(r)
     r.setup('clone', '-q', '.', '../up')
@@ -98,5 +214,6 @@ def unborn(r):
     yield step('merge', 'main')
 
 
-cases = {'names.merge-fetched-tag': fetched_tag, 'names.merge-verify': verify, 'names.merge-scissors': scissors,
+cases = {'names.far-date': far_date, 'names.merge-cache': cache, 'names.merge-driver': driver, 'names.merge-compact': compact, 'names.merge-recursive': recursive, 'names.merge-divergent': divergent,
+         'names.merge-fetched-tag': fetched_tag, 'names.merge-verify': verify, 'names.merge-scissors': scissors,
          'names.merge-early': early, 'names.merge-unborn': unborn}

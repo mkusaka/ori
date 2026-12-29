@@ -165,6 +165,9 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     pub fn preflight(&mut self, name: &[u8]) -> Result<()> {
         crate::encoding::Encoding::select(&self.attributes(name, false)?).map(|_| ())
     }
+    pub fn preflight_input(&mut self, name: &[u8]) -> Result<()> {
+        crate::encoding::Encoding::select(&self.checkout_attributes(name)?).map(|_| ())
+    }
     pub fn would_convert(&mut self, name: &[u8]) -> Result<bool> {
         use fori_repo::Attribute;
         self.parent(name)?;
@@ -204,22 +207,29 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         }
         crate::tracked::measure(self.fd()?, tail)
     }
+    /// Convert already-read bytes with the attributes of a virtual path.
+    /// Neither the named file nor its parent directory has to exist.
+    pub fn convert_input(&mut self, name: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+        self.find_parent(name)?;
+        self.convert(name, out)
+    }
+    fn convert(&mut self, name: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+        let attrs = self.attrs.query(name, false);
+        let encoding = crate::encoding::Encoding::select(&attrs)?;
+        let ran = crate::filter::clean(&mut self.filters, self.repo, attrs.get(b"filter"), name, out)?;
+        encoding.encode(out, name, self.writing.then_some(self.conversion))?;
+        crate::convert::normalize(self.conversion, &attrs, out, self.writing.then_some(name), || {
+            let Some(entry) = self.index.get(name, 0)? else { return Ok(false) };
+            self.scratch.clear();
+            (self.blobs)(&entry.id, &mut self.scratch)?;
+            Ok(crate::convert::contains_crlf(&self.scratch))
+        })?;
+        Ok(ran)
+    }
     pub fn read(&mut self, name: &[u8], expected: &FileStat, out: &mut Vec<u8>) -> Result<Cleaned> {
         let leaf = self.parent(name)?;
         let mut stat = stable_read(self.fd()?, leaf, name, expected, out, self.writing)?;
-        let mut filter_ran = false;
-        if stat.mode & 0o170000 == 0o100000 {
-            let attrs = self.attrs.query(name, false);
-            let encoding = crate::encoding::Encoding::select(&attrs)?;
-            filter_ran = crate::filter::clean(&mut self.filters, self.repo, attrs.get(b"filter"), name, out)?;
-            encoding.encode(out, name, self.writing.then_some(self.conversion))?;
-            crate::convert::normalize(self.conversion, &attrs, out, self.writing.then_some(name), || {
-                let Some(entry) = self.index.get(name, 0)? else { return Ok(false) };
-                self.scratch.clear();
-                (self.blobs)(&entry.id, &mut self.scratch)?;
-                Ok(crate::convert::contains_crlf(&self.scratch))
-            })?;
-        }
+        let filter_ran = stat.mode & 0o170000 == 0o100000 && self.convert(name, out)?;
         // A filter can rewrite its own input and restore its mtime. Compare
         // the full timestamps, even if index matching ignores nanoseconds.
         // Keep the bytes already filtered, but don't certify the new file.

@@ -136,14 +136,19 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, cone: &super::Cone, dry: bool, ve
         tree.execute(&removals, |_| Err(Error::invalid("unexpected writes during sparse clean")))?;
     }
     if advice {
-        // Git sparse-index.c: ADVICE_MSG.
-        eprintln!(
-            "hint: The sparse index is expanding to a full index, a slow operation.\nhint: Your working directory likely has contents that are outside of\nhint: your sparse-checkout patterns. Use 'git sparse-checkout list' to\nhint: see your sparse-checkout definition and compare it to your working\nhint: directory contents. Cleaning up any merge conflicts or staged\nhint: changes before running 'git sparse-checkout clean' or 'git\nhint: sparse-checkout reapply' may assist in this cleanup."
-        );
-        if ctx.repo.config.raw("advice.sparseindexexpanded").is_none() {
-            eprintln!("hint: Disable this message with \"git config set --global advice.sparseIndexExpanded false\"");
-        }
+        super::expansion_advice(ctx);
     }
     ctx.out.write_all(&output).map_err(output_error)?;
     Ok(ExitStatus::Success)
+}
+
+/// Call after preflighting advice.sparseIndexExpanded and publishing the change.
+pub(crate) fn expansion_advice(ctx: &Context<'_>) {
+    // Git sparse-index.c: ADVICE_MSG.
+    eprintln!(
+        "hint: The sparse index is expanding to a full index, a slow operation.\nhint: Your working directory likely has contents that are outside of\nhint: your sparse-checkout patterns. Use 'git sparse-checkout list' to\nhint: see your sparse-checkout definition and compare it to your working\nhint: directory contents. Cleaning up any merge conflicts or staged\nhint: changes before running 'git sparse-checkout clean' or 'git\nhint: sparse-checkout reapply' may assist in this cleanup."
+    );
+    if ctx.repo.config.raw("advice.sparseindexexpanded").is_none() {
+        eprintln!("hint: Disable this message with \"git config set --global advice.sparseIndexExpanded false\"");
+    }
 }

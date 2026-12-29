@@ -276,9 +276,11 @@ if __name__=='__main__':
         sys.exit(0)
     if options.sample:
         if options.interpose or sys.platform == 'darwin':
-            from overlap import build_trace
+            from overlap import build_trace, require_dynamic
             library = tempfile.TemporaryDirectory()
-            options.trace_env = build_trace(Path(library.name).resolve())
+            base = Path(library.name).resolve()
+            options.trace_env = build_trace(base)
+            require_dynamic(options.fori, options.trace_env, base)
             print('interposed file calls', flush=True)
         traces = {}
         counts = Counter()

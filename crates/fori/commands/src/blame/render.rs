@@ -31,6 +31,7 @@ fn info<H: HashKind>(
     store: &mut fori_odb::Reader<'_, H>,
     id: Id<H>,
     raw: &mut Vec<u8>,
+    converted: &mut Vec<u8>,
     opts: &Options,
 ) -> Result<Info> {
     raw.clear();
@@ -62,6 +63,11 @@ fn info<H: HashKind>(
     } else if store.read(&id, raw)? != ObjectKind::Commit {
         return Err(Error::corrupt("expected blame commit"));
     }
+    // Recode commit metadata as a unit. Blamed file content stays byte-for-byte intact.
+    let raw = match &opts.encoding {
+        Some(encoding) if !id.is_null() => encoding.convert(Commit::<H>::parse(raw)?.encoding(), raw, converted)?,
+        _ => raw.as_slice(),
+    };
     let author = Person::parse(raw, b"author ");
     let mut result = Info { who: Vec::new(), when: Vec::new(), details: Vec::new() };
     if opts.mode == Mode::Normal {
@@ -186,6 +192,7 @@ pub(super) fn render<H: HashKind>(
     let mut authors = HashMap::new();
     let mut reader = store.reader();
     let mut raw = Vec::new();
+    let mut converted = Vec::new();
     let mut last = 0;
     for c in &credits {
         // A commit can contribute more than one file with -C. Only the
@@ -193,7 +200,7 @@ pub(super) fn render<H: HashKind>(
         use std::collections::hash_map::Entry;
         match authors.entry(c.id) {
             Entry::Vacant(slot) => {
-                let meta = info(&mut reader, c.id, &mut raw, opts)?;
+                let meta = info(&mut reader, c.id, &mut raw, &mut converted, opts)?;
                 widths.name = widths.name.max(meta.who.len());
                 slot.insert((meta, Some(c.path.as_ref())));
             }

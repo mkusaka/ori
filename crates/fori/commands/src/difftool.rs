@@ -97,10 +97,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
-struct BlobDir(PathBuf);
+pub(crate) struct BlobDir(pub(crate) PathBuf);
 
 impl BlobDir {
-    fn create() -> Result<Self> {
+    pub(crate) fn create() -> Result<Self> {
         let parent = env::var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
         let random = RandomState::new();
         for attempt in 0..128 {

@@ -41,6 +41,7 @@ mod fast_export;
 mod fast_import;
 mod fetch;
 mod fetch_pack;
+mod filter_branch;
 mod fmt_merge_msg;
 mod for_each_ref;
 mod for_each_repo;
@@ -81,6 +82,7 @@ mod name_rev;
 mod notes;
 mod options;
 mod pack_objects;
+mod pack_redundant;
 mod pager;
 mod patch_id;
 mod pretty;
@@ -88,6 +90,7 @@ mod prune;
 mod prune_packed;
 mod pull;
 mod push;
+mod quiltimport;
 mod range_diff;
 mod ranges;
 mod read_tree;
@@ -122,6 +125,7 @@ mod stripspace;
 mod submodule;
 mod switch;
 mod tag;
+mod trace;
 mod transfer;
 mod unpack_file;
 mod unpack_objects;
@@ -229,11 +233,7 @@ fn output_error(e: io::Error) -> Error {
     Error::io("write", "stdout", e)
 }
 
-#[derive(Clone, Copy)]
-enum Driver {
-    Plain(fn(&mut Context<'_>, &[OsString]) -> Result<ExitStatus>),
-    Traced(fn(&mut Context<'_>, &[OsString], options::Trace<'_>) -> Result<ExitStatus>),
-}
+type Driver = fn(&mut Context<'_>, &[OsString]) -> Result<ExitStatus>;
 
 pub(crate) struct Standalone<'a> {
     pub config: fori_repo::Config,
@@ -254,10 +254,9 @@ enum Needs {
 // Rows with no setup column require a repository. Carry the appropriate
 // driver in each variant so that a missing repository cannot reach Context.
 macro_rules! commands {
-    (@row $driver:path) => { Needs::Repository(Driver::Plain($driver)) };
-    (@row $driver:path, Traced) => { Needs::Repository(Driver::Traced($driver)) };
+    (@row $driver:path) => { Needs::Repository($driver) };
     (@row $driver:path, Nothing) => { Needs::Nothing($driver) };
-    (@row $driver:path, RepositoryIfThere($fallback:path)) => { Needs::RepositoryIfThere(Driver::Plain($driver), $fallback) };
+    (@row $driver:path, RepositoryIfThere($fallback:path)) => { Needs::RepositoryIfThere($driver, $fallback) };
     ($(($name:literal, $driver:path $(, $setup:ident $(($fallback:path))?)?)),* $(,)?) => {
         &[$(($name,commands!(@row $driver $(, $setup $(($fallback))?)?))),*]
     };
@@ -305,7 +304,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"credential-store", credential::store::run, RepositoryIfThere(credential::store::standalone)),
     (b"credential-cache", credential::cache::run, Nothing),
     (b"credential-cache--daemon", credential::cache::serve, Nothing),
-    (b"gc", gc::run, Traced),
+    (b"gc", gc::run),
     (b"get-tar-commit-id", get_tar_commit_id::run, RepositoryIfThere(get_tar_commit_id::standalone)),
     (b"grep", grep::run, RepositoryIfThere(grep::standalone)),
     (b"fsck", fsck::run),
@@ -351,6 +350,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"mktag", mktag::run),
     (b"mktree", mktree::run),
     (b"shortlog", shortlog::run),
+    (b"quiltimport", quiltimport::run),
     (b"request-pull", request_pull::run),
     (b"stripspace", stripspace::run, RepositoryIfThere(stripspace::standalone)),
     (b"tag", tag::run),
@@ -395,6 +395,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"maintenance", maintenance::run),
     (b"multi-pack-index", multi_pack_index::run),
     (b"pack-objects", pack_objects::run),
+    (b"pack-redundant", pack_redundant::run),
     (b"patch-id", patch_id::run, RepositoryIfThere(patch_id::standalone)),
     (b"prune", prune::run),
     (b"prune-packed", prune_packed::run),
@@ -411,6 +412,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"fast-export", fast_export::run),
     (b"fast-import", fast_import::run),
     (b"fetch", fetch::run),
+    (b"filter-branch", filter_branch::run),
     (b"fetch-pack", fetch_pack::run),
     (b"send-pack", push::send_pack),
     (b"pull", pull::run),
@@ -425,7 +427,8 @@ pub fn run(args: &[OsString]) -> ExitStatus {
     let mut out = io::BufWriter::new(stdout.lock());
     let result = options::dispatch(args, &mut out);
     let flushed = out.flush().map_err(output_error);
-    match flushed.and(result) {
+    let refused = matches!(&result, Err(e) if matches!(e.reason(), Reason::Unsupported(_)));
+    let status = match flushed.and(result) {
         Ok(status) => status,
         Err(e) => {
             if matches!(e.reason(),Reason::Io{source,..} if source.kind()==io::ErrorKind::BrokenPipe) {
@@ -453,5 +456,9 @@ pub fn run(args: &[OsString]) -> ExitStatus {
             }
             ExitStatus::Fatal
         }
+    };
+    if !refused {
+        trace::finish(status.code());
     }
+    status
 }

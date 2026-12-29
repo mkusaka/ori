@@ -25,6 +25,39 @@ def searches(r):
     yield step('-c', 'log.showRoot=false', 'log', '-p', '--root', '--format=%s')
 
 
+def external(r):
+    seed(r)
+    r.write('a', b'changed\n')
+    r.write('.gitattributes', b'a diff=color\n')
+    r.setup('config', 'diff.color.command', 'echo "$GIT_DIFF_PATH_COUNTER/$GIT_DIFF_PATH_TOTAL $1 $4 $7"; cat "$2" "$5"; :')
+    yield step('diff')
+    yield step('diff', '--no-ext-diff')
+    yield step('diff', '--output=driver-out')
+    r.setup('config', 'diff.color.trustExitCode', 'true')
+    r.setup('config', 'diff.color.command', 'echo same; exit 0;')
+    yield step('diff', '--quiet')
+    yield step('diff', '--exit-code')
+    r.setup('config', 'diff.color.command', 'echo distinct; exit 1;')
+    yield step('diff', '--quiet')
+    yield step('diff', '--exit-code')
+
+
+def conversion(r):
+    seed(r)
+    r.write('a', b'first\x00\n')
+    r.setup('commit', '-qam', 'binary')
+    r.write('.gitattributes', b'a diff=test\n')
+    r.setup('config', 'diff.test.textconv', 'tr a-z A-Z <')
+    r.setup('config', 'diff.test.cachetextconv', 'true')
+    yield step('diff', 'HEAD^', 'HEAD')
+    yield step('diff', 'HEAD^', 'HEAD')
+    yield step('show', '--textconv', 'HEAD:a')
+    yield step('log', '-p', '-GSECOND')
+    r.setup('config', 'diff.test.textconv', 'wc -c <')
+    yield step('diff', 'HEAD^', 'HEAD')
+    yield step('show', '-s', '--format=%T %s', 'refs/notes/textconv/test')
+
+
 def distribution(r):
     seed(r)
     r.write('one/a', b'first\n')
@@ -88,6 +121,23 @@ def local_description(r):
     yield step('-c', 'log.showRoot=false', 'whatchanged', '--i-still-use-this', '--patch-with-stat')
 
 
+def graph(r):
+    seed(r)
+    r.setup('branch', 'base')
+    for side in ('left', 'right', 'third'):
+        r.setup('checkout', '-qb', side, 'base')
+        r.write(side, b'branch\n')
+        r.setup('add', side)
+        r.setup('commit', '-qm', side)
+    r.setup('merge', '-q', '-m', 'octopus', 'left', 'right')
+    for args in [('--oneline',), ('--format=%s', '--date-order', '--color=always'),
+                 ('--pretty=short', '--stat', '-p'), ('--line-prefix=>>> ', '--name-status'),
+                 ('--boundary', '--oneline', 'base..HEAD'), ('--graph-lane-limit=2', '--format=%s'),
+                 ('--oneline', '--first-parent'), ('--no-graph', '--show-linear-break=***', '--oneline'),
+                 ('--oneline', '-m', '--raw'), ('--format=%s', '-m', '--raw'), ('--pretty=short', '-m', '-p')]:
+        yield step('log', '--graph', *args)
+
+
 def ranges(r):
     seed(r)
     r.setup('branch', 'base')
@@ -104,5 +154,6 @@ def ranges(r):
     yield step('-c', 'diff.noprefix=true', 'range-diff', '--notes', '--notes=extra', 'first...second')
 
 
-cases = {'notes-output.local-description': local_description, 'notes-output.ranges': ranges, 'notes-output.words': words, 'notes-output.searches': searches, 'notes-output.distribution': distribution,
+cases = {'notes-output.external': external, 'notes-output.conversion': conversion,
+         'notes-output.graph': graph, 'notes-output.local-description': local_description, 'notes-output.ranges': ranges, 'notes-output.words': words, 'notes-output.searches': searches, 'notes-output.distribution': distribution,
          'notes-output.no-index': no_index}

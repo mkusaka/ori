@@ -63,11 +63,20 @@ pub(crate) fn merge<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>)
     Ok(if committed.is_some() { ExitStatus::Success } else { ExitStatus::Failure })
 }
 
+// Git wt-status.c:wt_status_append_cut_line. A conflicting merge may
+// already have inserted this separator ahead of the conflict list.
+const CUT: &[u8] = b"# ------------------------ >8 ------------------------\n";
+
+fn cut_at(text: &[u8]) -> usize {
+    text.split_inclusive(|&b| b == b'\n').take_while(|&line| line != CUT).map(<[u8]>::len).sum()
+}
+
 fn template<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     tip: Id<H>,
     branch: &[u8],
+    scissors: bool,
     text: &mut Vec<u8>,
 ) -> Result<()> {
     if !ctx.repo.config.boolean("commit.status", true)? {
@@ -78,7 +87,15 @@ fn template<H: HashKind>(
         return Err(Error::unsupported("custom merge template comments"));
     }
     // Editor instructions from Git builtin/commit.c and wt-status.c.
-    text.extend_from_slice(b"#\n# It looks like you may be committing a merge.\n# If this is not correct, please run\n#\tgit update-ref -d MERGE_HEAD\n# and try again.\n\n\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n#\n# On branch ");
+    if scissors && cut_at(text) == text.len() {
+        text.extend_from_slice(CUT);
+        text.extend_from_slice(b"# Do not modify or remove the line above.\n# Everything below it will be ignored.\n");
+    }
+    text.extend_from_slice(b"#\n# It looks like you may be committing a merge.\n# If this is not correct, please run\n#\tgit update-ref -d MERGE_HEAD\n# and try again.\n\n\n");
+    if !scissors {
+        text.extend_from_slice(b"# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n");
+    }
+    text.extend_from_slice(b"#\n# On branch ");
     text.extend_from_slice(branch);
     text.extend_from_slice(b"\n# All conflicts fixed but you are still merging.\n#\n");
     changes(ctx, objects, tip, text)
@@ -110,6 +127,22 @@ pub(super) fn changes<H: HashKind>(
     if !first {
         text.extend_from_slice(b"#\n");
     }
+    let mode = match ctx.repo.config.get("status.showuntrackedfiles") {
+        Some(b"no") => return Ok(()),
+        Some(b"all") => fori_work::Untracked::All,
+        _ => fori_work::Untracked::Normal,
+    };
+    let scan = fori_work::scan(&ctx.repo, &image.index, mode)?;
+    let mut names = scan.untracked.iter().peekable();
+    if names.peek().is_some() {
+        text.extend_from_slice(b"# Untracked files:\n");
+        for path in names {
+            text.extend_from_slice(b"#\t");
+            fori_diff::quote_path(text, path, true);
+            text.push(b'\n');
+        }
+        text.extend_from_slice(b"#\n");
+    }
     Ok(())
 }
 
@@ -122,9 +155,12 @@ pub(super) fn finish<H: HashKind>(
 ) -> Result<Option<Id<H>>> {
     let Ready { tip, tree } = ready;
     let config = &ctx.repo.config;
+    let scissors = matches!(kind, Kind::Merge(_))
+        && config.get("commit.cleanup") == Some(b"scissors")
+        && editor::comment(ctx)? == b"#";
     if config.boolean("commit.gpgsign", false)?
         || config.get("i18n.commitencoding").is_some()
-        || config.get("commit.cleanup").is_some()
+        || (!scissors && config.get("commit.cleanup").is_some())
     {
         return Err(Error::unsupported("resolution configuration"));
     }
@@ -143,7 +179,7 @@ pub(super) fn finish<H: HashKind>(
     let action = match kind {
         Kind::Merge(next) => {
             parents.push(next);
-            template(ctx, objects, tip, &branch.name, &mut text)?;
+            template(ctx, objects, tip, &branch.name, scissors, &mut text)?;
             b"commit (merge)".as_slice()
         }
         Kind::Replay(Action::Pick, source) => {
@@ -184,7 +220,11 @@ pub(super) fn finish<H: HashKind>(
         return Ok(None);
     }
     text.clear();
-    editor::strip(&read()?, Some(editor::comment(ctx)?), &mut text);
+    let mut edited = read()?;
+    if scissors {
+        edited.truncate(cut_at(&edited));
+    }
+    editor::strip(&edited, if scissors { None } else { Some(editor::comment(ctx)?) }, &mut text);
     if text.is_empty() {
         eprintln!("Aborting commit due to empty commit message.");
         return Ok(None);

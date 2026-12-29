@@ -20,6 +20,7 @@ pub use sparse::SparseWriter;
 mod splice;
 pub use splice::Splice;
 mod split;
+pub use split::SplitWrite;
 mod stat;
 #[cfg(test)]
 mod storage_tests;

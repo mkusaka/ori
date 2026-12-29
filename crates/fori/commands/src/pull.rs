@@ -249,6 +249,10 @@ fn clean_for_rebase<H: HashKind>(ctx: &Context<'_>, tip: Option<Id<H>>, autostas
     Ok(!staged && !dirty)
 }
 
+fn after_fetch(error: Error) -> Error {
+    if matches!(error.reason(), fori_core::Reason::Unsupported(_)) { Error::invalid(error.to_string()) } else { error }
+}
+
 fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let head = refs::store::<H>(ctx)?.resolve(RefName::new(b"HEAD")?)?;
     let mut opts = Options::parse(ctx, args, head.name.strip_prefix(b"refs/heads/"))?;
@@ -380,6 +384,25 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         }
         rebase::pull(ctx, &opts.rebase_args, &action)
     } else {
-        merge::pull(ctx, &opts.merge, &action)
+        // Fast-forward diffstat reads the changed blobs before checkout
+        // can prefetch them. Merge opens a new reader after this batch.
+        if forward && before != next && crate::submodule::children::partial(&ctx.repo) {
+            let mut scratch = Vec::new();
+            let from = revision::tree(&objects, before, &mut scratch)?;
+            let to = revision::tree(&objects, next, &mut scratch)?;
+            let mut ids = Vec::new();
+            fori_diff::tree_to_tree(&crate::stage::Store(&objects), Some(from), Some(to), |change| {
+                if change.before.map(|i| i.id) != change.after.map(|i| i.id) {
+                    for item in [change.before, change.after].into_iter().flatten() {
+                        if item.mode != 0o160000 {
+                            ids.push(item.id);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            crate::transfer::promisor::ensure(ctx, &objects, ids).map_err(after_fetch)?;
+        }
+        merge::pull(ctx, &opts.merge, &action).map_err(after_fetch)
     }
 }

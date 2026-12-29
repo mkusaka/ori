@@ -67,6 +67,8 @@ def patterns(r):
     r.write('patterns', b'needle\nlast\n')
     yield step('grep', '-f', '-', data=b'needle\nlast\n')
     for args in [('-Fwi', 'needle'), ('-G', r'ne\+dle'), ('-Eo', 'need|needle'),
+                 ('-Eo', '(need|needle)'), ('-Eo', '^n(e|eed)le$'),
+                 ('-Eo', '--column', 'n(e|eed)le'),
                  ('-n', '-e', 'needle', '--and', '--not', '-e', 'foo'),
                  ('-e', 'needle', '--or', '-e', 'first'),
                  ('--all-match', '-e', 'needle', '-e', 'two'),
@@ -120,6 +122,19 @@ def drivers(r):
     yield step('grep', '--cached', '-nW', 'needle', '--', '*.py')
     yield step('grep', '-np', 'needle', 'HEAD', '--', '*.py')
     yield step('blame', '-L', ':method', '--', 'file.py')
+
+
+def multibyte(r):
+    r.write('utf', 'aéz café 漢字\na🌴z a.z a長長z\n'.encode())
+    r.setup('add', 'utf')
+    r.setup('commit', '-qm', 'multibyte')
+    for locale in ('C', 'en_US.UTF-8' if os.uname().sysname == 'Darwin' else 'C.UTF-8'):
+        r.env['LC_ALL'] = locale
+        yield step('grep', '--column', '-Go', 'a.z')
+        yield step('grep', '--cached', '--column', '-Eo', 'a.z|a..z')
+        yield step('grep', '-Eo', 'a.{2}z', 'HEAD')
+        yield step('grep', '-Go', 'a.*z')
+    r.env['LC_ALL'] = 'C'
 
 
 def perl(r):
@@ -314,8 +329,28 @@ cases['search.drivers'] = drivers
 cases['search.functions'] = functions
 cases['search.attribution'] = attribution
 cases['search.promised'] = promised
+cases['search.multibyte'] = multibyte
 if os.getenv('FORI_SEARCH_PCRE'):
     cases['search.perl'] = perl
 if os.getenv('FORI_SEARCH_STRESS'):
     cases['search.grep-random'] = random_grep
     cases['search.blame-random'] = random_blame
+
+
+def blame_encoding(r):
+    data = b''
+    for label, codec in [('UTF-8', 'utf8'), ('eucJP', 'euc_jp'), ('SJIS', 'shift_jis')]:
+        data += label.encode() + b'\n'
+        r.write('file', data)
+        r.setup('add', 'file')
+        r.setup('config', 'i18n.commitEncoding', label)
+        author = os.fsdecode('名前 <author@example.com>'.encode(codec))
+        r.setup('commit', '-q', '--author', author, '-m', os.fsdecode('変更'.encode(codec)))
+    yield step('blame', '--incremental', 'file')
+    r.setup('config', 'i18n.logOutputEncoding', 'eucJP')
+    yield step('blame', '--line-porcelain', 'file')
+    yield step('blame', '--incremental', '--encoding=UTF-8', 'file')
+    yield step('blame', '--incremental', '--encoding=none', 'file')
+
+
+cases['search.blame-encoding'] = blame_encoding

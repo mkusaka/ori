@@ -74,10 +74,15 @@ impl<H: HashKind> PackIndex<H> {
         } else {
             scan::<H>(Region { file, pos: 0, end }, std::io::sink(), false)?
         };
+        // Whole objects and page-local chains already have independently
+        // computed IDs. Only unresolved dependencies need lookup tables.
+        if batch.items.iter().all(|item| item.resolved.is_some()) {
+            return Ok(batch);
+        }
         let mut resolver = Resolver {
             file,
-            offsets: Default::default(),
-            ids: Default::default(),
+            offsets: HashMap::with_capacity(batch.items.len()),
+            ids: HashMap::with_capacity(batch.items.len()),
             cache: Default::default(),
             limit: 8 << 20,
         };

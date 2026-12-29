@@ -33,6 +33,8 @@ pub struct Repository {
     pub layout: Layout,
     pub config: Config,
     pub optional_locks: bool,
+    /// Per-invocation --no-replace-objects, never a process-wide env mutation.
+    pub no_replace_objects: bool,
     dot_git_here: bool,
     discovered_head: Vec<u8>,
     pub(crate) policies: std::sync::OnceLock<crate::Policies>,
@@ -340,12 +342,23 @@ impl Config {
     pub fn standalone(cwd: &Path, overrides: &[OsString]) -> Result<Self> {
         let (mut config, command) = Self::base(&real(cwd)?, overrides, Selection::default())?;
         config.append(command);
+        config.expand_standalone()
+    }
+    fn expand_standalone(mut self) -> Result<Self> {
         let mut includes = crate::includes::Includes::default();
-        includes.expand(&mut config, None, false)?;
-        includes.expand(&mut config, None, true)?;
-        Ok(config)
+        includes.expand(&mut self, None, false)?;
+        includes.expand(&mut self, None, true)?;
+        Ok(self)
+    }
+    /// System and global files before command parameters or repository setup.
+    /// The caller supplies the process working directory, not a `-C` override.
+    pub fn early(cwd: &Path) -> Result<Self> {
+        Self::files(cwd, Selection::default())?.expand_standalone()
     }
     fn base(cwd: &Path, args: &[OsString], selection: Selection<'_>) -> Result<(Self, Self)> {
+        Ok((Self::files(cwd, selection)?, crate::parameters::command(args)?))
+    }
+    fn files(cwd: &Path, selection: Selection<'_>) -> Result<Self> {
         let mut c = Config::default();
         if !env_bool("GIT_CONFIG_NOSYSTEM", false)? {
             let file = env::var_os("GIT_CONFIG_SYSTEM").unwrap_or_else(|| "/etc/gitconfig".into());
@@ -371,7 +384,7 @@ impl Config {
                 load(&mut c, Scope::Global, home.join(".gitconfig"), selection)?
             }
         }
-        Ok((c, crate::parameters::command(args)?))
+        Ok(c)
     }
 }
 fn explicit_bare_only(config: &Config) -> Result<bool> {
@@ -689,6 +702,7 @@ impl Repository {
         };
         Ok(Self {
             optional_locks: !absorbed,
+            no_replace_objects: false,
             dot_git_here,
             discovered_head: f.head,
             policies: Default::default(),

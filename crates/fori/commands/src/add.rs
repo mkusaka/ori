@@ -1,6 +1,7 @@
 //! Preflight the scan before taking index.lock; revalidate the image under it.
 //! As in Git builtin/add.c:536, clean filters observe the held lock.
 //! Only completed loose objects can remain after a failure before index publication.
+mod directories;
 pub(super) mod interactive;
 pub(super) mod patch;
 use crate::{
@@ -262,10 +263,16 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let mut opts = opts;
     opts.update |= opts.refresh || opts.renormalize;
     let root = ctx.root()?;
-    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let (base, recollapse) = Snapshot::<H>::for_sparse_edit(ctx, opts.sparse)?;
+    if recollapse.is_some() && opts.intent {
+        return Err(Error::unsupported("sparse intent-to-add"));
+    }
     if opts.paths.iter().any(|p| p.starts_with(b":") || p.iter().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\')))
         || (!opts.paths.is_empty() && std::env::var_os("GIT_ICASE_PATHSPECS").is_some())
     {
+        if recollapse.is_some() {
+            return Err(Error::unsupported("sparse pattern expansion"));
+        }
         return patterned(ctx, opts, base);
     }
     let mut specs = Vec::with_capacity(opts.paths.len());
@@ -326,7 +333,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let (reservation, updates, status) = plan(ctx, &base, &opts, &specs, preview, watch, None)?;
     let locked = reservation.bind(base)?;
     if !opts.dry && !updates.is_empty() {
-        locked.check(ctx, updates)?.publish(ctx)?;
+        let mut checked = locked.check(ctx, updates)?;
+        if let Some(rules) = recollapse {
+            checked.recollapse(ctx, &rules)?;
+        }
+        checked.publish(ctx)?;
     }
     Ok(status)
 }
@@ -538,6 +549,8 @@ fn plan<H: HashKind>(
         }
     };
     let policy = working::policy(ctx)?;
+    let mut directories = (!opts.update_index && ctx.repo.config.boolean("core.ignorecase", false)?)
+        .then(|| directories::Directories::new(&base.index));
     use fori_work::{Literal, Scan};
     let listing = opts.listing();
     let observation = match specs {
@@ -576,7 +589,7 @@ fn plan<H: HashKind>(
             let skip = entry.flags.skip_worktree && skipped(actual);
             for (spec, (normal, skipped)) in specs.iter().zip(&mut seen) {
                 if matches(spec, entry.path) {
-                    if skip && opts.sparse {
+                    if skip && opts.sparse && !(materialized && actual.is_none() && entry.path != spec) {
                         return Err(Error::unsupported("staging a skipped index entry"));
                     }
                     if skip || !included(entry.path) {
@@ -697,7 +710,7 @@ fn plan<H: HashKind>(
             continue;
         }
         if entry.flags.skip_worktree && skipped(file) {
-            if opts.sparse {
+            if opts.sparse && !(materialized && file.is_none()) {
                 return Err(Error::unsupported("staging a skipped index entry"));
             }
             continue;
@@ -944,6 +957,10 @@ fn plan<H: HashKind>(
         if path.ends_with(b"/") || !selected(path)? {
             continue;
         }
+        let staged = match &mut directories {
+            Some(dirs) => dirs.spelling(path)?,
+            None => path,
+        };
         let file = if let Some(file) = single {
             file
         } else {
@@ -962,7 +979,7 @@ fn plan<H: HashKind>(
                 let id = transaction.write(ObjectKind::Blob, b"")?;
                 let mode = opts.mode(working::mode(&file, None, policy)?);
                 let flags = fori_index::Flags { intent_to_add: true, ..Default::default() };
-                updates.push(path, Action::Stage(0, id, mode, StatData::default(), flags));
+                updates.push(staged, Action::Stage(0, id, mode, StatData::default(), flags));
             }
             continue;
         }
@@ -984,7 +1001,7 @@ fn plan<H: HashKind>(
         if !opts.dry {
             let id = transaction.write(ObjectKind::Blob, &data)?;
             let flags = fori_index::Flags { fsmonitor_valid: mode & 0o170000 == 0o100000, ..Default::default() };
-            updates.push(path, Action::Stage(0, id, mode, read.stat.stat, flags));
+            updates.push(staged, Action::Stage(0, id, mode, read.stat.stat, flags));
         }
     }
     watch.apply(&ctx.repo, base, &scan, crate::monitor::Pass::Stage { start }, &mut updates)?;

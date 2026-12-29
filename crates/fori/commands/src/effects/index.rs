@@ -123,6 +123,31 @@ impl<H: HashKind> Updates<H> {
         Ok(())
     }
 
+    /// A full reset can change staged content. Derive TREE from the final
+    /// logical splice, not the previous image. Verify even the collapsed
+    /// encoding before taking a lock: missing trees must leave no footprints.
+    pub(crate) fn sparse_reset(
+        mut self,
+        ctx: &Context<'_>,
+        base: Snapshot<H>,
+        outside: impl Fn(&[u8]) -> bool,
+        edit: impl FnOnce() -> Result<Vec<(Vec<u8>, StatData)>>,
+    ) -> Result<()> {
+        self.discard_tree = true;
+        self.force_write = true;
+        let tree = self.splice(ctx, &base, |plan| {
+            let tree = crate::sparse_checkout::cache_for_splice(ctx, plan)?;
+            let mut bytes = Vec::new();
+            plan.write(Some(&tree), &mut bytes)?;
+            fori_index::Index::<H>::parse(bytes)?.collapse_sparse(&outside)?;
+            Ok(tree)
+        })?;
+        // Locked racy checks only affect stat data. The staged tree and
+        // membership of collapsed directories cannot change under us.
+        let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, self)?;
+        checked.publish_paths_with_tree(ctx, Some(&tree), Some(outside), edit)
+    }
+
     fn splice<T>(
         &self,
         ctx: &Context<'_>,
@@ -382,6 +407,15 @@ impl<H: HashKind> CheckedIndex<H> {
         Ok(tree)
     }
 
+    /// Sparse edits need the new subtree IDs, not the proof for the original
+    /// image. Rebuild before publishing or unlinking any worktree paths.
+    pub(crate) fn recollapse(&mut self, ctx: &Context<'_>, rules: &crate::sparse_checkout::Rules) -> Result<()> {
+        self.tree(ctx, &ctx.objects::<H>()?)?;
+        let bytes = self.encoded.take().ok_or_else(|| Error::corrupt("missing sparse candidate"))?;
+        self.encoded = Some(fori_index::Index::<H>::parse(bytes)?.collapse_sparse(|dir| !rules.includes(dir))?);
+        Ok(())
+    }
+
     /// The real index retains other staged changes. Revert them only in
     /// the private image used by commit hooks, never publishing that image.
     pub(crate) fn partial(
@@ -476,7 +510,6 @@ impl<H: HashKind> CheckedIndex<H> {
         self,
         ctx: &Context<'_>,
         rebuilt: Option<crate::sparse_checkout::SparseTree>,
-        outside: Option<impl Fn(&[u8]) -> bool>,
         edit: impl FnOnce() -> Result<Vec<(Vec<u8>, StatData)>>,
     ) -> Result<()> {
         let mut cursor = self.base.index.cursor();
@@ -497,7 +530,7 @@ impl<H: HashKind> CheckedIndex<H> {
             Some(proof) => Some(proof.for_image(&self.base)?),
             None => self.base.index.extension(b"TREE").map(<[u8]>::to_vec),
         };
-        self.publish_paths_with_tree(ctx, tree.as_deref(), outside, edit)
+        self.publish_paths_with_tree(ctx, tree.as_deref(), None::<fn(&[u8]) -> bool>, edit)
     }
 
     fn publish_paths_with_tree(

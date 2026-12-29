@@ -91,10 +91,6 @@ fn inherit_config(cmd: &mut Command, overrides: &[OsString]) -> Result<()> {
 
 // The human GIT_TRACE stream quotes empty arguments and shell punctuation.
 // Keep it separate from trace2's machine-readable event and perf streams.
-pub(super) fn trace<'a>(label: &str, args: impl Iterator<Item = &'a OsStr>) {
-    let _ = io::stderr().write_all(&trace_line(label, args));
-}
-
 pub(super) fn trace_line<'a>(label: &str, args: impl Iterator<Item = &'a OsStr>) -> Vec<u8> {
     let mut line = format!("trace: {label}:").into_bytes();
     for arg in args {
@@ -118,12 +114,8 @@ pub(super) fn trace_line<'a>(label: &str, args: impl Iterator<Item = &'a OsStr>)
     line
 }
 
-fn tracing() -> bool {
-    std::env::var_os("GIT_TRACE").is_some_and(|v| matches!(v.as_bytes(), b"1" | b"2"))
-}
-
-fn run(cmd: &mut Command) -> Result<Option<Resolution>> {
-    match cmd.status() {
+fn run(cmd: &mut Command, class: &str) -> Result<Option<Resolution>> {
+    match child::status(cmd, class) {
         Ok(status) => {
             Ok(Some(Resolution::Done(ExitStatus::Code(u8::try_from(child::exit_code(status)).unwrap_or(128)))))
         }
@@ -132,8 +124,16 @@ fn run(cmd: &mut Command) -> Result<Option<Resolution>> {
     }
 }
 
-fn helper_path(cmd: &mut Command, exec: Option<&OsStr>) {
-    if let Some(dir) = exec {
+#[derive(Clone, Copy)]
+pub(super) struct Helpers<'a> {
+    pub exec: Option<&'a OsStr>,
+    pub no_replace_objects: bool,
+}
+fn helper_path(cmd: &mut Command, env: Helpers<'_>) {
+    if env.no_replace_objects {
+        cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    }
+    if let Some(dir) = env.exec {
         let mut search = dir.to_owned();
         search.push(":");
         search.push(std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()));
@@ -149,7 +149,7 @@ pub(super) fn resolve(
     cwd: &Path,
     options: &DiscoverOptions<'_>,
     seen: &mut Vec<OsString>,
-    exec: Option<&OsStr>,
+    exec: Helpers<'_>,
 ) -> Result<Resolution> {
     let key = name.as_bytes();
     if RESERVED.split_ascii_whitespace().any(|s| s.as_bytes() == key) {
@@ -168,12 +168,8 @@ pub(super) fn resolve(
             cmd.env("GIT_WORK_TREE", tree);
         }
         cmd.current_dir(cwd).args(args);
-        if tracing() {
-            for label in ["exec", "run_command"] {
-                trace(label, std::iter::once(cmd.get_program()).chain(cmd.get_args()));
-            }
-        }
-        if let Some(done) = run(&mut cmd)? {
+        crate::trace::begin(&Config::early(cwd)?, None, "_run_dashed_");
+        if let Some(done) = run(&mut cmd, "dashed")? {
             return Ok(done);
         }
     }
@@ -192,7 +188,7 @@ pub(super) fn configured(
     cwd: &Path,
     options: &DiscoverOptions<'_>,
     seen: &mut Vec<OsString>,
-    exec: Option<&OsStr>,
+    exec: Helpers<'_>,
 ) -> Result<Option<Resolution>> {
     resolve_config(name, args, cwd, options, seen, exec, false)
 }
@@ -203,7 +199,7 @@ fn resolve_config(
     cwd: &Path,
     options: &DiscoverOptions<'_>,
     seen: &mut Vec<OsString>,
-    exec: Option<&OsStr>,
+    exec: Helpers<'_>,
     suggest: bool,
 ) -> Result<Option<Resolution>> {
     let key = name.as_bytes();
@@ -222,7 +218,7 @@ fn resolve_config(
     let Some(value) = lookup(config, key)? else {
         if suggest && seen.is_empty() {
             seen.push(name.to_owned());
-            return correct::suggest(name, args, config, cwd, exec).map(Some);
+            return correct::suggest(name, args, config, cwd, exec.exec).map(Some);
         }
         return Ok(None);
     };
@@ -248,14 +244,8 @@ fn resolve_config(
             inherit_config(&mut cmd, options.overrides)?;
         }
         helper_path(&mut cmd, exec);
-        if tracing() {
-            trace(
-                "run_command",
-                std::iter::once(OsStr::from_bytes(script)).chain(args.iter().map(OsString::as_os_str)),
-            );
-            trace("start_command", std::iter::once(cmd.get_program()).chain(cmd.get_args()));
-        }
-        return run(&mut cmd)?.map(Some).ok_or_else(|| Error::invalid("cannot run shell alias"));
+        crate::trace::alias(name, &[OsStr::from_bytes(script).to_owned()], true);
+        return run(&mut cmd, "shell_alias")?.map(Some).ok_or_else(|| Error::invalid("cannot run shell alias"));
     }
     let mut expanded = split(value)?;
     let mut words = expanded.iter();
@@ -291,6 +281,7 @@ fn resolve_config(
         }
     }
     expanded.extend_from_slice(args);
+    crate::trace::alias(name, &expanded, false);
     Ok(Some(Resolution::Expand(expanded)))
 }
 

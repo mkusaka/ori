@@ -2,7 +2,7 @@
 use super::spans::Span;
 use fori_core::{Error, HashKind, Id, Result};
 use std::collections::HashSet;
-use std::os::unix::ffi::OsStrExt;
+mod files;
 
 pub(super) fn resolve<H: HashKind>(
     ctx: &crate::Context<'_>,
@@ -10,23 +10,17 @@ pub(super) fn resolve<H: HashKind>(
     opts: &super::Options,
 ) -> Result<HashSet<Id<H>>> {
     let mut ids = HashSet::new();
-    let config = ctx.repo.config.get("blame.ignorerevsfile").map(std::ffi::OsStr::from_bytes);
-    for name in config.into_iter().chain(opts.ignore_files.iter().map(|p| p.as_os_str())) {
-        if name.is_empty() {
-            ids.clear();
-            continue;
-        }
-        let path = ctx.cwd.join(name);
-        let data = std::fs::read(&path).map_err(|e| Error::io("read ignored revisions", path, e))?;
-        for line in data.split(|&b| b == b'\n') {
-            let hex = line.split(|&b| b == b'#').next().unwrap_or_default().trim_ascii();
-            if !hex.is_empty() {
-                ids.insert(Id::parse(hex)?);
-            }
-        }
-    }
+    files::load(ctx, store, &opts.ignore_files, &mut ids)?;
     for rev in &opts.ignore {
-        ids.insert(crate::ranges::commit(ctx, store, rev)?);
+        let invalid = || Error::invalid(format!("cannot find revision {} to ignore", String::from_utf8_lossy(rev)));
+        if rev.is_empty() {
+            return Err(invalid());
+        }
+        let id = crate::ranges::commit(ctx, store, rev).map_err(|e| match e.reason() {
+            fori_core::Reason::Missing(_) | fori_core::Reason::Invalid(_) => invalid(),
+            _ => e,
+        })?;
+        ids.insert(id);
     }
     if !ids.is_empty()
         && (ctx.repo.config.boolean("blame.markignoredlines", false)?

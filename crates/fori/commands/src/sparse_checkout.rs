@@ -1,8 +1,9 @@
 mod clean;
+pub(crate) use clean::expansion_advice;
 mod cleanup;
 mod cone;
 mod convert;
-pub(crate) use convert::{SparseTree, read_expanded};
+pub(crate) use convert::{SparseTree, cache_for_splice, read_expanded};
 mod metadata;
 mod modify;
 mod reapply;

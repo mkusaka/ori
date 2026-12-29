@@ -46,7 +46,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     match (mode, names.len()) {
         (Mode::Many | Mode::Ancestor, 0..=1) | (Mode::Fork, 0 | 3..) => return Ok(ExitStatus::Usage),
-        (Mode::Ancestor, n) if n != 2 || all => return Err(Error::invalid("expected two commits without --all")),
+        (Mode::Ancestor, _) if all => {
+            return Err(Error::invalid("options '--is-ancestor' and '--all' cannot be used together"));
+        }
+        (Mode::Ancestor, n) if n != 2 => return Err(Error::invalid("--is-ancestor takes exactly two commits")),
         (Mode::Octopus, 0) => return Ok(ExitStatus::Failure),
         _ => {}
     }

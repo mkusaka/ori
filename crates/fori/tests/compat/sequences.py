@@ -15,7 +15,7 @@ from mixed_checks import check, controls, Loss
 from mixed_cuts import verify_graph
 from mixed_steps import coverage, date_edit, fixture, INPUT, series
 import mixed_packs
-from scenarios import _patch_payload
+from scenarios import _patch_payload, ordinary_options
 from state import index as decode_index
 from run import binary, difference, KINDS, Repo
 
@@ -158,6 +158,8 @@ def perform(r, inputs, item, mixed, refused):
             raise ValueError(('unexpected unpack-file output', out))
         path.rename(r.cwd/f'extracted-{n}')
         out = b''
+    if cmd == 'filter-branch' and not code:
+        out = ordinary_options.elapsed_time(r, args, out)
     if cmd == 'pack-objects' and not code:
         out = pack_contents(r, out)
     if cmd in ('fsck', 'fsck-objects') and not code and re.fullmatch(

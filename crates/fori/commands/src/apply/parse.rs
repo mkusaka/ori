@@ -36,7 +36,10 @@ fn line(data: &[u8]) -> (&[u8], &[u8]) {
 }
 fn path(value: &[u8], options: &Options, extended: bool) -> Result<Vec<u8>> {
     let mut decoded = Vec::new();
-    let mut name = unquote(value, &mut decoded)?;
+    // Traditional diff can quote just a prefix ("a/"sub/file). A partial
+    // quotation is literal input, not a complete Git C-quoted path.
+    let mut name =
+        if value.starts_with(b"\"") && !value.ends_with(b"\"") { value } else { unquote(value, &mut decoded)? };
     let strip = options.strip.saturating_sub(usize::from(extended));
     for _ in 0..strip {
         let n = name.iter().position(|&b| b == b'/').ok_or_else(|| {
@@ -55,6 +58,38 @@ fn path(value: &[u8], options: &Options, extended: bool) -> Result<Vec<u8>> {
     result.extend_from_slice(name);
     RepoPath::new(&result)?;
     Ok(result)
+}
+// GNU diff -N marks an absent file with the Unix epoch in the local zone.
+fn epoch(marker: &[u8]) -> bool {
+    let Some(stamp) = marker.rsplit(|&b| b == b'\t').next() else { return false };
+    let (base, time) = if let Some(t) = stamp.strip_prefix(b"1969-12-31 ") {
+        (1440, t)
+    } else if let Some(t) = stamp.strip_prefix(b"1970-01-01 ") {
+        (0, t)
+    } else {
+        return false;
+    };
+    let [h, i, b':', m, n, b':', b'0', b'0', rest @ ..] = time else { return false };
+    let mut fields = rest.split(|&b| b == b' ');
+    match fields.next() {
+        Some([]) => (),
+        Some([b'.', digits @ ..]) if !digits.is_empty() && digits.iter().all(|&b| b == b'0') => (),
+        _ => return false,
+    }
+    let (sign, a, b, c, d) = match fields.next() {
+        Some([sign, a, b, c, d] | [sign, a, b, b':', c, d]) => (sign, a, b, c, d),
+        _ => return false,
+    };
+    if fields.next().is_some() || !matches!(sign, b'+' | b'-') {
+        return false;
+    }
+    let minutes = |&a: &u8, &b: &u8, &c: &u8, &d: &u8| {
+        if ![a, b, c, d].iter().all(u8::is_ascii_digit) || a > b'2' || c > b'5' {
+            return None;
+        }
+        Some(i32::from((a - b'0') * 10 + b - b'0') * 60 + i32::from((c - b'0') * 10 + d - b'0'))
+    };
+    matches!((minutes(h,i,m,n), minutes(a,b,c,d)), (Some(local), Some(zone)) if local - base == if *sign == b'-' { -zone } else { zone })
 }
 fn side(value: &[u8], options: &Options) -> Result<Option<Vec<u8>>> {
     let value = value.split(|&c| c == b'\t').next().ok_or_else(bad)?;
@@ -104,7 +139,8 @@ fn mode(value: &[u8]) -> Result<u32> {
     let mode = std::str::from_utf8(value).ok().and_then(|s| u32::from_str_radix(s, 8).ok()).ok_or_else(invalid)?;
     match mode & !0o7777 {
         0o100000 => Ok(if mode & 0o100 != 0 { 0o100755 } else { 0o100644 }),
-        0o120000 | 0o160000 => Err(Error::unsupported("patch for symbolic link or submodule")),
+        0o120000 => Ok(0o120000),
+        0o160000 => Err(Error::unsupported("patch for submodule")),
         _ => Err(invalid()),
     }
 }
@@ -150,6 +186,9 @@ fn extended<'a>(patch: &mut Patch<'a>, s: &'a [u8], opts: &Options) -> Result<bo
     Ok(true)
 }
 fn finish(p: &mut Patch<'_>, header: Option<&[u8]>, opts: &Options) -> Result<()> {
+    if (p.before == Some(0o120000) || p.after == Some(0o120000)) && opts.three {
+        return Err(Error::unsupported("three-way patch for symbolic link"));
+    }
     if p.old.is_none() && p.new.is_none() {
         let name = same_name(header.ok_or_else(bad)?, opts)?;
         if p.before != Some(0) {
@@ -197,6 +236,7 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
     };
     let mut patches = Vec::new();
     while !input.is_empty() {
+        let header_start = input;
         let (first, rest) = line(input);
         let header = first.strip_prefix(b"diff --git ");
         if header.is_none() && !(first.starts_with(b"--- ") && rest.starts_with(b"+++ ")) {
@@ -230,14 +270,21 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
                 input = tail;
             }
         }
+        if header.is_some() && input.starts_with(b"+++ ") {
+            return Err(Error::invalid(format!("git diff header lacks filename information at {}", at(line(input).1))));
+        }
         if input.starts_with(b"GIT binary patch") || input.starts_with(b"Binary files ") {
             p.binary = Some(super::binary::Binary::parse(&mut input, opts.reverse)?);
             finish(&mut p, header, opts)?;
             patches.push(p);
             continue;
         }
+        if header.is_some() && input.len() == rest.len() && !input.starts_with(b"--- ") {
+            return Err(Error::invalid(format!("corrupt patch: empty \"diff --git\" header at {}", at(header_start))));
+        }
         if let Some(rest) = input.strip_prefix(b"--- ") {
             let (a, rest) = line(rest);
+            let new_marker = rest;
             let (b, rest) = line(rest.strip_prefix(b"+++ ").ok_or_else(|| {
                 Error::invalid(format!("git diff header lacks filename information at {}", at(rest)))
             })?);
@@ -275,11 +322,45 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
             } else {
                 (side(a, opts)?, side(b, opts)?)
             };
+            if let Some(header) = header {
+                let misplaced = if rest.starts_with(b"new file mode ") {
+                    Some(("---", "new"))
+                } else if rest.starts_with(b"deleted file mode ") {
+                    Some(("+++", "deleted"))
+                } else {
+                    None
+                };
+                if let Some((marker, kind)) = misplaced {
+                    return Err(Error::invalid(format!(
+                        "git diff header has \"{marker}\" before \"{kind} file mode\" at {}",
+                        at(rest)
+                    )));
+                }
+                // A create/delete extension binds the surviving name before the marker lines.
+                if (p.before == Some(0) || p.after == Some(0))
+                    && let Ok(expected) = same_name(header, opts)
+                {
+                    let (side, marker, actual) =
+                        if p.before == Some(0) { ("new", new_marker, &new) } else { ("old", input, &old) };
+                    if Some(&expected) != actual.as_ref() {
+                        return Err(Error::invalid(format!(
+                            "git apply: bad git-diff - inconsistent {side} filename at {}",
+                            at(marker)
+                        )));
+                    }
+                }
+            }
             if p.old.is_some() && p.old != old || p.new.is_some() && p.new != new || old.is_none() && new.is_none() {
                 return Err(bad());
             }
-            p.old = old;
-            p.new = new;
+            if header.is_none() && old.is_some() && new.is_some() && epoch(a) {
+                p.new = new;
+            } else if header.is_none() && old.is_some() && new.is_some() && epoch(b) {
+                p.old = old;
+            } else {
+                p.old = old;
+                p.new = new;
+            }
             input = rest;
             while input.starts_with(b"@@ ") {
                 let start = input;

@@ -645,26 +645,35 @@ fn check_header<H: HashKind>(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn extended_base<H: HashKind>(bytes: &[u8], id: Id<H>) -> Option<GraphCheck> {
+fn extended_layer<H: HashKind>(
+    bytes: &[u8],
+    id: Id<H>,
+    bases: &[Layer<H>],
+    tip: bool,
+    shallow: bool,
+) -> Option<GraphCheck> {
     let terminal = 8 + 12 * usize::from(*bytes.get(6)?);
     let end = usize::try_from(super::wide(bytes.get(terminal + 4..)?, 0)?).ok()?;
     let (body, trailer) = bytes.split_at_checked(bytes.len().checked_sub(H::LEN)?)?;
     if end >= body.len() || trailer == id.as_bytes() {
         return None;
     }
-    let layer = Layer::<H>::parse(bytes.get(..end.checked_add(H::LEN)?)?.to_vec(), &[])?;
+    let layer = Layer::<H>::parse(bytes.get(..end.checked_add(H::LEN)?)?.to_vec(), bases)?;
     if layer.checksum != id || !layer.checksum_matches() {
         return None;
     }
     let mut digest = H::File::default();
     digest.update(body);
+    if digest.finish().as_bytes() == trailer {
+        return None;
+    }
     Some(GraphCheck {
-        checked_commits: layer.end,
-        chain_warning: Some(
-            "warning: commit-graph chain does not match\nwarning: unable to find all commit-graph files".to_owned(),
-        ),
-        complete: false,
-        checksums_match: digest.finish().as_bytes() == trailer,
+        checked_commits: if shallow { layer.end - layer.start } else { layer.end },
+        chain_warning: (!tip).then(|| {
+            "warning: commit-graph chain does not match\nwarning: unable to find all commit-graph files".to_owned()
+        }),
+        complete: tip,
+        checksums_match: false,
         problem: None,
         invalid_parent: None,
     })
@@ -813,9 +822,7 @@ impl<H: HashKind> Graph<H> {
                         // Git can read the declared chunks even if a stray
                         // write extended the file beyond its original trailer.
                         // Diagnose only; never pass a shortened image to walks.
-                        if layers.is_empty() && lines.peek().is_some() {
-                            damaged = extended_base::<H>(&bytes, id);
-                        }
+                        damaged = extended_layer(&bytes, id, &layers, lines.peek().is_none(), shallow);
                         return None;
                     }
                     let layer = Layer::parse(bytes, &layers);

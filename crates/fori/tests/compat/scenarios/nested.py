@@ -98,6 +98,22 @@ def path_checkout(r):
     yield step('-C', 'sub', 'rev-parse', 'HEAD')
 
 
+def gitlink_slash(r):
+    r.setup('init', '-q', '--object-format=' + r.algo, 'init')
+    r.write('init/a', b'one\n')
+    r.setup('-C', 'init', 'add', 'a')
+    r.setup('-C', 'init', 'commit', '-qm', 'first')
+    r.setup('add', 'init')
+    r.setup('commit', '-qm', 'parent')
+    r.write('init/a', b'two\n')
+    r.setup('-C', 'init', 'commit', '-qam', 'second')
+    r.setup('add', 'init/')
+    yield step('ls-files', 'init/')
+    yield step('reset', 'init/')
+    yield step('diff', '--cached', '--exit-code', 'init')
+    yield step('-C', 'init', 'rev-parse', 'HEAD')
+
+
 def merge_links(r, no_base=False):
     r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
     r.write('base', b'parent\n')
@@ -141,6 +157,51 @@ def directory_collision(r, merge=None):
     yield step('diff-files', '--raw')
 
 
+def recursive_checkout(r):
+    r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+    for text in ('first', 'second'):
+        r.write('sub/file', (text + '\n').encode())
+        r.setup('-C', 'sub', 'add', 'file')
+        r.setup('-C', 'sub', 'commit', '-qm', text)
+        if text == 'first':
+            r.setup('submodule', 'add', './sub', 'sub')
+        r.setup('add', 'sub')
+        r.setup('commit', '-qm', text)
+        r.setup('branch', text)
+    r.setup('submodule', 'absorbgitdirs', 'sub')
+    yield step('switch', '--recurse-submodules', 'first')
+    yield step('-C', 'sub', 'rev-parse', 'HEAD')
+    yield step('-c', 'submodule.recurse=true', 'checkout', 'second')
+    r.write('sub/file', b'dirty\n')
+    yield step('reset', '-q', '--hard', '--recurse-submodules', 'first')
+    yield step('read-tree', '-u', '-m', '--recurse-submodules', 'first', 'master')
+    yield step('restore', '--worktree', '--recurse-submodules', '--source=first', 'sub')
+    yield step('-C', 'sub', 'rev-parse', 'HEAD')
+
+
+def recursive_fetch(r):
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo)
+    for sub in ('a', 'b'):
+        r.setup('init', '-q', '--object-format=' + r.algo, sub)
+        r.write(sub + '/file', b'first\n')
+        r.setup('-C', sub, 'add', 'file')
+        r.setup('-C', sub, 'commit', '-qm', 'first')
+        r.setup('submodule', 'add', './' + sub, sub)
+    r.setup('commit', '-qm', 'base')
+    r.setup('-c', 'protocol.file.allow=always', 'clone', '-q', '--recurse-submodules', '.', '../copy')
+    for sub in ('a', 'b'):
+        r.write(sub + '/file', b'second\n')
+        r.setup('-C', sub, 'commit', '-qam', 'second')
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'update a only')
+    yield step('-C', '../copy', 'fetch', '--recurse-submodules=on-demand')
+    yield step('-C', '../copy/b', 'rev-parse', 'origin/HEAD')
+    yield step('-C', '../copy', '-c', 'submodule.recurse=true', 'fetch', '-j2', '--no-write-fetch-head')
+    yield step('-C', '../copy/b', 'rev-parse', 'origin/HEAD')
+    yield step('-C', '../copy', 'fetch', '--recurse-submodules', '--quiet')
+
+
 def transfer_overrides(r):
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
     template = r.write('../templates/info/exclude', b'ignored\n').parent.parent
@@ -161,6 +222,7 @@ def transfer_overrides(r):
 
 cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.readers': readers, 'nested.path-checkout': path_checkout, 'nested.transfer': transfer_overrides,
          'nested.directory-collision': directory_collision, 'nested.external-gitdir': external_gitdir,
+         'nested.gitlink-slash': gitlink_slash, 'nested.recursive-fetch': recursive_fetch, 'nested.recursive-checkout': recursive_checkout,
          'nested.merge-links': merge_links, 'nested.merge-no-base': lambda r: merge_links(r, True),
          'nested.merge-ff': lambda r: directory_collision(r, '--ff-only'),
          'nested.merge-no-ff': lambda r: directory_collision(r, '--no-ff')}

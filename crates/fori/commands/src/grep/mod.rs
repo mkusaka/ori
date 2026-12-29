@@ -193,10 +193,28 @@ impl<H: HashKind> Search<'_, H> {
         let mut ids = Vec::new();
         let cached = self.opts.source == Source::Cached;
         let mut assumed = Vec::new();
+        let sparse = self.opts.source == Source::Work
+            && self.repo.config.boolean("core.sparsecheckout", false)?
+            && !self.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?;
+        let mut probe = None;
         for entry in entries {
             let entry = entry?;
             if self.opts.source == Source::Work && entry.flags.skip_worktree {
-                continue;
+                if !sparse || entry.mode & 0o170000 != 0o100000 {
+                    continue;
+                }
+                // Sparse checkout clears skip-worktree for files present on disk.
+                // Ordinary reads already skip missing paths. CE_VALID reads the
+                // index instead, so it needs a separate presence check.
+                if entry.flags.assume_valid {
+                    let files = match &mut probe {
+                        Some(files) => files,
+                        None => probe.insert(Cleaner::new(self.repo, image)?),
+                    };
+                    if files.stat(entry.path)?.is_none() {
+                        continue;
+                    }
+                }
             }
             if entry.mode == fori_diff::DIRECTORY && cached {
                 return Err(Error::unsupported("grep sparse directory"));

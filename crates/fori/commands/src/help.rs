@@ -89,7 +89,10 @@ pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
         b"status" => "[--short | --long | --porcelain[=<version>]] [-b] [-z] [-u[<mode>]]",
         b"rm" => "[-f] [-n] [-r] [--cached] [--] <pathspec>...",
         b"mv" => "[-f] [-n] [-v] <source> <destination>",
-        b"clean" => "[-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]",
+        b"clean" => "[-d] [-f] [-i] [-n] [-q] [-e <pattern>] [-x | -X] [--] [<pathspec>...]",
+        b"stash" => {
+            "list [<log-options>]\n   or: git stash show [-u | --include-untracked | --only-untracked] [<diff-options>] [<stash>]\n   or: git stash drop [-q | --quiet] [<stash>]\n   or: git stash pop [--index] [-q | --quiet] [<stash>]\n   or: git stash apply [--index] [-q | --quiet] [<stash>]\n   or: git stash branch <branchname> [<stash>]\n   or: git stash [push] [-p | --patch] [-S | --staged] [-k | --[no-]keep-index] [-q | --quiet]\n                 [-u | --include-untracked] [-a | --all] [(-m | --message) <message>]\n                 [--] [<pathspec>...]\n   or: git stash clear\n   or: git stash create [<message>]\n   or: git stash store [(-m | --message) <message>] [-q | --quiet] <commit>\n   or: git stash export (--print | --to-ref <ref>) [<stash>...]\n   or: git stash import <commit>"
+        }
         b"maintenance" => "<subcommand> [<options>]\n",
         b"rev-parse" => "[<options>] <args>...",
         b"update-index" => "[--add] [--remove] [--refresh] [--] [<file>...]",

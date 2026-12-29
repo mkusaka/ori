@@ -11,7 +11,13 @@ publish.workspace = true
 workspace = true
 
 [features]
-http = ["dep:smol", "dep:hyper", "dep:http-body-util", "dep:rustls", "dep:rustls-platform-verifier", "dep:zlib-rs"]
+plain-http = ["dep:smol", "dep:hyper", "dep:http-body-util", "dep:zlib-rs"]
+http = ["plain-http", "dep:rustls", "dep:rustls-platform-verifier"]
+
+[[bin]]
+name = "fori-http"
+path = "src/http/helper.rs"
+required-features = ["plain-http"]
 
 [dependencies]
 fori-core.workspace = true

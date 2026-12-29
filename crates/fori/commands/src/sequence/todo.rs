@@ -96,7 +96,9 @@ pub(super) fn execute<H: HashKind>(
         let refresh = state::refresh_snapshot(ctx, machine.objects, image)?;
         if todo.persist {
             let _ = todo.begin(ctx, machine, tip, false, !refresh.published && refresh.blocked.is_none())?;
-            state::state(ctx, "sequencer/todo", &todo.text)?;
+            if !state::save_todo(ctx, "sequencer/todo", &todo.text)? {
+                return Err(Error::invalid(format!("{} failed", machine.action.command())));
+            }
         }
         let action = machine.action.command();
         eprintln!("error: your local changes would be overwritten by {action}.");
@@ -219,11 +221,10 @@ impl<H: HashKind> Batch<H> {
         let count = plans.len();
         for (number, ((id, offset), plan)) in todo.steps.into_iter().zip(plans).enumerate() {
             if todo.persist && (!defer || number == 0) {
-                state::state(
-                    ctx,
-                    "sequencer/todo",
-                    todo.text.get(offset..).ok_or_else(|| Error::corrupt("invalid todo position"))?,
-                )?;
+                let remaining = todo.text.get(offset..).ok_or_else(|| Error::corrupt("invalid todo position"))?;
+                if !state::save_todo(ctx, "sequencer/todo", remaining)? {
+                    return Err(Error::invalid(format!("{} failed", machine.action.command())));
+                }
             }
             if let Some(path) = blocked.take() {
                 return Err(lock_failure(&path, machine.action));

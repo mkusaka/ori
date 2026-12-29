@@ -125,53 +125,7 @@ pub(super) fn populate<H: HashKind>(ctx: &mut Context<'_>, base: &[u8], quiet: b
             return Err(Error::invalid("transport not allowed for submodule"));
         }
         config::set_local(ctx, &key, Some(&url))?;
-        let mut args: Vec<OsString> = vec!["--no-checkout".into(), "--separate-git-dir".into(), admin.clone().into()];
-        if quiet {
-            args.push("-q".into());
-        }
-        args.extend(["--".into(), OsStr::from_bytes(&url).to_owned(), dest.clone().into()]);
-        let mut standalone =
-            Standalone { cwd: ctx.cwd.clone(), config, overrides: ctx.overrides.clone(), out: &mut *ctx.out };
-        if super::run(&mut standalone, &args)? != ExitStatus::Success {
-            return Err(Error::invalid("submodule clone failed"));
-        }
-        let mut child = Context {
-            repo: Repository::discover_child(&dest, &ctx.overrides)?,
-            cwd: dest.clone(),
-            out: &mut *ctx.out,
-            optional_locks: true,
-            overrides: ctx.overrides.clone(),
-            git_dir: None,
-            storage: Default::default(),
-            author_env: None,
-            paging: false,
-        };
-        if child.repo.layout.git_dir != admin || child.repo.layout.format != H::FORMAT {
-            return Err(Error::invalid("unexpected submodule repository"));
-        }
-        config::set_local(&child, b"core.worktree", Some(relative(&admin, &dest).as_os_str().as_bytes()))?;
-        let dot = dest.join(".git");
-        let mut lock = Lock::take(&dot, FileMode::Normal)?;
-        if !dot.symlink_metadata().map_err(|e| Error::io("inspect", &dot, e))?.is_file() {
-            return Err(Error::invalid("submodule gitfile changed"));
-        }
-        lock.write_all(&[b"gitdir: ".as_slice(), relative(&dest, &admin).as_os_str().as_bytes(), b"\n"].concat())
-            .map_err(|e| Error::io("write", &dot, e))?;
-        lock.commit()?;
-        // This driver populates grandchildren after the child is checked out.
-        if switch::checkout(
-            &mut child,
-            &[
-                "-q".into(),
-                "-f".into(),
-                "--no-recurse-submodules".into(),
-                "--detach".into(),
-                link.id.to_string().into(),
-            ],
-        )? != ExitStatus::Success
-        {
-            return Err(Error::invalid("submodule checkout failed"));
-        }
+        let mut child = checkout::<H>(ctx, config, &url, dest, admin, quiet, Some(link.id))?;
         if !quiet {
             child.line(
                 &[b"Submodule path '".as_slice(), link.path, b"': checked out '", link.id.hex().as_bytes(), b"'"]
@@ -181,4 +135,78 @@ pub(super) fn populate<H: HashKind>(ctx: &mut Context<'_>, base: &[u8], quiet: b
         populate::<H>(&mut child, &url, quiet, depth + 1)?;
     }
     Ok(())
+}
+
+/// Install one validated child. Callers own protocol and destination checks,
+/// parent registration, display paths, and recursion into grandchildren.
+pub(crate) fn checkout<'a, H: HashKind>(
+    ctx: &'a mut Context<'_>,
+    config: Config,
+    url: &[u8],
+    dest: PathBuf,
+    admin: PathBuf,
+    quiet: bool,
+    target: Option<fori_core::Id<H>>,
+) -> Result<Context<'a>> {
+    let mut args: Vec<OsString> = vec!["--no-checkout".into(), "--separate-git-dir".into(), admin.clone().into()];
+    if quiet {
+        args.push("-q".into());
+    }
+    args.extend(["--".into(), OsStr::from_bytes(url).to_owned(), dest.clone().into()]);
+    let mut standalone =
+        Standalone { cwd: ctx.cwd.clone(), config, overrides: ctx.overrides.clone(), out: &mut *ctx.out };
+    if super::run(&mut standalone, &args)? != ExitStatus::Success {
+        return Err(Error::invalid("submodule clone failed"));
+    }
+    let dot = dest.join(".git");
+    if !dest.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || !admin.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || !dot.symlink_metadata().is_ok_and(|m| m.is_file())
+        || Repository::resolve_child_git_dir(&dest)?.as_ref() != Some(&admin)
+    {
+        return Err(Error::invalid("unexpected submodule destination"));
+    }
+    // Nothing from a no-checkout clone belongs beside the gitfile. In
+    // particular, a second path must not be overwritten by the forced checkout.
+    for entry in std::fs::read_dir(&dest).map_err(|e| Error::io("inspect", &dest, e))? {
+        if entry.map_err(|e| Error::io("inspect", &dest, e))?.file_name() != ".git" {
+            return Err(Error::invalid("submodule destination changed during clone"));
+        }
+    }
+    let mut child = Context {
+        repo: Repository::discover_child(&dest, &ctx.overrides)?,
+        cwd: dest.clone(),
+        out: &mut *ctx.out,
+        optional_locks: true,
+        overrides: ctx.overrides.clone(),
+        git_dir: None,
+        storage: Default::default(),
+        author_env: None,
+        paging: false,
+    };
+    if child.repo.layout.git_dir != admin
+        || child.repo.layout.format != H::FORMAT
+        || child.repo.layout.worktree.as_ref() != Some(&dest)
+    {
+        return Err(Error::invalid("unexpected submodule repository"));
+    }
+    config::set_local(&child, b"core.worktree", Some(relative(&admin, &dest).as_os_str().as_bytes()))?;
+    let mut lock = Lock::take(&dot, FileMode::Normal)?;
+    if !dot.symlink_metadata().map_err(|e| Error::io("inspect", &dot, e))?.is_file()
+        || Repository::resolve_child_git_dir(&dest)?.as_ref() != Some(&admin)
+    {
+        return Err(Error::invalid("submodule gitfile changed"));
+    }
+    lock.write_all(&[b"gitdir: ".as_slice(), relative(&dest, &admin).as_os_str().as_bytes(), b"\n"].concat())
+        .map_err(|e| Error::io("write", &dot, e))?;
+    lock.commit()?;
+    let Some(target) = target else { return Ok(child) };
+    if switch::checkout(
+        &mut child,
+        &["-q".into(), "-f".into(), "--no-recurse-submodules".into(), "--detach".into(), target.to_string().into()],
+    )? != ExitStatus::Success
+    {
+        return Err(Error::invalid("submodule checkout failed"));
+    }
+    Ok(child)
 }

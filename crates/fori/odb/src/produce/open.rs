@@ -4,10 +4,11 @@ use crate::{
     ObjectStore, ReceiveOptions, ReceivedPack, delta,
     loose::Decoder,
     pack::{self, Entry, Region},
-    receive::{Row, install_rows, seal},
+    receive::seal,
 };
 use fori_core::{Error, FileMode, HashKind, Id, ObjectHasher, ObjectKind, Result, TempFile, hash_object};
-use std::collections::HashMap;
+mod catalog;
+use catalog::Catalog;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use zlib_rs::Deflate;
 
@@ -26,6 +27,7 @@ impl Write for Sink {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Slot {
     offset: u64,
     order: u32,
@@ -38,7 +40,7 @@ pub struct OpenPack<'a, H: HashKind> {
     options: PackOptions,
     threshold: u64,
     out: Output<H, Sink>,
-    entries: HashMap<Id<H>, Slot>,
+    entries: Catalog<H>,
     window: Window<H>,
     z: Deflate,
     permissions: std::fs::Permissions,
@@ -71,7 +73,7 @@ impl<H: HashKind> ObjectStore<H> {
             store: self,
             threshold: big_file_threshold.min(32 << 20),
             out,
-            entries: HashMap::new(),
+            entries: Catalog::default(),
             window: Window::new(&options),
             z: Deflate::new(options.compression, true, 15),
             options,
@@ -82,25 +84,27 @@ impl<H: HashKind> ObjectStore<H> {
 }
 
 impl<H: HashKind> OpenPack<'_, H> {
-    pub fn contains(&self, id: &Id<H>) -> bool {
-        self.entries.contains_key(id)
+    pub fn contains(&self, id: &Id<H>) -> Result<bool> {
+        Ok(self.entries.get(id)?.is_some())
     }
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.len() == 0
     }
 
     fn begin(&mut self) -> Result<u64> {
-        if self.failed || self.entries.len() >= u32::MAX as usize {
+        if self.failed || self.entries.len() == u32::MAX {
             return Err(invalid());
         }
         self.failed = true;
         self.out.sink.crc.reset();
         Ok(self.out.pos)
     }
-    fn record(&mut self, id: Id<H>, offset: u64) {
+    fn record(&mut self, id: Id<H>, offset: u64) -> Result<()> {
         let crc = std::mem::take(&mut self.out.sink.crc).finalize();
-        self.entries.insert(id, Slot { offset, crc, order: self.entries.len() as u32 });
+        let dir = self.out.sink.file.get_ref().path().parent().ok_or_else(invalid)?;
+        self.entries.insert(dir, id, offset, crc)?;
         self.failed = false;
+        Ok(())
     }
 
     pub fn append(&mut self, kind: ObjectKind, data: &[u8]) -> Result<Id<H>> {
@@ -117,7 +121,7 @@ impl<H: HashKind> OpenPack<'_, H> {
     }
     fn small(&mut self, kind: ObjectKind, data: Vec<u8>) -> Result<Id<H>> {
         let id = hash_object(kind, &data)?;
-        if self.contains(&id) {
+        if self.contains(&id)? {
             return Ok(id);
         }
         // Let the shared window pick a delta before compressing the full object.
@@ -125,7 +129,7 @@ impl<H: HashKind> OpenPack<'_, H> {
         let ready = Prepared { data, whole: Vec::new(), reuse: None, copied: false };
         let offset = self.begin()?;
         self.window.append(req, ready, &self.options, &mut self.out)?;
-        self.record(id, offset);
+        self.record(id, offset)?;
         Ok(id)
     }
 
@@ -172,7 +176,7 @@ impl<H: HashKind> OpenPack<'_, H> {
         }
         compress(&mut self.z, &[], &mut self.out.sink)?;
         let id = hash.finish()?;
-        if self.contains(&id) {
+        if self.contains(&id)? {
             let writer = &mut self.out.sink.file;
             writer.flush().map_err(failure)?;
             writer.get_mut().file_mut().seek(SeekFrom::Start(offset)).map_err(failure)?;
@@ -181,13 +185,13 @@ impl<H: HashKind> OpenPack<'_, H> {
             self.failed = false;
         } else {
             self.out.pos = self.out.pos.checked_add(self.z.total_out()).ok_or_else(invalid)?;
-            self.record(id, offset);
+            self.record(id, offset)?;
         }
         Ok(id)
     }
 
     fn region(&mut self, id: &Id<H>) -> Result<Region<'_>> {
-        let pos = self.entries.get(id).ok_or_else(|| id.missing())?.offset;
+        let pos = self.entries.get(id)?.ok_or_else(|| id.missing())?.offset;
         self.out.sink.flush().map_err(failure)?;
         Ok(Region { file: self.out.sink.file.get_ref().file(), pos, end: self.out.pos })
     }
@@ -268,24 +272,12 @@ impl<H: HashKind> OpenPack<'_, H> {
             return Err(Error::invalid("invalid open pack installation options"));
         }
         let temp = self.out.sink.file.into_inner().map_err(|e| failure(e.into_error()))?;
-        let count = u32::try_from(self.entries.len()).map_err(|_| invalid())?;
+        let count = self.entries.len();
         let checksum = seal(temp.file(), count, self.out.pos)?;
         temp.file().set_permissions(self.permissions).map_err(failure)?;
         drop(self.window);
-        let rows = self
-            .entries
-            .into_iter()
-            .map(|(id, slot)| Row {
-                id,
-                offset: slot.offset,
-                order: slot.order as usize,
-                crc: slot.crc,
-                redundant: false,
-            })
-            .collect();
-        install_rows(
-            Some(temp),
-            rows,
+        self.entries.install(
+            temp,
             checksum,
             &self.store.root.join("pack"),
             options,

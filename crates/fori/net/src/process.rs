@@ -67,7 +67,7 @@ pub struct Upload {
     child: Running,
 }
 impl Upload {
-    fn spawn(mut command: Command) -> io::Result<Self> {
+    pub(crate) fn spawn(mut command: Command) -> io::Result<Self> {
         clean(&mut command);
         let mut child = Running(command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?);
         Ok(Self {

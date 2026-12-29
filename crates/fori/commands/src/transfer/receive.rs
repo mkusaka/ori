@@ -168,6 +168,31 @@ pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Resu
     })
 }
 
+/// Recheck the staged pack against the real destination, not the staging
+/// store's alternates. Honor the destination's original unpack policy.
+pub(crate) fn install_staged<H: HashKind>(
+    opts: &Options<'_>,
+    store: &ObjectStore<H>,
+    pack: &ReceivedPack<H>,
+    path: &std::path::Path,
+) -> Result<Option<ReceivedPack<H>>> {
+    let boundary = Boundary::<H>::open(opts.dir, None)?;
+    let file = std::fs::File::open(path).map_err(|e| Error::io("open staged pack", path, e))?;
+    let mut options = opts.receive.clone();
+    let keep = opts.keep.required(pack.count);
+    if !keep {
+        options.keep = None;
+    }
+    let incoming = store.receive(file, &options)?;
+    let verified = incoming.verify(&mut boundary.links(store))?;
+    if !keep && !options.strict && options.promisor.is_none() {
+        verified.install_loose()?;
+        Ok(None)
+    } else {
+        Ok(Some(verified.install()?))
+    }
+}
+
 pub(crate) fn fetch<H: HashKind>(
     options: &Options<'_>,
     session: Download<H>,

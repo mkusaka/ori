@@ -53,7 +53,7 @@ pub(crate) fn borrow_objects(sources: &[PathBuf], dst: &Path) -> Result<()> {
     let temp = TempFile::new(&info, FileMode::Normal)?;
     let mut seen = std::collections::HashSet::new();
     for src in sources {
-        if !seen.insert(src) {
+        if !seen.insert(src.as_os_str()) {
             continue;
         }
         let bytes = src.as_os_str().as_bytes();
@@ -91,11 +91,14 @@ pub(crate) fn clone_objects(src: &Path, dst: &Path, mut link: bool, require_link
             let to = target.join(&name);
             let info = metadata(&from)?;
             if info.is_symlink() {
-                return Err(Error::invalid("symlink in local object database"));
+                return Err(Error::invalid(format!(
+                    "symlink '{}' exists, refusing to clone with --local",
+                    from.display()
+                )));
             }
             // The clone planner resolved relative alternates against the
             // source database before initialization. Never link its file.
-            if (rel == Path::new("info") && name == "alternates") || name.as_bytes().starts_with(b".") {
+            if rel == Path::new("info") && name == "alternates" {
                 continue;
             }
             if info.is_dir() {

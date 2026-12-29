@@ -1,0 +1,288 @@
+use super::{
+    Child, Context, Error, HashKind, Id, ObjectStore, Options, Request, Result, children, config, effects, fetch_head,
+    receive, report, revision, transfer, updates,
+};
+use crate::transfer::{
+    map::{Entry, Listing, Plan, Tags},
+    updates::{Action, FollowHead, Update},
+};
+use fori_odb::ReceivedPack;
+use fori_refs::RefName;
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+impl Scratch {
+    fn new() -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        for _ in 0..128 {
+            let path = base.join(format!("fori-fetch-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    let scratch = Self(path);
+                    fs::create_dir(scratch.0.join("pack"))
+                        .map_err(|e| Error::io("create pack directory", &scratch.0, e))?;
+                    return Ok(scratch);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(Error::io("create fetch staging directory", path, e)),
+            }
+        }
+        Err(Error::invalid("cannot create fetch staging directory"))
+    }
+}
+
+// Keep planned ref changes independent of the session advertisement.
+struct Row<H: HashKind> {
+    source: Vec<u8>,
+    dest: Option<Vec<u8>>,
+    old: Option<Id<H>>,
+    new: Id<H>,
+    action: Action,
+    entry: Entry,
+}
+impl<H: HashKind> Row<H> {
+    fn own(r: &Update<'_, H>) -> Self {
+        Self {
+            source: r.source.to_vec(),
+            dest: r.dest.map(|n| n.as_bytes().to_vec()),
+            old: r.old,
+            new: r.new,
+            action: r.action,
+            entry: r.entry,
+        }
+    }
+    fn borrow(&self) -> Result<Update<'_, H>> {
+        Ok(Update {
+            source: &self.source,
+            dest: self.dest.as_deref().map(RefName::qualified).transpose()?,
+            old: self.old,
+            new: self.new,
+            entry: self.entry,
+            action: self.action,
+            failed: false,
+            force: false,
+        })
+    }
+}
+
+pub(super) struct Pending<H: HashKind> {
+    pub(super) opts: Options,
+    scratch: Scratch,
+    packs: Vec<ReceivedPack<H>>,
+    rows: Vec<Row<H>>,
+    action: Vec<u8>,
+    name: Vec<u8>,
+    url: Vec<u8>,
+    head: Option<Vec<u8>>,
+    widths: Vec<usize>,
+    children: Vec<Child<H>>,
+}
+
+fn check_writes<H: HashKind>(ctx: &Context<'_>, opts: &Options, rows: &[Update<'_, H>]) -> Result<()> {
+    if opts.dry_run {
+        return Ok(());
+    }
+    let layout = &ctx.repo.layout;
+    if !opts.no_head {
+        let head = layout.git_dir.join("FETCH_HEAD");
+        match head.symlink_metadata() {
+            Ok(m) if !m.is_file() || m.nlink() != 1 || m.permissions().readonly() => {
+                return Err(Error::invalid("cannot write FETCH_HEAD"));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::io("inspect", head, e)),
+            _ => (),
+        }
+    }
+    for row in rows {
+        if row.action == Action::Same {
+            continue;
+        }
+        if let Some(dest) = row.dest {
+            use std::os::unix::ffi::OsStrExt;
+            let lock = [dest.as_bytes(), b".lock"].concat();
+            let path = layout.common_dir.join(std::ffi::OsStr::from_bytes(&lock));
+            if path.try_exists().map_err(|e| Error::io("inspect", &path, e))? {
+                return Err(Error::invalid("locked submodule fetch reference"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn prepare<H: HashKind>(
+    ctx: &Context<'_>,
+    request: Request<'_>,
+    peer: transfer::source::Peer,
+    mut required: Vec<Id<H>>,
+    fallback: Option<&[u8]>,
+    depth: usize,
+) -> Result<Pending<H>> {
+    let Request { action, opts, remote, specs, configured } = request;
+    let layout = &ctx.repo.layout;
+    if opts.depth.is_some()
+        || opts.filter.is_some()
+        || opts.update_shallow
+        || opts.prune == Some(true)
+        || opts.prefetch
+        || opts.set_upstream
+        || opts.existing_promises
+        || opts.register
+        || opts.refetch
+    {
+        return Err(Error::unsupported("recursive fetch policy"));
+    }
+    let shallow = layout.common_dir.join("shallow");
+    if shallow.try_exists().map_err(|e| Error::io("inspect", &shallow, e))? {
+        return Err(Error::unsupported("recursive fetch in shallow repository"));
+    }
+    let refs = effects::refs::store::<H>(ctx)?;
+    let scratch = Scratch::new()?;
+    let mut alternates = layout.alternates.clone();
+    alternates.insert(0, layout.objects_dir.clone());
+    let store = ObjectStore::open(&scratch.0, &fori_odb::StoreOptions { alternates, ..Default::default() })?;
+    let (list, session) = Listing::<H>::read(peer)?;
+    if session.shallow() {
+        return Err(Error::unsupported("shallow source"));
+    }
+    let plan = Plan::select(&list, remote, &specs, &configured, opts.tags, Some(&store))?;
+    let mut rows = updates::prepare(ctx, &*refs, &plan, opts.force, opts.update_head)?;
+    let options = receive::options::<H>(ctx, true)?;
+    let mut packs = Vec::new();
+    let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
+    let mut tips = rows.iter().filter(|r| !r.virtual_tree(empty)).map(|r| r.new).collect::<Vec<_>>();
+    if matches!(&session, transfer::source::Download::Wire(s) if !s.allows_unadvertised()) {
+        for r in &rows {
+            if Id::<H>::from_hex(r.source) == Some(r.new)
+                && !r.virtual_tree(empty)
+                && !list.advertised().any(|(_, id)| id == r.new)
+                && !store.contains(&r.new)?
+            {
+                return Err(Error::invalid("server does not allow request for unadvertised object"));
+            }
+        }
+    }
+    packs.extend(receive::fetch(&options, session, None, &*refs, &store, tips.iter().copied())?);
+    let backfill;
+    if opts.tags == Tags::Auto && !plan.destinations.is_empty() {
+        backfill = plan.backfill(&list, if specs.is_empty() { &configured } else { &specs }, &store)?;
+        let extra = updates::prepare(ctx, &*refs, &backfill, false, opts.update_head)?;
+        if !extra.is_empty() {
+            let peer = transfer::open_remote(&ctx.repo.config, &ctx.cwd, remote)?;
+            let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
+            packs.extend(receive::fetch(&options, session, None, &*refs, &store, extra.iter().map(|r| r.new))?);
+            tips.extend(extra.iter().map(|r| r.new));
+            rows.extend(extra);
+        }
+    }
+    if !required.is_empty() {
+        let mut found = Vec::new();
+        store.probe(&required, &mut found)?;
+        let mut found = found.into_iter();
+        required.retain(|_| !found.next().unwrap_or(false));
+    }
+    if !required.is_empty() {
+        let remote = config::fetch_remote(&ctx.repo.config, Some(layout), fallback)?;
+        if !config::names(&ctx.repo.config).contains(remote.name) {
+            return Err(Error::invalid("missing submodule fetch remote"));
+        }
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let mut args = super::task_args(&opts, super::Mode::Demand);
+        args.push(OsString::from_vec(remote.name.to_vec()));
+        args.extend(required.iter().map(|id| OsString::from(id.to_string())));
+        fori_core::trace::builtin("fetch", &args);
+        let peer = transfer::open_remote(&ctx.repo.config, &ctx.cwd, &remote)?;
+        let (extra, session) = Listing::<H>::read(peer)?;
+        if matches!(&session, transfer::source::Download::Wire(s) if !s.allows_unadvertised())
+            && required.iter().any(|want| !extra.advertised().any(|(_, id)| id == *want))
+        {
+            return Err(Error::invalid("server does not allow request for unadvertised submodule commit"));
+        }
+        packs.extend(receive::fetch(&options, session, None, &*refs, &store, required.iter().copied())?);
+        tips.extend(required);
+    }
+    if updates::decide(ctx, &store, &mut rows, empty)? {
+        return Err(Error::invalid("recursive fetch update rejected"));
+    }
+    check_writes(ctx, &opts, &rows)?;
+    let mut widths = Vec::new();
+    if !opts.quiet && rows.iter().any(|r| matches!(r.action, Action::Advance | Action::Replace)) {
+        let ids = rows.iter().flat_map(|r| [r.old.unwrap_or_else(Id::null), r.new]).collect::<Vec<_>>();
+        widths.resize(ids.len(), 0);
+        store.abbreviations(&ids, revision::minimum(&ctx.repo.config, &store)?, &mut widths)?;
+    }
+    let head = if !specs.is_empty() || configured.is_empty() || opts.dry_run {
+        None
+    } else {
+        let follow = remote
+            .field(&ctx.repo.config, b".followremotehead")?
+            .last()
+            .copied()
+            .or_else(|| ctx.repo.config.get("fetch.followremotehead"))
+            .unwrap_or(b"create");
+        match FollowHead::parse(follow)? {
+            FollowHead::Never => None,
+            FollowHead::Create => list.head.clone(),
+            _ => return Err(Error::unsupported("recursive fetch followRemoteHEAD policy")),
+        }
+    };
+    let children = children(ctx, &store, tips, &opts, depth)?;
+    Ok(Pending {
+        opts,
+        scratch,
+        packs,
+        rows: rows.iter().map(Row::own).collect(),
+        action: action.to_vec(),
+        name: remote.name.to_vec(),
+        url: remote.url.clone(),
+        head,
+        widths,
+        children,
+    })
+}
+
+impl<H: HashKind> Pending<H> {
+    pub(super) fn publish(self, ctx: &Context<'_>, out: &mut Vec<u8>) -> Result<()> {
+        let refs = effects::refs::store::<H>(ctx)?;
+        let store = ctx.objects::<H>()?;
+        let mut rows = self.rows.iter().map(Row::borrow).collect::<Result<Vec<_>>>()?;
+        // Several superproject remotes may have selected the same child.
+        // Preserve the original CAS for anything other than that exact update.
+        for row in &mut rows {
+            if let Some(name) = row.dest
+                && row.action != Action::Same
+                && refs.resolve(name)?.id == Some(row.new)
+            {
+                row.action = Action::Same;
+            }
+        }
+        let mut options = receive::options::<H>(ctx, self.opts.keep)?;
+        options.explicit_keep(self.opts.keep);
+        for pack in &self.packs {
+            let path = self.scratch.0.join("pack").join(format!("pack-{}.pack", pack.checksum));
+            receive::install_staged(&options, &store, pack, &path)?;
+        }
+        if !self.opts.dry_run && !self.opts.no_head {
+            fetch_head(ctx, &rows, &self.url, self.opts.append)?;
+        }
+        updates::publish(ctx, &*refs, &self.action, &rows, &[], self.opts.dry_run, true)?;
+        if let Some(head) = self.head {
+            updates::remote_head(ctx, &*refs, &self.name, &head, FollowHead::Create, out)?;
+        }
+        report(out, &self.opts, &rows, &self.url, false, &self.widths);
+        for child in self.children {
+            child.publish(out)?;
+        }
+        Ok(())
+    }
+}

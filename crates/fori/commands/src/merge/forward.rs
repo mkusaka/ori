@@ -41,7 +41,7 @@ pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<()>
         return Err(Error::unsupported("merge commit signing or encoding"));
     }
     if opts.stat && !opts.quiet {
-        super::stat::prepare(ctx)?;
+        super::stat::prepare(ctx, opts.compact)?;
     }
     crate::rerere::enabled(ctx)?;
     match ctx.repo.layout.format {
@@ -54,8 +54,9 @@ fn failed_strategy<H: HashKind>(
     ctx: &Context<'_>,
     objects: &fori_odb::ObjectStore<H>,
     backup: Option<Id<H>>,
+    recursive: bool,
 ) -> Result<ExitStatus> {
-    eprintln!("Merge with strategy ort failed.");
+    eprintln!("Merge with strategy {} failed.", if recursive { "recursive" } else { "ort" });
     // Checkout refused before replacing any path. Leave the originals
     // untouched rather than resetting them and applying the backup, but
     // publish the same AUTO_MERGE tree as stash apply --index.
@@ -136,17 +137,29 @@ fn check_index<H: HashKind>(ctx: &Context<'_>, pull: bool) -> Result<stage::Snap
     if !pull && refs::store::<H>(ctx)?.resolve(RefName::new(b"MERGE_AUTOSTASH")?)?.id.is_some() {
         return Err(Error::unsupported("operation in progress"));
     }
-    for file in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+    let snapshot = stage::Snapshot::<H>::read(&layout.index_file)?;
+    let advice = ctx.repo.config.boolean("advice.resolveconflict", true)?;
+    if snapshot.index.conflicts().len() > 0 {
+        eprintln!("error: Merging is not possible because you have unmerged files.");
+        if advice {
+            eprintln!(
+                "hint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit."
+            );
+        }
+        return Err(Error::invalid("Exiting because of an unresolved conflict."));
+    }
+    let marker = layout.git_dir.join("MERGE_HEAD");
+    if marker.try_exists().map_err(|e| Error::io("stat", marker, e))? {
+        let hint = if advice { "\nPlease, commit your changes before you merge." } else { "" };
+        return Err(Error::invalid(format!("You have not concluded your merge (MERGE_HEAD exists).{hint}")));
+    }
+    for file in ["CHERRY_PICK_HEAD", "REVERT_HEAD"] {
         let path = layout.git_dir.join(file);
         if path.try_exists().map_err(|e| Error::io("stat", path, e))? {
             return Err(Error::unsupported("operation in progress"));
         }
     }
-    let snapshot = stage::Snapshot::<H>::read(&layout.index_file)?;
     super::preflight::index(ctx, &snapshot.index)?;
-    if snapshot.index.conflicts().len() > 0 {
-        return Err(Error::invalid("Merging is not possible because you have unmerged files."));
-    }
     Ok(snapshot)
 }
 fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option<&[u8]>) -> Result<ExitStatus> {
@@ -195,6 +208,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
     opts.action = action;
     let autostash = opts.autostash;
     let rerere = crate::rerere::enabled(ctx)?;
+    if rerere && opts.rerere_auto == Some(true) {
+        crate::working::check_write_config(ctx)?;
+    }
     let hex;
     if opts.name == b"FETCH_HEAD" {
         let (id, description) = fetched::<H>(ctx)?;
@@ -343,7 +359,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         let mut output = Vec::new();
         super::display(&mut output, &merged.plan, [b"HEAD", name], false)?;
         super::preflight::target(ctx, &objects, old, merged.root, Some(&merged.plan))?;
-        let diff = (clean && opts.commit && opts.stat && !opts.quiet).then(|| super::stat::prepare(ctx)).transpose()?;
+        let diff = (clean && opts.commit && opts.stat && !opts.quiet)
+            .then(|| super::stat::prepare(ctx, opts.compact))
+            .transpose()?;
         // Even without --autostash, merge saves tracked changes for a
         // failed strategy. Keep its unreferenced WIP and index commits.
         let staged = if autostash {
@@ -361,6 +379,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
                 }
             }
         }
+        if source.signed_tag.is_some() && (!clean || !opts.commit) && !opts.squash {
+            return Err(Error::unsupported("pending signed tag merge"));
+        }
+        source.annotate(ctx, &mut message)?;
         super::verify::tip(ctx, &objects, &opts, next)?;
         let mut backup = None;
         let refresh = if autostash {
@@ -381,7 +403,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
             }
             eprintln!("error: Your local changes to the following files would be overwritten by merge:");
             eprintln!("  {}", String::from_utf8_lossy(&staged.join(&b' ')));
-            return failed_strategy(ctx, &objects, backup);
+            return failed_strategy(ctx, &objects, backup, opts.recursive);
         }
         super::install(&objects, &merged.plan)?;
         let stats = if let Some(diff) = diff {
@@ -399,7 +421,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         if !opts.ours && !checkout::installed(ctx, &objects, old, &merged, [&label, b"HEAD", name])? {
             // A failed strategy is distinct from a completed merge with
             // conflicts, and from refusal on the fast-forward path.
-            let status = failed_strategy(ctx, &objects, backup)?;
+            let status = failed_strategy(ctx, &objects, backup, opts.recursive)?;
             if let Some(saved) = saved {
                 saved.apply(ctx)?;
             }
@@ -412,6 +434,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
             };
             let report = if opts.ours {
                 b"Merge made by the 'ours' strategy.".as_slice()
+            } else if opts.recursive {
+                b"Merge made by the 'recursive' strategy.".as_slice()
             } else {
                 b"Merge made by the 'ort' strategy."
             };
@@ -438,7 +462,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
             return Ok(ExitStatus::Success);
         }
         if rerere {
-            crate::rerere::record::<H>(ctx)?;
+            crate::rerere::record_with::<H>(ctx, opts.rerere_auto)?;
         }
         super::submodule_advice(&merged.plan, &ctx.repo.config)?;
         ctx.line(b"Automatic merge failed; fix conflicts and then commit the result.")?;
@@ -450,7 +474,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
     let target = revision::tree(&objects, next, &mut scratch)?;
     super::preflight::target(ctx, &objects, old, target, None)?;
     let stats = if opts.stat && !opts.quiet {
-        super::stat::render(super::stat::prepare(ctx)?, &objects, old, target, minimum)?
+        super::stat::render(super::stat::prepare(ctx, opts.compact)?, &objects, old, target, minimum)?
     } else {
         Vec::new()
     };

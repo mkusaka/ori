@@ -29,13 +29,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 struct Objects<'a, H: HashKind> {
     store: &'a ObjectStore<H>,
     pack: OpenPack<'a, H>,
+    // Tree children finish before their parents, and the commit comes last.
+    // All three can reuse the same serialization buffer.
+    encoded: Vec<u8>,
 }
 impl<H: HashKind> Objects<'_, H> {
     fn header(&mut self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
-        if self.pack.contains(id) { self.pack.header(id) } else { self.store.header(id) }
+        if self.pack.contains(id)? { self.pack.header(id) } else { self.store.header(id) }
     }
     fn read(&mut self, id: &Id<H>, data: &mut Vec<u8>) -> Result<ObjectKind> {
-        if self.pack.contains(id) { self.pack.read(id, data) } else { self.store.read(id, data) }
+        if self.pack.contains(id)? { self.pack.read(id, data) } else { self.store.read(id, data) }
     }
     fn tree(&mut self, id: Id<H>) -> Result<Id<H>> {
         let mut data = Vec::new();
@@ -72,6 +75,7 @@ struct Import<'a, H: HashKind> {
     notes: Option<(Id<H>, tree::Notes)>,
     tags: Vec<(Vec<u8>, Id<H>)>,
     marks: Marks<H>,
+    message: Vec<u8>,
     reply: Box<dyn Write>,
     failed: bool,
 }
@@ -100,7 +104,8 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
     let pack = store.open_pack(&opts.pack, opts.threshold)?;
     let mut state = Import {
         opts,
-        objects: Objects { store: &store, pack },
+        objects: Objects { store: &store, pack, encoded: Vec::new() },
+        message: Vec::new(),
         branches: BTreeMap::new(),
         serial: 0,
         hot: None,
@@ -124,9 +129,8 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
                 let mark = optional_mark(&mut input)?.ok_or_else(|| Error::invalid("alias requires a mark"))?;
                 let token =
                     input.required()?.strip_prefix(b"to ").ok_or_else(|| Error::invalid("alias requires a target"))?;
-                let id = state.resolve(ctx, token)?;
-                state.objects.header(&id)?;
-                state.marks.define(&mark, id)?;
+                let tip = state.tip(ctx, token)?;
+                state.marks.define(&mark, tip.id)?;
                 if input.next()?.is_some_and(|line| !line.is_empty()) {
                     input.unread();
                 }
@@ -248,6 +252,9 @@ impl<H: HashKind> Import<'_, H> {
         let mut data = Vec::new();
         for _ in 0..128 {
             let (kind, size) = self.objects.header(&id)?;
+            if token.starts_with(b":") && kind != ObjectKind::Commit {
+                return Err(Error::invalid(format!("mark {} not a commit", String::from_utf8_lossy(token))));
+            }
             if !matches!(kind, ObjectKind::Commit | ObjectKind::Tag) || size > 128 << 20 {
                 return Err(Error::invalid("expected commit or tag"));
             }
@@ -350,7 +357,7 @@ impl<H: HashKind> Import<'_, H> {
                 return Err(Error::invalid("expected blob"));
             }
             writeln!(self.reply, "{id} blob {size}").map_err(output_error)?;
-            if self.objects.pack.contains(&id) {
+            if self.objects.pack.contains(&id)? {
                 self.objects.pack.copy_blob(&id, &mut self.reply)?;
             } else {
                 self.objects.store.stream(&id, &mut self.reply)?;

@@ -16,6 +16,7 @@ struct Options {
     dry: bool,
     quiet: bool,
     recursive: bool,
+    sparse: bool,
     ignore: bool,
     specs: Vec<Spec>,
 }
@@ -37,6 +38,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             match word {
                 b"--" => literal = true,
                 b"--cached" => opts.cached = true,
+                b"--sparse" => opts.sparse = true,
+                b"--no-sparse" => opts.sparse = false,
                 b"--pathspec-file-nul" => nul = true,
                 b"--pathspec-from-file" => {
                     let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
@@ -101,10 +104,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
     let root = ctx.root()?.to_owned();
-    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    if base.index.extension(b"sdir").is_some() {
-        return Err(Error::unsupported("rm sparse index"));
-    }
+    let (base, recollapse) = Snapshot::<H>::for_sparse_edit(ctx, opts.sparse)?;
+    let sparse = base.index.extension(b"sdir").is_some();
     let policy = working::policy(ctx)?;
     let objects = ctx.objects::<H>()?;
     let scan = fori_work::scan(&ctx.repo, &base.index, Untracked::No)?;
@@ -135,9 +136,9 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         if !selected {
             continue;
         }
-        if entry.flags.skip_worktree
+        if (entry.flags.skip_worktree && !opts.sparse)
             || entry.mode == 0o160000
-            || (entry.stage != 0 && actual.is_some())
+            || (entry.stage != 0 && (sparse || actual.is_some()))
             || actual.is_some_and(|f| !matches!(f.mode & 0o170000, 0o100000 | 0o120000 | 0o040000))
         {
             return Err(Error::unsupported("rm populated conflict, sparse or submodule path"));
@@ -151,6 +152,11 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
             cleaner.preflight(entry.path)?;
         }
         files.push((entry, *actual, false));
+    }
+    // A literal below a collapsed directory has no physical row; it is
+    // not an unmatched path. Resolve this before taking a lock or filtering.
+    if sparse && seen.contains(&false) {
+        return Err(Error::unsupported("rm path needs sparse index expansion"));
     }
     if !opts.ignore && seen.contains(&false) {
         return Err(Error::invalid("pathspec did not match any files"));
@@ -243,7 +249,10 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         }
     }
     if !opts.dry {
-        let checked = reservation.bind(base)?.check(ctx, updates)?;
+        let mut checked = reservation.bind(base)?.check(ctx, updates)?;
+        if let Some(rules) = recollapse {
+            checked.recollapse(ctx, &rules)?;
+        }
         checked.publish_after(ctx, || {
             if !opts.cached {
                 // Git builtin/rm.c:403: a missing file is a successful removal.

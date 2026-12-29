@@ -10,13 +10,6 @@ use fori_index::Comparison;
 use fori_work::checkout::{Decision, Disk, Mode, PathState, Trees, Worktree, plan};
 use std::io::{self, Write};
 
-pub(super) fn preflight<H: HashKind>(ctx: &Context<'_>, base: &Snapshot<H>) -> Result<()> {
-    if base.index.conflicts().len() != 0 {
-        return Err(Error::unsupported("reapply with conflicts"));
-    }
-    index::check_write_config(ctx)
-}
-
 pub(super) fn apply<H: HashKind>(
     ctx: &Context<'_>,
     base: Snapshot<H>,
@@ -27,7 +20,7 @@ pub(super) fn apply<H: HashKind>(
     if conversion == Some(true) && !matches!(&rules.0, super::Matcher::Cone(_)) {
         return Err(Error::unsupported("non-cone sparse index"));
     }
-    let cache = conversion.map(|_| super::convert::cache(ctx, &base)).transpose()?;
+    let cache = (conversion == Some(false)).then(|| super::convert::cache(ctx, &base)).transpose()?;
     let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let store = ctx.objects::<H>()?;
     let mut cleaner =
@@ -40,22 +33,54 @@ pub(super) fn apply<H: HashKind>(
     let mut updates = Updates::for_image(&base);
     let mut names = Vec::new();
     let mut dirty = Vec::new();
+    let mut unmerged = Vec::new();
+    let mut protected = Vec::new();
+    let mut directories = Vec::new();
     let mut changes = Vec::new();
     let mut data = Vec::new();
     for slot in base.index.slots() {
         let entry = base.index.entry(slot)?;
+        if entry.stage != 0 {
+            if protected.last().copied() != Some(entry.path) {
+                protected.push(entry.path);
+                unmerged.push(b'\t');
+                unmerged.extend_from_slice(entry.path);
+                unmerged.push(b'\n');
+            }
+            continue;
+        }
+        if entry.mode == 0o160000 {
+            protected.push(entry.path);
+        }
         let include = rules.includes(entry.path);
         if include && !entry.flags.skip_worktree {
             continue;
         }
-        if entry.flags.intent_to_add || entry.flags.assume_valid || entry.mode == 0o160000 {
-            return Err(Error::unsupported("reapply intent, assume-valid or submodule entry"));
+        if entry.flags.intent_to_add || entry.flags.assume_valid {
+            return Err(Error::unsupported("reapply intent or assume-valid entry"));
         }
         let path = RepoPath::new(entry.path)?;
         let disk = tree.stat(path)?;
         let mut skip = !include;
         let mut change = false;
-        if let Some(actual) = &disk {
+        if entry.mode == 0o160000 {
+            if ctx.repo.config.boolean("submodule.recurse", false)? {
+                return Err(Error::unsupported("recursive sparse checkout"));
+            }
+            if disk.is_some() {
+                let mut sink = io::sink();
+                if crate::submodule::children::merge_child(ctx, entry.path, &mut sink)?.is_none() {
+                    return Err(Error::unsupported("unpopulated submodule directory"));
+                }
+                if !include {
+                    directories.extend_from_slice(b"warning: unable to rmdir '");
+                    directories.extend_from_slice(entry.path);
+                    directories.extend_from_slice(b"': Directory not empty\n");
+                }
+            } else if include {
+                return Err(Error::unsupported("materializing submodule directory"));
+            }
+        } else if let Some(actual) = &disk {
             if !include {
                 // A populated skip-worktree path is local work until proved otherwise.
                 let clean = !entry.flags.skip_worktree
@@ -104,12 +129,14 @@ pub(super) fn apply<H: HashKind>(
             changes.push((start..names.len(), Item { id: entry.id, mode: entry.mode }, disk));
         }
     }
-    let cleanup = Cleanup::plan(ctx, &base, rules, &tree)?;
+    let mut cleanup = Cleanup::plan(ctx, &base, rules, &tree, &protected)?;
+    // A later cache-tree preflight may still require a clean refusal.
+    cleanup.warnings.append(&mut directories);
     updates.force_write = conversion.is_some();
     if conversion.is_none() && updates.is_empty() && cleanup.names.is_empty() {
         let _held = LockedIndex::reserve(ctx, &base)?;
         metadata.start()?.publish()?;
-        warn_dirty(&dirty);
+        warn_dirty(&cleanup.warnings, &dirty, &unmerged);
         return Ok(ExitStatus::Success);
     }
     index::preflight_racy(&base, &mut cleaner)?;
@@ -132,10 +159,8 @@ pub(super) fn apply<H: HashKind>(
     let prepared = checkout_index::prepare(ctx, &store, &base, None, &plan)?;
     updates.updated_workdir = !changes.is_empty();
     updates.updated_skipworktree = true;
-    let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
     let mut finish = None;
-    let outside = |dir: &[u8]| !rules.includes(dir);
-    checked.publish_sparse(ctx, cache, (conversion == Some(true)).then_some(outside), || {
+    let edit = || {
         for (range, _, before) in &changes {
             let path = RepoPath::new(names.get(range.clone()).ok_or_else(|| Error::corrupt("sparse checkout path"))?)?;
             if tree.stat(path)?.as_ref().map(|f| (f.mode, f.stat)) != before.as_ref().map(|f| (f.mode, f.stat)) {
@@ -146,17 +171,29 @@ pub(super) fn apply<H: HashKind>(
         finish = Some(metadata.start()?);
         let stats = checkout_index::materialize(ctx, &store, prepared, &tree, &plan)?;
         Ok(plan.files.iter().zip(stats).map(|((path, _), stat)| (path.as_bytes().to_vec(), stat)).collect())
-    })?;
+    };
+    if conversion == Some(true) {
+        updates.sparse_reset(ctx, base, |dir| !rules.includes(dir), edit)?;
+    } else {
+        let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
+        checked.publish_sparse(ctx, cache, edit)?;
+    }
     finish.ok_or_else(|| Error::invalid("missing sparse checkout transition"))?.publish()?;
-    warn_dirty(&dirty);
+    warn_dirty(&cleanup.warnings, &dirty, &unmerged);
     Ok(ExitStatus::Success)
 }
 
-fn warn_dirty(paths: &[u8]) {
-    if !paths.is_empty() {
-        let mut err = io::stderr().lock();
-        let _ = writeln!(err, "warning: The following paths are not up to date and were left despite sparse patterns:");
-        let _ = err.write_all(paths);
-        let _ = writeln!(err, "\nAfter fixing the above paths, you may want to run `git sparse-checkout reapply`.");
+fn warn_dirty(directories: &[u8], dirty: &[u8], unmerged: &[u8]) {
+    let mut err = io::stderr().lock();
+    let _ = err.write_all(directories);
+    for (paths, reason) in [(dirty, "not up to date"), (unmerged, "unmerged")] {
+        if !paths.is_empty() {
+            let _ = writeln!(err, "warning: The following paths are {reason} and were left despite sparse patterns:");
+            let _ = err.write_all(paths);
+            let _ = writeln!(err);
+        }
+    }
+    if !dirty.is_empty() || !unmerged.is_empty() {
+        let _ = writeln!(err, "After fixing the above paths, you may want to run `git sparse-checkout reapply`.");
     }
 }

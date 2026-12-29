@@ -364,9 +364,7 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, opts: Options) -> Result<Prepared<H>>
     }
     if opts.bitmap
         && ((opts.midx && (!opts.delete || opts.selection == Selection::Cruft))
-            || matches!(opts.selection, Selection::Incremental | Selection::Geometric(_))
-            || cfg.boolean("pack.writebitmaplookuptable", false)?
-            || cfg.get("pack.writebitmaphashcache").is_some() && cfg.boolean("pack.writebitmaphashcache", false)?)
+            || matches!(opts.selection, Selection::Incremental | Selection::Geometric(_)))
     {
         return Err(Error::unsupported("bitmap layout"));
     }
@@ -994,10 +992,11 @@ fn server_info<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
     // Re-open both stores after retirement: a concurrent branch or tag may
     // refer to an object that was not even present when planning began.
     let refs = server_refs(ctx, &ctx.objects::<H>()?)?;
-    write_info(ctx.repo.layout.common_dir.join("info/refs"), &refs, false)?;
-    write_info(root.join("info/packs"), &packs, false)
+    let shared = ctx.storage()?.shared_repository;
+    write_info(ctx.repo.layout.common_dir.join("info/refs"), &refs, false, shared)?;
+    write_info(root.join("info/packs"), &packs, false, shared)
 }
-pub(super) fn write_info(path: PathBuf, data: &[u8], force: bool) -> Result<()> {
+pub(super) fn write_info(path: PathBuf, data: &[u8], force: bool, shared: i32) -> Result<()> {
     if !force
         && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
         && fs::File::open(&path).is_ok_and(|mut file| {
@@ -1010,8 +1009,22 @@ pub(super) fn write_info(path: PathBuf, data: &[u8], force: bool) -> Result<()> 
         return Ok(());
     }
     let dir = path.parent().ok_or_else(|| Error::invalid("missing info directory"))?;
-    fs::create_dir_all(dir).map_err(|e| Error::io("create", dir, e))?;
+    if shared == 0 {
+        fs::create_dir_all(dir).map_err(|e| Error::io("create", dir, e))?;
+    } else {
+        match fs::create_dir(dir) {
+            Ok(()) => crate::init::adjust(dir, shared)?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => (),
+            Err(e) => return Err(Error::io("create", dir, e)),
+        }
+    }
     let mut tmp = TempFile::new(dir, FileMode::Normal)?;
     tmp.write_all(data).map_err(|e| Error::io("write server info", &path, e))?;
+    if shared != 0 {
+        let perms = tmp.file().metadata().map_err(|e| Error::io("stat", &path, e))?.permissions();
+        tmp.file()
+            .set_permissions(crate::init::adjusted(perms, shared, false))
+            .map_err(|e| Error::io("chmod", &path, e))?;
+    }
     tmp.persist(&path)
 }

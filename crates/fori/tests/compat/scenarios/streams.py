@@ -75,7 +75,11 @@ done
 
 def checkpoint(r):
     yield step('fast-import', '--quiet', '--import-marks-if-exists=.git/prior',
-               '--export-marks=.git/prior', data=b'''blob
+               '--export-marks=.git/prior', data=b'''feature alias
+feature get-mark
+option git depth=5
+option git quiet
+blob
 mark :1
 data <<TEXT
 one
@@ -238,6 +242,13 @@ def pairs(r):
     data = r.setup('diff-tree', '-r', '-M', '-z', 'HEAD^', 'HEAD')
     yield step('diff-pairs', '-z', '--raw', data=data + b'\0' + data)
     yield step('diff-pairs', '-z', '-p', data=data)
+    r.setup('commit', '--allow-empty', '-qm', 'unchanged')
+    commits = r.setup('rev-list', 'HEAD')
+    trees = r.setup('rev-parse', 'HEAD^^^{tree}', 'HEAD^{tree}').splitlines()
+    requests = b'heading\n' + commits + b' '.join(trees) + b'\n'
+    requests += b' '.join(commits.splitlines()[::2]) + b'\n'
+    for args in [('--root', '--always'), ('-z', '--root'), ('--name-status',), ('--no-commit-id',)]:
+        yield step('diff-tree', '-r', '--stdin', *args, data=requests)
 
 
 cases = {'streams.modified': modified, 'streams.ingest': ingest,

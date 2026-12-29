@@ -206,12 +206,12 @@ impl<H: HashKind> Entry<'_, H> {
         }
     }
     pub(crate) fn render(&self, fmt: &Format, out: &mut Vec<u8>) -> Result<()> {
-        let author = Person::parse(self.raw, b"author ");
-        let committer = Person::parse(self.raw, b"committer ");
         let msg = self.commit.message();
-        let (title, body) = message(msg);
         let commit_colour = fmt.colour.slot("commit", b"\x1b[33m");
         if let Some(mut pattern) = fmt.custom() {
+            let author = Person::parse(self.raw, b"author ");
+            let committer = Person::parse(self.raw, b"committer ");
+            let (title, body) = message(msg);
             let mut auto = false;
             let mut padding = None;
             let mut wrap: Option<layout::Wrap> = None;
@@ -368,11 +368,15 @@ impl<H: HashKind> Entry<'_, H> {
             }
             return Ok(());
         }
-        let (author, committer) =
-            if fmt.use_map { (fmt.map.apply(author), fmt.map.apply(committer)) } else { (author, committer) };
+        let person = |key| {
+            let p = Person::parse(self.raw, key);
+            if fmt.use_map { fmt.map.apply(p) } else { p }
+        };
         let style = fmt.style.as_slice();
         let tabs = fmt.tabs.unwrap_or(if matches!(style, b"" | b"medium" | b"full" | b"fuller") { 8 } else { 0 });
         if style == b"reference" {
+            let author = Person::parse(self.raw, b"author ");
+            let (title, _) = message(msg);
             out.extend_from_slice(commit_colour);
             self.oid(self.id, true, out)?;
             out.extend_from_slice(fmt.colour.reset());
@@ -384,6 +388,8 @@ impl<H: HashKind> Entry<'_, H> {
             return Ok(());
         }
         if matches!(style, b"email" | b"mboxrd") {
+            let author = person(b"author ");
+            let (title, body) = message(msg);
             out.extend_from_slice(b"From ");
             self.oid(self.id, false, out)?;
             out.extend_from_slice(b" Mon Sep 17 00:00:00 2001\nFrom: ");
@@ -422,7 +428,7 @@ impl<H: HashKind> Entry<'_, H> {
         }
         if style == b"oneline" {
             out.push(b' ');
-            subject(title, out);
+            subject(message(msg).0, out);
             return Ok(());
         }
         out.push(b'\n');
@@ -437,6 +443,7 @@ impl<H: HashKind> Entry<'_, H> {
             self.parents(true, out)?;
             out.push(b'\n');
         }
+        let author = person(b"author ");
         out.extend_from_slice(if style == b"fuller" { b"Author:     " } else { b"Author: " });
         author.print(out);
         if matches!(style, b"" | b"medium" | b"fuller") {
@@ -445,16 +452,17 @@ impl<H: HashKind> Entry<'_, H> {
             out.push(b'\n');
         }
         if matches!(style, b"full" | b"fuller") {
+            let committer = person(b"committer ");
             out.extend_from_slice(if style == b"fuller" { b"Commit:     " } else { b"Commit: " });
             committer.print(out);
-        }
-        if style == b"fuller" {
-            out.extend_from_slice(b"CommitDate: ");
-            date_value(committer.date, &fmt.date, out)?;
-            out.push(b'\n');
+            if style == b"fuller" {
+                out.extend_from_slice(b"CommitDate: ");
+                date_value(committer.date, &fmt.date, out)?;
+                out.push(b'\n');
+            }
         }
         out.push(b'\n');
-        indent(if style == b"short" { title } else { msg }, tabs, out);
+        indent(if style == b"short" { message(msg).0 } else { msg }, tabs, out);
         out.extend_from_slice(self.notes);
         Ok(())
     }

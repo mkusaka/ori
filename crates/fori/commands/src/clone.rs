@@ -49,7 +49,7 @@ struct Options<'a> {
     upload: Option<&'a OsStr>,
 }
 
-mod modules;
+pub(crate) mod modules;
 mod reference;
 
 fn path(bytes: &[u8]) -> &Path {
@@ -287,7 +287,13 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
                     }
                 }
                 if opts.shared {
-                    opts.alternates.push(layout.objects_dir.clone());
+                    // A shared clone records the user's absolute spelling,
+                    // while explicit --reference entries use real paths.
+                    opts.alternates.push(if layout.git_dir == layout.common_dir {
+                        source.join("objects")
+                    } else {
+                        layout.objects_dir.clone()
+                    });
                 } else {
                     reference::inherited(&layout.objects_dir, &mut opts.alternates)?;
                 }
@@ -326,7 +332,10 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
         let peer = transfer::open_upload(config, cwd, &remote.url, opts.upload, opts.family)?;
         (peer.format(), Source::Remote(peer))
     };
-    let request = Request { cwd, config, dest, local, opts, remote, overrides };
+    // An insteadOf rule selects the transport, not the URL recorded in
+    // the new repository. A local path still needs its absolute spelling.
+    let original = raw.windows(3).any(|w| w == b"://").then_some(raw);
+    let request = Request { cwd, config, dest, local, opts, remote, original, overrides };
     match format {
         Format::Sha1 => create::<Sha1>(request, peer, out),
         Format::Sha256 => create::<Sha256>(request, peer, out),
@@ -340,6 +349,7 @@ struct Request<'a> {
     local: Option<PathBuf>,
     opts: Options<'a>,
     remote: Remote<'a>,
+    original: Option<&'a [u8]>,
     overrides: &'a [OsString],
 }
 
@@ -349,7 +359,8 @@ enum Source {
 }
 
 fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) -> Result<ExitStatus> {
-    let Request { cwd, config, dest, local, opts, remote, overrides } = request;
+    let Request { cwd, config, dest, local, opts, remote, original, overrides } = request;
+    let recorded_url = original.unwrap_or(&remote.url);
     let (mut listing, session) = match peer {
         Source::Local(layout) => (Listing::<H>::local(&layout)?, None),
         Source::Remote(peer) => {
@@ -425,7 +436,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
     let plan = if empty { Plan::default() } else { Plan::select(&listing, &remote, &[], &[selection], tags, None)? };
     let origin = init::Origin {
         name: remote.name,
-        url: &remote.url,
+        url: recorded_url,
         fetch: (!bare || opts.mirror).then_some(mapping.as_slice()),
         mirror: opts.mirror,
         recursive: opts.recursive,
@@ -453,6 +464,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
     if ctx.repo.layout.git_dir != git {
         return Err(Error::invalid("unexpected clone repository"));
     }
+    crate::trace::local(&ctx.repo.config);
     if !opts.alternates.is_empty() {
         local::borrow_objects(&opts.alternates, &ctx.repo.layout.objects_dir)?;
     }
@@ -571,7 +583,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
         // the tracking symref and the local branch are created afterwards.
         refs::initialize_refs(&ctx, &*refs, initial, &store)?;
     }
-    let message = [b"clone: from ".as_slice(), transfer::anonymize(&remote.url).as_ref()].concat();
+    let message = [b"clone: from ".as_slice(), transfer::anonymize(recorded_url).as_ref()].concat();
     for edit in followed {
         refs::publish(
             &ctx,

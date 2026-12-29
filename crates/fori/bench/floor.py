@@ -111,7 +111,7 @@ fn main() -> std::io::Result<()> {
 
 def semantics(programs):
     # Compare libc account expansion and locale-sensitive input with the
-    # dynamic build. Success on /etc/passwd does not imply LDAP NSS works.
+    # pinned Git. Success on /etc/passwd does not imply LDAP NSS works.
     user = pwd.getpwuid(os.getuid())
     expected = os.fsencode(user.pw_dir.rstrip("/") + "/probe\n")
     rows = {}
@@ -145,6 +145,29 @@ def semantics(programs):
     return rows
 
 
+def static_comparison(images, rows):
+    for name, pie in [("fori", True), ("static", False)]:
+        image = images[name]
+        if image["interpreter"] or image["needed"] or image["pie"] != pie:
+            raise RuntimeError(f"expected {name} to be static with PIE={pie}")
+    group = (
+        "head",
+        "log-1",
+        "show",
+        "merge-base",
+        "for-each-ref",
+        "config-get",
+        "status-clean",
+    )
+    if not all(name in rows for name in group):
+        return None
+    ratio = statistics.geometric_mean(
+        rows[name]["fori"]["wall_ns"] / rows[name]["static"]["wall_ns"]
+        for name in group
+    )
+    return {"pie_over_nonpie": ratio, "reaches_three_percent": ratio >= 1.03}
+
+
 def measure(args, root, launcher, commands, probe, summarize):
     programs = {**controls(root), "git": bench.A, "fori": args.b}
     if args.static:
@@ -153,8 +176,8 @@ def measure(args, root, launcher, commands, probe, summarize):
         programs["variant"] = args.variant
     images = {k: describe(v, args.out / k) for k, v in programs.items()}
     (args.out / "images.json").write_text(json.dumps(images, indent=2))
-    if args.static and (images["static"]["interpreter"] or images["static"]["needed"]):
-        raise RuntimeError("expected a static executable")
+    if args.static:
+        static_comparison(images, {})
     data = Path(os.devnull)
     rows = {}
     print(
@@ -207,5 +230,11 @@ def measure(args, root, launcher, commands, probe, summarize):
     checks["rust_localhost"] = resolver(root, False)
     if args.static:
         checks["rust_static_localhost"] = resolver(root, True)
+        comparison = static_comparison(images, rows)
+        if comparison:
+            print("\nStatic PIE / non-PIE, seven commands:", json.dumps(comparison))
+            (args.out / "static.json").write_text(json.dumps(comparison, indent=2))
     print("\nLocal account and locale checks:", json.dumps(checks))
     (args.out / "checks.json").write_text(json.dumps(checks, indent=2))
+    if not all(all(v.values()) if isinstance(v, dict) else v for v in checks.values()):
+        raise RuntimeError("account, locale or localhost check failed; see checks.json")

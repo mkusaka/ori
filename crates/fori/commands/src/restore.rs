@@ -299,6 +299,12 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         paths
     };
     let tree = opts.work.then(|| Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
+    let mut nested = if opts.recurse && opts.work {
+        use crate::switch::nested::{Batch, Phase};
+        Some(Batch::new(ctx, base, Phase::Root, true)?)
+    } else {
+        None
+    };
     if let Some(tree) = &tree {
         let mut cursor = base.index.cursor();
         let mut cleaner = None;
@@ -307,10 +313,19 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         let mut disk = |entry: Option<Entry<'_, H>>, file: Option<fori_work::FileStat>| -> Result<Disk> {
             let Some(file) = file else { return Ok(Disk::Missing) };
             let Some(e) = entry else { return Ok(Disk::Modified) };
-            if e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false) != Comparison::Clean {
+            // A racy-index writer can clear just the cached size, even
+            // for unchanged files. Verify content rather than rewriting and
+            // counting an otherwise matching file in a whole-index checkout.
+            let comparison = e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false);
+            let smudged = all
+                && comparison == Comparison::DataChanged
+                && e.stat.size == 0
+                && e.id != empty
+                && StatData { size: file.stat.size, ..e.stat }.matches(&file.stat, policy);
+            if comparison != Comparison::Clean && !smudged {
                 return Ok(Disk::Modified);
             }
-            if e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds) && e.mode != 0o160000 {
+            if (smudged || e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds)) && e.mode != 0o160000 {
                 data.clear();
                 let reader = match &mut cleaner {
                     Some(reader) => reader,
@@ -318,6 +333,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                         objects.read(id, buf).map(|_| ())
                     })?),
                 };
+                if smudged && reader.would_convert(e.path)? {
+                    return Ok(Disk::Modified);
+                }
                 reader.read(e.path, &file, &mut data)?;
                 if hash_object::<H>(ObjectKind::Blob, &data)? != e.id {
                     return Ok(Disk::Modified);
@@ -336,8 +354,8 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                         return Err(Error::unsupported("restore skip-worktree"));
                     }
                     if entry.mode == 0o160000 {
-                        if opts.recurse {
-                            return Err(Error::unsupported("recursive restore"));
+                        if let Some(batch) = &mut nested {
+                            batch.record(ctx, entry.path, Some(value(entry)), Some(value(entry)))?;
                         }
                         if matches!(observed, Observation::Present(f) if f.mode & 0o170000 == 0o040000) {
                             continue;
@@ -373,8 +391,10 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 };
                 let gitlink = state.target.is_some_and(|item| item.mode == 0o160000);
                 let old_link = entry.is_some_and(|e| e.mode == 0o160000);
-                if opts.recurse && (gitlink || old_link) {
-                    return Err(Error::unsupported("recursive restore"));
+                if let Some(batch) = &mut nested
+                    && (gitlink || old_link)
+                {
+                    batch.record(ctx, state.path.as_bytes(), entry.map(value), state.target)?;
                 }
                 let directory = file.is_some_and(|f| f.mode & 0o170000 == 0o040000);
                 state.disk = if directory && gitlink {
@@ -412,7 +432,20 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     };
     let (lock, stats) = if let Some(tree) = tree {
         let prepared = checkout_index::prepare_paths(ctx, &objects, base, root, &plan, true)?;
+        if nested.is_some() {
+            if prepared.has_filters() {
+                return Err(Error::unsupported("recursive restore filters"));
+            }
+            for (_, item) in &plan.files {
+                if item.mode != 0o160000 && objects.header(&item.id)?.0 != ObjectKind::Blob {
+                    return Err(Error::corrupt("invalid restore blob"));
+                }
+            }
+        }
         let lock = LockedIndex::reserve(ctx, base)?;
+        if let Some(batch) = nested {
+            batch.apply(ctx)?;
+        }
         let Some(stats) = checkout_index::materialize_paths(ctx, &objects, prepared, &tree, &plan, summary.as_deref())?
         else {
             return Ok(ExitStatus::Failure);

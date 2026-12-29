@@ -71,7 +71,7 @@ impl<H: HashKind> Combined<'_, H> {
         if !opts.patch {
             return Ok(());
         }
-        out.extend_from_slice(b"diff --cc ");
+        out.extend_from_slice(if opts.non_dense { b"diff --combined " } else { b"diff --cc " });
         quote_path(out, self.path, high);
         out.extend_from_slice(b"\nindex ");
         oid(a.id, out)?;
@@ -215,7 +215,7 @@ fn hunks(old: [&[u8]; 2], result: &[u8], opts: &Options, out: &mut Vec<u8>) -> R
     let mut rows = rows.into_iter().peekable();
     let mut body = Vec::new();
     for (start, end, mask) in ranges {
-        if mask != 3 {
+        if mask != 3 && !opts.non_dense {
             continue;
         }
         body.clear();

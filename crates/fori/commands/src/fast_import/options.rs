@@ -53,9 +53,9 @@ impl Options {
         }
         while let Some(line) = input.next()? {
             if let Some(feature) = line.strip_prefix(b"feature ") {
-                opts.option(ctx, feature, false)?;
+                opts.stream(ctx, feature, true)?;
             } else if let Some(option) = line.strip_prefix(b"option git ") {
-                opts.option(ctx, option, false)?;
+                opts.stream(ctx, option, false)?;
             } else if !line.starts_with(b"option ") {
                 input.unread();
                 break;
@@ -69,6 +69,29 @@ impl Options {
             )?;
         }
         Ok(opts)
+    }
+    // A feature and an `option git` command have disjoint namespaces. In
+    // particular, an invalid `option git force` must never authorize a rewind.
+    fn stream(&mut self, ctx: &Context<'_>, arg: &[u8], feature: bool) -> Result<()> {
+        let key = arg.split(|&b| b == b'=').next().unwrap_or_default();
+        let option = matches!(
+            key,
+            b"quiet" | b"depth" | b"big-file-threshold" | b"export-pack-edges" | b"signed-commits" | b"signed-tags"
+        );
+        if feature == option || key == b"no-stats" {
+            return Err(if feature {
+                Error::invalid(format!(
+                    "this version of fast-import does not support feature {}.",
+                    String::from_utf8_lossy(arg)
+                ))
+            } else {
+                Error::invalid(format!(
+                    "this version of fast-import does not support option: {}",
+                    String::from_utf8_lossy(arg)
+                ))
+            });
+        }
+        self.option(ctx, arg, false)
     }
     fn option(&mut self, ctx: &Context<'_>, arg: &[u8], trusted: bool) -> Result<()> {
         let mut parts = arg.splitn(2, |&b| b == b'=');
@@ -97,7 +120,8 @@ impl Options {
             (b"quiet" | b"no-stats", None) => self.quiet = true,
             (b"relative-marks", None) => self.relative = true,
             (b"no-relative-marks", None) => self.relative = false,
-            (b"cat-blob" | b"ls" | b"get-mark" | b"notes", None) if !trusted => (),
+            (b"alias" | b"cat-blob" | b"ls" | b"get-mark" | b"notes", None) if !trusted => (),
+            (b"signed-commits" | b"signed-tags", Some(b"verbatim")) => (),
             (b"date-format", Some(format)) => {
                 if !matches!(format, b"raw" | b"raw-permissive" | b"now") {
                     return Err(if trusted {

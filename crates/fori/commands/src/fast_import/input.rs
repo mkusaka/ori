@@ -20,12 +20,21 @@ pub(super) fn decimal(bytes: &[u8]) -> Result<u64> {
 pub(super) struct Input<R> {
     reader: R,
     line: Vec<u8>,
+    spare: Vec<u8>,
     pending: bool,
 }
 
 impl<R: BufRead> Input<R> {
     pub(super) fn new(reader: R) -> Self {
-        Self { reader, line: Vec::new(), pending: false }
+        Self { reader, line: Vec::new(), spare: Vec::new(), pending: false }
+    }
+
+    /// An inline file edit needs its path even while reading the next data command.
+    pub(super) fn with_line<T>(&mut self, f: impl FnOnce(&mut Self, &[u8]) -> Result<T>) -> Result<T> {
+        let line = std::mem::replace(&mut self.line, std::mem::take(&mut self.spare));
+        let result = f(self, &line);
+        self.spare = line;
+        result
     }
 
     pub(super) fn unread(&mut self) {
@@ -159,6 +168,25 @@ mod tests {
             assert_eq!(input.required()?, b"done");
             assert!(input.next()?.is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn inline_path_survives_next_command() -> Result<()> {
+        let data = b"M 100644 inline x\ndata <<LONGER_THAN_THE_ORIGINAL_BUFFER\nvalue\nLONGER_THAN_THE_ORIGINAL_BUFFER\nD old\ndone\n";
+        let mut input = Input::new(BufReader::with_capacity(2, &data[..]));
+        assert_eq!(input.required()?, b"M 100644 inline x");
+        input.with_line(|input, line| {
+            assert_eq!(input.data(collect)?, b"value\n");
+            assert_eq!(line, b"M 100644 inline x");
+            Ok(())
+        })?;
+        assert_eq!(input.required()?, b"D old");
+        input.with_line(|_, line| {
+            assert_eq!(line, b"D old");
+            Ok(())
+        })?;
+        assert_eq!(input.required()?, b"done");
         Ok(())
     }
 

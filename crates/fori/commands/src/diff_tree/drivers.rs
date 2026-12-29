@@ -1,0 +1,288 @@
+//! Run configured diff programs only. Paths and blob names are arguments,
+//! never shell source. Blob files live until the child has been reaped.
+use super::{options::Options, render::File};
+use crate::{Context, difftool::BlobDir, output_error};
+use fori_core::{Error, FileMode, HashKind, Result, TempFile, child};
+use fori_repo::{Attribute, Attributes, config_boolean};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    io::Write,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(Default)]
+struct Driver {
+    command: Option<OsString>,
+    trusted: bool,
+    convert: Option<OsString>,
+    binary: Option<bool>,
+    cache: bool,
+    table: Option<Box<dyn crate::notes::cache::Cache>>,
+}
+
+pub(super) struct Drivers {
+    attrs: RefCell<Attributes>,
+    root: PathBuf,
+    global: Driver,
+    named: BTreeMap<Vec<u8>, Driver>,
+    autocrlf: bool,
+    pub(super) total: Cell<usize>,
+    counter: Cell<usize>,
+}
+
+pub(super) struct Choice<'a> {
+    drivers: &'a Drivers,
+    ext: &'a Driver,
+    convert: Option<&'a OsStr>,
+    table: Option<&'a dyn crate::notes::cache::Cache>,
+    pub(super) binary: Option<bool>,
+}
+
+impl Drivers {
+    pub(super) fn open(ctx: &Context<'_>, external: bool, textconv: bool) -> Result<Option<Box<Self>>> {
+        Self::build(
+            Some(ctx),
+            &ctx.repo.config,
+            ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.cwd),
+            external,
+            textconv,
+        )
+    }
+    pub(super) fn build(
+        ctx: Option<&Context<'_>>,
+        cfg: &fori_repo::Config,
+        root: &Path,
+        external: bool,
+        textconv: bool,
+    ) -> Result<Option<Box<Self>>> {
+        let mut global = Driver::default();
+        if external {
+            if let Some(command) = std::env::var_os("GIT_EXTERNAL_DIFF") {
+                global.command = Some(command);
+                if let Some(v) = std::env::var_os("GIT_EXTERNAL_DIFF_TRUST_EXIT_CODE") {
+                    global.trusted = config_boolean(Some(v.as_bytes()))?;
+                }
+            } else if let Some(command) = cfg.get("diff.external") {
+                global.command = Some(OsStr::from_bytes(command).to_owned());
+                global.trusted = cfg.boolean("diff.trustexitcode", false)?;
+            }
+        }
+        let mut named = BTreeMap::<Vec<u8>, Driver>::new();
+        for (_, key, value) in cfg.entries() {
+            let Some(tail) = key.strip_prefix(b"diff.") else { continue };
+            let Some(dot) = tail.iter().rposition(|&b| b == b'.') else { continue };
+            let (name, field) = tail.split_at(dot);
+            let program = || value.map(|s| OsStr::from_bytes(s).to_owned());
+            match field {
+                b".command" if external => named.entry(name.to_vec()).or_default().command = program(),
+                b".trustexitcode" if external => {
+                    named.entry(name.to_vec()).or_default().trusted = config_boolean(value)?
+                }
+                b".textconv" if textconv => named.entry(name.to_vec()).or_default().convert = program(),
+                b".cachetextconv" if textconv => named.entry(name.to_vec()).or_default().cache = config_boolean(value)?,
+                b".binary" => named.entry(name.to_vec()).or_default().binary = Some(config_boolean(value)?),
+                _ => (),
+            }
+        }
+        for (name, d) in &mut named {
+            if d.cache
+                && let Some(ctx) = ctx
+                && let Some(program) = &d.convert
+            {
+                d.table = Some(crate::notes::cache::open(ctx, name, program.as_bytes())?);
+            }
+        }
+        if named.is_empty()
+            && global.command.is_none()
+            && !root.join(".gitattributes").exists()
+            && ctx.is_none_or(|ctx| !ctx.repo.layout.common_dir.join("info/attributes").exists())
+            && cfg.get("core.attributesfile").is_none()
+        {
+            return Ok(None);
+        }
+        let attrs = if let Some(ctx) = ctx {
+            super::words::attributes(ctx)?
+        } else {
+            let mut attrs = Attributes::new(cfg.boolean("core.ignorecase", false)?);
+            if let Some(name) = cfg.get("core.attributesfile") {
+                let path = root.join(OsStr::from_bytes(name));
+                if let Ok(metadata) = path.metadata()
+                    && metadata.is_file()
+                {
+                    if metadata.len() > 16 * 1024 * 1024 {
+                        return Err(Error::unsupported("large attributes file"));
+                    }
+                    attrs.push(b"", &std::fs::read(&path).map_err(|e| Error::io("read attributes", &path, e))?);
+                }
+            }
+            attrs
+        };
+        Ok(Some(Box::new(Self {
+            attrs: RefCell::new(attrs),
+            root: root.to_owned(),
+            global,
+            named,
+            autocrlf: cfg.get("core.autocrlf") == Some(b"true"),
+            total: Cell::new(1),
+            counter: Cell::new(0),
+        })))
+    }
+    pub(super) fn publish(&self, ctx: &Context<'_>) {
+        for driver in self.named.values() {
+            if let Some(table) = &driver.table {
+                // Git treats cache updates as optional on read-only repositories.
+                let _ = table.publish(ctx);
+            }
+        }
+    }
+    pub(super) fn choose(&self, path: &[u8]) -> Choice<'_> {
+        let mut attrs = self.attrs.borrow_mut();
+        let mut choice = Choice { drivers: self, ext: &self.global, convert: None, table: None, binary: None };
+        match attrs.query(path, false).get(b"diff") {
+            Attribute::Set => choice.binary = Some(false),
+            Attribute::Unset => choice.binary = Some(true),
+            Attribute::Value(name) => {
+                if let Some(driver) = self.named.get(name) {
+                    if driver.command.is_some() {
+                        choice.ext = driver;
+                    }
+                    choice.convert = driver.convert.as_deref();
+                    choice.table = driver.table.as_deref();
+                    choice.binary = driver.binary;
+                }
+            }
+            Attribute::Unspecified => (),
+        }
+        choice
+    }
+    fn command(&self, program: &OsStr) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        let mut script = program.to_owned();
+        script.push(" \"$@\"");
+        cmd.current_dir(&self.root).arg("-c").arg(script).arg(program);
+        child::prepare_path(&mut cmd);
+        cmd
+    }
+}
+
+struct Input {
+    path: OsString,
+    // File must be removed before its containing directory.
+    _temp: Option<(TempFile, BlobDir)>,
+}
+impl Input {
+    fn new(name: &[u8], data: &[u8], mode: u32, work: bool, crlf: bool) -> Result<Self> {
+        if mode == 0 {
+            return Ok(Self { path: "/dev/null".into(), _temp: None });
+        }
+        let path = Path::new(OsStr::from_bytes(name));
+        if work && mode & 0o170000 == 0o100000 {
+            return Ok(Self { path: path.into(), _temp: None });
+        }
+        let base = path.file_name().unwrap_or_else(|| OsStr::new("blob"));
+        let dir = BlobDir::create()?;
+        let mut tmp = TempFile::create(dir.0.join(base), FileMode::Private)?;
+        if crlf && mode & 0o170000 == 0o100000 && !fori_diff::text::is_binary(data) && !data.contains(&b'\r') {
+            for line in data.split_inclusive(|&c| c == b'\n') {
+                if let Some(text) = line.strip_suffix(b"\n") {
+                    tmp.write_all(text).and_then(|()| tmp.write_all(b"\r\n")).map_err(output_error)?;
+                } else {
+                    tmp.write_all(line).map_err(output_error)?;
+                }
+            }
+        } else {
+            tmp.write_all(data).map_err(output_error)?;
+        }
+        Ok(Self { path: tmp.path().into(), _temp: Some((tmp, dir)) })
+    }
+}
+
+impl Choice<'_> {
+    pub(super) fn convert<'a>(&self, name: &[u8], data: &'a [u8], mode: u32, work: bool) -> Result<Cow<'a, [u8]>> {
+        self.convert_blob(name, data, mode, work, None)
+    }
+    pub(super) fn convert_blob<'a>(
+        &self,
+        name: &[u8],
+        data: &'a [u8],
+        mode: u32,
+        work: bool,
+        key: Option<&[u8]>,
+    ) -> Result<Cow<'a, [u8]>> {
+        let Some(program) = self.convert.filter(|_| mode & 0o170000 == 0o100000) else {
+            return Ok(Cow::Borrowed(data));
+        };
+        let cache = self.table.zip(key).filter(|_| !work);
+        if let Some((table, key)) = cache
+            && let Some(bytes) = table.get(key)?
+        {
+            return Ok(Cow::Owned(bytes));
+        }
+        let input = Input::new(name, data, mode, work, self.drivers.autocrlf)?;
+        let mut cmd = self.drivers.command(program);
+        cmd.arg(&input.path);
+        let result = child::capture(cmd, b"")?;
+        std::io::stderr().write_all(&result.stderr).map_err(output_error)?;
+        if !result.status.success() {
+            return Err(Error::invalid(format!("unable to read files to diff: {}", String::from_utf8_lossy(name))));
+        }
+        if let Some((table, key)) = cache {
+            table.insert(key, &result.stdout);
+        }
+        Ok(Cow::Owned(result.stdout))
+    }
+    pub(super) fn external<H: HashKind>(
+        &self,
+        opts: &Options,
+        file: &File<'_, H>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<bool>> {
+        let Some(program) = &self.ext.command else { return Ok(None) };
+        if opts.quiet && !self.ext.trusted {
+            return Ok(Some(true));
+        }
+        let mut cmd = self.drivers.command(program);
+        let pair = file.pair;
+        let old = file.from.unwrap_or(file.path);
+        let count = self.drivers.counter.get().saturating_add(1);
+        self.drivers.counter.set(count);
+        cmd.env("GIT_DIFF_PATH_COUNTER", count.to_string())
+            .env("GIT_DIFF_PATH_TOTAL", self.drivers.total.get().to_string())
+            .arg(OsStr::from_bytes(old));
+        let mut inputs = Vec::new();
+        if pair.status != b'U' {
+            for (item, name, bytes, work) in [
+                (pair.old, old, file.old, pair.unknown && opts.reverse),
+                (pair.new, file.path, file.new, pair.unknown && !opts.reverse),
+            ] {
+                let input = Input::new(name, bytes, item.mode, work || opts.filesystem, self.drivers.autocrlf)?;
+                cmd.arg(&input.path);
+                if item.mode == 0 {
+                    cmd.args([".", "."]);
+                } else {
+                    let id = if work || opts.filesystem { fori_core::Id::<H>::null() } else { item.id };
+                    cmd.arg(OsString::from_vec(id.hex().as_bytes().to_vec())).arg(format!("{:06o}", item.mode));
+                }
+                inputs.push(input);
+            }
+            if old != file.path {
+                cmd.arg(OsStr::from_bytes(file.path));
+            }
+        }
+        let result = child::capture(cmd, b"")?;
+        std::io::stderr().write_all(&result.stderr).map_err(output_error)?;
+        if !opts.quiet {
+            out.extend(result.stdout);
+        }
+        match result.status.code() {
+            Some(0) => Ok(Some(!self.ext.trusted)),
+            Some(1) if self.ext.trusted => Ok(Some(true)),
+            _ => Err(Error::invalid(format!("external diff died, stopping at {}", String::from_utf8_lossy(file.path)))),
+        }
+    }
+}

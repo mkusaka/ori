@@ -17,6 +17,28 @@ import shards
 
 
 class Measurement(unittest.TestCase):
+    def test_static_comparison(self):
+        import floor
+        import startup
+
+        images = {
+            k: dict(pie=k == "fori", interpreter=False, needed=[])
+            for k in ("fori", "static")
+        }
+        self.assertIsNone(floor.static_comparison(images, {}))
+        for ns in (102, 104):
+            rows = {
+                k: dict(fori=dict(wall_ns=ns), static=dict(wall_ns=100))
+                for k in startup.COMMANDS
+            }
+            rows["version"]["fori"]["wall_ns"] = 2000
+            result = floor.static_comparison(images, rows)
+            self.assertAlmostEqual(result["pie_over_nonpie"], ns / 100)
+            self.assertEqual(result["reaches_three_percent"], ns > 103)
+        images["static"]["pie"] = True
+        with self.assertRaises(RuntimeError):
+            floor.static_comparison(images, {})
+
     def test_static_allocator_edges(self):
         lines = [
             "cfn=malloc",
