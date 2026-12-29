@@ -18,7 +18,7 @@ fn now() -> u64 {
 #[derive(Default)]
 pub(super) struct Jar {
     entries: Vec<Cookie>,
-    save: Option<PathBuf>,
+    save: Option<(PathBuf, Option<String>)>,
 }
 struct Cookie {
     domain: String,
@@ -54,23 +54,51 @@ fn secure_cookie_requires_https() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn save_keeps_a_peer_update() -> io::Result<()> {
+    let mut peer = fori_core::TempFile::new(&std::env::temp_dir(), FileMode::Private).map_err(io::Error::other)?;
+    let url = Uri::from_static("https://example.org/");
+    let mut jar = Jar::load(&url, peer.path(), true)?;
+    jar.set(&url, "sid=local");
+    let file = peer.file_mut();
+    writeln!(file, "# peer")?;
+    assert!(jar.save().is_err());
+    assert_eq!(std::fs::read(peer.path())?, b"# peer\n");
+    let lock = Lock::take(peer.path(), FileMode::Private).map_err(io::Error::other)?;
+    drop(lock);
+    Ok(())
+}
+
+fn snapshot(path: &Path, saving: bool) -> io::Result<Option<String>> {
+    if saving {
+        match path.symlink_metadata() {
+            Ok(meta) if !meta.is_file() => return Err(invalid("cookie destination is not a regular file")),
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if !saving && e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut text = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > LIMIT {
+        return Err(invalid("cookie file too large"));
+    }
+    Ok(Some(text))
+}
+
 impl Jar {
     pub(super) fn load(url: &Uri, path: &Path, save: bool) -> io::Result<Self> {
-        let mut jar = Self { entries: Vec::new(), save: save.then(|| path.to_owned()) };
+        let mut jar = Self::default();
         if path.as_os_str().is_empty() {
-            return Ok(Self::default());
+            return Ok(jar);
         }
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(jar),
-            Err(e) => return Err(e),
-        };
-        let mut text = String::new();
-        file.take(LIMIT + 1).read_to_string(&mut text)?;
-        if text.len() as u64 > LIMIT {
-            return Err(invalid("cookie file too large"));
-        }
-        for line in text.lines() {
+        let original = snapshot(path, save)?;
+        for line in original.as_deref().unwrap_or_default().lines() {
             if let Some(cookie) = line.strip_prefix("Set-Cookie:") {
                 jar.set(url, cookie.trim());
                 continue;
@@ -101,6 +129,9 @@ impl Jar {
         if jar.entries.len() > 1024 {
             return Err(invalid("too many cookies"));
         }
+        if save {
+            jar.save = Some((path.to_owned(), original));
+        }
         Ok(jar)
     }
     pub(super) fn set(&mut self, url: &Uri, line: &str) {
@@ -114,7 +145,8 @@ impl Jar {
         }
         let Some(host) = url.host() else { return };
         let mut path = url.path().rsplit_once('/').map_or("/", |(dir, _)| if dir.is_empty() { "/" } else { dir });
-        let mut expires = 0;
+        let mut expires = None;
+        let mut max_age = None;
         let mut http_only = false;
         let mut secure = false;
         for part in parts {
@@ -125,9 +157,15 @@ impl Jar {
                 "secure" if url.scheme_str() == Some("https") => secure = true,
                 "secure" => return,
                 "httponly" => http_only = true,
+                "expires" => {
+                    // Older cookie dates separate day, month and year with hyphens.
+                    if let Some(time) = super::retry::date(&val.replacen('-', " ", 2)) {
+                        expires = Some(time);
+                    }
+                }
                 "max-age" => {
                     if let Ok(age) = val.parse::<i64>() {
-                        expires = now().saturating_add(age.max(0) as u64);
+                        max_age = Some(now().saturating_add(age.max(0) as u64));
                     }
                 }
                 _ => (),
@@ -136,7 +174,9 @@ impl Jar {
         self.entries.retain(|e| {
             e.secure && !secure || e.name != name || e.path != path || !e.domain.eq_ignore_ascii_case(host)
         });
-        if self.entries.len() >= 1024 || expires != 0 && expires <= now() {
+        // Epoch zero deletes a cookie on the wire but means session-only in the jar.
+        let expires = max_age.or(expires);
+        if self.entries.len() >= 1024 || expires.is_some_and(|time| time <= now()) {
             return;
         }
         self.entries.push(Cookie {
@@ -144,7 +184,7 @@ impl Jar {
             children: false,
             path: path.to_owned(),
             secure,
-            expires,
+            expires: expires.unwrap_or_default(),
             name: name.to_owned(),
             value: value.to_owned(),
             http_only,
@@ -168,7 +208,7 @@ impl Jar {
         Ok(result)
     }
     pub(super) fn save(&self) -> io::Result<()> {
-        let Some(path) = &self.save else { return Ok(()) };
+        let Some((path, original)) = &self.save else { return Ok(()) };
         let mut file = Lock::take(path, FileMode::Private).map_err(io::Error::other)?;
         writeln!(file, "# Netscape HTTP Cookie File")?;
         let flag = |b| if b { "TRUE" } else { "FALSE" };
@@ -188,6 +228,11 @@ impl Jar {
                 c.name,
                 c.value
             )?;
+        }
+        let file = file.close().map_err(io::Error::other)?;
+        // Don't hold the lock during network I/O or publish over another session's cookies.
+        if snapshot(path, true)? != *original {
+            return Err(invalid("cookie file changed during transfer"));
         }
         file.commit().map_err(io::Error::other)
     }

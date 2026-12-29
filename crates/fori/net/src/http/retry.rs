@@ -2,7 +2,7 @@ use super::super::http_settings::Retry;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // IMF-fixdate and the equivalent zero-offset date used by Git's HTTP tests.
-fn date(text: &str) -> Option<u64> {
+pub(super) fn date(text: &str) -> Option<u64> {
     let mut words = text.split_ascii_whitespace();
     words.next()?.strip_suffix(',')?;
     let day = words.next()?.parse::<u64>().ok()?;
