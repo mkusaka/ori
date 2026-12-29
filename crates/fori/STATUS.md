@@ -1,6 +1,6 @@
 # Status
 
-As of 2026-12-29, 16:45 JST, `main` at [`93426d43`](https://github.com/mkusaka/ori/commit/93426d43). Numbers name the commit they were measured at; most are older than `main`.
+As of 2026-12-29, 17:00 JST, `main` at [`170b208b`](https://github.com/mkusaka/ori/commit/170b208b). Numbers name the commit they were measured at; most are older than `main`.
 
 **In short:** the everyday commands work and are mostly faster than Git, `gc` and `repack` were 3 to 4 times slower when last measured. Several ways to lose data beside another Git were found and repaired today; the long runs that have to confirm the repairs are not finished. HTTPS is missing.
 
@@ -39,6 +39,7 @@ Losses found by running fori and upstream at the same time, all repaired in `mai
 | `gc`, `repack`, `prune-packed`: objects lost when upstream repacked at the same moment | [`36e412cb`](https://github.com/mkusaka/ori/commit/36e412cb) |
 | `stash drop`/`pop`, `reflog delete`: an entry that was added meanwhile was removed | [`b5f45c09`](https://github.com/mkusaka/ori/commit/b5f45c09) |
 | `fetch --append`: one of two records in `FETCH_HEAD` lost | `b5f45c09` |
+| An object that is only in an unfinished pack of another program was taken for stored and not written | [`170b208b`](https://github.com/mkusaka/ori/commit/170b208b) |
 | `cherry-pick --skip`: went on although another Git had locked its steps | [`7ff6da19`](https://github.com/mkusaka/ori/commit/7ff6da19) |
 | `remote add -f`, `fetch --multiple`: refused after the first change | `7ff6da19` |
 
@@ -47,7 +48,7 @@ Losses found by running fori and upstream at the same time, all repaired in `mai
 | Simultaneous writers, 2 x 10 minutes for each kind | `7760d779`: 4 of 8 combinations of kind and system ran, all passed; 22,863 acknowledged changes checked, none lost. The others were stopped for a newer commit |
 | Killed at a system call, then continued by upstream | `7760d779`: 250 kills for each of the four kinds on Linux, all recovered; macOS is running with a new way to stop at an exact place |
 | 59 pairs stopped at chosen places | run in CI on every change |
-| Simultaneous writers at `f38733aa` ([mixed-9](https://github.com/mkusaka/ori/actions/runs/52470274762)) | Linux, SHA-256 with files: 628 rounds passed. **macOS, SHA-1 with reftable: failed in round 204**, a commit that had been reported as made was missing afterwards. fori's handling of unfinished packs of other programs is being tightened, then the run is repeated |
+| Simultaneous writers at `f38733aa` ([mixed-9](https://github.com/mkusaka/ori/actions/runs/52470274762)) | Linux, SHA-256 with files: 628 rounds passed. **macOS, SHA-1 with reftable: failed in round 204**, a commit that had been reported as made was missing afterwards. fori's handling of unfinished packs of other programs was tightened in `170b208b`; the run is repeated |
 
 Until the runs at a newer commit have passed: do not use fori and another Git at the same time in a repository that matters.
 
@@ -76,10 +77,9 @@ Time of Git divided by time of fori; above 1 fori is faster. Medians on Linux ar
 
 | Problem | State |
 |---|---|
-| fori can take an object for stored that is only in an unfinished pack of another program, and not write it itself | Being repaired, first of all |
 | `https://` is refused | Waits for a decision, see [PLAN.md](PLAN.md) |
 | `add` with a sparse index was three times slower than Git at `e3983507` | Changed in `93426d43`, not measured again yet |
-| Beside a `repack` of another Git, `stash push` once stopped with "object is missing" although the object was there; nothing was lost | Being looked into |
+| Beside a `repack` of another Git, `stash push` once stopped with "object is missing" although the object was there; nothing was lost | Repaired in `170b208b`: a reader looks once more |
 | `reflog show --all` and other options are refused | [COMMANDS.md](COMMANDS.md) |
 | Damage in some files stops reading commands where upstream warns and goes on | Repaired for pack indexes in `93426d43`, the rest is being compared |
 | One test of the configuration fails on Linux x86-64 with the static program | Being looked for |
@@ -91,7 +91,7 @@ Differences that are intended are listed with their reason in [COMMANDS.md](COMM
 
 | Question | Run |
 |---|---|
-| Are the losses gone, for all kinds, on Linux and macOS? | [mixed-9](https://github.com/mkusaka/ori/actions/runs/52470274762) |
+| Are the losses gone, for all kinds, on Linux and macOS? | `mixed-10` in [fori mixed](https://github.com/mkusaka/ori/actions/workflows/fori-mixed.yml) |
 | 170 random series of 100 steps for each kind, by upstream and fori in turn | [mixed-series-1](https://github.com/mkusaka/ori/actions/runs/52470695665) |
 | All scenarios, tests and counts of system calls | [check-nested-1](https://github.com/mkusaka/ori/actions/runs/52471781984) |
 | Upstream's test suite | branch `fori-ci/official-rest-1` in [fori official](https://github.com/mkusaka/ori/actions/workflows/fori-official.yml) |
