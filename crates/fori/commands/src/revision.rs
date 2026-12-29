@@ -126,10 +126,10 @@ fn base<H: HashKind>(
     name: &[u8],
     hint: Hint,
     report: bool,
-    source: &Source<'_, H>,
+    source: &mut Source<'_, H>,
 ) -> Result<Revision<H>> {
     let display = matches!(source, Source::Display(_));
-    let warn_reflog = !matches!(source, Source::Parse(_)) || report;
+    let warn_reflog = !matches!(source, Source::Parse(..)) || report;
     if let Some(id) = Id::from_hex(name) {
         return Ok(Revision { id, name: None, mode: None });
     }
@@ -219,7 +219,8 @@ fn base<H: HashKind>(
     };
     // Git refs.c:ref_rev_parse_rules. The remote's default branch comes
     // after a literal remote-tracking name, not before it.
-    for &(prefix, suffix) in REF_RULES {
+    let mut rules = REF_RULES.iter();
+    while let Some(&(prefix, suffix)) = rules.next() {
         let qualified;
         let candidate = if prefix.is_empty() {
             key
@@ -252,6 +253,24 @@ fn base<H: HashKind>(
         if let Some(selector) = log {
             let log_ref = if name.is_empty() { RefName::new(&resolved.name)? } else { reference };
             id = selector.select(&*store, id, name, log_ref, warn_reflog)?;
+        }
+        if let Source::Parse(_, Some(ambiguous)) = source
+            && log.is_none()
+            && ctx.repo.config.boolean("core.warnambiguousrefs", true)?
+        {
+            // Keep the winning resolution. Only later rules can make it ambiguous.
+            for &(prefix, suffix) in rules {
+                let other = [prefix, key, suffix].concat();
+                if let Ok(reference) = RefName::new(&other)
+                    && store.resolve(reference)?.id.is_some()
+                {
+                    **ambiguous = true;
+                    if report {
+                        eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(key));
+                    }
+                    break;
+                }
+            }
         }
         return Ok(Revision { id, name: log.is_none().then_some(resolved.name), mode: None });
     }
@@ -520,7 +539,19 @@ pub(super) fn parse_arg<H: HashKind>(
     report: bool,
     loaded: &mut bool,
 ) -> Result<Revision<H>> {
-    resolve_using(ctx, arg, hint, report, Source::Parse(loaded))
+    resolve_using(ctx, arg, hint, report, Source::Parse(loaded, None))
+}
+
+pub(super) fn parse_named<H: HashKind>(
+    ctx: &Context<'_>,
+    arg: &[u8],
+    hint: Hint,
+    report: bool,
+    loaded: &mut bool,
+) -> Result<(Revision<H>, bool)> {
+    let mut ambiguous = false;
+    let rev = resolve_using(ctx, arg, hint, report, Source::Parse(loaded, Some(&mut ambiguous)))?;
+    Ok((rev, ambiguous))
 }
 
 pub(super) fn original<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revision<H>> {
@@ -529,7 +560,7 @@ pub(super) fn original<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Rev
 
 enum Source<'a, H: HashKind> {
     Original,
-    Parse(&'a mut bool),
+    Parse(&'a mut bool, Option<&'a mut bool>),
     Logical(Option<&'a ObjectStore<H>>),
     Display(&'a ObjectStore<H>),
 }
@@ -582,7 +613,7 @@ fn resolve_using<H: HashKind>(
     }
     let boundary = spec.iter().position(|b| matches!(b, b'^' | b'~')).unwrap_or(spec.len());
     let (name, mut suffix) = spec.split_at(boundary);
-    let mut rev = base(ctx, name, hint.context(suffix, path.is_some()), report, &source)?;
+    let mut rev = base(ctx, name, hint.context(suffix, path.is_some()), report, &mut source)?;
     if suffix.is_empty() && path.is_none() {
         return Ok(rev);
     }
@@ -590,7 +621,7 @@ fn resolve_using<H: HashKind>(
     let owned;
     let mut replacements = match source {
         Source::Original => Overrides::default(),
-        Source::Logical(_) | Source::Parse(_) => crate::ranges::replacements(ctx)?,
+        Source::Logical(_) | Source::Parse(..) => crate::ranges::replacements(ctx)?,
         Source::Display(_) => crate::ranges::display_overrides(ctx)?,
     };
     if !suffix.is_empty() && !matches!(source, Source::Original) {
@@ -604,7 +635,7 @@ fn resolve_using<H: HashKind>(
     };
     let mut buf = Vec::new();
     let mut on_commit = || {
-        if let Source::Parse(loaded) = &mut source
+        if let Source::Parse(loaded, _) = &mut source
             && !**loaded
         {
             crate::ranges::commit_graph(ctx, &replacements)?;
