@@ -180,17 +180,18 @@ jobs:
           GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             "$FORI" ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" HEAD
       - &compat-compare
+        id: compare
         env:
           # 500 series of edits of configuration files, once per run.
           FORI_NAMES_STRESS: ${{ runner.os == 'Linux' && matrix.kind == 'sha1-files' && '1' || '' }}
         run: bash crates/fori/ci/compare.sh run '${{ matrix.kind }}'
       - &compat-log
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.compare.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: compat-${{ matrix.os }}-${{ matrix.kind }}
-          if-no-files-found: ignore
-          path: run.json
+          if-no-files-found: error
+          path: ${{ steps.compare.outputs.report }}
   compat-macos:
     needs: compat-macos-tools
     if: *full
@@ -434,13 +435,14 @@ jobs:
       - uses: ./crates/fori/ci
         with:
           mode: controls
-      - run: FORI="$FORI_GIT" bash crates/fori/ci/compare.sh run '${{ matrix.kind }}'
-      - if: ${{ !cancelled() }}
+      - id: compare
+        run: FORI="$FORI_GIT" bash crates/fori/ci/compare.sh run '${{ matrix.kind }}'
+      - if: ${{ !cancelled() && steps.compare.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: upstream-self-${{ matrix.kind }}
-          if-no-files-found: ignore
-          path: run.json
+          if-no-files-found: error
+          path: ${{ steps.compare.outputs.report }}
   controls:
     if: *check
     timeout-minutes: 30

@@ -154,23 +154,45 @@ def allow_error_temps(left, right, allowed, failed=False):
                 del left[key]
 
 
-def compare(base, git, candidate, kind, scenario, findings=None):
+def files_only_gap(kind, name):
+    # A null loose HEAD is a files-only fixture, not a reftable comparison.
+    return name == 'checkout.null-head' and kind.endswith('-reftable')
+
+
+def compare(base, git, candidate, kind, scenario, row=None):
+    if row is None:
+        row = {}
+    row.update(steps=0, fsck={})
     repos = [Repo(base/side,git,kind) for side in ('upstream','candidate')]
-    result, detail = run_steps(base, repos, candidate, scenario)
-    checks = [r.normalize(r.call(git,['fsck','--full','--strict'])) for r in repos]
-    for side, check in zip(('upstream','candidate'),checks):
-        (base/f'fsck.{side}').write_text(repr(check))
-        if findings is not None:
-            code,out,err = check
-            findings[side] = dict(exit=code,stdout=out.decode(errors='surrogateescape'),
-                                  stderr=err.decode(errors='surrogateescape'))
-    if checks[0]!=checks[1] and result!='not supported':
-        result = 'different'
+    try:
+        result, detail = run_steps(base, repos, candidate, scenario, row)
+    except Exception:
+        # An assertion in a generator can fail after the client has already written.
+        result, detail = 'failed', traceback.format_exc()
+    checks = []
+    for side, repo in zip(('upstream','candidate'), repos):
+        try:
+            check = repo.normalize(repo.call(git, ['fsck','--full','--strict']))
+            (base/f'fsck.{side}').write_text(repr(check))
+        except Exception:
+            result = 'failed'
+            detail += f'\n{side} fsck failed:\n' + traceback.format_exc()
+            continue
+        checks.append(check)
+        code,out,err = check
+        row['fsck'][side] = dict(exit=code, stdout=out.decode(errors='surrogateescape'),
+                                 stderr=err.decode(errors='surrogateescape'))
+        if code < 0:
+            result = 'failed'
+            detail += f'\n{side} fsck terminated by signal {-code}'
+    if len(checks) == 2 and checks[0] != checks[1] and result != 'not supported':
+        if result != 'failed':
+            result = 'different'
         detail = (detail+'; ' if detail else '')+'fsck findings differ'
     return result,detail
 
 
-def run_steps(base, repos, candidate, scenario):
+def run_steps(base, repos, candidate, scenario, row):
     left,right = repos
     git = left.git
     streams = [iter(scenario(repo)) for repo in repos]
@@ -191,16 +213,19 @@ def run_steps(base, repos, candidate, scenario):
             if paths[0] != paths[1]:
                 return 'failed', 'different scenario instructions'
         if steps[0] is None:
+            if number == 1:
+                return 'not exercised', 'scenario yielded no commands'
             break
         args,data = steps[0]
         label = f'{number} {args}'
         original = right.state(raw=True)
         outputs = [r.call(t, s[0], data) for r,t,s in zip(repos,(git,candidate),steps)]
+        row['steps'] = number
         for side, output in zip(('upstream','candidate'),outputs):
             for field,value in zip(('exit','stdout','stderr'), output):
                 (base/f'{number}.{side}.{field}').write_bytes(value if isinstance(value,bytes) else str(value).encode())
         code,out,err = outputs[1]
-        if code > 0 and re.search(rb'^(?:fatal: |error: )?not supported by fori yet: ',err,re.M):
+        if outputs[0][0] >= 0 and code > 0 and re.search(rb'^(?:fatal: |error: )?not supported by fori yet: ',err,re.M):
             delta = difference(original,right.state(raw=True),'unsupported changed')
             if delta:
                 return 'different', label+' '+delta
@@ -221,8 +246,12 @@ def run_steps(base, repos, candidate, scenario):
         states = [r.state() for r in repos]
         allow_error_temps(*states,allowed,failed=a[0]>0 and a[0]==b[0])
         deltas.append(difference(*states,'state'))
+        for side, (status, _, _) in zip(('upstream', 'candidate'), outputs):
+            if status < 0:
+                deltas.append(f'{side} terminated by signal {-status}')
         if any(deltas):
-            return 'different',label+' '+ '; '.join(filter(None,deltas))
+            result = 'failed' if min(a[0], b[0]) < 0 else 'different'
+            return result, label+' '+ '; '.join(filter(None,deltas))
     else:
         raise RuntimeError('scenario did not terminate')
     return ('equal, other wording','; '.join(wording)) if wording else ('equal','')
@@ -248,19 +277,22 @@ def main():
     def run(task):
         kind,name = task
         base = keep/kind/name if keep else Path(tempfile.mkdtemp(prefix='compat-')).resolve()
-        findings = {}
+        row = dict(kind=kind, scenario=name)
         try:
-            result,detail = compare(base,opts.upstream,opts.fori,kind,cases[name],findings)
+            result,detail = compare(base,opts.upstream,opts.fori,kind,cases[name],row)
         except Exception:
             result,detail = 'failed',traceback.format_exc()
         if not opts.keep:
             shutil.rmtree(base)
         else:
             detail += f' {base}'
-        if result in ('different','failed'):
+        if result == 'not exercised' and not files_only_gap(kind, name):
+            result = 'failed'
+        if result in ('different','failed','not exercised'):
             summary = detail.splitlines()[-1].split(': ',1)[0][:120]
             print(kind,name,result,summary,flush=True)
-        return dict(kind=kind,scenario=name,result=result,detail=detail,fsck=findings)
+        row.update(result=result, detail=detail)
+        return row
 
     with ThreadPoolExecutor(opts.jobs) as pool:
         rows = list(pool.map(run,tasks))

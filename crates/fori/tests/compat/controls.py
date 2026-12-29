@@ -121,6 +121,17 @@ def harness_controls(git):
         template.parent.mkdir(parents=True)
         template.touch()
         assert verify().returncode == 0
+        # Bash 3.2 can continue past a false [[ ... ]] under set -e.
+        client = install/'bin/git'
+        client.unlink()
+        client.write_text('#!/bin/sh\nif test "$1" = version; then echo "git version $WRONG_VERSION"; '
+                          'else echo "$GIT_EXEC_PATH"; fi\n')
+        client.chmod(0o755)
+        version = subprocess.check_output([git, 'version'], text=True).strip().split()[-1]
+        for wrong in ('0.0.0', version + '1'):
+            env['WRONG_VERSION'] = wrong
+            rejected = verify()
+            assert rejected.returncode != 0 and b'Expected Git' in rejected.stderr
 
     unlink = ('unlink', 1, 'object')
     rmdir = ('rmdir', 1, 'fanout')
@@ -198,11 +209,92 @@ def harness_controls(git):
     print('PASS installation, descriptor-free, non-racy writer and bounded replay controls')
 
 
+def result_controls(git):
+    import json
+    import zipfile
+    from results import load, review
+    from run import Repo
+    from scenarios import step
+
+    def broken(repo):
+        yield step('version')
+        raise AssertionError('post-command assertion')
+
+    def trial(scenario, kind='sha1-files'):
+        with tempfile.TemporaryDirectory() as directory:
+            row = dict(kind=kind, scenario='first')
+            result, detail = compare(Path(directory), git, git, kind, scenario, row)
+            return dict(row, result=result, detail=detail)
+
+    row = trial(broken)
+    assert row['result'] == 'failed' and 'post-command assertion' in row['detail']
+    assert row['steps'] == 1 and set(row['fsck']) == {'upstream', 'candidate'}
+    assert review([row], 'sha1-files', '^first$') == 1
+    call = Repo.call
+
+    def interrupted(repo, tool, args, data=b''):
+        if args[0] == 'fsck' and repo.base.name == 'upstream':
+            raise TimeoutError('observer timeout')
+        if args[0] == 'version':
+            return -15, b'', b''
+        return call(repo, tool, args, data)
+
+    with patch.object(Repo, 'call', interrupted):
+        row = trial(lambda repo: iter([step('version')]))
+    assert row['result'] == 'failed' and 'observer timeout' in row['detail']
+    assert row['detail'].count('terminated by signal 15') == 2 and 'candidate' in row['fsck']
+    def killed_check(repo, tool, args, data=b''):
+        if args[0] == 'fsck':
+            return -9, b'', b''
+        return call(repo, tool, args, data)
+
+    with patch.object(Repo, 'call', killed_check):
+        killed = trial(lambda repo: iter([step('version')]))
+    assert killed['result'] == 'failed' and killed['detail'].count('fsck terminated by signal 9') == 2
+    kind = 'sha1-reftable'
+    gap = trial(cases['checkout.null-head'], kind)
+    assert gap['result'] == 'not exercised' and not gap['steps']
+    gap['scenario'] = 'checkout.null-head'
+    assert review([gap], kind, r'^checkout\.null-head$', self_test=True) == 0
+
+    good = trial(lambda repo: iter([step('version')]))
+    assert good['result'] == 'equal' and good['steps'] == 1
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / 'compat.zip'
+        with zipfile.ZipFile(path, 'w') as archive:
+            archive.writestr('run.json', json.dumps([good]))
+        assert review(load(path), 'sha1-files', '^first$', self_test=True) == 0
+        with zipfile.ZipFile(path, 'w') as archive:
+            archive.writestr('other.json', json.dumps([good]))
+        try:
+            load(path)
+        except ValueError as exc:
+            assert 'run.json' in str(exc)
+        else:
+            raise AssertionError('archive without run.json accepted')
+    check = good['fsck']['upstream']
+    # Corrupt fixtures may deliberately give both observers the same positive exit.
+    damaged = dict(check, exit=2, stderr='missing object')
+    assert review([dict(good, fsck=dict(upstream=damaged, candidate=damaged))], 'sha1-files', '^first$') == 0
+    mismatch = dict(upstream=check, candidate=dict(check, stderr='extra'))
+    for rows in ([], [good, good], [dict(good, kind=kind)], [dict(good, steps=0)],
+                 [dict(good, result='not exercised', steps=0)], [dict(good, fsck=killed['fsck'])],
+                 [dict(good, result='not supported')], [dict(good, result='unknown')],
+                 [dict(good, fsck=mismatch)], [dict(good, fsck=dict(upstream=check))]):
+        try:
+            review(rows, 'sha1-files', '^first$', self_test=True)
+        except ValueError:
+            continue
+        raise AssertionError('incomplete compatibility evidence accepted')
+    print('PASS paired commands, post-failure checks and compatibility evidence')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream',required=True,type=binary)
     git = parser.parse_args().upstream
     harness_controls(git)
+    result_controls(git)
     failed = False
     for change, wanted in [('stdout','stdout'),('exit','exit'),('reflog','logs/HEAD'),
                            ('table-log','reftable/'),('stat','stat'),('hook','events'),('lock','index.lock'),
@@ -219,7 +311,8 @@ def main():
             base = Path(directory).resolve()
             wrapper = base/'client'
             script = f'git={git!r}\nchange={change!r}\n'+PROGRAM
-            wrapper.write_text('#!/bin/sh\nexec '+shlex.join([sys.executable,'-c',script])+' "$@"\n')
+            # macOS system Python otherwise writes bytecode into the candidate's temporary HOME.
+            wrapper.write_text('#!/bin/sh\nexec '+shlex.join([sys.executable,'-B','-c',script])+' "$@"\n')
             wrapper.chmod(0o755)
             scenario = {'mode':'status.empty','hook':'hook.pre-commit','hook-env':'hook.pre-commit',
                         'object':'add.seed','stat':'add.seed','child':'hook.pre-commit',
