@@ -14,6 +14,7 @@ struct Mode {
     shallow: Option<std::path::PathBuf>,
     header: Vec<u8>,
     report_end: bool,
+    midx: bool,
     verify: Option<Verify>,
     reverse: bool,
     verbose: bool,
@@ -66,11 +67,12 @@ fn protect_links<H: HashKind>(
     incoming: impl Iterator<Item = Id<H>>,
     local: Vec<Id<H>>,
     opts: &ReceiveOptions,
+    midx: bool,
 ) -> Result<Option<fori_odb::ReceivedPack<H>>> {
     if local.is_empty() {
         return Ok(None);
     }
-    let ids = crate::pack_objects::local_dependencies(store, incoming, local)?;
+    let ids = crate::pack_objects::local_dependencies(store, incoming, local, midx)?;
     if ids.is_empty() {
         return Ok(None);
     }
@@ -244,6 +246,7 @@ fn dispatch(location: Location<'_, '_>, args: &[OsString], shallow: Option<&std:
         }
     }
     if opts.promisor.is_some() {
+        mode.midx = config.boolean("core.multipackindex", true)?;
         if !stdin || opts.pack_path.is_some() {
             return Err(Error::invalid("--promisor requires --stdin without a pack name"));
         }
@@ -468,7 +471,7 @@ fn receive<H: HashKind>(
         }
         return Ok(status);
     }
-    let _protection = protect_links(&store, verified.ids(), links.local, &opts)?;
+    let _protection = protect_links(&store, verified.ids(), links.local, &opts, mode.midx)?;
     let result = verified.install()?;
     if let Some(guard) = result.guard {
         guard.persist();

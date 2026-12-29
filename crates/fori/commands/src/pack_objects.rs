@@ -773,7 +773,7 @@ fn select<H: HashKind>(
         let marked;
         let mode = match &plan.filter {
             None if plan.best_effort => {
-                marked = marked_members(store)?;
+                marked = marked_members(store, ctx.repo.config.boolean("core.multipackindex", true)?)?;
                 Walk::BestEffort(&marked)
             }
             Some(filter) => Walk::Filtered(filter),
@@ -985,17 +985,53 @@ pub(super) fn cruft_closure<H: HashKind>(
 
 // Best-effort exclusion uses physical membership, not the missing edges
 // promised by a pack. A marker is meaningful even without remote config.
-fn marked_members<H: HashKind>(store: &ObjectStore<H>) -> Result<HashSet<Id<H>>> {
+fn marked_members<H: HashKind>(store: &ObjectStore<H>, midx: bool) -> Result<HashSet<Id<H>>> {
+    use crate::prune_packed::{Stamp, midx_catalogs};
     let mut marked = HashSet::new();
-    for dir in store.dirs() {
-        for mut pack in crate::prune_packed::midx_catalogs::<H>(&dir.join("pack"))? {
-            let path = pack.path.with_extension("promisor");
-            if let Some(marker) = crate::prune_packed::Stamp::get(&path)? {
+    // Apply the lowest priority copies first. A local pack beats any
+    // alternate; within one directory the newest pack wins outside MIDX.
+    for dir in store.dirs().collect::<Vec<_>>().into_iter().rev() {
+        let mut packs = midx_catalogs::<H>(&dir.join("pack"))?;
+        packs.sort_by_key(|pack| pack.seconds());
+        let mut markers = Vec::with_capacity(packs.len());
+        for pack in &mut packs {
+            let marker = Stamp::get(&pack.path.with_extension("promisor"))?;
+            markers.push(marker);
+            if marker.is_some() {
                 pack.verify_source()?;
                 pack.mark(&mut marked)?;
-                if !marker.matches(&path) || !pack.source_unchanged() {
-                    return Err(Error::invalid("promisor source changed during enumeration"));
+            } else if !marked.is_empty() {
+                for row in 0..pack.catalog.count() {
+                    marked.remove(&pack.catalog.id(row)?);
+                    if marked.is_empty() {
+                        break;
+                    }
                 }
+            }
+        }
+        // Mixed directories may have a different owner for each duplicate.
+        // Even byte-identical packs can have different marker files.
+        if midx && markers.iter().any(Option::is_some) && markers.iter().any(Option::is_none) {
+            let owners: HashMap<_, _> =
+                packs.iter().zip(&markers).map(|(pack, marker)| (pack.path.as_path(), marker.is_some())).collect();
+            let mut unknown = false;
+            store.visit_multi_pack_paths(dir, |id, path| match owners.get(path) {
+                Some(true) => {
+                    marked.insert(id);
+                }
+                Some(false) => {
+                    marked.remove(&id);
+                }
+                None => unknown = true,
+            })?;
+            if unknown {
+                return Err(Error::invalid("unknown promisor pack in multi-pack-index"));
+            }
+        }
+        for (pack, marker) in packs.iter().zip(markers) {
+            let unchanged = if marker.is_some() { pack.source_unchanged() } else { pack.unchanged() };
+            if !unchanged || marker != Stamp::get(&pack.path.with_extension("promisor"))? {
+                return Err(Error::invalid("promisor source changed during enumeration"));
             }
         }
     }
@@ -1006,8 +1042,9 @@ pub(super) fn local_dependencies<H: HashKind>(
     store: &ObjectStore<H>,
     incoming: impl Iterator<Item = Id<H>>,
     mut roots: Vec<Id<H>>,
+    midx: bool,
 ) -> Result<Vec<Id<H>>> {
-    let marked = marked_members(store)?;
+    let marked = marked_members(store, midx)?;
     // index-pack only feeds local, unmarked outgoing links to pack-objects.
     roots.retain(|id| !marked.contains(id));
     let mut seen = incoming.collect();
