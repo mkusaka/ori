@@ -334,6 +334,18 @@ impl Fixture {
             assert_eq!(self.command(true)?.args(args).output()?, expected, "{args:?}");
         }
         for role in ["AUTHOR", "COMMITTER"] {
+            let email = format!("GIT_{role}_EMAIL");
+            let ident = format!("GIT_{role}_IDENT");
+            let missing = |driver| -> Test<Output> {
+                Ok(self
+                    .command(driver)?
+                    .env_remove(&email)
+                    .args(["-c", "user.useConfigOnly=true", "var", &ident])
+                    .output()?)
+            };
+            let expected = missing(false)?;
+            assert_eq!(expected.status.code(), Some(128));
+            assert_eq!(missing(true)?, expected, "{role} missing email");
             let key = format!("GIT_{role}_NAME");
             for name in [None, Some(""), Some(" ,;<>")] {
                 let run = |driver| -> Test<Output> {

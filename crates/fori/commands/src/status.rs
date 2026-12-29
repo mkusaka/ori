@@ -156,6 +156,7 @@ fn report(
         }
     }
     let mut porcelain = false;
+    let mut rename_score = None;
     let mut branch = None;
     let mut ahead_behind = None;
     let mut short = !preview && ctx.repo.config.boolean("status.short", false)?;
@@ -211,14 +212,11 @@ fn report(
             b"--ahead-behind" => ahead_behind = Some(true),
             b"--no-ahead-behind" => ahead_behind = Some(false),
             b"--no-renames" => opts.renames.mode = crate::diff_tree::options::Detection::Off,
-            b"--renames" | b"--find-renames" | b"-M" => {
-                opts.renames.mode = crate::diff_tree::options::Detection::Renames;
-                opts.renames.minimum = 0;
-            }
+            b"--renames" => opts.renames.mode = crate::diff_tree::options::Detection::Renames,
+            b"--find-renames" | b"-M" => rename_score = Some(0),
             flag if flag.starts_with(b"--find-renames=") || flag.starts_with(b"-M") => {
-                opts.renames.mode = crate::diff_tree::options::Detection::Renames;
-                opts.renames.minimum =
-                    crate::diff_tree::options::score(flag.strip_prefix(b"--find-renames=").unwrap_or(&flag[2..]))?;
+                let score = flag.strip_prefix(b"--find-renames=").unwrap_or(&flag[2..]);
+                rename_score = Some(crate::diff_tree::options::score(score.strip_prefix(b"=").unwrap_or(score))?);
             }
             b"--branch" | b"-b" => branch = Some(true),
             b"--no-branch" => branch = Some(false),
@@ -245,6 +243,13 @@ fn report(
             }
             _ => return Err(Error::unsupported("status option")),
         }
+    }
+    // Git applies -M after --[no-]renames without downgrading copy detection.
+    if let Some(score) = rename_score {
+        if opts.renames.mode == crate::diff_tree::options::Detection::Off {
+            opts.renames.mode = crate::diff_tree::options::Detection::Renames;
+        }
+        opts.renames.minimum = score;
     }
     if !paths.is_empty() {
         let paths = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &paths)?;
@@ -452,7 +457,8 @@ fn collect<H: HashKind>(
         {
             return Ok(());
         }
-        if opts.ignore == Some(Ignore::All)
+        if !change.unmerged
+            && opts.ignore == Some(Ignore::All)
             && (change.before.is_some_and(|e| e.mode == 0o160000) || change.after.is_some_and(|e| e.mode == 0o160000))
         {
             return Ok(());
@@ -495,9 +501,20 @@ fn collect<H: HashKind>(
             .get(..staged)
             .and_then(|s| s.binary_search_by(|r| names.get(r.name.clone()).unwrap_or_default().cmp(entry.path)).ok());
         if let Some(record) = existing.and_then(|i| records.get_mut(i)) {
+            if opts.v2
+                && let Some([_, ours, _]) = record.stages
+            {
+                // Refresh reports each conflict stage. Compare the child only once per path.
+                if record.y == b'U' {
+                    continue;
+                }
+                let directory = observed.tracked[slot.index()].is_some_and(|f| f.mode & 0o170000 == 0o040000);
+                (record.disk, record.sub) = submodules::conflict(ctx, &base.index, opts, entry, ours, directory, disk)?;
+            } else {
+                record.disk = disk;
+                record.sub = sub;
+            }
             record.y = y;
-            record.disk = disk;
-            record.sub = sub;
         } else {
             let index = if entry.flags.intent_to_add { empty } else { Item { mode: entry.mode, id: entry.id } };
             let start = names.len();
@@ -842,13 +859,7 @@ pub(super) fn refresh_after<H: HashKind, T>(
             if ignore == Ignore::All {
                 continue;
             }
-            // -uno suppresses untracked files in the parent, but an explicit
-            // --ignore-submodules=none still requests the child's dirtiness.
-            let listing = match (explicit, ignore) {
-                (_, Ignore::Untracked) => Untracked::No,
-                (Some(Ignore::None), _) => Untracked::Normal,
-                _ => untracked,
-            };
+            let listing = ignore.listing(untracked, explicit);
             let sub = submodule(ctx, entry.path, entry.id, listing, ignore == Ignore::Dirty)?;
             if sub != *b"S..." {
                 changed(slot, b'M', entry.mode, sub);
@@ -970,8 +981,10 @@ fn submodule<H: HashKind>(
     let mut session = Child::open(&cwd, ctx.repo.layout.format, &ctx.overrides, Check::Worktree("submodule layout"))?;
     session.repo.optional_locks = false;
     let head = revision::head::<H>(&session.repo.layout)?;
+    // An unborn checkout has no commit to compare, but may have dirty files.
+    let changed = head.id.is_some_and(|tip| tip != id);
     if ignore_dirty {
-        return Ok(if head.id == Some(id) { *b"S..." } else { *b"SC.." });
+        return Ok(if changed { *b"SC.." } else { *b"S..." });
     }
     let mut output = std::io::sink();
     let child = session.context(cwd, &mut output);
@@ -995,7 +1008,7 @@ fn submodule<H: HashKind>(
     })?;
     {
         let [_, commit, dirty, untracked] = &mut state;
-        if head.id != Some(id) {
+        if changed {
             *commit = b'C';
         }
         if modified {
@@ -1078,8 +1091,15 @@ fn display<H: HashKind>(
             if opts.v2 {
                 write!(
                     buf,
-                    "u {key} N... {:06o} {:06o} {:06o} {:06o} {} {} {} ",
-                    a.mode, b.mode, c.mode, r.disk, a.id, b.id, c.id
+                    "u {key} {} {:06o} {:06o} {:06o} {:06o} {} {} {} ",
+                    std::str::from_utf8(&r.sub).map_err(|_| Error::corrupt("submodule status"))?,
+                    a.mode,
+                    b.mode,
+                    c.mode,
+                    r.disk,
+                    a.id,
+                    b.id,
+                    c.id
                 )
                 .map_err(output_error)?;
             } else {
