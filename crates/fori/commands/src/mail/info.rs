@@ -17,6 +17,7 @@ pub(crate) struct Options {
     pub scissors: bool,
     pub no_inbody: bool,
     pub no_convert: bool,
+    pub(super) latin1: bool,
     pub quoted_cr: QuotedCr,
 }
 #[derive(Clone, Default)]
@@ -39,6 +40,7 @@ impl QuotedCr {
 impl Options {
     pub(crate) fn configured(config: &Config) -> Result<Self> {
         Ok(Self {
+            latin1: config.get("i18n.commitencoding").is_some_and(mime::latin1),
             scissors: config.boolean("mailinfo.scissors", false)?,
             quoted_cr: QuotedCr::parse(config.get("mailinfo.quotedcr").unwrap_or(b"warn"))?,
             ..Self::default()
@@ -114,16 +116,16 @@ impl Headers {
                 break;
             }
             match key.as_slice() {
-                b"from" => self.from = Some(mime::header(&raw, !opts.no_convert, "From")?),
-                b"subject" => self.subject = Some(mime::header(&raw, !opts.no_convert, "Subject")?),
+                b"from" => self.from = Some(mime::header(&raw, opts, "From")?),
+                b"subject" => self.subject = Some(mime::header(&raw, opts, "Subject")?),
                 b"date" => {
-                    let mut date = mime::header(&raw, !opts.no_convert, "Date")?;
+                    let mut date = mime::header(&raw, opts, "Date")?;
                     if inbody && first.ends_with(b"\n") {
                         date.push(b' ');
                     }
                     self.date = Some(date);
                 }
-                b"message-id" => self.id = Some(mime::header(&raw, !opts.no_convert, "Message-ID")?),
+                b"message-id" => self.id = Some(mime::header(&raw, opts, "Message-ID")?),
                 b"content-transfer-encoding" => self.transfer = raw,
                 b"content-type" => {
                     let lower = raw.to_ascii_lowercase();
@@ -147,9 +149,7 @@ impl Headers {
                     }
                     for part in lower.split(|&b| b == b';').skip(1) {
                         let part = part.trim_ascii();
-                        if let Some(cs) = part.strip_prefix(b"charset=")
-                            && !opts.no_convert
-                        {
+                        if let Some(cs) = part.strip_prefix(b"charset=") {
                             self.charset =
                                 cs.strip_prefix(b"\"").and_then(|v| v.strip_suffix(b"\"")).unwrap_or(cs).to_vec();
                         }
@@ -441,7 +441,7 @@ impl Mail {
             }
             rest = tail;
         }
-        mime::to_utf8(&primary.charset, &mut mail.message, 0)?;
+        mime::recode(&primary.charset, &mut mail.message, 0, opts)?;
         if mail.patch.is_empty() {
             secondary = Headers::default();
         } else if opts.message_id
@@ -479,7 +479,7 @@ impl Mail {
 }
 pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::configured(config)?;
-    let mut charset = config.get("i18n.commitencoding").unwrap_or(b"utf-8");
+    let mut explicit = None;
     let mut paths = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -492,7 +492,10 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
             b"-b" => opts.brackets = true,
             b"-m" | b"--message-id" => opts.message_id = true,
             b"--no-message-id" => opts.message_id = false,
-            b"-u" => opts.no_convert = false,
+            b"-u" => {
+                opts.no_convert = false;
+                explicit = None;
+            }
             b"-n" => opts.no_convert = true,
             b"--scissors" => opts.scissors = true,
             b"--no-scissors" => opts.scissors = false,
@@ -501,7 +504,7 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
             s if let Some(action) = s.strip_prefix(b"--quoted-cr=") => opts.quoted_cr = QuotedCr::parse(action)?,
             s if let Some(cs) = s.strip_prefix(b"--encoding=") => {
                 opts.no_convert = false;
-                charset = cs;
+                explicit = Some(cs);
             }
             [b'-', ..] => return Err(Error::unsupported("mailinfo option")),
             _ => paths.push(arg),
@@ -510,8 +513,9 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
     let [message, patch] = paths.as_slice() else {
         return Ok(ExitStatus::Usage);
     };
-    if !opts.no_convert {
-        mime::charset(charset)?;
+    opts.latin1 &= explicit.is_none();
+    if !opts.no_convert && !opts.latin1 {
+        mime::charset(explicit.or_else(|| config.get("i18n.commitencoding")).unwrap_or(b"utf-8"))?;
     }
     let mut input = Vec::new();
     io::stdin().lock().read_to_end(&mut input).map_err(|e| Error::io("read mail", "stdin", e))?;
@@ -541,6 +545,23 @@ mod tests {
         assert_eq!(mail.metadata, "Subject: café Ą\n\n".as_bytes());
         assert_eq!(mail.message, "café\n".as_bytes());
         assert_eq!(mail.patch, b"---\n+\xe9\n");
+        Ok(())
+    }
+    #[test]
+    fn latin1_output_preserves_unlabelled_bytes_and_rejects_loss() -> Result<()> {
+        let opts = Options { latin1: true, ..Options::default() };
+        let mail = Mail::parse(b"Subject: raw \xe9 =?UTF-8?Q?=C2=80?=\n\nraw \xe9\n---\n+\xff\n", &opts)?;
+        assert_eq!(mail.metadata, b"Subject: raw \xe9 \x80\n\n");
+        assert_eq!(mail.message, b"raw \xe9\n");
+        assert_eq!(mail.patch, b"---\n+\xff\n");
+        for input in [
+            b"Subject: =?UTF-8?Q?=E2=82=AC?=\n\n".as_slice(),
+            b"Content-Type: text/plain; charset=UTF-8\n\n\xe2\x82\xac\n",
+        ] {
+            assert!(
+                matches!(Mail::parse(input, &opts), Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_)))
+            );
+        }
         Ok(())
     }
     #[test]
