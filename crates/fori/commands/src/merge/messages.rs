@@ -71,7 +71,7 @@ pub(super) fn display_with_children<H: HashKind>(
             Kind::Binary => "CONFLICT (binary)",
             Kind::Contents => "CONFLICT (contents)",
             Kind::ModifyDelete => "CONFLICT (modify/delete)",
-            Kind::RenameDelete => "CONFLICT (rename/delete)",
+            Kind::RenameDelete { .. } => "CONFLICT (rename/delete)",
             Kind::RenameRename => "CONFLICT (rename/rename)",
             Kind::FileDirectory => "CONFLICT (file/directory)",
             Kind::DistinctModes => "CONFLICT (distinct modes)",
@@ -160,15 +160,15 @@ pub(super) fn display_with_children<H: HashKind>(
                 path,
                 b" left in tree.",
             ],
-            (Kind::RenameDelete, [source]) => &[
+            (Kind::RenameDelete { ours: left }, [source]) => &[
                 b"CONFLICT (rename/delete): ",
                 source,
                 b" renamed to ",
                 path,
                 b" in ",
-                present,
+                if left { ours } else { theirs },
                 b", but deleted in ",
-                missing,
+                if left { theirs } else { ours },
                 b".",
             ],
             (Kind::RenameRename, [a, b]) => &[

@@ -58,6 +58,23 @@ def merge_tree(r):
     r.setup('config', 'merge.conflictStyle', 'diff3')
     yield step('merge-tree', '--merge-base=base', '-z', 'main', 'side')
     yield step('merge-tree', '--stdin', '--messages', data=b'main side\nbase -- side main\nmain main\n')
+    r.setup('replace', 'side', 'main')
+    for enabled in ['true', 'false']:
+        yield step('-c', 'core.useReplaceRefs=' + enabled, 'merge-tree', '--write-tree', 'base', 'side')
+
+
+def rename_collision(r):
+    r.write('a', b'a\n')
+    r.write('b', b'b\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('branch', 'other')
+    for branch, src, deleted in [('main', 'a', 'b'), ('other', 'b', 'a')]:
+        r.setup('switch', '-q', branch)
+        r.setup('mv', src, 'dest')
+        r.setup('rm', '-q', deleted)
+        r.setup('commit', '-qm', branch)
+    yield step('merge-tree', '-z', 'main', 'other')
 
 
 def tree_bad_inputs(r):
@@ -334,6 +351,12 @@ def pending(r):
     yield step('merge', '--ff-only', 'topic')
 
 
+def driver_failure(r):
+    divergence(r, True)
+    r.write('.gitattributes', b'file merge=stop\n')
+    yield step('-c', 'merge.stop.driver=kill -TERM $$', 'merge', 'topic')
+
+
 def conflict(r):
     divergence(r, True)
     yield step('merge', 'topic')
@@ -363,6 +386,8 @@ def described_merge(r):
     r.setup('commit', '-qam', 'second')
     r.setup('tag', '-am', 'tag message', '-m', 'more text', 'rel')
     r.setup('switch', '-q', 'main')
+    yield step('merge', '--no-commit', '@{-1}~1')
+    r.setup('merge', '--abort')
     yield step('merge', '--no-commit', '--log', 'rel')
     r.setup('merge', '--abort')
     yield step('merge', '--no-commit', '--no-ff', '--log', r.setup('rev-parse', 'rel').strip().decode())
@@ -2577,6 +2602,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'merge.unborn': unborn_merge,
          **{'sequence.restore-conflict-' + action: restore_conflict(action) for action in ('ff', 'merge', 'rebase')},
          'merge.pending': pending, 'merge.conflict': conflict, 'merge.quit': quit_merge,
+         'merge.driver-failure': driver_failure, 'merge-tree.rename-collision': rename_collision,
          'merge.forward': forward, 'merge-file.text': merge_file, 'merge-tree.conflicts': merge_tree,
          'merge-tree.attributes': tree_attributes, 'merge-tree.dir-rename': tree_dir_rename,
          'merge-tree.submodule': submodule}

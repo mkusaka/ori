@@ -75,7 +75,7 @@ pub enum Kind {
     ModifyDelete,
     FileDirectory,
     DistinctModes,
-    RenameDelete,
+    RenameDelete { ours: bool },
     RenameRename,
     RenameCollision,
     DirectorySuggested,

@@ -146,6 +146,19 @@ impl<H: HashKind> Import<'_, H> {
         // follows encoding, with continuation spaces even on empty lines.
         let (mut sha1, mut sha256) = (None, None);
         while let Some(sig) = input.required()?.strip_prefix(b"gpgsig ") {
+            use super::options::CommitSignatures;
+            match self.opts.signatures {
+                CommitSignatures::Abort => return Err(Error::invalid("encountered signed commit")),
+                CommitSignatures::Strip | CommitSignatures::WarnStrip => {
+                    if matches!(self.opts.signatures, CommitSignatures::WarnStrip) {
+                        eprintln!("warning: stripping a commit signature");
+                    }
+                    input.data(message)?;
+                    continue;
+                }
+                CommitSignatures::WarnVerbatim => eprintln!("warning: importing a commit signature verbatim"),
+                CommitSignatures::Verbatim => (),
+            }
             let (hash, format) = token(sig)?;
             if !matches!(format, b"openpgp" | b"x509" | b"ssh" | b"unknown") {
                 return Err(Error::invalid("invalid signature format in gpgsig"));

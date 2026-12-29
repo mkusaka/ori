@@ -281,7 +281,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         opts.prefix.push(b'/');
     }
     let quote = ctx.repo.config.boolean("core.quotepath", true)?;
-    let (status, report) = process(Some(ctx), &ctx.cwd, opts, files, quote)?;
+    let local = ctx.repo.layout.worktree.is_none() && opts.target == Target::Worktree && !opts.intent && !opts.three;
+    let (status, report) = process((!local).then_some(&*ctx), &ctx.cwd, opts, files, quote)?;
     ctx.out.write_all(&report).map_err(crate::output_error)?;
     Ok(status)
 }
@@ -673,17 +674,34 @@ fn preflight<H: HashKind>(
 ) -> Result<Attributes> {
     check_settings(ctx, opts)?;
     let mut result = Attributes::default();
-    let mut cleaner = Cleaner::with_blobs(&ctx.repo, &index.index, |id, buf| store.read(id, buf).map(|_| ()))?;
+    let mut cleaner = ctx
+        .repo
+        .layout
+        .worktree
+        .as_ref()
+        .map(|_| Cleaner::with_blobs(&ctx.repo, &index.index, |id, buf| store.read(id, buf).map(|_| ())))
+        .transpose()?;
+    let mut cached = cleaner
+        .is_none()
+        .then(|| fori_work::SnapshotAttributes::from_index(&ctx.repo, &index.index, |id, buf| store.read(id, buf)))
+        .transpose()?;
     if opts.target != Target::Worktree || opts.intent {
         if index.index.conflicts().next().is_some() {
             return Err(Error::unsupported("apply to unmerged index"));
         }
-        crate::working::preflight_racy(index, &mut cleaner)?;
+        if let Some(cleaner) = &mut cleaner {
+            crate::working::preflight_racy(index, cleaner)?;
+        }
     }
     for patch in patches {
         let mut style = opts.rules.style;
         for name in patch.old.iter().chain(patch.new.iter()) {
-            let attrs = cleaner.checkout_attributes(name)?;
+            let attrs = match &mut cleaner {
+                Some(cleaner) => cleaner.checkout_attributes(name)?,
+                None => {
+                    cached.as_mut().ok_or_else(|| Error::corrupt("missing index attributes"))?.query(name, false)?
+                }
+            };
             style = opts.rules.style.resolve(attrs.get(b"whitespace"))?;
             if opts.three
                 && [b"merge".as_slice(), b"conflict-marker-size"]
@@ -717,7 +735,7 @@ fn preflight<H: HashKind>(
     Ok(result)
 }
 fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[parse::Patch<'_>]) -> Result<ExitStatus> {
-    let root = ctx.root()?;
+    let root = if options.target == Target::Cached { &ctx.cwd } else { ctx.root()? };
     let mut index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let store = ctx.objects::<H>()?;
     let target = options.target;

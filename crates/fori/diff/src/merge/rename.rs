@@ -258,7 +258,7 @@ pub(super) fn apply<H: HashKind>(
                 new[0] = old[0];
             }
             moves.conflicts.insert(dest.clone());
-            plan.messages.push(Message { kind: Kind::RenameDelete, paths: vec![dest, source] });
+            plan.messages.push(Message { kind: Kind::RenameDelete { ours: side == 1 }, paths: vec![dest, source] });
         } else if changed_type {
             new[0] = old[0];
             old[0] = None;

@@ -172,6 +172,7 @@ def archive(r):
     yield step('archive', '--format=tar', 'HEAD', 'sub')
     yield step('archive', '--list', 'HEAD')
     yield step('-c', 'tar.tar.foo.command=cat', 'archive', '--list')
+    yield step('-c', 'tar.tar.foo.command=cat', 'archive', '--format=tar', 'HEAD')
     yield step('-c', 'core.maxTreeDepth=0', 'archive', 'HEAD')
     yield step('-C', 'sub', '-c', 'remote.local.url=.', 'archive', '--remote=local', 'HEAD')
     r.write('parent/ignored/file', b'ignored\n')
@@ -380,6 +381,14 @@ def apply_binary(r):
 
 
 def apply_paths(r):
+    r.write('source', b'old\n')
+    yield step('apply', data=b'diff --git a/source b/dest\n--- a/source\n+++ b/dest\n@@ -1 +1 @@\n-old\n+new\n')
+    r.write('tracked', b'old\n')
+    r.setup('add', 'tracked')
+    r.write('.git/tracked', b'old\n')
+    patch = b'--- a/tracked\n+++ b/tracked\n@@ -1 +1 @@\n-old\n+new\n'
+    yield step('-C', '.git', 'apply', data=patch)
+    yield step('-C', '.git/objects', 'apply', '--cached', data=patch)
     yield step('apply', '--directory=prefix', data=(
         b'diff --git a/sub/x b/sub/x\nnew file mode 100644\n--- /dev/null\n+++ b/sub/x\n'
         b'@@ -0,0 +1,2 @@\n+line\n+end\n\\ No newline at end of file\n'))

@@ -22,11 +22,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if let Some(status) = usage::early(ctx, args)? {
         return Ok(status);
     }
-    let mut input = Input::new(io::stdin().lock());
-    let opts = Options::parse(ctx, args, &mut input)?;
+    let input = Input::new(io::stdin().lock());
     match ctx.repo.layout.format {
-        Format::Sha1 => import::<Sha1>(ctx, opts, input),
-        Format::Sha256 => import::<Sha256>(ctx, opts, input),
+        Format::Sha1 => import::<Sha1>(ctx, args, input),
+        Format::Sha256 => import::<Sha256>(ctx, args, input),
     }
 }
 
@@ -84,10 +83,19 @@ struct Import<'a, H: HashKind> {
     failed: bool,
 }
 
-fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<impl BufRead>) -> Result<ExitStatus> {
+fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Input<impl BufRead>) -> Result<ExitStatus> {
+    // Ref publication checks HEAD even for unrelated branches. A clone may
+    // still have a placeholder symref that the backend cannot follow.
+    let refs = refs::store::<H>(ctx)?;
+    if let Err(error) = refs.resolve(RefName::new(b"HEAD")?) {
+        if matches!(error.reason(), fori_core::Reason::Corrupt(_)) {
+            return Err(Error::unsupported("fast-import with unresolved HEAD"));
+        }
+        return Err(error);
+    }
+    let opts = Options::parse(ctx, args, &mut input)?;
     let store = ctx.objects::<H>()?;
     refs::log_policy(ctx)?;
-    refs::store::<H>(ctx)?;
     let mut marks = Marks::new(&ctx.repo.layout.git_dir);
     if let Some((path, optional)) = &opts.import {
         marks.load(&store, path, *optional)?;
@@ -119,6 +127,7 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
         reply,
         failed: false,
     };
+    let (mut blobs, mut commits, mut tags) = (0u64, 0u64, 0u64);
     loop {
         let Some(line) = input.next()? else {
             if state.opts.done {
@@ -146,6 +155,7 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
             b"blob" => {
                 let mark = optional_mark(&mut input)?;
                 let id = state.blob(&mut input)?;
+                blobs += 1;
                 if let Some(mark) = mark {
                     state.marks.define(&mark, id)?;
                 }
@@ -153,10 +163,12 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
             _ if line.starts_with(b"commit ") => {
                 let name = branch_name(line.strip_prefix(b"commit ").unwrap_or_default())?;
                 state.commit(ctx, &mut input, name)?;
+                commits += 1;
             }
             _ if line.starts_with(b"tag ") => {
                 let name = line.strip_prefix(b"tag ").unwrap_or_default().to_vec();
                 state.tag(ctx, &mut input, &name)?;
+                tags += 1;
             }
             _ if line.starts_with(b"reset ") => {
                 let name = branch_name(line.strip_prefix(b"reset ").unwrap_or_default())?;
@@ -194,6 +206,9 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
         }
     }
     state.checkpoint(ctx)?;
+    if state.opts.stats {
+        eprintln!("fast-import statistics:\nStream commands: {blobs} blobs, {commits} commits, {tags} tags");
+    }
     Ok(if state.failed { ExitStatus::Failure } else { ExitStatus::Success })
 }
 

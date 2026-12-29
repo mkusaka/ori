@@ -231,9 +231,6 @@ fn finish(p: &mut Patch<'_>, header: Option<&[u8]>, opts: &Options) -> Result<()
     if (p.rename || p.copy) && (p.old.is_none() || p.new.is_none() || p.before == Some(0) || p.after == Some(0)) {
         return Err(bad());
     }
-    if !p.rename && !p.copy && p.old.is_some() && p.new.is_some() && p.old != p.new {
-        return Err(Error::unsupported("different paths without rename"));
-    }
     if p.hunks.is_empty() && p.binary.is_none() && !p.rename && !p.copy && p.after.is_none() {
         return Err(bad());
     }

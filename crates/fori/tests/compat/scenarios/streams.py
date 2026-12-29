@@ -89,6 +89,19 @@ done
         b'"\n\n' + commit + b'D ' + path + b'\nls "' + path + b'"\n\ndone\n'))
 
 
+def import_policy(r):
+    yield step('fast-import', '--quiet', '--stats', data=b'blob\ndata 4\ntip\n\ndone\n')
+    yield step('fast-import', '--quiet', '--allow-unsafe-features', data=(
+        b'feature export-marks=marks\nblob\nmark :1\ndata 4\ntip\n\ndone\n'))
+    # A fatal import creates a PID-named crash report, so compare abort on unsigned input here.
+    yield step('fast-import', '--quiet', '--signed-commits=abort', data=(
+        b'commit refs/heads/unsigned\ncommitter A <a@example.invalid> 1234567800 +0000\ndata 4\ntip\n\ndone\n'))
+    for mode in ['strip', 'warn-strip', 'verbatim', 'warn-verbatim']:
+        yield step('fast-import', '--quiet', '--signed-commits=' + mode, data=(
+            b'commit refs/heads/' + mode.encode() + b'\ncommitter A <a@example.invalid> 1234567800 +0000\n'
+            b'gpgsig sha1 ssh\ndata 4\nsig\n\ndata 4\ntip\n\ndone\n'))
+
+
 def import_identity(r):
     # The stream supplies object identities. Reflogs still use the account,
     # even if user.useConfigOnly would prevent an ordinary commit.
@@ -387,7 +400,7 @@ def pairs(r):
         yield step('diff-tree', '-r', '--stdin', *args, data=requests)
 
 
-cases = {'streams.modified': modified, 'streams.ingest': ingest,
+cases = {'streams.modified': modified, 'streams.ingest': ingest, 'streams.import-policy': import_policy,
          'streams.import-identity': import_identity, 'streams.export-sources': export_sources,
          'streams.annotate': annotate, 'streams.pairs': pairs,
          'streams.checkpoint': checkpoint, 'streams.export': export, 'streams.branches': branches,

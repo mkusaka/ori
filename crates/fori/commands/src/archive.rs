@@ -121,13 +121,25 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let Some(tree) = tree else {
         return Ok(ExitStatus::Usage);
     };
+    let out = opts.output.map(OsStrExt::as_bytes).unwrap_or_default();
+    // Unrelated tar filters do not change a built-in archive format.
+    let custom = ctx.repo.config.entries().any(|(_, key, _)| {
+        let Some(key) = key.strip_prefix(b"tar.") else { return false };
+        if key.ends_with(b".remote") {
+            return false;
+        }
+        let Some(name) = key.strip_suffix(b".command") else { return true };
+        match fmt {
+            Some(format) => name == format,
+            None => out.strip_suffix(name).is_some_and(|stem| stem.ends_with(b".")),
+        }
+    });
     if !ctx.repo.layout.prefix.is_empty()
-        || ctx.repo.config.entries().any(|(_, key, _)| key.starts_with(b"tar."))
+        || custom
         || ctx.repo.config.get("core.autocrlf").is_some_and(|v| !v.eq_ignore_ascii_case(b"false"))
     {
         return Err(Error::unsupported("archive settings"));
     }
-    let out = opts.output.map(OsStrExt::as_bytes).unwrap_or_default();
     opts.kind = match fmt {
         Some(b"zip") => Kind::Zip,
         Some(b"tgz" | b"tar.gz") => Kind::Gzip,

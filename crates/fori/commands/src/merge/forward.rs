@@ -508,7 +508,14 @@ fn execute<H: HashKind>(
         } else if opts.ours || !staged.is_empty() {
             (fori_diff::merge::Merged { root: old, plan: Default::default() }, Vec::new())
         } else {
-            integrate(ctx, &objects, Input::Resolved([before, next], bases), &strategy)?
+            match integrate(ctx, &objects, Input::Resolved([before, next], bases), &strategy) {
+                Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "merge driver failed") => {
+                    original(ctx, &*store, before)?;
+                    eprintln!("error: failed to execute internal merge");
+                    return failed_strategy(ctx, &objects, None, &opts, false);
+                }
+                result => result?,
+            }
         };
         if sparse_merge {
             // Check the exact plan that will be installed, including clean edits.

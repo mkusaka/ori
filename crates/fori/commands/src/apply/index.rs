@@ -44,7 +44,7 @@ impl Source {
         vacated: bool,
         three: bool,
     ) -> Result<Option<Self>> {
-        let root = ctx.root()?;
+        let root = if target == Target::Cached { &ctx.cwd } else { ctx.root()? };
         if target == Target::Worktree {
             return Self::local(root, patch, vacated);
         }
@@ -228,7 +228,7 @@ pub(super) fn publish<H: HashKind>(
     opts: &Options,
     changes: &[Change],
 ) -> Result<()> {
-    let root = ctx.root()?;
+    let root = if opts.target == Target::Cached { &ctx.cwd } else { ctx.root()? };
     if opts.target == Target::Worktree && !opts.intent {
         return worktree(root, changes, &opts.prefix, false).map(|_| ());
     }

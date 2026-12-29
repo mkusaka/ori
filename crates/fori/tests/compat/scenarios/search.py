@@ -21,6 +21,7 @@ def sample(r):
 
 def sources(r):
     sample(r)
+    yield step('-C', 'd', 'grep', '-h', 'needle', '--', ':!b')
     for args in [('needle',), ('--cached', 'needle'), ('needle', 'HEAD'),
                  ('--untracked', 'needle'), ('--no-index', 'needle'),
                  ('-n', 'needle', 'HEAD', '--', 'd'),

@@ -272,22 +272,29 @@ pub(super) fn integrate<H: HashKind>(
         Input::Heads(heads, unrelated) => (heads, unrelated, None),
         Input::Resolved(heads, bases) => (heads, true, Some(bases)),
     };
-    let mut buf = Vec::new();
-    let heads = [revision::tree(objects, a, &mut buf)?, revision::tree(objects, b, &mut buf)?];
     let history = RefCell::new(ranges::history(ctx, objects)?);
+    // Read trees through the same replacement-aware history as merge bases.
+    let tree_for = |id| -> Result<_> {
+        let mut history = history.borrow_mut();
+        let pos = history.position(id)?;
+        Ok(history.get(pos)?.tree)
+    };
+    let heads = [tree_for(a)?, tree_for(b)?];
     let minimum = revision::minimum(&ctx.repo.config, objects)?;
     let describe = |ids: Vec<Id<H>>| -> Result<Vec<Base<H>>> {
-        let mut scratch = Vec::new();
         ids.into_iter()
             .rev()
             .map(|commit| {
-                let tree = revision::tree(objects, commit, &mut scratch)?;
+                let tree = tree_for(commit)?;
                 let label = revision::abbreviated(objects, commit, &commit.hex(), minimum)?.to_vec();
                 Ok(Base { commit, tree, label })
             })
             .collect()
     };
-    let common = |others: &[Id<H>], first| describe(history.borrow_mut().merge_bases(first, others)?);
+    let common = |others: &[Id<H>], first| {
+        let ids = history.borrow_mut().merge_bases(first, others)?;
+        describe(ids)
+    };
     let bases = match resolved {
         Some(ids) => describe(ids)?,
         None => common(&[b], a)?,

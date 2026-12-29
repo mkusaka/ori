@@ -17,10 +17,23 @@ pub(super) enum DateFormat {
 }
 
 #[derive(Default)]
+pub(super) enum CommitSignatures {
+    #[default]
+    Verbatim,
+    WarnVerbatim,
+    Strip,
+    WarnStrip,
+    Abort,
+}
+
+#[derive(Default)]
 pub(super) struct Options {
+    pub signatures: CommitSignatures,
+    allow_unsafe_features: bool,
     pub force: bool,
     pub done: bool,
     pub quiet: bool,
+    pub stats: bool,
     pub date: DateFormat,
     pub no_active_branches: bool,
     pub import: Option<(PathBuf, bool)>,
@@ -54,6 +67,7 @@ impl Options {
         let mut opts = Self {
             unpack_limit: u32::try_from(limit).map_err(|_| Error::invalid("invalid fast-import unpack limit"))?,
             fd: 1,
+            stats: true,
             pack: PackOptions { compression: storage.pack_compression, depth: 50, window: 10, ..Default::default() },
             install: ReceiveOptions {
                 keep: Some(b"fast-import".to_vec()),
@@ -76,6 +90,7 @@ impl Options {
                 arg.as_bytes().strip_prefix(b"--").ok_or_else(|| Error::unsupported("fast-import argument"))?;
             cli.option(ctx, option, true)?;
         }
+        opts.allow_unsafe_features = cli.allow_unsafe_features;
         while let Some(line) = input.next()? {
             if let Some(feature) = line.strip_prefix(b"feature ") {
                 opts.stream(ctx, feature, true)?;
@@ -102,6 +117,7 @@ impl Options {
         let option = matches!(
             key,
             b"quiet"
+                | b"stats"
                 | b"depth"
                 | b"active-branches"
                 | b"big-file-threshold"
@@ -129,6 +145,7 @@ impl Options {
         let key = parts.next().unwrap_or_default();
         let value = parts.next();
         if !trusted
+            && !self.allow_unsafe_features
             && matches!(
                 key,
                 b"rewrite-submodules-from"
@@ -146,13 +163,29 @@ impl Options {
             )));
         }
         match (key, value) {
+            (b"allow-unsafe-features", None) if trusted => self.allow_unsafe_features = true,
             (b"force", None) => self.force = true,
             (b"done", None) => self.done = true,
-            (b"quiet" | b"no-stats", None) => self.quiet = true,
+            (b"quiet", None) => {
+                self.quiet = true;
+                self.stats = false;
+            }
+            (b"no-stats", None) => self.stats = false,
+            (b"stats", None) => self.stats = true,
             (b"relative-marks", None) => self.relative = true,
             (b"no-relative-marks", None) => self.relative = false,
             (b"alias" | b"cat-blob" | b"ls" | b"get-mark" | b"notes", None) if !trusted => (),
-            (b"signed-commits" | b"signed-tags", Some(b"verbatim")) => (),
+            (b"signed-tags", Some(b"verbatim")) => (),
+            (b"signed-commits", Some(mode)) => {
+                self.signatures = match mode {
+                    b"verbatim" => CommitSignatures::Verbatim,
+                    b"warn-verbatim" => CommitSignatures::WarnVerbatim,
+                    b"strip" => CommitSignatures::Strip,
+                    b"warn-strip" => CommitSignatures::WarnStrip,
+                    b"abort" => CommitSignatures::Abort,
+                    _ => return Err(Error::unsupported("fast-import signed commit policy")),
+                };
+            }
             (b"date-format", Some(format)) => {
                 self.date = match format {
                     b"raw" => DateFormat::Raw,

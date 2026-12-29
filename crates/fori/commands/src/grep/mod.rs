@@ -229,7 +229,7 @@ impl<H: HashKind> Search<'_, H> {
     fn selected(&self, path: &[u8], scratch: &mut Vec<u8>) -> Result<bool> {
         let path = self.full(path, scratch);
         let relative = path.strip_prefix(self.prefix);
-        if self.opts.paths.is_empty() && relative.is_none() {
+        if (self.opts.paths.is_empty() || self.paths.only_negative()) && relative.is_none() {
             return Ok(false);
         }
         Ok(self.paths.matches(path, None)? && self.opts.within_depth(relative.unwrap_or(path))?)

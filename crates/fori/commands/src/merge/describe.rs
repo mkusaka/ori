@@ -95,6 +95,18 @@ pub(super) fn describe<H: HashKind>(
     next: Id<H>,
     source: revision::Revision<H>,
 ) -> Result<(Source<H>, Vec<u8>)> {
+    let expanded;
+    let name = if let Some(rest) = opts.name.strip_prefix(b"@{-")
+        && let Some(end) = rest.iter().position(|&b| b == b'}')
+        && let Some(n) = revision::number(rest.get(..end).unwrap_or_default())?.checked_sub(1)
+        && let Some(mut branch) = crate::refs::previous::<H>(ctx, n)?
+    {
+        branch.extend_from_slice(rest.get(end + 1..).unwrap_or_default());
+        expanded = branch;
+        expanded.as_slice()
+    } else {
+        opts.name
+    };
     let kind = match source.name.as_deref() {
         Some(s) if s.starts_with(b"refs/heads/") => b"branch".as_slice(),
         Some(s) if s.starts_with(b"refs/remotes/") => b"remote-tracking branch",
@@ -115,17 +127,17 @@ pub(super) fn describe<H: HashKind>(
                 description.as_slice()
             };
             [b"Merge ".as_slice(), label].concat()
-        } else if let Some(title) = ancestor_title::<H>(ctx, opts.name)? {
+        } else if let Some(title) = ancestor_title::<H>(ctx, name)? {
             title
         } else {
-            let name = if revision::upstream_selector(opts.name) {
+            let name = if revision::upstream_selector(name) {
                 source
                     .name
                     .as_deref()
                     .and_then(|s| s.strip_prefix(b"refs/heads/").or_else(|| s.strip_prefix(b"refs/remotes/")))
-                    .unwrap_or(opts.name)
+                    .unwrap_or(name)
             } else {
-                opts.name
+                name
             };
             [b"Merge ".as_slice(), kind, b" '", name, b"'"].concat()
         };
@@ -189,10 +201,10 @@ pub(super) fn describe<H: HashKind>(
         title.extend_from_slice(b"\n\n* ");
         if kind == b"tag" {
             title.extend_from_slice(b"tag '");
-            title.extend_from_slice(opts.name);
+            title.extend_from_slice(name);
             title.push(b'\'');
         } else {
-            title.extend_from_slice(opts.name);
+            title.extend_from_slice(name);
         }
         title.push(b':');
         if count > opts.log {

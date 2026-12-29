@@ -250,7 +250,7 @@ fn check<'a, H: HashKind>(
                 Kind::DistinctModes => b"CONFLICT (distinct modes)",
                 Kind::RenameRename => b"CONFLICT (rename/rename)",
                 Kind::RenameCollision => b"CONFLICT (rename involved in collision)",
-                Kind::RenameDelete => b"CONFLICT (rename/delete)",
+                Kind::RenameDelete { .. } => b"CONFLICT (rename/delete)",
                 Kind::DirectorySuggested => b"CONFLICT (directory rename suggested)",
                 Kind::DirectoryApplied => b"Path updated due to directory rename",
                 Kind::DirectorySkipped => b"Directory rename skipped since directory was renamed on both sides",
