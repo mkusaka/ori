@@ -3,6 +3,9 @@
 #include <sys/socket.h>
 #include <limits.h>
 #include <fnmatch.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
 
 /* One independent O_APPEND description per event. Its offset after write
  * gives a unique ordinal even when several threads or helpers race. */
@@ -12,6 +15,20 @@ static int event(const char *op, const char *path) {
     if (!log || (wanted && strcmp(op,wanted))) return 0;
     const char *leaf = getenv("OV_IO_LEAF");
     if (leaf && fnmatch(leaf,path,FNM_PATHNAME)) return 0;
+    const char *worker = getenv("OV_IO_WORKER");
+    if (worker) {
+        static _Atomic unsigned int next;
+        static _Thread_local unsigned int slot;
+        if (!strstr(path,"/tmp_objdir-fori-")) return 0;
+#ifdef __APPLE__
+        if (pthread_main_np()) return 0;
+#else
+        if (gettid() == getpid()) return 0;
+#endif
+        if (!slot) slot = atomic_fetch_add(&next,1) + 1;
+        if (*worker != '0' && slot != strtoul(worker,NULL,10)) return 0;
+    }
+    if (getenv("OV_IO_REDACT")) path = "matched";
     char row[1024] = {0};
     int n = snprintf(row,sizeof row,"%s %s",op,path);
     if (n < 0 || n >= sizeof row) _exit(125);

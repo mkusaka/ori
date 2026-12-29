@@ -233,6 +233,7 @@ jobs:
           sudo mount -o loop,nodev,nosuid "$image" "$volume"
           trap 'sudo umount "$volume" && rmdir "$volume" && rm "$image"' EXIT
           sudo chown "$(id -u):$(id -g)" "$volume"
+          python3 -u "$SUITE/blob_faults.py" --volume "$volume" 2>&1 | tee blobs.log
           python3 -u "$SUITE/full_volume.py" --upstream "$FORI_GIT" --fori "$FORI" --volume "$volume" 2>&1 | tee volume.log
       - if: matrix.shard != 'volume'
         shell: bash

@@ -2,6 +2,7 @@
 //! seek position. A lookup pins the file it opened across pack rotation.
 use fori_core::{Error, Result};
 use std::{
+    cmp::Ordering,
     fs::File,
     io::{self, Read},
     ops::Range,
@@ -224,34 +225,50 @@ impl Fanout {
         if len > MAX_BUCKET && data.full.get().is_none() {
             let mut buf = [0u8; 32];
             let item = buf.get_mut(..key.len()).ok_or_else(bad)?;
-            let (mut left, mut right) = (0, hi - lo);
-            while left < right {
-                let mid = left + (right - left) / 2;
-                data.copy(start + mid * stride, item)?;
-                if &*item < key {
-                    left = mid + 1;
-                } else {
-                    right = mid;
-                }
-            }
-            if left == hi - lo {
-                return Ok((hi, false));
-            }
-            data.copy(start + left * stride, item)?;
-            return Ok((lo + left, item == key));
+            return lower_bound(lo, hi, |row| {
+                data.copy(start + (row - lo) * stride, item)?;
+                Ok((&*item).cmp(key))
+            });
         }
         data.with(start..end, |names| {
-            let at = |i: usize| names.get(i * stride..).and_then(|tail| tail.get(..key.len())).ok_or_else(bad);
-            let (mut left, mut right) = (0, hi - lo);
-            while left < right {
-                let mid = left + (right - left) / 2;
-                if at(mid)? < key {
-                    left = mid + 1;
-                } else {
-                    right = mid;
-                }
-            }
-            Ok((lo + left, left < hi - lo && at(left)? == key))
+            lower_bound(lo, hi, |row| {
+                let item = names.get((row - lo) * stride..).and_then(|tail| tail.get(..key.len())).ok_or_else(bad)?;
+                Ok(item.cmp(key))
+            })
         })
     }
+}
+
+fn lower_bound(
+    mut lo: usize,
+    mut hi: usize,
+    mut compare: impl FnMut(usize) -> Result<Ordering>,
+) -> Result<(usize, bool)> {
+    // Remember the comparison that established hi instead of fetching that ID twice.
+    let mut matched = false;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let order = compare(mid)?;
+        if order.is_lt() {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+            matched = order.is_eq();
+        }
+    }
+    Ok((hi, matched))
+}
+
+#[test]
+fn first_match_without_a_second_probe() -> Result<()> {
+    let names = [2, 4, 4, 8];
+    for key in 0..=9 {
+        let mut seen = [false; 4];
+        let result = lower_bound(0, names.len(), |row| {
+            assert!(!std::mem::replace(&mut seen[row], true));
+            Ok(names[row].cmp(&key))
+        })?;
+        assert_eq!(result, (names.partition_point(|&n| n < key), names.contains(&key)));
+    }
+    Ok(())
 }

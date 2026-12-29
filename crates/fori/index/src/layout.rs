@@ -236,12 +236,19 @@ impl Layout {
                 Some(p) => p.path(names)?,
                 None => b"",
             };
+            // The shared directory prefix is already ordered and validated.
+            // Compare only the remaining names for siblings in a sequential scan.
+            if !RANGES && prefix != 0 && path.get(..prefix) != prev.get(..prefix) {
+                prefix = 0;
+                depth = 0;
+            }
+            let tail = path.get(prefix..).ok_or_else(bad)?;
             if path.is_empty() {
                 if !prev.is_empty() {
                     return Err(bad());
                 }
                 layout.unnamed = true;
-            } else if match prev.cmp(path) {
+            } else if match prev.get(prefix..).ok_or_else(bad)?.cmp(tail) {
                 std::cmp::Ordering::Less => false,
                 std::cmp::Ordering::Equal => previous.is_some_and(|p| p.stage() == 0 || p.stage() >= row.stage()),
                 std::cmp::Ordering::Greater => true,
@@ -251,13 +258,6 @@ impl Layout {
             if RANGES {
                 directories(&mut layout.directories, &mut active, prev, path, i, count as u32)?;
             } else {
-                // Retain only the previous directory's length and depth. Its
-                // bytes were already checked when the prefix first appeared.
-                if path.get(..prefix) != prev.get(..prefix) {
-                    prefix = 0;
-                    depth = 0;
-                }
-                let tail = path.get(prefix..).ok_or_else(bad)?;
                 let base = prefix;
                 for n in memchr::memchr2_iter(0, b'/', tail) {
                     if tail.get(n) == Some(&0) || n + base == prefix {

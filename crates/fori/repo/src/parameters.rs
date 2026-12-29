@@ -72,8 +72,13 @@ fn command_error(message: &str) -> Error {
 
 pub(crate) fn command(args: &[OsString]) -> Result<Config> {
     let mut c = Config::default();
+    let count = env::var_os("GIT_CONFIG_COUNT").filter(|v| !v.is_empty());
+    let values = env::var_os("GIT_CONFIG_PARAMETERS");
+    if count.is_none() && values.is_none() && args.is_empty() {
+        return Ok(c);
+    }
     let id = c.source(Source { scope: Scope::Command, file: None });
-    if let Some(count) = env::var_os("GIT_CONFIG_COUNT").filter(|v| !v.is_empty()) {
+    if let Some(count) = count {
         let bogus = || command_error("bogus count in GIT_CONFIG_COUNT");
         let excessive = || command_error("too many entries in GIT_CONFIG_COUNT");
         let n = count.to_str().ok_or_else(bogus)?.trim_ascii_start().parse::<i32>().map_err(|e| match e.kind() {
@@ -91,7 +96,7 @@ pub(crate) fn command(args: &[OsString]) -> Result<Config> {
             pair(&mut c, id, k.as_bytes(), Some(v.as_bytes()))?
         }
     }
-    if let Some(v) = env::var_os("GIT_CONFIG_PARAMETERS") {
+    if let Some(v) = values {
         parameters(&mut c, id, v.as_bytes())?
     }
     for arg in args {

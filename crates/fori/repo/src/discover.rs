@@ -114,6 +114,7 @@ struct Found {
     common: PathBuf,
     common_override: bool,
     objects_override: Option<OsString>,
+    objects: PathBuf,
     root: Option<PathBuf>,
     link: Option<PathBuf>,
 }
@@ -183,7 +184,16 @@ fn probe_from(env_base: Option<&Path>, dir: &Path, root: Option<&Path>) -> Resul
     if !objects.is_dir() || !common.join("refs").is_dir() {
         return invalid();
     }
-    Ok(Some(Found { git, head: data, common, common_override, objects_override, root: root.map(Path::to_owned), link }))
+    Ok(Some(Found {
+        git,
+        head: data,
+        common,
+        common_override,
+        objects_override,
+        objects,
+        root: root.map(Path::to_owned),
+        link,
+    }))
 }
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DiscoverOptions<'a> {
@@ -331,6 +341,7 @@ fn load(c: &mut Config, scope: Scope, p: PathBuf, selection: Selection<'_>) -> R
     let mut used = 0;
     while let Some(rest) = buf.get_mut(used..).filter(|s| !s.is_empty()) {
         match file.read(rest) {
+            Ok(0) if used == 0 => return Ok(()),
             Ok(0) => {
                 return c.parse_selected(
                     Source { scope, file: Some(p) },
@@ -929,14 +940,14 @@ impl Repository {
             }
             dir
         } else {
-            f.common.join("objects")
+            f.objects
         };
         let alternates = if nested { Vec::new() } else { alternates(base)? };
         let child_git_dir = if absorbed {
             Some(f.git.clone())
         } else if nested && f.link.is_none() {
             Some(PathBuf::from(".git"))
-        } else if explicit || child_worktree || f.link.is_some() || f.git != base.join(".git") {
+        } else if explicit || child_worktree || f.link.is_some() || f.git.strip_prefix(base) != Ok(Path::new(".git")) {
             let original = options.git_dir.map(Path::to_path_buf).or_else(|| env::var_os("GIT_DIR").map(PathBuf::from));
             if base == cwd && f.link.is_none() {
                 Some(original.unwrap_or_else(|| f.git.strip_prefix(base).unwrap_or(&f.git).to_owned()))

@@ -122,7 +122,9 @@ impl<H: HashKind> Reader<'_, H> {
         // Locations are hints only. A miss can refresh the reader snapshot,
         // so never move a request across one. The ordinary read still handles
         // loose copies, replacement packs and corrupt deltas.
-        let catalog = self.store.indexes(false).ok();
+        // One patch pair has no third read to group. Don't look up both IDs
+        // for sorting before the display cache can answer either of them.
+        let catalog = if display && ids.len() <= 2 { None } else { self.store.indexes(false).ok() };
         if ids.len() >= 64
             && let Some(packs) = &catalog
         {

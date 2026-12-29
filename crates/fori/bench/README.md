@@ -249,6 +249,18 @@ calls. Tiny/debug timings are for validation only. `--counts-only` skips output
 comparison and timing. On Darwin it invokes just one interposed process per
 command and binary (no retired instruction or loader passes).
 
+`fori-ci/profile-start-entry-*` adds Linux `entry-<label>-<client>.json`
+for for-each-ref, show-ref, branch, tag, config-get and HEAD. Read `events`
+in order: syscall names (open calls include the path) and public allocator
+entries with requested bytes, from the debugger's initial exec stop to the
+first instruction of `cmd_*` or the corresponding command's `run`. This is a
+dispatch boundary: Git can still discover the repository inside the builtin.
+Private loader allocators are not public calls. A separate Lackey pass lists
+instruction and data pages of the executable's load segments up to that same
+symbol, by ELF virtual page number, not page faults or shared library pages.
+The probe rejects ambiguous relocation and checks guest output against Git.
+Compare with the ordinary whole-process strace, not with debugged timings.
+
 `fori-ci/profile-start-floor-*` also measures empty `cc -O2` and
 `rustc -O -Cpanic=abort` binaries alongside `git --version` and `fori --version`
 on each runner. `startup.py --floor` reports wait4 minor and major faults,
