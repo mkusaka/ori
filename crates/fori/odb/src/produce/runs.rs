@@ -9,7 +9,13 @@ use crate::{
 };
 use complete::Complete;
 use fori_core::{Error, HashKind, Id, Result};
-use std::{collections::HashSet, fs::File, io::Write, num::NonZeroU64, os::unix::fs::FileExt};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::File,
+    io::Write,
+    num::NonZeroU64,
+    os::unix::fs::FileExt,
+};
 
 const BLOCK: usize = 512 * 1024;
 // The index is pinned and resident. Keep its row instead of duplicating
@@ -54,6 +60,11 @@ struct Written {
     pos: NonZeroU64,
     depth: usize,
 }
+#[derive(Default)]
+struct Positions {
+    written: Vec<Option<Written>>,
+    forward: BTreeMap<usize, usize>,
+}
 
 impl<'a, H: HashKind> Source<'a, H> {
     // A pinned descriptor and v2 CRCs bind each range to this index, even
@@ -93,6 +104,7 @@ impl<'a, H: HashKind> Source<'a, H> {
         let mut prefix = 0;
         if count == order.len()
             && let (Some(limit), Some(checked)) = (depth, index.repack.get())
+            && !checked.has_ref
             && checked.max_depth != u8::MAX
             && usize::from(checked.max_depth) <= limit
         {
@@ -208,7 +220,7 @@ impl<'a, H: HashKind> Source<'a, H> {
         }
         // Rows are already in physical order. Only a delta needs a
         // lookup, and its base must precede it in the destination.
-        let mut written = Vec::new();
+        let mut positions = Positions::default();
         let mut rest = self.records.as_slice();
         while let Some(first) = rest.first() {
             let start = first.start;
@@ -227,8 +239,9 @@ impl<'a, H: HashKind> Source<'a, H> {
             if count == 0 {
                 // A single large entry is streamed instead of sizing a
                 // buffer from a pair of offsets in an untrusted index.
-                written.reserve(rest.len());
-                self.large(first, opts, out, &mut written, fallback, buf)?;
+                positions.written.reserve(rest.len());
+                let location = self.stream(first, opts, out, &mut positions, fallback, buf)?;
+                positions.written.push(location);
                 rest = rest.get(1..).ok_or_else(invalid)?;
                 continue;
             }
@@ -243,7 +256,7 @@ impl<'a, H: HashKind> Source<'a, H> {
                 out.stats.reused += group.len();
                 return out.send(bytes);
             }
-            written.reserve(group.len() + rest.len());
+            positions.written.reserve(group.len() + rest.len());
             let mut span = 0..0;
             for rec in group {
                 let a = (rec.start - start) as usize;
@@ -254,9 +267,14 @@ impl<'a, H: HashKind> Source<'a, H> {
                     span = a..a;
                 }
                 let pos = out.pos.checked_add(span.len() as u64).ok_or_else(invalid)?;
-                let Some(item) = self.locate(rec, raw, opts, pos, &written)? else {
-                    written.push(None);
-                    fallback.miss(self.index, self.index.id(rec.row as usize)?, rec.start, raw, opts.depth)?;
+                let decision = self.locate(rec, raw, opts, pos, &positions)?;
+                let Decision::Copy(item) = decision else {
+                    if let Decision::Wait(parent) = decision {
+                        positions.forward.insert(positions.written.len(), parent);
+                    } else {
+                        fallback.miss(self.index, self.index.id(rec.row as usize)?, rec.start, raw, opts.depth)?;
+                    }
+                    positions.written.push(None);
                     flush(out, bytes, &mut span)?;
                     continue;
                 };
@@ -273,9 +291,25 @@ impl<'a, H: HashKind> Source<'a, H> {
                 }
                 span.end = b;
                 out.stats.record(item.location.depth != 0, true);
-                written.push(Some(item.location));
+                positions.written.push(Some(item.location));
             }
             flush(out, bytes, &mut span)?;
+        }
+        // Only delayed chains need a second read. Follow each to its
+        // base, then stream in dependency order, checking every CRC.
+        // Removing each edge on discovery bounds work even on cycles.
+        let mut chain = Vec::new();
+        while let Some((slot, mut base)) = positions.forward.pop_first() {
+            chain.push(slot);
+            while let Some(parent) = positions.forward.remove(&base) {
+                chain.push(base);
+                base = parent;
+            }
+            while let Some(slot) = chain.pop() {
+                let rec = self.records.get(slot).ok_or_else(invalid)?;
+                let location = self.stream(rec, opts, out, &mut positions, fallback, buf)?;
+                *positions.written.get_mut(slot).ok_or_else(invalid)? = location;
+            }
         }
         Ok(())
     }
@@ -295,47 +329,59 @@ impl<'a, H: HashKind> Source<'a, H> {
         mut raw: &[u8],
         opts: &PackOptions,
         pos: u64,
-        written: &[Option<Written>],
-    ) -> Result<Option<CopyEntry<H>>> {
+        positions: &Positions,
+    ) -> Result<Decision<H>> {
         let length = raw.len();
         let (entry, size) = pack::header::<H>(&mut raw, rec.start)?;
         let mut item =
             CopyEntry { location: Written { pos: NonZeroU64::new(pos).ok_or_else(invalid)?, depth: 0 }, rewrite: None };
         let (base, ofs) = match entry {
-            Entry::Whole(_) => return Ok(Some(item)),
+            Entry::Whole(_) => return Ok(Decision::Copy(item)),
             Entry::Ofs(at) => (at, true),
             Entry::Ref(id) => (self.index.find(&id)?.ok_or_else(invalid)?, false),
         };
-        let prior = self.records.get(..written.len()).ok_or_else(invalid)?;
-        let Ok(slot) = prior.binary_search_by_key(&base, |r| r.start) else { return Ok(None) };
-        let Some(Some(parent)) = written.get(slot) else { return Ok(None) };
-        if !opts.reuse_deltas || parent.depth >= opts.depth {
-            return Ok(None);
+        if !opts.reuse_deltas || opts.depth == 0 {
+            return Ok(Decision::Rebuild);
+        }
+        let current = positions.written.len();
+        let candidates = if ofs { self.records.get(..current).ok_or_else(invalid)? } else { &self.records };
+        let Ok(slot) = candidates.binary_search_by_key(&base, |r| r.start) else { return Ok(Decision::Rebuild) };
+        let Some(Some(parent)) = positions.written.get(slot) else {
+            // Only a selected forward REF or a descendant of a delayed
+            // entry can wait. Once all slots exist, never defer again.
+            return Ok(if current < self.records.len() && (slot > current || positions.forward.contains_key(&slot)) {
+                Decision::Wait(slot)
+            } else {
+                Decision::Rebuild
+            });
+        };
+        if parent.depth >= opts.depth {
+            return Ok(Decision::Rebuild);
         }
         item.location.depth = parent.depth + 1;
-        if ofs && (!opts.delta_base_offset || rec.start.checked_sub(base) != pos.checked_sub(parent.pos.get())) {
+        if ofs != opts.delta_base_offset || ofs && rec.start.checked_sub(base) != pos.checked_sub(parent.pos.get()) {
             item.rewrite = Some(Rewrite {
-                id: self.index.id(prior.get(slot).ok_or_else(invalid)?.row as usize)?,
+                id: self.index.id(candidates.get(slot).ok_or_else(invalid)?.row as usize)?,
                 pos: opts.delta_base_offset.then_some(parent.pos.get()),
                 size: usize::try_from(size).map_err(|_| invalid())?,
                 skip: length - raw.len(),
             });
         }
-        Ok(Some(item))
+        Ok(Decision::Copy(item))
     }
-    fn large(
+    fn stream(
         &self,
         rec: &Record,
         opts: &PackOptions,
         out: &mut Output<H, impl Write>,
-        written: &mut Vec<Option<Written>>,
+        positions: &mut Positions,
         fallback: &mut Fallbacks<H>,
         buf: &mut [u8],
-    ) -> Result<()> {
+    ) -> Result<Option<Written>> {
         let mut crc = crc32fast::Hasher::new();
         let pos = out.pos;
         let mut rewritten = None;
-        let mut copying = true;
+        let mut location = None;
         let mut at = rec.start;
         while at < rec.end {
             let n = (rec.end - at).min(buf.len() as u64) as usize;
@@ -344,23 +390,25 @@ impl<'a, H: HashKind> Source<'a, H> {
             crc.update(bytes);
             let mut skip = 0;
             if at == rec.start {
-                if let Some(item) = self.locate(rec, bytes, opts, out.pos, written)? {
-                    if let Some(delta) = item.rewrite {
-                        out.delta_header(delta.id, delta.pos, delta.size)?;
-                        rewritten = out.header_crc();
-                        skip = delta.skip;
+                match self.locate(rec, bytes, opts, out.pos, positions)? {
+                    Decision::Copy(item) => {
+                        if let Some(delta) = item.rewrite {
+                            out.delta_header(delta.id, delta.pos, delta.size)?;
+                            rewritten = out.header_crc();
+                            skip = delta.skip;
+                        }
+                        out.stats.record(item.location.depth != 0, true);
+                        location = Some(item.location);
                     }
-                    out.stats.record(item.location.depth != 0, true);
-                    written.push(Some(item.location));
-                } else {
-                    // Like the small-entry path, check the entire source
-                    // CRC even if an omitted base forces re-encoding.
-                    copying = false;
-                    written.push(None);
-                    fallback.root(self.index.id(rec.row as usize)?, rec.start);
+                    Decision::Wait(parent) => {
+                        positions.forward.insert(positions.written.len(), parent);
+                        return Ok(None);
+                    }
+                    // Consume the entire CRC before handling a broken chain.
+                    Decision::Rebuild => (),
                 }
             }
-            if copying {
+            if location.is_some() {
                 let payload = bytes.get(skip..).ok_or_else(invalid)?;
                 if let Some(hash) = &mut rewritten {
                     hash.update(payload);
@@ -372,11 +420,27 @@ impl<'a, H: HashKind> Source<'a, H> {
         if crc.finalize() != rec.crc {
             return Err(Error::corrupt("bad packed object CRC"));
         }
-        if copying && out.rows.is_some() {
+        if location.is_none() {
+            let id = self.index.id(rec.row as usize)?;
+            let len = rec.end - rec.start;
+            if len <= buf.len() as u64 {
+                // A delayed child still fits here even if its own base
+                // needs re-encoding. Attach it to that fallback family.
+                let raw = buf.get(..len as usize).ok_or_else(invalid)?;
+                fallback.miss(self.index, id, rec.start, raw, opts.depth)?;
+            } else {
+                fallback.root(id, rec.start);
+            }
+        } else if out.rows.is_some() {
             out.row(self.index.id(rec.row as usize)?, pos, rewritten.map_or(rec.crc, crc32fast::Hasher::finalize));
         }
-        Ok(())
+        Ok(location)
     }
+}
+enum Decision<H: HashKind> {
+    Copy(CopyEntry<H>),
+    Wait(usize),
+    Rebuild,
 }
 struct CopyEntry<H: HashKind> {
     location: Written,

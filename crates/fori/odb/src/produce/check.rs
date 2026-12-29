@@ -188,7 +188,7 @@ impl<H: HashKind> PackIndex<H> {
         let mut kinds = vec![ObjectKind::Blob; self.count()];
         // Saturation simply disqualifies a complete-run copy.
         let mut depths = vec![0u8; self.count()];
-        let (mut max_depth, mut deltas) = (0, 0);
+        let (mut max_depth, mut deltas, mut has_ref) = (0, 0, false);
         for (rank, &(start, row)) in order.iter().enumerate() {
             let next = order.get(rank + 1).map_or(end, |r| r.0);
             let len = next.checked_sub(start).filter(|&n| n > 0 && next <= end).ok_or_else(invalid)?;
@@ -214,7 +214,10 @@ impl<H: HashKind> PackIndex<H> {
                 delta => {
                     let base = match delta {
                         Entry::Ofs(pos) => pos,
-                        Entry::Ref(id) => self.find(&id)?.ok_or_else(invalid)?,
+                        Entry::Ref(id) => {
+                            has_ref = true;
+                            self.find(&id)?.ok_or_else(invalid)?
+                        }
                         Entry::Whole(_) => return Err(invalid()),
                     };
                     // A forward REF may be legitimate, but needs the
@@ -241,7 +244,7 @@ impl<H: HashKind> PackIndex<H> {
         {
             return Err(invalid());
         }
-        let source = self.repack.get_or_init(|| RepackSource { stamp: before, kinds, max_depth, deltas });
+        let source = self.repack.get_or_init(|| RepackSource { stamp: before, kinds, max_depth, has_ref, deltas });
         if source.stamp != self.stamp(&file)? {
             return Err(invalid());
         }
