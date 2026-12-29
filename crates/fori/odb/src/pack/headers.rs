@@ -4,15 +4,13 @@ use fori_core::ObjectKind;
 #[derive(Default)]
 pub(super) struct Headers {
     probes: usize,
-    entries: Vec<Option<Whole>>,
+    entries: Vec<Option<(usize, u64, Header)>>,
 }
 
-#[derive(Clone, Copy)]
-struct Whole {
-    slot: usize,
-    offset: u64,
-    kind: ObjectKind,
-    size: u64,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Header {
+    Whole(ObjectKind, u64),
+    Base(u64),
 }
 
 fn bucket(offset: u64) -> usize {
@@ -20,12 +18,12 @@ fn bucket(offset: u64) -> usize {
 }
 
 impl Headers {
-    pub(super) fn get(&self, slot: usize, offset: u64) -> Option<(ObjectKind, u64)> {
-        let header = self.entries.get(bucket(offset))?.as_ref()?;
-        (header.slot == slot && header.offset == offset).then_some((header.kind, header.size))
+    pub(super) fn get(&self, slot: usize, offset: u64) -> Option<Header> {
+        let &(pack, pos, header) = self.entries.get(bucket(offset))?.as_ref()?;
+        (pack == slot && pos == offset).then_some(header)
     }
 
-    pub(super) fn remember(&mut self, slot: usize, offset: u64, kind: ObjectKind, size: u64) {
+    pub(super) fn remember(&mut self, slot: usize, offset: u64, header: Header) {
         // Short commands usually stay in the two existing byte windows.
         if self.entries.is_empty() {
             self.probes += 1;
@@ -34,7 +32,7 @@ impl Headers {
             }
             self.entries.resize(256, None);
         }
-        self.entries[bucket(offset)] = Some(Whole { slot, offset, kind, size });
+        self.entries[bucket(offset)] = Some((slot, offset, header));
     }
 }
 
@@ -42,16 +40,20 @@ impl Headers {
 fn whole_headers_require_the_exact_slot_and_offset() {
     let mut headers = Headers::default();
     for i in 0..15 {
-        headers.remember(0, i + 12, ObjectKind::Tree, 10);
+        headers.remember(0, i + 12, Header::Whole(ObjectKind::Tree, 10));
     }
     assert_eq!(headers.entries.capacity(), 0);
-    headers.remember(1, 100, ObjectKind::Blob, 7);
-    assert_eq!(headers.get(1, 100), Some((ObjectKind::Blob, 7)));
+    headers.remember(1, 100, Header::Whole(ObjectKind::Blob, 7));
+    assert_eq!(headers.get(1, 100), Some(Header::Whole(ObjectKind::Blob, 7)));
     assert_eq!(headers.get(0, 100), None);
     let other = 100 + (1 << 32);
     assert_eq!(bucket(100), bucket(other));
-    headers.remember(1, other, ObjectKind::Commit, 5);
+    headers.remember(1, other, Header::Whole(ObjectKind::Commit, 5));
     assert_eq!(headers.get(1, 100), None);
-    assert_eq!(headers.get(1, other), Some((ObjectKind::Commit, 5)));
+    assert_eq!(headers.get(1, other), Some(Header::Whole(ObjectKind::Commit, 5)));
+    headers.remember(1, other, Header::Base(12));
+    assert_eq!(headers.get(1, 100), None);
+    assert_eq!(headers.get(1, other), Some(Header::Base(12)));
+    assert_eq!(headers.get(0, other), None);
     assert_eq!(headers.entries.len(), 256);
 }

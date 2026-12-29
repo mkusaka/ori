@@ -562,6 +562,23 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'samples.json'):
                 join.load_jobs([path])
 
+    def test_shared_delta_headers(self):
+        import delta_headers
+
+        self.assertEqual(delta_headers.distance(127), b'\x7f')
+        self.assertEqual(delta_headers.distance(128), b'\x80\x00')
+        self.assertEqual(delta_headers.distance(16512), b'\x80\x80\x00')
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), patch.dict(os.environ), \
+                patch.object(bench, 'A', Path(os.getenv('FORI_GIT', 'git')), create=True):
+            root = Path.cwd()
+            bench.environment(root)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                delta_headers.check_batches(root, None, bench.A, True)
+            self.assertEqual(out.getvalue().count('36 shared delta requests equal'), 2)
+            index, = Path('.git/objects/pack').glob('*.idx')
+            listing = bench.git('verify-pack', '-v', index).splitlines()
+            self.assertEqual(sum(len(row.split()) == 7 and row.split()[5] == b'7' for row in listing), 24)
+
     def test_fetch_receiver_reads(self):
         import transfer_profile
 

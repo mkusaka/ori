@@ -3,7 +3,7 @@
 import argparse, contextlib, json, os, subprocess as sp, tempfile
 from pathlib import Path
 
-import bench, count, file_trace
+import bench, count, delta_headers, file_trace
 
 
 def fixture(length):
@@ -153,6 +153,10 @@ def main():
     with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
         root = Path.cwd()
         bench.environment(root)
+        folder = root / 'deltas'
+        folder.mkdir()
+        with contextlib.chdir(folder):
+            delta_headers.check_batches(root, out, binary, args.check)
         for padding in (512, 2000):
             folder = root / str(padding)
             folder.mkdir()

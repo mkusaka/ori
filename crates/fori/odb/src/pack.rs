@@ -2,6 +2,7 @@ mod headers;
 mod window;
 use super::{ObjectStore, delta, index::Index, loose::Decoder};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
+use headers::Header;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -541,7 +542,7 @@ impl<H: HashKind> ObjectStore<H> {
         &self,
         (idx, opened, slot): (&Index<H>, &(File, u64), usize),
         (mut pos, id): (u64, &Id<H>),
-        headers: Option<&mut headers::Headers>,
+        mut headers: Option<&mut headers::Headers>,
         output: Option<&mut W>,
         prefix: impl FnOnce(&mut W, ObjectKind, u64) -> Result<()>,
         scratch: &mut Scratch<H>,
@@ -594,10 +595,18 @@ impl<H: HashKind> ObjectStore<H> {
             {
                 break (base.kind, base.data.clone());
             }
-            // Never shortcut a delta, body read or recovery. A shared base supplies
-            // the type, but the size still comes from this target's delta prefix.
-            if let Some((kind, size)) = headers.as_ref().and_then(|cache| cache.get(slot, pos)) {
-                return Ok((kind, target.unwrap_or(size)));
+            // A cached edge is usable only after reading the target's own size.
+            // Follow one hop at a time so cycles and depth limits still apply.
+            match headers.as_ref().and_then(|cache| cache.get(slot, pos)) {
+                Some(Header::Whole(kind, size)) => return Ok((kind, target.unwrap_or(size))),
+                Some(Header::Base(next)) if target.is_some() => {
+                    if !seen.insert(pos) {
+                        return Err(invalid());
+                    }
+                    pos = next;
+                    continue;
+                }
+                _ => (),
             }
             let mut input = window.cursor(idx.checksum, Region { file, pos, end });
             let (entry, size) = header(&mut input, pos)?;
@@ -605,7 +614,7 @@ impl<H: HashKind> ObjectStore<H> {
                 Entry::Whole(kind) => {
                     if output.is_none() {
                         if let Some(cache) = headers {
-                            cache.remember(slot, pos, kind, size);
+                            cache.remember(slot, pos, Header::Whole(kind, size));
                         }
                         return Ok((kind, target.unwrap_or(size)));
                     }
@@ -698,6 +707,8 @@ impl<H: HashKind> ObjectStore<H> {
                     decoder.read_exact(&mut prefix[..n]).map_err(|_| invalid())?;
                     scratch.state = Some(decoder.state());
                     target = Some(delta::sizes(&mut &prefix[..n])?.1);
+                } else if let Some(cache) = headers.as_mut() {
+                    cache.remember(slot, pos, Header::Base(next));
                 }
             } else {
                 stack.push((pos, input.region.pos, size));
