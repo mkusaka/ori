@@ -65,11 +65,25 @@ runs all of them or those named. A push selects new or changed proof rows and it
 recorded inputs in `compat/verify/costs.tsv` changed. For Verus the runner also reads each current
 harness's direct `#[path]` and sibling modules, so adding a module does not require refreshing the
 timing table. Keep those imports at the root: the runner selects the harness on every push if it
-finds nested file imports or an unsupported include. Kani items without a file list always run;
-their recorded lists can miss files used only for types or constants. Run everything for each candidate.
+finds nested file imports or an unsupported include. Kani builds `gitcore`. Without a recorded
+file list, it runs unless the changes are confined to `crates/fori`, Verus Rust sources under
+`compat/verify`, the proof table and this document. Changed rows and mutation targets still run.
+Recorded Kani lists can miss files used only for types or constants. Run everything for each candidate.
 
-Each proof and each control is an item of its own, divided among machines by the times in the same file. A machine has 16 GB and runs one harness at a time, with
-limits of 14.5 GB and one hour. The last job checks that each item has exactly one result.
+Each proof and each control has its own result. The planner divides them among machines
+by the recorded times. IDs verified by the same unmodified Verus root stay on one machine;
+the planner charges the largest recorded time in the group, not their sum. Verus-only shares
+skip the system libraries needed by Cargo build scripts. The last job checks that each item
+has exactly one result. Kani runs one harness at a time with limits of 14.5 GB and one hour.
+
+Verus checks an entire root in one invocation. Within one runner process, a successful proof
+can serve another ID with the same root and byte-for-byte identical source inputs. A hit
+copies the log, reports zero additional verifier seconds and identifies the earlier log in
+the job output. There is no reuse of verdicts across runs. Incomplete input lists, failures
+and negative controls never use this cache. Each Verus control gets a fresh directory with
+just the root and its imports, or the whole source tree if imports could not be enumerated.
+It must exit with a verification failure and the expected diagnostic. A timeout or crash
+is not a refutation even if the log already contains that diagnostic.
 
 **The result that counts is the one from Actions.** Elsewhere only proofs that are being written are tried. No proof is about code that exists on macOS only, and none
 has to run elsewhere because of its size.
@@ -107,6 +121,27 @@ These are assumed by every proof and are not repeated in the tables.
 * **T4** Foreign code: zlib, PCRE2, libcurl, expat, libc.
 * **T5** SHA-1 and SHA-256 have no collisions. The hash crates are correct.
 * **T6** 64-bit targets. `usize` has 64 bits everywhere.
+
+## fori production checks
+
+These checks are separate from the fixed `gitcore` list below. The result that counts
+is the Linux run of `compat/verify/run.py` with the indicated ID and its controls.
+
+### F01 — cruft traversal roots
+
+`compat/verify/fori_cruft.rs` imports `commands/src/repack/cruft/selection.rs` from
+`crates/fori`. Verus checks `root` for any ID, `u32` modification time and `u64` cutoff.
+A live object is not queued. Otherwise a time strictly above the cutoff selects the
+original ID. At or below the cutoff the selection agrees with the tip callback's
+postcondition. This requires that the callback can be called in that case and that its
+contract describes membership. The harness also proves the full decision table for an
+arbitrary fixed membership answer by calling `root`. The controls admit equality,
+ignore tips or queue live IDs.
+
+`Ages::remember_loose` passes false for both live and tip. `Ages::collect_inner`
+uses the live set and, for standalone packing, the tip set. These callers are inspected,
+not verified. The proof does not cover the zero-cutoff bypass, recorded times, traversal
+of older dependencies, pack installation or deletion. Linux confirmation is pending.
 
 ## Properties
 

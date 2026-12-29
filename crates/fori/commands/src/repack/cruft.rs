@@ -8,6 +8,8 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+mod selection;
+
 fn invalid() -> Error {
     Error::corrupt("invalid pack mtimes")
 }
@@ -100,7 +102,7 @@ impl<H: HashKind> Ages<H> {
         })
     }
     pub(super) fn remember_loose(&mut self, store: &ObjectStore<H>, expiry: u64) -> Result<()> {
-        let recent = self.times.iter().filter_map(|(&id, &age)| (u64::from(age) > expiry).then_some(id));
+        let recent = self.times.iter().filter_map(|(&id, &age)| selection::root(id, age, expiry, false, || false));
         self.blobs = Some(store.repack_blobs(recent)?);
         Ok(())
     }
@@ -143,8 +145,9 @@ impl<H: HashKind> Ages<H> {
                 live.extend(blobs.ids());
             }
             recent.extend(self.times.iter().filter_map(|(&id, &age)| {
-                (!live.contains(&id) && (u64::from(age) > expiry || standalone.is_some_and(|tips| tips.contains(&id))))
-                    .then_some(id)
+                selection::root(id, age, expiry, live.contains(&id), || {
+                    standalone.is_some_and(|tips| tips.contains(&id))
+                })
             }));
             if standalone.is_some() {
                 let rescued = crate::pack_objects::cruft_closure(store, &recent, live)?;

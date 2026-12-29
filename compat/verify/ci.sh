@@ -21,10 +21,16 @@ case $1 in
 list) run --list ;;
 # About 20 minutes of proofs for each machine, which needs some minutes to compile.
 shares)
-	python3 -B -m unittest discover -s compat/verify -p test_rounds.py
+	# Only the matrix may reach stdout.
+	python3 -B -m unittest discover -s compat/verify -p test_rounds.py >&2
 	run --shares 1200 ;;
 # As for the build. Kani makes no program, but the build scripts look for them.
 libraries)
+	# Verus reads the source modules directly, without Cargo or build scripts.
+	if test -n "${SHARE-}"; then
+		tools=$(run --share "$SHARE" --list-tools)
+		if test "$tools" = verus; then exit 0; fi
+	fi
 	sudo apt-get update -q
 	sudo apt-get install -q -y --no-install-recommends pkg-config libcurl4-openssl-dev libexpat1-dev libpcre2-dev zlib1g-dev ;;
 # One hour for each harness, and what the machine has without the system.

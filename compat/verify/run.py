@@ -2,7 +2,7 @@
 """Runs the proofs of docs/verification.md with their negative controls, on macOS and Linux.
 
     ORI_WORK=... run.py [--timeout SECONDS] [--jobs N] [--memory GB] [--no-controls] [--share I/N] [--changed COMMIT]
-                        [--results FILE] [--list | --shares SECONDS] [ID...]
+                        [--results FILE] [--list | --list-tools | --shares SECONDS] [ID...]
 
 The table is in proofs.py. A proof runs on the sources as they are. A control then
 runs the same proof on a copy of the sources with one change that breaks the
@@ -11,7 +11,8 @@ compile, or a run that ends for another reason, does not count. Running out of
 time or memory is a failure in both cases. So is a harness that does not show
 that its end is reached.
 
-Each proof and each control is an item of its own. --share takes a part of them,
+Each proof and each control is an item of its own. One successful Verus invocation can
+cover several IDs for the same unmodified root. --share takes a part of the items,
 --changed those that a change since a commit can affect: their row in the table,
 a current Verus input, or one of the files that costs.tsv has for them. --results keeps status, time,
 memory and files of each item; count.py puts such files together and compares
@@ -30,6 +31,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -97,8 +99,8 @@ def verus_files(tree, path):
 
 
 def affected(items, commit):
-    """Use current Verus imports as well as earlier results. Kani's file lists may miss constants or types;
-    where no earlier run tells its files, the item counts as affected."""
+    """Use current Verus imports as well as earlier results. Without a Kani file list,
+    run the item unless the changes are known to be outside its build."""
     changed = {name for name in git("diff", "--name-only", "-z", "--no-renames", commit).split("\0") if name}
     if changed & {"Cargo.lock", "Cargo.toml", "crates/gitcore/Cargo.toml", HERE + "tools.sh"}:
         return items
@@ -110,6 +112,12 @@ def affected(items, commit):
             pass  # It was not there.
     else:
         before = items
+    # Kani builds gitcore, not the independent fori workspace or the Verus roots.
+    # Table rows and mutation paths are checked separately below.
+    may_affect_kani = any(
+        not (path.startswith('crates/fori/') or path.startswith(HERE) and path.endswith('.rs'))
+        for path in changed - {HERE + 'proofs.py', 'docs/verification.md'}
+    )
     result, imports = {}, {}
     for name, item in items.items():
         ident, tool, harness, _, control = item
@@ -122,7 +130,7 @@ def affected(items, commit):
                 result[name] = item
                 continue
             files |= current
-        elif name not in known and f"{ident} {harness}" not in known:
+        elif may_affect_kani and name not in known and f"{ident} {harness}" not in known:
             result[name] = item
             continue
         files |= {control[1]} if control else set()
@@ -132,14 +140,23 @@ def affected(items, commit):
     return result
 
 
+def work_units(items):
+    """Verus verifies a whole root in one invocation, even if it covers several IDs."""
+    known = costs()
+    groups = {}
+    for name, (_, tool, harness, _, control) in items.items():
+        key = harness if tool == 'verus' and not control else name
+        groups.setdefault(key, []).append(name)
+    return [(max(known.get(name, (UNKNOWN,))[0] for name in names), names) for names in groups.values()]
+
+
 def shares(items, count):
     """Divides the items so that all shares take about the same time."""
-    known = costs()
     result = [[0, []] for _ in range(count)]
-    for seconds, name in sorted(((known.get(name, (UNKNOWN,))[0], name) for name in items), reverse=True):
+    for seconds, names in sorted(work_units(items), reverse=True):
         least = min(result, key=lambda share: share[0])
         least[0] += seconds
-        least[1].append(name)
+        least[1].extend(names)
     return [{name: items[name] for name in items if name in names} for _, names in result]
 
 
@@ -263,24 +280,49 @@ def kani(tree, target, harnesses, log, args):
     return results
 
 
-def verus(tree, path, log, args):
+def verus(tree, path, log, args, cache=None):
     argv = [str(VERUS), "--crate-type=lib", "--edition", "2024", "--num-threads", JOBS, str(tree / path)]
     start = time.monotonic()
+    files, complete = verus_files(tree, path)
+    inputs = None
+    if cache is not None and complete:
+        # Only this process, with one verifier and set of options. Compare exact input bytes.
+        inputs = {name: (tree / name).read_bytes() for name in files}
+        if path in cache and cache[path][0] == inputs:
+            _, previous, text = cache[path]
+            print(f"{log.name}: reusing {previous} for {path}", flush=True)
+            log.write_text(text)
+            return "proved", [], 0, 0, files
     code, text = finish(argv, {"RUSTUP_TOOLCHAIN": VERUS_TOOLCHAIN}, log, args.timeout)
-    files, _ = verus_files(tree, path)
     rest = time.monotonic() - start, 0, files
     m = re.search(r"verification results:: (\d+) verified, (\d+) errors", text)
     if m and code == 0 and int(m[1]) and not int(m[2]):
+        if inputs is not None and all((tree / name).read_bytes() == data for name, data in inputs.items()):
+            cache[path] = inputs, log.name, text
         return "proved", [], *rest
-    if m and int(m[2]):
+    # A partial log from a killed process is not a refutation, even with an expected diagnostic.
+    if m and code == 1 and int(m[2]):
         return "failed", re.findall(r"^error: (?!aborting)(.*)", text, re.M), *rest
     return f"no result: see {log.name}", [], *rest
 
 
-def broken_copy(tree, changes):
+def verus_control(path, control, log, args):
+    """One fresh tree per mutation. Only Kani needs the workspace for every build."""
+    files, complete = verus_files(ROOT, path)
+    if complete and control[1] not in files:
+        sys.exit(f"{control[1]} is not an input of {path}")
+    with tempfile.TemporaryDirectory(dir=log.parent) as directory:
+        tree = Path(directory)
+        broken_copy(tree, [control[1:4]], files if complete else None)
+        return verus(tree, path, log, args)
+
+
+def broken_copy(tree, changes, files=None):
     """Makes `tree` a copy of the sources with some changes. Files that are the same
     keep their time, so that only the changed crate is compiled again."""
-    for name in filter(None, git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0")):
+    if files is None:
+        files = filter(None, git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0"))
+    for name in files:
         source, copy = ROOT / name, tree / name
         if not source.is_file():
             continue
@@ -321,6 +363,7 @@ def main():
     parser.add_argument("--changed", metavar="COMMIT", help="only what the changes since then can affect")
     parser.add_argument("--results", type=Path)
     parser.add_argument("--list", action="store_true", help="print the items and end")
+    parser.add_argument("--list-tools", action="store_true", help="print the tools required by the selected items and end")
     parser.add_argument("--shares", type=int, metavar="SECONDS", help="print the shares of about this length as a matrix for Actions and end")
     parser.add_argument("ids", nargs="*", help="IDs, or names of harnesses")
     args = parser.parse_args()
@@ -334,15 +377,18 @@ def main():
     if args.changed:
         items = affected(items, args.changed)
     if args.shares:
-        known = costs()
+        units = work_units(items)
         # Each share has to install the tools and to compile, so that small ones are not worth it.
-        total = sum(known.get(name, (UNKNOWN,))[0] for name in items)
-        count = min(len(items), max(1, round(total / args.shares))) if items else 0
+        total = sum(seconds for seconds, _ in units)
+        count = min(len(units), max(1, round(total / args.shares))) if units else 0
         print(json.dumps({"share": list(range(1, count + 1)), "of": [count] if count else []}))
         return
     if args.share:
         i, n = map(int, args.share.split("/"))
         items = shares(items, n)[i - 1]
+    if args.list_tools:
+        print(' '.join(sorted({item[1] for item in items.values()})))
+        return
     # Known now instead of after an hour of proofs.
     for name, item in items.items():
         if item[4] and (count := (ROOT / item[4][1]).read_text().count(item[4][2])) != 1:
@@ -383,12 +429,12 @@ def main():
         results = kani(copy, WORK / "verify/target-broken", [harness for harness, *_ in some.values()], LOGS / f"kani-controls{i}.log", args)
         for name, (harness, *_) in some.items():
             report(name, results[harness])
+    cache = {}
     for name, (_, tool, path, _, control) in items.items():
         if tool != "verus":
             continue
-        if control:
-            broken_copy(copy, [control[1:4]])
-        report(name, verus(copy if control else ROOT, path, LOGS / f"{name.split()[0]}.log", args))
+        log = LOGS / f"{name.split()[0]}.log"
+        report(name, verus_control(path, control, log, args) if control else verus(ROOT, path, log, args, cache))
     print(f"{len(items)} items, {bad} without the expected result")
     sys.exit(bool(bad))
 
