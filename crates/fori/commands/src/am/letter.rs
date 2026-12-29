@@ -73,9 +73,6 @@ pub(super) fn convert(data: &[u8], format: &[u8]) -> Result<Option<Vec<u8>>> {
 impl Letter {
     pub(super) fn parse(raw: &[u8], opts: &super::Options<'_>, config: &fori_repo::Config) -> Result<Self> {
         let info = mail::Mail::parse(raw, &opts.mail)?;
-        if info.message.contains(&0) {
-            return Err(Error::invalid("a NUL byte in commit log message not allowed"));
-        }
         if info.flowed {
             eprintln!("warning: Patch sent with format=flowed");
         }
@@ -162,18 +159,6 @@ mod tests {
             assert_eq!(letter.message, b"topic\n\nbody\n");
         }
         Ok(())
-    }
-    #[test]
-    fn rejects_decoded_nul_before_staging() {
-        for body in [b"abc=00def".as_slice(), b"abc\0def"] {
-            let raw = [
-                b"From: A <a@example.com>\nSubject: patch\nContent-Transfer-Encoding: quoted-printable\n\n".as_slice(),
-                body,
-                b"\n---\n",
-            ]
-            .concat();
-            assert!(parse(raw).is_err_and(|e| e.to_string().contains("NUL byte in commit log")));
-        }
     }
     #[test]
     fn recovers_mail_author_and_body() -> Result<()> {

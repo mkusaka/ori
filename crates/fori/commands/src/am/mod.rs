@@ -643,9 +643,6 @@ impl<H: HashKind> Session<'_, H> {
                 };
                 ctx.line(&[label, letter.subject()].concat())?;
             }
-            if message.contains(&0) {
-                return Err(Error::invalid("a NUL byte in commit log message not allowed"));
-            }
             if self.verify && ctx.hook(Hook::PreApplyPatch)? == Outcome::Veto {
                 return Ok(ExitStatus::Failure);
             }
