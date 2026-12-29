@@ -13,44 +13,68 @@ use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    pull(ctx, args, b"", false)
-}
-
-pub(crate) fn pull(ctx: &mut Context<'_>, args: &[OsString], action: &[u8], recursive: bool) -> Result<ExitStatus> {
-    let action = (!action.is_empty()).then_some(action);
     match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, args, action, recursive),
-        Format::Sha256 => execute::<Sha256>(ctx, args, action, recursive),
+        Format::Sha1 => standalone::<Sha1>(ctx, args),
+        Format::Sha256 => standalone::<Sha256>(ctx, args),
     }
 }
 
-pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<()> {
-    let head = RefName::new(b"HEAD")?;
-    let branch = match ctx.repo.layout.format {
-        Format::Sha1 => refs::store::<Sha1>(ctx)?.resolve(head)?.name,
-        Format::Sha256 => refs::store::<Sha256>(ctx)?.resolve(head)?.name,
-    };
-    let defaults = options::branch(ctx, &branch)?;
-    let opts = options::parse(ctx, &defaults, args)?;
-    if requires_staged_refusal(&opts) {
-        return Err(Error::unsupported("pull merge strategy"));
+pub(crate) struct PullDefaults(Vec<OsString>);
+
+pub(crate) struct CheckedPull<'a> {
+    opts: Options<'a>,
+    diff: Option<crate::diff_tree::LogDiff>,
+}
+
+pub(crate) fn preflight_pull(ctx: &Context<'_>, branch: &[u8]) -> Result<PullDefaults> {
+    options::branch(ctx, branch).map(PullDefaults)
+}
+
+impl PullDefaults {
+    pub(crate) fn check<'a, H: HashKind>(&'a self, ctx: &Context<'_>, args: &'a [OsString]) -> Result<CheckedPull<'a>> {
+        let opts = options::parse(ctx, &self.0, args)?;
+        if requires_staged_refusal(&opts) {
+            return Err(Error::unsupported("pull merge strategy"));
+        }
+        if opts.verify_signatures {
+            crate::signature::check_verification(ctx)?;
+        }
+        if opts.commit
+            && (ctx.repo.config.boolean("commit.gpgsign", false)?
+                || ctx.repo.config.get("i18n.commitencoding").is_some())
+        {
+            return Err(Error::unsupported("merge commit signing or encoding"));
+        }
+        let diff = (opts.stat && !opts.quiet).then(|| super::stat::prepare(ctx, opts.compact)).transpose()?;
+        crate::rerere::enabled(ctx)?;
+        check_index::<H>(ctx, false, true)?;
+        Ok(CheckedPull { opts, diff })
     }
-    if opts.verify_signatures {
-        crate::signature::check_verification(ctx)?;
+}
+
+impl CheckedPull<'_> {
+    pub(crate) fn verify_initial<H: HashKind>(
+        mut self,
+        ctx: &mut Context<'_>,
+        objects: &fori_odb::ObjectStore<H>,
+        next: Id<H>,
+    ) -> Result<()> {
+        self.opts.verify_signatures = true;
+        super::verify::tip(ctx, objects, &self.opts, next)
     }
-    if opts.commit
-        && (ctx.repo.config.boolean("commit.gpgsign", false)? || ctx.repo.config.get("i18n.commitencoding").is_some())
-    {
-        return Err(Error::unsupported("merge commit signing or encoding"));
-    }
-    if opts.stat && !opts.quiet {
-        super::stat::prepare(ctx, opts.compact)?;
-    }
-    crate::rerere::enabled(ctx)?;
-    match ctx.repo.layout.format {
-        Format::Sha1 => check_index::<Sha1>(ctx, false, true).map(|_| ()),
-        Format::Sha256 => check_index::<Sha256>(ctx, false, true).map(|_| ()),
-    }
+}
+
+pub(crate) fn pull<H: HashKind>(
+    ctx: &mut Context<'_>,
+    checked: CheckedPull<'_>,
+    action: &[u8],
+    recursive: bool,
+) -> Result<ExitStatus> {
+    let store = refs::store::<H>(ctx)?;
+    let resolved = store.resolve(RefName::new(b"HEAD")?)?;
+    let mut opts = checked.opts;
+    opts.action = Some(action);
+    execute(ctx, store, resolved, opts, checked.diff, recursive)
 }
 
 fn requires_staged_refusal(opts: &Options<'_>) -> bool {
@@ -193,12 +217,7 @@ fn pending_index<H: HashKind>(ctx: &Context<'_>, pull: bool) -> Result<stage::Sn
     }
     Ok(snapshot)
 }
-fn execute<H: HashKind>(
-    ctx: &mut Context<'_>,
-    args: &[OsString],
-    action: Option<&[u8]>,
-    recursive: bool,
-) -> Result<ExitStatus> {
+fn standalone<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let store = refs::store::<H>(ctx)?;
     let head = RefName::new(b"HEAD")?;
     let resolved = store.resolve(head)?;
@@ -237,8 +256,24 @@ fn execute<H: HashKind>(
         }
         return Ok(ExitStatus::Success);
     }
-    let mut opts = options::parse(ctx, &defaults, args)?;
-    opts.action = action;
+    let opts = options::parse(ctx, &defaults, args)?;
+    execute(ctx, store, resolved, opts, None, false)
+}
+
+fn execute<H: HashKind>(
+    ctx: &mut Context<'_>,
+    store: Box<dyn fori_refs::RefStore<H>>,
+    resolved: fori_refs::Resolved<H>,
+    request: Options<'_>,
+    prepared: Option<crate::diff_tree::LogDiff>,
+    recursive: bool,
+) -> Result<ExitStatus> {
+    let mut opts: Options<'_> = request;
+    let action = opts.action;
+    let diffstat = |ctx: &Context<'_>| match prepared {
+        Some(diff) => Ok(diff),
+        None => super::stat::prepare(ctx, opts.compact),
+    };
     let autostash = opts.autostash;
     let rerere = crate::rerere::enabled(ctx)?;
     if rerere && opts.rerere_auto == Some(true) {
@@ -246,6 +281,25 @@ fn execute<H: HashKind>(
     }
     let objects = ctx.objects::<H>()?;
     let mut tips = if opts.name == b"FETCH_HEAD" { fetched::<H>(ctx)? } else { Vec::new() };
+    // If every fetched commit is already integrated, use the ordinary
+    // up-to-date path (including ORIG_HEAD and operation-state checks).
+    if tips.len() > 1
+        && opts.other.is_empty()
+        && !recursive
+        && let Some(before) = resolved.id
+    {
+        let mut history = ranges::history(ctx, &objects)?;
+        let mut integrated = true;
+        for (id, _) in &tips {
+            if objects.header(id)?.0 != fori_core::ObjectKind::Commit || !history.is_ancestor(*id, before)? {
+                integrated = false;
+                break;
+            }
+        }
+        if integrated {
+            tips.truncate(1);
+        }
+    }
     let hex;
     let action_text;
     let group = if tips.len() > 1 || !opts.other.is_empty() {
@@ -299,7 +353,7 @@ fn execute<H: HashKind>(
     if kind != fori_core::ObjectKind::Commit {
         return Err(Error::invalid("expected commit"));
     }
-    if opts.verify_signatures {
+    if action.is_none() && opts.verify_signatures {
         crate::signature::check_verification(ctx)?;
     }
     let sparse_forward = action.is_none()
@@ -372,7 +426,7 @@ fn execute<H: HashKind>(
             return Err(Error::invalid("read-tree failed"));
         }
         let edit = Edit {
-            name: head,
+            name: RefName::new(b"HEAD")?,
             expected: Expected::Missing,
             follow: Follow::Dereference,
             change: Change::Set(next),
@@ -511,9 +565,7 @@ fn execute<H: HashKind>(
             super::preflight::target(ctx, &objects, old, merged.root, Some(&merged.plan))?;
             None
         };
-        let diff = (clean && opts.commit && opts.stat && !opts.quiet)
-            .then(|| super::stat::prepare(ctx, opts.compact))
-            .transpose()?;
+        let diff = (clean && opts.commit && opts.stat && !opts.quiet).then(|| diffstat(ctx)).transpose()?;
         // Even without --autostash, merge saves tracked changes for a
         // failed strategy. Keep its unreferenced WIP and index commits.
         if !staged.is_empty() {
@@ -637,7 +689,7 @@ fn execute<H: HashKind>(
         None
     };
     let stats = if opts.stat && !opts.quiet {
-        super::stat::render(super::stat::prepare(ctx, opts.compact)?, &objects, old, target, minimum)?
+        super::stat::render(diffstat(ctx)?, &objects, old, target, minimum)?
     } else {
         Vec::new()
     };

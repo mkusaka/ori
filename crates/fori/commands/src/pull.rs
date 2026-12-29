@@ -26,6 +26,7 @@ struct Options {
     ff: Option<Ff>,
     autostash: Option<bool>,
     dry: bool,
+    verify_initial: bool,
 }
 
 fn rebase_mode(value: Option<&[u8]>) -> Result<bool> {
@@ -81,9 +82,12 @@ impl Options {
                 | b"--edit"
                 | b"--allow-unrelated-histories"
                 | b"--signoff"
-                | b"--verify-signatures"
-                | b"--no-verify-signatures"
                 | b"--no-verify" => opts.merge.push(arg.clone()),
+                b"--verify-signatures" | b"--no-verify-signatures" => {
+                    // builtin/pull.c:pull_into_void tests option presence, not merge defaults.
+                    opts.verify_initial = true;
+                    opts.merge.push(arg.clone());
+                }
                 b"--strategy" | b"-s" | b"-X" | b"--strategy-option" => {
                     opts.merge.push(arg.clone());
                     opts.merge.push(args.next().ok_or_else(|| Error::invalid("missing strategy"))?.clone());
@@ -272,7 +276,8 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let action = fetch::action(b"pull", args);
     let advise = ctx.repo.config.boolean("advice.diverging", true)?;
     let colors = ctx.colour("advice")?;
-    merge::preflight_pull(ctx, &opts.merge)?;
+    let defaults = merge::preflight_pull(ctx, &head.name)?;
+    let checked = defaults.check::<H>(ctx, &opts.merge)?;
     if opts.recurse && !opts.dry && (opts.ff == Some(Ff::Never) || opts.autostash == Some(true)) {
         return Err(Error::unsupported("recursive pull with autostash or forced merge"));
     }
@@ -342,7 +347,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         if update_current || opts.recurse {
             return Err(Error::invalid("cannot integrate multiple heads with recursion or a local branch update"));
         }
-        return merge::pull(ctx, &opts.merge, &action, false).map_err(after_fetch);
+        return merge::pull::<H>(ctx, checked, &action, false).map_err(after_fetch);
     };
     let objects = ctx.objects::<H>()?;
     let Some(before) = head.id else {
@@ -351,6 +356,9 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         let observed = refs::store::<H>(ctx)?.resolve(RefName::new(b"HEAD")?)?;
         if observed.name != head.name || observed.id.is_some_and(|id| id != next) {
             return Err(Error::invalid("HEAD changed during initial pull"));
+        }
+        if opts.verify_initial {
+            checked.verify_initial(ctx, &objects, next).map_err(after_fetch)?;
         }
         let tree = revision::tree(&objects, next, &mut Vec::new())?;
         if !switch::initial_pull(ctx, &objects, tree)? {
@@ -446,6 +454,6 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             })?;
             crate::transfer::promisor::ensure(ctx, &objects, ids).map_err(after_fetch)?;
         }
-        merge::pull(ctx, &opts.merge, &action, opts.recurse).map_err(after_fetch)
+        merge::pull::<H>(ctx, checked, &action, opts.recurse).map_err(after_fetch)
     }
 }

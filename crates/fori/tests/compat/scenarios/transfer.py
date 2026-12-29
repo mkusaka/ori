@@ -1373,6 +1373,36 @@ def pull_missing(r):
     yield step('pull', '-q')
 
 
+def pull_integrated_heads(r):
+    seed(r)
+    r.setup('tag', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    tip = r.setup('rev-parse', 'HEAD')
+    yield step('pull', '--no-rebase', '.', 'main', 'base')
+    assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'ORIG_HEAD') == tip
+
+
+def pull_pending_after_fetch(r):
+    seed(r)
+    tip = r.setup('rev-parse', 'HEAD')
+    r.setup('remote', 'add', 'up', '.')
+    r.setup('config', 'remote.up.uploadpack', 'git rev-parse HEAD >.git/MERGE_HEAD; git upload-pack')
+    yield step('pull', '--no-rebase', 'up', 'main')
+    assert (r.root/'.git/MERGE_HEAD').read_bytes() == tip
+    assert not (r.root/'.git/ORIG_HEAD').exists()
+
+
+def pull_verify_initial(r):
+    r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../src')
+    r.write('../src/tracked', b'unsigned\n')
+    r.setup('-C', '../src', 'add', 'tracked')
+    r.setup('-C', '../src', 'commit', '-qm', 'initial')
+    yield step('pull', '--verify-signatures', '../src')
+    assert not r.setup('for-each-ref', 'refs/heads')
+    assert not r.setup('ls-files') and not (r.root/'tracked').exists()
+    assert (r.root/'.git/FETCH_HEAD').read_bytes()
+
+
 def pull_into_unborn(r):
     r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../src')
     r.write('../src/tracked', b'new content\n')
@@ -1899,6 +1929,8 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.current': pull_current, 'pull.current-dirty': lambda r: pull_current(r, dirty=True),
          'pull.multi': pull_multi, 'pull.missing': pull_missing, 'pull.local': pull_changes, 'pull.ssh': lambda r: pull_changes(r, ssh=True),
          'pull.rewritten': pull_rewritten, 'pull.rewritten-ssh': lambda r: pull_rewritten(r, ssh=True),
+         'pull.integrated-heads': pull_integrated_heads, 'pull.pending-after-fetch': pull_pending_after_fetch,
+         'pull.verify-initial': pull_verify_initial,
          'pull.unborn': lambda r: pull_changes(r, unborn=True), 'pull.unborn-destination': pull_into_unborn,
          'pull.unborn-ignored': lambda r: initial_obstruction(r, ignored=True), 'pull.unborn-untracked': initial_obstruction,
          'fetch.uploadpack': custom_upload,
