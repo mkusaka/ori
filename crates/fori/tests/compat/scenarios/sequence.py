@@ -2401,6 +2401,182 @@ def apply_saved(mode, control):
     return run
 
 
+def rebase_index_time(r, racy):
+    import os
+    stamp = max(p.stat().st_mtime_ns for p in r.root.iterdir() if p.is_file())
+    if not racy:
+        stamp += 3_000_000_000
+    os.utime(r.root / '.git/index', ns=(stamp, stamp))
+
+
+def rebase_observed_steps(fast_forward):
+    def run(r):
+        divergence(r, False)
+        if fast_forward:
+            r.setup('reset', '--hard', 'HEAD^')
+            r.write('.git/hooks/reference-transaction', b'#!/bin/sh\necho "$1 $(cut -d\" \" -f3)" >>events\n').chmod(0o755)
+        else:
+            r.write('second', b'2')
+            r.setup('add', 'second')
+            r.setup('commit', '-qm', 'second')
+        rebase_index_time(r, True)
+        r.write('.git/hooks/post-index-change', b'''#!/bin/sh
+printf '%s %s' "$*" "$(cat file)" >>events
+for f in done end author-script; do
+    if test -f .git/rebase-merge/$f; then printf ' %s' "$f" >>events; fi
+done
+echo >>events
+''').chmod(0o755)
+        yield step('rebase', 'topic')
+        events = (r.root / 'events').read_bytes()
+        if fast_forward:
+            assert b'prepared refs/heads/main' in events
+        else:
+            assert events.count(b'1 0 main done end author-script') == 2
+    return run
+
+
+def rebase_transaction_pick(r):
+    divergence(r, False)
+    r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+if test "$1" = prepared; then
+    cut -d' ' -f3 >>events
+    cat file >>events
+    test ! -f .git/MERGE_MSG || echo message >>events
+fi
+''').chmod(0o755)
+    yield step('rebase', 'topic')
+    assert b'CHERRY_PICK_HEAD\nmain\nmessage\nHEAD\nmain\nmessage\n' in (r.root / 'events').read_bytes()
+
+
+def rebase_fork_ambiguous(r):
+    divergence(r, False)
+    r.setup('tag', 'topic')
+    before = r.setup('rev-parse', 'HEAD')
+    yield step('rebase', '--fork-point', '--onto', 'HEAD^', 'topic')
+    yield step('rebase', '--fork-point', '--root')
+    assert r.setup('rev-parse', 'HEAD') == before
+
+
+def rebase_rerere_override(r):
+    divergence(r, True)
+    r.setup('config', 'rerere.enabled', 'true')
+    yield step('rebase', '--apply', '--rerere-autoupdate', 'topic')
+    assert (r.root / '.git/rebase-apply/rerere-autoupdate').read_bytes() == b't\n'
+    yield step('rebase', '--abort')
+
+
+def rebase_cousin(r, shared=False):
+    divergence(r, False)
+    r.setup('switch', '-qc', 'side', 'topic^')
+    r.write('topic', b'conflicting\n')
+    r.setup('add', 'topic')
+    r.setup('commit', '-qm', 'side')
+    r.setup('switch', '-q', 'main')
+    if shared:
+        r.setup('reset', '--hard', 'HEAD^')
+    else:
+        r.setup('switch', '-q', 'topic')
+        r.setup('rebase', '-q', 'main')
+        r.setup('switch', '-q', 'main')
+    r.setup('merge', '--no-ff', '-qm', 'merge side', 'side')
+    before = r.setup('rev-parse', 'HEAD')
+    yield step('rebase', '-ir', '-Xtheirs', 'topic')
+    if shared:
+        assert r.setup('rev-parse', 'HEAD^2^') == r.setup('rev-parse', 'topic')
+    else:
+        assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'side')
+    assert (r.root / 'topic').read_bytes() == b'conflicting\n'
+    yield step('reset', '--hard', '@{1}')
+    assert r.setup('rev-parse', 'HEAD') == before
+
+
+def merge_sparse_template(r):
+    from .sparse_index import merge_inside
+    yield from merge_inside(r)
+    r.write('inside/file', b'resolved\n')
+    yield step('add', 'inside/file')
+    yield step('merge', '--continue')
+    draft = (r.root / '.git/COMMIT_EDITMSG').read_bytes()
+    assert b'# You are in a sparse checkout with 50% of tracked files present.\n#\n# Changes to be committed:' in draft
+
+
+def merge_octopus_progress(r):
+    divergence(r, False)
+    r.setup('switch', '-qc', 'other', 'topic^')
+    r.write('other', b'other\n')
+    r.setup('add', 'other')
+    r.setup('commit', '-qm', 'other')
+    r.setup('switch', '-q', 'main')
+    yield step('merge', '-q', 'topic', 'other')
+    assert len(r.setup('rev-list', '--parents', '-1', 'HEAD').split()) == 4
+
+
+def rebase_observed_noop(r, racy=True):
+    divergence(r, False)
+    rebase_index_time(r, racy)
+    for hook in ('post-index-change', 'reference-transaction', 'pre-rebase'):
+        r.write('.git/hooks/' + hook, b'#!/bin/sh\necho "${0##*/} $*" >>events\nif test "$1" = prepared; then cut -d" " -f3 >>events; fi\n').chmod(0o755)
+    yield step('rebase', 'HEAD')
+    events = (r.root / 'events').read_bytes()
+    assert events.startswith(b'post-index-change 0 0\n') == racy
+    assert b'pre-rebase' not in events and b'REBASE_HEAD\n' in events and b'AUTO_MERGE\n' in events
+
+
+def rebase_saved_veto(r):
+    divergence(r, False)
+    r.write('file', b'dirty\n')
+    r.write('.git/hooks/pre-rebase', b'#!/bin/sh\ncat file >seen\nexit 1\n').chmod(0o755)
+    yield step('rebase', '--autostash', 'topic')
+    assert (r.root / 'seen').read_bytes() == b'main\n'
+    assert (r.root / 'file').read_bytes() == b'dirty\n'
+    assert not (r.root / '.git/rebase-merge').exists()
+
+
+def replay_unborn(r):
+    divergence(r, False)
+    r.setup('switch', '--orphan', 'empty')
+    assert r.call(r.git, ('cherry-pick', 'main'))[0] == 1
+    yield step('cherry-pick', '--abort')
+    assert r.setup('rev-parse', '--verify', 'CHERRY_PICK_HEAD') == r.setup('rev-parse', 'main')
+    yield step('cherry-pick', '--skip')
+    assert not r.setup('ls-files') and not (r.root / 'file').exists()
+
+
+def rebase_external_reset(r):
+    divergence(r, False)
+    r.env['GIT_SEQUENCE_EDITOR'] = 'echo reset refs/heads/topic >"$1"; echo pick $(git rev-parse main) >>"$1"; :'
+    yield step('rebase', '-ir', 'HEAD^')
+    assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'topic')
+
+
+def rebase_merge_spine(r):
+    divergence(r, False)
+    r.setup('branch', 'start')
+    r.setup('merge', '-qm', 'first', 'topic')
+    r.setup('switch', '-qc', 'other', 'topic^')
+    r.write('next', b'next\n')
+    r.setup('add', 'next')
+    r.setup('commit', '-qm', 'other')
+    r.setup('switch', '-q', 'main')
+    r.setup('merge', '-qm', 'second', 'other')
+    r.env['GIT_SEQUENCE_EDITOR'] = 'echo merge -c main^ topic >"$1"; echo merge -c main other >>"$1"; :'
+    r.env['GIT_EDITOR'] = 'echo edited >>"$1"; :'
+    yield step('rebase', '-i', '-r', 'start')
+    assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'other')
+    assert r.setup('log', '--first-parent', '-2', '--format=%B').count(b'edited') == 2
+
+
+def am_nul_subject(r):
+    divergence(r, False)
+    mail = r.setup('format-patch', '--stdout', '-1', 'topic')
+    mail = mail.replace(b'[PATCH] topic', b'[PATCH] =?UTF-8?q?a=00b?=')
+    before = r.setup('rev-parse', 'HEAD')
+    yield step('am', data=mail)
+    assert r.setup('rev-parse', 'HEAD') == before
+    yield step('am', '--abort')
+
+
 def am_nul_body(r):
     divergence(r, False)
     before = r.setup('rev-parse', 'HEAD')
@@ -3009,6 +3185,22 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-edited-author': rebase_edited_author, 'sequence.recursive-tree-base': recursive_tree_base,
          **{'sequence.apply-saved-' + mode + '-' + cmd: apply_saved(mode, cmd)
             for mode in ('auto', 'rerere') for cmd in ('continue', 'skip')},
+         'sequence.rebase-observed-noop': rebase_observed_noop,
+         'sequence.rebase-observed-clean': lambda r: rebase_observed_noop(r, False),
+         'sequence.rebase-observed-steps': rebase_observed_steps(False),
+         'sequence.rebase-observed-forward': rebase_observed_steps(True),
+         'sequence.rebase-transaction-pick': rebase_transaction_pick,
+         'sequence.rebase-fork-ambiguous': rebase_fork_ambiguous,
+         'sequence.rebase-rerere-override': rebase_rerere_override,
+         'sequence.rebase-cousin': rebase_cousin,
+         'sequence.rebase-shared-fork': lambda r: rebase_cousin(r, True),
+         'sequence.merge-octopus-progress': merge_octopus_progress,
+         'sequence.merge-sparse-template': merge_sparse_template,
+         'sequence.rebase-saved-veto': rebase_saved_veto,
+         'sequence.replay-unborn': replay_unborn,
+         'sequence.rebase-external-reset': rebase_external_reset,
+         'sequence.rebase-merge-spine': rebase_merge_spine,
+         'sequence.am-nul-subject': am_nul_subject,
          'sequence.am-nul-body': am_nul_body,
          'sequence.apply-auto-obstruction': apply_auto_obstruction,
          'sequence.am-fallback': am_fallback,

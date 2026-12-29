@@ -1,13 +1,106 @@
 //! Private staging directories. Keep the directory open so its inode cannot
 //! be reused even if another process removes or replaces the staging name.
 use fori_core::{Error, Result};
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::{
+    fd::AsFd,
+    fs::{self as at, AtFlags, CWD, FileType, Mode, RenameFlags},
+    io::Errno,
+};
 use std::{
     fs::{self, File},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
+
+pub(crate) fn move_new(from: &Path, to: &Path) -> rustix::io::Result<()> {
+    move_new_at(CWD, from, CWD, to)
+}
+
+pub(crate) fn move_new_at(src: impl AsFd, from: &Path, dst: impl AsFd, to: &Path) -> rustix::io::Result<()> {
+    move_exclusive(src, from, dst, to, false).map(|_| ())
+}
+
+/// Return the actual location, which may be inside a private parent at `to`.
+pub(crate) fn retire(from: &Path, to: &Path) -> rustix::io::Result<PathBuf> {
+    let child = move_exclusive(CWD, from, CWD, to, true)?;
+    Ok(child.map_or_else(|| to.to_owned(), |name| to.join(name)))
+}
+
+fn move_exclusive(
+    src: impl AsFd,
+    from: &Path,
+    dst: impl AsFd,
+    to: &Path,
+    private: bool,
+) -> rustix::io::Result<Option<String>> {
+    let result = at::renameat_with(&src, from, &dst, to, RenameFlags::NOREPLACE);
+    finish_move(src, from, dst, to, private, result)
+}
+
+fn finish_move(
+    src: impl AsFd,
+    from: &Path,
+    dst: impl AsFd,
+    to: &Path,
+    private: bool,
+    result: rustix::io::Result<()>,
+) -> rustix::io::Result<Option<String>> {
+    let Err(error) = result else { return Ok(None) };
+    if ![Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS].contains(&error) {
+        return Err(error);
+    }
+    let stat = at::statat(&src, from, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        // linkat creates exclusively and does not follow the source symlink.
+        at::linkat(&src, from, &dst, to, AtFlags::empty())?;
+        let linked = at::statat(&dst, to, AtFlags::SYMLINK_NOFOLLOW)?;
+        let now = at::statat(&src, from, AtFlags::SYMLINK_NOFOLLOW)?;
+        if (linked.st_dev, linked.st_ino) != (now.st_dev, now.st_ino) {
+            return Err(Errno::EXIST);
+        }
+        return at::unlinkat(src, from, AtFlags::empty()).map(|_| None);
+    }
+    // Plain rename could overwrite a directory substituted for a reservation.
+    // Only internal moves can choose a fresh child of a pinned private parent.
+    if !private {
+        return Err(error);
+    }
+    at::mkdirat(&dst, to, Mode::RWXU)?;
+    move_inside(src, from, dst, to).map(Some)
+}
+
+fn move_inside(src: impl AsFd, from: &Path, dst: impl AsFd, to: &Path) -> rustix::io::Result<String> {
+    use std::io::Read;
+    let pin = at::openat(
+        &dst,
+        to,
+        at::OFlags::DIRECTORY | at::OFlags::NOFOLLOW | at::OFlags::RDONLY | at::OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let reservation = at::fstat(&pin)?;
+    // The name may have been substituted between mkdirat and openat. Reject
+    // non-private or populated parents, then choose a never-advertised child.
+    if reservation.st_uid != rustix::process::geteuid().as_raw() || reservation.st_mode & 0o077 != 0 {
+        return Err(Errno::ACCESS);
+    }
+    for entry in at::Dir::read_from(&pin)? {
+        if !matches!(entry?.file_name().to_bytes(), b"." | b"..") {
+            return Err(Errno::EXIST);
+        }
+    }
+    let mut nonce = [0; 16];
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut nonce)).map_err(|_| Errno::IO)?;
+    let child = format!("retired-{:032x}", u128::from_ne_bytes(nonce));
+    let moved = at::renameat(src, from, &pin, child.as_str());
+    if moved.is_err()
+        && at::statat(&dst, to, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|now| (now.st_dev, now.st_ino) == (reservation.st_dev, reservation.st_ino))
+    {
+        let _ = at::unlinkat(dst, to, AtFlags::REMOVEDIR);
+    }
+    moved.map(|_| child)
+}
 
 pub(crate) struct Claimed {
     path: PathBuf,
@@ -89,8 +182,7 @@ impl Claimed {
         if !self.ours() {
             return Err(Error::invalid("staging directory changed"));
         }
-        renameat_with(CWD, &self.path, CWD, destination, RenameFlags::NOREPLACE)
-            .map_err(|e| Error::io("publish staging directory", destination, e.into()))?;
+        move_new(&self.path, destination).map_err(|e| Error::io("publish staging directory", destination, e.into()))?;
         self.published = true;
         Ok(())
     }
@@ -107,6 +199,45 @@ impl Drop for Claimed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unsupported_exclusive_rename() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for error in [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS] {
+            let root = Claimed::scratch(None)?;
+            let source = Claimed::create(root.path())?;
+            let dst = root.path().join("target");
+            let mv = |from: &Path, to: &Path| finish_move(CWD, from, CWD, to, false, Err(error));
+            assert_eq!(finish_move(CWD, source.path(), CWD, &dst, false, Err(Errno::ACCESS)), Err(Errno::ACCESS));
+            assert!(!dst.exists());
+            let child = source.path().join("child");
+            assert!(finish_move(CWD, source.path(), CWD, &child, true, Err(error)).is_err());
+            assert!(source.path().is_dir() && !child.exists());
+            assert_eq!(mv(source.path(), &dst), Err(error));
+            assert!(source.path().is_dir() && !dst.exists());
+            fs::create_dir(&dst)?;
+            let original = dst.metadata()?.ino();
+            assert_eq!(mv(source.path(), &dst), Err(error));
+            assert_eq!(original, dst.metadata()?.ino());
+            let file = source.path().join("entry");
+            File::create_new(&file)?;
+            assert_eq!(mv(&file, &dst), Err(Errno::EXIST));
+            mv(&file, &source.path().join("moved"))?;
+            assert!(!file.exists());
+            let retired = root.path().join("private");
+            // Simulate a substituted 0700 parent containing an empty victim.
+            let foreign = Claimed::create(root.path())?;
+            let victim = foreign.path().join("retired");
+            fs::create_dir(&victim)?;
+            let ino = victim.metadata()?.ino();
+            assert_eq!(move_inside(CWD, source.path(), CWD, foreign.path()), Err(Errno::EXIST));
+            assert_eq!(victim.metadata()?.ino(), ino);
+            assert!(source.path().join("moved").is_file());
+            let child = finish_move(CWD, source.path(), CWD, &retired, true, Err(error))?.ok_or("missing child")?;
+            assert!(!source.path().exists() && retired.join(child).join("moved").is_file());
+            assert_eq!(finish_move(CWD, &dst, CWD, &retired, true, Err(error)), Err(Errno::EXIST));
+        }
+        Ok(())
+    }
+
     #[test]
     fn replacement_is_never_published_or_removed() -> Result<()> {
         let parent = Claimed::scratch(None)?;

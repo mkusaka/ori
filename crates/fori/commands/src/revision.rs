@@ -102,6 +102,16 @@ pub(crate) fn upstream_selector(name: &[u8]) -> bool {
     })
 }
 
+// Git refs.c:ref_rev_parse_rules, in lookup order.
+pub(super) const REF_RULES: &[(&[u8], &[u8])] = &[
+    (b"", b""),
+    (b"refs/", b""),
+    (b"refs/tags/", b""),
+    (b"refs/heads/", b""),
+    (b"refs/remotes/", b""),
+    (b"refs/remotes/", b"/HEAD"),
+];
+
 fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8], hint: Hint, report: bool, display: bool) -> Result<Revision<H>> {
     if let Some(id) = Id::from_hex(name) {
         return Ok(Revision { id, name: None, mode: None });
@@ -192,14 +202,7 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8], hint: Hint, report: bool, d
     };
     // Git refs.c:ref_rev_parse_rules. The remote's default branch comes
     // after a literal remote-tracking name, not before it.
-    for (prefix, suffix) in [
-        (b"".as_slice(), b"".as_slice()),
-        (b"refs/", b""),
-        (b"refs/tags/", b""),
-        (b"refs/heads/", b""),
-        (b"refs/remotes/", b""),
-        (b"refs/remotes/", b"/HEAD"),
-    ] {
+    for &(prefix, suffix) in REF_RULES {
         let qualified;
         let candidate = if prefix.is_empty() {
             key

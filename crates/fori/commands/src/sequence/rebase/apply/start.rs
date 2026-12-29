@@ -166,6 +166,9 @@ impl<H: HashKind> Session<'_, H> {
         let Self { dir, branch, original, onto, before: Ready { mut tip, mut tree } } = self;
         let mut rewritten = Vec::new();
         series.open(ctx, onto, machine.opts.signoff)?;
+        if let Some(auto) = machine.opts.rerere_auto {
+            Apply::save(ctx, "rerere-autoupdate", if auto { b"t\n" } else { b"f\n" })?;
+        }
         for (i, (pick, mail)) in chain.picks.into_iter().zip(series.mails).enumerate() {
             let id = pick.source;
             let step = pick.plan;
@@ -177,6 +180,13 @@ impl<H: HashKind> Session<'_, H> {
             if !step.merged.plan.clean() {
                 if machine.opts.signoff {
                     Apply::save(ctx, "signoff", b"--signoff\n")?;
+                }
+                if let Some(auto) = machine.opts.rerere_auto {
+                    Apply::save(
+                        ctx,
+                        "allow_rerere_autoupdate",
+                        if auto { b"--rerere-autoupdate\n" } else { b"--no-rerere-autoupdate\n" },
+                    )?;
                 }
                 Apply::save(ctx, "head-name", &[branch, b"\n"].concat())?;
                 Apply::save(ctx, "orig-head", format!("{original}\n").as_bytes())?;

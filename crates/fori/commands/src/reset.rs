@@ -175,7 +175,11 @@ pub(crate) fn replay<H: HashKind>(
     target: Id<H>,
     operation: Option<&[u8]>,
 ) -> Result<ExitStatus> {
-    checked(ctx, &["--merge".into(), target.to_string().into()], Some((expected, operation)), None)
+    let mut args = vec!["--merge".into()];
+    if !target.is_null() {
+        args.push(target.to_string().into());
+    }
+    checked(ctx, &args, Some((expected, operation)), None)
 }
 
 fn checked<H: HashKind>(
@@ -260,7 +264,7 @@ fn checked<H: HashKind>(
             "ambiguous argument 'HEAD': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
         ));
     }
-    if replay.is_some_and(|(expected, _)| old != Some(expected)) {
+    if replay.is_some_and(|(expected, _)| old.unwrap_or_else(Id::null) != expected) {
         return Err(Error::invalid("HEAD changed during replay"));
     }
     let objects = ctx.objects::<H>()?;
@@ -318,7 +322,7 @@ fn checked<H: HashKind>(
         kind => {
             let tree = match tree {
                 Some(id) => id,
-                None if kind == Kind::Hard => hash_object::<H>(ObjectKind::Tree, b"")?,
+                None if kind == Kind::Hard || replay.is_some() => hash_object::<H>(ObjectKind::Tree, b"")?,
                 None => return Err(Error::unsupported("unborn merge or keep reset")),
             };
             let from = if kind == Kind::Keep {

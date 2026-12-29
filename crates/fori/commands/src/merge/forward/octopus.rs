@@ -9,6 +9,7 @@ use fori_odb::ObjectStore;
 pub(super) struct Group<H: HashKind> {
     pub heads: Vec<Id<H>>,
     pub title: Vec<u8>,
+    pub progress: Vec<u8>,
 }
 
 pub(super) fn group<H: HashKind>(
@@ -22,7 +23,8 @@ pub(super) fn group<H: HashKind>(
     if opts.log != 0 || opts.ours || opts.methods.len() > 1 || ctx.repo.config.get("pull.octopus").is_some() {
         return Err(Error::unsupported("octopus strategy or log options"));
     }
-    if tips.is_empty() {
+    let explicit = tips.is_empty();
+    if explicit {
         for &name in std::iter::once(&opts.name).chain(&opts.other) {
             let source = revision::resolve_as::<H>(ctx, name, revision::ambiguity::Hint::Committish, false)?;
             let label = match source.name.as_deref() {
@@ -42,7 +44,10 @@ pub(super) fn group<H: HashKind>(
     let mut history = ranges::history(ctx, objects)?;
     let mut heads = Vec::new();
     let mut labels = Vec::new();
+    let mut progress = Vec::new();
+    let mut names = std::iter::once(&opts.name).chain(&opts.other);
     for (id, label) in &tips {
+        let name = names.next();
         if objects.header(id)?.0 != ObjectKind::Commit {
             return Err(Error::unsupported("octopus annotated tag"));
         }
@@ -60,6 +65,13 @@ pub(super) fn group<H: HashKind>(
             if history.is_ancestor(before, *id)? && opts.ff != super::FastForward::Never {
                 return Err(Error::unsupported("octopus with redundant HEAD"));
             }
+            progress.extend_from_slice(b"Trying simple merge with ");
+            if explicit && let Some(name) = name {
+                progress.extend_from_slice(name);
+            } else {
+                progress.extend_from_slice(id.hex().as_bytes());
+            }
+            progress.push(b'\n');
             heads.push(*id);
             labels.push(label.strip_suffix(b" of .").unwrap_or(label));
         }
@@ -93,7 +105,7 @@ pub(super) fn group<H: HashKind>(
         );
         title
     };
-    Ok(Group { heads, title })
+    Ok(Group { heads, title, progress })
 }
 
 pub(super) fn fold<H: HashKind>(

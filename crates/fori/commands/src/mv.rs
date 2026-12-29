@@ -4,7 +4,7 @@ mod sparse;
 use crate::{Context, ExitStatus, add, output_error, stage::Snapshot, work_path, working};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use rustix::{
-    fs::{self, AtFlags, FileType, RenameFlags},
+    fs::{self, AtFlags, FileType},
     io::Errno,
 };
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
@@ -185,7 +185,7 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
                 return Err(Error::invalid("move source changed"));
             }
             fori_core::check_interrupt();
-            fs::renameat_with(&src.dir, src.leaf, &dst.dir, dst.leaf, RenameFlags::NOREPLACE)
+            crate::effects::claim::move_new_at(&src.dir, src.leaf.as_ref(), &dst.dir, dst.leaf.as_ref())
                 .map_err(|e| Error::io("rename", src.leaf, e.into()))
         };
         if base.index.cursor().get(from, 0)?.is_some_and(|entry| entry.mode == 0o160000) {
@@ -260,9 +260,12 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
         if fori_work::FileStat::from(now).stat != original.stat {
             return Err(Error::invalid("move source changed"));
         }
-        let flags = if opts.force { RenameFlags::empty() } else { RenameFlags::NOREPLACE };
-        fs::renameat_with(&src.dir, src.leaf, &dst.dir, dst.leaf, flags)
-            .map_err(|e| Error::io("rename", src.leaf, e.into()))?;
+        if opts.force {
+            fs::renameat(&src.dir, src.leaf, &dst.dir, dst.leaf)
+        } else {
+            crate::effects::claim::move_new_at(&src.dir, src.leaf.as_ref(), &dst.dir, dst.leaf.as_ref())
+        }
+        .map_err(|e| Error::io("rename", src.leaf, e.into()))?;
         if clean && let Ok(s) = fs::statat(&dst.dir, dst.leaf, AtFlags::SYMLINK_NOFOLLOW) {
             let actual = fori_work::FileStat::from(s);
             let mut expected = original.stat;

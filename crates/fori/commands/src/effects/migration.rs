@@ -148,8 +148,8 @@ fn mkdir(path: &Path) -> Result<()> {
     fs::create_dir_all(path).map_err(|e| Error::io("create migration directory", path, e))
 }
 fn rename(src: &Path, dst: &Path, shared: bool) -> Result<()> {
-    let flags = if shared { RenameFlags::EXCHANGE } else { RenameFlags::NOREPLACE };
-    renameat_with(CWD, src, CWD, dst, flags).map_err(|e| Error::io("move reference storage", src, e.into()))
+    if shared { renameat_with(CWD, src, CWD, dst, RenameFlags::EXCHANGE) } else { super::claim::move_new(src, dst) }
+        .map_err(|e| Error::io("move reference storage", src, e.into()))
 }
 
 // Never discard an unrelated file, symlink, outstanding lock or stale table.

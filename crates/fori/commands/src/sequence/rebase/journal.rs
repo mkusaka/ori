@@ -252,7 +252,6 @@ impl Journal {
         onto: Id<H>,
         request: &Request<'_>,
     ) -> Result<()> {
-        state::RebaseDir::create(ctx)?;
         write(ctx, "head-name", &[branch, b"\n"].concat())?;
         write(ctx, "orig-head", format!("{before}\n").as_bytes())?;
         write(ctx, "onto", format!("{onto}\n").as_bytes())?;

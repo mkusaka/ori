@@ -64,6 +64,7 @@ struct Options {
     author_date: bool,
     signing: Option<Vec<u8>>,
     mail: bool,
+    rerere_auto: Option<bool>,
     no_commit: bool,
     origin: bool,
     reference: bool,

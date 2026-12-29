@@ -486,7 +486,9 @@ fn execute<H: HashKind>(
         }
         let (mut source, mut message) =
             super::describe::describe(ctx, &objects, &opts, &resolved.name, before, next, source)?;
+        let mut output = Vec::new();
         if let Some(group) = group {
+            output = group.progress;
             for &tip in group.heads.iter().skip(1) {
                 super::verify::tip(ctx, &objects, &opts, tip)?;
             }
@@ -583,7 +585,6 @@ fn execute<H: HashKind>(
         {
             return Err(Error::unsupported("merge commit signing or encoding"));
         }
-        let mut output = Vec::new();
         super::messages::display_with_children(&mut output, &merged.plan, [b"HEAD", name], false, Some(ctx))?;
         let collision = if !octopus && !autostash && staged.is_empty() {
             super::preflight::incoming(ctx, &objects, old, merged.root, Some(&merged.plan))?
@@ -649,7 +650,20 @@ fn execute<H: HashKind>(
             report_collision(&path);
             return failed_strategy(ctx, &objects, backup, &opts, false);
         }
-        if !opts.ours && !checkout::installed(ctx, &objects, old, &merged, [&label, b"HEAD", name])? {
+        // The simple octopus strategy does not publish ort's AUTO_MERGE tree.
+        let installed = if octopus {
+            crate::switch::transition(
+                ctx,
+                &objects,
+                Some(old),
+                merged.root,
+                (crate::switch::Operation::Integrate, crate::switch::Ignored::Overwrite),
+                true,
+            )?
+        } else {
+            opts.ours || checkout::installed(ctx, &objects, old, &merged, [&label, b"HEAD", name])?
+        };
+        if !installed {
             // A failed strategy is distinct from a completed merge with
             // conflicts, and from refusal on the fast-forward path.
             let status = failed_strategy(ctx, &objects, backup, &opts, octopus)?;

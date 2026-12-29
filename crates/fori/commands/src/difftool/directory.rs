@@ -2,7 +2,7 @@
 //! follow those replacements, and retain both images on a write-back conflict.
 use super::*;
 use crate::effects::{bootstrap, claim::Claimed};
-use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, open, openat, renameat_with, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, open, openat, unlinkat};
 use std::{
     fs::File,
     io::{self, Read},
@@ -190,7 +190,7 @@ impl Images {
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
             Mode::from_raw_mode((meta.mode() & 0o777) as _),
         )?);
-        let mv = |a: &OsStr, b: &OsStr| renameat_with(&dir, a, &dir, b, RenameFlags::NOREPLACE);
+        let mv = |a: &OsStr, b: &OsStr| crate::effects::claim::move_new_at(&dir, a.as_ref(), &dir, b.as_ref());
         let result = (|| -> io::Result<()> {
             file.write_all(&after)?;
             file.sync_all()?;

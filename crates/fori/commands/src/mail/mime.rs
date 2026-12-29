@@ -114,7 +114,7 @@ pub(super) fn header(mut input: &[u8], convert: bool, field: &str) -> Result<Vec
         adjacent = true;
     }
     result.extend_from_slice(input);
-    if result.contains(&0) {
+    if field != "Subject" && result.contains(&0) {
         return Err(Error::invalid(format!("a NUL byte in '{field}' is not allowed")));
     }
     if result.contains(&b'\r') || field != "Subject" && result.contains(&b'\n') {

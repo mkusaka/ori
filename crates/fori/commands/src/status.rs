@@ -286,6 +286,25 @@ struct Record<H: HashKind> {
     sub: [u8; 4],
 }
 
+pub(super) fn sparse_heading<H: HashKind>(
+    base: &Snapshot<H>,
+    observed: &fori_work::Scan,
+    collapsing: bool,
+) -> Result<String> {
+    if collapsing || base.index.extension(b"sdir").is_some() {
+        return Ok("You are in a sparse checkout.".into());
+    }
+    // Git wt-status.c truncates the *missing* percentage.
+    let mut skipped = 0u64;
+    let mut cursor = base.index.cursor();
+    while let Some(entry) = cursor.advance()? {
+        let present = observed.tracked.get(cursor.position().saturating_sub(1)).is_some_and(Option::is_some);
+        skipped += u64::from(entry.flags.skip_worktree && !present);
+    }
+    let percent = 100 - skipped.saturating_mul(100) / (base.index.len() as u64);
+    Ok(format!("You are in a sparse checkout with {percent}% of tracked files present."))
+}
+
 fn collect<H: HashKind>(
     ctx: &mut Context<'_>,
     opts: &Options,
@@ -624,21 +643,8 @@ fn collect<H: HashKind>(
     if opts.long {
         progress::heading(ctx, &store, opts, &head, &records, &mut header)?;
         if !base.index.is_empty() && ctx.repo.config.boolean("core.sparsecheckout", false)? {
-            if sparse_rules.is_some() || base.index.extension(b"sdir").is_some() {
-                header.extend_from_slice(b"You are in a sparse checkout.\n\n");
-            } else {
-                // Git wt-status.c truncates the *missing* percentage.
-                let mut skipped = 0u64;
-                let mut cursor = base.index.cursor();
-                while let Some(entry) = cursor.advance()? {
-                    let present =
-                        observed.tracked.get(cursor.position().saturating_sub(1)).is_some_and(Option::is_some);
-                    skipped += u64::from(entry.flags.skip_worktree && !present);
-                }
-                let percent = 100 - skipped.saturating_mul(100) / (base.index.len() as u64);
-                writeln!(header, "You are in a sparse checkout with {percent}% of tracked files present.\n")
-                    .map_err(output_error)?;
-            }
+            let heading = sparse_heading(&base, &observed, sparse_rules.is_some())?;
+            writeln!(header, "{heading}\n").map_err(output_error)?;
         }
     } else if opts.branch {
         branch(ctx, &store, &mut header, opts, &head)?;

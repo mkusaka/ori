@@ -109,7 +109,7 @@ impl<H: HashKind> Stopped<H> {
         if parent_busy(git)? || git.join("MERGE_HEAD").exists() || git.join("MERGE_AUTOSTASH").exists() {
             return Err(Error::unsupported("another operation in progress"));
         }
-        let tip = refs.resolve(RefName::new(b"HEAD")?)?.id.ok_or_else(|| Error::invalid("cannot resolve HEAD"))?;
+        let tip = refs.resolve(RefName::new(b"HEAD")?)?.id.unwrap_or_else(Id::null);
         let operation = refs.resolve(RefName::new(action.head())?)?.id;
         let dir = git.join("sequencer");
         let (start, safe) = if dir.try_exists().map_err(|e| Error::io("stat", &dir, e))? {
@@ -118,9 +118,6 @@ impl<H: HashKind> Stopped<H> {
             }
             let raw = read(&dir, "head")?.ok_or_else(|| Error::corrupt("missing sequencer head"))?;
             let original = Id::<H>::parse(raw.trim_ascii_end())?;
-            if original.is_null() {
-                return Err(Error::invalid("cannot abort from an unborn branch"));
-            }
             let expected = read(&dir, "abort-safety")?.map(|v| Id::<H>::parse(v.trim_ascii_end())).transpose()?;
             (Some(original), expected == Some(tip))
         } else {
@@ -160,6 +157,16 @@ pub(super) fn run<H: HashKind>(
     }
     if !multiple && stopped.operation.is_none() {
         return Err(Error::invalid("no cherry-pick or revert in progress"));
+    }
+    if control == Control::Abort && stopped.start.unwrap_or(tip).is_null() {
+        eprintln!("error: cannot abort from a branch yet to be born");
+        return Err(Error::invalid(format!("{} failed", action.command())));
+    }
+    if tip.is_null() {
+        if !multiple && control == Control::Skip {
+            return crate::reset::replay(ctx, tip, tip, Some(action.head()));
+        }
+        return Err(Error::unsupported("replay onto unborn branch"));
     }
     let dir = ctx.repo.layout.git_dir.join("sequencer");
     if multiple {

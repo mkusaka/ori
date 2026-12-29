@@ -1,6 +1,6 @@
 //! Journal retirement must never recurse through another writer's locks.
 use fori_core::{Error, Lock, Reason, Result};
-use rustix::fs::{AtFlags, CWD, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
 use std::{
     ffi::OsString,
     fs::{self, File},
@@ -137,8 +137,9 @@ fn retire_to(
     if !expected.is_empty() {
         return Err(Error::invalid("journal entry disappeared"));
     }
-    renameat_with(CWD, dir, CWD, private, RenameFlags::NOREPLACE)
-        .map_err(|e| Error::io("retire journal", dir, e.into()))?;
+    let parent = private;
+    let retired = crate::effects::claim::retire(dir, parent).map_err(|e| Error::io("retire journal", dir, e.into()))?;
+    let private = retired.as_path();
     same(private)?;
     for (name, ino) in files {
         let path = private.join(&name);
@@ -154,7 +155,11 @@ fn retire_to(
     }
     before_remove(private)?;
     same(private)?;
-    fs::remove_dir(private).map_err(|e| Error::io("remove", private, e))
+    fs::remove_dir(private).map_err(|e| Error::io("remove", private, e))?;
+    if private != parent {
+        fs::remove_dir(parent).map_err(|e| Error::io("remove", parent, e))?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -194,8 +199,13 @@ fn journal_retirement_boundaries() -> std::result::Result<(), Box<dyn std::error
             });
             assert_eq!(step, fail);
             assert!(result.is_err() && !dir.exists() && private.is_dir());
-            assert_eq!(fs::read_dir(&private)?.count(), names.len().saturating_sub(fail));
-            retire_rebase(&private)?;
+            let child = fs::read_dir(&private)?.next().transpose()?.map(|e| e.path()).filter(|p| p.is_dir());
+            let actual = child.as_ref().unwrap_or(&private);
+            assert_eq!(fs::read_dir(actual)?.count(), names.len().saturating_sub(fail));
+            retire_rebase(actual)?;
+            if child.is_some() {
+                fs::remove_dir(&private)?;
+            }
         }
     }
     fs::remove_dir(root)?;

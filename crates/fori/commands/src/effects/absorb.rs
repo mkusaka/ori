@@ -1,7 +1,6 @@
 //! Every embedded repository is guarded before the first relocation.
 use crate::{output_error, rev_parse, submodule::sync};
 use fori_core::{Error, FileMode, Lock, Result, TempFile};
-use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::{
     fs,
     io::{self, Write},
@@ -60,7 +59,7 @@ impl Prepared {
         }
         // The source lock owns a path inside the directory being moved.
         drop(guard.close()?);
-        renameat_with(CWD, &self.source, CWD, &self.target, RenameFlags::NOREPLACE)
+        super::claim::move_new(&self.source, &self.target)
             .map_err(|e| Error::io("relocate", &self.source, e.into()))?;
         gitfile.persist_new(&self.source)?;
         let file = self.target.join("config");

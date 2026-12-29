@@ -52,6 +52,10 @@ impl<H: HashKind> Session<'_, H> {
             return Err(Error::invalid("apply rebase head changed"));
         }
         let quiet = required("quiet")?.trim_ascii() == b"t";
+        let rerere_auto = read(dir, "rerere-autoupdate")?.map(|v| v.trim_ascii() == b"t");
+        if rerere_auto == Some(true) {
+            crate::working::check_write_config(ctx)?;
+        }
         let mut rewritten = read(dir, "rewritten")?.unwrap_or_default();
         let minimum = revision::minimum(&ctx.repo.config, objects)?;
         let action = super::reflog_action();
@@ -70,7 +74,12 @@ impl<H: HashKind> Session<'_, H> {
             objects,
             refs,
             action: Action::Pick,
-            opts: Options { mail: true, signoff: read(dir, "sign")?.as_deref() == Some(b"t\n"), ..Default::default() },
+            opts: Options {
+                mail: true,
+                rerere_auto,
+                signoff: read(dir, "sign")?.as_deref() == Some(b"t\n"),
+                ..Default::default()
+            },
             minimum,
             strategy: merge::settings(&ctx.repo.config)?,
             rerere: crate::rerere::enabled(ctx)?,

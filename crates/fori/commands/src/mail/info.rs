@@ -286,6 +286,7 @@ fn cut(s: &[u8]) -> bool {
 }
 #[derive(Default)]
 pub(crate) struct Mail {
+    pub(crate) invalid_subject: bool,
     pub(crate) metadata: Vec<u8>,
     pub(crate) message: Vec<u8>,
     pub(crate) patch: Vec<u8>,
@@ -293,8 +294,13 @@ pub(crate) struct Mail {
 }
 impl Mail {
     pub(crate) fn for_quilt(input: &[u8], brackets: bool) -> Result<Self> {
-        Self::parse(input, &Options { brackets, ..Default::default() })
+        let mail = Self::parse(input, &Options { brackets, ..Default::default() })?;
+        if mail.invalid_subject {
+            return Err(Error::invalid(Self::SUBJECT_ERROR));
+        }
+        Ok(mail)
     }
+    pub(crate) const SUBJECT_ERROR: &str = "a NUL byte in 'Subject' is not allowed.";
     #[cfg(test)]
     fn for_am(input: &[u8]) -> Result<Self> {
         Self::parse(input, &Options::default())
@@ -422,7 +428,12 @@ impl Mail {
             mail.record(b"Author: ", &name);
             mail.record(b"Email: ", &email);
         }
-        if let Some(s) = secondary.subject.or(primary.subject) {
+        if let Some(mut s) = secondary.subject.or(primary.subject) {
+            // mailinfo still emits the decoded prefix and patch on a bad subject.
+            if let Some(end) = s.iter().position(|&b| b == 0) {
+                s.truncate(end);
+                mail.invalid_subject = true;
+            }
             for line in subject(&s, opts).split(|&b| b == b'\n') {
                 mail.record(b"Subject: ", line);
             }
@@ -485,6 +496,10 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
         return Ok(ExitStatus::Failure);
     }
     out.write_all(&mail.metadata).map_err(output_error)?;
+    if mail.invalid_subject {
+        eprintln!("error: {}", Mail::SUBJECT_ERROR);
+        return Ok(ExitStatus::Failure);
+    }
     Ok(ExitStatus::Success)
 }
 

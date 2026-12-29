@@ -102,7 +102,7 @@ fn template<H: HashKind>(
     text.extend_from_slice(b"#\n# On branch ");
     text.extend_from_slice(branch);
     text.extend_from_slice(b"\n# All conflicts fixed but you are still merging.\n#\n");
-    changes(ctx, objects, Some(tip), text)
+    append_changes(ctx, objects, Some(tip), text, true)
 }
 
 pub(super) fn changes<H: HashKind>(
@@ -111,7 +111,33 @@ pub(super) fn changes<H: HashKind>(
     tip: Option<Id<H>>,
     text: &mut Vec<u8>,
 ) -> Result<()> {
+    append_changes(ctx, objects, tip, text, false)
+}
+
+fn append_changes<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    tip: Option<Id<H>>,
+    text: &mut Vec<u8>,
+    merge: bool,
+) -> Result<()> {
     let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let mode = match ctx.repo.config.get("status.showuntrackedfiles") {
+        Some(b"no") => fori_work::Untracked::No,
+        Some(b"all") => fori_work::Untracked::All,
+        _ => fori_work::Untracked::Normal,
+    };
+    let sparse = merge && !image.index.is_empty() && ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    let scan = if sparse {
+        let scan = fori_work::scan(&ctx.repo, &image.index, mode)?;
+        let heading = crate::status::sparse_heading(&image, &scan, false)?;
+        text.extend_from_slice(b"# ");
+        text.extend_from_slice(heading.as_bytes());
+        text.extend_from_slice(b"\n#\n");
+        Some(scan)
+    } else {
+        None
+    };
     let mut first = true;
     if tip.is_none() {
         text.extend_from_slice(b"#\n# Initial commit\n#\n");
@@ -134,12 +160,11 @@ pub(super) fn changes<H: HashKind>(
     if !first {
         text.extend_from_slice(b"#\n");
     }
-    let mode = match ctx.repo.config.get("status.showuntrackedfiles") {
-        Some(b"no") => return Ok(()),
-        Some(b"all") => fori_work::Untracked::All,
-        _ => fori_work::Untracked::Normal,
+    let scan = match scan {
+        Some(scan) => scan,
+        None if mode == fori_work::Untracked::No => return Ok(()),
+        None => fori_work::scan(&ctx.repo, &image.index, mode)?,
     };
-    let scan = fori_work::scan(&ctx.repo, &image.index, mode)?;
     let mut names = scan.untracked.iter().peekable();
     if names.peek().is_some() {
         text.extend_from_slice(b"# Untracked files:\n");

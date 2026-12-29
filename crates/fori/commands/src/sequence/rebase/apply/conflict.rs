@@ -74,7 +74,7 @@ pub(super) fn stop<H: HashKind>(
     }
     ctx.out.write_all(&step.output).map_err(crate::output_error)?;
     if machine.rerere {
-        crate::rerere::record::<H>(ctx)?;
+        crate::rerere::record_with::<H>(ctx, machine.opts.rerere_auto)?;
     }
     eprintln!("error: Failed to merge in the changes.");
     ctx.line(&[format!("Patch failed at {number:04} ").as_bytes(), message::subject(&step.text)].concat())?;

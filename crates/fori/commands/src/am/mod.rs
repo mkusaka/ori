@@ -411,6 +411,8 @@ fn execute<'a, H: HashKind>(
             Step::Resume
         } else if letter.author.starts_with(b"Mail System Internal Data <") {
             Step::FolderMetadata
+        } else if letter.info.invalid_subject {
+            Step::Empty
         } else if letter.info.patch.is_empty() {
             match opts.empty {
                 b"drop" => Step::DropEmpty,

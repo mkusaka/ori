@@ -223,6 +223,10 @@ impl State {
         Apply::save(ctx, "info", &letter.info.metadata)?;
         Apply::save(ctx, "msg", &letter.info.message)?;
         Apply::save(ctx, "patch", &letter.info.patch)?;
+        if letter.info.invalid_subject {
+            eprintln!("error: {}", crate::mail::Mail::SUBJECT_ERROR);
+            return Err(Error::invalid("could not parse patch"));
+        }
         Apply::save(ctx, "author-script", &letter.script)?;
         Apply::save(ctx, "final-commit", &letter.message)
     }

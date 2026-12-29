@@ -280,7 +280,7 @@ pub(super) fn stale_temporaries(root: &Path, expiry: u64) -> Result<Vec<Temporar
 
 impl Temporary {
     pub(super) fn prune(self, ctx: &mut Context<'_>, dry: bool, report: bool) -> Result<()> {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use crate::effects::claim;
         let Self { path, stamp, directory } = self;
         if !path.symlink_metadata().is_ok_and(|m| Stamp::from_metadata(&m) == stamp) {
             return Ok(());
@@ -302,17 +302,22 @@ impl Temporary {
         }
         // Claim before descent: never recursively delete a replacement that
         // arrived at the writer's name between the last stat and removal.
-        let claimed = path.with_file_name(format!("tmp_objdir-fori-{}-prune-{}", std::process::id(), stamp.inode));
-        let rename = |from: &Path, to: &Path| renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE);
-        match rename(&path, &claimed) {
-            Ok(()) => (),
+        let private = path.with_file_name(format!("tmp_objdir-fori-{}-prune-{}", std::process::id(), stamp.inode));
+        let claimed = match claim::retire(&path, &private) {
+            Ok(claimed) => claimed,
             Err(rustix::io::Errno::NOENT | rustix::io::Errno::EXIST) => return Ok(()),
             Err(e) => return Err(Error::io("claim temporary directory", &path, e.into())),
+        };
+        if claimed.symlink_metadata().is_ok_and(|m| m.is_dir() && stamp.published_from(&m)) {
+            fs::remove_dir_all(&claimed).map_err(|e| Error::io("prune temporary directory", &claimed, e))?;
+        } else {
+            claim::move_new(&claimed, &path)
+                .map_err(|e| Error::io("restore temporary directory", &claimed, e.into()))?;
         }
-        if !claimed.symlink_metadata().is_ok_and(|m| m.is_dir() && stamp.published_from(&m)) {
-            return rename(&claimed, &path).map_err(|e| Error::io("restore temporary directory", &claimed, e.into()));
+        if claimed != private {
+            fs::remove_dir(&private).map_err(|e| Error::io("remove temporary parent", &private, e))?;
         }
-        fs::remove_dir_all(&claimed).map_err(|e| Error::io("prune temporary directory", &claimed, e))
+        Ok(())
     }
 }
 

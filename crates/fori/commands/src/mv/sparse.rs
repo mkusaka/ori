@@ -6,7 +6,7 @@ use super::{Context, ExitStatus, HashKind, Options, Result, Snapshot, work_path,
 use crate::sparse_checkout::Rules;
 use fori_core::{Error, RepoPath};
 use fori_work::checkout::{Decision, Disk, Mode, PathState, Trees, Worktree, plan};
-use rustix::fs::{self, AtFlags, FileType, RenameFlags};
+use rustix::fs::{self, AtFlags, FileType};
 use std::io::Write;
 
 pub(super) fn check<H: HashKind>(
@@ -196,7 +196,7 @@ fn rename_dirty(root: &std::path::Path, from: &[u8], dest: &[u8], expected: fori
         return Err(Error::invalid("move source changed"));
     }
     let dst = work_path::materialize_parent(root, dest)?;
-    fs::renameat_with(&src.dir, src.leaf, &dst.dir, dst.leaf, RenameFlags::NOREPLACE)
+    crate::effects::claim::move_new_at(&src.dir, src.leaf.as_ref(), &dst.dir, dst.leaf.as_ref())
         .map_err(|e| Error::io("rename", src.leaf, e.into()))
 }
 

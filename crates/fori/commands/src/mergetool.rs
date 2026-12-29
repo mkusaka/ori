@@ -437,8 +437,7 @@ fn resolve<H: HashKind>(
                     match std::fs::remove_dir(&dest) {
                         Ok(()) => (),
                         Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty && dest.join(".git").exists() => {
-                            use rustix::fs::{CWD, RenameFlags, renameat_with};
-                            renameat_with(CWD, &dest, CWD, &orig, RenameFlags::NOREPLACE)
+                            crate::effects::claim::move_new(&dest, &orig)
                                 .map_err(|e| Error::io("back up submodule", &orig, e.into()))?;
                         }
                         Err(e) => return Err(Error::io("remove empty submodule", &dest, e)),
