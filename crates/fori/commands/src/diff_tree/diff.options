@@ -47,4 +47,4 @@
 -r --root --no-commit-id|control traversal and root display
 -c --cc|show combined changes
 --output=<file>|write results to a file
---quiet --exit-code|control output and difference status
+--quiet --exit-code --no-exit-code|control output and difference status

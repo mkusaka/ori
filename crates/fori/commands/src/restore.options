@@ -4,6 +4,7 @@
 -p --patch|select individual hunks
 -2 --ours -3 --theirs|choose a side of an unmerged entry
 -U --unified=<n> --inter-hunk-context=<n>|control patch context and hunk separation
+--ignore-unmerged|leave unmerged entries alone
 -m --merge|recreate conflicts from the index
 --conflict=<style>|choose conflict marker style
 --overlay --no-overlay|control deletion of absent paths
