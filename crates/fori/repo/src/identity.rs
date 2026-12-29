@@ -28,6 +28,12 @@ enum Purpose {
     Reflog,
 }
 
+fn canonical_name(host: &str) -> Option<String> {
+    let hints = dns_lookup::AddrInfoHints { flags: nix::libc::AI_CANONNAME, ..Default::default() };
+    let mut addresses = dns_lookup::getaddrinfo(Some(host), None, Some(hints)).ok()?;
+    addresses.next()?.ok()?.canonname.filter(|name| name.contains('.'))
+}
+
 fn account_email(login: &[u8], purpose: Purpose) -> Result<Vec<u8>> {
     let mut email = login.to_vec();
     email.push(b'@');
@@ -43,9 +49,15 @@ fn account_email(login: &[u8], purpose: Purpose) -> Result<Vec<u8>> {
     }
     match gethostname() {
         Ok(host) if host.as_bytes().contains(&b'.') => email.extend_from_slice(host.as_bytes()),
-        Ok(host) if purpose == Purpose::Reflog => {
-            email.extend_from_slice(host.as_bytes());
-            email.extend_from_slice(b".(none)");
+        Ok(host) => {
+            if let Some(name) = host.to_str().and_then(canonical_name) {
+                email.extend_from_slice(name.as_bytes());
+            } else if purpose == Purpose::Reflog {
+                email.extend_from_slice(host.as_bytes());
+                email.extend_from_slice(b".(none)");
+            } else {
+                return Err(Error::invalid("missing identity email"));
+            }
         }
         Err(_) if purpose == Purpose::Reflog => email.extend_from_slice(b"(none)"),
         _ => return Err(Error::invalid("missing identity email")),

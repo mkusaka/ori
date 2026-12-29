@@ -261,6 +261,8 @@ def move_sparse(version, cone):
             r.setup('sparse-checkout', 'set', '--no-cone', '/inside/')
             r.write('outside/b', b'changed\n')
             yield step('mv', '--sparse', 'outside/b', 'outside/moved')
+            # Force mv to refresh the renamed entry even within the same ctime second.
+            os.utime(r.root / 'inside/a', (1577880000,) * 2)
             yield step('mv', '--sparse', 'inside/a', 'outside/c')
             assert (r.root / 'outside/moved').read_bytes() == b'changed\n'
         yield step('ls-files', '-t')

@@ -124,7 +124,10 @@ impl<H: HashKind> Paths<H> {
         }
         for (i, path) in paths.iter().enumerate() {
             if path.is_empty() {
-                return Ok(old.is_none() && tree == fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?);
+                return Ok(match old {
+                    Some(parent_tree) => tree == parent_tree,
+                    None => tree == fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?,
+                });
             }
             let probe = if probe_first { self.probe(history, id, path) } else { None };
             if probe == Some(false) {

@@ -404,7 +404,10 @@ def connectivity(r):
 
 
 def bloom(r):
+    import os
     seed(r)
+    # Force mv to refresh the renamed entry even within the same ctime second.
+    os.utime(r.root / 'a', (1577880000,) * 2)
     r.setup('mv', 'a', 'b')
     r.setup('commit', '-qm', 'rename')
     r.write('unrelated', b'other\n')

@@ -158,6 +158,11 @@ def argv(exe, cmd):
     return [exe, *(shlex.split(cmd) if isinstance(cmd, str) else cmd)]
 
 
+def stderr_excerpt(msg, limit):
+    # dyld lists the attempted paths and loader reasons after the library name.
+    return msg if b'dyld[' in msg else msg[:limit]
+
+
 class Repo:
     def __init__(self, base, exe, trace, table, seed=None):
         self.base, self.exe, self.trace = base, exe, trace
@@ -228,7 +233,8 @@ class Repo:
                     end = time.monotonic() + TIMEOUT
                     while not marker.exists():
                         if p.poll() is not None:
-                            raise AssertionError((first, 'missed ' + label, p.returncode, p.communicate()[1][:400]))
+                            err = stderr_excerpt(p.communicate()[1], 400)
+                            raise AssertionError((first, 'missed ' + label, p.returncode, err))
                         check(time.monotonic() < end, (first, 'timeout at ' + label))
                         time.sleep(.003)
                 wait_for(hit, point)
@@ -258,7 +264,7 @@ class Repo:
             self.detail.append(str(status))
             self.expect(status in (0, 1, 2, 128, 129, 255), f'{cmd}: abnormal status {status}')
             if want is not None and (status == 0) != want:
-                self.errors.append(f'{cmd}: exit {status} {msg[:180]!r}')
+                self.errors.append(f'{cmd}: exit {status} {stderr_excerpt(msg, 180)!r}')
         if expected_stdout is not None:
             self.expect(out == expected_stdout, f'{first}: wrong body {out[:120]!r}')
         return p.returncode, q.returncode
@@ -1166,6 +1172,8 @@ def main():
         lost = compare(before, r.verify())
         check(not r.errors and set(lost) == {'refs', 'logs'}, ('negative control', lost, r.errors))
         print('PASS negative: detected missing ref + log with clean fsck', flush=True)
+        loader = b'dyld[1]: ' + b'x' * 400 + b' (library not found)'
+        check(stderr_excerpt(loader, 180) == loader, 'truncated loader reason')
         failed = 0
         with ThreadPoolExecutor(args.j) as pool:
             for ok, desc in pool.map(pair, [(name, base, trace, seeds) for name in names]):

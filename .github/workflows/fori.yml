@@ -103,7 +103,7 @@ jobs:
       - *checkout
       - uses: ./crates/fori/ci
         with:
-          http: ${{ matrix.kind == 'sha1-files' }}
+          http: true
       - name: Test HTTPS with disposable certificates and Git http-backend
         if: matrix.kind == 'sha1-files'
         working-directory: crates/fori

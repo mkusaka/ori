@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+dns-lookup.workspace = true
 fori-core.workspace = true
 fori-index.workspace = true
 fori-refs.workspace = true
