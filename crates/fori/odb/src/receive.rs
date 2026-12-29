@@ -50,6 +50,8 @@ impl<H: HashKind> Connectivity<H> for &ObjectStore<H> {
 
 #[derive(Default, Clone, Debug)]
 pub struct ReceiveOptions {
+    /// Retain small bodies for a planned loose installation.
+    pub retain_loose: bool,
     pub fix_thin: bool,
     pub pipe: bool,
     pub compression: Option<i32>,
@@ -148,19 +150,25 @@ struct Item<H: HashKind> {
     resolved: Option<(Id<H>, ObjectKind)>,
     redundant: bool,
 }
+// One writer per wire position: either the scanner or the delta worker.
+const LOOSE_BODY: usize = 4096;
+type LooseBodies = Option<Arc<[std::sync::OnceLock<Vec<u8>>]>>;
+
 struct Batch<H: HashKind> {
+    loose: LooseBodies,
     tail: Vec<u8>,
     items: Vec<Item<H>>,
     checksum: Id<H>,
 }
 fn scan<H: HashKind>(input: impl Read, temp: impl Write, pipe: bool) -> Result<Batch<H>> {
-    scan_pages(input, temp, pipe, None)
+    scan_pages(input, temp, pipe, None, false)
 }
 fn scan_pages<H: HashKind>(
     input: impl Read,
     temp: impl Write,
     pipe: bool,
     mut flight: Option<&mut flight::Producer<H>>,
+    retain_loose: bool,
 ) -> Result<Batch<H>> {
     let mut stream = Incoming::<H, _, _> {
         input: BufReader::with_capacity(65536, input),
@@ -180,6 +188,8 @@ fn scan_pages<H: HashKind>(
     let mut buf = vec![0; 32768];
     let mut state = None;
     let count = u32::from_be_bytes([i, j, k, l]);
+    // Positions stay in wire order even when the resolver drains a page.
+    let loose: LooseBodies = (retain_loose && count <= 100).then(|| (0..count).map(|_| Default::default()).collect());
     let mut page_start = stream.pos;
     let mut deltas = false;
     for remaining in (0..count).rev() {
@@ -195,6 +205,8 @@ fn scan_pages<H: HashKind>(
             Some(z) => Decoder::reuse(&mut stream, z),
             None => Decoder::new(&mut stream),
         };
+        let mut body =
+            (loose.is_some() && hash.is_some() && size <= LOOSE_BODY as u64).then(|| Vec::with_capacity(size as usize));
         let mut left = size;
         let mut work = size;
         loop {
@@ -209,6 +221,9 @@ fn scan_pages<H: HashKind>(
             left = left.checked_sub(n as u64).ok_or_else(invalid)?;
             if let Some((h, _)) = &mut hash {
                 h.update(&buf[..n]);
+                if let Some(bytes) = &mut body {
+                    bytes.extend_from_slice(&buf[..n]);
+                }
             }
         }
         state = Some(decoder.state());
@@ -219,6 +234,9 @@ fn scan_pages<H: HashKind>(
             Some((h, kind)) => Some((h.finish()?, kind)),
             None => None,
         };
+        if let (Some(slots), Some(body)) = (&loose, body) {
+            slots.get((count - remaining - 1) as usize).ok_or_else(invalid)?.set(body).map_err(|_| invalid())?;
+        }
         deltas |= resolved.is_none();
         items.push(Item {
             offset,
@@ -238,7 +256,7 @@ fn scan_pages<H: HashKind>(
             && (remaining == 0 || items.len() >= 128 || stream.pos.saturating_sub(page_start) >= 128 * 1024)
         {
             stream.file.flush().map_err(io_error)?;
-            sender.send(std::mem::take(&mut items))?;
+            sender.send(std::mem::take(&mut items), &loose)?;
             page_start = stream.pos;
         }
     }
@@ -253,7 +271,7 @@ fn scan_pages<H: HashKind>(
     }
     stream.file.write_all(checksum.as_bytes()).map_err(io_error)?;
     stream.file.flush().map_err(io_error)?;
-    Ok(Batch { items, checksum, tail: stream.input.buffer().to_vec() })
+    Ok(Batch { items, checksum, loose, tail: stream.input.buffer().to_vec() })
 }
 
 #[derive(Default)]
@@ -277,6 +295,7 @@ impl Bases {
 }
 #[derive(Default)]
 struct Waiting<H: HashKind> {
+    loose: LooseBodies,
     registered: usize,
     offsets: HashMap<u64, Vec<usize>>,
     refs: HashMap<Id<H>, Vec<usize>>,
@@ -334,11 +353,17 @@ impl<H: HashKind> Resolver<'_, H> {
         key: usize,
         offsets: &HashMap<u64, Vec<usize>>,
         refs: &HashMap<Id<H>, Vec<usize>>,
+        loose: &LooseBodies,
     ) -> Result<(usize, Id<H>, ObjectKind)> {
         let parent = self.parent(items.get(key).ok_or_else(invalid)?).ok_or_else(invalid)?;
         let (_, kind) = items.get(parent).and_then(|item| item.resolved).ok_or_else(invalid)?;
         let data = self.reconstruct(items, key)?;
         let id = hash_object(kind, &data)?;
+        if let Some(slot) = loose.as_ref().and_then(|slots| slots.get(key))
+            && data.len() <= LOOSE_BODY
+        {
+            slot.set(data.to_vec()).map_err(|_| invalid())?;
+        }
         // Only a base for a later wave is worth keeping. Leaves can dwarf the pack.
         if offsets.contains_key(&items.get(key).ok_or_else(invalid)?.offset) || refs.contains_key(&id) {
             self.cache.lock().map_err(|_| invalid())?.remember(key, data, self.limit);
@@ -349,7 +374,7 @@ impl<H: HashKind> Resolver<'_, H> {
         self.advance(items, workers, &mut Waiting::default())
     }
     fn advance(&mut self, items: &mut [Item<H>], workers: usize, waiting: &mut Waiting<H>) -> Result<bool> {
-        let Waiting { registered, offsets, refs } = waiting;
+        let Waiting { registered, offsets, refs, loose } = waiting;
         let mut ready = Vec::new();
         for (key, item) in items.iter().enumerate().skip(*registered) {
             self.offsets.insert(item.offset, key);
@@ -383,7 +408,7 @@ impl<H: HashKind> Resolver<'_, H> {
                 Ok(usize::try_from(item.work).unwrap_or(usize::MAX))
             })?;
             let run = |keys: &[usize]| {
-                keys.iter().map(|&key| self.solve(items, key, offsets, refs)).collect::<Result<Vec<_>>>()
+                keys.iter().map(|&key| self.solve(items, key, offsets, refs, loose)).collect::<Result<Vec<_>>>()
             };
             let results = if chunks.len() < 2 {
                 run(&ready)?

@@ -273,7 +273,7 @@ fn select<'a, H: HashKind>(
     let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let work = sparse.then(|| Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
     let rules = index.extension(b"sdir").map(|_| crate::sparse_checkout::Rules::open(ctx)).transpose()?.flatten();
-    let mut missing = b"".as_slice();
+    let mut candidates = work.as_ref().map(|tree| tree.candidates(true));
     let mut position = 0;
     let mut next = source.get(position)?;
     while let Some(path) = current.map(|entry| entry.path).into_iter().chain(next.map(|(path, _)| path)).min() {
@@ -294,14 +294,14 @@ fn select<'a, H: HashKind>(
             next = source.get(position)?;
         }
         if let Some(entry) = cached.filter(|e| e.flags.skip_worktree) {
-            let Some(work) = &work else {
+            let Some(probe) = &mut candidates else {
                 if spec.matches(path, None)? {
                     return Err(Error::unsupported("restore skip-worktree"));
                 }
                 continue;
             };
             let name = path.strip_suffix(b"/").unwrap_or(path);
-            if work.stat_candidate(RepoPath::new(name)?, &mut missing)?.is_some() {
+            if probe(RepoPath::new(name)?)?.is_some() {
                 return Err(Error::unsupported("materialized sparse restore"));
             }
             if target.is_none_or(|item| item == value(entry)) || !spec.matches(path, None)? {

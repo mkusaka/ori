@@ -46,6 +46,10 @@ fn replacement_link_cannot_redirect_unlink_or_create() -> TestResult {
     fs::remove_file(&victim)?;
     assert!(
         tree.execute(&plan, |_| {
+            let mut probe = tree.candidates(true);
+            assert!(probe(path)?.is_none());
+            assert!(probe(RepoPath::new(b"parent/sibling")?)?.is_none());
+            drop(probe);
             fs::remove_dir(root.join("parent")).unwrap();
             symlink("..", root.join("parent")).unwrap();
             Ok(vec![b"redirected".to_vec()])

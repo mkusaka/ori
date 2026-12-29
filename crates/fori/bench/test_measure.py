@@ -194,6 +194,21 @@ class Measurement(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     symbol_order.check_order(symbols, names, True)
 
+    def test_hour(self):
+        plans = []
+        for ref, ops in [('fori-ci/bench-hour-1', ''), ('main', 'hour')]:
+            output = sp.check_output([sys.executable, bench.HERE / 'shards.py', 'bench', '--runners'],
+                                     env=dict(os.environ, GITHUB_REF_NAME=ref, OPS=ops), text=True)
+            plans.append({k: json.loads(v) for k, v in (line.split('=', 1) for line in output.splitlines())})
+        self.assertEqual(*plans)
+        rows = plans[0]['shards']
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(plans[0]['runners'], shards.runners('main'))
+        labels = {op for r in rows for op in r['ops'].split()}
+        self.assertEqual(len(labels), 10)
+        self.assertTrue(labels <= set(bench.LABELS))
+        self.assertTrue(all(r['hour'] and (r['algo'], r['refs']) == ('sha1', 'files') for r in rows))
+
     def test_design_batches(self):
         import join
 

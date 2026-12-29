@@ -4,7 +4,7 @@ on:
     inputs:
       operations:
         type: string
-        description: Space-separated bench labels (empty for all)
+        description: Space-separated bench labels, hour for the fixed ten rows, or empty for all
   push:
     branches: ['fori-ci/bench**']
 permissions:
@@ -69,7 +69,7 @@ jobs:
         run: python3 crates/fori/bench/shards.py bench --runners >> "$GITHUB_OUTPUT"
   sample:
     needs: plan
-    timeout-minutes: ${{ startsWith(github.ref_name, 'fori-ci/bench-design-') && 90 || 25 }}
+    timeout-minutes: ${{ matrix.shard.hour && 20 || startsWith(github.ref_name, 'fori-ci/bench-design-') && 90 || 25 }}
     strategy:
       # Runners are few and shared with other runs.
       max-parallel: ${{ (startsWith(github.ref_name, 'fori-ci/bench-compact-') || startsWith(github.ref_name, 'fori-ci/ops-compact-')) && 5 || 10 }}
@@ -100,6 +100,7 @@ jobs:
           SIZE: ${{ matrix.shard.size }}
           PAIRS: ${{ matrix.replica.pairs }}
           PACED: ${{ matrix.shard.paced || false }}
+          HOUR: ${{ matrix.shard.hour || false }}
           GIT_DEFAULT_HASH: ${{ matrix.shard.algo || 'sha1' }}
           GIT_DEFAULT_REF_FORMAT: ${{ matrix.shard.refs || 'files' }}
         run: |
@@ -109,9 +110,14 @@ jobs:
             read -ra names <<< "$OPS"
             args=(--ops "${names[@]}")
             if [[ $SIZE == many ]]; then args=(); fi
-            if [[ $GITHUB_REF_NAME == fori-ci/bench-design-* ]]; then args+=(--design); fi
+            if [[ $HOUR == true ]]; then
+              args+=(--design --plain)
+            else
+              args+=(--cold)
+              if [[ $GITHUB_REF_NAME == fori-ci/bench-design-* ]]; then args+=(--design); fi
+            fi
             if [[ $PACED == true ]]; then args+=(--paced); fi
-            python3 crates/fori/bench/bench.py --a "$FORI_GIT" --b "$FORI" --json samples.json --pairs "$PAIRS" --cold --sizes "$SIZE" "${args[@]}"
+            python3 crates/fori/bench/bench.py --a "$FORI_GIT" --b "$FORI" --json samples.json --pairs "$PAIRS" --sizes "$SIZE" "${args[@]}"
           fi
           python3 crates/fori/bench/join.py samples.json | tee summary.md >> "$GITHUB_STEP_SUMMARY"
       - if: ${{ !cancelled() }}

@@ -119,14 +119,25 @@ fn narrow(n: usize) -> Result<u32> {
 
 impl<H: HashKind> Names<H> {
     fn intern(&mut self, id: Id<H>) -> Result<Position> {
-        if let Some(&pos) = self.positions.get(&id) {
-            return Ok(pos);
+        match self.positions.entry(id) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let pos = Position(narrow(self.ids.len())?);
+                self.ids.push(id);
+                Ok(*entry.insert(pos))
+            }
         }
-        let pos = Position(narrow(self.ids.len())?);
-        self.ids.push(id);
-        self.positions.insert(id, pos);
-        Ok(pos)
     }
+}
+
+#[test]
+fn repeated_names_keep_dense_positions() -> Result<()> {
+    let mut names = Names::<fori_core::Sha1>::default();
+    let id = Id::null();
+    assert_eq!(names.intern(id)?, Position(0));
+    assert_eq!(names.intern(id)?, Position(0));
+    assert_eq!(names.ids, [id]);
+    Ok(())
 }
 
 type TreeFilter<'a, H> = dyn FnMut(Option<Id<H>>, Id<H>) -> Result<bool> + Send + 'a;

@@ -62,9 +62,9 @@ def display(root, out, binary, counter, check):
     data = root / "ids"
     data.write_bytes(bench.git("rev-list", "-1001", "--objects", "--no-object-names", "HEAD"))
     launcher = None if check else bench.launcher(root)
-    for name, args in [("patch", ["log", "-1001", "-p"]), ("batch", ["cat-file", "--batch"]),
+    for name, args in [("patch", ["log", "-1001", "-p"]), ("show", ["show"]), ("batch", ["cat-file", "--batch"]),
                        ("headers", ["cat-file", "--batch-check"])]:
-        source = Path(os.devnull) if name == "patch" else data
+        source = Path(os.devnull) if name in ('patch', 'show') else data
         for side, exe in [("git", bench.A), ("fori", binary)]:
             cmd = [exe, *args]
             with source.open("rb") as stream:
@@ -80,7 +80,7 @@ def display(root, out, binary, counter, check):
             row["samples"] = [bench.measure(launcher, cmd, source, 1, False) for _ in range(5)]
             prefix.with_suffix(".json").write_text(json.dumps(row, indent=2))
             with source.open("rb") as stream:
-                file_trace.profile(prefix, cmd, 1, stdin=stream)
+                file_trace.profile(prefix, cmd, 100 if name == 'show' else 1, stdin=stream)
             prefix.with_suffix(".data").unlink()
         print(name, len(expected), "bytes equal")
 

@@ -49,7 +49,15 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         // a tree followed by its parent just before it in the same page.
         const PAGE: usize = 4096;
         let sequential = w.used != 0 && skip.saturating_sub(w.used as u64) < PAGE as u64;
-        let start = if w.used != 0 && !sequential && w.bytes.len() == PAGE { pos & !(PAGE as u64 - 1) } else { pos };
+        let start = if w.used != 0 && !sequential && w.bytes.len() == PAGE {
+            pos & !(PAGE as u64 - 1)
+        } else if w.used != 0 && pos < w.start && w.start - pos < PAGE as u64 {
+            // A newest-first walk can scan a pack backwards. Leave a page
+            // ahead for this object and cover earlier siblings with the rest.
+            pos.saturating_sub((w.bytes.len() - PAGE) as u64)
+        } else {
+            pos
+        };
         if w.bytes.is_empty() {
             w.bytes.resize(PAGE, 0);
         } else if sequential && w.bytes.len() == PAGE {
@@ -110,6 +118,12 @@ fn random_probes_share_a_page_before_scanning() -> io::Result<()> {
     window.cursor(pack, Region { file: &file, pos: 40950, end }).read_exact(&mut actual)?;
     assert_eq!(actual, expected);
     assert_eq!(window.bytes.len(), 65536);
+    for pos in [40900, 40500, 38000, 12000] {
+        file.read_exact_at(&mut expected, pos)?;
+        window.cursor(pack, Region { file: &file, pos, end }).read_exact(&mut actual)?;
+        assert_eq!(actual, expected);
+        assert_eq!(window.start, 0);
+    }
     Ok(())
 }
 

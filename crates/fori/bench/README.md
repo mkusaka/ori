@@ -25,6 +25,21 @@ below 1.2 or a row median below 0.95 fails a complete panel. Incomplete
 intervals use available valid rows only; a passing panel cannot compensate
 for missing panels. A missing server observation invalidates a network row.
 
+### One-hour diagnostic
+
+Dispatch `fori-bench.yml` with `operations: hour`, or use a branch such as
+`fori-ci/bench-hour-perf10-1`. Both select exactly ten warm SHA-1/files rows:
+
+- Kernel: `log`, `log-path`, `rev-list-count`, `show`, `staged` distinguish
+  history output, tree comparisons, traversal, one patch and index reads.
+- Go: `status-clean`, `commit-a`, `switch-far`, `fetch-ssh-little`, `clone-ssh`
+  cover the worktree, recording, sibling writes, loose receive and a full checkout.
+
+Two shards × five replicas × two systems = 20 sample jobs, 20 pairs per row.
+Allow two 20-minute waves at ten concurrent slots, five minutes to plan and
+15 to join, excluding queue delays. Check both per-system summaries for ten
+valid rows. The plain-only selection is not a complete DESIGN verdict.
+
 ### Complete revision
 
 Point all twelve `fori-ci/bench-design-{local,net,upkeep}-{sha1,sha256}-{files,reftable}-1`
@@ -242,7 +257,7 @@ hundredth time. Comparisons are inferred from definite negatives, including
 the root versus the empty tree. Compare plain log to decoration, raw date
 and ID-only controls; do not treat these single profiles as paired timings.
 Before graph creation, `display-*` records five separate warm starts, inflation
-and a CPU profile for `log -1001 -p`, `cat-file --batch` and its header-only
+and a CPU profile for `log -1001 -p`, `show`, `cat-file --batch` and its header-only
 control over objects from the same range. These are diagnostics, not a hash-only
 A/B: the header control also omits decoding and output of the body.
 `python3 bench/log_walk.py --check --fori "$FORI"` only compares output

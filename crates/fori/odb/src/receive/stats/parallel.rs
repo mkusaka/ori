@@ -124,7 +124,7 @@ pub(super) fn scan<H: HashKind>(idx: &PackIndex<H>, file: &File, len: u64) -> Re
     if checksum.as_bytes() != trailer.as_ref() {
         return Err(invalid());
     }
-    Ok(Some(Batch { items, checksum, tail: Vec::new() }))
+    Ok(Some(Batch { items, checksum, loose: None, tail: Vec::new() }))
 }
 
 impl<'a> Page<'a> {

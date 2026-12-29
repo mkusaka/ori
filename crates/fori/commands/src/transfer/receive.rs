@@ -187,9 +187,11 @@ pub(crate) fn install_staged<H: HashKind>(
     if !keep {
         options.keep = None;
     }
+    let loose = !keep && !options.strict && options.promisor.is_none();
+    options.retain_loose = loose;
     let incoming = store.receive(file, &options)?;
     let verified = incoming.verify(&mut boundary.links(store))?;
-    if !keep && !options.strict && options.promisor.is_none() {
+    if loose {
         verified.install_loose()?;
         Ok(None)
     } else {
@@ -734,6 +736,7 @@ fn install<'a, H: HashKind>(
     let receive = if !keep {
         unpack = options.receive.clone();
         unpack.keep = None;
+        unpack.retain_loose = loose;
         &unpack
     } else {
         &options.receive

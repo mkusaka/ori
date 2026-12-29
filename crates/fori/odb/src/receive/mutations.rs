@@ -120,9 +120,53 @@ fn small_leaf_inherits_reconstruction_peak() -> Result<()> {
         pack.extend(compressed(&[base.len() as u8, 1, 1, byte])?);
     }
     checksum::<Sha1>(&mut pack);
-    super::scan_pages(pack.as_slice(), &mut file, false, Some(&mut sender))?;
+    super::scan_pages(pack.as_slice(), &mut file, false, Some(&mut sender), false)?;
     let work = sender.close()?.finish()?.ok_or_else(super::invalid)?;
     assert_eq!(work.items.last().map(|item| item.work), Some(12 + 4 + 1));
+    Ok(())
+}
+
+#[test]
+fn loose_bodies_respect_both_limits() -> Result<()> {
+    for count in [100u32, 101] {
+        let mut pack = b"PACK\0\0\0\x02".to_vec();
+        pack.extend(count.to_be_bytes());
+        for i in 0..count {
+            let extra = u8::from(i == 0);
+            pack.extend([0xb0 + extra, 0x80, 2]);
+            pack.extend(compressed(&vec![i as u8; 4096 + usize::from(extra)])?);
+        }
+        checksum::<Sha1>(&mut pack);
+        let batch = super::scan_pages::<Sha1>(pack.as_slice(), io::sink(), false, None, true)?;
+        if count == 100 {
+            let slots = batch.loose.ok_or_else(super::invalid)?;
+            assert_eq!(slots.len(), 100);
+            assert!(slots.first().is_some_and(|slot| slot.get().is_none()));
+            assert_eq!(slots.last().and_then(|slot| slot.get()), Some(&vec![99; 4096]));
+        } else {
+            assert!(batch.loose.is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn loose_delta_uses_resolved_body_in_wire_order() -> Result<()> {
+    let mut pack = b"PACK\0\0\0\x02\0\0\0\x02\x74".to_vec();
+    pack.extend_from_slice(hash_object::<Sha1>(ObjectKind::Blob, b"a")?.as_bytes());
+    pack.extend(compressed(&[1, 1, 1, b'b'])?);
+    pack.push(0x31);
+    pack.extend(compressed(b"a")?);
+    checksum::<Sha1>(&mut pack);
+    for workers in [1, 4] {
+        let mut file = fori_core::TempFile::new(&std::env::temp_dir(), fori_core::FileMode::Private)?;
+        let mut sender = super::flight::Producer::<Sha1>::new(file.file(), workers, 512)?;
+        let batch = super::scan_pages(pack.as_slice(), &mut file, false, Some(&mut sender), true)?;
+        sender.close()?.finish()?;
+        let slots = batch.loose.ok_or_else(super::invalid)?;
+        assert_eq!(slots.first().and_then(|s| s.get()).map(Vec::as_slice), Some(b"b".as_slice()));
+        assert_eq!(slots.last().and_then(|s| s.get()).map(Vec::as_slice), Some(b"a".as_slice()));
+    }
     Ok(())
 }
 
@@ -172,7 +216,7 @@ fn deltas_finish_while_the_sender_is_paused() -> Result<()> {
         expected: 129,
         data: &pack[second..],
     });
-    super::scan_pages(input, &mut file, false, Some(&mut sender))?;
+    super::scan_pages(input, &mut file, false, Some(&mut sender), false)?;
     let work = sender.close()?.finish()?.ok_or_else(|| Error::invalid("missing resolver"))?;
     assert!(work.items.iter().all(|item| item.resolved.is_some()));
     assert!(work.cache.into_inner().map_err(|_| super::invalid())?.bytes <= 512);

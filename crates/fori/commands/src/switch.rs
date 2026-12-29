@@ -1324,7 +1324,8 @@ fn install_checked<H: HashKind>(
     let mut cached = current.map(|slot| base.index.entry(slot)).transpose()?;
     let (mut left, mut right) = (0usize, 0usize);
     let mut paths = Vec::new();
-    let mut missing_parent = b"".as_slice();
+    let mut probe =
+        work.candidates(nested.is_none() && !ctx.repo.config.entries().any(|(_, k, _)| k.starts_with(b"filter.")));
     let mut expanded_on_disk = false;
     let mut keep_expanded = Vec::new();
     let mut warn_removed = Vec::new();
@@ -1507,7 +1508,7 @@ fn install_checked<H: HashKind>(
                 }
                 // An excluded child behind a file is absent. The parent has its
                 // own checkout decision; never displace it to inspect the child.
-                let actual = match work.stat_candidate(state.path, &mut missing_parent) {
+                let actual = match probe(state.path) {
                     Err(e)
                         if matches!(e.reason(), fori_core::Reason::Io { source, .. } if source.kind() == std::io::ErrorKind::NotADirectory)
                             && work.blocker(state.path)?.is_some() =>
@@ -1614,7 +1615,7 @@ fn install_checked<H: HashKind>(
             // these before locking so conversion failures are still harmless.
             if let Some(out) = changes.as_deref_mut() {
                 let actual = if let Some(e) = entry {
-                    match observed.map_or_else(|| work.stat(state.path), Ok)? {
+                    match observed.map_or_else(|| probe(state.path), Ok)? {
                         None => None,
                         Some(f) if e.mode == 0o160000 && f.mode & 0o170000 == 0o040000 => index,
                         Some(f) if f.mode & 0o170000 == 0o040000 => None,
@@ -1651,7 +1652,7 @@ fn install_checked<H: HashKind>(
         } else if let Some(Some(file)) = observed {
             Some(file)
         } else {
-            match work.stat_candidate(state.path, &mut missing_parent) {
+            match probe(state.path) {
                 Ok(actual) => actual,
                 Err(error) => {
                     let Some(parent) = work.blocker(state.path)? else { return Err(error) };
@@ -1833,6 +1834,7 @@ fn install_checked<H: HashKind>(
     }
     let mut removing = std::collections::HashMap::new();
     drop(cleaner);
+    drop(probe);
     if !blocked.is_empty() && ignore_case {
         for candidate in &paths {
             if candidate.index.is_some()

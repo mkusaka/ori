@@ -485,6 +485,7 @@ def main():
     parser.add_argument("--pairs", type=int, default=2 if TINY else 20)
     parser.add_argument("--cache", type=Path, default=Path.home() / ".cache/fori-packs")
     parser.add_argument("--cold", action="store_true")
+    parser.add_argument('--plain', action='store_true', help='plain reference only')
     parser.add_argument('--design', action='store_true')
     parser.add_argument('--paced', action='store_true')
     parser.add_argument("--ops", nargs="+", choices=LABELS)
@@ -557,7 +558,7 @@ def main():
                 )
                 for ref in (
                     (['plain', 'untrackedCache', 'watcher'] if args.design else ['plain', 'untrackedCache'])
-                    if cacheable and not CONTROL
+                    if cacheable and not CONTROL and not args.plain
                     else ["plain"]
                 ):
                     # Populate the optional extension before taking the snapshot.

@@ -152,8 +152,15 @@ impl<H: HashKind> Verified<'_, H> {
         let mut loose = store.transaction();
         for (key, item) in batch.items.iter().enumerate() {
             let (id, kind) = item.resolved.ok_or_else(super::invalid)?;
-            let data = resolver.reconstruct(&batch.items, key)?;
-            if loose.write(kind, &data)? != id {
+            let decoded;
+            let data = match batch.loose.as_ref().and_then(|slots| slots.get(key)).and_then(|slot| slot.get()) {
+                Some(body) => body.as_slice(),
+                None => {
+                    decoded = resolver.reconstruct(&batch.items, key)?;
+                    decoded.as_slice()
+                }
+            };
+            if loose.write(kind, data)? != id {
                 return Err(super::invalid());
             }
         }
@@ -235,12 +242,13 @@ impl<H: HashKind> ObjectStore<H> {
         )?;
         let limit = options.max_input_size;
         let batch = if limit == 0 {
-            super::scan_pages(input, &mut temp, options.pipe, Some(&mut producer))?
+            super::scan_pages(input, &mut temp, options.pipe, Some(&mut producer), options.retain_loose)?
         } else {
             // Read at most one byte past the boundary. Buffered protocol
             // bytes following the pack do not count against the limit.
             let mut bounded = input.take(limit.saturating_add(1));
-            let result = super::scan_pages(&mut bounded, &mut temp, options.pipe, Some(&mut producer));
+            let result =
+                super::scan_pages(&mut bounded, &mut temp, options.pipe, Some(&mut producer), options.retain_loose);
             if bounded.limit() == 0 && limit != u64::MAX && !matches!(&result, Ok(batch) if !batch.tail.is_empty()) {
                 return Err(too_large(limit));
             }

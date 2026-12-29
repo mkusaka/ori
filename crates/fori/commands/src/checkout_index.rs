@@ -238,6 +238,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     let mut paths = Vec::<PathState<'_, H>>::new();
     let mut blockers = std::collections::BTreeSet::new();
     let mut displaced = Vec::new();
+    let mut probe = tree.candidates(!ctx.repo.config.entries().any(|(_, k, _)| k.starts_with(b"filter.")));
     for entry in entries {
         let path = RepoPath::new(entry.path)?;
         // An earlier occurrence creates the leaf. Only -u refreshes the cached
@@ -251,7 +252,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
             }
             continue;
         }
-        let actual = match tree.stat(path) {
+        let actual = match probe(path) {
             Err(error) if opts.force => {
                 let Some(parent) = tree.blocker(path)? else { return Err(error) };
                 if !opts.existing {
@@ -296,6 +297,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         let target = Some(Item { id: entry.id, mode: entry.mode });
         paths.push(PathState { path, trees: Trees::One, index: target, target, disk });
     }
+    drop(probe);
     let Decision::Ready(mut plan) = plan(paths, Mode::Discard)? else {
         return Err(Error::invalid("checkout-index refused"));
     };

@@ -84,15 +84,18 @@ impl<H: HashKind> Producer<H> {
             observed: None,
         })
     }
-    pub(super) fn send(&mut self, page: Vec<Item<H>>) -> Result<()> {
+    pub(super) fn send(&mut self, page: Vec<Item<H>>, loose: &super::LooseBodies) -> Result<()> {
         if self.workers <= 1 {
-            return self.pending.inline.get_or_insert_with(Default::default).advance(&self.file, self.limit, 1, page);
+            let work = self.pending.inline.get_or_insert_with(Default::default);
+            work.waiting.loose = loose.clone();
+            return work.advance(&self.file, self.limit, 1, page);
         }
         if self.sender.is_none() {
             let (send, recv) = sync_channel(2);
             let file = self.file.try_clone().map_err(io_error)?;
             let limit = self.limit;
             let workers = self.workers;
+            let loose = loose.clone();
             #[cfg(test)]
             let observed = self.observed.take();
             self.pending.task = Some(
@@ -100,6 +103,7 @@ impl<H: HashKind> Producer<H> {
                     .name("pack-deltas".into())
                     .spawn(move || {
                         let mut work = Progress::default();
+                        work.waiting.loose = loose;
                         for page in recv {
                             work.advance(&file, limit, workers, page)?;
                             #[cfg(test)]

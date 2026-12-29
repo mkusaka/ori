@@ -124,6 +124,30 @@ fn cut<H: HashKind>(files: &WriteSet<'_, H>, workers: usize) -> usize {
     middle
 }
 
+#[test]
+fn pages_and_workers_prefer_sibling_runs() -> Result<()> {
+    let tree = Worktree::open(Path::new("."), &Config::default())?;
+    let names = ["a/0", "a/1", "a/2", "a/3", "a/4", "a/5", "a/6", "b/0", "b/1", "b/2", "b/3", "b/4"];
+    let mut plan = Plan::<fori_core::Sha1> {
+        files: Vec::new(),
+        directories: Vec::new(),
+        removals: Vec::new(),
+        prune_only: Vec::new(),
+        edits: Vec::new(),
+    };
+    for name in names {
+        plan.files.push((RepoPath::new(name.as_bytes())?, Item { mode: 0o100644, id: fori_core::Id::null() }));
+    }
+    assert_eq!(cut(&plan.files, 2), 7);
+    let mut pages = Vec::new();
+    tree.execute_sized(&plan, 8, |files, _| {
+        pages.push(files.len());
+        Ok(Written(None))
+    })?;
+    assert_eq!(pages, [7, 5]);
+    Ok(())
+}
+
 fn directory(name: &[u8]) -> &[u8] {
     name.iter().rposition(|&b| b == b'/').and_then(|i| name.get(..i)).unwrap_or_default()
 }
@@ -256,31 +280,35 @@ impl Worktree {
     /// Observe the same leaf that `execute` will address. A blocking parent
     /// isn't a missing file: the driver must plan its removal separately.
     pub fn stat(&self, name: RepoPath<'_>) -> Result<Option<crate::FileStat>> {
-        self.stat_candidate(name, &mut &[][..])
+        self.candidates(false)(name)
     }
 
-    /// Sorted checkout candidates often share an absent parent. Remember
-    /// only negative directory lookups during planning, never permission or
-    /// not-a-directory failures. Execution still opens parents no-follow and
-    /// creates files exclusively, even if a directory appeared meanwhile.
-    pub fn stat_candidate<'a>(&self, name: RepoPath<'a>, missing: &mut &'a [u8]) -> Result<Option<crate::FileStat>> {
-        let bytes = name.as_bytes();
-        if !missing.is_empty() && bytes.starts_with(missing) {
-            return Ok(None);
-        }
-        let mut leaf_seen = false;
-        match self.at(bytes, |dir, leaf| {
-            leaf_seen = true;
-            fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)
-        }) {
-            Ok(stat) => Ok(Some(stat.into())),
-            Err(Errno::NOENT) => {
-                if !leaf_seen && let Some(end) = bytes.iter().rposition(|b| *b == b'/') {
-                    *missing = bytes.get(..=end).ok_or_else(|| Error::invalid("checkout parent"))?;
-                }
-                Ok(None)
+    /// Share a no-follow parent only within a read-only planning pass.
+    /// Disable reuse if a filter or recursive checkout can change the tree.
+    pub fn candidates<'a>(&self, reuse: bool) -> impl FnMut(RepoPath<'a>) -> Result<Option<crate::FileStat>> {
+        let mut parent = None;
+        let mut missing = b"".as_slice();
+        move |name| {
+            let bytes = name.as_bytes();
+            if !missing.is_empty() && bytes.starts_with(missing) {
+                return Ok(None);
             }
-            Err(e) => Err(Error::io("inspect checkout path", path(bytes), e.into())),
+            let result = match self.sibling(bytes, &mut parent) {
+                Ok((dir, leaf)) => fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW),
+                Err(Errno::NOENT) if reuse => {
+                    missing = bytes.get(..=directory(bytes).len()).ok_or_else(|| Error::invalid("checkout parent"))?;
+                    return Ok(None);
+                }
+                Err(e) => Err(e),
+            };
+            if !reuse {
+                parent = None;
+            }
+            match result {
+                Ok(stat) => Ok(Some(stat.into())),
+                Err(Errno::NOENT) => Ok(None),
+                Err(e) => Err(Error::io("inspect checkout path", path(bytes), e.into())),
+            }
         }
     }
 
@@ -620,7 +648,7 @@ impl Worktree {
         directories: &std::collections::HashSet<Vec<u8>>,
     ) -> Result<Option<Error>> {
         if workers > 1 && files.len() > 1 {
-            let mid = files.len() / 2;
+            let mid = cut(files, workers.min(files.len()));
             let (a, b) = files.split_at(mid);
             let (left, right) = bodies.split_at(mid);
             let (x, y) = stats.split_at_mut(mid);
@@ -838,9 +866,15 @@ impl Worktree {
         let mut begin = 0;
         for (i, (name, item)) in plan.files.iter().enumerate() {
             let key = self.ignore_case.then(|| self.collision_key(*name));
-            let directory = key.as_ref().is_some_and(|k| directories.contains(k.as_ref()));
+            let is_dir = key.as_ref().is_some_and(|k| directories.contains(k.as_ref()));
             let prior = key.and_then(|k| folded.insert(k, i));
-            if begin < i && (i - begin == page_size || prior.is_some() || directory) {
+            // Finish a nearly full page between directories, not mid-run.
+            let boundary = i - begin >= page_size - page_size / 8
+                && plan
+                    .files
+                    .get(i - 1)
+                    .is_some_and(|(prev, _)| directory(prev.as_bytes()) != directory(name.as_bytes()));
+            if begin < i && (i - begin == page_size || boundary || prior.is_some() || is_dir) {
                 let files = plan.files.get(begin..i).ok_or_else(|| Error::invalid("checkout batch"))?;
                 let out = stats.get_mut(begin..i).ok_or_else(|| Error::invalid("checkout stats"))?;
                 let Written(error) = load(
@@ -858,7 +892,7 @@ impl Worktree {
                 failure = error;
                 begin = i;
             }
-            if directory {
+            if is_dir {
                 if self.cloning && self.stat(*name)?.is_some_and(|file| file.mode & 0o170000 == 0o040000) {
                     let mut prefix = self.fold(*name);
                     prefix.push(b'/');

@@ -96,6 +96,16 @@ def format_panels():
     ]
 
 
+def hour():
+    return [
+        dict(id='hour-' + size, size=size, ops=ops, hour=True, algo='sha1', refs='files')
+        for size, ops in [
+            ('linux', 'log log-path rev-list-count show staged'),
+            ('go', 'status-clean commit-a switch-far fetch-ssh-little clone-ssh'),
+        ]
+    ]
+
+
 def design(batch, algo, refs):
     if algo not in ('sha1', 'sha256') or refs not in ('files', 'reftable'):
         raise ValueError('invalid storage')
@@ -180,8 +190,12 @@ if __name__ == "__main__":
     selection = bench.HERE / "select.txt"
     if not selected and selection.exists() and os.getenv("GITHUB_REF_NAME") != "main":
         selected = selection.read_text()
-    rows = plan(args.mode, selected)
     ref = os.getenv("GITHUB_REF_NAME", "")
+    if args.mode == 'bench' and (selected.strip() == 'hour' or ref.startswith('fori-ci/bench-hour-')):
+        ref = 'fori-ci/bench-hour-'
+        rows = hour()
+    else:
+        rows = plan(args.mode, selected)
     if args.mode == "bench" and ref.startswith(
         ("fori-ci/bench-compact-", "fori-ci/ops-compact-")
     ):
