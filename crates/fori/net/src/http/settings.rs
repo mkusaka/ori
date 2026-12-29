@@ -253,8 +253,25 @@ impl Settings {
     }
 }
 
+const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Decode only canonical Basic headers for credential echo checks.
+pub fn basic_fields(header: &[u8]) -> Option<Vec<u8>> {
+    let encoded = header.strip_prefix(b"Basic ")?;
+    let mut decoded = Vec::new();
+    let (mut bits, mut count) = (0u16, 0);
+    for byte in encoded.iter().take_while(|&&b| b != b'=') {
+        bits = (bits << 6) | ALPHABET.iter().position(|b| b == byte)? as u16;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            decoded.push((bits >> count) as u8);
+        }
+    }
+    (basic(&decoded).ok()? == header).then_some(decoded)
+}
+
 pub fn basic(credentials: &[u8]) -> io::Result<Vec<u8>> {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = b"Basic ".to_vec();
     for chunk in credentials.chunks(3) {
         let mut data = [0; 4];

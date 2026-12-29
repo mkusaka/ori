@@ -1,28 +1,49 @@
 use super::super::http_settings::Retry;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-// IMF-fixdate and the equivalent zero-offset date used by Git's HTTP tests.
+// Git delegates Retry-After and cookie expiry to the same HTTP date parser.
 pub(super) fn date(text: &str) -> Option<u64> {
     let mut words = text.split_ascii_whitespace();
-    words.next()?.strip_suffix(',')?;
-    let day = words.next()?.parse::<u64>().ok()?;
-    let month = words.next()?;
+    let first = words.next()?;
+    let (day, month, year, clock) = if first.ends_with(',') || first.starts_with(|c: char| c.is_ascii_digit()) {
+        let field = if first.ends_with(',') { words.next()? } else { first };
+        if let Some((day, rest)) = field.split_once('-') {
+            let (month, year) = rest.split_once('-')?;
+            (day, month, year, words.next()?)
+        } else {
+            (field, words.next()?, words.next()?, words.next()?)
+        }
+    } else {
+        // asctime: Sun Nov  6 08:49:37 1994
+        let month = words.next()?;
+        let day = words.next()?;
+        let clock = words.next()?;
+        (day, month, words.next()?, clock)
+    };
+    if let Some(zone) = words.next()
+        && (!zone.eq_ignore_ascii_case("GMT") && !zone.eq_ignore_ascii_case("UTC") && zone != "+0000"
+            || words.next().is_some())
+    {
+        return None;
+    }
+    let day = day.parse::<u64>().ok()?;
     let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
         .iter()
         .position(|m| month.eq_ignore_ascii_case(m))?;
-    let year = words.next()?.parse::<u64>().ok()?;
-    let mut time = words.next()?.split(':');
+    if !year.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year = match (year.len(), year.parse::<u64>().ok()?) {
+        (2, y @ 0..=70) => 2000 + y,
+        (2, y) => 1900 + y,
+        (4, y @ 1601..=9999) => y,
+        _ => return None,
+    };
+    let mut time = clock.split(':');
     let hour = time.next()?.parse::<u64>().ok()?;
     let minute = time.next()?.parse::<u64>().ok()?;
     let second = time.next()?.parse::<u64>().ok()?;
-    if time.next().is_some()
-        || !matches!(words.next()?, "GMT" | "+0000")
-        || words.next().is_some()
-        || !(1601..=9999).contains(&year)
-        || hour >= 24
-        || minute >= 60
-        || second >= 60
-    {
+    if time.next().is_some() || hour >= 24 || minute >= 60 || second >= 60 {
         return None;
     }
     let leaps = |y: u64| y / 4 - y / 100 + y / 400;
@@ -39,8 +60,13 @@ pub(super) fn date(text: &str) -> Option<u64> {
 
 fn requested(value: &str, now: u64) -> Option<u64> {
     let value = value.trim_ascii();
-    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
-        return Some(value.parse().unwrap_or(u64::MAX));
+    // A positive decimal prefix wins even on a date without a weekday.
+    let digits = value.len() - value.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits != 0 {
+        let seconds = value[..digits].parse().unwrap_or(u64::MAX);
+        if seconds != 0 || digits == value.len() {
+            return Some(seconds);
+        }
     }
     Some(date(value)?.saturating_sub(now))
 }
@@ -76,6 +102,20 @@ pub(super) fn delay(policy: &Retry, attempt: u32, header: Option<u64>) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obsolete_dates() {
+        for value in ["Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994", "Sun, 06 Nov 1994 08:49:37"] {
+            assert_eq!(requested(value, 784111776), Some(1));
+        }
+        assert_eq!(requested("06 Nov 1994 08:49:37 GMT", 784111776), Some(6));
+        assert_eq!(requested("0invalid", 0), None);
+        assert_eq!(date("Thu, 01-Jan-70 00:00:00 GMT"), Some(3155760000));
+        assert_eq!(date("Fri, 01-Jan-71 00:00:00 GMT"), Some(31536000));
+        assert_eq!(date("Sun, 29-Feb-99 00:00:00 GMT"), None);
+        assert_eq!(date("Sun Nov 6 08:49:37 1994 GMT extra"), None);
+        assert_eq!(date("06 Nov 1994 08:49:37 -0100"), None);
+    }
 
     #[test]
     fn retry_budget() {

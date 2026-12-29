@@ -18,9 +18,15 @@ pub(crate) struct Controls<'a> {
     pub atomic: bool,
 }
 
+struct Listed {
+    name: Vec<u8>,
+    hex: Vec<u8>,
+    peeled: Option<Vec<u8>>,
+}
+
 pub(crate) struct Batch {
     helper: Helper,
-    refs: Vec<(Vec<u8>, Vec<u8>)>,
+    refs: Vec<Listed>,
     head: Option<Vec<u8>>,
     force: HashSet<Vec<u8>>,
 }
@@ -55,29 +61,45 @@ impl Helper {
             let Depth::Absolute(n) = depth else { return Err(Error::unsupported("relative helper depth")) };
             self.option(&format!("depth {n}"), true)?;
         }
+        if self.object_format {
+            self.option("object-format true", false)?;
+        }
         self.upload.input.write_all(if push { b"list for-push\n" } else { b"list\n" }).map_err(transport_error)?;
         let mut input = BufReader::new(&mut self.upload.output);
-        let mut refs = Vec::new();
+        let mut refs: Vec<Listed> = Vec::new();
+        let mut format_seen = false;
         let mut head = None;
         let mut names = HashSet::new();
         let mut remaining = 16 << 20;
+        let mut rows = 0;
         loop {
             let row = line(&mut input)?;
-            if row.len() > remaining {
-                return Err(Error::invalid("oversized helper list"));
-            }
-            remaining -= row.len();
             if row.is_empty() {
                 break;
             }
+            rows += 1;
+            if row.len() > remaining || rows > 65536 {
+                return Err(Error::invalid("oversized helper list"));
+            }
+            remaining -= row.len();
             let mut fields = row.split(|b| *b == b' ');
             let value = fields.next().unwrap_or_default();
-            let name = fields.next().ok_or_else(|| Error::invalid("missing helper ref"))?;
-            if fields.next().is_some() || names.len() >= 65536 || !names.insert(name.to_vec()) {
-                return Err(Error::invalid("unsupported or duplicate helper ref"));
+            if value.starts_with(b":") {
+                if value == b":object-format" {
+                    if format_seen || !names.is_empty() || row != b":object-format sha1" {
+                        return Err(Error::unsupported("expected one initial SHA-1 helper format"));
+                    }
+                    format_seen = true;
+                }
+                continue;
             }
-            if name != b"HEAD" {
-                fori_refs::RefName::qualified(name)?;
+            let name = fields.next().ok_or_else(|| Error::invalid("missing helper ref"))?;
+            // Unknown attributes are optional. 'unchanged' needs the prior local mapping.
+            if fields.any(|attr| attr == b"unchanged") {
+                return Err(Error::unsupported("unchanged helper ref"));
+            }
+            if !names.insert(name.to_vec()) {
+                return Err(Error::invalid("duplicate helper ref"));
             }
             if name == b"HEAD"
                 && let Some(target) = value.strip_prefix(b"@")
@@ -88,18 +110,27 @@ impl Helper {
                 if Id::<fori_core::Sha1>::parse(value)?.is_null() {
                     return Err(Error::invalid("null helper ref"));
                 }
-                refs.push((name.to_vec(), value.to_vec()));
+                if let Some(tag) = name.strip_suffix(b"^{}") {
+                    // A peel describes the preceding tag, never a separate fetch target.
+                    let Some(last) = refs.last_mut().filter(|r| r.name == tag && tag.starts_with(b"refs/tags/")) else {
+                        return Err(Error::invalid("unmatched peeled helper tag"));
+                    };
+                    last.peeled = Some(value.to_vec());
+                    continue;
+                }
+                if name != b"HEAD" {
+                    fori_refs::RefName::qualified(name)?;
+                }
+                refs.push(Listed { name: name.to_vec(), hex: value.to_vec(), peeled: None });
             }
         }
         if !input.buffer().is_empty() {
             return Err(Error::invalid("trailing helper list data"));
         }
         if let Some(target) = &head {
-            let (_, id) = refs
-                .iter()
-                .find(|(name, _)| name == target)
-                .ok_or_else(|| Error::invalid("missing helper HEAD target"))?;
-            refs.insert(0, (b"HEAD".to_vec(), id.clone()));
+            let row =
+                refs.iter().find(|r| &r.name == target).ok_or_else(|| Error::invalid("missing helper HEAD target"))?;
+            refs.insert(0, Listed { name: b"HEAD".to_vec(), hex: row.hex.clone(), peeled: None });
         }
         Ok(Box::new(Batch { helper: self, refs, head, force: HashSet::new() }))
     }
@@ -107,9 +138,10 @@ impl Helper {
 
 impl Batch {
     pub(crate) fn emit<H: HashKind>(&self, mut emit: impl FnMut(Reference<'_, H>) -> io::Result<()>) -> io::Result<()> {
-        for (name, hex) in &self.refs {
+        for Listed { name, hex, peeled } in &self.refs {
             let symref = if name == b"HEAD" { self.head.as_deref() } else { None };
-            emit(Reference { name, id: Some(Id::parse(hex).map_err(io::Error::other)?), symref, peeled: None })?;
+            let peeled = peeled.as_deref().map(Id::parse).transpose().map_err(io::Error::other)?;
+            emit(Reference { name, id: Some(Id::parse(hex).map_err(io::Error::other)?), symref, peeled })?;
         }
         Ok(())
     }
@@ -120,7 +152,7 @@ impl Batch {
     pub(crate) fn fetch<H: HashKind>(mut self, wants: &[Id<H>]) -> Result<(std::fs::File, Vec<Id<H>>)> {
         let mut missing: HashSet<_> = wants.iter().copied().collect();
         let mut commands = Vec::new();
-        for (name, hex) in self.refs.iter().rev() {
+        for Listed { name, hex, .. } in self.refs.iter().rev() {
             if missing.remove(&Id::parse(hex)?) {
                 commands.extend_from_slice(b"fetch ");
                 commands.extend(hex);
