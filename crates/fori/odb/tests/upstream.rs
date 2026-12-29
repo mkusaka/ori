@@ -83,6 +83,26 @@ impl Repo {
 }
 
 #[test]
+fn alternate_boundary_does_not_require_a_readable_seventh_link() -> Test {
+    let repo = Repo::new::<Sha1>("alternate-boundary")?;
+    let root = repo.objects().canonicalize()?;
+    let mut parent = root.clone();
+    for n in 1..=6 {
+        let child = root.join(format!("store-{n}"));
+        fs::create_dir_all(child.join("info"))?;
+        fs::write(parent.join("info/alternates"), child.as_os_str().as_encoded_bytes())?;
+        parent = child;
+    }
+    fs::create_dir(parent.join("info/alternates"))?;
+    let store = ObjectStore::<Sha1>::open(&root, &StoreOptions::default())?;
+    assert_eq!(store.dirs().count(), 7);
+    assert_eq!(store.dirs().last(), Some(parent.as_path()));
+    // The same file is required when this directory is itself the primary store.
+    assert!(ObjectStore::<Sha1>::open(&parent, &StoreOptions::default()).is_err());
+    Ok(())
+}
+
+#[test]
 fn prefix_matches_loose_and_packed_alternates() -> Test {
     let repo = Repo::new::<Sha1>("prefix")?;
     let other = Repo::new::<Sha1>("prefix-alt")?;

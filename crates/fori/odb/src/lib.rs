@@ -1,6 +1,7 @@
 //! Loose objects, packs, their indexes; writing and receiving packs.
 #![forbid(unsafe_code)]
 
+mod alternates;
 mod batch;
 mod binary_patch;
 pub use binary_patch::BinaryPatch;
@@ -75,63 +76,6 @@ pub struct ObjectStore<H: HashKind> {
     empty_tree: Id<H>,
 }
 
-fn unquote(line: &[u8]) -> Option<Vec<u8>> {
-    let mut input = line.strip_prefix(b"\"")?.strip_suffix(b"\"")?.iter().copied();
-    let mut path = Vec::new();
-    while let Some(ch) = input.next() {
-        if ch != b'\\' {
-            path.push(ch);
-            continue;
-        }
-        let value = match input.next()? {
-            b'a' => 7,
-            b'b' => 8,
-            b't' => 9,
-            b'n' => 10,
-            b'v' => 11,
-            b'f' => 12,
-            b'r' => 13,
-            c @ (b'\\' | b'"') => c,
-            a @ b'0'..=b'3' => {
-                let b = input.next()?;
-                let c = input.next()?;
-                if !(b'0'..=b'7').contains(&b) || !(b'0'..=b'7').contains(&c) {
-                    return None;
-                }
-                ((a - b'0') << 6) | ((b - b'0') << 3) | (c - b'0')
-            }
-            _ => return None,
-        };
-        path.push(value);
-    }
-    Some(path)
-}
-
-fn alternatives(root: &Path, dirs: &mut Vec<PathBuf>, parent: &Path, depth: usize) -> Result<()> {
-    if depth > 5 {
-        return Ok(());
-    }
-    let path = parent.join("info/alternates");
-    let data = match fs::read(&path) {
-        Ok(data) => data,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(Error::io("read", path, e)),
-    };
-    for line in data.split(|b| *b == b'\n') {
-        if line.is_empty() || line.starts_with(b"#") {
-            continue;
-        }
-        let decoded = unquote(line);
-        let candidate = parent.join(std::ffi::OsStr::from_bytes(decoded.as_deref().unwrap_or(line)));
-        let Ok(dir) = candidate.canonicalize() else { continue };
-        if dir != root && !dirs.contains(&dir) && dir.is_dir() {
-            dirs.push(dir.clone());
-            alternatives(root, dirs, &dir, depth + 1)?;
-        }
-    }
-    Ok(())
-}
-
 fn loose_path<H: HashKind>(root: &Path, id: &Id<H>) -> PathBuf {
     let hex = id.hex();
     let (dir, name) = hex.as_str().split_at(2);
@@ -158,15 +102,7 @@ impl<H: HashKind> ObjectStore<H> {
         if !(-1..=9).contains(&options.compression.unwrap_or(1)) {
             return Err(Error::invalid("invalid compression level"));
         }
-        let mut alternates = Vec::new();
-        for dir in &options.alternates {
-            let Ok(dir) = dir.canonicalize() else { continue };
-            if dir != root && !alternates.contains(&dir) && dir.is_dir() {
-                alternates.push(dir.clone());
-                alternatives(&root, &mut alternates, &dir, 1)?;
-            }
-        }
-        alternatives(&root, &mut alternates, &root, 0)?;
+        let alternates = alternates::collect(&root, &options.alternates)?;
         let empty_tree = fori_core::hash_object(ObjectKind::Tree, b"")?;
         Ok(Self { root, alternates, options: options.clone(), packs: pack::Packs::default(), empty_tree })
     }
