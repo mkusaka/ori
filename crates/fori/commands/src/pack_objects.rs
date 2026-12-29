@@ -786,7 +786,9 @@ fn select<H: HashKind>(
                 eprintln!("warning: lazy fetching disabled; some objects may not be available");
             }
         })?;
-        if !missing.is_empty() && std::env::var_os("GIT_NO_LAZY_FETCH").is_some() {
+        // upload-pack leaves the variable unset for trusted repositories.
+        // missing() already rejects disabled and quarantined fetches.
+        if !missing.is_empty() {
             crate::transfer::promisor::ensure(ctx, store, missing.clone())?;
             let mut omit = HashSet::new();
             for id in missing {

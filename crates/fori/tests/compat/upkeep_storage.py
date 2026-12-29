@@ -2532,6 +2532,38 @@ def check_pack_filters(repo, tool):
     pack_members(repo, tool, '--all', '--path-walk', '--use-bitmap-index')
 
 
+def check_pack_lazy_filter(repo, tool):
+    git = repo.setup
+    repo.write('small', b'abc')
+    repo.write('large', b'z' * 6000)
+    git('add', '.')
+    git('commit', '-qm', 'sizes')
+    git('config', 'uploadpack.allowFilter', 'true')
+    git('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    expected = set(git('rev-parse', 'HEAD', 'HEAD^{tree}', 'HEAD:small').splitlines())
+    for path, setting in [('trusted', None), ('enabled', '0')]:
+        git('clone', '-qn', '--filter=blob:none', repo.root.as_uri(), path)
+        args = ['-C', path, 'pack-objects', '--revs', '--stdout', '--thin', '--delta-base-offset',
+                '--quiet', '--filter=blob:limit=5120']
+        packs = repo.root / path / '.git/objects/pack'
+        before = set(packs.iterdir())
+        for key, value, warning in [('GIT_NO_LAZY_FETCH', '1', b'lazy fetching disabled'),
+                                    ('GIT_INTERNAL_LAZY_FETCH_DEPTH', '5', b'too many nested lazy fetches')]:
+            repo.env[key] = value
+            code, out, err = repo.call(tool, args, b'HEAD\n')
+            del repo.env[key]
+            assert code == 128 and not out and warning in err and set(packs.iterdir()) == before, err
+        if setting:
+            repo.env['GIT_NO_LAZY_FETCH'] = setting
+        code, out, err = repo.call(tool, args, b'HEAD\n')
+        repo.env.pop('GIT_NO_LAZY_FETCH', None)
+        assert code == 0 and set(packs.iterdir()) != before, err
+        pack = repo.write(path + '.pack', out)
+        git('index-pack', pack.name)
+        rows = git('show-index', data=pack.with_suffix('.idx').read_bytes())
+        assert {line.split()[1] for line in rows.splitlines()} == expected
+
+
 def check_pack_missing(repo, tool):
     missing = repo.setup('hash-object', '--stdin', data=b'absent').strip()
     tree = repo.setup('mktree', '--missing', data=b'100644 blob '+missing+b'\tfile\n')
@@ -3044,6 +3076,7 @@ def main():
                   'pack-window',
                   'midx-retune',
                   'stale-pack-bitmap',
+                  'pack-lazy-filter',
                   'pack-sources', 'pack-missing', 'pack-filters', 'pack-follow', 'incremental-midx', 'named-bitmap', 'wire-filters',
                   'layer-bitmap',
                   'tree-checkout',
@@ -3236,6 +3269,8 @@ def main():
                 check_bitmap_walk(repo, args.fori.resolve())
             elif case == 'pack-sources':
                 check_pack_sources(repo, args.fori.resolve())
+            elif case == 'pack-lazy-filter':
+                check_pack_lazy_filter(repo, args.fori.resolve())
             elif case == 'pack-missing':
                 check_pack_missing(repo, args.fori.resolve())
             elif case == 'pack-filters':
