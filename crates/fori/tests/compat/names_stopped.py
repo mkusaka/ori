@@ -5,7 +5,21 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import writers
 from overlap import FORI, Repo, build_trace, check, require_dynamic
+
+
+def fail_close(r, command, lock, error):
+    # Index refreshes can change the global close ordinal before the stash locks.
+    with TemporaryDirectory(dir=r.base) as tmp:
+        events, hit = Path(tmp) / 'events', Path(tmp) / 'hit'
+        events.touch()
+        with patch.dict(r.env, r.trace, OV_IO_LOG=str(events), OV_IO_OP='close', OV_IO_LEAF=str(lock),
+                        OV_IO_NTH='1', OV_IO_ERR=str(error), OV_IO_HIT=str(hit)):
+            result = r.run(command, exe=FORI)
+        check(hit.is_dir() and result.returncode and b'close' in result.stderr, result)
+    check(not list(r.dot.rglob('*.lock')), result)
+    return result
 
 
 def deletion_close(base, trace, command):
@@ -18,14 +32,9 @@ def deletion_close(base, trace, command):
     packed = r.dot / 'packed-refs'
     before = log.read_bytes(), packed.read_bytes()
     locks = ('refs/stash.lock', 'logs/refs/stash.lock')
-    for i, lock in enumerate(locks):
-        events, hit = base / f'events{i}', base / f'hit{i}'
-        events.touch()
-        with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP='close', OV_IO_LEAF=str(r.dot / lock),
-                        OV_IO_NTH='1', OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit)):
-            result = r.run(command, exe=FORI)
-        check(hit.is_dir() and result.returncode and b'close' in result.stderr, result)
-        check(not result.stdout and not list(r.dot.rglob('*.lock')), result)
+    for lock in locks:
+        result = fail_close(r, command, r.dot / lock, errno.EIO)
+        check(not result.stdout, result)
         check((log.read_bytes(), packed.read_bytes()) == before and r.oid('refs/stash') == tip, lock)
     r.overlap(command, 'unlink logs/refs/stash', 'update-ref refs/stash HEAD',
               pause_candidate=True, held=locks, success=(True, False))
@@ -34,6 +43,24 @@ def deletion_close(base, trace, command):
         check(r.run('show-ref --verify --quiet refs/stash').returncode == 1, command)
     else:
         check(r.oid('refs/stash') == tip, command)
+
+
+def pop_close(base, trace, algorithm):
+    for i, lock in enumerate(('refs/stash.lock', 'logs/refs/stash.lock')):
+        r = Repo(base / str(i), FORI, trace, False, algorithm=algorithm)
+        command, _ = writers.prepare(r, 'pop-untracked')
+        log = r.dot / 'logs/refs/stash'
+        before = log.read_bytes()
+        result = fail_close(r, command, r.dot / lock, errno.ENOSPC)
+        check(result.returncode == 128 and b'Dropped' not in result.stdout, result)
+        writers.check_first_failure(r, 'pop-untracked', result)
+        check(getattr(r, 'first_stash', None) == r.selected.encode() and log.read_bytes() == before, result)
+        # The worktree was already restored. Drop only the verified entry, never replay the pop.
+        check(not writers.recovery(r, 'pop-untracked') and r.oid(':two') == r.oid('HEAD:two'), lock)
+        r.run('stash drop', exe=FORI).check_returncode()
+        writers.check_publication(r, 'pop-untracked')
+        check(not log.exists() and not list(r.dot.rglob('*.lock')), lock)
+        r.git('fsck --full --strict')
 
 
 def failed_list(base, trace, command):
@@ -125,6 +152,7 @@ if __name__ == '__main__':
         trace = build_trace(root)
         require_dynamic(FORI, trace, root)
         for algo in ('sha1', 'sha256'):
+            pop_close(root / f'pop-{algo}', injection, algo)
             for tables in (False, True):
                 branch_races(root / f'{algo}-{tables}', trace, tables, algo)
         print('Stopped branch changes passed in all four formats')
