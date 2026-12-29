@@ -32,7 +32,7 @@ pub(super) fn write<H: HashKind>(
     let maps = if plan.write_bitmap {
         // No prior pack hash caches to inherit for a standalone output.
         Some(
-            bitmap::Bitmaps::for_midx(ctx, store, &selection.ids, &[])?
+            bitmap::Bitmaps::for_midx(ctx, store, &selection.ids, &[], None)?
                 .ok_or_else(|| Error::unsupported("incomplete named bitmap closure"))?,
         )
     } else {

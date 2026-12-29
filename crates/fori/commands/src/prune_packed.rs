@@ -102,6 +102,12 @@ pub(super) struct Pack<H: HashKind> {
     verification: Verification,
 }
 impl<H: HashKind> Pack<H> {
+    pub(super) fn mark(&self, ids: &mut std::collections::HashSet<Id<H>>) -> Result<()> {
+        for row in 0..self.catalog.count() {
+            ids.insert(self.catalog.id(row)?);
+        }
+        Ok(())
+    }
     pub(super) fn size(&self) -> u64 {
         self.pack.len
     }

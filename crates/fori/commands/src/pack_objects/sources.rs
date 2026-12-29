@@ -7,6 +7,56 @@ use std::io::BufRead;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
+// Loosening is independent of output membership: even without --local,
+// a kept or borrowed packed copy protects an otherwise unreachable ID.
+pub(super) fn loosen<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    plan: &Plan,
+    ids: &[Id<H>],
+    expiry: u64,
+) -> Result<()> {
+    let mut protected = ids.iter().copied().collect::<HashSet<_>>();
+    let mut ages = crate::repack::cruft::Ages::default();
+    for (i, dir) in store.dirs().enumerate() {
+        for mut pack in prune_packed::midx_catalogs::<H>(&dir.join("pack"))? {
+            pack.verify()?;
+            if i != 0
+                || pack.path.file_name().is_some_and(|name| plan.keep.contains(name))
+                || prune_packed::Stamp::get(&pack.path.with_extension("keep"))?.is_some()
+            {
+                pack.mark(&mut protected)?;
+            } else {
+                ages.packed(&pack, None, &protected)?;
+            }
+        }
+    }
+    let mut recent = HashSet::new();
+    if expiry != 0 {
+        let mut tips = prune::recent(ctx, store)?;
+        tips.extend(ages.ids().copied().filter(|id| ages.age(id).is_some_and(|t| u64::from(t) > expiry)));
+        count_objects::loose_files::<H>(&ctx.repo.layout.objects_dir, |path, id| {
+            if let Some(id) = id
+                && let Some(stamp) = prune_packed::Stamp::get(path)?
+                && !stamp.older_than_or_equal(expiry)
+            {
+                tips.push(id);
+            }
+            Ok(())
+        })?;
+        prune::mark(store, tips, &mut recent)?;
+    }
+    let mut data = Vec::new();
+    let mut reader = store.reader();
+    for &id in ages.ids() {
+        if !protected.contains(&id) && (expiry == 0 || recent.contains(&id)) {
+            let kind = reader.read(&id, &mut data)?;
+            store.write_loose_copy(id, kind, &data, ages.age(&id))?;
+        }
+    }
+    Ok(())
+}
+
 // Use the same worktree, ref/log and index readers as prune::mark_for_pack.
 pub(super) fn roots<H: HashKind>(
     ctx: &Context<'_>,
@@ -100,9 +150,7 @@ pub(super) fn cruft<H: HashKind>(
             // Unknown packs do not seed expiry, but do not stop rescue either.
             &mut unlisted
         };
-        for row in 0..pack.catalog.count() {
-            skip.insert(pack.catalog.id(row)?);
-        }
+        pack.mark(skip)?;
     }
     // Git repack passes its completed, not-yet-renamed output on stdin.
     // Only an explicit fresh name may exclude it here, never from pruning.
@@ -241,9 +289,7 @@ impl<H: HashKind> Sources<H> {
                     }
                 }
                 if plan.follow && !open.is_empty() && stop {
-                    for row in 0..pack.catalog.count() {
-                        closed.insert(pack.catalog.id(row)?);
-                    }
+                    pack.mark(&mut closed)?;
                 } else if traverse || (include && !plan.incremental && (!omit || plan.follow)) {
                     for row in 0..pack.catalog.count() {
                         ids.push(pack.catalog.id(row)?);

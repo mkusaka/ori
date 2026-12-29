@@ -1,6 +1,6 @@
 use crate::{Context, effects::bitmap::Sidecar, fsck};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
-use fori_history::{Commit, Peel, peel};
+use fori_history::{Commit, History, Need, Page, Peel, peel};
 use fori_odb::{ObjectStore, PackIndex, encode_grouped_bitmap};
 mod pseudo;
 use std::collections::{HashMap, HashSet};
@@ -8,6 +8,41 @@ use std::path::Path;
 
 fn invalid() -> Error {
     Error::corrupt("incomplete bitmap object graph")
+}
+
+// A snapshot replaces live ref selection, not the object set or physical order.
+fn snapshot<H: HashKind>(
+    store: &ObjectStore<H>,
+    path: &Path,
+    sorted: &[Id<H>],
+    candidates: &mut Vec<(u64, u32, bool)>,
+) -> Result<HashSet<u32>> {
+    let data = std::fs::read_to_string(path).map_err(|e| Error::io("read refs snapshot", path, e))?;
+    let mut preferred = HashSet::new();
+    let mut tips = Vec::new();
+    let mut scratch = Vec::new();
+    for line in data.lines() {
+        let raw = line.strip_prefix('+').unwrap_or(line);
+        let id = Id::<H>::parse(raw.as_bytes()).map_err(|_| Error::invalid(format!("could not parse line: {line}")))?;
+        let (id, kind) = peel(store, id, Peel::Tags, &mut scratch)?;
+        if kind == ObjectKind::Commit {
+            tips.push(id);
+            if line.starts_with('+')
+                && let Ok(pos) = sorted.binary_search(&id)
+            {
+                preferred.insert(pos as u32);
+            }
+        }
+    }
+    let mut history = History::new(store, Default::default());
+    let mut walk = history.walk(&tips, Default::default())?;
+    let mut page = Page::default();
+    let mut reached = HashSet::<Id<H>>::new();
+    while walk.read_page(Need::Ids, 64, &mut page)? {
+        reached.extend(page.ids());
+    }
+    candidates.retain(|&(_, pos, _)| sorted.get(pos as usize).is_some_and(|id| reached.contains(id)));
+    Ok(preferred)
 }
 
 // pack.preferBitmapTips matches a hierarchy, not a literal ref, glob or
@@ -201,7 +236,7 @@ pub(crate) struct Bitmaps {
 }
 enum Source<'a, H: HashKind> {
     Repack(Option<&'a super::Pack<H>>),
-    Multi(&'a [super::Pack<H>]),
+    Multi(&'a [super::Pack<H>], Option<&'a Path>),
 }
 
 impl Bitmaps {
@@ -230,8 +265,9 @@ impl Bitmaps {
         store: &ObjectStore<H>,
         ids: &[Id<H>],
         packs: &[super::Pack<H>],
+        snapshot: Option<&Path>,
     ) -> Result<Option<Self>> {
-        Self::build(ctx, store, ids, Source::Multi(packs))
+        Self::build(ctx, store, ids, Source::Multi(packs, snapshot))
     }
 
     fn build<H: HashKind>(
@@ -298,11 +334,14 @@ impl Bitmaps {
         }
         drop(reader);
         drop(scratch);
-        let preferred = preferred(ctx, store, &positions)?;
+        let preferred = match source {
+            Source::Multi(_, Some(path)) => snapshot(store, path, &sorted, &mut candidates)?,
+            _ => preferred(ctx, store, &positions)?,
+        };
         candidates.sort_unstable_by_key(|&(time, pos, _)| (std::cmp::Reverse(time), pos));
         let hashes = if !ctx.repo.config.boolean("pack.writebitmaphashcache", true)? {
             None
-        } else if let Source::Multi(packs) = source {
+        } else if let Source::Multi(packs, _) = source {
             Some(inherited(packs, &positions)?)
         } else {
             let roots = candidates.iter().map(|&(_, pos, _)| {

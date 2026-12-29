@@ -142,7 +142,6 @@ impl<H: HashKind> Tip<H> {
             return Err(changed());
         }
         let mut rows = ids.len();
-        let mut all = ids.to_vec();
         let base = self.base();
         for p in &mut self.members {
             if base != Some(p.catalog.checksum()) {
@@ -152,21 +151,15 @@ impl<H: HashKind> Tip<H> {
                 self.proof.pin(p.path.with_extension(ext))?;
             }
             p.verify()?;
-            if bitmap {
-                for row in 0..p.catalog.count() {
-                    all.push(p.catalog.id(row)?);
-                }
-            }
         }
         let factor = ctx.repo.config.integer("repack.midxsplitfactor", 2)? as usize;
         if self.base.is_some_and(|(_, n)| rows < n / factor) {
             return Err(Error::unsupported("MIDX tip requires an unabsorbed base"));
         }
         if bitmap {
-            all.sort_unstable();
-            all.dedup();
+            let all = super::midx_members(&self.members, ids)?;
             self.maps = Some(
-                bitmap::Bitmaps::for_midx(ctx, store, &all, &self.members)?
+                bitmap::Bitmaps::for_midx(ctx, store, &all, &self.members, None)?
                     .ok_or_else(|| Error::unsupported("incomplete MIDX bitmap closure"))?,
             );
         }

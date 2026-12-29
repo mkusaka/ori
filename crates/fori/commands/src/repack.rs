@@ -20,8 +20,9 @@ use std::io::{self, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Selection {
+    #[default]
     Incremental,
     All,
     Keep,
@@ -29,11 +30,16 @@ enum Selection {
     Cruft,
     Geometric(usize),
 }
+#[derive(Default)]
 pub(super) enum BasePacks {
+    #[default]
     None,
     Named(HashSet<OsString>),
     Largest,
-    Threshold { bytes: u64, auto_limit: Option<usize> },
+    Threshold {
+        bytes: u64,
+        auto_limit: Option<usize>,
+    },
 }
 
 impl BasePacks {
@@ -76,6 +82,7 @@ impl BasePacks {
     }
 }
 
+#[derive(Default)]
 struct Options {
     selection: Selection,
     bases: BasePacks,
@@ -105,25 +112,6 @@ impl Options {
         let cfg = &ctx.repo.config;
         let storage = ctx.storage()?;
         Ok(Options {
-            expiry: 0,
-            filter: None,
-            pack_kept: false,
-            filter_limit: 0,
-            filter_to: None,
-            cruft_limit: 0,
-            expire_logs: false,
-            incremental_gc: false,
-            recent_hook: false,
-            shallow: None,
-            islands: false,
-            selection: Selection::Incremental,
-            bases: BasePacks::None,
-            delete: false,
-            quiet: false,
-            local: false,
-            midx: false,
-            rollup: false,
-            bitmap: false,
             server: cfg.boolean("repack.updateserverinfo", true)?,
             pack: PackOptions {
                 compression: storage.pack_compression,
@@ -133,8 +121,14 @@ impl Options {
                 delta_base_offset: cfg.boolean("repack.usedeltabaseoffset", true)?,
                 ..Default::default()
             },
+            ..Self::default()
         })
     }
+}
+
+fn write_bitmaps(ctx: &Context<'_>) -> Result<bool> {
+    let cfg = &ctx.repo.config;
+    cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)
 }
 
 pub(super) fn cruft_limit(value: &[u8]) -> Result<u64> {
@@ -150,8 +144,7 @@ pub(super) fn cruft_limit(value: &[u8]) -> Result<u64> {
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let cfg = &ctx.repo.config;
     let mut opts = Options::defaults(ctx)?;
-    let mut bitmap =
-        cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)?;
+    let mut bitmap = write_bitmaps(ctx)?;
     let mut cruft = false;
     let mut keep = false;
     let mut keep_names = HashSet::new();
@@ -549,8 +542,7 @@ pub(super) fn gc<H: HashKind>(
         } else {
             Selection::Loosen
         };
-        opts.bitmap =
-            cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)?;
+        opts.bitmap = write_bitmaps(ctx)?;
     }
     if opts.filter.is_some() && opts.bitmap {
         return Err(Error::unsupported("filtered gc repack with bitmaps"));
@@ -600,9 +592,7 @@ pub(super) fn geometric_task<H: HashKind>(
             Selection::Loosen
         }
     };
-    if cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)?
-        || cfg.get("gc.maxcruftsize").is_some()
-    {
+    if write_bitmaps(ctx)? || cfg.get("gc.maxcruftsize").is_some() {
         return Err(Error::unsupported("geometric maintenance pack layout"));
     }
     prepare(ctx, opts).map(Some)
@@ -698,6 +688,7 @@ pub(super) struct Old<H: HashKind> {
     ages: Option<Stamp>,
     bitmap: Option<Stamp>,
 }
+#[derive(Default)]
 struct Plan<H: HashKind> {
     ids: Vec<Id<H>>,
     filtered: Option<Vec<Id<H>>>,
@@ -721,7 +712,7 @@ fn omit_cruft<H: HashKind>(packs: &mut Vec<Pack<H>>) -> Result<()> {
     Ok(())
 }
 
-fn midx_members<H: HashKind>(packs: &[Pack<H>], additions: &[Id<H>]) -> Result<Vec<Id<H>>> {
+pub(super) fn midx_members<H: HashKind>(packs: &[Pack<H>], additions: &[Id<H>]) -> Result<Vec<Id<H>>> {
     let mut ids = additions.to_vec();
     for pack in packs {
         for row in 0..pack.catalog.count() {
@@ -765,7 +756,7 @@ fn partial_bitmap<H: HashKind>(
         ids.sort_unstable();
     }
     let members = midx_members(&packs, ids)?;
-    writer.bitmap = bitmap::Bitmaps::for_midx(ctx, store, &members, &packs)?;
+    writer.bitmap = bitmap::Bitmaps::for_midx(ctx, store, &members, &packs, None)?;
     if writer.bitmap.is_none() {
         return Err(Error::unsupported("incomplete MIDX bitmap closure"));
     }
@@ -782,6 +773,14 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         return Err(Error::unsupported("non-directory pack store"));
     }
     let retire = opts.delete && opts.selection != Selection::Incremental;
+    // Waiting for the final prune would already have retired packs and left loose copies.
+    if retire
+        && (opts.selection == Selection::All
+            || opts.selection == Selection::Keep
+                && std::env::var_os("GIT_REF_PARANOIA").as_deref() != Some(OsStr::new("0")))
+    {
+        crate::refs::verify_stores::<H>(ctx, false)?;
+    }
     let mut midx = opts.midx.then(|| Writer::prepare(ctx, root, opts.bitmap)).transpose()?;
     if opts.bitmap
         && let Some(writer) = &mut midx
@@ -825,19 +824,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         } else {
             None
         };
-        return Ok(Plan {
-            ids,
-            old,
-            midx,
-            midx_ids,
-            tip,
-            existing,
-            bitmap: None,
-            cruft: None,
-            blobs: None,
-            filtered: None,
-            loose: HashMap::new(),
-        });
+        return Ok(Plan { ids, old, midx, midx_ids, tip, existing, ..Plan::default() });
     }
     let mut old = Vec::new();
     let mut skip = HashSet::new();
@@ -915,9 +902,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             if fori_odb::temporary_pack(&pack.path) {
                 continue;
             }
-            for i in 0..pack.catalog.count() {
-                skip.insert(pack.catalog.id(i)?);
-            }
+            pack.mark(&mut skip)?;
         } else {
             if opts.selection == Selection::Cruft
                 || times.is_some()
@@ -1090,9 +1075,7 @@ fn geometry<H: HashKind>(
             cruft::Ages::check(&pack, stamp)?;
             // Only the closure-aware bitmap path can omit retained loose duplicates.
             if exclude_cruft {
-                for row in 0..pack.catalog.count() {
-                    retained.insert(pack.catalog.id(row)?);
-                }
+                pack.mark(&mut retained)?;
             }
             continue;
         }
@@ -1102,9 +1085,7 @@ fn geometry<H: HashKind>(
             || (marked && !include_kept)
             || Stamp::get(&pack.path.with_extension("bitmap"))?.is_some()
         {
-            for i in 0..pack.catalog.count() {
-                retained.insert(pack.catalog.id(i)?);
-            }
+            pack.mark(&mut retained)?;
         } else {
             // A kept pack may contribute weight and objects, never retirement authority.
             packs.push((pack, marked));
@@ -1116,10 +1097,7 @@ fn geometry<H: HashKind>(
     let mut selected = HashSet::new();
     let mut old = Vec::new();
     for (i, (mut pack, marked)) in packs.into_iter().enumerate() {
-        let set = if i < cut { &mut selected } else { &mut retained };
-        for pos in 0..pack.catalog.count() {
-            set.insert(pack.catalog.id(pos)?);
-        }
+        pack.mark(if i < cut { &mut selected } else { &mut retained })?;
         if retire && i < cut && !marked {
             pack.verify_source()?;
             old.push(Old::for_expiry(pack)?);
@@ -1240,19 +1218,7 @@ pub(super) fn retain_loose<H: HashKind>(ctx: &Context<'_>) -> Result<Prepared<H>
         return Err(Error::unsupported("loose-object layout"));
     }
     let (_, ids) = loose_batch::<H>(ctx, 50000)?;
-    let plan = Plan {
-        ids,
-        old: Vec::new(),
-        loose: HashMap::new(),
-        filtered: None,
-        cruft: None,
-        blobs: None,
-        midx: None,
-        midx_ids: None,
-        existing: None,
-        bitmap: None,
-        tip: None,
-    };
+    let plan = Plan { ids, ..Plan::default() };
     let options = Options { quiet: true, server: false, ..Options::defaults(ctx)? };
     Ok(Prepared { store: ctx.objects::<H>()?, options, plan })
 }

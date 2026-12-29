@@ -57,7 +57,7 @@ pub(super) fn prepare<H: HashKind>(
         .ok_or_else(|| Error::invalid("missing layer checksum"))?;
     let bitmap = match sidecar {
         Some(([], rows)) => {
-            let maps = Bitmaps::for_midx(ctx, store, &ids, packs)?
+            let maps = Bitmaps::for_midx(ctx, store, &ids, packs, None)?
                 .ok_or_else(|| Error::invalid("could not write multi-pack bitmap"))?;
             Some(maps.encode(sum, rows.into_iter())?)
         }

@@ -25,6 +25,7 @@ struct Plan {
     keep: HashSet<OsString>,
     stdin_packs: bool,
     cruft: Option<u64>,
+    loosen: Option<u64>,
     follow: bool,
     path_walk: bool,
     name_hash_v2: bool,
@@ -58,6 +59,15 @@ enum Missing {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     run_with_boundary(ctx, args, false)
+}
+
+// Pack cutoffs are timestamps: even 'now' must preserve future-dated objects.
+fn cutoff(value: &[u8]) -> Result<u64> {
+    if value == b"now" {
+        Ok(std::time::UNIX_EPOCH.elapsed().map_err(|_| Error::invalid("system time"))?.as_secs())
+    } else {
+        crate::prune::expiry(value)
+    }
 }
 
 fn nonnegative(value: &[u8]) -> Result<usize> {
@@ -114,7 +124,12 @@ pub(super) fn run_with_boundary(
             b"--keep-true-parents" => plan.keep_parents = true,
             b"--non-empty" => plan.non_empty = true,
             b"--local" => plan.local = true,
-            b"--honor-pack-keep" => plan.honor_keep = true,
+            b"--honor-pack-keep" | b"--no-honor-pack-keep" => plan.honor_keep = arg == "--honor-pack-keep",
+            b"--unpack-unreachable" => plan.loosen = Some(0),
+            b"--no-unpack-unreachable" => plan.loosen = None,
+            bytes if let Some(value) = bytes.strip_prefix(b"--unpack-unreachable=") => {
+                plan.loosen = Some(cutoff(value)?);
+            }
             bytes if let Some(name) = bytes.strip_prefix(b"--keep-pack=") => {
                 plan.keep.insert(std::ffi::OsStr::from_bytes(name).to_owned());
             }
@@ -123,16 +138,7 @@ pub(super) fn run_with_boundary(
             }
             b"--no-cruft" | b"--no-cruft-expiration" => plan.cruft = None,
             bytes if let Some(value) = bytes.strip_prefix(b"--cruft-expiration=") => {
-                // Unlike prune's unconditional sentinel, the cutoff is also
-                // written into the age table for rescued objects.
-                plan.cruft = Some(if value == b"now" {
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_err(|_| Error::invalid("system time"))?
-                        .as_secs()
-                } else {
-                    crate::prune::expiry(value)?
-                });
+                plan.cruft = Some(cutoff(value)?);
             }
             b"--stdin" => return Err(Error::invalid("disallowed abbreviated or ambiguous option 'stdin'")),
             b"--stdin-packs" => plan.stdin_packs = true,
@@ -209,6 +215,25 @@ pub(super) fn run_with_boundary(
     plan.write_bitmap = write_bitmap && !plan.stdout && plan.all;
     if plan.write_bitmap {
         plan.bitmaps = false;
+    }
+    if plan.loosen.is_some() {
+        if plan.stdout
+            || plan.write_bitmap
+            || plan.filter.is_some()
+            || plan.incremental
+            || plan.unpacked
+            || plan.shallow
+            || plan.cruft.is_some()
+            || plan.stdin_packs
+            || crate::fsck::has_promisor(ctx)?
+        {
+            return Err(Error::unsupported("partial unpack-unreachable selection"));
+        }
+        // A cutoff can only discard objects after a complete root walk.
+        if !(plan.all && plan.reflog && plan.indexed) {
+            plan.loosen = Some(0);
+        }
+        plan.revs = true;
     }
     plan.revs |=
         plan.all || plan.reflog || plan.indexed || (!plan.stdin_packs && (plan.unpacked || plan.exclude_promisor));
@@ -344,6 +369,10 @@ fn version_two_hash_carries_directories() {
 
 fn produce<H: HashKind>(ctx: &mut Context<'_>, mut plan: Plan) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
+    if plan.all && plan.loosen.is_some() {
+        // A caller can retire the input packs as soon as we report success.
+        crate::refs::verify_stores::<H>(ctx, false)?;
+    }
     let metrics = fori_core::trace::wants_metrics();
     let bitmap_reuse = plan.stdout
         && plan.revs
@@ -368,6 +397,9 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, mut plan: Plan) -> Result<ExitSta
         // The producer currently controls delta search per output, not per path.
         plan.opts.window = 0;
         plan.opts.reuse_deltas = false;
+    }
+    if let Some(expiry) = plan.loosen {
+        sources::loosen(ctx, &store, &plan, &selection.ids, expiry)?;
     }
     if plan.non_empty && selection.ids.is_empty() {
         return Ok(ExitStatus::Success);
@@ -673,8 +705,32 @@ fn select<H: HashKind>(
             None if sparse => Walk::Sparse,
             None => Walk::Required,
         };
-        selection.ids =
-            walk(store, &mut history, &selection.ids, &mut seen, Some(&mut selection.hints), include, mode)?;
+        // Bitmap enumeration is independent of whether compressed ranges can be reused.
+        selection.ids = if plan.stdout
+            && plan.path_walk
+            && plan.bitmaps
+            && history.allows_bitmap()
+            && haves.is_empty()
+            && !plan.unpacked
+            && !plan.incremental
+            && !plan.exclude_promisor
+            && plan.filter.is_none()
+            && let [tip] = selection.ids.as_slice()
+            && let Ok(Some(index)) = fori_history::Bitmap::open(
+                store,
+                Some(*tip),
+                ctx.repo.config.boolean("core.multipackindex", true)?,
+                true,
+                false,
+            )
+            && index.indexed()
+        {
+            let ids = index.reachable(true)?;
+            fori_core::trace::number("bitmap", "bitmap/hits", 1);
+            ids
+        } else {
+            walk(store, &mut history, &selection.ids, &mut seen, Some(&mut selection.hints), include, mode)?
+        };
     }
     if plan.include_tag && !selection.ids.is_empty() {
         include_tags(ctx, store, &mut selection.ids, |id| Ok(!plan.incremental || include(id)?))?;

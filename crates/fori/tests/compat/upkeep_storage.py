@@ -2093,6 +2093,85 @@ def check_named_bitmap(repo, tool):
         repo.setup('rev-list', '--test-bitmap', tip)
 
 
+def check_snapshot_bitmap(repo, tool):
+    seed(repo)
+    repo.setup('commit', '--allow-empty', '-qm', 'second')
+    repo.setup('repack', '-ad')
+    directory = repo.root/'.git/objects/pack'
+    pack, = directory.glob('*.pack')
+    names = (pack.with_suffix('.idx').name+'\n').encode()
+    args = ['multi-pack-index', 'write', '--bitmap', '--stdin-packs', '--preferred-pack='+pack.name,
+            '--refs-snapshot=snapshot']
+    snapshot = repo.write('snapshot', b'+'+repo.setup('rev-parse', 'HEAD^'))
+    code, _, err = repo.call(tool, args, names)
+    assert code == 0, err
+    repo.setup('multi-pack-index', 'verify')
+    repo.setup('rev-list', '--test-bitmap', 'HEAD^')
+    assert repo.call(repo.git, ['rev-list', '--test-bitmap', 'HEAD'])[0] != 0
+    before = {p: p.read_bytes() for p in directory.iterdir()}
+    snapshot.write_bytes(b'+bad\n')
+    assert repo.call(tool, args, names)[0] != 0
+    assert before == {p: p.read_bytes() for p in directory.iterdir()}
+
+
+def check_loosen(repo, tool):
+    seed(repo)
+    ids = [repo.setup('hash-object', '-w', '--stdin', data=data) for data in (b'kept', b'old')]
+    stem = '.git/objects/pack/pack'
+    kept = repo.setup('pack-objects', stem, data=ids[0]).strip().decode()
+    repo.write(f'{stem}-{kept}.keep', b'')
+    repo.setup('pack-objects', stem, data=b''.join(ids))
+    future = repo.setup('hash-object', '-w', '--stdin', data=b'future')
+    digest = repo.setup('pack-objects', stem, data=future).strip().decode()
+    stamp = int(time()) + 3600
+    os.utime(repo.root/f'{stem}-{digest}.pack', (stamp, stamp))
+    repo.setup('prune-packed')
+    rescued = repo.root/'.git/objects'/future[:2].decode()/future[2:].strip().decode()
+    assert not rescued.exists()
+    paths = [repo.root/'.git/objects'/oid[:2].decode()/oid[2:].strip().decode() for oid in ids]
+    args = ['pack-objects', '--all', '--reflog', '--indexed-objects', '--honor-pack-keep']
+    candidate(repo, tool, *args, '--unpack-unreachable=now', 'expire')
+    assert int(rescued.stat().st_mtime) == stamp and zlib.decompress(rescued.read_bytes()) == b'blob 6\0future'
+    assert not any(p.exists() for p in paths)
+    if repo.setup('rev-parse', '--show-ref-format').strip() == b'files':
+        bad = repo.write('.git/refs/heads/bogus..name', repo.setup('rev-parse', 'HEAD'))
+        before = {p: p.read_bytes() for p in (repo.root/'.git/objects/pack').iterdir()}
+        for option in ('-adk', '-ad'):
+            assert repo.call(tool, ['repack', option])[0] != 0
+            assert before == {p: p.read_bytes() for p in (repo.root/'.git/objects/pack').iterdir()}
+        assert repo.call(tool, [*args, '--unpack-unreachable', 'refuse'])[0] != 0
+        assert not list(repo.root.glob('refuse-*')) and not any(p.exists() for p in paths)
+        bad.unlink()
+    candidate(repo, tool, *args, '--unpack-unreachable', 'all')
+    assert not paths[0].exists() and paths[1].exists()
+    assert zlib.decompress(paths[1].read_bytes()) == b'blob 3\0old'
+
+
+def check_bitmap_walk(repo, tool):
+    seed(repo)
+    repo.write('more', b'new')
+    repo.setup('add', 'more')
+    repo.setup('commit', '-qm', 'second')
+    repo.setup('repack', '-adb')
+    trace = repo.root/'trace'
+    repo.env['GIT_TRACE2_EVENT'] = str(trace)
+    flags = ['--path-walk', '--revs', '--use-bitmap-index']
+    code, _, err = repo.call(tool, ['pack-objects', '--stdout', *flags], b'HEAD\n')
+    assert code == 0, err
+    assert any(e.get('key') == 'bitmap/hits' and int(e['value']) == 1
+               for e in map(json.loads, trace.read_text().splitlines()))
+    pack_members(repo, tool, *flags, data=b'HEAD\n')
+    repo.setup('commit', '--allow-empty', '-qm', 'late')
+    expected = repo.setup('rev-list', '--objects', '--no-object-names', 'HEAD^..HEAD').splitlines()
+    for flag, mode in [('true', 'boundary'), ('false', 'classic')]:
+        trace.unlink()
+        code, out, err = repo.call(tool, ['-c', 'pack.useBitmapBoundaryTraversal='+flag, 'rev-list',
+                                          '--objects', '--use-bitmap-index', 'HEAD^..HEAD'])
+        assert code == 0 and out.splitlines() == expected, (code, out, err)
+        assert any(e.get('label') == 'haves/'+mode and e['event'] == 'region_enter'
+                   for e in map(json.loads, trace.read_text().splitlines()))
+
+
 def check_pack_sources(repo, tool):
     seed(repo)
     repo.setup('commit', '--allow-empty', '-qm', 'reflog only')
@@ -2677,6 +2756,9 @@ def main():
     parser.add_argument('--fori', required=True, type=Path)
     cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'auto-retention', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes', 'offset-tables', 'crc-retirement', 'graph-links', 'server-order']
     cases.extend(['cruft-geometry', 'local-cruft', 'precious', 'filter-options', 'schedules', 'auto-temp', 'local-tag',
+                  'snapshot-bitmap',
+                  'loosen',
+                  'bitmap-walk',
                   'pack-sources', 'pack-missing', 'pack-filters', 'pack-follow', 'incremental-midx', 'named-bitmap', 'wire-filters',
                   'layer-bitmap',
                   'tree-checkout',
@@ -2822,6 +2904,12 @@ def main():
                 check_incremental_midx(repo, args.fori.resolve())
             elif case == 'named-bitmap':
                 check_named_bitmap(repo, args.fori.resolve())
+            elif case == 'snapshot-bitmap':
+                check_snapshot_bitmap(repo, args.fori.resolve())
+            elif case == 'loosen':
+                check_loosen(repo, args.fori.resolve())
+            elif case == 'bitmap-walk':
+                check_bitmap_walk(repo, args.fori.resolve())
             elif case == 'pack-sources':
                 check_pack_sources(repo, args.fori.resolve())
             elif case == 'pack-missing':

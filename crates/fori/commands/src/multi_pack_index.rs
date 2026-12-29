@@ -23,6 +23,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut detached = false;
     let mut base = None;
     let mut preferred = None;
+    let mut snapshot = None;
     let mut batch = 0;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -65,6 +66,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 batch = size;
             }
             b"--bitmap" | b"--no-bitmap" if action == Some(b"write") => bitmap = arg == "--bitmap",
+            b"--refs-snapshot" if action == Some(b"write") => {
+                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                snapshot = Some(ctx.cwd.join(value));
+            }
+            value if action == Some(b"write") && value.starts_with(b"--refs-snapshot=") => {
+                snapshot = value.strip_prefix(b"--refs-snapshot=").map(|p| ctx.cwd.join(OsStr::from_bytes(p)));
+            }
             b"--preferred-pack" if action == Some(b"write") => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
                 preferred = Some(value.as_bytes());
@@ -83,12 +91,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Err(Error::invalid("cannot use --base without --no-write-chain-file"));
         }
         Some(b"write") if incremental => {
-            if stdin_packs || preferred.is_some() {
+            if stdin_packs || preferred.is_some() || snapshot.is_some() {
                 return Err(Error::unsupported("incremental MIDX selection"));
             }
             Action::Layer { bitmap, detached, base }
         }
-        Some(b"write") => Action::Write { preferred, bitmap, stdin_packs },
+        Some(b"write") => Action::Write { preferred, bitmap, stdin_packs, snapshot: snapshot.as_deref() },
         Some(b"verify") => Action::Verify,
         Some(b"expire") => Action::Expire,
         Some(b"repack") => Action::Repack(batch),
@@ -129,7 +137,7 @@ fn object_dir(cwd: &Path, value: &OsStr) -> Result<std::path::PathBuf> {
 }
 
 enum Action<'a> {
-    Write { preferred: Option<&'a [u8]>, bitmap: bool, stdin_packs: bool },
+    Write { preferred: Option<&'a [u8]>, bitmap: bool, stdin_packs: bool, snapshot: Option<&'a Path> },
     Layer { bitmap: bool, detached: bool, base: Option<&'a [u8]> },
     Verify,
     Expire,
@@ -307,7 +315,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
     if matches!(action, Action::Verify) {
         return verify(ctx, &store, dir, progress);
     }
-    let Action::Write { preferred, bitmap, stdin_packs } = action else {
+    let Action::Write { preferred, bitmap, stdin_packs, snapshot } = action else {
         let writer = Writer::prepare(ctx, dir, false)?;
         if writer.prior.is_none() {
             return Ok(ExitStatus::Success);
@@ -349,7 +357,8 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
     if progress {
         eprintln!("Adding packfiles to multi-pack-index: {}, done.", packs.len());
     }
-    if bitmap && previous.is_none() && writer.capture_bitmap(&store, dir, Some(&packs))? {
+    let reusable = (snapshot.is_none() && preferred.is_none()).then_some(packs.as_slice());
+    if bitmap && previous.is_none() && writer.capture_bitmap(&store, dir, reusable)? {
         return Ok(ExitStatus::Success);
     }
     let preferred = preferred.and_then(|raw| {
@@ -386,15 +395,8 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
         if crate::fsck::has_promisor(ctx)? {
             return Err(Error::unsupported("bitmap settings"));
         }
-        let mut ids = Vec::new();
-        for pack in &packs {
-            for pos in 0..pack.catalog.count() {
-                ids.push(pack.catalog.id(pos)?);
-            }
-        }
-        ids.sort_unstable();
-        ids.dedup();
-        writer.bitmap = Bitmaps::for_midx(ctx, &store, &ids, &packs)?;
+        let ids = repack::midx_members(&packs, &[])?;
+        writer.bitmap = Bitmaps::for_midx(ctx, &store, &ids, &packs, snapshot)?;
         if writer.bitmap.is_none() {
             eprintln!("error: could not write multi-pack bitmap");
             return Ok(ExitStatus::Code(255));
@@ -1036,9 +1038,7 @@ fn expire_packs<H: HashKind>(
     let mut need = HashSet::new();
     for pack in &mut unused {
         pack.verify()?;
-        for pos in 0..pack.catalog.count() {
-            need.insert(pack.catalog.id(pos)?);
-        }
+        pack.mark(&mut need)?;
     }
     for pack in &mut retained {
         pack.verify()?;

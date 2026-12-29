@@ -17,6 +17,14 @@ pub(super) enum Missing {
     Info,
 }
 
+fn boundary(ctx: &Context<'_>) -> Result<bool> {
+    if let Some(value) = std::env::var_os("GIT_TEST_PACK_USE_BITMAP_BOUNDARY_TRAVERSAL") {
+        return fori_repo::config_boolean(Some(value.as_encoded_bytes()));
+    }
+    let config = &ctx.repo.config;
+    config.boolean("pack.usebitmapboundarytraversal", config.boolean("feature.experimental", false)?)
+}
+
 // A display store can also locate objects by multi-pack index even if
 // an individual .idx entry is damaged. Keep ordinary hits header-free.
 fn present<H: HashKind>(store: &ObjectStore<H>, id: &Id<H>) -> Result<bool> {
@@ -300,11 +308,32 @@ impl<H: HashKind> Objects<H> {
             }
         }
         if !range.negative.is_empty() {
-            let mut walk = history.walk(&range.negative, Default::default())?;
-            let mut page = Page::default();
-            while walk.read_page(Need::Bodies, 64, &mut page)? {
-                for (_, raw) in page.bodies() {
-                    result.tree(store, Commit::<H>::parse(raw)?.tree, &mut buf)?;
+            let bitmap = list.bitmap && history.allows_bitmap();
+            if bitmap
+                && boundary(ctx)?
+                && let Ok(Some(index)) = fori_history::Bitmap::open(
+                    store,
+                    None,
+                    ctx.repo.config.boolean("core.multipackindex", true)?,
+                    true,
+                    true,
+                )
+            {
+                // Stop at indexed ancestors; only trees above that boundary need a walk.
+                let _region = fori_core::trace::region("pack-bitmap", "haves/boundary");
+                let mut trees = Vec::new();
+                index.fill(&range.negative, store, &mut trees, |id, kind| result.covered(id, kind))?;
+                for tree in trees {
+                    result.tree(store, tree, &mut buf)?;
+                }
+            } else {
+                let _region = bitmap.then(|| fori_core::trace::region("pack-bitmap", "haves/classic"));
+                let mut walk = history.walk(&range.negative, Default::default())?;
+                let mut page = Page::default();
+                while walk.read_page(Need::Bodies, 64, &mut page)? {
+                    for (_, raw) in page.bodies() {
+                        result.tree(store, Commit::<H>::parse(raw)?.tree, &mut buf)?;
+                    }
                 }
             }
         }
