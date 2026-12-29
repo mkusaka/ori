@@ -1568,6 +1568,60 @@ def check_resurrected(repo, tool):
     repo.setup('fsck', '--full')
 
 
+def check_lazy_catalog(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('repack', '-ad')
+    tip = git('rev-parse', 'HEAD').strip().decode()
+    git('init', '-q', '--object-format=' + repo.algo, '../alternate')
+    alt = ('-C', '../alternate')
+    blob = git(*alt, 'hash-object', '-w', '--stdin', data=b'other')
+    git(*alt, 'pack-objects', '.git/objects/pack/pack', data=blob)
+    git(*alt, 'prune-packed')
+    directory = repo.base / 'alternate/.git/objects'
+    repo.write('.git/objects/info/alternates', os.fsencode(directory) + b'\n')
+    index, = (directory / 'pack').glob('*.idx')
+    key = blob.strip().decode()
+    assert repo.call(tool, ['cat-file', '-p', key]) == (0, b'other', b'')
+    index.chmod(0o600)
+    index.write_bytes(b'truncated')
+    for midx in (False, True):
+        if midx:
+            git('multi-pack-index', 'write')
+        assert repo.call(tool, ['cat-file', '-t', tip]) == (0, b'commit\n', b'')
+        code, _, err = repo.call(tool, ['cat-file', '-p', key])
+        assert code == 128 and b'ignoring index' in err, (code, err)
+
+
+def check_borrowed_geometry(repo, tool):
+    git = repo.setup
+    git('init', '-q', '--object-format=' + repo.algo, '../alternate')
+    ids = set()
+    for prefix, data in [((), b'local'), (('-C', '../alternate'), b'borrowed')]:
+        oid = git(*prefix, 'hash-object', '-w', '--stdin', data=data)
+        ids.add(oid.strip())
+        git(*prefix, 'pack-objects', '.git/objects/pack/pack', data=oid)
+        git(*prefix, 'prune-packed')
+    alternate = repo.base / 'alternate/.git/objects'
+    link = repo.write('.git/objects/info/alternates', os.fsencode(alternate) + b'\n')
+    directory = repo.root / '.git/objects/pack'
+
+    def snapshot(path):
+        return {p: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in path.iterdir()}
+
+    before = snapshot(alternate / 'pack')
+    local = snapshot(directory)
+    candidate(repo, tool, 'repack', '--geometric=2', '-ld')
+    assert local == snapshot(directory)
+    candidate(repo, tool, 'repack', '--geometric=2', '-d', '--write-midx')
+    assert before == snapshot(alternate / 'pack')
+    link.unlink()
+    index, = directory.glob('*.idx')
+    assert {row.split()[1] for row in git('show-index', data=index.read_bytes()).splitlines()} == ids
+    git('multi-pack-index', 'verify')
+    git('verify-pack', str(index))
+
+
 def check_kept_geometry(repo, tool):
     seed(repo)
     repo.setup('repack', '-ad')
@@ -2126,8 +2180,12 @@ def check_snapshot_bitmap(repo, tool):
     repo.setup('multi-pack-index', 'verify')
     repo.setup('rev-list', '--test-bitmap', 'HEAD^')
     assert repo.call(repo.git, ['rev-list', '--test-bitmap', 'HEAD'])[0] != 0
-    before = {p: p.read_bytes() for p in directory.iterdir()}
+    # An up-to-date index and bitmap never read the snapshot again.
     snapshot.write_bytes(b'+bad\n')
+    assert repo.call(tool, args, names)[0] == 0
+    for path in directory.glob('*.bitmap'):
+        path.unlink()
+    before = {p: p.read_bytes() for p in directory.iterdir()}
     assert repo.call(tool, args, names)[0] != 0
     assert before == {p: p.read_bytes() for p in directory.iterdir()}
 
@@ -2404,6 +2462,30 @@ def check_pack_missing(repo, tool):
     repo.write(f'.git/objects/{name[:2]}/{name[2:]}', b'corrupt')
     status, _, err = repo.call(tool, ['pack-objects', '--revs', '--stdout', '--missing=allow-promisor'], tree)
     assert status == 128 and b'not supported by fori' not in err, err
+
+
+def check_damage_status(repo, tool):
+    seed(repo)
+    git = repo.setup
+    if git('rev-parse', '--show-ref-format').strip() == b'files':
+        broken = repo.write('.git/refs/heads/broken', b'')
+        code, _, err = repo.call(tool, ['fsck'])
+        assert code == 10 and b'broken: invalid sha1 pointer' in err, (code, err)
+        broken.unlink()
+        for name, message in [('packed-refs.lock', b'pack-refs failed'),
+                              ('refs/heads/main.lock', b'pack-refs completed; reflog expiry failed')]:
+            lock = repo.write('.git/' + name, b'foreign')
+            code, _, err = repo.call(tool, ['gc'])
+            assert code == 128 and message in err and b'repack and prune not run' in err, (code, err)
+            assert lock.read_bytes() == b'foreign' and not list((repo.root/'.git/objects/pack').glob('*.pack'))
+            assert (repo.root/'.git/packed-refs').exists() == name.startswith('refs/')
+            lock.unlink()
+    oid = git('rev-parse', 'HEAD').strip().decode()
+    path = repo.root/'.git/objects'/oid[:2]/oid[2:]
+    path.chmod(0o600)
+    path.write_bytes(path.read_bytes()[:4])
+    code, _, err = repo.call(tool, ['fsck'])
+    assert code == 128 and b'fatal:' in err, (code, err)
 
 
 def check_fsck_type(repo, tool):
@@ -2808,6 +2890,9 @@ def main():
                   'pack-v3',
                   'pack-damage',
                   'fsck-type',
+                  'damage-status',
+                  'borrowed-geometry',
+                  'lazy-catalog',
                   'extra-bitmap',
                   'delta-islands',
                   'shallow-repack',
@@ -2853,6 +2938,12 @@ def main():
                 check_pack_v3(repo, args.fori.resolve())
             elif case == 'pack-damage':
                 check_pack_damage(repo, args.fori.resolve())
+            elif case == 'damage-status':
+                check_damage_status(repo, args.fori.resolve())
+            elif case == 'lazy-catalog':
+                check_lazy_catalog(repo, args.fori.resolve())
+            elif case == 'borrowed-geometry':
+                check_borrowed_geometry(repo, args.fori.resolve())
             elif case == 'fsck-type':
                 check_fsck_type(repo, args.fori.resolve())
             elif case == 'kept-bitmap':

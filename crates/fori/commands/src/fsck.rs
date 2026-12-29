@@ -822,7 +822,16 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
             match source {
                 Root::Argument => eprintln!("error: invalid reference to {id}"),
                 Root::Log(slot, _) => eprintln!("error: {}: invalid reflog entry {id}", names.get(slot)),
-                Root::Reference(slot) => eprintln!("error: {}: invalid sha1 pointer {id}", names.get(slot)),
+                Root::Reference(slot) => {
+                    // Resolving HEAD distinguishes an unreadable loose header from an absent tip.
+                    if names.raw(slot) == b"HEAD"
+                        && let Err(err) = reader.header(&id)
+                        && matches!(err.reason(), fori_core::Reason::Io { source, .. } if matches!(source.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof))
+                    {
+                        return Err(err);
+                    }
+                    eprintln!("error: {}: invalid sha1 pointer {id}", names.get(slot));
+                }
             }
             inventory.errors |= 2;
             continue;
@@ -1020,6 +1029,7 @@ fn collect_roots<H: HashKind>(
             let slot = names.as_deref_mut().map_or(0, |names| names.head(&ctx.repo.layout, dir));
             visit(id, Root::Reference(slot));
         }
+        let diagnose = names.is_some();
         let mut record = |name: &[u8]| names.as_deref_mut().map_or(0, |names| names.add(name));
         if logs {
             for name in refs.reflog_names()? {
@@ -1041,6 +1051,12 @@ fn collect_roots<H: HashKind>(
             ranges::ref_pages(refs.as_ref(), prefix, |page| {
                 for row in page.rows() {
                     visit(row.id, Root::Reference(record(row.name)));
+                }
+                // Broken entries are diagnostic roots only, never retention or pack inputs.
+                if diagnose {
+                    for name in page.broken() {
+                        visit(Id::null(), Root::Reference(record(name)));
+                    }
                 }
                 Ok(())
             })?;

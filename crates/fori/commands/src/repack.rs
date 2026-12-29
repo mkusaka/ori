@@ -444,7 +444,7 @@ fn append_midx<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options, bitmap: bo
     }
     if let Selection::Geometric(factor) = opts.selection {
         // A first layer may cover kept packs without retiring anything.
-        let (ids, old) = geometry::<H>(root, factor, true, &opts.bases, None, false, false)?;
+        let (ids, old) = geometry::<H>(std::iter::once(root.as_path()), factor, true, &opts.bases, None, false, false)?;
         if !ids.is_empty()
             || !old.is_empty()
             || Stamp::get(&chain)?.is_some()
@@ -733,9 +733,6 @@ fn partial_bitmap<H: HashKind>(
     exclude_cruft: bool,
     retiring: &[Old<H>],
 ) -> Result<(Vec<Id<H>>, bool)> {
-    if store.dirs().nth(1).is_some() {
-        return Err(Error::unsupported("partial MIDX bitmap exclusions"));
-    }
     // Caller-named packs may supply bitmap edges, never retirement authority.
     let mut packs = prune_packed::midx_catalogs::<H>(&ctx.repo.layout.objects_dir.join("pack"))?;
     packs.retain(|p| !retiring.iter().any(|old| old.pack.path == p.path));
@@ -793,7 +790,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         visit_server_refs(ctx, store, |_, _, _| ())?;
     }
     if let Selection::Geometric(factor) = opts.selection {
-        if !opts.local && store.dirs().nth(1).is_some() {
+        if opts.rollup && !opts.local && store.dirs().nth(1).is_some() {
             return Err(Error::unsupported("geometric repack with borrowed packs"));
         }
         let mut tip = opts.rollup.then(|| rollup::Tip::capture(ctx, store)).transpose()?;
@@ -802,7 +799,8 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             && opts.midx
             && !ctx.repo.config.boolean("repack.midxmustcontaincruft", true)?
             && Stamp::get(&dir.join("multi-pack-index"))?.is_none();
-        let (mut ids, old) = geometry::<H>(root, factor, retire, &opts.bases, base, exclude_cruft, opts.pack_kept)?;
+        let dirs = store.dirs().take(if opts.local { 1 } else { usize::MAX });
+        let (mut ids, old) = geometry::<H>(dirs, factor, retire, &opts.bases, base, exclude_cruft, opts.pack_kept)?;
         if let Some(tip) = &mut tip {
             tip.plan(ctx, store, &old, &ids, opts.bitmap)?;
         }
@@ -1022,6 +1020,9 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     let mut midx_ids = None;
     if let Some(writer) = &mut midx {
         if partial {
+            if store.dirs().nth(1).is_some() {
+                return Err(Error::unsupported("partial MIDX bitmap exclusions"));
+            }
             midx_ids = Some(partial_bitmap(ctx, store, writer, &mut ids, false, &old)?);
         } else {
             writer.bitmap = bitmap.take();
@@ -1054,8 +1055,8 @@ fn split(weights: &[usize], factor: usize) -> Result<usize> {
 }
 
 type Rollup<H> = (Vec<Id<H>>, Vec<Old<H>>);
-fn geometry<H: HashKind>(
-    root: &Path,
+fn geometry<'a, H: HashKind>(
+    mut dirs: impl Iterator<Item = &'a Path>,
     factor: usize,
     retire: bool,
     bases: &BasePacks,
@@ -1065,9 +1066,18 @@ fn geometry<H: HashKind>(
 ) -> Result<Rollup<H>> {
     let mut packs = Vec::new();
     let mut retained = HashSet::new();
-    let inventory = catalogs::<H>(&root.join("pack"))?;
+    let root = dirs.next().ok_or_else(|| Error::invalid("missing object directory"))?;
+    let mut inventory = catalogs::<H>(&root.join("pack"))?;
     let kept = bases.select(&inventory)?;
-    for pack in inventory {
+    let local = inventory.len();
+    for dir in dirs {
+        inventory.extend(catalogs::<H>(&dir.join("pack"))?);
+    }
+    for (slot, mut pack) in inventory.into_iter().enumerate() {
+        let borrowed = slot >= local;
+        if borrowed {
+            pack.verify()?;
+        }
         if Stamp::get(&pack.path.with_extension("promisor"))?.is_some() {
             return Err(Error::unsupported("geometric promisor repack"));
         }
@@ -1087,8 +1097,8 @@ fn geometry<H: HashKind>(
         {
             pack.mark(&mut retained)?;
         } else {
-            // A kept pack may contribute weight and objects, never retirement authority.
-            packs.push((pack, marked));
+            // Borrowed and kept inputs contribute weight, never retirement authority.
+            packs.push((pack, marked || borrowed));
         }
     }
     packs.sort_by_key(|(pack, _)| pack.catalog.count());

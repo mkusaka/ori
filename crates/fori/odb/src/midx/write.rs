@@ -42,7 +42,7 @@ impl<H: HashKind> ObjectStore<H> {
             return Ok(Vec::new());
         }
         let catalog = self.indexes(false)?;
-        let indexes = catalog.iter().as_slice();
+        let indexes = &catalog.indexes;
         let midx = MultiIndex::load(&dir, indexes)?.ok_or_else(invalid)?;
         let dir = if midx.incremental { dir.join("multi-pack-index.d") } else { dir };
         let mut packs = Vec::new();
@@ -82,7 +82,7 @@ impl<H: HashKind> ObjectStore<H> {
         let dir = root.join("pack");
         for refresh in [false, true] {
             let catalog = self.indexes(refresh)?;
-            let indexes = catalog.iter().as_slice();
+            let indexes = &catalog.indexes;
             let midx = MultiIndex::load(&dir, indexes)?.ok_or_else(invalid)?;
             let [layer] = midx.layers.as_slice() else { return Err(invalid()) };
             if midx.incremental || !layer.data.all()?.ends_with(checksum.as_bytes()) {
@@ -107,7 +107,7 @@ impl<H: HashKind> ObjectStore<H> {
         mut visit: impl FnMut(Id<H>, Id<H>, bool),
     ) -> Result<(Id<H>, usize)> {
         let catalog = self.indexes(false)?;
-        let indexes = catalog.iter().as_slice();
+        let indexes = &catalog.indexes;
         let midx = MultiIndex::load(dir, indexes)?.ok_or_else(invalid)?;
         let [layer] = midx.layers.as_slice() else { return Err(invalid()) };
         if midx.incremental {
@@ -139,7 +139,7 @@ impl<H: HashKind> ObjectStore<H> {
         dir: &Path,
     ) -> Result<(usize, std::collections::HashSet<std::path::PathBuf>)> {
         let catalog = self.indexes(false)?;
-        let indexes = catalog.iter().as_slice();
+        let indexes = &catalog.indexes;
         let midx = MultiIndex::load(dir, indexes)?.ok_or_else(invalid)?;
         let [layer] = midx.layers.as_slice() else { return Err(invalid()) };
         if midx.incremental {
@@ -158,9 +158,9 @@ impl<H: HashKind> ObjectStore<H> {
 
     fn verify_layer(
         midx: &Layer,
-        indexes: &[super::Index<H>],
+        indexes: &[super::Slot<H>],
         dir: &Path,
-        visit: &mut impl FnMut(Id<H>, &super::Index<H>),
+        visit: &mut impl FnMut(Id<H>, &PackIndex<H>),
     ) -> Result<Vec<Id<H>>> {
         let end = midx.data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
         let (body, checksum) = midx.data.all()?.split_at(end);
@@ -206,7 +206,7 @@ impl<H: HashKind> ObjectStore<H> {
                 } else {
                     raw as u64
                 };
-                let index = indexes.get(pack).ok_or_else(invalid)?;
+                let index = indexes.get(pack).and_then(super::Slot::loaded).ok_or_else(invalid)?;
                 let actual = index.find(&id)?.unwrap_or(0);
                 if actual != offset || actual == 0 {
                     return Err(Error::corrupt(format!(
@@ -229,7 +229,7 @@ impl<H: HashKind> ObjectStore<H> {
         midx.packs
             .iter()
             .map(|slot| {
-                let index = indexes.get(slot.ok_or_else(invalid)?).ok_or_else(invalid)?;
+                let index = indexes.get(slot.ok_or_else(invalid)?).and_then(super::Slot::loaded).ok_or_else(invalid)?;
                 index.verify_checksum()?;
                 Ok(index.checksum())
             })

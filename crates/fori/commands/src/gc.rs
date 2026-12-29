@@ -488,7 +488,9 @@ fn finish_collection<H: HashKind>(
             args.push("--auto".into());
         }
         fori_core::trace::builtin("pack-refs", &args);
-        let status = refs::pack(ctx, &args)?;
+        let status = refs::pack(ctx, &args).inspect_err(|_| {
+            eprintln!("error: gc: preflight completed; pack-refs failed; reflog expiry, repack and prune not run");
+        })?;
         if status != ExitStatus::Success {
             return Ok(status);
         }
@@ -496,7 +498,10 @@ fn finish_collection<H: HashKind>(
     if expire_logs {
         let args = ["expire".into(), "--all".into()];
         fori_core::trace::builtin("reflog", &args);
-        let status = reflog::run(ctx, &args)?;
+        let status = reflog::run(ctx, &args).inspect_err(|_| {
+            let completed = if pack_refs { "preflight and pack-refs" } else { "preflight" };
+            eprintln!("error: gc: {completed} completed; reflog expiry failed; repack and prune not run");
+        })?;
         if status != ExitStatus::Success {
             return Ok(status);
         }

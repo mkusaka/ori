@@ -374,7 +374,7 @@ impl<H: HashKind> ObjectStore<H> {
         let catalog = self.indexes(false)?;
         Ok(move |id: &Id<H>| {
             if let Some((slot, _)) = catalog.preferred(id)?
-                && catalog.iter().nth(slot).is_some_and(|index| !crate::temporary_pack(&index.path))
+                && catalog.indexes.get(slot).is_some_and(|index| !crate::temporary_pack(&index.path))
             {
                 return Ok(true);
             }

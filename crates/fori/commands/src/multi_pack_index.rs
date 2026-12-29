@@ -357,8 +357,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
     if progress {
         eprintln!("Adding packfiles to multi-pack-index: {}, done.", packs.len());
     }
-    let reusable = (snapshot.is_none() && preferred.is_none()).then_some(packs.as_slice());
-    if bitmap && previous.is_none() && writer.capture_bitmap(&store, dir, reusable)? {
+    if bitmap && previous.is_none() && writer.capture_bitmap(&store, dir, Some(&packs))? {
         return Ok(ExitStatus::Success);
     }
     let preferred = preferred.and_then(|raw| {

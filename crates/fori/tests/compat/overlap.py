@@ -1111,6 +1111,32 @@ def gc_archive(r):
         check(r.run('cat-file -e ' + oid).returncode, 'expired object still present')
 
 
+@case('borrowed-geometry')
+def borrowed_geometry(r):
+    r.git('repack -ad')
+    alternate = r.base / 'alternate'
+    alternate.mkdir()
+    r.packs.rename(alternate / 'pack')
+    r.packs.mkdir()
+    link = r.dot / 'objects/info/alternates'
+    link.write_bytes(os.fsencode(alternate) + b'\n')
+    borrowed, = (alternate / 'pack').glob('*.pack')
+    before = borrowed.stat().st_ino, borrowed.read_bytes()
+    r.commit('three')
+    r.commit('four')
+    r.git('repack -ld')
+    marker = borrowed.with_suffix('.keep')
+    cmd = 'repack -d --geometric=2 --write-midx --write-bitmap-index'
+    r.overlap(cmd, 'after-rename multi-pack-index', 'branch peer',
+              pause_candidate=True, receipt=lambda: marker.write_text('peer'))
+    check(marker.read_text() == 'peer' and before == (borrowed.stat().st_ino, borrowed.read_bytes()),
+          'borrowed pack or peer marker changed')
+    link.unlink()
+    r.git('multi-pack-index verify')
+    r.git('rev-list --test-bitmap HEAD')
+    r.git('fsck --full --strict')
+
+
 @case('kept-geometry')
 def kept_geometry(r):
     r.git('repack -ad')

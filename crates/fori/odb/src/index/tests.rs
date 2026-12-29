@@ -94,8 +94,10 @@ fn lookup<H: HashKind>(v2: bool) -> Test {
     }
     let midx = Index::encode_multi_pack_index(std::iter::once(&eager), 1, None)?;
     fs::write(dir.join("multi-pack-index"), &midx)?;
-    let multi = MultiIndex::load(&dir, std::slice::from_ref(&index))?.ok_or("missing midx")?;
+    let slots = [crate::pack::Slot::<H>::new(index.path.clone())];
+    let multi = MultiIndex::load(&dir, &slots)?.ok_or("missing midx")?;
     assert_eq!(multi.find(&key)?, Some((0, pos)));
+    assert!(slots[0].loaded().is_none());
     assert!(multi.bytes_read() < 8192);
     eprintln!(
         "{} v{}: single .idx {first}/{}, .rev {rev_bytes}/{}, MIDX {}/{}, repeated .idx +4",

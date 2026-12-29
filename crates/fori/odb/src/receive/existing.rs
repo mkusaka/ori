@@ -46,7 +46,7 @@ impl<H: HashKind> Resolver<'_, H> {
         let indexes = store.indexes(true)?;
         // An empty receiver has no fanout directories. Avoid one failed stat per incoming object.
         let fanout = store.fanout()?;
-        if indexes.iter().len() == 0 && !fanout.contains(&true) {
+        if indexes.iter().next().is_none() && !fanout.contains(&true) {
             return Ok(());
         }
         // verify-pack on a repository pack has just inflated and hashed

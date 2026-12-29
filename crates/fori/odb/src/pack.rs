@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use window::Scratch;
 
 pub(super) enum Entry<H: HashKind> {
@@ -159,8 +159,41 @@ mod tests {
     }
 }
 
+// MIDX slots refer to names, not the order in which indexes are opened.
+pub(super) struct Slot<H: HashKind> {
+    pub(super) path: std::path::PathBuf,
+    index: OnceLock<Option<Box<Index<H>>>>,
+}
+impl<H: HashKind> Slot<H> {
+    pub(super) fn new(path: std::path::PathBuf) -> Self {
+        Self { path, index: OnceLock::new() }
+    }
+    pub(super) fn loaded(&self) -> Option<&Index<H>> {
+        self.index.get()?.as_deref()
+    }
+    fn open(&self, report: Option<fn(&str)>) -> Result<Option<&Index<H>>> {
+        if self.index.get().is_none() {
+            let path = self.path.with_extension("idx");
+            let index = match Index::open(self.path.clone(), &path) {
+                Ok(index) => index.map(Box::new),
+                Err(err) => match (report, err.reason()) {
+                    (Some(report), fori_core::Reason::Corrupt(_)) => {
+                        report(&format!("ignoring index '{}': {err}", path.display()));
+                        None
+                    }
+                    _ => return Err(err),
+                },
+            };
+            self.index.get_or_init(|| index);
+        }
+        Ok(self.loaded())
+    }
+}
+
 pub(super) struct Snapshot<H: HashKind> {
-    indexes: Vec<Index<H>>,
+    pub(super) indexes: Vec<Slot<H>>,
+    report: Option<fn(&str)>,
+    complete: OnceLock<()>,
     has_temporary: bool,
     multi: Vec<super::midx::MultiIndex>,
     directories: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>,
@@ -169,8 +202,10 @@ impl<H: HashKind> Snapshot<H> {
     pub(super) fn changed(&self) -> bool {
         self.directories.iter().any(|(path, stamp)| fs::metadata(path).and_then(|m| m.modified()).ok() != *stamp)
     }
-    pub(super) fn iter(&self) -> std::slice::Iter<'_, Index<H>> {
-        self.indexes.iter()
+    // Bulk callers acquire a complete snapshot through ObjectStore::indexes.
+    pub(super) fn iter(&self) -> impl Iterator<Item = &Index<H>> {
+        debug_assert!(self.complete.get().is_some());
+        self.indexes.iter().filter_map(Slot::loaded)
     }
     pub(super) fn bulk(&self) -> Result<()> {
         if self.multi.is_empty() {
@@ -187,11 +222,18 @@ impl<H: HashKind> Snapshot<H> {
     pub(super) fn preferred(&self, id: &Id<H>) -> Result<Option<(usize, u64)>> {
         for m in &self.multi {
             if let Some((slot, offset)) = m.find(id)? {
+                let entry = self.indexes.get(slot).ok_or_else(|| Error::corrupt("invalid pack slot"))?;
+                let Some(index) = entry.open(self.report)? else {
+                    if let Some(report) = self.report {
+                        report(&format!(
+                            "packfile {} index unavailable",
+                            super::midx::display_path(&entry.path).display()
+                        ));
+                    }
+                    continue;
+                };
                 // A damaged OOFF may still point at a valid but unrelated object.
-                if m.incremental
-                    && self.indexes.get(slot).ok_or_else(|| Error::corrupt("invalid pack slot"))?.find(id)?
-                        != Some(offset)
-                {
+                if m.incremental && index.find(id)? != Some(offset) {
                     eprintln!("warning: ignoring inconsistent multi-pack-index offset for {id}");
                     continue;
                 }
@@ -223,6 +265,22 @@ impl<H: HashKind> ObjectStore<H> {
     }
 
     pub(super) fn indexes(&self, refresh: bool) -> Result<Catalog<H>> {
+        let mut catalog = self.catalog(refresh)?;
+        if catalog.complete.get().is_none() {
+            // Another process may have replaced packs since a probe listed them.
+            // Do not let a bulk reader silently miss a retired index.
+            if !refresh && catalog.changed() {
+                catalog = self.catalog(true)?;
+            }
+            for entry in &catalog.indexes {
+                entry.open(catalog.report)?;
+            }
+            catalog.complete.get_or_init(|| ());
+        }
+        Ok(catalog)
+    }
+
+    fn catalog(&self, refresh: bool) -> Result<Catalog<H>> {
         if !refresh && let Some(current) = self.packs.catalog.read().map_err(|_| invalid())?.as_ref() {
             return Ok(current.clone());
         }
@@ -237,32 +295,35 @@ impl<H: HashKind> ObjectStore<H> {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(Error::io("list", path, e)),
             };
+            let mut local = Vec::new();
             for entry in entries {
                 let idx = entry.map_err(|e| Error::io("list", &path, e))?.path();
                 if idx.extension().is_none_or(|ext| ext != "idx") {
                     continue;
                 }
                 let pack = idx.with_extension("pack");
-                if !pack.is_file() {
-                    continue;
-                }
-                match Index::open(pack, &idx) {
-                    Ok(Some(index)) => indexes.push(index),
-                    Ok(None) => (),
-                    Err(err) => match (self.packs.report, err.reason()) {
-                        (Some(report), fori_core::Reason::Corrupt(_)) => {
-                            report(&format!("ignoring index '{}': {err}", idx.display()));
-                        }
-                        _ => return Err(err),
-                    },
+                if let Ok(meta) = pack.metadata()
+                    && meta.is_file()
+                {
+                    local.push((meta.modified().ok(), pack));
                 }
             }
+            // Prefer fresh packs within each directory, never ahead of a local store.
+            local.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+            indexes.extend(local.into_iter().map(|(_, path)| Slot::new(path)));
             if let Some(m) = self.packs.midx.load(&path, &indexes)? {
                 multi.push(m);
             }
         }
         let has_temporary = indexes.iter().any(|index| super::temporary_pack(&index.path));
-        let catalog = Arc::new(Snapshot { indexes, has_temporary, multi, directories });
+        let catalog = Arc::new(Snapshot {
+            indexes,
+            has_temporary,
+            multi,
+            directories,
+            report: self.packs.report,
+            complete: OnceLock::new(),
+        });
         *self.packs.catalog.write().map_err(|_| invalid())? = Some(catalog.clone());
         Ok(catalog)
     }
@@ -346,7 +407,7 @@ impl<H: HashKind> Reader<'_, H> {
         mut prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
     ) -> Result<Option<(ObjectKind, u64)>> {
         if refresh || self.catalog.is_none() {
-            self.catalog = Some(self.store.indexes(refresh)?);
+            self.catalog = Some(self.store.catalog(refresh)?);
             self.last = None;
         }
         let catalog = self.catalog.as_ref().ok_or_else(invalid)?;
@@ -360,7 +421,7 @@ impl<H: HashKind> Reader<'_, H> {
         let mut failure = None;
         let mut retired = false;
         for (i, known) in first.into_iter().chain(rest) {
-            let idx = catalog.indexes.get(i).ok_or_else(invalid)?;
+            let Some(idx) = catalog.indexes.get(i).ok_or_else(invalid)?.open(catalog.report)? else { continue };
             if excluded == Some(idx.path.as_path()) {
                 continue;
             }

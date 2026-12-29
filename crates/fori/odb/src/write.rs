@@ -159,7 +159,7 @@ impl<H: HashKind> Transaction<'_, H> {
         if self.catalog.is_none() {
             let snapshot = self.store.indexes(false)?;
             let snapshot = if snapshot.changed() { self.store.indexes(true)? } else { snapshot };
-            self.touched.resize_with(snapshot.iter().len(), PackUse::default);
+            self.touched.resize_with(snapshot.indexes.len(), PackUse::default);
             self.catalog = Some(snapshot);
         }
         if let Some(snapshot) = &self.catalog {

@@ -1,6 +1,6 @@
 mod write;
 use super::{
-    index::Index,
+    pack::Slot,
     table::{Fanout, Table},
 };
 use fori_core::{Error, HashKind, Id, Result};
@@ -96,7 +96,7 @@ pub(super) enum ReadPolicy {
 }
 
 impl ReadPolicy {
-    pub(super) fn load<H: HashKind>(&self, dir: &Path, indexes: &[Index<H>]) -> Result<Option<MultiIndex>> {
+    pub(super) fn load<H: HashKind>(&self, dir: &Path, indexes: &[Slot<H>]) -> Result<Option<MultiIndex>> {
         match self {
             Self::Strict => MultiIndex::read(dir, indexes, None, false),
             Self::Disabled => Ok(None),
@@ -110,7 +110,7 @@ impl ReadPolicy {
     }
 }
 
-fn display_path(path: &Path) -> &Path {
+pub(super) fn display_path(path: &Path) -> &Path {
     std::env::current_dir().ok().and_then(|cwd| path.strip_prefix(cwd).ok()).unwrap_or(path)
 }
 
@@ -119,13 +119,13 @@ impl MultiIndex {
     pub(super) fn bytes_read(&self) -> usize {
         self.layers.iter().map(|layer| layer.data.bytes_read()).sum()
     }
-    pub(super) fn load<H: HashKind>(dir: &Path, indexes: &[Index<H>]) -> Result<Option<Self>> {
+    pub(super) fn load<H: HashKind>(dir: &Path, indexes: &[Slot<H>]) -> Result<Option<Self>> {
         Self::read(dir, indexes, None, true)
     }
 
     fn read<H: HashKind>(
         dir: &Path,
-        indexes: &[Index<H>],
+        indexes: &[Slot<H>],
         report: Option<fn(&str)>,
         verify: bool,
     ) -> Result<Option<Self>> {
@@ -145,7 +145,7 @@ impl MultiIndex {
         }
     }
 
-    fn chain<H: HashKind>(dir: &Path, indexes: &[Index<H>], report: Option<fn(&str)>) -> Result<Option<Self>> {
+    fn chain<H: HashKind>(dir: &Path, indexes: &[Slot<H>], report: Option<fn(&str)>) -> Result<Option<Self>> {
         let directory = dir.join("multi-pack-index.d");
         let chain = directory.join("multi-pack-index-chain");
         let Some(table) = Table::open(&chain)? else { return Ok(None) };
@@ -193,7 +193,7 @@ impl Layer {
         dir: &Path,
         path: &Path,
         data: Table,
-        indexes: &[Index<H>],
+        indexes: &[Slot<H>],
         report: Option<fn(&str)>,
     ) -> Result<Option<Self>> {
         if let Some(report) = report
