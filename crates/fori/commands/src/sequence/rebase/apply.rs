@@ -2,7 +2,7 @@
 //! Rebase mail identifies the original commit in its envelope, unlike am.
 use super::{Action, Hook, Options, Ready, Replay, message, plan, rewrite, update};
 use crate::{Context, ExitStatus, effects::sequence as state, merge, revision, sequence::resume::read, switch};
-use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_core::{Error, HashKind, Id, Result};
 use fori_history::Commit;
 use fori_odb::ObjectStore;
 use fori_refs::{Change, Expected, RefName, RefStore};
@@ -90,6 +90,8 @@ impl<H: HashKind> Session<'_, H> {
         let attrs = fori_index::Image::empty();
         let mut integrate = merge::replay_trees(&ctx.repo, objects, &attrs, base)?;
         let mut tail = Vec::new();
+        let mut budget = crate::bounded::Budget::new(128 << 20);
+        let mut buf = Vec::new();
         let mut tree = base;
         for number in next.saturating_add(1)..=last {
             let mail = required(&format!("{number:04}"))?;
@@ -99,16 +101,17 @@ impl<H: HashKind> Session<'_, H> {
                 .ok_or_else(|| Error::corrupt("invalid rebase envelope"))?;
             let id = Id::<H>::parse(name)?;
             let step = plan::prepare(ctx, &machine, tree, id, &mut pending, &mut integrate)?;
-            if !step.merged.plan.clean() {
-                let active = start::Mail::prepare(ctx, &machine, (id, mail), &step, quiet, &mut Vec::new())?;
-                tail.push((number, id, step, Some(active)));
-                break;
-            }
-            if step.merged.root == tree {
+            // Even a clean tree merge can stop on a local checkout obstruction.
+            let active = start::Mail::prepare(ctx, &machine, id, &step, quiet, &mut buf, &mut budget)?;
+            let clean = step.merged.plan.clean();
+            if clean && step.merged.root == tree {
                 return Err(Error::unsupported("apply tail requires three-way resolution"));
             }
             tree = step.merged.root;
-            tail.push((number, id, step, None));
+            tail.push((number, id, step, active));
+            if !clean {
+                break;
+            }
         }
         drop(integrate);
         let mut tip = before.tip;
@@ -145,30 +148,16 @@ impl<H: HashKind> Session<'_, H> {
         state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
         let mut visible = base;
         for (number, id, step, active) in tail {
-            let mut bytes = Vec::new();
-            if objects.read(&id, &mut bytes)? != ObjectKind::Commit {
-                return Err(Error::corrupt("invalid rebase source"));
-            }
-            let original = Commit::<H>::parse(&bytes)?;
-            let author = original
-                .headers()
-                .find_map(|h| h.value(b"author"))
-                .ok_or_else(|| Error::corrupt("missing mail author"))?;
             for (file, value) in [("next", number.to_string()), ("abort-safety", tip.to_string())] {
                 state::state(ctx, &format!("rebase-apply/{file}"), format!("{value}\n").as_bytes())?;
             }
             state::state(ctx, "rebase-apply/rewritten", &rewritten)?;
-            if let Some(active) = &active {
-                active.stage(ctx, &machine, id, &step.text)?;
-            } else {
-                state::Apply::save(ctx, "original-commit", format!("{id}\n").as_bytes())?;
-                state::operation_head(ctx, refs, b"REBASE_HEAD", Some(id))?;
-            }
+            active.stage(ctx, &machine, id, &step.text)?;
             if !quiet {
-                ctx.line(&[b"Applying: ".as_slice(), message::subject(original.message())].concat())?;
+                ctx.line(&[b"Applying: ".as_slice(), message::subject(&step.text)].concat())?;
             }
             step.install(objects, &pending)?;
-            if active.is_some() {
+            if !step.merged.plan.clean() {
                 return conflict::stop(ctx, &machine, visible, &step, number);
             }
             if !switch::transition(
@@ -179,11 +168,11 @@ impl<H: HashKind> Session<'_, H> {
                 (switch::Operation::ApplyPatch, switch::Ignored::Preserve),
                 true,
             )? {
-                return Ok(ExitStatus::Failure);
+                return conflict::obstructed(ctx, &machine, &step, id, number, quiet);
             }
             conflict::clean(ctx, &machine, &step, quiet)?;
             visible = step.merged.root;
-            tip = publish(ctx, &machine, &action, tip, visible, author, &step.text)?;
+            tip = publish(ctx, &machine, &action, tip, visible, &active.author, &step.text)?;
             rewrite(&mut rewritten, id, tip);
             state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
         }

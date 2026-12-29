@@ -2051,7 +2051,12 @@ impl<H: HashKind> Chain<H> {
                     )?;
                     state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
                 }
-                reload_from = if pick.mode == fold::Mode::Merge { Some(head) } else { edited };
+                // A staging pre-commit hook changes the base of every remaining pick.
+                reload_from = match edited {
+                    Some(id) if reword && revision::tree(objects, id, &mut Vec::new())? != visible => Some(head),
+                    _ if pick.mode == fold::Mode::Merge => Some(head),
+                    _ => edited,
+                };
                 Ok::<_, Error>(edited)
             };
             let stop = |ctx: &Context<'_>, head: Id<H>, rewritten: &[u8]| -> Result<ExitStatus> {
@@ -2312,14 +2317,23 @@ impl<H: HashKind> Chain<H> {
             let restore = merge::restore::Restore::plan(ctx, objects, id, self.end.tree)?;
             restore.apply(ctx, objects, refs)?;
         }
-        if !request.quiet {
-            eprintln!("Successfully rebased and updated {}.", String::from_utf8_lossy(branch));
-        }
         if !updates.finish(ctx, refs, request.quiet) {
             return Ok(ExitStatus::Failure);
         }
-        journal.finish(ctx)?;
+        if let Err(error) = journal.finish(ctx) {
+            // The branch is already published. Retrying the pick or aborting can undo it.
+            eprintln!("fatal: {error}");
+            if ctx.repo.layout.git_dir.join("rebase-merge").is_dir() {
+                eprintln!(
+                    "hint: Rebase updated HEAD, but cleanup failed. Check for active writers and verify HEAD before running 'git rebase --quit' to keep the current checkout."
+                );
+            }
+            return Ok(ExitStatus::Fatal);
+        }
         labels.finish(ctx, refs)?;
+        if !request.quiet {
+            eprintln!("Successfully rebased and updated {}.", String::from_utf8_lossy(branch));
+        }
         Ok(ExitStatus::Success)
     }
 }

@@ -262,14 +262,30 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     }
     let ignore_date = read(&dir, "ignore_date")?.is_some();
     let done = read(&dir, "done")?;
-    let todo = match initial {
+    let mut todo = match initial {
         Some(todo) => todo,
         None => required("git-rebase-todo")?,
     };
     // The todo replacement can land before the first done entry is durable.
     if done.is_none() && todo.trim_ascii().is_empty() {
-        eprintln!("error: no commits parsed.");
-        return Ok(ExitStatus::Failure);
+        // A fast-forward can lose its sole noop between replacing todo and closing done.
+        let minimum = revision::minimum(&ctx.repo.config, &objects)?;
+        let plan = Journal::plan(&objects, &[], (Some(onto), original), onto, minimum, &[], &Default::default())?;
+        if command != b"--continue"
+            || tip != onto
+            || !todo.is_empty()
+            || read(&dir, "end")?.as_deref() != Some(b"1\n")
+            || read(&dir, "msgnum")?.is_some()
+            || read(&dir, "stopped-sha")?.is_some()
+            || read(&dir, "drop_redundant_commits")?.is_none()
+            || read(&dir, "git-rebase-todo.backup")? != Some(plan.text)
+            || !crate::ranges::history(ctx, &objects)?.is_ancestor(original, onto)?
+            || crate::sequence::plan::preview_index(ctx, &objects, &snapshot.index)?.0 != tree
+        {
+            eprintln!("error: no commits parsed.");
+            return Ok(ExitStatus::Failure);
+        }
+        todo = b"noop\n".to_vec();
     }
     let dropped = read(&dir, "dropped")?.is_some();
     if dropped || done.is_none() {
@@ -482,7 +498,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         else {
             return Ok(ExitStatus::Failure);
         };
-        let Some(new_tip) = resolution.commit(ctx, &machine, Ready { tip, tree })? else {
+        let Some(new_tip) = resolution.commit(ctx, &machine, Ready { tip, tree }, None)? else {
             return Ok(ExitStatus::Failure);
         };
         if amend.is_some() {

@@ -77,7 +77,68 @@ def phases(r, name, producer):
         assert code and b'index.lock' in err and f'git {args[0]} --abort'.encode() in err, err
         assert r.state() == before, name
         lock.unlink()
+    if name == 'rebase' and producer == TOOLS[1] and TOOLS[0] != TOOLS[1]:
+        check_late_cleanup(r)
     yield 'continue', [args[0], '--continue'], b''
+
+
+def check_late_cleanup(r):
+    # A peer may acquire a journal lock after the last branch update.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = shutil.copytree(r.root, Path(tmp)/'repo')
+        hook = root/'.git/hooks/post-rewrite'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_bytes(b'#!/bin/sh\nset -C\nprintf peer >.git/rebase-merge/done.lock\n')
+        hook.chmod(0o755)
+
+        def run(tool, *args):
+            return subprocess.run([tool, *args], cwd=root, env=r.env, capture_output=True, timeout=15)
+        failed = run(TOOLS[1], 'rebase', '--continue')
+        assert failed.returncode == 128 and b'Successfully rebased' not in failed.stderr, failed
+        assert b'git rebase --quit' in failed.stderr and b'done.lock' in failed.stderr, failed
+        lock = root/'.git/rebase-merge/done.lock'
+        assert lock.read_bytes() == b'peer'
+        assert run(r.git, 'symbolic-ref', 'HEAD').stdout == b'refs/heads/topic\n'
+        head = run(r.git, 'rev-parse', 'HEAD').stdout
+        assert head and run(r.git, 'show', 'HEAD:file').stdout == b'resolved\n'
+        lock.unlink()
+        run(TOOLS[1], 'rebase', '--quit').check_returncode()
+        assert not lock.parent.exists() and run(r.git, 'rev-parse', 'HEAD').stdout == head
+
+
+def check_retry(base, trace, kind):
+    # Fault the first done publication, not the later retirement lock.
+    r = Repo(base, TOOLS[0], kind)
+    divergence(r, True)
+    r.setup('reset', '-q', '--hard', 'HEAD~')
+    original = r.setup('rev-parse', 'HEAD')
+    args = [TOOLS[1], 'rebase', 'topic']
+    # Both runs must encounter the same stale index, regardless of copy time.
+    os.utime(r.root/'file', (1700000000, 1700000000))
+    trial = shutil.copytree(r.root, base/'trial')
+    p, events = io_errors.run(trace, base, trial, args, r.env, b'', None, 'rebase-ff')
+    p.check_returncode()
+    site = next(e for e in events if e[0] == 'close' and e[2].endswith('/done.lock'))
+    p, _ = io_errors.run(trace, base, r.root, args, r.env, b'', (*site, errno.EIO), 'rebase-ff')
+    assert p.returncode == 128 and r.setup('rev-parse', 'main') == original
+    backup = r.root/'.git/rebase-merge/git-rebase-todo.backup'
+    saved = backup.read_bytes()
+    assert saved.startswith(b'noop\n')
+    backup.write_bytes(b'pick HEAD\n')
+    assert r.call(TOOLS[1], ['rebase', '--continue'])[0] and r.setup('rev-parse', 'main') == original
+    backup.write_bytes(saved)
+    assert not r.call(TOOLS[1], ['rebase', '--continue'])[0] and not backup.parent.exists()
+    assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+    assert r.setup('rev-parse', 'main') == r.setup('rev-parse', 'topic')
+
+    r.setup('reset', '-q', '--hard', 'HEAD~')
+    r.write('file', b'local edit\n')
+    args = ['merge', '--autostash', 'topic']
+    assert not r.call(TOOLS[1], args)[0] and r.setup('ls-files', '-u')
+    before = r.state()
+    code, _, err = r.call(TOOLS[1], args)
+    assert code and b'git stash list' in err and r.state() == before, err
+    assert r.setup('show', 'stash:file') == b'local edit\n'
 
 
 def writes(log, root):
@@ -349,6 +410,8 @@ def main():
         trace = overlap.build_trace(base, io_errors=True)
         for tool in TOOLS:
             overlap.require_dynamic(tool, trace, base)
+        if opts.case in (None, 'detach') and opts.producer != 'GF' and TOOLS[0] != TOOLS[1]:
+            check_retry(base/'retry', trace, opts.kind)
         for name in ([opts.case] if opts.case else CASES):
             actions = ['continue', 'abort', 'quit', 'skip']
             if name in ('rebase', 'detach'):

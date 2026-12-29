@@ -18,15 +18,14 @@ use fori_core::{Error, HashKind, Id, Result};
 use fori_history::Commit;
 
 pub(super) struct Mail {
-    raw: Vec<u8>,
     script: Vec<u8>,
-    author: Vec<u8>,
+    pub(super) author: Vec<u8>,
     patch: Vec<u8>,
 }
 
 pub(in crate::sequence::rebase) struct Series {
     mails: Vec<Mail>,
-    tail: Vec<Vec<u8>>,
+    envelopes: Vec<Vec<u8>>,
     quiet: bool,
 }
 
@@ -46,7 +45,7 @@ impl Series {
         let mut budget = crate::bounded::Budget::new(128 << 20);
         let mut mails = Vec::new();
         let mut buf = Vec::new();
-        let mut tail = Vec::new();
+        let mut envelopes = Vec::new();
         let mut picks = ids.iter().enumerate().peekable();
         while let Some((i, &id)) = picks.next() {
             let mut raw = crate::format_patch::rebase_mail(ctx, id)?;
@@ -55,18 +54,14 @@ impl Series {
                 raw.push(b'\n');
             }
             budget.charge(raw.len())?;
-            let Some(pick) = chain.picks.get(i) else {
-                tail.push(raw);
-                continue;
-            };
+            envelopes.push(raw);
+            let Some(pick) = chain.picks.get(i) else { continue };
             if matches!(pick.commit, Outcome::Drop | Outcome::Empty(_)) {
                 return Err(Error::unsupported("empty apply patch"));
             }
-            let mail = Mail::prepare(ctx, machine, (id, raw), &pick.plan, quiet, &mut buf)?;
-            budget.charge(mail.patch.len())?;
-            mails.push(mail);
+            mails.push(Mail::prepare(ctx, machine, id, &pick.plan, quiet, &mut buf, &mut budget)?);
         }
-        Ok(Self { mails, tail, quiet })
+        Ok(Self { mails, envelopes, quiet })
     }
 }
 
@@ -74,10 +69,11 @@ impl Mail {
     pub(super) fn prepare<H: HashKind>(
         ctx: &Context<'_>,
         machine: &Replay<'_, H>,
-        (id, raw): (Id<H>, Vec<u8>),
+        id: Id<H>,
         step: &super::plan::Prepared<H>,
         quiet: bool,
         buf: &mut Vec<u8>,
+        budget: &mut crate::bounded::Budget,
     ) -> Result<Self> {
         machine.objects.read(&id, buf)?;
         let original = Commit::<H>::parse(buf)?;
@@ -112,7 +108,8 @@ impl Mail {
             &["-p".into(), "--full-index".into(), "--no-renames".into(), "--default-prefix".into()],
         )?
         .render(machine.objects, machine.minimum, Some(step.base), original.tree, &mut patch)?;
-        Ok(Self { raw, script, author, patch })
+        budget.charge(patch.len())?;
+        Ok(Self { script, author, patch })
     }
 
     pub(super) fn stage<H: HashKind>(
@@ -132,8 +129,7 @@ impl Mail {
 
 impl Series {
     fn open<H: HashKind>(&self, ctx: &Context<'_>, onto: Id<H>, signoff: bool) -> Result<()> {
-        let messages = self.mails.iter().map(|mail| &mail.raw).chain(&self.tail);
-        for (i, raw) in messages.enumerate() {
+        for (i, raw) in self.envelopes.iter().enumerate() {
             Apply::save(ctx, &format!("{:04}", i.saturating_add(1)), raw)?;
         }
         for name in ["quoted-cr", "scissors"] {
@@ -149,7 +145,7 @@ impl Series {
         Apply::save(ctx, "quiet", if self.quiet { b"t\n" } else { b"f\n" })?;
         Apply::save(ctx, "abort-safety", format!("{onto}\n").as_bytes())?;
         Apply::save(ctx, "next", b"1\n")?;
-        Apply::save(ctx, "last", format!("{}\n", self.mails.len().saturating_add(self.tail.len())).as_bytes())
+        Apply::save(ctx, "last", format!("{}\n", self.envelopes.len()).as_bytes())
     }
 }
 

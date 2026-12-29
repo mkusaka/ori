@@ -258,7 +258,7 @@ impl<H: HashKind> Resolution<H> {
             editor::strip(&raw, None, &mut template);
         }
         Self { tree: ready.tree, author, template, purpose, parent, second: None }
-            .describe(ctx, machine, position)
+            .describe(ctx, machine, position, None)
             .map(Some)
     }
     pub(super) fn amend(
@@ -310,10 +310,16 @@ impl<H: HashKind> Resolution<H> {
             (base.message().to_vec(), Purpose::Reword)
         };
         let second = base.parents().nth(1);
-        let edit = Self { tree, author, template, purpose, parent, second }.describe(ctx, machine, position)?;
-        edit.commit(ctx, machine, Ready { tip: head, tree: base.tree })
+        let edit = Self { tree, author, template, purpose, parent, second };
+        edit.commit(ctx, machine, Ready { tip: head, tree: base.tree }, Some(position))
     }
-    fn describe(self, ctx: &Context<'_>, machine: &Replay<'_, H>, position: Position<'_, H>) -> Result<Self> {
+    fn describe(
+        self,
+        ctx: &Context<'_>,
+        machine: &Replay<'_, H>,
+        position: Position<'_, H>,
+        before_hook: Option<crate::stage::Snapshot<H>>,
+    ) -> Result<Self> {
         let Position { branch, onto, .. } = position;
         let Self { tree, author, mut template, purpose, parent, second } = self;
         let config = &ctx.repo.config;
@@ -360,16 +366,17 @@ impl<H: HashKind> Resolution<H> {
                 template.extend_from_slice(short);
                 template.extend_from_slice(b"'.\n#\n");
             }
-            resolution::changes(ctx, machine.objects, parent, &mut template)?;
+            resolution::append_changes(ctx, machine.objects, parent, &mut template, false, before_hook)?;
             message::comment_instructions(&mut template, start, editor::comment(ctx)?);
         }
         Ok(Self { tree, author, template, purpose, parent, second })
     }
     pub(super) fn commit(
-        self,
+        mut self,
         ctx: &mut Context<'_>,
         machine: &Replay<'_, H>,
         before: Ready<H>,
+        position: Option<Position<'_, H>>,
     ) -> Result<Option<Id<H>>> {
         let old = if self.second.is_some() {
             Some(self.tree)
@@ -385,8 +392,19 @@ impl<H: HashKind> Resolution<H> {
         }
         ctx.author_env = Some(commit::author_environment(&self.author)?);
         let verify = self.purpose == Purpose::Reword;
-        if verify && ctx.commit_hook(Hook::PreCommit(&ctx.repo.layout.index_file), true)? == Outcome::Veto {
-            return Ok(None);
+        // The editor sees the post-hook worktree against the original index.
+        let before_hook = (verify && super::has_hook(ctx, "pre-commit")?)
+            .then(|| crate::stage::Snapshot::read(&ctx.repo.layout.index_file))
+            .transpose()?;
+        if verify {
+            match ctx.commit_hook(Hook::PreCommit(&ctx.repo.layout.index_file), true)? {
+                Outcome::Veto => return Ok(None),
+                Outcome::Passed => self.tree = commit::prepare(ctx, machine.objects, false)?.tree,
+                Outcome::Absent => (),
+            }
+        }
+        if let Some(position) = position {
+            self = self.describe(ctx, machine, position, before_hook)?;
         }
         let draft = crate::effects::message::Message::replay(ctx, &self.template)?;
         let hook = if verify {
