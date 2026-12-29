@@ -16,7 +16,7 @@ use std::{
 pub enum Endpoint {
     Local(PathBuf),
     File(PathBuf),
-    External(OsString),
+    External { command: OsString, parameters: Option<OsString> },
     Git(Git),
     Http,
     Https,
@@ -112,7 +112,7 @@ impl Endpoint {
             return Ok(Self::Local(PathBuf::from(OsStr::from_bytes(url))));
         };
         if let Some(command) = url.strip_prefix(b"ext::") {
-            return Ok(Self::External(OsStr::from_bytes(command).to_owned()));
+            return Ok(Self::External { command: OsStr::from_bytes(command).to_owned(), parameters: None });
         }
         if tail.starts_with(b":") && !scheme.contains(&b'[') {
             return Err(Error::unsupported("remote helpers"));
@@ -143,7 +143,7 @@ impl Endpoint {
         match self {
             Self::Local(_) | Self::File(_) => "file",
             Self::Ssh { .. } => "ssh",
-            Self::External(_) => "ext",
+            Self::External { .. } => "ext",
             Self::Git(_) => "git",
             Self::Http => "http",
             Self::Https => "https",
@@ -219,8 +219,10 @@ impl Endpoint {
                 Upload::local_version(command, path, service.version())?
             }
             Self::Ssh { host, port, path } => ssh.service(host, *port, path, service, cwd)?,
-            Self::External(command) => Upload::external(cwd, command, service.program())?,
-            Self::Git(git) => git.open(cwd, service)?,
+            Self::External { command, parameters } => {
+                Upload::external(cwd, command, service.program(), parameters.as_deref())?
+            }
+            Self::Git(git) => git.open(cwd, service, ssh.family)?,
             Self::Http | Self::Https => return Err(crate::unsupported("HTTP transport requires configured session")),
         };
         Negotiated::start(upload)

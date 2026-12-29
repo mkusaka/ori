@@ -11,7 +11,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-plain-http = ["dep:smol", "dep:hyper", "dep:http-body-util", "dep:zlib-rs"]
+plain-http = ["dep:hyper", "dep:http-body-util", "dep:zlib-rs"]
 http = ["plain-http", "dep:rustls", "dep:rustls-platform-verifier"]
 
 [[bin]]
@@ -22,7 +22,7 @@ required-features = ["plain-http"]
 [dependencies]
 fori-core.workspace = true
 memchr.workspace = true
-smol = { workspace = true, optional = true }
+smol.workspace = true
 hyper = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
@@ -30,7 +30,6 @@ rustls-platform-verifier = { workspace = true, optional = true }
 zlib-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
-smol.workspace = true
 hyper = { workspace = true, features = ["server"] }
 http-body-util.workspace = true
 rustls.workspace = true

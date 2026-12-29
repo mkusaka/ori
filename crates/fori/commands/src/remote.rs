@@ -376,8 +376,38 @@ fn set_url(ctx: &Context<'_>, mut args: &[&[u8]]) -> Result<ExitStatus> {
     }
 }
 
+// A pathname unlink after copying the config could delete a replacement.
+// Detect legacy nicknames without opening their contents or following links.
+fn check_legacy_rename(ctx: &Context<'_>, name: &[u8]) -> Result<()> {
+    use rustix::{
+        fs::{self, AtFlags, Mode, OFlags},
+        io::Errno,
+    };
+    if name.is_empty() || name.contains(&b'/') || matches!(name, b"." | b"..") {
+        return Ok(());
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for directory in ["remotes", "branches"] {
+        let path = ctx.repo.layout.common_dir.join(directory);
+        let dir = match fs::open(&path, flags, Mode::empty()) {
+            Ok(dir) => dir,
+            Err(Errno::NOENT) => continue,
+            Err(_) => return Err(Error::unsupported("cannot safely inspect legacy remote directory")),
+        };
+        match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => (),
+            Ok(_) => return Err(Error::unsupported("cannot safely migrate a legacy remote file during rename")),
+            Err(e) => return Err(Error::io("inspect legacy remote", path, e.into())),
+        }
+    }
+    Ok(())
+}
+
 fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>, progress: bool) -> Result<ExitStatus> {
     if !configured(ctx, old) {
+        if new.is_some() {
+            check_legacy_rename(ctx, old)?;
+        }
         eprintln!("error: No such remote: '{}'", String::from_utf8_lossy(old));
         return Ok(ExitStatus::NoMatch);
     }

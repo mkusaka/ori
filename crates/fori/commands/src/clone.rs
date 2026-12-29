@@ -311,9 +311,9 @@ fn prepare<'a>(
     let server = transfer::server::Options::select(config, name, &opts.server)?;
     let mut direct = None;
     let endpoint = Endpoint::parse(&url)?;
-    if matches!(endpoint, Endpoint::Git(_)) {
-        // Without a configured proxy this transport is unsupported. Do
-        // not announce a clone that we cannot even start.
+    let daemon = matches!(endpoint, Endpoint::Git(_));
+    if daemon {
+        // Check transport policy before announcing the clone.
         transfer::check_url(config, &url)?;
     }
     if matches!(endpoint, Endpoint::Http | Endpoint::Https) && config.raw("fetch.uriprotocols").is_some() {
@@ -409,7 +409,7 @@ fn prepare<'a>(
     }
     // Local object copying reports the same start/done messages at normal
     // and verbose levels. Wire verbosity also changes transport progress.
-    if opts.verbose && local.is_none() {
+    if opts.verbose && local.is_none() && !daemon {
         return Err(Error::unsupported("verbose non-local clone"));
     }
     if !opts.references.is_empty() && local.is_none() {
@@ -427,7 +427,8 @@ fn prepare<'a>(
     let (format, peer) = if let Some(layout) = direct {
         (layout.format, Source::Local(Box::new(layout)))
     } else {
-        let peer = transfer::open_upload(config, cwd, &remote.url, opts.upload, opts.family)?;
+        let peer = transfer::contact(config, cwd, &remote.url, opts.upload, opts.family, None, opts.verbose)?
+            .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;
         let peer = server.apply(peer)?;
         (peer.format(), Source::Remote(Box::new(peer)))
     };

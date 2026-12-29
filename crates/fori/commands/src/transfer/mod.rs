@@ -102,7 +102,7 @@ fn git_proxy(config: &Config, host: &[u8]) -> Result<std::ffi::OsString> {
         }
         return Ok(OsStr::from_bytes(command).to_owned());
     }
-    Err(Error::unsupported("direct git transport"))
+    Ok(std::ffi::OsString::new())
 }
 
 fn connection(config: &Config, url: &[u8]) -> Result<(Endpoint, Ssh)> {
@@ -113,8 +113,14 @@ fn connection(config: &Config, url: &[u8]) -> Result<(Endpoint, Ssh)> {
     if matches!(endpoint, Endpoint::Http | Endpoint::Https) {
         http::settings(config, url)?;
     }
-    if let Endpoint::Git(git) = &mut endpoint {
-        git.set_proxy(git_proxy(config, git.authority())?)?;
+    match &mut endpoint {
+        Endpoint::Git(git) => {
+            let proxy = git_proxy(config, git.authority())?;
+            let parameters = if proxy.is_empty() { None } else { crate::remote_ext::parameters(config) };
+            git.set_proxy(proxy, parameters);
+        }
+        Endpoint::External { parameters, .. } => *parameters = crate::remote_ext::parameters(config),
+        _ => (),
     }
     let setting = |key| config.get(key).map(|bytes| OsStr::from_bytes(bytes).to_owned());
     let ssh = Ssh { command: setting("core.sshCommand"), variant: setting("ssh.variant"), family: None };
@@ -183,7 +189,7 @@ fn open_at_depth(
     family: Option<Family>,
     depth: Option<u8>,
 ) -> Result<Peer> {
-    contact(config, cwd, url, upload, family, depth)?.ok_or_else(|| Error::invalid(INITIAL_CONTACT))
+    contact(config, cwd, url, upload, family, depth, false)?.ok_or_else(|| Error::invalid(INITIAL_CONTACT))
 }
 
 // None means a child that closed before advertising anything. Unlike a
@@ -195,8 +201,12 @@ pub(super) fn contact(
     upload: Option<&OsStr>,
     family: Option<Family>,
     depth: Option<u8>,
+    verbose: bool,
 ) -> Result<Option<Peer>> {
-    let (endpoint, mut ssh) = connection(config, url)?;
+    let (mut endpoint, mut ssh) = connection(config, url)?;
+    if let Endpoint::Git(git) = &mut endpoint {
+        git.verbose = verbose;
+    }
     ssh.family = family;
     if let Endpoint::Local(path) = &endpoint {
         let source = cwd.join(path);

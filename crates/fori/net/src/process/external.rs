@@ -57,10 +57,10 @@ pub fn external_command(command: &OsStr, service: &OsStr) -> io::Result<(Command
 }
 
 impl Upload {
-    pub fn external(cwd: &Path, command: &OsStr, service: &OsStr) -> io::Result<Self> {
+    pub fn external(cwd: &Path, command: &OsStr, service: &OsStr, parameters: Option<&OsStr>) -> io::Result<Self> {
         let (mut child, request) = external_command(command, service)?;
         child.current_dir(cwd);
-        let mut upload = Self::spawn(child)?;
+        let mut upload = Self::spawn_inherited(child, parameters)?;
         upload.input.write_all(&request)?;
         Ok(upload)
     }

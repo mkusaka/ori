@@ -587,6 +587,15 @@ while read old new ref; do echo "$1:$ref:$state" >>hook-log; done
         r.setup('fsck', '--full', '--strict')
 
 
+def external_config(r):
+    seed(r)
+    r.setup('tag', 'hidden')
+    r.setup('config', 'protocol.ext.allow', 'always')
+    r.env.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='transfer.hideRefs', GIT_CONFIG_VALUE_0='refs/heads')
+    for url in ('ext::git %s .', '.'):
+        yield step('-c', 'transfer.hideRefs=refs/tags', 'ls-remote', '--refs', url)
+
+
 def external_transport(r):
     seed(r)
     r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
@@ -650,6 +659,11 @@ def existing_tag_targets(r):
         dst('update-ref', '-d', ref.decode())
     yield step('-C', 'cloned', 'fetch', '../.git', 'one', 'tag', 'tag-one-tree', 'tag', 'tag-three-file')
     dst('fsck', '--full', '--strict')
+
+
+def legacy_rename(r):
+    r.write('.git/branches/legacy', b'../source#main\n')
+    yield step('remote', 'rename', 'legacy', 'legacy')
 
 
 def legacy_remote(r):
@@ -1993,8 +2007,13 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.unpack-keep': unpack_keep, 'fetch.unpack-override': unpack_override,
          'fetch.unpack-zero': unpack_zero, 'fetch.unpack-strict': unpack_strict, 'fetch.unpack-threshold': unpack_threshold,
          'fetch.existing-tag-targets': existing_tag_targets, 'fetch.ext': external_transport,
+<<<<<<< ours
          'clone.sticky': sticky_clone, 'clone.recursive-options': lambda r: recursive_clone(r, 'storage'),
          'clone.recursive-filter': lambda r: recursive_clone(r, 'filter'),
+||||||| base
+=======
+         'ls-remote.ext-config': external_config, 'remote.legacy-rename': legacy_rename,
+>>>>>>> theirs
          'fetch.lock-hooks': fetch_lock_hooks, 'fetch.all': fetch_all, 'remote.update': remote_update, 'fetch.legacy': legacy_remote, 'clone.separate': separate_clone, 'clone.recursive': recursive_clone,
          'fetch.dwim': fetch_dwim, 'fetch.lock': fetch_lock, 'fetch.options': fetch_options, 'push.alternates': push_alternates,
          'push.local': push_roundtrip, 'push.ssh': lambda r: push_roundtrip(r, ssh=True),

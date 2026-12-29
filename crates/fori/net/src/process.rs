@@ -1,8 +1,9 @@
 //! Caller supplies already parsed endpoints, after checking protocol policy.
+mod daemon;
 mod external;
 use crate::invalid;
 pub use external::external_command;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -67,13 +68,22 @@ impl Drop for Running {
 }
 
 pub struct Upload {
-    pub input: fori_core::child::ChildInput,
-    pub output: ChildStdout,
-    child: Running,
+    pub input: Box<dyn io::Write + Send>,
+    pub output: Box<dyn io::Read + Send>,
+    child: Option<Running>,
 }
 impl Upload {
     pub(crate) fn spawn(mut command: Command) -> io::Result<Self> {
         clean(&mut command);
+        Self::spawn_inherited(command, None)
+    }
+
+    // Unlike local and SSH services, remote-ext and git proxies inherit
+    // the caller's environment (connect.c and transport-helper.c).
+    pub(crate) fn spawn_inherited(mut command: Command, parameters: Option<&OsStr>) -> io::Result<Self> {
+        if let Some(parameters) = parameters {
+            command.env("GIT_CONFIG_PARAMETERS", parameters);
+        }
         // A peer can refuse the pack before reading it. Suppress SIGPIPE
         // only on this channel so we can still read its rejection report.
         let (stdin, input) = fori_core::child::socket_input()?;
@@ -85,12 +95,14 @@ impl Upload {
                 return Err(err);
             }
         };
-        Ok(Self { input, output: child.0.stdout.take().ok_or_else(|| invalid("no child stdout"))?, child })
+        let output = child.0.stdout.take().ok_or_else(|| invalid("no child stdout"))?;
+        Ok(Self { input: Box::new(input), output: Box::new(output), child: Some(child) })
     }
     pub fn finish(mut self) -> io::Result<()> {
         drop(self.input);
         drop(self.output);
-        let status = fori_core::child::wait(&mut self.child.0)?;
+        let Some(child) = &mut self.child else { return Ok(()) };
+        let status = fori_core::child::wait(&mut child.0)?;
         if !status.success() {
             return Err(io::Error::other(format!("remote service: {status}")));
         }

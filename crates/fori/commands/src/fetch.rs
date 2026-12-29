@@ -516,7 +516,7 @@ fn execute(
         None => remote.field(config, b".uploadpack")?.last().copied().map(std::ffi::OsStr::from_bytes),
     };
     let server = transfer::server::Options::select(config, remote.name, &opts.server)?;
-    let Some(peer) = transfer::contact(config, &ctx.cwd, &remote.url, upload, None, None)? else {
+    let Some(peer) = transfer::contact(config, &ctx.cwd, &remote.url, upload, None, None, opts.verbose)? else {
         let error = Error::invalid(transfer::INITIAL_CONTACT);
         return match layout.format {
             Format::Sha1 => failed_transfer::<Sha1>(ctx, &opts, error),
