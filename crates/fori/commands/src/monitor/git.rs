@@ -5,7 +5,7 @@ use fori_index::changes::{Changes, Coverage};
 use fori_repo::Repository;
 use std::{
     ffi::OsStr,
-    io::{self, BufReader, Read, Write},
+    io::{self, Read, Write},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Command,
@@ -102,7 +102,7 @@ fn socket(dir: &Path, token: &[u8]) -> io::Result<Vec<u8>> {
         stream.write_all(chunk)?;
     }
     stream.write_all(b"0000")?;
-    packets(BufReader::new(stream))
+    packets(watch::reader(&stream))
 }
 
 fn packets(mut input: impl Read) -> io::Result<Vec<u8>> {

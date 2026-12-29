@@ -16,6 +16,7 @@ pub(super) struct Options<'a> {
     pub ff: FastForward,
     pub commit: bool,
     pub squash: bool,
+    pub autostash: bool,
     pub edit: bool,
     pub verify: bool,
     pub quiet: bool,
@@ -45,7 +46,8 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Optio
         _ if config.boolean("merge.ff", true)? => FastForward::Allow,
         _ => FastForward::Never,
     };
-    if config.boolean("merge.autostash", false)? || config.get("pull.twohead").is_some() {
+    let mut autostash = config.boolean("merge.autostash", false)?;
+    if config.get("pull.twohead").is_some() {
         return Err(Error::unsupported("merge configuration"));
     }
     let mut strategy = super::settings(config)?;
@@ -85,6 +87,8 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Optio
             b"--commit" => commit = Some(true),
             b"--squash" => squash = true,
             b"--no-squash" => squash = false,
+            b"--autostash" => autostash = true,
+            b"--no-autostash" => autostash = false,
             b"--no-edit" => edit = Some(false),
             b"--edit" | b"-e" => edit = Some(true),
             b"--no-verify" => verify = false,
@@ -153,6 +157,12 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Optio
         }
         ff = FastForward::Never;
     }
+    if autostash {
+        crate::pull::autostash::check(ctx)?;
+        if squash {
+            return Err(Error::unsupported("squash with autostash"));
+        }
+    }
     let commit = commit.unwrap_or(!squash);
     Ok(Options {
         name,
@@ -161,6 +171,7 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Optio
         ff,
         commit,
         squash,
+        autostash,
         edit,
         verify,
         quiet,

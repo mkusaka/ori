@@ -24,6 +24,8 @@ fn main() -> Test {
         Fixture::new(hash)?.partial_commit()?;
         Fixture::new(hash)?.worktree_edits()?;
         Fixture::new(hash)?.index_info()?;
+        Fixture::new(hash)?.commit_editor()?;
+        Fixture::new(hash)?.select_patch()?;
         println!("{hash}: aliases, pathspec file, chmod and ignored status passed");
         println!("{hash}: pre-lock conversion refusal, relative revision and external gitlink passed");
         let repo = Fixture::new(hash)?;
@@ -120,6 +122,52 @@ impl Fixture {
         let out = self.command(true)?.args(args).output()?;
         assert!(out.status.success(), "{args:?}: {out:?}");
         Ok(out)
+    }
+
+    fn select_patch(&self) -> Test {
+        use std::io::Write;
+        let original = b"first\n2\n3\n4\n5\n6\n7\n8\n9\nlast\n";
+        let modified = b"new\n2\n3\n4\n5\n6\n7\n8\n9\nend\n";
+        self.write("a", original)?;
+        self.setup(&["add", "a"])?;
+        self.write("a", modified)?;
+        let mut child = self
+            .command(true)?
+            .args(["add", "-p", "a"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        child.stdin.take().ok_or("missing patch stdin")?.write_all(b"y\nn\n")?;
+        let out = child.wait_with_output()?;
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(self.setup(&["show", ":a"])?.stdout, b"new\n2\n3\n4\n5\n6\n7\n8\n9\nlast\n");
+        assert_eq!(fs::read(self.dir.join("a"))?, modified);
+        let edited = self.command(true)?.env("GIT_EDITOR", ":").args(["add", "-e", "a"]).output()?;
+        assert!(edited.status.success(), "{edited:?}");
+        assert_eq!(self.setup(&["show", ":a"])?.stdout, modified);
+        Ok(())
+    }
+
+    fn commit_editor(&self) -> Test {
+        self.write("draft", b"a draft\n# private\n")?;
+        self.write("edit.sh", b"test -f \"$GIT_INDEX_FILE\" || exit 1\necho written >>\"$1\"\n")?;
+        let unchanged =
+            self.command(true)?.env("GIT_EDITOR", ":").args(["commit", "--allow-empty", "-t", "draft"]).output()?;
+        assert_eq!(unchanged.status.code(), Some(1), "{unchanged:?}");
+        assert_eq!(self.setup(&["log", "-1", "--format=%s"])?.stdout, b"first\n");
+        for (args, expect) in
+            [(["-t", "draft"], "a draft\n\nwritten\n\n"), (["-c", "HEAD"], "a draft\n\nwritten\n\nwritten\n\n")]
+        {
+            let edited = self
+                .command(true)?
+                .env("GIT_EDITOR", "sh edit.sh")
+                .args(["commit", "--allow-empty"])
+                .args(args)
+                .output()?;
+            assert!(edited.status.success(), "{edited:?}");
+            assert_eq!(self.setup(&["log", "-1", "--format=%B"])?.stdout, expect.as_bytes());
+        }
+        Ok(())
     }
 
     fn index_info(&self) -> Test {

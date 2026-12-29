@@ -22,6 +22,7 @@ struct Capabilities {
     depth: bool,
     filter: bool,
     sideband: bool,
+    thin: bool,
     report: bool,
     atomic: bool,
     delete: bool,
@@ -49,6 +50,7 @@ impl Capabilities {
             b"atomic" => self.atomic = true,
             b"delete-refs" => self.delete = true,
             b"side-band-64k" => self.sideband = true,
+            b"thin-pack" => self.thin = true,
             b"ls-refs" => {
                 self.list = true;
                 self.unborn = value.split(|&c| c == b' ').any(|feature| feature == b"unborn");
@@ -158,7 +160,13 @@ impl Negotiated {
             }
             Greeting::Legacy(None) => {}
         }
-        Ok(Session { upload: self.upload, caps: self.caps, legacy: !matches!(self.greeting, Greeting::V2), shallow })
+        Ok(Session {
+            upload: self.upload,
+            caps: self.caps,
+            legacy: !matches!(self.greeting, Greeting::V2),
+            thin: false,
+            shallow,
+        })
     }
 }
 
@@ -173,6 +181,7 @@ pub struct Session<H: HashKind> {
     upload: Upload,
     caps: Capabilities,
     legacy: bool,
+    thin: bool,
     pub shallow: Vec<Id<H>>,
 }
 

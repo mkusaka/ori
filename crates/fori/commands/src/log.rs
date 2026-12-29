@@ -17,6 +17,25 @@ pub(crate) use reflog::show as show_reflog;
 use std::{collections::HashMap, ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let Some(i) = args
+        .iter()
+        .take_while(|arg| arg.as_bytes() != b"--")
+        .position(|arg| matches!(arg.as_bytes(), b"-g" | b"--walk-reflogs"))
+    {
+        let mut options = args.to_vec();
+        options.remove(i);
+        if !options.iter().any(|s| {
+            s.as_bytes().starts_with(b"--format=")
+                || s.as_bytes().starts_with(b"--pretty=tformat:")
+                || s.as_bytes() == b"--oneline"
+        }) {
+            return Err(Error::unsupported("reflog walk without a custom or oneline format"));
+        }
+        return match ctx.repo.layout.format {
+            fori_core::Format::Sha1 => show_reflog(ctx, &*revision::refs::<Sha1>(&ctx.repo.layout)?, &options),
+            fori_core::Format::Sha256 => show_reflog(ctx, &*revision::refs::<Sha256>(&ctx.repo.layout)?, &options),
+        };
+    }
     dispatch(ctx, args, false)
 }
 pub(crate) fn show(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {

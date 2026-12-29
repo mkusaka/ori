@@ -39,8 +39,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let path = dir.map_or_else(|| ctx.repo.layout.objects_dir.clone(), |d| ctx.cwd.join(d));
     let path = path.canonicalize().map_err(|e| Error::io("resolve object directory", &path, e))?;
     match ctx.repo.layout.format {
-        Format::Sha1 => verify(&ctx.objects::<Sha1>()?, &path, shallow),
-        Format::Sha256 => verify(&ctx.objects::<Sha256>()?, &path, shallow),
+        Format::Sha1 => verify(&ctx.objects::<Sha1>()?, &path, Check::Command { shallow }),
+        Format::Sha256 => verify(&ctx.objects::<Sha256>()?, &path, Check::Command { shallow }),
     }
 }
 
@@ -328,8 +328,14 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
                 .ok_or_else(|| Error::corrupt("empty merged graph"))?;
         }
     }
-    let _maintenance_lock = if let Some(task) = opts.maintenance {
-        let Some(lock) = task.acquire(ctx, new_commits)? else { return Ok(ExitStatus::Success) };
+    if opts.maintenance.as_ref().is_some_and(|task| new_commits < task.threshold) {
+        return Ok(ExitStatus::Success);
+    }
+    let _maintenance_lock = if let Some(run) = opts.maintenance.and_then(|task| task.run) {
+        let Some(lock) = run.acquire(ctx)? else { return Ok(ExitStatus::Success) };
+        if run.child {
+            crate::maintenance::background::release(None)?;
+        }
         Some(lock)
     } else {
         None
@@ -443,7 +449,13 @@ fn install_layer<H: HashKind>(dir: &Path, id: Id<H>, data: &[u8], sync: bool) ->
     temp.persist_new(&path)
 }
 
-pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, shallow: bool) -> Result<ExitStatus> {
+pub(super) enum Check {
+    Command { shallow: bool },
+    Fsck,
+}
+
+pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, check: Check) -> Result<ExitStatus> {
+    let shallow = matches!(check, Check::Command { shallow: true });
     if !store.dirs().any(|d| d == dir) {
         return Err(Error::invalid("unknown object directory"));
     }
@@ -454,11 +466,25 @@ pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, shallow: b
             return Ok(ExitStatus::Failure);
         }
     };
+    if !report.complete {
+        // fsck loads the graph for its walk and again for verification.
+        // Reuse a single read without dropping either diagnostic.
+        let warn = || {
+            if !report.checksums_match {
+                eprintln!("warning: commit-graph chain does not match");
+            }
+            eprintln!("warning: unable to find all commit-graph files");
+        };
+        if matches!(check, Check::Fsck) {
+            warn();
+        }
+        warn();
+    }
     if !report.checksums_match {
-        eprintln!("error: incorrect commit-graph checksum");
+        eprintln!("the commit-graph file has incorrect checksum and is likely corrupt");
     }
     if !report.complete {
-        eprintln!("error: incomplete commit-graph chain");
+        eprintln!("error: one or more commit-graph chain files could not be loaded");
     }
     let code = u8::from(!report.complete) | (u8::from(!report.checksums_match) << 1);
     Ok(if code == 0 { ExitStatus::Success } else { ExitStatus::Code(code) })

@@ -10,6 +10,8 @@ use std::os::unix::ffi::OsStrExt;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Task {
     Graph,
+    Loose,
+    Geometric,
     PackRefs,
     Expire,
     Gc,
@@ -58,6 +60,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         let task = match task {
             Some(t) if t.eq_ignore_ascii_case(b"commit-graph") => Task::Graph,
             Some(t) if t.eq_ignore_ascii_case(b"pack-refs") => Task::PackRefs,
+            Some(t) if t.eq_ignore_ascii_case(b"loose-objects") => Task::Loose,
+            Some(t) if t.eq_ignore_ascii_case(b"geometric-repack") => Task::Geometric,
             Some(t) if t.eq_ignore_ascii_case(b"reflog-expire") => Task::Expire,
             Some(t) if t.eq_ignore_ascii_case(b"gc") => Task::Gc,
             _ => return Err(Error::unsupported("maintenance task or option")),
@@ -67,43 +71,76 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         tasks.push(task);
     }
-    if detach && !child && matches!(tasks.as_slice(), [Task::Graph | Task::Gc]) {
+    if tasks.is_empty() {
+        tasks = configured(ctx)?;
+        if tasks.is_empty() {
+            return Ok(ExitStatus::Success);
+        }
+    }
+    if detach && !child && tasks.iter().any(|t| matches!(t, Task::Graph | Task::Gc | Task::Loose | Task::Geometric)) {
         return background::spawn(ctx, "maintenance", rest);
     }
     let run = Invocation { auto, quiet, child };
-    match tasks.as_slice() {
+    match ctx.repo.layout.format {
+        fori_core::Format::Sha1 => dispatch::<fori_core::Sha1>(ctx, run, &tasks),
+        fori_core::Format::Sha256 => dispatch::<fori_core::Sha256>(ctx, run, &tasks),
+    }
+}
+
+pub(super) fn automatic<H: fori_core::HashKind>(ctx: &mut Context<'_>, detach: bool) -> Result<ExitStatus> {
+    if detach {
+        return run(ctx, &["run".into(), "--auto".into(), "--quiet".into(), "--detach".into()]);
+    }
+    let tasks = configured(ctx)?;
+    dispatch::<H>(ctx, Invocation { auto: true, quiet: true, child: false }, &tasks)
+}
+
+fn dispatch<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: &[Task]) -> Result<ExitStatus> {
+    match tasks {
+        [] => Ok(ExitStatus::Success),
         [Task::Graph] => graph(ctx, run),
         [Task::Gc] => gc::maintenance(ctx, run),
-        [] => Err(Error::unsupported("maintenance strategy")),
-        _ if tasks.iter().all(|t| matches!(t, Task::PackRefs | Task::Expire)) => {
-            if auto {
-                return Err(Error::unsupported("automatic reference maintenance"));
-            }
-            match ctx.repo.layout.format {
-                fori_core::Format::Sha1 => preflight_refs::<fori_core::Sha1>(ctx)?,
-                fori_core::Format::Sha256 => preflight_refs::<fori_core::Sha256>(ctx)?,
-            }
-            if tasks.contains(&Task::Expire) {
-                let status = reflog::run(ctx, &["expire".into(), "--all".into(), "--dry-run".into()])?;
-                if status != ExitStatus::Success {
-                    return Ok(status);
-                }
-            }
-            let Some(_lock) = run.acquire(ctx)? else { return Ok(ExitStatus::Success) };
-            for task in tasks {
-                let status = if task == Task::PackRefs {
-                    refs::pack(ctx, &["--all".into(), "--prune".into()])?
-                } else {
-                    reflog::run(ctx, &["expire".into(), "--all".into()])?
-                };
-                if status != ExitStatus::Success {
-                    return Ok(ExitStatus::Failure);
-                }
-            }
-            Ok(ExitStatus::Success)
+        [Task::Loose] => crate::repack::loose_objects::<H>(ctx, run),
+        _ if tasks.contains(&Task::Gc) || tasks.contains(&Task::Loose) => {
+            Err(Error::unsupported("combined maintenance tasks"))
         }
-        _ => Err(Error::unsupported("combined maintenance tasks")),
+        _ => group::<H>(ctx, run, tasks),
     }
+}
+
+// Git builtin/gc.c: the incremental strategy uses GC for unscheduled
+// runs. Explicit --task selections bypass all strategy overrides.
+fn configured(ctx: &Context<'_>) -> Result<Vec<Task>> {
+    let cfg = &ctx.repo.config;
+    let strategy = cfg.get("maintenance.strategy").unwrap_or(b"geometric");
+    let geometric = strategy.eq_ignore_ascii_case(b"geometric");
+    if !geometric && !strategy.eq_ignore_ascii_case(b"incremental") && !strategy.eq_ignore_ascii_case(b"gc") {
+        return Err(Error::invalid("unknown maintenance strategy"));
+    }
+    if cfg.boolean("maintenance.rerere-gc.enabled", geometric)?
+        || cfg.boolean("maintenance.worktree-prune.enabled", geometric)?
+    {
+        gc::check_auxiliary(ctx)?;
+    }
+    for (name, default) in [("prefetch", false), ("incremental-repack", false)] {
+        if cfg.boolean(&format!("maintenance.{name}.enabled"), default)? {
+            return Err(Error::unsupported("configured maintenance task"));
+        }
+    }
+    let mut tasks = Vec::new();
+    for (name, task, default) in [
+        ("loose-objects", Task::Loose, false),
+        ("geometric-repack", Task::Geometric, geometric),
+        ("gc", Task::Gc, !geometric),
+        ("commit-graph", Task::Graph, geometric),
+        ("pack-refs", Task::PackRefs, geometric),
+        ("reflog-expire", Task::Expire, geometric),
+    ] {
+        if cfg.boolean(&format!("maintenance.{name}.enabled"), default)? {
+            tasks.push(task);
+        }
+    }
+    Ok(tasks)
 }
 
 pub(super) fn preflight_refs<H: fori_core::HashKind>(ctx: &Context<'_>) -> Result<()> {
@@ -111,48 +148,122 @@ pub(super) fn preflight_refs<H: fori_core::HashKind>(ctx: &Context<'_>) -> Resul
     refs::verify_stores::<H>(ctx, false)
 }
 
-pub(super) fn after_commit(ctx: &Context<'_>) -> Result<ExitStatus> {
-    let cfg = &ctx.repo.config;
-    if cfg.boolean("maintenance.autodetach", cfg.boolean("gc.autodetach", true)?)? {
-        return background::spawn(
-            ctx,
-            "maintenance",
-            &["--auto".into(), "--quiet".into(), "--task=commit-graph".into(), "--detach".into()],
-        );
+fn graph(ctx: &Context<'_>, run: Invocation) -> Result<ExitStatus> {
+    if let Some(threshold) = graph_limit(ctx, run.auto)? {
+        commit_graph::maintain(ctx, GraphTask { threshold, run: Some(run) })
+    } else {
+        Ok(ExitStatus::Success)
     }
-    graph(ctx, Invocation { auto: true, quiet: true, child: false })
 }
 
-fn graph(ctx: &Context<'_>, run: Invocation) -> Result<ExitStatus> {
-    let threshold = if run.auto {
+fn graph_limit(ctx: &Context<'_>, auto: bool) -> Result<Option<usize>> {
+    let threshold = if auto {
         let limit = ctx.repo.config.integer("maintenance.commit-graph.auto", 100)?;
         if limit == 0 {
-            return Ok(ExitStatus::Success);
+            return Ok(None);
         }
         usize::try_from(limit.max(0)).map_err(|_| Error::invalid("invalid graph threshold"))?
     } else {
         0
     };
-    commit_graph::maintain(ctx, GraphTask { threshold, run })
+    Ok(Some(threshold))
 }
 
 pub(super) struct GraphTask {
-    threshold: usize,
-    run: Invocation,
+    pub(super) threshold: usize,
+    // Combined tasks already hold maintenance.lock during foreground work.
+    pub(super) run: Option<Invocation>,
 }
-impl GraphTask {
-    // The graph builder counts the newly discovered commits before it
-    // absorbs older layers. Only serialize publication, not discovery.
-    pub(super) fn acquire(&self, ctx: &Context<'_>, new: usize) -> Result<Option<Lock>> {
-        if new < self.threshold {
-            return Ok(None);
-        }
-        let lock = self.run.acquire(ctx)?;
-        if lock.is_some() && self.run.child {
-            background::release(None)?;
-        }
-        Ok(lock)
+
+fn expire_due<H: fori_core::HashKind>(ctx: &Context<'_>) -> Result<bool> {
+    let limit = ctx.repo.config.integer("maintenance.reflog-expire.auto", 100)?;
+    if limit <= 0 {
+        return Ok(limit < 0);
     }
+    let store = crate::effects::refs::store::<H>(ctx)?;
+    let key = fori_refs::RefName::new(b"HEAD")?;
+    if !store.reflog_exists(key)? {
+        return Ok(false);
+    }
+    let policy = reflog::expire::Policy::new(ctx, [None, None])?;
+    let cut = policy.cut(ctx, store.as_ref(), key)?;
+    let mut count = 0;
+    for (pos, row) in store.reflog(key)?.checked_entries().rev().enumerate() {
+        if cut.removes(pos, &row?) {
+            count += 1;
+            if count >= limit {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: &[Task]) -> Result<ExitStatus> {
+    preflight_refs::<H>(ctx)?;
+    let expire = tasks.contains(&Task::Expire) && (!run.auto || expire_due::<H>(ctx)?);
+    if expire {
+        let status = reflog::run(ctx, &["expire".into(), "--all".into(), "--dry-run".into()])?;
+        if status != ExitStatus::Success {
+            return Ok(status);
+        }
+    }
+    let mut packs = if tasks.contains(&Task::Geometric) {
+        crate::repack::geometric_task::<H>(ctx, run.auto, expire)?
+    } else {
+        None
+    };
+    let graph = if tasks.contains(&Task::Graph) {
+        commit_graph::check_layout(ctx, &ctx.repo.layout.objects_dir)?;
+        graph_limit(ctx, run.auto)?
+    } else {
+        None
+    };
+    if run.auto && packs.is_none() && !expire {
+        if !tasks.contains(&Task::PackRefs) && graph.is_none() {
+            return Ok(ExitStatus::Success);
+        }
+        let hooks = fori_repo::Hooks::new(&ctx.repo)?;
+        if hooks.find("pre-auto-gc").is_some() || hooks.configured("pre-auto-gc")?.next().is_some() {
+            return Err(Error::unsupported("automatic maintenance hook threshold"));
+        }
+    }
+    let Some(_lock) = run.acquire(ctx)? else { return Ok(ExitStatus::Success) };
+    for task in tasks {
+        let status = match task {
+            Task::PackRefs => {
+                let mut args = vec!["--all".into(), "--prune".into()];
+                if run.auto {
+                    args.push("--auto".into());
+                }
+                refs::pack(ctx, &args)?
+            }
+            Task::Expire if expire => reflog::run(ctx, &["expire".into(), "--all".into()])?,
+            _ => continue,
+        };
+        if status != ExitStatus::Success {
+            return Ok(ExitStatus::Failure);
+        }
+    }
+    if run.child {
+        background::release(None)?;
+    }
+    for task in tasks {
+        match task {
+            Task::Geometric => {
+                if let Some(prepared) = packs.take() {
+                    prepared.run(ctx, None)?;
+                }
+            }
+            Task::Graph => {
+                if let Some(threshold) = graph {
+                    commit_graph::maintain(ctx, GraphTask { threshold, run: None })?;
+                }
+            }
+            _ => (),
+        }
+    }
+    Ok(ExitStatus::Success)
 }
 
 #[derive(Clone, Copy)]

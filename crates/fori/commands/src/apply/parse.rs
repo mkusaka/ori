@@ -16,6 +16,7 @@ pub(super) struct Patch<'a> {
     pub copy: bool,
     pub hunks: Vec<Hunk<'a>>,
     pub index: Option<(&'a [u8], &'a [u8])>,
+    pub binary: Option<super::binary::Binary>,
 }
 impl Patch<'_> {
     pub(super) fn name(&self) -> Result<&[u8]> {
@@ -155,7 +156,7 @@ fn finish(p: &mut Patch<'_>, header: Option<&[u8]>, opts: &Options) -> Result<()
     if !p.rename && !p.copy && p.old.is_some() && p.new.is_some() && p.old != p.new {
         return Err(Error::unsupported("different paths without rename"));
     }
-    if p.hunks.is_empty() && !p.rename && !p.copy && p.after.is_none() {
+    if p.hunks.is_empty() && p.binary.is_none() && !p.rename && !p.copy && p.after.is_none() {
         return Err(bad());
     }
     if opts.reverse {
@@ -193,7 +194,10 @@ pub(super) fn parse<'a>(mut input: &'a [u8], opts: &Options) -> Result<Vec<Patch
             }
         }
         if input.starts_with(b"GIT binary patch") || input.starts_with(b"Binary files ") {
-            return Err(Error::unsupported("binary patch"));
+            p.binary = Some(super::binary::Binary::parse(&mut input, opts.reverse)?);
+            finish(&mut p, header, opts)?;
+            patches.push(p);
+            continue;
         }
         if let Some(rest) = input.strip_prefix(b"--- ") {
             let (a, rest) = line(rest);

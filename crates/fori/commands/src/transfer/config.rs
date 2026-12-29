@@ -1,9 +1,15 @@
+mod legacy;
 use crate::revision;
 use fori_core::{Error, Format, Result, Sha1, Sha256};
 use fori_repo::{Config, Layout};
 use std::collections::BTreeSet;
 
 pub(crate) fn names(config: &Config) -> BTreeSet<&[u8]> {
+    ordered_names(config).collect()
+}
+
+pub(crate) fn ordered_names(config: &Config) -> impl Iterator<Item = &[u8]> {
+    let mut seen = BTreeSet::new();
     config
         .entries()
         .filter_map(|(_, key, _)| {
@@ -11,7 +17,7 @@ pub(crate) fn names(config: &Config) -> BTreeSet<&[u8]> {
             fields.next()?;
             fields.next().filter(|n| !n.is_empty())
         })
-        .collect()
+        .filter(move |name| seen.insert(*name))
 }
 
 fn rewrite(config: &Config, url: &[u8], suffix: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -67,16 +73,43 @@ pub(crate) struct Remote<'a> {
     pub name: &'a [u8],
     pub url: Vec<u8>,
     pub merge: Vec<&'a [u8]>,
+    legacy: Option<legacy::Legacy>,
 }
 
-impl Remote<'_> {
-    pub(crate) fn field<'a>(&self, config: &'a Config, field: &[u8]) -> Result<Vec<&'a [u8]>> {
-        values(config, self.name, field)
+impl<'r> Remote<'r> {
+    pub(crate) fn new(name: &'r [u8], url: Vec<u8>) -> Self {
+        Self { name, url, merge: Vec::new(), legacy: None }
+    }
+
+    pub(crate) fn push_urls(&self, config: &Config) -> Result<Vec<Vec<u8>>> {
+        let Some(legacy) = &self.legacy else { return urls(config, self.name, true, true) };
+        legacy
+            .urls
+            .iter()
+            .map(|url| {
+                if let Some(alias) = rewrite(config, url, b".pushinsteadof")? {
+                    return Ok(alias);
+                }
+                Ok(rewrite(config, url, b".insteadof")?.unwrap_or_else(|| url.clone()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn field<'a>(&'a self, config: &'a Config, field: &[u8]) -> Result<Vec<&'a [u8]>> {
+        let mut result = values(config, self.name, field)?;
+        if let Some(legacy) = &self.legacy {
+            match field {
+                b".fetch" => result.extend(legacy.fetch.iter().map(Vec::as_slice)),
+                b".push" => result.extend(legacy.push.iter().map(Vec::as_slice)),
+                _ => (),
+            }
+        }
+        Ok(result)
     }
 }
 
 pub(crate) fn fetch_url(config: &Config, layout: Option<&Layout>, requested: Option<&[u8]>) -> Result<Vec<u8>> {
-    Ok(fetch_remote(config, layout.filter(|_| requested.is_none()), requested)?.url)
+    Ok(fetch_remote(config, layout, requested)?.url)
 }
 
 pub(crate) fn fetch_remote<'a>(
@@ -111,18 +144,6 @@ pub(crate) fn fetch_remote<'a>(
         let remotes = names(config);
         if remotes.len() == 1 { remotes.first().copied().unwrap_or(b"origin") } else { b"origin" }
     });
-    if let Some(layout) = layout
-        && !names(config).contains(remote)
-        && !remote.contains(&b'/')
-        && !matches!(remote, b"." | b".." | b"")
-    {
-        use std::os::unix::ffi::OsStrExt;
-        for dir in ["branches", "remotes"] {
-            if layout.common_dir.join(dir).join(std::ffi::OsStr::from_bytes(remote)).is_file() {
-                return Err(Error::unsupported("legacy branches or remotes file"));
-            }
-        }
-    }
     for (_, key, value) in config.entries() {
         let Some(suffix) = key.strip_prefix(b"remote.").and_then(|k| k.strip_prefix(remote)) else { continue };
         if suffix == b".vcs" {
@@ -136,9 +157,17 @@ pub(crate) fn fetch_remote<'a>(
         };
         result.map_err(|_| Error::invalid(format!("invalid refspec '{}'", String::from_utf8_lossy(raw))))?;
     }
+    if let Some(layout) = layout
+        && values(config, remote, b".url")?.is_empty()
+        && let Some(legacy) = legacy::read(layout, config, remote)?
+        && let Some(raw) = legacy.urls.first()
+    {
+        let url = rewrite(config, raw, b".insteadof")?.unwrap_or_else(|| raw.clone());
+        return Ok(Remote { name: remote, url, merge, legacy: Some(legacy) });
+    }
     let url = urls(config, remote, false, name.is_some())?
         .into_iter()
         .next()
         .ok_or_else(|| Error::invalid("no remote configured"))?;
-    Ok(Remote { name: remote, url, merge })
+    Ok(Remote { name: remote, url, merge, legacy: None })
 }

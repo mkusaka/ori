@@ -62,6 +62,162 @@ def descriptions(r):
     yield step('describe', '--tags', '--exclude=light')
 
 
+def apply_text(r):
+    original = b'one\ntwo\nthree\nfour\nfive\n'
+    r.write('f', original)
+    r.setup('add', 'f')
+    r.setup('commit', '-qm', 'root')
+    r.write('f', b'one\ntwo\nchanged\nfour\nfive\n')
+    patch = r.setup('diff', '--full-index', '-U1')
+    r.setup('reset', '--hard', '-q')
+    yield step('apply', '--stat', '--numstat', '--summary', data=patch)
+    yield step('apply', '--check', data=patch)
+    yield step('apply', '--index', data=patch)
+    yield step('apply', '--index', '-R', data=patch)
+    yield step('apply', '--cached', data=patch)
+    yield step('apply', '--cached', '-R', data=patch)
+    r.write('f', b'shifted\n'+original)
+    yield step('apply', data=patch)
+    yield step('apply', '-R', data=patch)
+    yield step('apply', '--reject', data=patch.replace(b'-three', b'-bad'))
+
+
+def apply_multiple(r):
+    for name in ['first', 'd/middle', 'last']:
+        r.write(name, b'before\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'several files')
+    for name in ['first', 'd/middle', 'last']:
+        r.write(name, b'after\n')
+    patch = r.setup('diff')
+    r.setup('reset', '--hard', '-q')
+    yield step('apply', '--index', data=patch)
+    yield step('apply', '--index', '-R', data=patch)
+
+
+def apply_missing(r):
+    r.write('a', b'a\n')
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'base')
+    path = r.write('a', b'after\n')
+    patch = r.setup('diff', '--full-index')
+    hook = r.write('.git/hooks/post-index-change', b'#!/bin/sh\necho "$@" >>hook.log\n')
+    hook.chmod(0o755)
+    path.unlink()
+    yield step('apply', '--index', '--check', data=patch)
+    path.unlink()
+    yield step('apply', '--index', data=patch)
+    yield step('apply', '--index', '--check', '--apply', '-R', data=patch)
+    r.write('a', b'local edit\n')
+    r.write('.git/index.lock', b'busy')
+    yield step('apply', '--index', data=patch)
+
+
+def series(r):
+    for i in range(4):
+        r.write('file', f'version {i}\n'.encode())
+        r.setup('add', 'file')
+        r.setup('commit', '-qm', f'change {i}\n\nbody of {i}')
+    mail = r.setup('format-patch', '--stdout', '-3')
+    r.setup('reset', '--hard', '-q', 'HEAD~3')
+    yield step('am', data=mail)
+
+
+def am_conflict(r):
+    r.write('a', b'one\n')
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'base')
+    r.write('a', b'two\n')
+    r.setup('commit', '-qam', 'edit')
+    mail = r.setup('format-patch', '--stdout', '-1')
+    yield step('am', data=mail)
+    yield step('am', '--show-current-patch=diff')
+    yield step('am', '--abort')
+    yield step('am', data=mail)
+    yield step('am', '--skip')
+    yield step('am', data=mail)
+    r.write('a', b'resolved\n')
+    r.setup('add', 'a')
+    yield step('am', '--continue')
+
+
+def format_patch(r):
+    for n in range(3):
+        r.write('letter', b'common\n' + str(n).encode() + b'\n')
+        r.setup('add', 'letter')
+        r.setup('commit', '-qm', f'change {n}\n\ndescription {n}')
+    yield step('format-patch', '--stdout', '--root')
+    yield step('format-patch', '--stdout', '--no-stat', '--no-signature', '-1')
+    yield step('format-patch', '-o', 'out', 'HEAD~2..HEAD')
+
+
+def mailinfo(r):
+    data = (b'From user@example.com Mon Sep 17 00:00:00 2001\n'
+            b'From: User Name <user@example.com>\nDate: Tue, 3 May 2022 10:20:30 +0000\n'
+            b'Subject: Re: [list] [PATCH v2] subject\n continued\nMessage-ID: <id@host>\n\n'
+            b'body\n\n---\n file | 1 +\ndiff --git a/file b/file\n')
+    for opts in [[], ['-k'], ['-b', '-m']]:
+        yield step('mailinfo', *opts, 'msg', 'patch', data=data)
+    yield step('mailinfo', '--scissors', 'msg', 'patch', data=data.replace(
+        b'body', b'comment\n----- >8 -----\nFrom: Other <o@host>\nSubject: different\n\ntext'))
+    encoded = (b'From: =?UTF-8?Q?A_B?= <a@b>\nSubject: =?UTF-8?B?W1BBVENIXSB0aXRsZQ==?=\n'
+               b'Content-Transfer-Encoding: quoted-printable\n\nfirst=20line\n---\n+one=3Dtwo\n')
+    yield step('mailinfo', 'msg', 'patch', data=encoded)
+
+
+def mailsplit(r):
+    r.write('messages/keep', b'')
+    line = b'From ' + b'0'*40 + b' Mon Sep 17 00:00:00 2001\r\n'
+    data = line + b'Subject: one\r\n\r\n>From one\r\n' + line + b'Subject: two\n\n>>From two\n'
+    yield step('mailsplit', '-omessages', '--mboxrd', data=data)
+    yield step('mailsplit', '-d5', '-f14', '--keep-cr', 'messages', data=data)
+    yield step('mailsplit', '-b', '-f2', 'messages', data=b'Subject: bare\n\n' + data)
+    r.write('maildir/new/10', b'New ten\n')
+    r.write('maildir/new/2', b'New two\n')
+    r.write('maildir/cur/9', b'Current\n')
+    yield step('mailsplit', '-f3', '-omessages', 'maildir')
+
+
+def apply_three(r):
+    base = b'one\ntwo\nthree\nfour\nfive\nsix\nseven\n'
+    r.write('f', base)
+    r.setup('add', 'f')
+    r.setup('commit', '-qm', 'base')
+    r.write('f', base.replace(b'two', b'incoming'))
+    patch = r.setup('diff')
+    r.write('f', base.replace(b'seven', b'local'))
+    r.setup('add', 'f')
+    yield step('apply', '--3way', data=patch)
+    r.write('f', base.replace(b'two', b'local'))
+    r.setup('add', 'f')
+    yield step('apply', '-3', data=patch)
+
+
+def apply_binary(r):
+    old = bytes(range(256))*64
+    r.write('asset', old)
+    r.setup('add', 'asset')
+    r.setup('commit', '-qm', 'binary base')
+    for value in [b'small\0replacement', old[:791]+b'different'+old[801:]]:
+        r.write('asset', value)
+        patch = r.setup('diff', '--binary')
+        r.setup('reset', '--hard', '-q')
+        yield step('apply', '--stat', '--numstat', data=patch)
+        yield step('apply', '--check', data=patch)
+        yield step('apply', data=patch)
+        yield step('apply', '-R', data=patch)
+
+
+def apply_paths(r):
+    yield step('apply', '--directory=prefix', data=(
+        b'diff --git a/sub/x b/sub/x\nnew file mode 100644\n--- /dev/null\n+++ b/sub/x\n'
+        b'@@ -0,0 +1,2 @@\n+line\n+end\n\\ No newline at end of file\n'))
+    yield step('apply', '--directory=prefix', data=(
+        b'diff --git a/sub/x b/sub/y\nsimilarity index 100%\nrename from sub/x\nrename to sub/y\n'))
+    yield step('apply', '--directory=prefix', data=(
+        b'diff --git a/sub/y b/sub/y\nold mode 100644\nnew mode 100755\n'))
+
+
 def cherry(r):
     r.write('f', b'base\n')
     r.setup('add', 'f')
@@ -186,4 +342,9 @@ def whitespace(r):
 cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpack,
          'patches.stripspace': whitespace, 'patches.ignore': ignores, 'patches.attrs': attributes,
          'patches.describe': descriptions, 'patches.names': names, 'patches.patch-id': patch_ids,
-         'patches.trailers': trailers, 'patches.identities': identities, 'patches.cherry': cherry}
+         'patches.trailers': trailers, 'patches.identities': identities, 'patches.cherry': cherry,
+         'patches.apply-text': apply_text, 'patches.apply-paths': apply_paths,
+         'patches.apply-binary': apply_binary, 'patches.apply-three': apply_three,
+         'patches.format-patch': format_patch, 'patches.mailinfo': mailinfo, 'patches.mailsplit': mailsplit,
+         'patches.apply-missing': apply_missing, 'patches.apply-multiple': apply_multiple,
+         'patches.am': series, 'patches.am-conflict': am_conflict}

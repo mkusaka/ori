@@ -18,37 +18,57 @@ pub(super) struct Resume<H: HashKind> {
     pub resolved: Option<Id<H>>,
 }
 
+pub(super) fn autostash<H: HashKind>(ctx: &Context<'_>) -> Result<Option<Id<H>>> {
+    read(&ctx.repo.layout.git_dir.join("rebase-merge"), "autostash")?.map(|v| Id::parse(v.trim_ascii_end())).transpose()
+}
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<ExitStatus> {
     let dir = ctx.repo.layout.git_dir.join("rebase-merge");
     if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return Err(Error::invalid("no rebase in progress"));
     }
     let required = |name| read(&dir, name)?.ok_or_else(|| Error::corrupt(format!("missing rebase {name}")));
+    if command == b"--edit-todo" {
+        return super::edit::ongoing::<H>(ctx, &required("git-rebase-todo")?);
+    }
     if command == b"--show-current-patch" {
         return crate::log::show(ctx, &["REBASE_HEAD".into()]);
     }
-    for name in ["autostash", "refs-to-delete", "update-refs"] {
-        if read(&dir, name)?.is_some() {
-            return Err(Error::unsupported("rebase auxiliary state"));
-        }
+    let saved = autostash::<H>(ctx)?;
+    if saved.is_some() {
+        crate::pull::autostash::check(ctx)?;
+    }
+    if read(&dir, "refs-to-delete")?.is_some() {
+        return Err(Error::unsupported("rebase auxiliary state"));
     }
     let remove = || fs::remove_dir_all(&dir).map_err(|e| Error::io("remove", &dir, e));
     if command == b"--quit" {
+        if let Some(id) = saved {
+            crate::pull::autostash::Saved::resume(ctx, id)?;
+            crate::stash::save(ctx, &*refs::store::<H>(ctx)?, id, b"autostash")?;
+            eprintln!(
+                "Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
+            );
+        }
         remove()?;
         return Ok(ExitStatus::Success);
     }
     let name = required("head-name")?;
     let branch = name.trim_ascii_end();
-    if !branch.starts_with(b"refs/heads/") {
-        return Err(Error::unsupported("detached rebase"));
-    }
-    let target = RefName::new(branch)?;
+    let target = if branch == b"detached HEAD" {
+        None
+    } else if branch.starts_with(b"refs/heads/") {
+        Some(RefName::new(branch)?)
+    } else {
+        return Err(Error::invalid("invalid rebase head-name"));
+    };
     let original = Id::<H>::parse(required("orig-head")?.trim_ascii_end())?;
     let onto = Id::<H>::parse(required("onto")?.trim_ascii_end())?;
     let refs = refs::store::<H>(ctx)?;
     let objects = ctx.objects::<H>()?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
-    if head.name != b"HEAD" || refs.resolve(target)?.id != Some(original) {
+    if head.name != b"HEAD"
+        || (if let Some(target) = target { refs.resolve(target)?.id != Some(original) } else { false })
+    {
         return Err(Error::invalid("branch changed during rebase"));
     }
     let tip = head.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
@@ -58,20 +78,30 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     if command == b"--abort" {
         let old = revision::tree(&objects, original, &mut Vec::new())?;
         merge::preflight::target(ctx, &objects, tree, old, None)?;
+        let restore = saved.map(|id| merge::restore::Restore::plan(ctx, &objects, id, old)).transpose()?;
         if !switch::transition(ctx, &objects, Some(tree), old, switch::Operation::Discard, true)? {
             return Ok(ExitStatus::Failure);
         }
-        let log = [b"rebase (abort): returning to ".as_slice(), branch].concat();
-        update(ctx, &*refs, branch, Expected::Any, Change::Set(original), &log)?;
-        update(ctx, &*refs, b"HEAD", Expected::Any, Change::Symbolic(target), &log)?;
+        let hex = original.hex();
+        let dest = if target.is_some() { branch } else { hex.as_bytes() };
+        let log = [b"rebase (abort): returning to ".as_slice(), dest].concat();
+        if let Some(target) = target {
+            update(ctx, &*refs, branch, Expected::Any, Change::Set(original), &log)?;
+            update(ctx, &*refs, b"HEAD", Expected::Any, Change::Symbolic(target), &log)?;
+        } else {
+            update(ctx, &*refs, b"HEAD", Expected::Id(tip), Change::Set(original), &log)?;
+        }
         switch::clear_state(ctx, &*refs, &ctx.repo.config.committer()?)?;
         state::operation_head(ctx, &*refs, b"REBASE_HEAD", None)?;
         state::finish_merge(ctx, &*refs)?;
+        if let Some(restore) = restore {
+            restore.apply(ctx, &objects, &*refs)?;
+        }
         remove()?;
         return Ok(ExitStatus::Success);
     }
+    let amend = read(&dir, "amend")?.map(|v| Id::<H>::parse(v.trim_ascii_end())).transpose()?;
     for name in [
-        "amend",
         "message-squash",
         "message-fixup",
         "strategy",
@@ -87,6 +117,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         }
     }
     let (journal, ids, completed) = Journal::resume::<H>(required("done")?, &required("git-rebase-todo")?)?;
+    let updates = super::updates::Updates::prepare(ctx, &*refs, &journal, read(&dir, "update-refs")?.as_deref())?;
     let request = Request {
         action: b"rebase",
         quiet: read(&dir, "quiet")?.is_some(),
@@ -112,6 +143,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     } else {
         crate::sequence::plan::preview_index(ctx, &objects, &snapshot.index)?
     };
+    if !skip && tree != base && ids.first().is_some_and(|s| s.mode != super::fold::Mode::Pick) {
+        return Err(Error::unsupported("fixup of unresolved commit"));
+    }
+    if !skip && tree != base && (amend.is_some() || target.is_none()) {
+        return Err(Error::unsupported("staged amendment or detached resolution"));
+    }
     let mut chain = prepare(ctx, &machine, &request, Ready { tip, tree: base }, pending, &ids, &snapshot.index)?;
     merge::preflight::target(ctx, &objects, base, chain.end.tree, Some(&chain.pending))?;
     if !skip && tree != base {
@@ -133,7 +170,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         ctx,
         &machine,
         &request,
-        super::Original { before: Ready { tip: original, tree: base }, branch },
+        super::Original { before: Ready { tip: original, tree: base }, branch, updates },
         journal,
         Some(Resume { onto, completed, skip, rewritten, resolved }),
     )

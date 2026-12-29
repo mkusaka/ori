@@ -23,12 +23,15 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
         Some(Target::Direct(id, _)) => Some(id),
         None if opts.rename => None,
         None => return Err(Error::invalid(format!("no branch named '{}'", String::from_utf8_lossy(from)))),
-        _ => return Err(Error::unsupported("symbolic branch relocation")),
+        Some(Target::Symbolic(_)) => {
+            let copying = opts.copy || ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable;
+            let verb = if copying { "copying" } else { "renaming" };
+            eprintln!("error: refname {} is a symbolic ref, {verb} it is not supported", String::from_utf8_lossy(&old));
+            return Err(Error::invalid(if opts.copy { "branch copy failed" } else { "branch rename failed" }));
+        }
     };
-    if old == new {
-        return Err(Error::unsupported("same-name branch relocation"));
-    }
     let expected = match store.read(dest)? {
+        Some(Target::Direct(id, _)) if old == new => Expected::Id(id),
         None => Expected::Missing,
         Some(_) if !opts.force => {
             return Err(Error::invalid(format!("a branch named '{}' already exists", String::from_utf8_lossy(to))));
@@ -36,7 +39,9 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
         Some(Target::Direct(id, _)) => Expected::Id(id),
         _ => return Err(Error::unsupported("overwrite symbolic branch")),
     };
-    if let Some((path, _)) = in_use(ctx, store, &new)? {
+    if old != new
+        && let Some((path, _)) = in_use(ctx, store, &new)?
+    {
         return Err(Error::invalid(format!(
             "cannot force update the branch '{}' used by worktree at '{}'",
             String::from_utf8_lossy(to),
@@ -67,7 +72,10 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
     }
     let prefix = if opts.copy { b"Branch: copied ".as_slice() } else { b"Branch: renamed " };
     let message = [prefix, &old, b" to ", &new].concat();
-    if let Some(id) = id {
+    // Reftable skips the branch record itself for a same-name move. HEAD still gets its own update.
+    if let Some(id) = id
+        && (old != new || ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files)
+    {
         let source = Edit {
             name: src,
             expected: Expected::Id(id),

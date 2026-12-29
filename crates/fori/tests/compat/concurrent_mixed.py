@@ -40,6 +40,7 @@ def exercise(opts, base, log):
     fetched, staged, objects, stashes = {}, {}, set(), []
     counts = {}
     planned, succeeded = set(), set()
+    delays = 0
     deadline = time.monotonic()+opts.seconds
     epoch = 0
     while epoch == 0 or time.monotonic() < deadline:
@@ -94,20 +95,29 @@ def exercise(opts, base, log):
         job(shared, 'repack', '-ad')
         gate = threading.Barrier(len(jobs))
         rng.shuffle(jobs)
-        pause = rng.choice(['openat', 'write', 'renameat', 'linkat', 'unlinkat'])
+        # A first write can hold the index lock. A close after a write
+        # widens the window before publication. Not all tools use renameat.
+        pause = rng.choice(['openat', 'write', 'close', 'renameat', 'linkat', 'unlinkat'])
+        when = rng.choice(['enter', 'exit'])
 
         def run(task):
             i, (r, tool, args, receipt) = task
             command = [tool, *args]
-            if sys.platform.startswith('linux') and i < 3:
-                command = ['strace', '-qq', '-o', str(base/f'trace-{i}'), '-e',
-                           f'inject={pause}:delay_enter=20000:when=1', *command]
+            trace = None
+            if sys.platform.startswith('linux') and (args[0] == 'add' or i < 2):
+                trace = base/f'trace-{i}'
+                call = 'write' if args[0] == 'add' else pause
+                command = ['strace', '-qq', '-o', str(trace), '-e', 'trace='+call, '-e',
+                           f'inject={call}:delay_{when}=20000:when=1', *command]
             gate.wait(timeout=60)
             start = time.monotonic_ns()
             code, out, err = r.call(command[0], command[1:])
             result = dict(epoch=epoch, start=start, end=time.monotonic_ns(), command=command,
                           cwd=str(r.cwd.relative_to(base)), code=code, out=out.decode(errors='replace'),
                           err=err.decode(errors='replace'), receipt=None)
+            if trace and trace.exists():
+                result['delay_reached'] = any(line.startswith(call+'(') for line in
+                                              trace.read_text(errors='replace').splitlines())
             if receipt and not code:
                 result['receipt'] = [*receipt[:2], receipt[2].decode()]
             # Preserve every completed job even when a sibling times out.
@@ -120,6 +130,7 @@ def exercise(opts, base, log):
         stashed = False
         for result, (_, tool, args, receipt) in zip(results, jobs):
             code = result['code']
+            delays += int(result.get('delay_reached', False))
             key = (Path(tool).name, args[0], code)
             counts[key] = counts.get(key, 0)+1
             planned.add(key[:2])
@@ -149,7 +160,9 @@ def exercise(opts, base, log):
         for r, expected in ((record, content), (shelf, b'first\n' if stashed else content)):
             if r.setup('show', ':a') != expected or (r.cwd/'a').read_bytes() != expected:
                 raise Loss(('linked index or worktree', r.cwd.name, epoch))
-    print('epochs', epoch, 'results', sorted(counts.items()), flush=True)
+    print('epochs', epoch, 'delays reached', delays, 'results', sorted(counts.items()), flush=True)
+    if sys.platform.startswith('linux') and not delays:
+        raise RuntimeError('no delayed system call reached')
     if epoch >= 4 and planned-succeeded:
         raise RuntimeError(('no successful execution', sorted(planned-succeeded)))
 

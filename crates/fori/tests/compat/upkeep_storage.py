@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 
 from run import Repo
 from scenarios import seed
@@ -52,6 +53,85 @@ def check_bitmap(repo, tool, case):
         assert walk() == walk('--use-bitmap-index'), args
 
 
+def check_strategy(repo, tool):
+    seed(repo)
+    before = objects(repo)
+    root = repo.root / '.git/objects'
+    candidate(repo, tool, 'maintenance', 'run', '--auto', '--no-detach')
+    assert not list((root / 'pack').glob('*.pack'))
+    for args in [(), ('--task=geometric-repack',)]:
+        candidate(repo, tool, 'maintenance', 'run', '--no-detach', *args)
+        assert (root / 'pack/multi-pack-index').is_file()
+        assert (root / 'info/commit-graphs/commit-graph-chain').is_file()
+        assert not (root / 'maintenance.lock').exists()
+        repo.setup('multi-pack-index', 'verify')
+        repo.setup('commit-graph', 'verify')
+        repo.setup('fsck', '--full')
+        assert objects(repo) == before
+
+
+def check_loose(repo, tool):
+    seed(repo)
+    repo.setup('hash-object', '-w', '--stdin', data=b'unreachable')
+    before = objects(repo)
+    task = ('maintenance', 'run', '--task=loose-objects', '--no-detach')
+    directory = repo.root / '.git/objects/pack'
+    candidate(repo, tool, *task, '--auto')
+    assert not list(directory.glob('*.pack'))
+    repo.setup('config', 'maintenance.loose-objects.auto', '1')
+    repo.setup('config', 'maintenance.loose-objects.batchSize', '2')
+    candidate(repo, tool, *task, '--auto')
+    first, = directory.glob('loose-*.idx')
+    assert len(repo.setup('show-index', data=first.read_bytes()).splitlines()) == 2
+    assert repo.setup('count-objects', '-v').startswith(b'count: 4\n')
+    candidate(repo, tool, *task)
+    assert len(list(directory.glob('loose-*.pack'))) == 2
+    assert repo.setup('count-objects', '-v').startswith(b'count: 2\n')
+    candidate(repo, tool, *task)
+    assert repo.setup('count-objects', '-v').startswith(b'count: 0\n')
+    assert objects(repo) == before
+    repo.setup('fsck', '--full')
+
+
+def check_detach(repo, tool):
+    seed(repo)
+    gitdir = repo.root / '.git'
+    info = gitdir / 'objects/info'
+    log = gitdir / 'gc.log'
+    locks = [gitdir / 'gc.pid', gitdir / 'gc.log.lock', gitdir / 'objects/maintenance.lock']
+
+    def wait_for(path):
+        end = monotonic() + 60
+        while monotonic() < end:
+            if path.exists() and not any(p.exists() for p in locks):
+                return
+            sleep(.05)
+        raise AssertionError((path, [p for p in locks if p.exists()]))
+
+    before = objects(repo)
+    candidate(repo, tool, 'maintenance', 'run', '--task=commit-graph', '--detach')
+    wait_for(info / 'commit-graphs/commit-graph-chain')
+    repo.setup('commit-graph', 'verify')
+    candidate(repo, tool, 'gc', '--detach')
+    wait_for(info / 'commit-graph')
+    assert not log.exists()
+    repo.setup('commit-graph', 'verify')
+    repo.setup('fsck', '--full')
+    assert objects(repo) == before
+    # Hold a graph lock to make the detached phase report an error. The
+    # diagnostic must survive, not leak down the caller's stderr pipe.
+    busy = info / 'commit-graph.lock'
+    busy.write_bytes(b'ours')
+    repo.setup('commit', '--allow-empty', '-qm', 'graph changed')
+    candidate(repo, tool, 'gc', '--detach')
+    wait_for(log)
+    assert log.stat().st_size and busy.read_bytes() == b'ours'
+    busy.unlink()
+    candidate(repo, tool, 'gc', '--no-detach')
+    assert not log.exists()
+    repo.setup('fsck', '--full')
+
+
 def check_cruft(repo, tool):
     seed(repo)
     ages = {}
@@ -70,6 +150,17 @@ def check_cruft(repo, tool):
         payload = b'MTME' + (1).to_bytes(4, 'big') + (1 if repo.algo == 'sha1' else 2).to_bytes(4, 'big')
         payload += b''.join(ages[oid].to_bytes(4, 'big') for oid in sorted(ages)) + checksum
         assert sidecar.read_bytes() == payload + hashlib.new(repo.algo, payload).digest()
+
+    # A new, unreachable tree still needs one old, packed blob. The two
+    # other old blobs have no users and must expire on the next collection.
+    child, *expired = sorted(ages)
+    tree = repo.setup('mktree', data=f'100644 blob {child}\tchild\n'.encode()).strip()
+    candidate(repo, tool, 'gc', '--no-detach', '--cruft')
+    repo.setup('fsck', '--full')
+    assert objects(repo) == (before | {tree}) - {oid.encode() for oid in expired}
+    candidate(repo, tool, 'gc', '--no-detach', '--prune=now')
+    repo.setup('fsck', '--full')
+    assert objects(repo) == before - {oid.encode() for oid in ages}
 
 
 def check_packs(repo, tool, case):
@@ -103,14 +194,20 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
-    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft']
+    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy']
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
     for case in args.case or cases:
         with TemporaryDirectory() as temp:
             repo = Repo(Path(temp), args.upstream.resolve(), args.kind)
-            if case == 'cruft':
+            if case == 'strategy':
+                check_strategy(repo, args.fori.resolve())
+            elif case == 'loose':
+                check_loose(repo, args.fori.resolve())
+            elif case == 'detach':
+                check_detach(repo, args.fori.resolve())
+            elif case == 'cruft':
                 check_cruft(repo, args.fori.resolve())
             else:
                 check = check_bitmap if case in ('pack', 'multi', 'combined') else check_packs

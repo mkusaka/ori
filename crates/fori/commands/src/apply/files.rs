@@ -44,11 +44,12 @@ pub(super) struct Identity {
     mode: u32,
     mtime: i64,
     nanos: i64,
+    pub stat: fori_index::StatData,
 }
 impl Identity {
     // rustix stat widths differ between macOS and Linux.
     #[allow(clippy::unnecessary_cast)]
-    fn from(s: &fs::Stat) -> Self {
+    fn from(s: fs::Stat) -> Self {
         Self {
             dev: s.st_dev as u64,
             ino: s.st_ino as u64,
@@ -56,6 +57,7 @@ impl Identity {
             mode: s.st_mode as u32,
             mtime: s.st_mtime,
             nanos: s.st_mtime_nsec as i64,
+            stat: fori_work::FileStat::from(s).stat,
         }
     }
     pub(super) fn mode(self) -> u32 {
@@ -66,7 +68,7 @@ fn inspect(p: &Parent<'_>) -> Result<Option<Identity>> {
     match fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW) {
         Err(Errno::NOENT) => Ok(None),
         Err(e) => Err(Error::io("stat patch target", p.leaf, e.into())),
-        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => Ok(Some(Identity::from(&stat))),
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => Ok(Some(Identity::from(stat))),
         Ok(_) => Err(Error::invalid("patch target is not a regular file")),
     }
 }
@@ -83,7 +85,7 @@ pub(super) fn read(root: &Path, name: &[u8], expected: Identity) -> Result<Vec<u
     );
     let verify = |file: &File| -> Result<()> {
         let s = fs::fstat(file).map_err(|e| Error::io("stat patch target", p.leaf, e.into()))?;
-        if Identity::from(&s) != expected {
+        if Identity::from(s) != expected {
             return Err(changed());
         }
         Ok(())
@@ -97,7 +99,12 @@ pub(super) fn read(root: &Path, name: &[u8], expected: Identity) -> Result<Vec<u
 fn changed() -> Error {
     Error::invalid("patch target changed during application")
 }
-pub(super) fn write(root: &Path, name: &[u8], expected: Option<Identity>, result: Option<(&[u8], u32)>) -> Result<()> {
+pub(super) fn write(
+    root: &Path,
+    name: &[u8],
+    expected: Option<Identity>,
+    result: Option<(&[u8], u32)>,
+) -> Result<Option<fori_index::StatData>> {
     let Some(p) = parent(root, name, result.is_some())? else { return Err(changed()) };
     if inspect(&p)? != expected {
         return Err(changed());
@@ -113,6 +120,8 @@ pub(super) fn write(root: &Path, name: &[u8], expected: Option<Identity>, result
             fs::openat(&p.dir, p.leaf, flags, mode).map_err(|e| Error::io("create patch target", p.leaf, e.into()))?,
         );
         file.write_all(bytes).map_err(|e| Error::io("write patch target", p.leaf, e))?;
+        let stat = fs::fstat(&file).map_err(|e| Error::io("stat patch target", p.leaf, e.into()))?;
+        return Ok(Some(fori_work::FileStat::from(stat).stat));
     }
-    Ok(())
+    Ok(None)
 }

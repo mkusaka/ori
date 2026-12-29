@@ -158,6 +158,10 @@ pub(super) fn compare<H: HashKind>(
                     let mode = working::mode(&f, Some(e.mode), policy)?;
                     if !output.opts.bodies()
                         && (e.stage != 0
+                            // Plumbing reports a stale index stat even if the
+                            // file would clean to the very same blob. Only a
+                            // racy *match* still requires checking contents.
+                            || (command != Command::Diff && cmp != Comparison::Clean)
                             || (before.is_some_and(|old| old.id == e.id)
                                 && !e.flags.intent_to_add
                                 && (matches!(cmp, Comparison::ModeChanged | Comparison::TypeChanged)

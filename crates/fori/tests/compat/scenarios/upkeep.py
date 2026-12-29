@@ -321,6 +321,19 @@ def maintain_refs(r):
     r.setup('commit-graph', 'verify')
 
 
+def maintain_auto(r):
+    seed(r)
+    r.setup('config', 'gc.auto', '6700')
+    r.setup('config', 'maintenance.auto', 'true')
+    task = ('maintenance', 'run', '--auto', '--no-quiet', '--no-detach')
+    yield step(*task)
+    r.setup('config', 'maintenance.commit-graph.auto', '1')
+    yield step(*task)
+    assert (r.root / '.git/objects/info/commit-graphs/commit-graph-chain').is_file()
+    r.setup('commit-graph', 'verify')
+    yield step(*task)
+
+
 def maintain_graph(r):
     seed(r)
     task = ('maintenance', 'run', '--task=commit-graph', '--no-detach')
@@ -369,4 +382,5 @@ cases = {'upkeep.count': count, 'upkeep.verify': verify,
          'upkeep.cruft': cruft, 'upkeep.maintain-graph': maintain_graph,
          'upkeep.gc': garbage_collect, 'upkeep.gc-expiry': gc_expiry,
          'upkeep.maintain-refs': maintain_refs, 'upkeep.maintain-register': register,
+         'upkeep.maintain-auto': maintain_auto,
          'upkeep.fsck': fsck, 'upkeep.missing': missing}

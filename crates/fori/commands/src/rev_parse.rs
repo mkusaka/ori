@@ -11,7 +11,7 @@ enum Names {
     Abbrev,
 }
 
-fn relative(cwd: &Path, target: &Path) -> Vec<u8> {
+pub(super) fn relative(cwd: &Path, target: &Path) -> Vec<u8> {
     let mut result = Vec::new();
     for parent in cwd.ancestors() {
         if let Ok(rest) = target.strip_prefix(parent) {
@@ -187,7 +187,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     Format::Sha256 => b"sha256",
                 });
             }
-            b"--show-ref-format" => line(match layout.ref_storage {
+            // Discovery accepts only the files object backend, independently
+            // of the repository's object hash and reference storage.
+            b"--show-object-storage-format" => line(b"files"),
+            b"--show-ref-format" | b"--show-ref-storage-format" => line(match layout.ref_storage {
                 fori_repo::RefStorage::Files => b"files",
                 fori_repo::RefStorage::Reftable => b"reftable",
             }),

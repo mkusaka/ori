@@ -472,8 +472,9 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         eprintln!("error: {err}");
         inventory.errors |= 8;
     }
+    let mut log_names = Vec::new();
     if tips.is_empty() {
-        reference_roots(ctx, &dirs, opts.logs, |id, source| snapshot.push((id, source)))?;
+        log_names = reference_roots(ctx, &dirs, opts.logs, |id, source| snapshot.push((id, source)))?;
     } else {
         for arg in tips {
             match revision::resolve::<H>(ctx, arg) {
@@ -496,7 +497,9 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
                 }
                 inventory.corrupt(err);
             }
-            if check_graph && crate::commit_graph::verify(&store, dir, false)? != ExitStatus::Success {
+            if check_graph
+                && crate::commit_graph::verify(&store, dir, crate::commit_graph::Check::Fsck)? != ExitStatus::Success
+            {
                 inventory.errors |= 1;
             }
         }
@@ -508,8 +511,11 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         // Reflogs require HAS_OBJ from the physical scan. Unlike ordinary
         // refs they cannot be satisfied by a later lookup in an unscanned pack.
         snapshot.retain(|(id, source)| {
-            if matches!(source, Root::Log) && !inventory.nodes.get(id).is_some_and(|node| node.present) {
-                eprintln!("error: invalid reflog entry {id}");
+            if let Root::Log(slot) = source
+                && !inventory.nodes.get(id).is_some_and(|node| node.present)
+            {
+                let name = log_names.get(*slot).map_or(b"".as_slice(), Vec::as_slice);
+                eprintln!("error: {}: invalid reflog entry {id}", String::from_utf8_lossy(name));
                 inventory.errors |= 2;
                 return false;
             }
@@ -543,7 +549,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
             eprintln!("error: branch points to non-commit {id}");
             inventory.errors |= 8;
         }
-        have_refs |= !matches!(source, Root::Log);
+        have_refs |= !matches!(source, Root::Log(_));
         roots.push(id);
     }
     if opts.cache {
@@ -653,7 +659,7 @@ pub(super) fn worktree_refs<H: HashKind>(layout: &Layout, dir: &Path) -> Box<dyn
 pub(super) enum Root {
     Branch,
     Reference,
-    Log,
+    Log(usize),
 }
 
 pub(super) fn reference_roots<H: HashKind>(
@@ -661,7 +667,8 @@ pub(super) fn reference_roots<H: HashKind>(
     dirs: &[PathBuf],
     logs: bool,
     mut visit: impl FnMut(Id<H>, Root),
-) -> Result<()> {
+) -> Result<Vec<Vec<u8>>> {
+    let mut log_names = Vec::new();
     for (i, dir) in dirs.iter().enumerate() {
         let refs = worktree_refs::<H>(&ctx.repo.layout, dir);
         if let Some(id) = refs.resolve(RefName::new(b"HEAD")?)?.id {
@@ -674,10 +681,11 @@ pub(super) fn reference_roots<H: HashKind>(
                     let row = row?;
                     for id in [row.old, row.new] {
                         if !id.is_null() {
-                            visit(id, Root::Log);
+                            visit(id, Root::Log(log_names.len()));
                         }
                     }
                 }
+                log_names.push(name);
             }
         }
         let prefixes: &[&[u8]] =
@@ -691,5 +699,5 @@ pub(super) fn reference_roots<H: HashKind>(
             })?;
         }
     }
-    Ok(())
+    Ok(log_names)
 }

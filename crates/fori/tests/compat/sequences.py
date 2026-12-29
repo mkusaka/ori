@@ -43,6 +43,19 @@ def edit(root, action, n):
             path.chmod(0o755)
 
 
+def pack_contents(r, data):
+    # Compression, offsets and choice of deltas are not part of the contract.
+    # Let upstream reconstruct and verify each object without publishing it.
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)/'output.pack'
+        path.write_bytes(data)
+        code, _, _ = r.call(r.git, ['index-pack', str(path)])
+        if code:
+            return 'invalid pack', data
+        index = r.setup('show-index', data=path.with_suffix('.idx').read_bytes())
+        return 'objects', tuple(sorted(line.split()[1] for line in index.splitlines()))
+
+
 def perform(r, inputs, item, mixed, refused):
     r.cwd = r.base/item['tree']
     n, args = item['n'], item['args']
@@ -75,6 +88,8 @@ def perform(r, inputs, item, mixed, refused):
             raise ValueError(('unexpected unpack-file output', out))
         path.rename(r.cwd/f'extracted-{n}')
         out = b''
+    if cmd == 'pack-objects' and not code:
+        out = pack_contents(r, out)
     if cmd in ('help', 'version'):
         # Human manuals list different sets of installed commands.
         out = bool(out)
@@ -107,21 +122,42 @@ def replay(opts, steps, refused):
             r.cwd = r.root
             try:
                 check(r, {}, {})
-                r.setup('-C', '../origin', 'fsck', '--full', '--strict')
+                for other in r.base.iterdir():
+                    if other != r.root and (other/'.git').is_dir():
+                        r.setup('-C', str(other), 'fsck', '--full', '--strict')
             except (RuntimeError, Loss) as exc:
                 failure = item['n'], 'fsck '+r.base.name, str(exc)
     return failure
+
+
+def signature(failure):
+    n, field, delta = failure
+    if field in ('state', 'refusal changed state'):
+        # Dropping an earlier edit can change object IDs and extension offsets,
+        # but losing a stage is not a witness for losing an unrelated ref.
+        key = re.split(r' byte \d+|: ', delta, maxsplit=1)[0]
+        key = re.sub(r'[0-9a-f]{40,64}', '<oid>', key)
+        key = re.sub(r"'extension', \d+,", "'extension',", key)
+        return n, field, key
+    if field == 'status':
+        return n, field, delta
+    return n, field
 
 
 def minimize(opts, steps, failure):
     # Keep the failing invocation and its timestamp. Start with just that step,
     # then remove chunks down to single steps until no deletion reproduces it.
     size = len(steps)-1
+    tried = set()
     while size:
         for i in range(0, len(steps)-1, size):
             shorter = steps[:i]+steps[min(i+size, len(steps)-1):]
+            candidate = tuple(item['n'] for item in shorter)
+            if candidate in tried:
+                continue
+            tried.add(candidate)
             result = replay(opts, shorter, Counter())
-            if result and result[:2] == failure[:2]:
+            if result and signature(result) == signature(failure):
                 steps, failure = shorter, result
                 size = min(size, len(steps)-1)
                 break

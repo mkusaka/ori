@@ -60,6 +60,7 @@ impl<'a> Query<'a> {
                 b"--format" => template = required()?,
                 b"--count" => count = revision::number(required()?)?,
                 b"--omit-empty" if value.is_none() => omit_empty = true,
+                b"--no-sort" if value.is_none() => sorts.clear(),
                 b"--sort" => {
                     let spec = required()?;
                     let reverse = spec.starts_with(b"-");
@@ -303,7 +304,9 @@ fn list<H: HashKind>(
         .atoms()
         .chain(q.sorts.iter().map(|s| s.atom))
         .any(|a| matches!(a.key, b"objectname" | b"parent" | b"tree") && a.arg == b"short");
-    let minimum = if abbreviated || ctx.repo.config.get("core.abbrev").is_some_and(|v| v != b"auto") {
+    let minimum = if let Some(n) = branches.and_then(crate::branch::List::minimum) {
+        n
+    } else if abbreviated || ctx.repo.config.get("core.abbrev").is_some_and(|v| v != b"auto") {
         revision::minimum(&ctx.repo.config, &store)?
     } else {
         usize::MAX
@@ -446,6 +449,7 @@ fn list<H: HashKind>(
         });
     }
     let mut line = Vec::new();
+    let mut columns = branches.filter(|b| b.columns).map(|_| Vec::new());
     let mut shown = 0usize;
     let width = branches.and_then(|b| rows.iter().map(|r| b.width(r.name)).max()).unwrap_or_default();
     for mut row in rows {
@@ -478,12 +482,20 @@ fn list<H: HashKind>(
         if q.omit_empty && line.is_empty() {
             continue;
         }
-        line.push(b'\n');
-        ctx.out.write_all(&line).map_err(crate::output_error)?;
+        if let Some(lines) = &mut columns {
+            lines.push(std::mem::take(&mut line));
+        } else {
+            line.push(b'\n');
+            ctx.out.write_all(&line).map_err(crate::output_error)?;
+        }
         shown = shown.saturating_add(1);
         if shown == q.count {
             break;
         }
+    }
+    drop(reader);
+    if let Some(lines) = columns {
+        crate::branch::print_columns(ctx, &lines)?;
     }
     Ok(ExitStatus::Success)
 }

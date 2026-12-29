@@ -9,7 +9,9 @@ pub(crate) fn run(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitSta
             b"--" => break,
             b"-" => (),
             value if value.starts_with(b"--") && b"--build-options".starts_with(value) => details = true,
-            value if value.starts_with(b"--no-") && b"--no-build-options".starts_with(value) => details = false,
+            value if value.starts_with(b"--n") && value != b"--no-" && b"--no-build-options".starts_with(value) => {
+                details = false
+            }
             value if value.starts_with(b"-") => return Ok(ExitStatus::Usage),
             _ => (),
         }

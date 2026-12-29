@@ -34,6 +34,7 @@ struct Options<'a> {
     mirror: bool,
     filter: bool,
     reject_shallow: bool,
+    recursive: bool,
     single: bool,
     depth: Option<fori_net::protocol::Depth>,
     no_checkout: bool,
@@ -41,6 +42,8 @@ struct Options<'a> {
     local: Option<bool>,
     copy: bool,
 }
+
+mod modules;
 
 fn path(bytes: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(bytes))
@@ -77,6 +80,7 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             b"-o" | b"--origin" => opts.origin = Some(required()?),
             b"-b" | b"--branch" => opts.branch = Some(required()?),
             b"--template" => opts.init.template = Some(path(required()?)),
+            b"--separate-git-dir" => opts.init.separate = Some(path(required()?)),
             b"--filter" => {
                 if required()? != b"blob:none" {
                     return Err(Error::unsupported("clone filter"));
@@ -103,6 +107,8 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             b"--no-tags" => opts.no_tags = true,
             b"-l" | b"--local" => opts.local = Some(true),
             b"--no-local" => opts.local = Some(false),
+            b"--recurse-submodules" | b"--recursive" => opts.recursive = true,
+            b"--no-recurse-submodules" | b"--no-recursive" => opts.recursive = false,
             b"--reject-shallow" => opts.reject_shallow = true,
             b"--no-reject-shallow" => opts.reject_shallow = false,
             b"--no-hardlinks" => opts.copy = true,
@@ -118,6 +124,9 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
         return Ok(ExitStatus::Usage);
     }
     opts.single = single.unwrap_or(opts.depth.is_some());
+    if opts.init.bare && opts.init.separate.is_some() {
+        return Err(Error::invalid("options '--bare' and '--separate-git-dir' cannot be used together"));
+    }
     if opts.mirror && opts.single {
         return Err(Error::unsupported("single branch mirror"));
     }
@@ -167,7 +176,7 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             }
         }
     }
-    let remote = Remote { name, url, merge: Vec::new() };
+    let remote = Remote::new(name, url);
     let peer = transfer::open(config, cwd, &remote.url)?;
     let request = Request { cwd, config, dest, local, opts, remote, overrides };
     match peer.format() {
@@ -240,6 +249,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
         url: &remote.url,
         fetch: (!bare || opts.mirror).then_some(mapping.as_slice()),
         mirror: opts.mirror,
+        recursive: opts.recursive,
         no_tags: opts.no_tags,
     };
     let init = init::Options { hash: Some(H::FORMAT), branch: short, origin: Some(origin), ..opts.init };
@@ -247,7 +257,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
         eprintln!("Cloning into {}'{}'...", if bare { "bare repository " } else { "" }, dest.display());
     }
     let (git, _, pending) = init.create(cwd, &dest, config)?;
-    let ctx = Context {
+    let mut ctx = Context {
         repo: Repository::discover(&dest, overrides)?,
         cwd: dest.clone(),
         out,
@@ -423,8 +433,8 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
         config::set_local(&ctx, &[b"branch.", short, b".merge"].concat(), Some(full))?;
     }
     // A checkout failure must leave a usable repository for recovery.
-    if let Some(pending) = pending {
-        pending.keep();
+    for directory in pending {
+        directory.keep();
     }
     if !bare
         && !opts.no_checkout
@@ -434,7 +444,11 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
         if !switch::transition(&ctx, &store, None, tree, switch::Operation::Switch, true)? {
             return Ok(ExitStatus::Failure);
         }
-        return switch::post_checkout(&ctx, None, id, true);
+        let status = switch::post_checkout(&ctx, None, id, true)?;
+        if opts.recursive && status == ExitStatus::Success {
+            modules::populate::<H>(&mut ctx, &remote.url, opts.init.quiet, 0)?;
+        }
+        return Ok(status);
     }
     Ok(ExitStatus::Success)
 }

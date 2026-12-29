@@ -18,6 +18,8 @@ use std::{
 struct Options<'a> {
     all: bool,
     keep: bool,
+    thin: bool,
+    lock: bool,
     cloning: bool,
     depth: Option<Depth>,
     refs: BTreeSet<&'a [u8]>,
@@ -33,8 +35,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--all" => opts.all = true,
             b"--stdin" => stdin = true,
             b"--cloning" => opts.cloning = true,
-            b"--keep" | b"-k" if !opts.keep => opts.keep = true,
-            b"--no-progress" | b"-q" | b"--quiet" | b"--thin" => (),
+            b"--keep" | b"-k" => opts.keep = true,
+            b"--lock-pack" => opts.lock = true,
+            b"--thin" => opts.thin = true,
+            b"--no-progress" | b"-q" | b"--quiet" => (),
             _ if let Some(value) = arg.strip_prefix(b"--depth=") => {
                 opts.depth = Some(Depth::Absolute(shallow::number(value)?))
             }
@@ -65,6 +69,7 @@ fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Negoti
     let store = ctx.objects::<H>()?;
     let refs = refs::store::<H>(ctx)?;
     let mut options = receive::options::<H>(ctx, opts.keep)?;
+    options.thin(opts.thin);
     if opts.cloning {
         options.clone_source(false);
     }
@@ -83,7 +88,28 @@ fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Negoti
             failed = true;
         }
     }
-    receive::fetch(&options, session, opts.depth, &*refs, &store, selected.iter().map(|(_, id)| *id))?;
+    let pack = receive::fetch(&options, session, opts.depth, &*refs, &store, selected.iter().map(|(_, id)| *id))?;
+    // Plumbing transfers ownership of the keep to the caller, whereas
+    // fetch releases it before publishing its own references.
+    if let Some(pack) = pack {
+        let label = if let Some(guard) = pack.guard {
+            guard.persist();
+            if opts.lock {
+                let dir = &ctx.repo.layout.objects_dir;
+                let root = dir.strip_prefix(&ctx.cwd).unwrap_or(dir);
+                let path = root.join("pack").join(format!("pack-{}.keep", pack.checksum));
+                for bytes in [b"lock ".as_slice(), path.as_os_str().as_bytes(), b"\n"] {
+                    ctx.out.write_all(bytes).map_err(crate::output_error)?;
+                }
+            }
+            "keep"
+        } else {
+            "pack"
+        };
+        if !opts.lock {
+            writeln!(ctx.out, "{label}\t{}", pack.checksum).map_err(crate::output_error)?;
+        }
+    }
     if selected.is_empty() {
         return Ok(ExitStatus::Failure);
     }

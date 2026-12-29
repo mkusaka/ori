@@ -4,6 +4,8 @@ from . import seed, step
 def aliases(r):
     seed(r)
     yield step('version')
+    yield step('--version')
+    yield step('-v')
     yield step('version', '--build-options', '--no-build-options')
     yield step('pickaxe', '--line-porcelain', 'HEAD', '--', 'a')
     r.write('a', b'second\n')
@@ -56,5 +58,120 @@ def show_index(r):
     yield step('show-index', data=v2)
 
 
+def sparse_rules(r):
+    seed(r)
+    paths = b'a\ndeep/file\ndeep/one/file\ndeep/one/two/file\ndeep/two/file\nother/file\n'
+    r.write('rules', b'deep/one\n' + br'"quoted\" dir"' + b'\n')
+    yield step('sparse-checkout', 'list')
+    yield step('sparse-checkout', 'check-rules', '--rules-file', 'rules', data=paths)
+    yield step('sparse-checkout', 'check-rules', '--cone', '--rules-file=rules', '-z',
+               data=paths.replace(b'\n', b'\0') + b'quoted" dir/file\n\0')
+    r.write('rules', b'/*\n!/deep/\n/deep/one/\n!**/two/\n')
+    yield step('sparse-checkout', 'check-rules', '--no-cone', '--rules-file=rules', data=paths)
+    r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'deep/one', 'z', 'deep/one')
+    yield step('sparse-checkout', 'list')
+    yield step('sparse-checkout', 'check-rules', data=paths)
+    r.setup('sparse-checkout', 'set', '--no-cone', '/deep/', '!/deep/one/')
+    yield step('sparse-checkout', 'list')
+    yield step('sparse-checkout', 'check-rules', data=paths)
+
+
+def sparse_modify(r):
+    for path in ('top', 'one/a', 'one/child/b', 'one/other/c', 'two/d', 'three/e'):
+        r.write(path, path.encode() + b'\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'sparse')
+    yield step('sparse-checkout', 'init', '--cone')
+    yield step('sparse-checkout', 'set', 'one/child')
+    yield step('sparse-checkout', 'list')
+    yield step('sparse-checkout', 'add', '--stdin', data=b'two\none/child\n')
+    yield step('sparse-checkout', 'add', 'one')
+    yield step('sparse-checkout', 'disable')
+    yield step('sparse-checkout', 'set', '--no-cone', '/one/', '!/one/child/')
+    yield step('sparse-checkout', 'add', '/three/')
+    yield step('sparse-checkout', 'disable')
+
+
+def sparse_reapply(r):
+    for path in ('top', 'one/a', 'one/b', 'two/c', 'three/d'):
+        r.write(path, path.encode() + b'\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'sparse')
+    yield step('sparse-checkout', 'reapply')
+    r.setup('sparse-checkout', 'set', '--cone', '--no-sparse-index', 'one')
+    r.write('.git/info/sparse-checkout', b'/*\n!/*/\n/two/\n')
+    yield step('sparse-checkout', 'reapply')
+    yield step('ls-files', '-t')
+    r.write('one/a', b'local edits\n')
+    yield step('sparse-checkout', 'reapply')
+    assert (r.root / 'one/a').read_bytes() == b'local edits\n'
+    r.setup('config', '--worktree', 'core.sparseCheckoutCone', 'false')
+    r.write('.git/info/sparse-checkout', b'/one/\n/three/\n')
+    yield step('sparse-checkout', 'reapply')
+    yield step('ls-files', '-t')
+
+
+def merge_ours(r):
+    seed(r)
+    r.write('a', b'changed\n')
+    yield step('merge-ours', '--', 'HEAD', 'other')
+    r.setup('add', 'a')
+    yield step('merge-ours', '--', 'HEAD', 'other')
+
+
+def whatchanged(r):
+    seed(r)
+    yield step('whatchanged')
+    yield step('whatchanged', '--i-still-use-this', '--oneline')
+    yield step('whatchanged', '--i-still-use-this', '--name-only', '--format=%s')
+
+
+def mktag(r):
+    seed(r)
+    target = r.setup('rev-parse', 'HEAD')
+    headers = b'object ' + target + b'type commit\ntag test\n'
+    tagger = b'tagger Test <test@example.org> 1700000000 +0000\n'
+    body = b'\nmessage\n'
+    yield step('mktag', data=headers + tagger + body)
+    yield step('mktag', '--strict', data=headers + body)
+    yield step('mktag', '--no-strict', data=headers + body)
+    yield step('mktag', data=headers.replace(b'type commit', b'type tree') + tagger + body)
+    yield step('mktag', data=headers + tagger + b'extra field\n' + body)
+    yield step('-c', 'fsck.extraHeaderEntry=ignore', 'mktag', data=headers + tagger + b'extra field\n' + body)
+
+
+def verify(r):
+    seed(r)
+    r.setup('tag', '-a', 'unsigned', '-m', 'message')
+    yield step('verify-tag', '-v', 'unsigned', 'HEAD', 'missing')
+    yield step('verify-commit', '-v', 'HEAD', 'unsigned', 'missing')
+    r.write('provider', b'''#!/bin/sh
+case "$1" in
+--status-fd=2)
+    cat >>signed
+    echo '[GNUPG:] SIG_CREATED D 1 10 00 1700000000 ABC' >&2
+    echo '-----BEGIN PGP SIGNATURE-----'
+    echo fixture
+    echo '-----END PGP SIGNATURE-----';;
+--keyid-format=long)
+    cat >>verified
+    echo '[GNUPG:] NEWSIG'
+    echo '[GNUPG:] GOODSIG ABC Test <test@example.org>'
+    echo '[GNUPG:] VALIDSIG ABC 2023-11-14 1700000000 0 4 0 1 10 00 ABC';;
+*) exit 1;;
+esac
+''').chmod(0o755)
+    r.setup('config', 'gpg.program', './provider')
+    r.setup('config', 'user.signingKey', 'selected')
+    r.setup('commit', '--allow-empty', '-S', '-qm', 'signed')
+    r.setup('tag', '-s', 'signed-tag', '-m', 'signed too')
+    yield step('verify-commit', '-v', 'HEAD')
+    yield step('verify-tag', '-v', 'signed-tag')
+    yield step('commit-tree', '-S', '-m', 'plumbing', 'HEAD^{tree}')
+
+
 cases = {'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
-         'rest.ls-tree': ls_tree, 'rest.show-index': show_index}
+         'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
+         'rest.mktag': mktag, 'rest.whatchanged': whatchanged, 'rest.merge-ours': merge_ours,
+         'rest.sparse-rules': sparse_rules, 'rest.sparse-reapply': sparse_reapply,
+         'rest.sparse-modify': sparse_modify}

@@ -1,6 +1,7 @@
 //! Git builtin/commit.c:442-508,1101-1133,1936-1968. A plain commit publishes the
 //! refreshed index first. With -a, hooks may replace the held candidate. After HEAD
 //! moves we must not roll it back, even if final index publication fails.
+mod editor;
 mod maintenance;
 mod message;
 pub(super) use message::repair_utf8;
@@ -29,10 +30,10 @@ use std::{
 };
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let Some(opts) = Options::parse(args)? else { return Ok(ExitStatus::Usage) };
+    let Some(opts) = Options::parse(ctx, args)? else { return Ok(ExitStatus::Usage) };
     ctx.root()?;
     if opts.dry {
-        return status::preview(ctx, &opts.status);
+        return status::preview(ctx, &opts.status, opts.all);
     }
     working::policy(ctx)?;
     let config = &ctx.repo.config;
@@ -140,9 +141,14 @@ fn partial<H: HashKind>(
         return Err(Error::unsupported("partial commit with sparse or unmerged index"));
     }
     let mut undo = working::Updates::for_image(&base);
+    let mut removed = Vec::new();
     if !opts.include {
         crate::stage::changes(objects, head, &base.index, false, |change| {
-            if !specs.iter().any(|spec| add::matches(spec, change.path)) {
+            if specs.iter().any(|spec| add::matches(spec, change.path)) {
+                if change.after.is_none() {
+                    removed.push(change.path.to_vec());
+                }
+            } else {
                 let action = match change.before {
                     Some(old) => working::Action::Stage(0, old.id, old.mode, Default::default(), Default::default()),
                     None => working::Action::Remove,
@@ -152,7 +158,26 @@ fn partial<H: HashKind>(
             Ok(())
         })?;
     }
-    let (locked, updates) = add::selected(ctx, base, &specs)?;
+    removed.sort_unstable();
+    for (spec, raw) in specs.iter().zip(&opts.paths) {
+        if !spec.is_empty()
+            && base.index.cursor().get(spec, 0)?.is_none()
+            && base.index.directory(spec).is_empty()
+            && !removed.iter().any(|p| add::matches(spec, p))
+        {
+            return Err(Error::invalid(format!(
+                "error: pathspec '{}' did not match any file(s) known to git",
+                raw.to_string_lossy()
+            )));
+        }
+    }
+    let (locked, updates) = if opts.amend_only {
+        // An empty --only selects nothing, unlike an empty add pathspec.
+        let updates = working::Updates::for_image(&base);
+        (working::LockedIndex::after_preflight(ctx, base)?, updates)
+    } else {
+        add::selected(ctx, base, &specs, &removed)?
+    };
     let mut checked = locked.check(ctx, updates)?;
     let (tree, temporary) = if opts.include {
         (checked.tree(ctx, objects)?, None)
@@ -178,6 +203,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         return Err(Error::invalid("invalid commit encoding"));
     }
     let encoding = encoding.map(<[u8]>::to_vec);
+    let editor = editor::Editor::prepare(ctx, opts)?;
     let upkeep = maintenance::Auto::settings(ctx)?;
     let refs = refs::store::<H>(ctx)?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
@@ -262,13 +288,29 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         }
     }
     opts.override_author(&mut author)?;
+    let identity = opts.summary_identity(&author, &committer)?;
     let old_tree = if opts.amend {
         parents.first().map(|p| revision::tree(&objects, *p, &mut Vec::new())).transpose()?
     } else {
         current.as_ref().map(|c| c.tree)
     };
     let author_env = author_environment(&author)?;
-    let (mut candidate, temporary) = if opts.paths.is_empty() {
+    let (mut candidate, temporary) = if opts.patch {
+        let specs = opts
+            .paths
+            .iter()
+            .map(|p| add::normalize(&ctx.repo.layout.prefix, p.as_bytes()))
+            .collect::<Result<Vec<_>>>()?;
+        let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let candidate = match add::patch::plan(ctx, base, &specs, add::patch::Mode::Patch)? {
+            Some(mut checked) => {
+                let tree = checked.tree(ctx, &objects)?;
+                Candidate { tree, lock: Some(checked.close(ctx)?) }
+            }
+            None => prepare(ctx, &objects, false)?,
+        };
+        (candidate, None)
+    } else if opts.paths.is_empty() && !opts.amend_only {
         (prepare(ctx, &objects, opts.all)?, None)
     } else {
         partial(ctx, &objects, opts, head.id)?
@@ -280,14 +322,17 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         .map(fori_core::ClosedLock::path)
         .or_else(|| candidate.lock.as_ref().map(Held::path))
         .unwrap_or(&layout.index_file);
-    let pre = if opts.verify { ctx.hook(Hook::PreCommit(index))? } else { Outcome::Absent };
+    let pre = if opts.verify { ctx.commit_hook(Hook::PreCommit(index), opts.edit)? } else { Outcome::Absent };
     if pre == Outcome::Veto {
         return Ok(ExitStatus::Failure);
     }
     let path = layout.git_dir.join("COMMIT_EDITMSG");
     let mut message = match reused {
         Some(text) => text,
-        None => opts.read(ctx)?,
+        None => match editor.as_ref().and_then(|e| e.template.as_ref()) {
+            Some(template) => template.clone(),
+            None => opts.read(ctx)?,
+        },
     };
     if !prefix.is_empty() {
         if !message.is_empty() && prefix.ends_with(b"\n") {
@@ -296,7 +341,10 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         prefix.append(&mut message);
         message = prefix;
     }
-    opts.finish(&mut message, &committer);
+    opts.finish(&mut message, &committer, &ctx.repo.config);
+    if let Some(editor) = &editor {
+        editor.instructions(&mut message, opts.allow_empty_message);
+    }
     fs::write(&path, &message).map_err(|e| Error::io("write", &path, e))?;
     // Git decides emptiness from the original candidate, even when pre-commit replaced it.
     let empty = fori_core::hash_object::<H>(ObjectKind::Tree, b"")?;
@@ -321,14 +369,29 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     let message_arg = path.strip_prefix(ctx.root()?).unwrap_or(&path).as_os_str();
     let prepare_message = match &opts.reuse {
         Some(rev) => Hook::ReuseMessage(index, message_arg, rev),
-        None => Hook::PrepareMessage(index, message_arg),
+        None if opts.supplied => Hook::PrepareMessage(index, message_arg),
+        None => Hook::Draft(index, message_arg, editor.as_ref().is_some_and(|e| e.template.is_some())),
     };
-    if ctx.hook(prepare_message)? == Outcome::Veto
-        || opts.verify && ctx.hook(Hook::CommitMessage(index, message_arg))? == Outcome::Veto
+    if ctx.commit_hook(prepare_message, opts.edit)? == Outcome::Veto {
+        return Ok(ExitStatus::Failure);
+    }
+    if let Some(editor) = &editor
+        && !editor.run(ctx, index, &path)?
     {
+        let _ = writeln!(std::io::stderr(), "error: there was a problem with the editor");
+        return Ok(ExitStatus::Failure);
+    }
+    if opts.verify && ctx.commit_hook(Hook::CommitMessage(index, message_arg), opts.edit)? == Outcome::Veto {
         return Ok(ExitStatus::Failure);
     }
     let mut message = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
+    if let Some(editor) = &editor
+        && editor.cleanup(&mut message)
+        && !opts.allow_empty_message
+    {
+        let _ = writeln!(std::io::stderr(), "Aborting commit; you did not edit the message.");
+        return Ok(ExitStatus::Failure);
+    }
     message::clean(&mut message)?;
     // Git sequencer.c:rest_is_empty ignores blank lines and sign-off trailers.
     if !opts.allow_empty_message
@@ -392,7 +455,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     if let Some(auto) = upkeep {
         auto.notify::<H>(ctx);
     }
-    let _ = ctx.hook(Hook::PostCommit);
+    let _ = ctx.commit_hook(Hook::PostCommit, opts.edit);
     if opts.amend
         && let Some(old) = head.id
     {
@@ -402,6 +465,13 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     if !opts.quiet {
         let hex = id.hex();
         let short = revision::abbreviated(&objects, id, &hex, minimum)?;
+        let full;
+        let title = if identity.is_empty() {
+            title
+        } else {
+            full = [title, identity.as_slice()].concat();
+            &full
+        };
         summary::print(ctx.out, &objects, &head.name, short, title, old_tree, candidate.tree)?;
     }
     Ok(ExitStatus::Success)

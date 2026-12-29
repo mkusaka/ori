@@ -1,7 +1,8 @@
 //! A cruft pack records one age per index position, not per pack offset.
-use crate::count_objects;
 use crate::prune_packed::{Pack, Stamp};
+use crate::{count_objects, prune};
 use fori_core::{Error, FileDigest, FileMode, HashKind, Id, Result, TempFile};
+use fori_odb::ObjectStore;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -66,9 +67,10 @@ impl<H: HashKind> Ages<H> {
         Ok(())
     }
     pub(super) fn collect(
-        mut self,
+        &mut self,
+        store: &ObjectStore<H>,
         root: &Path,
-        live: &HashSet<Id<H>>,
+        live: &mut HashSet<Id<H>>,
         skipped: &HashSet<Id<H>>,
         expiry: u64,
     ) -> Result<Cruft<H>> {
@@ -77,23 +79,31 @@ impl<H: HashKind> Ages<H> {
                 && !live.contains(&id)
                 && !skipped.contains(&id)
                 && let Some(stamp) = Stamp::get(path)?
-                && (expiry == 0 || !stamp.older_than_or_equal(expiry))
             {
                 self.record(id, seconds(stamp.seconds())?);
             }
             Ok(())
         })?;
         self.0.retain(|id, _| !live.contains(id) && !skipped.contains(id));
+        // Age is a root-selection criterion, not a filter on the closure.
+        // A recent tree may still need a much older packed or loose blob.
+        if expiry != 0 {
+            let recent = self.0.iter().filter_map(|(&id, &age)| (u64::from(age) > expiry).then_some(id)).collect();
+            prune::mark(store, recent, live)?;
+        }
         if u32::try_from(self.0.len()).is_err() {
             return Err(Error::unsupported("too many objects for a cruft pack"));
         }
-        let mut ids = self.0.keys().copied().collect::<Vec<_>>();
+        let mut ids = self.0.keys().filter(|id| expiry == 0 || live.contains(*id)).copied().collect::<Vec<_>>();
         ids.sort_unstable();
         let mut data = header::<H>().to_vec();
         for id in &ids {
             data.extend_from_slice(&self.0.get(id).ok_or_else(invalid)?.to_be_bytes());
         }
         Ok(Cruft { ids, data })
+    }
+    pub(super) fn age(&self, id: &Id<H>) -> Option<u32> {
+        self.0.get(id).copied()
     }
 }
 

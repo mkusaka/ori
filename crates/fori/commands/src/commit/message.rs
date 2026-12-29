@@ -11,8 +11,13 @@ use std::{
 #[derive(Default)]
 pub(super) struct Options {
     pub(super) all: bool,
+    pub(super) patch: bool,
+    pub(super) edit: bool,
+    pub(super) template: Option<OsString>,
+    pub(super) supplied: bool,
     pub(super) paths: Vec<OsString>,
     pub(super) include: bool,
+    pub(super) amend_only: bool,
     pub(super) dry: bool,
     pub(super) status: Vec<OsString>,
     pub(super) amend: bool,
@@ -41,15 +46,26 @@ pub(super) enum Signing {
 }
 
 impl Options {
-    pub(super) fn parse(args: &[OsString]) -> Result<Option<Self>> {
+    pub(super) fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Option<Self>> {
+        let (mut path_file, mut nul) = (None, false);
         let mut opts = Self { verify: true, ..Self::default() };
         let mut iter = args.iter();
-        let mut no_edit = false;
+        let mut editing = None;
+        let mut reedit = false;
         let mut only = false;
         while let Some(arg) = iter.next() {
             let mut flag = arg.as_bytes();
             match flag {
                 b"--all" => opts.all = true,
+                b"--patch" => opts.patch = true,
+                b"--pathspec-file-nul" => nul = true,
+                b"--pathspec-from-file" => {
+                    let Some(value) = iter.next() else { return Ok(None) };
+                    path_file = Some(value.as_os_str());
+                }
+                value if value.starts_with(b"--pathspec-from-file=") => {
+                    path_file = value.strip_prefix(b"--pathspec-from-file=").map(OsStr::from_bytes)
+                }
                 b"--only" => only = true,
                 b"--include" => opts.include = true,
                 b"--dry-run" => opts.dry = true,
@@ -61,13 +77,22 @@ impl Options {
                 value if value.starts_with(b"-u") || value.starts_with(b"--untracked-files=") => {
                     opts.status.push(arg.clone())
                 }
-                b"--no-edit" => no_edit = true,
+                b"--no-edit" | b"--edit" => editing = Some(flag == b"--edit"),
                 b"--reset-author" => opts.reset_author = true,
                 b"--signoff" => opts.signoff = true,
                 b"--no-signoff" => opts.signoff = false,
                 arg if matches!(
                     arg.split(|&b| b == b'=').next(),
-                    Some(b"--author" | b"--date" | b"--reuse-message" | b"--fixup" | b"--squash" | b"--trailer")
+                    Some(
+                        b"--author"
+                            | b"--date"
+                            | b"--reuse-message"
+                            | b"--reedit-message"
+                            | b"--template"
+                            | b"--fixup"
+                            | b"--squash"
+                            | b"--trailer"
+                    )
                 ) =>
                 {
                     let mut parts = arg.splitn(2, |&b| b == b'=');
@@ -100,7 +125,11 @@ impl Options {
                             let text = parts.next().unwrap_or_default().trim_ascii();
                             opts.trailers.push([token, b": ", text, b"\n"].concat());
                         }
-                        _ => opts.reuse = Some(value),
+                        b"--template" => opts.template = Some(value),
+                        _ => {
+                            reedit = key == b"--reedit-message";
+                            opts.reuse = Some(value);
+                        }
                     }
                 }
                 b"--allow-empty" => opts.allow_empty = true,
@@ -135,6 +164,7 @@ impl Options {
                     while let Some((&opt, tail)) = flag.split_first() {
                         match opt {
                             b'a' => opts.all = true,
+                            b'p' => opts.patch = true,
                             b'i' => opts.include = true,
                             b'o' => only = true,
                             b'q' => opts.quiet = true,
@@ -144,7 +174,8 @@ impl Options {
                                 opts.signing = Signing::Key(tail.to_vec());
                                 break;
                             }
-                            b'm' | b'F' | b'C' => {
+                            b'e' => editing = Some(true),
+                            b'm' | b'F' | b'C' | b'c' | b't' => {
                                 let value = if tail.is_empty() {
                                     let Some(value) = iter.next() else { return Ok(None) };
                                     value.as_bytes()
@@ -153,7 +184,11 @@ impl Options {
                                 };
                                 match opt {
                                     b'm' => opts.append(value),
-                                    b'C' => opts.reuse = Some(OsStr::from_bytes(value).to_owned()),
+                                    b'C' | b'c' => {
+                                        reedit = opt == b'c';
+                                        opts.reuse = Some(OsStr::from_bytes(value).to_owned());
+                                    }
+                                    b't' => opts.template = Some(OsStr::from_bytes(value).to_owned()),
                                     _ => opts.file = Some(OsStr::from_bytes(value).into()),
                                 }
                                 break;
@@ -166,17 +201,29 @@ impl Options {
                 _ => opts.paths.push(arg.clone()),
             }
         }
-        if opts.include && only || opts.all && (only || opts.include || !opts.paths.is_empty()) {
+        if opts.patch && (only || opts.include || opts.all || path_file.is_some() || opts.dry) {
+            return Err(Error::unsupported("combined interactive commit"));
+        }
+        if path_file.is_some() || nul {
+            if !opts.paths.is_empty() || opts.all {
+                return Err(Error::invalid("incompatible pathspec file options"));
+            }
+            let (mut input, mut decoded, mut paths) = (Vec::new(), Vec::new(), Vec::new());
+            crate::add::file_paths(ctx, path_file, nul, &mut input, &mut decoded, &mut paths)?;
+            opts.paths.extend(paths.into_iter().map(|p| OsStr::from_bytes(p).to_owned()));
+        }
+        if opts.include && only {
+            return Err(Error::invalid("options '-i/--include' and '-o/--only' cannot be used together"));
+        }
+        if opts.all && (only || opts.include || !opts.paths.is_empty()) {
             return Err(Error::invalid("incompatible partial commit options"));
         }
-        if (opts.include || only) && opts.paths.is_empty() {
-            if only && opts.amend {
-                return Err(Error::unsupported("amend only without paths"));
-            }
+        opts.amend_only = only && (opts.amend || opts.allow_empty) && opts.paths.is_empty();
+        if (opts.include || only) && opts.paths.is_empty() && !opts.amend_only {
             return Err(Error::invalid("no paths specified for partial commit"));
         }
         if opts.dry {
-            if opts.all || opts.amend || !opts.paths.is_empty() {
+            if opts.amend || !opts.paths.is_empty() {
                 return Err(Error::unsupported("dry run with alternate commit tree"));
             }
             return Ok(Some(opts));
@@ -190,21 +237,42 @@ impl Options {
         if matches!(opts.autosquash, Some((true, _))) && (opts.reuse.is_some() || opts.file.is_some()) {
             return Err(Error::invalid("--fixup cannot be used with -C or -F"));
         }
-        if opts.message.is_none()
-            && opts.file.is_none()
-            && !matches!(opts.autosquash, Some((true, _)))
-            && !(no_edit && opts.autosquash.is_some())
-        {
-            if opts.reuse.is_none() {
-                if !no_edit || !opts.amend {
-                    return Err(Error::unsupported("interactive commit editor"));
-                }
-                opts.reuse = Some("HEAD".into());
-            }
-        } else if opts.reuse.is_some() {
+        let explicit = opts.message.is_some() || opts.file.is_some();
+        if explicit && opts.reuse.is_some() {
             return Err(Error::invalid("options '-m' or '-F' and '-C' cannot be used together"));
         }
+        opts.supplied = explicit || opts.autosquash.is_some();
+        opts.edit = editing
+            .unwrap_or(reedit || (!explicit && opts.reuse.is_none() && !matches!(opts.autosquash, Some((true, _)))));
+        if opts.amend && !opts.supplied && opts.reuse.is_none() {
+            opts.reuse = Some("HEAD".into());
+        }
         Ok(Some(opts))
+    }
+
+    pub(super) fn summary_identity(&self, author: &[u8], committer: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        if !self.quiet {
+            let end = author
+                .iter()
+                .rposition(|&b| b == b'>')
+                .ok_or_else(|| Error::invalid("invalid author"))?
+                .saturating_add(1);
+            let identity = author.get(..end).ok_or_else(|| Error::invalid("invalid author"))?;
+            if !committer.starts_with(identity) {
+                out.extend_from_slice(b"\n Author: ");
+                out.extend_from_slice(identity);
+            }
+            if self.date.is_some() || (!self.reset_author && (self.reuse.is_some() || self.amend)) {
+                out.extend_from_slice(b"\n Date: ");
+                crate::for_each_ref::object::date_value(
+                    author.get(end..).unwrap_or_default().trim_ascii(),
+                    b"default",
+                    &mut out,
+                )?;
+            }
+        }
+        Ok(out)
     }
 
     pub(super) fn override_author(&self, author: &mut Vec<u8>) -> Result<()> {
@@ -235,15 +303,15 @@ impl Options {
         Ok(())
     }
 
-    pub(super) fn finish(&self, message: &mut Vec<u8>, committer: &[u8]) {
+    pub(super) fn finish(&self, message: &mut Vec<u8>, committer: &[u8], config: &fori_repo::Config) {
         if self.signoff
             && let Some(end) = committer.iter().rposition(|&b| b == b'>')
             && let Some(who) = committer.get(..=end)
         {
-            trailer(message, &[b"Signed-off-by: ".as_slice(), who, b"\n"].concat());
+            trailer(message, &[b"Signed-off-by: ".as_slice(), who, b"\n"].concat(), config);
         }
         for line in &self.trailers {
-            trailer(message, line);
+            trailer(message, line, config);
         }
     }
 
@@ -276,15 +344,43 @@ impl Options {
     }
 }
 
-fn trailer(message: &mut Vec<u8>, line: &[u8]) {
+fn trailer(message: &mut Vec<u8>, line: &[u8], config: &fori_repo::Config) {
     if message.ends_with(line) {
         return;
     }
-    let last = message.strip_suffix(b"\n").unwrap_or(message).rsplit(|&b| b == b'\n').next().unwrap_or_default();
-    let has_trailers = message.windows(2).any(|w| w == b"\n\n")
-        && last.iter().position(|&b| b == b':').is_some_and(|n| {
-            n > 0 && last.get(..n).is_some_and(|token| token.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-'))
-        });
+    // Git trailer.c: a mixed final paragraph needs a recognized trailer
+    // and at least one trailer per four lines; a lone colon isn't enough.
+    let has_trailers =
+        message.windows(2).rposition(|w| w == b"\n\n").and_then(|n| message.get(n.saturating_add(2)..)).is_some_and(
+            |paragraph| {
+                let mut known = false;
+                let (mut fields, mut other) = (0usize, 0usize);
+                for row in paragraph.split(|&b| b == b'\n').filter(|s| !s.is_empty()) {
+                    if row.starts_with(b"(cherry picked from commit ") {
+                        known = true;
+                        fields += 1;
+                        continue;
+                    }
+                    let Some(key) = row
+                        .iter()
+                        .position(|&b| b == b':')
+                        .and_then(|n| row.get(..n))
+                        .filter(|k| !k.is_empty() && k.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-'))
+                    else {
+                        other += 1;
+                        continue;
+                    };
+                    fields += 1;
+                    known |= key.eq_ignore_ascii_case(b"signed-off-by")
+                        || config.entries().any(|(_, name, _)| {
+                            name.strip_prefix(b"trailer.")
+                                .and_then(|k| k.split(|&c| c == b'.').next())
+                                .is_some_and(|n| n.eq_ignore_ascii_case(key))
+                        });
+                }
+                fields > 0 && (other == 0 || known && fields.saturating_mul(3) >= other)
+            },
+        );
     if !message.is_empty() && !has_trailers {
         message.push(b'\n');
     }

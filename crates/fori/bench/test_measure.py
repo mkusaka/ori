@@ -31,6 +31,15 @@ class Measurement(unittest.TestCase):
             with self.assertRaises(ValueError):
                 shards.plan(mode, "bad")
 
+    def test_kernel_panels(self):
+        rows = shards.plan("bench", "")
+        self.assertLessEqual(len(rows) * 2 * 5, 256)
+        self.assertEqual(len({r["id"] for r in rows}), len(rows))
+        groups = {r["id"]: r["ops"] for r in rows}
+        self.assertEqual(groups["stash-linux"], "stash")
+        self.assertEqual(groups["switch-linux"], "switch-near switch-far")
+        self.assertEqual(groups["pack-linux"], "pack")
+
     def test_clone_sources(self):
         rows = shards.plan("bench", "clone-local clone-ssh")
         self.assertEqual([r["size"] for r in rows], ["small", "go", "go-200"])

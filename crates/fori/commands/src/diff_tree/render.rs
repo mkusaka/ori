@@ -145,7 +145,8 @@ impl Render {
     fn patch<H: HashKind>(&mut self, file: &File<'_, H>, opts: &Options, stat: Stat) -> Result<()> {
         let p = file.pair;
         let out = &mut self.patch;
-        let (a, b) = if opts.reverse { (b"b/", b"a/") } else { (b"a/", b"b/") };
+        let (a, b) = opts.prefixes.unwrap_or((b"a/", b"b/"));
+        let (a, b) = if opts.reverse { (b, a) } else { (a, b) };
         label(&mut self.a, &mut self.scratch, a, file.from.unwrap_or(file.path), file.high);
         label(&mut self.b, &mut self.scratch, b, file.path, file.high);
         out.extend_from_slice(b"diff --git ");

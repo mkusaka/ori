@@ -53,13 +53,18 @@ def history(git, tiny):
     for i in range(8 if tiny else 512):
         (bulk / str(i)).write_bytes((f"file {i}\n" * (2 if tiny else 256)).encode())
     length = 24 if tiny else 128
+    # Do not refresh every tracked path in the kernel tree for each setup
+    # commit. The index already names exactly the tree to record.
+    parent = git("rev-parse", "HEAD").strip()
     for i in range(length):
         if i == length - 24:
             git("add", bulk)
         with path.open("a") as f:
             f.write(f"needle {i}\n")
         git("add", path)
-        git("commit", "-qm", f"history-{i}")
+        tree = git("write-tree").strip()
+        parent = git("commit-tree", tree, "-p", parent, "-m", f"history-{i}").strip()
+    git("update-ref", "HEAD", parent)
     # Keep reset cost independent of the number of loose objects.
     git("repack", "-d")
 

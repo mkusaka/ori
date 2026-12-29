@@ -431,6 +431,7 @@ def main():
                         else [False]
                     ):
                         name = f"{size}/{label}/{ref}" + ("/cold" if cold else "")
+                        print(f"measuring {name}", file=sys.stderr, flush=True)
                         row = dict(
                             host=host,
                             name=name,

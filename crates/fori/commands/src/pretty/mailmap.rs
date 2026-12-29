@@ -1,6 +1,7 @@
 use super::Person;
 use crate::Context;
-use fori_core::{Error, Result};
+use fori_core::{Error, Format, HashKind, ObjectKind, Result, Sha1, Sha256};
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
 #[derive(Default)]
 pub(crate) struct Map(Vec<Rule>);
@@ -18,18 +19,52 @@ fn address(s: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
 }
 impl Map {
     pub(crate) fn load(&mut self, ctx: &Context<'_>) -> Result<()> {
-        if ctx.repo.config.get("mailmap.file").is_some() || ctx.repo.config.get("mailmap.blob").is_some() {
-            return Err(Error::unsupported("configured mailmap"));
+        let root = ctx.repo.layout.worktree.as_deref();
+        if let Some(dir) = root {
+            self.file(&dir.join(".mailmap"), false)?;
         }
-        let Some(root) = &ctx.repo.layout.worktree else { return Ok(()) };
-        let path = root.join(".mailmap");
-        match path.symlink_metadata() {
+        let default = root.is_none().then_some(b"HEAD:.mailmap".as_slice());
+        if let Some(name) = ctx.repo.config.get("mailmap.blob").or(default) {
+            match ctx.repo.layout.format {
+                Format::Sha1 => self.blob::<Sha1>(ctx, name)?,
+                Format::Sha256 => self.blob::<Sha256>(ctx, name)?,
+            }
+        }
+        if let Some(file) = ctx.repo.config.get("mailmap.file") {
+            let base = root.unwrap_or(&ctx.cwd);
+            let path = if let Some(relative) = file.strip_prefix(b"~/")
+                && let Some(home) = std::env::var_os("HOME")
+            {
+                Path::new(&home).join(OsStr::from_bytes(relative))
+            } else {
+                base.join(OsStr::from_bytes(file))
+            };
+            self.file(&path, true)?;
+        }
+        Ok(())
+    }
+    fn blob<H: HashKind>(&mut self, ctx: &Context<'_>, name: &[u8]) -> Result<()> {
+        let Ok(rev) = crate::revision::resolve::<H>(ctx, name) else { return Ok(()) };
+        let mut data = Vec::new();
+        if ctx.objects::<H>()?.read(&rev.id, &mut data)? == ObjectKind::Blob {
+            self.parse(&data);
+        } else {
+            eprintln!("error: mailmap is not a blob: {}", String::from_utf8_lossy(name));
+        }
+        Ok(())
+    }
+    fn file(&mut self, path: &Path, follow: bool) -> Result<()> {
+        match if follow { path.metadata() } else { path.symlink_metadata() } {
             Ok(meta) if !meta.is_file() => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(Error::io("inspect mailmap", path, e)),
             _ => {}
         }
-        let bytes = std::fs::read(&path).map_err(|e| Error::io("read mailmap", path, e))?;
+        let bytes = std::fs::read(path).map_err(|e| Error::io("read mailmap", path, e))?;
+        self.parse(&bytes);
+        Ok(())
+    }
+    fn parse(&mut self, bytes: &[u8]) {
         for line in bytes.split(|&b| b == b'\n') {
             let line = line.split(|&b| b == b'#').next().unwrap_or_default();
             let Some((name, email, rest)) = address(line) else { continue };
@@ -44,7 +79,6 @@ impl Map {
                 email: email.to_vec(),
             });
         }
-        Ok(())
     }
     pub(crate) fn apply<'a>(&'a self, p: Person<'a>) -> Person<'a> {
         let mut result = p;

@@ -1,5 +1,6 @@
 //! Collect before locking (Git builtin/commit.c:1628). A stale optional refresh is discarded,
 //! never recomputed: a filter may already have observed the first scan.
+mod columns;
 mod long;
 mod renames;
 mod submodules;
@@ -22,7 +23,10 @@ struct Options {
     ignored: bool,
     ignore: Option<Ignore>,
     preview: bool,
+    paths: Option<fori_repo::Pathspec>,
+    stage_all: bool,
     colours: crate::colour::Palette,
+    columns: columns::Columns,
     nul: bool,
     branch: bool,
     ahead_behind: bool,
@@ -51,22 +55,25 @@ fn untracked(value: &[u8]) -> Result<Untracked> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    report(ctx, args, false)
+    report(ctx, args, false, false)
 }
 
-pub(super) fn preview(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    report(ctx, args, true)
+pub(super) fn preview(ctx: &mut Context<'_>, args: &[OsString], all: bool) -> Result<ExitStatus> {
+    report(ctx, args, true, all)
 }
 
-fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool) -> Result<ExitStatus> {
+fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool, stage_all: bool) -> Result<ExitStatus> {
     let mut opts = Options {
         preview,
+        paths: None,
+        stage_all,
         v2: false,
         long: false,
         hints: true,
         ignored: false,
         ignore: None,
         colours: Default::default(),
+        columns: Default::default(),
         nul: false,
         branch: false,
         ahead_behind: true,
@@ -76,11 +83,20 @@ fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool) -> Result<Exi
         quote: ctx.repo.config.boolean("core.quotepath", true)?,
         renames: renames::Renames::configured(&ctx.repo.config)?,
     };
+    for key in ["column.ui", "column.status"] {
+        if let Some(value) = ctx.repo.config.get(key) {
+            opts.columns.parse(value, false)?;
+        }
+    }
     let mut porcelain = false;
     let mut branch = None;
     let mut short = !preview && ctx.repo.config.boolean("status.short", false)?;
+    let mut paths = Vec::new();
+    let mut literal = false;
     for arg in args {
         match arg.as_bytes() {
+            word if literal || !word.starts_with(b"-") || word == b"-" => paths.push(arg.clone()),
+            b"--" => literal = true,
             b"--porcelain" | b"--porcelain=v1" | b"--porcelain=1" => {
                 porcelain = true;
                 opts.v2 = false;
@@ -106,6 +122,11 @@ fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool) -> Result<Exi
             }
             b"--ignored" | b"--ignored=traditional" => opts.ignored = true,
             b"--no-ignored" | b"--ignored=no" => opts.ignored = false,
+            b"--column" => opts.columns.parse(b"always", true)?,
+            b"--no-column" => opts.columns.parse(b"never", true)?,
+            flag if flag.starts_with(b"--column=") => {
+                opts.columns.parse(flag.strip_prefix(b"--column=").unwrap_or_default(), true)?
+            }
             b"--show-stash" => opts.stash = true,
             b"--no-show-stash" => opts.stash = false,
             b"--ahead-behind" => opts.ahead_behind = true,
@@ -129,6 +150,13 @@ fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool) -> Result<Exi
             }
             _ => return Err(Error::unsupported("status option")),
         }
+    }
+    if !paths.is_empty() {
+        let paths = fori_repo::Pathspec::parse(&ctx.repo.layout.prefix, &paths)?;
+        if paths.needs_attributes() {
+            return Err(Error::unsupported("attribute status pathspec"));
+        }
+        opts.paths = Some(paths);
     }
     if opts.long && (opts.nul || short || porcelain) {
         return Err(Error::invalid("incompatible status formats"));
@@ -178,27 +206,37 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     let store = ctx.objects()?;
     ctx.repo.config.boolean("index.skiphash", false)?;
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
-    watch.reuse &= !opts.ignored;
+    watch.reuse &= !opts.ignored && opts.paths.is_none();
+    let requested =
+        if opts.paths.is_some() && opts.untracked == Untracked::Normal { Untracked::All } else { opts.untracked };
+    let timed =
+        opts.long && opts.untracked != Untracked::No && ctx.repo.config.boolean("advice.statusuoption", true)?;
+    let started = timed.then(std::time::Instant::now);
+    let monitored = watch.active;
+    let mut elapsed = 0;
     let mut dirty = Vec::new();
     let (mut observed, mut updates) = if watch.reuse {
         (fori_work::Scan::default(), Updates::for_image(&base))
     } else {
         let (observed, cache) = if watch.active {
-            (watch.scan(&ctx.repo, &base, opts.untracked)?, fori_work::CacheUpdate::Keep)
+            (watch.scan(&ctx.repo, &base, requested)?, fori_work::CacheUpdate::Keep)
         } else {
-            fori_work::status_scan(&ctx.repo, &base.index, opts.untracked, base.timestamp())?
+            fori_work::status_scan(&ctx.repo, &base.index, requested, base.timestamp())?
         };
+        if let Some(start) = started {
+            elapsed = start.elapsed().as_millis();
+        }
         let (_, mut updates) = refresh_after(
             ctx,
             &base,
             &store,
             &observed,
-            Some((opts.untracked, opts.ignore)),
+            Some(Refresh::Status(opts.untracked, opts.ignore)),
             |slot, y, disk, sub| dirty.push((slot, y, disk, sub)),
             || Ok(()),
         )?;
         updates.cache = cache;
-        if dirty.is_empty() && !updates.filter_ran {
+        if dirty.is_empty() && !updates.filter_ran && opts.paths.is_none() {
             watch.remember(&base, &observed, opts.untracked);
         }
         watch.apply(&ctx.repo, &base, &observed, crate::monitor::Pass::Refresh, &mut updates)?;
@@ -211,6 +249,11 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     let empty = Item { mode: 0, id: Id::null() };
     let mut conflicts = base.index.cursor();
     stage::changes(&store, head.id, &base.index, false, |change| {
+        if let Some(spec) = &opts.paths
+            && !spec.matches(change.path, None)?
+        {
+            return Ok(());
+        }
         if opts.ignore == Some(Ignore::All)
             && (change.before.is_some_and(|e| e.mode == 0o160000) || change.after.is_some_and(|e| e.mode == 0o160000))
         {
@@ -245,6 +288,11 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     let staged = records.len();
     for (slot, y, disk, sub) in dirty {
         let entry = base.index.entry(slot)?;
+        if let Some(spec) = &opts.paths
+            && !spec.matches(entry.path, None)?
+        {
+            continue;
+        }
         let existing = records
             .get(..staged)
             .and_then(|s| s.binary_search_by(|r| names.get(r.name.clone()).unwrap_or_default().cmp(entry.path)).ok());
@@ -269,21 +317,65 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
             });
         }
     }
+    if opts.stage_all {
+        // Project tracked worktree changes into the staged column without
+        // writing objects or refreshing the user's real index for a preview.
+        for r in &mut records {
+            if r.y == b'.' || r.stages.is_some() {
+                continue;
+            }
+            if r.index.mode == 0o160000 && r.sub.get(1) != Some(&b'C') && r.y != b'D' {
+                continue;
+            }
+            r.x = match (r.head.mode, r.disk) {
+                (0, 0) => b'.',
+                (0, _) => b'A',
+                (_, 0) => b'D',
+                (old, new) if old & 0o170000 != new & 0o170000 => b'T',
+                _ => b'M',
+            };
+            r.y = b'.';
+            if r.disk == 0 {
+                r.index = empty;
+            } else {
+                r.index.mode = r.disk;
+            }
+        }
+        records.retain(|r| r.x != b'.' || r.y != b'.' || r.stages.is_some());
+    }
     updates.filter_ran |= opts.renames.detect(ctx, &base, &store, &mut records, &names)?;
     // Refresh filters can create files or stage paths. Collect untracked paths against
     // the original index after these effects, without replaying any conversion.
     if updates.filter_ran && opts.untracked != Untracked::No {
-        let (fresh, cache) = fori_work::status_scan(&ctx.repo, &base.index, opts.untracked, base.timestamp())?;
+        let (fresh, cache) = fori_work::status_scan(&ctx.repo, &base.index, requested, base.timestamp())?;
         observed.untracked = fresh.untracked;
         updates.cache = cache;
     }
     let all;
     let visible;
     let summaries = submodules::summaries(ctx, &base.index, opts, &records, &names)?;
-    let mut listing = Listing { untracked: &observed.untracked, ignored: Vec::new(), summaries };
+    // Git wt-status.c:uf_was_slow permits a deterministic delay override.
+    if timed && std::env::var_os("GIT_TEST_UF_DELAY_WARNING").is_some() {
+        elapsed = 3250;
+    }
+    let mut listing =
+        Listing { untracked: &observed.untracked, selected: None, ignored: Vec::new(), summaries, elapsed, monitored };
+    if let Some(spec) = &opts.paths {
+        let mut selected = Vec::new();
+        for path in observed.untracked.iter() {
+            if !spec.matches(path, None)? {
+                continue;
+            }
+            let name = collapse(opts, &base, spec, path)?;
+            if selected.last() != Some(&name) {
+                selected.push(name);
+            }
+        }
+        listing.selected = Some(selected);
+    }
     if opts.ignored && opts.untracked != Untracked::No {
         all = scan(&ctx.repo, &base.index, Untracked::Unfiltered)?;
-        let ordinary = if opts.untracked == Untracked::All {
+        let ordinary = if requested == Untracked::All {
             &observed
         } else {
             visible = scan(&ctx.repo, &base.index, Untracked::All)?;
@@ -295,6 +387,11 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
             if keep.binary_search(&path).is_ok() {
                 continue;
             }
+            if let Some(spec) = &opts.paths
+                && !spec.matches(path, None)?
+            {
+                continue;
+            }
             if opts.untracked == Untracked::Normal {
                 for (i, &byte) in path.iter().enumerate() {
                     if byte != b'/' {
@@ -302,6 +399,11 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
                     }
                     let Some(dir) = path.get(..=i) else { continue };
                     let next = keep.partition_point(|&candidate| candidate < dir);
+                    if let Some(spec) = &opts.paths
+                        && !spec.matches(dir, None)?
+                    {
+                        continue;
+                    }
                     if base.index.directory(dir).is_empty() && !keep.get(next).is_some_and(|p| p.starts_with(dir)) {
                         path = dir;
                         break;
@@ -337,7 +439,8 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     } else {
         None
     };
-    if !updates.is_empty()
+    if !opts.stage_all
+        && !updates.is_empty()
         && let Some(locked) = working::LockedIndex::optional(ctx, base)
     {
         locked.check(ctx, updates)?.refresh(ctx)?;
@@ -373,23 +476,32 @@ pub(super) fn refresh<H: HashKind>(
     untracked: Untracked,
     changed: impl FnMut(fori_index::Slot, u8, u32, [u8; 4]),
 ) -> Result<Updates<H>> {
-    refresh_after(ctx, base, store, scan, Some((untracked, None)), changed, || Ok(())).map(|(_, updates)| updates)
+    refresh_after(ctx, base, store, scan, Some(Refresh::Status(untracked, None)), changed, || Ok(()))
+        .map(|(_, updates)| updates)
 }
 
 // Plain commit refreshes stat data only. It must not run a nested status
 // (or a submodule's filters) while holding the superproject index lock.
+pub(super) enum Refresh {
+    Status(Untracked, Option<Ignore>),
+    Really,
+}
+
 pub(super) fn refresh_after<H: HashKind, T>(
     ctx: &Context<'_>,
     base: &Snapshot<H>,
     store: &fori_odb::ObjectStore<H>,
     scan: &fori_work::Scan,
-    untracked: Option<(Untracked, Option<Ignore>)>,
+    refresh: Option<Refresh>,
     mut changed: impl FnMut(fori_index::Slot, u8, u32, [u8; 4]),
     reserve: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Updates<H>)> {
     let policy = working::policy(ctx)?;
     let mut updates = Updates::for_image(base);
-    let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?;
+    // Stat-clean paths need neither a worktree descriptor nor attribute
+    // sources. Open the cleaner on the first possible content comparison.
+    let mut cleaner = None;
+    let timestamp = base.timestamp();
     if scan.tracked.len() != base.index.len() {
         return Err(Error::corrupt("worktree scan length"));
     }
@@ -407,14 +519,14 @@ pub(super) fn refresh_after<H: HashKind, T>(
             changed(slot, b'U', disk, *b"N...");
             continue;
         }
-        if entry.flags.assume_valid || entry.flags.skip_worktree {
+        if entry.flags.skip_worktree || (entry.flags.assume_valid && !matches!(refresh, Some(Refresh::Really))) {
             continue;
         }
         if entry.mode == 0o160000
             && let Some(file) = actual
             && file.mode & 0o170000 == 0o040000
         {
-            let Some((untracked, explicit)) = untracked else { continue };
+            let Some(Refresh::Status(untracked, explicit)) = refresh else { continue };
             let ignore = submodules::policy(ctx, &base.index, entry.path, explicit)?;
             if ignore == Ignore::All {
                 continue;
@@ -429,22 +541,31 @@ pub(super) fn refresh_after<H: HashKind, T>(
         let mut disk = 0;
         let y = match actual {
             Some(file) if file.mode & 0o170000 != 0o040000 => {
-                disk = working::mode(file, Some(entry.mode), policy)?;
                 let cmp = entry.stat.compare(entry.mode, &file.stat, file.mode, policy, entry.id == empty_blob, false);
-                let racy = entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds);
+                let racy = entry.stat.is_racy(entry.mode, timestamp, policy.nanoseconds);
+                if cmp == Comparison::Clean && !racy && !entry.flags.intent_to_add {
+                    continue;
+                }
+                disk = working::mode(file, Some(entry.mode), policy)?;
                 updates.force_write |= racy;
                 match cmp {
                     _ if entry.flags.intent_to_add => b'A',
-                    Comparison::Clean if !racy => continue,
                     Comparison::TypeChanged => b'T',
                     Comparison::ModeChanged => b'M',
-                    _ if entry.stat.size != 0
-                        && entry.stat.size != file.stat.size
-                        && !cleaner.would_convert(entry.path)? =>
-                    {
-                        b'M'
-                    }
                     _ => {
+                        let cleaner = match &mut cleaner {
+                            Some(c) => c,
+                            None => cleaner.insert(Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
+                                store.read(id, buf).map(|_| ())
+                            })?),
+                        };
+                        if entry.stat.size != 0
+                            && entry.stat.size != file.stat.size
+                            && !cleaner.would_convert(entry.path)?
+                        {
+                            changed(slot, b'M', disk, *b"N...");
+                            continue;
+                        }
                         if file.mode & 0o170000 == 0o100000 {
                             cleaner.preflight(entry.path)?;
                         }
@@ -458,6 +579,9 @@ pub(super) fn refresh_after<H: HashKind, T>(
         changed(slot, y, disk, *b"N...");
     }
     let held = reserve()?;
+    let Some(mut cleaner) = cleaner else {
+        return Ok((held, updates));
+    };
     let mut data = Vec::new();
     for (slot, file, disk, cmp, racy) in checks {
         let entry = base.index.entry(slot)?;
@@ -524,7 +648,11 @@ fn submodule<H: HashKind>(
         modified = true;
         Ok(())
     })?;
-    let seen = scan(&child.repo, &base.index, listing)?;
+    // A child fsmonitor hook may legitimately update the superproject's
+    // index here. No superproject lock may be held during collection.
+    let mut watch = crate::monitor::query(&child.repo, &base)?;
+    let seen =
+        if watch.active { watch.scan(&child.repo, &base, listing)? } else { scan(&child.repo, &base.index, listing)? };
     refresh(&child, &base, &store, &seen, listing, |_, _, _, _| modified = true)?;
     {
         let [_, commit, dirty, untracked] = &mut state;
@@ -541,10 +669,42 @@ fn submodule<H: HashKind>(
     Ok(state)
 }
 
+fn collapse<'a, H: HashKind>(
+    opts: &Options,
+    base: &Snapshot<H>,
+    spec: &fori_repo::Pathspec,
+    path: &'a [u8],
+) -> Result<&'a [u8]> {
+    if opts.untracked == Untracked::Normal {
+        for (i, &c) in path.iter().enumerate() {
+            if c == b'/'
+                && let Some(dir) = path.get(..=i)
+                && base.index.directory(dir).is_empty()
+                && spec.matches(dir, None)?
+            {
+                return Ok(dir);
+            }
+        }
+    }
+    Ok(path)
+}
+
 struct Listing<'a> {
+    selected: Option<Vec<&'a [u8]>>,
+    elapsed: u128,
+    monitored: bool,
     summaries: Vec<u8>,
     untracked: &'a fori_work::Paths,
     ignored: Vec<&'a [u8]>,
+}
+
+impl Listing<'_> {
+    fn names(&self) -> impl Iterator<Item = &[u8]> {
+        self.untracked
+            .iter()
+            .take(if self.selected.is_none() { usize::MAX } else { 0 })
+            .chain(self.selected.iter().flatten().copied())
+    }
 }
 
 fn display<H: HashKind>(
@@ -638,7 +798,7 @@ fn display<H: HashKind>(
     }
     let ignored = opts.colours.slot("ignored", b"\x1b[31m");
     for (name, colour, marker) in
-        scan.untracked.iter().map(|p| (p, unknown, b"??")).chain(scan.ignored.iter().map(|&p| (p, ignored, b"!!")))
+        scan.names().map(|p| (p, unknown, b"??")).chain(scan.ignored.iter().map(|&p| (p, ignored, b"!!")))
     {
         buf.clear();
         paint(

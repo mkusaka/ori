@@ -7,6 +7,7 @@ pub(super) struct Output<H: HashKind, W> {
     hash: H::File,
     header: Vec<u8>,
     pub(super) pos: u64,
+    pub(super) stats: super::PackStats,
 }
 fn io(e: std::io::Error) -> Error {
     Error::io("write pack", "output", e)
@@ -14,7 +15,13 @@ fn io(e: std::io::Error) -> Error {
 impl<H: HashKind, W: Write> Output<H, W> {
     pub(super) fn start(sink: W, count: usize) -> Result<Self> {
         let count = u32::try_from(count).map_err(|_| Error::unsupported("too many objects for one pack"))?;
-        let mut output = Self { sink, hash: Default::default(), header: Vec::with_capacity(12 + H::LEN), pos: 0 };
+        let mut output = Self {
+            sink,
+            hash: Default::default(),
+            header: Vec::with_capacity(12 + H::LEN),
+            pos: 0,
+            stats: super::PackStats { objects: count as usize, ..Default::default() },
+        };
         output.send(b"PACK\0\0\0\x02")?;
         output.send(&count.to_be_bytes())?;
         Ok(output)
@@ -60,11 +67,11 @@ impl<H: HashKind, W: Write> Output<H, W> {
         self.header = header;
         Ok(())
     }
-    pub(super) fn finish(mut self) -> Result<Id<H>> {
+    pub(super) fn finish(mut self) -> Result<(Id<H>, super::PackStats)> {
         let id = self.hash.finish();
         self.sink.write_all(id.as_bytes()).map_err(io)?;
         self.sink.flush().map_err(io)?;
-        Ok(id)
+        Ok((id, self.stats))
     }
 }
 fn offset(mut distance: u64, out: &mut Vec<u8>) {

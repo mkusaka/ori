@@ -23,6 +23,8 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
+mod detached;
+
 #[derive(Default)]
 struct Options<'a> {
     name: Option<&'a [u8]>,
@@ -34,6 +36,7 @@ struct Options<'a> {
     merge: bool,
     detach: bool,
     orphan: bool,
+    create_log: bool,
     track: tracking::Mode,
     guess: Option<bool>,
     quiet: bool,
@@ -50,6 +53,11 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
         if let Some((_, paths)) = rest.split_first()
             && !paths.is_empty()
         {
+            if before.iter().any(|arg| arg == "--detach" || arg == "-d")
+                && let Some(path) = paths.first()
+            {
+                return Err(detach_path(path.as_bytes()));
+            }
             return crate::restore::checkout_paths(ctx, before, paths);
         }
     }
@@ -103,6 +111,10 @@ fn implicit<H: HashKind>(
     }
 }
 
+fn detach_path(path: &[u8]) -> Error {
+    Error::invalid(format!("git checkout: --detach does not take a path argument '{}'", String::from_utf8_lossy(path)))
+}
+
 fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<ExitStatus> {
     let mut opts = Options { checkout, ..Options::default() };
     let mut args = args.iter();
@@ -110,6 +122,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
         match arg.as_bytes() {
             b"--" if args.len() == 0 => break,
             b"--quiet" | b"-q" => opts.quiet = true,
+            b"-l" if checkout => opts.create_log = true,
             b"--guess" => opts.guess = Some(true),
             b"--no-guess" => opts.guess = Some(false),
             b"--track" | b"--track=direct" | b"-t" => opts.track = tracking::Mode::Direct,
@@ -153,8 +166,12 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
             }
             name if name.starts_with(b"-") && name != b"-" => return Err(Error::unsupported("branch checkout option")),
             name if opts.name.is_none() => opts.name = Some(name),
+            path if checkout && opts.detach => return Err(detach_path(path)),
             _ => return Err(Error::unsupported("checkout paths")),
         }
+    }
+    if opts.create_log && (opts.orphan || opts.create.is_none()) {
+        return Err(Error::unsupported("checkout reflog without branch creation"));
     }
     if opts.merge && (opts.discard || opts.orphan) {
         return Err(Error::invalid("incompatible checkout merge options"));
@@ -179,7 +196,6 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
         "rebase-apply",
         "rebase-merge",
         "sequencer",
-        "BISECT_LOG",
         "MERGE_AUTOSTASH",
         "MERGE_MSG",
         "SQUASH_MSG",
@@ -187,6 +203,11 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
         if ctx.repo.layout.git_dir.join(file).try_exists().map_err(|e| Error::io("inspect operation", file, e))? {
             return Err(Error::unsupported("checkout during another operation"));
         }
+    }
+    // Bisect drives checkout itself. Its state belongs to bisect, not to
+    // the branch transition; only switch warns about it.
+    if !checkout && ctx.repo.layout.git_dir.join("BISECT_LOG").is_file() {
+        eprintln!("warning: you are switching branch while bisecting");
     }
     let hooks = fori_repo::Hooks::new(&ctx.repo)?;
     let _ = hooks.configured("post-checkout")?;
@@ -349,7 +370,8 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         }
         return Ok(ExitStatus::Success);
     }
-    let stay = opts.checkout && !opts.detach && opts.create.is_none() && matches!(opts.name, None | Some(b"HEAD"));
+    let stay =
+        opts.checkout && !opts.detach && opts.create.is_none() && matches!(opts.name, None | Some(b"HEAD" | b"@"));
     let mut target = if stay {
         Destination {
             id: old.id.ok_or_else(|| Error::invalid("You are on a branch yet to be born"))?,
@@ -378,6 +400,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     };
     let committer = ctx.repo.config.committer()?;
     refs::log_policy(ctx)?;
+    let messages = detached::prepare(ctx, &objects, &*store, &old, &target, &opts, stay)?;
     let operation = if opts.force {
         Operation::Discard
     } else if opts.discard {
@@ -413,6 +436,9 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         clear_state(ctx, &*store, &committer)?;
         return post_checkout(ctx, old.id, target.id, true);
     }
+    if !messages.previous.is_empty() {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), &messages.previous);
+    }
     let old_hex = old.id.unwrap_or_else(Id::null).hex();
     let old_label = old.name.strip_prefix(b"refs/heads/").unwrap_or(old_hex.as_bytes());
     if opts.create.is_some() && !opts.orphan {
@@ -426,7 +452,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             follow: Follow::NoDeref,
             message: &message,
         };
-        refs::publish_as(ctx, &*store, &[edit], &committer)?;
+        if opts.create_log {
+            refs::publish(ctx, &*store, &[edit], true)?;
+        } else {
+            refs::publish_as(ctx, &*store, &[edit], &committer)?;
+        }
         if let Some(plan) = tracking {
             plan.install(ctx, &target.label, opts.quiet)?;
         }
@@ -448,7 +478,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     if !opts.quiet {
         let label = String::from_utf8_lossy(&target.label);
         if target.branch.is_none() {
-            eprintln!("HEAD is now at {}", target.id.hex().as_str());
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), &messages.current);
         } else if opts.create.is_some() && target.existing.is_none() {
             eprintln!("Switched to a new branch '{label}'");
         } else if old_label == target.label {

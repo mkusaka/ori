@@ -18,7 +18,7 @@ mod produce;
 mod table;
 pub use pack::Reader;
 pub use page::{Batch, Body};
-pub use produce::PackOptions;
+pub use produce::{PackOptions, PackStats};
 mod receive;
 pub use receive::{
     Connectivity, Fsck, FsckScope, Inspection, KeepGuard, PackStat, ReceiveOptions, Received, ReceivedPack, Verified,

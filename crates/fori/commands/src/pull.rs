@@ -5,7 +5,7 @@ use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use std::{ffi::OsString, fs, os::unix::ffi::OsStrExt};
 
-mod autostash;
+pub(crate) mod autostash;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Ff {
@@ -79,6 +79,9 @@ impl Options {
                 raw if let Some(value) = raw.strip_prefix(b"--rebase=") => {
                     opts.rebase = Some(rebase_mode(Some(value))?)
                 }
+                b"--no-write-fetch-head" | b"--prefetch" | b"--porcelain" | b"--stdin" => {
+                    return Err(Error::unsupported("pull fetch option"));
+                }
                 _ => opts.fetch.push(arg.clone()),
             }
         }
@@ -106,7 +109,8 @@ impl Options {
             opts.rebase = Some(false);
         }
         if opts.autostash.is_none() {
-            opts.autostash = Some(config.boolean("pull.autostash", false)?);
+            let fallback = if opts.rebase == Some(true) { "rebase.autostash" } else { "merge.autostash" };
+            opts.autostash = Some(config.boolean("pull.autostash", config.boolean(fallback, false)?)?);
         }
         if opts.autostash == Some(true) {
             autostash::check(ctx)?;
@@ -124,6 +128,10 @@ impl Options {
         if opts.rebase == Some(true) {
             opts.merge.push("--ff-only".into());
         }
+        // Rebase stores its own recovery marker in rebase-merge. The pull
+        // merge path uses MERGE_AUTOSTASH across the integration call.
+        opts.merge.push("--no-autostash".into());
+        opts.rebase_args.push(if opts.autostash == Some(true) { "--autostash" } else { "--no-autostash" }.into());
         opts.merge.push("FETCH_HEAD".into());
         Ok(opts)
     }
@@ -152,14 +160,50 @@ fn target<H: HashKind>(ctx: &Context<'_>) -> Result<Id<H>> {
     Ok(id)
 }
 
+fn clean_for_rebase<H: HashKind>(ctx: &Context<'_>, tip: Option<Id<H>>, autostash: bool) -> Result<bool> {
+    let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let Some(tip) = tip else {
+        if !image.index.is_empty() {
+            return Err(Error::invalid("Updating an unborn branch with changes added to the index."));
+        }
+        return Ok(true);
+    };
+    if autostash {
+        return Ok(true);
+    }
+    let objects = ctx.objects::<H>()?;
+    let tree = revision::tree(&objects, tip, &mut Vec::new())?;
+    let staged = !fori_diff::merge::staged_paths(&crate::stage::Store(&objects), tree, &image.index)?.is_empty();
+    let scan = fori_work::scan(&ctx.repo, &image.index, fori_work::Untracked::No)?;
+    let mut dirty = false;
+    crate::status::refresh_after(ctx, &image, &objects, &scan, None, |_, _, _, _| dirty = true, || Ok(()))?;
+    // Git wt-status.c:require_clean_work_tree reports both kinds of changes.
+    if dirty {
+        eprintln!("error: cannot pull with rebase: You have unstaged changes.");
+    }
+    if staged && dirty {
+        eprintln!("error: additionally, your index contains uncommitted changes.");
+    } else if staged {
+        eprintln!("error: cannot pull with rebase: Your index contains uncommitted changes.");
+    }
+    if staged || dirty {
+        eprintln!("error: Please commit or stash them.");
+    }
+    Ok(!staged && !dirty)
+}
+
 fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let head = refs::store::<H>(ctx)?.resolve(RefName::new(b"HEAD")?)?;
     let mut opts = Options::parse(ctx, args, head.name.strip_prefix(b"refs/heads/"))?;
     let action = fetch::action(b"pull", args);
+    let advise = ctx.repo.config.boolean("advice.diverging", true)?;
     merge::preflight_pull(ctx, &opts.merge)?;
     if opts.rebase == Some(true) {
         opts.rebase_args.extend(["--onto".into(), "FETCH_HEAD".into(), "FETCH_HEAD".into()]);
         rebase::preflight_pull(ctx, &opts.rebase_args)?;
+        if !clean_for_rebase(ctx, head.id, opts.autostash == Some(true))? {
+            return Ok(ExitStatus::Fatal);
+        }
     }
     // Git builtin/pull.c: run_fetch is a child whose failures collapse
     // to one. The merge/rebase child's own status is returned unchanged.
@@ -192,29 +236,42 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     };
     let mut graph = ranges::history(ctx, &objects)?;
     let forward = graph.is_ancestor(before, next)?;
-    if !forward
-        && !graph.is_ancestor(next, before)?
-        && (opts.ff == Some(Ff::Only) || opts.ff.is_none() && opts.rebase.is_none())
-    {
-        return Err(Error::invalid("Not possible to fast-forward, aborting."));
+    if !forward && !graph.is_ancestor(next, before)? {
+        if opts.ff == Some(Ff::Only) {
+            // Git advice.c:die_ff_impossible.
+            if advise {
+                eprintln!(
+                    "hint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint: \tgit merge --no-ff\nhint:\nhint: or:\nhint:\nhint: \tgit rebase\nhint:\nhint: Disable this message with \"git config set --global advice.diverging false\""
+                );
+            }
+            return Err(Error::invalid("Not possible to fast-forward, aborting."));
+        }
+        if opts.ff.is_none() && opts.rebase.is_none() {
+            // Git builtin/pull.c:show_advice_pull_non_ff.
+            eprintln!(
+                "hint: You have divergent branches and need to specify how to reconcile them.\nhint: You can do so by running one of the following commands sometime before\nhint: your next pull:\nhint:\nhint:   git config pull.rebase false  # merge\nhint:   git config pull.rebase true   # rebase\nhint:   git config pull.ff only       # fast-forward only\nhint:\nhint: You can replace \"git config\" with \"git config --global\" to set a default\nhint: preference for all repositories. You can also pass --rebase, --no-rebase,\nhint: or --ff-only on the command line to override the configured default per\nhint: invocation."
+            );
+            return Err(Error::invalid("Need to specify how to reconcile divergent branches."));
+        }
     }
-    let saved = if opts.autostash == Some(true) && before != next {
-        autostash::Saved::create(ctx, &objects, before)?
-    } else {
-        None
-    };
-    let status = if opts.rebase == Some(true) && !forward {
+    if opts.rebase == Some(true) && !forward {
         for arg in opts.rebase_args.iter_mut().rev().take(2) {
             *arg = next.to_string().into();
         }
-        rebase::pull(ctx, &opts.rebase_args, &action)?
+        rebase::pull(ctx, &opts.rebase_args, &action)
     } else {
-        merge::pull(ctx, &opts.merge, &action)?
-    };
-    if status == ExitStatus::Success
-        && let Some(saved) = saved
-    {
-        saved.apply(ctx)?;
+        let saved = if opts.autostash == Some(true) && !graph.is_ancestor(next, before)? {
+            autostash::Saved::create(ctx, &objects, before)?
+        } else {
+            None
+        };
+        let status = merge::pull(ctx, &opts.merge, &action)?;
+        if status == ExitStatus::Success
+            && let Some(saved) = saved
+        {
+            saved.apply(ctx)?;
+            refs::cleanup_auto_merge(ctx, &*refs::store::<H>(ctx)?, &ctx.repo.config.committer()?)?;
+        }
+        Ok(status)
     }
-    Ok(status)
 }

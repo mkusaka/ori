@@ -341,6 +341,60 @@ while read old new ref; do echo "$1:$ref:$state" >>hook-log; done
         r.setup('fsck', '--full', '--strict')
 
 
+def legacy_remote(r):
+    seed(r)
+    r.setup('clone', '--no-local', '-q', '.', '../source')
+    r.setup('-C', '../source', 'commit', '--allow-empty', '-qm', 'source')
+    r.write('.git/branches/old', b'../source#main\n')
+    r.write('.git/remotes/nick', b'URL: ../source\nPull: +refs/heads/*:refs/remotes/nick/*\nPush: HEAD:refs/heads/test\n')
+    yield step('fetch', '--porcelain', 'old')
+    yield step('ls-remote', '--get-url', 'nick')
+    yield step('fetch', '--porcelain', 'nick')
+    yield step('push', '--porcelain', 'nick')
+    r.setup('-C', '../source', 'fsck', '--full', '--strict')
+
+
+def fetch_all(r):
+    seed(r)
+    for name in ('z', 'a', 'other'):
+        r.setup('clone', '--no-local', '-q', '.', '../'+name)
+        r.setup('-C', '../'+name, 'commit', '--allow-empty', '-qm', name)
+    r.setup('remote', 'add', 'z', '../z')
+    r.setup('remote', 'add', 'a', '../a')
+    yield step('fetch', '--all')
+    yield step('-c', 'fetch.bundleURI=', 'fetch', '--append', '--no-auto-gc', '--no-write-commit-graph', 'a')
+    yield step('remote', 'add', '-f', 'other', '../other')
+    yield step('fetch', '--all', '--porcelain', '-v')
+    r.setup('fsck', '--full', '--strict')
+
+
+def recursive_clone(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    template = r.write('../templates/info/exclude', b'ignore-me\n').parent.parent
+    r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo, GIT_TEMPLATE_DIR=str(template))
+    r.setup('clone', '-q', '.', 'sub')
+    r.setup('-C', 'sub', 'remote', 'remove', 'origin')
+    r.setup('submodule', 'add', './sub', 'sub')
+    r.setup('commit', '-qm', 'add submodule')
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'next')
+    yield step('-c', 'protocol.file.allow=always', 'clone', '-q', '--recurse-submodules', '.', '../recursive')
+    for path in ('../recursive', '../recursive/sub'):
+        r.setup('-C', path, 'fsck', '--full', '--strict')
+        assert not r.setup('-C', path, 'status', '--porcelain')
+    assert r.setup('-C', '../recursive/sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD:sub')
+    assert (r.root/'../recursive/.git/modules/sub/info/exclude').read_bytes() == b'ignore-me\n'
+
+
+def separate_clone(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.write('../admin/keep', b'')
+    yield step('clone', '-q', '--no-checkout', '--separate-git-dir', '../admin/.git',
+               '--template=', '--ref-storage-format='+refs, '.', '../checkout')
+    r.setup('-C', '../checkout', 'fsck', '--full', '--strict')
+
+
 def fetch_options(r):
     seed(r)
     r.setup('clone', '--no-local', '-q', '.', '../source')
@@ -665,7 +719,7 @@ cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.
          'clone.filtered-branch': filtered_branch, 'clone.filtered-branch-ssh': lambda r: filtered_branch(r, ssh=True),
          'fetch.unpack-keep': unpack_keep, 'fetch.unpack-override': unpack_override,
          'fetch.unpack-zero': unpack_zero, 'fetch.unpack-strict': unpack_strict, 'fetch.unpack-threshold': unpack_threshold,
-         'fetch.lock-hooks': fetch_lock_hooks,
+         'fetch.lock-hooks': fetch_lock_hooks, 'fetch.all': fetch_all, 'fetch.legacy': legacy_remote, 'clone.separate': separate_clone, 'clone.recursive': recursive_clone,
          'fetch.dwim': fetch_dwim, 'fetch.lock': fetch_lock, 'fetch.options': fetch_options, 'push.local': push_roundtrip, 'push.ssh': lambda r: push_roundtrip(r, ssh=True),
          'pull.local': pull_changes, 'pull.ssh': lambda r: pull_changes(r, ssh=True),
          'pull.unborn': lambda r: pull_changes(r, unborn=True),

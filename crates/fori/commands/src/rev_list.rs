@@ -1,3 +1,4 @@
+mod connectivity;
 mod objects;
 use crate::{
     Context, ExitStatus, output_error, ranges,
@@ -19,6 +20,7 @@ pub(crate) struct Listing<'a> {
     pub(crate) sides: bool,
     pub(crate) objects: bool,
     no_names: bool,
+    quiet: bool,
     patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
 }
 
@@ -145,8 +147,57 @@ impl<'a> Listing<'a> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let list = Listing::parse(ctx, args)?;
-    if list.revs.is_empty() {
+    let flags = args.iter().take_while(|a| a.as_bytes() != b"--");
+    if ["--objects", "--quiet", "--connectivity-check=full"].iter().all(|key| flags.clone().any(|s| s == key)) {
+        return match ctx.repo.layout.format {
+            Format::Sha1 => connectivity::check::<Sha1>(ctx, args),
+            Format::Sha256 => connectivity::check::<Sha256>(ctx, args),
+        };
+    }
+    let mut quiet = false;
+    let mut stdin = false;
+    let mut expanded = Vec::new();
+    let special = flags.clone().any(|a| matches!(a.as_bytes(), b"--stdin" | b"--quiet" | b"--connectivity-check=full"));
+    let args = if special {
+        for arg in flags.clone() {
+            match arg.as_bytes() {
+                b"--stdin" => {
+                    use std::{io::BufRead, os::unix::ffi::OsStringExt};
+                    if stdin {
+                        return Err(Error::invalid("duplicate --stdin"));
+                    }
+                    stdin = true;
+                    let inverted = expanded.iter().filter(|s: &&OsString| s.as_bytes() == b"--not").count() % 2 != 0;
+                    if inverted {
+                        expanded.push("--not".into());
+                    }
+                    for line in std::io::stdin().lock().split(b'\n') {
+                        let line = line.map_err(|e| Error::io("read", "stdin", e))?;
+                        if line.is_empty() {
+                            break;
+                        }
+                        if line.starts_with(b"-") {
+                            return Err(Error::invalid("unexpected option in --stdin"));
+                        }
+                        expanded.push(OsString::from_vec(line));
+                    }
+                    if inverted {
+                        expanded.push("--not".into());
+                    }
+                }
+                b"--quiet" => quiet = true,
+                b"--connectivity-check=full" => (),
+                _ => expanded.push(arg.clone()),
+            }
+        }
+        expanded.extend(args.iter().skip(flags.count()).cloned());
+        expanded.as_slice()
+    } else {
+        args
+    };
+    let mut list = Listing::parse(ctx, args)?;
+    list.quiet = quiet;
+    if list.revs.is_empty() && !stdin {
         return Ok(ExitStatus::Usage);
     }
     match ctx.repo.layout.format {
@@ -192,6 +243,9 @@ fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>) -> Result<ExitSta
             }
         }
         limit = 256;
+        if list.quiet {
+            continue;
+        }
         if list.count {
             total = total.saturating_add(page.ids().len());
             if list.sides {
@@ -210,7 +264,10 @@ fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>) -> Result<ExitSta
         ctx.out.write_all(&bytes).map_err(output_error)?;
     }
     if let Some(o) = objects {
-        total = total.saturating_add(o.finish(&store, ctx)?);
+        let count = o.finish(&store, ctx)?;
+        if !list.quiet {
+            total = total.saturating_add(count);
+        }
     }
     if list.count {
         if list.sides {

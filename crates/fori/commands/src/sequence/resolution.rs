@@ -26,18 +26,40 @@ pub(crate) fn merge<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>)
     if !path.exists() {
         return Err(Error::invalid("There is no merge in progress (MERGE_HEAD missing)."));
     }
-    if git.join("MERGE_AUTOSTASH").exists() {
-        return Err(Error::unsupported("merge autostash"));
-    }
+    let saved = store
+        .resolve(RefName::new(b"MERGE_AUTOSTASH")?)?
+        .id
+        .map(|id| {
+            crate::pull::autostash::check(ctx)?;
+            crate::pull::autostash::Saved::resume(ctx, id)
+        })
+        .transpose()?;
     let raw = std::fs::read(&path).map_err(|e| Error::io("read", path, e))?;
     let id = Id::<H>::from_hex(raw.trim_ascii_end()).ok_or_else(|| Error::unsupported("multiple merge heads"))?;
     let objects = ctx.objects::<H>()?;
-    if objects.header(&id)?.0 != ObjectKind::Commit {
-        return Err(Error::unsupported("tagged merge head"));
+    let kind = objects.header(&id)?.0;
+    if !matches!(kind, ObjectKind::Tag | ObjectKind::Commit) {
+        return Err(Error::invalid("invalid merge head"));
     }
+    let id = if kind == ObjectKind::Tag {
+        let mut raw = Vec::new();
+        objects.read(&id, &mut raw)?;
+        let tag = fori_history::Tag::<H>::parse(&raw)?;
+        if tag.signatures().next().is_some() || tag.message().windows(11).any(|part| part == b"-----BEGIN ") {
+            return Err(Error::unsupported("signed merge tag"));
+        }
+        fori_history::peel(&objects, id, fori_history::Peel::To(ObjectKind::Commit), &mut raw)?.0
+    } else {
+        id
+    };
     let tip = store.resolve(RefName::new(b"HEAD")?)?.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
     let (tree, _) = plan::preview(ctx, &objects)?;
     let committed = finish(ctx, &objects, store, Kind::Merge(id), Ready { tip, tree })?;
+    if committed.is_some()
+        && let Some(saved) = saved
+    {
+        saved.apply(ctx)?;
+    }
     Ok(if committed.is_some() { ExitStatus::Success } else { ExitStatus::Failure })
 }
 

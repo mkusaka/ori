@@ -2,7 +2,7 @@
 use crate::prune_packed::Stamp;
 use crate::{Context, ExitStatus, count_objects, fsck, prune_packed, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
-use fori_odb::{Inspection, ObjectStore};
+use fori_odb::ObjectStore;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -359,8 +359,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
             mark(&store, vec![id], &mut live)?;
             continue;
         }
-        let kind = Inspection::loose(&path, &id, &mut io::sink())?;
-        victims.push((id, stamp, kind));
+        if let Some(kind) = prune_packed::inspect_candidate(&store, &path, &id)? {
+            victims.push((id, stamp, kind));
+        } else {
+            mark(&store, vec![id], &mut live)?;
+        }
     }
     // Catch references, reflogs and staged entries that appeared during the
     // physical scan before making the first change.

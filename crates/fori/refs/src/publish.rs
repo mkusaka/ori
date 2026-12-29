@@ -260,8 +260,30 @@ pub(crate) fn creates(policy: LogPolicy, name: &[u8]) -> bool {
 impl<H: HashKind> Files<H> {
     /// Transfer the log under both reference locks. A copy uses a verification
     /// edit for the source; it must not synthesize a HEAD log entry.
-    pub fn prepare_relocation<'a>(&self, tx: Transaction<'a, H>, mode: crate::Relocation) -> Result<Prepared<'a>> {
-        let pairs = tx.relocations(mode)?;
+    pub fn prepare_relocation<'a>(&self, mut tx: Transaction<'a, H>, mode: crate::Relocation) -> Result<Prepared<'a>> {
+        // A branch moved onto itself has one lock and one deletion transaction,
+        // not two independent updates of the same name.
+        let pairs = if mode == crate::Relocation::Branch
+            && let [source, dest] = tx.edits
+            && source.name == dest.name
+        {
+            RefName::new(dest.name.as_bytes())?;
+            if !source.name.as_bytes().starts_with(b"refs/heads/")
+                || source.follow != Follow::NoDeref
+                || dest.follow != Follow::NoDeref
+                || !matches!(source.change, Change::Delete | Change::Verify)
+                || !matches!(dest.change, Change::Set(id) if !id.is_null() && source.expected == Expected::Id(id) && dest.expected == source.expected)
+                || source.message != dest.message
+            {
+                return Err(Error::invalid("invalid branch relocation"));
+            }
+            let (pairs, _) = tx.edits.as_chunks::<2>();
+            tx.edits = std::slice::from_ref(source);
+            tx.validate()?;
+            pairs
+        } else {
+            tx.relocations(mode)?
+        };
         let mut created = NewParents::default();
         for [_, dest] in pairs {
             for log in [false, true] {
@@ -304,18 +326,25 @@ impl<H: HashKind> Files<H> {
         let rename = source.change == Change::Delete;
         let saved = if rename { SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"))? } else { None };
         // Only the old branch deletion is a transaction in the files backend.
-        let mut prepared = self.prepare_inner(tx, usize::from(rename), None)?;
+        let same = source.name == dest.name;
+        let mut prepared = self.prepare_inner(tx, usize::from(rename), None, (same && rename).then_some(id))?;
         prepared.created = created;
         if !matches!(self.read(source.name)?, Some(Target::Direct(old, _)) if old == id) {
             return Err(Error::invalid("cannot move symbolic branch"));
         }
         let mut destination = Destination { saved, log: None, reference: None };
         for item in &mut prepared.updates {
-            if item.log == dst && matches!(item.action, Action::Publish) {
+            if item.log == dst && same && rename {
+                destination.reference = item.lock.take();
+            } else if item.log == dst && matches!(item.action, Action::Publish) {
                 destination.reference = item.lock.take();
                 item.action = Action::Hold;
             }
-            if item.log == dst || !rename {
+            if same && !rename && item.log != dst {
+                if let Some((_, line)) = &mut item.record {
+                    *line = log_record(id, id, committer, dest.message);
+                }
+            } else if item.log == dst || !rename {
                 item.record = None;
             }
         }
@@ -350,7 +379,7 @@ impl<H: HashKind> Files<H> {
 
     pub fn prepare<'a>(&self, tx: Transaction<'a, H>) -> Result<Prepared<'a>> {
         let count = tx.edits.len();
-        self.prepare_inner(tx, count, None)
+        self.prepare_inner(tx, count, None, None)
     }
 
     pub(crate) fn prepare_inner<'a>(
@@ -358,6 +387,7 @@ impl<H: HashKind> Files<H> {
         mut tx: Transaction<'a, H>,
         hook_count: usize,
         mut rejected: Option<&mut Vec<PathBuf>>,
+        recreate: Option<Id<H>>,
     ) -> Result<Prepared<'a>> {
         tx.validate()?;
         if hook_count == 0 && !tx.edits.is_empty() {
@@ -457,6 +487,7 @@ impl<H: HashKind> Files<H> {
                 return Err(Error::invalid("reference has unexpected old value"));
             }
             let path = self.path(name, false)?;
+            let mut write_id = recreate;
             let (action, new) = match edit.change {
                 // Split log-only updates carry the null new OID even on verification.
                 Change::Verify => (Action::Hold, Some(Id::null())),
@@ -470,10 +501,7 @@ impl<H: HashKind> Files<H> {
                     (Action::Hold, Some(id))
                 }
                 Change::Set(id) => {
-                    writeln!(lock, "{}", id.hex().as_str()).map_err(|e| Error::io("write reference", &path, e))?;
-                    if self.sync {
-                        fori_core::fsync(lock.file()).map_err(|e| Error::io("sync reference", &path, e))?;
-                    }
+                    write_id = Some(id);
                     (Action::Publish, Some(id))
                 }
                 Change::Symbolic(target) => {
@@ -484,7 +512,13 @@ impl<H: HashKind> Files<H> {
                     (Action::Publish, self.resolve(target)?.id)
                 }
             };
-            if matches!(action, Action::Publish) {
+            if let Some(id) = write_id {
+                writeln!(lock, "{}", id.hex().as_str()).map_err(|e| Error::io("write reference", &path, e))?;
+                if self.sync {
+                    fori_core::fsync(lock.file()).map_err(|e| Error::io("sync reference", &path, e))?;
+                }
+            }
+            if matches!(action, Action::Publish) || recreate.is_some() {
                 adjust(lock.file(), &path, self.shared)?;
                 self.check_conflicts(name, &names)?;
             }

@@ -17,18 +17,29 @@ struct Options {
     quiet: bool,
     recursive: bool,
     ignore: bool,
-    specs: Vec<Vec<u8>>,
+    specs: Vec<(Vec<u8>, bool)>,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::default();
     let mut literal = false;
-    for arg in args {
+    let (mut file, mut nul) = (None, false);
+    let mut words = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         let word = arg.as_bytes();
         if !literal && word.starts_with(b"-") {
             match word {
                 b"--" => literal = true,
                 b"--cached" => opts.cached = true,
+                b"--pathspec-file-nul" => nul = true,
+                b"--pathspec-from-file" => {
+                    let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                    file = Some(value.as_os_str());
+                }
+                flag if flag.starts_with(b"--pathspec-from-file=") => {
+                    file = flag.strip_prefix(b"--pathspec-from-file=").map(std::ffi::OsStr::from_bytes)
+                }
                 b"--ignore-unmatch" => opts.ignore = true,
                 b"--dry-run" => opts.dry = true,
                 b"--force" => opts.force = true,
@@ -46,8 +57,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
             }
         } else {
-            opts.specs.push(add::normalize(&ctx.repo.layout.prefix, word)?);
+            words.push(word);
         }
+    }
+    let (mut input, mut decoded) = (Vec::new(), Vec::new());
+    add::file_paths(ctx, file, nul, &mut input, &mut decoded, &mut words)?;
+    for word in words {
+        opts.specs.push((add::normalize(&ctx.repo.layout.prefix, word)?, word.ends_with(b"/")));
     }
     if opts.specs.is_empty() {
         return Ok(ExitStatus::Usage);
@@ -73,7 +89,12 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {
         let entry = base.index.entry(slot)?;
         let mut selected = false;
-        for (spec, matched) in opts.specs.iter().zip(&mut seen) {
+        for ((spec, directory), matched) in opts.specs.iter().zip(&mut seen) {
+            // Normalization drops the trailing slash. Never let that turn
+            // a directory-only request into an unlink of a regular file.
+            if *directory && spec == entry.path && entry.mode != 0o160000 {
+                continue;
+            }
             if add::matches(spec, entry.path) {
                 if !opts.recursive && spec != entry.path {
                     return Err(Error::invalid("not removing recursively without -r"));
@@ -114,12 +135,9 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
             Ok(())
         })?;
     }
-    for &slot in base.index.racy() {
-        let entry = base.index.entry(slot)?;
-        if entry.mode & 0o170000 == 0o100000 {
-            cleaner.preflight(entry.path)?;
-        }
-    }
+    working::preflight_racy(&base, &mut cleaner)?;
+    let hints = ctx.repo.config.boolean("advice.rmhints", true)?;
+    let (mut both, mut cached, mut local) = (Vec::new(), Vec::new(), Vec::new());
     let reservation = working::LockedIndex::reserve(ctx, &base)?;
     let mut updates = working::Updates::for_image(&base);
     let mut data = Vec::new();
@@ -133,10 +151,17 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
             let read = cleaner.read(entry.path, &file, &mut data)?;
             let modified = working::mode(&read.stat, Some(entry.mode), policy)? != entry.mode
                 || hash_object(ObjectKind::Blob, &data)? != entry.id;
-            if (!opts.cached && (modified || staged))
-                || (opts.cached && modified && staged && !entry.flags.intent_to_add)
-            {
-                return Ok(ExitStatus::Failure);
+            if modified && staged {
+                if !opts.cached || !entry.flags.intent_to_add {
+                    both.push(entry.path);
+                }
+            } else if !opts.cached {
+                if staged {
+                    cached.push(entry.path);
+                }
+                if modified {
+                    local.push(entry.path);
+                }
             }
         }
         updates.push(entry.path, working::Action::Remove);
@@ -145,6 +170,32 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         plan.push((start..names.len(), actual));
     }
     drop(cleaner);
+    if !both.is_empty() || !cached.is_empty() || !local.is_empty() {
+        // Git builtin/rm.c:check_local_mod groups errors by how data would be lost.
+        use std::io::Write;
+        let mut err = std::io::stderr().lock();
+        let keep = "(use --cached to keep the file, or -f to force removal)";
+        for (paths, description, advice) in [
+            (both, "staged content different from both the\nfile and the HEAD", "(use -f to force removal)"),
+            (cached, "changes staged in the index", keep),
+            (local, "local modifications", keep),
+        ] {
+            if paths.is_empty() {
+                continue;
+            }
+            let noun = if paths.len() == 1 { "file has" } else { "files have" };
+            let _ = writeln!(err, "error: the following {noun} {description}:");
+            for path in paths {
+                let _ = err.write_all(b"    ");
+                let _ = err.write_all(path);
+                let _ = err.write_all(b"\n");
+            }
+            if hints {
+                let _ = writeln!(err, "{advice}");
+            }
+        }
+        return Ok(ExitStatus::Failure);
+    }
     if !opts.quiet {
         for (range, _) in &plan {
             let name = names.get(range.clone()).ok_or_else(|| Error::corrupt("removal path"))?;

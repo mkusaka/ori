@@ -99,10 +99,20 @@ fn show<H: HashKind>(input: &mut impl Read, out: &mut dyn Write) -> Result<()> {
             if raw & 0x7fff_ffff != slot {
                 return Err(Error::corrupt("inconsistent 64b offset index"));
             }
+            let bytes = bytes(input).map_err(|_| Error::invalid(format!("unable to read 64b offset {slot}")))?;
             slot = slot.checked_add(1).ok_or_else(|| Error::corrupt("offset table overflow"))?;
-            u64::from_be_bytes(bytes(input)?)
+            u64::from_be_bytes(bytes)
         };
         writeln!(out, "{offset} {id} ({crc:08x})").map_err(output_error)?;
     }
     Ok(())
+}
+
+#[test]
+fn short_index_with_maximum_fanout() {
+    let mut input = b"\xfftOc\0\0\0\x02".to_vec();
+    input.extend([0xff; 1024]);
+    let mut out = Vec::new();
+    assert!(show::<Sha256>(&mut input.as_slice(), &mut out).is_err());
+    assert!(out.is_empty());
 }

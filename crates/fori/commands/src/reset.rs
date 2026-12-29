@@ -44,6 +44,7 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
     let mut kind = None;
     let mut quiet = false;
     let mut refresh = true;
+    let mut recurse = ctx.repo.config.boolean("submodule.recurse", false)?;
     while let Some((arg, rest)) = args.split_first() {
         let choice = match arg.as_bytes() {
             b"--soft" => Some(Kind::Soft),
@@ -53,6 +54,10 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
             b"--merge" => Some(Kind::Merge),
             b"-q" | b"--quiet" => {
                 quiet = true;
+                None
+            }
+            b"--no-recurse-submodules" => {
+                recurse = false;
                 None
             }
             b"--no-refresh" => {
@@ -73,6 +78,9 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
             return Err(Error::invalid("multiple reset modes"));
         }
         args = rest;
+    }
+    if recurse || ctx.repo.config.boolean("core.sparsecheckout", false)? {
+        return Err(Error::unsupported("sparse or recursive reset"));
     }
     let mut rev = b"HEAD".as_slice();
     if let Some((arg, rest)) = args.split_first() {
@@ -119,9 +127,6 @@ fn checked<H: HashKind>(
 ) -> Result<ExitStatus> {
     let opts = parse::<H>(ctx, args)?;
     let git = &ctx.repo.layout.git_dir;
-    if ctx.repo.config.boolean("core.sparsecheckout", false)? || ctx.repo.config.boolean("submodule.recurse", false)? {
-        return Err(Error::unsupported("sparse or recursive reset"));
-    }
     let store = refs::store::<H>(ctx)?;
     let head = RefName::new(b"HEAD")?;
     let old = store.resolve(head)?.id;

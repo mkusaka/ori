@@ -27,7 +27,7 @@ pub(crate) fn transport_error(e: io::Error) -> Error {
     }
 }
 
-fn allowed(config: &Config, protocol: &str) -> Result<bool> {
+pub(super) fn allowed(config: &Config, protocol: &str, from_user: bool) -> Result<bool> {
     if let Some(list) = env::var_os("GIT_ALLOW_PROTOCOL") {
         return Ok(list.as_bytes().split(|&c| c == b':').any(|p| p == protocol.as_bytes()));
     }
@@ -41,18 +41,23 @@ fn allowed(config: &Config, protocol: &str) -> Result<bool> {
         _ => return Err(Error::invalid("invalid protocol policy")),
     };
     Ok(!user
-        || env::var_os("GIT_PROTOCOL_FROM_USER")
-            .is_none_or(|v| matches!(v.as_bytes(), b"1" | b"yes" | b"true" | b"on")))
+        || from_user
+            && env::var_os("GIT_PROTOCOL_FROM_USER")
+                .is_none_or(|v| matches!(v.as_bytes(), b"1" | b"yes" | b"true" | b"on")))
 }
 
 fn connection(config: &Config, url: &[u8]) -> Result<(Endpoint, Ssh)> {
     let endpoint = Endpoint::parse(url)?;
-    if !allowed(config, endpoint.protocol())? {
+    if !allowed(config, endpoint.protocol(), true)? {
         return Err(Error::invalid(format!("transport '{}' not allowed", endpoint.protocol())));
     }
     let setting = |key| config.get(key).map(|bytes| OsStr::from_bytes(bytes).to_owned());
     let ssh = Ssh { command: setting("core.sshCommand"), variant: setting("ssh.variant"), family: None };
     Ok((endpoint, ssh))
+}
+
+pub(crate) fn check_url(config: &Config, url: &[u8]) -> Result<()> {
+    connection(config, url).map(|_| ())
 }
 
 pub(crate) fn open_push(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negotiated> {

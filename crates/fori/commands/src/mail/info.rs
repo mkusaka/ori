@@ -1,0 +1,330 @@
+use super::mime;
+use crate::{ExitStatus, output_error};
+use fori_core::{Error, Result};
+use fori_repo::Config;
+use std::{
+    ffi::OsString,
+    io::{self, Read, Write},
+    os::unix::ffi::OsStrExt,
+    path::Path,
+};
+
+#[derive(Default)]
+struct Options {
+    keep: bool,
+    brackets: bool,
+    message_id: bool,
+    scissors: bool,
+    no_inbody: bool,
+    no_convert: bool,
+}
+#[derive(Default)]
+struct Headers {
+    from: Option<Vec<u8>>,
+    subject: Option<Vec<u8>>,
+    date: Option<Vec<u8>>,
+    id: Option<Vec<u8>>,
+    transfer: Vec<u8>,
+}
+fn line(input: &[u8]) -> (&[u8], &[u8]) {
+    let n = input.iter().position(|&b| b == b'\n').map_or(input.len(), |i| i + 1);
+    input.split_at(n)
+}
+fn field(value: &[u8]) -> Option<(&[u8], &[u8])> {
+    let n = value.iter().position(|&c| c == b':')?;
+    let (key, tail) = value.split_at(n);
+    if key.is_empty() || !key.iter().all(u8::is_ascii_graphic) {
+        return None;
+    }
+    Some((key, tail.strip_prefix(b":")?.trim_ascii()))
+}
+impl Headers {
+    fn read<'a>(&mut self, mut rest: &'a [u8], opts: &Options, inbody: bool) -> Result<&'a [u8]> {
+        while !rest.is_empty() {
+            let (first, mut tail) = line(rest);
+            if first.trim_ascii().is_empty() {
+                return Ok(tail);
+            }
+            if !inbody && (first.starts_with(b"From ") || first.starts_with(b">From ")) {
+                rest = tail;
+                continue;
+            }
+            let Some((key, value)) = field(first) else {
+                break;
+            };
+            let mut raw = value.to_vec();
+            while matches!(tail.first(), Some(b' ' | b'\t')) {
+                let (more, next) = line(tail);
+                raw.push(b' ');
+                raw.extend_from_slice(more.trim_ascii());
+                tail = next;
+            }
+            let key = key.to_ascii_lowercase();
+            if inbody && !matches!(key.as_slice(), b"from" | b"date" | b"subject") {
+                break;
+            }
+            match key.as_slice() {
+                b"from" => self.from = Some(mime::header(&raw, !opts.no_convert)?),
+                b"subject" => self.subject = Some(mime::header(&raw, !opts.no_convert)?),
+                b"date" => self.date = Some(mime::header(&raw, !opts.no_convert)?),
+                b"message-id" => self.id = Some(mime::header(&raw, !opts.no_convert)?),
+                b"content-transfer-encoding" => self.transfer = raw,
+                b"content-type" => {
+                    let lower = raw.to_ascii_lowercase();
+                    if lower.starts_with(b"multipart/") {
+                        return Err(Error::unsupported("multipart mail"));
+                    }
+                    for part in lower.split(|&b| b == b';').skip(1) {
+                        let part = part.trim_ascii();
+                        if let Some(cs) = part.strip_prefix(b"charset=")
+                            && !opts.no_convert
+                        {
+                            mime::charset(cs.strip_prefix(b"\"").and_then(|v| v.strip_suffix(b"\"")).unwrap_or(cs))?;
+                        }
+                        if part.starts_with(b"format=flowed") {
+                            return Err(Error::unsupported("flowed mail"));
+                        }
+                    }
+                }
+                _ => (),
+            }
+            rest = tail;
+        }
+        Ok(rest)
+    }
+}
+fn space(input: &[u8]) -> Vec<u8> {
+    let mut result = Vec::new();
+    for word in input.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()) {
+        if !result.is_empty() {
+            result.push(b' ');
+        }
+        result.extend_from_slice(word);
+    }
+    result
+}
+fn subject(mut value: &[u8], opts: &Options) -> Vec<u8> {
+    if opts.keep {
+        return value.to_vec();
+    }
+    let mut prefix = Vec::new();
+    loop {
+        value = value.trim_ascii_start();
+        if let Some(rest) = value.strip_prefix(b":") {
+            value = rest;
+            continue;
+        }
+        if let Some((s, rest)) = value.split_at_checked(3)
+            && s.eq_ignore_ascii_case(b"re:")
+            && !rest.is_empty()
+        {
+            value = rest;
+            continue;
+        }
+        if !value.starts_with(b"[") {
+            break;
+        }
+        let Some(end) = value.iter().position(|&c| c == b']') else {
+            break;
+        };
+        let (part, rest) = value.split_at(end + 1);
+        if opts.brackets && !part.windows(5).any(|s| s == b"PATCH") {
+            prefix.extend_from_slice(part);
+            if rest.first().is_some_and(u8::is_ascii_whitespace) {
+                prefix.push(b' ');
+            }
+        }
+        value = rest;
+    }
+    prefix.extend_from_slice(value);
+    space(&prefix)
+}
+fn author(from: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let (name, address) = if let Some(at) = from.iter().position(|&c| c == b'<') {
+        let (left, right) = from.split_at(at);
+        let addr = right.strip_prefix(b"<").unwrap_or_default().split(|&c| c == b'>').next().unwrap_or_default();
+        (left.trim_ascii(), addr)
+    } else if let Some(at) = from.iter().position(|&c| c == b'@') {
+        let (left, right) = from.split_at(at);
+        let start = left.iter().rposition(u8::is_ascii_whitespace).map_or(0, |i| i + 1);
+        let end = at + right.iter().position(u8::is_ascii_whitespace).unwrap_or(right.len());
+        let addr = from.get(start..end).unwrap_or_default();
+        let name = if start == 0 { from.get(end..).unwrap_or_default() } else { from.get(..start).unwrap_or_default() };
+        (name.trim_ascii(), addr)
+    } else {
+        return (Vec::new(), Vec::new());
+    };
+    let name = match name {
+        [b'"', inner @ .., b'"'] | [b'(', inner @ .., b')'] => inner,
+        _ => name,
+    };
+    let mut cleaned = Vec::new();
+    let mut escaped = false;
+    for &b in name {
+        if b == b'\\' && !escaped {
+            escaped = true;
+            continue;
+        }
+        cleaned.push(b);
+        escaped = false;
+    }
+    if cleaned.is_empty() || cleaned.len() > 60 || cleaned.iter().any(|b| matches!(b, b'@' | b'<' | b'>')) {
+        cleaned = address.to_vec();
+    }
+    (space(&cleaned), address.to_vec())
+}
+fn patch_start(s: &[u8]) -> bool {
+    s.starts_with(b"diff -")
+        || s.starts_with(b"Index: ")
+        || s.strip_prefix(b"---").is_some_and(|v| {
+            v.ends_with(b"\n") && v.trim_ascii().is_empty() || matches!(v,[b' ',c,..] if !c.is_ascii_whitespace())
+        })
+}
+fn cut(s: &[u8]) -> bool {
+    let s = s.trim_ascii();
+    s.len() >= 8
+        && s.windows(2).any(|p| matches!(p, b">8" | b"8<" | b">%" | b"%<"))
+        && s.iter().filter(|&&c| c == b'-').count().saturating_add(2) > s.len() / 3
+}
+#[derive(Default)]
+pub(crate) struct Mail {
+    pub(crate) metadata: Vec<u8>,
+    pub(crate) message: Vec<u8>,
+    pub(crate) patch: Vec<u8>,
+}
+impl Mail {
+    pub(crate) fn for_am(input: &[u8]) -> Result<Self> {
+        Self::parse(input, &Options::default())
+    }
+    fn record(&mut self, key: &[u8], value: &[u8]) {
+        self.metadata.extend_from_slice(key);
+        self.metadata.extend_from_slice(value);
+        self.metadata.push(b'\n');
+    }
+    fn parse(input: &[u8], opts: &Options) -> Result<Self> {
+        let mut primary = Headers::default();
+        let input = primary.read(input.trim_ascii_start(), opts, false)?;
+        let decoded = mime::body(input, &primary.transfer)?;
+        let mut rest = decoded.as_ref();
+        let mut secondary = Headers::default();
+        let mut mail = Self::default();
+        let mut first = true;
+        while !rest.is_empty() {
+            if first {
+                while let Some(tail) = rest.strip_prefix(b"\n") {
+                    rest = tail;
+                }
+                if !opts.no_inbody {
+                    rest = secondary.read(rest, opts, true)?;
+                }
+                first = false;
+            }
+            let (current, tail) = line(rest);
+            if patch_start(current) {
+                mail.patch.extend_from_slice(rest);
+                break;
+            }
+            if opts.scissors && cut(current) {
+                mail.message.clear();
+                secondary = Headers::default();
+                first = true;
+            } else {
+                mail.message.extend_from_slice(current);
+            }
+            rest = tail;
+        }
+        if mail.patch.is_empty() {
+            secondary = Headers::default();
+        } else if opts.message_id
+            && let Some(id) = primary.id
+        {
+            mail.message.extend_from_slice(b"Message-ID: ");
+            mail.message.extend_from_slice(&id);
+            mail.message.push(b'\n');
+        }
+        if let Some(from) = secondary.from.or(primary.from) {
+            let (name, email) = author(&from);
+            mail.record(b"Author: ", &name);
+            mail.record(b"Email: ", &email);
+        }
+        if let Some(s) = secondary.subject.or(primary.subject) {
+            mail.record(b"Subject: ", &subject(&s, opts));
+        }
+        if let Some(date) = secondary.date.or(primary.date) {
+            mail.record(b"Date: ", &space(&date));
+        }
+        mail.metadata.push(b'\n');
+        Ok(mail)
+    }
+}
+pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
+    let mut opts = Options { scissors: config.boolean("mailinfo.scissors", false)?, ..Default::default() };
+    let mut charset = config.get("i18n.commitencoding").unwrap_or(b"utf-8");
+    let mut paths = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_bytes() {
+            b"--" => {
+                paths.extend(args);
+                break;
+            }
+            b"-k" => opts.keep = true,
+            b"-b" => opts.brackets = true,
+            b"-m" | b"--message-id" => opts.message_id = true,
+            b"--no-message-id" => opts.message_id = false,
+            b"-u" => opts.no_convert = false,
+            b"-n" => opts.no_convert = true,
+            b"--scissors" => opts.scissors = true,
+            b"--no-scissors" => opts.scissors = false,
+            b"--no-inbody-headers" => opts.no_inbody = true,
+            b"--inbody-headers" => opts.no_inbody = false,
+            s if let Some(cs) = s.strip_prefix(b"--encoding=") => {
+                opts.no_convert = false;
+                charset = cs;
+            }
+            [b'-', ..] => return Err(Error::unsupported("mailinfo option")),
+            _ => paths.push(arg),
+        }
+    }
+    let [message, patch] = paths.as_slice() else {
+        return Ok(ExitStatus::Usage);
+    };
+    if !opts.no_convert {
+        mime::charset(charset)?;
+    }
+    if config.get("mailinfo.quotedcr").is_some() {
+        return Err(Error::unsupported("mailinfo.quotedcr"));
+    }
+    let mut input = Vec::new();
+    io::stdin().lock().read_to_end(&mut input).map_err(|e| Error::io("read mail", "stdin", e))?;
+    let mail = Mail::parse(&input, &opts)?;
+    for (path, body) in [(message, mail.message), (patch, mail.patch)] {
+        let path = cwd.join(path);
+        std::fs::write(&path, body).map_err(|e| Error::io("write mail", path, e))?;
+    }
+    if input.trim_ascii().is_empty() {
+        return Ok(ExitStatus::Failure);
+    }
+    out.write_all(&mail.metadata).map_err(output_error)?;
+    Ok(ExitStatus::Success)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn damaged_headers() {
+        let sample=b"From: User <a@b>\nSubject: =?utf-8?q?=5BPATCH=5D_title?=\nContent-Transfer-Encoding: quoted-printable\n\nhello\n---\ndiff --git a/a b/a\n";
+        let mut seed = 567u32;
+        for i in 0..4096 {
+            let mut data = sample.to_vec();
+            for _ in 0..=i % 7 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if let Some(b) = data.get_mut(seed as usize % sample.len()) {
+                    *b = (seed >> 24) as u8;
+                }
+            }
+            let _ = Mail::parse(&data, &Options::default());
+        }
+    }
+}

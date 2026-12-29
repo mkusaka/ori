@@ -96,6 +96,20 @@ def divergence(r, conflict):
     r.setup('commit', '-qam', 'main')
 
 
+def autostash(mode):
+    def run(r):
+        divergence(r, mode in ('abort', 'quit'))
+        if mode == 'ff':
+            r.setup('reset', '--hard', 'HEAD~')
+        r.write('file', b'dirty\n')
+        yield step('merge', '--autostash', '--no-edit', 'topic')
+        if mode in ('abort', 'quit'):
+            yield step('merge', '--' + mode)
+        if mode != 'quit':
+            assert (r.root / 'file').read_bytes() == b'dirty\n'
+    return run
+
+
 def squash(mode):
     def run(r):
         divergence(r, mode == 'conflict')
@@ -352,6 +366,139 @@ def rebase_root_onto(r):
     yield step('rebase', '--root', '--onto', 'new-base')
 
 
+def rebase_edit(detached):
+    def run(r):
+        divergence(r, False)
+        r.write('more', b'more\n')
+        r.setup('add', 'more')
+        r.setup('commit', '-qm', 'more')
+        if detached:
+            r.setup('checkout', '-q', 'main^0')
+        r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; } < "$1"; '
+                                        'printf "%s\\nedit %s\\n" "$a" "${b#pick }" > "$1"; :')
+        yield step('rebase', '-i', 'HEAD~2')
+        yield step('rebase', '--abort')
+    return run
+
+
+def detached_abort(r):
+    divergence(r, False)
+    r.write('more', b'more\n')
+    r.setup('add', 'more')
+    r.setup('commit', '-qm', 'more')
+    r.setup('checkout', '-q', 'main^0')
+    r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; } < "$1"; '
+                                    'printf "%s\\nedit %s\\n" "$a" "${b#pick }" > "$1"; :')
+    r.setup('rebase', '-i', 'HEAD~2')
+    yield step('rebase', '--abort')
+
+
+def rebase_autostash(conflict):
+    def run(r):
+        divergence(r, conflict)
+        r.write('file', b'dirty\n')
+        yield step('rebase', '--autostash', 'topic')
+        if conflict:
+            yield step('rebase', '--abort')
+        assert (r.root / 'file').read_bytes() == b'dirty\n'
+    return run
+
+
+def rebase_message(squash):
+    def run(r):
+        divergence(r, False)
+        r.write('more', b'more\n')
+        r.setup('add', 'more')
+        r.setup('commit', '-qm', 'more')
+        if squash:
+            r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; } < "$1"; '
+                                            'printf "%s\\nsquash %s\\n" "$a" "${b#pick }" > "$1"; :')
+        else:
+            r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; } < "$1"; '
+                                            'printf "reword %s\\n%s\\n" "${a#pick }" "$b" > "$1"; :')
+            r.env['GIT_EDITOR'] = 'echo edited > "$1"; :'
+        yield step('rebase', '-i', 'topic')
+    return run
+
+
+def rebase_fixup(autosquash):
+    def run(r):
+        divergence(r, False)
+        if autosquash:
+            r.write('more', b'more\n')
+            r.setup('add', 'more')
+            r.setup('commit', '-qm', 'more')
+        r.write('file', b'fixed main\n')
+        r.setup('commit', '-qam', 'fixup! main')
+        if autosquash:
+            yield step('rebase', '--autosquash', 'topic')
+        else:
+            r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; } < "$1"; '
+                                            'printf "%s\\nfixup %s\\n" "$a" "${b#pick }" > "$1"; :')
+            yield step('rebase', '-i', 'HEAD~2')
+        assert r.setup('log', '-1', '--format=%s', '--', 'file') == b'main\n'
+    return run
+
+
+def rebase_resolve_undo(r):
+    divergence(r, True)
+    interrupted(r, 'rebase', 'topic')
+    r.write('file', b'resolved\n')
+    r.setup('add', '--', 'file')
+    stages = r.setup('ls-files', '--resolve-undo')
+    assert len(stages.splitlines()) == 3
+    yield step('rebase', '--continue')
+    assert r.setup('ls-files', '--resolve-undo') == stages
+
+
+def rebase_updates(conflict):
+    def run(r):
+        divergence(r, conflict)
+        r.setup('branch', 'mid')
+        r.write('more', b'more\n')
+        r.setup('add', 'more')
+        r.setup('commit', '-qm', 'more')
+        r.setup('branch', 'last')
+        yield step('rebase', '--update-refs', 'topic')
+        if conflict:
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+            yield step('rebase', '--continue')
+        assert r.setup('rev-parse', 'mid') == r.setup('rev-parse', 'HEAD~')
+        assert r.setup('rev-parse', 'last') == r.setup('rev-parse', 'HEAD')
+    return run
+
+
+def rebase_exec(r):
+    divergence(r, False)
+    r.write('more', b'more\n')
+    r.setup('add', 'more')
+    r.setup('commit', '-qm', 'more')
+    yield step('rebase', '--exec', 'if test -f more; then echo second; else echo first; fi', 'topic')
+
+
+def rebase_interactive(r):
+    divergence(r, False)
+    r.write('more', b'more\n')
+    r.setup('add', 'more')
+    r.setup('commit', '-qm', 'more')
+    r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; } < "$1"; '
+                                    'printf "%s\\n%s\\n" "$b" "$a" > "$1"; :')
+    yield step('rebase', '-i', 'topic')
+    assert r.setup('log', '-2', '--format=%s').splitlines() == [b'main', b'more']
+
+
+def rebase_edit_todo(r):
+    divergence(r, True)
+    r.write('more', b'more\n')
+    r.setup('add', 'more')
+    r.setup('commit', '-qm', 'more')
+    interrupted(r, 'rebase', 'topic')
+    r.env['GIT_SEQUENCE_EDITOR'] = 'echo break >> "$1"; :'
+    yield step('rebase', '--edit-todo')
+    r.setup('rebase', '--abort')
+
+
 def rebase_hooks(r):
     divergence(r, False)
     r.write('.git/hooks/pre-rebase', b'#!/bin/sh\necho "base: $*" >&2\nexit 1\n')
@@ -550,7 +697,17 @@ def range_skip(r):
     yield step('cherry-pick', '--skip')
 
 
-cases = {'sequence.rebase-hooks': rebase_hooks, 'merge.fetched': fetched_merge, 'sequence.rebase-bases': rebase_bases, 'sequence.rebase-root-onto': rebase_root_onto,
+cases = {**{'merge.autostash-' + mode: autostash(mode) for mode in ('ff', 'clean', 'abort', 'quit')},
+         'sequence.rebase-edit-branch': rebase_edit(False), 'sequence.rebase-edit-detached': rebase_edit(True),
+         'sequence.rebase-reword': rebase_message(False), 'sequence.rebase-squash': rebase_message(True),
+         'sequence.rebase-fixup': rebase_fixup(False), 'sequence.rebase-autosquash': rebase_fixup(True),
+         'sequence.rebase-resolve-undo': rebase_resolve_undo,
+         'sequence.rebase-updates': rebase_updates(False), 'sequence.rebase-updates-stop': rebase_updates(True),
+         'sequence.rebase-autostash': rebase_autostash(False),
+         'sequence.rebase-autostash-abort': rebase_autostash(True),
+         'sequence.rebase-detached-abort': detached_abort, 'sequence.rebase-exec': rebase_exec,
+         'sequence.rebase-interactive': rebase_interactive,
+         'sequence.rebase-edit-todo': rebase_edit_todo, 'sequence.rebase-hooks': rebase_hooks, 'merge.fetched': fetched_merge, 'sequence.rebase-bases': rebase_bases, 'sequence.rebase-root-onto': rebase_root_onto,
          'sequence.random-rebase': random_history('rebase'), 'sequence.random-merge': random_history('merge'),
          'sequence.linked': linked_replay, 'sequence.dirty': dirty_replay, 'sequence.lock': locked_replay,
          'merge.described': described_merge, 'merge.ours': ours_merge,

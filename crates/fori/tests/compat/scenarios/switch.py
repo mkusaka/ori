@@ -200,6 +200,44 @@ def branches(r):
     r.setup('commit', '-qm', 'main')
 
 
+def checkout_detached_messages(r):
+    branches(r)
+    r.setup('config', 'core.abbrev', '12')
+    yield step('checkout', 'HEAD^')
+    yield step('checkout', 'main')
+    yield step('checkout', '--detach', 'topic')
+    for n in range(2):
+        r.write('lost', f'{n}\n'.encode())
+        r.setup('add', 'lost')
+        r.setup('commit', '-qm', f'lost {n}')
+    yield step('checkout', 'main')
+
+
+def checkout_detach_paths(r):
+    branches(r)
+    r.setup('tag', 'tag', 'topic')
+    yield step('checkout', '@')
+    yield step('symbolic-ref', 'HEAD')
+    yield step('checkout', '--detach', 'tag', 'one.t')
+    yield step('checkout', '--detach', 'tag', '--', 'a')
+    yield step('symbolic-ref', 'HEAD')
+
+
+def checkout_log(r):
+    seed(r)
+    r.setup('config', 'core.logAllRefUpdates', 'false')
+    yield step('checkout', '-b', 'g/h/i', '-l', 'main')
+    assert r.setup('reflog', 'show', '--format=%gs', 'refs/heads/g/h/i') == b'branch: Created from main\n'
+
+
+def checkout_bisect(r):
+    branches(r)
+    r.setup('bisect', 'start')
+    oid = r.setup('rev-parse', 'topic').strip().decode()
+    yield step('checkout', '-q', oid, '--')
+    r.setup('bisect', 'reset')
+
+
 def switch(r):
     branches(r)
     yield step('switch', 'topic')
@@ -652,6 +690,16 @@ def stale_stat(r):
         yield step(*args)
 
 
+def reset_nonrecursive(r):
+    seed(r)
+    r.setup('config', 'worktree.useRelativePaths', 'true')
+    r.setup('worktree', 'add', '--detach', '--no-checkout', '../linked')
+    r.cwd = r.base / 'linked'
+    yield step('reset', '--hard', '--no-recurse-submodules')
+    (r.cwd / 'a').write_bytes(b'local edits\n')
+    yield step('-c', 'submodule.recurse=true', 'reset', '--no-recurse-submodules', '--hard')
+
+
 def resets(r):
     branches(r)
     r.setup('branch', 'back')
@@ -841,6 +889,58 @@ def filters(r):
         yield step('checkout-index', '-au')
 
 
+def worktree_move_destination(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '-b', 'topic', '../linked')
+    (r.base / 'linked/a').write_bytes(b'edited\n')
+    (r.base / 'next/linked').mkdir(parents=True)
+    yield step('worktree', 'move', 'linked', '../next')
+    for name, locked in [('other', False), ('locked', True)]:
+        r.setup('worktree', 'add', '-q', '../' + name)
+        if locked:
+            r.setup('worktree', 'lock', '--reason', 'travel', name)
+        (r.base / name).rename(r.base / ('offline-' + name))
+        source = '../other' if locked else '../next/linked'
+        yield step('worktree', 'move', source, '../' + name)
+        yield step('worktree', 'move', '-f', source, '../' + name)
+        if locked:
+            yield step('worktree', 'move', '-f', '-f', source, '../' + name)
+        yield step('worktree', 'list', '--porcelain', '-z')
+
+
+def worktree_remove_refresh(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '-b', 'topic', '../linked')
+    linked = r.base / 'linked'
+    index = r.root / '.git/worktrees/linked/index'
+    trace = r.root / '.git/trace-refresh'
+    r.write('.git/hooks/post-index-change', b'''#!/bin/sh
+lock=-
+test ! -e "$GIT_DIR/index.lock" || lock=L
+test "$GIT_WORK_TREE" = . && test "$GIT_DIR" -ef ../repo/.git/worktrees/linked || exit 1
+echo "$*:${PWD##*/}:$lock" >> ../repo/.git/trace-refresh
+''').chmod(0o755)
+    (linked / 'local').write_bytes(b'untracked\n')
+    os.utime(linked / 'a', (1577880000, 1577880000))
+    yield step('worktree', 'remove', 'linked')
+    assert trace.read_bytes() == b'0 0:linked:-\n'
+    (linked / 'local').unlink()
+    os.utime(linked / 'a', (1577880010, 1577880010))
+    yield step('worktree', 'remove', 'linked')
+    assert trace.read_bytes() == b'0 0:linked:-\n' * 2
+    r.setup('worktree', 'add', '-q', '../linked', 'topic')
+    (linked / 'a').write_bytes(b'staged\n')
+    r.setup('-C', '../linked', 'add', 'a')
+    trace.unlink()
+    stamp = (linked / 'a').stat().st_mtime_ns
+    os.utime(index, ns=(stamp + 3000000000,) * 2)
+    yield step('worktree', 'remove', 'linked')
+    assert not trace.exists()
+    os.utime(index, ns=(stamp, stamp))
+    yield step('worktree', 'remove', 'linked')
+    assert trace.read_bytes() == b'0 0:linked:-\n'
+
+
 def worktree_manage(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '../linked')
@@ -941,6 +1041,28 @@ def worktree_options(r):
     yield step('worktree', 'list', '--porcelain')
 
 
+def worktree_relative(r):
+    branches(r)
+    r.setup('config', 'worktree.useRelativePaths', 'true')
+    yield step('worktree', 'add', '--detach', '../linkwt')
+    yield step('worktree', 'list', '--porcelain', '-z')
+    r.cwd = r.base / 'linkwt'
+    yield step('status', '--porcelain')
+
+
+def relative_manage(r):
+    seed(r)
+    r.setup('config', 'worktree.useRelativePaths', 'true')
+    r.setup('worktree', 'add', '-q', '--detach', '../linkwt')
+    (r.base / 'linkwt').rename(r.base / 'moved')
+    yield step('worktree', 'add', '-q', '--detach', '-f', '../linkwt')
+    yield step('worktree', 'remove', '../linkwt')
+    r.setup('worktree', 'add', '-q', '--detach', '../nested/other')
+    (r.base / 'nested').rename(r.base / 'away')
+    yield step('worktree', 'prune')
+    yield step('worktree', 'list', '--porcelain')
+
+
 def worktree_add(r):
     branches(r)
     yield step('worktree', 'add', '-q', '../linked')
@@ -1007,10 +1129,13 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'switch.delay': delayed, 'switch.delay-alias': delayed_alias, 'switch.gitlinks': gitlinks, 'switch.case': collisions,
          'read-tree.fallback': fallback_rules, 'switch.force': force_obstructions,
          'switch.merge': local_merge, 'checkout.merge': lambda r: local_merge(r, True),
-         'reset.hooks': reset_hooks, 'checkout-index.filters': filters,
+         'reset.hooks': reset_hooks, 'reset.nonrecursive': reset_nonrecursive, 'checkout-index.filters': filters,
+         'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
          'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
          'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan,
          'worktree.remote': worktree_remote, 'worktree.failure': worktree_failure, 'worktree.reuse': worktree_reuse, 'switch.sparse': sparse, 'worktree.repair': worktree_repair,
+         'checkout.detached-messages': checkout_detached_messages, 'checkout.detach-paths': checkout_detach_paths, 'checkout.log': checkout_log, 'checkout.bisect': checkout_bisect, 'worktree.relative': worktree_relative,
+         'worktree.relative-manage': relative_manage,
          'worktree.add': worktree_add, 'worktree.linked': worktrees, 'reset.modes': resets, 'reset.stale-stat': stale_stat, 'reset.filter': reset_filter, 'reset.mixed': mixed,
          'switch.same': same, 'switch.directory': directory_change,
          'switch.branches': switch, 'switch.blocks': blocks, 'switch.hooks': branch_hooks, 'switch.ignored': ignored,

@@ -3,6 +3,7 @@
 
 mod add;
 mod alias;
+mod am;
 mod apply;
 mod blame;
 mod branch;
@@ -27,10 +28,12 @@ mod effects;
 mod fetch;
 mod fetch_pack;
 mod for_each_ref;
+mod format_patch;
 mod fsck;
 mod gc;
 mod grep;
 mod hash_object;
+mod help;
 mod index_pack;
 mod init;
 mod log;
@@ -42,7 +45,9 @@ mod maintenance;
 mod merge;
 mod merge_base;
 mod merge_file;
+mod merge_ours;
 mod merge_tree;
+mod mktag;
 mod mktree;
 mod monitor;
 mod multi_pack_index;
@@ -77,6 +82,7 @@ mod show;
 mod show_index;
 mod show_ref;
 mod signature;
+mod sparse_checkout;
 mod stage;
 mod stash;
 mod status;
@@ -84,12 +90,15 @@ mod stripspace;
 mod switch;
 mod tag;
 mod transfer;
+mod unpack_file;
 mod unpack_objects;
 mod update_index;
 mod update_ref;
 mod var;
 mod verify_pack;
+mod verify_signature;
 mod version;
+mod whatchanged;
 mod work_path;
 mod working;
 mod worktree;
@@ -221,6 +230,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"init", init::run, Nothing),
     (b"init-db", init::run, Nothing),
     (b"version", version::run, Nothing),
+    (b"help", help::run, RepositoryIfThere(help::standalone)),
     (b"clone", clone::run, Nothing),
     (b"check-ref-format", refs::check, RepositoryIfThere(refs::standalone)),
     (b"var", var::run, RepositoryIfThere(var::standalone)),
@@ -228,6 +238,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"rev-list", rev_list::run),
     (b"merge-base", merge_base::run),
     (b"merge-file", merge_file::run, RepositoryIfThere(merge_file::standalone)),
+    (b"merge-ours", merge_ours::run),
     (b"merge-tree", merge_tree::run),
     (b"merge", merge::run),
     (b"cherry-pick", sequence::cherry_pick),
@@ -251,8 +262,11 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"stash", stash::run),
     (b"status", status::run),
     (b"add", add::run),
+    (b"sparse-checkout", sparse_checkout::run),
     (b"stage", add::run),
+    (b"am", am::run),
     (b"apply", apply::run),
+    (b"format-patch", format_patch::run),
     (b"read-tree", read_tree::run),
     (b"reset", reset::run),
     (b"restore", restore::run),
@@ -262,7 +276,9 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"switch", switch::run),
     (b"checkout", switch::checkout),
     (b"worktree", worktree::run),
+    (b"whatchanged", whatchanged::run),
     (b"write-tree", write_tree::run),
+    (b"mktag", mktag::run),
     (b"mktree", mktree::run),
     (b"shortlog", shortlog::run),
     (b"stripspace", stripspace::run, RepositoryIfThere(stripspace::standalone)),
@@ -280,7 +296,9 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"commit-graph", commit_graph::run),
     (b"commit-tree", commit_tree::run),
     (b"count-objects", count_objects::run),
+    (b"verify-commit", verify_signature::commit),
     (b"verify-pack", verify_pack::run, RepositoryIfThere(verify_pack::standalone)),
+    (b"verify-tag", verify_signature::tag),
     (b"config", config::run, RepositoryIfThere(config::standalone)),
     (b"cat-file", cat_file::run),
     (b"check-attr", check_attr::run),
@@ -289,8 +307,11 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"cherry", cherry::run),
     (b"hash-object", hash_object::run, RepositoryIfThere(hash_object::standalone)),
     (b"interpret-trailers", mail::interpret, RepositoryIfThere(mail::interpret_standalone)),
+    (b"mailinfo", mail::mailinfo, RepositoryIfThere(mail::info_standalone)),
+    (b"mailsplit", mail::mailsplit, RepositoryIfThere(mail::split_standalone)),
     (b"checkout-index", checkout_index::run),
     (b"index-pack", index_pack::run, RepositoryIfThere(unsupported_standalone)),
+    (b"unpack-file", unpack_file::run),
     (b"unpack-objects", unpack_objects::run),
     (b"maintenance", maintenance::run),
     (b"multi-pack-index", multi_pack_index::run),

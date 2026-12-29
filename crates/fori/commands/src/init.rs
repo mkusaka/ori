@@ -21,6 +21,7 @@ pub(crate) struct Origin<'a> {
     pub fetch: Option<&'a [u8]>,
     pub no_tags: bool,
     pub mirror: bool,
+    pub recursive: bool,
 }
 
 #[derive(Default)]
@@ -35,6 +36,8 @@ pub(crate) struct Options<'a> {
     pub template: Option<&'a Path>,
     pub separate: Option<&'a Path>,
     pub shared: Option<&'a [u8]>,
+    pub git_dir: Option<PathBuf>,
+    pub worktree: Option<PathBuf>,
 }
 
 fn path(value: &[u8]) -> &Path {
@@ -52,6 +55,21 @@ pub(crate) fn storage(value: &[u8]) -> Result<RefStorage> {
 }
 
 pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    explicit(ctx, args, None, None)
+}
+
+pub(super) fn invalid_worktree() -> Error {
+    Error::invalid(
+        "GIT_WORK_TREE (or --work-tree=<directory>) not allowed without specifying GIT_DIR (or --git-dir=<directory>)",
+    )
+}
+
+pub(super) fn explicit(
+    ctx: &mut crate::Standalone<'_>,
+    args: &[OsString],
+    dir: Option<&Path>,
+    tree: Option<&Path>,
+) -> Result<ExitStatus> {
     let (cwd, config, out) = (&ctx.cwd, &ctx.config, &mut ctx.out);
     let mut options = Options::default();
     let mut args = args.iter().map(|s| s.as_bytes()).peekable();
@@ -74,9 +92,29 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             _ => return Err(Error::unsupported("init option")),
         }
     }
-    let root = args.next().map_or_else(|| cwd.to_owned(), |name| cwd.join(path(name)));
+    let mut root = args.next().map_or_else(|| cwd.to_owned(), |name| cwd.join(path(name)));
     if args.next().is_some() {
         return Ok(ExitStatus::Usage);
+    }
+    if let Some(dir) = dir {
+        if options.bare && tree.is_some() {
+            return Err(invalid_worktree());
+        }
+        let git = root.join(dir);
+        if options.bare || (tree.is_none() && !git.ends_with(".git")) {
+            options.bare = true;
+            root = git;
+        } else {
+            let worktree = match tree {
+                Some(path) => root.join(path),
+                None => git.parent().ok_or_else(|| Error::invalid("missing worktree"))?.to_owned(),
+            };
+            root = worktree.canonicalize().map_err(|e| Error::io("resolve work tree", &worktree, e))?;
+            if root.join(".git") != git && git.canonicalize().ok() != Some(root.join(".git")) {
+                options.worktree = Some(root.clone());
+                options.git_dir = Some(git);
+            }
+        }
     }
     let (git, existing, _) = options.create(cwd, &root, config)?;
     if !options.quiet {
@@ -185,7 +223,9 @@ fn probe_composition(git: &Path) -> Result<Option<bool>> {
     Ok(Some(accessible))
 }
 
-fn separate_existing(dot: &Path, git: &Path, target: &Path) -> Result<PathBuf> {
+mod linked;
+
+fn separate_existing(dot: &Path, git: &Path, target: &Path, relative: bool) -> Result<PathBuf> {
     let parent = target.parent().ok_or_else(|| Error::invalid("missing git directory parent"))?;
     let leaf = target.file_name().ok_or_else(|| Error::invalid("invalid separate git directory"))?;
     directory(parent)?;
@@ -197,15 +237,19 @@ fn separate_existing(dot: &Path, git: &Path, target: &Path) -> Result<PathBuf> {
     {
         return Err(Error::invalid("separate git directory already exists or overlaps source"));
     }
+    let linked = linked::Links::plan(git, &target, relative)?;
     let mut link = fori_core::Lock::take(dot, FileMode::Normal)?;
     link.write_all(&[b"gitdir: ".as_slice(), target.as_os_str().as_bytes(), b"\n"].concat())
         .map_err(|e| Error::io("write gitfile", dot, e))?;
     let link = link.close()?;
-    fs::rename(git, &target).map_err(|e| Error::io("move git directory", &target, e))?;
-    if let Err(e) = link.commit() {
-        fs::rename(&target, git).map_err(|e| Error::io("restore git directory", git, e))?;
-        return Err(e);
-    }
+    linked.relocate(|| {
+        fs::rename(git, &target).map_err(|e| Error::io("move git directory", &target, e))?;
+        if let Err(e) = link.commit() {
+            fs::rename(&target, git).map_err(|e| Error::io("restore git directory", git, e))?;
+            return Err(e);
+        }
+        Ok(())
+    })?;
     Ok(target)
 }
 
@@ -274,11 +318,14 @@ impl Options<'_> {
         cwd: &Path,
         root: &Path,
         config: &Config,
-    ) -> Result<(PathBuf, bool, Option<PendingClone>)> {
+    ) -> Result<(PathBuf, bool, Vec<PendingClone>)> {
         if self.bare && self.separate.is_some() {
             return Err(Error::invalid("--bare and --separate-git-dir are incompatible"));
         }
-        let dot = if self.bare { root.to_owned() } else { root.join(".git") };
+        let mut dot =
+            self.git_dir.clone().unwrap_or_else(|| if self.bare { root.to_owned() } else { root.join(".git") });
+        let mut display = None;
+        let mut relative = false;
         let target = self.separate.map(|dir| cwd.join(dir));
         let mut git = target.clone().unwrap_or_else(|| dot.clone());
         let mut moving = None;
@@ -286,16 +333,27 @@ impl Options<'_> {
             return Err(Error::unsupported("init through a symbolic git directory"));
         }
         if self.origin.is_none() && !self.bare && (dot.is_file() || dot.join("HEAD").is_file()) {
-            let repo = fori_repo::Repository::discover(root, &[])?;
+            let repo = fori_repo::Repository::discover_with(
+                root,
+                &fori_repo::DiscoverOptions { git_dir: Some(&dot), worktree: Some(root), overrides: &[] },
+            )?;
             let worktree = root.canonicalize().map_err(|e| Error::io("resolve", root, e))?;
             let layout = repo.layout;
-            if layout.common_dir != layout.git_dir
-                || layout.worktree.as_ref() != Some(&worktree)
-                || (target.is_some() && layout.git_dir.join("worktrees").exists())
-            {
-                return Err(Error::unsupported("reinitializing a linked worktree"));
+            if layout.worktree.as_ref() != Some(&worktree) {
+                return Err(Error::invalid("incorrect init worktree"));
             }
-            git = layout.git_dir;
+            if layout.common_dir != layout.git_dir {
+                if target.is_some() && repo.config.boolean("core.bare", false)? {
+                    return Err(Error::invalid("--separate-git-dir incompatible with bare repository"));
+                }
+                if target.is_some() && !layout.common_dir.ends_with(".git") {
+                    return Err(Error::unsupported("moving an already separate gitdir from a linked worktree"));
+                }
+                display = Some(layout.git_dir);
+                dot = layout.common_dir.clone();
+            }
+            relative = repo.config.boolean("worktree.userelativepaths", false)?;
+            git = layout.common_dir;
             moving = target;
         } else if target.is_some() && dot.exists() {
             return Err(Error::invalid("invalid existing git directory"));
@@ -336,7 +394,7 @@ impl Options<'_> {
                     .or_else(|| config.get("init.defaultobjectstorageformat"))
             }
         });
-        if objects.is_some_and(|value| value != b"files") {
+        if objects.is_some_and(|value| !matches!(value, b"files" | b"files://")) {
             return Err(Error::unsupported("non-files object storage"));
         }
         let format = if existing {
@@ -385,18 +443,18 @@ impl Options<'_> {
                 return Err(Error::unsupported("symbolic template config"));
             }
         }
-        let pending = if self.origin.is_none() {
-            None
-        } else if !root.try_exists().map_err(|e| Error::io("stat", root, e))? {
-            Some(PendingClone::create(root)?)
-        } else if !self.bare {
-            Some(PendingClone::create(&git)?)
-        } else {
-            if fs::read_dir(root).map_err(|e| Error::io("inspect", root, e))?.next().is_some() {
+        let mut pending = Vec::new();
+        if self.origin.is_some() {
+            let fresh = !root.try_exists().map_err(|e| Error::io("stat", root, e))?;
+            if fresh {
+                pending.push(PendingClone::create(root)?);
+            } else if fs::read_dir(root).map_err(|e| Error::io("inspect", root, e))?.next().is_some() {
                 return Err(Error::invalid("clone destination no longer empty"));
             }
-            None
-        };
+            if !self.bare && (!fresh || self.separate.is_some()) {
+                pending.push(PendingClone::create(&git)?);
+            }
+        }
         directory(root)?;
         directory(&git)?;
         let git = git.canonicalize().map_err(|e| Error::io("resolve", &git, e))?;
@@ -467,6 +525,9 @@ impl Options<'_> {
             set(b"core.bare", if self.bare { b"true" } else { b"false" })?;
             if !self.bare {
                 set(b"core.logallrefupdates", b"true")?;
+                if let Some(worktree) = &self.worktree {
+                    set(b"core.worktree", worktree.as_os_str().as_bytes())?;
+                }
             }
             if git.join("CoNfIg").exists() {
                 set(b"core.ignorecase", b"true")?;
@@ -481,6 +542,9 @@ impl Options<'_> {
             }
             // Clone writes the remote before recording the negotiated hash.
             if let Some(origin) = &self.origin {
+                if origin.recursive {
+                    set(b"submodule.active", b".")?;
+                }
                 let field = |suffix: &[u8], value: &[u8]| set(&[b"remote.", origin.name, suffix].concat(), value);
                 field(b".url", origin.url)?;
                 if origin.no_tags {
@@ -525,11 +589,11 @@ impl Options<'_> {
             }
         }
         if let Some(target) = moving {
-            return Ok((separate_existing(&dot, &git, &target)?, existing, pending));
+            return Ok((separate_existing(&dot, &git, &target, relative)?, existing, pending));
         }
         if self.separate.is_some() {
             write_new(&dot, &[b"gitdir: ".as_slice(), git.as_os_str().as_bytes(), b"\n"].concat())?;
         }
-        Ok((git, existing, pending))
+        Ok((display.unwrap_or(git), existing, pending))
     }
 }

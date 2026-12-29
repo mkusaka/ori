@@ -22,6 +22,9 @@ pub(crate) struct List {
     patterns: Vec<Pattern>,
     verbose: u8,
     custom: bool,
+    abbrev: Option<usize>,
+    forked: Option<Vec<Vec<u8>>>,
+    pub(crate) columns: bool,
 }
 
 impl List {
@@ -41,7 +44,57 @@ impl List {
         } else {
             return false;
         };
+        if let Some(allowed) = &self.forked
+            && (!name.starts_with(b"refs/heads/") || !allowed.iter().any(|s| s == short))
+        {
+            return false;
+        }
         self.patterns.is_empty() || self.patterns.iter().any(|p| p.matches(short))
+    }
+
+    pub(crate) fn minimum(&self) -> Option<usize> {
+        if self.custom { None } else { self.abbrev }
+    }
+
+    fn fork(&mut self, ctx: &Context<'_>, spec: &[u8]) -> Result<()> {
+        let pattern = Pattern::new(spec, false, false);
+        let literal = if spec.iter().any(|b| b"*?[\\".contains(b)) {
+            None
+        } else {
+            fn target<H: HashKind>(ctx: &Context<'_>, spec: &[u8]) -> Result<Vec<u8>> {
+                let refs = revision::refs::<H>(&ctx.repo.layout)?;
+                for (prefix, suffix) in [
+                    (b"refs/heads/".as_slice(), b"".as_slice()),
+                    (b"refs/remotes/", b""),
+                    (b"refs/remotes/", b"/HEAD"),
+                    (b"", b""),
+                ] {
+                    let name = [prefix, spec, suffix].concat();
+                    if let Ok(reference) = RefName::new(&name) {
+                        let resolved = refs.resolve(reference)?;
+                        if resolved.id.is_some()
+                            && (resolved.name.starts_with(b"refs/heads/")
+                                || resolved.name.starts_with(b"refs/remotes/"))
+                        {
+                            return Ok(resolved.name);
+                        }
+                    }
+                }
+                Err(Error::invalid(format!("'{}' is not a valid branch or pattern", String::from_utf8_lossy(spec))))
+            }
+            Some(match ctx.repo.layout.format {
+                Format::Sha1 => target::<Sha1>(ctx, spec)?,
+                Format::Sha256 => target::<Sha256>(ctx, spec)?,
+            })
+        };
+        let allowed = self.forked.get_or_insert_with(Vec::new);
+        for t in for_each_ref::tracking::read(&ctx.repo.config)? {
+            let short = t.target.strip_prefix(b"refs/remotes/").or_else(|| t.target.strip_prefix(b"refs/heads/"));
+            if short.is_some_and(|name| literal.as_ref().map_or_else(|| pattern.matches(name), |s| s == &t.target)) {
+                allowed.push(t.branch.to_vec());
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn template(&self) -> Option<&'static [u8]> {
@@ -139,6 +192,22 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--" => options = false,
             b"--show-current" => current = true,
             b"--list" => list = true,
+            b"--no-sort" => forwarded.push(arg.clone()),
+            b"--abbrev" => opts.abbrev = None,
+            b"--no-abbrev" => opts.abbrev = Some(usize::MAX),
+            b"--column" | b"--column=column" | b"--column=always" => opts.columns = true,
+            b"--no-column" | b"--column=never" => opts.columns = false,
+            _ if bytes.starts_with(b"--abbrev=") => {
+                let n = revision::number(bytes.strip_prefix(b"--abbrev=").unwrap_or_default())?;
+                opts.abbrev = Some(if n == 0 { usize::MAX } else { n.clamp(4, 64) });
+            }
+            _ if bytes == b"--forked" || bytes.starts_with(b"--forked=") => {
+                let Some(value) = bytes.strip_prefix(b"--forked=").or_else(|| args.next().map(|a| a.as_bytes())) else {
+                    return Ok(ExitStatus::Usage);
+                };
+                opts.fork(ctx, value)?;
+                list = true;
+            }
             b"--all" => opts.scope = Scope::Both,
             b"--remotes" => opts.scope = Scope::Remote,
             b"--verbose" => opts.verbose = opts.verbose.saturating_add(1),
@@ -188,7 +257,32 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         return Ok(ExitStatus::Success);
     }
+    if opts.columns && opts.verbose != 0 {
+        return Err(Error::invalid("cannot combine verbose and column"));
+    }
     for_each_ref::branches(ctx, &forwarded, &opts)
+}
+
+pub(crate) fn print_columns(ctx: &mut Context<'_>, lines: &[Vec<u8>]) -> Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let columns = std::env::var("COLUMNS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(80);
+    let width = lines.iter().map(Vec::len).max().unwrap_or_default().saturating_add(1);
+    let count = (columns.saturating_sub(1) / width).max(1).min(lines.len());
+    let rows = lines.len().div_ceil(count);
+    let mut line = Vec::new();
+    for start in 0..rows {
+        line.clear();
+        let mut padding = 0;
+        for cell in lines.iter().skip(start).step_by(rows) {
+            line.extend(std::iter::repeat_n(b' ', padding));
+            line.extend_from_slice(cell);
+            padding = width.saturating_sub(cell.len());
+        }
+        ctx.line(&line)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn detached<H: HashKind>(

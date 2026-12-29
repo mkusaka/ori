@@ -26,7 +26,11 @@ impl Output {
         if self.numstat {
             for p in patches {
                 let (a, d) = counts(p);
-                write!(out, "{a}\t{d}\t").map_err(output_error)?;
+                if p.binary.is_some() {
+                    out.extend_from_slice(b"-\t-\t");
+                } else {
+                    write!(out, "{a}\t{d}\t").map_err(output_error)?;
+                }
                 if self.zero {
                     out.extend_from_slice(p.name()?);
                     out.push(0);
@@ -74,6 +78,10 @@ fn stat(out: &mut Vec<u8>, patches: &[Patch<'_>], high: bool) -> Result<()> {
             out.extend(std::iter::repeat_n(b' ', width - quoted.len()));
         }
         let (a, d) = counts(p);
+        if p.binary.is_some() {
+            out.extend_from_slice(b" |  Bin\n");
+            continue;
+        }
         write!(out, " |{:5} ", a + d).map_err(output_error)?;
         out.extend(std::iter::repeat_n(b'+', scale(a)));
         out.extend(std::iter::repeat_n(b'-', scale(a + d).saturating_sub(scale(a))));

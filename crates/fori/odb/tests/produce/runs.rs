@@ -47,7 +47,10 @@ fn runs<H: HashKind>() -> Test {
     let mut pack = Vec::new();
     ids.reverse();
     ids.extend_from_within(..2);
-    let sum = store.write_pack(&ids, &[], &opts, &mut pack)?;
+    let (sum, stats) = store.write_pack_stats(&ids, &[], &opts, &mut pack)?;
+    assert_eq!(stats.objects, stats.reused);
+    assert_eq!(stats.deltas, stats.reused_deltas);
+    assert!(stats.deltas > 0);
     assert_eq!(original.len(), pack.len());
     assert!(pack == original);
     assert_eq!(sum.as_bytes(), original.last_chunk::<32>().ok_or("short pack")?.get(32 - H::LEN..).ok_or("hash")?);

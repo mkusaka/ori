@@ -23,12 +23,13 @@ pub(super) struct Source {
 }
 impl Source {
     pub(super) fn load<H: HashKind>(
-        root: &Path,
+        ctx: &Context<'_>,
         index: &Snapshot<H>,
         store: &ObjectStore<H>,
         patch: &Patch<'_>,
         target: Target,
     ) -> Result<Option<Self>> {
+        let root = ctx.root()?;
         let mut cursor = index.index.cursor();
         if patch.old != patch.new
             && let Some(new) = &patch.new
@@ -40,56 +41,89 @@ impl Source {
         let mut source = Self { identity: None, mode: None, bytes: Vec::new() };
         let Some(name) = &patch.old else { return Ok(Some(source)) };
         if target != Target::Cached {
-            let Some(id) = files::stat(root, name)? else { return Ok(None) };
-            source.bytes = files::read(root, name, id)?;
-            source.identity = Some(id);
-            source.mode = Some(id.mode());
+            if let Some(id) = files::stat(root, name)? {
+                source.bytes = files::read(root, name, id)?;
+                source.identity = Some(id);
+                source.mode = Some(id.mode());
+            } else if target == Target::Worktree {
+                return Ok(None);
+            }
         }
         if target != Target::Worktree {
             let Some(entry) = cursor.get(name, 0)? else { return Ok(None) };
             if entry.flags.skip_worktree || entry.flags.intent_to_add || !matches!(entry.mode, 0o100644 | 0o100755) {
                 return Err(Error::unsupported("nonregular patch index entry"));
             }
-            if target == Target::Cached {
+            if source.identity.is_none() {
                 if store.read(&entry.id, &mut source.bytes)? != ObjectKind::Blob {
                     return Err(Error::corrupt("expected patch blob"));
                 }
-            } else if hash_object::<H>(ObjectKind::Blob, &source.bytes)? != entry.id || source.mode != Some(entry.mode)
-            {
-                return Ok(None);
+            } else {
+                let policy = working::policy(ctx)?;
+                let Some(id) = source.identity else { return Ok(None) };
+                if !entry.stat.matches(&id.stat, policy)
+                    || policy.file_mode && source.mode != Some(entry.mode)
+                    || hash_object::<H>(ObjectKind::Blob, &source.bytes)? != entry.id
+                {
+                    return Ok(None);
+                }
             }
             source.mode = Some(entry.mode);
         }
         Ok(Some(source))
     }
 }
-fn worktree(root: &Path, changes: &[Change]) -> Result<()> {
+fn worktree(root: &Path, changes: &[Change], refresh: bool) -> Result<Vec<(Vec<u8>, fori_index::StatData)>> {
+    let mut written = Vec::new();
     for change in changes {
-        files::write(
+        let stat = files::write(
             root,
             &change.name,
             change.expected,
             change.result.as_ref().map(|(body, mode)| (body.as_slice(), *mode)),
         )?;
+        if refresh
+            && let Some(stat) = stat
+            && !change.sides.as_ref().is_some_and(|s| s.conflict.is_some())
+        {
+            written.push((change.name.clone(), stat));
+        }
     }
-    Ok(())
+    Ok(written)
 }
 pub(super) fn publish<H: HashKind>(
     ctx: &Context<'_>,
-    base: Snapshot<H>,
+    locked: Option<LockedIndex<H>>,
     store: &ObjectStore<H>,
     opts: &Options,
     changes: &[Change],
 ) -> Result<()> {
     let root = ctx.root()?;
     if opts.target == Target::Worktree {
-        return worktree(root, changes);
+        return worktree(root, changes, false).map(|_| ());
     }
-    working::check_write_config(ctx)?;
-    let mut updates = Updates::for_image(&base);
+    let locked = locked.ok_or_else(|| Error::corrupt("missing patch index lock"))?;
+    let mut updates = Updates::for_image(locked.base());
     let mut blobs = Vec::new();
     for change in changes {
         let action = if let Some((data, mode)) = &change.result {
+            if let Some(sides) = &change.sides {
+                let incoming = hash_object::<H>(ObjectKind::Blob, &sides.incoming)?;
+                blobs.push((incoming, &sides.incoming));
+                if let Some((base, ours)) = &sides.conflict {
+                    for (stage, id) in [
+                        (1, hash_object::<H>(ObjectKind::Blob, base)?),
+                        (2, hash_object::<H>(ObjectKind::Blob, ours)?),
+                        (3, incoming),
+                    ] {
+                        updates.push(
+                            &change.name,
+                            Action::Stage(stage, id, *mode, Default::default(), Default::default()),
+                        );
+                    }
+                    continue;
+                }
+            }
             let id = hash_object::<H>(ObjectKind::Blob, data)?;
             blobs.push((id, data));
             Action::Stage(0, id, *mode, Default::default(), Default::default())
@@ -98,8 +132,8 @@ pub(super) fn publish<H: HashKind>(
         };
         updates.push(&change.name, action);
     }
-    let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
-    checked.publish_after(ctx, || {
+    let checked = locked.check(ctx, updates)?;
+    let edit = || {
         let mut tx = store.transaction();
         for (expected, bytes) in blobs {
             if tx.write(ObjectKind::Blob, bytes)? != expected {
@@ -107,9 +141,11 @@ pub(super) fn publish<H: HashKind>(
             }
         }
         tx.commit()?;
-        if opts.target == Target::Both {
-            worktree(root, changes)?;
-        }
-        Ok(())
-    })
+        if opts.target == Target::Both { worktree(root, changes, true) } else { Ok(Vec::new()) }
+    };
+    if opts.target == Target::Both {
+        checked.publish_paths(ctx, edit)
+    } else {
+        checked.publish_after(ctx, || edit().map(|_| ()))
+    }
 }

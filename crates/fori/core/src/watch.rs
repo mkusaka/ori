@@ -2,17 +2,18 @@
 use std::{
     ffi::OsStr,
     fs::DirBuilder,
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Write},
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, MetadataExt},
         net::UnixStream,
     },
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const VERSION: &[u8; 4] = b"FW01";
+const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PATH: usize = 4096;
 /// Also bounds each root's retained journal.
 pub const MAX_EVENTS: usize = 256 * 1024;
@@ -67,9 +68,32 @@ pub fn check_peer(stream: &UnixStream) -> io::Result<()> {
     if uid != rustix::process::geteuid().as_raw() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let timeout = Some(Duration::from_secs(2));
-    stream.set_write_timeout(timeout)?;
-    stream.set_read_timeout(timeout)
+    stream.set_write_timeout(Some(TIMEOUT))
+}
+
+/// A timeout on individual reads lets a fragmented reply extend the
+/// interval indefinitely. Spend one budget on the whole request or reply.
+pub fn reader(stream: &UnixStream) -> impl Read + '_ {
+    BufReader::new(Timed { stream, deadline: Instant::now() + TIMEOUT })
+}
+
+struct Timed<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+}
+impl Read for Timed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        let n = self.stream.read(buf)?;
+        if Instant::now() >= self.deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(n)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +240,19 @@ pub fn hook(command: std::process::Command, limit: usize) -> io::Result<Option<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_fragment_is_not_coverage() -> io::Result<()> {
+        let (mut a, b) = UnixStream::pair()?;
+        a.write_all(b"FW01")?;
+        let mut input = Timed { stream: &b, deadline: Instant::now() + Duration::from_secs(60) };
+        assert_eq!(fixed::<2>(&mut input)?, *b"FW");
+        // Even if the remaining bytes are already queued, expiry wins.
+        input.deadline = Instant::now();
+        assert_eq!(fixed::<2>(&mut input).err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+        assert_eq!(fixed::<2>(&mut reader(&b))?, *b"01");
+        Ok(())
+    }
 
     #[test]
     fn short_frames_do_not_claim_coverage() -> io::Result<()> {

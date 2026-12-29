@@ -40,6 +40,7 @@ pub(super) struct Options {
     pub reverse: bool,
     pub abbrev: Option<usize>,
     pub full_index: bool,
+    pub prefixes: Option<(&'static [u8], &'static [u8])>,
     pub ellipsis: bool,
     pub detection: Detection,
     pub threshold: u16,
@@ -123,6 +124,8 @@ impl Options {
             options.unified.context =
                 usize::try_from(config.integer("diff.context", 3)?).map_err(|_| Error::invalid("diff context"))?;
         }
+        let mut no_prefix = porcelain && config.boolean("diff.noprefix", false)?;
+        let mut mnemonic = command == Command::Diff && config.boolean("diff.mnemonicprefix", false)?;
         let mut revs = Vec::new();
         let explicit = args.iter().any(|a| a == "--");
         let mut implicit = None;
@@ -131,6 +134,11 @@ impl Options {
             let arg = arg.as_bytes();
             match arg {
                 b"--" => break,
+                b"--no-prefix" => no_prefix = true,
+                b"--default-prefix" => {
+                    no_prefix = false;
+                    mnemonic = false;
+                }
                 b"--raw" => options.names = Names::Raw,
                 b"--name-only" => options.names = Names::Only,
                 b"--name-status" => options.names = Names::Status,
@@ -261,6 +269,19 @@ impl Options {
         if paths.needs_attributes() {
             return Err(Error::unsupported("diff attribute pathspec"));
         }
+        options.prefixes = if no_prefix {
+            Some((b"", b""))
+        } else if !mnemonic {
+            None
+        } else if options.cached {
+            Some((b"c/", b"i/"))
+        } else if revs.is_empty() {
+            Some((b"i/", b"w/"))
+        } else if revs.len() == 1 && !revs.iter().any(|v| v.windows(2).any(|p| p == b"..")) {
+            Some((b"c/", b"w/"))
+        } else {
+            None
+        };
         Ok((options, revs, paths))
     }
 }

@@ -87,7 +87,7 @@ pub(super) fn heading<H: HashKind>(
             }
         }
     }.map_err(output_error)?;
-    if opts.hints {
+    if opts.hints && !opts.preview {
         out.extend_from_slice(hint.as_bytes());
     }
     out.push(b'\n');
@@ -219,7 +219,7 @@ pub(super) fn display<H: HashKind>(
         }
     }
     out.write_all(&scan.summaries).map_err(output_error)?;
-    let untracked = scan.untracked.iter().next().is_some();
+    let untracked = scan.names().next().is_some();
     if untracked {
         out.write_all(b"Untracked files:\n").map_err(output_error)?;
         if opts.hints {
@@ -227,17 +227,7 @@ pub(super) fn display<H: HashKind>(
                 .map_err(output_error)?;
         }
         let colour = opts.colours.slot("untracked", b"\x1b[31m");
-        for name in scan.untracked.iter() {
-            buf.clear();
-            buf.push(b'\t');
-            buf.extend_from_slice(colour);
-            quoted(&mut buf, opts, name, &mut scratch);
-            if !colour.is_empty() {
-                buf.extend_from_slice(opts.colours.reset());
-            }
-            buf.push(b'\n');
-            out.write_all(&buf).map_err(output_error)?;
-        }
+        opts.columns.list(out, opts, colour, scan.names())?;
         out.write_all(b"\n").map_err(output_error)?;
     }
     if !scan.ignored.is_empty() {
@@ -247,18 +237,14 @@ pub(super) fn display<H: HashKind>(
                 .map_err(output_error)?;
         }
         let colour = opts.colours.slot("ignored", b"\x1b[31m");
-        for name in &scan.ignored {
-            buf.clear();
-            buf.push(b'\t');
-            buf.extend_from_slice(colour);
-            quoted(&mut buf, opts, name, &mut scratch);
-            if !colour.is_empty() {
-                buf.extend_from_slice(opts.colours.reset());
-            }
-            buf.push(b'\n');
-            out.write_all(&buf).map_err(output_error)?;
-        }
+        opts.columns.list(out, opts, colour, scan.ignored.iter().copied())?;
         out.write_all(b"\n").map_err(output_error)?;
+    }
+    if scan.elapsed > 2000 {
+        // Git wt-status.c:wt_longstatus_print.
+        let suffix =
+            if scan.monitored { ",\nbut the results were cached, and subsequent runs may be faster." } else { "." };
+        write!(out,"\nIt took {:.2} seconds to enumerate untracked files{suffix}\nSee 'git help status' for information on how to improve this.\n\n",scan.elapsed as f64/1000.0).map_err(output_error)?;
     }
     let summary: &[u8] = match (staged, dirty, untracked, initial, opts.untracked) {
         (true, _, _, _, Untracked::No) if opts.hints => {

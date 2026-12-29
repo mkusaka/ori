@@ -1,6 +1,6 @@
 //! Retire loose duplicates only against verified, local, still installed packs.
 use crate::{Context, ExitStatus, count_objects, verify_pack};
-use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
+use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
 use fori_odb::{Inspection, ObjectStore, PackIndex};
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -129,10 +129,12 @@ impl<H: HashKind> Pack<H> {
     }
     pub(super) fn verify(&mut self, store: &ObjectStore<H>) -> Result<()> {
         if !self.verified {
-            verify_pack::check(store, &self.path, &mut None, false)?;
+            let result = verify_pack::check(store, &self.path, &mut None, false);
             if !self.unchanged() {
-                return Err(Error::invalid("pack changed during verification"));
+                let stale = io::Error::new(io::ErrorKind::Interrupted, "pack changed during verification");
+                return Err(Error::io("verify pack", &self.path, stale));
             }
+            result?;
             self.verified = true;
         }
         Ok(())
@@ -144,6 +146,10 @@ fn directory(path: &Path) -> bool {
 }
 
 pub(super) fn catalogs<H: HashKind>(dir: &Path) -> Result<Vec<Pack<H>>> {
+    inventory(dir, Vec::new())
+}
+
+fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>) -> Result<Vec<Pack<H>>> {
     let mut packs = Vec::new();
     if !directory(dir) {
         return Ok(packs);
@@ -156,10 +162,21 @@ pub(super) fn catalogs<H: HashKind>(dir: &Path) -> Result<Vec<Pack<H>>> {
         let path = idx.with_extension("pack");
         let Some(pack) = Stamp::get(&path)? else { continue };
         let Some(index) = Stamp::get(&idx)? else { continue };
+        // Repack already inflated and verified the installed replacement.
+        // Reuse that proof only for the identical, still pinned file pair.
+        if let Some(slot) = replacements
+            .iter()
+            .position(|prior| prior.path == path && prior.pack == pack && prior.index == index && prior.pinned())
+        {
+            packs.push(replacements.swap_remove(slot));
+            continue;
+        }
         let bytes = fs::read(&idx).map_err(|e| Error::io("read", &idx, e))?;
         let catalog = PackIndex::<H>::parse(path.clone(), bytes)?;
         catalog.verify_checksum()?;
-        if idx.file_name().is_none_or(|name| name.as_bytes() != format!("pack-{}.idx", catalog.checksum()).as_bytes()) {
+        let Some(stem) = idx.file_stem().map(OsStrExt::as_bytes) else { continue };
+        let name = stem.strip_prefix(b"pack-").or_else(|| stem.strip_prefix(b"loose-"));
+        if name != Some(catalog.checksum().hex().as_str().as_bytes()) {
             continue;
         }
         packs.push(Pack { path, pack, index, index_path: idx, catalog, verified: false, pin: None });
@@ -167,11 +184,37 @@ pub(super) fn catalogs<H: HashKind>(dir: &Path) -> Result<Vec<Pack<H>>> {
     Ok(packs)
 }
 
+/// A concurrent repack may have removed the loose copy since enumeration.
+/// Require a complete, verified read by ID, but never transfer permission
+/// to unlink to the replacement (even if it is loose again).
+pub(super) fn inspect_candidate<H: HashKind>(
+    store: &ObjectStore<H>,
+    path: &Path,
+    id: &Id<H>,
+) -> Result<Option<ObjectKind>> {
+    match Inspection::loose(path, id, &mut io::sink()) {
+        Ok(kind) => Ok(Some(kind)),
+        Err(e) if matches!(e.reason(), Reason::Io { source, .. } if source.kind() == io::ErrorKind::NotFound) => {
+            store.stream(id, &mut io::sink())?;
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub(super) fn duplicates<H: HashKind>(ctx: &mut Context<'_>, dry: bool) -> Result<ExitStatus> {
+    duplicates_with(ctx, dry, Vec::<Pack<H>>::new())
+}
+
+pub(super) fn duplicates_with<H: HashKind>(
+    ctx: &mut Context<'_>,
+    dry: bool,
+    replacements: Vec<Pack<H>>,
+) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
     let pack_dir = root.join("pack");
-    let mut packs = catalogs::<H>(&pack_dir)?;
+    let mut packs = inventory(&pack_dir, replacements)?;
     let mut candidates = Vec::new();
     count_objects::loose_files::<H>(root, |path, id| {
         let Some(id) = id else { return Ok(()) };
@@ -184,9 +227,14 @@ pub(super) fn duplicates<H: HashKind>(ctx: &mut Context<'_>, dry: bool) -> Resul
                 continue;
             }
             let Some(stamp) = Stamp::get(path)? else { break };
-            pack.verify(&store)?;
-            Inspection::loose(path, &id, &mut io::sink())?;
-            if stamp.matches(path) && directory(parent) {
+            if let Err(err) = pack.verify(&store) {
+                if !pack.unchanged() {
+                    // No longer a basis for deletion. Leave the loose copy alone.
+                    break;
+                }
+                return Err(err);
+            }
+            if inspect_candidate(&store, path, &id)?.is_some() && stamp.matches(path) && directory(parent) {
                 candidates.push((id, stamp, slot));
             }
             break;
@@ -241,4 +289,33 @@ pub(super) fn duplicates<H: HashKind>(ctx: &mut Context<'_>, dry: bool) -> Resul
         }
     }
     Ok(ExitStatus::Success)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fori_odb::{PackOptions, ReceiveOptions, StoreOptions};
+
+    #[test]
+    fn loose_moved_to_pack() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("fori-prune-retry-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        fs::create_dir(root.join("pack"))?;
+        let store = ObjectStore::<Sha1>::open(&root, &StoreOptions::default())?;
+        let id = store.write(ObjectKind::Blob, b"written during gc")?;
+        let mut path = PathBuf::new();
+        crate::prune::loose_path(&root, id, &mut path)?;
+        assert_eq!(inspect_candidate(&store, &path, &id)?, Some(ObjectKind::Blob));
+        let mut pack = Vec::new();
+        store.write_pack(&[id], &[], &PackOptions::default(), &mut pack)?;
+        fs::remove_file(&path)?;
+        assert!(inspect_candidate(&store, &path, &id).is_err());
+        let other = ObjectStore::<Sha1>::open(&root, &StoreOptions::default())?;
+        other.receive_pack(pack.as_slice(), &ReceiveOptions::default())?;
+        assert_eq!(inspect_candidate(&store, &path, &id)?, None);
+        fs::write(&path, b"corrupt")?;
+        assert!(inspect_candidate(&store, &path, &id).is_err());
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 }

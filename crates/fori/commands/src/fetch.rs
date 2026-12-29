@@ -36,6 +36,7 @@ struct Options {
     verbose: bool,
     no_head: bool,
     append: bool,
+    no_recurse: bool,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -56,6 +57,8 @@ pub(crate) fn action(command: &[u8], args: &[OsString]) -> Vec<u8> {
 
 pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) -> Result<ExitStatus> {
     let mut opts = Options::default();
+    let mut all = None;
+    let mut write_graph = None;
     let mut stdin = false;
     let mut positional = Vec::new();
     let mut options = true;
@@ -106,8 +109,12 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
             b"--no-append" => opts.append = false,
             b"--write-fetch-head" => opts.no_head = false,
             b"--no-write-fetch-head" => opts.no_head = true,
+            b"--all" => all = Some(true),
+            b"--no-all" => all = Some(false),
+            b"--write-commit-graph" => write_graph = Some(true),
+            b"--no-write-commit-graph" => write_graph = Some(false),
             b"--no-auto-maintenance" | b"--no-auto-gc" => (),
-            b"--no-recurse-submodules" | b"--recurse-submodules=no" => (),
+            b"--no-recurse-submodules" | b"--recurse-submodules=no" => opts.no_recurse = true,
             b"--quiet" | b"-q" => opts.quiet = true,
             b"--verbose" | b"-v" => opts.verbose = true,
             _ => return Err(Error::unsupported("fetch option")),
@@ -115,7 +122,7 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
     }
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
-    if config.boolean("fetch.writecommitgraph", false)? {
+    if write_graph.unwrap_or(config.boolean("fetch.writecommitgraph", false)?) {
         return Err(Error::unsupported("fetch.writeCommitGraph"));
     }
     if let Some(raw) = config.raw("fetch.output")
@@ -125,6 +132,41 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
             "invalid value for 'fetch.output': '{}'",
             String::from_utf8_lossy(raw.unwrap_or_default())
         )));
+    }
+    if all.unwrap_or(positional.is_empty() && config.boolean("fetch.all", false)?) {
+        if !positional.is_empty() || stdin {
+            return Err(Error::invalid("fetch --all does not take a repository or refspecs"));
+        }
+        let mut remotes = Vec::new();
+        for name in config::ordered_names(config) {
+            let remote = config::fetch_remote(config, Some(layout), Some(name))?;
+            let skip = remote
+                .field(config, b".skipfetchall")?
+                .last()
+                .copied()
+                .or(remote.field(config, b".skipdefaultupdate")?.last().copied());
+            if skip.map(|v| fori_repo::config_boolean(Some(v))).transpose()?.unwrap_or(false) {
+                continue;
+            }
+            if name.starts_with(b"-") {
+                return Err(Error::invalid("invalid remote name"));
+            }
+            transfer::check_url(config, &remote.url)?;
+            if remote.field(config, b".partialclonefilter")?.last().is_some_and(|v| *v != b"blob:none") {
+                return Err(Error::unsupported("partial clone filter"));
+            }
+            if remote.field(config, b".tagopt")?.last().is_some_and(|v| !matches!(*v, b"--tags" | b"--no-tags")) {
+                return Err(Error::unsupported("remote tag policy"));
+            }
+            remotes.push(name);
+        }
+        if let [name] = remotes.as_slice() {
+            positional.push(*name);
+        } else {
+            let names: Vec<OsString> =
+                remotes.iter().map(|name| std::ffi::OsStr::from_bytes(name).to_owned()).collect();
+            return multiple(ctx, &opts, &names);
+        }
     }
     let mut rest = positional.into_iter();
     let remote = config::fetch_remote(config, Some(layout), rest.next())?;
@@ -204,13 +246,69 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
         }
     }
     let peer = transfer::open(config, &ctx.cwd, &remote.url)?;
-    let request = Request { action, opts, remote, specs, configured };
+    let request = Request { action, opts, remote: &remote, specs, configured };
     let mut output = Vec::new();
     let status = match layout.format {
         Format::Sha1 => fetch::<Sha1>(ctx, request, peer, &mut output),
         Format::Sha256 => fetch::<Sha256>(ctx, request, peer, &mut output),
     }?;
     ctx.out.write_all(&output).map_err(crate::output_error)?;
+    Ok(status)
+}
+
+fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString]) -> Result<ExitStatus> {
+    if opts.atomic || opts.depth.is_some() || opts.filter || opts.set_upstream {
+        return Err(Error::invalid("incompatible options for multiple fetch"));
+    }
+    // Git builtin/fetch.c:fetch_multiple clears the head once; each
+    // child appends and keeps its own reflog action and transaction.
+    if !opts.append && !opts.dry_run && !opts.no_head {
+        match ctx.repo.layout.format {
+            Format::Sha1 => fetch_head::<Sha1>(ctx, &[], b"", false)?,
+            Format::Sha256 => fetch_head::<Sha256>(ctx, &[], b"", false)?,
+        }
+    }
+    let mut child: Vec<OsString> = vec!["--append".into(), "--no-auto-gc".into(), "--no-write-commit-graph".into()];
+    // Git builtin/fetch.c:add_options_to_argv canonicalizes aliases and
+    // flag order. The resulting command is visible in tracking reflogs.
+    for (enabled, flag) in [
+        (opts.dry_run, "--dry-run"),
+        (opts.prune == Some(true), "--prune"),
+        (opts.prune == Some(false), "--no-prune"),
+        (opts.prune_tags == Some(true), "--prune-tags"),
+        (opts.prune_tags == Some(false), "--no-prune-tags"),
+        (opts.force, "--force"),
+        (opts.keep, "--keep"),
+        (opts.no_recurse, "--no-recurse-submodules"),
+        (opts.tags == Tags::All, "--tags"),
+        (opts.tags == Tags::None, "--no-tags"),
+        (opts.verbose, "-v"),
+        (opts.quiet, "-q"),
+        (opts.no_head, "--no-write-fetch-head"),
+        (opts.porcelain, "--porcelain"),
+    ] {
+        if enabled {
+            child.push(flag.into());
+        }
+    }
+    let mut status = ExitStatus::Success;
+    for name in names {
+        if !opts.quiet && !opts.porcelain {
+            ctx.line(&[b"Fetching ".as_slice(), name.as_bytes()].concat())?;
+        }
+        child.push(name.clone());
+        match run(ctx, &child) {
+            Ok(ExitStatus::Success) => (),
+            other => {
+                if let Err(error) = other {
+                    eprintln!("fatal: {error}");
+                }
+                eprintln!("error: could not fetch {}", name.to_string_lossy());
+                status = ExitStatus::Failure;
+            }
+        }
+        child.pop();
+    }
     Ok(status)
 }
 
@@ -233,7 +331,7 @@ fn prefetch(specs: &[Spec<'_>]) -> Vec<Vec<u8>> {
 struct Request<'a> {
     action: &'a [u8],
     opts: Options,
-    remote: Remote<'a>,
+    remote: &'a Remote<'a>,
     specs: Vec<Spec<'a>>,
     configured: Vec<Spec<'a>>,
 }
@@ -281,7 +379,7 @@ fn fetch<H: HashKind>(
         }
         options.promisor(Vec::new());
     }
-    let plan = Plan::select(&list, &remote, &specs, &configured, opts.tags)?;
+    let plan = Plan::select(&list, remote, &specs, &configured, opts.tags)?;
     let mut rows = updates::prepare(ctx, &*refs, &plan, opts.force)?;
     // Git odb/source-inmemory.c: an empty tree is already available to
     // FETCH_HEAD. Do not materialize it just because it was named by ID.

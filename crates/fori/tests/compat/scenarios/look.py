@@ -48,7 +48,11 @@ def revisions(r):
 def pretty_more(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'Longer example\n\nFrom body\n>From next\n\nCo-authored-by: Person <a@b>\nReviewed-by: Bob\n')
+    r.setup('tag', 'v1')
+    r.setup('branch', 'other')
     for fmt in ['mboxrd', 'email', '%S %<(8,trunc)%s %>(8,ltrunc)%s %><(8,mtrunc)%s',
+                '%(decorate)', '%(decorate:prefix=,suffix=,tag=,separator=%x2C,pointer=->)',
+                '%(decorate:prefix=[,suffix=],separator=; ,pointer=:,tag=@)',
                 '%<(7)%an|%>(7)%an|%><(7)%an', '%(trailers)', '%(trailers:key=Reviewed-by,valueonly)',
                 '%(trailers:separator=%x2C,keyonly)', '%<(10)%h|%>|(24)%s', '%w(10,1,2)%s',
                 '%w(9)%s%w(0)%n%an', '%gD %gd %gs %gn %gN %gE', '%aQ:%Q:%Z:%xww']:
@@ -348,6 +352,62 @@ def unmerged(r):
         yield step('ls-files', *args)
 
 
+def mailmap_config(r):
+    seed(r)
+    r.write('aliases', b'Correct <correct@a> Test <test@example.org>\n')
+    r.setup('add', 'aliases')
+    r.setup('commit', '-qm', 'aliases')
+    r.write('.mailmap', b'Other <other@b> Test <test@example.org>\n')
+    for source in ['mailmap.file=aliases', 'mailmap.blob=HEAD:aliases', 'mailmap.blob=bogus', 'mailmap.file=missing']:
+        yield step('-c', source, 'log', '-1', '--format=%aN %aE %cN %cE %an %ae')
+        yield step('-c', source, 'show', '-s', '--format=fuller')
+
+
+def stale_stat(r):
+    seed(r)
+    r.setup('rm', '--cached', '-q', 'a')
+    r.setup('read-tree', 'HEAD')
+    for args in [('diff-files',), ('diff-files', '--name-only'), ('diff-files', '--quiet'),
+                 ('diff-index', 'HEAD', '--', 'a'), ('diff-files', '-p')]:
+        yield step(*args)
+    r.write('a', b'staged\n')
+    r.setup('add', 'a')
+    r.write('a', b'work\n')
+    for args in [(), ('-R',), ('--cached',), ('HEAD',), ('--default-prefix',), ('--no-prefix',)]:
+        yield step('-c', 'diff.mnemonicprefix=true', 'diff', *args)
+
+
+def coverage(r):
+    tracking(r)
+    r.setup('branch', 't')
+    for flag in ['--abbrev', '--abbrev=0', '--no-abbrev', '--abbrev=36']:
+        yield step('branch', '-v', '--list', flag, 't')
+    yield step('branch', '--sort=-refname', '--no-sort', '--sort=refname')
+    yield step('-c', 'branch.sort=-refname', 'branch', '--no-sort')
+    yield step('branch', '--forked', 'origin/*', '--format=%(refname:short)')
+    yield step('branch', '--forked', 'origin/main', '--format=%(refname:short)')
+    yield step('branch', '--forked', 'origin', '--format=%(refname:short)')
+    yield step('branch', '--forked', 'origin/*', 'm*', '--format=%(refname:short)')
+    yield step('branch', '--forked', 'origin/*', '--forked', 'topic', '--format=%(refname:short)')
+    yield step('log', '-g', '--format=%gd %H %gs', '-2', 'HEAD')
+    yield step('diff-tree', '-s', '--format=%s', 'HEAD')
+    yield step('diff-tree', '-s', '--format=%s', 'HEAD^')
+    yield step('diff-tree', '-s', '--format=%s', 'HEAD^^')
+    yield step('rev-list', '--stdin', data=b'HEAD\n^topic\n')
+    yield step('rev-list', '--stdin', '--count', data=b'HEAD\n')
+    yield step('rev-list', '--objects', '--quiet', 'HEAD')
+    for name in ['ab', 'cd', 'ef', 'gg', 'hh', 'jj', 'kk', 'll', 'mm', 'nn', 'pp', 'qq', 'rr']:
+        r.setup('branch', name)
+    yield step('branch', '--column=column')
+    args = ['rev-list', '--objects', '--stdin', '--not', '--exclude-hidden=fetch', '--all',
+            '--alternate-refs', '--quiet', '--connectivity-check=full']
+    tree = r.setup('rev-parse', 'HEAD^{tree}').strip().decode()
+    tip = r.setup('commit-tree', tree, '-p', 'HEAD', '-m', 'incoming')
+    yield step(*args, data=tip)
+    yield step(*args, data=r.setup('rev-parse', 'HEAD'))
+    yield step(*args, data=b'f'*(len(tip.strip()))+b'\n')
+
+
 def branches(r):
     yield step('-c', 'branch.autoSetupRebase=bogus', 'branch')
     yield step('-c', 'branch.sort=bad-sort', 'branch')
@@ -551,7 +611,7 @@ def random_walk(r):
                        rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+cases = {'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,

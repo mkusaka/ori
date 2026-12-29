@@ -13,6 +13,8 @@ struct Plan {
     stdout: bool,
     revs: bool,
     all: bool,
+    include_tag: bool,
+    progress: bool,
     prefix: Option<OsString>,
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -41,7 +43,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 opts.reuse_objects = false;
                 opts.reuse_deltas = false;
             }
-            b"--quiet" | b"-q" | b"--no-progress" => (),
+            b"--quiet" | b"-q" | b"--no-progress" => plan.progress = false,
+            b"--progress" => plan.progress = true,
+            b"--include-tag" => plan.include_tag = true,
+            b"--no-include-tag" => plan.include_tag = false,
             bytes if bytes.starts_with(b"--window=") => opts.window = revision::number(&bytes[9..])?,
             bytes if bytes.starts_with(b"--depth=") => opts.depth = revision::number(&bytes[8..])?,
             bytes if bytes.starts_with(b"--threads=") => opts.threads = revision::number(&bytes[10..])?,
@@ -74,10 +79,16 @@ struct Selection<H: HashKind> {
 fn produce<H: HashKind>(ctx: &mut Context<'_>, plan: Plan) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let selection = select(ctx, &store, &plan, io::stdin().lock())?;
-    if let Some(mut name) = plan.prefix {
+    if plan.progress && !selection.ids.is_empty() {
+        let count = selection.ids.iter().collect::<HashSet<_>>().len();
+        eprintln!("Enumerating objects: {}, done.", selection.ids.len());
+        progress("Counting", count);
+    }
+    let stats = if let Some(mut name) = plan.prefix {
         let storage = ctx.storage()?;
         let mut file = TempFile::new(&ctx.repo.layout.objects_dir, FileMode::ReadOnly)?;
-        let checksum = store.write_pack(&selection.ids, &[], &plan.opts, io::BufWriter::new(&mut file))?;
+        let (checksum, stats) =
+            store.write_pack_stats(&selection.ids, &[], &plan.opts, io::BufWriter::new(&mut file))?;
         file.file_mut().rewind().map_err(|e| Error::io("rewind pack", file.path(), e))?;
         name.push(format!("-{checksum}.pack"));
         let options = ReceiveOptions {
@@ -89,8 +100,18 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, plan: Plan) -> Result<ExitStatus>
         };
         store.receive_pack(file.file(), &options)?;
         ctx.line(checksum.hex().as_bytes())?;
+        stats
     } else {
-        store.write_pack(&selection.ids, &selection.bases, &plan.opts, &mut ctx.out)?;
+        store.write_pack_stats(&selection.ids, &selection.bases, &plan.opts, &mut ctx.out)?.1
+    };
+    if plan.progress {
+        if stats.candidates > 1 {
+            progress("Compressing", stats.candidates);
+        }
+        eprintln!(
+            "Total {} (delta {}), reused {} (delta {}), pack-reused 0 (from 0)",
+            stats.objects, stats.deltas, stats.reused, stats.reused_deltas
+        );
     }
     Ok(ExitStatus::Success)
 }
@@ -157,7 +178,61 @@ fn select<H: HashKind>(
         selection.bases = closure(store, &mut history, &selection.bases, &mut seen)?;
         selection.ids = closure(store, &mut history, &selection.ids, &mut seen)?;
     }
+    if plan.include_tag && !selection.ids.is_empty() {
+        include_tags(ctx, store, &mut selection.ids)?;
+    }
     Ok(selection)
+}
+
+fn progress(phase: &str, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let mut last = None;
+    for percentage in 0..=100u128 {
+        let n = (percentage * count as u128).div_ceil(100).max(1);
+        if last != Some(n) {
+            let percent = n * 100 / count as u128;
+            eprint!("{phase} objects: {percent:3}% ({n}/{count})\r");
+            last = Some(n);
+        }
+    }
+    eprintln!("{phase} objects: 100% ({count}/{count}), done.");
+}
+
+// Only the peeled target decides membership. A nested tag can name an
+// intermediate tag that has no ref of its own.
+fn include_tags<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, ids: &mut Vec<Id<H>>) -> Result<()> {
+    let mut selected: HashSet<_> = ids.iter().copied().collect();
+    let mut reader = store.reader();
+    let mut bytes = Vec::new();
+    let mut chain = Vec::new();
+    let mut visiting = HashSet::new();
+    ranges::ref_pages(revision::refs::<H>(&ctx.repo.layout)?.as_ref(), b"refs/tags/", |page| {
+        for row in page.rows() {
+            let mut id = row.id;
+            if selected.contains(&id) || reader.header(&id)?.0 != ObjectKind::Tag {
+                continue;
+            }
+            chain.clear();
+            visiting.clear();
+            loop {
+                if !visiting.insert(id) || reader.read(&id, &mut bytes)? != ObjectKind::Tag {
+                    return Err(Error::corrupt("invalid tag chain"));
+                }
+                chain.push(id);
+                let tag = Tag::<H>::parse(&bytes)?;
+                id = tag.target;
+                if tag.kind != ObjectKind::Tag {
+                    break;
+                }
+            }
+            if selected.contains(&id) {
+                ids.extend(chain.iter().copied().filter(|id| selected.insert(*id)));
+            }
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn closure<H: HashKind>(

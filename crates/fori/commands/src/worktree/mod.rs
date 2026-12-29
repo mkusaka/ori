@@ -37,6 +37,22 @@ pub(crate) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+// A registration outlives a missing worktree. Resolve the existing
+// prefix, including any .. components in a relative backlink.
+fn resolve_root(path: &Path) -> Result<PathBuf> {
+    for ancestor in path.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(base) => {
+                let tail = path.strip_prefix(ancestor).map_err(|_| Error::invalid("invalid worktree path"))?;
+                return Ok(if tail.as_os_str().is_empty() { base } else { base.join(tail) });
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound && ancestor.file_name().is_some() => (),
+            Err(e) => return Err(Error::io("resolve worktree path", ancestor, e)),
+        }
+    }
+    Err(Error::invalid("invalid worktree path"))
+}
+
 pub(crate) fn registrations(ctx: &Context<'_>) -> Result<Vec<Registration>> {
     let layout = &ctx.repo.layout;
     let dir = layout.common_dir.clone();
@@ -68,8 +84,7 @@ pub(crate) fn registrations(ctx: &Context<'_>) -> Result<Vec<Registration>> {
             root.pop();
         }
         if root.is_relative() {
-            root = dir.join(root);
-            root = root.canonicalize().map_err(|e| Error::io("resolve worktree path", &root, e))?;
+            root = resolve_root(&dir.join(root))?;
         }
         let head = [b"worktrees/".as_slice(), item.file_name().as_bytes(), b"/HEAD"].concat();
         out.push(Registration { dir, root, head, main: false, bare: false });

@@ -1,6 +1,7 @@
 //! Preflight the scan before taking index.lock; revalidate the image under it.
 //! As in Git builtin/add.c:536, clean filters observe the held lock.
 //! Only completed loose objects can remain after a failure before index publication.
+pub(super) mod patch;
 use crate::{
     Context, ExitStatus, output_error,
     stage::Snapshot,
@@ -25,7 +26,12 @@ struct Options<'a> {
     chmod: Option<bool>,
     refresh: bool,
     renormalize: bool,
+    no_warn_embedded: bool,
+    verbose: bool,
+    ignore_errors: bool,
+    ignore_missing: bool,
     paths: Vec<&'a [u8]>,
+    removed: &'a [Vec<u8>],
 }
 
 impl Options<'_> {
@@ -49,7 +55,9 @@ impl Options<'_> {
         }
     }
     fn listing(&self) -> Untracked {
-        if self.update {
+        if !self.removed.is_empty() {
+            Untracked::Unfiltered
+        } else if self.update {
             Untracked::No
         } else if self.force {
             Untracked::Unfiltered
@@ -60,7 +68,14 @@ impl Options<'_> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let mut opts = Options::default();
+    let mut opts = Options {
+        ignore_errors: ctx
+            .repo
+            .config
+            .boolean("add.ignoreerrors", ctx.repo.config.boolean("add.ignore-errors", false)?)?,
+        ..Default::default()
+    };
+    let mut mode = None;
     let mut literal = false;
     let mut from_file = None;
     let mut nul = false;
@@ -72,9 +87,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"-A" | b"--all" => opts.all = true,
             b"-u" | b"--update" => opts.update = true,
             b"-n" | b"--dry-run" => opts.dry = true,
+            b"-v" | b"--verbose" => opts.verbose = true,
+            b"--ignore-errors" | b"--no-ignore-errors" => opts.ignore_errors = arg == "--ignore-errors",
+            b"--interactive" | b"-i" | b"--patch" | b"-p" if opts.dry => {
+                return Err(Error::invalid("options '--dry-run' and '--interactive' cannot be used together"));
+            }
+            b"-p" | b"--patch" => mode = Some(patch::Mode::Patch),
+            b"-e" | b"--edit" => mode = Some(patch::Mode::Edit),
             b"-N" | b"--intent-to-add" => opts.intent = true,
             b"-f" | b"--force" => opts.force = true,
             b"--refresh" => opts.refresh = true,
+            b"--no-warn-embedded-repo" => opts.no_warn_embedded = true,
+            b"--warn-embedded-repo" => opts.no_warn_embedded = false,
+            b"--ignore-missing" => opts.ignore_missing = true,
             b"--renormalize" => opts.renormalize = true,
             b"--chmod=+x" => opts.chmod = Some(true),
             b"--chmod=-x" => opts.chmod = Some(false),
@@ -90,48 +115,34 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             path => opts.paths.push(path),
         }
     }
-    let mut input = Vec::new();
-    let mut decoded = Vec::new();
-    if let Some(file) = from_file {
-        use std::io::{self, Read};
-        if !opts.paths.is_empty() {
-            return Err(Error::invalid("'--pathspec-from-file' and pathspec arguments cannot be used together"));
+    if let Some(mode) = mode {
+        if opts.dry
+            || opts.intent
+            || opts.chmod.is_some()
+            || opts.update
+            || opts.all
+            || opts.refresh
+            || opts.renormalize
+            || from_file.is_some()
+            || nul
+            || opts.ignore_missing
+            || opts.force
+            || opts.verbose
+        {
+            return Err(Error::unsupported("combined patch staging"));
         }
-        let path = ctx.cwd.join(file);
-        let source: Box<dyn Read> = if file == "-" {
-            Box::new(io::stdin().lock())
-        } else {
-            Box::new(fs::File::open(&path).map_err(|e| Error::io("open", &path, e))?)
+        ctx.root()?;
+        let specs =
+            opts.paths.iter().map(|path| normalize(&ctx.repo.layout.prefix, path)).collect::<Result<Vec<_>>>()?;
+        return match ctx.repo.layout.format {
+            Format::Sha1 => patch::select(ctx, Snapshot::<Sha1>::read(&ctx.repo.layout.index_file)?, &specs, mode),
+            Format::Sha256 => patch::select(ctx, Snapshot::<Sha256>::read(&ctx.repo.layout.index_file)?, &specs, mode),
         };
-        const LIMIT: u64 = 64 * 1024 * 1024;
-        source.take(LIMIT + 1).read_to_end(&mut input).map_err(|e| Error::io("read", &path, e))?;
-        if input.len() as u64 > LIMIT {
-            return Err(Error::unsupported("large pathspec file"));
-        }
-        if !input.is_empty() {
-            let paths = if nul {
-                input.as_slice()
-            } else {
-                for raw in input.strip_suffix(b"\n").unwrap_or(&input).split(|&c| c == b'\n') {
-                    let path = raw.strip_suffix(b"\r").unwrap_or(raw);
-                    let start = decoded.len();
-                    crate::update_index::decode(path, false, &mut decoded)?;
-                    if decoded.get(start..).is_none_or(|s| s.contains(&0)) {
-                        return Err(Error::invalid("NUL in pathspec"));
-                    }
-                    decoded.push(0);
-                }
-                decoded.as_slice()
-            };
-            for path in paths.strip_suffix(&[0]).unwrap_or(paths).split(|&c| c == 0) {
-                if path.is_empty() {
-                    return Err(Error::invalid("empty pathspec"));
-                }
-                opts.paths.push(path);
-            }
-        }
-    } else if nul {
-        return Err(Error::invalid("--pathspec-file-nul requires --pathspec-from-file"));
+    }
+    let (mut input, mut decoded) = (Vec::new(), Vec::new());
+    file_paths(ctx, from_file, nul, &mut input, &mut decoded, &mut opts.paths)?;
+    if opts.ignore_missing && !opts.dry {
+        return Err(Error::invalid("the option '--ignore-missing' requires '--dry-run'"));
     }
     if opts.refresh && (opts.intent || opts.renormalize || opts.chmod.is_some()) {
         return Err(Error::unsupported("combined add --refresh"));
@@ -147,6 +158,58 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
+pub(super) fn file_paths<'a>(
+    ctx: &Context<'_>,
+    from_file: Option<&OsStr>,
+    nul: bool,
+    input: &'a mut Vec<u8>,
+    decoded: &'a mut Vec<u8>,
+    specs: &mut Vec<&'a [u8]>,
+) -> Result<()> {
+    if let Some(file) = from_file {
+        use std::io::{self, Read};
+        if !specs.is_empty() {
+            return Err(Error::invalid("'--pathspec-from-file' and pathspec arguments cannot be used together"));
+        }
+        let path = ctx.cwd.join(file);
+        let source: Box<dyn Read> = if file == "-" {
+            Box::new(io::stdin().lock())
+        } else {
+            Box::new(fs::File::open(&path).map_err(|e| Error::io("open", &path, e))?)
+        };
+        const LIMIT: u64 = 64 * 1024 * 1024;
+        source.take(LIMIT + 1).read_to_end(input).map_err(|e| Error::io("read", &path, e))?;
+        if input.len() as u64 > LIMIT {
+            return Err(Error::unsupported("large pathspec file"));
+        }
+        if !input.is_empty() {
+            let paths = if nul {
+                input.as_slice()
+            } else {
+                for raw in input.strip_suffix(b"\n").unwrap_or(input).split(|&c| c == b'\n') {
+                    let path = raw.strip_suffix(b"\r").unwrap_or(raw);
+                    let start = decoded.len();
+                    crate::update_index::decode(path, false, decoded)?;
+                    if decoded.get(start..).is_none_or(|s| s.contains(&0)) {
+                        return Err(Error::invalid("NUL in pathspec"));
+                    }
+                    decoded.push(0);
+                }
+                decoded.as_slice()
+            };
+            for path in paths.strip_suffix(&[0]).unwrap_or(paths).split(|&c| c == 0) {
+                if path.is_empty() {
+                    return Err(Error::invalid("empty pathspec"));
+                }
+                specs.push(path);
+            }
+        }
+    } else if nul {
+        return Err(Error::invalid("--pathspec-file-nul requires --pathspec-from-file"));
+    }
+    Ok(())
+}
+
 fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     if !opts.update && !opts.all && opts.paths.is_empty() {
         if ctx.repo.config.boolean("advice.addemptypathspec", true)? {
@@ -160,8 +223,56 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     }
     let mut opts = opts;
     opts.update |= opts.refresh || opts.renormalize;
-    let specs = opts.paths.iter().map(|path| normalize(&ctx.repo.layout.prefix, path)).collect::<Result<Vec<_>>>()?;
     let root = ctx.root()?;
+    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let mut specs = Vec::with_capacity(opts.paths.len());
+    for &path in &opts.paths {
+        if path.is_empty() {
+            return Err(Error::invalid(
+                "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
+            ));
+        }
+        if opts.refresh
+            && let Some(raw) = path.strip_prefix(b":(icase)")
+        {
+            let name = normalize(&ctx.repo.layout.prefix, raw)?;
+            let before = specs.len();
+            for slot in base.index.slots() {
+                let entry = base.index.entry(slot)?;
+                if name.is_empty()
+                    || (entry.path.get(..name.len()).is_some_and(|s| s.eq_ignore_ascii_case(&name))
+                        && matches!(entry.path.get(name.len()), None | Some(b'/')))
+                {
+                    specs.push(entry.path.to_vec());
+                }
+            }
+            if specs.len() == before {
+                return Err(Error::invalid(format!(
+                    "pathspec '{}' did not match any files",
+                    String::from_utf8_lossy(path)
+                )));
+            }
+        } else if path.starts_with(b"/") {
+            let root = root.as_os_str().as_bytes();
+            let Some(prefix) = path.get(..root.len()) else { return Err(Error::invalid("path outside repository")) };
+            if prefix != root
+                && !(ctx.repo.config.boolean("core.ignorecase", false)? && prefix.eq_ignore_ascii_case(root))
+            {
+                return Err(Error::invalid("path outside repository"));
+            }
+            let tail = path.get(root.len()..).ok_or_else(|| Error::invalid("absolute path"))?;
+            if tail.is_empty() || tail == b"/" {
+                specs.push(Vec::new());
+            } else {
+                specs.push(normalize(
+                    b"",
+                    tail.strip_prefix(b"/").ok_or_else(|| Error::invalid("path outside repository"))?,
+                )?);
+            }
+        } else {
+            specs.push(normalize(&ctx.repo.layout.prefix, path)?);
+        }
+    }
     let recursive = !opts.update
         && (specs.is_empty()
             || specs.iter().any(|name| {
@@ -169,7 +280,6 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             }));
     // Discover nested repositories before even touching index.lock. No content
     // reads or filters precede the lock, and it protects the exact scanned image.
-    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     if ctx.repo.config.raw("core.fsmonitor").is_some() {
         crate::effects::index::check_write_config(ctx)?;
     }
@@ -210,7 +320,7 @@ fn gitlink<H: HashKind>(ctx: &Context<'_>, path: &[u8]) -> Result<Option<fori_co
         fori_repo::DiscoverOptions { git_dir: Some(&git_dir), worktree: Some(&root), overrides: &ctx.overrides };
     let repo = fori_repo::Repository::discover_with(&root, &options)?;
     if repo.layout.format != ctx.repo.layout.format {
-        return Err(Error::unsupported("different gitlink object format"));
+        return Err(Error::invalid("cannot add a submodule of a different hash algorithm"));
     }
     Ok(crate::revision::head::<H>(&repo.layout)?.id)
 }
@@ -245,16 +355,18 @@ pub(super) fn tracked<H: HashKind>(
     ctx: &mut Context<'_>,
     base: Snapshot<H>,
 ) -> Result<(working::LockedIndex<H>, Updates<H>)> {
-    selected(ctx, base, &[])
+    selected(ctx, base, &[], &[])
 }
 
 pub(super) fn selected<H: HashKind>(
     ctx: &mut Context<'_>,
     base: Snapshot<H>,
     specs: &[Vec<u8>],
+    removed: &[Vec<u8>],
 ) -> Result<(working::LockedIndex<H>, Updates<H>)> {
-    let watch = crate::monitor::query(&ctx.repo, &base)?;
-    let opts = Options { update: true, ..Options::default() };
+    let mut watch = crate::monitor::query(&ctx.repo, &base)?;
+    watch.reuse &= removed.is_empty();
+    let opts = Options { update: true, removed, ..Options::default() };
     let (reservation, updates, status) = plan(ctx, &base, &opts, specs, None, watch)?;
     if status != ExitStatus::Success {
         return Err(Error::invalid("cannot stage selected paths"));
@@ -267,16 +379,36 @@ pub(super) fn update_paths<H: HashKind>(
     base: Snapshot<H>,
     specs: &[Vec<u8>],
     add: bool,
+    skip_removals: &[Vec<u8>],
 ) -> Result<ExitStatus> {
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse = false;
     let opts = Options { update: !add, force: add, ..Default::default() };
     let (reservation, mut updates, status) = plan(ctx, &base, &opts, specs, None, watch)?;
     updates.updated_skipworktree = true;
+    for path in skip_removals {
+        updates.push(path, Action::Remove);
+    }
     if !updates.is_empty() {
         reservation.bind(base)?.check(ctx, updates)?.publish(ctx)?;
     }
     Ok(status)
+}
+
+// --ignore-missing is used by submodule add to test an as-yet absent
+// checkout. Include ignore files in every existing parent of that name.
+fn ignored_missing<H: HashKind>(ctx: &Context<'_>, base: &Snapshot<H>, path: &[u8]) -> Result<bool> {
+    let mut rules = fori_repo::Ignore::open(&ctx.repo)?;
+    let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
+    let mut data = Vec::new();
+    for n in std::iter::once(0).chain(path.iter().enumerate().filter_map(|(n, &b)| (b == b'/').then_some(n))) {
+        let dir = path.get(..n).ok_or_else(|| Error::invalid("ignore parent"))?;
+        let file = if dir.is_empty() { b".gitignore".to_vec() } else { [dir, b"/.gitignore"].concat() };
+        if cleaner.read_raw(&file, &mut data)? {
+            rules.push(dir, OsStr::from_bytes(&file).into(), &data);
+        }
+    }
+    Ok(rules.check(path, false).is_some_and(|m| m.ignored))
 }
 
 fn plan<H: HashKind>(
@@ -314,7 +446,14 @@ fn plan<H: HashKind>(
         Literal::Untracked(stat) => (Scan::default(), 0, Some(stat)),
         Literal::Unmatched => (Scan::default(), 0, None),
     };
-    let untracked = || scan.untracked.iter().chain(single.and_then(|_| specs.first().map(Vec::as_slice)));
+    // A partial commit may name a path removed from the index but still
+    // in HEAD. Do not include unrelated untracked files under that spec.
+    let untracked = || {
+        scan.untracked
+            .iter()
+            .chain(single.and_then(|_| specs.first().map(Vec::as_slice)))
+            .filter(|path| opts.removed.is_empty() || opts.removed.binary_search_by(|p| p.as_slice().cmp(path)).is_ok())
+    };
     let mut cursor = base.index.cursor();
     cursor.seek(start)?;
     let mut seen = vec![(false, false); specs.len()];
@@ -334,7 +473,7 @@ fn plan<H: HashKind>(
     }
     let mut sparse = Vec::new();
     for (spec, (found, skipped)) in specs.iter().zip(seen) {
-        if found || untracked().any(|path| matches(spec, path)) {
+        if found || opts.removed.iter().any(|p| matches(spec, p)) || untracked().any(|path| matches(spec, path)) {
             continue;
         }
         if skipped {
@@ -362,8 +501,29 @@ fn plan<H: HashKind>(
                     continue;
                 }
             }
+            if opts.ignore_missing {
+                if !opts.force && ignored_missing(ctx, base, spec)? {
+                    use std::io::Write;
+                    if status == ExitStatus::Success {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "The following paths are ignored by one of your .gitignore files:"
+                        );
+                    }
+                    let _ = writeln!(std::io::stderr(), "{name}");
+                    status = ExitStatus::Failure;
+                }
+                continue;
+            }
             return Err(Error::invalid(format!("pathspec '{name}' did not match any files")));
         }
+    }
+    if status == ExitStatus::Failure && ctx.repo.config.boolean("advice.addignoredfile", true)? {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "hint: Use -f if you really want to add them.\nhint: Disable this message with \"git config set --global advice.addIgnoredFile false\""
+        );
     }
     if !sparse.is_empty() {
         use std::io::Write;
@@ -467,7 +627,8 @@ fn plan<H: HashKind>(
             cleaner.preflight(entry.path)?;
         }
     }
-    let mut advice = !links.is_empty() && ctx.repo.config.boolean("advice.addembeddedrepo", true)?;
+    let mut advice =
+        !opts.no_warn_embedded && !links.is_empty() && ctx.repo.config.boolean("advice.addembeddedrepo", true)?;
     // Unsupported conversions must not even change the directory timestamp.
     // Reserve only after every selected path passes, before the first clean filter.
     let reservation = working::LockedIndex::reserve(ctx, base)?;
@@ -475,10 +636,14 @@ fn plan<H: HashKind>(
     let mut updates = Updates::for_image(base);
     for (path, id, stat) in links {
         opts.check_chmod(path, &mut status);
-        if opts.dry {
+        if opts.dry || opts.verbose {
             show(ctx.out, path, false)?;
-        } else {
+        }
+        if !opts.dry {
             updates.push(path, Action::Stage(0, id, 0o160000, stat, Default::default()));
+        }
+        if opts.no_warn_embedded {
+            continue;
         }
         use std::io::Write;
         let mut err = std::io::stderr().lock();
@@ -515,9 +680,10 @@ fn plan<H: HashKind>(
                 }
                 opts.check_chmod(entry.path, &mut status);
                 if entry.mode != 0o160000 || id != entry.id {
-                    if opts.dry {
+                    if opts.dry || opts.verbose {
                         show(ctx.out, entry.path, false)?;
-                    } else {
+                    }
+                    if !opts.dry {
                         updates.push(entry.path, Action::Stage(0, id, 0o160000, dir.stat, Default::default()));
                     }
                 }
@@ -532,9 +698,10 @@ fn plan<H: HashKind>(
             if opts.refresh || opts.renormalize {
                 continue;
             }
-            if opts.dry {
+            if opts.dry || opts.verbose {
                 show(ctx.out, entry.path, true)?;
-            } else {
+            }
+            if !opts.dry {
                 updates.push(entry.path, Action::Remove);
             }
             continue;
@@ -555,7 +722,16 @@ fn plan<H: HashKind>(
         {
             continue;
         }
-        let read = cleaner.read(entry.path, file, &mut data)?;
+        let read = match cleaner.read(entry.path, file, &mut data) {
+            Ok(read) => read,
+            Err(e) if opts.ignore_errors && matches!(e.reason(), fori_core::Reason::Io { .. }) => {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "error: {e}");
+                status = ExitStatus::Failure;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let prior = if entry.stage != 0 {
             base.index.cursor().get(entry.path, 2)?.map(|ours| ours.mode)
         } else {
@@ -577,10 +753,13 @@ fn plan<H: HashKind>(
             }
         } else if opts.refresh {
             continue;
-        } else if opts.dry {
-            show(ctx.out, entry.path, false)?;
         } else {
-            updates.push(entry.path, Action::Stage(0, id, mode, read.stat.stat, Default::default()));
+            if opts.dry || opts.verbose {
+                show(ctx.out, entry.path, false)?;
+            }
+            if !opts.dry {
+                updates.push(entry.path, Action::Stage(0, id, mode, read.stat.stat, Default::default()));
+            }
         }
     }
     for path in untracked().filter(|p| selected(p) && !p.ends_with(b"/")) {
@@ -595,9 +774,10 @@ fn plan<H: HashKind>(
             opts.check_chmod(path, &mut status);
         }
         if opts.intent {
-            if opts.dry {
+            if opts.dry || opts.verbose {
                 show(ctx.out, path, false)?;
-            } else {
+            }
+            if !opts.dry {
                 let id = transaction.write(ObjectKind::Blob, b"")?;
                 let mode = opts.mode(working::mode(&file, None, policy)?);
                 let flags = fori_index::Flags { intent_to_add: true, ..Default::default() };
@@ -605,12 +785,22 @@ fn plan<H: HashKind>(
             }
             continue;
         }
-        let read = cleaner.read(path, &file, &mut data)?;
+        let read = match cleaner.read(path, &file, &mut data) {
+            Ok(read) => read,
+            Err(e) if opts.ignore_errors && matches!(e.reason(), fori_core::Reason::Io { .. }) => {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "error: {e}");
+                status = ExitStatus::Failure;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let mode = opts.mode(working::mode(&read.stat, None, policy)?);
         updates.filter_ran |= read.filter_ran;
-        if opts.dry {
+        if opts.dry || opts.verbose {
             show(ctx.out, path, false)?;
-        } else {
+        }
+        if !opts.dry {
             let id = transaction.write(ObjectKind::Blob, &data)?;
             let flags = fori_index::Flags { fsmonitor_valid: mode & 0o170000 == 0o100000, ..Default::default() };
             updates.push(path, Action::Stage(0, id, mode, read.stat.stat, flags));

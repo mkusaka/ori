@@ -12,6 +12,7 @@ use std::cell::RefCell;
 pub(super) mod checkout;
 mod commit;
 mod describe;
+pub(crate) mod restore;
 mod squash;
 pub(crate) mod stat;
 pub(crate) use checkout::Overlay;

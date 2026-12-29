@@ -5,10 +5,10 @@ mod cruft;
 use crate::multi_pack_index::Writer;
 use crate::prune_packed::{Pack, Stamp, catalogs};
 use crate::{Context, ExitStatus, count_objects, prune, prune_packed, ranges, revision};
-use fori_core::{Error, FileMode, Format, HashKind, Id, Result, Sha1, Sha256, TempFile};
+use fori_core::{Error, FileMode, Format, HashKind, Id, Reason, Result, Sha1, Sha256, TempFile};
 use fori_history::{Peel, peel};
 use fori_odb::{ObjectStore, PackOptions, ReceiveOptions, ReceivedPack};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Seek, Write};
@@ -177,6 +177,55 @@ pub(super) fn gc<H: HashKind>(
     prepare(ctx, opts)
 }
 
+pub(super) fn geometric_task<H: HashKind>(
+    ctx: &Context<'_>,
+    auto: bool,
+    expire_logs: bool,
+) -> Result<Option<Prepared<H>>> {
+    let cfg = &ctx.repo.config;
+    let limit = if auto { cfg.integer("maintenance.geometric-repack.auto", 6700)? } else { -1 };
+    if limit == 0 {
+        return Ok(None);
+    }
+    let factor = usize::try_from(cfg.integer("maintenance.geometric-repack.splitfactor", 2)?)
+        .ok()
+        .filter(|n| *n >= 2)
+        .ok_or_else(|| Error::invalid("invalid geometric split factor"))?;
+    let root = &ctx.repo.layout.objects_dir;
+    let mut weights = Vec::new();
+    for pack in catalogs::<H>(&root.join("pack"))? {
+        if plain(&pack.path) && Stamp::get(&pack.path.with_extension("mtimes"))?.is_none() {
+            weights.push(pack.catalog.count());
+        }
+    }
+    weights.sort_unstable();
+    let cut = split(&weights, factor)?;
+    if cut == 0 && limit > 0 && !crate::gc::too_many_loose::<H>(root, limit as usize) {
+        return Ok(None);
+    }
+    let mut opts = Options::defaults(ctx)?;
+    opts.local = true;
+    opts.delete = true;
+    opts.quiet = true;
+    opts.midx = cfg.boolean("core.multipackindex", true)?;
+    opts.expire_logs = expire_logs;
+    // If the entire geometry collapses, use the same protected full repack
+    // as GC, but leave loose expiration to GC's own prune pass.
+    opts.selection = if cut < weights.len() {
+        Selection::Geometric(factor)
+    } else if cfg.boolean("gc.cruftpacks", true)? {
+        Selection::Cruft
+    } else {
+        Selection::Loosen
+    };
+    if cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)?
+        || cfg.get("gc.maxcruftsize").is_some()
+    {
+        return Err(Error::unsupported("geometric maintenance pack layout"));
+    }
+    prepare(ctx, opts).map(Some)
+}
+
 fn prepare<H: HashKind>(ctx: &Context<'_>, opts: Options) -> Result<Prepared<H>> {
     let cfg = &ctx.repo.config;
     let storage = ctx.storage()?;
@@ -197,8 +246,17 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, opts: Options) -> Result<Prepared<H>>
     if ctx.repo.layout.precious_objects && opts.delete || ctx.repo.layout.partial_clone.is_some() {
         return Err(Error::unsupported("protected object store"));
     }
-    let store = ctx.objects::<H>()?;
-    let plan = plan(ctx, &store, &opts)?;
+    let mut store = ctx.objects::<H>()?;
+    // An overlapping repack can replace the inventory during verification.
+    // Retry once, only while planning is read-only, with no stale handles.
+    let plan = match plan(ctx, &store, &opts) {
+        Err(err) if matches!(err.reason(), Reason::Io { source, .. } if matches!(source.kind(), io::ErrorKind::Interrupted | io::ErrorKind::NotFound)) =>
+        {
+            store = ctx.objects::<H>()?;
+            plan(ctx, &store, &opts)?
+        }
+        result => result?,
+    };
     Ok(Prepared { store, options: opts, plan })
 }
 
@@ -215,7 +273,7 @@ pub(super) struct Old<H: HashKind> {
 }
 struct Plan<H: HashKind> {
     ids: Vec<Id<H>>,
-    loose: HashSet<Id<H>>,
+    loose: HashMap<Id<H>, Option<u32>>,
     old: Vec<Old<H>>,
     cruft: Option<cruft::Cruft<H>>,
     refs: Option<Vec<u8>>,
@@ -247,7 +305,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         }
         let (ids, old) = geometry(store, root, factor, retire)?;
         let refs = opts.server.then(|| server_refs(ctx, store)).transpose()?;
-        return Ok(Plan { ids, old, refs, midx, bitmap: None, cruft: None, loose: HashSet::new() });
+        return Ok(Plan { ids, old, refs, midx, bitmap: None, cruft: None, loose: HashMap::new() });
     }
     let mut old = Vec::new();
     let mut skip = HashSet::new();
@@ -266,7 +324,10 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
                 skip.insert(pack.catalog.id(i)?);
             }
         } else {
-            if opts.selection == Selection::Cruft || times.is_some() {
+            if opts.selection == Selection::Cruft
+                || times.is_some()
+                || opts.selection == Selection::Loosen && opts.expiry != 0
+            {
                 // Loosening an old cruft pack also retires its age sidecar;
                 // do not retire either file if its provenance is in doubt.
                 ages.packed(&pack, times)?;
@@ -305,17 +366,22 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     if u32::try_from(ids.len()).is_err() {
         return Err(Error::unsupported("too many objects for one pack"));
     }
-    let cruft =
-        if opts.selection == Selection::Cruft { Some(ages.collect(root, &seen, &skip, opts.expiry)?) } else { None };
-    let mut loose = HashSet::new();
+    let cruft = if opts.selection == Selection::Cruft {
+        Some(ages.collect(store, root, &mut seen, &skip, opts.expiry)?)
+    } else {
+        None
+    };
+    let mut loose = HashMap::new();
     for prior in &old {
         for i in 0..prior.pack.catalog.count() {
             let id = prior.pack.catalog.id(i)?;
-            if skip.contains(&id) || (!seen.contains(&id) && cruft.is_none()) {
+            if skip.contains(&id) || (!seen.contains(&id) && (cruft.is_none() || opts.expiry != 0)) {
                 if opts.selection == Selection::All {
                     return Err(Error::unsupported("expiring unselected packed objects"));
                 }
-                loose.insert(id);
+                // Even expired objects get a durable replacement first.
+                // Only a fresh mark after retirement may remove that copy.
+                loose.insert(id, ages.age(&id));
             }
         }
     }
@@ -408,6 +474,16 @@ pub(super) fn install<H: HashKind>(
     ids: &[Id<H>],
     pack: &PackOptions,
 ) -> Result<ReceivedPack<H>> {
+    write_pack(ctx, store, ids, pack, false)
+}
+
+fn write_pack<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    ids: &[Id<H>],
+    pack: &PackOptions,
+    loose_batch: bool,
+) -> Result<ReceivedPack<H>> {
     let storage = ctx.storage()?;
     let dir = ctx.repo.layout.objects_dir.join("pack");
     let mut file = TempFile::new(&dir, FileMode::ReadOnly)?;
@@ -420,6 +496,7 @@ pub(super) fn install<H: HashKind>(
     file.file_mut().rewind().map_err(|e| Error::io("rewind pack", &dir, e))?;
     let options = ReceiveOptions {
         keep: Some(b"fori repack in progress".to_vec()),
+        pack_path: loose_batch.then(|| dir.join(format!("loose-{checksum}.pack"))),
         fsync_pack: storage.fsync_pack,
         fsync_index: storage.fsync_pack_metadata,
         no_reverse_index: !storage.write_reverse_index,
@@ -430,6 +507,61 @@ pub(super) fn install<H: HashKind>(
         return Err(Error::corrupt("unexpected replacement pack"));
     }
     Ok(result)
+}
+
+// Loose-object maintenance first prunes existing duplicates, then writes a
+// bounded pack but leaves those new duplicates for the next run.
+pub(super) fn loose_objects<H: HashKind>(
+    ctx: &mut Context<'_>,
+    task: crate::maintenance::Invocation,
+) -> Result<ExitStatus> {
+    let cfg = &ctx.repo.config;
+    let threshold = if task.auto { cfg.integer("maintenance.loose-objects.auto", 100)? } else { -1 };
+    if threshold == 0 {
+        return Ok(ExitStatus::Success);
+    }
+    let batch = match cfg.integer("maintenance.loose-objects.batchsize", 50000)? {
+        0 => i32::MAX as usize,
+        n => usize::try_from(n).unwrap_or(1),
+    };
+    if ctx.storage()?.shared_repository != 0
+        || ctx.repo.layout.precious_objects
+        || ctx.repo.layout.partial_clone.is_some()
+        || cfg.get("pack.packsizelimit").is_some()
+    {
+        return Err(Error::unsupported("loose-object layout"));
+    }
+    let store = ctx.objects::<H>()?;
+    let root = &ctx.repo.layout.objects_dir;
+    let packs = catalogs::<H>(&root.join("pack"))?;
+    let mut count = 0i64;
+    let mut ids = Vec::new();
+    count_objects::loose_files::<H>(root, |_, id| {
+        let Some(id) = id else { return Ok(()) };
+        count = count.saturating_add(1);
+        if ids.len() < batch {
+            for pack in &packs {
+                if pack.catalog.find(&id)?.is_some() {
+                    return Ok(());
+                }
+            }
+            ids.push(id);
+        }
+        Ok(())
+    })?;
+    if count < threshold {
+        return Ok(ExitStatus::Success);
+    }
+    let opts = Options::defaults(ctx)?;
+    let Some(_lock) = task.acquire(ctx)? else { return Ok(ExitStatus::Success) };
+    if task.child {
+        crate::maintenance::background::release(None)?;
+    }
+    prune_packed::duplicates::<H>(ctx, false)?;
+    if !ids.is_empty() {
+        write_pack(ctx, &store, &ids, &opts.pack, true)?;
+    }
+    Ok(ExitStatus::Success)
 }
 
 fn apply<H: HashKind>(
@@ -472,12 +604,12 @@ fn apply<H: HashKind>(
     let mut data = Vec::new();
     let mut reader = store.reader();
     #[allow(clippy::iter_over_hash_type)] // Independent loose copies; no output order.
-    for id in plan.loose {
+    for (id, age) in plan.loose {
         let kind = reader.read(&id, &mut data)?;
         let mut path = PathBuf::new();
         prune::loose_path(&ctx.repo.layout.objects_dir, id, &mut path)?;
         let missing = Stamp::get(&path)?.is_none();
-        store.write_loose_copy(id, kind, &data)?;
+        store.write_loose_copy(id, kind, &data, age)?;
         let stamp = Stamp::get(&path)?.ok_or_else(|| Error::invalid("loose copy vanished"))?;
         if missing && let Some(limit) = &mut horizon {
             limit.created(id, stamp);
@@ -498,9 +630,9 @@ fn apply<H: HashKind>(
     } else {
         None
     };
+    let mut replacements = Vec::new();
     if !plan.old.is_empty() {
         let mut inventory = catalogs::<H>(&dir)?;
-        let mut replacements = Vec::new();
         let expected = installed
             .iter()
             .map(|p| (p.checksum, &plan.ids))
@@ -533,7 +665,7 @@ fn apply<H: HashKind>(
         }
     }
     if opts.delete {
-        prune_packed::duplicates::<H>(ctx, false)?;
+        prune_packed::duplicates_with(ctx, false, replacements)?;
     }
     if let Some(refs) = plan.refs {
         server_info::<H>(ctx, &refs)?;
@@ -610,7 +742,10 @@ fn server_info<H: HashKind>(ctx: &Context<'_>, refs: &[u8]) -> Result<()> {
     let root = &ctx.repo.layout.objects_dir;
     let mut packs = Vec::new();
     for pack in catalogs::<H>(&root.join("pack"))? {
-        writeln!(packs, "P pack-{}.pack", pack.catalog.checksum()).map_err(crate::output_error)?;
+        let name = pack.path.file_name().ok_or_else(|| Error::invalid("missing pack name"))?;
+        packs.extend_from_slice(b"P ");
+        packs.extend_from_slice(name.as_bytes());
+        packs.push(b'\n');
     }
     packs.push(b'\n');
     write_info(ctx.repo.layout.common_dir.join("info/refs"), refs)?;

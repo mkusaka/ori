@@ -201,7 +201,7 @@ fn continued(line: &[u8]) -> bool {
     text.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
 }
 
-fn rewrite(bytes: &[u8], request: Request<'_>, out: &mut Vec<u8>) -> Result<Outcome> {
+pub(crate) fn rewrite(bytes: &[u8], request: Request<'_>, out: &mut Vec<u8>) -> Result<Outcome> {
     let (key, value, matcher, all, append) = match request {
         Request::Section { old, new } => return rewrite_section(bytes, old, new, false, out),
         Request::Copy { old, new } => return rewrite_section(bytes, old, Some(new), true, out),

@@ -138,6 +138,64 @@ impl<'a> Padding<'a> {
     }
 }
 
+fn literal(mut input: &[u8], out: &mut Vec<u8>) {
+    while let Some((&c, rest)) = input.split_first() {
+        input = rest;
+        if c == b'%'
+            && let Some((hex, tail)) = rest.strip_prefix(b"x").and_then(|s| s.split_at_checked(2))
+            && let Some(byte) = std::str::from_utf8(hex).ok().and_then(|s| u8::from_str_radix(s, 16).ok())
+        {
+            out.push(byte);
+            input = tail;
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+pub(super) fn decorations(mut refs: &[u8], options: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let mut prefix = b" (".as_slice();
+    let mut suffix = b")".as_slice();
+    let mut separator = b", ".as_slice();
+    let mut pointer = b" -> ".as_slice();
+    let mut tag = b"tag: ".as_slice();
+    for pair in options.split(|&c| c == b',') {
+        let mut fields = pair.splitn(2, |&c| c == b'=');
+        let field = match fields.next() {
+            Some(b"prefix") => &mut prefix,
+            Some(b"suffix") => &mut suffix,
+            Some(b"separator") => &mut separator,
+            Some(b"pointer") => &mut pointer,
+            Some(b"tag") => &mut tag,
+            _ => return Err(Error::invalid("unknown decoration field")),
+        };
+        *field = fields.next().ok_or_else(|| Error::invalid("missing decoration value"))?;
+    }
+    if refs.is_empty() {
+        return Ok(());
+    }
+    literal(prefix, out);
+    // Spaces are forbidden in reference names, so punctuation with a
+    // space cannot collide with a substring of an actual name.
+    while let Some((&c, rest)) = refs.split_first() {
+        if let Some(tail) = refs.strip_prefix(b", ") {
+            literal(separator, out);
+            refs = tail;
+        } else if let Some(tail) = refs.strip_prefix(b" -> ") {
+            literal(pointer, out);
+            refs = tail;
+        } else if let Some(tail) = refs.strip_prefix(b"tag: ") {
+            literal(tag, out);
+            refs = tail;
+        } else {
+            out.push(c);
+            refs = rest;
+        }
+    }
+    literal(suffix, out);
+    Ok(())
+}
+
 pub(super) fn trailers(msg: &[u8], options: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let mut only_value = false;
     let mut only_key = false;
@@ -169,12 +227,7 @@ pub(super) fn trailers(msg: &[u8], options: &[u8], out: &mut Vec<u8>) -> Result<
         if out.len() != start
             && let Some(sep) = separator
         {
-            out.extend_from_slice(match sep {
-                b"%x2C" | b"%x2c" => b",",
-                b"%x00" => b"\0",
-                b"%x0a" | b"%x0A" => b"\n",
-                _ => sep,
-            });
+            literal(sep, out);
         }
         if !only_value {
             out.extend_from_slice(name);

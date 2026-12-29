@@ -145,7 +145,7 @@ fn push<'a, H: HashKind>(
         .and_then(|(_, _, v)| v)
         .or_else(|| config.get("remote.pushdefault"));
     let remote = config::fetch_remote(config, Some(layout), requested.or(override_name))?;
-    let urls = config::urls(config, remote.name, true, true)?;
+    let urls = remote.push_urls(config)?;
     let [url] = urls.as_slice() else {
         return Err(Error::unsupported("multiple push URLs"));
     };
@@ -161,9 +161,7 @@ fn push<'a, H: HashKind>(
     if opts.all {
         specs.push(b"refs/heads/*:refs/heads/*");
     }
-    if specs.is_empty() && !opts.tags {
-        specs = remote.field(config, b".push")?;
-    }
+    let specs = if specs.is_empty() && !opts.tags { remote.field(config, b".push")? } else { specs };
     let mut plan = Plan::default();
     let fetch = remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
     let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;

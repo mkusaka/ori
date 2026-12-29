@@ -110,7 +110,7 @@ pub enum Round {
     Done,
 }
 pub fn fetch<H: HashKind>(wants: &[Id<H>], haves: &[Id<H>], round: Round) -> io::Result<Vec<u8>> {
-    fetch_with(wants, haves, round, &[], None, false)
+    fetch_with(wants, haves, round, &[], None, false, false)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -127,11 +127,15 @@ pub(crate) fn fetch_with<H: HashKind>(
     shallow: &[Id<H>],
     depth: Option<Depth>,
     blob_none: bool,
+    thin: bool,
 ) -> io::Result<Vec<u8>> {
     if wants.is_empty() {
         return Err(invalid("fetch needs a want"));
     }
     let mut out = begin::<H>(b"command=fetch\n")?;
+    if thin {
+        Packet::Data(b"thin-pack\n").encode(&mut out)?;
+    }
     Packet::Data(b"ofs-delta\n").encode(&mut out)?;
     if blob_none {
         Packet::Data(b"filter blob:none\n").encode(&mut out)?;

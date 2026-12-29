@@ -71,9 +71,10 @@ fn validate(name: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn add(ctx: &Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
+fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
     use fori_refs::RefName;
     let mut tags = None;
+    let mut fetch = false;
     let mut tracking = Vec::new();
     let mut head = None;
     let mut positional = Vec::new();
@@ -85,6 +86,8 @@ fn add(ctx: &Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
                 break;
             }
             b"--no-tags" | b"--tags" => tags = Some(arg),
+            b"-f" | b"--fetch" => fetch = true,
+            b"--no-fetch" => fetch = false,
             b"-t" | b"--track" => tracking.push(args.next().ok_or_else(|| Error::invalid("missing branch to track"))?),
             b"-m" | b"--master" => head = Some(args.next().ok_or_else(|| Error::invalid("missing remote branch"))?),
             _ if let Some(branch) = arg.strip_prefix(b"--track=") => tracking.push(branch),
@@ -112,6 +115,13 @@ fn add(ctx: &Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
         crate::transfer::refspec::Spec::fetch(&spec)?;
         mappings.push(spec);
     }
+    if fetch {
+        let url = crate::transfer::config::fetch_url(&ctx.repo.config, None, Some(url))?;
+        crate::transfer::check_url(&ctx.repo.config, &url)?;
+        if ctx.repo.config.boolean("fetch.writecommitgraph", false)? {
+            return Err(Error::unsupported("fetch.writeCommitGraph"));
+        }
+    }
     let set = |field: &[u8], value: &[u8]| config::set_local(ctx, &[b"remote.", name, field].concat(), Some(value));
     set(b".url", url)?;
     let key = [b"remote.", name, b".fetch"].concat();
@@ -129,6 +139,25 @@ fn add(ctx: &Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
     }
     if let Some(tags) = tags {
         set(b".tagOpt", tags)?;
+    }
+    if fetch {
+        ctx.line(&[b"Updating ".as_slice(), name].concat())?;
+        let repo = fori_repo::Repository::discover_with(
+            &ctx.cwd,
+            &fori_repo::DiscoverOptions {
+                git_dir: ctx.git_dir.as_deref().map(std::path::Path::new),
+                worktree: ctx.repo.layout.worktree.as_deref(),
+                overrides: &ctx.overrides,
+            },
+        )?;
+        if repo.layout.git_dir != ctx.repo.layout.git_dir {
+            return Err(Error::invalid("repository changed during remote add"));
+        }
+        ctx.repo = repo;
+        let arg = std::ffi::OsStr::from_bytes(name).to_owned();
+        if crate::fetch::run(ctx, &[arg])? != ExitStatus::Success {
+            return Ok(ExitStatus::Failure);
+        }
     }
     if let Some(target) = target {
         match ctx.repo.layout.format {

@@ -11,13 +11,13 @@ use fori_core::{Error, HashKind, Id, Result};
 use fori_odb::ObjectStore;
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
 
-pub(super) struct Saved<H: HashKind> {
+pub(crate) struct Saved<H: HashKind> {
     id: Id<H>,
     base: Id<H>,
     saved: Id<H>,
 }
 
-pub(super) fn check(ctx: &Context<'_>) -> Result<()> {
+pub(crate) fn check(ctx: &Context<'_>) -> Result<()> {
     index::check_write_config(ctx)?;
     let hooks = fori_repo::Hooks::new(&ctx.repo)?;
     if hooks.find("post-index-change").is_some() || hooks.configured("post-index-change")?.next().is_some() {
@@ -31,7 +31,7 @@ pub(super) fn check(ctx: &Context<'_>) -> Result<()> {
 }
 
 impl<H: HashKind> Saved<H> {
-    pub(super) fn create(ctx: &mut Context<'_>, objects: &ObjectStore<H>, head: Id<H>) -> Result<Option<Self>> {
+    pub(crate) fn create(ctx: &mut Context<'_>, objects: &ObjectStore<H>, head: Id<H>) -> Result<Option<Self>> {
         let store = refs::store::<H>(ctx)?;
         let name = RefName::new(b"MERGE_AUTOSTASH")?;
         if store.resolve(name)?.id.is_some() {
@@ -44,7 +44,10 @@ impl<H: HashKind> Saved<H> {
             return Err(Error::invalid("cannot create autostash"));
         }
         let Some(id) = captured else { return Ok(None) };
-        let saved = revision::tree(objects, id, &mut Vec::new())?;
+        let saved = Self::resume(ctx, id)?;
+        if saved.base != base {
+            return Err(Error::invalid("autostash base changed"));
+        }
         let hex = id.hex();
         let short = revision::abbreviated(objects, id, &hex, revision::minimum(&ctx.repo.config, objects)?)?;
         if !snapshot.unchanged(&ctx.repo.layout.index_file) || store.resolve(RefName::new(b"HEAD")?)?.id != Some(head) {
@@ -57,11 +60,33 @@ impl<H: HashKind> Saved<H> {
             return Err(Error::invalid("could not reset worktree; changes saved in MERGE_AUTOSTASH"));
         }
         ctx.line(&[b"Created autostash: ".as_slice(), short].concat())?;
-        Ok(Some(Self { id, base, saved }))
+        Ok(Some(saved))
     }
 
-    pub(super) fn apply(self, ctx: &Context<'_>) -> Result<()> {
-        let store = refs::store::<H>(ctx)?;
+    pub(crate) fn resume(ctx: &Context<'_>, id: Id<H>) -> Result<Self> {
+        let objects = ctx.objects::<H>()?;
+        let mut data = Vec::new();
+        objects.read(&id, &mut data)?;
+        let stash = fori_history::Commit::<H>::parse(&data)?;
+        let mut parents = stash.parents();
+        let (Some(parent), Some(_)) = (parents.next(), parents.next()) else {
+            return Err(Error::invalid("invalid autostash parents"));
+        };
+        let base = revision::tree(&objects, parent, &mut Vec::new())?;
+        Ok(Self { id, base, saved: stash.tree })
+    }
+
+    pub(crate) fn save(self, ctx: &Context<'_>) -> Result<()> {
+        stash::save(ctx, &*refs::store::<H>(ctx)?, self.id, b"autostash")?;
+        self.clear(ctx)
+    }
+
+    pub(crate) fn apply(self, ctx: &Context<'_>) -> Result<()> {
+        self.apply_detached(ctx)?;
+        self.clear(ctx)
+    }
+
+    pub(crate) fn apply_detached(&self, ctx: &Context<'_>) -> Result<()> {
         let objects = ctx.objects::<H>()?;
         let mut options = merge::settings(&ctx.repo.config)?;
         let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
@@ -73,11 +98,16 @@ impl<H: HashKind> Saved<H> {
             stash::apply::unstage(ctx, &Store(&objects), target)?;
             eprintln!("Applied autostash.");
         } else {
-            stash::save(ctx, &*store, self.id, b"autostash")?;
+            stash::save(ctx, &*refs::store::<H>(ctx)?, self.id, b"autostash")?;
             eprintln!(
                 "Applying autostash resulted in conflicts.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
             );
         }
+        Ok(())
+    }
+
+    fn clear(self, ctx: &Context<'_>) -> Result<()> {
+        let store = refs::store::<H>(ctx)?;
         let edit = Edit {
             name: RefName::new(b"MERGE_AUTOSTASH")?,
             expected: Expected::Id(self.id),

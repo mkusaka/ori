@@ -23,11 +23,11 @@ struct Pending<'a> {
     active: bool,
 }
 
-fn pin(path: &Path) -> Result<fs::File> {
+pub(super) fn pin(path: &Path) -> Result<fs::File> {
     fs::File::open(path).map_err(|e| Error::io("open worktree metadata", path, e))
 }
 
-fn unchanged(path: &Path, file: &fs::File) -> bool {
+pub(super) fn unchanged(path: &Path, file: &fs::File) -> bool {
     matches!((path.symlink_metadata(), file.metadata()), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
 
@@ -102,6 +102,38 @@ fn allocate(common: &Path, basename: &OsStr) -> Result<PathBuf> {
     Err(Error::invalid("too many worktrees of this name"))
 }
 
+enum RelativeLinks {
+    Upgrade,
+    Enable,
+    Enabled,
+}
+
+// Repository format comes from the common config alone, never a command
+// override. An unknown v0 extension could make a v1 repository unreadable.
+fn link_format(ctx: &Context<'_>) -> Result<Option<RelativeLinks>> {
+    if !ctx.repo.config.boolean("worktree.userelativepaths", false)? {
+        return Ok(None);
+    }
+    let file = ctx.repo.layout.common_dir.join("config");
+    if !file.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(Error::unsupported("relative worktrees without regular config"));
+    }
+    let data = fs::read(&file).map_err(|e| Error::io("read repository format", &file, e))?;
+    let mut local = fori_repo::Config::default();
+    local.parse(fori_repo::Source { scope: fori_repo::Scope::Local, file: Some(file) }, &data)?;
+    let upgrade = local.integer("core.repositoryformatversion", 0)? == 0;
+    if upgrade && local.entries().any(|(_, key, _)| key.starts_with(b"extensions.")) {
+        return Err(Error::unsupported("repository format upgrade with extensions"));
+    }
+    Ok(Some(if upgrade {
+        RelativeLinks::Upgrade
+    } else if local.boolean("extensions.relativeworktrees", false)? {
+        RelativeLinks::Enabled
+    } else {
+        RelativeLinks::Enable
+    }))
+}
+
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let (mut detach, mut replace, mut checkout, mut quiet) = (false, false, true, false);
     let mut create = None;
@@ -157,18 +189,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     if reason.is_some() && !locked {
         return Err(Error::invalid("the option '--reason' requires '--lock'"));
     }
-    let existing = match path.symlink_metadata() {
-        Ok(meta)
-            if meta.is_dir()
-                && fs::read_dir(&path).map_err(|e| Error::io("inspect worktree", &path, e))?.next().is_none() =>
-        {
-            Some(meta)
-        }
-        Ok(_) => return Err(Error::invalid(format!("'{}' already exists", path.display()))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(Error::io("inspect worktree", &path, e)),
-    };
-    for key in ["core.sparsecheckout", "worktree.userelativepaths", "extensions.worktreeconfig", "submodule.recurse"] {
+    let relative = link_format(ctx)?;
+    for key in ["core.sparsecheckout", "extensions.worktreeconfig", "submodule.recurse"] {
         if ctx.repo.config.boolean(key, false)? {
             return Err(Error::unsupported("worktree add configuration"));
         }
@@ -177,34 +199,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         return Err(Error::unsupported("worktree environment overrides"));
     }
     let parent = path.parent().ok_or_else(|| Error::invalid("invalid worktree parent"))?;
-    let mut ancestor = parent;
-    let candidate = loop {
-        match ancestor.canonicalize() {
-            Ok(base) => {
-                let tail = path.strip_prefix(ancestor).map_err(|_| Error::invalid("invalid worktree parent"))?;
-                break base.join(tail);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if ancestor.file_name().is_none() {
-                    return Err(Error::invalid("invalid worktree parent"));
-                }
-                ancestor = ancestor.parent().ok_or_else(|| Error::invalid("invalid worktree path"))?;
-            }
-            Err(e) => return Err(Error::io("resolve worktree parent", ancestor, e)),
-        }
-    };
-    let previous = super::registrations(ctx)?.into_iter().find(|wt| candidate == wt.root);
-    let stale = if let Some(wt) = previous {
-        if wt.main || force == 0 || (force < 2 && super::read(&wt.dir.join("locked"))?.is_some()) {
-            return Err(Error::invalid("worktree path is already registered"));
-        }
-        if wt.dir == ctx.repo.layout.git_dir || wt.dir.canonicalize().ok().as_ref() != Some(&wt.dir) {
-            return Err(Error::invalid("unsafe worktree registration"));
-        }
-        Some((pin(&wt.dir)?, wt))
-    } else {
-        None
-    };
+    let trees = super::registrations(ctx)?;
+    let candidate = super::manage::Candidate::check(ctx, &trees, &path, force)?;
     let store = refs::store::<H>(ctx)?;
     let previous;
     if rev == Some(OsStr::new("-")) {
@@ -274,6 +270,26 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         policy.geometric_factor,
         policy.storage.fsync_reference,
     );
+    if !quiet {
+        let short = |id: fori_core::Id<H>| -> Result<String> {
+            let hex = id.hex();
+            let n = revision::minimum(&ctx.repo.config, &objects)?;
+            Ok(String::from_utf8_lossy(revision::abbreviated(&objects, id, &hex, n)?).into_owned())
+        };
+        if let Some(name) = create {
+            let full = [b"refs/heads/".as_slice(), name.as_bytes()].concat();
+            if replace && let Some(old) = store.resolve(RefName::new(&full)?)?.id {
+                eprintln!("Preparing worktree (resetting branch '{}'; was at {})", name.to_string_lossy(), short(old)?);
+            } else {
+                eprintln!("Preparing worktree (new branch '{}')", name.to_string_lossy());
+            }
+        } else if let Some(name) = branch_name.as_deref().and_then(|s| s.strip_prefix(b"refs/heads/")) {
+            let action = if orphan { "new branch" } else { "checking out" };
+            eprintln!("Preparing worktree ({action} '{}')", String::from_utf8_lossy(name));
+        } else {
+            eprintln!("Preparing worktree (detached HEAD {})", short(id)?);
+        }
+    }
     if let Some(name) = create {
         let full = [b"refs/heads/".as_slice(), name.as_bytes()].concat();
         RefName::new(&full)?;
@@ -296,16 +312,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         branch_name = Some(full);
     }
     let common = &ctx.repo.layout.common_dir;
-    if let Some((registration, wt)) = stale {
-        if !unchanged(&wt.dir, &registration)
-            || !path.join(".git").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            || (force < 2 && super::read(&wt.dir.join("locked"))?.is_some())
-            || super::read(&wt.dir.join("gitdir"))?.as_deref() != Some(wt.root.join(".git").as_os_str().as_bytes())
-        {
-            return Err(Error::invalid("worktree registration changed"));
-        }
-        super::manage::erase(&wt.dir)?;
-    }
+    let existing = candidate.clear()?;
     let dir = allocate(common, basename)?;
     let mut pending = Pending { dir: &dir, registration: pin(&dir)?, lock: None, link: None, active: true };
     let lock = dir.join("locked");
@@ -326,9 +333,20 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     let root = path.canonicalize().map_err(|e| Error::io("resolve worktree", &path, e))?;
     mkdir(&dir.join("refs"))?;
     put(&dir.join("commondir"), b"../..\n")?;
-    put(&dir.join("gitdir"), &[root.as_os_str().as_bytes(), b"/.git\n"].concat())?;
     let link = root.join(".git");
-    put(&link, &[b"gitdir: ".as_slice(), dir.as_os_str().as_bytes(), b"\n"].concat())?;
+    let (backlink, target) = if let Some(format) = relative {
+        if matches!(format, RelativeLinks::Upgrade) {
+            crate::config::set_local(ctx, b"core.repositoryformatversion", Some(b"1"))?;
+        }
+        if !matches!(format, RelativeLinks::Enabled) {
+            crate::config::set_local(ctx, b"extensions.relativeWorktrees", Some(b"true"))?;
+        }
+        (crate::rev_parse::relative(&dir, &link), crate::rev_parse::relative(&root, &dir))
+    } else {
+        (link.as_os_str().as_bytes().to_vec(), dir.as_os_str().as_bytes().to_vec())
+    };
+    put(&dir.join("gitdir"), &[backlink.as_slice(), b"\n"].concat())?;
+    put(&link, &[b"gitdir: ".as_slice(), &target, b"\n"].concat())?;
     pending.link = Some((link.clone(), pin(&link)?));
     let child_store: Box<dyn RefStore<H>> = match ctx.repo.layout.ref_storage {
         RefStorage::Files => {

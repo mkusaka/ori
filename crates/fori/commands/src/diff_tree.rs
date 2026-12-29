@@ -31,6 +31,35 @@ enum Command {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let flags = args.iter().take_while(|s| s.as_bytes() != b"--");
+    if flags.clone().any(|s| matches!(s.as_bytes(), b"-s" | b"--no-patch"))
+        && let Some(format) =
+            flags.clone().find(|s| s.as_bytes().starts_with(b"--format=") || s.as_bytes().starts_with(b"--pretty="))
+    {
+        // Unlike show, diff-tree suppresses even a formatted heading if
+        // the selected paths have no changes (including an implicit root).
+        let mut probe = vec![OsString::from("--quiet"), OsString::from("--no-commit-id")];
+        let mut show = vec![OsString::from("-s"), format.clone()];
+        let mut paths = false;
+        for arg in args {
+            let bytes = arg.as_bytes();
+            paths |= bytes == b"--";
+            if !paths && (arg == format || matches!(bytes, b"-s" | b"--no-patch")) {
+                continue;
+            }
+            if !paths && !bytes.starts_with(b"-") {
+                show.push(arg.clone());
+            }
+            probe.push(arg.clone());
+        }
+        if show.len() != 3 {
+            return Err(Error::unsupported("formatted diff-tree requires one commit"));
+        }
+        return match dispatch(ctx, &probe, Command::Tree)? {
+            ExitStatus::Failure => crate::log::show(ctx, &show),
+            status => Ok(status),
+        };
+    }
     dispatch(ctx, args, Command::Tree)
 }
 pub(crate) fn files(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {

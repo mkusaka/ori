@@ -10,6 +10,22 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use zlib_rs::Deflate;
 
+#[derive(Default, Clone, Copy, Debug)]
+pub struct PackStats {
+    pub objects: usize,
+    pub candidates: usize,
+    pub deltas: usize,
+    pub reused: usize,
+    pub reused_deltas: usize,
+}
+impl PackStats {
+    fn record(&mut self, delta: bool, reused: bool) {
+        self.deltas += usize::from(delta);
+        self.reused += usize::from(reused);
+        self.reused_deltas += usize::from(reused && delta);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PackOptions {
     pub window: usize,
@@ -51,6 +67,7 @@ struct Prepared<H: HashKind> {
     data: Vec<u8>,
     reuse: Option<reuse::Reuse<H>>,
     whole: Vec<u8>,
+    copied: bool,
 }
 fn deflate(z: &mut Deflate, data: &[u8], out: &mut Vec<u8>) -> Result<()> {
     z.reset();
@@ -79,14 +96,15 @@ fn prepare<H: HashKind>(
         }
     }
     let mut whole = Vec::new();
+    let copied = reuse.as_ref().is_some_and(|r| r.base.is_none());
     if !request.external {
-        if reuse.as_ref().is_some_and(|r| r.base.is_none()) {
+        if copied {
             whole = reuse.take().ok_or_else(invalid)?.compressed;
         } else {
             deflate(z, &data, &mut whole)?;
         }
     }
-    Ok(Prepared { data, reuse, whole })
+    Ok(Prepared { data, reuse, whole, copied })
 }
 #[derive(Clone, Copy)]
 struct Location {
@@ -132,7 +150,7 @@ impl<H: HashKind> Window<H> {
             self.bases.clear();
             self.bytes = 0;
         }
-        let Prepared { data, reuse, mut whole } = ready;
+        let Prepared { data, reuse, mut whole, mut copied } = ready;
         let mut location = Location { pos: None, depth: 0 };
         if !req.external {
             let mut base = None;
@@ -150,6 +168,7 @@ impl<H: HashKind> Window<H> {
                     best = cost;
                     size = old.size;
                     whole = old.compressed;
+                    copied = true;
                     base = Some((id, loc.pos));
                     location.depth = loc.depth + 1;
                 }
@@ -180,11 +199,13 @@ impl<H: HashKind> Window<H> {
                         base = Some((other.id, loc.pos));
                         location.depth = loc.depth + 1;
                         std::mem::swap(&mut self.encoded, &mut whole);
+                        copied = false;
                     }
                 }
             }
             location.pos = Some(out.pos);
             out.entry(req.kind, base, size, &whole, options)?;
+            out.stats.record(base.is_some(), copied);
         }
         self.written.insert(req.id, location);
         if (50..=32 << 20).contains(&data.len()) && options.window > 0 && location.depth < options.depth {
@@ -202,6 +223,15 @@ impl<H: HashKind> Window<H> {
 impl<H: HashKind> ObjectStore<H> {
     /// Pack exactly these IDs. External bases are never emitted.
     pub fn write_pack(&self, ids: &[Id<H>], bases: &[Id<H>], options: &PackOptions, out: impl Write) -> Result<Id<H>> {
+        self.write_pack_stats(ids, bases, options, out).map(|(id, _)| id)
+    }
+    pub fn write_pack_stats(
+        &self,
+        ids: &[Id<H>],
+        bases: &[Id<H>],
+        options: &PackOptions,
+        out: impl Write,
+    ) -> Result<(Id<H>, PackStats)> {
         if !(-1..=9).contains(&options.compression) {
             return Err(Error::invalid("invalid compression level"));
         }
@@ -279,14 +309,17 @@ impl<H: HashKind> ObjectStore<H> {
             return Err(Error::invalid("invalid compression level"));
         }
         let out = Output::start(out, plan.len())?;
-        self.produce(plan, options, out)
+        self.produce(plan, options, out).map(|(id, _)| id)
     }
     fn produce(
         &self,
         mut plan: Vec<Request<'_, H>>,
         options: &PackOptions,
         mut out: Output<H, impl Write>,
-    ) -> Result<Id<H>> {
+    ) -> Result<(Id<H>, PackStats)> {
+        if options.window != 0 && options.depth != 0 {
+            out.stats.candidates = plan.iter().filter(|r| !r.external && r.size >= 50).count();
+        }
         // Let a preferred base precede slightly larger descendants in the same window.
         plan.sort_by_key(|r| {
             let rank = if r.external { r.size.saturating_add(r.size / 4) } else { r.size };

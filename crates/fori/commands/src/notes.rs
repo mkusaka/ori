@@ -76,6 +76,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     _ => Part::Blob(value),
                 });
             }
+            [b'-', option @ (b'm' | b'F' | b'C'), value @ ..] if matches!(action, b"add" | b"append") => {
+                opts.parts.push(match option {
+                    b'm' => Part::Text(value),
+                    b'F' => Part::File(value),
+                    _ => Part::Blob(value),
+                });
+            }
             arg if arg.starts_with(b"-") => return Err(Error::unsupported("notes option")),
             _ => opts.operands.push(arg),
         }

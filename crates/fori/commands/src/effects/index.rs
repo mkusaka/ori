@@ -152,7 +152,13 @@ impl<H: HashKind> Updates<H> {
             racily_dirty: &dirty,
         };
         let plan = base.index.splice(&edits, &options)?;
-        let plan = if let Some(version) = self.version { plan.with_version(version)? } else { plan };
+        let plan = if let Some(version) = self.version {
+            plan.with_version(version)?
+        } else if base.metadata.is_none() {
+            plan.with_version(initial_version(&ctx.repo.config)?)?
+        } else {
+            plan
+        };
         let plan = if let Some(update) = &self.monitor { plan.with_monitor(update)? } else { plan };
         let plan = if self.discard_undo {
             plan.discard_undo()
@@ -206,15 +212,51 @@ fn acceleration(c: &fori_repo::Config, entries: usize) -> Result<Option<(bool, u
     Ok(Some((eoie, blocks)))
 }
 
+// As in read-cache.c, only a new file takes its format from the
+// environment or configuration. Existing files retain their encoding.
+fn initial_version(config: &fori_repo::Config) -> Result<u32> {
+    let (version, source) = if let Some(value) = std::env::var_os("GIT_INDEX_VERSION") {
+        (value.to_str().and_then(|s| s.parse::<u32>().ok()), "GIT_INDEX_VERSION")
+    } else {
+        (u32::try_from(config.integer("index.version", 2)?).ok(), "index.version")
+    };
+    if let Some(version @ 2..=4) = version {
+        return Ok(version);
+    }
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "warning: {source} set, but the value is invalid.\nUsing version 2");
+    Ok(2)
+}
+
+// Racy entries outside the command's pathspec may need a content check
+// when the index is written. Missing parents are deletions, not read races.
+pub(crate) fn preflight_racy<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>(
+    base: &Snapshot<H>,
+    cleaner: &mut fori_work::Cleaner<'_, H, F>,
+) -> Result<()> {
+    for &slot in base.index.racy() {
+        let e = base.index.entry(slot)?;
+        if e.stage == 0
+            && !e.flags.skip_worktree
+            && !e.flags.assume_valid
+            && e.mode & 0o170000 == 0o100000
+            && cleaner.stat(e.path)?.is_some_and(|f| f.mode & 0o170000 == 0o100000)
+        {
+            cleaner.preflight(e.path)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_write_config(ctx: &Context<'_>) -> Result<()> {
     let config = &ctx.repo.config;
     config.boolean("index.skiphash", false)?;
     acceleration(config, 0)?;
     fori_repo::Hooks::new(&ctx.repo)?;
+    config.integer("index.version", 2)?;
     if config.boolean("core.splitindex", false)?
         || config.boolean("core.ignorestat", false)?
         || config.raw("core.bigfilethreshold").is_some()
-        || config.integer("index.version", 2)? != 2
     {
         return Err(Error::unsupported("index write configuration"));
     }
@@ -403,6 +445,69 @@ impl<H: HashKind> CheckedIndex<H> {
         if let Some(actual) = rename()? {
             *stat = actual;
             self.encode(ctx, None)?;
+        }
+        self.publish(ctx)
+    }
+
+    /// Validate every index edit before applying a multi-path worktree change.
+    /// The callback reports only stage-zero paths verified after replacement.
+    pub(crate) fn publish_paths(
+        self,
+        ctx: &Context<'_>,
+        edit: impl FnOnce() -> Result<Vec<(Vec<u8>, StatData)>>,
+    ) -> Result<()> {
+        self.publish_paths_with_tree(ctx, None, edit)
+    }
+
+    /// Only skip bits and stat data may change when retaining the locked cache-tree.
+    pub(crate) fn publish_sparse(
+        self,
+        ctx: &Context<'_>,
+        edit: impl FnOnce() -> Result<Vec<(Vec<u8>, StatData)>>,
+    ) -> Result<()> {
+        let mut cursor = self.base.index.cursor();
+        for (range, action) in &self.updates.items {
+            let path = self.updates.names.get(range.clone()).ok_or_else(|| Error::corrupt("index edit path"))?;
+            let same = match *action {
+                Action::Racy | Action::Refresh(_) => true,
+                Action::Stage(0, id, mode, _, flags) => cursor
+                    .get(path, 0)?
+                    .is_some_and(|e| (e.id, e.mode, e.flags.intent_to_add) == (id, mode, flags.intent_to_add)),
+                _ => false,
+            };
+            if !same {
+                return Err(Error::invalid("sparse checkout changed staged content"));
+            }
+        }
+        let tree = self.base.index.extension(b"TREE").map(<[u8]>::to_vec);
+        self.publish_paths_with_tree(ctx, tree.as_deref(), edit)
+    }
+
+    fn publish_paths_with_tree(
+        mut self,
+        ctx: &Context<'_>,
+        tree: Option<&[u8]>,
+        edit: impl FnOnce() -> Result<Vec<(Vec<u8>, StatData)>>,
+    ) -> Result<()> {
+        self.encode(ctx, tree)?;
+        let mut stats = edit()?;
+        if !stats.is_empty() {
+            stats.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let mut found = 0;
+            for (range, action) in &mut self.updates.items {
+                let Action::Stage(0, _, _, stat, _) = action else { continue };
+                let path = self.updates.names.get(range.clone()).ok_or_else(|| Error::corrupt("index edit path"))?;
+                if let Ok(n) = stats.binary_search_by(|(name, _)| name.as_slice().cmp(path))
+                    && let Some((_, actual)) = stats.get(n)
+                {
+                    *stat = *actual;
+                    found += 1;
+                }
+            }
+            if found != stats.len() {
+                return Err(Error::corrupt("missing path for index stat update"));
+            }
+            self.encode(ctx, tree)?;
         }
         self.publish(ctx)
     }

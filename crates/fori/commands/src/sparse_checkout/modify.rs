@@ -1,0 +1,211 @@
+use super::{Rules, cone::Cone, metadata::Update, pattern_lines, read_rules, reapply};
+use crate::{Context, ExitStatus, hash_object::unquote, revision, stage::Snapshot};
+use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    io::{self, Read, Write},
+    os::unix::ffi::OsStrExt,
+};
+
+const ROOT: &[u8] = b"/*\n!/*/\n";
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Operation {
+    Init,
+    Set,
+    Add,
+    Disable,
+}
+
+#[derive(Default)]
+struct Options<'a> {
+    paths: Vec<&'a [u8]>,
+    cone: Option<bool>,
+    full_index: bool,
+    skip_checks: bool,
+    stdin: bool,
+}
+
+pub(super) fn run(ctx: &Context<'_>, op: Operation, args: &[OsString]) -> Result<ExitStatus> {
+    ctx.root()?;
+    let mut options = Options::default();
+    let mut flags = true;
+    for arg in args {
+        match arg.as_bytes() {
+            b"--" if flags => flags = false,
+            b"--cone" if flags && matches!(op, Operation::Set | Operation::Init) => options.cone = Some(true),
+            b"--no-cone" if flags && matches!(op, Operation::Set | Operation::Init) => options.cone = Some(false),
+            b"--no-sparse-index" if flags && matches!(op, Operation::Set | Operation::Init) => {
+                options.full_index = true
+            }
+            b"--stdin" if flags && matches!(op, Operation::Set | Operation::Add) => options.stdin = true,
+            b"--skip-checks" if flags && matches!(op, Operation::Set | Operation::Add) => options.skip_checks = true,
+            path if flags && path.starts_with(b"-") => return Err(Error::unsupported("sparse-checkout option")),
+            path if matches!(op, Operation::Set | Operation::Add) => options.paths.push(path),
+            _ => return Ok(ExitStatus::Usage),
+        }
+    }
+    if options.stdin && !options.paths.is_empty() {
+        return Err(Error::unsupported("mixed sparse-checkout input"));
+    }
+    match ctx.repo.layout.format {
+        Format::Sha1 => modify::<Sha1>(ctx, op, options),
+        Format::Sha256 => modify::<Sha256>(ctx, op, options),
+    }
+}
+
+fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> Result<ExitStatus> {
+    let config = &ctx.repo.config;
+    let active = config.boolean("core.sparsecheckout", false)?;
+    if !active && op == Operation::Add {
+        return Err(Error::invalid("no sparse-checkout to add to"));
+    }
+    let cone = opts.cone.unwrap_or(!active || config.boolean("core.sparsecheckoutcone", false)?);
+    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    reapply::preflight(ctx, &base)?;
+    let mut update = if op == Operation::Disable || !active || opts.cone.is_some() || opts.full_index {
+        Update::configure(ctx, op != Operation::Disable, cone, opts.full_index)?
+    } else {
+        Update::default()
+    };
+    let fold = config.boolean("core.ignorecase", false)?;
+    if op == Operation::Disable {
+        return reapply::apply(ctx, base, &Rules::patterns(b"/*\n", true, fold), update);
+    }
+    let file = ctx.repo.layout.git_dir.join("info/sparse-checkout");
+    if file.is_symlink() || file.parent().is_some_and(|p| p.is_symlink()) {
+        return Err(Error::invalid("symbolic sparse-checkout metadata"));
+    }
+    let old = match read_rules(&file) {
+        Ok(data) => Some(data),
+        Err(e) if e.is_not_found() => None,
+        Err(e) => return Err(e),
+    };
+    if op == Operation::Init
+        && let Some(data) = &old
+    {
+        return reapply::apply(ctx, base, &Rules::patterns(data, cone, fold), update);
+    }
+    let mut input = Vec::new();
+    if opts.stdin {
+        io::stdin().lock().read_to_end(&mut input).map_err(|e| Error::io("read", "stdin", e))?;
+    }
+    let mut paths = validate(ctx, &base, &opts, cone)?;
+    if opts.stdin {
+        let mut buf = Vec::new();
+        for raw in input.split_inclusive(|&c| c == b'\n') {
+            let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+            if cone {
+                paths.push(revision::prefix_path(b"", unquote(line, &mut buf)?.trim_ascii())?);
+            } else {
+                paths.push(line.to_vec());
+            }
+        }
+    }
+    let prior = if op == Operation::Add {
+        old.as_deref().ok_or_else(|| Error::invalid("missing sparse-checkout file"))?
+    } else {
+        b""
+    };
+    let data = if cone {
+        let lines: Vec<_> = pattern_lines(prior).collect();
+        let current =
+            Cone::parse(&lines, false).ok_or_else(|| Error::invalid("existing patterns are not in cone mode"))?;
+        paths.extend(current.dirs);
+        encode_cone(&paths)?
+    } else if op != Operation::Add && paths.is_empty() && !opts.stdin {
+        ROOT.to_vec()
+    } else {
+        let mut out = Vec::new();
+        for line in pattern_lines(prior).chain(paths.iter().map(Vec::as_slice)) {
+            out.extend_from_slice(line);
+            out.push(b'\n');
+        }
+        out
+    };
+    let rules = Rules::patterns(&data, cone, fold);
+    update.patterns(file, old, data);
+    reapply::apply(ctx, base, &rules, update)
+}
+
+fn validate<H: HashKind>(
+    ctx: &Context<'_>,
+    base: &Snapshot<H>,
+    opts: &Options<'_>,
+    cone: bool,
+) -> Result<Vec<Vec<u8>>> {
+    let prefix = &ctx.repo.layout.prefix;
+    let mut cursor = base.index.cursor();
+    let mut paths = Vec::new();
+    for &raw in &opts.paths {
+        if raw.contains(&b'\n') {
+            return Err(Error::invalid("newline in sparse pattern"));
+        }
+        let name = if cone { revision::prefix_path(prefix, raw.trim_ascii())? } else { raw.to_vec() };
+        if !opts.skip_checks {
+            if !cone && !prefix.is_empty() {
+                return Err(Error::invalid("please run from the toplevel directory in non-cone mode"));
+            }
+            if cone && (raw.starts_with(b"/") || name.starts_with(b"!") || name.iter().any(|b| b"*?[]".contains(b))) {
+                return Err(Error::invalid("specify directories rather than patterns"));
+            }
+            if !name.is_empty() && cursor.get(&name, 0)?.is_some() {
+                if cone {
+                    return Err(Error::invalid(format!("'{}' is not a directory", String::from_utf8_lossy(&name))));
+                }
+                let _ = writeln!(io::stderr(), "warning: pass a leading slash before a single tracked file");
+            }
+        }
+        paths.push(name);
+    }
+    Ok(paths)
+}
+
+fn encode_cone(paths: &[Vec<u8>]) -> Result<Vec<u8>> {
+    let mut dirs = BTreeSet::new();
+    let mut parents = BTreeSet::new();
+    for path in paths {
+        if path.is_empty() {
+            continue;
+        }
+        if path.contains(&b'\n') || path.contains(&0) || path.iter().filter(|&&c| c == b'/').count() >= 128 {
+            return Err(Error::invalid("invalid cone path"));
+        }
+        dirs.insert(path.as_slice());
+    }
+    let mut selected = Vec::new();
+    'outer: for &path in &dirs {
+        for (i, &b) in path.iter().enumerate() {
+            if b != b'/' {
+                continue;
+            }
+            let parent = path.split_at(i).0;
+            if dirs.contains(parent) {
+                continue 'outer;
+            }
+            parents.insert(parent);
+        }
+        selected.push(path);
+    }
+    let mut out = ROOT.to_vec();
+    for (path, parent) in parents.into_iter().map(|p| (p, true)).chain(selected.into_iter().map(|p| (p, false))) {
+        let start = out.len();
+        out.push(b'/');
+        for &c in path {
+            if b"*?[\\".contains(&c) {
+                out.push(b'\\');
+            }
+            out.push(c);
+        }
+        out.extend_from_slice(b"/\n");
+        if parent {
+            let end = out.len().saturating_sub(1);
+            out.push(b'!');
+            out.extend_from_within(start..end);
+            out.extend_from_slice(b"*/\n");
+        }
+    }
+    Ok(out)
+}

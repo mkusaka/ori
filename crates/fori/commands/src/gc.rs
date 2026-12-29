@@ -107,7 +107,11 @@ fn automatic<H: HashKind>(ctx: &Context<'_>) -> Result<Option<bool>> {
     {
         return Ok(Some(true));
     }
-    let loose = fs::read_dir(root.join("17")).is_ok_and(|entries| {
+    Ok(too_many_loose::<H>(root, threshold).then_some(false))
+}
+
+pub(super) fn too_many_loose<H: HashKind>(root: &Path, threshold: usize) -> bool {
+    fs::read_dir(root.join("17")).is_ok_and(|entries| {
         entries
             .flatten()
             .filter(|e| {
@@ -117,8 +121,7 @@ fn automatic<H: HashKind>(ctx: &Context<'_>) -> Result<Option<bool>> {
             })
             .nth(threshold.div_ceil(256))
             .is_some()
-    });
-    Ok(loose.then_some(false))
+    })
 }
 
 fn collect<H: HashKind>(
@@ -159,7 +162,12 @@ fn collect<H: HashKind>(
     if active(&path, host.as_bytes(), opts.auto)? {
         return Ok(ExitStatus::Success);
     }
-    let dir = common.join("rr-cache");
+    check_auxiliary(ctx)?;
+    finish_collection::<H>(ctx, opts, invocation, full, host, log, old_log)
+}
+
+pub(super) fn check_auxiliary(ctx: &Context<'_>) -> Result<()> {
+    let dir = ctx.repo.layout.common_dir.join("rr-cache");
     if dir.try_exists().map_err(|e| Error::io("stat", &dir, e))?
         && fs::read_dir(&dir).map_err(|e| Error::io("list", &dir, e))?.next().is_some()
     {
@@ -175,6 +183,19 @@ fn collect<H: HashKind>(
             return Err(Error::unsupported("stale worktree gc"));
         }
     }
+    Ok(())
+}
+
+fn finish_collection<H: HashKind>(
+    ctx: &mut Context<'_>,
+    opts: Options,
+    invocation: Option<crate::maintenance::Invocation>,
+    full: bool,
+    host: OsString,
+    log: PathBuf,
+    old_log: Option<Stamp>,
+) -> Result<ExitStatus> {
+    let cfg = &ctx.repo.config;
     if cfg.get("gc.bigpackthreshold").is_some()
         || cfg.get("gc.maxcruftsize").is_some()
         || cfg.entries().any(|(_, k, _)| k.starts_with(b"repack.cruft"))

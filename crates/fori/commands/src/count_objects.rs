@@ -40,7 +40,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 #[derive(Default)]
-struct Counts {
+struct Counts<'a> {
+    base: Option<&'a Path>,
     loose: u64,
     loose_bytes: u128,
     packed: u128,
@@ -51,13 +52,14 @@ struct Counts {
     garbage_bytes: u128,
 }
 
-impl Counts {
+impl Counts<'_> {
     fn garbage(&mut self, path: &Path, why: &str) {
         self.garbage += 1;
         if let Ok(meta) = fs::metadata(path) {
             self.garbage_bytes += u128::from(meta.len());
         }
-        eprintln!("warning: {why}: {}", path.display());
+        let display = self.base.and_then(|base| path.strip_prefix(base).ok()).unwrap_or(path);
+        eprintln!("warning: {why}: {}", display.display());
     }
 
     fn linked_garbage(&mut self, dir: &Path) {
@@ -195,18 +197,22 @@ pub(super) fn loose_files<H: HashKind>(
 }
 
 fn count<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
-    let mut counts = Counts::default();
-    let mut indexes = Vec::new();
+    let layout = &ctx.repo.layout;
+    let base = layout.worktree.as_deref().unwrap_or(&layout.git_dir);
+    let mut counts = Counts { base: Some(base), ..Counts::default() };
     let store = ctx.objects::<H>()?;
-    if opts.verbose {
-        let layout = &ctx.repo.layout;
-        if layout.git_dir != layout.common_dir {
-            counts.linked_garbage(&layout.git_dir);
-        }
-        for (i, dir) in store.dirs().enumerate() {
-            counts.packs::<H>(dir, i == 0, &mut indexes)?;
-        }
+    if opts.verbose && layout.git_dir != layout.common_dir {
+        counts.linked_garbage(&layout.git_dir);
     }
+    // Git opens the pack inventory on the first duplicate lookup, or
+    // after loose enumeration if there were no objects to look up.
+    let mut indexes = Vec::new();
+    let load = |counts: &mut Counts<'_>, indexes: &mut Vec<PackIndex<H>>| -> Result<()> {
+        for (i, dir) in store.dirs().enumerate() {
+            counts.packs::<H>(dir, i == 0, indexes)?;
+        }
+        Ok(())
+    };
     loose_files::<H>(&ctx.repo.layout.objects_dir, |path, id| {
         if let Some(id) = id
             && let Ok(meta) = path.symlink_metadata()
@@ -214,6 +220,9 @@ fn count<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
         {
             counts.loose += 1;
             counts.loose_bytes += u128::from(meta.blocks()) * 512;
+            if opts.verbose && counts.loose == 1 {
+                load(&mut counts, &mut indexes)?;
+            }
             for index in &indexes {
                 if index.find(&id)?.is_some() {
                     counts.duplicate += 1;
@@ -225,6 +234,9 @@ fn count<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
         }
         Ok(())
     })?;
+    if opts.verbose && counts.loose == 0 {
+        load(&mut counts, &mut indexes)?;
+    }
     let size = |n| if opts.human { human(n) } else { (n / 1024).to_string() };
     let loose = size(counts.loose_bytes);
     if opts.verbose {

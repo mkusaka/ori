@@ -31,6 +31,9 @@ struct Options<'a> {
     remove: bool,
     replace: bool,
     quiet: bool,
+    ignore_missing: bool,
+    ignore_skipped: bool,
+    unmerged: bool,
     stdin: bool,
     nul: bool,
     clear: bool,
@@ -65,6 +68,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--remove" => opts.remove = true,
             b"--replace" => opts.replace = true,
             b"-q" | b"--quiet" => opts.quiet = true,
+            b"--ignore-missing" => opts.ignore_missing = true,
+            b"--ignore-skip-worktree-entries" | b"--no-ignore-skip-worktree-entries" => {
+                opts.ignore_skipped = arg == b"--ignore-skip-worktree-entries"
+            }
+            b"--unmerged" => opts.unmerged = true,
             b"-z" => opts.nul = true,
             b"--force-remove" => opts.set(Operation::Remove)?,
             b"--assume-unchanged" | b"--no-assume-unchanged" => {
@@ -164,12 +172,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
     updates.discard_undo = opts.clear && base.index.extension(b"REUC").is_some();
     updates.updated_skipworktree = true;
     let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
-    for &slot in base.index.racy() {
-        let entry = base.index.entry(slot)?;
-        if entry.mode & 0o170000 == 0o100000 {
-            cleaner.preflight(entry.path)?;
-        }
-    }
+    crate::working::preflight_racy(&base, &mut cleaner)?;
     drop(cleaner);
     let input = if opts.stdin { input::input()? } else { Vec::new() };
     let mut paths = Vec::new();
@@ -272,7 +275,9 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
                     crate::monitor::Pass::Refresh,
                     &mut updates,
                 )?;
-            } else {
+            }
+            // A private watcher can be active without supplying a Git FSMN token.
+            if updates.monitor.is_none() {
                 // Git fsmonitor.c:initialize_fsmonitor_last_update starts with
                 // the current nanosecond timestamp and no valid entries.
                 let stamp = std::time::SystemTime::now()
@@ -320,9 +325,6 @@ fn work<H: HashKind>(
     opts: &Options<'_>,
 ) -> Result<ExitStatus> {
     if let Operation::Refresh(really) = opts.op {
-        if really && base.index.slots().any(|s| base.index.entry(s).is_ok_and(|e| e.flags.assume_valid)) {
-            return Err(Error::unsupported("really-refresh assumed paths"));
-        }
         if !paths.is_empty() {
             return Err(Error::unsupported("refresh followed by update"));
         }
@@ -334,7 +336,7 @@ fn work<H: HashKind>(
             &base,
             &store,
             &scan,
-            None,
+            really.then_some(crate::status::Refresh::Really),
             |slot, status, _, _| changed.push((slot, status)),
             // Git tolerates a competing writer until a write proves necessary.
             || Ok(LockedIndex::reserve(ctx, &base)),
@@ -342,13 +344,32 @@ fn work<H: HashKind>(
         updates.updated_skipworktree = true;
         updates.force_write |= !base.index.racy().is_empty();
         let mut status = ExitStatus::Success;
-        if !opts.quiet {
-            for (slot, letter) in changed {
-                let entry = base.index.entry(slot)?;
-                let msg: &[u8] = if letter == b'U' { b": needs merge" } else { b": needs update" };
-                ctx.line(&[entry.path, msg].concat())?;
-                status = ExitStatus::Failure;
+        // Content checks finish after stat-only checks. Restore index order
+        // and report just one message per conflicted name, even when quiet.
+        changed.sort_unstable_by_key(|&(slot, _)| slot);
+        let mut last = None;
+        for (slot, letter) in changed {
+            let entry = base.index.entry(slot)?;
+            if letter == b'U' {
+                if opts.unmerged || last == Some(entry.path) {
+                    continue;
+                }
+                last = Some(entry.path);
+            } else {
+                if really && letter != b'D' {
+                    let mut flags = entry.flags;
+                    flags.assume_valid = false;
+                    flags.fsmonitor_valid = false;
+                    updates.push(entry.path, Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
+                    updates.force_write = true;
+                }
+                if opts.quiet || (letter == b'D' && opts.ignore_missing) {
+                    continue;
+                }
             }
+            let msg: &[u8] = if letter == b'U' { b": needs merge" } else { b": needs update" };
+            ctx.line(&[entry.path, msg].concat())?;
+            status = ExitStatus::Failure;
         }
         if !updates.is_empty() {
             held?.bind(base)?.check(ctx, updates)?.publish(ctx)?;
@@ -369,9 +390,19 @@ fn work<H: HashKind>(
         return Ok(ExitStatus::Success);
     }
     let root = ctx.root()?;
-    for path in &paths {
-        let file = root.join(std::ffi::OsStr::from_bytes(path));
-        let tracked = base.index.cursor().get(path, 0)?.is_some();
+    let mut skip_removals = Vec::new();
+    let mut selected = Vec::new();
+    let mut cursor = base.index.cursor();
+    for path in paths {
+        let entry = cursor.get(&path, 0)?;
+        if entry.is_some_and(|e| e.flags.skip_worktree) {
+            if opts.remove && !opts.ignore_skipped {
+                skip_removals.push(path);
+            }
+            continue;
+        }
+        let file = root.join(std::ffi::OsStr::from_bytes(&path));
+        let tracked = entry.is_some();
         match std::fs::symlink_metadata(&file) {
             Ok(m) if m.is_dir() => return Err(Error::unsupported("update-index directory")),
             Ok(_) if !tracked && !opts.add => return Err(Error::invalid("missing --add option")),
@@ -379,8 +410,21 @@ fn work<H: HashKind>(
                 return Err(Error::invalid("missing --remove option"));
             }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::io("stat", file, e)),
+            Err(_) if !tracked && (1..=3).all(|s| matches!(cursor.get(&path, s), Ok(None))) => continue,
             _ => (),
         }
+        selected.push(path);
     }
-    add::update_paths(ctx, base, &paths, opts.add)
+    if selected.is_empty() {
+        if !skip_removals.is_empty() {
+            let mut updates = Updates::for_image(&base);
+            updates.updated_skipworktree = true;
+            for path in skip_removals {
+                updates.push(&path, Action::Remove);
+            }
+            LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?.publish(ctx)?;
+        }
+        return Ok(ExitStatus::Success);
+    }
+    add::update_paths(ctx, base, &selected, opts.add, &skip_removals)
 }

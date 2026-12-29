@@ -153,7 +153,7 @@ impl Writer {
                 .filter(|p| p.catalog.count() != 0)
                 .min_by_key(|p| p.seconds())
                 .ok_or_else(|| Error::invalid("no objects for MIDX bitmap"))?;
-            let name = format!("pack-{}", oldest.catalog.checksum());
+            let name = oldest.path.file_stem().ok_or_else(|| Error::invalid("missing pack name"))?;
             let (bytes, order) =
                 PackIndex::encode_bitmapped_multi_pack_index(indexes, version, preferred.unwrap_or(name.as_bytes()))?;
             let checksum = bytes

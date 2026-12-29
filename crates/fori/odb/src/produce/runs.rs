@@ -158,6 +158,7 @@ impl<'a, H: HashKind> Source<'a, H> {
                     span.start = a.checked_add(delta.skip).ok_or_else(invalid)?;
                 }
                 span.end = b;
+                out.stats.record(item.location.depth != 0, true);
                 written.insert(rec.start, item.location);
             }
             flush(out, bytes, &mut span)?;
@@ -221,6 +222,7 @@ impl<'a, H: HashKind> Source<'a, H> {
                     out.delta_header(delta.id, delta.pos, delta.size)?;
                     skip = delta.skip;
                 }
+                out.stats.record(item.location.depth != 0, true);
                 written.insert(at, item.location);
             }
             out.send(bytes.get(skip..).ok_or_else(invalid)?)?;

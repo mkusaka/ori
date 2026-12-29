@@ -13,6 +13,17 @@ fn text(input: &[u8], patch: &[u8], opts: &Options) -> Result<Option<Vec<u8>>> {
     Ok(Some(img.finish()))
 }
 #[test]
+fn selected_fragments() -> Result<()> {
+    let original = b"a\nb\nc\nd\ne\nf\ng\n";
+    let changed = b"a\nB\nc\nd\ne\nF\ng\n";
+    let fragments = b"@@ -1,4 +1,4 @@\n a\n-b\n+B\n c\n@@ -5,3 +5,3 @@\n e\n-f\n+F\n g\n";
+    assert_eq!(selected(original, fragments, false, true)?.as_deref(), Some(changed.as_slice()));
+    assert_eq!(selected(changed, fragments, true, true)?.as_deref(), Some(original.as_slice()));
+    assert!(selected(changed, fragments, false, true)?.is_none());
+    assert!(selected(original, fragments, false, false).is_err());
+    Ok(())
+}
+#[test]
 fn offset_and_context() -> Result<()> {
     let mut opts = Options { strip: 1, ..Default::default() };
     let src = b"one\ntwo\nleft\nwas\nright\nend\n";

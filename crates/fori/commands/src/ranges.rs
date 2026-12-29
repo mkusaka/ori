@@ -30,7 +30,7 @@ pub(crate) fn ref_pages<H: HashKind>(
     }
 }
 
-fn optional(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn optional(path: &Path) -> Result<Vec<u8>> {
     match std::fs::read(path) {
         Ok(data) => Ok(data),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),

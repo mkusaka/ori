@@ -1,6 +1,6 @@
 use super::refs;
 use crate::Context;
-use fori_core::{HashKind, Result};
+use fori_core::{Error, HashKind, Result};
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore};
 use std::io::Write;
 
@@ -65,6 +65,27 @@ pub(crate) fn refresh_snapshot<H: HashKind>(
         reservation.bind(base)?.check(ctx, updates)?.publish(ctx)?;
     }
     Ok(blocked)
+}
+
+pub(crate) fn edit_todo(ctx: &Context<'_>, editor: std::ffi::OsString, template: &[u8]) -> Result<Vec<u8>> {
+    let name = "rebase-merge/git-rebase-todo";
+    state(ctx, name, template)?;
+    let path = ctx.repo.layout.git_dir.join(name);
+    if editor != ":" {
+        let mut command = std::process::Command::new("/bin/sh");
+        let mut script = editor.clone();
+        script.push(" \"$@\"");
+        command.arg("-c").arg(script).arg(editor).arg(&path).current_dir(ctx.root()?);
+        ctx.repo.child_env(&mut command);
+        if !command.status().map_err(|e| Error::io("run editor", &path, e))?.success() {
+            return Err(Error::invalid("there was a problem with the sequence editor"));
+        }
+    }
+    let meta = path.symlink_metadata().map_err(|e| Error::io("stat", &path, e))?;
+    if !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
+        return Err(Error::invalid("invalid rebase todo file"));
+    }
+    std::fs::read(&path).map_err(|e| Error::io("read", path, e))
 }
 
 pub(crate) fn state(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {

@@ -77,7 +77,7 @@ impl<H: HashKind> Objects<H> {
             }
         }
         result.total = 0;
-        result.count = list.count;
+        result.count = list.count || list.quiet;
         Ok(result)
     }
     fn record(&mut self, id: Id<H>) {
@@ -134,6 +134,9 @@ impl<H: HashKind> Objects<H> {
             if e.item.mode == 0o040000 {
                 self.tree(store, e.item.id, depth.saturating_add(1), &mut child)?;
             } else if self.seen.insert(e.item.id) {
+                if !store.contains(&e.item.id)? {
+                    return Err(Error::corrupt("missing blob"));
+                }
                 self.record(e.item.id);
             }
             self.path.truncate(base);

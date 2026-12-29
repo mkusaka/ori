@@ -76,14 +76,15 @@ impl<'a, H: HashKind> Undo<'a, H> {
         let i = self.restored.partition_point(|edit| edit.path() < name);
         matches!(self.restored.get(i), Some(Edit::Put(e)) if e.path == name && e.stage != 0)
     }
-    fn flush(&mut self) -> Result<()> {
-        if self.path.is_empty() {
-            return Ok(());
-        }
+    // Merge through the pending path, or drain the tail when no path remains.
+    fn merge_saved(&mut self) -> Result<()> {
         while !self.old.is_empty() {
             let mut data = self.old;
             let name = field(&mut data)?;
-            if name > self.path.as_slice() {
+            if name.is_empty() {
+                return Err(bad());
+            }
+            if !self.path.is_empty() && name > self.path.as_slice() {
                 break;
             }
             let stages = read_stages::<H>(&mut data)?;
@@ -96,6 +97,13 @@ impl<'a, H: HashKind> Undo<'a, H> {
             }
             self.old = data;
         }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> {
+        if self.path.is_empty() {
+            return Ok(());
+        }
+        self.merge_saved()?;
         self.data.extend_from_slice(&self.path);
         self.data.push(0);
         for stage in self.stages {
@@ -122,14 +130,7 @@ impl<'a, H: HashKind> Undo<'a, H> {
     pub(super) fn write(mut self, out: &mut Vec<u8>) -> Result<()> {
         self.flush()?;
         if !self.restored.is_empty() {
-            while !self.old.is_empty() {
-                let record = self.old;
-                let name = field(&mut self.old)?;
-                read_stages::<H>(&mut self.old)?;
-                if !self.consumed(name) {
-                    self.data.extend_from_slice(record.get(..record.len() - self.old.len()).ok_or_else(bad)?);
-                }
-            }
+            self.merge_saved()?;
         }
         let size = self.data.len().checked_add(self.old.len()).and_then(|n| u32::try_from(n).ok()).ok_or_else(bad)?;
         // Git writes a zero-length extension after consuming the last item.

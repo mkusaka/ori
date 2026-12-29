@@ -91,12 +91,24 @@ fn run(cmd: &mut Command) -> Result<Option<Resolution>> {
     }
 }
 
+fn helper_path(cmd: &mut Command, exec: Option<&OsStr>) {
+    if let Some(dir) = exec {
+        let mut search = dir.to_owned();
+        search.push(":");
+        search.push(std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()));
+        cmd.env("GIT_EXEC_PATH", dir).env("PATH", search);
+    } else {
+        child::prepare_path(cmd);
+    }
+}
+
 pub(super) fn resolve(
     name: &OsStr,
     args: &[OsString],
     cwd: &Path,
     options: &DiscoverOptions<'_>,
     seen: &mut Vec<OsString>,
+    exec: Option<&OsStr>,
 ) -> Result<Resolution> {
     let key = name.as_bytes();
     if RESERVED.split_ascii_whitespace().any(|s| s.as_bytes() == key) {
@@ -106,7 +118,7 @@ pub(super) fn resolve(
         let mut dashed = OsString::from("git-");
         dashed.push(name);
         let mut cmd = Command::new(dashed);
-        child::prepare_path(&mut cmd);
+        helper_path(&mut cmd, exec);
         inherit_config(&mut cmd, options.overrides)?;
         if let Some(dir) = options.git_dir {
             cmd.env("GIT_DIR", dir);
@@ -161,6 +173,7 @@ pub(super) fn resolve(
         if repo.is_none() {
             inherit_config(&mut cmd, options.overrides)?;
         }
+        helper_path(&mut cmd, exec);
         return run(&mut cmd)?.ok_or_else(|| Error::invalid("cannot run shell alias"));
     }
     let mut expanded = split(value)?;

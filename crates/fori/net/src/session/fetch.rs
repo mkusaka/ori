@@ -14,7 +14,7 @@ use std::{
     ops::Range,
 };
 
-fn legacy<H: HashKind>(wants: &[Id<H>], haves: &[Id<H>]) -> io::Result<Vec<u8>> {
+fn legacy<H: HashKind>(wants: &[Id<H>], haves: &[Id<H>], thin: bool) -> io::Result<Vec<u8>> {
     if wants.is_empty() {
         return Err(invalid("fetch needs a want"));
     }
@@ -26,6 +26,9 @@ fn legacy<H: HashKind>(wants: &[Id<H>], haves: &[Id<H>]) -> io::Result<Vec<u8>> 
         buf.extend_from_slice(id.hex().as_bytes());
         if i == 0 {
             buf.extend_from_slice(b" side-band-64k");
+            if thin {
+                buf.extend_from_slice(b" thin-pack");
+            }
         }
         buf.push(b'\n');
         Packet::Data(&buf).encode(&mut request)?;
@@ -50,6 +53,12 @@ pub enum Progress<H: HashKind> {
 }
 
 impl<H: HashKind> Session<H> {
+    /// Allow deltas against objects held by the receiver. Request this
+    /// before negotiation, since a ready response may include the pack.
+    pub fn request_thin(&mut self) {
+        self.thin = !self.legacy || self.caps.thin;
+    }
+
     pub fn supports_depth(&self) -> bool {
         !self.legacy && self.caps.depth
     }
@@ -73,7 +82,7 @@ impl<H: HashKind> Session<H> {
         if (depth.is_some() || !shallow.is_empty()) && !self.supports_depth() {
             return Err(unsupported("server lacks v2 shallow support"));
         }
-        let request = protocol::fetch_with(wants, haves, Round::Done, shallow, depth, blob_none)?;
+        let request = protocol::fetch_with(wants, haves, Round::Done, shallow, depth, blob_none, self.thin)?;
         self.upload.input.write_all(&request)?;
         let mut reader = Reader::new(&mut self.upload.output);
         let mut section = Section::Header;
@@ -104,7 +113,15 @@ impl<H: HashKind> Session<H> {
         if !self.supports_rounds() {
             return Err(unsupported("protocol v2 fetch round"));
         }
-        self.upload.input.write_all(&protocol::fetch(wants, haves, Round::Negotiate)?)?;
+        self.upload.input.write_all(&protocol::fetch_with(
+            wants,
+            haves,
+            Round::Negotiate,
+            &[],
+            None,
+            false,
+            self.thin,
+        )?)?;
         let mut reader = Reader::new(&mut self.upload.output);
         let mut section = Section::Header;
         if !matches!(section.accept::<H>(reader.read()?)?, Event::Section(Section::Acks)) {
@@ -141,12 +158,12 @@ impl<H: HashKind> Session<H> {
             if !self.caps.sideband {
                 return Err(unsupported("server lacks side-band-64k"));
             }
-            legacy(wants, haves)?
+            legacy(wants, haves, self.thin)?
         } else {
             if !self.caps.fetch {
                 return Err(unsupported("server lacks fetch"));
             }
-            protocol::fetch(wants, haves, Round::Done)?
+            protocol::fetch_with(wants, haves, Round::Done, &[], None, false, self.thin)?
         };
         self.upload.input.write_all(&request)?;
         let mut reader = Reader::new(&mut self.upload.output);

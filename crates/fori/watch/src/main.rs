@@ -12,12 +12,12 @@ mod system;
 #[cfg(test)]
 mod tests;
 
-use fori_core::watch::{Query, check_peer, private_dir};
+use fori_core::watch::{Query, check_peer, private_dir, reader};
 use roots::Roots;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     fs::{self, OpenOptions},
-    io::{self, BufReader},
+    io,
     os::unix::{
         fs::{FileTypeExt, OpenOptionsExt},
         net::UnixListener,
@@ -37,7 +37,7 @@ fn serve(listener: &UnixListener, idle: Duration) -> io::Result<()> {
         if check_peer(&client).is_err() {
             continue;
         }
-        let Ok(q) = Query::read(&mut BufReader::new(&client)) else { continue };
+        let Ok(q) = Query::read(&mut reader(&client)) else { continue };
         // Never let one client observe a suffix from a broken stream, even
         // when it was another root that first detected the break.
         let result = (|| {

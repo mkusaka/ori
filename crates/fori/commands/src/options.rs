@@ -55,16 +55,39 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
         !matches!(v.as_bytes().to_ascii_lowercase().as_slice(), b"" | b"0" | b"false" | b"off" | b"no")
     });
     let mut pagination = None;
+    let mut bare = false;
+    let mut exec_path = None;
     let (name, driver) = loop {
-        let Some(arg) = args.next() else { return Ok(ExitStatus::Usage) };
+        let Some(arg) = args.next() else {
+            crate::help::overview(out)?;
+            return Ok(ExitStatus::Failure);
+        };
         let name = match arg.as_bytes() {
             b"-v" | b"--version" => b"version".as_slice(),
+            b"--help" | b"-h" => b"help",
             other => other,
         };
         match name {
+            value if value.starts_with(b"--list-cmds=") => {
+                return crate::help::list(out, value.strip_prefix(b"--list-cmds=").unwrap_or_default());
+            }
+            value if value.starts_with(b"--exec-path=") => {
+                exec_path = value.strip_prefix(b"--exec-path=").map(|v| OsStr::from_bytes(v).to_owned());
+            }
             b"--exec-path" => {
-                let Some(path) = env::var_os("GIT_EXEC_PATH").filter(|p| !p.is_empty()) else {
-                    return Err(Error::unsupported("installation exec path"));
+                let path = match exec_path.or_else(|| env::var_os("GIT_EXEC_PATH")).filter(|p| !p.is_empty()) {
+                    Some(path) => path,
+                    None => {
+                        let exe = env::current_exe().map_err(|e| Error::io("locate executable", "fori", e))?;
+                        let dir = exe.parent().ok_or_else(|| Error::invalid("missing executable directory"))?;
+                        // Installed binaries use <prefix>/bin; an unpacked
+                        // distribution keeps its dashed helpers alongside fori.
+                        if dir.ends_with("bin") {
+                            dir.parent().unwrap_or(dir).join("libexec/git-core").into_os_string()
+                        } else {
+                            dir.as_os_str().to_owned()
+                        }
+                    }
                 };
                 out.write_all(path.as_bytes()).and_then(|_| out.write_all(b"\n")).map_err(crate::output_error)?;
                 return Ok(ExitStatus::Success);
@@ -104,18 +127,19 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             bytes if bytes.starts_with(b"--work-tree=") => {
                 worktree = bytes.strip_prefix(b"--work-tree=").map(|v| Path::new(OsStr::from_bytes(v)).to_owned())
             }
+            b"--bare" => bare = true,
             b"--no-optional-locks" => optional_locks = false,
             b"--no-pager" | b"-P" => pagination = Some(false),
             b"--paginate" | b"-p" => pagination = Some(true),
             bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("global option")),
             name if matches!(args.as_slice(),[arg] if arg=="-h") && COMMANDS.iter().any(|(key, _)| *key == name) => {
-                let usage: &[u8] = match name {
-                    b"status" => b"usage: git status [--porcelain[=<version>]] [-b] [-z] [-u[<mode>]]\n",
-                    b"commit" => b"usage: git commit [-a] [-m <message> | -F <file>]\n",
-                    _ => return Err(Error::unsupported("command help")),
-                };
-                out.write_all(usage).map_err(crate::output_error)?;
-                return Ok(ExitStatus::Success);
+                return crate::help::usage(out, name);
+            }
+            name if matches!(args.as_slice(),[arg] if arg=="--help")
+                && COMMANDS.iter().any(|(key, _)| *key == name) =>
+            {
+                expanded = vec![OsString::from("help"), OsString::from("--exclude-guides"), arg.clone()];
+                args = expanded.iter();
             }
             name => match COMMANDS.iter().find(|(key, _)| *key == name) {
                 Some((_, driver)) => break (name, *driver),
@@ -125,7 +149,8 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
                         worktree: worktree.as_deref(),
                         overrides: &overrides,
                     };
-                    match crate::alias::resolve(arg, args.as_slice(), &cwd, &options, &mut seen)? {
+                    match crate::alias::resolve(arg, args.as_slice(), &cwd, &options, &mut seen, exec_path.as_deref())?
+                    {
                         crate::alias::Resolution::Done(status) => return Ok(status),
                         crate::alias::Resolution::Expand(words) => {
                             expanded = words;
@@ -136,12 +161,37 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             },
         }
     };
+    if exec_path.is_some() {
+        return Err(Error::unsupported("exec-path override for builtin children"));
+    }
+    let init = matches!(name, b"init" | b"init-db");
+    if bare && !init {
+        return Err(Error::unsupported("global bare repository override"));
+    }
     let standalone = |run: crate::StandaloneDriver, out: &mut dyn Write| {
         let config = fori_repo::Config::standalone(&cwd, &overrides)?;
-        let args = fori_repo::precompose_args(&config, args.as_slice())?;
+        let mut init_args = Vec::new();
+        let mut words = args.as_slice();
+        let env_tree = env::var_os("GIT_WORK_TREE");
+        let tree = worktree.as_deref().or_else(|| env_tree.as_deref().map(Path::new));
+        if init && tree.is_some() && (bare || git_dir.is_none()) {
+            return Err(crate::init::invalid_worktree());
+        }
+        if init && bare {
+            init_args.push(OsString::from("--bare"));
+            init_args.extend_from_slice(words);
+            words = &init_args;
+        }
+        let args = fori_repo::precompose_args(&config, words)?;
         let pager = crate::pager::select(&config, name, &args, pagination, &cwd)?;
         crate::pager::run(pager, out, |out| {
             let mut ctx = Standalone { config, cwd: cwd.clone(), overrides: overrides.clone(), out };
+            if init
+                && !bare
+                && let Some(dir) = git_dir.as_deref()
+            {
+                return crate::init::explicit(&mut ctx, &args, Some(Path::new(dir)), tree);
+            }
             run(&mut ctx, &args)
         })
     };
@@ -152,7 +202,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     };
     let (driver, mut repo) = match driver {
         Needs::Nothing(run) => {
-            if git_dir.is_some() || worktree.is_some() {
+            if !init && (git_dir.is_some() || worktree.is_some()) {
                 return Err(Error::unsupported("explicit repository for standalone command"));
             }
             return standalone(run, out);

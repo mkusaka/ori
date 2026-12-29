@@ -1,5 +1,5 @@
 use crate::{Context, ExitStatus, Standalone, output_error};
-use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
+use fori_core::{Error, Format, HashKind, Reason, Result, Sha1, Sha256};
 use fori_odb::{ObjectStore, PackIndex, PackStat, ReceiveOptions};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -110,7 +110,20 @@ fn verify<H: HashKind>(location: Location<'_, '_>, options: Options, known_forma
                 b": ok".as_slice()
             }
             Err(err) => {
-                eprintln!("fatal: {err}");
+                match err.reason() {
+                    Reason::Io { source, .. } if source.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        eprintln!("fatal: early EOF");
+                    }
+                    Reason::Corrupt(why)
+                        if diagnostic.is_some()
+                            && matches!(why.as_ref(), "bad pack index" | "reverse index checksum") =>
+                    {
+                        let ext = if why == "bad pack index" { "idx" } else { "rev" };
+                        let path = Path::new(&pack).with_extension(ext);
+                        eprintln!("fatal: sha1 file '{}' validation error", path.display());
+                    }
+                    _ => eprintln!("fatal: {err}"),
+                }
                 status = ExitStatus::Failure;
                 if !options.verbose && !options.stats {
                     continue;

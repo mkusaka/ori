@@ -17,6 +17,12 @@ use std::io::Write;
 fn command<H: HashKind>(machine: &Replay<'_, H>, line: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let mut words = line.splitn(3, |b| *b == b' ');
     let verb = words.next().unwrap_or_default();
+    if matches!(verb, b"exec" | b"x" | b"break" | b"b" | b"noop" | b"update-ref" | b"u") {
+        out.extend_from_slice(b"#    ");
+        out.extend_from_slice(line);
+        out.push(b'\n');
+        return Ok(());
+    }
     let name = words.next().ok_or_else(|| Error::invalid("invalid rebase command"))?;
     let id = Id::<H>::parse(name)?;
     let hex = id.hex();
@@ -32,7 +38,21 @@ fn command<H: HashKind>(machine: &Replay<'_, H>, line: &[u8], out: &mut Vec<u8>)
     Ok(())
 }
 
+pub(super) struct Position<'a, H: HashKind> {
+    pub branch: &'a [u8],
+    pub onto: Id<H>,
+    pub journal: &'a Journal,
+    pub completed: usize,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Continue,
+    Reword,
+    Squash,
+}
 pub(super) struct Resolution<H: HashKind> {
+    purpose: Purpose,
+    parent: Id<H>,
     pub tree: Id<H>,
     author: Vec<u8>,
     template: Vec<u8>,
@@ -58,7 +78,52 @@ impl<H: HashKind> Resolution<H> {
             .find_map(|h| h.value(b"author"))
             .ok_or_else(|| Error::corrupt("missing author"))?
             .to_vec();
-        let mut template = required("message")?;
+        let edit = Self {
+            tree: ready.tree,
+            author,
+            template: required("message")?,
+            purpose: Purpose::Continue,
+            parent: ready.tip,
+        };
+        edit.describe(ctx, machine, Position { branch, onto, journal, completed })
+    }
+    pub(super) fn amend(
+        ctx: &mut Context<'_>,
+        machine: &Replay<'_, H>,
+        position: Position<'_, H>,
+        head: Id<H>,
+        tree: Id<H>,
+        squash: Option<&[u8]>,
+    ) -> Result<Option<Id<H>>> {
+        let mut raw = Vec::new();
+        machine.objects.read(&head, &mut raw)?;
+        let base = Commit::<H>::parse(&raw)?;
+        let author =
+            base.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing author"))?.to_vec();
+        let parent = base.parents().next().ok_or_else(|| Error::invalid("cannot amend root in rebase"))?;
+        let (template, purpose) = if let Some(text) = squash {
+            // Git sequencer.c: combined message for a squash pair.
+            (
+                [
+                    b"# This is a combination of 2 commits.\n# This is the 1st commit message:\n\n".as_slice(),
+                    base.message().trim_ascii_end(),
+                    b"\n\n# This is the commit message #2:\n\n",
+                    text.trim_ascii_end(),
+                    b"\n",
+                ]
+                .concat(),
+                Purpose::Squash,
+            )
+        } else {
+            (base.message().to_vec(), Purpose::Reword)
+        };
+        let edit = Self { tree, author, template, purpose, parent }.describe(ctx, machine, position)?;
+        let old = revision::tree(machine.objects, parent, &mut Vec::new())?;
+        edit.commit(ctx, machine, Ready { tip: head, tree: old })
+    }
+    fn describe(self, ctx: &Context<'_>, machine: &Replay<'_, H>, position: Position<'_, H>) -> Result<Self> {
+        let Position { branch, onto, journal, completed } = position;
+        let Self { tree, author, mut template, purpose, parent } = self;
         let config = &ctx.repo.config;
         if config.boolean("commit.gpgsign", false)?
             || config.get("commit.cleanup").is_some()
@@ -70,7 +135,17 @@ impl<H: HashKind> Resolution<H> {
             let hex = onto.hex();
             let short = revision::abbreviated(machine.objects, onto, &hex, machine.minimum)?;
             // Commit editor instructions and progress from Git builtin/commit.c and wt-status.c.
-            template.extend_from_slice(b"\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n#\n# interactive rebase in progress; onto ");
+            template.extend_from_slice(b"\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n#\n");
+            if purpose != Purpose::Continue {
+                template.extend_from_slice(b"# Date:      ");
+                crate::for_each_ref::object::date_value(
+                    super::identity(&author)?.1.trim_ascii(),
+                    b"default",
+                    &mut template,
+                )?;
+                template.extend_from_slice(b"\n#\n");
+            }
+            template.extend_from_slice(b"# interactive rebase in progress; onto ");
             template.extend_from_slice(short);
             template.push(b'\n');
             if completed == 1 {
@@ -94,14 +169,18 @@ impl<H: HashKind> Resolution<H> {
             for i in (completed..journal.count()).take(2) {
                 command(machine, journal.line(i)?, &mut template)?;
             }
-            template.extend_from_slice(b"# You are currently rebasing branch '");
+            if purpose == Purpose::Reword {
+                template.extend_from_slice(b"# You are currently editing a commit while rebasing branch '");
+            } else {
+                template.extend_from_slice(b"# You are currently rebasing branch '");
+            }
             template.extend_from_slice(branch.strip_prefix(b"refs/heads/").unwrap_or(branch));
             template.extend_from_slice(b"' on '");
             template.extend_from_slice(short);
             template.extend_from_slice(b"'.\n#\n");
-            resolution::changes(ctx, machine.objects, ready.tip, &mut template)?;
+            resolution::changes(ctx, machine.objects, parent, &mut template)?;
         }
-        Ok(Self { tree: ready.tree, author, template })
+        Ok(Self { tree, author, template, purpose, parent })
     }
     pub(super) fn commit(
         self,
@@ -128,8 +207,13 @@ impl<H: HashKind> Resolution<H> {
             return Ok(None);
         }
         let title = message::subject(&text);
-        let id = record::write(ctx, machine.objects, self.tree, &[before.tip], &self.author, &text)?;
-        let log = [b"rebase (continue): ".as_slice(), title].concat();
+        let id = record::write(ctx, machine.objects, self.tree, &[self.parent], &self.author, &text)?;
+        let action: &[u8] = match self.purpose {
+            Purpose::Continue => b"rebase (continue): ",
+            Purpose::Reword => b"rebase (reword): ",
+            Purpose::Squash => b"rebase (squash): ",
+        };
+        let log = [action, title].concat();
         update(ctx, machine.refs, b"HEAD", Expected::Id(before.tip), Change::Set(id), &log)?;
         state::finish_resolution(ctx, machine.refs)?;
         if machine.rerere {
@@ -137,7 +221,8 @@ impl<H: HashKind> Resolution<H> {
         }
         ctx.hook(Hook::PostCommit)?;
         ctx.author_env = None;
-        record::summary(ctx, machine.objects, before.tree, self.tree, id, b"", title)?;
+        let author = if self.purpose == Purpose::Continue { b"".as_slice() } else { &self.author };
+        record::summary(ctx, machine.objects, before.tree, self.tree, id, author, title)?;
         Ok(Some(id))
     }
 }

@@ -23,7 +23,10 @@ impl Format {
         self.style.strip_prefix(b"format:").or_else(|| self.style.strip_prefix(b"tformat:"))
     }
     pub(crate) fn decorations(&self) -> bool {
-        self.decorate || self.custom().is_some_and(|s| s.windows(2).any(|p| matches!(p, b"%d" | b"%D" | b"%(")))
+        self.decorate
+            || self.custom().is_some_and(|s| {
+                s.windows(2).any(|p| matches!(p, b"%d" | b"%D")) || s.windows(10).any(|p| p == b"%(decorate")
+            })
     }
     pub(crate) fn multiline(&self) -> bool {
         self.custom().is_none() && !matches!(self.style.as_slice(), b"oneline" | b"reference")
@@ -258,6 +261,11 @@ impl<H: HashKind> Entry<'_, H> {
                         let (spec, next) = layout::arguments(rest)?;
                         let args = spec.strip_prefix(b"trailers:").unwrap_or_default();
                         layout::trailers(msg, args, out)?;
+                        pattern = next;
+                    }
+                    b'(' if tail.starts_with(b"decorate:") => {
+                        let (args, next) = layout::arguments(rest)?;
+                        layout::decorations(self.refs, args.strip_prefix(b"decorate:").unwrap_or_default(), out)?;
                         pattern = next;
                     }
                     b'(' if tail.starts_with(b"decorate)") => {

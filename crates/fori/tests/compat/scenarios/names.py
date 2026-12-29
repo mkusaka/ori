@@ -151,6 +151,20 @@ def branches(r):
     yield step('branch', '-D', 'nested/branch')
 
 
+def same_branch(r):
+    seed(r)
+    r.setup('symbolic-ref', 'refs/heads/topic', 'refs/heads/main')
+    yield step('branch', '-m', 'topic', 'new-topic')
+    r.write('.git/hooks/reference-transaction', b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    yield step('branch', '-M', 'main')
+    r.setup('pack-refs', '--all')
+    yield step('branch', '-M', 'main', 'main')
+    yield step('branch', '-m', 'main')
+    yield step('branch', '-C', 'main')
+    yield step('reflog', 'show', 'HEAD')
+    yield step('reflog', 'show', 'main')
+
+
 def relocation_hooks(r):
     seed(r)
     hook = r.write('.git/hooks/reference-transaction',
@@ -409,6 +423,20 @@ def batch_delete(r):
     yield step('tag', '-d', 'x', 'y')
 
 
+def gateway(r):
+    seed(r)
+    r.setup('clone', '--no-local', '-q', '.', '../source')
+    r.write('.git/hooks/reference-transaction',
+            b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    yield step('update-ref', 'refs/heads/direct', 'HEAD')
+    yield step('symbolic-ref', 'refs/heads/alias', 'refs/heads/direct')
+    yield step('commit', '--allow-empty', '-qm', 'published')
+    yield step('branch', 'local', 'HEAD')
+    yield step('tag', 'release', 'local')
+    yield step('fetch', '--porcelain', '--no-tags', '../source', 'main:refs/remotes/source/main')
+    yield step('show-ref', '--head')
+
+
 def veto(r):
     seed(r)
     r.setup('branch', 'x')
@@ -438,6 +466,8 @@ def notes(r):
     yield step('notes', 'remove', 'HEAD~')
     yield step('notes', 'remove')
     yield step('notes', 'remove', '--ignore-missing')
+    yield step('notes', 'add', '-ma note')
+    yield step('notes', 'show')
     r.write('message', b'file note\n')
     yield step('notes', '--ref=other', 'add', '-F', 'message')
     yield step('notes', '--ref=notes/other', 'show')
@@ -586,9 +616,12 @@ def packing(r):
     r.setup('branch', 'side')
     r.setup('tag', '-m', 'release', 'v1')
     yield step('pack-refs', '--auto')
+    yield step('pack-refs', '--all', '--no-all', '--auto', '--no-auto', '--include', 'refs/heads/*',
+               '--no-include', '--exclude=refs/tags/*', '--no-exclude', '--no-prune')
     yield step('pack-refs', '--no-prune')
     yield step('pack-refs', '--include=refs/heads/*', '--exclude', 'refs/heads/side')
     yield step('pack-refs')
+    yield step('pack-refs', '--all', '--prune')
     yield step('refs', 'optimize', '--all')
     yield step('show-ref', '-d')
 
@@ -607,7 +640,7 @@ def tags(r):
     yield step('tag', '-d', 'v1', 'v2')
 
 
-cases = {'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
+cases = {'names.gateway': gateway, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
          'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.migration': migration, 'names.update-log': update_log,
          'names.orphan': orphan, 'names.repairs': repairs, 'names.packed-header': packed_header, 'names.table-options': table_options,
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,

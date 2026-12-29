@@ -10,6 +10,7 @@ pub(crate) enum Hook<'a> {
     PreCommit(&'a Path),
     PrePush(&'a OsStr, &'a OsStr, &'a [u8]),
     PrepareMessage(&'a Path, &'a OsStr),
+    Draft(&'a Path, &'a OsStr, bool),
     ReuseMessage(&'a Path, &'a OsStr, &'a OsStr),
     CommitMessage(&'a Path, &'a OsStr),
     Reference(Phase, &'a [u8]),
@@ -37,17 +38,26 @@ impl Context<'_> {
     }
 
     pub(crate) fn hook_status(&self, event: Hook<'_>) -> Result<(Outcome, u8)> {
+        self.run_hooks(event, false)
+    }
+    pub(crate) fn commit_hook(&self, event: Hook<'_>, editing: bool) -> Result<Outcome> {
+        Ok(self.run_hooks(event, editing)?.0)
+    }
+    fn run_hooks(&self, event: Hook<'_>, editing: bool) -> Result<(Outcome, u8)> {
         let flag = |b| OsStr::new(if b { "1" } else { "0" });
-        let editing = matches!(
-            event,
-            Hook::PreMergeCommit(true) | Hook::PrepareMergeMessage(_, true) | Hook::MergeMessage(_, true)
-        );
+        let editing = editing
+            || matches!(
+                event,
+                Hook::PreMergeCommit(true) | Hook::PrepareMergeMessage(_, true) | Hook::MergeMessage(_, true)
+            );
         let merge_index = Some(self.repo.layout.index_file.as_path());
         let (name, args, index, input, veto): (&str, &[&OsStr], Option<&Path>, Option<&[u8]>, bool) = match event {
             Hook::PreAutoGc => ("pre-auto-gc", &[], None, None, true),
             Hook::PreCommit(p) => ("pre-commit", &[], Some(p), None, true),
             Hook::PrePush(name, url, data) => ("pre-push", &[name, url], None, Some(data), true),
             Hook::PrepareMessage(p, m) => ("prepare-commit-msg", &[m, OsStr::new("message")], Some(p), None, true),
+            Hook::Draft(p, m, false) => ("prepare-commit-msg", &[m], Some(p), None, true),
+            Hook::Draft(p, m, true) => ("prepare-commit-msg", &[m, OsStr::new("template")], Some(p), None, true),
             Hook::ReuseMessage(p, m, rev) => {
                 ("prepare-commit-msg", &[m, OsStr::new("commit"), rev], Some(p), None, true)
             }

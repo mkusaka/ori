@@ -1,4 +1,8 @@
-use super::{Request, message};
+use super::{
+    Request,
+    fold::{Mode, Step},
+    message,
+};
 use crate::{Context, diff_tree::LogDiff, effects::sequence as state, pretty, revision};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::Commit;
@@ -6,7 +10,7 @@ use fori_odb::ObjectStore;
 use std::{fs, io::Write};
 
 // Editor help from Git's sequencer.c, append_todo_help.
-const HELP: &[u8] = br#"#
+pub(super) const HELP: &[u8] = br#"#
 # Commands:
 # p, pick <commit> = use commit
 # r, reword <commit> = use commit, but edit the commit message
@@ -47,23 +51,43 @@ fn write(ctx: &Context<'_>, file: &str, body: &[u8]) -> Result<()> {
 impl Journal {
     pub(super) fn plan<H: HashKind>(
         objects: &ObjectStore<H>,
-        ids: &[Id<H>],
+        ids: &[Step<H>],
         before: Id<H>,
         onto: Id<H>,
         minimum: usize,
+        exec: &[&[u8]],
+        branches: &super::updates::Decorations<H>,
     ) -> Result<Self> {
         let mut text = Vec::new();
         let mut ends = Vec::new();
         let mut scratch = Vec::new();
-        for &id in ids {
+        for (i, &step) in ids.iter().enumerate() {
+            let id = step.id;
             objects.read(&id, &mut scratch)?;
             let commit = Commit::<H>::parse(&scratch)?;
-            text.extend_from_slice(b"pick ");
+            text.extend_from_slice(step.verb());
             text.extend_from_slice(id.hex().as_bytes());
             text.extend_from_slice(b" # ");
             text.extend_from_slice(message::subject(commit.message()));
             text.push(b'\n');
             ends.push(text.len());
+            if let Some(names) = branches.get(&id) {
+                for name in names.iter().rev() {
+                    text.extend_from_slice(b"update-ref ");
+                    text.extend_from_slice(name);
+                    text.extend_from_slice(b"\n\n");
+                    ends.push(text.len());
+                }
+            }
+            if ids.get(i.saturating_add(1)).is_some_and(|s| s.mode != Mode::Pick) {
+                continue;
+            }
+            for command in exec {
+                text.extend_from_slice(b"exec ");
+                text.extend_from_slice(command);
+                text.push(b'\n');
+                ends.push(text.len());
+            }
         }
         let (a, b) = (onto.hex(), before.hex());
         let base = revision::abbreviated(objects, onto, &a, minimum)?;
@@ -74,13 +98,13 @@ impl Journal {
         text.extend_from_slice(head);
         text.extend_from_slice(b" onto ");
         text.extend_from_slice(base);
-        let count = ids.len();
+        let count = ends.len();
         let suffix = if count == 1 { "" } else { "s" };
         writeln!(text, " ({count} command{suffix})").map_err(crate::output_error)?;
         text.extend_from_slice(HELP);
         Ok(Self { text, ends })
     }
-    pub(super) fn resume<H: HashKind>(done: Vec<u8>, todo: &[u8]) -> Result<(Self, Vec<Id<H>>, usize)> {
+    pub(super) fn resume<H: HashKind>(done: Vec<u8>, todo: &[u8]) -> Result<(Self, Vec<Step<H>>, usize)> {
         let mut ends = Vec::new();
         let mut offset = 0usize;
         for line in done.split_inclusive(|b| *b == b'\n') {
@@ -96,11 +120,35 @@ impl Journal {
             let mut fields = line.split(u8::is_ascii_whitespace).filter(|word| !word.is_empty());
             match fields.next() {
                 None | Some(b"#") => continue,
-                Some(b"pick" | b"p") => {}
+                Some(b"pick" | b"p" | b"edit" | b"e") => {
+                    let id = Id::parse(fields.next().ok_or_else(|| Error::invalid("missing todo commit"))?)?;
+                    ids.push(Step { id, mode: Mode::Pick });
+                }
+                Some(op @ (b"squash" | b"s" | b"reword" | b"r")) => {
+                    let mode = if matches!(op, b"squash" | b"s") { Mode::Squash } else { Mode::Reword };
+                    if mode == Mode::Squash && ids.is_empty() && completed == 0 {
+                        return Err(Error::invalid("cannot squash without a previous commit"));
+                    }
+                    let id = Id::parse(fields.next().ok_or_else(|| Error::invalid("missing todo commit"))?)?;
+                    ids.push(Step { id, mode });
+                }
+                Some(b"fixup" | b"f") => {
+                    if ids.is_empty() && completed == 0 {
+                        return Err(Error::invalid("cannot fixup without a previous commit"));
+                    }
+                    let mut name = fields.next().ok_or_else(|| Error::invalid("missing fixup commit"))?;
+                    let mode = if name == b"-C" {
+                        name = fields.next().ok_or_else(|| Error::invalid("missing fixup commit"))?;
+                        Mode::Replace
+                    } else {
+                        Mode::Fixup
+                    };
+                    ids.push(Step { id: Id::parse(name)?, mode });
+                }
+                Some(b"exec" | b"x" | b"drop" | b"d" | b"update-ref" | b"u") if fields.next().is_some() => {}
+                Some(b"noop" | b"break" | b"b") => {}
                 _ => return Err(Error::unsupported("rebase todo command")),
             }
-            let id = Id::parse(fields.next().ok_or_else(|| Error::invalid("missing todo commit"))?)?;
-            ids.push(id);
             text.extend_from_slice(line);
             ends.push(text.len());
         }
@@ -111,10 +159,18 @@ impl Journal {
         let end = *self.ends.get(index).ok_or_else(|| Error::corrupt("missing rebase command"))?;
         self.text.get(start..end).map(<[u8]>::trim_ascii_end).ok_or_else(|| Error::corrupt("invalid command range"))
     }
+    pub(super) fn observed(&self) -> bool {
+        self.text.split(|b| *b == b'\n').any(|line| {
+            matches!(
+                line.split(u8::is_ascii_whitespace).next(),
+                Some(b"break" | b"b" | b"exec" | b"x" | b"edit" | b"e" | b"squash" | b"s" | b"reword" | b"r")
+            )
+        })
+    }
     pub(super) fn count(&self) -> usize {
         self.ends.len()
     }
-    pub(super) fn begin<H: HashKind>(
+    pub(super) fn open<H: HashKind>(
         &self,
         ctx: &Context<'_>,
         branch: &[u8],
@@ -127,7 +183,7 @@ impl Journal {
         write(ctx, "head-name", &[branch, b"\n"].concat())?;
         write(ctx, "orig-head", format!("{before}\n").as_bytes())?;
         write(ctx, "onto", format!("{onto}\n").as_bytes())?;
-        for file in ["interactive", "no-reschedule-failed-exec", "drop_redundant_commits"] {
+        for file in ["interactive", "no-reschedule-failed-exec"] {
             write(ctx, file, b"")?;
         }
         if request.quiet {
@@ -139,7 +195,27 @@ impl Journal {
         if request.signoff {
             write(ctx, "signoff", b"--signoff\n")?;
         }
-        write(ctx, "git-rebase-todo.backup", &self.text)?;
+        if !request.interactive {
+            write(ctx, if request.exec.is_empty() { "drop_redundant_commits" } else { "keep_redundant_commits" }, b"")?;
+            write(ctx, "git-rebase-todo.backup", &self.text)?;
+        }
+        Ok(())
+    }
+    pub(super) fn edit<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        objects: &ObjectStore<H>,
+        minimum: usize,
+    ) -> Result<(Self, Vec<Step<H>>)> {
+        let full =
+            super::edit::initial(ctx, objects, &self.text, self.ends.last().copied().unwrap_or_default(), minimum)?;
+        if full.is_empty() {
+            return Err(Error::invalid("nothing to do"));
+        }
+        let (journal, ids, _) = Self::resume(Vec::new(), &full)?;
+        Ok((journal, ids))
+    }
+    pub(super) fn begin(&self, ctx: &Context<'_>) -> Result<()> {
         write(ctx, "end", format!("{}\n", self.count()).as_bytes())?;
         self.advance(ctx, 0)
     }
@@ -147,6 +223,7 @@ impl Journal {
         let end = self.ends.last().copied().unwrap_or(0);
         let offset = number.checked_sub(1).and_then(|i| self.ends.get(i)).copied().unwrap_or(0);
         let todo = self.text.get(offset..end).ok_or_else(|| Error::corrupt("invalid rebase position"))?;
+        let todo = if todo.ends_with(b"\n\n") { todo.strip_suffix(b"\n").unwrap_or(todo) } else { todo };
         write(ctx, "git-rebase-todo", todo)?;
         if number != 0 {
             write(ctx, "done", self.text.get(..offset).ok_or_else(|| Error::corrupt("missing rebase history"))?)?;
@@ -194,6 +271,25 @@ impl Pause {
         let mut patch = Vec::new();
         LogDiff::parse(ctx, &["-p".into()])?.render(objects, minimum, Some(base), tree, &mut patch)?;
         Ok(Self { author, patch })
+    }
+    pub(super) fn amend<H: HashKind>(
+        self,
+        ctx: &Context<'_>,
+        source: Id<H>,
+        head: Id<H>,
+        text: &[u8],
+        short: &[u8],
+        subject: &[u8],
+    ) -> Result<crate::ExitStatus> {
+        self.save(ctx, source, text)?;
+        write(ctx, "amend", format!("{head}\n").as_bytes())?;
+        // Git sequencer.c: error_with_patch, advice for an edit stop.
+        eprintln!(
+            "Stopped at {}...  {}\nYou can amend the commit now, with\n\n  git commit --amend \n\nOnce you are satisfied with your changes, run\n\n  git rebase --continue",
+            String::from_utf8_lossy(short),
+            String::from_utf8_lossy(subject)
+        );
+        Ok(crate::ExitStatus::Success)
     }
     pub(super) fn save<H: HashKind>(self, ctx: &Context<'_>, id: Id<H>, text: &[u8]) -> Result<()> {
         write(ctx, "author-script", &self.author)?;

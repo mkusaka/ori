@@ -1,4 +1,23 @@
+mod info;
+pub(crate) use info::Mail;
+pub(crate) use split::messages;
+mod mime;
+mod split;
+
+pub(crate) fn mailinfo(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    info::run(&ctx.repo.config, &ctx.cwd, ctx.out, args)
+}
+pub(crate) fn info_standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    info::run(&ctx.config, &ctx.cwd, ctx.out, args)
+}
 mod trailers;
+
+pub(crate) fn mailsplit(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    split::run(&ctx.cwd, ctx.out, args)
+}
+pub(crate) fn split_standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    split::run(&ctx.cwd, ctx.out, args)
+}
 
 use crate::{Context, ExitStatus, Standalone};
 use fori_core::Result;

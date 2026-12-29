@@ -42,6 +42,10 @@ impl Keep {
 }
 
 impl Options<'_> {
+    pub(crate) fn thin(&mut self, enabled: bool) {
+        self.receive.fix_thin = enabled;
+    }
+
     pub(crate) fn clone_source(&mut self, reject_shallow: bool) {
         self.source = if reject_shallow { Source::RejectShallow } else { Source::Clone };
     }
@@ -66,7 +70,15 @@ pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Resu
     let mut options = ReceiveOptions {
         strict: config.boolean("fetch.fsckobjects", config.boolean("transfer.fsckobjects", false)?)?,
         fix_thin: true,
-        keep: Some(format!("fetch {}", std::process::id()).into_bytes()),
+        // Git fetch-pack.c:add_index_pack_keep_option.
+        keep: Some(
+            format!(
+                "fetch-pack {} on {}",
+                std::process::id(),
+                fori_repo::hostname().unwrap_or_else(|| "localhost".into()).to_string_lossy()
+            )
+            .into_bytes(),
+        ),
         fsync_pack: storage.fsync_pack,
         fsync_index: storage.fsync_pack_metadata,
         workers: storage.pack_threads,
@@ -129,6 +141,9 @@ pub(crate) fn fetch<H: HashKind>(
         }
         haves.sort_unstable();
         haves.dedup();
+    }
+    if options.receive.fix_thin {
+        session.request_thin();
     }
     let filtered = options.receive.promisor.is_some() && session.supports_filter();
     let cloning = options.source != Source::Fetch;

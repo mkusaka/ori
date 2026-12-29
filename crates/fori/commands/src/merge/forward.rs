@@ -5,6 +5,7 @@ use super::{
 use crate::{
     Context, ExitStatus,
     effects::{hooks::Hook, refs, sequence},
+    pull::autostash::Saved,
     ranges, revision, stage, switch,
 };
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
@@ -35,8 +36,8 @@ pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<()>
     }
     crate::rerere::enabled(ctx)?;
     match ctx.repo.layout.format {
-        Format::Sha1 => check_index::<Sha1>(ctx).map(|_| ()),
-        Format::Sha256 => check_index::<Sha256>(ctx).map(|_| ()),
+        Format::Sha1 => check_index::<Sha1>(ctx, false).map(|_| ()),
+        Format::Sha256 => check_index::<Sha256>(ctx, false).map(|_| ()),
     }
 }
 
@@ -75,9 +76,12 @@ fn original<H: HashKind>(ctx: &Context<'_>, store: &dyn fori_refs::RefStore<H>, 
     refs::publish(ctx, store, &[edit], false)
 }
 
-fn check_index<H: HashKind>(ctx: &Context<'_>) -> Result<stage::Snapshot<H>> {
+fn check_index<H: HashKind>(ctx: &Context<'_>, pull: bool) -> Result<stage::Snapshot<H>> {
     let layout = &ctx.repo.layout;
-    for file in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_AUTOSTASH"] {
+    if !pull && refs::store::<H>(ctx)?.resolve(RefName::new(b"MERGE_AUTOSTASH")?)?.id.is_some() {
+        return Err(Error::unsupported("operation in progress"));
+    }
+    for file in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
         let path = layout.git_dir.join(file);
         if path.try_exists().map_err(|e| Error::io("stat", path, e))? {
             return Err(Error::unsupported("operation in progress"));
@@ -100,20 +104,38 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
     if let [arg] = args
         && (arg == "--quit" || arg == "--abort")
     {
-        if store.resolve(RefName::new(b"MERGE_AUTOSTASH")?)?.id.is_some() {
-            return Err(Error::unsupported("merge autostash"));
-        }
+        let saved = store.resolve(RefName::new(b"MERGE_AUTOSTASH")?)?.id;
         if arg == "--abort" {
             if !ctx.repo.layout.git_dir.join("MERGE_HEAD").exists() {
                 return Err(Error::invalid("There is no merge to abort (MERGE_HEAD missing)."));
             }
+            if let Some(id) = saved {
+                let head = store.resolve(RefName::new(b"HEAD")?)?.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
+                let objects = ctx.objects::<H>()?;
+                let tree = revision::tree(&objects, head, &mut Vec::new())?;
+                let restore = super::restore::Restore::plan(ctx, &objects, id, tree)?;
+                restore.detach(ctx, &*store)?;
+                let status = crate::reset::run(ctx, &[OsString::from("--merge")])?;
+                if status == ExitStatus::Success {
+                    restore.apply(ctx, &objects, &*store)?;
+                }
+                return Ok(status);
+            }
             return crate::reset::run(ctx, &[OsString::from("--merge")]);
         }
+        let saved = saved.map(|id| Saved::resume(ctx, id)).transpose()?;
         sequence::finish_merge(ctx, &*store)?;
+        if let Some(saved) = saved {
+            saved.save(ctx)?;
+            eprintln!(
+                "Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
+            );
+        }
         return Ok(ExitStatus::Success);
     }
     let mut opts = options::parse(ctx, args)?;
     opts.action = action;
+    let autostash = opts.autostash && action.is_none();
     let rerere = crate::rerere::enabled(ctx)?;
     let hex;
     if opts.name == b"FETCH_HEAD" {
@@ -128,7 +150,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
     let resolved = store.resolve(head)?;
     let before = resolved.id.ok_or_else(|| Error::unsupported("merge into unborn branch"))?;
     let next = ranges::commit(ctx, &objects, name)?;
-    let snapshot = check_index::<H>(ctx)?;
+    let snapshot = check_index::<H>(ctx, action.is_some())?;
     let mut graph = ranges::history(ctx, &objects)?;
     if graph.is_ancestor(next, before)? {
         original(ctx, &*store, before)?;
@@ -195,8 +217,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
             }
         }
         original(ctx, &*store, before)?;
+        let saved = if autostash { Saved::create(ctx, &objects, before)? } else { None };
         sequence::prepare_strategy(ctx, &objects)?;
         if !opts.ours && !checkout::installed(ctx, &objects, old, &merged, [&label, b"HEAD", name])? {
+            if let Some(saved) = saved {
+                saved.apply(ctx)?;
+            }
             return Ok(ExitStatus::Failure);
         }
         ctx.out.write_all(&output).map_err(crate::output_error)?;
@@ -209,7 +235,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
             } else {
                 b"Merge made by the 'ort' strategy."
             };
-            return finish(ctx, &*store, &opts, before, id, report, &stats);
+            finish(ctx, &*store, &opts, before, id, report, &stats)?;
+            if saved.is_some() {
+                super::restore::Restore::from_ref(ctx, &objects, &*store, merged.root)?;
+            }
+            sequence::finish_merge(ctx, &*store)?;
+            return Ok(ExitStatus::Success);
         }
         if let Some(text) = squash {
             super::squash::publish(ctx, &text, &[])?;
@@ -228,6 +259,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         }
         super::submodule_advice(&merged.plan, &ctx.repo.config)?;
         ctx.line(b"Automatic merge failed; fix conflicts and then commit the result.")?;
+        if autostash {
+            ctx.line(b"When finished, apply stashed changes with `git stash pop`")?;
+        }
         return Ok(ExitStatus::Failure);
     }
     let target = revision::tree(&objects, next, &mut scratch)?;
@@ -250,7 +284,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
             .concat(),
         )?;
     }
+    let saved = if autostash { Saved::create(ctx, &objects, before)? } else { None };
     if !switch::transition(ctx, &objects, Some(old), target, switch::Operation::Switch, true)? {
+        if let Some(saved) = saved {
+            saved.apply(ctx)?;
+        }
         return Ok(ExitStatus::Failure);
     }
     let text = if opts.message.is_some() {
@@ -266,7 +304,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         sequence::finish_merge(ctx, &*store)?;
         return Ok(ExitStatus::Success);
     }
-    finish(ctx, &*store, &opts, before, next, text, &stats)
+    finish(ctx, &*store, &opts, before, next, text, &stats)?;
+    if saved.is_some() {
+        super::restore::Restore::from_ref(ctx, &objects, &*store, target)?;
+    }
+    sequence::finish_merge(ctx, &*store)?;
+    Ok(ExitStatus::Success)
 }
 
 fn finish<H: HashKind>(
@@ -277,7 +320,7 @@ fn finish<H: HashKind>(
     next: Id<H>,
     text: &[u8],
     stats: &[u8],
-) -> Result<ExitStatus> {
+) -> Result<()> {
     let name = opts.name;
     let head = RefName::new(b"HEAD")?;
     if !opts.quiet {
@@ -299,6 +342,5 @@ fn finish<H: HashKind>(
     refs::publish(ctx, store, &[update], false)?;
     ctx.out.write_all(stats).map_err(crate::output_error)?;
     ctx.hook(Hook::PostMerge(false))?;
-    sequence::finish_merge(ctx, store)?;
-    Ok(ExitStatus::Success)
+    Ok(())
 }

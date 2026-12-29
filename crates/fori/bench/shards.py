@@ -29,6 +29,24 @@ def panel(label):
     return "original"
 
 
+def kernel_panel(group, name):
+    # On case-sensitive APFS the edit panel alone exceeded the job limit.
+    # Keep the expensive whole-tree passes separate without reducing pairs.
+    if group == "edits":
+        if name == "stash":
+            return "stash"
+        if name.startswith("switch-"):
+            return "switch"
+    if group == "original":
+        if name.startswith("status-"):
+            return "status"
+        if name.startswith("add-"):
+            return "add"
+        if name == "pack":
+            return "pack"
+    return group
+
+
 def plan(mode, text):
     labels = text.replace(",", " ").split() or bench.LABELS
     unknown = set(labels) - set(bench.LABELS)
@@ -52,7 +70,8 @@ def plan(mode, text):
         else:
             sizes = ["both"]
         for size in sizes:
-            groups.setdefault((group, size), []).append(name)
+            shard = kernel_panel(group, name) if size == "linux" else group
+            groups.setdefault((shard, size), []).append(name)
     return [
         dict(id=group + "-" + size, size=size, ops=" ".join(names))
         for (group, size), names in groups.items()

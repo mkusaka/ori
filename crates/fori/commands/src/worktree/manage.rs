@@ -1,6 +1,7 @@
+use super::add::{pin, unchanged};
 use super::{Context, Error, ExitStatus, HashKind, Registration, Result, fs, read, registrations};
-use crate::{effects::index, stage::Snapshot};
-use fori_core::{FileMode, Lock, ObjectKind, hash_object};
+use crate::stage::Snapshot;
+use fori_core::{FileMode, Lock};
 use std::{
     ffi::{OsStr, OsString},
     io::Write,
@@ -63,53 +64,103 @@ pub(super) fn erase(dir: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn dirty<H: HashKind>(ctx: &Context<'_>, wt: &Registration) -> Result<bool> {
-    let repo = fori_repo::Repository::discover(&wt.root, &ctx.overrides)?;
+// Both add and move must check the final destination, not just whether a
+// directory exists on disk. A missing worktree still owns its registration.
+pub(super) struct Candidate<'a> {
+    existing: Option<fs::Metadata>,
+    stale: Option<(&'a Registration, fs::File)>,
+    force: u8,
+}
+
+impl<'a> Candidate<'a> {
+    pub(super) fn check(ctx: &Context<'_>, trees: &'a [Registration], path: &Path, force: u8) -> Result<Self> {
+        let existing = match path.symlink_metadata() {
+            Ok(meta)
+                if meta.is_dir()
+                    && fs::read_dir(path).map_err(|e| Error::io("inspect worktree", path, e))?.next().is_none() =>
+            {
+                Some(meta)
+            }
+            Ok(_) => return Err(Error::invalid(format!("'{}' already exists", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::io("inspect worktree", path, e)),
+        };
+        let root = super::resolve_root(path)?;
+        let mut matches = trees.iter().filter(|wt| wt.root == root);
+        let stale = if let Some(wt) = matches.next() {
+            if wt.main
+                || force == 0
+                || matches.next().is_some()
+                || (force < 2 && read(&wt.dir.join("locked"))?.is_some())
+            {
+                return Err(Error::invalid("worktree path is already registered"));
+            }
+            if wt.dir == ctx.repo.layout.git_dir || canonical(&wt.dir)? != wt.dir {
+                return Err(Error::invalid("unsafe worktree registration"));
+            }
+            Some((wt, pin(&wt.dir)?))
+        } else {
+            None
+        };
+        Ok(Self { existing, stale, force })
+    }
+
+    pub(super) fn clear(self) -> Result<Option<fs::Metadata>> {
+        let Some((wt, registration)) = self.stale else { return Ok(self.existing) };
+        let link = wt.root.join(".git");
+        let previous = read(&wt.dir.join("gitdir"))?.ok_or_else(|| Error::invalid("missing worktree link"))?;
+        if !unchanged(&wt.dir, &registration)
+            || !link.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            || (self.force < 2 && read(&wt.dir.join("locked"))?.is_some())
+            || (previous != link.as_os_str().as_bytes() && previous != crate::rev_parse::relative(&wt.dir, &link))
+        {
+            return Err(Error::invalid("worktree registration changed"));
+        }
+        erase(&wt.dir)?;
+        Ok(self.existing)
+    }
+}
+
+// Only the presence of porcelain output matters. Status must still finish
+// its optional index refresh and post-index-change hook on a dirty tree.
+#[derive(Default)]
+struct Porcelain(bool);
+impl Write for Porcelain {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 |= !bytes.is_empty();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn dirty(ctx: &Context<'_>, wt: &Registration) -> Result<bool> {
+    let gitfile = wt.root.join(".git");
+    let repo = fori_repo::Repository::discover_with(
+        &wt.root,
+        &fori_repo::DiscoverOptions { git_dir: Some(&gitfile), worktree: Some(&wt.root), overrides: &ctx.overrides },
+    )?;
     if repo.layout.git_dir != wt.dir || repo.layout.worktree.as_ref() != Some(&wt.root) {
         return Err(Error::invalid("worktree registration changed"));
     }
-    let snapshot = Snapshot::<H>::read(&repo.layout.index_file)?;
-    let image = &snapshot.index;
-    if image.conflicts().len() != 0 {
-        return Ok(true);
-    }
-    let objects = ctx.objects::<H>()?;
-    let head = crate::revision::head::<H>(&repo.layout)?.id;
-    let tree = head.map(|id| crate::revision::tree(&objects, id, &mut Vec::new())).transpose()?;
-    let leaves = crate::restore::Leaves::read(&crate::stage::Store(&objects), tree)?;
-    let scan = fori_work::scan(&repo, image, fori_work::Untracked::Normal)?;
-    if !scan.untracked.is_empty() {
-        return Ok(true);
-    }
-    let mut cleaner = fori_work::Cleaner::with_blobs(&repo, image, |id, data| {
-        objects.read(id, data)?;
-        Ok(())
-    })?;
-    let mut data = Vec::new();
-    let policy = repo.policies()?.stat;
-    for (n, slot) in image.slots().enumerate() {
-        let e = image.entry(slot)?;
-        if !leaves.get(n)?.is_some_and(|(path, item)| path == e.path && item.id == e.id && item.mode == e.mode)
-            || e.mode == 0o160000
-            || e.flags.skip_worktree
-            || e.flags.intent_to_add
-        {
-            return Ok(true);
-        }
-        let Some(file) = cleaner.stat(e.path)? else { return Ok(true) };
-        if index::mode(&file, Some(e.mode), policy)? != e.mode {
-            return Ok(true);
-        }
-        data.clear();
-        cleaner.read(e.path, &file, &mut data)?;
-        if hash_object::<H>(ObjectKind::Blob, &data)? != e.id {
-            return Ok(true);
-        }
-    }
-    Ok(leaves.get(image.len())?.is_some())
+    let mut output = Porcelain::default();
+    let mut child = Context {
+        repo,
+        out: &mut output,
+        cwd: wt.root.clone(),
+        optional_locks: ctx.optional_locks,
+        overrides: ctx.overrides.clone(),
+        git_dir: Some(gitfile.into_os_string()),
+        storage: Default::default(),
+        author_env: None,
+        paging: false,
+    };
+    let status = crate::status::run(&mut child, &["--porcelain".into(), "--ignore-submodules=none".into()])?;
+    Ok(status != ExitStatus::Success || output.0)
 }
 pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString]) -> Result<ExitStatus> {
-    if ctx.repo.config.boolean("worktree.userelativepaths", false)? {
+    if matches!(cmd, b"move" | b"repair") && ctx.repo.config.boolean("worktree.userelativepaths", false)? {
         return Err(Error::unsupported("relative worktree links"));
     }
     let trees = registrations(ctx)?;
@@ -191,12 +242,12 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
         }
         return Ok(ExitStatus::Success);
     }
-    let mut force = 0;
+    let mut force = 0u8;
     let mut names = Vec::new();
     for arg in args {
         match arg.as_bytes() {
-            b"-f" | b"--force" => force += 1,
-            b"-ff" => force += 2,
+            b"-f" | b"--force" => force = force.saturating_add(1),
+            b"-ff" => force = 2,
             s if s.starts_with(b"-") => return Err(Error::unsupported("worktree option")),
             _ => names.push(arg),
         }
@@ -223,22 +274,34 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
     if exists(&wt.dir.join("modules"))? {
         return Err(Error::unsupported("worktree with submodules"));
     }
+    if dest.is_some() || force == 0 {
+        let base = Snapshot::<H>::read(&wt.dir.join("index"))?;
+        for slot in base.index.slots() {
+            let entry = base.index.entry(slot)?;
+            if entry.mode == 0o160000 && exists(&wt.root.join(OsStr::from_bytes(entry.path)).join(".git"))? {
+                return Err(Error::unsupported("worktree with populated submodules"));
+            }
+        }
+    }
     if let Some(dest) = dest {
         let mut target = ctx.cwd.join(dest);
         if target.is_dir() {
             target.push(wt.root.file_name().ok_or_else(|| Error::invalid("worktree name"))?);
         }
-        if target.symlink_metadata().is_ok() {
-            return Err(Error::invalid("destination already exists"));
-        }
+        Candidate::check(ctx, &trees, &target, force)?.clear()?;
         fs::rename(&wt.root, &target).map_err(|e| Error::io("move worktree", &target, e))?;
         write_pointer(&wt.dir, &canonical(&target)?)?;
     } else {
-        if force == 0 && dirty::<H>(ctx, wt)? {
+        let root = pin(&wt.root)?;
+        let registration = pin(&wt.dir)?;
+        if force == 0 && dirty(ctx, wt)? {
             return Err(Error::invalid(format!(
                 "'{}' contains modified or untracked files, use --force to delete it",
                 src.to_string_lossy()
             )));
+        }
+        if !unchanged(&wt.root, &root) || !unchanged(&wt.dir, &registration) || linked_dir(&wt.root)? != wt.dir {
+            return Err(Error::invalid("worktree changed during status"));
         }
         fs::remove_dir_all(&wt.root).map_err(|e| Error::io("remove worktree", &wt.root, e))?;
         erase(&wt.dir)?;

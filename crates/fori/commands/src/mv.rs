@@ -118,12 +118,7 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
     updates.push(from, working::Action::Remove);
     updates.push(&dest, working::Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
     let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
-    for &slot in base.index.racy() {
-        let e = base.index.entry(slot)?;
-        if e.mode & 0o170000 == 0o100000 {
-            cleaner.preflight(e.path)?;
-        }
-    }
+    crate::working::preflight_racy(&base, &mut cleaner)?;
     let original = fori_work::FileStat::from(stat);
     let mut data = Vec::new();
     let clean = if !entry.flags.intent_to_add
