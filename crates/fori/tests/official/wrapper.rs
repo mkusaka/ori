@@ -3,11 +3,12 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
+use std::os::fd::AsFd;
 use std::os::unix::{
     ffi::OsStrExt,
-    fs::MetadataExt,
+    fs::{FileTypeExt, MetadataExt},
     process::{CommandExt, ExitStatusExt},
 };
 use std::path::{Path, PathBuf};
@@ -60,6 +61,28 @@ fn command(args: &[OsString]) -> &OsStr {
     OsStr::new("(global)")
 }
 
+// Two independent opens of the same regular file need not share an offset.
+fn combined_output() -> io::Result<bool> {
+    let mut out = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    let mut err = File::from(io::stderr().as_fd().try_clone_to_owned()?);
+    let (a, b) = (out.metadata()?, err.metadata()?);
+    if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+        return Ok(false);
+    }
+    if !a.is_file() {
+        return Ok(a.file_type().is_fifo());
+    }
+    let offset = out.stream_position()?;
+    if err.stream_position()? != offset {
+        return Ok(false);
+    }
+    let probe = u64::from(offset == 0);
+    out.seek(io::SeekFrom::Start(probe))?;
+    let other = err.stream_position();
+    out.seek(io::SeekFrom::Start(offset))?;
+    Ok(other? == probe)
+}
+
 // A batch client can wait for a NUL-terminated answer without closing stdin.
 // Rust's line-buffered stdout would otherwise retain the last partial line.
 fn forward(mut stream: impl Read) -> io::Result<bool> {
@@ -74,6 +97,46 @@ fn forward(mut stream: impl Read) -> io::Result<bool> {
         stdout.write_all(buf.get(..n).ok_or_else(|| io::Error::other("invalid read"))?)?;
         stdout.flush()?;
         wrote = true;
+    }
+}
+
+// Parallel local clones change shared object link counts. A marks exporter
+// can also rename its marks while the consumer checks its command line.
+// Coordinate those peers, never discount a changed path. A producer may
+// need its consumer to drain a pipe, so bound the wait and keep the full
+// snapshot check even if the two calls must overlap.
+fn guard_window(root: &Path, cmd: &OsStr, args: &[OsString]) -> io::Result<Option<(File, File)>> {
+    let name = match cmd.as_bytes() {
+        b"submodule--helper" if args.iter().any(|a| a == "clone") => "clone.guard",
+        b"fast-export" | b"fast-import" if args.iter().any(|a| a.as_bytes().starts_with(b"--export-marks=")) => {
+            "marks.guard"
+        }
+        // Remote-helper imports may also create a pack in the server repo
+        // while a fetch probes the helper URL in a different worktree.
+        b"fetch" => "marks.guard",
+        b"fast-import" if args.iter().any(|a| a == "--allow-unsafe-features") => "marks.guard",
+        _ => return Ok(None),
+    };
+    let open = |name: &str| OpenOptions::new().create(true).append(true).open(root.join(name));
+    let peers = open(&format!("{name}.peers"))?;
+    peers.lock_shared()?;
+    let window = open(name)?;
+    wait_for_guard(&window, cmd)?;
+    Ok(Some((peers, window)))
+}
+
+fn wait_for_guard(file: &File, cmd: &OsStr) -> io::Result<()> {
+    if cmd == "submodule--helper" {
+        return file.lock();
+    }
+    let start = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+            Err(fs::TryLockError::WouldBlock) if start.elapsed().as_millis() >= 250 => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
     }
 }
 
@@ -122,22 +185,48 @@ fn main() -> io::Result<()> {
     // us. Keep the command that was in progress for diagnosis in that case.
     fs::write(&pending, entry("interrupted", "no final disposition"))?;
     let fixture = root.join("fixture");
+    let guard = guard_window(root, cmd, &args)?;
     let before = snapshot(&fixture);
     let path = root.join(format!("err-{}", std::process::id()));
-    let mut err = OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+    let mut err = OpenOptions::new().read(true).append(true).create_new(true).open(&path)?;
+    // Independent append offsets preserve write order and still tell us
+    // whether stdout was used, even if stderr began with a refusal.
+    let mut merged = if combined_output()? { Some(OpenOptions::new().append(true).open(&path)?) } else { None };
     fs::remove_file(path)?;
-    let mut child =
-        Command::new(root.join("fori")).args(&args).stdout(Stdio::piped()).stderr(err.try_clone()?).spawn()?;
-    let output = forward(child.stdout.take().ok_or_else(|| io::Error::other("stdout"))?);
+    let stdout = match &merged {
+        Some(file) => Stdio::from(file.try_clone()?),
+        None => Stdio::piped(),
+    };
+    let mut child = Command::new(root.join("fori")).args(&args).stdout(stdout).stderr(err.try_clone()?).spawn()?;
+    let output = child.stdout.take().map(forward);
     let status = child.wait()?;
+    let stdout_end = merged.as_mut().map(Seek::stream_position).transpose()?.unwrap_or(0);
+    let output = output.unwrap_or(Ok(stdout_end != 0));
+    let stderr_end = err.stream_position()?;
     err.rewind()?;
     let mut first = Vec::new();
     Read::by_ref(&mut err).take(4096).read_to_end(&mut first)?;
-    if !status.success() && status.signal().is_none() && refused(&first) {
+    // A client that wrote stdout before refusing still counts as a guard
+    // violation, not a native failure. Never replay such a call.
+    if !status.success() && stdout_end != 0 && stdout_end < stderr_end && !refused(&first) {
+        err.seek(io::SeekFrom::Start(stdout_end))?;
+        first.clear();
+        Read::by_ref(&mut err).take(4096).read_to_end(&mut first)?;
+    }
+    if !status.success() && status.signal().is_none() && stderr_end != 0 && refused(&first) {
         let why = String::from_utf8_lossy(&first);
         let after = snapshot(&fixture);
         match (before, after, output) {
-            (Ok(a), Ok(b), Ok(false)) if a == b => return upstream("unsupported", &why),
+            (Ok(a), Ok(b), Ok(false)) if a == b => {
+                // An upstream importer creates its pack before reading stdin.
+                // Let queued peers finish checking before replay can write.
+                if let Some((peers, window)) = guard {
+                    drop(window);
+                    peers.unlock()?;
+                    wait_for_guard(&peers, cmd)?;
+                }
+                return upstream("unsupported", &why);
+            }
             (Ok(a), Ok(b), wrote) => {
                 let changed = a.keys().chain(b.keys()).find(|p| a.get(*p) != b.get(*p));
                 record("changed", &format!("path={changed:?} stdout={wrote:?} {why}"))?;

@@ -108,19 +108,19 @@ fn report<H: HashKind>(input: impl Read, changes: &[Update<'_, H>], v2: bool) ->
         };
         let index = *positions.get(name).ok_or_else(|| invalid("unexpected push status"))?;
         let slot = results.get_mut(index).ok_or_else(|| invalid("unexpected push status"))?;
-        if let Some(previous) = slot.as_ref()
-            && !matches!(
-                (previous, &status),
-                (Status::Rejected(_), Status::Rejected(_)) | (Status::UnpackFailed(_), Status::UnpackFailed(_))
-            )
-            && !(v2 && *previous == Status::Accepted && status == Status::Accepted)
-        {
-            return Err(invalid("conflicting push status"));
-        }
         current = (status == Status::Accepted).then_some(index);
         start = true;
+        // A rejection wins in either order. Still parse subsequent v2 options
+        // and the rest of the response before returning any acceptances.
+        if status == Status::Accepted && slot.is_some() {
+            if !v2 && *slot == Some(Status::Accepted) {
+                return Err(invalid("duplicate push status"));
+            }
+            continue;
+        }
         *slot = Some(status);
     }
+    rewrites.retain(|&index, _| results.get(index) == Some(&Some(Status::Accepted)));
     let statuses = results.into_iter().map(|s| s.unwrap_or(Status::Missing)).collect();
     Ok(Reports { unpack_failed: failed, statuses, rewrites })
 }
@@ -362,6 +362,28 @@ mod tests {
             let result = report(wire.as_slice(), &changes, true)?;
             assert_eq!(result.statuses, [status]);
             assert_eq!(result.unpack_failed, failed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_ref_does_not_discard_other_acceptances() -> io::Result<()> {
+        let changes =
+            [b"refs/heads/a", b"refs/heads/b"].map(|name| Update { old: Id::<Sha1>::null(), new: Id::null(), name });
+        for conflict in [
+            "ok refs/heads/b\noption refname refs/heads/c\nng refs/heads/b conflict\n",
+            "ng refs/heads/b conflict\nok refs/heads/b\noption refname refs/heads/c\n",
+        ] {
+            let mut wire = Vec::new();
+            let lines = format!("unpack ok\nok refs/heads/a\noption refname refs/heads/d\n{conflict}");
+            for line in lines.split_inclusive('\n') {
+                Packet::Data(line.as_bytes()).encode(&mut wire)?;
+            }
+            Packet::Flush.encode(&mut wire)?;
+            let result = report(wire.as_slice(), &changes, true)?;
+            assert_eq!(result.statuses, [Status::Accepted, Status::Rejected(b"conflict".to_vec())]);
+            assert!(result.rewrites.contains_key(&0));
+            assert!(!result.rewrites.contains_key(&1));
         }
         Ok(())
     }

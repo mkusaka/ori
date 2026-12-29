@@ -32,10 +32,14 @@ case "$MODE" in
     change) echo new >.hidden ;;
     replace) cp .hidden other && mv other .hidden ;;
     output) echo visible ;;
+    ordered) echo before >&2; echo middle; echo after >&2; exit 1 ;;
+    late) echo 'fatal: not supported by fori yet: control' >&2; echo visible; exit 128 ;;
     fail) exit 1 ;;
     error) echo 'error: not supported by fori yet: control' >&2; exit 1 ;;
     server) exit 42 ;;
     wait) printf ready; read line; exit 0 ;;
+    writer) printf ready; read line; echo done >.peer; exit 0 ;;
+    peer) test -f .peer || exit 42; exit 0 ;;
 esac
 echo 'fatal: not supported by fori yet: control' >&2
 exit 128
@@ -59,6 +63,47 @@ exit 128
             if code == 0 and mode != 'server':
                 assert p.stdout.startswith(b'git version 2.98.0'), p
             print(mode, last[1], reason, p.returncode)
+
+        for mode, reason, code, expected in [
+                ('ordered', 'fori', 1, b'before\nmiddle\nafter\n'),
+                ('clean', 'unsupported', 0, b'git version 2.98.0\n'),
+                ('late', 'changed', 128, b'fatal: not supported by fori yet: control\nvisible\n'),
+                ('output', 'changed', 128, b'visible\nfatal: not supported by fori yet: control\n')]:
+            with (root / 'combined').open('w+b') as output:
+                p = subprocess.run(['git', 'version'], cwd=fixture, env=dict(env, MODE=mode),
+                                   stdout=output, stderr=subprocess.STDOUT)
+                output.seek(0)
+                actual = output.read()
+            last = list(calls(root / 'calls'))[-1]
+            assert (actual, last[2], p.returncode) == (expected, reason, code), (mode, actual, last)
+        p = subprocess.run(['git', 'version'], cwd=fixture, env=dict(env, MODE='ordered'), capture_output=True)
+        assert (p.stdout, p.stderr) == (b'middle\n', b'before\nafter\n'), p
+        p = subprocess.run(['git', 'version'], cwd=fixture, env=dict(env, MODE='ordered'),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert p.stdout == b'before\nmiddle\nafter\n', p
+        with (root / 'same').open('wb') as out, (root / 'same').open('wb') as err:
+            subprocess.run(['git', 'version'], cwd=fixture, env=dict(env, MODE='ordered'), stdout=out, stderr=err)
+            assert (out.tell(), err.tell()) == (len(b'middle\n'), len(b'before\nafter\n'))
+        print('shared output preserves order; separate streams, refusal and stdout guard OK')
+
+        clone = ['git', 'submodule--helper', 'clone']
+        for writer, peer in [
+                (clone, clone),
+                (['git', 'fast-export', '--export-marks=marks'], ['git', 'fast-import', '--allow-unsafe-features']),
+                (['git', 'fast-import', '--export-marks=marks'], ['git', 'fetch', 'origin', 'HEAD'])]:
+            with subprocess.Popen(writer, cwd=fixture, env=dict(env, MODE='writer'),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+                assert select.select([p.stdout], [], [], 5)[0] and p.stdout.read(5) == b'ready'
+                with subprocess.Popen(peer, cwd=fixture, env=dict(env, MODE='peer'), stdout=subprocess.PIPE) as other:
+                    try:
+                        assert not select.select([other.stdout], [], [], 0.05)[0], 'overlapping guard windows'
+                    finally:
+                        p.communicate(b'finish\n', timeout=5)
+                    assert other.wait(timeout=5) == 0
+            (fixture / '.peer').unlink()
+            p = subprocess.run(peer, cwd=fixture, env=dict(env, MODE='replace'), capture_output=True)
+            assert p.returncode == 128 and list(calls(root / 'calls'))[-1][2] == 'changed'
+        print('sibling clones and marks writers coordinated; replacement still blocks replay')
 
         with subprocess.Popen(['git', 'cat-file', '--batch'], cwd=fixture,
                               env=dict(env, MODE='wait', FORI_CASE='7'),

@@ -661,7 +661,13 @@ fn push<'a, H: HashKind>(
         let tips: Vec<_> = changes.iter().map(|c| c.new).filter(|id| !id.is_null()).collect();
         let send::Objects { ids, mut bases } = match selected {
             Some(objects) => objects,
-            None => send::objects(&store, &mut history, &tips, &bases, &session.shallow)?,
+            None => match send::objects(&store, &mut history, &tips, &bases, &session.shallow) {
+                Ok(objects) => objects,
+                Err(error) => {
+                    session.finish().map_err(transfer::transport_error)?;
+                    return selection_failure(error, partial);
+                }
+            },
         };
         // Tree walks select blob IDs without opening them. Fetch the missing
         // payloads together, but never fetch an optional thin-pack base.
@@ -767,6 +773,25 @@ fn push<'a, H: HashKind>(
         }
     }
     Ok(result)
+}
+
+fn selection_failure(error: Error, partial: bool) -> Result<ExitStatus> {
+    // A promised tree may be absent during the positive walk. The general
+    // walk reports a bad tree, while the linear walk returns the missing ID.
+    if partial && matches!(error.reason(), fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_)) {
+        eprintln!("error: {error}");
+        return Ok(ExitStatus::Failure);
+    }
+    Err(error)
+}
+
+#[test]
+fn promised_tree_failure_is_not_a_fatal_command_error() {
+    for error in [Error::invalid("bad tree object"), fori_core::Reason::Missing(String::new()).into()] {
+        assert!(matches!(selection_failure(error, true), Ok(ExitStatus::Failure)));
+    }
+    assert!(selection_failure(Error::invalid("bad tree object"), false).is_err());
+    assert!(selection_failure(Error::unsupported("object selection"), true).is_err());
 }
 
 fn helper_status<H: HashKind>(listing: &Listing<H>, rows: &[Row<'_, H>], out: &mut Vec<u8>) -> ExitStatus {
