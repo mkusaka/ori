@@ -775,7 +775,7 @@ fn list<H: HashKind>(
                 };
                 let (left, right) = (get(a.key_start), get(b.key_start));
                 let order = if sort.version {
-                    version_order(left, right, &suffixes)
+                    crate::ls_remote::version_with_suffixes(left, right, &suffixes)
                 } else if sort.numeric {
                     left.len().cmp(&right.len()).then(left.cmp(right))
                 } else {
@@ -837,30 +837,6 @@ fn list<H: HashKind>(
         mode.print(&lines, ctx.out, if q.tags.is_some() { 2 } else { 1 })?;
     }
     Ok(ExitStatus::Success)
-}
-
-fn version_order(left: &[u8], right: &[u8], suffixes: &[&[u8]]) -> Ordering {
-    if !suffixes.is_empty() {
-        // Git versioncmp: prefer the earliest, then longest suffix spanning the first difference.
-        let offset = left.iter().zip(right).take_while(|(a, b)| a == b).count();
-        let rank = |name: &[u8]| {
-            suffixes
-                .iter()
-                .enumerate()
-                .filter_map(|(rank, suffix)| {
-                    (offset.saturating_sub(suffix.len())..=offset)
-                        .find(|&start| name.get(start..).is_some_and(|s| s.starts_with(suffix)))
-                        .map(|start| (start, std::cmp::Reverse(suffix.len()), rank))
-                })
-                .min()
-                .map_or(usize::MAX, |m| m.2)
-        };
-        let order = rank(left).cmp(&rank(right));
-        if order != Ordering::Equal {
-            return order;
-        }
-    }
-    crate::ls_remote::version_order(left, right)
 }
 
 fn matches_history<H: HashKind>(
