@@ -89,8 +89,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut batch_only = None;
     let mut path = false;
     let mut operands = 0usize;
-    for arg in args.iter().take_while(|arg| arg.as_bytes() != b"--") {
+    let mut choice = None;
+    let mut remaining = Vec::new();
+    let mut start = 0;
+    let mut iter = args.iter().enumerate();
+    while let Some((i, arg)) = iter.next() {
         let option = arg.as_bytes();
+        if option == b"--" {
+            break;
+        }
         match option.split(|&b| b == b'=').next().unwrap_or_default() {
             b"--batch" | b"--batch-check" | b"--batch-command" => {
                 if batch {
@@ -99,7 +106,28 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 batch = true;
             }
             b"--buffer" | b"--follow-symlinks" | b"--batch-all-objects" | b"-Z" | b"-z" => batch_only = Some(arg),
-            b"--path" => path = true,
+            b"--filter" => {
+                remaining.extend_from_slice(&args[start..i]);
+                let Some(spec) = option.strip_prefix(b"--filter=").or_else(|| iter.next().map(|(_, v)| v.as_bytes()))
+                else {
+                    eprintln!("error: option `filter' requires a value");
+                    return Ok(ExitStatus::Usage);
+                };
+                start = args.len() - iter.len();
+                let parsed = filter::Choice::parse(spec)?;
+                choice = Some(if choice.is_some() { filter::Choice::Traversal("combine") } else { parsed });
+            }
+            b"--no-filter" if option == b"--no-filter" => {
+                remaining.extend_from_slice(&args[start..i]);
+                start = i + 1;
+                choice = None;
+            }
+            b"--path" => {
+                path = true;
+                if option == b"--path" {
+                    iter.next();
+                }
+            }
             _ if !option.starts_with(b"-") => operands += 1,
             _ => (),
         }
@@ -116,6 +144,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Ok(ExitStatus::Usage);
         }
     }
+    let args = if start == 0 {
+        args
+    } else {
+        remaining.extend_from_slice(&args[start..]);
+        &remaining
+    };
+    let filter = match choice {
+        Some(filter::Choice::Traversal(name)) => {
+            eprintln!("usage: objects filter not supported: '{name}'");
+            return Ok(ExitStatus::Usage);
+        }
+        Some(filter::Choice::Object(_)) if !batch => {
+            eprintln!("usage: objects filter only supported in batch mode");
+            return Ok(ExitStatus::Usage);
+        }
+        Some(filter::Choice::Object(predicate)) => Some(predicate),
+        None => None,
+    };
     let conversion = matches!(mode, Some(b"--textconv" | b"--filters"));
     if path && !conversion {
         return Ok(usage("fatal: '--path=<path|tree-ish>' needs '--filters' or '--textconv'"));
@@ -155,8 +201,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, args),
-        Format::Sha256 => execute::<Sha256>(ctx, args),
+        Format::Sha1 => execute::<Sha1>(ctx, args, filter),
+        Format::Sha256 => execute::<Sha256>(ctx, args, filter),
     }
 }
 fn display_blob<H: HashKind>(
@@ -266,7 +312,7 @@ fn converted<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Ex
     Ok(ExitStatus::Success)
 }
 
-fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], filter: Option<Filter>) -> Result<ExitStatus> {
     let store = ctx.display_objects::<H>()?;
     let mut mapping = mailmap::Mapping::default();
     let mut filtered = Vec::new();
@@ -300,7 +346,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         follow: false,
         mode: Mode::Check,
         format: Vec::new(),
-        filter: None,
+        filter,
         all: false,
         buffer: false,
         input: b'\n',
@@ -324,21 +370,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
                 };
                 opts.format = parse_format(value.unwrap_or(DEFAULT))?;
             }
-            b"--filter" => {
-                let Some(value) = value else { return Err(Error::unsupported("separate cat-file filter operand")) };
-                if opts.filter.is_some() {
-                    return Err(Error::unsupported("multiple cat-file filters"));
-                }
-                let Some(filter) = Filter::parse(value)? else { return Ok(ExitStatus::Usage) };
-                opts.filter = Some(filter);
-            }
             _ if value.is_some() => return Ok(ExitStatus::Usage),
             b"--textconv" => opts.textconv = true,
             b"--follow-symlinks" => opts.follow = true,
             b"--batch-all-objects" => opts.all = true,
             b"--buffer" => opts.buffer = true,
             b"--no-buffer" => opts.buffer = false,
-            b"--no-filter" => opts.filter = None,
             // Unordered permits any enumeration order, including the store's
             // existing deduplicated order across packs and alternates.
             b"--unordered" | b"--no-unordered" => (),
@@ -351,9 +388,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         }
     }
     if !selected {
-        if opts.filter.is_some() {
-            eprintln!("usage: objects filter only supported in batch mode");
-        }
         return Ok(ExitStatus::Usage);
     }
     if opts.textconv && (opts.all || opts.follow || opts.mode != Mode::Contents || opts.mapping.active()) {

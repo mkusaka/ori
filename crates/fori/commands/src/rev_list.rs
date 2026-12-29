@@ -1,6 +1,7 @@
 mod bisection;
 mod connectivity;
 mod filter;
+pub(crate) use filter::each_filter;
 mod marks;
 pub(crate) use connectivity::FetchCheck;
 pub(super) use connectivity::alternate_refs;
@@ -652,6 +653,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     if stdin {
                         return Err(Error::invalid("duplicate --stdin"));
                     }
+                    if flags.clone().any(|arg| arg == "--ignore-missing") {
+                        return Err(Error::refused("rev-list --ignore-missing with stdin traversal"));
+                    }
                     stdin = true;
                     input_paths = input::read(ctx, &mut expanded)?;
                 }
@@ -791,7 +795,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     {
         return Err(Error::unsupported("modified bitmap or disk usage walk"));
     }
-    if list.revs.contains(&b"--ignore-missing".as_slice()) {
+    // An object walk needs no tips. A hex path after -- is never a fetch request.
+    let empty_objects = list.objects
+        && !checking
+        && !stdin
+        && !list.verify
+        && fallback.is_none()
+        && (!list.has_paths() || args.iter().any(|a| a == "--"))
+        && list.revs.iter().all(|&arg| arg == b"--ignore-missing");
+    if empty_objects {
+        list.revs.clear();
+    } else if list.revs.contains(&b"--ignore-missing".as_slice()) {
         if list.objects || incremental || checking || stdin {
             return Err(Error::refused("rev-list --ignore-missing with object, connectivity or stdin traversal"));
         }
@@ -862,7 +876,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         && !filtered
         && !list.has_paths()
         && crate::fsck::has_promisor(ctx)?;
-    if list.revs.is_empty() && !stdin {
+    if list.revs.is_empty() && !stdin && !empty_objects {
         return Ok(ExitStatus::Usage);
     }
     match ctx.repo.layout.format {

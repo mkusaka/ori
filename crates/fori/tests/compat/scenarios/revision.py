@@ -326,6 +326,16 @@ def history_selection(r):
     yield step('-c', 'core.commitGraph=false', 'ls-tree', 'HEAD')
 
 
+def quiet_output(r):
+    seed(r)
+    r.write('a', b'changed\n')
+    r.setup('commit', '-qam', 'second')
+    for cmd in ('log', 'show'):
+        for flags in (('-q',), ('--quiet', '-p'), ('-p', '-q'), ('-q', '--no-quiet'),
+                      ('--stat', '-q'), ('-s', '-p'), ('-p', '-s'), ('-q', '--name-only')):
+            yield step(cmd, '--format=%h', '-1', *flags, 'HEAD')
+
+
 def explicit_child(r):
     seed(r)
     path = 'lib/other'
@@ -630,6 +640,7 @@ def filters(r):
                  'sparse:oid=HEAD:pattern', 'combine:tree%3a2+blob:none'):
         yield step('rev-list', '--objects', '--filter=' + spec, 'HEAD')
     yield step('rev-list', '--objects', '--filter=tree:2', '--filter=blob:none', 'HEAD')
+    yield step('rev-list', '--objects', '--filter=combine:tree:2++blob:none', 'HEAD')
     yield step('rev-list', '--objects', '--filter=combine:tree:1+combine:blob:none%2btree:0', 'HEAD')
     yield step('rev-list', '--objects', '--filter=tree:0', '--filter-provided-objects', 'HEAD:a')
     yield step('rev-list', '--objects', '--filter=blob:none', 'HEAD', 'HEAD:a')
@@ -705,6 +716,26 @@ def partial_readers(r):
         del r.env['GIT_NO_LAZY_FETCH']
 
 
+def batch_filters(r):
+    seed(r)
+    data = b'HEAD\nHEAD:a\nmissing\n'
+    yield step('cat-file', '--filter', 'blob:none', '--batch', data=data)
+    yield step('cat-file', '--batch-command', '-Z', '--filter', 'object:type=blob',
+               data=b'info HEAD\0contents HEAD:a\0')
+    yield step('cat-file', '--filter', 'object:type=tree', '--batch-check', '--batch-all-objects')
+    yield step('cat-file', '--filter=tree:1', '--no-filter', '-t', 'HEAD')
+    yield step('cat-file', '--filters', '--path', '--filter', 'HEAD:a')
+    for spec in ('blob:limit=0x6', 'blob:limit=010', 'blob:limit=09', 'blob:limit=18446744073709551616',
+                 'combine:blob:none+object:type=blob', 'combine:blob:none++tree:1', 'combine:blob:none+bad',
+                 'tree:bad', 'auto'):
+        yield step('cat-file', '--batch-check', '--filter=' + spec, data=data)
+    for tail in ((), ('--no-filter',), ('--no-filter', '--filter', 'blob:none')):
+        yield step('cat-file', '--batch-check', '--filter', 'tree:1', '--filter=blob:none', *tail, data=data)
+    yield step('cat-file', '--batch-check', '--filter=combine:tree%3a1+blob:none', '--no-filter', data=data)
+    yield step('cat-file', '--batch-check', '--filter=blob:none', '--filter=bad', data=data)
+    yield step('cat-file', '--batch-check', '--filter', data=data)
+
+
 def batch_links(r):
     seed(r)
     r.write('sub/b', b'child\n')
@@ -717,6 +748,18 @@ def batch_links(r):
     yield step('cat-file', '--batch-check', '--follow-symlinks', data=data)
     yield step('cat-file', '--batch', '--follow-symlinks', '-Z', data=data.replace(b'\n', b'\0'))
     yield step('cat-file', '--batch-command', '--follow-symlinks', data=b'info HEAD:dir/b\ncontents HEAD:link\n')
+
+
+def no_object_tips(r):
+    seed(r)
+    oid = r.setup('rev-parse', 'HEAD:a').strip().decode()
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('clone', '-qn', '--filter=blob:none', r.root.as_uri(), '../partial')
+    for options in (('--ignore-missing',), ('--count', '--ignore-missing'), ()):
+        yield step('-C', '../partial', 'rev-list', '--objects', *options, '--', oid)
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    yield step('-C', '../partial', 'cat-file', '-e', oid)
+    del r.env['GIT_NO_LAZY_FETCH']
 
 
 def offline_objects(r):
@@ -765,9 +808,12 @@ cases = {
     'revision.grep-sources': grep_sources,
     'revision.partial-readers': partial_readers,
     'revision.offline-objects': offline_objects,
+    'revision.no-object-tips': no_object_tips,
     'revision.batch-links': batch_links,
+    'revision.batch-filters': batch_filters,
     'revision.graph-tips': graph_tips,
     'revision.explicit-child': explicit_child,
+    'revision.quiet-output': quiet_output,
     'revision.shared-graph': shared_graph,
     'revision.gitlink-heading': gitlink_heading,
     'rev-parse.prefix': parse_prefix,
