@@ -323,6 +323,36 @@ installation, or the filesystem checks in `Retired::after_commit`. That callback
 still reacquires the index lock and compares the published bytes before attempting
 removal. No claim is made about successful removal or crash recovery.
 
+### F08 — pack sidecar order and keep permissions
+
+`compat/verify/fori_pack.rs` imports `crates/fori/odb/src/receive/publish/order.rs`.
+`install_index_files` uses these functions for both in-memory and spilled indexes.
+
+* `sidecars` preserves every existing file/path pair and appends exactly the
+  optional cruft ages, optional reverse index, then the index, in that order.
+  Its return value tells the caller whether to consume an ages entry after the
+  optional pack. The harness checks all combinations using distinct file and
+  path labels. The production contract is generic over both types.
+* `wait` requests coordination only if this receiver did not publish the pack
+  and the output index is absent. A first publisher skips that probe.
+* `keep` decides whether to attempt a pending keep link. An explicit request
+  needs no further index checks here. A temporary keep requires this receiver
+  to have published the pack and both the selected and canonical indexes to
+  be absent. The canonical probe runs only after the selected probe reports
+  absence. Both decisions propagate errors from required probes.
+
+The harness checks the decisions with arbitrary fixed probe results. The two
+calls in production do not share a cached observation. Fourteen controls change
+file order or membership, misreport ages, break the wait or keep conditions,
+swallow an error, or probe early. Rust tests consume the ordered entries and
+check short-circuit behavior.
+
+This proves the private sequence and decisions, not the filesystem operations
+that consume them. The caller supplies publication status, paths, probe results
+and the distinction between explicit and temporary keeps. Lock coordination,
+path stability, adoption, marker and keep ownership, durability and visibility
+to other processes are outside the proof.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
