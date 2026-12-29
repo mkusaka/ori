@@ -9,6 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Task {
+    Prefetch,
     Graph,
     Loose,
     Geometric,
@@ -116,9 +117,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             t if t.eq_ignore_ascii_case(b"gc") => Task::Gc,
             t if t.eq_ignore_ascii_case(b"rerere-gc") => Task::Rerere,
             t if t.eq_ignore_ascii_case(b"worktree-prune") => Task::Worktrees,
-            t if t.eq_ignore_ascii_case(b"prefetch") => {
-                return Err(Error::unsupported("maintenance task or option"));
-            }
+            t if t.eq_ignore_ascii_case(b"prefetch") => Task::Prefetch,
             _ => {
                 eprintln!("error: '{}' is not a valid task", String::from_utf8_lossy(name));
                 return Ok(ExitStatus::Usage);
@@ -140,12 +139,25 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if tasks.is_empty() {
         tasks = configured(ctx, scheduled)?;
     }
+    if tasks.contains(&Task::Prefetch) && !auto {
+        let remotes = crate::transfer::config::names(&ctx.repo.config);
+        // These groups validate every later task before fetch and replan after it.
+        let supported = matches!(
+            tasks.as_slice(),
+            [Task::Prefetch]
+                | [Task::Prefetch, Task::Graph]
+                | [Task::Prefetch, Task::Loose, Task::Incremental, Task::Graph]
+        );
+        if remotes.len() > 1 || (!remotes.is_empty() && (detach || !supported)) {
+            return Err(Error::unsupported("grouped or detached prefetch"));
+        }
+    }
+    let due = |ctx: &Context<'_>| match ctx.repo.layout.format {
+        fori_core::Format::Sha1 => needed::<fori_core::Sha1>(ctx, &tasks),
+        fori_core::Format::Sha256 => needed::<fori_core::Sha256>(ctx, &tasks),
+    };
     if query {
-        let due = match ctx.repo.layout.format {
-            fori_core::Format::Sha1 => needed::<fori_core::Sha1>(ctx, &tasks)?,
-            fori_core::Format::Sha256 => needed::<fori_core::Sha256>(ctx, &tasks)?,
-        };
-        return Ok(if due { ExitStatus::Success } else { ExitStatus::Failure });
+        return Ok(if due(ctx)? { ExitStatus::Success } else { ExitStatus::Failure });
     }
     if tasks.is_empty() {
         return Ok(ExitStatus::Success);
@@ -171,6 +183,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 return Ok(status);
             }
         }
+        // Avoid a second process and repository discovery on the common idle path.
+        // A worker that does run still replans against its own view.
+        if auto && !due(ctx)? {
+            return Ok(ExitStatus::Success);
+        }
         return background::spawn(ctx, "maintenance", rest);
     }
     match ctx.repo.layout.format {
@@ -184,6 +201,7 @@ fn needed<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task]) -> Result<b
     let root = &ctx.repo.layout.objects_dir;
     for task in tasks {
         let due = match task {
+            Task::Prefetch => false,
             Task::Graph => match graph_limit(ctx, true)? {
                 Some(limit) => commit_graph::needed::<H>(ctx, limit)?,
                 None => false,
@@ -310,11 +328,9 @@ fn configured(ctx: &Context<'_>, scheduled: Option<Schedule>) -> Result<Vec<Task
         let frequency = cfg.get(&format!("maintenance.{name}.schedule")).map_or(default, schedule);
         Ok(frequency.is_some_and(|f| f <= request))
     };
-    if selected("prefetch", incremental.then_some(Hourly))? && !crate::transfer::config::names(cfg).is_empty() {
-        return Err(Error::unsupported("configured prefetch"));
-    }
     let mut tasks = Vec::new();
     for (name, task, default) in [
+        ("prefetch", Task::Prefetch, incremental.then_some(Hourly)),
         ("loose-objects", Task::Loose, incremental.then_some(Daily)),
         ("incremental-repack", Task::Incremental, incremental.then_some(Daily)),
         ("geometric-repack", Task::Geometric, geometric.then_some(Daily)),
@@ -431,6 +447,28 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     } else {
         None
     };
+    let remote_prefetch =
+        !run.auto && tasks.contains(&Task::Prefetch) && !crate::transfer::config::names(&ctx.repo.config).is_empty();
+    if remote_prefetch
+        && let Some(threshold) = graph
+        && ctx.repo.config.boolean("core.commitgraph", true)?
+    {
+        use crate::prune_packed::Stamp;
+        // Validate the current graph without publishing. Fetch can add tips,
+        // so the real write must plan again rather than reuse this layer.
+        let info = ctx.repo.layout.objects_dir.join("info");
+        let single = info.join("commit-graph");
+        if Stamp::get(&info.join("commit-graphs/commit-graph-chain.lock"))?.is_some()
+            || (Stamp::get(&single)?.is_some()
+                && (Stamp::get(&single.with_extension("lock"))?.is_some() || commit_graph::marked(&single)))
+        {
+            return Err(Error::invalid("commit-graph locked"));
+        }
+        let status = commit_graph::maintain(ctx, GraphTask { threshold, run: Some(check) })?;
+        if status != ExitStatus::Success {
+            return Ok(status);
+        }
+    }
     // Git evaluates the auto condition before scheduling a foreground
     // task, even when another task already qualified the whole run.
     let pack_refs = tasks.contains(&Task::PackRefs) && (!run.auto || needed::<H>(ctx, &[Task::PackRefs])?);
@@ -480,6 +518,29 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     let mut refresh = false;
     for task in tasks {
         match task {
+            Task::Prefetch if !run.auto => {
+                let _task = fori_core::trace::region("maintenance", "prefetch");
+                if remote_prefetch {
+                    let mut args = [
+                        "--all",
+                        "--prefetch",
+                        "--prune",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        "--no-recurse-submodules",
+                        "--no-auto-maintenance",
+                    ]
+                    .map(OsString::from)
+                    .to_vec();
+                    if run.quiet {
+                        args.push("--quiet".into());
+                    }
+                    let status = crate::fetch::run(ctx, &args)?;
+                    if status != ExitStatus::Success {
+                        return Ok(ExitStatus::Failure);
+                    }
+                }
+            }
             Task::Loose if loose => {
                 let status = crate::repack::loose_objects::<H>(ctx, grouped).map_err(changed)?;
                 if status != ExitStatus::Success {
@@ -523,7 +584,16 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
             }
             Task::Graph => {
                 if let Some(threshold) = graph {
-                    commit_graph::maintain(ctx, GraphTask { threshold, run: None })?;
+                    let status = commit_graph::maintain(ctx, GraphTask { threshold, run: None }).map_err(|e| {
+                        if remote_prefetch && matches!(e.reason(), Reason::Unsupported(_)) {
+                            commit_graph::changed_graph()
+                        } else {
+                            e
+                        }
+                    })?;
+                    if status != ExitStatus::Success {
+                        return Ok(status);
+                    }
                 }
             }
             _ => (),

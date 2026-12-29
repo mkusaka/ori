@@ -1221,10 +1221,43 @@ pub(super) fn install<H: HashKind>(
     store.install_repack(ids, pack, &receive_options(ctx)?)
 }
 
+const PIN: &str = "fori repack in progress";
+
+// A dead local PID is diagnostic only: a shared store can have remote writers.
+pub(super) fn warn_pins(root: &Path) {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::process::{Pid, test_kill_process};
+    use std::io::Read;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(entries) = fs::read_dir(root.join("pack")) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "keep") || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let mut message = String::new();
+        let Ok(fd) = open(&path, flags, Mode::empty()) else { continue };
+        let file = fs::File::from(fd);
+        if !file.metadata().is_ok_and(|m| m.is_file() && m.len() < 80)
+            || file.take(80).read_to_string(&mut message).is_err()
+        {
+            continue;
+        }
+        let Some(raw) = message.trim_end().strip_prefix(PIN).and_then(|s| s.strip_prefix(" pid ")) else { continue };
+        if let Ok(n) = raw.parse::<i32>()
+            && n > 0
+            && let Some(pid) = Pid::from_raw(n)
+            && test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+        {
+            eprintln!("warning: retained fori repack pin '{}' (pid {n} not running locally)", path.display());
+        }
+    }
+}
+
 fn receive_options(ctx: &Context<'_>) -> Result<ReceiveOptions> {
     let storage = ctx.storage()?;
     Ok(ReceiveOptions {
-        keep: Some(b"fori repack in progress".to_vec()),
+        keep: Some(format!("{PIN} pid {}", std::process::id()).into_bytes()),
         fsync_method: storage.fsync_method,
         fsync_pack: storage.fsync_pack,
         fsync_index: storage.fsync_pack_metadata,
@@ -1348,7 +1381,7 @@ pub(super) fn loose_objects<H: HashKind>(
         crate::maintenance::background::release(None)?;
     }
     let _task = fori_core::trace::region("maintenance", "loose-objects");
-    prune_packed::duplicates::<H>(ctx, false)?;
+    crate::maintenance::background::prune_packed(ctx)?;
     if !ids.is_empty() {
         if !task.quiet && crate::maintenance::show_progress(start) {
             eprintln!("Enumerating objects: {}, done.", ids.len());

@@ -85,7 +85,11 @@ pub(super) fn run(ctx: &Context<'_>, args: &[OsString], remove: bool) -> Result<
     if remove {
         let registration = if file.is_some() { target } else { loaded };
         if !registration.registered() {
-            return if force { Ok(ExitStatus::Success) } else { Err(Error::invalid("repository is not registered")) };
+            return if force {
+                Ok(ExitStatus::Success)
+            } else {
+                Err(Error::invalid(format!("repository '{}' is not registered", canonical.display())))
+            };
         }
         let request = Request::Pair { key: KEY, value: None, matcher: Matcher::Fixed(value), all: true, append: false };
         if config::edit::apply(&path, request)? != Outcome::Changed {

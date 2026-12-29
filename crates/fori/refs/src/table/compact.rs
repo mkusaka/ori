@@ -140,8 +140,15 @@ fn compact_prefix<H: HashKind>(
     if range.start != 0 {
         snapshot.tombstones = Some(Delta::default());
     }
+    let generation = |file: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.symlink_metadata().ok()?;
+        m.is_file().then_some((m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
+    };
+    let mut inputs = Vec::with_capacity(selected.len());
     for name in selected {
         let file = dir.join(name);
+        inputs.push(generation(&file).ok_or_else(invalid)?);
         let bytes = fs::read(&file).map_err(|e| Error::io("read reftable", &file, e))?;
         snapshot.apply(&bytes)?;
     }
@@ -171,9 +178,21 @@ fn compact_prefix<H: HashKind>(
         writeln!(&mut prefix, "{name}").map_err(|_| invalid())?;
     }
     publication.publish(lock, &prefix, current.get(end..).ok_or_else(invalid)?, None, settings)?;
-    for name in selected {
-        let _ = fs::remove_file(dir.join(name));
-        crate::published();
+    for (name, original) in selected.iter().zip(inputs) {
+        let file = dir.join(name);
+        // Retry a transient unlink only while the same table is retired.
+        for attempt in 0..2 {
+            if attempt != 0 && !fs::read_to_string(&path).is_ok_and(|list| !list.lines().any(|s| s == *name)) {
+                break;
+            }
+            if generation(&file) != Some(original) {
+                break;
+            }
+            if fs::remove_file(&file).is_ok() {
+                crate::published();
+                break;
+            }
+        }
     }
     Ok(())
 }

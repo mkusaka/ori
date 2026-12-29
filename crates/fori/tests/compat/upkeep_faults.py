@@ -85,17 +85,18 @@ def execute(repo, trace, tool, command, target=None, error=None, peer=None):
                 while not stopped.exists():
                     check(p.poll() is None and time.monotonic() < deadline, 'missed failed unlink')
                     time.sleep(.005)
-                rev = peer.with_suffix('.rev')
+                victim = peer if peer.suffix == '.ref' else peer.with_suffix('.rev')
                 replacement = repo.base / 'replacement'
-                shutil.copyfile(rev, replacement)
+                shutil.copyfile(victim, replacement)
                 stamp = replacement.stat().st_ino
-                replacement.replace(rev)
+                replacement.replace(victim)
             finally:
                 go.touch()
         _, err = p.communicate(timeout=20)
     if peer:
-        check(p.returncode and rev.stat().st_ino == stamp, 'removed a concurrent reverse index')
-        print('PASS replacement after failed pack unlink', flush=True)
+        check(bool(p.returncode) == (peer.suffix == '.pack') and victim.stat().st_ino == stamp,
+              ('changed peer file after failed unlink', victim.name, p.returncode))
+        print('PASS replacement after failed unlink', victim.suffix, flush=True)
     # A Git helper may be the injected process. Never clean up a live group.
     try:
         os.killpg(p.pid, 0)
@@ -109,7 +110,14 @@ def execute(repo, trace, tool, command, target=None, error=None, peer=None):
               ('missed or shifted injection', op, nth, path, events[nth-1:nth]))
         hit.rmdir()
         killed = error == 'SIGKILL'
-        if tool == GIT and killed:
+        if killed and tool == FORI and command == COMMANDS['maintenance'] and op in ('unlink', 'rmdir') and re.fullmatch(
+                r'\.git/objects/[0-9a-f]{2}(/[0-9a-f]+)?', path):
+            check(p.returncode == 128 and b'prune-packed failed: signal: 9' in err and not locks(repo),
+                  ('child death not supervised', p.returncode, err))
+        elif tool == FORI and not killed and op == 'fsync' and path == '.git/objects/info/commit-graph.lock':
+            check(p.returncode == 128 and b'sync graph' in err and not (repo.root / path).exists(),
+                  ('failed mandatory graph sync', p.returncode, err))
+        elif tool == GIT and killed:
             # The hit is created immediately before raise; a parent can catch a child failure.
             check(p.returncode == -signal.SIGKILL or p.returncode >= 0 and p.returncode != 125, (target, err))
         else:
@@ -261,10 +269,15 @@ def replay(base, trace, args):
         if args.command == 'prune':
             check(not loose.exists(), 'no duplicate pruned')
         print('baseline', tool.name, args.kind, command, sorted(ops), flush=True)
-        if tool == FORI and args.command == 'repack' and not args.list:
+        if tool == FORI and not args.list and (args.command == 'repack' or
+                                              (args.command == 'pack-refs' and refs == 'reftable')):
             reset()
-            old = next(r.packs.glob('pack-*.pack'))
-            retire = next(t for t in targets if t[0] == 'unlink' and t[2].endswith(old.name))
+            if args.command == 'repack':
+                old = next(r.packs.glob('pack-*.pack'))
+                retire = next(t for t in targets if t[0] == 'unlink' and t[2].endswith(old.name))
+            else:
+                retire = next(t for t in targets if t[0] == 'unlink' and t[2].endswith('.ref'))
+                old = next((r.dot / 'reftable').glob(Path(retire[2]).name.replace('#', '????????')))
             execute(r, trace, tool, command, retire, 'EIO', peer=old)
             verify(r, names, expected)
         check(not subset or set(subset) <= set(range(1, len(targets)+1)), ('missing requested site', subset))
@@ -281,6 +294,12 @@ def replay(base, trace, args):
                 effects = recover(r, tool, command, names, expected, done)
                 if effects:
                     print('effects', tool.name, number, error, sorted(effects), flush=True)
+                if tool == FORI and ('pin', '.keep') in effects and error == 'SIGKILL':
+                    for probe in ('count-objects -v', 'gc --no-detach'):
+                        p = r.run(probe, exe=tool)
+                        check(not p.returncode and b'retained fori repack pin' in p.stderr, (probe, p.returncode, p.stderr))
+                        verify(r, names, expected)
+                    print('PASS retained pin diagnostics and GC receipts', number, flush=True)
                 key = (phase(target), error)
                 if tool == GIT:
                     reference.setdefault(key, []).append(effects)

@@ -2617,6 +2617,32 @@ def check_fsck_reverse(repo, tool):
     candidate(repo, tool, 'fsck', '--full')
 
 
+def check_gc_task_lock(repo, tool):
+    seed(repo)
+    git = repo.setup
+    if git('rev-parse', '--show-ref-format').strip() == b'files':
+        name, child = 'refs/heads/main.lock', ['reflog', 'expire', '--all']
+    else:
+        repo.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = '0'
+        git('branch', 'witness')
+        del repo.env['GIT_TEST_REFTABLE_AUTOCOMPACTION']
+        name, child = 'reftable/tables.list.lock', ['pack-refs', '--all', '--prune']
+    before = git('show-ref'), objects(repo)
+    lock = repo.write('.git/' + name, b'foreign')
+    original = lock.stat()
+    task = ['maintenance', 'run', '--task=gc', '--no-detach']
+    for args, expected in [(child, 255), (task, 1)]:
+        code, _, err = repo.call(tool, args)
+        assert code == expected and b'error:' in err, (args, code, err)
+        assert os.path.samestat(original, lock.lstat()) and lock.read_bytes() == b'foreign'
+        assert (git('show-ref'), objects(repo)) == before
+        assert not (repo.root / '.git/gc.pid').exists() and not (repo.root / '.git/objects/maintenance.lock').exists()
+    lock.unlink()
+    candidate(repo, tool, *task)
+    assert (git('show-ref'), objects(repo)) == before
+    git('fsck', '--full', '--strict')
+
+
 def check_damage_status(repo, tool):
     seed(repo)
     git = repo.setup
@@ -3054,6 +3080,7 @@ def main():
                   'optional-reverse',
                   'fsck-reverse',
                   'damage-status',
+                  'gc-task-lock',
                   'borrowed-geometry',
                   'lazy-catalog',
                   'extra-bitmap',
@@ -3109,6 +3136,8 @@ def main():
                 check_fsck_reverse(repo, args.fori.resolve())
             elif case == 'damage-status':
                 check_damage_status(repo, args.fori.resolve())
+            elif case == 'gc-task-lock':
+                check_gc_task_lock(repo, args.fori.resolve())
             elif case == 'lazy-catalog':
                 check_lazy_catalog(repo, args.fori.resolve())
             elif case == 'borrowed-geometry':
