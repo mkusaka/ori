@@ -67,8 +67,14 @@ fn local_source(src: &Path, overrides: &[OsString]) -> Result<Repository> {
         }
         None => return Err(Error::unsupported("submodule clone source")),
     };
-    let repo =
-        if dot.is_some() { Repository::discover_child(src, overrides)? } else { Repository::discover(src, overrides)? };
+    let repo = if dot.is_some() {
+        Repository::discover_child(src, overrides)?
+    } else {
+        Repository::discover_with(
+            src,
+            &fori_repo::DiscoverOptions { git_dir: Some(git), overrides, ..Default::default() },
+        )?
+    };
     if repo.layout.git_dir != git || (dot.is_none() && repo.layout.worktree.is_some()) {
         return Err(Error::unsupported("submodule source layout"));
     }
@@ -207,7 +213,10 @@ impl<H: HashKind> Fresh<H> {
         quiet: bool,
         branch: Option<&[u8]>,
         policy: clone::modules::Policy,
+        progress: bool,
+        references: &clone::modules::References,
     ) -> Result<()> {
+        let progress = progress && !self.retained();
         let locate = if self.retained() { locations } else { destination };
         if locate(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
             != (self.dir.clone(), self.admin.clone())
@@ -228,9 +237,12 @@ impl<H: HashKind> Fresh<H> {
                     overrides: ctx.overrides.clone(),
                     out: &mut sink,
                 };
-                clone::modules::checkout::<H>(client, &source, self.dir, self.admin, quiet, None, policy)?
+                clone::modules::checkout::<H>(client, &source, (self.dir, self.admin), quiet, None, policy, references)?
             }
         };
+        if progress {
+            eprintln!("Preparing submodule: 50% (1/2), cloned");
+        }
         let mut args = vec!["-f".into(), "-q".into(), "--no-recurse-submodules".into()];
         let actual = if let Some(branch) = branch {
             // Checkout records the spelling of the start point in the branch reflog.
@@ -253,14 +265,21 @@ impl<H: HashKind> Fresh<H> {
         {
             return Err(Error::invalid("submodule checkout failed"));
         }
+        if progress {
+            eprintln!("Preparing submodule: 100% (2/2), checked out");
+        }
         Ok(())
     }
 
     fn check_config(ctx: &Context<'_>, name: &[u8]) -> Result<()> {
         let storage = std::env::var_os("GIT_OBJECT_STORAGE_FORMAT")
             .or_else(|| std::env::var_os("GIT_DEFAULT_OBJECT_STORAGE_FORMAT"));
+        let foreach = std::env::var_os("GIT_DIR").as_deref() == Some(OsStr::new(".git"))
+            && ctx.cwd == ctx.root()?
+            && Repository::resolve_child_git_dir(&ctx.cwd)?.as_ref() == Some(&ctx.repo.layout.git_dir);
         if rev_parse::LOCAL_ENV.split(|&c| c == b'\n').any(|k| {
-            !matches!(k, b"" | b"GIT_CONFIG_PARAMETERS" | b"GIT_CONFIG_COUNT" | b"GIT_PREFIX")
+            !(matches!(k, b"" | b"GIT_CONFIG_PARAMETERS" | b"GIT_CONFIG_COUNT" | b"GIT_PREFIX")
+                || foreach && k == b"GIT_DIR")
                 && std::env::var_os(OsStr::from_bytes(k)).is_some()
         }) || Repository::object_payload(storage.as_deref().map_or(b"files", OsStrExt::as_bytes))?.is_some()
             || ctx.repo.config.raw("extensions.submodulepathconfig").is_some()
@@ -606,11 +625,11 @@ impl<H: HashKind> Fresh<H> {
         let mut child = clone::modules::checkout::<H>(
             client,
             source,
-            staging.path().join("tree"),
-            admin.clone(),
+            (staging.path().join("tree"), admin.clone()),
             true,
             None,
             policy,
+            &Default::default(),
         )?;
         if !child.objects::<H>()?.contains(&self.target)? {
             if no_fetch {
@@ -655,6 +674,7 @@ impl<H: HashKind> Fresh<H> {
         checkout: bool,
         top: &Path,
         policy: clone::modules::Policy,
+        references: &clone::modules::References,
     ) -> Result<()> {
         let source = match self.source {
             Source::Clone(source) => source,
@@ -729,11 +749,11 @@ impl<H: HashKind> Fresh<H> {
         let mut child = clone::modules::checkout(
             client,
             &source,
-            self.dir.clone(),
-            self.admin,
+            (self.dir.clone(), self.admin),
             quiet,
             checkout.then_some(self.target),
             policy,
+            references,
         )?;
         if !checkout {
             return Ok(());
@@ -756,7 +776,7 @@ impl<H: HashKind> Fresh<H> {
             super::execute::<H>(&child, super::Operation::Init, &mut listing, &[], 0)?;
             child.cwd = self.dir;
             for nested in self.nested {
-                nested.install(&mut child, quiet, true, top, policy)?;
+                nested.install(&mut child, quiet, true, top, policy, references)?;
             }
         }
         Ok(())
@@ -821,6 +841,13 @@ fn helper_clone<H: HashKind>(
         .filter(|e| e.mode == 0o160000)
         .ok_or_else(|| Error::invalid("missing gitlink"))?;
     let plan = Fresh::prepare(ctx, Request { path, name, source: raw, target: entry.id }, false)?;
-    plan.install(ctx, quiet, false, &ctx.cwd.clone(), clone::modules::Policy { filter, ..Default::default() })?;
+    plan.install(
+        ctx,
+        quiet,
+        false,
+        &ctx.cwd.clone(),
+        clone::modules::Policy { filter, ..Default::default() },
+        &Default::default(),
+    )?;
     Ok(ExitStatus::Success)
 }

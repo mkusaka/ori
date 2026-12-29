@@ -2397,6 +2397,65 @@ def registered_child(r):
     r.setup('commit', '-qm', 'register')
 
 
+def module_active_add(r):
+    registered_child(r)
+    r.setup('config', 'submodule.active', 'lib/*')
+    for path in ('lib/foo', 'other'):
+        yield step('-c', 'protocol.file.allow=always', 'submodule', 'add', '../child', path)
+    assert r.call(r.git, ['config', 'submodule.lib/foo.active'])[0] == 1
+    assert r.setup('config', 'submodule.other.active') == b'true\n'
+
+
+def module_child_paths(r):
+    registered_child(r)
+    admin = r.root / '.git/modules/sub'
+    r.env.update(GIT_DIR=str(admin), GIT_WORK_TREE=str(r.root / 'sub'),
+                 GIT_COMMON_DIR=str(admin), GIT_INDEX_FILE=str(admin / 'index'))
+    yield step('-C', 'sub', 'rev-parse', '--show-superproject-working-tree', '--git-path', 'index')
+    yield step('-C', 'sub', 'rev-parse', '--path-format=relative', '--git-path', 'index')
+    for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'):
+        del r.env[key]
+
+
+def module_add_transport(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    yield step(*permit, 'submodule', 'add', '../child', r'with\slash')
+    assert (r.root / r'with\slash/a').read_bytes() == b'two'
+
+
+def module_inherited_clone(r):
+    import shutil
+    registered_child(r)
+    r.setup('submodule', 'deinit', 'sub')
+    shutil.rmtree(r.root / '.git/modules/sub')
+    r.env['GIT_DIR'] = '.git'
+    yield step('-c', 'protocol.file.allow=always', 'submodule', 'update', '-q', '--init', 'sub')
+    del r.env['GIT_DIR']
+    assert (r.root / 'sub/a').read_bytes() == b'two'
+    assert r.setup('-C', 'sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+
+
+def module_dirty_switch(r):
+    registered_child(r)
+    r.setup('switch', '-qc', 'previous')
+    old = r.setup('-C', 'sub', 'rev-parse', 'HEAD^').strip().decode()
+    r.setup('update-index', '--cacheinfo', '160000,' + old + ',sub')
+    r.setup('commit', '-qm', 'previous')
+    r.setup('switch', '-q', 'main')
+    r.write('sub/a', b'local edit')
+    yield step('switch', '-q', '--recurse-submodules', 'previous')
+    assert (r.root / 'sub/a').read_bytes() == b'local edit'
+    assert r.setup('branch', '--show-current') == b'main\n'
+
+
+def module_index_pin(r):
+    registered_child(r)
+    r.setup('-C', 'sub', 'checkout', '-q', 'HEAD^')
+    yield step('update-index', '--add', 'sub')
+    assert r.setup('rev-parse', ':sub') == r.setup('-C', 'sub', 'rev-parse', 'HEAD')
+
+
 def module_selected_clone(r):
     registered_child(r)
     permit = ('-c', 'protocol.file.allow=always')
@@ -2406,6 +2465,8 @@ def module_selected_clone(r):
     yield step(*permit, 'clone', '-q', exclude, '--recurse-submodules=.', exclude, '../repo', '../copy')
     assert r.setup('-C', '../copy', 'config', '--get-all', 'submodule.active') == b'.\n:(exclude)sub\n'
     assert (r.base / 'copy/other/a').is_file() and not (r.base / 'copy/sub/.git').exists()
+    yield step('-C', '../copy', *permit, 'submodule', 'update', '--init', '.', ':(exclude)sub')
+    assert not (r.base / 'copy/sub/.git').exists()
     yield step('-C', '../copy', 'submodule', 'init', '--', 'other', 'sub')
     assert r.setup('-C', '../copy', 'config', 'submodule.sub.active') == b'true\n'
     yield step('-C', '../copy', *permit, 'submodule', 'update', '--init')
@@ -2448,6 +2509,10 @@ def module_untracked_mapping(r):
     yield step('submodule', 'add', './one')
     assert r.setup('config', '--blob', ':.gitmodules', 'submodule.one.ignore') == b'all\n'
     yield step('submodule', 'no-such-subcommand')
+    tip = r.setup('-C', 'one', 'rev-parse', 'HEAD')
+    yield step('rm', '-f', 'one', '.gitmodules')
+    assert not (r.root / '.gitmodules').exists() and not (r.root / 'one').exists()
+    assert r.setup('--git-dir=.git/modules/one', '--work-tree=.', 'rev-parse', 'HEAD') == tip
 
 
 def module_deinit_embedded(r):
@@ -2482,12 +2547,25 @@ def module_deinit_empty(r):
 
 def module_deinit_dirty(r):
     registered_child(r)
+    # Isolate mtime precision from the wall-clock second of the rewrite.
+    r.setup('-C', 'sub', 'config', 'core.trustctime', 'false')
+    stamp = 1577880000 * 10**9
+    tracked = r.root / 'sub/a'
+    os.utime(tracked, ns=(stamp, stamp))
+    r.setup('-C', 'sub', 'update-index', '--refresh')
+    index = r.root / '.git/modules/sub/index'
+    original = index.read_bytes()
     r.write('sub/a', b'local')
     yield step('submodule', 'deinit', 'sub')
     assert (r.root / 'sub/a').read_bytes() == b'local'
     r.write('sub/a', b'two')
+    os.utime(tracked, ns=(stamp, stamp + 10000000))
     r.write('sub/loose', b'foreign')
     yield step('submodule', 'deinit', 'sub')
+    assert index.read_bytes() == original
+    os.utime(tracked, ns=(stamp, stamp + 10**9))
+    yield step('submodule', 'deinit', 'sub')
+    assert index.read_bytes() != original
     assert (r.root / 'sub/loose').read_bytes() == b'foreign'
     yield step('submodule', 'deinit', '--force', 'sub')
     assert not list((r.root / 'sub').iterdir())
@@ -2533,6 +2611,33 @@ def module_reference(r):
         alternate = (r.base / 'copy/.git' / suffix / 'objects/info/alternates').read_text().strip()
         assert alternate == str(r.root / '.git' / suffix / 'objects')
     assert r.setup('-C', '../copy/sub', 'config', 'submodule.alternateErrorStrategy') == b'die\n'
+
+
+def module_update_reference(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('clone', '-q', '../repo', '../common objects')
+    r.setup('init', '-q', '../outer')
+    r.setup('-C', '../outer', *permit, 'submodule', 'add', '-q', '../repo', 'middle')
+    r.setup('-C', '../outer', 'commit', '-qm', 'middle')
+    r.setup('clone', '-q', '../outer', '../copy')
+    pool = r.base / 'common objects'
+    yield step('-C', '../copy', *permit, 'submodule', 'update', '--init', '--recursive', '--reference=' + str(pool))
+    for suffix in ('', 'modules/sub/'):
+        alternate = r.base / 'copy/.git/modules/middle' / suffix / 'objects/info/alternates'
+        assert alternate.read_text().splitlines() == [str(pool / '.git/objects')]
+    assert r.setup('-C', '../copy/middle/sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+
+
+def module_add_reference(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    yield step(*permit, 'submodule', 'add', '--reference', '../child', '../child', 'borrowed')
+    alternate = r.root / '.git/modules/borrowed/objects/info/alternates'
+    assert alternate.read_text().splitlines() == [str(r.base / 'child/.git/objects')]
+    yield step(*permit, 'submodule', 'add', '--reference=../child', '--dissociate', '../child', 'independent')
+    assert not (r.root / '.git/modules/independent/objects/info/alternates').exists()
+    assert (r.root / 'independent/a').read_bytes() == b'two'
 
 
 def module_missing_reference(r):
@@ -2605,6 +2710,25 @@ def module_shallow_pin(r):
     assert r.setup('-C', '../copy/sub', 'rev-parse', 'HEAD').strip() == pin
     assert r.setup('-C', '../copy/sub', 'rev-list', '--count', 'HEAD') == b'1\n'
     assert (r.base / 'copy/sub/a').read_bytes() == b'two'
+
+
+def module_nested_init(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup(*permit, 'submodule', 'add', '-q', '../child', 'other')
+    r.setup('commit', '-qm', 'sibling')
+    r.setup('init', '-q', '../outer')
+    r.setup('-C', '../outer', *permit, 'submodule', 'add', '-q', '--name', 'parent', '../repo', 'middle')
+    r.setup('-C', '../outer', 'commit', '-qm', 'outer')
+    outer = r.base / 'outer'
+    original = (outer / '.git/config').read_bytes()
+    update = ('-C', '../outer', *permit, 'submodule', 'update', '--init', '--recursive', '--', 'middle')
+    yield step(*update)
+    for path in ('sub', 'other'):
+        assert r.setup('-C', '../outer/middle/' + path, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':' + path)
+        assert (outer / '.git/modules/parent/modules' / path / 'config').is_file()
+    assert (outer / '.git/config').read_bytes() == original
+    yield step(*update)
 
 
 def module_nested_command(r):
@@ -3052,6 +3176,12 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.add-ignored': module_add_ignored,
          'submodule.name-conflict': module_name_conflict,
          'submodule.reconfigure': module_reconfigure,
+         'submodule.active-add': module_active_add,
+         'submodule.child-paths': module_child_paths,
+         'submodule.add-transport': module_add_transport,
+         'submodule.index-pin': module_index_pin,
+         'submodule.inherited-clone': module_inherited_clone,
+         'submodule.dirty-switch': module_dirty_switch,
          'submodule.selected-clone': module_selected_clone,
          'submodule.destination': module_destination,
          'submodule.named-reuse': module_named_reuse,
@@ -3064,6 +3194,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.new-layout': module_new_layout,
          'submodule.configured-reader': module_configured,
          'submodule.reference-levels': module_reference,
+         'submodule.update-reference': module_update_reference,
+         'submodule.add-reference': module_add_reference,
+         'submodule.nested-init': module_nested_init,
          'submodule.nested-command': module_nested_command,
          'submodule.recursive-obstruction': module_recursive_obstruction,
          'submodule.missing-reference': module_missing_reference,

@@ -35,6 +35,7 @@ struct Options {
     force: bool,
     strategy: Option<Strategy>,
     clone: crate::clone::modules::Policy,
+    references: crate::clone::modules::References,
     recursive: bool,
     init: bool,
     remote: bool,
@@ -52,13 +53,26 @@ struct Move<H: HashKind, T = Destination<H>> {
     target: T,
     display: Vec<u8>,
 }
+#[derive(Default)]
+struct Initial<H: HashKind> {
+    register: bool,
+    clones: Vec<Fresh<H>>,
+    inputs: Option<(crate::stage::Snapshot<H>, fori_repo::Config)>,
+}
+
+struct Nested<H: HashKind> {
+    repo: Repository,
+    path: Vec<u8>,
+    head: Id<H>,
+    initial: Initial<H>,
+}
+
 struct Plan<H: HashKind> {
     opts: Options,
     changes: Vec<Move<H>>,
     strategy: Option<Strategy>,
-    clones: Vec<Fresh<H>>,
+    nested: Option<Nested<H>>,
     descendants: Option<recursive::Descendants<H>>,
-    register: bool,
     warnings: Vec<u8>,
     parents: Vec<Vec<u8>>,
 }
@@ -87,6 +101,16 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Resu
             b"--rebase" => opts.strategy = Some(Strategy::Rebase),
             b"--recursive" => opts.recursive = true,
             b"--init" => opts.init = true,
+            b"--dissociate" | b"--no-dissociate" => opts.references.dissociate = arg == "--dissociate",
+            b"--reference" => {
+                iter.next();
+                let Some(value) = iter.next() else { return Ok(ExitStatus::Usage) };
+                opts.references.paths.push(PathBuf::from(value));
+                continue;
+            }
+            a if let Some(value) = a.strip_prefix(b"--reference=") => {
+                opts.references.paths.push(PathBuf::from(std::ffi::OsStr::from_bytes(value)));
+            }
             a if let Some(value) = a.strip_prefix(b"--ref-storage-format=") => {
                 opts.clone.refs = Some(crate::init::storage(value)?)
             }
@@ -137,23 +161,53 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         opts,
         changes: Vec::new(),
         strategy: None,
-        clones: Vec::new(),
+        nested: None,
         descendants: None,
-        register: false,
         warnings: Vec::new(),
         parents: Vec::new(),
     };
-    if !plan.visit(ctx, paths, 0)? {
+    let mut initial = Initial::default();
+    if !plan.visit(ctx, paths, 0, &mut initial)? {
         return Ok(ExitStatus::Failure);
     }
-    if plan.descendants.is_none() && !plan.changes.is_empty() && (!plan.clones.is_empty() || plan.register) {
+    if let Some(nested) = plan.nested {
+        if initial.needed() || !plan.changes.is_empty() || plan.strategy.is_some() {
+            return Err(Error::unsupported("mixed nested submodule initialization"));
+        }
+        nested.initial.check_references(ctx, &plan.opts, &[])?;
+        super::children::check_refresh(&ctx.repo, &nested.repo, &nested.path)?;
+        let dir = mapping::directory(ctx.root()?, &nested.path)?;
+        if Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&nested.repo.layout.git_dir)
+            || revision::head::<H>(&nested.repo.layout)?.id != Some(nested.head)
+        {
+            return Err(Error::invalid("submodule changed during update"));
+        }
+        let current = Repository::discover_child(&dir, &ctx.overrides)?;
+        let mut child = super::children::context(current, ctx.cwd.clone(), &ctx.overrides, ctx.out);
+        let (image, manifest) =
+            nested.initial.inputs.as_ref().ok_or_else(|| Error::invalid("missing nested inputs"))?;
+        if child.repo.layout.git_dir != nested.repo.layout.git_dir
+            || child.repo.layout.worktree.as_ref() != Some(&dir)
+            || !same_config(&child.repo.config, &nested.repo.config)
+            || !image.unchanged(&child.repo.layout.index_file)
+            || !same_config(&mapping::load(&child, image)?, manifest)
+        {
+            return Err(Error::invalid("nested submodule inputs changed during update"));
+        }
+        if !nested.initial.install(&mut child, &plan.opts, &[])? {
+            return Ok(ExitStatus::Failure);
+        }
+        io::stderr().write_all(&plan.warnings).map_err(output_error)?;
+        return Ok(ExitStatus::Success);
+    }
+    if plan.descendants.is_none() && !plan.changes.is_empty() && initial.needed() {
         return Err(Error::unsupported("mixed submodule update and registration or clone"));
     }
     if matches!(plan.strategy, Some(Strategy::Command(_))) && plan.changes.is_empty() {
-        if plan.register || plan.clones.len() != 1 || plan.descendants.is_some() {
+        if initial.register || initial.clones.len() != 1 || plan.descendants.is_some() {
             return Err(Error::unsupported("mixed initial custom submodule update"));
         }
-        let retained = plan.clones.pop().ok_or_else(|| Error::invalid("missing retained submodule"))?;
+        let retained = initial.clones.pop().ok_or_else(|| Error::invalid("missing retained submodule"))?;
         let (repo, dir, target) = retained.reconnect_command(ctx)?;
         let display = rev_parse::relative(&ctx.cwd, &dir);
         let head = revision::head::<H>(&repo.layout)?.id;
@@ -168,20 +222,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         return Err(Error::unsupported("multiple submodule strategy transitions"));
     }
     let recursive::Descendants { mut fresh, populated } = plan.descendants.unwrap_or_default();
+    let references = &plan.opts.references;
+    initial.check_references(ctx, &plan.opts, &fresh)?;
     let changes = batch::prepare(ctx, plan.changes, populated, plan.opts.force)?;
-    for clone in &mut plan.clones {
-        clone.stage_shallow(ctx, plan.opts.clone, plan.opts.quiet, plan.opts.no_fetch)?;
-    }
-    if plan.register {
-        let mut listing = super::status::Listing { quiet: plan.opts.quiet, ..Default::default() };
-        if !super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0)? {
-            return Ok(ExitStatus::Failure);
-        }
+    if !initial.install(ctx, &plan.opts, paths)? {
+        return Ok(ExitStatus::Failure);
     }
     let top = ctx.cwd.clone();
-    for clone in plan.clones {
-        clone.install(ctx, plan.opts.quiet, true, &top, plan.opts.clone)?;
-    }
     let mut result = ExitStatus::Success;
     for change in changes {
         let Move { repo, dir, head, target, display } = change;
@@ -285,11 +332,50 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
             child.cwd = cwd;
         }
         for nested in fresh.drain(..) {
-            nested.install(&mut child, plan.opts.quiet, true, &top, plan.opts.clone)?;
+            nested.install(&mut child, plan.opts.quiet, true, &top, plan.opts.clone, references)?;
         }
     }
     io::stderr().write_all(&plan.warnings).map_err(output_error)?;
     Ok(result)
+}
+
+fn same_config(left: &fori_repo::Config, right: &fori_repo::Config) -> bool {
+    left.entries().map(|(_, k, v)| (k, v)).eq(right.entries().map(|(_, k, v)| (k, v)))
+}
+
+impl<H: HashKind> Initial<H> {
+    fn needed(&self) -> bool {
+        self.register || !self.clones.is_empty()
+    }
+
+    fn check_references(&self, ctx: &Context<'_>, opts: &Options, fresh: &[Fresh<H>]) -> Result<()> {
+        if self.clones.iter().chain(fresh).any(|child| !child.retained()) {
+            if (opts.recursive || !ctx.repo.layout.prefix.is_empty())
+                && opts.references.paths.iter().any(|p| p.is_relative())
+            {
+                return Err(Error::unsupported("relative reference for recursive or prefixed submodule update"));
+            }
+            opts.references.check(ctx, opts.clone)?;
+        }
+        Ok(())
+    }
+
+    fn install(mut self, ctx: &mut Context<'_>, opts: &Options, paths: &[OsString]) -> Result<bool> {
+        for clone in &mut self.clones {
+            clone.stage_shallow(ctx, opts.clone, opts.quiet, opts.no_fetch)?;
+        }
+        if self.register {
+            let mut listing = super::status::Listing { quiet: opts.quiet, ..Default::default() };
+            if !super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0)? {
+                return Ok(false);
+            }
+        }
+        let top = ctx.cwd.clone();
+        for clone in self.clones {
+            clone.install(ctx, opts.quiet, true, &top, opts.clone, &opts.references)?;
+        }
+        Ok(true)
+    }
 }
 
 impl<H: HashKind> Plan<H> {
@@ -309,7 +395,7 @@ impl<H: HashKind> Plan<H> {
             self.warnings.extend_from_slice(b"' not initialized\nMaybe you want to use 'update --init'?\n");
         }
     }
-    fn visit(&mut self, ctx: &Context<'_>, paths: &[OsString], depth: u8) -> Result<bool> {
+    fn visit(&mut self, ctx: &Context<'_>, paths: &[OsString], depth: u8, initial: &mut Initial<H>) -> Result<bool> {
         if depth >= 32 {
             return Err(Error::invalid("submodule recursion too deep"));
         }
@@ -369,7 +455,7 @@ impl<H: HashKind> Plan<H> {
                 && (!paths.is_empty() || selection.active_paths.is_none() || active)
                 && (!active || known.is_none() || (module.update.is_some() && update.is_none()))
             {
-                if depth != 0 {
+                if depth > 1 {
                     return Err(Error::unsupported("nested submodule registration"));
                 }
                 if known.is_none() && module.url.is_none() {
@@ -378,7 +464,7 @@ impl<H: HashKind> Plan<H> {
                         String::from_utf8_lossy(&display)
                     )));
                 }
-                self.register = true;
+                initial.register = true;
                 active = true;
             }
             let strategy = match (self.opts.strategy.clone(), update.or(module.update)) {
@@ -412,9 +498,7 @@ impl<H: HashKind> Plan<H> {
                     }
                     self.strategy = Some(strategy);
                 }
-                if depth != 0
-                    || self.opts.remote
-                    || self.opts.recursive && (!self.opts.init || !self.changes.is_empty())
+                if depth > 1 || self.opts.remote || self.opts.recursive && (!self.opts.init || !self.changes.is_empty())
                 {
                     return Err(Error::unsupported("nested or remote initial checkout"));
                 }
@@ -525,7 +609,13 @@ impl<H: HashKind> Plan<H> {
                     // Inspect descendants before running a configured command. A
                     // second transition invalidates this plan even if disjoint.
                     let nested = super::children::context(child.repo, ctx.cwd.clone(), &ctx.overrides, &mut sink);
-                    self.visit(&nested, &[], depth + 1)?;
+                    let mut pending = Initial::default();
+                    if !self.visit(&nested, &[], depth + 1, &mut pending)? {
+                        return Ok(false);
+                    }
+                    if pending.needed() {
+                        return Err(Error::unsupported("nested initialization before a custom update"));
+                    }
                     self.schedule(Move { repo: nested.repo, dir, head, target, display })?;
                     continue;
                 }
@@ -545,9 +635,17 @@ impl<H: HashKind> Plan<H> {
                 let mut sink = io::sink();
                 let child = super::children::context(repo, ctx.cwd.clone(), &ctx.overrides, &mut sink);
                 let before = self.strategy.is_some();
-                if !self.visit(&child, &[], depth + 1)? {
+                let mut pending = Initial::default();
+                if !self.visit(&child, &[], depth + 1, &mut pending)? {
                     eprintln!("fatal: Failed to recurse into submodule path '{}'", String::from_utf8_lossy(&display));
                     return Ok(false);
+                }
+                if pending.needed() {
+                    if self.nested.is_some() || super::children::partial(&child.repo) {
+                        return Err(Error::unsupported("multiple or partial nested submodule parents"));
+                    }
+                    self.nested =
+                        Some(Nested { repo: child.repo, path: entry.path.to_vec(), head: target, initial: pending });
                 }
                 if !before && self.strategy.is_some() {
                     self.parents.push(display);
@@ -574,7 +672,7 @@ impl<H: HashKind> Plan<H> {
             eprintln!("Failed to clone '{}' a second time, aborting", String::from_utf8_lossy(path));
             return Ok(false);
         }
-        if depth == 0 {
+        if depth == 0 || !pending.is_empty() {
             let limit = match self.opts.jobs {
                 Some(n) => n,
                 None => {
@@ -592,7 +690,7 @@ impl<H: HashKind> Plan<H> {
             if self.opts.clone.depth.is_some() && (self.opts.recursive || !self.changes.is_empty()) {
                 return Err(Error::unsupported("recursive or populated shallow submodule update"));
             }
-            self.clones = Fresh::batch(
+            initial.clones = Fresh::batch(
                 ctx,
                 requests,
                 self.opts.recursive,
@@ -600,6 +698,9 @@ impl<H: HashKind> Plan<H> {
                 width,
                 self.opts.clone.depth,
             )?;
+        }
+        if depth == 1 && initial.needed() {
+            initial.inputs = Some((image, cfg));
         }
         Ok(true)
     }

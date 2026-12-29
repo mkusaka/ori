@@ -5,19 +5,23 @@ use fori_core::{Error, Format, Result, Sha1, Sha256};
 use std::{borrow::Cow, os::unix::ffi::OsStrExt};
 
 pub(super) fn resolve<'a>(ctx: &Context<'_>, value: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+    resolve_relative(ctx, value, false)
+}
+
+pub(super) fn resolve_relative<'a>(ctx: &Context<'_>, value: &'a [u8], warn: bool) -> Result<Cow<'a, [u8]>> {
     if !value.starts_with(b"../") && !value.starts_with(b"./") {
         return Ok(Cow::Borrowed(value));
     }
     let remote = default_remote(&ctx.repo)?;
     let key = [b"remote.".as_slice(), remote, b".url"].concat();
-    let base = ctx
-        .repo
-        .config
-        .entries()
-        .rev()
-        .find_map(|(_, k, v)| if k == key { v } else { None })
-        .unwrap_or(ctx.root()?.as_os_str().as_bytes());
-    relative(base, value).map(Cow::Owned)
+    let base = ctx.repo.config.entries().rev().find_map(|(_, k, v)| if k == key { v } else { None });
+    if warn && base.is_none() {
+        eprintln!(
+            "warning: could not look up configuration '{}'. Assuming this repository is its own authoritative upstream.",
+            String::from_utf8_lossy(&key)
+        );
+    }
+    relative(base.unwrap_or(ctx.root()?.as_os_str().as_bytes()), value).map(Cow::Owned)
 }
 
 pub(super) fn default_remote(repo: &fori_repo::Repository) -> Result<&[u8]> {

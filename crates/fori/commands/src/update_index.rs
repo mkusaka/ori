@@ -539,7 +539,7 @@ fn work<H: HashKind>(
         match std::fs::symlink_metadata(&file) {
             Ok(m) if m.is_dir() => {
                 if !opts.add
-                    || tracked
+                    || entry.is_some_and(|e| e.mode != 0o160000)
                     || opts.chmod.is_some()
                     || !file.join(".git").try_exists().map_err(|e| Error::io("inspect", &file, e))?
                 {

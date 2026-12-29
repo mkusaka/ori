@@ -485,6 +485,16 @@ fn prepare<'a>(
                     return Err(Error::unsupported("alternate reference clone source"));
                 }
                 repo
+            } else if opts.init.separate.is_some() && std::env::var_os("GIT_DIR").is_some() {
+                // A submodule helper's GIT_DIR belongs to the caller, not the clone source.
+                Repository::discover_with(
+                    &source,
+                    &fori_repo::DiscoverOptions {
+                        git_dir: Some(&source),
+                        overrides: &source_args,
+                        ..Default::default()
+                    },
+                )?
             } else {
                 Repository::discover(&source, &source_args)?
             };

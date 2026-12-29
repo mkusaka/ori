@@ -303,14 +303,22 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
     let mut updates = working::Updates::for_image(&base);
     let mut local = Vec::new();
     let link = if !opts.cached && files.iter().any(|(entry, _, _)| entry.mode == 0o160000) {
-        let [(entry, _, _)] = files.as_slice() else {
-            return Err(Error::unsupported("combined submodule and file removal"));
+        let (entry, manifest) = match files.as_slice() {
+            [(entry, _, _)] => (entry, None),
+            [a, b] => {
+                let (file, link) = if a.0.mode == 0o160000 { (b, a) } else { (a, b) };
+                if file.0.path != b".gitmodules" || file.0.stage != 0 || file.1.is_none() {
+                    return Err(Error::unsupported("combined submodule and file removal"));
+                }
+                (&link.0, file.1)
+            }
+            _ => return Err(Error::unsupported("combined submodule and file removal")),
         };
         if cleaner.would_convert(b".gitmodules")? {
             return Err(Error::unsupported("converted .gitmodules"));
         }
         let target = base.index.cursor().get(entry.path, 2)?.unwrap_or(*entry);
-        let link = crate::effects::remove_link::Removal::plan(ctx, &base, target, opts.force, &mut updates)?;
+        let link = crate::effects::remove_link::Removal::plan(ctx, &base, target, opts.force, manifest, &mut updates)?;
         if link.is_none() {
             local.push(entry.path);
         }

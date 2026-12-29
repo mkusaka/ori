@@ -18,7 +18,7 @@ pub(crate) enum Phase<'a> {
     Root,
     // Submodule update plans descendants separately against the incoming gitlinks.
     CheckLocal,
-    Check(usize, Option<&'a Downloads>),
+    Check(usize, Option<&'a Downloads>, &'a [u8]),
     Apply(usize, Option<&'a Pull<'a>>),
     Pull(&'a Pull<'a>),
 }
@@ -74,7 +74,7 @@ struct Move<H: HashKind> {
 
 impl<'a, H: HashKind> Batch<'a, H> {
     pub(crate) fn new(ctx: &Context<'_>, snapshot: &Snapshot<H>, phase: Phase<'a>, force: bool) -> Result<Self> {
-        if matches!(phase, Phase::Check(32.., _) | Phase::Apply(32.., _)) {
+        if matches!(phase, Phase::Check(32.., ..) | Phase::Apply(32.., _)) {
             return Err(Error::unsupported("recursive checkout depth"));
         }
         Ok(Self { active: Children::active(ctx, snapshot)?, moves: Vec::new(), phase, force })
@@ -152,11 +152,24 @@ impl<'a, H: HashKind> Batch<'a, H> {
         old: Option<Item<H>>,
         next: Option<Item<H>>,
     ) -> Result<()> {
+        if !self.try_record(ctx, path, old, next)? {
+            return Err(Error::invalid(format!("Submodule '{}' could not be updated.", String::from_utf8_lossy(path))));
+        }
+        Ok(())
+    }
+
+    pub(super) fn try_record(
+        &mut self,
+        ctx: &Context<'_>,
+        path: &[u8],
+        old: Option<Item<H>>,
+        next: Option<Item<H>>,
+    ) -> Result<bool> {
         let replaces_link = old.is_some_and(|item| item.mode == 0o120000);
         let old = old.filter(|item| item.mode == 0o160000);
         let next = next.filter(|item| item.mode == 0o160000);
         if (old.is_none() && next.is_none()) || !self.active.contains(path) {
-            return Ok(());
+            return Ok(true);
         }
         let mut sink = std::io::sink();
         let repair = if self.force && old.is_some() && next.is_some() { connect::stale(ctx, path)? } else { None };
@@ -223,7 +236,7 @@ impl<'a, H: HashKind> Batch<'a, H> {
                 paging: false,
             }
         } else {
-            let Some(child) = current else { return Ok(()) };
+            let Some(child) = current else { return Ok(true) };
             check_refresh(&ctx.repo, &child.repo, path)?;
             child
         };
@@ -232,7 +245,7 @@ impl<'a, H: HashKind> Batch<'a, H> {
         } else {
             None
         };
-        if let Phase::Check(_, Some(downloads)) = self.phase
+        if let Phase::Check(_, Some(downloads), _) = self.phase
             && let Some(staged) = downloads.get(&child.repo.layout.git_dir)
         {
             child.repo.layout.alternates.insert(0, staged.clone());
@@ -248,7 +261,7 @@ impl<'a, H: HashKind> Batch<'a, H> {
             .id
             .ok_or_else(|| Error::invalid(format!("Submodule '{label}' has no HEAD")))?;
         if !self.force && next.is_some_and(|target| head == target.id) && old == next {
-            return Ok(());
+            return Ok(true);
         }
         let from = revision::tree(&objects, head, &mut Vec::new())?;
         let to = match next {
@@ -277,11 +290,18 @@ impl<'a, H: HashKind> Batch<'a, H> {
         child.repo.config.reflog_ident()?;
         if !matches!(self.phase, Phase::Apply(..)) {
             let (depth, downloads) = match self.phase {
-                Phase::Check(n, downloads) => (n, downloads),
+                Phase::Check(n, downloads, _) => (n, downloads),
                 _ => (0, None),
             };
-            if !transition(&child, &objects, from, to, self.force || reconnect, Phase::Check(depth + 1, downloads))? {
-                return Err(Error::invalid(format!("Submodule '{label}' could not be updated.")));
+            if !transition(
+                &child,
+                &objects,
+                from,
+                to,
+                self.force || reconnect,
+                Phase::Check(depth + 1, downloads, path),
+            )? {
+                return Ok(false);
             }
         }
         if reconnect {
@@ -300,7 +320,7 @@ impl<'a, H: HashKind> Batch<'a, H> {
             migrate,
             repair,
         });
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn apply(&mut self, ctx: &Context<'_>, after: bool) -> Result<()> {

@@ -9,23 +9,26 @@ use std::{
 };
 
 pub(crate) struct Selection {
-    requested: Vec<(Pathspec, bool)>,
+    requested: Pathspec,
+    hits: Vec<bool>,
     pub active_paths: Option<Pathspec>,
 }
 impl Selection {
     pub(crate) fn new(ctx: &Context<'_>, paths: &[OsString]) -> Result<Self> {
         let mut requested = Vec::new();
         for arg in paths {
-            if arg.as_bytes().starts_with(b":") {
-                return Err(Error::unsupported("magic submodule pathspec"));
-            }
             // A gitlink accepts a trailing slash even though the index
             // records it as a single leaf, not a tree of files.
             let raw = arg.as_bytes();
             let trimmed = raw.strip_suffix(b"/").unwrap_or(raw);
-            let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &[OsString::from_vec(trimmed.to_vec())])?;
-            requested.push((spec, false));
+            requested.push(OsString::from_vec(trimmed.to_vec()));
         }
+        let requested = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &requested)?;
+        if requested.needs_attributes() {
+            return Err(Error::unsupported("attribute submodule pathspec"));
+        }
+        // Exclusions restrict the union, but need not match an entry themselves.
+        let hits = requested.exclusions();
         let mut active = Vec::new();
         for value in ctx.repo.config.all("submodule.active") {
             active.push(OsString::from_vec(
@@ -41,17 +44,11 @@ impl Selection {
             }
             Some(spec)
         };
-        Ok(Self { requested, active_paths })
+        Ok(Self { requested, hits, active_paths })
     }
     pub(super) fn selected(&mut self, path: &[u8]) -> Result<bool> {
-        let mut found = self.requested.is_empty();
-        for (spec, matched) in &mut self.requested {
-            if spec.matches(path, None)? {
-                *matched = true;
-                found = true;
-            }
-        }
-        Ok(found)
+        self.requested.mark_matches(path, None, &mut self.hits)?;
+        self.requested.matches(path, None)
     }
     pub(super) fn active(&self, ctx: &Context<'_>, name: &[u8], path: &[u8]) -> Result<bool> {
         let name = std::str::from_utf8(name).map_err(|_| Error::unsupported("non-UTF-8 module name"))?;
@@ -67,7 +64,7 @@ impl Selection {
     }
     pub(super) fn matched(self, paths: &[OsString]) -> Result<bool> {
         let mut ok = true;
-        for ((_, matched), arg) in self.requested.into_iter().zip(paths) {
+        for (matched, arg) in self.hits.into_iter().zip(paths) {
             if !matched {
                 crate::work_path::unmatched(arg)?;
                 ok = false;
