@@ -187,27 +187,60 @@ impl<H: HashKind> Task<H> {
         let mut sink = io::sink();
         let mut ctx = Self::context(self.repo, self.overrides, &mut sink);
         let mut opts = self.opts;
-        let args = task_args(&opts, opts.default_mode.unwrap_or(Mode::Demand));
-        fori_core::trace::builtin("fetch", &args);
-        let action = super::action(b"fetch", &args);
-        opts.default_mode = Some(configured(&ctx, opts.default_mode)?);
-        let config = &ctx.repo.config;
-        if config.boolean("fetch.writecommitgraph", false)? {
-            return Err(Error::unsupported("recursive child fetch policy"));
-        }
-        let remote = config::fetch_remote(config, Some(&ctx.repo.layout), None)?;
-        if !config::names(config).contains(remote.name) {
-            return Err(Error::invalid("missing configured submodule remote"));
-        }
-        super::remote_policy(&ctx, &remote, &mut opts)?;
-        let configured = configured_specs(config, &remote, &opts)?;
-        let observed = updates::tracking(&*effects::refs::store::<H>(&ctx)?, &[], &configured)?;
-        let mut peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
-        super::automatic_filter(config, &mut opts, &mut peer)?;
-        let request = Request { action: &action, opts, remote: &remote, specs: Vec::new(), configured, observed };
-        let pending = stage::prepare(&ctx, request, peer, self.wants, self.remote.as_deref(), depth)?
-            .ok_or_else(|| Error::invalid("submodule fetch rejected"))?;
-        Ok(Child { repo: ctx.repo, overrides: std::mem::take(&mut ctx.overrides), label: self.label, pending })
+        let strict = opts.strict_children;
+        let mut wants = Vec::new();
+        let pending = (|| {
+            let args = task_args(&opts, opts.default_mode.unwrap_or(Mode::Demand));
+            fori_core::trace::builtin("fetch", &args);
+            let action = super::action(b"fetch", &args);
+            opts.default_mode = Some(configured(&ctx, opts.default_mode)?);
+            opts.compact = super::compact_output(&ctx.repo.config)?;
+            let config = &ctx.repo.config;
+            if config.boolean("fetch.writecommitgraph", false)? {
+                return Err(Error::unsupported("recursive child fetch policy"));
+            }
+            let remote = config::fetch_remote(config, Some(&ctx.repo.layout), None)?;
+            if !config::names(config).contains(remote.name) {
+                return Err(Error::invalid("missing configured submodule remote"));
+            }
+            super::forced_updates(config, &mut opts, None)?;
+            super::remote_policy(&ctx, &remote, &mut opts)?;
+            let configured = configured_specs(config, &remote, &opts)?;
+            let observed = updates::tracking(&*effects::refs::store::<H>(&ctx)?, &[], &configured)?;
+            let mut peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
+            super::automatic_filter(config, &mut opts, &mut peer)?;
+            // A leaf's second, by-ID fetch needs no descendant preflight. Run it
+            // after publication, against the objects the first fetch installed.
+            let late = !strict
+                && !opts.dry_run
+                && self.remote.as_deref() == Some(remote.name)
+                && opts.filter.is_none()
+                && !opts.existing_promises
+                && !needed::<H>(&ctx, &opts)?;
+            let required = if late {
+                wants = self.wants;
+                Vec::new()
+            } else {
+                self.wants
+            };
+            let request = Request { action: &action, opts, remote: &remote, specs: Vec::new(), configured, observed };
+            stage::prepare(&ctx, request, peer, required, self.remote.as_deref(), depth)?
+                .ok_or_else(|| Error::invalid("submodule fetch rejected"))
+        })();
+        // A failed child cannot invalidate a verified standalone parent. Unsupported
+        // operations and pull still have to fail before any publication.
+        let pending = match pending {
+            Err(error) if strict || matches!(error.reason(), fori_core::Reason::Unsupported(_)) => return Err(error),
+            result => result,
+        };
+        Ok(Child {
+            repo: ctx.repo,
+            overrides: std::mem::take(&mut ctx.overrides),
+            label: self.label,
+            pending,
+            wants,
+            remote: self.remote,
+        })
     }
 }
 
@@ -215,18 +248,109 @@ pub(super) struct Child<H: HashKind> {
     repo: Repository,
     overrides: Vec<OsString>,
     label: Vec<u8>,
-    pending: Pending<H>,
+    pending: Result<Pending<H>>,
+    wants: Vec<Id<H>>,
+    remote: Option<Vec<u8>>,
 }
 
 impl<H: HashKind> Child<H> {
-    fn publish(self, out: &mut Vec<u8>) -> Result<()> {
-        if !self.pending.opts.quiet {
-            let _ = writeln!(io::stderr(), "Fetching submodule {}", String::from_utf8_lossy(&self.label));
-        }
+    fn publish(self, out: &mut Vec<u8>, opts: &Options, failed: &mut Vec<Vec<u8>>) -> Result<()> {
         let mut sink = io::sink();
         let ctx = Task::<H>::context(self.repo, self.overrides, &mut sink);
-        self.pending.publish(&ctx, out)
+        if !opts.quiet {
+            eprintln!("Fetching submodule {}", String::from_utf8_lossy(&self.label));
+        }
+        match self.pending.and_then(|plan| plan.publish(&ctx, out)) {
+            Ok(ExitStatus::Success) => (),
+            Err(error) if opts.strict_children => return Err(error),
+            Err(error) => {
+                failed.push(self.label.clone());
+                if !child_error(&error) {
+                    return Ok(());
+                }
+            }
+            Ok(_) => {
+                failed.push(self.label);
+                return Ok(());
+            }
+        }
+        if !self.wants.is_empty()
+            && let Some(name) = self.remote
+            && let Err(error) = fetch_gitlinks(&ctx, &name, self.wants, opts, out)
+        {
+            child_error(&error);
+            failed.push(self.label);
+        }
+        Ok(())
     }
+}
+
+fn fetch_gitlinks<H: HashKind>(
+    ctx: &Context<'_>,
+    name: &[u8],
+    ids: Vec<Id<H>>,
+    parent: &Options,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut found = Vec::new();
+    ctx.objects::<H>()?.probe(&ids, &mut found)?;
+    let missing: Vec<_> =
+        ids.into_iter().zip(found).filter(|(_, present)| !present).map(|(id, _)| id.to_string()).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let opts = Options {
+        no_recurse: true,
+        tags: super::Tags::None,
+        keep: parent.keep,
+        quiet: parent.quiet,
+        no_head: parent.no_head,
+        ..Default::default()
+    };
+    let mut args = task_args(&opts, Mode::Demand);
+    args.push(OsString::from_vec(name.to_vec()));
+    args.extend(missing.iter().map(OsString::from));
+    fori_core::trace::builtin("fetch", &args);
+    let action = super::action(b"fetch", &args);
+    let specs = missing.iter().map(|id| super::Spec::fetch(id.as_bytes())).collect::<Result<_>>()?;
+    let remote = config::fetch_remote(&ctx.repo.config, Some(&ctx.repo.layout), Some(name))?;
+    let peer = transfer::open_remote(&ctx.repo.config, &ctx.cwd, &remote)?;
+    let request =
+        Request { action: &action, opts, remote: &remote, specs, configured: Vec::new(), observed: Default::default() };
+    let plan = stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0)?
+        .ok_or_else(|| Error::invalid("submodule fetch rejected"))?;
+    plan.publish(ctx, out)?;
+    Ok(())
+}
+
+fn child_error(error: &Error) -> bool {
+    use fori_core::Reason;
+    use std::io::ErrorKind;
+    // Git fetch-pack.c and index-pack.c: diagnostics for incomplete pack input.
+    match error.reason() {
+        Reason::Io { action: "communicate with", source, .. } if source.kind() == ErrorKind::UnexpectedEof => {
+            eprintln!("fetch-pack: unexpected disconnect while reading sideband packet\nfatal: early EOF");
+        }
+        Reason::Io { action: "receive pack", source, .. } if source.kind() == ErrorKind::StorageFull => {
+            eprintln!("fatal: write error: No space left on device");
+        }
+        Reason::Io { action: "create", path, source }
+            if source.kind() == ErrorKind::PermissionDenied
+                && path.file_name().is_some_and(|s| s.as_encoded_bytes().starts_with(b"tmp_fori_")) =>
+        {
+            eprintln!(
+                "fatal: Unable to create temporary file '{}': Permission denied",
+                path.with_file_name("tmp_pack_XXXXXX").display()
+            );
+        }
+        _ => {
+            eprintln!("fatal: {error}");
+            return false;
+        }
+    }
+    eprintln!("fatal: fetch-pack: invalid index-pack output");
+    true
 }
 
 fn children<H: HashKind>(
@@ -322,6 +446,7 @@ fn children<H: HashKind>(
                 }
             }),
             default_mode: Some(mode),
+            strict_children: opts.strict_children,
             prune: opts.prune,
             prune_tags: opts.prune_tags,
             tags: opts.tags,
@@ -433,11 +558,14 @@ pub(super) fn multiple<H: HashKind>(
             ctx.line(&[b"Fetching ".as_slice(), name.as_bytes()].concat())?;
         }
     }
+    let mut status = ExitStatus::Success;
     for plan in plans {
-        plan.publish(ctx, &mut out)?;
+        if plan.publish(ctx, &mut out)? != ExitStatus::Success {
+            status = ExitStatus::Failure;
+        }
     }
     ctx.out.write_all(&out).map_err(crate::output_error)?;
-    Ok(ExitStatus::Success)
+    Ok(status)
 }
 
 pub(super) fn fetch<H: HashKind>(
@@ -458,7 +586,7 @@ pub(super) fn fetch<H: HashKind>(
     if pending.replay.is_some() {
         *deferred = Some(pending);
     } else {
-        pending.publish(ctx, out)?;
+        return pending.publish(ctx, out);
     }
     Ok(ExitStatus::Success)
 }

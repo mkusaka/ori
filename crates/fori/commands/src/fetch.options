@@ -5,6 +5,7 @@
 -a --append --no-append|append to FETCH_HEAD
 --write-fetch-head --no-write-fetch-head|control FETCH_HEAD updates
 -f --force|permit otherwise rejected updates
+--show-forced-updates --no-show-forced-updates|check for forced branch updates
 --atomic|publish all ref changes together
 -k --keep|retain the downloaded pack
 -t --tags -n --no-tags|select tag fetching policy
@@ -30,7 +31,7 @@
 --auto-maintenance --no-auto-maintenance|control automatic maintenance
 --auto-gc --no-auto-gc|aliases for automatic maintenance
 --dry-run|preview updates
---porcelain|print machine-readable results
+--porcelain --no-porcelain|control machine-readable output
 -q --quiet -v --verbose|adjust output detail
 --progress --no-progress|request progress from a batch helper
 --end-of-options|treat remaining arguments as operands

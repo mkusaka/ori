@@ -40,6 +40,7 @@ struct Options {
     server: Vec<Vec<u8>>,
     recursion: Option<Mode>,
     integrate: Integration,
+    strict_children: bool,
     default_mode: Option<Mode>,
     jobs: Option<usize>,
     restrict: Vec<Vec<u8>>,
@@ -58,12 +59,15 @@ struct Options {
     dry_run: bool,
     tags: Tags,
     force: bool,
+    skip_forced_check: bool,
+    warn_forced: bool,
     prune: Option<bool>,
     prune_tags: Option<bool>,
     prefetch: bool,
     set_upstream: bool,
     refmap: bool,
     porcelain: bool,
+    compact: bool,
     quiet: bool,
     verbose: bool,
     progress: Option<bool>,
@@ -129,7 +133,8 @@ pub(crate) fn run_as<H: HashKind>(
     deferred: &mut Option<submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
     fori_core::trace::builtin("fetch", args);
-    fori_core::trace::with_packet_identity("fetch", || execute_for(ctx, args, action, true, integrate, None, deferred))
+    let opts = Options { integrate, strict_children: true, ..Default::default() };
+    fori_core::trace::with_packet_identity("fetch", || execute_for(ctx, args, action, true, opts, deferred))
 }
 
 fn execute(
@@ -140,9 +145,10 @@ fn execute(
     integrate: Integration,
     batch: Option<Arc<Mutex<()>>>,
 ) -> Result<ExitStatus> {
+    let opts = Options { integrate, batch, ..Default::default() };
     match ctx.repo.layout.format {
-        Format::Sha1 => execute_for::<Sha1>(ctx, args, action, inherited, integrate, batch, &mut None),
-        Format::Sha256 => execute_for::<Sha256>(ctx, args, action, inherited, integrate, batch, &mut None),
+        Format::Sha1 => execute_for::<Sha1>(ctx, args, action, inherited, opts, &mut None),
+        Format::Sha256 => execute_for::<Sha256>(ctx, args, action, inherited, opts, &mut None),
     }
 }
 
@@ -151,17 +157,16 @@ fn execute_for<H: HashKind>(
     args: &[OsString],
     action: &[u8],
     inherited: bool,
-    integrate: Integration,
-    batch: Option<Arc<Mutex<()>>>,
+    mut opts: Options,
     deferred: &mut Option<submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
-    let mut opts = Options { integrate, batch, ..Default::default() };
     let mut probe = false;
     let mut tips = Vec::new();
     let mut all = None;
     let mut many = false;
     let mut refmap = Vec::new();
     let mut write_graph = None;
+    let mut show_forced = None;
     let mut stdin = false;
     let mut positional = Vec::new();
     let mut options = true;
@@ -235,7 +240,11 @@ fn execute_for<H: HashKind>(
                 }
                 opts.auto_filter = value == b"auto";
                 if !opts.auto_filter {
-                    opts.filter = Some(receive::blob_filter(value)?);
+                    let next = receive::blob_filter(value)?;
+                    opts.filter = Some(match opts.filter {
+                        Some(filter) => filter.combine(next)?,
+                        None => next,
+                    });
                 }
             }
             b"-k" | b"--keep" => opts.keep = true,
@@ -270,7 +279,11 @@ fn execute_for<H: HashKind>(
             b"--force" | b"-f" => opts.force = true,
             b"--prune" | b"-p" => opts.prune = Some(true),
             b"--no-prune" => opts.prune = Some(false),
-            b"--porcelain" => opts.porcelain = true,
+            b"--porcelain" | b"--no-porcelain" => opts.porcelain = opt == b"--porcelain",
+            b"--noshallow" => {
+                eprintln!("error: unknown option `noshallow'");
+                return crate::help::usage_error(b"fetch");
+            }
             b"--append" | b"-a" => opts.append = true,
             b"--no-append" => opts.append = false,
             b"--write-fetch-head" => opts.no_head = false,
@@ -279,6 +292,9 @@ fn execute_for<H: HashKind>(
             b"-m" | b"--multiple" => many = true,
             b"--no-multiple" => many = false,
             b"--no-all" => all = Some(false),
+            b"--show-forced-updates" | b"--no-show-forced-updates" => {
+                show_forced = Some(opt == b"--show-forced-updates");
+            }
             b"--write-commit-graph" => write_graph = Some(true),
             b"--no-write-commit-graph" => write_graph = Some(false),
             b"--no-auto-maintenance" | b"--no-auto-gc" => opts.no_auto_gc = true,
@@ -326,7 +342,7 @@ fn execute_for<H: HashKind>(
         if tips.is_empty() {
             return Err(Error::invalid("--negotiate-only needs one or more --negotiation-restrict=*"));
         }
-        if integrate != Integration::None
+        if opts.integrate != Integration::None
             || positional.len() > 1
             || args.iter().any(|arg| {
                 let opt = arg.as_bytes();
@@ -354,14 +370,7 @@ fn execute_for<H: HashKind>(
     opts.no_recurse = opts.recursion == Some(Mode::No) || opts.porcelain;
     opts.default_mode = Some(submodules::configured(ctx, opts.default_mode)?);
     opts.write_graph = write_graph.unwrap_or(config.boolean("fetch.writecommitgraph", false)?);
-    if let Some(raw) = config.raw("fetch.output")
-        && !raw.is_some_and(|v| v.eq_ignore_ascii_case(b"full") || v.eq_ignore_ascii_case(b"compact"))
-    {
-        return Err(Error::invalid(format!(
-            "invalid value for 'fetch.output': '{}'",
-            String::from_utf8_lossy(raw.unwrap_or_default())
-        )));
-    }
+    opts.compact = compact_output(config)?;
     // Even an empty remote group can truncate FETCH_HEAD before starting a transfer.
     transfer::negotiate::Algorithm::parse(ctx)?;
     let all = all.unwrap_or(positional.is_empty() && config.boolean("fetch.all", false)?);
@@ -458,9 +467,12 @@ fn execute_for<H: HashKind>(
         } else {
             let names: Vec<OsString> =
                 remotes.iter().map(|name| std::ffi::OsStr::from_bytes(name).to_owned()).collect();
+            // Multiple fetches reread config without forwarding the display override.
+            forced_updates(config, &mut opts, None)?;
             return multiple(ctx, &opts, &names, inherited.then_some(action));
         }
     }
+    forced_updates(config, &mut opts, show_forced)?;
     let mut rest = positional.into_iter();
     let Some(remote) = config::optional_remote(config, Some(layout), rest.next())? else {
         // Git dispatches an empty fetch_multiple when remote_get(NULL)
@@ -574,6 +586,17 @@ fn automatic_filter(config: &fori_repo::Config, opts: &mut Options, peer: &mut t
         };
         opts.filter = Some(transfer::promisor::automatic(offered)?);
     }
+    Ok(())
+}
+
+fn forced_updates(config: &fori_repo::Config, opts: &mut Options, show_forced: Option<bool>) -> Result<()> {
+    opts.skip_forced_check = !show_forced.unwrap_or(config.boolean("fetch.showforcedupdates", true)?);
+    opts.warn_forced = opts.skip_forced_check
+        && config.boolean("advice.fetchshowforcedupdates", true)?
+        && std::env::var_os("GIT_ADVICE")
+            .map(|value| fori_repo::config_boolean(Some(value.as_bytes())))
+            .transpose()?
+            .unwrap_or(true);
     Ok(())
 }
 
@@ -975,6 +998,7 @@ fn fetch<H: HashKind>(
     } else {
         Vec::new()
     };
+    let prune_widths = prune_widths(ctx, &store, &opts, &stale, &rows)?;
     let mut deletions = Vec::with_capacity(stale.len());
     let mut displayed = false;
     for (name, _) in &stale {
@@ -1026,7 +1050,7 @@ fn fetch<H: HashKind>(
             fetch_head::<H>(ctx, &[], &remote.url, false)?;
         }
         updates::publish_tracking(ctx, &*refs, &deletions, &[])?;
-        displayed = report_prune(out, &opts, &remote.url, &*refs, &stale)?;
+        displayed = report_prune(out, &opts, &remote.url, &*refs, &stale, &prune_widths)?;
         deletions.clear();
     }
     // Legacy servers must explicitly allow requests by object ID. Only
@@ -1123,25 +1147,10 @@ fn fetch<H: HashKind>(
         let tips = rows.iter().filter(|row| !row.virtual_tree(empty_tree)).map(|row| row.new).collect();
         check.verify(ctx, &store, tips)?;
     }
-    let mut rows = updates::decide(ctx, &store, rows, empty_tree)?;
+    let mut rows = updates::decide(ctx, &store, rows, empty_tree, opts.skip_forced_check)?;
     let mut rejected = rows.iter().any(|r| r.action == Action::Reject);
     let mut conflicts = std::collections::HashSet::new();
-    let mut widths = Vec::new();
-    if !opts.quiet && !opts.porcelain && rows.iter().any(|row| matches!(row.action, Action::Advance | Action::Replace))
-    {
-        let ids: Vec<_> = rows
-            .iter()
-            .flat_map(|row| {
-                if matches!(row.action, Action::Advance | Action::Replace) {
-                    [row.old.unwrap_or_else(Id::null), row.new]
-                } else {
-                    [Id::null(); 2]
-                }
-            })
-            .collect();
-        widths.resize(ids.len(), 0);
-        store.abbreviations(&ids, crate::revision::minimum(&ctx.repo.config, &store)?, &mut widths)?;
-    }
+    let widths = display_widths(ctx, &store, &opts, &rows)?;
     // Two remotes can select the same tag. Keep both receipts, but only
     // install it once. A different value must still fail the original CAS.
     let _publication =
@@ -1175,7 +1184,7 @@ fn fetch<H: HashKind>(
         let locked = match updates::publish(ctx, &*refs, action, &rows, &deletions, mode) {
             Ok(paths) => {
                 if !deletions.is_empty() {
-                    displayed = report_prune(out, &opts, &remote.url, &*refs, &stale)?;
+                    displayed = report_prune(out, &opts, &remote.url, &*refs, &stale, &prune_widths)?;
                 }
                 paths
             }
@@ -1351,11 +1360,68 @@ fn pretty_ref(name: &[u8]) -> &[u8] {
         .unwrap_or(name)
 }
 
+fn compact_output(config: &fori_repo::Config) -> Result<bool> {
+    let Some((source, _, raw)) = config.entries().rfind(|(_, key, _)| *key == b"fetch.output") else {
+        return Ok(false);
+    };
+    let Some(value) = raw else {
+        eprintln!("error: missing value for 'fetch.output'");
+        let origin = if source.scope == fori_repo::Scope::Command { "command-line config" } else { "config" };
+        return Err(Error::invalid(format!("unable to parse 'fetch.output' from {origin}")));
+    };
+    if value.eq_ignore_ascii_case(b"compact") {
+        return Ok(true);
+    }
+    if !value.eq_ignore_ascii_case(b"full") {
+        return Err(Error::invalid(format!("invalid value for 'fetch.output': '{}'", String::from_utf8_lossy(value))));
+    }
+    Ok(false)
+}
+
+// Git builtin/fetch.c: prefer the suffix, and only replace whole path components.
+fn abbreviate(name: &[u8], part: &[u8]) -> Option<Vec<u8>> {
+    if part.is_empty() {
+        return None;
+    }
+    let start = if name.ends_with(part) {
+        name.len() - part.len()
+    } else {
+        name.windows(part.len()).position(|s| s == part)?
+    };
+    let end = start + part.len();
+    if start > 0 && name[start - 1] != b'/' || end < name.len() && name[end] != b'/' {
+        return None;
+    }
+    Some([&name[..start], b"*", &name[end..]].concat())
+}
+
 fn display_url(mut url: &[u8]) -> &[u8] {
     while let Some(shorter) = url.strip_suffix(b"/") {
         url = shorter;
     }
     if url.len() > 5 { url.strip_suffix(b".git").unwrap_or(url) } else { url }
+}
+
+#[derive(Default)]
+struct PruneWidths {
+    summary: usize,
+    source: usize,
+}
+
+fn prune_widths<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &fori_odb::ObjectStore<H>,
+    opts: &Options,
+    stale: &[(Vec<u8>, Id<H>)],
+    rows: &[updates::Mapped<'_, H>],
+) -> Result<PruneWidths> {
+    if opts.quiet || opts.porcelain || stale.is_empty() {
+        return Ok(PruneWidths::default());
+    }
+    // Git sizes deletion summaries from stale tips, but the source column from the incoming map.
+    let ids: Vec<_> = stale.iter().map(|(_, id)| *id).collect();
+    let widths = abbreviation_widths(ctx, store, &ids)?;
+    Ok(PruneWidths { summary: 2 * widths.into_iter().max().unwrap_or(7) + 3, source: source_width(opts, rows) })
 }
 
 fn report_prune<H: HashKind>(
@@ -1364,6 +1430,7 @@ fn report_prune<H: HashKind>(
     url: &[u8],
     refs: &dyn fori_refs::RefStore<H>,
     stale: &[(Vec<u8>, Id<H>)],
+    widths: &PruneWidths,
 ) -> Result<bool> {
     if opts.quiet || stale.is_empty() {
         return Ok(false);
@@ -1376,7 +1443,15 @@ fn report_prune<H: HashKind>(
         if opts.porcelain {
             porcelain(out, b'-', *id, Id::null(), name);
         } else {
-            let _ = writeln!(err, " - [deleted]         (none)     -> {}", String::from_utf8_lossy(pretty_ref(name)));
+            let _ = writeln!(
+                err,
+                " - {:<summary$} {:<source$} -> {}",
+                "[deleted]",
+                "(none)",
+                String::from_utf8_lossy(pretty_ref(name)),
+                summary = widths.summary,
+                source = widths.source
+            );
         }
     }
     let mut warnings = Vec::new();
@@ -1385,37 +1460,99 @@ fn report_prune<H: HashKind>(
     Ok(!opts.porcelain)
 }
 
+#[derive(Default)]
+struct DisplayWidths {
+    summary: usize,
+    abbreviations: Vec<usize>,
+}
+
+fn display_widths<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &fori_odb::ObjectStore<H>,
+    opts: &Options,
+    rows: &[Decided<'_, H>],
+) -> Result<DisplayWidths> {
+    if opts.quiet || opts.porcelain || !rows.iter().any(|r| opts.verbose || r.action != Action::Same) {
+        return Ok(DisplayWidths::default());
+    }
+    let ids: Vec<_> = rows
+        .iter()
+        .flat_map(|r| {
+            let old = r.old.filter(|_| matches!(r.action, Action::Advance | Action::Replace));
+            [old.unwrap_or_else(Id::null), r.new]
+        })
+        .collect();
+    let abbreviations = abbreviation_widths(ctx, store, &ids)?;
+    // Git sizes the column from advertised tips before committing, unless an update was already rejected.
+    let summary = if rows.iter().any(|r| r.action == Action::Reject) {
+        0
+    } else {
+        2 * abbreviations.as_chunks::<2>().0.iter().map(|pair| pair[1]).max().unwrap_or(7) + 3
+    };
+    Ok(DisplayWidths { summary, abbreviations })
+}
+
+fn abbreviation_widths<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &fori_odb::ObjectStore<H>,
+    ids: &[Id<H>],
+) -> Result<Vec<usize>> {
+    let mut abbreviations = vec![0; ids.len()];
+    let minimum = match ctx.repo.policies()?.abbrev {
+        fori_repo::Abbrev::Auto => crate::revision::auto_minimum(store)?,
+        fori_repo::Abbrev::Full => H::LEN * 2,
+        fori_repo::Abbrev::Length(n) if n <= H::LEN * 2 => n,
+        _ => return Err(Error::invalid("invalid core.abbrev")),
+    };
+    store.abbreviations(ids, minimum, &mut abbreviations)?;
+    Ok(abbreviations)
+}
+
+fn source_width<H: HashKind, State>(opts: &Options, rows: &[updates::Update<'_, H, State>]) -> usize {
+    // Git builtin/fetch.c:refcol_width excludes long lines and updates
+    // without a destination from the width estimate.
+    let mut width = 10;
+    if !opts.porcelain {
+        let columns = std::env::var("COLUMNS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(80);
+        let columns = if opts.compact { columns.saturating_mul(2) / 3 } else { columns };
+        for row in rows {
+            if let Some(dst) = row.dest
+                && row.source != b"HEAD"
+                && (opts.verbose || row.old != Some(row.new))
+            {
+                let len = pretty_ref(row.source).len();
+                let local = if opts.compact { 0 } else { pretty_ref(dst.as_bytes()).len() };
+                if 25 + len + local < columns {
+                    width = width.max(len);
+                }
+            }
+        }
+    }
+    width
+}
+
 fn report<H: HashKind>(
     out: &mut Vec<u8>,
     opts: &Options,
     rows: &[Decided<'_, H>],
     url: &[u8],
     mut displayed: bool,
-    widths: &[usize],
+    widths: &DisplayWidths,
     conflicts: &std::collections::HashSet<Vec<u8>>,
 ) {
+    if opts.warn_forced {
+        // Git builtin/fetch.c: warn_show_forced_updates, even with --quiet.
+        eprintln!(
+            "warning: fetch normally indicates which branches had a forced update,\nbut that check has been disabled; to re-enable, use '--show-forced-updates'\nflag or run 'git config fetch.showForcedUpdates true'"
+        );
+    }
     if opts.quiet {
         return;
     }
-    let mut widths = widths.as_chunks::<2>().0.iter();
+    let summary_width = widths.summary;
+    let mut widths = widths.abbreviations.as_chunks::<2>().0.iter();
     let mut hash_range = String::new();
-    // Git builtin/fetch.c:refcol_width excludes long lines and updates
-    // without a destination from the width estimate.
-    let mut width = 10;
-    if !opts.porcelain {
-        let columns = std::env::var("COLUMNS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(80);
-        for row in rows {
-            if let Some(dst) = row.dest
-                && row.source != b"HEAD"
-                && (opts.verbose || row.action != Action::Same)
-            {
-                let len = pretty_ref(row.source).len();
-                if 25 + len + pretty_ref(dst.as_bytes()).len() < columns {
-                    width = width.max(len);
-                }
-            }
-        }
-    }
+    let width = source_width(opts, rows);
     for row in rows {
         let abbrev = widths.next();
         if row.action == Action::Same && !opts.verbose || row.dest.is_none() && opts.no_head && !opts.dry_run {
@@ -1474,9 +1611,13 @@ fn report<H: HashKind>(
                 detail = "  (unable to update local ref)";
             }
             let dst = pretty_ref(dst);
+            let short_source = (opts.compact && source != dst).then(|| abbreviate(source, dst)).flatten();
+            let short_dst = (opts.compact && short_source.is_none()).then(|| abbreviate(dst, source)).flatten();
+            let source = short_source.as_deref().unwrap_or(source);
+            let dst = short_dst.as_deref().unwrap_or(dst);
             let _ = writeln!(
                 err,
-                " {} {summary:<17} {:<width$} -> {}{detail}",
+                " {} {summary:<summary_width$} {:<width$} -> {}{detail}",
                 char::from(flag),
                 String::from_utf8_lossy(source),
                 String::from_utf8_lossy(dst)
@@ -1487,6 +1628,7 @@ fn report<H: HashKind>(
 
 fn wire_failure(error: &Error) -> bool {
     matches!(error.reason(), fori_core::Reason::Io { .. } | fori_core::Reason::Corrupt(_))
+        || matches!(error.reason(), fori_core::Reason::Invalid(message) if message.starts_with("remote error: "))
 }
 
 // Git opens FETCH_HEAD before reading the advertisement. A failed wire
