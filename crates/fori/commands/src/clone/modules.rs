@@ -49,6 +49,7 @@ fn destination(root: &Path, path: &[u8]) -> Result<PathBuf> {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Policy {
     pub(crate) jobs: Option<usize>,
+    pub(crate) depth: Option<std::num::NonZeroU32>,
     pub(crate) remote: bool,
     pub(crate) single: bool,
     pub(crate) refs: Option<fori_repo::RefStorage>,
@@ -61,7 +62,7 @@ pub(super) fn populate<H: HashKind>(
     quiet: bool,
     depth: usize,
     policy: Policy,
-) -> Result<()> {
+) -> Result<ExitStatus> {
     if depth >= 32 {
         return Err(Error::invalid("submodule recursion too deep"));
     }
@@ -78,6 +79,19 @@ pub(super) fn populate<H: HashKind>(
             links.push(entry);
         }
     }
+    let mut alternates = Vec::new();
+    let strategy = match ctx.repo.config.get("submodule.alternatelocation") {
+        None | Some(b"no") => None,
+        Some(b"superproject") => {
+            super::reference::inherited(&ctx.repo.layout.objects_dir, &mut alternates)?;
+            match ctx.repo.config.get("submodule.alternateerrorstrategy").unwrap_or(b"die") {
+                mode @ (b"die" | b"info" | b"ignore") => Some(mode),
+                _ => return Err(Error::invalid("invalid submodule alternate error strategy")),
+            }
+        }
+        _ => return Err(Error::invalid("invalid submodule alternate location")),
+    };
+    let mut missing = None;
     let mut tasks = Vec::new();
     let mut admins = std::collections::BTreeSet::new();
     let mut destinations = std::collections::BTreeSet::new();
@@ -174,7 +188,34 @@ pub(super) fn populate<H: HashKind>(
             fori_refs::RefName::qualified(&[b"refs/heads/".as_slice(), branch].concat())?;
         }
         let target = if policy.remote { Target::Remote(branch) } else { Target::Pinned(link.id) };
-        tasks.push(Job { config, key, url, dest, admin, target, path: link.path });
+        let mut args = Vec::new();
+        if let Some(mode) = strategy {
+            for objects in &alternates {
+                let git = objects
+                    .parent()
+                    .filter(|_| objects.ends_with("objects"))
+                    .ok_or_else(|| Error::unsupported("nonstandard alternate object root"))?;
+                let reference = destination(&destination(git, b"modules")?, name)?;
+                if !reference.is_dir() {
+                    let message = format!(
+                        "submodule '{}' cannot add alternate: path '{}' does not exist",
+                        String::from_utf8_lossy(name),
+                        reference.display()
+                    );
+                    match mode {
+                        b"die" => {
+                            missing.get_or_insert(message);
+                        }
+                        b"info" => eprintln!("{message}"),
+                        _ => (),
+                    }
+                    continue;
+                }
+                args.push("--reference".into());
+                args.push(reference.into_os_string());
+            }
+        }
+        tasks.push(Job { config, key, url, dest, admin, target, path: link.path, args });
     }
     for paths in [&admins, &destinations] {
         for path in paths {
@@ -192,13 +233,18 @@ pub(super) fn populate<H: HashKind>(
     // Trace the requested width even when the queue turns out to be empty.
     fori_core::trace::parallel(jobs);
     if tasks.is_empty() {
-        return Ok(());
+        return Ok(ExitStatus::Success);
     }
     if jobs > 64 {
         return Err(Error::unsupported("too many clone workers"));
     }
     for task in &tasks {
         config::set_local(ctx, &task.key, Some(&task.url))?;
+    }
+    if let Some(message) = missing {
+        crate::effects::bootstrap::directory(&ctx.repo.layout.common_dir.join("modules"))?;
+        eprintln!("fatal: {message}");
+        return Ok(ExitStatus::Failure);
     }
     let mut tasks = tasks.into_iter();
     while !tasks.as_slice().is_empty() {
@@ -240,10 +286,18 @@ pub(super) fn populate<H: HashKind>(
                 author_env: None,
                 paging: false,
             };
-            populate::<H>(&mut child, &url, quiet, depth + 1, policy)?;
+            if let Some(mode) = strategy {
+                config::set_local(&child, b"submodule.alternateLocation", Some(b"superproject"))?;
+                config::set_local(&child, b"submodule.alternateErrorStrategy", Some(mode))?;
+                child.repo = Repository::discover_child(&child.cwd, &child.overrides)?;
+            }
+            let status = populate::<H>(&mut child, &url, quiet, depth + 1, policy)?;
+            if status != ExitStatus::Success {
+                return Ok(status);
+            }
         }
     }
-    Ok(())
+    Ok(ExitStatus::Success)
 }
 
 pub(super) fn jobs(raw: &[u8]) -> Result<usize> {
@@ -261,6 +315,7 @@ struct Job<'a, H: HashKind> {
     admin: PathBuf,
     target: Target<H>,
     path: &'a [u8],
+    args: Vec<OsString>,
 }
 
 type Completed = (Repository, PathBuf, Vec<u8>, Vec<u8>);
@@ -269,7 +324,8 @@ impl<H: HashKind> Job<'_, H> {
         let mut output = Vec::new();
         let client =
             Standalone { cwd: cwd.to_owned(), config: self.config, overrides: overrides.to_vec(), out: &mut output };
-        let mut child = install::<H>(client, &self.url, self.dest, self.admin, quiet, self.target, policy)?;
+        let mut child =
+            install::<H>(client, &self.url, (self.dest, self.admin), quiet, self.target, policy, self.args)?;
         let checked =
             crate::revision::head::<H>(&child.repo.layout)?.id.ok_or_else(|| Error::invalid("missing child HEAD"))?;
         if !quiet {
@@ -293,7 +349,7 @@ pub(crate) fn checkout<'a, H: HashKind>(
     target: Option<fori_core::Id<H>>,
     policy: Policy,
 ) -> Result<Context<'a>> {
-    install(standalone, url, dest, admin, quiet, target.map_or(Target::None, Target::Pinned), policy)
+    install(standalone, url, (dest, admin), quiet, target.map_or(Target::None, Target::Pinned), policy, Vec::new())
 }
 
 enum Target<H: HashKind> {
@@ -305,15 +361,18 @@ enum Target<H: HashKind> {
 fn install<'a, H: HashKind>(
     mut standalone: Standalone<'a>,
     url: &[u8],
-    dest: PathBuf,
-    admin: PathBuf,
+    (dest, admin): (PathBuf, PathBuf),
     quiet: bool,
     target: Target<H>,
     policy: Policy,
+    mut args: Vec<OsString>,
 ) -> Result<Context<'a>> {
-    let mut args: Vec<OsString> = vec!["--no-checkout".into(), "--separate-git-dir".into(), admin.clone().into()];
+    args.extend([OsString::from("--no-checkout"), "--separate-git-dir".into(), admin.clone().into()]);
     if quiet {
         args.push("-q".into());
+    }
+    if let Some(depth) = policy.depth {
+        args.push(format!("--depth={depth}").into());
     }
     if policy.single {
         args.push("--single-branch".into());

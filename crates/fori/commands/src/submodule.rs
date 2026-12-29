@@ -151,12 +151,17 @@ pub(crate) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         let layout = &ctx.repo.layout;
         let Some(name) = name.to_str() else { return Err(Error::unsupported("non-UTF-8 module name")) };
         let key = format!("submodule.{name}.gitdir");
-        if ctx.repo.config.raw(&key).is_some() || ctx.repo.config.raw("extensions.submodulepathconfig").is_some() {
-            return Err(Error::unsupported("configured submodule gitdir"));
-        }
-        let path = layout.git_dir.join("modules").join(name);
-        let relative = path.strip_prefix(ctx.root()?).unwrap_or(&path);
-        ctx.out.write_all(relative.as_os_str().as_bytes()).map_err(output_error)?;
+        let path = if ctx.repo.config.raw(&key).is_some() {
+            match layout.format {
+                Format::Sha1 => mapping::configured::<Sha1>(ctx, name)?,
+                Format::Sha256 => mapping::configured::<Sha256>(ctx, name)?,
+            }
+        } else if ctx.repo.config.boolean("extensions.submodulepathconfig", false)? {
+            return Err(Error::unsupported("missing configured submodule gitdir"));
+        } else {
+            layout.git_dir.strip_prefix(ctx.root()?).unwrap_or(&layout.git_dir).join("modules").join(name)
+        };
+        ctx.out.write_all(path.as_os_str().as_bytes()).map_err(output_error)?;
         ctx.out.write_all(b"\n").map_err(output_error)?;
         return Ok(ExitStatus::Success);
     }

@@ -136,6 +136,70 @@ pub(super) fn directory(root: &Path, raw: &[u8]) -> Result<PathBuf> {
     Ok(path)
 }
 
+// A configured directory is a hint, not authority to open another repository.
+pub(super) fn configured<H: HashKind>(ctx: &Context<'_>, name: &str) -> Result<PathBuf> {
+    use super::children::{Check, Child};
+    let root = ctx.root()?;
+    let layout = &ctx.repo.layout;
+    let config = &ctx.repo.config;
+    let invalid = || Error::invalid("unverified configured submodule gitdir");
+    if layout.git_dir != root.join(".git")
+        || layout.common_dir != layout.git_dir
+        || !config.boolean("extensions.submodulepathconfig", false)?
+    {
+        return Err(Error::unsupported("configured submodule storage layout"));
+    }
+    let key = format!("submodule.{name}.gitdir");
+    let raw = config.get(&key).ok_or_else(invalid)?;
+    let modules = directory(&layout.git_dir, b"modules")?;
+    let prefix = [modules.as_os_str().as_bytes(), b"/"].concat();
+    let leaf = raw
+        .strip_prefix(b".git/modules/")
+        .or_else(|| raw.strip_prefix(prefix.as_slice()))
+        .filter(|s| !s.contains(&b'/'))
+        .ok_or_else(invalid)?;
+    let admin = directory(&modules, leaf)?;
+    if config.all(&key).count() != 1
+        || config.entries().any(|(source, k, value)| {
+            if k == key.as_bytes() {
+                source.file.as_ref() != Some(&layout.git_dir.join("config"))
+            } else {
+                k.starts_with(b"submodule.")
+                    && k.ends_with(b".gitdir")
+                    && value.is_some_and(|v| {
+                        root.join(OsStr::from_bytes(v))
+                            .as_os_str()
+                            .as_bytes()
+                            .eq_ignore_ascii_case(admin.as_os_str().as_bytes())
+                    })
+            }
+        })
+    {
+        return Err(invalid());
+    }
+    let image = Snapshot::<H>::read(&layout.index_file)?;
+    let manifest = load_from(None, &image, || ctx.objects::<H>())?;
+    let (path, _) = by_path(&manifest)?.into_iter().find(|(_, m)| m.name == name.as_bytes()).ok_or_else(invalid)?;
+    if !image.index.cursor().get(path, 0)?.is_some_and(|e| e.mode == 0o160000) {
+        return Err(invalid());
+    }
+    let dir = directory(root, path)?;
+    if !dir.join(".git").symlink_metadata().is_ok_and(|m| m.is_file())
+        || fori_repo::Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&admin)
+        || !admin.join("config").symlink_metadata().is_ok_and(|m| m.is_file())
+        || ["commondir", "worktrees"]
+            .iter()
+            .any(|key| !admin.join(key).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+    {
+        return Err(invalid());
+    }
+    let child = Child::open(&dir, H::FORMAT, &ctx.overrides, Check::Exclusive)?;
+    if child.repo.layout.git_dir != admin || child.repo.config.all("core.worktree").count() != 1 {
+        return Err(invalid());
+    }
+    Ok(PathBuf::from(OsStr::from_bytes(raw)))
+}
+
 #[derive(Default)]
 pub(super) struct Mapping<'a> {
     pub name: &'a [u8],

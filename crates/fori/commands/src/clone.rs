@@ -536,6 +536,14 @@ fn prepare<'a>(
         {
             return Err(Error::unsupported("non-local clone reference with partial history or custom enumeration"));
         }
+        if opts.recursive {
+            let optional = opts.references[0].1;
+            if opts.references.iter().any(|(_, mode)| *mode != optional) {
+                return Err(Error::invalid("cannot pass both --reference and --reference-if-able"));
+            }
+            opts.settings.push((b"submodule.alternatelocation", b"superproject"));
+            opts.settings.push((b"submodule.alternateerrorstrategy", if optional { b"info" } else { b"die" }));
+        }
         let source_args = reference::protected(cwd, config, overrides);
         let mut dirs = Vec::new();
         for &(reference, optional) in &opts.references {
@@ -671,19 +679,26 @@ struct Checkout<'a, H: HashKind> {
     url: Vec<u8>,
 }
 
-fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) -> Result<ExitStatus> {
+fn create<H: HashKind>(
+    request: Request<'_>,
+    peer: Source,
+    out: &mut dyn Write,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<ExitStatus> {
     let opts = &request.opts;
     let recursive = opts.recursive;
     let quiet = opts.init.quiet;
     let also_filter = opts.also_filter.unwrap_or(request.config.boolean("clone.filtersubmodules", false)?);
     let policy = modules::Policy {
         jobs: opts.jobs,
+        depth: None,
         remote: opts.remote_submodules,
         single: opts.single,
         refs: opts.init.refs,
         filter: opts.filter.filter(|_| also_filter),
     };
     let Some(checkout) = download::<H>(request, peer, out)? else {
+        publish()?;
         return Ok(ExitStatus::Success);
     };
     let Checkout { mut ctx, store, id, url } = *checkout;
@@ -698,10 +713,12 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
     if code != 0 {
         return Ok(ExitStatus::Code(code));
     }
-    if recursive {
-        modules::populate::<H>(&mut ctx, &url, quiet, 0, policy)?;
-    }
-    Ok(ExitStatus::Success)
+    let status =
+        if recursive { modules::populate::<H>(&mut ctx, &url, quiet, 0, policy)? } else { ExitStatus::Success };
+    // Missing required child alternates leave a usable parent for a retry.
+    // Unsupported plans and interrupted operations still discard private state.
+    publish()?;
+    Ok(status)
 }
 
 fn download<'a, H: HashKind>(

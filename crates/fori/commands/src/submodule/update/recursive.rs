@@ -93,7 +93,7 @@ pub(super) fn plan<H: HashKind>(
         let head =
             revision::head::<H>(&leaf.repo.layout)?.id.ok_or_else(|| Error::unsupported("unborn submodule leaf"))?;
         if head != *target {
-            switch::check_submodule_update(&leaf, &store, head, *target, false)?;
+            // Batch preparation records local obstructions without aborting later siblings.
             populated.push(super::Move {
                 repo: leaf.repo,
                 display: crate::rev_parse::relative(top, &dir),
@@ -106,5 +106,5 @@ pub(super) fn plan<H: HashKind>(
     if !requests.is_empty() && !populated.is_empty() {
         return Err(Error::unsupported("mixed nested checkout order"));
     }
-    Ok(Descendants { fresh: Fresh::batch(ctx, requests, true, no_fetch, 1)?, populated })
+    Ok(Descendants { fresh: Fresh::batch(ctx, requests, true, no_fetch, 1, None)?, populated })
 }

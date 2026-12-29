@@ -281,7 +281,14 @@ impl Add<'_> {
                     String::from_utf8_lossy(self.path)
                 )));
             }
-            let (plan, head) = super::fresh::Fresh::<H>::for_add(ctx, self.path, self.name, &resolved, self.branch)?;
+            let (plan, head) = super::fresh::Fresh::<H>::for_add(
+                ctx,
+                self.path,
+                self.name,
+                &resolved,
+                self.branch,
+                self.force && self.refs.is_none(),
+            )?;
             (None, Some(plan), head)
         };
         let cfg = &ctx.repo.config;
@@ -351,6 +358,7 @@ impl Add<'_> {
                 .transpose()?
                 .is_some_and(|current| current.id != Some(head)))
         })?;
+        let retained = fresh.as_ref().is_some_and(|plan| plan.retained());
         checked.publish_paths(ctx, || {
             let mut stats = Vec::with_capacity(2);
             if let Some(plan) = fresh {
@@ -367,6 +375,9 @@ impl Add<'_> {
             Ok(stats)
         })?;
         if child.is_none() {
+            if retained {
+                ctx.line(format!("Reactivating local git directory for submodule '{name}'").as_bytes())?;
+            }
             return Ok(ExitStatus::Success);
         }
         ctx.out

@@ -16,6 +16,7 @@ pub(crate) struct Pending {
     registration: fs::File,
     lock: Option<fs::File>,
     link: Option<(PathBuf, fs::File)>,
+    root: Option<(PathBuf, fs::File, bool)>,
     active: bool,
 }
 
@@ -30,6 +31,7 @@ fn unchanged(path: &Path, file: &fs::File) -> bool {
 impl Pending {
     fn owned(&self) -> bool {
         unchanged(&self.dir, &self.registration)
+            && self.root.as_ref().is_none_or(|(path, file, _)| unchanged(path, file))
             && self.lock.as_ref().is_none_or(|file| unchanged(&self.dir.join("locked"), file))
             && self.link.as_ref().is_none_or(|(path, file)| unchanged(path, file))
     }
@@ -52,13 +54,13 @@ impl Drop for Pending {
         if !self.active || !self.owned() {
             return;
         }
-        if let Some((path, _)) = &self.link {
-            if fs::remove_file(path).is_err() {
-                return;
-            }
-            if let Some(root) = path.parent() {
-                let _ = fs::remove_dir(root);
-            }
+        if let Some((path, _)) = &self.link
+            && fs::remove_file(path).is_err()
+        {
+            return;
+        }
+        if let Some((root, _, true)) = &self.root {
+            let _ = fs::remove_dir(root);
         }
         let _ = fs::remove_dir_all(&self.dir);
     }
@@ -111,14 +113,14 @@ impl Pending {
     pub(crate) fn begin(common: &Path, basename: &OsStr, reason: &[u8]) -> Result<Self> {
         let dir = allocate(common, basename)?;
         let registration = pin(&dir)?;
-        let mut pending = Self { dir, registration, lock: None, link: None, active: true };
+        let mut pending = Self { dir, registration, lock: None, link: None, root: None, active: true };
         let lock = pending.dir.join("locked");
         put(&lock, &[reason, b"\n"].concat())?;
         pending.lock = Some(pin(&lock)?);
         Ok(pending)
     }
-    pub(crate) fn prepare(&self, parent: &Path, path: &Path, existing: Option<fs::Metadata>) -> Result<PathBuf> {
-        if let Some(saved) = existing {
+    pub(crate) fn prepare(&mut self, parent: &Path, path: &Path, existing: Option<fs::Metadata>) -> Result<PathBuf> {
+        if let Some(saved) = &existing {
             let current = path.symlink_metadata().map_err(|e| Error::io("inspect worktree", path, e))?;
             if (saved.dev(), saved.ino()) != (current.dev(), current.ino())
                 || fs::read_dir(path).map_err(|e| Error::io("inspect worktree", path, e))?.next().is_some()
@@ -130,9 +132,53 @@ impl Pending {
             mkdir(path)?;
         }
         let root = path.canonicalize().map_err(|e| Error::io("resolve worktree", path, e))?;
+        self.root = Some((root.clone(), pin(&root)?, existing.is_none()));
         mkdir(&self.dir.join("refs"))?;
         put(&self.dir.join("commondir"), b"../..\n")?;
         Ok(root)
+    }
+    // Finish the index and HEAD writes before any checked-out name becomes visible.
+    pub(crate) fn publish_checkout(&mut self, staged: super::claim::Claimed) -> Result<()> {
+        let (root, handle, created) = self.root.as_ref().ok_or_else(|| Error::invalid("missing worktree root"))?;
+        let inspect = |e| Error::io("inspect worktree", root, e);
+        if !self.owned() || linked_dir(root)? != self.dir {
+            return Err(Error::invalid("worktree changed during checkout"));
+        }
+        for entry in fs::read_dir(root).map_err(inspect)? {
+            if entry.map_err(inspect)?.file_name() != ".git" {
+                return Err(Error::invalid("worktree destination no longer empty"));
+            }
+        }
+        let source = staged.directory_handle()?;
+        if *created {
+            // Publish the whole tree so renames don't invalidate the index's file ctimes.
+            let dot = Path::new(".git");
+            let new_root = source.try_clone().map_err(inspect)?;
+            super::claim::move_new_at(handle, dot, source, dot).map_err(|e| inspect(e.into()))?;
+            let link = self.link.take().ok_or_else(|| Error::invalid("missing worktree link"))?;
+            if !unchanged(root, handle) || !unchanged(&staged.path().join(dot), &link.1) {
+                staged.retain();
+                self.active = false;
+                return Err(Error::invalid("worktree changed during publication"));
+            }
+            fs::remove_dir(root).map_err(inspect)?;
+            let destination = root.clone();
+            self.root = None;
+            staged.publish(&destination)?;
+            self.active = false;
+            self.link = Some(link);
+            self.root = Some((destination, new_root, true));
+            return Ok(());
+        }
+        // Preserve a pre-existing empty directory's identity, ownership and permissions.
+        for entry in fs::read_dir(staged.path()).map_err(inspect)? {
+            let name = entry.map_err(inspect)?.file_name();
+            super::claim::move_new_at(source, name.as_ref(), handle, name.as_ref())
+                .map_err(|e| Error::io("publish checkout", root.join(name), e.into()))?;
+            // A later publication failure must leave the visible files registered and locked.
+            self.active = false;
+        }
+        Ok(())
     }
     pub(crate) fn connect(&mut self, link: PathBuf, backlink: &[u8], target: &[u8]) -> Result<()> {
         put(&self.dir.join("gitdir"), &[backlink, b"\n"].concat())?;

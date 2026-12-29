@@ -58,19 +58,31 @@ pub(super) fn prepare<H: HashKind>(
     }
     // Recursive planning has already checked the parent and its incoming
     // gitlinks. Only siblings must be disjoint, not a leaf and its parent.
-    let siblings = if populated.is_empty() { &changes } else { &populated };
-    for (i, change) in siblings.iter().enumerate() {
-        let admin = &change.repo.layout.git_dir;
-        if siblings.iter().take(i).any(|other| {
-            let prior = &other.repo.layout.git_dir;
-            prior.starts_with(admin)
-                || admin.starts_with(prior)
-                || other.dir.starts_with(&change.dir)
-                || change.dir.starts_with(&other.dir)
-        }) {
-            return Err(Error::invalid("overlapping submodule destinations"));
+    for siblings in [&changes, &populated] {
+        for (i, change) in siblings.iter().enumerate() {
+            let admin = &change.repo.layout.git_dir;
+            if siblings.iter().take(i).any(|other| {
+                let prior = &other.repo.layout.git_dir;
+                prior.starts_with(admin)
+                    || admin.starts_with(prior)
+                    || other.dir.starts_with(&change.dir)
+                    || change.dir.starts_with(&other.dir)
+            }) {
+                return Err(Error::invalid("overlapping submodule destinations"));
+            }
         }
     }
-    let group = changes.len() > 1;
-    changes.into_iter().chain(populated).map(|m| m.prepare(ctx, force, group)).collect()
+    if populated.is_empty() {
+        let group = changes.len() > 1;
+        return changes.into_iter().map(|m| m.prepare(ctx, force, group)).collect();
+    }
+    // The first parent was preflighted by recursive::plan. Visit its leaves
+    // before moving to the remaining independent top-level checkouts.
+    let mut changes = changes.into_iter();
+    let parent = changes.next().ok_or_else(|| Error::invalid("missing submodule parent"))?;
+    let mut ready = vec![parent.prepare(ctx, force, false)?];
+    for change in populated.into_iter().chain(changes) {
+        ready.push(change.prepare(ctx, force, true)?);
+    }
+    Ok(ready)
 }

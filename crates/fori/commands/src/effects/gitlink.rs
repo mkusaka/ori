@@ -191,6 +191,26 @@ fn rewrite(repo: &Repository, verify: impl FnOnce() -> Result<()>) -> Result<()>
     Ok(())
 }
 
+// A custom initial update sees no index. Never discard staged or replaced data.
+pub(crate) fn reset_index<H: fori_core::HashKind, T>(
+    path: &Path,
+    clean: &crate::stage::Snapshot<H>,
+    connect: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let _lock = Lock::take(path, FileMode::Normal)?;
+    if !clean.unchanged(path) || path.is_symlink() {
+        return Err(Error::invalid("retained submodule index changed"));
+    }
+    let child = connect()?;
+    if clean.metadata.is_some() {
+        if !clean.unchanged(path) || path.is_symlink() {
+            return Err(Error::invalid("retained submodule index changed"));
+        }
+        fs::remove_file(path).map_err(|e| Error::io("clear retained index", path, e))?;
+    }
+    Ok(child)
+}
+
 pub(crate) fn reconnect(ctx: &Context<'_>, path: &[u8], repo: &Repository) -> Result<PathBuf> {
     let dir = destination(ctx, path, false)?;
     if !dir.try_exists().map_err(|e| Error::io("inspect", &dir, e))? {

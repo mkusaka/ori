@@ -666,6 +666,27 @@ echo post >>.git/seen"#,
     }
 
     fn linked_paths(&self, hash: &str) -> Test {
+        for existing in [false, true] {
+            let root = self.dir.join("retry");
+            if existing {
+                fs::create_dir(&root)?;
+            }
+            // Reject reset's reference update after it wrote the linked index.
+            self.install(
+                "reference-transaction",
+                "test \"$1\" != prepared || test ! -f \"$HOME/.git/worktrees/retry/index\"",
+            )?;
+            let add = ["worktree", "add", "--detach", "retry", "HEAD"];
+            let failed = self.command(true)?.args(add).output()?;
+            assert!(!failed.status.success(), "{failed:?}");
+            assert_eq!(root.exists(), existing);
+            assert!(!root.join("a").exists());
+            assert!(!self.dir.join(".git/worktrees/retry").exists());
+            fs::remove_file(self.dir.join(".git/hooks/reference-transaction"))?;
+            self.driver(&add)?;
+            assert_eq!(fs::read(root.join("a"))?, b"one\n");
+            self.setup(&["worktree", "remove", "retry"])?;
+        }
         self.setup(&["worktree", "add", "-b", "linked", "linked"])?;
         self.compare(&["-C", "linked", "rev-parse", "--git-common-dir"])?;
         self.compare(&["-C", "linked", "rev-parse", "--path-format=relative", "--git-common-dir"])?;

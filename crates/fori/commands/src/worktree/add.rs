@@ -497,7 +497,19 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             if quiet {
                 options.push(OsString::from("-q"));
             }
-            let status = reset::run(&mut child, &options)?;
+            let private = crate::effects::claim::Claimed::create(parent)?;
+            let status: Result<_> = (|| {
+                let staged = private.checkout()?;
+                child.repo.layout.worktree = Some(staged.path().to_owned());
+                let status = reset::run(&mut child, &options)?;
+                child.repo.layout.worktree = Some(child.cwd.clone());
+                if status == ExitStatus::Success {
+                    pending.publish_checkout(staged)?;
+                }
+                Ok(status)
+            })();
+            private.release_container();
+            let status = status?;
             if status != ExitStatus::Success {
                 return Ok(status);
             }

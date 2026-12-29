@@ -167,11 +167,27 @@ impl Claimed {
         }
     }
 
+    pub(super) fn directory_handle(&self) -> Result<&File> {
+        if !self.ours() {
+            return Err(Error::invalid("staging directory changed"));
+        }
+        Ok(&self.pin)
+    }
+
     pub(crate) fn packs(&self) -> Result<()> {
         if !self.ours() {
             return Err(Error::invalid("staging directory changed"));
         }
         fs::create_dir(self.path.join("pack")).map_err(|e| Error::io("create pack directory", &self.path, e))
+    }
+
+    // An inner checkout can be retained on an ownership dispute. In that
+    // case dropping its container must not recursively remove it.
+    pub(crate) fn release_container(mut self) {
+        self.published = true;
+        if self.ours() {
+            let _ = fs::remove_dir(&self.path);
+        }
     }
 
     pub(crate) fn retain(mut self) {

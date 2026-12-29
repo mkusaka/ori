@@ -11,6 +11,7 @@ use std::{ffi::OsString, io};
 pub(super) struct Retained<H: HashKind> {
     head: Id<H>,
     identity: (u64, u64),
+    former: Option<Vec<u8>>,
     fetch: Option<Box<PreparedUpdate<H>>>,
 }
 
@@ -28,6 +29,7 @@ impl<H: HashKind> Retained<H> {
         target: Id<H>,
         no_fetch: bool,
         recursive: bool,
+        original: (&Path, &[u8]),
     ) -> Result<Self> {
         let identity = identity(admin)?;
         for name in ["worktrees", "config.lock", "index.lock", "HEAD.lock", "objects/info/alternates"] {
@@ -40,21 +42,34 @@ impl<H: HashKind> Retained<H> {
         }
         let mut repo = Repository::discover_absorbed(admin, overrides)?;
         let expected = crate::rev_parse::relative(admin, dir);
+        // A moved gitlink can retain the original name-based backpointer.
+        // Never follow an arbitrary core.worktree or steal a live checkout.
+        let former = if repo.config.get("core.worktree").is_some_and(|path| path != expected) {
+            let old = super::mapping::directory(original.0, original.1)?;
+            if repo.config.get("core.worktree") != Some(&crate::rev_parse::relative(admin, &old))
+                || !old.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                || !admin.join("modules").symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                return Err(Error::unsupported("occupied or unverified previous submodule worktree"));
+            }
+            Some(original.1.to_vec())
+        } else {
+            None
+        };
         if repo.layout.format != H::FORMAT
             || children::partial(&repo)
             || repo.config.boolean("core.bare", false)?
-            || repo.config.get("core.worktree").is_some_and(|path| path != expected)
+            || repo.config.all("core.worktree").count() > 1
             || repo.config.boolean("submodule.recurse", false)?
             || repo.config.boolean("core.sparsecheckout", false)?
             || repo.config.raw("core.hookspath").is_some()
             || admin.join("hooks/post-checkout").exists()
-            || !dir.parent().is_some_and(Path::is_dir)
         {
             return Err(Error::unsupported("retained submodule layout or checkout policy"));
         }
         let head =
             revision::head::<H>(&repo.layout)?.id.ok_or_else(|| Error::unsupported("unborn retained submodule"))?;
-        let scratch = Claimed::scratch(dir.parent())?;
+        let scratch = Claimed::scratch(Some(original.0))?;
         repo.layout.worktree = Some(scratch.path().to_owned());
         let mut sink = io::sink();
         let mut child = children::context(repo, scratch.path().to_owned(), overrides, &mut sink);
@@ -90,21 +105,48 @@ impl<H: HashKind> Retained<H> {
             )?;
         }
         switch::check_submodule_update(&child, &store, head, target, true)?;
-        Ok(Self { head, identity, fetch })
+        Ok(Self { head, identity, fetch, former })
     }
 
-    pub(super) fn install(self, ctx: &mut Context<'_>, path: &[u8], admin: &Path, target: Id<H>) -> Result<()> {
+    pub(super) fn open(
+        &self,
+        ctx: &Context<'_>,
+        path: &[u8],
+        admin: &Path,
+    ) -> Result<(Repository, std::path::PathBuf)> {
         let repo = Repository::discover_absorbed(admin, &ctx.overrides)?;
         if identity(admin)? != self.identity || revision::head::<H>(&repo.layout)?.id != Some(self.head) {
             return Err(Error::invalid("retained repository changed before checkout"));
         }
+        let prior = super::mapping::directory(ctx.root()?, self.former.as_deref().unwrap_or(path))?;
+        if self.former.is_some() && !prior.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            || repo.config.get("core.worktree").is_some_and(|p| p != crate::rev_parse::relative(admin, &prior))
+        {
+            return Err(Error::invalid("submodule worktree changed before reconnect"));
+        }
+        let dir = super::mapping::directory(ctx.root()?, path)?;
+        if let Some(parent) = dir.parent()
+            && !parent.exists()
+        {
+            crate::effects::bootstrap::directory(parent)?;
+        }
         let cwd = gitlink::reconnect(ctx, path, &repo)?;
         let repo = Repository::discover_child(&cwd, &ctx.overrides)?;
         children::check_refresh(&ctx.repo, &repo, path)?;
+        Ok((repo, cwd))
+    }
+
+    pub(super) fn connect<'a>(self, ctx: &'a mut Context<'_>, path: &[u8], admin: &Path) -> Result<Context<'a>> {
+        let (repo, cwd) = self.open(ctx, path, admin)?;
         let mut child = children::context(repo, cwd, &ctx.overrides, ctx.out);
         if let Some(fetch) = self.fetch {
             fetch.publish(&mut child)?;
         }
+        Ok(child)
+    }
+
+    pub(super) fn install(self, ctx: &mut Context<'_>, path: &[u8], admin: &Path, target: Id<H>) -> Result<()> {
+        let mut child = self.connect(ctx, path, admin)?;
         let args = ["-q".into(), "--detach".into(), "-f".into(), target.to_string().into()];
         if switch::checkout(&mut child, &args)? != crate::ExitStatus::Success {
             return Err(Error::invalid("unable to checkout retained submodule"));

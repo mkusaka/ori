@@ -1869,6 +1869,7 @@ def worktree_prune(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '../linked')
     (r.base / 'linked').rename(r.base / 'gone')
+    yield step('worktree', 'prune', 'abc')
     yield step('worktree', 'prune', '--dry-run')
     yield step('worktree', 'prune')
     yield step('worktree', 'list', '--porcelain')
@@ -2185,6 +2186,116 @@ def registered_child(r):
         r.setup('-C', '../child', 'commit', '-qm', text)
     r.setup('-c', 'protocol.file.allow=always', 'submodule', 'add', '../child', 'sub')
     r.setup('commit', '-qm', 'register')
+
+
+def module_configured(r):
+    registered_child(r)
+    r.setup('config', 'core.repositoryformatversion', '1')
+    r.setup('config', 'extensions.submodulePathConfig', 'true')
+    r.setup('config', 'submodule.sub.gitdir', '.git/modules/sub')
+    yield step('config', 'submodule.sub.gitdir')
+    yield step('submodule--helper', 'gitdir', 'sub')
+
+
+def module_reference(r):
+    registered_child(r)
+    yield step('-c', 'protocol.file.allow=always', 'clone', '--recursive', '--reference', '../repo', '../repo', '../copy')
+    for suffix in ('', 'modules/sub/'):
+        alternate = (r.base / 'copy/.git' / suffix / 'objects/info/alternates').read_text().strip()
+        assert alternate == str(r.root / '.git' / suffix / 'objects')
+    assert r.setup('-C', '../copy/sub', 'config', 'submodule.alternateErrorStrategy') == b'die\n'
+
+
+def module_missing_reference(r):
+    registered_child(r)
+    r.setup('clone', '../repo', '../bare-copy')
+    for option, dest in (('--reference', 'required'), ('--reference-if-able', 'optional')):
+        yield step('-c', 'protocol.file.allow=always', 'clone', '--recursive', option, '../bare-copy', '../repo', '../' + dest)
+        assert (r.base / dest / '.git/objects/info/alternates').is_file()
+        assert (r.base / dest / 'sub/a').exists() == (dest == 'optional')
+
+
+def module_readd(r):
+    import shutil
+    seed(r)
+    module_source(r)
+    r.write('../child/a', b'file')
+    r.setup('-C', '../child', 'add', 'a')
+    r.setup('-C', '../child', 'commit', '-qm', 'first')
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup(*permit, 'submodule', 'add', '../child', 'deep/sub')
+    r.setup('reset', '--hard', 'HEAD')
+    shutil.rmtree(r.root / 'deep')
+    yield step(*permit, 'submodule', 'add', '--force', '../child', 'deep/sub')
+    assert (r.root / 'deep/sub/a').read_bytes() == b'file'
+    assert r.setup('-C', 'deep/sub', 'symbolic-ref', 'HEAD') == r.setup('-C', '../child', 'symbolic-ref', 'HEAD')
+
+
+def module_relocated(r):
+    import shutil
+    registered_child(r)
+    oid = r.setup('rev-parse', ':sub').decode().strip()
+    r.setup('rm', '--cached', 'sub')
+    shutil.rmtree(r.root / 'sub')
+    (r.root / 'moved/sub dir').mkdir(parents=True)
+    r.setup('update-index', '--add', '--cacheinfo', '160000', oid, 'moved/sub dir')
+    r.setup('config', '-f', '.gitmodules', 'submodule.sub.path', 'moved/sub dir')
+    r.setup('commit', '-qam', 'move')
+    yield step('submodule', 'update')
+    assert r.setup('-C', 'moved/sub dir', 'rev-parse', 'HEAD').strip() == oid.encode()
+    assert (r.root / 'moved/sub dir/a').read_bytes() == b'two'
+
+
+def module_retained_command(r):
+    import shutil
+    registered_child(r)
+    r.setup('config', 'submodule.sub.update', '!echo >called; false')
+    shutil.rmtree(r.root / 'sub')
+    yield step('submodule', 'update')
+    assert (r.root / 'sub/called').is_file()
+
+
+def module_shallow(r):
+    registered_child(r)
+    r.setup('clone', '../repo', '../copy')
+    r.setup('-C', '../copy', 'config', 'submodule.sub.url', 'file://' + str(r.base / 'child'))
+    yield step('-C', '../copy', '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--depth=1')
+    assert r.setup('-C', '../copy/sub', 'rev-list', '--count', 'HEAD') == b'1\n'
+
+
+def module_nested_command(r):
+    registered_child(r)
+    r.setup('init', '-q', '../outer')
+    r.setup('-C', '../outer', '-c', 'protocol.file.allow=always', 'submodule', 'add', '../repo', 'middle')
+    r.setup('-C', '../outer', 'commit', '-qm', 'outer')
+    r.setup('-C', '../outer/middle', '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init')
+    r.setup('-C', '../outer/middle/sub', 'reset', '--hard', 'HEAD^')
+    r.setup('-C', '../outer/middle', 'config', 'submodule.sub.update', '!echo >called; false')
+    yield step('-C', '../outer', 'submodule', 'update', '--recursive')
+    assert (r.base / 'outer/middle/sub/called').is_file()
+    r.setup('-C', '../outer/middle', 'config', '--unset', 'submodule.sub.update')
+    yield step('-C', '../outer', 'submodule', 'update', '--recursive')
+    assert r.setup('-C', '../outer/middle/sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+
+
+def module_recursive_obstruction(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('init', '-q', '../outer')
+    outer = ('-C', '../outer')
+    middle = ('-C', '../outer/middle')
+    r.setup(*outer, *permit, 'submodule', 'add', '../repo', 'middle')
+    r.setup(*outer, *permit, 'submodule', 'add', '../child', 'sibling')
+    r.setup(*outer, 'commit', '-qm', 'outer')
+    r.setup(*middle, *permit, 'submodule', 'update', '--init')
+    r.setup(*middle, '-C', 'sub', 'checkout', '-q', 'HEAD^')
+    r.setup(*middle, 'commit', '-qam', 'older pin')
+    r.write('../outer/middle/sub/a', b'local')
+    r.setup(*outer, '-C', 'sibling', 'checkout', '-q', 'HEAD^')
+    yield step(*outer, 'submodule', 'update', '--recursive')
+    assert (r.base / 'outer/middle/sub/a').read_bytes() == b'local'
+    for name in ('middle', 'sibling'):
+        assert r.setup(*outer, '-C', name, 'rev-parse', 'HEAD') == r.setup(*outer, 'rev-parse', ':' + name)
 
 
 def module_duplicate(r):
@@ -2549,6 +2660,15 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.linked-modules': linked_modules,
          'submodule.move-link': module_move,
          'submodule.duplicate-link': module_duplicate,
+         'submodule.configured-reader': module_configured,
+         'submodule.reference-levels': module_reference,
+         'submodule.nested-command': module_nested_command,
+         'submodule.recursive-obstruction': module_recursive_obstruction,
+         'submodule.missing-reference': module_missing_reference,
+         'submodule.relocated-child': module_relocated,
+         'submodule.forced-readd': module_readd,
+         'submodule.retained-command': module_retained_command,
+         'submodule.shallow-child': module_shallow,
          'submodule.update-merge': lambda r: module_update_strategy(r, 'merge'),
          'submodule.update-rebase': lambda r: module_update_strategy(r, 'rebase'),
          'submodule.update-command': module_update_command,

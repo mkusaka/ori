@@ -565,6 +565,7 @@ enum Extensions {
     RefDirs,
     Bootstrap,
     CompatReader,
+    SubmoduleReader,
 }
 
 impl Repository {
@@ -662,6 +663,10 @@ impl Repository {
     /// Only for a prevalidated reader, never for general command dispatch.
     pub fn discover_compat_reader(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
         Self::open(cwd, options, false, Selection::default(), Extensions::CompatReader)
+    }
+    /// Only for read-only submodule path queries. Writers must use standard discovery.
+    pub fn discover_submodule_reader(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
+        Self::open(cwd, options, false, Selection::default(), Extensions::SubmoduleReader)
     }
     /// All reference accesses must use Layout::ref_dirs; writers must also pass Layout::check_ref_writer.
     pub fn discover_with_ref_dirs(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
@@ -779,7 +784,11 @@ impl Repository {
                         b"relativeworktrees" if version == 1 => {
                             crate::config::boolean(v)?;
                         }
-                        b"submodulepathconfig" if version == 1 && !crate::config::boolean(v)? => (),
+                        b"submodulepathconfig" if version == 1 => {
+                            if crate::config::boolean(v)? && extensions != Extensions::SubmoduleReader {
+                                return Err(Error::unsupported("submodule path configuration extension"));
+                            }
+                        }
                         b"objectstorage" if version == 1 => {
                             payload = Self::object_payload(v.unwrap_or_default())?.map(Path::to_owned);
                         }
@@ -925,7 +934,7 @@ impl Repository {
             return Err(Error::invalid("inconsistent compatibility object format"));
         }
         Ok(Self {
-            optional_locks: !absorbed && !compat_reader,
+            optional_locks: !absorbed && !compat_reader && extensions != Extensions::SubmoduleReader,
             no_replace_objects: false,
             dot_git_here,
             discovered_head: head,

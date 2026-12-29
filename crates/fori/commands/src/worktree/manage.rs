@@ -234,6 +234,10 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
                     expiry = crate::prune::expiry(date.as_bytes())?;
                 }
                 value if let Some(date) = value.strip_prefix(b"--expire=") => expiry = crate::prune::expiry(date)?,
+                value if !value.starts_with(b"-") => {
+                    eprintln!("usage: git worktree prune [-n] [-v] [--expire <expire>]");
+                    return Ok(ExitStatus::Usage);
+                }
                 _ => return Err(Error::unsupported("worktree prune option")),
             }
         }

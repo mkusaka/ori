@@ -95,6 +95,7 @@ fn locations(root: &Path, common: &Path, path: &[u8], name: &[u8]) -> Result<(Pa
 // Workers borrow only immutable discovery inputs, never the parent's output.
 #[derive(Clone, Copy)]
 struct Inputs<'a> {
+    shallow: Option<std::num::NonZeroU32>,
     cwd: &'a Path,
     overrides: &'a [OsString],
 }
@@ -113,6 +114,7 @@ impl<H: HashKind> Fresh<H> {
         name: &[u8],
         source: &[u8],
         branch: Option<&[u8]>,
+        reuse: bool,
     ) -> Result<(Self, Id<H>)> {
         let config = Config::standalone(&ctx.cwd, &ctx.overrides)?;
         // A relative superproject remote can leave a relative clone URL.
@@ -155,11 +157,32 @@ impl<H: HashKind> Fresh<H> {
         } else {
             revision::head::<H>(&repo.layout)?.id.ok_or_else(|| Error::unsupported("unborn submodule source"))?
         };
-        let plan = Self::prepare(ctx, Request { path, name, source, target }, false)?;
+        let request = Request { path, name, source, target };
+        let plan = if reuse && branch.is_none() {
+            let plan = Self::batch(ctx, vec![request], false, true, 1, None)?
+                .pop()
+                .ok_or_else(|| Error::invalid("missing add plan"))?;
+            if plan.retained() {
+                let retained = Repository::discover_absorbed(&plan.admin, &ctx.overrides)?;
+                if retained.config.get("remote.origin.url") != Some(source)
+                    || revision::head::<H>(&retained.layout)?.id != Some(target)
+                {
+                    return Err(Error::unsupported("different retained submodule source or tip"));
+                }
+                plan.clean_index(ctx)?;
+            }
+            plan
+        } else {
+            Self::prepare(ctx, request, false)?
+        };
         if branch.is_some() && plan.config.get("clone.defaultremotename").is_some_and(|n| n != b"origin") {
             return Err(Error::unsupported("submodule branch with nonstandard remote"));
         }
         Ok((plan, target))
+    }
+
+    pub(super) fn retained(&self) -> bool {
+        matches!(self.source, Source::Retained(_))
     }
 
     /// Add keeps the cloned branch attached, unlike update's detached checkout.
@@ -170,17 +193,29 @@ impl<H: HashKind> Fresh<H> {
         branch: Option<&[u8]>,
         refs: Option<fori_repo::RefStorage>,
     ) -> Result<()> {
-        if destination(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
+        let locate = if self.retained() { locations } else { destination };
+        if locate(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
             != (self.dir.clone(), self.admin.clone())
         {
             return Err(Error::invalid("submodule destination changed"));
         }
         let mut sink = io::sink();
-        let client =
-            Standalone { cwd: ctx.cwd.clone(), config: self.config, overrides: ctx.overrides.clone(), out: &mut sink };
-        let Source::Clone(source) = self.source else { return Err(Error::invalid("expected new submodule")) };
-        let policy = clone::modules::Policy { refs, ..Default::default() };
-        let mut child = clone::modules::checkout::<H>(client, &source, self.dir, self.admin, quiet, None, policy)?;
+        let mut child = match self.source {
+            Source::Retained(plan) => {
+                let (repo, cwd) = plan.open(ctx, &self.path, &self.admin)?;
+                super::children::context(repo, cwd, &ctx.overrides, &mut sink)
+            }
+            Source::Clone(source) => {
+                let client = Standalone {
+                    cwd: ctx.cwd.clone(),
+                    config: self.config,
+                    overrides: ctx.overrides.clone(),
+                    out: &mut sink,
+                };
+                let policy = clone::modules::Policy { refs, ..Default::default() };
+                clone::modules::checkout::<H>(client, &source, self.dir, self.admin, quiet, None, policy)?
+            }
+        };
         let mut args = vec!["-f".into(), "-q".into(), "--no-recurse-submodules".into()];
         let actual = if let Some(branch) = branch {
             // Checkout records the spelling of the start point in the branch reflog.
@@ -229,7 +264,7 @@ impl<H: HashKind> Fresh<H> {
         Self::check_config(ctx, request.name)?;
         let mut budget = 1_000_000usize;
         Self::inspect(
-            Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides },
+            Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides, shallow: None },
             ctx.root()?,
             &ctx.repo.layout.git_dir,
             request,
@@ -245,18 +280,29 @@ impl<H: HashKind> Fresh<H> {
         recursive: bool,
         no_fetch: bool,
         jobs: usize,
+        shallow: Option<std::num::NonZeroU32>,
     ) -> Result<Vec<Self>> {
         for request in &requests {
             Self::check_config(ctx, request.name)?;
         }
-        let input = Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides };
+        let input = Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides, shallow };
         let root = ctx.root()?;
         let common = &ctx.repo.layout.git_dir;
         let inspect = |request: Request<'_, H>| {
             let (dir, admin) = locations(root, common, request.path, request.name)?;
             if admin.try_exists().map_err(|e| Error::io("inspect", &admin, e))? {
-                let retained =
-                    reconnect::Retained::inspect(&admin, &dir, input.overrides, request.target, no_fetch, recursive)?;
+                if shallow.is_some() {
+                    return Err(Error::unsupported("shallow retained submodule fetch"));
+                }
+                let retained = reconnect::Retained::inspect(
+                    &admin,
+                    &dir,
+                    input.overrides,
+                    request.target,
+                    no_fetch,
+                    recursive,
+                    (root, request.name),
+                )?;
                 return Ok(Self {
                     path: request.path.to_vec(),
                     name: request.name.to_vec(),
@@ -330,7 +376,10 @@ impl<H: HashKind> Fresh<H> {
             || config.raw("init.templatedir").is_some()
             || config.raw("init.defaultobjectstorageformat").is_some()
             || config.boolean("init.defaultsubmodulepathconfig", false)?
-            || repo.config.entries().any(|(_, k, _)| k.starts_with(b"uploadpack.") || k == b"transfer.hiderefs")
+            || repo.config.entries().any(|(_, k, _)| {
+                k.starts_with(b"uploadpack.") && k != b"uploadpack.allowreachablesha1inwant"
+                    || k == b"transfer.hiderefs"
+            })
         {
             return Err(Error::unsupported("submodule source layout or configuration"));
         }
@@ -353,6 +402,20 @@ impl<H: HashKind> Fresh<H> {
         // file:// uses upload-pack, not a copy of the whole object store.
         // A dangling object in the source need not arrive with the clone.
         if source.starts_with(b"file:///") {
+            // Prove the pinned commit arrives with the initial shallow clone.
+            // A subsequent direct fetch needs separate negotiation and boundary checks.
+            if let Some(depth) = ctx.shallow {
+                let mut current = revision::head::<H>(&child.repo.layout)?.id;
+                let mut data = Vec::new();
+                for _ in 1..depth.get() {
+                    let Some(id) = current.filter(|id| *id != target) else { break };
+                    objects.read(&id, &mut data)?;
+                    current = fori_history::Commit::<H>::parse(&data)?.parents().next();
+                }
+                if current != Some(target) {
+                    return Err(Error::unsupported("pinned commit outside initial shallow submodule clone"));
+                }
+            }
             let refs = revision::refs::<H>(&child.repo.layout)?;
             let mut history = crate::ranges::history(&child, &objects)?;
             let mut reachable = false;
@@ -449,6 +512,52 @@ impl<H: HashKind> Fresh<H> {
             return Err(Error::invalid("overlapping submodule destinations"));
         }
         Ok(())
+    }
+
+    fn clean_index(&self, ctx: &Context<'_>) -> Result<stage::Snapshot<H>> {
+        let retained = Repository::discover_absorbed(&self.admin, &ctx.overrides)?;
+        let head =
+            revision::head::<H>(&retained.layout)?.id.ok_or_else(|| Error::invalid("unborn retained submodule"))?;
+        if retained.layout.index_file.is_symlink() {
+            return Err(Error::invalid("symbolic retained index"));
+        }
+        let index = stage::Snapshot::<H>::read(&retained.layout.index_file)?;
+        if index.metadata.is_some() {
+            for slot in index.index.slots() {
+                let entry = index.index.entry(slot)?;
+                if entry.stage != 0
+                    || entry.flags.skip_worktree
+                    || entry.flags.assume_valid
+                    || entry.flags.intent_to_add
+                {
+                    return Err(Error::unsupported("special retained submodule index"));
+                }
+            }
+            let mut sink = io::sink();
+            let child = super::children::context(retained, self.dir.clone(), &ctx.overrides, &mut sink);
+            let objects = child.objects::<H>()?;
+            let tree = revision::tree(&objects, head, &mut Vec::new())?;
+            fori_diff::staged(&stage::Store(&objects), Some(tree), &index.index, fori_diff::Intent::Show, |_| {
+                Err(Error::unsupported("staged changes in retained submodule"))
+            })?;
+        }
+        Ok(index)
+    }
+
+    pub(super) fn reconnect_command(self, ctx: &mut Context<'_>) -> Result<(Repository, PathBuf, Id<H>)> {
+        let Source::Retained(plan) = &self.source else {
+            return Err(Error::unsupported("custom update requiring a new clone"));
+        };
+        let index = self.clean_index(ctx)?;
+        if locations(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
+            != (self.dir.clone(), self.admin.clone())
+        {
+            return Err(Error::invalid("retained submodule destination changed"));
+        }
+        let index_file = self.admin.join("index");
+        let (repo, cwd) =
+            crate::effects::gitlink::reset_index(&index_file, &index, || plan.open(ctx, &self.path, &self.admin))?;
+        Ok((repo, cwd, self.target))
     }
 
     pub(super) fn install(
