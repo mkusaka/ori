@@ -170,7 +170,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Ok(if due(ctx)? { ExitStatus::Success } else { ExitStatus::Failure });
     }
     let phase = if watched { Phase::Watched } else { Phase::Acquire };
-    let run = Invocation { auto, quiet, child, graph_before_gc: false, phase };
+    let run = Invocation { auto, quiet, child, graph_before_gc: None, phase };
     if run.blocked(ctx)? || tasks.is_empty() {
         return Ok(ExitStatus::Success);
     }
@@ -280,7 +280,7 @@ pub(super) fn automatic<H: fori_core::HashKind>(
         return run(ctx, &["run".into(), "--auto".into(), flag.into(), "--detach".into()]);
     }
     let tasks = configured(ctx, None)?;
-    let run = Invocation { auto: true, quiet, child: false, graph_before_gc: false, phase: Phase::Acquire };
+    let run = Invocation { auto: true, quiet, child: false, graph_before_gc: None, phase: Phase::Acquire };
     if run.blocked(ctx)? {
         return Ok(ExitStatus::Success);
     }
@@ -300,8 +300,16 @@ fn dispatch<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, task
         [] => Ok(ExitStatus::Success),
         [Task::Graph] => graph(ctx, run),
         [Task::Gc] => gc::maintenance(ctx, run),
-        [Task::Graph, Task::Gc] if run.auto => Err(Error::unsupported("combined automatic gc")),
-        [Task::Graph, Task::Gc] => gc::maintenance(ctx, Invocation { graph_before_gc: true, ..run }),
+        [Task::Graph, Task::Gc] => {
+            let mut graph_before_gc = graph_limit(ctx, run.auto)?;
+            if run.auto
+                && let Some(limit) = graph_before_gc
+                && !graph_needed::<H>(ctx, limit)?
+            {
+                graph_before_gc = None;
+            }
+            gc::maintenance(ctx, Invocation { graph_before_gc, ..run })
+        }
         [Task::Loose] => crate::repack::loose_objects::<H>(ctx, run),
         [Task::Rerere] => {
             if run.auto && !crate::rerere::gc_needed::<H>(ctx)? {
@@ -680,9 +688,16 @@ pub(super) struct Invocation {
     pub(super) auto: bool,
     pub(super) quiet: bool,
     pub(super) child: bool,
-    pub(super) graph_before_gc: bool,
+    pub(super) graph_before_gc: Option<usize>,
 }
 impl Invocation {
+    // Validate the split writer before foreground GC publishes refs or logs.
+    pub(super) fn check_graph(self, ctx: &Context<'_>) -> Result<ExitStatus> {
+        let Some(threshold) = self.graph_before_gc else { return Ok(ExitStatus::Success) };
+        let check = Self { phase: Phase::Check, child: false, ..self };
+        GraphTask { threshold, run: Some(check) }.write(ctx)
+    }
+
     // Git checks the outer lock before opening task stores. Only short-circuit
     // a definite obstruction here; absence never replaces exclusive acquisition.
     fn blocked(self, ctx: &Context<'_>) -> Result<bool> {

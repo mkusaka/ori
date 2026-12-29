@@ -205,7 +205,12 @@ fn collect<H: HashKind>(
 ) -> Result<ExitStatus> {
     let cfg = &ctx.repo.config;
     let full = if opts.auto {
-        let Some(full) = automatic::<H>(ctx)? else { return Ok(ExitStatus::Success) };
+        let Some(full) = automatic::<H>(ctx)? else {
+            return match invocation.and_then(|run| run.graph_before_gc) {
+                Some(threshold) => write_graph(ctx, threshold, invocation),
+                None => Ok(ExitStatus::Success),
+            };
+        };
         full
     } else {
         true
@@ -236,14 +241,40 @@ fn collect<H: HashKind>(
         }
     }
     if active(&path, host.as_bytes(), opts.auto)? {
-        // The due maintenance task still runs its scheduling hook under the
-        // maintenance lock. Never plan or start a second collector here.
+        // A competing collector excludes packing, not the independent graph task.
         if let Some(task) = invocation {
-            drop(task.acquire(ctx)?);
+            let status = task.check_graph(ctx)?;
+            if status != ExitStatus::Success {
+                return Ok(status);
+            }
+            let Some(_lock) = task.acquire(ctx)? else { return Ok(ExitStatus::Success) };
+            if task.child {
+                background::release(None)?;
+            }
+            if let Some(threshold) = task.graph_before_gc {
+                let status = write_graph(ctx, threshold, None)?;
+                if status != ExitStatus::Success {
+                    return Ok(status);
+                }
+            }
+            if automatic::<H>(ctx)?.is_some() {
+                ctx.hook(Hook::PreAutoGc)?;
+            }
         }
         return Ok(ExitStatus::Success);
     }
     finish_collection::<H>(ctx, opts, invocation, full, host, log, old_log)
+}
+
+fn write_graph(ctx: &Context<'_>, threshold: usize, run: Option<crate::maintenance::Invocation>) -> Result<ExitStatus> {
+    crate::maintenance::GraphTask { threshold, run }.write(ctx).map_err(|err| {
+        // After acquiring the group lock, hooks or foreground tasks may already have run.
+        if run.is_none() && matches!(err.reason(), fori_core::Reason::Unsupported(_)) {
+            commit_graph::changed_graph()
+        } else {
+            err
+        }
+    })
 }
 
 pub(super) fn worktrees(ctx: &Context<'_>, auto: bool) -> Result<Option<OsString>> {
@@ -429,11 +460,11 @@ fn finish_collection<H: HashKind>(
             .iter()
             .all(|key| matches!(cfg.get(key), Some(b"never" | b"false" | b"0")));
     let graph = cfg.boolean("gc.writecommitgraph", true)? && !retain && !external;
-    let graph_before_gc = invocation.is_some_and(|run| run.graph_before_gc);
-    if retain && (graph_before_gc || cfg.raw("gc.recentobjectshook").is_some()) {
+    let graph_before_gc = invocation.and_then(|run| run.graph_before_gc);
+    if retain && (graph_before_gc.is_some() || cfg.raw("gc.recentobjectshook").is_some()) {
         return Err(Error::unsupported("additional tasks with incomplete gc roots"));
     }
-    if graph || graph_before_gc {
+    if graph || graph_before_gc.is_some() {
         commit_graph::check_layout(ctx, &ctx.repo.layout.objects_dir)?;
     }
     if !precious && !retain {
@@ -464,6 +495,10 @@ fn finish_collection<H: HashKind>(
         Some((prepared, horizon, temporary))
     };
     let _maintenance = if let Some(task) = invocation {
+        let status = task.check_graph(ctx)?;
+        if status != ExitStatus::Success {
+            return Ok(status);
+        }
         let Some(lock) = task.acquire(ctx)? else { return Ok(ExitStatus::Success) };
         Some(lock)
     } else {
@@ -472,17 +507,25 @@ fn finish_collection<H: HashKind>(
         }
         None
     };
-    let Some(_pid) = Guard::take(&ctx.repo.layout.common_dir.join("gc.pid"), host.as_bytes(), opts.auto)? else {
-        return Ok(ExitStatus::Success);
+    let auto_task = opts.auto && invocation.is_some();
+    let pid_path = ctx.repo.layout.common_dir.join("gc.pid");
+    let _pid = if auto_task {
+        None
+    } else {
+        let Some(pid) = Guard::take(&pid_path, host.as_bytes(), opts.auto)? else { return Ok(ExitStatus::Success) };
+        Some(pid)
     };
     if let Some((prepared, ..)) = &objects {
         prepared.check_sources()?;
     }
-    if opts.auto && !opts.quiet {
-        let where_ = if opts.detach.unwrap_or(cfg.boolean("gc.autodetach", true)?) { " in background" } else { "" };
+    let announce = |detached: bool| {
+        let where_ = if detached { " in background" } else { "" };
         eprintln!(
             "Auto packing the repository{where_} for optimum performance.\nSee \"git help gc\" for manual housekeeping."
         );
+    };
+    if opts.auto && !opts.quiet && !auto_task {
+        announce(opts.detach.unwrap_or(cfg.boolean("gc.autodetach", true)?));
     }
     let foreground = invocation.map(|_| fori_core::trace::region("maintenance foreground", "gc"));
     // A builtin may have printed its own diagnostic and returned a nonzero status instead of Err.
@@ -518,15 +561,31 @@ fn finish_collection<H: HashKind>(
         None
     };
     let start = std::time::Instant::now();
-    let result = (|| {
-        if graph_before_gc {
-            let task = crate::maintenance::GraphTask { threshold: 0, run: None };
-            let status = task.write(ctx)?;
-            if status != ExitStatus::Success {
-                return Ok(status);
-            }
+    if let Some(threshold) = graph_before_gc {
+        let status = write_graph(ctx, threshold, None)?;
+        if status != ExitStatus::Success {
+            return Ok(status);
         }
-        let _background = invocation.map(|_| fori_core::trace::region("maintenance", "gc"));
+    }
+    // Background gc --auto checks pressure and can be vetoed independently
+    // after foreground refs and the optional graph. A skip must keep gc.log.
+    if auto_task && automatic::<H>(ctx)?.is_none() {
+        return Ok(ExitStatus::Success);
+    }
+    let _background = invocation.map(|_| fori_core::trace::region("maintenance", "gc"));
+    let _auto_pid = if auto_task {
+        if ctx.hook(Hook::PreAutoGc)? == Outcome::Veto {
+            return Ok(ExitStatus::Success);
+        }
+        if !opts.quiet {
+            announce(false);
+        }
+        let Some(pid) = Guard::take(&pid_path, host.as_bytes(), true)? else { return Ok(ExitStatus::Success) };
+        Some(pid)
+    } else {
+        None
+    };
+    let result = (|| {
         if let Some((prepared, mut horizon, temporary)) = objects {
             let status = prepared.run(ctx, Some(&mut horizon))?;
             if status != ExitStatus::Success {
