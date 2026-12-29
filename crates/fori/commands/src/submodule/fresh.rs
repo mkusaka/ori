@@ -40,6 +40,13 @@ fn destination(root: &Path, common: &Path, path: &[u8], name: &[u8]) -> Result<(
     Ok((dir, admin))
 }
 
+// Workers borrow only immutable discovery inputs, never the parent's output.
+#[derive(Clone, Copy)]
+struct Inputs<'a> {
+    cwd: &'a Path,
+    overrides: &'a [OsString],
+}
+
 pub(super) struct Request<'a, H: HashKind> {
     pub(super) path: &'a [u8],
     pub(super) name: &'a [u8],
@@ -73,8 +80,17 @@ impl<H: HashKind> Fresh<H> {
                 return Err(Error::invalid("invalid submodule branch"));
             }
             let reference = [b"refs/heads/".as_slice(), branch].concat();
-            revision::refs::<H>(&repo.layout)?
-                .resolve(fori_refs::RefName::qualified(&reference)?)?
+            let refs = revision::refs::<H>(&repo.layout)?;
+            // The short checkout spelling must not select an uninspected tag
+            // or the default local branch instead of the remote-tracking ref.
+            let tag = [b"refs/tags/origin/".as_slice(), branch].concat();
+            let local = [b"refs/heads/origin/".as_slice(), branch].concat();
+            if refs.resolve(fori_refs::RefName::qualified(&tag)?)?.id.is_some()
+                || revision::head::<H>(&repo.layout)?.name == local
+            {
+                return Err(Error::unsupported("ambiguous submodule branch"));
+            }
+            refs.resolve(fori_refs::RefName::qualified(&reference)?)?
                 .id
                 .ok_or_else(|| Error::unsupported("missing submodule source branch"))?
         } else {
@@ -100,9 +116,15 @@ impl<H: HashKind> Fresh<H> {
         let mut child = clone::modules::checkout::<H>(client, &self.source, self.dir, self.admin, quiet, None)?;
         let mut args = vec!["-f".into(), "-q".into(), "--no-recurse-submodules".into()];
         let actual = if let Some(branch) = branch {
-            let remote = [b"refs/remotes/origin/".as_slice(), branch].concat();
-            args.extend(["-B".into(), OsStr::from_bytes(branch).into(), OsStr::from_bytes(&remote).into()]);
-            revision::refs::<H>(&child.repo.layout)?.resolve(fori_refs::RefName::qualified(&remote)?)?.id
+            // Checkout records the spelling of the start point in the branch reflog.
+            let start = [b"origin/".as_slice(), branch].concat();
+            let remote = [b"refs/remotes/".as_slice(), &start].concat();
+            args.extend(["-B".into(), OsStr::from_bytes(branch).into(), OsStr::from_bytes(&start).into()]);
+            let resolved = revision::resolve::<H>(&child, &start)?;
+            if resolved.name.as_deref() != Some(remote.as_slice()) {
+                return Err(Error::invalid("unexpected submodule checkout reference"));
+            }
+            Some(resolved.id)
         } else {
             revision::head::<H>(&child.repo.layout)?.id
         };
@@ -117,7 +139,7 @@ impl<H: HashKind> Fresh<H> {
         Ok(())
     }
 
-    pub(super) fn prepare(ctx: &Context<'_>, request: Request<'_, H>, recursive: bool) -> Result<Self> {
+    fn check_config(ctx: &Context<'_>, name: &[u8]) -> Result<()> {
         let storage = std::env::var_os("GIT_OBJECT_STORAGE_FORMAT")
             .or_else(|| std::env::var_os("GIT_DEFAULT_OBJECT_STORAGE_FORMAT"));
         if rev_parse::LOCAL_ENV.split(|&c| c == b'\n').any(|k| {
@@ -129,13 +151,18 @@ impl<H: HashKind> Fresh<H> {
         {
             return Err(Error::unsupported("submodule clone configuration"));
         }
-        let name = std::str::from_utf8(request.name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
+        let name = std::str::from_utf8(name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
         if ctx.repo.config.raw(&format!("submodule.{name}.gitdir")).is_some() {
             return Err(Error::unsupported("configured submodule gitdir"));
         }
+        Ok(())
+    }
+
+    pub(super) fn prepare(ctx: &Context<'_>, request: Request<'_, H>, recursive: bool) -> Result<Self> {
+        Self::check_config(ctx, request.name)?;
         let mut budget = 1_000_000usize;
         Self::inspect(
-            ctx,
+            Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides },
             ctx.root()?,
             &ctx.repo.layout.common_dir,
             request,
@@ -144,8 +171,56 @@ impl<H: HashKind> Fresh<H> {
         )
     }
 
-    fn inspect(
+    // Plan in parallel but recheck overlaps and publish in index order.
+    pub(super) fn batch(
         ctx: &Context<'_>,
+        requests: Vec<Request<'_, H>>,
+        recursive: bool,
+        jobs: usize,
+    ) -> Result<Vec<Self>> {
+        for request in &requests {
+            Self::check_config(ctx, request.name)?;
+        }
+        let input = Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides };
+        let root = ctx.root()?;
+        let common = &ctx.repo.layout.common_dir;
+        let inspect = |request| {
+            let mut budget = 1_000_000usize;
+            Self::inspect(input, root, common, request, recursive.then_some(0), &mut budget)
+        };
+        let mut plans = Vec::with_capacity(requests.len());
+        let mut collect = |plan: Self| -> Result<()> {
+            plan.check_siblings(&plans)?;
+            plans.push(plan);
+            Ok(())
+        };
+        fori_core::trace::parallel(jobs);
+        let width = fori_core::threads(requests.len()).min(jobs).clamp(1, 32);
+        let mut pending = requests.into_iter();
+        while let Some(first) = pending.next() {
+            if width == 1 || pending.len() == 0 {
+                collect(inspect(first)?)?;
+                continue;
+            }
+            std::thread::scope(|scope| -> Result<()> {
+                let mut workers = Vec::with_capacity(width);
+                for request in std::iter::once(first).chain(pending.by_ref().take(width - 1)) {
+                    let handle = std::thread::Builder::new()
+                        .spawn_scoped(scope, move || inspect(request))
+                        .map_err(|e| Error::io("start submodule inspection", root, e))?;
+                    workers.push(handle);
+                }
+                for worker in workers {
+                    collect(worker.join().map_err(|_| Error::invalid("submodule inspection failed"))??)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(plans)
+    }
+
+    fn inspect(
+        ctx: Inputs<'_>,
         root: &Path,
         common: &Path,
         request: Request<'_, H>,
@@ -157,7 +232,7 @@ impl<H: HashKind> Fresh<H> {
             return Err(Error::invalid("submodule recursion too deep"));
         }
         let (dir, admin) = destination(root, common, path, name)?;
-        let config = Config::standalone(&ctx.cwd, &ctx.overrides)?;
+        let config = Config::standalone(ctx.cwd, ctx.overrides)?;
         if !source.starts_with(b"/")
             || source.iter().any(u8::is_ascii_control)
             || !matches!(fori_net::endpoint::Endpoint::parse(source), Ok(fori_net::endpoint::Endpoint::Local(_)))
@@ -170,7 +245,7 @@ impl<H: HashKind> Fresh<H> {
         let Some(git) = Repository::resolve_child_git_dir(src)? else {
             return Err(Error::unsupported("non-worktree submodule source"));
         };
-        let repo = Repository::discover_child(src, &ctx.overrides)?;
+        let repo = Repository::discover_child(src, ctx.overrides)?;
         if repo.layout.format != H::FORMAT
             || repo.layout.git_dir != git
             || git != repo.layout.common_dir
@@ -182,6 +257,7 @@ impl<H: HashKind> Fresh<H> {
             || config.raw("core.hookspath").is_some()
             || config.raw("init.templatedir").is_some()
             || config.raw("init.defaultobjectstorageformat").is_some()
+            || config.boolean("init.defaultsubmodulepathconfig", false)?
             || repo.config.entries().any(|(_, k, _)| k.starts_with(b"uploadpack.") || k == b"transfer.hiderefs")
         {
             return Err(Error::unsupported("submodule source layout or configuration"));
@@ -191,7 +267,7 @@ impl<H: HashKind> Fresh<H> {
             repo,
             cwd: src.to_owned(),
             out: &mut sink,
-            overrides: ctx.overrides.clone(),
+            overrides: ctx.overrides.to_vec(),
             optional_locks: false,
             git_dir: None,
             storage: Default::default(),
@@ -341,7 +417,8 @@ pub(super) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             b"--name" => name = args.next(),
             b"--url" => raw = args.next(),
             b"--quiet" | b"-q" => quiet = true,
-            b"--require-init" => (),
+            // Fresh targets are empty and a full local clone fetches all branches.
+            b"--require-init" | b"--no-single-branch" => (),
             _ => return Err(Error::unsupported("submodule helper clone option")),
         }
     }

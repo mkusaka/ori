@@ -274,6 +274,22 @@ fn distribute(text: &str) -> Option<String> {
     Some(result)
 }
 
+// Greedy repetitions of distinct literal bytes cannot take input from
+// a later atom, even when intervening atoms are optional.
+fn disjoint_runs(text: &str) -> bool {
+    let mut seen = [false; 128];
+    let mut atoms = text.bytes().peekable();
+    while let Some(b) = atoms.next() {
+        let Some(used) = seen.get_mut(usize::from(b.to_ascii_lowercase())) else { return false };
+        if !b.is_ascii_alphanumeric() || *used {
+            return false;
+        }
+        *used = true;
+        atoms.next_if(|c| matches!(c, b'+' | b'*' | b'?'));
+    }
+    true
+}
+
 // With a single greedy repetition and no nested alternatives, every
 // successful path at a given start has fixed length except for that repeat.
 // Compare top-level alternatives ourselves, preferring the longest tie.
@@ -283,6 +299,7 @@ fn branches(text: &str, fold: bool, utf: bool) -> Result<Vec<Branch>> {
     let mut result = Vec::new();
     let mut begin = 0;
     let mut variable = false;
+    let mut multiple = false;
     let mut escaped = false;
     let mut class = false;
     let mut depth = 0usize;
@@ -301,14 +318,18 @@ fn branches(text: &str, fold: bool, utf: bool) -> Result<Vec<Branch>> {
             '(' => depth = depth.saturating_add(1),
             ')' => depth = depth.checked_sub(1).ok_or_else(|| Error::invalid("unmatched parenthesis"))?,
             '*' | '+' | '?' | '{' => {
-                if variable || text.get(..at).is_some_and(|p| p.ends_with('(')) {
+                if text.get(..at).is_some_and(|p| p.ends_with('(')) {
                     return Err(Error::unsupported("ambiguous regular expression"));
                 }
+                multiple |= variable;
                 variable = true;
             }
             '|' if depth != 0 => return Err(Error::unsupported("nested alternatives")),
             '|' => {
                 let part = text.get(begin..at).ok_or_else(|| Error::invalid("invalid regular expression"))?;
+                if multiple && !disjoint_runs(part) {
+                    return Err(Error::unsupported("ambiguous regular expression"));
+                }
                 let re = RegexBuilder::new(part)
                     .unicode(utf)
                     .case_insensitive(fold)
@@ -317,6 +338,7 @@ fn branches(text: &str, fold: bool, utf: bool) -> Result<Vec<Branch>> {
                 result.push(Branch { required: required_literal(part, fold), re });
                 begin = at.saturating_add(1);
                 variable = false;
+                multiple = false;
             }
             _ => (),
         }
@@ -346,6 +368,10 @@ fn longest_at_first_position() -> Result<()> {
     assert_eq!(grouped.find(b"needle", 0)?, Some(0..6));
     assert_eq!(grouped.find(b"needle!", 0)?, None);
     assert_eq!(Pattern::compile(b"(a|ab)", settings)?.find(b"ab", 0)?, Some(0..2));
+    let runs = Pattern::compile(b"a+b*c", settings)?;
+    assert_eq!(runs.find(b".aaabbbc", 0)?, Some(1..8));
+    assert_eq!(runs.find(b".aac", 0)?, Some(1..4));
+    assert!(Pattern::compile(b"a+?b", settings).is_err());
     assert!(Pattern::compile(b"(a|ab)+", settings).is_err());
     assert!(Pattern::compile(b"(a|ab)?", settings).is_err());
     assert!(Pattern::compile(b"x(a|ab)(c|d)", settings).is_err());

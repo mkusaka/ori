@@ -17,7 +17,7 @@ def panel(label):
     # Share the transfer panel to stay below the hosted matrix limit.
     if label.startswith(("fetch-", "push-")):
         return "fetch"
-    if label.startswith("switch-") or label in (
+    if label.startswith("switch-") or label in bench.cases.JOIN or label in (
         "commit-a",
         "restore",
         "reset",
@@ -47,6 +47,29 @@ def kernel_panel(group, name):
         if name == "pack":
             return "pack"
     return group
+
+
+def compact(rows):
+    # Reuse one build and checkout across related panels. Keep the long
+    # kernel writes and large transfers independent for the 25-minute cap.
+    groups = {}
+    for row in rows:
+        size = row["size"]
+        group = row["id"].removesuffix("-" + size)
+        if size == "small":
+            group = "network" if group in ("fetch", "clone") else "local"
+        elif size == "go":
+            if group in ("original", "read", "contents"):
+                group = "local"
+            elif group == "linked":
+                group = "edits"
+        elif size == "linux" and group in ("original", "read", "contents"):
+            group = "local"
+        groups.setdefault((group, size), []).append(row["ops"])
+    return [
+        dict(id=group + "-" + size, size=size, ops=" ".join(names))
+        for (group, size), names in groups.items()
+    ]
 
 
 def plan(mode, text):
@@ -93,9 +116,10 @@ if __name__ == "__main__":
     if not selected and selection.exists() and os.getenv("GITHUB_REF_NAME") != "main":
         selected = selection.read_text()
     rows = plan(args.mode, selected)
-    if args.mode == "bench" and os.getenv("GITHUB_REF_NAME", "").startswith(
-        "fori-ci/bench-apfs-"
-    ):
+    ref = os.getenv("GITHUB_REF_NAME", "")
+    if args.mode == "bench" and ref.startswith("fori-ci/bench-compact-"):
+        rows = compact(rows)
+    if args.mode == "bench" and ref.startswith("fori-ci/bench-apfs-"):
         rows = [row for row in rows if row["size"] == "linux"]
         if not rows:
             parser.error("APFS check requires operations with a Linux kernel fixture")

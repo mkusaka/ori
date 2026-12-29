@@ -136,8 +136,8 @@ impl Context<'_> {
                 let stdin = std::fs::File::open(file).map_err(|e| Error::io("open", file, e))?;
                 let stderr =
                     rustix::io::dup(std::io::stderr()).map_err(|e| Error::io("duplicate", "stderr", e.into()))?;
-                let status =
-                    cmd.stdin(stdin).stdout(stderr).status().map_err(|e| Error::io("run", cmd.get_program(), e))?;
+                let status = fori_core::child::status(cmd.stdin(stdin).stdout(stderr), "hook")
+                    .map_err(|e| Error::io("run", cmd.get_program(), e))?;
                 child::exit_code(status)
             } else {
                 child::hook(cmd, input)?

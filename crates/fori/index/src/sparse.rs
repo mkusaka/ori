@@ -35,6 +35,7 @@ impl<H: HashKind> Index<H> {
     /// Collapse whole skipped subtrees only. TREE counts refer to physical
     /// index rows: a collapsed node counts as one and has no cached children.
     pub fn collapse_sparse(self, outside: impl Fn(&[u8]) -> bool) -> Result<Vec<u8>> {
+        let _region = fori_core::trace::region("index", "convert_to_sparse");
         let mut cache = self.cache_tree()?.ok_or_else(|| Error::invalid("sparse conversion needs cache tree"))?;
         let mut cuts = Vec::new();
         self.collect_sparse(&mut cache, &mut Vec::new(), &outside, &mut cuts)?;

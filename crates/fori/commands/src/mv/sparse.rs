@@ -1,10 +1,10 @@
 //! Check both names against the sparse definition even if a skipped file
 //! has reappeared or its destination is not yet tracked.
 use super::{Context, ExitStatus, HashKind, Options, Result, Snapshot, work_path, working};
-use crate::{output_error, sparse_checkout::Rules};
+use crate::sparse_checkout::Rules;
 use fori_core::{Error, RepoPath};
 use fori_work::checkout::{Decision, Disk, Mode, PathState, Trees, Worktree, plan};
-use rustix::fs::{self, AtFlags, FileType};
+use rustix::fs::{self, AtFlags, FileType, RenameFlags};
 use std::io::Write;
 
 pub(super) fn check<H: HashKind>(
@@ -59,13 +59,8 @@ pub(super) fn check<H: HashKind>(
     if rejected.is_empty() {
         return Ok(None);
     }
-    let advice = ctx.repo.config.boolean("advice.updatesparsepath", true)?;
-    let mut err = std::io::stderr().lock();
-    writeln!(err, "The following paths and/or pathspecs matched paths that exist\noutside of your sparse-checkout definition, so will not be\nupdated in the index:").map_err(output_error)?;
-    err.write_all(&rejected).map_err(output_error)?;
-    if advice {
-        writeln!(err, "hint: If you intend to update such entries, try one of the following:\nhint: * Use the --sparse option.\nhint: * Disable or modify the sparsity rules.\nhint: Disable this message with \"git config set --global advice.updateSparsePath false\"").map_err(output_error)?;
-    }
+    rejected.pop();
+    crate::sparse_checkout::rejected(ctx, &rejected)?;
     Ok(Some(if opts.keep_going { ExitStatus::Success } else { ExitStatus::Failure }))
 }
 
@@ -125,6 +120,7 @@ fn explicit<H: HashKind>(
     }
     let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
     working::preflight_racy(&base, &mut cleaner)?;
+    let mut dirty = false;
     if let Some(file) = actual {
         let mut data = Vec::new();
         if working::mode(&file, Some(entry.mode), working::policy(ctx)?)? != entry.mode
@@ -133,18 +129,36 @@ fn explicit<H: HashKind>(
             return Err(Error::unsupported("sparse move with conversion or mode change"));
         }
         cleaner.read(from, &file, &mut data)?;
-        if fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? != entry.id {
-            return Err(Error::unsupported("dirty move outside the sparse cone"));
+        dirty = fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? != entry.id;
+        if dirty && (entry.flags.skip_worktree || !rules.includes(from) || cleaner.would_convert(dest)?) {
+            return Err(Error::unsupported("dirty move with skipped source or conversion"));
         }
     }
     drop(cleaner);
     let mut flags = entry.flags;
-    flags.skip_worktree = excluded || !cone;
+    flags.skip_worktree = (excluded || !cone) && !dirty;
     flags.fsmonitor_valid = false;
     let mut updates = working::Updates::for_image(&base);
     updates.push(from, working::Action::Remove);
     updates.push(dest, working::Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
-    if flags.skip_worktree {
+    if dirty {
+        let advice = ctx.repo.config.boolean("advice.updatesparsepath", true)?;
+        let root = ctx.root()?;
+        let src = work_path::parent(root, from)?;
+        let expected = actual.ok_or_else(|| Error::invalid("missing move source"))?;
+        let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
+        checked.publish_after(ctx, || {
+            let now = fs::statat(&src.dir, src.leaf, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| Error::io("stat", src.leaf, e.into()))?;
+            if fori_work::FileStat::from(now).stat != expected.stat {
+                return Err(Error::invalid("move source changed"));
+            }
+            let dst = work_path::materialize_parent(root, dest)?;
+            fs::renameat_with(&src.dir, src.leaf, &dst.dir, dst.leaf, RenameFlags::NOREPLACE)
+                .map_err(|e| Error::io("rename", src.leaf, e.into()))
+        })?;
+        dirty_notice(ctx, dest, advice)?;
+    } else if flags.skip_worktree {
         let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
         checked.publish_after(ctx, || {
             if let Some(file) = actual {
@@ -169,9 +183,27 @@ fn explicit<H: HashKind>(
             return Err(Error::unsupported("sparse move with filters or non-blob"));
         }
         let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
-        checked.publish_move(ctx, dest, || {
-            Ok(crate::checkout_index::materialize(ctx, &objects, prepared, &tree, &plan)?.pop())
+        // Unlike checkout-index -u, mv checks out the skipped blob without
+        // refreshing the renamed entry's cached stat.
+        checked.publish_after(ctx, || {
+            crate::checkout_index::materialize(ctx, &objects, prepared, &tree, &plan).map(|_| ())
         })?;
     }
     Ok(Some(ExitStatus::Success))
+}
+
+// Git advice.c:advise_on_moving_dirty_path.
+fn dirty_notice(ctx: &Context<'_>, dest: &[u8], advice: bool) -> Result<()> {
+    let mut err = std::io::stderr().lock();
+    writeln!(err, "The following paths have been moved outside the\nsparse-checkout definition but are not sparse due to local\nmodifications.").map_err(crate::output_error)?;
+    err.write_all(dest).map_err(crate::output_error)?;
+    writeln!(err).map_err(crate::output_error)?;
+    if advice {
+        writeln!(err, "hint: To correct the sparsity of these paths, do the following:\nhint: * Use \"git add --sparse <paths>\" to update the index\nhint: * Use \"git sparse-checkout reapply\" to apply the sparsity rules").map_err(crate::output_error)?;
+        if ctx.repo.config.raw("advice.updatesparsepath").is_none() {
+            writeln!(err, "hint: Disable this message with \"git config set --global advice.updateSparsePath false\"")
+                .map_err(crate::output_error)?;
+        }
+    }
+    Ok(())
 }

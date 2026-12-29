@@ -147,12 +147,14 @@ pub(super) fn start_with<H: HashKind>(
         haves.clear();
         haves.extend_from_slice(&common);
         for _ in 0..batch {
-            let Some(id) = queue.next(&mut history, algorithm)? else {
-                return finish(session, &haves, change);
-            };
+            let Some(id) = queue.next(&mut history, algorithm)? else { break };
             haves.push(id);
         }
-        if !common.is_empty() && unanswered >= 256 {
+        // Even a short last batch needs acknowledgments. Sending done with
+        // it would skip the server's ready/delimiter transition entirely.
+        let added = haves.len() - common.len();
+        unanswered = unanswered.saturating_add(added);
+        if added == 0 || !common.is_empty() && unanswered >= 256 {
             return finish(session, &haves, change);
         }
         let previous = common.len();
@@ -163,7 +165,9 @@ pub(super) fn start_with<H: HashKind>(
         for &id in &common {
             queue.acknowledge(&mut history, id)?;
         }
-        unanswered = if common.len() > previous { 0 } else { unanswered.saturating_add(batch) };
+        if common.len() > previous {
+            unanswered = 0;
+        }
         batch = if batch < 16384 { batch * 2 } else { batch.saturating_add(batch / 10) };
     }
 }

@@ -223,6 +223,22 @@ def thread_control(root):
     return counts
 
 
+def stabilize_indexes(label):
+    # A freshly checked-out file can have the same whole-second timestamp
+    # as its index. The number of such files varies with checkout speed.
+    # Only advance disposable indexes, never the tracked files themselves.
+    indexes = [Path(".git/index")]
+    if label == "status-20":
+        linked = list(Path(".git/worktrees").glob("*/index"))
+        if len(linked) != 20:
+            raise RuntimeError(f"expected 20 linked indexes, found {len(linked)}")
+        indexes.extend(linked)
+    future = time.time() + 2
+    for index in indexes:
+        if index.exists():
+            os.utime(index, (future, future))
+
+
 def generate(args, root, current):
     bench.environment(root)
     if not bench.LINUX:
@@ -245,11 +261,7 @@ def generate(args, root, current):
     for size in args.sizes:
         repo = bench.fixture(size, root)
         for _, label, _, data, command, save in bench.workloads(repo, root, args.ops):
-            # Keep second-resolution index checks away from the racy boundary.
-            # Only this disposable index changes; worktree timestamps stay real.
-            if Path(".git/index").exists():
-                future = time.time() + 2
-                os.utime(".git/index", (future, future))
+            stabilize_indexes(label)
             restore = save("base")
             arms = {}
             for side, binary in [("git", bench.A), ("fori", args.b)]:

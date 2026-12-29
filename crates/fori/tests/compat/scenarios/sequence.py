@@ -1240,6 +1240,42 @@ def rebase_graph(r, edit=False, tail=False):
     assert r.setup('rev-parse', merge + '^1~2') == r.setup('rev-parse', 'topic')
 
 
+def rebase_notes(fold):
+    def run(r):
+        r.setup('config', 'notes.rewrite.rebase', 'true')
+        r.setup('config', 'notes.rewriteRef', 'refs/notes/*')
+        for name in ('one', 'two', 'three'):
+            r.write(name, name.encode() + b'\n')
+            r.setup('add', name)
+            r.setup('commit', '-qm', name)
+        r.setup('notes', 'add', '-m', 'last', 'HEAD')
+        if fold:
+            r.setup('notes', 'add', '-m', 'earlier', 'HEAD^')
+            r.env['GIT_SEQUENCE_EDITOR'] = 'sed "2s/^pick /fixup /" "$1" >edit && mv edit "$1"; :'
+            r.env['GIT_NOTES_REWRITE_MODE'] = 'concatenate'
+            yield step('rebase', '-i', 'HEAD~2')
+            assert r.setup('notes', 'show') == b'earlier\n\nlast\n'
+        else:
+            r.env['GIT_SEQUENCE_EDITOR'] = ':'
+            yield step('rebase', '-i', '--onto', 'HEAD~2', 'HEAD^')
+            assert r.setup('notes', 'show') == b'last\n'
+    return run
+
+
+def rebase_reword_reload(r):
+    divergence(r, False)
+    r.write('more', b'more\n')
+    r.setup('add', 'more')
+    r.setup('commit', '-qm', 'more')
+    r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; } < "$1"; '
+                                    'printf "reword %s\\nreword %s\\n" "${a#pick }" "${b#pick }" > "$1"; :')
+    r.env['GIT_EDITOR'] = ('t=.git/rebase-merge/git-rebase-todo; '
+                           '{ echo "exec echo replayed >>seen"; cat "$t"; } > "$t.new" && '
+                           'mv "$t.new" "$t" && echo edited >> "$1"; :')
+    yield step('rebase', '-i', 'HEAD~2')
+    assert (r.root / 'seen').read_bytes() == b'replayed\nreplayed\n'
+
+
 def rebase_message(fold):
     def run(r):
         divergence(r, False)
@@ -1472,6 +1508,35 @@ def rebase_exec_reload(mode):
             expect = [b'edited', b'edited'] if mode == 'amend' else [b'more', b'extra']
             assert r.setup('log', '-2', '--format=%s').splitlines() == expect
     return run
+
+
+def reschedule_merge(r):
+    def commit(name, path):
+        r.write(path, name.encode() + b'\n')
+        r.setup('add', path)
+        r.setup('commit', '-qm', name)
+        r.setup('tag', name)
+    for name in 'ABCD':
+        commit(name, 'main-file')
+    r.setup('switch', '-q', '--detach', 'A')
+    commit('E', 'side-file')
+    r.setup('switch', '-q', '--detach', 'B')
+    r.setup('merge', '-q', '--no-edit', 'E')
+    r.setup('tag', 'join')
+    for name in 'GHI':
+        commit(name, name)
+    r.setup('switch', '-q', 'main')
+    capture_rewrites(r)
+    r.env['GIT_SEQUENCE_EDITOR'] = ('printf "exec >side-file\\nmerge -C join E\\nexec >G\\npick G\\n'
+                                    'exec >H 2>I\\npick H\\nfixup I\\n" > "$1"; :')
+    for n, path in enumerate(('side-file', 'G', 'H', 'I')):
+        yield step('rebase', *(['-i', 'D', 'D'] if not n else ['--continue']))
+        assert (r.root / path).read_bytes() == b''
+        (r.root / path).unlink()
+    yield step('rebase', '--continue')
+    expected = b''.join(r.setup('rev-parse', source).strip() + b' ' + r.setup('rev-parse', target)
+                        for source, target in [('join', 'HEAD~2'), ('G', 'HEAD~'), ('H', 'HEAD'), ('I', 'HEAD')])
+    assert (r.root / 'rewrites').read_bytes() == expected
 
 
 def reschedule_pick(mode):
@@ -1900,6 +1965,8 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-graph-tail': lambda r: rebase_graph(r, tail=True),
          'sequence.rebase-graph-amend': lambda r: rebase_graph(r, edit=True, tail=True),
          'sequence.rebase-reword': rebase_message(None), 'sequence.rebase-squash': rebase_message('squash'),
+         'sequence.rebase-reword-reload': rebase_reword_reload,
+         'sequence.rebase-reschedule-merge': reschedule_merge,
          'sequence.rebase-fixup-edit': rebase_message('fixup -c'),
          'sequence.rebase-fixup': rebase_fixup(False), 'sequence.rebase-autosquash': rebase_fixup(True),
          'sequence.rebase-skip-mapping': rebase_skip_mapping,
@@ -1929,6 +1996,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.random-rebase': random_history('rebase'), 'sequence.random-merge': random_history('merge'),
          'sequence.rerere-commit': rerere_commit, 'sequence.staged': staged_replay,
          'sequence.linked': linked_replay, 'sequence.dirty': dirty_replay, 'sequence.blocked': blocked_replay, 'sequence.lock': locked_replay,
+         'sequence.rebase-notes': rebase_notes(False), 'sequence.rebase-notes-fold': rebase_notes(True),
          'sequence.todo-lock': locked_todo('cherry-pick'), 'sequence.rebase-todo-lock': locked_todo('rebase'),
          **{'sequence.rebase-root-' + k: rebase_root_order(k) for k in ('reword', 'new', 'newword', 'reorder', 'move')},
          **{'sequence.rebase-root-blocked-' + k: rebase_root_blocked(k) for k in ('pick', 'reword')},

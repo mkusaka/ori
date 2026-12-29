@@ -184,6 +184,32 @@ def static_comparison(images, rows):
     return {"pie_over_nonpie": ratio, "reaches_three_percent": ratio >= 1.03}
 
 
+def version_deltas(rows, summarize):
+    baseline = rows.get("version", {})
+    for name, arms in rows.items():
+        if name == "version":
+            continue
+        for side, arm in arms.items():
+            if side not in baseline:
+                continue
+            base = baseline[side]
+            current, previous = summarize(arm), summarize(base)
+            yield [
+                name,
+                side,
+                (
+                    current[0] - previous[0]
+                    if None not in (current[0], previous[0])
+                    else "—"
+                ),
+                arm["minor_faults"] - base["minor_faults"],
+                arm["major_faults"] - base["major_faults"],
+                current[2] - previous[2],
+                current[3] - previous[3],
+                current[4] - previous[4],
+            ]
+
+
 def measure(args, root, launcher, commands, probe, summarize):
     programs = {**controls(root), "git": bench.A, "fori": args.b}
     if args.static:
@@ -194,6 +220,12 @@ def measure(args, root, launcher, commands, probe, summarize):
     (args.out / "images.json").write_text(json.dumps(images, indent=2))
     if args.static:
         static_comparison(images, {})
+    if bench.LINUX and args.variant:
+        image = images["variant"]
+        if image["interpreter"] or image["needed"] or not image["pie"]:
+            raise RuntimeError("expected GNU variant to retain static PIE linkage")
+        if os.getenv("LAYOUT") == "true" and not image["packed_relative"]:
+            raise RuntimeError("layout variant has no packed relocations")
     data = Path(os.devnull)
     rows = {}
     print(
@@ -241,6 +273,12 @@ def measure(args, root, launcher, commands, probe, summarize):
             )
         rows[name] = arms
         (args.out / "floor.json").write_text(json.dumps(rows, indent=2))
+    if "version" in rows:
+        print("\n### Beyond version (same image)\n")
+        print("|command|image|ΔIr|Δminor|Δmajor|Δcalls|Δstat|Δread B|")
+        print("|---|---|---:|---:|---:|---:|---:|---:|")
+        for row in version_deltas(rows, summarize):
+            print("|" + "|".join(map(str, row)) + "|")
     Path("utf-fixture").write_text("café\n", encoding="utf-8")
     checks = semantics(programs)
     checks["rust_localhost"] = resolver(root, False)

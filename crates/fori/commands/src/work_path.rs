@@ -14,14 +14,26 @@ pub(super) struct Parent<'a> {
 }
 
 pub(super) fn parent<'a>(root: &Path, name: &'a [u8]) -> Result<Parent<'a>> {
-    open_parent(root, name, None)
+    open_parent(root, name, Parents::Existing)
 }
 
 pub(super) fn destination<'a>(root: &Path, name: &'a [u8], source: &[u8]) -> Result<Parent<'a>> {
-    open_parent(root, name, Some(source))
+    open_parent(root, name, Parents::Destination(source))
 }
 
-fn open_parent<'a>(root: &Path, name: &'a [u8], source: Option<&[u8]>) -> Result<Parent<'a>> {
+/// Only during publication: moving a dirty file outside the cone may
+/// require materializing a previously skipped directory.
+pub(super) fn materialize_parent<'a>(root: &Path, name: &'a [u8]) -> Result<Parent<'a>> {
+    open_parent(root, name, Parents::Create)
+}
+
+enum Parents<'a> {
+    Existing,
+    Destination(&'a [u8]),
+    Create,
+}
+
+fn open_parent<'a>(root: &Path, name: &'a [u8], parents: Parents<'_>) -> Result<Parent<'a>> {
     RepoPath::new(name)?;
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
     let mut dir = fs::open(root, flags, Mode::empty()).map_err(|e| Error::io("open worktree", root, e.into()))?;
@@ -29,8 +41,15 @@ fn open_parent<'a>(root: &Path, name: &'a [u8], source: Option<&[u8]>) -> Result
     let leaf = OsStr::from_bytes(parts.next_back().ok_or_else(|| Error::invalid("empty path"))?);
     for part in parts {
         let sub = OsStr::from_bytes(part);
-        dir = fs::openat(&dir, sub, flags, Mode::empty()).map_err(|e| {
-            if let Some(source) = source
+        let mut opened = fs::openat(&dir, sub, flags, Mode::empty());
+        if matches!(parents, Parents::Create) && matches!(opened, Err(Errno::NOENT)) {
+            match fs::mkdirat(&dir, sub, Mode::from_raw_mode(0o777)) {
+                Ok(()) | Err(Errno::EXIST) => opened = fs::openat(&dir, sub, flags, Mode::empty()),
+                Err(e) => return Err(Error::io("create directory", sub, e.into())),
+            }
+        }
+        dir = opened.map_err(|e| {
+            if let Parents::Destination(source) = parents
                 && matches!(e, Errno::NOENT | Errno::NOTDIR | Errno::LOOP)
             {
                 // O_NOFOLLOW on a symlink can produce either ELOOP or ENOTDIR.

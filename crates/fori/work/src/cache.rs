@@ -51,6 +51,13 @@ pub fn status_scan<H: HashKind>(
     mode: Untracked,
     time: Timestamp,
 ) -> Result<(Scan, CacheUpdate)> {
+    let listing = mode != Untracked::No;
+    let _status = listing.then(|| fori_core::trace::region("status", "untracked"));
+    let _dir = listing.then(|| fori_core::trace::region("dir", "read_directory"));
+    if listing {
+        // This routine always lists from the worktree root.
+        fori_core::trace::data("read_directory", "path", "");
+    }
     // UNTR only records paths that survived ignore processing.
     if mode == Untracked::Unfiltered {
         return Ok((scan(repo, image, mode)?, CacheUpdate::Keep));
@@ -118,14 +125,21 @@ pub fn status_scan<H: HashKind>(
     });
     let initialize = stored.as_ref().is_none_or(|c| c.directories.is_empty() || c.header.dir_flags != header.dir_flags);
     let mut cache = Recorder::new(old, time, repo.policies()?.stat.nanoseconds);
+    if let Some(saved) = &stored {
+        cache.stats.ignores = usize::from(saved.header.info_exclude.1 != header.info_exclude.1)
+            + usize::from(saved.header.excludes_file.1 != header.excludes_file.1);
+    }
     let mut result = scan::image_listing(repo, image, mode, rules.clone(), Some(&mut cache))?;
     if cache.lost_witness {
         // A normal-mode directory may have stopped after one child supplied
         // proof of non-emptiness. If that proof disappeared, siblings that
         // were never visited may still contain files. Rebuild before output.
+        let stats = cache.stats;
         cache = Recorder::new(None, time, repo.policies()?.stat.nanoseconds);
+        cache.stats = stats;
         result = scan::image_listing(repo, image, mode, rules, Some(&mut cache))?;
     }
+    cache.stats.report();
     if !cache.changed && !initialize {
         return Ok((result, CacheUpdate::Keep));
     }
@@ -162,7 +176,29 @@ impl<H: HashKind> Row<H> {
         Ok(())
     }
 }
+#[derive(Default)]
+struct Stats {
+    nodes: usize,
+    ignores: usize,
+    directories: usize,
+    opened: usize,
+}
+
+impl Stats {
+    fn report(&self) {
+        for (key, value) in [
+            ("node-creation", self.nodes),
+            ("gitignore-invalidation", self.ignores),
+            ("directory-invalidation", self.directories),
+            ("opendir", self.opened),
+        ] {
+            fori_core::trace::number("read_directory", key, value);
+        }
+    }
+}
+
 pub(crate) struct Recorder<'a, H: HashKind> {
+    stats: Stats,
     old: Option<&'a UntrackedCache<'a, H>>,
     parent: Option<usize>,
     time: Timestamp,
@@ -189,12 +225,25 @@ impl<H: HashKind> Visit<H> {
 }
 impl<'a, H: HashKind> Recorder<'a, H> {
     fn new(old: Option<&'a UntrackedCache<'a, H>>, time: Timestamp, nanos: bool) -> Self {
-        Self { old, time, nanos, parent: None, rows: Vec::new(), changed: false, lost_witness: false }
+        Self {
+            old,
+            time,
+            nanos,
+            parent: None,
+            rows: Vec::new(),
+            changed: false,
+            lost_witness: false,
+            stats: Stats::default(),
+        }
     }
     pub(crate) fn fork(&self) -> Self {
         Self { parent: self.parent, ..Self::new(self.old, self.time, self.nanos) }
     }
     pub(crate) fn join(&mut self, other: Self) {
+        self.stats.nodes = self.stats.nodes.saturating_add(other.stats.nodes);
+        self.stats.ignores = self.stats.ignores.saturating_add(other.stats.ignores);
+        self.stats.directories = self.stats.directories.saturating_add(other.stats.directories);
+        self.stats.opened = self.stats.opened.saturating_add(other.stats.opened);
         self.changed |= other.changed;
         self.lost_witness |= other.lost_witness;
         self.rows.extend(other.rows)
@@ -266,6 +315,20 @@ impl<'a, H: HashKind> Recorder<'a, H> {
         // directory mtime is unchanged. Never reuse their old observations.
         self.parent = pos.filter(|_| saved.is_some_and(|d| d.ignore == ignore));
         let hit = valid && self.parent.is_some();
+        // Every miss in a successful listing opens the directory stream;
+        // a hit replays the saved names instead. The root is not a child node.
+        if !hit {
+            self.stats.opened = self.stats.opened.saturating_add(1);
+            if saved.is_none() && !path.is_empty() {
+                self.stats.nodes = self.stats.nodes.saturating_add(1);
+            }
+            if !valid && saved.is_some_and(|row| row.stat.is_some()) {
+                self.stats.directories = self.stats.directories.saturating_add(1);
+            }
+            if saved.and_then(|row| row.ignore) != ignore {
+                self.stats.ignores = self.stats.ignores.saturating_add(1);
+            }
+        }
         self.changed |= !hit;
         Ok(Visit {
             parent,

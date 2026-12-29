@@ -12,6 +12,7 @@ use std::io::Write;
 pub(super) struct Batches<'a, H: HashKind> {
     store: &'a ObjectStore<H>,
     pub(super) reader: Reader<'a, H>,
+    pub(super) display_only: bool,
     page: Batch<H>,
     ids: Vec<Id<H>>,
     widths: Vec<usize>,
@@ -33,6 +34,7 @@ fn blob<H: HashKind>(item: Item<H>) -> bool {
 
 fn body<'a, 'p: 'a, H: HashKind>(
     reader: &mut Reader<'_, H>,
+    display_only: bool,
     q: &'a Queue<H>,
     item: Item<H>,
     dirty: bool,
@@ -52,7 +54,13 @@ fn body<'a, 'p: 'a, H: HashKind>(
     }
     match results.next().ok_or_else(|| Error::corrupt("missing object result"))?? {
         Body::Bytes(ObjectKind::Blob, bytes) => Ok(bytes),
-        Body::Stream(id) if reader.read(&id, buf)? == ObjectKind::Blob => Ok(buf),
+        Body::Stream(id) => {
+            let kind = if display_only { reader.read_display(&id, buf)? } else { reader.read(&id, buf)? };
+            if kind != ObjectKind::Blob {
+                return Err(Error::corrupt("expected blob"));
+            }
+            Ok(buf)
+        }
         _ => Err(Error::corrupt("expected blob")),
     }
 }
@@ -62,6 +70,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
         Self {
             store,
             reader: store.reader(),
+            display_only: false,
             page: Batch::new(4 * 1024 * 1024),
             ids: Vec::new(),
             widths: Vec::new(),
@@ -115,7 +124,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
                     }
                 }
             }
-            let mut results = self.reader.read_into(&self.ids, &mut self.page);
+            let mut results = self.reader.read_for_display_if(self.display_only, &self.ids, &mut self.page);
             let mut sizes = self.widths.as_chunks::<2>().0.iter();
             for pair in group {
                 let widths = sizes.next().copied().unwrap_or([usize::MAX; 2]);
@@ -123,12 +132,29 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 let from = pair.from.clone().map(|r| name(&q.paths, r)).transpose()?;
                 let dirty = pair.dirty != *b"..";
                 let (old, new) = if unchanged_blob_stat(opts, pair) {
-                    let data = body(&mut self.reader, q, pair.old, false, &mut self.old, &mut results)?;
+                    let data =
+                        body(&mut self.reader, self.display_only, q, pair.old, false, &mut self.old, &mut results)?;
                     (data, data)
                 } else if opts.bodies() && pair.status != b'U' && (pair.old.id != pair.new.id || dirty) {
                     (
-                        body(&mut self.reader, q, pair.old, dirty && opts.reverse, &mut self.old, &mut results)?,
-                        body(&mut self.reader, q, pair.new, dirty && !opts.reverse, &mut self.new, &mut results)?,
+                        body(
+                            &mut self.reader,
+                            self.display_only,
+                            q,
+                            pair.old,
+                            dirty && opts.reverse,
+                            &mut self.old,
+                            &mut results,
+                        )?,
+                        body(
+                            &mut self.reader,
+                            self.display_only,
+                            q,
+                            pair.new,
+                            dirty && !opts.reverse,
+                            &mut self.new,
+                            &mut results,
+                        )?,
                     )
                 } else {
                     (b"".as_slice(), b"".as_slice())

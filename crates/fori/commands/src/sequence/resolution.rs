@@ -34,7 +34,7 @@ pub(crate) fn merge<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>)
             crate::pull::autostash::Saved::resume(ctx, id)
         })
         .transpose()?;
-    let raw = std::fs::read(&path).map_err(|e| Error::io("read", path, e))?;
+    let raw = crate::bounded::Budget::new(4096).file(&path)?;
     let id = Id::<H>::from_hex(raw.trim_ascii_end()).ok_or_else(|| Error::unsupported("multiple merge heads"))?;
     let objects = ctx.objects::<H>()?;
     let kind = objects.header(&id)?.0;
@@ -173,8 +173,7 @@ pub(super) fn finish<H: HashKind>(
         return Err(Error::invalid("HEAD changed during replay"));
     }
     let old = revision::tree(objects, tip, &mut Vec::new())?;
-    let path = ctx.repo.layout.git_dir.join("MERGE_MSG");
-    let mut text = std::fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
+    let mut text = crate::effects::message::Message::merge_text(ctx)?;
     let mut parents = vec![tip];
     let mut author = config.author()?;
     let committer = config.committer()?;

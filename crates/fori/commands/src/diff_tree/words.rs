@@ -328,11 +328,12 @@ impl Words {
         &self,
         text: &mut Workspace,
         file: &super::render::File<'_, H>,
-        options: fori_diff::text::Unified<'static>,
+        options: fori_diff::text::Unified<'_>,
         out: &mut Vec<u8>,
     ) -> Result<fori_diff::text::Stat> {
         let mut attrs = self.attrs.borrow_mut();
-        if let Attribute::Value(name) = attrs.query(file.path, false).get(b"diff")
+        if options.driver == "default"
+            && let Attribute::Value(name) = attrs.query(file.path, false).get(b"diff")
             && builtin::expression(name).is_some()
             && let Ok(driver) = std::str::from_utf8(name)
         {

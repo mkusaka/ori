@@ -80,7 +80,13 @@ pub(crate) fn history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore
     } else {
         None
     };
-    Ok(History::with_graph(store, overrides, graph))
+    let mut history = History::with_graph(store, overrides, graph);
+    if history.graph().is_some() {
+        let config = &ctx.repo.config;
+        let read = config.boolean("commitgraph.readchangedpaths", true)?;
+        history.set_changed_paths(config.integer("commitgraph.changedpathsversion", if read { -1 } else { 0 })?);
+    }
+    Ok(history)
 }
 
 fn peel<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<Option<Id<H>>> {

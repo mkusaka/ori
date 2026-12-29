@@ -353,13 +353,20 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     for task in tasks {
         let status = match task {
             Task::PackRefs => {
+                let _task = fori_core::trace::region("maintenance foreground", "pack-refs");
                 let mut args = vec!["--all".into(), "--prune".into()];
                 if run.auto {
                     args.push("--auto".into());
                 }
+                fori_core::trace::builtin("pack-refs", &args);
                 refs::pack(ctx, &args)?
             }
-            Task::Expire if expire => reflog::run(ctx, &["expire".into(), "--all".into()])?,
+            Task::Expire if expire => {
+                let _task = fori_core::trace::region("maintenance foreground", "reflog-expire");
+                let args = ["expire".into(), "--all".into()];
+                fori_core::trace::builtin("reflog", &args);
+                reflog::run(ctx, &args)?
+            }
             _ => continue,
         };
         if status != ExitStatus::Success {
@@ -373,6 +380,7 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
         match task {
             Task::Geometric => {
                 if let Some(prepared) = packs.take() {
+                    let _task = fori_core::trace::region("maintenance", "geometric-repack");
                     prepared.run(ctx, None)?;
                 }
             }

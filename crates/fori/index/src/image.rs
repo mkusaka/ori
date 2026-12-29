@@ -97,6 +97,7 @@ impl<H: HashKind> Image<H> {
         if self.delta.is_some() {
             return Err(Error::unsupported("split sparse index"));
         }
+        let _region = fori_core::trace::region("index", "ensure_full_index");
         let mut writer = self.sparse_writer(false)?;
         for slot in self.slots() {
             let entry = self.entry(slot)?;

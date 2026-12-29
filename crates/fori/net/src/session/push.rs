@@ -1,6 +1,6 @@
 //! receive-pack v0: no replay, even if the final response is lost.
 mod diagnostics;
-mod sideband;
+pub(super) mod sideband;
 use super::{Session, line};
 use crate::{
     invalid,
@@ -127,7 +127,11 @@ impl<H: HashKind> Session<H> {
             return Err(unsupported("receive-pack without report-status"));
         }
         if atomic && !self.caps.atomic {
-            return Err(unsupported("server does not support atomic push"));
+            // The peer explicitly declined the requested guarantee. Retrying
+            // through a different client cannot make this transaction atomic.
+            return Err(io::Error::other(fori_core::Error::invalid(
+                "the receiving end does not support --atomic push",
+            )));
         }
         if !self.caps.delete && deleting {
             return Err(unsupported("server does not support deletion"));
@@ -174,19 +178,33 @@ impl<H: HashKind> Session<H> {
     }
 
     pub fn push_options(
-        mut self,
+        self,
         diagnostics: Diagnostics,
         changes: &[Update<'_, H>],
         atomic: bool,
         options: &[&[u8]],
         write_pack: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<Reports<H>> {
+        let (reports, exit) = self.push_outcome(diagnostics, changes, atomic, options, write_pack)?;
+        exit?;
+        Ok(reports)
+    }
+
+    /// A complete status stream can be followed by a failing transport exit.
+    /// An incomplete stream never yields reports, even for earlier commands.
+    pub fn push_outcome(
+        mut self,
+        diagnostics: Diagnostics,
+        changes: &[Update<'_, H>],
+        atomic: bool,
+        options: &[&[u8]],
+        write_pack: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<(Reports<H>, io::Result<()>)> {
         if !options.is_empty() && !self.supports_push_options() {
             return Err(invalid("the receiving end does not support push options"));
         }
         if changes.is_empty() {
-            self.finish()?;
-            return Ok(Reports { statuses: Vec::new(), rewrites: HashMap::new() });
+            return Ok((Reports { statuses: Vec::new(), rewrites: HashMap::new() }, self.finish()));
         }
         self.check_push(atomic, changes.iter().any(|c| c.new.is_null()))?;
         let mut commands = Vec::new();
@@ -257,8 +275,7 @@ impl<H: HashKind> Session<H> {
         } else {
             report(input, changes, self.caps.report_v2)?
         };
-        self.upload.finish()?;
-        Ok(statuses)
+        Ok((statuses, self.upload.finish()))
     }
 }
 

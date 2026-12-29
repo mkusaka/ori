@@ -24,6 +24,27 @@ def correction(r):
     yield step('-c', 'help.autocorrect=immediate', 'recordexmaple', 'safe; argument')
 
 
+def build_details(r):
+    yield step('version', '--build-options')
+    yield step('--version', '--build-options')
+    yield step('version', '--build-options', '--no-build-options')
+
+
+def build_fields(r, args, data):
+    if '--no-build-options' in args:
+        return data
+    lines = data.splitlines()
+    for key in (b'cpu', b'SHA-1', b'SHA-256', b'zlib', b'rust'):
+        if not any(line.startswith(key + b': ') and line.partition(b': ')[2] for line in lines):
+            raise AssertionError(f'missing build field: {key}')
+    # The architecture spelling and linked libraries belong to the binary.
+    return b'\n'.join(line for line in lines if line.startswith((
+        b'git version ', b'sizeof-', b'shell-path:', b'default-ref-storage-format:', b'default-hash:')))
+
+
+build_details.observe = build_fields
+
+
 def reports(r):
     # The editor keeps the questionnaire, not host- and build-dependent diagnostics.
     r.env['GIT_EDITOR'] = 'f() { sed \'/^\\[System Info\\]/,$d\' "$1" >questions && cat questions >"$1"; }; f'
@@ -80,6 +101,35 @@ def diff_paths(r):
                'difftool', '--no-prompt', '--no-index')
     yield step(*outside, 'left', 'right')
     yield step(*outside, 'left', 'left')
+
+
+def path_endings(r):
+    r.write('.gitattributes', b'*.txt text=auto eol=crlf\nraw -text\n')
+    r.write('Sub/File.txt', b'one\ntwo\n')
+    r.write('raw', b'\0data\n')
+    r.write('missing', b'no newline')
+    r.setup('add', '.')
+    r.write('Sub/File.txt', b'one\r\ntwo\n')
+    r.write('new', b'untracked\r\n')
+    yield step('ls-files', '--eol', '-co', '-z')
+    yield step('--glob-pathspecs', '--icase-pathspecs', 'ls-files', '--eol', '-sz', '--', 'sub/**/*.TXT')
+    yield step('--glob-pathspecs', 'ls-files', '--', '*.txt')
+    yield step('--noglob-pathspecs', 'ls-files', '--', ':(glob)**/*.txt')
+    yield step('--literal-pathspecs', 'ls-files', '--', ':(glob)**/*.txt')
+
+
+def hunk_functions(r):
+    r.setup('config', 'diff.section.funcname', '!^static\n^Section .*')
+    r.setup('config', 'diff.symbol.funcname', '^obsolete')
+    r.setup('config', 'diff.symbol.xfuncname', '^[ ]*((static|public) .*)$')
+    r.write('.gitattributes', b'*.cfg diff=section\n*.src diff=symbol\n')
+    for name in ['a.cfg', 'b.src']:
+        r.write(name, b'Section outer\n  public inner\nstatic ignored\n  context\n  before\n')
+    r.setup('add', '.')
+    for name in ['a.cfg', 'b.src']:
+        r.write(name, b'Section outer\n  public inner\nstatic ignored\n  context\n  after\n')
+    yield step('diff', '-U1')
+    yield step('diff', '-W', '--', 'a.cfg')
 
 
 def merge_command(r):
@@ -155,5 +205,7 @@ def request(r):
 
 cases = {'tools.browser': browser, 'tools.substitution': substitution, 'tools.correction': correction,
          'tools.reports': reports, 'tools.diff-paths': diff_paths, 'tools.merge-command': merge_command,
+         'tools.build-details': build_details,
          'tools.request': request, 'tools.remote-metadata': remote_metadata,
+         'tools.path-endings': path_endings, 'tools.hunk-functions': hunk_functions,
          'tools.clone-options': clone_options, 'tools.object-filters': object_filters}

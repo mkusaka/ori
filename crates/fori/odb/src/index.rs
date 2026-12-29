@@ -2,7 +2,7 @@ mod reverse;
 #[cfg(test)]
 mod tests;
 use crate::table::{Fanout, Table};
-use fori_core::{Error, FileDigest, HashKind, Id, Result};
+use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
 use std::{
     path::{Path, PathBuf},
     sync::{OnceLock, atomic::AtomicBool},
@@ -14,6 +14,7 @@ pub struct Index<H: HashKind> {
     pub(super) checksum: Id<H>,
     pub(super) opened: OnceLock<(std::fs::File, u64)>,
     pub(super) verified: OnceLock<(PackStamp, Vec<u64>)>,
+    pub(super) repack: OnceLock<(PackStamp, Vec<ObjectKind>)>,
     bytes: Table,
     fan: Fanout,
     first: usize,
@@ -129,6 +130,7 @@ impl<H: HashKind> Index<H> {
             freshened: AtomicBool::new(false),
             opened: Default::default(),
             verified: Default::default(),
+            repack: Default::default(),
             reverse: Default::default(),
             rev: Default::default(),
         })
@@ -152,6 +154,19 @@ impl<H: HashKind> Index<H> {
         let Some((_, blobs)) = self.verified.get() else { return Ok(false) };
         let (row, found) = self.fan.search(&self.bytes, id.as_bytes(), self.first, self.stride)?;
         Ok(found && blobs.get(row / 64).is_some_and(|bits| bits & (1 << (row % 64)) != 0))
+    }
+    /// Repack only: the caller guards both identities around the walk.
+    /// CRC-checked chains prove a kind, not a freshly computed object ID.
+    /// The full verifier records only blobs, so other kinds can miss.
+    pub fn repack_kind(&self, id: &Id<H>) -> Result<Option<ObjectKind>> {
+        let Some((_, kinds)) = self.repack.get() else {
+            return Ok(self.verified_blob(id)?.then_some(ObjectKind::Blob));
+        };
+        let (row, found) = self.fan.search(&self.bytes, id.as_bytes(), self.first, self.stride)?;
+        Ok(if found { Some(*kinds.get(row).ok_or_else(invalid)?) } else { None })
+    }
+    pub fn repack_blob(&self, id: &Id<H>) -> Result<bool> {
+        Ok(self.repack_kind(id)? == Some(ObjectKind::Blob))
     }
     pub fn find(&self, id: &Id<H>) -> Result<Option<u64>> {
         let (i, found) = self.fan.search(&self.bytes, id.as_bytes(), self.first, self.stride)?;

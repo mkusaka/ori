@@ -83,6 +83,27 @@ impl<H: HashKind> Plan<H> {
         Ok(())
     }
 
+    pub(crate) fn mirror(&mut self, refs: &dyn RefStore<H>, remote: &HashMap<&[u8], Id<H>>) -> Result<()> {
+        let mut stale: std::collections::BTreeSet<_> =
+            remote.keys().copied().filter(|name| name.starts_with(b"refs/")).collect();
+        crate::ranges::ref_pages(refs, b"refs/", |page| {
+            for row in page.rows() {
+                stale.remove(row.name);
+                self.add(row.name, row.name, row.id, true)?;
+            }
+            Ok(())
+        })?;
+        // Resolved enumeration can omit broken symbolic refs. Their absence
+        // from the page is not permission to delete the remote counterpart.
+        for name in stale {
+            if refs.read(RefName::qualified(name)?)?.is_some() {
+                return Err(Error::invalid("local ref changed during mirror push"));
+            }
+            self.add(b"", name, Id::null(), true)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn expand(
         &mut self,
         ctx: &Context<'_>,

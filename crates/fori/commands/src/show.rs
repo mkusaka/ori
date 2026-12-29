@@ -10,11 +10,12 @@ pub(crate) struct Trees<'a, H: HashKind> {
     pub(crate) store: &'a ObjectStore<H>,
     reader: std::cell::RefCell<fori_odb::Reader<'a, H>>,
     pub(crate) single: bool,
+    pub(crate) display_only: bool,
 }
 
 impl<'a, H: HashKind> Trees<'a, H> {
     pub(crate) fn new(store: &'a ObjectStore<H>) -> Self {
-        Self { store, reader: std::cell::RefCell::new(store.reader()), single: false }
+        Self { store, reader: std::cell::RefCell::new(store.reader()), single: false, display_only: false }
     }
 
     /// The single-show tree walk is finished. Transfer its open packs,
@@ -26,7 +27,11 @@ impl<'a, H: HashKind> Trees<'a, H> {
     }
 
     fn read(&self, id: &Id<H>, out: &mut Vec<u8>) -> Result<ObjectKind> {
-        self.reader.try_borrow_mut().map_err(|_| Error::invalid("recursive tree read"))?.read(id, out)
+        let mut reader = self.reader.try_borrow_mut().map_err(|_| Error::invalid("recursive tree read"))?;
+        if !self.display_only {
+            return reader.read(id, out);
+        }
+        reader.read_display(id, out)
     }
 
     pub(crate) fn parent_tree(&self, id: Id<H>) -> Result<Id<H>> {

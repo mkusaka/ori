@@ -143,7 +143,7 @@ pub(super) fn run(
     if let Some(mut child) = pipe.child {
         drop(child.stdin.take());
         // The pager's status is not the status of the command it displayed.
-        child.wait().map_err(|e| Error::io("wait for pager", "pager", e))?;
+        fori_core::child::wait(&mut child).map_err(|e| Error::io("wait for pager", "pager", e))?;
     }
     flushed.and(result)
 }

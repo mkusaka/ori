@@ -332,12 +332,7 @@ impl<H: HashKind> Resolution<H> {
         update(ctx, machine.refs, b"HEAD", Expected::Id(before.tip), Change::Set(id), &log)?;
         state::finish_resolution(ctx, machine.refs)?;
         if self.purpose == Purpose::ContinueFold {
-            let path = ctx.repo.layout.git_dir.join("SQUASH_MSG");
-            if let Err(err) = std::fs::remove_file(&path)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(Error::io("remove", path, err));
-            }
+            state::discard(ctx, "SQUASH_MSG")?;
         }
         if machine.rerere {
             crate::rerere::record::<H>(ctx)?;

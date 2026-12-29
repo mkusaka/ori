@@ -81,13 +81,23 @@ impl Stamp {
 
 // Never add a .keep to an advertised pack. Git repack may already have
 // selected it for deletion but its pack-objects would then skip its IDs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verification {
+    Unchecked,
+    // A source CRC/header scan alone never authorizes removing a duplicate.
+    RepackSource,
+    // The installed pack and index matched a receipt from this producer.
+    RepackOutput,
+    Full,
+}
+
 pub(super) struct Pack<H: HashKind> {
     pub(super) path: PathBuf,
     pack: Stamp,
     index: Stamp,
     index_path: PathBuf,
     pub(super) catalog: PackIndex<H>,
-    verified: bool,
+    verification: Verification,
 }
 impl<H: HashKind> Pack<H> {
     pub(super) fn size(&self) -> u64 {
@@ -103,20 +113,36 @@ impl<H: HashKind> Pack<H> {
         self.same_pack() && self.index.matches(&self.index_path)
     }
     pub(super) fn verified_unchanged(&self) -> bool {
-        self.verified && self.unchanged()
+        matches!(self.verification, Verification::Full | Verification::RepackOutput) && self.unchanged()
+    }
+    pub(super) fn source_unchanged(&self) -> bool {
+        matches!(self.verification, Verification::Full | Verification::RepackSource) && self.unchanged()
     }
     pub(super) fn verify(&mut self) -> Result<()> {
-        if !self.verified {
-            // Compare the scanned pack against the very index that will
-            // authorize removal. Don't allocate a second copy of the index.
-            let result = self.catalog.verify_contents();
-            if !self.unchanged() {
-                let stale = io::Error::new(io::ErrorKind::Interrupted, "pack changed during verification");
-                return Err(Error::io("verify pack", &self.path, stale));
-            }
-            result?;
-            self.verified = true;
+        if self.verification == Verification::Full {
+            return Ok(());
         }
+        let result = self.catalog.verify_contents();
+        self.record(Verification::Full, result)
+    }
+    pub(super) fn verify_source(&mut self) -> Result<()> {
+        if matches!(self.verification, Verification::Full | Verification::RepackSource) {
+            return Ok(());
+        }
+        let result = self.catalog.verify_repack_source();
+        self.record(Verification::RepackSource, result)
+    }
+    pub(super) fn verify_output(&mut self, receipt: &fori_odb::RepackReceipt<H>) -> Result<()> {
+        let result = self.catalog.verify_repack_output(receipt);
+        self.record(Verification::RepackOutput, result)
+    }
+    fn record(&mut self, proof: Verification, result: Result<()>) -> Result<()> {
+        if !self.unchanged() {
+            let stale = io::Error::new(io::ErrorKind::Interrupted, "pack changed during verification");
+            return Err(Error::io("verify pack", &self.path, stale));
+        }
+        result?;
+        self.verification = proof;
         Ok(())
     }
 }
@@ -180,7 +206,7 @@ fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, names: Nam
         let path = idx.with_extension("pack");
         let Some(pack) = Stamp::get(&path)? else { continue };
         let Some(index) = Stamp::get(&idx)? else { continue };
-        // Repack already inflated and verified the installed replacement.
+        // Repack already verified the installed replacement against its receipt.
         // Reuse that proof only for the identical file pair.
         if let Some(slot) = replacements.iter().position(|prior| {
             prior.path == path && prior.pack == pack && prior.index == index && prior.verified_unchanged()
@@ -194,7 +220,7 @@ fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, names: Nam
         if name != Some(catalog.checksum().hex().as_str().as_bytes()) {
             continue;
         }
-        packs.push(Pack { path, pack, index, index_path: idx, catalog, verified: false });
+        packs.push(Pack { path, pack, index, index_path: idx, catalog, verification: Verification::Unchecked });
     }
     Ok(packs)
 }
@@ -214,6 +240,36 @@ pub(super) fn inspect_candidate<H: HashKind>(
             Ok(None)
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Keep a receipt only for directories where we actually removed a loose
+/// object. A pre-existing empty fanout may be a writer's staging target.
+#[derive(Default)]
+pub(super) struct Touched(std::collections::BTreeMap<PathBuf, (u64, u64)>);
+
+impl Touched {
+    pub(super) fn unlink(&mut self, path: &Path) -> io::Result<()> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        if self.0.contains_key(parent) {
+            return fs::remove_file(path);
+        }
+        let dir = parent.symlink_metadata()?;
+        if !dir.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        fs::remove_file(path)?;
+        self.0.insert(parent.to_owned(), (dir.dev(), dir.ino()));
+        Ok(())
+    }
+
+    pub(super) fn finish(self) {
+        for (path, identity) in self.0 {
+            if path.symlink_metadata().is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == identity) {
+                // Nonrecursive rmdir: another writer may have populated it.
+                let _ = fs::remove_dir(path);
+            }
+        }
     }
 }
 
@@ -242,7 +298,9 @@ pub(super) fn duplicates_with<H: HashKind>(
                 continue;
             }
             let Some(stamp) = Stamp::get(path)? else { break };
-            if let Err(err) = pack.verify() {
+            if pack.verification != Verification::RepackOutput
+                && let Err(err) = pack.verify()
+            {
                 if !pack.unchanged() {
                     // No longer a basis for deletion. Leave the loose copy alone.
                     break;
@@ -259,6 +317,7 @@ pub(super) fn duplicates_with<H: HashKind>(
     let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
     let mut path = PathBuf::new();
     let mut marker = PathBuf::new();
+    let mut touched = Touched::default();
     for (id, stamp, slot) in candidates {
         let hex = id.hex();
         let Some((prefix, name)) = hex.as_str().split_at_checked(2) else { continue };
@@ -284,13 +343,12 @@ pub(super) fn duplicates_with<H: HashKind>(
             && Stamp::get(&marker).is_ok_and(|m| m.is_none())
             && stamp.matches(&path)
             && pack.verified_unchanged()
-            && let Err(err) = fs::remove_file(&path)
+            && let Err(err) = touched.unlink(&path)
         {
             eprintln!("warning: cannot remove {}: {err}", path.display());
         }
     }
-    // Keep empty fanout directories. A writer may already have checked
-    // one before migrating its first loose object into it.
+    touched.finish();
     Ok(ExitStatus::Success)
 }
 
@@ -298,6 +356,33 @@ pub(super) fn duplicates_with<H: HashKind>(
 mod tests {
     use super::*;
     use fori_odb::{PackOptions, ReceiveOptions, StoreOptions};
+
+    #[test]
+    fn only_empty_unchanged_touched_fanouts() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("fori-fanout-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let mut touched = Touched::default();
+        for dir in ["aa", "bb", "cc", "dd"] {
+            let parent = root.join(dir);
+            fs::create_dir(&parent)?;
+            let path = parent.join("a".repeat(38));
+            if dir == "aa" {
+                assert!(touched.unlink(&path).is_err());
+                continue;
+            }
+            fs::write(&path, b"test")?;
+            touched.unlink(&path)?;
+        }
+        fs::rename(root.join("bb"), root.join("saved"))?;
+        fs::create_dir(root.join("bb"))?;
+        fs::write(root.join("cc/new"), b"writer")?;
+        touched.finish();
+        assert!(root.join("aa").is_dir());
+        assert!(root.join("bb").is_dir());
+        assert_eq!(fs::read(root.join("cc/new"))?, b"writer");
+        assert!(!root.join("dd").exists());
+        fs::remove_dir_all(root)
+    }
 
     #[test]
     fn loose_moved_to_pack() -> std::result::Result<(), Box<dyn std::error::Error>> {

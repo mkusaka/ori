@@ -150,7 +150,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let store = ctx.objects::<H>()?;
+    let store = ctx.display_objects::<H>()?;
     let mut mapping = mailmap::Mapping::default();
     let mut filtered = Vec::new();
     let switch = |arg: &OsString| match arg.as_bytes() {
@@ -378,7 +378,21 @@ impl Batch<'_> {
         let mut answers = Answers { reader: store.reader(), replacements: &replacements, bytes: Vec::new() };
         if self.all {
             for id in store.all_ids()? {
-                self.emit(ctx, store, (id, None, b""), b"", self.mode == Mode::Contents, &mut answers)?;
+                let contents = self.mode == Mode::Contents;
+                if let Err(err) = self.emit(ctx, store, (id, None, b""), b"", contents, &mut answers) {
+                    // A failed check has emitted no bytes. Never append a missing
+                    // record to a partially streamed body or hide an output error.
+                    if contents
+                        || !matches!(
+                            err.reason(),
+                            Reason::Missing(_) | Reason::Corrupt(_) | Reason::Io { action: "read loose object", .. }
+                        )
+                    {
+                        return Err(err);
+                    }
+                    write!(ctx.out, "{id} missing").map_err(output_error)?;
+                    ctx.out.write_all(&[self.output]).map_err(output_error)?;
+                }
             }
             return Ok(());
         }

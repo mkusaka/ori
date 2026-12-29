@@ -19,6 +19,7 @@ struct Options {
     sparse: bool,
     ignore: bool,
     specs: Vec<Spec>,
+    whole_directory: Option<Vec<u8>>,
 }
 
 enum Spec {
@@ -70,7 +71,25 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let (mut input, mut decoded) = (Vec::new(), Vec::new());
     add::file_paths(ctx, file, nul, &mut input, &mut decoded, &mut words)?;
-    for word in words {
+    // A literal recursive removal and a plain directory/* can both
+    // consume one sparse-directory row without reading its children.
+    if opts.sparse
+        && let [word] = words.as_slice()
+        && !word.starts_with(b":")
+        && !word.starts_with(b"/")
+        && ["GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none())
+        && let Some(dir) = word.strip_suffix(b"/*").or_else(|| opts.recursive.then_some(*word))
+        && !dir.iter().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
+    {
+        let mut path = add::normalize(&ctx.repo.layout.prefix, dir)?;
+        if !path.is_empty() {
+            path.push(b'/');
+            opts.whole_directory = Some(path);
+        }
+    }
+    for &word in &words {
         if word.is_empty() {
             return Err(Error::invalid(
                 "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
@@ -97,15 +116,51 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Ok(ExitStatus::Usage);
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => remove::<Sha1>(ctx, &opts),
-        Format::Sha256 => remove::<Sha256>(ctx, &opts),
+        Format::Sha1 => remove::<Sha1>(ctx, &opts, &words),
+        Format::Sha256 => remove::<Sha256>(ctx, &opts, &words),
     }
 }
 
-fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
+fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -> Result<ExitStatus> {
     let root = ctx.root()?.to_owned();
+    if let Some(dir) = &opts.whole_directory
+        && ctx.repo.config.boolean("index.sparse", false)?
+    {
+        let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        if base.index.extension(b"sdir").is_some()
+            && base.index.cursor().get(dir, 0)?.is_some_and(|entry| entry.mode == 0o040000 && entry.flags.skip_worktree)
+        {
+            let path = dir.strip_suffix(b"/").ok_or_else(|| Error::invalid("sparse directory"))?;
+            let tree = fori_work::checkout::Worktree::open(&root, &ctx.repo.config)?;
+            if tree.stat(fori_core::RepoPath::new(path)?)?.is_none() {
+                let mut updates = working::Updates::for_image(&base);
+                updates.push(dir, working::Action::Remove);
+                let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
+                if !opts.quiet {
+                    for part in [b"rm '".as_slice(), dir, b"'\n"] {
+                        ctx.out.write_all(part).map_err(output_error)?;
+                    }
+                }
+                if !opts.dry {
+                    checked.publish(ctx)?;
+                }
+                return Ok(ExitStatus::Success);
+            }
+        }
+    }
     let (base, recollapse) = Snapshot::<H>::for_sparse_edit(ctx, opts.sparse)?;
     let sparse = base.index.extension(b"sdir").is_some();
+    if !opts.sparse
+        && let [original] = words
+        && let [Spec::Literal { path, directory: false }] = opts.specs.as_slice()
+        && base.index.cursor().get(path, 0)?.is_some_and(|e| e.flags.skip_worktree)
+    {
+        if opts.ignore {
+            return Ok(ExitStatus::Success);
+        }
+        crate::sparse_checkout::rejected(ctx, original)?;
+        return Ok(ExitStatus::Failure);
+    }
     let policy = working::policy(ctx)?;
     let objects = ctx.objects::<H>()?;
     let scan = fori_work::scan(&ctx.repo, &base.index, Untracked::No)?;
@@ -124,7 +179,10 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
                         continue;
                     }
                     if !opts.recursive && path != entry.path {
-                        return Err(Error::invalid("not removing recursively without -r"));
+                        return Err(Error::invalid(format!(
+                            "not removing '{}' recursively without -r",
+                            String::from_utf8_lossy(path)
+                        )));
                     }
                 }
                 Spec::Pattern(pattern) if !pattern.matches(entry.path, None)? => continue,
@@ -137,14 +195,14 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
             continue;
         }
         if (entry.flags.skip_worktree && !opts.sparse)
-            || entry.mode == 0o160000
-            || (entry.stage != 0 && (sparse || actual.is_some()))
+            || (entry.mode == 0o160000 && !opts.cached)
+            || (entry.stage != 0 && (sparse || (actual.is_some() && !(opts.cached && opts.force))))
             || actual.is_some_and(|f| !matches!(f.mode & 0o170000, 0o100000 | 0o120000 | 0o040000))
         {
             return Err(Error::unsupported("rm populated conflict, sparse or submodule path"));
         }
-        // A missing conflicted file is resolved by one removal, not one
-        // edit per stage. Splice records the displaced stages in REUC.
+        // A conflicted name needs one removal, not one per stage. Forced
+        // --cached never touches the worktree; splice saves the stages in REUC.
         if entry.stage != 0 && files.last().is_some_and(|(prior, _, _)| prior.path == entry.path) {
             continue;
         }
@@ -174,6 +232,12 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
             }
             Ok(())
         })?;
+    }
+    // A populated submodule whose recorded tip differs from HEAD needs
+    // a child repository check before dropping that staged tip.
+    if !opts.force && files.iter().any(|(entry, actual, staged)| entry.mode == 0o160000 && *staged && actual.is_some())
+    {
+        return Err(Error::unsupported("rm staged populated submodule"));
     }
     working::preflight_racy(&base, &mut cleaner)?;
     let hints = ctx.repo.config.boolean("advice.rmhints", true)?;

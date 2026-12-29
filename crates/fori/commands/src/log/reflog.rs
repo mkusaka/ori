@@ -101,7 +101,7 @@ pub(crate) fn show<H: HashKind>(
         return Ok(ExitStatus::Success);
     }
     let log = refs.reflog(reference)?;
-    let store = ctx.objects::<H>()?;
+    let store = ctx.display_objects::<H>()?;
     let minimum = revision::minimum(&ctx.repo.config, &store)?;
     let mut line = Vec::new();
     let mut raw = Vec::new();

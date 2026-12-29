@@ -196,6 +196,7 @@ type Catalog<H> = Arc<Snapshot<H>>;
 #[derive(Default)]
 pub(super) struct Packs<H: HashKind> {
     midx: super::midx::ReadPolicy,
+    pub(super) report: Option<fn(&str)>,
     catalog: RwLock<Option<Catalog<H>>>,
     cache: Mutex<Cache<H>>,
     scratch: Mutex<Option<Scratch<H>>>,
@@ -205,6 +206,7 @@ impl<H: HashKind> ObjectStore<H> {
     /// lookup. Never reuse a snapshot built under another policy.
     pub fn configure_midx_reader(&mut self, enabled: bool, report: fn(&str)) -> Result<()> {
         *self.packs.catalog.get_mut().map_err(|_| invalid())? = None;
+        self.packs.report = Some(report);
         self.packs.midx =
             if enabled { super::midx::ReadPolicy::Display(report) } else { super::midx::ReadPolicy::Disabled };
         Ok(())
@@ -234,8 +236,15 @@ impl<H: HashKind> ObjectStore<H> {
                 if !pack.is_file() {
                     continue;
                 }
-                if let Some(index) = Index::open(pack, &idx)? {
-                    indexes.push(index);
+                match Index::open(pack, &idx) {
+                    Ok(Some(index)) => indexes.push(index),
+                    Ok(None) => (),
+                    Err(err) => match (self.packs.report, err.reason()) {
+                        (Some(report), fori_core::Reason::Corrupt(_)) => {
+                            report(&format!("ignoring index '{}': {err}", idx.display()));
+                        }
+                        _ => return Err(err),
+                    },
                 }
             }
             if let Some(m) = self.packs.midx.load(&path, &indexes)? {

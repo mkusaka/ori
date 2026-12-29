@@ -100,6 +100,47 @@ pub fn advertised_sid() -> Option<&'static str> {
     ADVERTISED.get().map(String::as_str)
 }
 
+/// Collect locally during traversal; merge once, never lock per tree.
+#[derive(Default)]
+pub struct Bloom {
+    pub missing: usize,
+    pub maybe: usize,
+    pub negative: usize,
+    pub false_positive: usize,
+}
+static BLOOM: OnceLock<fn(&Bloom)> = OnceLock::new();
+type Metrics = fn(&str, &str, &[(&str, u64)]);
+static METRICS: OnceLock<Metrics> = OnceLock::new();
+
+pub fn install_metrics(send: Metrics) {
+    let _ = METRICS.set(send);
+}
+
+/// A Trace2 data_json object, without any raw JSON from callers.
+pub fn metrics(category: &str, key: &str, values: &[(&str, u64)]) {
+    if let Some(send) = METRICS.get() {
+        send(category, key, values);
+    }
+}
+
+pub fn install_bloom(send: fn(&Bloom)) {
+    let _ = BLOOM.set(send);
+}
+
+pub fn bloom() -> Option<Bloom> {
+    BLOOM.get().map(|_| Bloom::default())
+}
+
+impl Drop for Bloom {
+    fn drop(&mut self) {
+        if (self.missing != 0 || self.maybe != 0 || self.negative != 0)
+            && let Some(send) = BLOOM.get()
+        {
+            send(self);
+        }
+    }
+}
+
 type Counts = std::collections::BTreeMap<(&'static str, &'static str), u64>;
 static COUNTS: std::sync::Mutex<Counts> = std::sync::Mutex::new(Counts::new());
 

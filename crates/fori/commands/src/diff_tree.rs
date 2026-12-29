@@ -1,6 +1,7 @@
 //! Shared tree and index comparison driver. Only rename selection and aggregate
 //! output require a complete queue; raw and patch output can drain by page.
 mod batch;
+mod binary;
 mod check;
 pub(crate) mod colour;
 mod combined;
@@ -14,6 +15,7 @@ pub(crate) mod options;
 mod pickaxe;
 pub(crate) mod queue;
 mod render;
+mod rewrite;
 pub(crate) mod stats;
 mod stream;
 mod words;
@@ -313,6 +315,7 @@ impl<H: HashKind> Output<'_, H> {
             && self.opts.drivers.is_none()
             && !self.opts.moved.active()
             && !self.opts.pickaxe_all
+            && !self.opts.statuses.all_or_none()
             && !(self.opts.patch && self.opts.names != Names::None)
             && self.queue.pairs.len() >= 64
         {
@@ -326,6 +329,22 @@ impl<H: HashKind> Output<'_, H> {
         }
         let opts = self.opts;
         self.queue.detect(self.store, opts.detection, opts.threshold, opts.limit)?;
+        // A delete/add pair can become a rename, and an unchanged source a copy.
+        // Only final pair statuses participate in --diff-filter.
+        if opts.statuses.active() {
+            if opts.statuses.all_or_none() {
+                if !self.queue.pairs.iter().any(|p| opts.statuses.matches(p.status)) {
+                    self.queue.clear();
+                    return Ok(());
+                }
+            } else {
+                self.queue.pairs.retain(|p| opts.statuses.matches(p.status));
+                if self.queue.pairs.is_empty() {
+                    self.queue.clear();
+                    return Ok(());
+                }
+            }
+        }
         if let Some(drivers) = &opts.drivers {
             drivers.total.set(self.queue.pairs.len());
         }
@@ -359,6 +378,7 @@ impl<H: HashKind> Output<'_, H> {
                 }
                 if let Some(quote) = opts.merge_summary {
                     crate::merge::stat::summary(&self.queue, &mut self.render.raw, quote)?;
+                    self.render.raw.append(&mut self.render.rewrites);
                 }
             }
             if !self.render.raw.is_empty() && !self.render.patch.is_empty() {
@@ -402,9 +422,9 @@ fn compare<H: HashKind>(
     paths: &Pathspec,
     destination: Option<&mut Vec<u8>>,
 ) -> Result<ExitStatus> {
-    let store = ctx.objects::<H>()?;
+    let store = if destination.is_some() { ctx.objects::<H>()? } else { ctx.display_objects::<H>()? };
     let mut buf = Vec::new();
-    let resolve = |name: &[u8]| revision::resolve::<H>(ctx, name).map(|r| r.id);
+    let resolve = |name: &[u8]| revision::resolve_in(ctx, name, &store).map(|r| r.id);
     let mut tree = |id| peel(&store, id, Peel::To(ObjectKind::Tree), &mut buf).map(|r| r.0);
     let mut header = None;
     let mut blobs = None;
@@ -426,8 +446,8 @@ fn compare<H: HashKind>(
         }
         (Command::Tree | Command::Diff, [old, new], false) => {
             let empty = fori_core::hash_object::<H>(ObjectKind::Tree, b"")?;
-            let left = revision::resolve::<H>(ctx, old)?;
-            let right = revision::resolve::<H>(ctx, new)?;
+            let left = revision::resolve_in(ctx, old, &store)?;
+            let right = revision::resolve_in(ctx, new, &store)?;
             if command == Command::Diff && left.id != empty && store.header(&left.id)?.0 == ObjectKind::Blob {
                 if right.id == empty || store.header(&right.id)?.0 != ObjectKind::Blob {
                     return Err(Error::invalid("expected two blobs"));
@@ -481,6 +501,12 @@ fn compare<H: HashKind>(
     } else {
         None
     };
+    if opts.harder
+        && opts.detection == Detection::Copies
+        && (blobs.is_some() || policy.is_some() || !opts.recursive || opts.cached && opts.reverse)
+    {
+        return Err(Error::unsupported("unchanged copies require a recursive tree or staged comparison"));
+    }
     let standalone = destination.is_none();
     // A standalone two-tree patch needs only the selected changed blobs.
     // Finish pathspec validation before asking a promisor for the batch;
@@ -541,13 +567,19 @@ fn compare<H: HashKind>(
     } else if opts.cached {
         let index = crate::ls_files::snapshot(&ctx.repo)?;
         let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
-        staged(&stage::Store(&store), before, &index.index, intent, |c| output.push(c))?;
+        staged(&stage::Store(&store), before, &index.index, intent, |c| {
+            if opts.deletions_only && stage::letter(c) != b'D' {
+                return Ok(());
+            }
+            output.push(c)
+        })?;
     } else if opts.recursive {
         tree_to_tree_with_limit(&stage::Store(&store), before, after, opts.max_depth, |c| output.push(c))
             .map_err(after_fetch)?;
     } else {
         top_level(&store, before, after, |c| output.push(c))?;
     }
+    output.queue.unchanged(&store, if opts.reverse { after } else { before }, paths, opts).map_err(after_fetch)?;
     output.flush().map_err(after_fetch)?;
     let changed = output.changed;
     let checked = output.render.check_failed;
@@ -833,6 +865,7 @@ impl LogDiff {
             header: None,
             changed: false,
         };
+        output.batches.display_only = trees.display_only;
         if let Some(path) = follow {
             tree_to_tree_with_limit(trees, before, Some(tree), self.opts.max_depth, |c| {
                 if c.path == path || c.after.is_none() {
@@ -858,6 +891,12 @@ impl LogDiff {
         if trees.single && !output.changed && self.opts.bodies() && !output.queue.pairs.is_empty() {
             output.batches.reader = trees.take_reader()?;
         }
+        output.queue.unchanged(
+            output.store,
+            if self.opts.reverse { Some(tree) } else { before },
+            &self.paths,
+            &self.opts,
+        )?;
         output.flush()?;
         Ok(output.changed)
     }

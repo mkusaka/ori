@@ -74,15 +74,18 @@ impl<H: HashKind> Reftable<H> {
 
     pub(super) fn batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
         page.clear();
-        let tables = self.pinned()?;
-        let mut lookup = self.lookup(&tables);
+        self.batch_from(&self.pinned()?, query, page)
+    }
+
+    fn batch_from(&self, tables: &[Member], query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
+        let mut lookup = self.lookup(tables);
         let (prefix, after) = match query {
             Query::Candidates(names) => return page.candidates(names, lookup),
             Query::Prefix { prefix, after } => (prefix, after),
         };
         let start = after.map_or(prefix, |a| a.max(prefix));
         let mut active = Vec::new();
-        for member in &tables {
+        for member in tables {
             let mut row = Cursor::<H>::default();
             if row.seek(&member.table, start)? {
                 active.push((member, row));
@@ -119,5 +122,64 @@ impl<H: HashKind> Reftable<H> {
             active.retain(|(_, row)| !row.key.is_empty());
         }
         Ok(Next::Done)
+    }
+
+    /// A failed stack open yields no names for listing, never a partial
+    /// stack (which could resurrect a deleted ref). Keep that policy out
+    /// of normal reads, verification, and all transaction preparation.
+    pub fn for_display(self) -> Result<impl RefStore<H>> {
+        let tables = match self.pinned() {
+            Ok(tables) => Some(tables),
+            Err(e) if e.is_not_found() || matches!(e.reason(), fori_core::Reason::Corrupt(_)) => None,
+            Err(e) => return Err(e),
+        };
+        Ok(Display { backend: self, tables })
+    }
+}
+
+struct Display<H: HashKind> {
+    backend: Reftable<H>,
+    tables: Option<Vec<Member>>,
+}
+
+impl<H: HashKind> RefStore<H> for Display<H> {
+    fn read_batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
+        page.clear();
+        self.backend.batch_from(self.tables.as_deref().unwrap_or_default(), query, page)
+    }
+
+    fn read(&self, name: RefName<'_>) -> Result<Option<crate::Target<H>>> {
+        self.backend.lookup(self.tables.as_deref().unwrap_or_default())(name)
+    }
+
+    fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
+        if self.tables.is_none() {
+            return Ok(crate::Reflog::from_bytes(Vec::new()));
+        }
+        self.backend.reflog(name)
+    }
+
+    fn reflog_names(&self) -> Result<Vec<Vec<u8>>> {
+        if self.tables.is_none() {
+            return Ok(Vec::new());
+        }
+        self.backend.reflog_names()
+    }
+
+    fn reflog_exists(&self, name: RefName<'_>) -> Result<bool> {
+        if self.tables.is_none() {
+            return Ok(false);
+        }
+        self.backend.reflog_exists(name)
+    }
+
+    fn prepare<'a>(&self, _: crate::Transaction<'a, H>) -> Result<crate::PreparedUpdate<'a>> {
+        Err(Error::invalid("cannot publish through a display view"))
+    }
+    fn prune_log(&self, _: RefName<'_>, _: crate::LogCut<H>, _: bool) -> Result<()> {
+        Err(Error::invalid("cannot prune through a display view"))
+    }
+    fn prune_log_update(&self, name: RefName<'_>, cut: crate::LogCut<H>, rewrite: bool) -> Result<()> {
+        self.prune_log(name, cut, rewrite)
     }
 }

@@ -49,7 +49,8 @@ pub(crate) fn spawn(ctx: &Context<'_>, command: &str, args: &[OsString]) -> Resu
         Ok(()) => Err(Error::invalid("bad maintenance acknowledgement")),
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
             // No task due, lock contention, or an error before detaching.
-            let status = child.wait().map_err(|e| Error::io("wait for maintenance", &binary, e))?;
+            let status =
+                fori_core::child::wait(&mut child).map_err(|e| Error::io("wait for maintenance", &binary, e))?;
             Ok(ExitStatus::Code(status.code().and_then(|n| u8::try_from(n).ok()).unwrap_or(1)))
         }
         Err(e) => Err(Error::io("wait for maintenance", &binary, e)),
@@ -57,6 +58,9 @@ pub(crate) fn spawn(ctx: &Context<'_>, command: &str, args: &[OsString]) -> Resu
 }
 
 pub(crate) fn release(log: Option<&Path>) -> Result<Option<Lock>> {
+    // The parent waits through foreground work. This acknowledgement, not
+    // the earlier re-exec, is the point where maintenance detaches.
+    let _detach = log.is_none().then(|| fori_core::trace::region("maintenance", "detach"));
     let null = File::options().write(true).open("/dev/null").map_err(|e| Error::io("open", "/dev/null", e))?;
     let lock = log.map(|path| Lock::take(path, FileMode::Normal)).transpose()?;
     rustix::stdio::dup2_stderr(lock.as_ref().map_or(&null, Lock::file))

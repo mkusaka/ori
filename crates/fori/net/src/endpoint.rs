@@ -1,7 +1,9 @@
 //! Resolve the transport before applying protocol policy or launching a child.
+mod proxy;
 use crate::process::{Service, Ssh, Upload, Version};
 use crate::session::Negotiated;
 use fori_core::{Error, Result};
+pub use proxy::Git;
 use std::process::Command;
 use std::{
     ffi::{OsStr, OsString},
@@ -15,6 +17,7 @@ pub enum Endpoint {
     Local(PathBuf),
     File(PathBuf),
     External(OsString),
+    Git(Git),
     Http,
     Ssh { host: OsString, port: Option<u16>, path: OsString },
 }
@@ -120,12 +123,15 @@ impl Endpoint {
         match scheme {
             b"https" => return Err(Error::unsupported("HTTPS is unavailable: no TLS provider selected")),
             b"http" => return Ok(Self::Http),
-            b"file" | b"ssh" | b"git+ssh" | b"ssh+git" => {}
+            b"git" | b"file" | b"ssh" | b"git+ssh" | b"ssh+git" => {}
             _ => return Err(Error::unsupported("remote URL scheme")),
         }
         let slash = uri.iter().position(|&c| c == b'/').ok_or_else(|| Error::invalid("missing repository path"))?;
         let (authority, path) = uri.split_at(slash);
         let path = decode(path)?;
+        if scheme == b"git" {
+            return Git::new(decode(authority)?, path).map(Self::Git);
+        }
         if scheme == b"file" {
             return Ok(Self::File(path.into()));
         }
@@ -137,6 +143,7 @@ impl Endpoint {
             Self::Local(_) | Self::File(_) => "file",
             Self::Ssh { .. } => "ssh",
             Self::External(_) => "ext",
+            Self::Git(_) => "git",
             Self::Http => "http",
         }
     }
@@ -211,6 +218,7 @@ impl Endpoint {
             }
             Self::Ssh { host, port, path } => ssh.service(host, *port, path, service, cwd)?,
             Self::External(command) => Upload::external(cwd, command, service.program())?,
+            Self::Git(git) => git.open(cwd, service)?,
             Self::Http => return Err(crate::unsupported("HTTP transport requires configured session")),
         };
         Negotiated::start(upload)

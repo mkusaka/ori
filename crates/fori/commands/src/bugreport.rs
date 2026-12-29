@@ -32,13 +32,12 @@ git version:
 // Known hook events from Git hook-list.h.
 const EVENTS: &str = "applypatch-msg commit-msg fsmonitor-watchman p4-changelist p4-post-changelist p4-pre-submit p4-prepare-changelist post-applypatch post-checkout post-commit post-index-change post-merge post-receive post-rewrite post-update pre-applypatch pre-auto-gc pre-commit pre-merge-commit pre-push pre-rebase pre-receive prepare-commit-msg proc-receive push-to-checkout receive-report reference-transaction sendemail-validate update";
 
-pub(super) const VERSION: &str = "git version 2.98.0 (fori)\nshell-path: /bin/sh\n";
-
 fn report(repo: Option<&Repository>) -> Result<String> {
     let uname = rustix::system::uname();
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "<unset>".into());
     let mut text = format!(
-        "{TEMPLATE}{VERSION}uname: {} {} {}\ncompiler info: Rust, zlib-rs\n$SHELL (typically, interactive shell): {}\n\n\n[Enabled Hooks]\n",
+        "{TEMPLATE}{}uname: {} {} {}\ncompiler info: Rust, zlib-rs\n$SHELL (typically, interactive shell): {}\n\n\n[Enabled Hooks]\n",
+        crate::version::build_options(),
         uname.sysname().to_string_lossy(),
         uname.release().to_string_lossy(),
         uname.machine().to_string_lossy(),
@@ -183,7 +182,7 @@ fn publish(
     }
     let mut file = fs::File::create_new(&path).map_err(|e| Error::io("create", &path, e))?;
     file.write_all(text.as_bytes()).map_err(|e| Error::io("write", &path, e))?;
-    drop(file);
+    fori_core::close(file).map_err(|e| Error::io("close", &path, e))?;
     eprintln!("Created new report at '{}'.", relative.display());
     let root = ctx.and_then(|c| c.repo.layout.worktree.as_deref()).unwrap_or(cwd);
     match crate::config::editor::launch(editor, root, &path, ctx) {

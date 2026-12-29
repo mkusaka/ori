@@ -25,6 +25,39 @@ def highlighting(r):
     yield step('diff', '--function-context')
 
 
+def multipart(r):
+    seed(r)
+    r.write('a', b'first\nadded\n')
+    r.setup('commit', '-qam', 'first step', '-m', 'diff --git this is body text')
+    r.write('new', b'new file\n')
+    r.setup('add', 'new')
+    r.setup('commit', '-qm', 'second step')
+    yield step('format-patch', '--stdout', '--attach', '--suffix=.diff', '-2')
+    yield step('format-patch', '--stdout', '--inline=example', '--numbered-files', '-2')
+    yield step('-c', 'format.subjectPrefix=TEST', 'format-patch', '--stdout', '--inline', '-1')
+
+
+def copies(r):
+    seed(r)
+    r.write('dir/original', b'first\nsecond\nthird\nfourth\n')
+    r.setup('add', 'dir')
+    r.setup('commit', '-qm', 'source')
+    r.write('target/copy', b'first\nsecond\nthird\nfourth\n')
+    r.write('target/edited', b'first\nsecond\nthird\nchanged\n')
+    r.setup('add', 'target')
+    yield step('diff', '--cached', '-C', '-C', '--numstat')
+    r.setup('commit', '-qm', 'copies')
+    yield step('diff', '--stat', '-C', '-C', 'HEAD^..HEAD')
+    yield step('diff', '--dirstat=0', '-C', '-C', 'HEAD^..HEAD')
+    yield step('diff', '--find-copies-harder', '--name-status', 'HEAD^', 'HEAD')
+    yield step('log', '-p', '-C', '-C', '-1')
+    yield step('log', '-p', '-Gchanged', '--pickaxe-all', '-1')
+    yield step('log', '-C', '-C', '--diff-filter', 'C', '--format=%s', '--name-status')
+    yield step('log', '--diff-filter=d', '--diff-filter=A', '--format=%s', '-1')
+    yield step('log', '--diff-filter=A*', '--format=%s', '--name-status')
+    yield step('diff', '-Gmissing', '--pickaxe-all', '--name-only', 'HEAD^', 'HEAD')
+
+
 def searches(r):
     seed(r)
     r.write('a', b'first\nsecond\n')
@@ -64,6 +97,20 @@ def external(r):
     r.setup('config', 'diff.color.command', 'echo distinct; exit 1;')
     yield step('diff', '--quiet')
     yield step('diff', '--exit-code')
+
+
+def binary(r):
+    seed(r)
+    r.write('a', b'=\n' + b'\x00\n' * 450)
+    r.setup('commit', '-qam', 'binary')
+    yield step('format-patch', '--no-binary', '--stdout', '-1')
+    r.write('a', b'=\n' + b'\x01\n' * 450)
+    yield step('diff', '-B')
+    yield step('diff', '-B', '--stat', '--summary')
+    yield step('diff', '-B', '--binary')
+    r.write('.gitattributes', b'a diff=convert\n')
+    r.setup('config', 'diff.convert.textconv', 'od -An -tx1')
+    yield step('diff', '-B')
 
 
 def conversion(r):
@@ -169,6 +216,19 @@ def combined(r):
     yield step('diff', '--patch-with-stat', 'result', 'left', 'right')
 
 
+def visual_roots(r):
+    seed(r)
+    tree = r.setup('rev-parse', 'HEAD^{tree}').strip().decode()
+    tips = [r.setup('commit-tree', tree, '-m', name).strip().decode() for name in ('alpha', 'beta', 'gamma')]
+    for flags in ([], ['--no-graph-indent'], ['--max-count=2']):
+        yield step('log', '--graph', '--format=%s%nbody', *flags, *tips)
+    yield step('log', '--graph', '--left-right', '--oneline', tips[0] + '...' + tips[1])
+    r.write('a', b'first\nsecond\n')
+    r.setup('commit', '-qam', 'second')
+    yield step('log', '--graph', '--stat=40,16', '-1')
+    yield step('format-patch', '--graph', '--stdout', '-1')
+
+
 def graph(r):
     seed(r)
     r.setup('branch', 'base')
@@ -220,6 +280,6 @@ def ranges(r):
     yield step('-c', 'diff.noprefix=true', 'range-diff', '--notes', '--notes=extra', 'first...second')
 
 
-cases = {'notes-output.combined': combined, 'notes-output.commentary': commentary, 'notes-output.highlighting': highlighting, 'notes-output.external': external, 'notes-output.conversion': conversion,
+cases = {'notes-output.multipart': multipart, 'notes-output.binary': binary, 'notes-output.visual-roots': visual_roots, 'notes-output.copies': copies, 'notes-output.combined': combined, 'notes-output.commentary': commentary, 'notes-output.highlighting': highlighting, 'notes-output.external': external, 'notes-output.conversion': conversion,
          'notes-output.graph': graph, 'notes-output.local-description': local_description, 'notes-output.ranges': ranges, 'notes-output.words': words, 'notes-output.searches': searches, 'notes-output.distribution': distribution,
          'notes-output.no-index': no_index}

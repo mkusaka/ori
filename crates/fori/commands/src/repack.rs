@@ -242,7 +242,7 @@ pub(super) struct Prepared<H: HashKind> {
 }
 impl<H: HashKind> Prepared<H> {
     pub(super) fn check_sources(&self) -> Result<()> {
-        if self.plan.old.iter().any(|old| !old.pack.verified_unchanged() || !unmarked(&old.pack.path)) {
+        if self.plan.old.iter().any(|old| !old.pack.source_unchanged() || !unmarked(&old.pack.path)) {
             return Err(Error::invalid("source pack changed before repack"));
         }
         Ok(())
@@ -456,15 +456,16 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     // Move one mandatory check before the walk. One lookup in the largest
     // retiring pack avoids chasing chains to identify blobs, without
     // multiplying the walk cost by the number of packs on a miss.
+    let single = packs.len() == 1;
     let verified = if retire {
         packs.iter_mut().filter(|p| !bases.contains(&p.path) && unmarked(&p.path)).max_by_key(|p| p.catalog.count())
     } else {
         None
     };
     let mut ids = if let Some(pack) = verified {
-        pack.verify()?;
-        let ids = prune::mark_for_pack(store, ctx, opts.expire_logs, &mut seen, Some(&pack.catalog))?;
-        if !pack.verified_unchanged() {
+        pack.verify_source()?;
+        let ids = prune::mark_for_pack(store, ctx, opts.expire_logs, &mut seen, Some((&pack.catalog, single)))?;
+        if !pack.source_unchanged() {
             let stale = io::Error::new(io::ErrorKind::Interrupted, "verified pack changed during walk");
             return Err(Error::io("mark for repack", &pack.path, stale));
         }
@@ -496,7 +497,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             }
             if retire {
                 let reverse = Stamp::get(&pack.path.with_extension("rev"))?;
-                pack.verify()?;
+                pack.verify_source()?;
                 old.push(Old { pack, reverse, ages: times, bitmap });
             }
         }
@@ -550,14 +551,21 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         None
     };
     let mut loose = HashMap::new();
-    for prior in &old {
+    for prior in &mut old {
+        let mut loosening = false;
         for i in 0..prior.pack.catalog.count() {
             let id = prior.pack.catalog.id(i)?;
             if skip.contains(&id) || (!seen.contains(&id) && (cruft.is_none() || opts.expiry != 0)) {
                 // Even expired objects get a durable replacement first.
                 // Only a fresh mark after retirement may remove that copy.
                 loose.insert(id, ages.age(&id));
+                loosening = true;
             }
+        }
+        // A loose replacement has no producer receipt. Preserve the full
+        // source proof as well as verification of the published loose file.
+        if loosening {
+            prior.pack.verify()?;
         }
     }
     if opts.bitmap && (!skip.is_empty() || store.dirs().nth(1).is_some()) {
@@ -624,7 +632,7 @@ fn geometry<H: HashKind>(root: &Path, factor: usize, retire: bool) -> Result<Rol
             set.insert(pack.catalog.id(pos)?);
         }
         if retire && i < cut {
-            pack.verify()?;
+            pack.verify_source()?;
             old.push(Old::for_expiry(pack)?);
         }
     }
@@ -779,7 +787,7 @@ fn apply<H: HashKind>(
             return Err(Error::invalid("bitmap pack changed"));
         }
         let prior = plan.old.iter().find(|old| old.pack.path == pack.path);
-        if prior.is_some_and(|old| !old.pack.verified_unchanged() || !unmarked(&old.pack.path)) {
+        if prior.is_some_and(|old| !old.pack.source_unchanged() || !unmarked(&old.pack.path)) {
             return Err(Error::invalid("bitmap source changed"));
         }
         let storage = ctx.storage()?;
@@ -835,12 +843,12 @@ fn apply<H: HashKind>(
         let mut inventory = catalogs::<H>(&dir)?;
         let expected = installed
             .iter()
-            .map(|p| (p.checksum, &plan.ids))
-            .chain(cruft_pack.iter().zip(&plan.cruft).map(|(p, cruft)| (p.checksum, &cruft.ids)));
-        for (sum, ids) in expected {
+            .map(|p| (p, &plan.ids))
+            .chain(cruft_pack.iter().zip(&plan.cruft).map(|(p, cruft)| (p, &cruft.ids)));
+        for (receipt, ids) in expected {
             let slot = inventory
                 .iter()
-                .position(|p| p.catalog.checksum() == sum)
+                .position(|p| p.catalog.checksum() == receipt.checksum)
                 .ok_or_else(|| Error::invalid("missing replacement pack"))?;
             let mut new = inventory.swap_remove(slot);
             // An identical output is already installed. Reuse the verified
@@ -858,7 +866,7 @@ fn apply<H: HashKind>(
                 }
                 new = old.pack;
             }
-            new.verify()?;
+            new.verify_output(receipt)?;
             for id in ids {
                 if new.catalog.find(id)?.is_none() {
                     return Err(Error::corrupt("replacement missing object"));
@@ -944,7 +952,7 @@ impl<H: HashKind> Old<H> {
                 && Stamp::get(&rev)? == self.reverse
                 && Stamp::get(&ages)? == self.ages
                 && Stamp::get(&bitmap)? == expected_bitmap
-                && self.pack.verified_unchanged())
+                && self.pack.source_unchanged())
         };
         if self.bitmap.is_some() {
             if !ready(self.bitmap)? {

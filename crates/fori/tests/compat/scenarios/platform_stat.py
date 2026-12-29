@@ -1,6 +1,9 @@
 """Worktree representation versus the mode and stat tuple kept in the index."""
 
+import hashlib
 import os
+from pathlib import Path
+import tempfile
 from . import step, status
 
 
@@ -14,6 +17,9 @@ def modes(r):
     (r.root / 'link').unlink()
     yield step('checkout-index', 'link')
     (r.root / 'exec').chmod(0o644)
+    # The two checkouts can straddle different one-second ctime ticks.
+    # Force both status runs to compare the bytes and refresh the stat.
+    os.utime(r.root / 'exec', (1550000000, 1550000000))
     yield status
     r.write('exec', b'changed\n')
     r.write('link', b'elsewhere')
@@ -50,5 +56,38 @@ def long_path(r):
     yield status
 
 
+def large_sizes(r):
+    # The compat snapshot reads every regular file. Keep the sparse worktree
+    # outside that walk and check its inode, length and allocation separately.
+    with tempfile.TemporaryDirectory() as work:
+        huge = Path(work) / 'huge'
+        r.env['GIT_WORK_TREE'] = work
+        r.env['GIT_DIR'] = str(r.root / '.git')
+        try:
+            for size in (1 << 32, (1 << 32) + 7):
+                with huge.open('wb') as f:
+                    f.truncate(size)
+                before = huge.stat()
+                assert before.st_size == size and before.st_blocks < 4096
+                yield step('add', '-N', 'huge')
+                yield step('ls-files', '--stage', '-z')
+                after = huge.stat()
+                assert os.path.samestat(before, after) and after.st_size == size
+                assert before.st_blocks == after.st_blocks and before.st_mtime_ns == after.st_mtime_ns
+                r.setup('read-tree', '--empty')
+        finally:
+            del r.env['GIT_WORK_TREE'], r.env['GIT_DIR']
+    oid = r.setup('hash-object', '-w', '--stdin', data=b'small').strip().decode()
+    r.setup('update-index', '--add', '--cacheinfo', '100644', oid, 'huge')
+    index = r.root / '.git/index'
+    original = index.read_bytes()
+    digest = hashlib.new(r.algo).digest_size
+    for stored in (1 << 31, 7, 0xffffffff):
+        # DIRC header + nine 32-bit fields precede the cached size.
+        body = original[:48] + stored.to_bytes(4, 'big') + original[52:-digest]
+        index.write_bytes(body + hashlib.new(r.algo, body).digest())
+        yield step('ls-files', '--debug')
+
+
 cases = {'platform.file-modes': modes, 'platform.stat-policy': stat_policy,
-         'platform.long-path': long_path}
+         'platform.long-path': long_path, 'platform.large-sizes': large_sizes}

@@ -9,9 +9,19 @@ use std::os::unix::ffi::OsStrExt;
 /// `false` means no pack was installed. All IDs in a successful request
 /// are verified before installation. A secondary remote can supply an
 /// object absent from the original clone remote, which Git tries last.
-pub(crate) fn ensure<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, mut ids: Vec<Id<H>>) -> Result<bool> {
+pub(crate) fn ensure<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, ids: Vec<Id<H>>) -> Result<bool> {
+    Ok(download(ctx, store, ids)?.is_some())
+}
+
+/// The destination may be a private store with the real store as an
+/// alternate. Keep the verified pack alive until the reader publishes it.
+pub(crate) fn download<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    mut ids: Vec<Id<H>>,
+) -> Result<Option<fori_odb::ReceivedPack<H>>> {
     if ids.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     ids.sort_unstable();
     ids.dedup();
@@ -19,7 +29,7 @@ pub(crate) fn ensure<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, mut
     store.probe(&ids, &mut present)?;
     let mut present = present.into_iter();
     ids.retain(|_| !present.next().unwrap_or(false));
-    let Some(&first) = ids.first() else { return Ok(false) };
+    let Some(&first) = ids.first() else { return Ok(None) };
     if std::env::var_os("GIT_NO_LAZY_FETCH").is_some_and(|v| !matches!(v.as_bytes(), b"0" | b"false" | b"no" | b"off"))
     {
         return Err(Reason::Missing(first.to_string()).into());
@@ -72,15 +82,16 @@ pub(crate) fn ensure<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, mut
                 Some(depth + 1),
             )?;
             let session = peer.list::<H>(|_| Ok(())).map_err(transport_error)?;
+            fori_core::trace::number("promisor", "fetch_count", ids.len());
             receive::fetch(&opts, session, None, &*refs, store, ids.iter().copied())
         };
         match attempt() {
-            Ok(pack) => return Ok(pack.is_some()),
+            Ok(pack) => return Ok(pack),
             Err(error) if matches!(error.reason(), Reason::Unsupported(_)) => return Err(error),
             Err(error) => last = Some((name, error)),
         }
     }
-    let Some((name, error)) = last else { return Ok(false) };
+    let Some((name, error)) = last else { return Ok(None) };
     eprintln!("fatal: {error}");
     Err(Error::invalid(format!("could not fetch {first} from promisor remote '{}'", String::from_utf8_lossy(name))))
 }

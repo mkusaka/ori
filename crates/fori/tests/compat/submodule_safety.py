@@ -192,6 +192,9 @@ def clone_rejections(root, outside, setup, flags, env, kind, fori):
     rejected(*update)
     rejected(*permit, 'submodule', 'add', '--name', '../outside', source, 'nested/sub')
     rejected(*permit, 'submodule', 'add', source, '../outside/new')
+    for branch in ('../outside', '-invalid', 'missing'):
+        rejected(*permit, 'submodule', 'add', '--branch', branch, source, 'another')
+    rejected(*permit, *update, '--jobs', '-1')
     for url in (f'ext::touch {marker}', f'!touch {marker}', '-bad', 'ssh://example.invalid/x'):
         write(url)
         rejected(*permit, *update)
@@ -212,6 +215,13 @@ def clone_rejections(root, outside, setup, flags, env, kind, fori):
     setup('-C', 'parent', 'update-index', '--add', '--cacheinfo', '160000', oid, 'nested/sub')
     rejected(*permit, *update)
     rejected(*permit, 'submodule', 'add', '--name', 'child', source, 'nested/sub')
+    # A failed second inspection must not publish the clean first child.
+    first = setup('-C', 'source', 'rev-parse', 'HEAD^').decode()
+    setup('-C', 'parent', 'update-index', '--add', '--cacheinfo', '160000', first, 'another')
+    with file.open('a') as f:
+        f.write(f'[submodule "first"]\n path = another\n url = {source}\n')
+    rejected(*permit, *update, '--jobs=2')
+    assert not (parent / 'another').exists() and not (parent / '.git/modules/first').exists()
     return count
 
 

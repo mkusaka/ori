@@ -16,6 +16,7 @@ use std::{
 pub(crate) mod cache;
 mod conflict;
 mod merge;
+pub(crate) mod rewrite;
 mod tree;
 use tree::load;
 
@@ -362,15 +363,28 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, spec: &[u8], opts: Options<'_>) -
             }
         }
     };
-    let tree = tree::write(&objects, notes)?;
     let verb = if removed { "removed" } else { "added" };
     let subject = format!("Notes {verb} by 'git notes {}'", String::from_utf8_lossy(action));
+    publish(ctx, &*store, &objects, (name, parent), notes, &subject, (&author, &committer))?;
+    Ok(status)
+}
+
+fn publish<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn fori_refs::RefStore<H>,
+    objects: &ObjectStore<H>,
+    (name, parent): (RefName<'_>, Option<Id<H>>),
+    notes: Notes<H>,
+    subject: &str,
+    (author, committer): (&[u8], &[u8]),
+) -> Result<()> {
+    let tree = tree::write(objects, notes)?;
     let mut raw = Vec::new();
     writeln!(raw, "tree {tree}").map_err(crate::output_error)?;
     if let Some(parent) = parent {
         writeln!(raw, "parent {parent}").map_err(crate::output_error)?;
     }
-    for part in [b"author ".as_slice(), &author, b"\ncommitter ", &committer, b"\n\n", subject.as_bytes(), b"\n"] {
+    for part in [b"author ".as_slice(), author, b"\ncommitter ", committer, b"\n\n", subject.as_bytes(), b"\n"] {
         raw.extend_from_slice(part);
     }
     let id = objects.write(ObjectKind::Commit, &raw)?;
@@ -382,8 +396,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, spec: &[u8], opts: Options<'_>) -
         follow: Follow::NoDeref,
         message: log.as_bytes(),
     };
-    refs::publish_as(ctx, &*store, &[edit], &committer)?;
-    Ok(status)
+    refs::publish_as(ctx, store, &[edit], committer)
 }
 
 fn copy_stream<H: HashKind>(ctx: &Context<'_>, notes: &mut Notes<H>, force: bool) -> Result<(bool, ExitStatus)> {

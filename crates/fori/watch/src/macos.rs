@@ -34,7 +34,7 @@ impl Service {
         let mut ps = Command::new("/bin/ps").env_clear().args(["-axo", "pid=,comm="]).stdout(Stdio::piped()).spawn()?;
         let mut data = Vec::new();
         let read = ps.stdout.take().ok_or_else(gap)?.take(8 << 20).read_to_end(&mut data);
-        let status = ps.wait()?;
+        let status = fori_core::child::wait(&mut ps)?;
         if !status.success() || read? >= 8 << 20 {
             return Err(gap());
         }
@@ -147,7 +147,7 @@ fn service_exit_is_a_gap() -> io::Result<()> {
     let mut child = Command::new("/bin/sh").args(["-c", "read line"]).stdin(Stdio::piped()).spawn()?;
     let service = Service::watch(child.id())?;
     service.check()?;
-    child.wait()?;
+    fori_core::child::wait(&mut child)?;
     assert!(service.check().is_err());
     Ok(())
 }

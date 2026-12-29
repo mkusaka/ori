@@ -2,7 +2,8 @@
 use crate::prune_packed::Stamp;
 use crate::{Context, ExitStatus, count_objects, fsck, prune_packed, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
-use fori_odb::ObjectStore;
+use fori_history::Graph;
+use fori_odb::{ObjectStore, PackIndex};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -95,14 +96,56 @@ pub(super) fn mark_for_pack<H: HashKind>(
     ctx: &Context<'_>,
     expire_logs: bool,
     seen: &mut HashSet<Id<H>>,
-    verified: Option<&fori_odb::PackIndex<H>>,
+    source: Option<(&PackIndex<H>, bool)>,
 ) -> Result<Vec<Id<H>>> {
     let mut operations = Vec::new();
-    let ids = expand(store, plan_roots(ctx, store, expire_logs, &mut operations)?, seen, verified)?;
-    for id in expand(store, operations, seen, verified)? {
+    let roots = plan_roots(ctx, store, expire_logs, &mut operations)?;
+    let verified = source.map(|(index, _)| index);
+    let ids = if let Some((index, true)) = source
+        && seen.is_empty()
+        && let Some(graph) = repack_graph::<H>(ctx)
+    {
+        // Even a checksummed graph can have wrong links. Never let a
+        // graph shortcut omit a single member of the retiring pack.
+        let attempt = expand(store, roots.clone(), seen, verified, Some(&graph));
+        drop(graph);
+        if let Ok(ids) = attempt
+            && seen.len() >= index.count()
+            && (0..index.count()).all(|row| index.id(row).is_ok_and(|id| seen.contains(&id)))
+        {
+            ids
+        } else {
+            seen.clear();
+            expand(store, roots, seen, verified, None)?
+        }
+    } else {
+        expand(store, roots, seen, verified, None)?
+    };
+    for id in expand(store, operations, seen, verified, None)? {
         seen.remove(&id);
     }
     Ok(ids)
+}
+
+fn repack_graph<H: HashKind>(ctx: &Context<'_>) -> Option<Graph<H>> {
+    let layout = &ctx.repo.layout;
+    if !ctx.repo.config.boolean("core.commitgraph", true).ok()?
+        || layout.common_dir.join("shallow").try_exists().ok()?
+        || layout.common_dir.join("info/grafts").try_exists().ok()?
+        || ["GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE"]
+            .iter()
+            .any(|key| ctx.repo.local_env(key).is_some())
+    {
+        return None;
+    }
+    let graph = Graph::open_for_repack(&layout.objects_dir)?;
+    let mut page = fori_refs::RefPage::default();
+    let query = fori_refs::Query::Prefix { prefix: b"refs/replace/", after: None };
+    let next = revision::refs::<H>(layout).ok()?.read_batch(query, &mut page).ok()?;
+    if next != fori_refs::Next::Done || page.rows().next().is_some() || page.broken().next().is_some() {
+        return None;
+    }
+    Some(graph)
 }
 
 fn plan_roots<H: HashKind>(
@@ -162,14 +205,15 @@ pub(super) fn mark<H: HashKind>(
     pending: Vec<Id<H>>,
     seen: &mut HashSet<Id<H>>,
 ) -> Result<Vec<Id<H>>> {
-    expand(store, pending, seen, None)
+    expand(store, pending, seen, None, None)
 }
 
 fn expand<H: HashKind>(
     store: &ObjectStore<H>,
     mut pending: Vec<Id<H>>,
     seen: &mut HashSet<Id<H>>,
-    verified: Option<&fori_odb::PackIndex<H>>,
+    verified: Option<&PackIndex<H>>,
+    graph: Option<&Graph<H>>,
 ) -> Result<Vec<Id<H>>> {
     let mut reader = store.reader();
     let mut bytes = Vec::new();
@@ -179,14 +223,28 @@ fn expand<H: HashKind>(
             continue;
         }
         order.push(id);
-        // Only a resolved, hashed object proves there are no links to
-        // follow. A referring tree's mode alone would not be sufficient.
-        if let Some(index) = verified
-            && index.verified_blob(&id)?
+        // A checked pack chain proves the type for this walk. Never
+        // infer that an object has no links from a referring tree mode.
+        let packed = match verified {
+            Some(index) => index.repack_kind(&id)?,
+            None => None,
+        };
+        if packed == Some(ObjectKind::Commit)
+            && let (Some(graph), Some(index)) = (graph, verified)
         {
-            continue;
+            let start = pending.len();
+            if graph.repack_links(id, &mut pending) {
+                // No graph edge can authorize a loose or borrowed object.
+                if pending.iter().skip(start).all(|link| index.find(link).is_ok_and(|pos| pos.is_some())) {
+                    continue;
+                }
+                pending.truncate(start);
+            }
         }
-        let (kind, _) = reader.header(&id)?;
+        let kind = match packed {
+            Some(kind) => kind,
+            None => reader.header(&id)?.0,
+        };
         if kind != ObjectKind::Blob {
             let actual = reader.read(&id, &mut bytes)?;
             if kind != actual {
@@ -446,14 +504,16 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
             ctx.line(format!("{id} {}", kind.name()).as_bytes())?;
         }
     }
+    let mut touched = prune_packed::Touched::default();
     for slot in order {
         let &(id, stamp, _) = victims.get(slot).ok_or_else(bad_plan)?;
         loose_path(root, id, &mut path)?;
         if !available(&path) || !stamp.matches(&path) {
             return Err(Error::invalid("prune candidate changed"));
         }
-        fs::remove_file(&path).map_err(|e| Error::io("prune loose object", &path, e))?;
+        touched.unlink(&path).map_err(|e| Error::io("prune loose object", &path, e))?;
     }
+    touched.finish();
     prune_packed::duplicates::<H>(ctx, opts.dry)
 }
 

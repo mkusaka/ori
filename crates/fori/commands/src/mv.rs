@@ -100,7 +100,15 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
     let dst = work_path::destination(root, &dest, from)?;
     match fs::statat(&dst.dir, dst.leaf, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(s) if s.st_dev == stat.st_dev && s.st_ino == stat.st_ino => {
-            return Err(Error::unsupported("case-only or hardlinked move"));
+            // A single directory entry can change its spelling. Two hard
+            // links, in contrast, would make rename succeed without moving.
+            if s.st_nlink != 1
+                || stat.st_nlink != 1
+                || !from.eq_ignore_ascii_case(&dest)
+                || !ctx.repo.config.boolean("core.ignorecase", false)?
+            {
+                return Err(Error::unsupported("hardlinked or aliased move"));
+            }
         }
         Ok(s)
             if opts.force

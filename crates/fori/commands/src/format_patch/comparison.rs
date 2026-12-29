@@ -16,6 +16,7 @@ impl<'a> Comparison<'a> {
     pub(super) fn configure(&mut self, ctx: &Context<'_>) -> Result<()> {
         for (_, key, value) in ctx.repo.config.entries() {
             match key {
+                b"format.subjectprefix" if value.is_some() => (),
                 b"format.coverletter" => {
                     self.cover = if value == Some(b"auto") { None } else { Some(fori_repo::config_boolean(value)?) }
                 }

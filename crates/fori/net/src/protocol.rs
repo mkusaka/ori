@@ -153,6 +153,9 @@ pub(crate) fn fetch_with<H: HashKind>(
         Packet::Data(b"thin-pack\n").encode(&mut out)?;
     }
     Packet::Data(b"ofs-delta\n").encode(&mut out)?;
+    if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        Packet::Data(b"no-progress\n").encode(&mut out)?;
+    }
     if let Some(filter) = filter {
         Packet::Data(format!("filter {filter}\n").as_bytes()).encode(&mut out)?;
     }

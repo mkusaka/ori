@@ -1,3 +1,5 @@
+mod check;
+pub use check::RepackReceipt;
 mod families;
 mod install;
 mod matches;

@@ -367,10 +367,12 @@ impl<H: HashKind> Plan<'_, H> {
             let (_, first_skipped, _) = candidates.select_nth_unstable(limit);
             Some((*first_skipped, known))
         });
+        let (mut skipped, mut empty, mut large) = (0usize, 0usize, 0usize);
         let mut paths = Paths::default();
         let trees = Trees(std::cell::RefCell::new(store.reader()));
         for row in self.sorted() {
             if cutoff.is_some_and(|(first, known)| key(row) >= first && !known.contains(&row.id)) {
+                skipped = skipped.saturating_add(1);
                 // A repeated BIDX end offset denotes an absent filter, not
                 // a negative answer for every path.
                 put(&mut filters.ends, u32::try_from(filters.data.len() - 12).map_err(|_| too_large())?);
@@ -390,8 +392,33 @@ impl<H: HashKind> Plan<'_, H> {
                 None
             };
             paths.append(&trees, old, row.tree, version, &mut filters.data)?;
+            if paths.ranges.is_empty() {
+                empty = empty.saturating_add(1);
+            } else if paths.ranges.len() > 512 {
+                large = large.saturating_add(1);
+            }
             put(&mut filters.ends, u32::try_from(filters.data.len() - 12).map_err(|_| too_large())?);
         }
+        // This encoder recomputes even known rows. No filter is upgraded in place.
+        for (key, value) in [
+            ("filter-computed", self.rows.len().saturating_sub(skipped)),
+            ("filter-not-computed", skipped),
+            ("filter-trunc-empty", empty),
+            ("filter-trunc-large", large),
+            ("filter-upgraded", 0),
+        ] {
+            fori_core::trace::number("commit-graph", key, value);
+        }
+        fori_core::trace::metrics(
+            "bloom",
+            "settings",
+            &[
+                ("hash_version", u64::from(version)),
+                ("num_hashes", 7),
+                ("bits_per_entry", 10),
+                ("max_changed_paths", 512),
+            ],
+        );
         Ok(filters)
     }
 

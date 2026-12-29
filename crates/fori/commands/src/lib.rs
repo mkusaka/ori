@@ -210,6 +210,16 @@ impl Context<'_> {
         Ok(*self.storage.get_or_init(|| opts))
     }
 
+    /// Opt in only at display call sites. A corrupt optional accelerator
+    /// may be bypassed here, never for verification or mutation planning.
+    fn display_objects<H: HashKind>(&self) -> Result<ObjectStore<H>> {
+        let mut store = self.objects::<H>()?;
+        store.configure_midx_reader(self.repo.config.boolean("core.multipackindex", true)?, |msg| {
+            eprintln!("error: {msg}")
+        })?;
+        Ok(store)
+    }
+
     fn objects<H: HashKind>(&self) -> Result<ObjectStore<H>> {
         let layout = &self.repo.layout;
         let opts = self.storage()?;

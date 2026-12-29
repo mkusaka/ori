@@ -26,6 +26,19 @@ def stash_batch(r):
     yield step('ls-tree', '-rz', 'stash^3', '--', 'files/')
 
 
-cases = {'platform.sync-stash': stash_batch}
+def pruned_fanout(r):
+    data = b'pending after prune\n'
+    oid = r.setup('hash-object', '-w', '--stdin', data=data).strip().decode()
+    fanout = r.root / '.git/objects' / oid[:2]
+    (fanout / oid[2:]).unlink()
+    fanout.rmdir()
+    r.write('pending', data)
+    yield step('-c', 'core.fsync=loose-object', '-c', 'core.fsyncMethod=batch', 'add', 'pending')
+    yield step('cat-file', 'blob', oid)
+    yield step('commit', '-qm', 'publish')
+    yield step('ls-tree', 'HEAD')
+
+
+cases = {'platform.sync-stash': stash_batch, 'platform.pruned-fanout': pruned_fanout}
 for method in ('fsync', 'writeout-only', 'batch'):
     cases['platform.sync-' + method] = lambda r, m=method: sync_files(r, m)

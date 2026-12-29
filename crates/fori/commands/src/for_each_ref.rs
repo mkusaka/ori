@@ -32,6 +32,7 @@ struct Query<'a> {
     start_after: Option<&'a [u8]>,
     tests: Vec<(Test, &'a [u8])>,
     patterns: Vec<(&'a [u8], Pattern)>,
+    exclude: Vec<(&'a [u8], Pattern)>,
     tags: Option<crate::tag::Listing>,
     omit_empty: bool,
 }
@@ -44,6 +45,7 @@ impl<'a> Query<'a> {
         let mut start_after = None;
         let mut tests = Vec::new();
         let mut patterns = Vec::new();
+        let mut exclude = Vec::new();
         let mut omit_empty = false;
         let mut args = args.iter().map(|v| v.as_bytes()).peekable();
         let mut options = true;
@@ -62,6 +64,11 @@ impl<'a> Query<'a> {
                 b"--format" => template = required()?,
                 b"--count" => count = revision::number(required()?)?,
                 b"--start-after" => start_after = Some(required()?),
+                b"--exclude" => {
+                    let pattern = required()?;
+                    exclude.push((pattern, Pattern::new(pattern, true, false)));
+                }
+                b"--no-exclude" if value.is_none() => exclude.clear(),
                 b"--omit-empty" if value.is_none() => omit_empty = true,
                 b"--no-sort" if value.is_none() => sorts.clear(),
                 b"--sort" => {
@@ -106,6 +113,7 @@ impl<'a> Query<'a> {
             start_after,
             tests,
             patterns,
+            exclude,
             tags: None,
             omit_empty,
         })
@@ -313,8 +321,8 @@ fn list<H: HashKind>(
     mut q: Query<'_>,
     branches: Option<&crate::branch::List>,
 ) -> Result<ExitStatus> {
-    let store = ctx.objects::<H>()?;
-    let refs = revision::refs::<H>(&ctx.repo.layout)?;
+    let store = ctx.display_objects::<H>()?;
+    let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
     let prefix = branches.filter(|_| q.sorts.is_empty()).map_or(b"refs/".as_slice(), crate::branch::List::plain_prefix);
     let mut pages = Vec::new();
     ranges::ref_pages(refs.as_ref(), prefix, |page| {
@@ -464,12 +472,11 @@ fn list<H: HashKind>(
         if q.tags.as_ref().is_some_and(|tags| !tags.accepts(name)) {
             continue;
         }
-        if !q.patterns.is_empty()
-            && !q.patterns.iter().any(|(prefix, pattern)| {
-                pattern.matches(name)
-                    || name.strip_prefix(*prefix).is_some_and(|s| s.starts_with(b"/") || prefix.ends_with(b"/"))
-            })
-        {
+        let matches = |(prefix, pattern): &(&[u8], Pattern)| {
+            pattern.matches(name)
+                || name.strip_prefix(*prefix).is_some_and(|s| s.starts_with(b"/") || prefix.ends_with(b"/"))
+        };
+        if (!q.patterns.is_empty() && !q.patterns.iter().any(matches)) || q.exclude.iter().any(matches) {
             continue;
         }
         let id = reference.id;

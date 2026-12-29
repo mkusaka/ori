@@ -211,6 +211,26 @@ def recursive_fetch(r, pull=False):
     yield step('-C', '../copy', 'fetch', '--recurse-submodules', '--quiet')
 
 
+def recursive_names(r):
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    template = r.write('../templates/info/exclude', b'ignored\n').parent.parent
+    r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo, GIT_TEMPLATE_DIR=str(template))
+    for child in ('su:b', 'other'):
+        r.setup('init', '-q', '-b', 'main', child)
+        r.write(child + '/file', b'needle\n')
+        r.setup('-C', child, 'add', 'file')
+        r.setup('-C', child, 'commit', '-qm', 'initial')
+        r.setup('submodule', 'add', './' + child, child)
+    r.write('src/top', b'needle in parent\n')
+    r.setup('add', 'src')
+    r.setup('commit', '-qm', 'parent')
+    yield step('-C', 'src', 'grep', '--recurse-submodules', 'needle', '--', '..')
+    yield step('grep', '--recurse-submodules', 'needle', 'HEAD')
+    yield step('-c', 'protocol.file.allow=always', 'clone', '-q', '--recurse-submodules', '--jobs=2', '.', '../copy')
+    yield step('-C', '../copy', 'grep', '--recurse-submodules', 'needle', 'HEAD')
+    yield step('-C', '../copy', 'ls-files', '--recurse-submodules', '-s')
+
+
 def recursive_push(r):
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
     r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo)
@@ -256,7 +276,7 @@ def transfer_overrides(r):
 cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.readers': readers, 'nested.path-checkout': path_checkout, 'nested.transfer': transfer_overrides,
          'nested.directory-collision': directory_collision, 'nested.external-gitdir': external_gitdir,
          'nested.gitlink-slash': gitlink_slash, 'nested.recursive-fetch': recursive_fetch, 'nested.recursive-checkout': recursive_checkout,
-         'nested.recursive-push': recursive_push, 'nested.recursive-pull': lambda r: recursive_fetch(r, True),
+         'nested.recursive-names': recursive_names, 'nested.recursive-push': recursive_push, 'nested.recursive-pull': lambda r: recursive_fetch(r, True),
          'nested.merge-links': merge_links, 'nested.merge-no-base': lambda r: merge_links(r, True),
          'nested.merge-ff': lambda r: directory_collision(r, '--ff-only'),
          'nested.merge-no-ff': lambda r: directory_collision(r, '--no-ff')}

@@ -66,12 +66,14 @@ struct Walk<'a, H: HashKind> {
     files: &'a [(&'a [u8], FileStat)],
     dirs: Vec<Directory>,
     path: Vec<u8>,
+    visited: usize,
 }
 impl<H: HashKind> Walk<'_, H> {
     fn visit(&mut self, fd: &OwnedFd, depth: usize) -> Result<bool> {
         if depth > 256 {
             return Err(Error::unsupported("deep clean directory"));
         }
+        self.visited = self.visited.saturating_add(1);
         let len = self.path.len();
         let mut empty = true;
         let entries =
@@ -163,7 +165,9 @@ pub(super) fn plan<H: HashKind>(
     }
     let root = ctx.root()?;
     let fd = fs::open(root, OPEN, Mode::empty()).map_err(|e| Error::io("open worktree", root, e.into()))?;
-    let mut walk = Walk { repo: &ctx.repo, base, opts, rules, files, dirs: Vec::new(), path: Vec::new() };
+    let _region = fori_core::trace::region("dir", "read_directory");
+    let mut walk = Walk { repo: &ctx.repo, base, opts, rules, files, dirs: Vec::new(), path: Vec::new(), visited: 0 };
     walk.visit(&fd, 0)?;
+    fori_core::trace::number("read_directory", "directories-visited", walk.visited);
     Ok(walk.dirs)
 }

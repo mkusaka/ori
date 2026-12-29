@@ -6,7 +6,8 @@ fn bad() -> Error {
     Error::invalid("corrupt binary patch")
 }
 // Git base85.c:en85, in digit order.
-const DIGITS: &[u8; 85] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+pub(crate) const DIGITS: &[u8; 85] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
 const fn decoding() -> [u8; 256] {
     let mut table = [255; 256];
     let mut i = 0;

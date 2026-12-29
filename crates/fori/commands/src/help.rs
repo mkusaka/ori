@@ -58,6 +58,15 @@ pub(super) fn reserved_usage(name: &[u8]) -> Option<&'static str> {
     })
 }
 
+pub(super) fn repository_diff_usage() -> ExitStatus {
+    // Git builtin/diff.c: in a repository -h is a usage error, not the
+    // successful no-index synopsis printed outside one.
+    eprintln!(
+        "usage: git diff [<options>] [<commit>] [--] [<path>...]\n   or: git diff [<options>] --cached [--merge-base] [<commit>] [--] [<path>...]\n   or: git diff [<options>] [--merge-base] <commit> [<commit>...] <commit> [--] [<path>...]\n   or: git diff [<options>] <commit>...<commit> [--] [<path>...]\n   or: git diff [<options>] <blob> <blob>\n   or: git diff [<options>] --no-index [--] <path> <path> [<pathspec>...]"
+    );
+    ExitStatus::Usage
+}
+
 pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
     if let Some(text) = reserved_usage(name) {
         writeln!(out, "{text}").map_err(output_error)?;

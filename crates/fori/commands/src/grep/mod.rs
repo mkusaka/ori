@@ -81,9 +81,9 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
     if opts.recurse && opts.source == Source::Untracked {
         return Err(Error::invalid("--untracked not supported with --recurse-submodules"));
     }
-    let search = Search::<H> {
+    let mut search = Search::<H> {
         repo,
-        store: ctx.objects()?,
+        store: ctx.display_objects()?,
         opts: &opts,
         paths: &paths,
         prefix: &repo.layout.prefix,
@@ -95,10 +95,16 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
     if search.opts.revisions.is_empty() {
         search.work(ctx, &mut matches)?;
     } else {
-        for name in &search.opts.revisions {
+        let mut pending = Vec::new();
+        for name in &opts.revisions {
             let id = revision::resolve::<H>(ctx, name.as_bytes())?.id;
             let tree = revision::tree(&search.store, id, &mut Vec::new())?;
-            search.tree(ctx, tree, name.as_bytes(), &mut matches)?;
+            if let Some(download) = search.tree(ctx, tree, name.as_bytes(), &mut matches, &mut pending)? {
+                pending.push(nested::Pending { repo: None, download });
+            }
+        }
+        for task in pending {
+            task.publish(ctx)?;
         }
     }
     ctx.out.write_all(&matches.bytes).map_err(output_error)?;

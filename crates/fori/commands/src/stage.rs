@@ -33,6 +33,10 @@ fn same(a: &Metadata, b: &Metadata) -> bool {
 }
 
 impl<H: HashKind> Snapshot<H> {
+    pub(super) fn projected(&self, index: Image<H>) -> Self {
+        Self { index, metadata: self.metadata.clone(), identity: Default::default(), split_request: None }
+    }
+
     pub(crate) fn identity(&self) -> std::rc::Rc<()> {
         self.identity.clone()
     }

@@ -133,10 +133,7 @@ impl Walk<'_> {
                         command.env_remove(OsStr::from_bytes(var));
                     }
                 }
-                let status = command
-                    .current_dir(&dir)
-                    .env("GIT_DIR", ".git")
-                    .status()
+                let status = fori_core::child::status(command.current_dir(&dir).env("GIT_DIR", ".git"), "submodule")
                     .map_err(|e| Error::io("run", command.get_program(), e))?;
                 if !status.success() {
                     return Err(Error::invalid(format!(

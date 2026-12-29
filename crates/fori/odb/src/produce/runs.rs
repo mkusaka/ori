@@ -172,10 +172,10 @@ impl<'a, H: HashKind> Source<'a, H> {
         buf: &mut [u8],
     ) -> Result<()> {
         fallback.next_source();
-        // Only an index checked against resolved IDs can supply rows to
-        // the installer. A valid CRC alone authenticates no object name.
+        // Only a guarded repack source can use the v2 check. Other
+        // installed rows still require a full scan of the pinned file.
         if out.rows.is_some() {
-            self.index.verify_file(&self.file)?;
+            self.index.check_pinned(&self.file)?;
         }
         // Rows are already in physical order. Only a delta needs a
         // lookup, and its base must precede it in the destination.

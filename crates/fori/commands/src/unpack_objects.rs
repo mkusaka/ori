@@ -47,17 +47,7 @@ fn unpack<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
                     opts.fsck.setting::<H>(key, value, &ctx.cwd)?;
                 }
             }
-            _ if arg.starts_with(b"--pack_header=") => {
-                let bad = || Error::invalid("invalid pack header");
-                let text =
-                    arg.strip_prefix(b"--pack_header=").and_then(|v| std::str::from_utf8(v).ok()).ok_or_else(bad)?;
-                let (version, count) = text.split_once(',').ok_or_else(bad)?;
-                header.clear();
-                header.extend_from_slice(b"PACK");
-                for number in [version, count] {
-                    header.extend_from_slice(&number.parse::<u32>().map_err(|_| bad())?.to_be_bytes());
-                }
-            }
+            _ if let Some(raw) = arg.strip_prefix(b"--pack_header=") => header = crate::index_pack::pack_header(raw)?,
             _ if arg.starts_with(b"--max-input-size=") => {
                 limit = arg
                     .strip_prefix(b"--max-input-size=")

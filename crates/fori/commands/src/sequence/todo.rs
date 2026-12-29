@@ -152,7 +152,7 @@ impl<H: HashKind> Todo<H> {
         // Entering a list (including the empty tail after --skip) is
         // observable even when both transient refs are already absent.
         let blocked = if refreshed { None } else { state::refresh_replay(ctx, machine.objects)? };
-        let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join("MERGE_LABELS"));
+        state::discard(ctx, "MERGE_LABELS")?;
         state::operation_head(ctx, machine.refs, b"AUTO_MERGE", None)?;
         state::operation_head(ctx, machine.refs, b"REBASE_HEAD", None)?;
         Ok(blocked)
@@ -289,6 +289,7 @@ pub(super) fn quit<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>) -> Re
     if ctx.repo.layout.git_dir.join("rebase-merge").exists() {
         return Err(Error::unsupported("rebase in progress"));
     }
+    state::check_journal(&ctx.repo.layout.git_dir.join("sequencer"), None)?;
     for action in [Action::Pick, Action::Revert] {
         if refs.resolve(RefName::new(action.head())?)?.id.is_some() {
             state::operation_head(ctx, refs, action.head(), None)?;

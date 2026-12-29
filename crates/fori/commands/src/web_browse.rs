@@ -77,6 +77,7 @@ pub(crate) fn launch(config: &Config, cwd: &Path, browser: &[u8], urls: &[OsStri
             sh
         }
     };
-    let status = command.current_dir(cwd).args(urls).status().map_err(|e| Error::io("run browser", cwd, e))?;
+    let status = fori_core::child::status(command.current_dir(cwd).args(urls), "browser")
+        .map_err(|e| Error::io("run browser", cwd, e))?;
     Ok(ExitStatus::Code(u8::try_from(child::exit_code(status)).unwrap_or(128)))
 }

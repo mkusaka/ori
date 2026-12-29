@@ -55,7 +55,8 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
         iter.next();
     }
     let Some(url) = iter.next() else { return Err(Error::unsupported("submodule add usage")) };
-    let path = iter.next().unwrap_or_else(|| {
+    let explicit = iter.next();
+    let path = explicit.unwrap_or_else(|| {
         let tail = url.rsplit(|c| *c == b'/').next().unwrap_or_default();
         tail.strip_suffix(b".git").unwrap_or(tail)
     });
@@ -72,7 +73,10 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
     // manifest entry. Never use its raw spelling for filesystem access.
     if path.contains(&b'\\')
         || path.contains(&b':')
-        || name.is_some_and(|n| n.contains(&b':'))
+            && (explicit.is_none()
+                || !mapping::literal_colon(path)
+                || !(url.starts_with(b"/") || url.starts_with(b"./") || url.starts_with(b"../")))
+        || name.is_some_and(|n| n.contains(&b':') && n != path)
         || path.split(|b| *b == b'/').any(|part| matches!(part, b"" | b"." | b".."))
     {
         return Err(Error::unsupported("submodule add path normalization"));

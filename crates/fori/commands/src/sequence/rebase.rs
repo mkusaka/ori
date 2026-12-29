@@ -61,7 +61,7 @@ fn has_hook(ctx: &Context<'_>, name: &str) -> Result<bool> {
     let hooks = fori_repo::Hooks::new(&ctx.repo)?;
     Ok(hooks.configured(name)?.next().is_some() || hooks.find(name).is_some())
 }
-fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Request<'a>> {
+fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Option<Request<'a>>> {
     let mut autostash = ctx.repo.config.boolean("rebase.autostash", false)?;
     let mut update_refs = ctx.repo.config.boolean("rebase.updaterefs", false)?;
     let mut autosquash = None;
@@ -143,7 +143,16 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Requ
             b"--merge" | b"-m" => {}
             b"--apply" => apply = true,
             b"--interactive" | b"-i" => interactive = true,
-            b"-x" | b"--exec" => exec.push(args.next().ok_or_else(|| Error::invalid("missing exec command"))?),
+            b"-x" | b"--exec" => {
+                let Some(command) = args.next() else {
+                    if warn {
+                        let flag = if arg == b"-x" { "switch `x'" } else { "option `exec'" };
+                        eprintln!("error: {flag} requires a value");
+                    }
+                    return Ok(None);
+                };
+                exec.push(command);
+            }
             _ if arg.starts_with(b"--exec=") => exec.push(arg.strip_prefix(b"--exec=").unwrap_or_default()),
             _ if arg.starts_with(b"-x") => exec.push(arg.strip_prefix(b"-x").unwrap_or_default()),
             b"--root" => root = true,
@@ -216,7 +225,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Requ
         return Err(Error::invalid("invalid upstream ''"));
     }
     let upstream = upstream.unwrap_or_default();
-    Ok(Request {
+    Ok(Some(Request {
         strategy,
         checkout_hook: has_hook(ctx, "post-checkout")?,
         detach_first: false,
@@ -251,7 +260,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Requ
         verbose: verbose.then(|| crate::diff_tree::LogDiff::parse(ctx, &["--stat".into()])).transpose()?,
         reapply,
         force: force || signoff || author_date,
-    })
+    }))
 }
 
 mod apply;
@@ -286,6 +295,7 @@ struct Original<'a, H: HashKind> {
     branch: &'a [u8],
     updates: updates::Updates<H>,
     labels: topology::Labels<H>,
+    notes: crate::notes::rewrite::Rewrite<H>,
 }
 struct Chain<H: HashKind> {
     pending: fori_diff::merge::Plan<H>,
@@ -343,9 +353,26 @@ fn prepare<H: HashKind>(
             return Err(Error::unsupported("rebase commit encoding"));
         }
         if mode == fold::Mode::Merge {
-            let (base, other) = link.and_then(|l| l.merge).ok_or_else(|| Error::invalid("missing merge target"))?;
-            let (_, base_tree) = slot(&slots, base)?;
-            let (parent, side) = slot(&slots, other)?;
+            let target = link.and_then(|l| l.merge.as_ref()).ok_or_else(|| Error::invalid("missing merge target"))?;
+            let (base_tree, parent, side) = match target {
+                topology::Join::Slots { base, other } => {
+                    let (_, base_tree) = slot(&slots, *base)?;
+                    let (parent, side) = slot(&slots, *other)?;
+                    (base_tree, parent, side)
+                }
+                topology::Join::Revision(name) => {
+                    let parent = ranges::commit(ctx, machine.objects, name)?;
+                    let bases = ranges::history(ctx, machine.objects)?.merge_bases(tip, &[parent])?;
+                    let [base] = bases.as_slice() else {
+                        return Err(Error::unsupported("non-unique rebase merge base"));
+                    };
+                    if *base == parent || *base == tip {
+                        return Err(Error::unsupported("redundant rebase merge"));
+                    }
+                    let tree = |id| revision::tree(machine.objects, id, &mut Vec::new());
+                    (tree(*base)?, parent, tree(parent)?)
+                }
+            };
             let merged = integrate([base_tree, tree, side], &machine.strategy, &pending)?;
             if !merged.plan.clean() {
                 return Err(Error::unsupported("conflicting rebase merge"));
@@ -441,7 +468,7 @@ fn prepare<H: HashKind>(
 }
 
 pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<()> {
-    if parse(ctx, args, false)?.apply {
+    if parse(ctx, args, false)?.ok_or_else(|| Error::invalid("missing exec command"))?.apply {
         return Err(Error::unsupported("apply backend rebase"));
     }
     check_operation(ctx, false)?;
@@ -559,8 +586,7 @@ fn finish_saved<H: HashKind>(ctx: &Context<'_>, saved: Option<Id<H>>) -> Result<
     if let Some(id) = saved {
         crate::pull::autostash::Saved::resume(ctx, id)?.apply_detached(ctx)?;
         let dir = ctx.repo.layout.git_dir.join("rebase-merge");
-        let file = dir.join("autostash");
-        std::fs::remove_file(&file).map_err(|e| Error::io("remove", file, e))?;
+        state::discard(ctx, "rebase-merge/autostash")?;
         std::fs::remove_dir(&dir).map_err(|e| Error::io("remove", dir, e))?;
     }
     Ok(())
@@ -595,7 +621,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         });
         return control::run::<H>(ctx, arg.as_bytes());
     }
-    let mut request = parse(ctx, args, true)?;
+    let Some(mut request) = parse(ctx, args, true)? else { return Ok(ExitStatus::Usage) };
     fori_core::trace::mode(if request.interactive {
         "interactive"
     } else if !request.exec.is_empty() {
@@ -663,6 +689,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
     } else {
         ranges::commit(ctx, &objects, request.onto)?
     };
+    let notes = crate::notes::rewrite::Rewrite::prepare(ctx, &*refs, &objects, "notes.rewrite.rebase")?;
     let machine = Replay {
         objects: &objects,
         refs: &*refs,
@@ -931,6 +958,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         return Err(Error::corrupt("root rebase id mismatch"));
     }
     let original = Original {
+        notes,
         original: before,
         checkout: Ready { tip: current, tree: old },
         branch,
@@ -1029,7 +1057,7 @@ impl<H: HashKind> Chain<H> {
     ) -> Result<ExitStatus> {
         let refs = machine.refs;
         let objects = machine.objects;
-        let Original { original, checkout, branch, mut updates, mut labels } = original;
+        let Original { original, checkout, branch, mut updates, mut labels, notes } = original;
         let advice = ctx.repo.config.boolean("advice.mergeconflict", true)?;
         // A resumed journal is already public. In particular --skip resets
         // the conflict before locking the todo, but must not check out the
@@ -1120,14 +1148,12 @@ impl<H: HashKind> Chain<H> {
                 }
             }
             for name in ["message", "patch", "stopped-sha", "amend", "current-fixups", "rewritten-pending"] {
-                let path = ctx.repo.layout.git_dir.join("rebase-merge").join(name);
-                if let Err(e) = std::fs::remove_file(&path)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(Error::io("remove", path, e));
-                }
+                state::discard(ctx, &format!("rebase-merge/{name}"))?;
             }
             control::clear_pick(ctx, refs)?;
+            // A rescheduled command occupies both a done row and a todo row.
+            // Recount when reopening rather than trusting the old progress total.
+            journal.begin(ctx)?;
             (saved.onto, saved.completed)
         } else {
             if !request.interactive && !request.autostash {
@@ -1168,8 +1194,30 @@ impl<H: HashKind> Chain<H> {
             folding.push(initial);
         }
         let mut cursor = completed;
-        while cursor < journal.count() {
+        let mut reload_from = None;
+        loop {
+            // Both exec and a message editor can edit the live todo, even
+            // when it was empty. Check before deciding the sequence is done.
+            if let Some(old) = reload_from.take()
+                && let Some(replacement) =
+                    edit::reload(ctx, machine, request, &journal, cursor, old, head).map_err(|e| match e.reason() {
+                        fori_core::Reason::Unsupported(reason) => {
+                            Error::invalid(format!("cannot resume edited rebase: {reason}"))
+                        }
+                        _ => e,
+                    })?
+            {
+                journal = replacement.journal;
+                updates = replacement.updates;
+                visible = replacement.chain.start.tree;
+                self.pending = replacement.chain.pending;
+                self.end = replacement.chain.end;
+                picks = replacement.chain.picks.into_iter();
+            }
             let count = journal.count();
+            if cursor >= count {
+                break;
+            }
             let pos = cursor;
             let number = pos.saturating_add(1);
             cursor = number;
@@ -1225,22 +1273,8 @@ impl<H: HashKind> Chain<H> {
                         std::ops::ControlFlow::Break(status) => return Ok(status),
                         std::ops::ControlFlow::Continue(id) => id,
                     };
-                    if let Some(replacement) = edit::reload(ctx, machine, request, &journal, number, head, next)
-                        .map_err(|e| match e.reason() {
-                            fori_core::Reason::Unsupported(reason) => {
-                                Error::invalid(format!("cannot resume after rebase exec: {reason}"))
-                            }
-                            _ => e,
-                        })?
-                    {
-                        journal = replacement.journal;
-                        updates = replacement.updates;
-                        head = next;
-                        visible = replacement.chain.start.tree;
-                        self.pending = replacement.chain.pending;
-                        self.end = replacement.chain.end;
-                        picks = replacement.chain.picks.into_iter();
-                    }
+                    reload_from = Some(head);
+                    head = next;
                     continue;
                 }
                 _ => {}
@@ -1270,6 +1304,14 @@ impl<H: HashKind> Chain<H> {
                         if matches!(pick.mode, fold::Mode::Fixup | fold::Mode::Squash) {
                             fold::stop(ctx, objects, head, pick.source, pick.mode, &folding, !next_folds)?;
                         }
+                        if pick.mode == fold::Mode::Merge {
+                            let name = line
+                                .split(u8::is_ascii_whitespace)
+                                .filter(|s| !s.is_empty())
+                                .nth(3)
+                                .unwrap_or_default();
+                            eprintln!("error: could not even attempt to merge '{}'", String::from_utf8_lossy(name));
+                        }
                         state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
                         return journal.retry(ctx, pos);
                     }
@@ -1288,21 +1330,25 @@ impl<H: HashKind> Chain<H> {
                         rewrite(rewritten, source, head);
                     }
                     if request.commit_hook && pending {
-                        let path = ctx.repo.layout.git_dir.join("rebase-merge/rewritten-pending");
-                        if let Err(err) = std::fs::remove_file(&path)
-                            && err.kind() != std::io::ErrorKind::NotFound
-                        {
-                            return Err(Error::io("remove", path, err));
-                        }
+                        state::discard(ctx, "rebase-merge/rewritten-pending")?;
                     }
                 }
                 Ok(())
             };
             let editing = line.starts_with(b"edit ") || line.starts_with(b"e ");
             let reword = pick.mode == fold::Mode::Reword;
-            let amend = |ctx: &mut Context<'_>, head: Id<H>, squash: Option<&[u8]>| {
+            let mut amend = |ctx: &mut Context<'_>, head: Id<H>, squash: Option<&[u8]>| {
                 let at = continue_pick::Position { branch, onto, journal: &journal, completed: number };
-                continue_pick::Resolution::amend(ctx, machine, at, head, visible, squash.map(|text| (pick.mode, text)))
+                let edited = continue_pick::Resolution::amend(
+                    ctx,
+                    machine,
+                    at,
+                    head,
+                    visible,
+                    squash.map(|text| (pick.mode, text)),
+                )?;
+                reload_from = edited;
+                Ok::<_, Error>(edited)
             };
             let stop = |ctx: &Context<'_>, head: Id<H>, rewritten: &[u8]| -> Result<ExitStatus> {
                 let mut raw = Vec::new();
@@ -1460,12 +1506,7 @@ impl<H: HashKind> Chain<H> {
                 head = id;
                 if request.commit_hook {
                     ctx.hook(Hook::PostCommit)?;
-                    let path = ctx.repo.layout.git_dir.join("MERGE_MSG");
-                    if let Err(e) = std::fs::remove_file(&path)
-                        && e.kind() != std::io::ErrorKind::NotFound
-                    {
-                        return Err(Error::io("remove", path, e));
-                    }
+                    state::discard(ctx, "MERGE_MSG")?;
                 }
                 state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", None)?;
                 if reword {
@@ -1507,6 +1548,11 @@ impl<H: HashKind> Chain<H> {
         }
         if !rewritten.is_empty() {
             state::state(ctx, "rebase-merge/rewritten-list", &rewritten)?;
+            // Git runs notes copy before post-rewrite; a failing notes
+            // transaction does not undo the already completed rebase.
+            if let Err(error) = notes.publish(ctx, refs, objects, &rewritten, "Notes added by 'git notes copy'") {
+                eprintln!("error: {error}");
+            }
             let _ = ctx.hook(Hook::Rebased(&rewritten));
         }
         if let Some(id) = control::autostash::<H>(ctx)? {

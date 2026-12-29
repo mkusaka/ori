@@ -31,6 +31,13 @@ pub(crate) struct Observation {
 pub(crate) fn query<H: HashKind>(repo: &Repository, base: &Snapshot<H>) -> Result<Observation> {
     let old = base.index.monitor();
     let git = git::Git::configured(repo)?;
+    if base.index.shared_base().is_some() {
+        if git.is_some() {
+            return Err(Error::unsupported("split index with fsmonitor"));
+        }
+        // A private marker for one file cannot cover the shared base.
+        return Ok(Observation::default());
+    }
     let private = git.is_none() && repo.config.boolean("fori.watch", false)?;
     if git.is_none() && !private {
         return Ok(if old.is_some() {

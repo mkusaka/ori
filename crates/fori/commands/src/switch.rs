@@ -565,8 +565,12 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         let label = String::from_utf8_lossy(&target.label);
         if target.branch.is_none() {
             let _ = std::io::Write::write_all(&mut std::io::stderr(), &messages.current);
+        } else if old_label == target.label && opts.replace {
+            eprintln!("Reset branch '{label}'");
         } else if opts.create.is_some() && target.existing.is_none() {
             eprintln!("Switched to a new branch '{label}'");
+        } else if opts.replace {
+            eprintln!("Switched to and reset branch '{label}'");
         } else if old_label == target.label {
             eprintln!("Already on '{label}'");
         } else {
@@ -687,6 +691,43 @@ pub(crate) fn check_pull<H: HashKind>(
     };
     if !install(ctx, objects, Some(from), to, Operation::Integrate, false, extras)? {
         return Err(Error::invalid("recursive pull would overwrite local changes"));
+    }
+    Ok(())
+}
+
+/// Preview the detached checkout against a private fetch. The recursive
+/// check phase validates incoming blobs and rejects filters before publication.
+pub(crate) fn check_submodule_update<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    from: Id<H>,
+    to: Id<H>,
+    force: bool,
+) -> Result<()> {
+    ctx.repo.config.committer()?;
+    refs::log_policy(ctx)?;
+    let mut buf = Vec::new();
+    let base = revision::tree(objects, from, &mut buf)?;
+    let tree = revision::tree(objects, to, &mut buf)?;
+    let dest = Destination {
+        id: to,
+        branch: None,
+        label: to.to_string().into_bytes(),
+        start: to.to_string().into_bytes(),
+        existing: None,
+    };
+    let extras = Extras {
+        recursion: Some(nested::Phase::Check(0, None)),
+        overlay: None,
+        changes: None,
+        destination: Some(&dest),
+        retry: None,
+        preserve_ignored: false,
+        observed: None,
+    };
+    let operation = if force { Operation::Discard } else { Operation::Switch };
+    if !install(ctx, objects, Some(base), tree, operation, true, extras)? {
+        return Err(Error::unsupported("submodule fetch with obstructed checkout"));
     }
     Ok(())
 }
@@ -836,11 +877,7 @@ fn install<H: HashKind>(
     if let Some(overlay) = &overlay {
         overlay.check(objects, &base.index)?;
     }
-    let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
-    let ntfs = ctx.repo.config.boolean("core.protectntfs", true)?;
-    if (cfg!(target_os = "macos") && !hfs) || !ntfs {
-        return Err(Error::unsupported("checkout relaxed filesystem protection"));
-    }
+    let (hfs, ntfs) = checkout_index::protection(ctx)?;
     let empty_tree = hash_object::<H>(ObjectKind::Tree, b"")?;
     let destination = (to != empty_tree).then_some(to);
     // With a matching cache-tree the index *is* the old tree. The cached
@@ -905,12 +942,10 @@ fn install<H: HashKind>(
     let mut content_id = |path: &[u8], file: &fori_work::FileStat| -> Result<Id<H>> {
         let reader = match &mut cleaner {
             Some(reader) => reader,
-            None => cleaner.insert(fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
-                if objects.read(id, buf)? != ObjectKind::Blob {
-                    return Err(Error::corrupt("expected blob"));
-                }
-                Ok(())
-            })?),
+            None => {
+                let blobs = checkout_index::blobs(objects, "expected blob");
+                cleaner.insert(fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, blobs)?)
+            }
         };
         data.clear();
         reader.read(path, file, &mut data)?;
@@ -923,6 +958,8 @@ fn install<H: HashKind>(
     let mut paths = Vec::new();
     let mut missing_parent = b"".as_slice();
     let mut expanded_on_disk = false;
+    let mut retained_gitlinks = Vec::new();
+    let mut manual_skip = Vec::new();
     let mut displaced = Vec::new();
     let mut blocked = Vec::new();
     let mut directories = std::collections::BTreeSet::new();
@@ -954,11 +991,16 @@ fn install<H: HashKind>(
         let entry = cached.filter(|e| e.path == path);
         let position = current;
         if let Some(entry) = entry {
-            if (entry.flags.skip_worktree && sparse_rules.is_none())
+            // A one-tree merge still verifies manually skipped files being
+            // replaced or removed. Missing paths may be checked out again.
+            if (entry.flags.skip_worktree && sparse_rules.is_none() && operation != Operation::Merge && !force)
                 || entry.flags.intent_to_add
                 || entry.flags.assume_valid
             {
                 return Err(Error::unsupported("checkout special index flags"));
+            }
+            if entry.flags.skip_worktree && sparse_rules.is_none() {
+                manual_skip.push(path);
             }
             // Discard all stages of a conflicted path together. Its stat
             // cannot prove that the working file is the desired stage zero.
@@ -1027,41 +1069,87 @@ fn install<H: HashKind>(
         if next.is_some_and(|item| item.mode == 0o120000) {
             state.path.check_symlink(hfs, ntfs)?;
         }
+        if force && sparse_rules.is_none() && index == next && entry.is_some_and(|e| e.flags.skip_worktree) {
+            continue;
+        }
         if let Some(rules) = &sparse_rules {
-            let excluded = !rules.includes(path);
+            let gitlink = next.or(index).is_some_and(|item| item.mode == 0o160000);
+            let excluded = !rules.includes_entry(path, gitlink);
+            if gitlink
+                && index == next
+                && !collapsed
+                && recursion.is_none()
+                && let Some(e) = entry
+                && (excluded || e.flags.skip_worktree)
+                && work.stat(state.path)?.is_some_and(|file| file.mode & 0o170000 == 0o040000)
+                && !work.vacant_after(state.path, |_| false)?
+            {
+                // An unchanged populated submodule is not a tracked file to
+                // unlink. Only its superproject skip bit follows the patterns.
+                if e.flags.skip_worktree != excluded {
+                    let flags = fori_index::Flags { skip_worktree: excluded, ..e.flags };
+                    updates.push(path, Action::Stage(0, e.id, e.mode, e.stat, flags));
+                    updates.updated_skipworktree = true;
+                }
+                if excluded {
+                    retained_gitlinks.push(path);
+                }
+                continue;
+            }
             if !excluded && entry.is_some_and(|e| e.flags.skip_worktree) {
-                return Err(Error::unsupported("sparse checkout with stale skip bits"));
+                if gitlink || index != next || work.stat(state.path)?.is_some() {
+                    return Err(Error::unsupported("sparse checkout with stale skip bits"));
+                }
+                // The patterns widened. A previously skipped file needs a
+                // worktree write even when both trees have the same blob.
+                state.trees = Trees::One;
+                state.index = None;
+                paths.push(state);
+                updates.updated_skipworktree = true;
+                continue;
             }
             if excluded {
                 let actual = work.stat_candidate(state.path, &mut missing_parent)?;
                 if let Some(e) = entry
-                    && (!e.flags.skip_worktree || actual.is_some())
+                    && !e.flags.skip_worktree
+                    && actual.is_none()
+                    && index == next
+                    && e.stage == 0
+                    && !gitlink
                 {
-                    // A hard reset also reapplies sparsity to tracked files
-                    // left by a dirty or copied worktree. Do not displace an
-                    // untracked obstruction or recurse into a directory.
-                    if !force
-                        || index != next
+                    let flags = fori_index::Flags { skip_worktree: true, ..e.flags };
+                    updates.push(path, Action::Stage(0, e.id, e.mode, e.stat, flags));
+                    updates.updated_skipworktree = true;
+                    continue;
+                }
+                if let Some(file) = actual {
+                    let Some(e) = entry else { return Err(Error::unsupported("materialized sparse path")) };
+                    // As with ordinary checkout, only --hard may discard
+                    // local changes. Never recurse into excluded directories.
+                    if gitlink
                         || e.mode == 0o160000
                         || e.stage != 0
-                        || actual.is_some_and(|f| !matches!(f.mode & 0o170000, 0o100000 | 0o120000))
+                        || !matches!(file.mode & 0o170000, 0o100000 | 0o120000)
                         || ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?
+                        || !force
+                            && (operation != Operation::Switch
+                                || index != prior
+                                || index == next
+                                || crate::effects::index::mode(&file, Some(e.mode), policy)? != e.mode
+                                || content_id(path, &file)? != e.id)
                     {
                         return Err(Error::unsupported("sparse checkout with materialized or stale skip bits"));
                     }
-                    if actual.is_some() {
-                        displaced.push(path.to_vec());
-                        expanded_on_disk |= collapsed && e.flags.skip_worktree;
+                    displaced.push(path.to_vec());
+                    expanded_on_disk |= collapsed && e.flags.skip_worktree;
+                    if index == next {
+                        if !e.flags.skip_worktree {
+                            let flags = fori_index::Flags { skip_worktree: true, ..Default::default() };
+                            updates.push(path, Action::Stage(0, e.id, e.mode, e.stat, flags));
+                            updates.updated_skipworktree = true;
+                        }
+                        continue;
                     }
-                    if !e.flags.skip_worktree {
-                        let flags = fori_index::Flags { skip_worktree: true, ..Default::default() };
-                        updates.push(path, Action::Stage(0, e.id, e.mode, e.stat, flags));
-                        updates.updated_skipworktree = true;
-                    }
-                    continue;
-                }
-                if actual.is_some() {
-                    return Err(Error::unsupported("materialized sparse path"));
                 }
                 match state.decide(Mode::IndexOnly) {
                     Ok(Change::Keep) => prime &= index == next,
@@ -1356,7 +1444,14 @@ fn install<H: HashKind>(
     let mut plan = match plan(paths, mode)? {
         Decision::Ready(plan) => plan,
         Decision::Refused(reasons) => {
-            if unrefreshed && let Some((path, Refusal::Modified)) = reasons.first() {
+            if operation == Operation::ReadTree
+                && let Some((path, Refusal::Staged)) = reasons.first()
+            {
+                eprintln!(
+                    "error: Entry '{}' would be overwritten by merge. Cannot merge.",
+                    String::from_utf8_lossy(path.as_bytes())
+                );
+            } else if unrefreshed && let Some((path, Refusal::Modified)) = reasons.first() {
                 eprintln!("error: Entry '{}' not uptodate. Cannot merge.", String::from_utf8_lossy(path.as_bytes()));
             } else if let Some(retry) = retry
                 && (!reasons.iter().any(|(_, reason)| *reason == Refusal::Untracked)
@@ -1474,6 +1569,9 @@ fn install<H: HashKind>(
         batch.apply(ctx, false)?;
     }
     let stats = checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
+    for path in retained_gitlinks {
+        eprintln!("warning: unable to rmdir '{}': Directory not empty", String::from_utf8_lossy(path));
+    }
     if let Some(batch) = &mut nested {
         batch.apply(ctx, true)?;
     }
@@ -1491,7 +1589,10 @@ fn install<H: HashKind>(
                 item.id,
                 item.mode,
                 stats.next().ok_or_else(|| Error::invalid("missing written stat"))?,
-                Default::default(),
+                fori_index::Flags {
+                    skip_worktree: manual_skip.binary_search(&path.as_bytes()).is_ok(),
+                    ..Default::default()
+                },
             ),
             _ => return Err(Error::invalid("unexpected switch conflict")),
         };

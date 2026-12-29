@@ -230,6 +230,55 @@ def worktree_roots(r):
     yield step('fsck', '--name-objects')
 
 
+def maintenance_refs(r):
+    seed(r)
+    for ref in ('refs/tags/tag', 'refs/prefetch/remotes/origin/main', 'refs/remotes/origin/main',
+                'refs/remotes/other/main', 'refs/remotes/other/branch/HEAD'):
+        r.setup('update-ref', ref, 'HEAD')
+    r.setup('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
+    cmd = ('for-each-ref', '--format=delete %(refname)')
+    yield step(*cmd, 'refs/prefetch', 'refs/tags', 'refs/remotes', '--exclude=refs/remotes/*/HEAD')
+    yield step(*cmd, '--exclude', 'refs/remotes/origin', '--exclude=refs/tags', '--count=4')
+    yield step(*cmd, '--exclude=refs/remotes/**/HEAD', '--start-after=refs/heads/main')
+    yield step(*cmd, '--exclude=refs/remotes', '--no-exclude')
+    yield step(*cmd, '--exclude=refs/tags', '--start-after=refs/heads/main', 'refs/remotes')
+
+
+def fetch_graph(r):
+    seed(r)
+    base = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('clone', '-q', '--no-local', '.', '../source')
+    r.setup('remote', 'add', 'origin', '../source')
+    r.setup('commit', '--allow-empty', '-qm', 'local')
+    local = r.setup('rev-parse', 'HEAD').strip()
+    directory = r.root / '.git/objects/info/commit-graphs'
+    chain = directory / 'commit-graph-chain'
+    def contents():
+        result = set()
+        for line in chain.read_text().splitlines():
+            data = (directory / f'graph-{line}.graph').read_bytes()
+            i = next(i for i in range(8, 8 + data[6] * 12, 12) if data[i:i + 4] == b'OIDL')
+            start = int.from_bytes(data[i + 4:i + 12], 'big')
+            end = int.from_bytes(data[i + 16:i + 24], 'big')
+            width = len(base) // 2
+            result.update(data[p:p + width].hex().encode() for p in range(start, end, width))
+        r.setup('commit-graph', 'verify')
+        return result
+    fetch = ('-c', 'fetch.writeCommitGraph=true', 'fetch', '-q', 'origin')
+    r.setup('-C', '../source', 'commit', '--allow-empty', '-qm', 'first')
+    first = r.setup('-C', '../source', 'rev-parse', 'HEAD').strip()
+    yield step(*fetch)
+    assert contents() == {base, local, first}
+    r.setup('commit', '--allow-empty', '-qm', 'unrelated')
+    r.setup('-C', '../source', 'commit', '--allow-empty', '-qm', 'second')
+    second = r.setup('-C', '../source', 'rev-parse', 'HEAD').strip()
+    yield step(*fetch)
+    assert contents() == {base, local, first, second}
+    before = chain.stat()
+    yield step(*fetch)
+    assert (before.st_ino, before.st_mtime_ns) == (chain.stat().st_ino, chain.stat().st_mtime_ns)
+
+
 def write_graph(r):
     seed(r)
     r.setup('tag', '-am', 'first', 'v1')
@@ -684,7 +733,7 @@ def graph_check(r):
 
 
 cases = {'upkeep.count': count, 'upkeep.verify': verify,
-         'upkeep.graph-check': graph_check, 'upkeep.stale-graph': stale_graph, 'upkeep.strict': strict,
+         'upkeep.maintenance-refs': maintenance_refs, 'upkeep.fetch-graph': fetch_graph, 'upkeep.graph-check': graph_check, 'upkeep.stale-graph': stale_graph, 'upkeep.strict': strict,
          'upkeep.worktrees': worktree_roots, 'upkeep.named': named,
          'upkeep.write-whole': write_graph, 'upkeep.write-split': write_split,
          'upkeep.write-layout': write_layout, 'upkeep.prune-packed': prune_packed,

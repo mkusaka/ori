@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod tests;
 mod tiny;
 use super::{ObjectStore, loose_path};
 use fori_core::{
@@ -224,13 +226,7 @@ impl<H: HashKind> Transaction<'_, H> {
             let dest =
                 if previous == bucket { loose_path(&self.store.root, id) } else { self.store.destination(id)? };
             previous = bucket;
-            match fs::hard_link(source, &dest) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    super::loose::read(&dest, id, Some(&mut io::sink()))?;
-                }
-                Err(e) => return Err(Error::io("publish object", dest, e)),
-            }
+            self.store.publish_pending(id, source, &dest)?;
         }
         Ok(())
     }
@@ -267,6 +263,35 @@ impl<H: HashKind> ObjectStore<H> {
         }
         Ok(self.dirs().any(|root| touch(&loose_path(root, id))))
     }
+    fn publish_pending(&self, id: &Id<H>, source: &Path, dest: &Path) -> Result<()> {
+        let mut result = fs::hard_link(source, dest);
+        // Concurrent prune can remove the empty fanout between mkdir and
+        // link. Darwin can report EINVAL rather than ENOENT for that race.
+        if let Err(err) = &result
+            && (err.kind() == io::ErrorKind::NotFound
+                || cfg!(target_os = "macos") && err.kind() == io::ErrorKind::InvalidInput)
+            && let Some(parent) = dest.parent()
+            && fs::symlink_metadata(parent).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            && fs::symlink_metadata(source).is_ok_and(|m| m.is_file())
+        {
+            // Retry once, only with an intact staged object. A simultaneous
+            // publisher must still win without being overwritten.
+            super::loose::read(source, id, Some(&mut io::sink()))?;
+            self.destination(id)?;
+            if fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir()) {
+                result = fs::hard_link(source, dest);
+            }
+        }
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                super::loose::read(dest, id, Some(&mut io::sink()))?;
+                Ok(())
+            }
+            Err(e) => Err(Error::io("publish object", dest, e)),
+        }
+    }
+
     fn destination(&self, id: &Id<H>) -> Result<PathBuf> {
         let path = loose_path(&self.root, id);
         let dir = path.parent().ok_or_else(|| Error::invalid("missing object directory"))?;

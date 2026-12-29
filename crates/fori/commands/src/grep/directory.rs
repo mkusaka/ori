@@ -144,6 +144,15 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
     if let Some(path) = opts.paths.iter().find(|path| {
         path.as_bytes().split(|&b| b == b'/').find(|part| !part.is_empty() && *part != b".") == Some(b"..")
     }) {
+        if !opts.explicit_paths
+            && !path.as_bytes().iter().any(|b| b"*?[\\".contains(b))
+            && std::fs::symlink_metadata(ctx.cwd.join(path)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(Error::invalid(format!(
+                "{}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.",
+                path.to_string_lossy()
+            )));
+        }
         return Err(Error::invalid(format!("'{}' is outside the directory tree", path.to_string_lossy())));
     }
     if opts.max == Some(0) {

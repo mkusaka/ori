@@ -18,7 +18,7 @@ mod produce;
 mod table;
 pub use pack::Reader;
 pub use page::{Batch, Body};
-pub use produce::{OpenPack, PackOptions, PackStats};
+pub use produce::{OpenPack, PackOptions, PackStats, RepackReceipt};
 mod receive;
 pub use receive::{
     Connectivity, Fsck, FsckScope, Inspection, KeepGuard, PackStat, ReceiveOptions, Received, ReceivedPack, Verified,
@@ -166,7 +166,7 @@ impl<H: HashKind> Reader<'_, H> {
             // Once the caller has seen a prefix or any bytes, retrying would
             // splice two answers into one (or repeat a failed output write).
             let mut started = false;
-            let failure = match self.packed::<VERIFY, _>(id, refresh, output.as_deref_mut(), |out, kind, size| {
+            let mut failure = match self.packed::<VERIFY, _>(id, refresh, output.as_deref_mut(), |out, kind, size| {
                 started = true;
                 prefix(out, kind, size)
             }) {
@@ -182,7 +182,32 @@ impl<H: HashKind> Reader<'_, H> {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(Error::io("open loose object", path, e)),
                 };
-                return loose::decode_with(io::BufReader::new(file), &path, id, output, prefix);
+                let result = loose::decode_with(
+                    io::BufReader::new(file),
+                    &path,
+                    id,
+                    output.as_deref_mut(),
+                    |out, kind, size| {
+                        started = true;
+                        prefix(out, kind, size)
+                    },
+                );
+                let err = match result {
+                    Ok(info) => return Ok(info),
+                    Err(err) => err,
+                };
+                let Some(report) = self.store.packs.report.filter(|_| !started) else { return Err(err) };
+                match err.reason() {
+                    Reason::Io { source, .. } if source.kind() == io::ErrorKind::InvalidData => {
+                        report(&format!("inflate: data stream error reading loose object {id}"));
+                    }
+                    Reason::Corrupt(_) => report(&format!("bad loose object {id}: {err}")),
+                    Reason::Io { source, .. } if source.kind() == io::ErrorKind::UnexpectedEof => {
+                        report(&format!("truncated loose object {id}"));
+                    }
+                    _ => return Err(err),
+                }
+                failure = Some(err);
             }
             if let Some(err) = failure {
                 return Err(err);

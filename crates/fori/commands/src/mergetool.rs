@@ -210,19 +210,21 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[Vec<u8>]) ->
     let mut script = OsString::from("MERGED=$1; BASE=$2; LOCAL=$3; REMOTE=$4; BACKUP=$5; shift 5; ");
     script.push(tool.cmd);
     let backup = Recovery::save(root.join(&back_name), &before, stat.mode)?;
-    let result = Command::new("/bin/sh")
-        .current_dir(&root)
-        .env("GIT_PREFIX", ".")
-        .arg("-c")
-        .arg(script)
-        .arg("git-mergetool")
-        .arg(merged)
-        .arg(base_name)
-        .arg(local_name)
-        .arg(remote_name)
-        .arg(back_name)
-        .arg(tool.name)
-        .status();
+    let result = fori_core::child::status(
+        Command::new("/bin/sh")
+            .current_dir(&root)
+            .env("GIT_PREFIX", ".")
+            .arg("-c")
+            .arg(script)
+            .arg("git-mergetool")
+            .arg(merged)
+            .arg(base_name)
+            .arg(local_name)
+            .arg(remote_name)
+            .arg(back_name)
+            .arg(tool.name),
+        "mergetool",
+    );
     if !result.is_ok_and(|status| status.success()) {
         backup.restore(&root.join(merged))?;
         eprintln!("merge of {label} failed");

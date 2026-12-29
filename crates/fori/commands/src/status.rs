@@ -60,16 +60,25 @@ fn untracked(value: &[u8]) -> Result<Untracked> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    report(ctx, args, false, false, false, None)
+    report(ctx, args, false, false, false, None, None)
 }
 
 pub(super) fn preview(ctx: &mut Context<'_>, args: &[OsString], all: bool, amend: bool) -> Result<ExitStatus> {
-    report(ctx, args, true, all, amend, None)
+    report(ctx, args, true, all, amend, None, None)
+}
+
+pub(super) fn partial_preview(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    paths: &[OsString],
+    include: bool,
+) -> Result<ExitStatus> {
+    report(ctx, args, true, false, false, None, Some((paths, include)))
 }
 
 pub(super) fn empty_commit(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Vec<u8>> {
     let mut output = Vec::new();
-    report(ctx, args, true, false, false, Some((&mut output, true)))?;
+    report(ctx, args, true, false, false, Some((&mut output, true)), None)?;
     Ok(output)
 }
 
@@ -82,7 +91,7 @@ pub(super) fn draft(
 ) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     let mut comments = long::Comments { out: &mut output, prefix: prefix.to_vec(), start: true };
-    report(ctx, args, true, all, amend, Some((&mut comments, false)))?;
+    report(ctx, args, true, all, amend, Some((&mut comments, false)), None)?;
     Ok(output)
 }
 
@@ -93,6 +102,7 @@ fn report(
     stage_all: bool,
     amend: bool,
     capture: Option<(&mut dyn std::io::Write, bool)>,
+    partial: Option<(&[OsString], bool)>,
 ) -> Result<ExitStatus> {
     let hints = capture.as_ref().is_none_or(|(_, hints)| *hints);
     let draft = capture.map(|(output, _)| output);
@@ -231,8 +241,8 @@ fn report(
         opts.prefix.clone_from(&ctx.repo.layout.prefix);
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => collect::<Sha1>(ctx, &opts, draft),
-        Format::Sha256 => collect::<Sha256>(ctx, &opts, draft),
+        Format::Sha1 => collect::<Sha1>(ctx, &opts, draft, partial),
+        Format::Sha256 => collect::<Sha256>(ctx, &opts, draft, partial),
     }
 }
 
@@ -252,6 +262,7 @@ fn collect<H: HashKind>(
     ctx: &mut Context<'_>,
     opts: &Options,
     draft: Option<&mut dyn std::io::Write>,
+    partial: Option<(&[OsString], bool)>,
 ) -> Result<ExitStatus> {
     if ctx.repo.layout.worktree.is_none()
         && ctx.repo.config.raw("core.worktree").is_some()
@@ -261,7 +272,25 @@ fn collect<H: HashKind>(
     }
     ctx.root()?;
     let layout = &ctx.repo.layout;
-    let base = Snapshot::<H>::read(&layout.index_file)?;
+    let mut base = Snapshot::<H>::read(&layout.index_file)?;
+    let mut expanded = false;
+    let mut sparse_rules = None;
+    if draft.is_none()
+        && !opts.preview
+        && !base.index.is_empty()
+        && ctx.repo.config.boolean("core.sparsecheckout", false)?
+        && ctx.repo.config.boolean("core.sparsecheckoutcone", false)?
+    {
+        let sparse = base.index.extension(b"sdir").is_some();
+        let requested = ctx.repo.config.boolean("index.sparse", false)?;
+        if sparse && !requested {
+            (base, expanded) = crate::sparse_checkout::read_expanded(ctx)?;
+        } else if !sparse && requested && base.index.shared_base().is_none() && base.index.conflicts().len() == 0 {
+            base.index.sparse_writer(true)?;
+            sparse_rules = crate::sparse_checkout::Rules::open(ctx)?;
+        }
+    }
+    let advise_expansion = expanded && ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
     let prepare_commit = opts.preview && draft.is_none();
     if prepare_commit {
         crate::effects::index::check_write_config(ctx)?;
@@ -273,7 +302,31 @@ fn collect<H: HashKind>(
             working::preflight_racy(&base, &mut cleaner)?;
         }
     }
-    let store = ctx.objects()?;
+    // Commit previews and sparse refresh can write trees. Restrict optional
+    // MIDX recovery to a display that cannot publish even an index refresh.
+    let display_only = !ctx.optional_locks
+        && !opts.preview
+        && draft.is_none()
+        && partial.is_none()
+        && ctx.repo.config.raw("core.sparsecheckout").is_none();
+    let store = if display_only { ctx.display_objects()? } else { ctx.objects()? };
+    let selection = if let Some((paths, include)) = partial {
+        if opts.verbose != 0
+            || opts.v2
+            || base.index.shared_base().is_some()
+            || ctx.repo.config.raw("core.fsmonitor").is_some()
+        {
+            return Err(Error::unsupported("partial preview with verbose diff, object IDs, split index or monitor"));
+        }
+        let head = revision::head::<H>(layout)?.id;
+        let Some(plan) = crate::commit::Selection::new(ctx, &store, base, head, paths, include)? else {
+            return Ok(ExitStatus::Failure);
+        };
+        base = plan.projected(ctx)?;
+        Some(plan)
+    } else {
+        None
+    };
     ctx.repo.config.boolean("index.skiphash", false)?;
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse &= !opts.ignored && opts.paths.is_none();
@@ -313,7 +366,11 @@ fn collect<H: HashKind>(
         (observed, updates)
     };
     // Filters may have moved HEAD. Git collects staged changes only after refresh.
-    let head = revision::head::<H>(layout)?;
+    let head = if display_only && layout.ref_storage == fori_repo::RefStorage::Reftable {
+        revision::display_refs::<H>(layout)?.resolve(fori_refs::RefName::new(b"HEAD")?)?
+    } else {
+        revision::head::<H>(layout)?
+    };
     let mut records = Vec::new();
     let mut names = Vec::new();
     let empty = Item { mode: 0, id: Id::null() };
@@ -399,10 +456,15 @@ fn collect<H: HashKind>(
             });
         }
     }
-    if opts.stage_all {
+    if opts.stage_all || selection.is_some() {
         // Project tracked changes before preparing the temporary index so
         // all display checks precede staging and the real index stays intact.
         for r in &mut records {
+            if let Some(plan) = &selection
+                && !plan.matches(names.get(r.name.clone()).ok_or_else(|| Error::corrupt("status path"))?)
+            {
+                continue;
+            }
             if r.y == b'.' || r.stages.is_some() {
                 continue;
             }
@@ -529,7 +591,7 @@ fn collect<H: HashKind>(
     if opts.long {
         progress::heading(ctx, &store, opts, &head, &records, &mut header)?;
         if !base.index.is_empty() && ctx.repo.config.boolean("core.sparsecheckout", false)? {
-            if base.index.extension(b"sdir").is_some() {
+            if sparse_rules.is_some() || base.index.extension(b"sdir").is_some() {
                 header.extend_from_slice(b"You are in a sparse checkout.\n\n");
             } else {
                 // Git wt-status.c truncates the *missing* percentage.
@@ -570,10 +632,13 @@ fn collect<H: HashKind>(
     // commits publish the cache-tree and its objects; -a rolls back the
     // temporary index but leaves the staged objects. A draft collected for
     // an editor or an empty-commit diagnostic must do neither.
+    updates.force_write |= expanded || sparse_rules.is_some();
     if !prepare_commit && draft.is_none() && ctx.repo.config.raw("core.splitindex").is_some() {
         updates.force_write |= ctx.repo.config.boolean("core.splitindex", false)? != base.index.shared_base().is_some();
     }
-    if prepare_commit && base.index.conflicts().next().is_none() {
+    if let Some(plan) = selection {
+        plan.preview(ctx, &store)?;
+    } else if prepare_commit && base.index.conflicts().next().is_none() {
         if opts.stage_all {
             let (locked, staged) = crate::add::tracked(ctx, base)?;
             let mut checked = locked.check(ctx, staged)?;
@@ -591,7 +656,16 @@ fn collect<H: HashKind>(
         && !updates.is_empty()
         && let Some(locked) = working::LockedIndex::optional(ctx, base)
     {
-        locked.check(ctx, updates)?.refresh(ctx)?;
+        let mut checked = locked.check(ctx, updates)?;
+        if let Some(rules) = sparse_rules {
+            checked.recollapse(ctx, &rules)?;
+        } else if expanded {
+            checked.tree(ctx, &store)?;
+        }
+        checked.refresh(ctx)?;
+    }
+    if advise_expansion {
+        crate::sparse_checkout::expansion_advice(ctx);
     }
     let result = if opts.preview && !records.iter().any(|r| r.x != b'.' && r.stages.is_none()) {
         ExitStatus::Failure

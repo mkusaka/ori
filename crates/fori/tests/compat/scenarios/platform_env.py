@@ -35,4 +35,21 @@ def git_paths(r):
     del r.env['GIT_COMMON_DIR']
 
 
-cases = {'platform.booleans': booleans, 'platform.timezones': timezones, 'platform.git-paths': git_paths}
+def locales(r):
+    r.env['GIT_AUTHOR_NAME'] = 'François 山田'
+    r.env['GIT_AUTHOR_DATE'] = '2020-01-02 03:04:05'
+    r.env['TZ'] = 'America/St_Johns'
+    r.write('é', b'one\n')
+    r.write('日本語', b'two\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'été 日本語')
+    for locale in ('C', 'C.UTF-8'):
+        r.env['LC_ALL'] = locale
+        yield step('var', 'GIT_AUTHOR_IDENT')
+        yield step('log', '-1', '--format=%an %aI %s')
+        yield step('-c', 'core.quotePath=false', 'ls-files')
+        yield step('ls-files', '-z')
+
+
+cases = {'platform.booleans': booleans, 'platform.timezones': timezones,
+         'platform.git-paths': git_paths, 'platform.locales': locales}

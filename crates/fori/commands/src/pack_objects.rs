@@ -12,6 +12,8 @@ struct Plan {
     opts: PackOptions,
     stdout: bool,
     revs: bool,
+    shallow: bool,
+    ignore_shallow_file: bool,
     all: bool,
     unpacked: bool,
     incremental: bool,
@@ -25,11 +27,20 @@ struct Plan {
 mod coverage;
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    run_with_boundary(ctx, args, false)
+}
+
+pub(super) fn run_with_boundary(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    ignore_shallow_file: bool,
+) -> Result<ExitStatus> {
     // The receiver needs the parents and trees named by the packed bytes,
     // not those of a replacement visible only in the sending repository.
     ctx.repo.no_replace_objects = true;
     let storage = ctx.storage()?;
     let mut plan = Plan {
+        ignore_shallow_file,
         bitmaps: ctx.repo.config.boolean("pack.usebitmaps", true)?,
         index_v1: match ctx.repo.config.integer("pack.indexversion", 2)? {
             0 | 1 => true,
@@ -49,6 +60,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         match arg.as_bytes() {
             b"--stdout" => plan.stdout = true,
             b"--revs" => plan.revs = true,
+            b"--shallow" => plan.shallow = true,
             b"--no-use-bitmap-index" => plan.bitmaps = false,
             b"--all" => {
                 plan.all = true;
@@ -94,6 +106,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ if plan.prefix.is_none() => plan.prefix = Some(arg.clone()),
             _ => return Ok(ExitStatus::Usage),
         }
+    }
+    if plan.shallow || ignore_shallow_file {
+        if !plan.stdout || !plan.revs || !plan.shallow || plan.all {
+            return Err(Error::unsupported("shallow pack without protocol revisions"));
+        }
+        // A bitmap for the repository does not describe the client's boundary.
+        plan.bitmaps = false;
     }
     if plan.stdout == plan.prefix.is_some() || (opts.thin && !plan.stdout) {
         return Ok(ExitStatus::Usage);
@@ -208,7 +227,17 @@ fn select<H: HashKind>(
             None => Ok(true),
         }
     };
-    let mut history = if plan.revs { Some(ranges::history(ctx, store)?) } else { None };
+    let mut shallow = if plan.shallow {
+        let mut overrides = fori_history::Overrides::default();
+        ranges::read_grafts(ctx, &mut overrides)?;
+        if !plan.ignore_shallow_file {
+            overrides.read_shallow(&ranges::optional(&ctx.repo.layout.common_dir.join("shallow"))?)?;
+        }
+        Some(overrides)
+    } else {
+        None
+    };
+    let mut history = if plan.revs && !plan.shallow { Some(ranges::history(ctx, store)?) } else { None };
     let mut range = ranges::Range::default();
     if plan.all {
         ranges::ref_pages(revision::refs::<H>(&ctx.repo.layout)?.as_ref(), b"refs/", |page| {
@@ -228,7 +257,27 @@ fn select<H: HashKind>(
         }
         let raw = line.as_slice();
         let line = raw.strip_suffix(b"\n").unwrap_or(raw);
-        if let Some(history) = &mut history {
+        if let Some(boundary) = &mut shallow {
+            // upload-pack supplies the complete negotiated set, including
+            // new roots that were not shallow in the source repository.
+            if line.is_empty() {
+                break;
+            }
+            if let Some(raw) = line.strip_prefix(b"--shallow ") {
+                boundary.shallow(Id::from_hex(raw).ok_or_else(|| Error::invalid("invalid shallow commit"))?);
+            } else if line == b"--not" {
+                inverted = !inverted;
+            } else {
+                let negative = line.strip_prefix(b"^");
+                let id = Id::from_hex(negative.unwrap_or(line))
+                    .ok_or_else(|| Error::invalid("expected a protocol object ID"))?;
+                if inverted ^ negative.is_some() {
+                    selection.bases.push(id);
+                } else {
+                    selection.ids.push(id);
+                }
+            }
+        } else if let Some(history) = &mut history {
             if line.is_empty() {
                 break;
             }
@@ -278,7 +327,7 @@ fn select<H: HashKind>(
             }
         }
     }
-    if let Some(mut history) = history {
+    if let Some(mut history) = history.or_else(|| shallow.map(|boundary| History::new(store, boundary))) {
         selection.ids.extend(range.tips);
         selection.bases.extend(range.negative);
         // With only explicit tree/blob wants there is no positive commit

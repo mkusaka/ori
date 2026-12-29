@@ -1,25 +1,13 @@
 //! Only follow gitlinks from the checked out index. In particular, an
 //! arbitrary path or update command in .gitmodules is never executed.
 use crate::{Context, ExitStatus, Standalone, config, stage::Snapshot, switch};
-use fori_core::{Error, FileMode, HashKind, Lock, RepoPath, Result};
+use fori_core::{Error, HashKind, RepoPath, Result};
 use fori_repo::{Config, Repository, Scope, Source};
 use std::{
     ffi::{OsStr, OsString},
-    io::Write,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
-
-fn relative(from: &Path, to: &Path) -> PathBuf {
-    let mut prefix = PathBuf::new();
-    for parent in from.ancestors() {
-        if let Ok(rest) = to.strip_prefix(parent) {
-            return prefix.join(rest);
-        }
-        prefix.push("..");
-    }
-    to.to_owned()
-}
 
 fn resolve(base: &[u8], raw: &[u8]) -> Result<Vec<u8>> {
     if raw.is_empty() || raw.starts_with(b"-") || raw.iter().any(|b| b.is_ascii_control()) {
@@ -44,7 +32,7 @@ fn resolve(base: &[u8], raw: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn destination(root: &Path, path: &[u8]) -> Result<PathBuf> {
-    RepoPath::new(path)?;
+    RepoPath::checked(path, true, true)?;
     let mut dir = root.to_owned();
     for part in path.split(|&b| b == b'/') {
         if part.contains(&b'\\') || part.iter().any(|b| b.is_ascii_control()) {
@@ -60,6 +48,7 @@ fn destination(root: &Path, path: &[u8]) -> Result<PathBuf> {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Policy {
+    pub(super) jobs: Option<usize>,
     pub(super) remote: bool,
     pub(super) filter: Option<fori_net::protocol::BlobFilter>,
 }
@@ -91,6 +80,9 @@ pub(super) fn populate_with<H: HashKind>(
             links.push(entry);
         }
     }
+    let mut tasks = Vec::new();
+    let mut admins = std::collections::BTreeSet::new();
+    let mut destinations = std::collections::BTreeSet::new();
     for link in links {
         let name = cfg
             .entries()
@@ -132,6 +124,11 @@ pub(super) fn populate_with<H: HashKind>(
             return Err(Error::invalid("symbolic submodule directory"));
         }
         let admin = destination(&modules, name)?;
+        // Check the complete namespace before any worker can initialize
+        // a repository inside another child's hooks or object hierarchy.
+        if !admins.insert(admin.clone()) || !destinations.insert(dest.clone()) {
+            return Err(Error::invalid("submodule directory already exists"));
+        }
         if admin.exists()
             || admin
                 .parent()
@@ -173,21 +170,111 @@ pub(super) fn populate_with<H: HashKind>(
         if let Some(branch) = &branch {
             fori_refs::RefName::qualified(&[b"refs/heads/".as_slice(), branch].concat())?;
         }
-        config::set_local(ctx, &key, Some(&url))?;
-        let client = Standalone { cwd: ctx.cwd.clone(), config, overrides: ctx.overrides.clone(), out: &mut *ctx.out };
         let target = if policy.remote { Target::Remote(branch) } else { Target::Pinned(link.id) };
-        let mut child = install::<H>(client, &url, dest, admin, quiet, target, policy.filter)?;
+        tasks.push(Job { config, key, url, dest, admin, target, path: link.path });
+    }
+    for paths in [&admins, &destinations] {
+        for path in paths {
+            if path.ancestors().skip(1).any(|p| paths.contains(p)) {
+                return Err(Error::invalid(format!("'{}' is inside git dir of another submodule", path.display())));
+            }
+        }
+    }
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    let jobs = match policy.jobs {
+        Some(n) => n,
+        None => usize::try_from(ctx.repo.config.integer("submodule.fetchjobs", 1)?)
+            .map_err(|_| Error::invalid("invalid submodule.fetchJobs"))?,
+    };
+    let jobs = if jobs == 0 { std::thread::available_parallelism().map_or(1, usize::from) } else { jobs };
+    if jobs > 64 {
+        return Err(Error::unsupported("too many clone workers"));
+    }
+    for task in &tasks {
+        config::set_local(ctx, &task.key, Some(&task.url))?;
+    }
+    let mut tasks = tasks.into_iter();
+    while !tasks.as_slice().is_empty() {
+        let mut done = Vec::new();
+        let cwd = &ctx.cwd;
+        let overrides = &ctx.overrides;
+        if jobs == 1 || tasks.len() == 1 {
+            if let Some(task) = tasks.next() {
+                done.push(task.run(cwd, overrides, quiet, policy)?);
+            }
+        } else {
+            std::thread::scope(|scope| -> Result<()> {
+                let mut workers = Vec::new();
+                for task in tasks.by_ref().take(jobs) {
+                    workers.push(
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, move || task.run(cwd, overrides, quiet, policy))
+                            .map_err(|e| Error::io("start clone worker", cwd, e))?,
+                    );
+                }
+                for worker in workers {
+                    done.push(worker.join().map_err(|_| Error::invalid("submodule clone worker failed"))??);
+                }
+                Ok(())
+            })?;
+        }
+        // Publish output in index order and recurse only after siblings
+        // have joined, so the same job budget bounds the whole tree.
+        for (repo, cwd, url, output) in done {
+            ctx.out.write_all(&output).map_err(crate::output_error)?;
+            let mut child = Context {
+                repo,
+                cwd,
+                out: &mut *ctx.out,
+                optional_locks: true,
+                overrides: ctx.overrides.clone(),
+                git_dir: None,
+                storage: Default::default(),
+                author_env: None,
+                paging: false,
+            };
+            populate_with::<H>(&mut child, &url, quiet, depth + 1, policy)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn jobs(raw: &[u8]) -> Result<usize> {
+    std::str::from_utf8(raw)
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .ok_or_else(|| Error::invalid("invalid number of clone jobs"))
+}
+
+struct Job<'a, H: HashKind> {
+    config: Config,
+    key: Vec<u8>,
+    url: Vec<u8>,
+    dest: PathBuf,
+    admin: PathBuf,
+    target: Target<H>,
+    path: &'a [u8],
+}
+
+type Completed = (Repository, PathBuf, Vec<u8>, Vec<u8>);
+impl<H: HashKind> Job<'_, H> {
+    fn run(self, cwd: &Path, overrides: &[OsString], quiet: bool, policy: Policy) -> Result<Completed> {
+        let mut output = Vec::new();
+        let client =
+            Standalone { cwd: cwd.to_owned(), config: self.config, overrides: overrides.to_vec(), out: &mut output };
+        let mut child = install::<H>(client, &self.url, self.dest, self.admin, quiet, self.target, policy.filter)?;
         let checked =
             crate::revision::head::<H>(&child.repo.layout)?.id.ok_or_else(|| Error::invalid("missing child HEAD"))?;
         if !quiet {
             child.line(
-                &[b"Submodule path '".as_slice(), link.path, b"': checked out '", checked.hex().as_bytes(), b"'"]
+                &[b"Submodule path '".as_slice(), self.path, b"': checked out '", checked.hex().as_bytes(), b"'"]
                     .concat(),
             )?;
         }
-        populate_with::<H>(&mut child, &url, quiet, depth + 1, policy)?;
+        Ok((child.repo, child.cwd, self.url, output))
     }
-    Ok(())
 }
 
 /// Install one validated child. Callers own protocol and destination checks,
@@ -261,16 +348,7 @@ fn install<'a, H: HashKind>(
     {
         return Err(Error::invalid("unexpected submodule repository"));
     }
-    config::set_local(&child, b"core.worktree", Some(relative(&admin, &dest).as_os_str().as_bytes()))?;
-    let mut lock = Lock::take(&dot, FileMode::Normal)?;
-    if !dot.symlink_metadata().map_err(|e| Error::io("inspect", &dot, e))?.is_file()
-        || Repository::resolve_child_git_dir(&dest)?.as_ref() != Some(&admin)
-    {
-        return Err(Error::invalid("submodule gitfile changed"));
-    }
-    lock.write_all(&[b"gitdir: ".as_slice(), relative(&dest, &admin).as_os_str().as_bytes(), b"\n"].concat())
-        .map_err(|e| Error::io("write", &dot, e))?;
-    lock.commit()?;
+    crate::effects::gitlink::relativize(&child.repo)?;
     let target = match target {
         Target::None => return Ok(child),
         Target::Pinned(id) => id,

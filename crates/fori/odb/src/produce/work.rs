@@ -43,8 +43,11 @@ pub(super) fn write<H: HashKind>(
     let workers = fori_core::threads(plan.len() / 64).min(if options.threads == 0 { 4 } else { options.threads });
     let mut serial = || encode(&mut Window::new(options), &mut store.reader(), plan, families, options, out);
     // A preferred base must not land in a different window from its
-    // descendants. Large single objects should never be buffered twice.
-    if workers < 2 || options.preserve_order || plan.iter().any(|r| r.external || r.size > 1 << 20) {
+    // descendants. Keep large unnamed objects together too: there is no
+    // path boundary at which to split their delta family safely.
+    let hint = |r: &Request<'_, H>| names.get(&r.id).copied().filter(|&h| h != 0);
+    if workers < 2 || options.preserve_order || plan.iter().any(|r| r.external || r.size > 1 << 20 && hint(r).is_none())
+    {
         return serial();
     }
     let mut jobs = Vec::new();
@@ -55,8 +58,12 @@ pub(super) fn write<H: HashKind>(
         let mut previous = None;
         let mut count = 0;
         for req in rest {
-            let name = names.get(&req.id).filter(|&&h| h != 0);
-            if (size.saturating_add(req.size) > 1 << 20 || count >= target) && (name.is_none() || name != previous) {
+            let name = hint(req);
+            // The first entry may itself require the streaming writer.
+            if count != 0
+                && (size.saturating_add(req.size) > 1 << 20 || count >= target)
+                && (name.is_none() || name != previous)
+            {
                 break;
             }
             previous = name;

@@ -76,6 +76,9 @@ def config_types(r):
     yield step('config', 'get', '-f', 'cfg', '--path', '--show-scope', 'sec.path')
     yield step('config', '-f', 'cfg', '--int', 'sec.colour')
     yield step('config', '-f', 'cfg', '--path', 'sec.flag')
+    for value in ('~root/.config', '~root//nested', '~fori-no-such-user/test'):
+        yield step('-c', 'demo.path=' + value, 'config', '--path', 'demo.path')
+        yield step('-c', 'core.hooksPath=' + value, 'rev-parse', '--git-path', 'hooks')
     yield step('config', '-f', 'cfg', '--bool', '--type=int', 'sec.x')
     yield step('config', 'get', '--type=color', '--default=red', '')
     yield step('config', '--default=x', '--unset', 'sec.x')

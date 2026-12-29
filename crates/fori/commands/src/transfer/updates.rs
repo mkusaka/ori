@@ -30,6 +30,7 @@ impl Action {
 
 pub(crate) struct Mapping {
     force: bool,
+    wildcard: bool,
 }
 
 pub(crate) type Mapped<'a, H> = Update<'a, H, Mapping>;
@@ -93,26 +94,30 @@ pub(crate) fn prepare<'a, H: HashKind>(
             old: None,
             new: row.id,
             entry: row.entry,
-            action: Mapping { force: force || row.force },
+            action: Mapping { force: force || row.force, wildcard: row.wildcard },
         });
     }
     let mut page = RefPage::default();
     refs.read_batch(Query::Candidates(&targets), &mut page)?;
-    let mut old = HashMap::new();
-    for row in page.rows() {
-        if row.symbolic.is_some()
-            && rows.iter().any(|update| {
-                update.entry != Entry::AutoTag && update.dest.is_some_and(|dest| dest.as_bytes() == row.name)
-            })
-        {
-            return Err(Error::unsupported("symbolic fetch destination"));
+    let old: HashMap<_, _> = page.rows().map(|r| (r.name, (r.id, r.symbolic.is_some()))).collect();
+    let mut explicit_symref = false;
+    rows.retain_mut(|row| {
+        let Some(&(id, symbolic)) = row.dest.and_then(|name| old.get(name.as_bytes())) else { return true };
+        if row.entry == Entry::AutoTag {
+            return false;
         }
-        old.insert(row.name, row.id);
+        // Git remote.c:ignore_symref_update excludes symbolic destinations
+        // from wildcard expansion, leaving their target to its own update.
+        if symbolic {
+            explicit_symref |= !row.action.wildcard;
+            return false;
+        }
+        row.old = Some(id);
+        true
+    });
+    if explicit_symref {
+        return Err(Error::unsupported("symbolic fetch destination"));
     }
-    for row in &mut rows {
-        row.old = row.dest.and_then(|name| old.get(name.as_bytes()).copied());
-    }
-    rows.retain(|row| row.entry != Entry::AutoTag || row.old.is_none());
     Ok(rows)
 }
 

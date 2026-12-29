@@ -10,6 +10,9 @@ use std::{
     rc::Rc,
 };
 
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu", target_feature = "crt-static")))]
+mod account;
+
 fn path(b: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(b))
 }
@@ -29,7 +32,11 @@ pub(crate) fn expand_path(b: &[u8], real_home: bool) -> Result<PathBuf> {
         }
     } else {
         let user = std::str::from_utf8(user).map_err(|_| Error::invalid("invalid account name"))?;
-        nix::unistd::User::from_name(user).ok().flatten().ok_or_else(missing)?.dir.into_os_string()
+        #[cfg(all(target_os = "linux", target_env = "gnu", target_feature = "crt-static"))]
+        let named = account::named_home(user)?;
+        #[cfg(not(all(target_os = "linux", target_env = "gnu", target_feature = "crt-static")))]
+        let named = nix::unistd::User::from_name(user).ok().flatten().map(|entry| entry.dir.into_os_string());
+        named.ok_or_else(missing)?
     };
     // PathBuf::join would discard HOME when the suffix begins with a slash.
     home.push(OsStr::from_bytes(suffix));

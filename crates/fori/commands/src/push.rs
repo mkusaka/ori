@@ -39,6 +39,7 @@ struct Options<'a> {
     dry: bool,
     force: bool,
     tags: bool,
+    mirror: bool,
     all: bool,
     delete: bool,
     porcelain: bool,
@@ -78,6 +79,7 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
         match arg {
             b"--" => options = false,
             b"--all" | b"--branches" => opts.all = true,
+            b"--mirror" if !plumbing => opts.mirror = true,
             b"--receive-pack" | b"--exec" => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
                 opts.receive = Some(OsStr::from_bytes(value));
@@ -149,6 +151,9 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     }
     if plumbing && specs.is_empty() && !opts.all {
         specs.push(b":");
+    }
+    if opts.mirror && (opts.all || opts.delete || opts.tags || !specs.is_empty() || opts.recursion != Recursion::No) {
+        return Err(Error::unsupported("mirror push with other selections or recursion"));
     }
     if opts.delete && (opts.tags || specs.is_empty()) || opts.all && (opts.tags || !specs.is_empty()) {
         return Ok(ExitStatus::Usage);
@@ -298,7 +303,7 @@ fn push<'a, H: HashKind>(
     }
     let configured = remote.field(config, b".push")?;
     let explicit = !specs.is_empty() && !opts.plumbing;
-    let specs = if specs.is_empty() && !opts.tags { configured.clone() } else { specs };
+    let specs = if specs.is_empty() && !opts.tags && !opts.mirror { configured.clone() } else { specs };
     let mut plan = Plan::default();
     let fetch = remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
     let alias_specs = if fetch.is_empty() && !opts.dry && !opts.plumbing {
@@ -329,7 +334,9 @@ fn push<'a, H: HashKind>(
         return Err(Error::invalid("the receiving end does not support push options"));
     }
     let advertised: HashMap<_, _> = listing.advertised().collect();
-    if specs.is_empty() && !opts.tags {
+    if opts.mirror {
+        plan.mirror(&*refs, &advertised)?;
+    } else if specs.is_empty() && !opts.tags {
         let default = config.get("push.default").unwrap_or(b"simple");
         let upstream;
         let spec = match default {
@@ -526,6 +533,7 @@ fn push<'a, H: HashKind>(
     }
     let reports;
     let mut unpack_failed = false;
+    let mut exit_failed = false;
     if opts.dry || changes.is_empty() {
         session.finish().map_err(transfer::transport_error)?;
     } else {
@@ -540,13 +548,17 @@ fn push<'a, H: HashKind>(
             threads: storage.pack_threads.unwrap_or_default(),
             ..Default::default()
         };
-        reports = session
-            .push_options(diagnostics, &changes, opts.atomic, push_options, |stdin| {
+        let exit;
+        (reports, exit) = session
+            .push_outcome(diagnostics, &changes, opts.atomic, push_options, |stdin| {
                 let mut writer = io::BufWriter::new(stdin);
                 store.write_pack(&ids, &bases, &options, &mut writer).map_err(io::Error::other)?;
                 writer.flush()
             })
             .map_err(transfer::transport_error)?;
+        // A failing wrapper can still have forwarded the full receive-pack
+        // report. Keep those decisions for tracking, never retry the push.
+        exit_failed = exit.is_err();
         for (row, status) in rows.iter_mut().filter(|r| r.decision.send()).zip(reports.statuses) {
             row.refusal = match status {
                 Status::Accepted => None,
@@ -582,12 +594,13 @@ fn push<'a, H: HashKind>(
         }
     }
     if opts.helper_status {
-        return Ok(helper_status(&listing, &rows, out));
+        let status = helper_status(&listing, &rows, out);
+        return Ok(if exit_failed { ExitStatus::Failure } else { status });
     }
-    let result = report(minimum, &store, &transfer::anonymize(url), &rows, &opts, out)?;
+    let result = report(minimum, &store, &transfer::anonymize(url), &rows, &opts, out, exit_failed)?;
     // Git transport.c: a per-ref hook rejection completes the protocol;
     // an unpack failure does not get the final porcelain marker.
-    if opts.porcelain && !unpack_failed {
+    if opts.porcelain && !unpack_failed && !exit_failed {
         out.extend_from_slice(b"Done\n");
     }
     if opts.plumbing {
@@ -677,9 +690,10 @@ fn report<H: HashKind>(
     rows: &[Row<'_, H>],
     opts: &Options<'_>,
     out: &mut Vec<u8>,
+    exit_failed: bool,
 ) -> Result<ExitStatus> {
     let failed = |row: &Row<'_, H>| row.refusal.is_some() || matches!(row.decision, Decision::Reject(_));
-    let failure = rows.iter().any(failed);
+    let failure = exit_failed || rows.iter().any(failed);
     let width = 2 * minimum.min(2 * H::LEN) + 3;
     let mut header = false;
     let mut data = Vec::new();

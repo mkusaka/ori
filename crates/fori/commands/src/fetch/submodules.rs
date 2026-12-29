@@ -17,6 +17,7 @@ use std::{
 
 mod stage;
 use stage::Pending;
+pub(crate) use stage::update::{PreparedUpdate, UpdateTarget, prepare_update};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -46,6 +47,9 @@ pub(super) fn configured(ctx: &Context<'_>, inherited: Option<Mode>) -> Result<M
 }
 
 pub(super) fn needed<H: HashKind>(ctx: &Context<'_>, opts: &Options) -> Result<bool> {
+    if opts.integrate != super::Integration::None {
+        return Ok(true);
+    }
     if opts.no_recurse || ctx.repo.layout.worktree.is_none() {
         return Ok(false);
     }
@@ -226,6 +230,9 @@ fn children<H: HashKind>(
     opts: &Options,
     depth: usize,
 ) -> Result<Vec<Child<H>>> {
+    if opts.no_recurse {
+        return Ok(Vec::new());
+    }
     if depth >= 32 {
         return Err(Error::unsupported("submodule fetch depth"));
     }

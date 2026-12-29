@@ -29,8 +29,49 @@ pub(super) enum Submodule {
     Diff,
 }
 
+#[derive(Default, Clone, Copy)]
+pub(super) struct StatusFilter {
+    include: u16,
+    exclude: u16,
+}
+
+impl StatusFilter {
+    fn bit(status: u8) -> u16 {
+        b"ACDMRTUXB*".iter().position(|&s| s == status).map_or(0, |n| 1 << n)
+    }
+
+    fn add(&mut self, letters: &[u8]) -> Result<()> {
+        for &letter in letters {
+            let mask = Self::bit(letter.to_ascii_uppercase());
+            if mask == 0 {
+                return Err(Error::invalid(format!("invalid diff-filter value '{}'", char::from(letter))));
+            }
+            if letter.is_ascii_lowercase() {
+                self.exclude |= mask;
+            } else {
+                self.include |= mask;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn all_or_none(&self) -> bool {
+        self.include & Self::bit(b'*') != 0
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.include == 0 && self.exclude != 0 || self.include & !self.exclude != 0
+    }
+
+    pub(super) fn matches(&self, status: u8) -> bool {
+        let included = if self.include == 0 { u16::MAX } else { self.include };
+        included & !self.exclude & Self::bit(status) != 0
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Options {
+    pub statuses: StatusFilter,
     pub colour: crate::colour::Palette,
     pub names: Names,
     pub filesystem: bool,
@@ -70,6 +111,7 @@ pub(super) struct Options {
     pub root: bool,
     pub no_id: bool,
     pub cached: bool,
+    pub deletions_only: bool,
     pub ignore_submodules: Option<crate::status::submodules::Ignore>,
     pub submodule: Submodule,
     pub submodule_prefix: Vec<u8>,
@@ -81,6 +123,9 @@ pub(super) struct Options {
     pub destination: Option<Vec<u8>>,
     pub ellipsis: bool,
     pub detection: Detection,
+    pub harder: bool,
+    pub break_rewrites: bool,
+    pub binary_level: Option<i32>,
     pub threshold: u16,
     pub limit: usize,
     pub unified: Unified<'static>,
@@ -154,6 +199,7 @@ impl Options {
     pub(super) fn bodies(&self) -> bool {
         self.patch
             || self.check
+            || self.break_rewrites
             || !self.ignored.is_empty()
             || self.pickaxe.is_some()
             || self.summary()
@@ -238,9 +284,7 @@ impl Options {
             let arg = arg.as_bytes();
             // Repeated -C includes unchanged sources, not just changed files.
             if arg.starts_with(b"-C") || arg == b"--find-copies" || arg.starts_with(b"--find-copies=") {
-                if copies {
-                    return Err(Error::unsupported("copy detection from unchanged sources"));
-                }
+                options.harder |= copies;
                 copies = true;
             }
             match arg {
@@ -343,11 +387,21 @@ impl Options {
                 b"--root" => options.root = true,
                 b"--no-commit-id" => options.no_id = true,
                 b"--cached" | b"--staged" if matches!(command, Command::Diff | Command::Index) => options.cached = true,
+                b"--diff-filter=D" if command == Command::Index => options.deletions_only = true,
+                _ if command == Command::Log && arg.starts_with(b"--diff-filter=") => {
+                    options.statuses.add(arg.strip_prefix(b"--diff-filter=").unwrap_or_default())?;
+                }
                 b"--no-textconv" => textconv = false,
                 b"--textconv" => textconv = true,
+                b"-B" | b"--break-rewrites" if ctx.is_some() => options.break_rewrites = true,
                 b"--no-renames" => options.detection = Detection::Off,
                 b"--find-renames" => options.detection = Detection::Renames,
                 b"--find-copies" => options.detection = Detection::Copies,
+                b"--find-copies-harder" => {
+                    options.harder = true;
+                    options.detection = Detection::Copies;
+                }
+                b"--no-find-copies-harder" => options.harder = false,
                 [b'-', flag @ (b'M' | b'C'), rest @ ..] => {
                     options.detection = if *flag == b'M' { Detection::Renames } else { Detection::Copies };
                     options.threshold = score(rest)?;
@@ -355,6 +409,15 @@ impl Options {
                 b"--abbrev" => options.abbrev = Some(0),
                 b"--no-abbrev" => options.abbrev = Some(usize::MAX),
                 b"--full-index" => options.full_index = true,
+                b"--binary" => {
+                    let level = config.integer("core.compression", 1)?;
+                    if !(-1..=9).contains(&level) {
+                        return Err(Error::invalid("invalid core.compression"));
+                    }
+                    options.binary_level = Some(if level < 0 { 6 } else { level as i32 });
+                    options.full_index = true;
+                }
+                b"--no-binary" => options.binary_level = None,
                 b"-a" | b"--text" => options.unified.force_text = true,
                 b"-w" | b"--ignore-all-space" => options.unified.diff.whitespace = Whitespace::IgnoreAll,
                 b"-b" | b"--ignore-space-change" => {
@@ -454,6 +517,9 @@ impl Options {
                 _ if arg.starts_with(b"-") => return Err(Error::unsupported("diff option")),
                 _ if !explicit
                     && (command == Command::Files
+                        || command == Command::Diff
+                            && !revs.is_empty()
+                            && (arg.starts_with(b":!") || arg.starts_with(b":(exclude)"))
                         || ctx.is_some_and(|ctx| ctx.repo.layout.worktree.is_some())
                             && cwd.join(std::ffi::OsStr::from_bytes(arg)).symlink_metadata().is_ok()) =>
                 {
@@ -464,8 +530,25 @@ impl Options {
                 _ => revs.push(arg),
             }
         }
+        if options.deletions_only
+            && (!options.cached || options.reverse || options.detection != Detection::Off || options.break_rewrites)
+        {
+            return Err(Error::unsupported("diff-filter with worktree or transformed changes"));
+        }
         words.compile(ctx, config, &mut options)?;
+        if options.break_rewrites
+            && (options.words.is_some() || options.functions || !options.ignored.is_empty() || options.check)
+        {
+            return Err(Error::unsupported("break rewrites with hunk transforms"));
+        }
         options.pickaxe = search.compile()?;
+        if options.statuses.active()
+            && (options.break_rewrites
+                || options.pickaxe_all
+                || options.pickaxe.is_some() && options.statuses.all_or_none())
+        {
+            return Err(Error::unsupported("diff-filter with rewrite breaking or whole-changeset pickaxe"));
+        }
         options.pickaxe_all &= options.pickaxe.is_some();
         if options.pickaxe_all && options.check {
             return Err(Error::unsupported("pickaxe-all with check"));
@@ -497,11 +580,9 @@ impl Options {
             }
         }
         if options.bodies()
-            && config.entries().any(|(_, key, _)| {
-                key.strip_prefix(b"diff.").is_some_and(|tail| {
-                    [b".algorithm".as_slice(), b".funcname", b".xfuncname"].iter().any(|suffix| tail.ends_with(suffix))
-                })
-            })
+            && config
+                .entries()
+                .any(|(_, key, _)| key.strip_prefix(b"diff.").is_some_and(|tail| tail.ends_with(b".algorithm")))
         {
             return Err(Error::unsupported("custom diff driver"));
         }

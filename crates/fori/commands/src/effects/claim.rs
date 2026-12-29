@@ -17,11 +17,24 @@ pub(crate) struct Claimed {
 
 impl Claimed {
     pub(crate) fn create(parent: &Path) -> Result<Self> {
+        Self::directory(parent, 0o700)
+    }
+
+    /// Let the kernel apply the caller's umask and inherited ACLs without
+    /// exposing the unfinished checkout outside its private parent.
+    pub(crate) fn checkout(&self) -> Result<Self> {
+        if !self.ours() {
+            return Err(Error::invalid("staging directory changed"));
+        }
+        Self::directory(&self.path, 0o777)
+    }
+
+    fn directory(parent: &Path, mode: u32) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         for _ in 0..128 {
             let path =
                 parent.join(format!(".fori-stage-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-            match fs::DirBuilder::new().mode(0o700).create(&path) {
+            match fs::DirBuilder::new().mode(mode).create(&path) {
                 Ok(()) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(Error::io("create staging directory", path, e)),

@@ -83,8 +83,8 @@ def measure(args, root):
         run(git, 'reset', '--hard', '-q', 'topic')
         seed = root / f'seed-{size}'
         repo.rename(seed)
-        for op, start, target in [('rebase', 'topic', 'onto'), ('cherry-pick', 'onto', 'base..topic'),
-                                  ('revert', 'topic', 'base..topic')]:
+        for op, start, target in [('merge', 'onto', 'topic'), ('rebase', 'topic', 'onto'),
+                                  ('cherry-pick', 'onto', 'base..topic'), ('revert', 'topic', 'base..topic')]:
             label = f'{op}-{size}'
             rows[label] = row = {'pairs': []}
             modes = ['check'] + ['time'] * args.rounds

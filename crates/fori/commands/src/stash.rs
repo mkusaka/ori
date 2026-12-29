@@ -61,7 +61,8 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             }
         }
     }
-    let store = refs::store::<H>(ctx)?;
+    let store =
+        if op == b"list" { crate::revision::display_refs::<H>(&ctx.repo.layout)? } else { refs::store::<H>(ctx)? };
     let name = RefName::new(STASH)?;
     if matches!(op, b"apply" | b"pop" | b"drop" | b"show") {
         let revisions: Vec<_> = args.iter().filter(|arg| !arg.as_bytes().starts_with(b"-")).collect();

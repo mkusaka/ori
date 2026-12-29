@@ -68,7 +68,7 @@ pub(super) fn last_pick(ctx: &Context<'_>) -> Result<bool> {
     Ok(lines.fill_buf().map_err(|e| Error::io("read", &path, e))?.is_empty())
 }
 
-/// These files use atomic replacement, not the command exclusion lock.
+/// Each companion file has its own lock, separate from command publication.
 pub(crate) enum ReplayFile {
     Head,
     Options,

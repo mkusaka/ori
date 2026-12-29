@@ -8,7 +8,6 @@ use crate::{
 };
 use fori_core::{Error, HashKind, Id, Result};
 use fori_refs::{Change, Expected, RefName};
-use std::fs;
 
 // Unlike a conflict, a stop on a newly empty patch retains CHERRY_PICK_HEAD.
 // Delete it before the reset cleanup, even when the next command is another pick.
@@ -45,6 +44,10 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             return Err(Error::unsupported("apply backend rebase recovery"));
         }
     }
+    if command != b"--show-current-patch" {
+        let skip = (!apply && command == b"--skip").then_some("git-rebase-todo.lock");
+        state::check_journal(&dir, skip)?;
+    }
     let required = |name| read(&dir, name)?.ok_or_else(|| Error::corrupt(format!("missing rebase {name}")));
     if command == b"--edit-todo" {
         return super::edit::ongoing::<H>(ctx, &required("git-rebase-todo")?);
@@ -64,7 +67,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     } else {
         super::topology::Labels::load(&*refs, read(&dir, "refs-to-delete")?.unwrap_or_default())?
     };
-    let remove = || fs::remove_dir_all(&dir).map_err(|e| Error::io("remove", &dir, e));
+    let remove = || state::retire_rebase(&dir);
     if command == b"--quit" {
         if let Some(id) = saved {
             crate::pull::autostash::Saved::resume(ctx, id)?;
@@ -182,6 +185,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         },
         ..Default::default()
     };
+    let notes = crate::notes::rewrite::Rewrite::prepare(ctx, &*refs, &objects, "notes.rewrite.rebase")?;
     let machine = Replay {
         objects: &objects,
         refs: &*refs,
@@ -300,7 +304,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         ctx,
         &machine,
         &request,
-        super::Original { original, checkout: Ready { tip, tree: base }, branch, updates, labels },
+        super::Original { original, checkout: Ready { tip, tree: base }, branch, updates, labels, notes },
         journal,
         Some(Resume { onto, completed, skip, rewritten, folding, resolved }),
     )

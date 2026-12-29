@@ -1,4 +1,4 @@
-use super::options::{Groups, Options, Output, Term};
+use super::options::{Binary, Groups, Options, Output, Term};
 use crate::output_error;
 use fori_core::Result;
 use memchr::{memchr, memrchr};
@@ -56,7 +56,14 @@ impl Options {
         Ok(())
     }
 
-    fn evaluate(&self, groups: &Groups, line: &[u8], mut seen: Option<&mut [bool]>, col: &mut usize) -> Result<bool> {
+    fn evaluate(
+        &self,
+        groups: &Groups,
+        line: &[u8],
+        mut seen: Option<&mut [bool]>,
+        col: &mut usize,
+        inverted: bool,
+    ) -> Result<bool> {
         let mut any = false;
         for (i, group) in groups.iter().enumerate() {
             let mut all = true;
@@ -66,16 +73,21 @@ impl Options {
                         let p =
                             self.patterns.get(*id).ok_or_else(|| fori_core::Error::invalid("missing grep pattern"))?;
                         let found = p.find(line, 0)?;
-                        if let Some(span) = &found {
+                        // Only positive terms in the final expression contribute a column.
+                        if inverted == *not
+                            && let Some(span) = &found
+                        {
                             *col = (*col).min(span.start);
                         }
                         found.is_some()
                     }
-                    Term::Nested(nested) => self.evaluate(nested, line, None, col)?,
+                    Term::Nested(nested) => self.evaluate(nested, line, None, col, inverted != *not)?,
                 };
                 if hit == *not {
                     all = false;
-                    break;
+                    if !self.column {
+                        break;
+                    }
                 }
             }
             any |= all;
@@ -91,7 +103,7 @@ impl Options {
 
     fn select(&self, line: &[u8], seen: Option<&mut [bool]>) -> Result<Option<usize>> {
         let mut col = usize::MAX;
-        let any = self.evaluate(&self.groups, line, seen, &mut col)?;
+        let any = self.evaluate(&self.groups, line, seen, &mut col, self.invert)?;
         Ok((any != self.invert).then_some(if col == usize::MAX { 1 } else { col.saturating_add(1) }))
     }
 
@@ -167,7 +179,11 @@ impl Options {
         if self.all && !self.all_groups(data)? {
             return Ok(());
         }
-        let binary = kind.binary.unwrap_or_else(|| memchr(0, data.get(..8000).unwrap_or(data)).is_some());
+        let binary = self.binary != Binary::Text
+            && kind.binary.unwrap_or_else(|| memchr(0, data.get(..8000).unwrap_or(data)).is_some());
+        if binary && self.binary == Binary::Skip {
+            return Ok(());
+        }
         let mut count = 0usize;
         let mut last = 0;
         let mut until = 0;

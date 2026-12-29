@@ -149,6 +149,13 @@ impl<H: HashKind> Updates<H> {
         checked.publish_paths_with_tree(ctx, Some(&tree), Some(outside), edit)
     }
 
+    /// A read-only view for checking the partial commit display before staging.
+    pub(crate) fn project(&self, ctx: &Context<'_>, base: &Snapshot<H>) -> Result<fori_index::Image<H>> {
+        let mut bytes = Vec::new();
+        self.splice(ctx, base, |plan| plan.write(None, &mut bytes))?;
+        fori_index::Image::open(bytes, base.timestamp(), false)
+    }
+
     fn splice<T>(
         &self,
         ctx: &Context<'_>,
@@ -423,9 +430,33 @@ impl<H: HashKind> CheckedIndex<H> {
         self,
         ctx: &Context<'_>,
         objects: &fori_odb::ObjectStore<H>,
-        mut undo: Updates<H>,
+        undo: Updates<H>,
         has_head: bool,
     ) -> Result<(Id<H>, Held, fori_core::ClosedLock)> {
+        self.private_index(ctx, undo, has_head, |plan, bytes| {
+            let (tree, payload) = crate::stage::build_trees(objects, plan)?;
+            plan.write(Some(&payload), bytes)?;
+            Ok(tree)
+        })
+    }
+
+    pub(crate) fn preview_partial(self, ctx: &Context<'_>, undo: Updates<H>, has_head: bool) -> Result<()> {
+        // Git prepares the false index without materializing its tree until
+        // commit creation. A dry run never reaches that step.
+        self.private_index(ctx, undo, has_head, |plan, bytes| {
+            plan.write(None, bytes)?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn private_index<T>(
+        self,
+        ctx: &Context<'_>,
+        mut undo: Updates<H>,
+        has_head: bool,
+        encode: impl FnOnce(&fori_index::Splice<'_, H>, &mut Vec<u8>) -> Result<T>,
+    ) -> Result<(T, Held, fori_core::ClosedLock)> {
         if !undo.image.as_ref().is_some_and(|id| std::rc::Rc::ptr_eq(id, &self.base.identity())) {
             return Err(Error::invalid("partial plan for different index"));
         }
@@ -436,11 +467,7 @@ impl<H: HashKind> CheckedIndex<H> {
             }
         }
         let mut bytes = Vec::new();
-        let tree = undo.splice(ctx, &self.base, |plan| {
-            let (tree, payload) = crate::stage::build_trees(objects, plan)?;
-            plan.write(Some(&payload), &mut bytes)?;
-            Ok(tree)
-        })?;
+        let tree = undo.splice(ctx, &self.base, |plan| encode(plan, &mut bytes))?;
         // Prepare both images first, then follow builtin/commit.c: the real
         // index write notifies before the private lock even exists.
         let held = self.close(ctx)?;

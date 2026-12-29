@@ -33,6 +33,9 @@ EXTRA = [
     ("Recording", "stash", "stash push -q", "hundred", 1),
     ("Moving and joining", "switch-near", "switch --detach HEAD~1", "history", 1),
     ("Moving and joining", "switch-far", "switch --detach HEAD~24", "history", 1),
+    ("Moving and joining", "merge", "merge --no-edit", "history", 1),
+    ("Moving and joining", "rebase", "rebase", "history", 1),
+    ("Moving and joining", "cherry-pick", "cherry-pick", "history", 1),
     ("Worktrees", "worktree-add", "worktree add --detach", "linked", 1),
     ("Worktrees", "worktree-list", "worktree list --porcelain -z", "linked", 5),
     ("Worktrees", "worktree-remove", "worktree remove", "linked", 1),
@@ -196,6 +199,29 @@ def network(git, label, directory, argv):
     )
 
 
+JOIN = ("merge", "rebase", "cherry-pick")
+
+
+def divergent_tip(git, directory, path):
+    # A sibling of HEAD adds one independent file. Both sides of the
+    # merge have real changes; rebase must replay HEAD, not fast-forward.
+    parent = git("rev-parse", "HEAD^1").strip()
+    path.write_bytes(b"other side\n")
+    previous = os.environ.get("GIT_INDEX_FILE")
+    os.environ["GIT_INDEX_FILE"] = str(directory / "index")
+    try:
+        git("read-tree", parent)
+        git("add", "-f", "--", path)
+        tree = git("write-tree").strip()
+    finally:
+        path.unlink()
+        if previous is None:
+            del os.environ["GIT_INDEX_FILE"]
+        else:
+            os.environ["GIT_INDEX_FILE"] = previous
+    return git("commit-tree", tree, "-p", parent, "-m", "sibling").strip().decode()
+
+
 @contextmanager
 def setup(git, label, change, tracked, root, argv):
     repo = Path.cwd()
@@ -204,6 +230,11 @@ def setup(git, label, change, tracked, root, argv):
         directory = Path(tmp)
         linked = directory / "linked"
         try:
+            if label in JOIN:
+                added = Path("bench-join")
+                if added.exists() or added.is_symlink():
+                    raise ValueError("bench-join already exists")
+                argv.append(divergent_tip(git, directory, added))
             if label.startswith("push-"):
                 yield push_fixture(git, label, directory, argv), directory
                 return
@@ -229,6 +260,10 @@ def setup(git, label, change, tracked, root, argv):
                     argv.append(str(linked))
 
             def reset():
+                if label in JOIN:
+                    # The benchmark restores .git separately. Only the new
+                    # path differs from the original worktree after a join.
+                    added.unlink(missing_ok=True)
                 if label.startswith("clone-"):
                     shutil.rmtree(directory / "checkout", ignore_errors=True)
                 if label in ("worktree-add", "worktree-remove"):

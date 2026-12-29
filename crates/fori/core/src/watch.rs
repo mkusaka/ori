@@ -236,7 +236,7 @@ pub fn hook(command: std::process::Command, limit: usize) -> io::Result<Option<V
             if buf.len() > limit {
                 return Err(invalid());
             }
-            Ok(child.status().await?.success().then_some(buf))
+            Ok(crate::child::completed(child.status().await)?.success().then_some(buf))
         },
         async {
             Timer::after(Duration::from_secs(2)).await;

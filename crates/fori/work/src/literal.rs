@@ -30,16 +30,26 @@ pub fn literal<H: HashKind>(repo: &Repository, index: &Index<H>, name: &[u8], mo
         return Ok(Literal::Walk);
     }
     RepoPath::new(name)?;
-    if index.extension(b"sdir").is_some() {
-        let mut cursor = index.cursor();
-        while let Some(e) = cursor.advance()? {
-            if e.mode == 0o040000 && (name.starts_with(e.path) || e.path.strip_suffix(b"/") == Some(name)) {
+    let mut cursor = index.cursor();
+    let sparse = index.extension(b"sdir").is_some();
+    if sparse {
+        // Only slash-terminated ancestors can hide the requested leaf.
+        // Do not scan every physical row for a one-file add.
+        for (slash, _) in name.iter().enumerate().filter(|(_, b)| **b == b'/') {
+            let dir = name.get(..=slash).ok_or_else(|| Error::invalid("literal prefix"))?;
+            if cursor.get(dir, 0)?.is_some_and(|e| e.mode == 0o040000) {
                 return Err(Error::unsupported("literal inside sparse directory"));
             }
         }
     }
-    let mut cursor = index.cursor();
-    if !cursor.directory(name)?.is_empty() {
+    let directory = cursor.directory(name)?;
+    if !directory.is_empty() {
+        if sparse {
+            cursor.seek(directory.start)?;
+            if cursor.advance()?.is_some_and(|e| e.mode == 0o040000 && e.path.strip_suffix(b"/") == Some(name)) {
+                return Err(Error::unsupported("literal inside sparse directory"));
+            }
+        }
         return Ok(Literal::Walk);
     }
     let mut range = None;

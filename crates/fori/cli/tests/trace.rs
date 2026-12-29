@@ -24,13 +24,45 @@ fn brief_event_stream_inherits_parent_and_redacts_values() -> io::Result<()> {
     assert!(!text.contains("secret"));
     assert!(text.contains("https://a:<REDACTED>@example.invalid/"));
     assert!(text.contains("\"hierarchy\":\"previous/version\""));
-    let mut rows = text.lines();
+    // Linux can report parent names if procfs is mounted and readable.
+    let mut rows = text.lines().filter(|line| !line.starts_with("{\"event\":\"cmd_ancestry\","));
     for event in ["version", "start", "cmd_name", "def_param", "exit", "atexit"] {
         let row = rows.next().ok_or(io::ErrorKind::UnexpectedEof)?;
         assert!(row.starts_with(&format!("{{\"event\":\"{event}\",\"sid\":\"parent/")), "{row}");
         assert!(!row.contains("\"file\":"));
     }
     assert!(rows.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn index_read_reports_its_own_region_and_elapsed_time() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("fori-trace-index-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let init = client().current_dir(&dir).args(["init", "-q", "--template="]).output()?;
+    assert!(init.status.success(), "{init:?}");
+    fs::write(dir.join("a"), b"a\n")?;
+    let add = client().current_dir(&dir).args(["add", "a"]).output()?;
+    assert!(add.status.success(), "{add:?}");
+    let out = client()
+        .current_dir(&dir)
+        .env("GIT_TRACE2_EVENT", "1")
+        .env("GIT_TRACE_PERFORMANCE", "1")
+        .env("GIT_TRACE_BARE", "1")
+        .args(["status", "--short"])
+        .output()?;
+    fs::remove_dir_all(dir)?;
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains(" s:  read cache .git/index\n"), "{text}");
+    assert!(text.contains(r#""nesting":2,"category":"index","key":"read/cache_nr","value":"1""#), "{text}");
+    for kind in ["region_enter", "region_leave"] {
+        assert!(
+            text.lines()
+                .any(|line| line.contains(kind) && line.contains(r#""label":"do_read_index","msg":".git/index""#)),
+            "{text}"
+        );
+    }
     Ok(())
 }
 
@@ -46,7 +78,8 @@ fn refusal_does_not_touch_destinations() -> io::Result<()> {
         .env("GIT_TRACE2", &path)
         .env("GIT_TRACE2_EVENT", format!("af_unix:stream:{}", socket.display()))
         .env("GIT_TRACE", &path)
-        .args(["version", "--build-options"])
+        .current_dir(&dir)
+        .args(["init", "--ref-format=files:///external-refs", "refused"])
         .output()?;
     let created = path.try_exists()?;
     let connected = listener.accept();

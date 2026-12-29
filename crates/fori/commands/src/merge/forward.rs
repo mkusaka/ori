@@ -32,6 +32,9 @@ pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<()>
     };
     let defaults = options::branch(ctx, &branch)?;
     let opts = options::parse(ctx, &defaults, args)?;
+    if requires_staged_refusal(&opts) {
+        return Err(Error::unsupported("pull merge strategy"));
+    }
     if opts.verify_signatures {
         crate::signature::check_verification(ctx)?;
     }
@@ -50,13 +53,26 @@ pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<()>
     }
 }
 
+fn requires_staged_refusal(opts: &Options<'_>) -> bool {
+    opts.methods.len() > 1 || opts.methods.iter().any(|s| matches!(*s, b"subtree" | b"resolve" | b"octopus"))
+}
+
 fn failed_strategy<H: HashKind>(
-    ctx: &Context<'_>,
+    ctx: &mut Context<'_>,
     objects: &fori_odb::ObjectStore<H>,
     backup: Option<Id<H>>,
-    recursive: bool,
+    opts: &Options<'_>,
+    octopus: bool,
 ) -> Result<ExitStatus> {
-    eprintln!("Merge with strategy {} failed.", if recursive { "recursive" } else { "ort" });
+    if opts.methods.len() > 1 {
+        for method in &opts.methods {
+            ctx.line(&[b"Trying merge strategy ".as_slice(), method, b"..."].concat())?;
+        }
+        eprintln!("No merge strategy handled the merge.");
+    } else {
+        let method = opts.methods.first().copied().unwrap_or(if octopus { b"octopus" } else { b"ort" });
+        eprintln!("Merge with strategy {} failed.", String::from_utf8_lossy(method));
+    }
     // Checkout refused before replacing any path. Leave the originals
     // untouched rather than resetting them and applying the backup, but
     // publish the same AUTO_MERGE tree as stash apply --index.
@@ -277,6 +293,9 @@ fn execute<H: HashKind>(
         crate::signature::check_verification(ctx)?;
     }
     let snapshot = check_index::<H>(ctx, action.is_some(), action.is_some())?;
+    if requires_staged_refusal(&opts) && (autostash || resolved.id.is_none()) {
+        return Err(Error::unsupported("merge strategy"));
+    }
     let Some(before) = resolved.id else {
         // builtin/merge.c:read_empty uses read-tree -m -u from the empty
         // tree. It does not write ORIG_HEAD or run the post-merge hook.
@@ -363,13 +382,33 @@ fn execute<H: HashKind>(
             source.heads = group.heads;
             message = group.title;
         }
-        let strategy = fori_diff::merge::Options { labels: [b"", b"HEAD", name], ..opts.strategy };
-        let (merged, label) = if octopus {
-            (octopus::fold(ctx, &objects, &snapshot.index, before, old, &source.heads, &opts)?, Vec::new())
-        } else if opts.ours {
-            if !fori_diff::merge::staged_paths(&stage::Store(&objects), old, &snapshot.index)?.is_empty() {
-                return Err(Error::unsupported("ours strategy with staged changes"));
+        if octopus && opts.methods.iter().any(|m| matches!(*m, b"ort" | b"recursive")) {
+            // Explicit two-head strategies reject the reduced parent list
+            // after creating the autostash, without attempting a checkout.
+            super::verify::tip(ctx, &objects, &opts, next)?;
+            original(ctx, &*store, before)?;
+            let saved = if autostash { Saved::create(ctx, &objects, before)? } else { None };
+            eprintln!("error: Not handling anything other than two heads merge.");
+            let status = failed_strategy(ctx, &objects, None, &opts, true)?;
+            if let Some(saved) = saved {
+                saved.apply(ctx)?;
             }
+            return Ok(status);
+        }
+        let strategy = fori_diff::merge::Options { labels: [b"", b"HEAD", name], ..opts.strategy };
+        let staged = if autostash {
+            Vec::new()
+        } else {
+            fori_diff::merge::staged_paths(&stage::Store(&objects), old, &snapshot.index)?
+        };
+        // Each built-in strategy requires the index to match HEAD. A dirty
+        // index fails before any leg needs to compute its result tree.
+        if requires_staged_refusal(&opts) && staged.is_empty() {
+            return Err(Error::unsupported("merge strategy"));
+        }
+        let (merged, label) = if octopus && staged.is_empty() {
+            (octopus::fold(ctx, &objects, &snapshot.index, before, old, &source.heads, &opts)?, Vec::new())
+        } else if opts.ours || !staged.is_empty() {
             (fori_diff::merge::Merged { root: old, plan: Default::default() }, Vec::new())
         } else {
             integrate(ctx, &objects, Input::Resolved([before, next], bases), &strategy)?
@@ -416,11 +455,6 @@ fn execute<H: HashKind>(
             .transpose()?;
         // Even without --autostash, merge saves tracked changes for a
         // failed strategy. Keep its unreferenced WIP and index commits.
-        let staged = if autostash {
-            Vec::new()
-        } else {
-            fori_diff::merge::staged_paths(&stage::Store(&objects), old, &snapshot.index)?
-        };
         if !staged.is_empty() {
             // A saved index cannot be reapplied through a non-directory
             // parent. Refuse before saving or resetting any staged paths.
@@ -455,7 +489,7 @@ fn execute<H: HashKind>(
             }
             eprintln!("error: Your local changes to the following files would be overwritten by merge:");
             eprintln!("  {}", String::from_utf8_lossy(&staged.join(&b' ')));
-            return failed_strategy(ctx, &objects, backup, opts.recursive);
+            return failed_strategy(ctx, &objects, backup, &opts, octopus);
         }
         super::install(&objects, &merged.plan)?;
         let stats = if let Some(diff) = diff {
@@ -473,7 +507,7 @@ fn execute<H: HashKind>(
         if !opts.ours && !checkout::installed(ctx, &objects, old, &merged, [&label, b"HEAD", name])? {
             // A failed strategy is distinct from a completed merge with
             // conflicts, and from refusal on the fast-forward path.
-            let status = failed_strategy(ctx, &objects, backup, opts.recursive)?;
+            let status = failed_strategy(ctx, &objects, backup, &opts, octopus)?;
             if let Some(saved) = saved {
                 saved.apply(ctx)?;
             }

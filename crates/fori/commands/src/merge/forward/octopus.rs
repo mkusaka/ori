@@ -19,7 +19,7 @@ pub(super) fn group<H: HashKind>(
     opts: &Options<'_>,
     mut tips: Vec<(Id<H>, Vec<u8>)>,
 ) -> Result<Group<H>> {
-    if opts.log != 0 || opts.ours || opts.recursive || ctx.repo.config.get("pull.octopus").is_some() {
+    if opts.log != 0 || opts.ours || opts.methods.len() > 1 || ctx.repo.config.get("pull.octopus").is_some() {
         return Err(Error::unsupported("octopus strategy or log options"));
     }
     if tips.is_empty() {
@@ -28,6 +28,9 @@ pub(super) fn group<H: HashKind>(
             let label = match source.name.as_deref() {
                 Some(s) if s.starts_with(b"refs/tags/") => b"tag '".as_slice(),
                 Some(s) if s.starts_with(b"refs/heads/") => b"branch '",
+                _ if opts.message.is_some() || name.ends_with(b"^0") || name == source.id.hex().as_bytes() => {
+                    b"commit '"
+                }
                 _ => return Err(Error::unsupported("octopus source description")),
             };
             tips.push((source.id, [label, name, b"'"].concat()));
@@ -71,6 +74,8 @@ pub(super) fn group<H: HashKind>(
             (b"tag ".as_slice(), b"Merge tags ".as_slice())
         } else if labels.iter().all(|s| s.starts_with(b"branch '") && s.ends_with(b"'")) {
             (b"branch ".as_slice(), b"Merge branches ".as_slice())
+        } else if labels.iter().all(|s| s.starts_with(b"commit '") && s.ends_with(b"'")) {
+            (b"commit ".as_slice(), b"Merge commits ".as_slice())
         } else {
             return Err(Error::unsupported("mixed octopus descriptions"));
         };

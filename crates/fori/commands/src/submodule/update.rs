@@ -5,7 +5,11 @@ use super::{
     fresh::{Fresh, Request},
     mapping,
 };
-use crate::{Context, ExitStatus, output_error, rev_parse, revision, sparse_checkout, switch};
+use crate::{
+    Context, ExitStatus,
+    fetch::submodules::{PreparedUpdate, UpdateTarget, prepare_update},
+    output_error, rev_parse, revision, sparse_checkout, switch,
+};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
 use fori_repo::Repository;
 use std::{
@@ -24,11 +28,17 @@ struct Options {
     init: bool,
     remote: bool,
     no_fetch: bool,
+    jobs: Option<usize>,
+}
+enum Destination<H: HashKind> {
+    Local(Id<H>),
+    Fetch(UpdateTarget<H>),
 }
 struct Move<H: HashKind> {
     repo: Repository,
     dir: PathBuf,
-    target: Id<H>,
+    head: Option<Id<H>>,
+    target: Destination<H>,
     display: Vec<u8>,
 }
 struct Plan<H: HashKind> {
@@ -37,6 +47,14 @@ struct Plan<H: HashKind> {
     clones: Vec<Fresh<H>>,
     register: bool,
     warnings: Vec<u8>,
+}
+
+fn jobs(value: &[u8]) -> Result<usize> {
+    let n = std::str::from_utf8(value)
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .ok_or_else(|| Error::invalid("invalid submodule jobs"))?;
+    usize::try_from(n).map_err(|_| Error::invalid("'--jobs' cannot be negative"))
 }
 
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Result<ExitStatus> {
@@ -53,6 +71,13 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Resu
             b"--checkout" => opts.checkout = true,
             b"--recursive" => opts.recursive = true,
             b"--init" => opts.init = true,
+            b"--jobs" | b"-j" => {
+                iter.next();
+                let Some(value) = iter.next() else { return Ok(ExitStatus::Usage) };
+                opts.jobs = Some(jobs(value.as_bytes())?);
+                continue;
+            }
+            [b'-', b'j', n @ ..] | [b'-', b'-', b'j', b'o', b'b', b's', b'=', n @ ..] => opts.jobs = Some(jobs(n)?),
             b"--remote" => opts.remote = true,
             b"--no-fetch" | b"-N" => opts.no_fetch = true,
             a if a.starts_with(b"-") => return Err(Error::unsupported("submodule update option")),
@@ -84,7 +109,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         clone.install(ctx, plan.opts.quiet, true, &top)?;
     }
     if let Some(change) = plan.change {
-        let Move { repo, dir, target, display } = change;
+        let Move { repo, dir, head, target, display } = change;
         let mut child = Context {
             repo,
             cwd: dir,
@@ -95,6 +120,35 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
             storage: Default::default(),
             author_env: None,
             paging: false,
+        };
+        let target = match target {
+            Destination::Local(id) => id,
+            Destination::Fetch(request) => {
+                // Keep the fetched objects private until checkout has inspected
+                // the new tree. A current --remote still updates tracking refs.
+                if child.repo.config.boolean("submodule.recurse", false)? {
+                    return Err(Error::unsupported("recursive submodule update fetch"));
+                }
+                let before = head.ok_or_else(|| Error::unsupported("submodule fetch on unborn branch"))?;
+                let pending: PreparedUpdate<H> = prepare_update(&child, request)?;
+                let id = pending.target();
+                let checkout = plan.opts.force || before != id;
+                if checkout {
+                    child.repo.layout.alternates.push(pending.objects().to_owned());
+                    let objects = child.objects::<H>()?;
+                    switch::check_submodule_update(&child, &objects, before, id, plan.opts.force)?;
+                    child.repo.layout.alternates.pop();
+                }
+                if revision::head::<H>(&child.repo.layout)?.id != head {
+                    return Err(Error::invalid("submodule HEAD changed during fetch"));
+                }
+                pending.publish(&mut child)?;
+                if !checkout {
+                    io::stderr().write_all(&plan.warnings).map_err(output_error)?;
+                    return Ok(ExitStatus::Success);
+                }
+                id
+            }
         };
         let mut args = vec![OsString::from("-q"), OsString::from("--detach")];
         if plan.opts.force {
@@ -139,6 +193,7 @@ impl<H: HashKind> Plan<H> {
         let cfg = mapping::load(ctx, &image)?;
         let modules = mapping::by_path(&cfg)?;
         let mut selection = Selection::new(ctx, paths)?;
+        let mut pending = Vec::new();
         for slot in image.index.slots() {
             let entry = image.index.entry(slot)?;
             if !selection.selected(entry.path)? || entry.mode != 0o160000 {
@@ -210,13 +265,7 @@ impl<H: HashKind> Plan<H> {
                         super::url::resolve(ctx, module.url.ok_or_else(|| Error::invalid("missing submodule URL"))?)?
                     }
                 };
-                let plan = Fresh::prepare(
-                    ctx,
-                    Request { path: entry.path, name: module.name, source: &source, target: entry.id },
-                    self.opts.recursive,
-                )?;
-                plan.check_siblings(&self.clones)?;
-                self.clones.push(plan);
+                pending.push((entry.path, module.name, source, entry.id));
                 continue;
             }
             let repo = Repository::discover_child(&dir, &ctx.overrides)?;
@@ -229,9 +278,6 @@ impl<H: HashKind> Plan<H> {
             }
             let head = revision::head::<H>(&repo.layout)?.id;
             let target = if self.opts.remote {
-                if !self.opts.no_fetch {
-                    return Err(Error::unsupported("fetch remote submodule update"));
-                }
                 let branch_key = format!("{key}.branch");
                 let branch = config.get(&branch_key).or_else(|| cfg.get(&branch_key)).unwrap_or(b"HEAD");
                 let inherited;
@@ -242,6 +288,14 @@ impl<H: HashKind> Plan<H> {
                     branch
                 };
                 let remote = super::remote::name(ctx, &repo, module.url)?;
+                if !self.opts.no_fetch {
+                    if self.opts.recursive || self.change.is_some() {
+                        return Err(Error::unsupported("multiple or recursive submodule transitions"));
+                    }
+                    let request = UpdateTarget::Remote { remote: remote.to_vec(), branch: branch.to_vec() };
+                    self.change = Some(Move { repo, dir, head, target: Destination::Fetch(request), display });
+                    continue;
+                }
                 let full = [b"refs/remotes/".as_slice(), remote, b"/", branch].concat();
                 revision::refs::<H>(&repo.layout)?.resolve(fori_refs::RefName::new(&full)?)?.id.ok_or_else(|| {
                     Error::invalid(format!(
@@ -269,15 +323,18 @@ impl<H: HashKind> Plan<H> {
                     author_env: None,
                     paging: false,
                 };
-                match child.objects::<H>()?.header(&target) {
-                    Ok((ObjectKind::Commit, _)) => (),
+                let target = match child.objects::<H>()?.header(&target) {
+                    Ok((ObjectKind::Commit, _)) => Destination::Local(target),
                     Ok(_) => return Err(Error::invalid("submodule target is not a commit")),
                     Err(e) if matches!(e.reason(), Reason::Missing(_)) => {
-                        return Err(Error::unsupported("submodule update requires fetch"));
+                        if self.opts.no_fetch {
+                            return Err(Error::unsupported("submodule update requires fetch"));
+                        }
+                        Destination::Fetch(UpdateTarget::Pinned(target))
                     }
                     Err(e) => return Err(e),
-                }
-                self.change = Some(Move { repo: child.repo, dir, target, display });
+                };
+                self.change = Some(Move { repo: child.repo, dir, head, target, display });
             } else if self.opts.recursive {
                 let mut sink = io::sink();
                 let child = Context {
@@ -294,6 +351,24 @@ impl<H: HashKind> Plan<H> {
                 self.visit(&child, &[], depth + 1)?;
             }
         }
-        selection.finish()
+        selection.finish()?;
+        if depth == 0 {
+            let limit = match self.opts.jobs {
+                Some(n) => n,
+                None => {
+                    let key = "submodule.fetchjobs";
+                    let source = if ctx.repo.config.raw(key).is_some() { &ctx.repo.config } else { &cfg };
+                    usize::try_from(source.integer(key, 1)?)
+                        .map_err(|_| Error::invalid("invalid submodule.fetchJobs"))?
+                }
+            };
+            let width = if limit == 0 { std::thread::available_parallelism().map_or(1, usize::from) } else { limit };
+            let requests = pending
+                .iter()
+                .map(|&(path, name, ref source, target)| Request { path, name, source, target })
+                .collect();
+            self.clones = Fresh::batch(ctx, requests, self.opts.recursive, width)?;
+        }
+        Ok(())
     }
 }

@@ -128,6 +128,9 @@ pub(super) fn run<H: HashKind>(
         return Err(Error::invalid("no cherry-pick or revert in progress"));
     }
     let dir = ctx.repo.layout.git_dir.join("sequencer");
+    if multiple {
+        state::check_journal(&dir, (control == Control::Skip).then_some("todo.lock"))?;
+    }
     let opts = if multiple && control != Control::Abort { options(&dir)? } else { Options::default() };
     let machine = Replay {
         objects,

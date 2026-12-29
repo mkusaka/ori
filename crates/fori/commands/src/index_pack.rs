@@ -4,10 +4,26 @@ use fori_odb::{Connectivity, ReceiveOptions};
 
 #[derive(Default)]
 struct Mode {
+    header: Vec<u8>,
+    report_end: bool,
     verify: bool,
     reverse: bool,
     verbose: bool,
     connected: bool,
+}
+
+/// receive-pack reads the header to choose between unpacking and indexing.
+/// The checksum and offsets must still include those twelve bytes.
+pub(crate) fn pack_header(raw: &[u8]) -> Result<Vec<u8>> {
+    let bad = || Error::invalid("invalid pack header");
+    let text = std::str::from_utf8(raw).map_err(|_| bad())?;
+    let (version, count) = text.split_once(',').ok_or_else(bad)?;
+    let mut header = Vec::with_capacity(12);
+    header.extend_from_slice(b"PACK");
+    for number in [version, count] {
+        header.extend_from_slice(&number.parse::<u32>().map_err(|_| bad())?.to_be_bytes());
+    }
+    Ok(header)
 }
 
 struct Links<'a, H: HashKind> {
@@ -86,6 +102,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         let bytes = arg.as_bytes();
         match bytes {
             b"--stdin" => stdin = true,
+            b"--report-end-of-input" => mode.report_end = true,
+            _ if let Some(raw) = bytes.strip_prefix(b"--pack_header=") => mode.header = pack_header(raw)?,
             b"--verify" => mode.verify = true,
             b"-v" => mode.verbose = true,
             b"--check-self-contained-and-connected" => mode.connected = true,
@@ -140,6 +158,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     if mode.verify && (stdin || opts.keep.is_some() || opts.output.is_some()) {
         return Err(Error::invalid("incompatible options for --verify"));
+    }
+    if !stdin && !mode.header.is_empty() {
+        return Err(Error::invalid("--pack_header requires --stdin"));
     }
     if !stdin && opts.fix_thin {
         return Err(Error::invalid("--fix-thin requires --stdin"));
@@ -289,11 +310,16 @@ fn receive<H: HashKind>(
     let store = ctx.objects::<H>()?;
     let received = if stdin {
         opts.pipe = std::fs::metadata("/dev/stdin").is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_socket());
-        store.receive(io::stdin().lock(), &opts)?
+        use std::io::Read;
+        store.receive(mode.header.as_slice().chain(io::stdin().lock()), &opts)?
     } else {
         store.receive_file(&opts)?
     };
     let mut links = Links { history: fori_history::History::new(&store, Default::default()), external: false };
+    if mode.report_end {
+        // Signal the parent after the trailer, before delta resolution.
+        io::Write::write_all(&mut io::stderr().lock(), b"\0").map_err(output_error)?;
+    }
     let verified = if mode.connected { received.verify_tips(&mut links, &[])? } else { received.verify(&mut links)? };
     let status = if mode.connected && links.external { ExitStatus::Failure } else { ExitStatus::Success };
     if mode.verbose {

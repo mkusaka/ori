@@ -28,6 +28,7 @@ struct Capabilities {
     relative: bool,
     filter: bool,
     sideband: bool,
+    no_progress: bool,
     thin: bool,
     report: bool,
     report_v2: bool,
@@ -88,6 +89,7 @@ impl Capabilities {
             b"atomic" => self.atomic = true,
             b"delete-refs" => self.delete = true,
             b"side-band-64k" => self.sideband = true,
+            b"no-progress" => self.no_progress = true,
             b"thin-pack" => self.thin = true,
             b"ls-refs" => {
                 self.list = true;
@@ -173,7 +175,15 @@ impl Negotiated {
         push: bool,
         settings: crate::http_settings::Settings,
     ) -> io::Result<Self> {
-        Self::begin(Channel::http(cwd, url, version, push, settings)?)
+        let channel = Channel::http(cwd, url, version, push, settings)?;
+        // The HTTP helper already reads the v2 upload preamble under
+        // "git"; the command's own read retains its identity. For legacy
+        // discovery the version line is parsed here, not in the helper.
+        if !push && matches!(version, crate::process::Version::V2) {
+            Self::begin(channel)
+        } else {
+            fori_core::trace::with_packet_identity("git", || Self::begin(channel))
+        }
     }
 
     fn begin(mut upload: Channel) -> io::Result<Self> {

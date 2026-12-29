@@ -44,6 +44,7 @@ pub struct Options {
 pub struct Walk<'h, 'a, H: HashKind> {
     history: &'h mut History<'a, H>,
     options: Options,
+    tips_only: bool,
     paths: Paths<H>,
     seen: HashSet<Position>,
     queue: BinaryHeap<(u64, Reverse<usize>, Position)>,
@@ -84,6 +85,7 @@ impl<'a, H: HashKind> History<'a, H> {
             history: self,
             paths,
             options,
+            tips_only: false,
             seen,
             queue: BinaryHeap::new(),
             children: HashMap::new(),
@@ -101,7 +103,10 @@ impl<'a, H: HashKind> History<'a, H> {
             let pos = walk.history.position(id)?;
             walk.enqueue(pos)?;
         }
-        if walk.options.order != Order::Default && walk.options.max_count != Some(0) {
+        // A single tip and its linear prefix have no ordering choices. In
+        // particular, without generation numbers counting children here
+        // would read the entire history before emitting even the first ID.
+        if walk.options.order != Order::Default && walk.options.max_count != Some(0) && walk.queue.len() > 1 {
             walk.prepare_order()?;
         }
         Ok(walk)
@@ -141,6 +146,24 @@ impl<H: HashKind> Walk<'_, '_, H> {
 
     pub fn bloom_skips(&self) -> usize {
         self.paths.skipped
+    }
+
+    /// Limit an initial date queue to its explicit tips. Equal priorities
+    /// preserve the insertion ordinal for --no-walk=unsorted.
+    pub fn tips_only(&mut self, sorted: bool) -> Result<()> {
+        if self.options.order != Order::Default || !self.options.paths.is_empty() || self.history.tree_filter.is_some()
+        {
+            return Err(Error::unsupported("ordered or path-limited no-walk"));
+        }
+        self.tips_only = true;
+        if !sorted {
+            let mut tips = std::mem::take(&mut self.queue).into_vec();
+            for item in &mut tips {
+                item.0 = 0;
+            }
+            self.queue = BinaryHeap::from(tips);
+        }
+        Ok(())
     }
 
     fn enqueue(&mut self, pos: Position) -> Result<()> {
@@ -236,15 +259,29 @@ impl<H: HashKind> Walk<'_, '_, H> {
             if self.options.since.is_some_and(|min| time < min) {
                 continue;
             }
+            let count = self.history.get(pos)?.parents.len();
+            if self.options.order != Order::Default
+                && self.children.is_empty()
+                && count > 1
+                && !self.options.first_parent
+            {
+                // Seed the normal ordered walk at the fork, not at the original
+                // tip. The already emitted prefix stays in `seen`.
+                self.queue.push((time, Reverse(self.seen.len()), pos));
+                self.prepare_order()?;
+                continue;
+            }
             if self.retain {
                 let id = self.history.id(pos)?;
                 self.saved_id = self.history.take_body(id, &mut self.saved).then_some(id);
             }
-            let count = self.history.get(pos)?.parents.len();
             let choice = self.paths.choose(self.history, &self.options, pos)?;
             for i in choice.follow {
+                if self.tips_only {
+                    break;
+                }
                 if let Some(&parent) = self.history.get(pos)?.parents.get(i) {
-                    if self.options.order == Order::Default {
+                    if self.children.is_empty() {
                         self.enqueue(parent)?;
                         continue;
                     }

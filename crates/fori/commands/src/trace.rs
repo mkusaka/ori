@@ -67,6 +67,7 @@ struct Session {
     packets: Stream,
     refs: Stream,
     encoding: Stream,
+    bloom: Option<[usize; 4]>,
     pack: bool,
     pack_target: Option<String>,
     spool: Option<std::io::Result<std::fs::File>>,
@@ -160,6 +161,14 @@ pub(super) fn alias<'a>(name: &OsStr, args: impl Iterator<Item = &'a OsStr>, she
     });
 }
 
+pub(super) fn legacy(message: std::fmt::Arguments<'_>) {
+    with(|s| {
+        if s.legacy.on() {
+            s.legacy.lines.push(format!("{}{message}\n", legacy_prefix(s.legacy.brief)));
+        }
+    });
+}
+
 pub(super) fn local(config: &Config) {
     with(|s| s.params(config, true));
 }
@@ -227,6 +236,7 @@ pub(super) fn begin(config: &Config, layout: Option<Setup<'_>>, name: &str) {
         packets,
         refs,
         encoding,
+        bloom: None,
         pack: false,
         pack_target,
         spool: None,
@@ -249,6 +259,9 @@ pub(super) fn begin(config: &Config, layout: Option<Setup<'_>>, name: &str) {
     let (args, argv) = s.argv(env::args_os().collect::<Vec<_>>().iter().map(OsString::as_os_str));
     s.record("version", "version 2.98.0", "2.98.0", r#""evt":"4","exe":"2.98.0""#, Default::default());
     s.record("start", &format!("start {args}"), &args, &format!("\"argv\":{argv}"), s.timed());
+    if cfg!(target_os = "linux") && (s.normal.on() || s.event.on() || s.perf.on()) {
+        s.ancestry();
+    }
     if let Some(layout) = layout {
         s.repository(layout);
     }
@@ -288,6 +301,17 @@ pub(super) fn begin(config: &Config, layout: Option<Setup<'_>>, name: &str) {
     if s.refs.on() {
         fori_core::trace::install_refs(|line| {
             with(|s| s.refs.lines.push(format!("{}{line}\n", legacy_prefix(s.refs.brief))))
+        });
+    }
+    if s.perf.on() || s.event.on() {
+        fori_core::trace::install_metrics(|category, key, values| with(|s| s.metrics(category, key, values)));
+        fori_core::trace::install_bloom(|stats| {
+            with(|s| {
+                let values = [stats.missing, stats.maybe, stats.negative, stats.false_positive];
+                for (sum, n) in s.bloom.get_or_insert([0; 4]).iter_mut().zip(values) {
+                    *sum = sum.saturating_add(n);
+                }
+            })
         });
     }
     if s.pack_target.is_some() {
@@ -391,7 +415,7 @@ impl Session {
                 text.push_str(",\"repo\":1");
             }
             if let Some(t) = cols.abs
-                && matches!(kind, "start" | "exit" | "atexit" | "data")
+                && matches!(kind, "start" | "exit" | "atexit" | "data" | "data_json")
             {
                 let _ = write!(text, ",\"t_abs\":{t:.6}");
             }
@@ -400,6 +424,33 @@ impl Session {
             }
             let _ = writeln!(text, ",{fields}}}");
             self.event.lines.push(text);
+        }
+    }
+
+    fn ancestry(&mut self) {
+        let Some(parent) = rustix::process::getppid() else { return };
+        let mut pid = parent.as_raw_nonzero().get();
+        let mut seen = std::collections::HashSet::new();
+        let mut names = Vec::new();
+        while pid > 0 && seen.insert(pid) {
+            let Ok(raw) = std::fs::read(format!("/proc/{pid}/stat")) else { break };
+            let stat = String::from_utf8_lossy(&raw);
+            // comm is unescaped: spaces and closing parentheses are legal.
+            let Some((_, rest)) = stat.split_once('(') else { break };
+            let Some((name, fields)) = rest.rsplit_once(')') else { break };
+            let Some(next) = fields.split_ascii_whitespace().nth(1).and_then(|p| p.parse().ok()) else { break };
+            names.push(name.to_owned());
+            pid = next;
+        }
+        if !names.is_empty() {
+            let array = names.iter().map(|n| json(n)).collect::<Vec<_>>().join(",");
+            self.record(
+                "cmd_ancestry",
+                &format!("cmd_ancestry {}", names.join(" <- ")),
+                &format!("ancestry:[{}]", names.join(" ")),
+                &format!("\"ancestry\":[{array}]"),
+                Default::default(),
+            );
         }
     }
 
@@ -522,6 +573,29 @@ impl Session {
         self.packets.lines.push(line);
     }
 
+    fn metrics(&mut self, category: &str, key: &str, values: &[(&str, u64)]) {
+        let mut value = String::from("{");
+        for (i, (name, n)) in values.iter().enumerate() {
+            if i != 0 {
+                value.push(',');
+            }
+            let _ = write!(value, "{}:{n}", json(name));
+        }
+        value.push('}');
+        REGIONS.with_borrow(|regions| {
+            let nesting = regions.len().saturating_add(1);
+            let indent = "..".repeat(regions.len());
+            let rel = Some(regions.last().unwrap_or(&self.start).elapsed().as_secs_f64());
+            self.record(
+                "data_json",
+                "",
+                &format!("{indent}{key}:{value}"),
+                &format!(r#""nesting":{nesting},"category":{},"key":{},"value":{value}"#, json(category), json(key)),
+                Columns { repo: "r1", category, nesting, rel, ..self.timed() },
+            );
+        });
+    }
+
     fn observe(&mut self, event: Event<'_>) {
         match event {
             Event::ChildStart { id, class, command } => {
@@ -592,10 +666,21 @@ impl Session {
                         .and_then(|root| path.strip_prefix(root).ok())
                         .unwrap_or(path)
                         .to_string_lossy();
+                    if self.performance.on()
+                        && category == "index"
+                        && label == "do_read_index"
+                        && let Some(seconds) = rel
+                    {
+                        self.performance.lines.push(format!(
+                            "{}performance: {seconds:.9} s:  read cache {path}\n",
+                            legacy_prefix(self.performance.brief)
+                        ));
+                    }
                     let _ = write!(perf, " {path}");
                     let _ = write!(fields, ",\"msg\":{}", json(&path));
                 }
-                let repo = if category == "index" && self.worktree.is_some() { "r1" } else { "" };
+                let repo =
+                    if matches!(category, "index" | "status" | "dir") && self.worktree.is_some() { "r1" } else { "" };
                 self.record(kind, "", &perf, &fields, Columns { category, nesting, rel, repo, ..self.timed() });
                 if !leaving {
                     regions.push(Instant::now());
@@ -605,7 +690,11 @@ impl Session {
                 let nesting = regions.len().saturating_add(1);
                 let indent = "..".repeat(regions.len());
                 let rel = Some(regions.last().unwrap_or(&self.start).elapsed().as_secs_f64());
-                let repo = if matches!(category, "index" | "paint_down_to_common") && self.worktree.is_some() {
+                let repo = if matches!(
+                    category,
+                    "index" | "paint_down_to_common" | "promisor" | "read_directory" | "commit-graph"
+                ) && self.worktree.is_some()
+                {
                     "r1"
                 } else {
                     ""
@@ -655,7 +744,27 @@ pub(super) fn finish(code: u8) {
     with(|s| {
         for kind in ["exit", "atexit"] {
             if kind == "atexit" {
-                for ((category, name), count) in fori_core::trace::take_counts() {
+                if let Some([missing, maybe, negative, false_positive]) = s.bloom {
+                    s.metrics(
+                        "bloom",
+                        "statistics",
+                        &[
+                            ("filter_not_present", missing as u64),
+                            ("maybe", maybe as u64),
+                            ("definitely_not", negative as u64),
+                            ("false_positive", false_positive as u64),
+                        ],
+                    );
+                }
+                // Trace2 flushes counters in registration order, not by
+                // name or by which thread happened to increment one first.
+                let mut counts = fori_core::trace::take_counts().into_iter().collect::<Vec<_>>();
+                counts.sort_by_key(|(key, _)| match *key {
+                    ("fsync", "writeout-only") => 0,
+                    ("fsync", "hardware-flush") => 1,
+                    _ => 2,
+                });
+                for ((category, name), count) in counts {
                     s.record(
                         "counter",
                         &format!("counter {category}/{name} value:{count}"),

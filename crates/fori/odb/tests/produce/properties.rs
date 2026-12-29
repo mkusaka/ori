@@ -160,11 +160,22 @@ fn named_pairs<H: HashKind>() -> Test {
         ids.push(id);
         names.insert(id, 40);
     }
+    let ordinary = ids.len();
+    // The first job starts with an object larger than the output buffer.
+    // It must advance past the whole family while other jobs can proceed.
+    let mut large = body.repeat(65);
+    for version in 0..2u8 {
+        *large.last_mut().ok_or("empty large body")? = version;
+        let id = store.write(ObjectKind::Blob, &large)?;
+        ids.push(id);
+        names.insert(id, 81);
+    }
     let options = PackOptions { threads: 2, depth: 1, window: 1, delta_base_offset: true, ..Default::default() };
     let mut pack = Vec::new();
     let (sum, stats) = store.write_named_pack_stats(&ids, &[], &names, &options, &mut pack)?;
-    assert_eq!(stats.deltas, 80 + 65);
+    assert_eq!(stats.deltas, 80 + 65 + 1);
     validate(&pack, sum, &ids, 1)?;
+    ids.truncate(ordinary);
     // Installation also concatenates runs, rebasing both offsets and
     // the reverse index's order numbers rather than the OFS payloads.
     let installed = store.install_repack(&ids, &options, &Default::default())?;

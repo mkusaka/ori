@@ -32,7 +32,7 @@ pub(crate) fn launch(editor: OsString, cwd: &Path, path: &Path, ctx: Option<&Con
     if let Some(ctx) = ctx {
         ctx.repo.child_env(&mut command);
     }
-    if !command.status().map_err(|e| Error::io("run editor", path, e))?.success() {
+    if !fori_core::child::status(&mut command, "editor").map_err(|e| Error::io("run editor", path, e))?.success() {
         return Err(Error::invalid("there was a problem with the editor"));
     }
     Ok(())
@@ -46,6 +46,9 @@ pub(crate) fn edit(ctx: &Context<'_>, file: &str, template: &[u8]) -> Result<Vec
     temp.write_all(template).map_err(|e| Error::io("write", &path, e))?;
     temp.persist(&path)?;
     launch(editor, ctx.repo.layout.worktree.as_deref().unwrap_or(dir), &path, Some(ctx))?;
+    if matches!(file, "COMMIT_EDITMSG" | "MERGE_MSG") {
+        return crate::effects::message::Message::budget().file(&path);
+    }
     fs::read(&path).map_err(|e| Error::io("read", path, e))
 }
 

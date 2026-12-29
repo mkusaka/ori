@@ -136,7 +136,7 @@ pub(crate) fn edit_todo(ctx: &Context<'_>, editor: std::ffi::OsString, template:
         script.push(" \"$@\"");
         command.arg("-c").arg(script).arg(&editor).arg(&path).current_dir(ctx.root()?);
         ctx.repo.child_env(&mut command);
-        if !command.status().map_err(|e| Error::io("run editor", &path, e))?.success() {
+        if !fori_core::child::status(&mut command, "editor").map_err(|e| Error::io("run editor", &path, e))?.success() {
             eprintln!("error: there was a problem with the editor '{}'", editor.to_string_lossy());
             return Ok(None);
         }
@@ -148,15 +148,26 @@ pub(crate) fn edit_todo(ctx: &Context<'_>, editor: std::ffi::OsString, template:
     std::fs::read(&path).map(Some).map_err(|e| Error::io("read", path, e))
 }
 
+mod cleanup;
+pub(crate) use cleanup::{check_journal, retire_rebase};
 pub(crate) mod resolution;
 mod todo;
 pub(crate) use todo::{Publication, ReplayFile, TodoFile};
 
 pub(crate) fn state(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {
     let path = ctx.repo.layout.git_dir.join(name);
-    let mut file = fori_core::TempFile::new(&ctx.repo.layout.git_dir, 0o666)?;
-    file.write_all(data).map_err(|e| fori_core::Error::io("write", &path, e))?;
-    file.persist(&path)
+    let mut file = fori_core::Lock::take(&path, 0o666)?;
+    file.write_all(data).map_err(|e| Error::io("write", &path, e))?;
+    file.commit()
+}
+
+pub(crate) fn discard(ctx: &Context<'_>, name: &str) -> Result<()> {
+    let path = ctx.repo.layout.git_dir.join(name);
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io("stat", path, e)),
+        Ok(_) => cleanup::remove([path]),
+    }
 }
 
 pub(crate) fn operation_head<H: HashKind>(
@@ -196,17 +207,8 @@ pub(crate) fn forget(ctx: &Context<'_>) -> Result<()> {
     if !dir.try_exists().map_err(|e| fori_core::Error::io("stat", &dir, e))? {
         return Ok(());
     }
-    if !dir.symlink_metadata().map_err(|e| fori_core::Error::io("stat", &dir, e))?.is_dir() {
-        return Err(fori_core::Error::invalid("invalid sequencer directory"));
-    }
-    for name in ["todo", "head", "opts", "abort-safety"] {
-        let file = dir.join(name);
-        if let Err(e) = std::fs::remove_file(&file)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(fori_core::Error::io("remove", file, e));
-        }
-    }
+    check_journal(&dir, None)?;
+    cleanup::remove(["todo", "head", "opts", "abort-safety"].map(|name| dir.join(name)))?;
     std::fs::remove_dir(&dir).map_err(|e| fori_core::Error::io("remove", dir, e))
 }
 
@@ -248,15 +250,19 @@ pub(crate) fn pending_merge<H: HashKind>(
 
 /// Even an absent AUTO_MERGE has a reference-transaction hook boundary.
 pub(crate) fn finish_merge<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>) -> Result<()> {
-    let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join("MERGE_RR"));
-    finish_resolution(ctx, store)
+    finish_files(ctx, store, &["MERGE_RR", "MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE"])
 }
 
 /// Commit must retain MERGE_RR until the resolutions are recorded, just
 /// before post-commit. Abort and quit instead discard the pending list.
 pub(crate) fn finish_resolution<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>) -> Result<()> {
-    for file in ["MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE"] {
-        let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join(file));
-    }
+    finish_files(ctx, store, &["MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE"])
+}
+
+fn finish_files<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, names: &[&str]) -> Result<()> {
+    let paths = names.iter().map(|name| ctx.repo.layout.git_dir.join(name));
+    cleanup::remove(
+        paths.filter(|path| !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)),
+    )?;
     refs::cleanup_auto_merge(ctx, store, &ctx.repo.config.committer()?)
 }

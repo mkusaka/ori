@@ -26,7 +26,7 @@ impl<'a> RepoPath<'a> {
     /// become index entries (Git read-cache.c:verify_path_internal).
     pub fn check_symlink(self, protect_hfs: bool, protect_ntfs: bool) -> Result<()> {
         let leaf = self.0.rsplit(|&b| b == b'/').next().unwrap_or_default();
-        if leaf.eq_ignore_ascii_case(b".gitmodules")
+        if self.0.split(|&b| b == b'/').any(|part| part.eq_ignore_ascii_case(b".gitmodules"))
             || (protect_hfs && hfs_alias(leaf, b".gitmodules"))
             || (protect_ntfs
                 && leaf.rsplit(|&b| b == b'\\').next().is_some_and(|name| ntfs_alias(name, b".gitmodules", b"gi7eba")))
@@ -98,7 +98,7 @@ fn symlinks() -> Result<()> {
     ] {
         assert!(RepoPath::new(name)?.check_symlink(true, true).is_err());
     }
-    for name in [b"gitmod~5".as_slice(), b".gitmodules.txt", b".gitmodules/link"] {
+    for name in [b"gitmod~5".as_slice(), b".gitmodules.txt", b"gitmodules/link"] {
         RepoPath::new(name)?.check_symlink(true, true)?;
     }
     Ok(())

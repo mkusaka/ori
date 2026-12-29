@@ -16,6 +16,7 @@ pub(super) struct Render {
     pub external_failed: bool,
     pub check_failed: bool,
     pub picked: bool,
+    pub rewrites: Vec<u8>,
     pub moves: super::colour::moved::Buffer,
     pub raw: Vec<u8>,
     pub patch: Vec<u8>,
@@ -70,6 +71,9 @@ impl<H: HashKind> File<'_, H> {
         };
         if opts.names != Names::Only {
             out.push(p.status);
+            if p.status == b'M' && p.score != 0 {
+                write!(out, "{:03}", p.score).map_err(output_error)?;
+            }
             let sep = if opts.z { 0 } else { b'\t' };
             if let Some(from) = self.from {
                 if !matches!(p.status, b'C' | b'R') {
@@ -137,6 +141,14 @@ impl Render {
         full_raw: bool,
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
+        let mut rewritten;
+        let file = if opts.break_rewrites && file.pair.status == b'M' && file.pair.old.mode & 0o170000 == 0o100000 {
+            rewritten = file.pair.clone();
+            rewritten.score = super::rewrite::score(file.old, file.new);
+            File { pair: &rewritten, ..file }
+        } else {
+            file
+        };
         let p = file.pair;
         if opts.check {
             if !opts.quiet {
@@ -153,6 +165,11 @@ impl Render {
                 choice.external(opts, &file, &mut self.patch).inspect_err(|_| self.external_failed = true)?
             {
                 return Ok(changed);
+            }
+            if (opts.patch || opts.functions)
+                && let Some(driver) = choice.hunk_driver(&mut self.text)?
+            {
+                unified.driver = driver;
             }
             old = choice.convert_blob(
                 file.from.unwrap_or(file.path),
@@ -199,8 +216,16 @@ impl Render {
         }
         self.hunks.clear();
         let unchanged_blob = super::batch::unchanged_blob_stat(opts, p);
-        let stat = if binary || unchanged_blob && fori_diff::text::is_binary(file.old) {
+        let rewrite = p.status == b'M' && p.score != 0;
+        let stat = if binary
+            || unchanged_blob && fori_diff::text::is_binary(file.old)
+            || rewrite
+                && !unified.force_text
+                && (fori_diff::text::is_binary(file.old) || fori_diff::text::is_binary(file.new))
+        {
             Stat::Binary { old: file.old.len(), new: file.new.len() }
+        } else if rewrite {
+            super::rewrite::render(file.old, file.new, opts.patch.then_some(&mut self.hunks))?
         } else if opts.functions || !opts.ignored.is_empty() {
             let ignore =
                 |line: &[u8]| opts.ignored.iter().any(|re| re.is_match(line.strip_suffix(b"\n").unwrap_or(line)));
@@ -235,6 +260,11 @@ impl Render {
         }
         if !opts.quiet {
             if opts.summary() {
+                if rewrite && let Some(quote) = opts.merge_summary {
+                    self.rewrites.extend_from_slice(b" rewrite ");
+                    quote_path(&mut self.rewrites, file.path, quote);
+                    writeln!(self.rewrites, " ({}%)", p.score).map_err(output_error)?;
+                }
                 // A dirty worktree changes the synthetic patch line, not the
                 // recorded gitlink. Diffstat counts only commit movement.
                 let counts =
@@ -333,6 +363,9 @@ impl Render {
         } else if p.old.mode != p.new.mode {
             writeln!(out, "old mode {:06o}\nnew mode {:06o}", p.old.mode, p.new.mode).map_err(output_error)?;
         }
+        if p.status == b'M' && p.score != 0 {
+            writeln!(out, "dissimilarity index {}%", p.score).map_err(output_error)?;
+        }
         if let Some(from) = file.from
             && matches!(p.status, b'C' | b'R')
         {
@@ -362,6 +395,9 @@ impl Render {
         let a = if p.old.mode == 0 { b"/dev/null".as_slice() } else { &self.a };
         let b = if p.new.mode == 0 { b"/dev/null".as_slice() } else { &self.b };
         if matches!(stat, Stat::Binary { .. }) {
+            if let Some(level) = opts.binary_level {
+                return super::binary::patch(file.old, file.new, level, out);
+            }
             out.extend_from_slice(b"Binary files ");
             out.extend_from_slice(a);
             out.extend_from_slice(b" and ");

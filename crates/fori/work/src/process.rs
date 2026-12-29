@@ -104,7 +104,7 @@ struct Process {
 impl Drop for Process {
     fn drop(&mut self) {
         self.input.take();
-        let status = self.child.wait();
+        let status = fori_core::child::wait(&mut self.child);
         if let Some(trace) = self.trace.take() {
             trace.finish(Some(self.child.id()), status.map_or(-1, fori_core::child::exit_code));
         }

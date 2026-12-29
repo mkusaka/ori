@@ -33,7 +33,7 @@ fn legacy<H: HashKind>(
     wants: &[Id<H>],
     haves: &[Id<H>],
     thin: bool,
-    sid: Option<&str>,
+    caps: &super::Capabilities,
     shallow: &[Id<H>],
     depth: Option<protocol::Depth>,
     filter: Option<protocol::BlobFilter>,
@@ -49,7 +49,10 @@ fn legacy<H: HashKind>(
         buf.extend_from_slice(id.hex().as_bytes());
         if i == 0 {
             buf.extend_from_slice(b" side-band-64k");
-            if let Some(sid) = sid {
+            if caps.no_progress && !std::io::IsTerminal::is_terminal(&io::stderr()) {
+                buf.extend_from_slice(b" no-progress");
+            }
+            if let Some(sid) = caps.client_sid {
                 buf.extend_from_slice(b" session-id=");
                 buf.extend_from_slice(sid.as_bytes());
             }
@@ -136,7 +139,7 @@ impl<H: HashKind> Session<H> {
             if !self.caps.sideband || matches!(depth, Some(protocol::Depth::Relative(_))) && !self.caps.relative {
                 return Err(unsupported("server lacks required legacy fetch capabilities"));
             }
-            let request = legacy(wants, haves, self.thin, self.caps.client_sid, shallow, depth, filter)?;
+            let request = legacy(wants, haves, self.thin, &self.caps, shallow, depth, filter)?;
             self.upload.request(&request)?;
             let mut reader = Reader::new(&mut self.upload);
             if depth.is_some() {
@@ -248,7 +251,7 @@ impl<H: HashKind> Session<H> {
             if !self.caps.sideband {
                 return Err(unsupported("server lacks side-band-64k"));
             }
-            legacy(wants, haves, self.thin, self.caps.client_sid, &[], None, None)?
+            legacy(wants, haves, self.thin, &self.caps, &[], None, None)?
         } else {
             if !self.caps.fetch {
                 return Err(unsupported("server lacks fetch"));
@@ -282,12 +285,19 @@ pub struct Pack {
     upload: Channel,
     storage: Vec<u8>,
     pending: Range<usize>,
+    continued: bool,
     finished: bool,
 }
 
 impl Pack {
     fn new(upload: Channel) -> Self {
-        Self { upload, storage: vec![0; packet::MAX_DATA], pending: 0..0, finished: false }
+        Self {
+            upload: upload.streaming_pack(),
+            storage: vec![0; packet::MAX_DATA],
+            pending: 0..0,
+            continued: false,
+            finished: false,
+        }
     }
 
     fn advance(&mut self) -> io::Result<()> {
@@ -298,6 +308,9 @@ impl Pack {
             if len == 0 {
                 if let Some(send) = fori_core::trace::packet_sink() {
                     send(false, b"0000");
+                }
+                if self.continued {
+                    eprintln!();
                 }
                 self.finished = true;
                 break;
@@ -314,7 +327,15 @@ impl Pack {
                     self.pending = 1..size;
                 }
                 Band::Fatal(_) => return Err(invalid("remote failed while sending pack")),
-                Band::Progress(_) => {}
+                Band::Progress(bytes) => {
+                    // no-progress suppresses pack counters, not server hook diagnostics.
+                    let _ = super::push::sideband::diagnostic(
+                        &super::push::Diagnostics::default(),
+                        &mut io::stderr().lock(),
+                        &mut self.continued,
+                        bytes,
+                    );
+                }
             }
         }
         Ok(())

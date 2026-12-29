@@ -1,16 +1,23 @@
 use super::{Decoder, Entry, Item, Region, Resolver, invalid};
 use crate::{ObjectStore, index::PackStamp, loose_path};
-use fori_core::{Error, HashKind, Id, ObjectKind, Reason, Result};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use std::io::{self, BufReader, Read, Write};
 
-struct Compare<R>(R);
+struct Compare<R> {
+    input: R,
+    differs: bool,
+}
 impl<R: Read> Write for Compare<R> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let mut buf = [0; 8192];
         for part in data.chunks(buf.len()) {
             let chunk = &mut buf[..part.len()];
-            self.0.read_exact(chunk)?;
+            if let Err(err) = self.input.read_exact(chunk) {
+                self.differs = err.kind() == io::ErrorKind::UnexpectedEof;
+                return Err(err);
+            }
             if chunk != part {
+                self.differs = true;
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "existing object differs from incoming object"));
             }
         }
@@ -21,10 +28,11 @@ impl<R: Read> Write for Compare<R> {
     }
 }
 fn check<H: HashKind>(store: &ObjectStore<H>, id: &Id<H>, kind: ObjectKind, input: impl Read) -> Result<()> {
-    let mut compare = Compare(input);
-    let actual = store.stream(id, &mut compare)?;
-    if actual != kind || compare.0.read(&mut [0]).map_err(|_| invalid())? != 0 {
-        return Err(Reason::Collision.into());
+    let mut compare = Compare { input, differs: false };
+    let actual = store.stream(id, &mut compare);
+    // Distinguish a mismatch at the same name from a decoder or disk error.
+    if compare.differs || actual? != kind || compare.input.read(&mut [0]).map_err(|_| invalid())? != 0 {
+        return Err(Error::invalid(format!("SHA1 COLLISION FOUND WITH {id} !")));
     }
     Ok(())
 }

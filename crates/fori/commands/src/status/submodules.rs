@@ -27,15 +27,7 @@ impl Ignore {
     }
 }
 
-pub(super) fn policy<H: HashKind>(
-    ctx: &Context<'_>,
-    index: &fori_index::Image<H>,
-    path: &[u8],
-    explicit: Option<Ignore>,
-) -> Result<Ignore> {
-    if let Some(ignore) = explicit {
-        return Ok(ignore);
-    }
+pub(crate) fn manifest<H: HashKind>(ctx: &Context<'_>, index: &fori_index::Image<H>) -> Result<Config> {
     let mut modules = Config::default();
     let mut data = Vec::new();
     // An unmerged .gitmodules can contain conflict markers, not config.
@@ -51,6 +43,19 @@ pub(super) fn policy<H: HashKind>(
     if !unmerged && fori_work::Cleaner::new(&ctx.repo, index)?.read_raw(b".gitmodules", &mut data)? {
         modules.parse(Source { scope: Scope::Local, file: Some(ctx.root()?.join(".gitmodules")) }, &data)?;
     }
+    Ok(modules)
+}
+
+pub(super) fn policy<H: HashKind>(
+    ctx: &Context<'_>,
+    index: &fori_index::Image<H>,
+    path: &[u8],
+    explicit: Option<Ignore>,
+) -> Result<Ignore> {
+    if let Some(ignore) = explicit {
+        return Ok(ignore);
+    }
+    let modules = manifest(ctx, index)?;
     let config = &ctx.repo.config;
     let name = config
         .entries()

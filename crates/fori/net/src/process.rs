@@ -53,11 +53,11 @@ impl<'a> Service<'a> {
 struct Running(Child, Option<fori_core::trace::Child>);
 impl Drop for Running {
     fn drop(&mut self) {
-        let status = match self.0.try_wait() {
+        let status = match fori_core::child::try_wait(&mut self.0) {
             Ok(Some(status)) => Some(status),
             _ => {
                 let _ = self.0.kill();
-                self.0.wait().ok()
+                fori_core::child::wait(&mut self.0).ok()
             }
         };
         if let (Some(trace), Some(status)) = (self.1.take(), status) {
@@ -91,7 +91,7 @@ impl Upload {
     pub fn finish(mut self) -> io::Result<()> {
         drop(self.input);
         drop(self.output);
-        let status = self.child.0.wait()?;
+        let status = fori_core::child::wait(&mut self.child.0)?;
         if !status.success() {
             return Err(io::Error::other(format!("remote service: {status}")));
         }
@@ -259,12 +259,11 @@ impl Ssh {
         if kind == Variant::Auto {
             let mut probe = make(Variant::Open, true);
             clean(&mut probe);
-            kind = if probe
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+            kind = if fori_core::child::status(
+                probe.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()),
+                "transport",
+            )
+            .is_ok_and(|s| s.success())
             {
                 Variant::Open
             } else {

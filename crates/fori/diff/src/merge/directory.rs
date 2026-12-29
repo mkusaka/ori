@@ -167,11 +167,14 @@ pub(super) fn apply<H: HashKind>(
             });
             names[side] = source.clone();
             scan.pending.entry(target.clone()).or_default()[side] = item;
-            for pair in pairs.values_mut() {
+            let mut location = super::Location { ours: side == 1, renamed_from: None };
+            for (original, pair) in pairs.iter_mut() {
                 if pair[side - 1].as_ref() == Some(source) {
+                    location.renamed_from = Some(original.clone());
                     pair[side - 1] = Some(target.clone());
                 }
             }
+            plan.locations.insert(source.clone(), location);
             let kind = if policy == DirectoryRenames::Conflict {
                 moves.conflicts.insert(target.clone());
                 Kind::DirectorySuggested

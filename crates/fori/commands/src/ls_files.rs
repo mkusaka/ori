@@ -402,7 +402,10 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     let mut base = snapshot::<H>(&ctx.repo)?;
     let collapsed = base.index.extension(b"sdir").is_some();
     let mut materialized = false;
-    if collapsed && let Some(root) = &ctx.repo.layout.worktree {
+    if collapsed
+        && !ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?
+        && let Some(root) = &ctx.repo.layout.worktree
+    {
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
             if entry.mode == 0o040000
@@ -510,6 +513,9 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
         store.abbreviations(&ids, minimum, &mut widths)?;
     }
     if opts.cached || opts.modified || opts.deleted {
+        // Stream the expanded logical index without building a second DIRC.
+        let _expansion = (collapsed && !materialized && !opts.sparse && opts.cached && !opts.unmerged)
+            .then(|| fori_core::trace::region("index", "ensure_full_index"));
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
             if entry.mode == 0o040000 && !opts.sparse {

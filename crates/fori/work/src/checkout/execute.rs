@@ -108,6 +108,7 @@ impl<H: HashKind> BatchWriter<'_, H> {
 
     /// Keep delayed slots empty until the process reports them available.
     pub fn write_ready(self, bodies: &[impl AsRef<[u8]> + Sync], delayed: &[usize]) -> Result<Written> {
+        fori_core::check_interrupt();
         if delayed.is_empty() {
             return self.write(bodies);
         }
@@ -579,6 +580,13 @@ impl Worktree {
         self.precompose.name(name.as_bytes(), &mut scratch).to_ascii_lowercase()
     }
 
+    fn below(&self, path: RepoPath<'_>, prefix: &[u8], scratch: &mut String) -> bool {
+        self.precompose
+            .name(path.as_bytes(), scratch)
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    }
+
     // Only remove children we have already written. In particular, never
     // traverse a symlink provided in place of the colliding directory.
     fn replace_directory<H: HashKind>(
@@ -592,16 +600,37 @@ impl Worktree {
             return Ok(());
         }
         let mut prefix = self.fold(current);
+        let depth = memchr::memchr_iter(b'/', &prefix).count();
         prefix.push(b'/');
+        let mut scratch = String::new();
+        let identity = |name: &[u8]| {
+            self.at(name, |dir, leaf| fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW))
+                .map(|s| (s.st_dev, s.st_ino))
+                .map_err(|e| Error::io("inspect checkout directory", path(name), e.into()))
+        };
+        let expected = identity(current.as_bytes())?;
         for ((path, _), &stat) in plan.files.iter().zip(stats) {
-            if stat == StatData::default() || !self.fold(*path).starts_with(&prefix) {
+            if stat == StatData::default() || !self.below(*path, &prefix, &mut scratch) {
                 continue;
             }
-            if self.stat(*path)?.is_some_and(|f| f.stat == stat) {
+            // Check the actual ancestor, not just the folded key, before
+            // removing anything on a case-sensitive filesystem.
+            let slash = memchr::memchr_iter(b'/', path.as_bytes())
+                .nth(depth)
+                .ok_or_else(|| Error::invalid("checkout alias depth"))?;
+            let (parent, _) = path.as_bytes().split_at(slash);
+            if identity(parent)? == expected && self.stat(*path)?.is_some_and(|f| f.stat == stat) {
                 self.remove(path.as_bytes(), true)?;
             }
         }
-        self.remove(current.as_bytes(), false)
+        if self.stat(current)?.is_some() {
+            if identity(current.as_bytes())? != expected {
+                return Err(Error::invalid("checkout directory changed"));
+            }
+            self.at(current.as_bytes(), |dir, leaf| self.rmdir(dir, leaf))
+                .map_err(|e| Error::io("remove checkout directory", path(current.as_bytes()), e.into()))?;
+        }
+        Ok(())
     }
 
     /// An earlier worker may have created the same disk name under another
@@ -651,6 +680,7 @@ impl Worktree {
             return Err(Error::unsupported("checkout file mode"));
         }
         let mut stats = vec![StatData::default(); plan.files.len()];
+        fori_core::check_interrupt();
         // An empty parent may itself obstruct a directory-to-file change.
         for name in plan.prune_only.iter().rev() {
             self.prune_parents(name.as_bytes());
@@ -710,7 +740,21 @@ impl Worktree {
                     collisions
                         .extend(plan.files.iter().map(|pair| pair.0).filter(|p| self.fold(*p).starts_with(&prefix)));
                 }
-                if item.mode != 0o120000 {
+                // Switching (unlike cloning) writes the later symlink over
+                // the directory. Delayed children will recheck that link's
+                // identity before replacing it. Never follow a folded name
+                // alone: the directory may be distinct on this volume.
+                let replace_link = if item.mode == 0o120000 && !self.cloning {
+                    let mut prefix = self.fold(*name);
+                    prefix.push(b'/');
+                    let (before, after) = plan.files.split_at(i);
+                    let mut scratch = String::new();
+                    before.iter().any(|(p, _)| self.below(*p, &prefix, &mut scratch))
+                        && !after.iter().any(|(p, _)| self.below(*p, &prefix, &mut scratch))
+                } else {
+                    false
+                };
+                if item.mode != 0o120000 || replace_link {
                     self.replace_directory(
                         *name,
                         plan,

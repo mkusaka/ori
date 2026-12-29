@@ -41,10 +41,15 @@ impl WriteOptions<'_> {
         }
     }
 }
-fn validate<H: HashKind>(edits: &[Edit<'_, H>]) -> Result<()> {
+fn validate<H: HashKind>(edits: &[Edit<'_, H>], sparse: bool) -> Result<()> {
     let mut previous: Option<Edit<'_, H>> = None;
     for &edit in edits {
-        RepoPath::new(edit.path())?;
+        let path = edit.path();
+        if sparse && matches!(edit, Edit::Remove(_)) {
+            RepoPath::new(path.strip_suffix(b"/").unwrap_or(path))?;
+        } else {
+            RepoPath::new(path)?;
+        }
         if let Edit::Put(e) = edit
             && (e.stage > 3 || !matches!(e.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000) || e.id.is_null())
         {
@@ -163,14 +168,14 @@ impl<H: HashKind> Index<H> {
     /// Validate and plan once. Both the tree builder and the writer read this
     /// same result; neither has to serialize and reopen an intermediate index.
     pub fn splice<'a>(&'a self, edits: &'a [Edit<'a, H>], opts: &WriteOptions<'_>) -> Result<Splice<'a, H>> {
-        validate(edits)?;
+        let sparse = self.extension(b"sdir").is_some();
+        validate(edits, sparse)?;
         if !opts.racily_dirty.is_sorted() {
             return Err(Error::invalid("unsorted racy paths"));
         }
         if self.extension(b"link").is_some() {
             return Err(Error::unsupported("editing unresolved split index"));
         }
-        let sparse = self.extension(b"sdir").is_some();
         let mut cuts = Vec::with_capacity(edits.len());
         let mut undo = Vec::new();
         for &edit in edits {
@@ -189,6 +194,7 @@ impl<H: HashKind> Index<H> {
                     self.check_sparse_addition(path)?;
                 } else if let old = self.row(first)?
                     && old.flags.skip_worktree
+                    && !(old.mode == 0o040000 && matches!(edit, Edit::Remove(_)))
                 {
                     // Refresh may clear skip-worktree on a leaf that appeared
                     // next to a staged change. No subtree is displaced.

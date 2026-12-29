@@ -17,7 +17,8 @@ pub(super) fn create<H: HashKind>(mut request: Request<'_>, peer: Source, out: &
         .parent()
         .filter(|p| p.is_dir())
         .ok_or_else(|| Error::unsupported("recursive clone into missing parent directory"))?;
-    let staging = Claimed::create(parent)?;
+    let private = Claimed::create(parent)?;
+    let staging = private.checkout()?;
     let destination = std::mem::replace(&mut request.dest, staging.path().to_owned());
     let mut output = Vec::new();
     let status = super::create::<H>(request, peer, &mut output)?;

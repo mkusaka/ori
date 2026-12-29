@@ -17,6 +17,43 @@ import shards
 
 
 class Measurement(unittest.TestCase):
+    def test_linked_indexes(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            tracked = Path("tracked")
+            tracked.touch()
+            original = tracked.stat().st_mtime_ns
+            main = Path(".git/index")
+            linked = [Path(".git/worktrees") / str(i) / "index" for i in range(20)]
+            for index in [main, *linked]:
+                index.parent.mkdir(parents=True, exist_ok=True)
+                index.touch()
+                os.utime(index, (1, 1))
+            count.stabilize_indexes("status-clean")
+            self.assertTrue(all(index.stat().st_mtime == 1 for index in linked))
+            count.stabilize_indexes("status-20")
+            self.assertTrue(
+                all(index.stat().st_mtime_ns > original for index in [main, *linked])
+            )
+            self.assertEqual(tracked.stat().st_mtime_ns, original)
+            linked.pop().unlink()
+            with self.assertRaisesRegex(RuntimeError, "found 19"):
+                count.stabilize_indexes("status-20")
+
+    def test_version_deltas(self):
+        import floor
+
+        base = dict(minor_faults=4, major_faults=1, counts=[10, 0, 9, 4, 3])
+        arm = dict(minor_faults=7, major_faults=0, counts=[15, 0, 8, 6, 4])
+        rows = {"version": {"git": base}, "show": {"git": arm}}
+        summary = lambda row: row["counts"]
+        self.assertEqual(
+            list(floor.version_deltas(rows, summary)),
+            [["show", "git", 5, 3, -1, -1, 2, 1]],
+        )
+        arm["counts"][0] = None
+        self.assertEqual(next(floor.version_deltas(rows, summary))[2], "—")
+        self.assertFalse(list(floor.version_deltas({"show": rows["show"]}, summary)))
+
     def test_static_comparison(self):
         import floor
         import startup
@@ -73,6 +110,27 @@ class Measurement(unittest.TestCase):
             with self.assertRaises(ValueError):
                 shards.plan(mode, "bad")
 
+    def test_compact_queue(self):
+        def coverage(rows):
+            return sorted(
+                (row["size"], op) for row in rows for op in row["ops"].split()
+            )
+
+        for selection in (
+            "",
+            "head log-20 show show-ref for-each-ref status-clean",
+            "clone-ssh pack",
+        ):
+            rows = shards.plan("bench", selection)
+            compact = shards.compact(rows)
+            self.assertEqual(coverage(rows), coverage(compact))
+            self.assertEqual(len(compact), len({row["id"] for row in compact}))
+            self.assertLessEqual(len(compact), 14)
+        full = shards.compact(shards.plan("bench", ""))
+        self.assertEqual(len(full), 14)
+        for group in ("switch-linux", "edits-linux", "stash-linux", "pack-linux"):
+            self.assertIn(group, {row["id"] for row in full})
+
     def test_apfs_queue(self):
         rows = shards.plan("bench", "")
         self.assertLessEqual(len(rows) * 2 * 5, 256)
@@ -88,7 +146,10 @@ class Measurement(unittest.TestCase):
         panels = json.loads(raw.removeprefix("shards="))
         self.assertEqual(panels, [row for row in rows if row["size"] == "linux"])
         by_id = {row["id"]: set(row["ops"].split()) for row in panels}
-        self.assertEqual(by_id["edits-linux"], {"commit-a", "restore", "reset"})
+        self.assertEqual(
+            by_id["edits-linux"],
+            {"commit-a", "restore", "reset", "merge", "rebase", "cherry-pick"},
+        )
         self.assertEqual(by_id["switch-linux"], {"switch-near", "switch-far"})
         self.assertEqual(by_id["stash-linux"], {"stash"})
 
@@ -96,7 +157,8 @@ class Measurement(unittest.TestCase):
         requested = set(
             "diff diff-commits log-20 log log-path show rev-list-count branch "
             "for-each-ref ls-files merge-base commit-a restore reset stash "
-            "switch-near switch-far worktree-add worktree-list worktree-remove "
+            "switch-near switch-far merge rebase cherry-pick "
+            "worktree-add worktree-list worktree-remove "
             "status-20 fetch-local-none fetch-local-little fetch-local-much "
             "fetch-ssh-none fetch-ssh-little fetch-ssh-much clone-local clone-ssh "
             "pack-objects grep blame".split()

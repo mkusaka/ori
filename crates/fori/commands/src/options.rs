@@ -94,6 +94,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     let mut bare = false;
     let mut exec_path = None;
     let mut no_replace_objects = false;
+    let mut negotiated_boundary = false;
     let mut attr_source = None;
     let mut pathspec = fori_repo::PathspecDefaults::default();
     let (name, driver) = loop {
@@ -204,6 +205,11 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
                 let Some(v) = args.next() else { return Ok(ExitStatus::Usage) };
                 overrides.push(v.clone());
             }
+            b"--shallow-file" if matches!(args.as_slice(), [file, command, ..] if file.is_empty() && command == "pack-objects") =>
+            {
+                args.next();
+                negotiated_boundary = true;
+            }
             b"--git-dir" | b"--work-tree" => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
                 if arg == "--git-dir" {
@@ -235,7 +241,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             b"--no-pager" | b"-P" => pagination = Some(false),
             b"--paginate" | b"-p" => pagination = Some(true),
             bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("global option")),
-            name if matches!(args.as_slice(),[arg] if arg=="-h" || arg=="--help-all")
+            name if matches!(args.as_slice(),[arg] if (arg=="-h" && name != b"diff") || arg=="--help-all")
                 && (matches!(name, b"instaweb" | b"quiltimport" | b"request-pull")
                     || crate::help::reserved_usage(name).is_some()
                     || COMMANDS.iter().any(|(key, _)| *key == name)) =>
@@ -365,6 +371,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             _ => Repository::discover_with(&cwd, &options),
         }
     };
+    let diff_help = name == b"diff" && matches!(args.as_slice(), [arg] if arg == "-h");
     let (driver, mut repo) = match driver {
         Needs::Nothing(run) => {
             if !init && (git_dir.is_some() || worktree.is_some()) {
@@ -374,6 +381,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
         }
         Needs::Repository(run) => (run, discover()?),
         Needs::RepositoryIfThere(run, fallback) => match discover() {
+            Ok(_) if diff_help => return Ok(crate::help::repository_diff_usage()),
             Ok(repo) => (run, repo),
             Err(error)
                 if name == b"config"
@@ -391,6 +399,9 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
                         if message == "not a git repository" || (name == b"config"
                             && message.starts_with("detected dubious ownership in repository"))) =>
             {
+                if diff_help {
+                    return crate::help::usage(out, name);
+                }
                 if name == b"grep" && (attr_source.is_some() || env::var_os("GIT_ATTR_SOURCE").is_some()) {
                     return Err(Error::invalid("cannot use --attr-source or GIT_ATTR_SOURCE without repo"));
                 }
@@ -434,6 +445,9 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
         };
         if name == b"ls-files" && pathspec != Default::default() {
             return crate::ls_files::with_defaults(&mut ctx, &args, pathspec);
+        }
+        if negotiated_boundary {
+            return crate::pack_objects::run_with_boundary(&mut ctx, &args, true);
         }
         driver(&mut ctx, &args)
     })

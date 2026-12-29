@@ -316,8 +316,8 @@ impl Options {
             if opts.verbose > 0 {
                 opts.status.push(if opts.verbose > 1 { "-vv" } else { "-v" }.into());
             }
-            if !opts.paths.is_empty() {
-                return Err(Error::unsupported("dry run with alternate commit tree"));
+            if opts.amend && !opts.paths.is_empty() {
+                return Err(Error::unsupported("partial dry run with amend"));
             }
             return Ok(Some(opts));
         }
@@ -326,12 +326,6 @@ impl Options {
         }
         if opts.reset_author && opts.author.is_some() {
             return Err(Error::invalid("options '--reset-author' and '--author' cannot be used together"));
-        }
-        if opts.reset_author && !opts.amend && opts.reuse.is_none() {
-            let pick = ctx.repo.layout.git_dir.join("CHERRY_PICK_HEAD");
-            if !pick.try_exists().map_err(|e| Error::io("stat", &pick, e))? {
-                return Err(Error::invalid("--reset-author can be used only with -C, -c or --amend."));
-            }
         }
         if let Some((kind, _)) = &opts.autosquash
             && *kind != Autosquash::Squash

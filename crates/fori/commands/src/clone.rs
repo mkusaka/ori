@@ -36,6 +36,7 @@ struct Options<'a> {
     filter: Option<fori_net::protocol::BlobFilter>,
     reject_shallow: bool,
     recursive: bool,
+    jobs: Option<usize>,
     remote_submodules: bool,
     also_filter: bool,
     single: bool,
@@ -114,6 +115,9 @@ fn prepare<'a>(
     overrides: &'a [OsString],
     args: &'a [OsString],
 ) -> Result<Option<(Format, Request<'a>, Source)>> {
+    if config.boolean("init.defaultsubmodulepathconfig", false)? {
+        return Err(Error::unsupported("submodule path configuration extension"));
+    }
     let mut opts = Options { reject_shallow: config.boolean("clone.rejectshallow", false)?, ..Options::default() };
     let mut single = None;
     let mut args = args.iter().map(|s| s.as_bytes());
@@ -135,6 +139,12 @@ fn prepare<'a>(
             b"-o" | b"--origin" => opts.origin = Some(required()?),
             b"-b" | b"--branch" => opts.branch = Some(required()?),
             b"--template" => opts.init.template = Some(path(required()?)),
+            b"-j" | b"--jobs" => opts.jobs = Some(modules::jobs(required()?)?),
+            _ if value.is_none()
+                && let Some(n) = key.strip_prefix(b"-j") =>
+            {
+                opts.jobs = Some(modules::jobs(n)?)
+            }
             b"--reference" | b"--reference-if-able" => {
                 opts.references.push((path(required()?), key == b"--reference-if-able"))
             }
@@ -489,7 +499,8 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
     let opts = &request.opts;
     let recursive = opts.recursive;
     let quiet = opts.init.quiet;
-    let policy = (opts.remote_submodules || opts.also_filter).then_some(modules::Policy {
+    let policy = (opts.remote_submodules || opts.also_filter || opts.jobs.is_some()).then_some(modules::Policy {
+        jobs: opts.jobs,
         remote: opts.remote_submodules,
         filter: opts.filter.filter(|_| opts.also_filter),
     });

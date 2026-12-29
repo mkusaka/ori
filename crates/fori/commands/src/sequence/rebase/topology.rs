@@ -14,18 +14,56 @@ fn name(label: &[u8]) -> Result<Vec<u8>> {
     Ok(full)
 }
 
-pub(super) struct Link {
-    pub parent: usize,
-    pub merge: Option<(usize, usize)>,
+pub(super) enum Join<'a> {
+    Slots { base: usize, other: usize },
+    Revision(&'a [u8]),
 }
-pub(super) fn links<H: HashKind>(
-    journal: &Journal,
+
+pub(super) struct Link<'a> {
+    pub parent: usize,
+    pub merge: Option<Join<'a>>,
+}
+
+/// A hand-written todo may merge a real revision directly into HEAD.
+/// If it is the first commit-producing operation, both parents exist in
+/// the store. No virtual ancestry or labels are needed for its linear tail.
+fn initial_join(journal: &Journal) -> Result<Option<&[u8]>> {
+    let mut target = None;
+    for i in journal.completed..journal.count() {
+        let mut words = journal.line(i)?.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
+        match words.next() {
+            Some(b"noop" | b"exec" | b"x" | b"drop" | b"d") => continue,
+            Some(b"merge" | b"m") if target.is_none() => {
+                if !matches!(words.next(), Some(b"-C" | b"-c")) || words.next().is_none() {
+                    return Ok(None);
+                }
+                target = words.next();
+                if words.next().is_some_and(|s| s != b"#") {
+                    return Err(Error::unsupported("octopus rebase"));
+                }
+            }
+            Some(b"label" | b"l" | b"reset" | b"t" | b"merge" | b"m") => return Ok(None),
+            _ if target.is_none() => return Ok(None),
+            _ => (),
+        }
+    }
+    Ok(target)
+}
+
+pub(super) fn links<'a, H: HashKind>(
+    journal: &'a Journal,
     store: &dyn RefStore<H>,
     objects: &ObjectStore<H>,
     slots: &mut Vec<Option<Ready<H>>>,
-) -> Result<Vec<Link>> {
+) -> Result<Vec<Link<'a>>> {
     if !journal.has_labels() {
         return Ok(Vec::new());
+    }
+    let (done, _) = journal.split(journal.completed)?;
+    if !done.split(|&b| b == b'\n').any(|s| s.starts_with(b"label ") || s.starts_with(b"l "))
+        && let Some(name) = initial_join(journal)?
+    {
+        return Ok(vec![Link { parent: 0, merge: Some(Join::Revision(name)) }]);
     }
     // A graph command after an edit belongs to a later invocation. Its
     // labels may not exist yet and its parents can change during the stop.
@@ -95,7 +133,7 @@ pub(super) fn links<H: HashKind>(
                 if a == other || a == point {
                     return Err(Error::unsupported("redundant rebase merge"));
                 }
-                Some((a, other))
+                Some(Join::Slots { base: a, other })
             }
             b"pick" | b"p" => None,
             b"noop" | b"drop" | b"d" | b"update-ref" | b"u" => continue,

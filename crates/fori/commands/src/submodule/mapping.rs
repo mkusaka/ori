@@ -99,9 +99,23 @@ fn parse_with(bytes: &[u8], policy: &fori_odb::Fsck) -> Result<Config> {
     Ok(cfg)
 }
 
+// A colon in an ordinary filename is not transport syntax. Permit only
+// single-component, literal local names here; URLs use a separate parser.
+pub(super) fn literal_colon(raw: &[u8]) -> bool {
+    let mut parts = raw.split(|&c| c == b':');
+    let (Some(left), Some(right), None) = (parts.next(), parts.next(), parts.next()) else { return false };
+    left.len() > 1
+        && !right.is_empty()
+        && left.iter().chain(right).all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 pub(super) fn validate(raw: &[u8]) -> Result<()> {
     RepoPath::checked(raw, true, true)?;
-    if raw.starts_with(b"-") || raw.contains(&b'\\') || raw.contains(&b':') || raw.iter().any(u8::is_ascii_control) {
+    if raw.starts_with(b"-")
+        || raw.contains(&b'\\')
+        || raw.contains(&b':') && !literal_colon(raw)
+        || raw.iter().any(u8::is_ascii_control)
+    {
         return Err(Error::invalid("invalid submodule name or path"));
     }
     Ok(())
@@ -168,7 +182,15 @@ mod tests {
     use super::*;
     #[test]
     fn untrusted_manifest() {
+        assert!(validate(b"su:b").is_ok());
         for raw in [
+            b"C:dir".as_slice(),
+            b":(glob)unsafe",
+            b"ssh://host",
+            b"user@host:repo",
+            b"file:/repo",
+            b"foo::bar",
+            b".git:config",
             b"../escape".as_slice(),
             b".GiT/x",
             b"/absolute",

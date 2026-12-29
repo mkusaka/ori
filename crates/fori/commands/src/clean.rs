@@ -15,9 +15,9 @@ struct Options {
     dirs: bool,
     all: bool,
     ignored: bool,
-    force: bool,
+    force: u8,
     specs: Vec<Vec<u8>>,
-    excludes: Vec<fori_repo::Pattern>,
+    excludes: Option<fori_repo::Ignore>,
     interactive: bool,
     patterns: Option<fori_repo::Pathspec>,
 }
@@ -33,8 +33,7 @@ impl Options {
         self.patterns.as_ref().map_or(Ok(false), |set| set.matches(name, None))
     }
     fn excluded(&self, path: &[u8]) -> bool {
-        !self.excludes.is_empty()
-            && path.split(|&b| b == b'/').any(|part| self.excludes.iter().any(|pattern| pattern.matches(part)))
+        self.excludes.as_ref().and_then(|rules| rules.check(path, false)).is_some_and(|m| m.ignored)
     }
     fn exclude(&mut self, ctx: &Context<'_>, pattern: &[u8]) -> Result<()> {
         // Keep exclusions component-local: a path-relative or negative rule
@@ -42,7 +41,8 @@ impl Options {
         if pattern.is_empty() || !pattern.iter().all(|b| b.is_ascii_alphanumeric() || b"._-*?".contains(b)) {
             return Err(Error::unsupported("clean exclude pattern"));
         }
-        self.excludes.push(fori_repo::Pattern::new(pattern, false, ctx.repo.config.boolean("core.ignorecase", false)?));
+        let fold = ctx.repo.config.boolean("core.ignorecase", false)?;
+        self.excludes.get_or_insert_with(|| fori_repo::Ignore::new(fold)).push(b"", "-e".into(), pattern);
         Ok(())
     }
 }
@@ -58,7 +58,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if !literal && word.starts_with(b"-") {
             match word {
                 b"--" => literal = true,
-                b"--force" if !opts.force => opts.force = true,
+                b"--force" => opts.force = opts.force.saturating_add(1),
                 b"--dry-run" => opts.dry = true,
                 b"--quiet" => opts.quiet = true,
                 b"--interactive" => opts.interactive = true,
@@ -71,7 +71,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     let mut flags = word.iter().skip(1);
                     while let Some(ch) = flags.next() {
                         match ch {
-                            b'f' if !opts.force => opts.force = true,
+                            b'f' => opts.force = opts.force.saturating_add(1),
                             b'q' => opts.quiet = true,
                             b'i' => opts.interactive = true,
                             b'e' => {
@@ -121,7 +121,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.all && opts.ignored {
         return Err(Error::invalid("-x and -X cannot be used together"));
     }
-    if !opts.dry && !opts.interactive && !opts.force && ctx.repo.config.boolean("clean.requireforce", true)? {
+    if opts.force > 1 && (protected || !opts.dry && (opts.implicit() || opts.all) || opts.ignored || opts.interactive) {
+        return Err(Error::unsupported("recursive clean of nested repositories"));
+    }
+    if !opts.dry && !opts.interactive && opts.force == 0 && ctx.repo.config.boolean("clean.requireforce", true)? {
         return Err(Error::invalid("clean requires -f, -n or -i"));
     }
     if protected && opts.implicit() {
@@ -145,7 +148,7 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     // atomically. Never infer that descendants are safe to remove.
     if opts.all
         && !opts.interactive
-        && opts.excludes.is_empty()
+        && opts.excludes.is_none()
         && opts.patterns.is_none()
         && !opts.dry
         && let [name] = opts.specs.as_slice()
@@ -209,7 +212,15 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     let visible: Vec<_> = ordinary.iter().flat_map(|s| s.untracked.iter()).collect();
     let prefix = ctx.repo.layout.prefix.as_slice();
     let mut plan = Vec::new();
+    let mut linked = std::collections::BTreeSet::new();
     for name in list.untracked.iter() {
+        if opts.force > 1
+            && let Some(repo) = name.strip_suffix(b"/")
+            && !opts.excluded(repo)
+            && (opts.implicit() || opts.selected(name)? || opts.selected(repo)?)
+        {
+            return Err(Error::unsupported("clean inside nested repository"));
+        }
         if (opts.implicit() && !name.starts_with(prefix))
             || name.ends_with(b"/")
             || (if opts.excluded(name) { !opts.ignored } else { visible.binary_search(&name).is_ok() })
@@ -232,8 +243,13 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
         let stat =
             fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| Error::io("stat", p.leaf, e.into()))?;
         let file = FileStat::from(stat);
-        if !matches!(file.mode & 0o170000, 0o120000 | 0o100000) || file.nlink > 1 {
-            return Err(Error::unsupported("special or hardlinked untracked file"));
+        if !matches!(file.mode & 0o170000, 0o120000 | 0o100000) {
+            return Err(Error::unsupported("special untracked file"));
+        }
+        // Unlinking one name changes ctime for all its aliases. A second
+        // planned alias would then fail the identity check after a removal.
+        if file.nlink > 1 && !linked.insert((stat.st_dev, stat.st_ino)) {
+            return Err(Error::unsupported("multiple clean targets for one inode"));
         }
         plan.push((name, file));
     }

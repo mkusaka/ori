@@ -38,6 +38,25 @@ pub fn hook(mut command: Command, input: Option<&[u8]>) -> Result<i32> {
     Ok(exit_code(output.status))
 }
 
+/// All child completions, including errors, cross this boundary before a
+/// caller can turn the result into a publication or start another process.
+pub(crate) fn completed<T>(result: T) -> T {
+    crate::check_interrupt();
+    result
+}
+
+pub fn output(command: &mut Command) -> io::Result<Output> {
+    completed(command.output())
+}
+
+pub fn wait(child: &mut std::process::Child) -> io::Result<ExitStatus> {
+    completed(child.wait())
+}
+
+pub fn try_wait(child: &mut std::process::Child) -> io::Result<Option<ExitStatus>> {
+    completed(child.try_wait())
+}
+
 pub fn status(command: &mut Command, class: &str) -> io::Result<ExitStatus> {
     let trace = crate::trace::Child::start(command, class);
     let mut child = match command.spawn() {
@@ -47,7 +66,7 @@ pub fn status(command: &mut Command, class: &str) -> io::Result<ExitStatus> {
             return Err(e);
         }
     };
-    let result = child.wait()?;
+    let result = wait(&mut child)?;
     trace.finish(Some(child.id()), exit_code(result));
     Ok(result)
 }
@@ -68,8 +87,8 @@ fn run(mut command: Command, input: &[u8], stdout: Stdio, stderr: Stdio, class: 
     };
     let pid = child.id();
     drop(command);
-    let (_, output) =
-        block_on(future::try_zip(feed(writer, input), child.output())).map_err(|e| Error::io("run", &program, e))?;
+    let (_, output) = completed(block_on(future::try_zip(feed(writer, input), child.output())))
+        .map_err(|e| Error::io("run", &program, e))?;
     trace.finish(Some(pid), exit_code(output.status));
     Ok(output)
 }

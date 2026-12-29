@@ -223,6 +223,24 @@ def embedded(r):
     yield step('diff-files', '--name-only', '-z')
 
 
+def gitlink_paths(r):
+    seed(r)
+    tip = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('update-index', '--add', '--cacheinfo', '160000,'+tip+',sub')
+    r.setup('commit', '-qm', 'unpopulated link')
+    r.write('sub/a', b'old\n')
+    r.write('a', b'changed but not staged\n')
+    yield step('add', 'sub/a')
+    yield step('-C', 'sub', 'add', '.')
+    yield step('add', 'a', 'sub/a')
+    yield step('add', '--force', 'sub/a')
+    yield step('add', '-A', 'sub/a')
+    yield step('add', 'sub/*')
+    yield step('add', ':(top)sub/a')
+    yield step('add', '--pathspec-from-file=-', data=b'sub/a\n')
+    yield step('ls-files', '--stage')
+
+
 def racy_submodule(r):
     import os
     import struct
@@ -570,6 +588,15 @@ def short_history(r):
         yield step('log', *args)
     yield step('show', 'HEAD^1')
     yield step('show', '-c', 'main')
+    for mode in ['--no-walk', '--no-walk=sorted', '--no-walk=unsorted']:
+        yield step('log', mode, '--oneline', 'HEAD^', 'HEAD', 'HEAD^', 'topic')
+    yield step('log', '--no-walk', '--graph', '--no-graph')
+    yield step('reflog', '--abbrev-commit')
+    yield step('for-each-ref', '--start-after=refs/heads/main', '--format=%(refname)')
+    oid = r.setup('rev-parse', 'HEAD').strip()
+    line = b'x' * 8188 + oid + b' ' + oid + b'a ' + oid.upper() + b'\n' + oid
+    yield step('name-rev', '--annotate-stdin', data=line)
+    yield step('name-rev', '--annotate-stdin', '--name-only', data=line)
     for args in [('HEAD^{tree}',), ('HEAD:binary',), ('^HEAD^{tree}', 'HEAD^{tree}'),
                  ('--count', '--all'), ('--count', '--tags'), ('--count', '--max-count=-1', 'HEAD')]:
         yield step('rev-list', '--objects', *args)
@@ -899,7 +926,7 @@ def random_walk(r):
                        rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'look.mapped-objects': mapped_objects, 'look.short-history': short_history, 'look.racy-submodule': racy_submodule, 'look.materialized': materialized, 'look.notes-fanout': notes_fanout, 'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+cases = {'look.gitlink-paths': gitlink_paths, 'look.mapped-objects': mapped_objects, 'look.short-history': short_history, 'look.racy-submodule': racy_submodule, 'look.materialized': materialized, 'look.notes-fanout': notes_fanout, 'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,

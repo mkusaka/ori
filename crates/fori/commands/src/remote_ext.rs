@@ -58,7 +58,7 @@ pub(crate) fn run(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitSta
 
 fn relay(mut program: Command, request: &[u8], stdin: &io::Stdin) -> io::Result<std::process::ExitStatus> {
     if request.is_empty() {
-        return program.status();
+        return fori_core::child::status(&mut program, "transport");
     }
     // With a git:// preamble only stdin needs a pipe. Inheriting stdout
     // lets the child reply without waiting for us to finish sending input.
@@ -69,7 +69,7 @@ fn relay(mut program: Command, request: &[u8], stdin: &io::Stdin) -> io::Result<
         let mut data = [0; 16384];
         let delay = Timespec { tv_sec: 0, tv_nsec: 100_000_000 };
         loop {
-            if let Some(status) = child.try_wait()? {
+            if let Some(status) = fori_core::child::try_wait(&mut child)? {
                 return Ok(status);
             }
             if poll(&mut [PollFd::new(stdin, PollFlags::IN)], Some(&delay))? == 0 {
@@ -78,14 +78,14 @@ fn relay(mut program: Command, request: &[u8], stdin: &io::Stdin) -> io::Result<
             let n = rustix::io::read(stdin, &mut data)?;
             if n == 0 {
                 drop(dst);
-                return child.wait();
+                return fori_core::child::wait(&mut child);
             }
             dst.write_all(data.get(..n).ok_or_else(|| io::Error::other("invalid read length"))?)?;
         }
     })();
     if result.is_err() {
         let _ = child.kill();
-        let _ = child.wait();
+        let _ = fori_core::child::wait(&mut child);
     }
     result
 }

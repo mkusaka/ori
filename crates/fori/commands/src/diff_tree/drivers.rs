@@ -1,9 +1,11 @@
 //! Run configured diff programs only. Paths and blob names are arguments,
 //! never shell source. Blob files live until the child has been reaped.
+mod function;
 use super::{options::Options, render::File};
 use crate::{Context, difftool::BlobDir, output_error};
 use fori_core::{Error, FileMode, HashKind, Result, TempFile, child};
 use fori_repo::{Attribute, Attributes, config_boolean};
+use function::Function;
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
@@ -17,6 +19,7 @@ use std::{
 
 #[derive(Default)]
 struct Driver {
+    function: Option<Function>,
     command: Option<OsString>,
     trusted: bool,
     convert: Option<OsString>,
@@ -38,9 +41,20 @@ pub(super) struct Drivers {
 pub(super) struct Choice<'a> {
     drivers: &'a Drivers,
     ext: &'a Driver,
+    function: Option<&'a Function>,
+    builtin: Option<&'static str>,
     convert: Option<&'a OsStr>,
     table: Option<&'a dyn crate::notes::cache::Cache>,
     pub(super) binary: Option<bool>,
+}
+
+impl<'a> Choice<'a> {
+    pub(super) fn hunk_driver(&self, text: &mut fori_diff::text::Workspace) -> Result<Option<&'a str>> {
+        match self.function {
+            Some(function) => function.select(text).map(Some),
+            None => Ok(self.builtin),
+        }
+    }
 }
 
 impl Drivers {
@@ -73,6 +87,9 @@ impl Drivers {
             let (name, field) = tail.split_at(dot);
             let program = || value.map(|s| OsStr::from_bytes(s).to_owned());
             match field {
+                b".funcname" | b".xfuncname" => {
+                    named.entry(name.to_vec()).or_default().function = Some(Function::new(key, value)?);
+                }
                 b".command" if external => named.entry(name.to_vec()).or_default().command = program(),
                 b".trustexitcode" if external => {
                     named.entry(name.to_vec()).or_default().trusted = config_boolean(value)?
@@ -82,6 +99,13 @@ impl Drivers {
                 b".binary" => named.entry(name.to_vec()).or_default().binary = Some(config_boolean(value)?),
                 _ => (),
             }
+        }
+        // A later file may select an unsupported regexp. Do not discover
+        // that after an earlier external program has already run.
+        if named.values().any(|d| d.function.is_some())
+            && (global.command.is_some() || named.values().any(|d| d.command.is_some() || d.convert.is_some()))
+        {
+            return Err(Error::unsupported("custom function pattern with external diff or textconv"));
         }
         for (name, d) in &mut named {
             if d.cache
@@ -136,12 +160,22 @@ impl Drivers {
     }
     pub(super) fn choose(&self, path: &[u8]) -> Choice<'_> {
         let mut attrs = self.attrs.borrow_mut();
-        let mut choice = Choice { drivers: self, ext: &self.global, convert: None, table: None, binary: None };
+        let mut choice = Choice {
+            drivers: self,
+            ext: &self.global,
+            convert: None,
+            table: None,
+            binary: None,
+            function: None,
+            builtin: None,
+        };
         match attrs.query(path, false).get(b"diff") {
             Attribute::Set => choice.binary = Some(false),
             Attribute::Unset => choice.binary = Some(true),
             Attribute::Value(name) => {
+                choice.builtin = fori_diff::text::Drivers::builtin(name);
                 if let Some(driver) = self.named.get(name) {
+                    choice.function = driver.function.as_ref();
                     if driver.command.is_some() {
                         choice.ext = driver;
                     }

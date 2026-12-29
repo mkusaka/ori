@@ -1,3 +1,5 @@
+mod head;
+
 use crate::{
     Context, ExitStatus, config,
     transfer::config::{names, urls},
@@ -27,6 +29,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         None => show(ctx, verbose),
         Some(b"add") => add(ctx, &args.collect::<Vec<_>>()),
         Some(b"set-url") => set_url(ctx, &args.collect::<Vec<_>>()),
+        Some(b"set-head") => head::run(ctx, args),
         Some(b"rename") => {
             use std::io::IsTerminal;
             let mut progress = io::stderr().is_terminal();
@@ -89,6 +92,9 @@ fn usage(command: Option<&[u8]>) -> ExitStatus {
                           master branch
     --[no-]mirror[=(push|fetch)]
                           set up remote as a mirror to push to or fetch from"
+        }
+        Some(b"set-head") => {
+            "set-head <name> (-a | --auto | -d | --delete | <branch>)\n\n    -a, --[no-]auto       set refs/remotes/<name>/HEAD according to remote\n    -d, --[no-]delete     delete refs/remotes/<name>/HEAD"
         }
         Some(b"rename") => {
             "rename [--[no-]progress] <old> <new>
@@ -225,9 +231,7 @@ fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
         crate::fetch::preflight_recursion(ctx, None)?;
         let url = crate::transfer::config::fetch_url(&ctx.repo.config, None, Some(url))?;
         crate::transfer::check_url(&ctx.repo.config, &url)?;
-        if ctx.repo.config.boolean("fetch.writecommitgraph", false)? {
-            return Err(Error::unsupported("fetch.writeCommitGraph"));
-        }
+        ctx.repo.config.boolean("fetch.writecommitgraph", false)?;
     }
     let set = |field: &[u8], value: &[u8]| config::set_local(ctx, &[b"remote.", name, field].concat(), Some(value));
     set(b".url", url)?;
@@ -445,7 +449,7 @@ fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>, progress: bool) -> 
                 eprintln!(
                     "hint: The remote you are trying to rename has conflicting references in the new target refspec."
                 );
-                return Ok(ExitStatus::Failure);
+                return Err(Error::invalid("failed to rename remote references"));
             }
             return Err(error);
         }

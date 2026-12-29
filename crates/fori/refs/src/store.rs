@@ -33,6 +33,13 @@ pub(crate) fn observed<H: HashKind>(name: RefName<'_>, target: Option<Target<H>>
     target
 }
 
+impl<H: HashKind> Target<H> {
+    /// A loose ref read during discovery can be consumed without opening it again.
+    pub fn from_discovery(name: RefName<'_>, raw: &[u8]) -> Result<Option<Self>> {
+        Ok(observed(name, Some(crate::parse_loose(raw)?), false))
+    }
+}
+
 pub(crate) fn prepared(_: &PreparedUpdate<'_>) {
     if let Some(send) = fori_core::trace::refs_sink() {
         send(format_args!("transaction_prepare: 0 \"\""));
@@ -61,6 +68,7 @@ pub enum PreparedUpdate<'a> {
 }
 impl PreparedUpdate<'_> {
     pub fn commit(self) -> Result<()> {
+        fori_core::check_interrupt();
         let result = match self {
             Self::Files(p) => p.commit(),
             Self::Table(p) => p.commit(),

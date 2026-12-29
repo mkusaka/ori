@@ -118,7 +118,8 @@ pub(crate) fn destination(ctx: &Context<'_>, raw: &[u8], applying: bool) -> Resu
             _ => return Err(Error::invalid("unexpected submodule directory")),
         }
     }
-    if path.is_dir()
+    if applying
+        && path.is_dir()
         && fs::read_dir(&path).map_err(|e| Error::io("read submodule directory", &path, e))?.next().is_some()
     {
         return Err(Error::unsupported("reconnect non-empty submodule destination"));
@@ -160,14 +161,28 @@ pub(crate) fn stale(ctx: &Context<'_>, path: &[u8]) -> Result<Option<Vec<u8>>> {
 }
 
 pub(crate) fn repair(ctx: &Context<'_>, path: &[u8], expected: &[u8], repo: &Repository) -> Result<()> {
+    rewrite(repo, || {
+        if stale(ctx, path)?.as_deref() != Some(expected) {
+            return Err(Error::invalid("submodule gitfile changed"));
+        }
+        Ok(())
+    })
+}
+
+/// Make the explicit clone layout relocatable before publishing its parent.
+pub(crate) fn relativize(repo: &Repository) -> Result<()> {
+    let pointer = Pointer::pin(repo)?;
+    rewrite(repo, || pointer.verify(repo))
+}
+
+fn rewrite(repo: &Repository, verify: impl FnOnce() -> Result<()>) -> Result<()> {
     let cwd = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing child worktree"))?;
     let dot = cwd.join(".git");
     let mut transition = Transition::prepare(repo, cwd, true)?;
-    let lock = &mut transition.pointer;
-    if stale(ctx, path)?.as_deref() != Some(expected) {
-        return Err(Error::invalid("submodule gitfile changed"));
-    }
-    lock.write_all(&[b"gitdir: ".as_slice(), &crate::rev_parse::relative(cwd, &repo.layout.git_dir), b"\n"].concat())
+    verify()?;
+    transition
+        .pointer
+        .write_all(&[b"gitdir: ".as_slice(), &crate::rev_parse::relative(cwd, &repo.layout.git_dir), b"\n"].concat())
         .map_err(|e| Error::io("write", &dot, e))?;
     transition.pointer.commit()?;
     if transition.changed {

@@ -1,4 +1,5 @@
 mod binary;
+pub(crate) use binary::DIGITS as BASE85;
 mod files;
 mod hunk;
 mod image;

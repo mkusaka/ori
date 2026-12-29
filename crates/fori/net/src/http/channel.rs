@@ -14,7 +14,7 @@ use std::{
 
 pub(super) enum Channel {
     Stream(Upload),
-    Stateless(Entity<Upload>, Option<Box<dyn crate::http_settings::Credentials>>),
+    Stateless(io::Take<Entity<Upload>>, Option<Box<dyn crate::http_settings::Credentials>>),
 }
 
 fn start_response(
@@ -55,6 +55,7 @@ impl Read for Channel {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Stream(child) => child.read(out),
+            Self::Stateless(response, _) if response.limit() == 0 => Err(crate::invalid("HTTP metadata too large")),
             Self::Stateless(response, _) => response.read(out),
         }
     }
@@ -86,7 +87,16 @@ impl Channel {
         frame.end()?;
         let mut login = settings.credentials;
         start_response(&mut child, &mut login)?;
-        Ok(Self::Stateless(Entity::new(child), login))
+        // Bound aggregate advertisements, negotiation, shallow IDs and
+        // push reports. Replaying a request does not reset this allowance.
+        Ok(Self::Stateless(Entity::new(child).take(64 << 20), login))
+    }
+
+    pub(super) fn streaming_pack(mut self) -> Self {
+        if let Self::Stateless(input, _) = &mut self {
+            input.set_limit(u64::MAX);
+        }
+        self
     }
 
     pub(super) fn request(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -99,6 +109,7 @@ impl Channel {
         match self {
             Self::Stream(child) => write(&mut child.input),
             Self::Stateless(response, login) => {
+                let response = response.get_mut();
                 response.next_response()?;
                 let mut body = Frames(&mut response.inner_mut().input);
                 write(&mut body)?;
@@ -111,7 +122,8 @@ impl Channel {
     pub(super) fn finish(self) -> io::Result<()> {
         match self {
             Self::Stream(child) => child.finish(),
-            Self::Stateless(mut response, _) => {
+            Self::Stateless(response, _) => {
+                let mut response = response.into_inner();
                 response.next_response()?;
                 response.into_inner().finish()
             }

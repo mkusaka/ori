@@ -42,10 +42,18 @@ impl<H: HashKind> Search<'_, H> {
         })
     }
 
-    pub(super) fn tree(&self, ctx: &Context<'_>, tree: Id<H>, prefix: &[u8], out: &mut Matches) -> Result<()> {
+    pub(super) fn tree(
+        &mut self,
+        ctx: &Context<'_>,
+        tree: Id<H>,
+        prefix: &[u8],
+        out: &mut Matches,
+        pending: &mut Vec<super::nested::Pending<H>>,
+    ) -> Result<Option<super::nested::Download<H>>> {
         let mut names = Names::default();
         let mut ids = Vec::new();
         self.walk(tree, &mut Vec::new(), 0, &mut names, &mut ids)?;
+        let download = self.promises(ctx, &ids, &names.links)?;
         let mut start = 0;
         if !names.links.is_empty() {
             let snapshot = Snapshot::<H>::read_for_diff(&self.repo.layout.index_file)?;
@@ -56,11 +64,13 @@ impl<H: HashKind> Search<'_, H> {
                 let id = ids.get(*at).ok_or_else(|| Error::corrupt("missing grep gitlink"))?;
                 let active =
                     historical.get(path).ok_or_else(|| Error::unsupported("historical or inactive grep submodule"))?;
-                self.child(ctx, &children, path, Some((*id, prefix, active)), out)?;
+                let rev = super::nested::Revision { id: *id, prefix, active, pending };
+                self.child(ctx, &children, path, Some(rev), out)?;
                 start = at.saturating_add(1);
             }
         }
-        self.tree_run(tree, prefix, &names, &ids, start..ids.len(), out)
+        self.tree_run(tree, prefix, &names, &ids, start..ids.len(), out)?;
+        Ok(download)
     }
 
     fn tree_run(

@@ -34,6 +34,9 @@ def configure(repo):
 def writers(repo, fori, seconds):
     configure(repo)
     tools = (repo.git, fori)
+    print('mode', 'upstream-only' if fori == repo.git else 'mixed', repo.algo, flush=True)
+    staging = [Counter() for _ in range(10)]
+    active = None
     required = objects(repo)
     start = Barrier(11, timeout=90)
     stop = Event()
@@ -66,13 +69,17 @@ def writers(repo, fori, seconds):
                 # Git is moving staged data into it. Retry only this setup
                 # race, with identical bytes and before issuing the commit.
                 for attempt in range(3):
+                    before = active
                     status, _, err = repo.call(repo.git, [*prefix, 'add', 'a'])
                     if not status:
                         break
                     if (attempt == 2 or b'unable to migrate temporary objects' not in err
-                            or b'No such file or directory' not in err):
+                            or not re.search(rb'unable to write file [^\n]*/objects/[0-9a-f]{2}/[0-9a-f]+: No such file or directory', err)):
                         raise AssertionError((name, 'add', status, err))
-                    print('retry staging', name, err[:500], flush=True)
+                    # Record overlap, not blame: a collector may have just
+                    # exited or changed while add was running.
+                    staging[i][before if before == active else None] += 1
+                    print('retry staging', name, before, active, err[:500], flush=True)
                     sleep(0.1)
                 cmd = [*prefix, 'commit', '-qm', name]
                 rev = f'worker-{i}'
@@ -118,7 +125,9 @@ def writers(repo, fori, seconds):
                 if any(j.done() and j.exception() for j in jobs):
                     break
                 tool, cmd = tools[turn % 2], commands[turn % 3]
+                active = (tool.name, cmd[0])
                 status, _, err = repo.call(tool, cmd)
+                active = None
                 if status:
                     failures.append((turn, status, err[:500]))
                 else:
@@ -132,11 +141,13 @@ def writers(repo, fori, seconds):
         if not job.exception():
             i, count, retry = job.result()
             print('writer', i, count, 'retries', retry, flush=True)
+    races = sum(staging, Counter())
+    print('staging retries', sum(races.values()), 'overlap', races, flush=True)
     print('collector', runs, 'errors', len(failures), failures[:3], flush=True)
     check(repo, required)
     for job in jobs:
         assert job.result()[1] > 0
-    assert len(runs) == 6 and len(failures) < turn // 2, (runs, failures[:3])
+    assert len(runs) == len(set(tools)) * len(commands) and len(failures) < turn // 2, (runs, failures[:3])
 
 
 # Signal on syscall entry, once per occurrence. The next boundary exercises
@@ -194,7 +205,7 @@ def kill(repo, fori):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=('kill', 'writers'))
+    parser.add_argument('mode', choices=('kill', 'writers', 'control'))
     parser.add_argument('--upstream', type=Path, required=True)
     parser.add_argument('--fori', type=Path, required=True)
     parser.add_argument('--kind', default='sha1-files')
@@ -202,8 +213,8 @@ def main():
     args = parser.parse_args()
     with TemporaryDirectory() as temp:
         repo = Repo(Path(temp), args.upstream.resolve(), args.kind)
-        if args.mode == 'writers':
-            writers(repo, args.fori.resolve(), args.seconds)
+        if args.mode != 'kill':
+            writers(repo, repo.git if args.mode == 'control' else args.fori.resolve(), args.seconds)
         else:
             kill(repo, args.fori.resolve())
 

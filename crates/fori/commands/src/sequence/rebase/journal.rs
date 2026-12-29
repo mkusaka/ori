@@ -204,7 +204,10 @@ impl Journal {
             .ok_or_else(|| Error::corrupt("invalid command range"))
     }
     pub(super) fn has_labels(&self) -> bool {
-        self.text.split(|b| *b == b'\n').any(|s| {
+        // A completed merge does not turn the remaining commands into a
+        // graph. Failed attempts can also occur twice in the done file.
+        let start = self.completed.checked_sub(1).and_then(|i| self.ends.get(i)).copied().unwrap_or(0);
+        self.text.get(start..).unwrap_or_default().split(|b| *b == b'\n').any(|s| {
             matches!(s.split(u8::is_ascii_whitespace).next(), Some(b"label" | b"l" | b"reset" | b"t" | b"merge" | b"m"))
         })
     }
@@ -323,7 +326,7 @@ impl Journal {
     }
     pub(super) fn finish(self, ctx: &Context<'_>) -> Result<()> {
         let dir = ctx.repo.layout.git_dir.join("rebase-merge");
-        fs::remove_dir_all(&dir).map_err(|e| Error::io("remove", dir, e))
+        state::retire_rebase(&dir)
     }
 }
 

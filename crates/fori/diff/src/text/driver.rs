@@ -1,5 +1,6 @@
 use fori_core::{Error, Result};
 use regex::bytes::{CaptureLocations, Regex, RegexBuilder};
+use std::borrow::Cow;
 
 // Function patterns from Git userdiff.c v2.98.0, with literal brackets
 // escaped for regex::bytes. Exclusions precede the positive expressions.
@@ -122,15 +123,38 @@ struct Rule {
 }
 #[derive(Default)]
 pub struct Drivers {
-    cache: Vec<(&'static str, Vec<Rule>)>,
+    cache: Vec<(Cow<'static, str>, Vec<Rule>)>,
+}
+impl super::Workspace {
+    /// Resolve a configured pattern only for files using this driver. Each
+    /// workspace belongs to a single invocation with one configuration.
+    pub fn custom_driver(&mut self, name: &str, patterns: impl FnOnce() -> Result<Vec<String>>) -> Result<()> {
+        if self.drivers.cache.iter().any(|(key, _)| key == name) {
+            return Ok(());
+        }
+        let mut rules = Vec::new();
+        for pattern in patterns()? {
+            let expression = pattern.strip_prefix('!');
+            let regex = RegexBuilder::new(expression.unwrap_or(&pattern))
+                .unicode(false)
+                .build()
+                .map_err(|_| Error::invalid("invalid diff function pattern"))?;
+            rules.push(Rule { negative: expression.is_some(), slots: regex.capture_locations(), regex });
+        }
+        self.drivers.cache.push((Cow::Owned(name.to_owned()), rules));
+        Ok(())
+    }
 }
 impl Drivers {
+    pub fn builtin(name: &[u8]) -> Option<&'static str> {
+        BUILTINS.iter().find(|(key, _)| key.as_bytes() == name).map(|(name, _)| *name)
+    }
     pub fn get(&mut self, name: &str) -> Result<Finder<'_>> {
+        if let Some(index) = self.cache.iter().position(|(key, _)| key == name) {
+            return Ok(Finder(Some(&mut self.cache[index].1)));
+        }
         if name == "default" {
             return Ok(Finder(None));
-        }
-        if let Some(index) = self.cache.iter().position(|(key, _)| *key == name) {
-            return Ok(Finder(Some(&mut self.cache[index].1)));
         }
         let &(key, patterns) =
             BUILTINS.iter().find(|(key, _)| *key == name).ok_or_else(|| Error::unsupported("custom diff driver"))?;
@@ -144,7 +168,7 @@ impl Drivers {
                 .map_err(|_| Error::unsupported("built-in diff pattern"))?;
             rules.push(Rule { negative: expression.is_some(), slots: regex.capture_locations(), regex });
         }
-        self.cache.push((key, rules));
+        self.cache.push((Cow::Borrowed(key), rules));
         Ok(Finder(self.cache.last_mut().map(|(_, rules)| rules.as_mut_slice())))
     }
 }
@@ -176,6 +200,19 @@ impl Finder<'_> {
         Some(s)
     }
 }
+#[test]
+fn configured_functions_skip_exclusions_and_reuse_captures() -> Result<()> {
+    let mut workspace = super::Workspace::default();
+    let key = "diff.example.xfuncname";
+    workspace.custom_driver(key, || Ok(vec!["!^private".into(), "^.* fn (.*)$".into()]))?;
+    workspace.custom_driver(key, || Err(Error::invalid("driver compiled twice")))?;
+    let mut finder = workspace.drivers.get(key)?;
+    assert_eq!(finder.find(b"private fn hidden\n"), None);
+    assert_eq!(finder.find(b"public fn entry  \r\n"), Some(b"entry".as_slice()));
+    assert_eq!(workspace.drivers.get("default")?.find(b"normal\n"), Some(b"normal".as_slice()));
+    Ok(())
+}
+
 #[test]
 fn all_patterns_compile() -> Result<()> {
     let mut cache = Drivers::default();

@@ -201,14 +201,16 @@ impl Options {
             [path] => *path,
             _ => return Err(Error::unsupported("blame revision range")),
         };
-        if opts.annotate && opts.revision.is_none() && ctx.repo.layout.worktree.is_none() {
+        if opts.revision.is_none() && ctx.repo.layout.worktree.is_none() && opts.contents.is_none() && !opts.reverse {
             opts.revision = Some(b"HEAD".to_vec());
         }
         if opts.contents.is_some() && opts.revision.is_some() && (!opts.annotate || opts.reverse) {
             return Err(Error::invalid("contents with final revision"));
         }
-        opts.path.extend_from_slice(&ctx.repo.layout.prefix);
-        opts.path.extend_from_slice(path.strip_prefix(b"./").unwrap_or(path));
+        if path.starts_with(b"/") {
+            return Err(Error::unsupported("absolute blame path"));
+        }
+        opts.path = crate::revision::prefix_path(&ctx.repo.layout.prefix, path)?;
         RepoPath::new(&opts.path)?;
         if !encoding.eq_ignore_ascii_case(b"none") {
             opts.encoding = Some(crate::log::Encoding::parse(encoding)?);
@@ -423,7 +425,7 @@ fn worktree<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, path: &[u8])
 }
 
 fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
-    let store = ctx.objects::<H>()?;
+    let store = ctx.display_objects::<H>()?;
     let revision = opts.revision.as_deref().unwrap_or(b"HEAD");
     let mut history = ranges::history(ctx, &store)?;
     let mut excluded = std::collections::HashSet::new();

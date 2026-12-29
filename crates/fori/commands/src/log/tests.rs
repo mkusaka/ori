@@ -88,5 +88,7 @@ fn ten_of_twenty_thousand() -> Result<(), Box<dyn std::error::Error>> {
     assert!(matches!(result, crate::ExitStatus::Success));
     assert_eq!(graph.bytes, run(&["log", "--graph", "-35"], b"")?);
     assert_eq!(graph.first, run(&["log", "--graph", "-1"], b"")?.len());
+    println!("log --graph -35 / 20,000: {} history reads, first flush {} bytes", READS.get(), graph.first);
+    assert!((35..=37).contains(&READS.get()));
     Ok(())
 }

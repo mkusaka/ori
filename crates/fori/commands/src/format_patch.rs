@@ -7,8 +7,13 @@ use fori_history::{Commit, Need, Options, Page};
 use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
 mod comparison;
+mod mime;
+use mime::{Disposition, Multipart};
 struct Mail<'a> {
     comparison: comparison::Comparison<'a>,
+    multipart: Option<Multipart<'a>>,
+    numbered_files: bool,
+    suffix: &'a [u8],
     stdout: bool,
     quiet: bool,
     root: bool,
@@ -18,6 +23,7 @@ struct Mail<'a> {
     limit: Option<usize>,
     stat: bool,
     graph: bool,
+    no_binary: bool,
     widths: Vec<OsString>,
     keep: bool,
     zero: bool,
@@ -26,22 +32,27 @@ struct Mail<'a> {
     revs: Vec<&'a [u8]>,
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let prefix = ctx.repo.config.get("format.subjectprefix").unwrap_or(b"PATCH").to_vec();
     let mut opts = Mail {
         comparison: Default::default(),
+        multipart: None,
+        numbered_files: false,
+        suffix: b".patch",
         stdout: false,
         quiet: false,
         root: false,
         number: None,
-        prefix: b"PATCH",
+        prefix: &prefix,
         signature: b"2.98.0",
         limit: None,
         stat: true,
         graph: false,
+        no_binary: false,
         widths: vec!["--stat-width=72".into(), "--stat-name-width=0".into(), "--stat-graph-width=0".into()],
         keep: false,
         zero: false,
         dir: None,
-        diff: vec!["-p".into(), "--no-color".into()],
+        diff: vec!["-p".into(), "--no-color".into(), "--no-textconv".into()],
         revs: Vec::new(),
     };
     opts.comparison.configure(ctx)?;
@@ -49,6 +60,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     while let Some(arg) = iter.next() {
         match arg.as_bytes() {
             b"--stdout" => opts.stdout = true,
+            b"--attach" | b"--inline" => {
+                let disposition = if arg == "--attach" { Disposition::Attachment } else { Disposition::Inline };
+                opts.multipart = Some(Multipart { disposition, boundary: b"2.98.0" });
+            }
+            v if let Some(boundary) = v.strip_prefix(b"--attach=") => {
+                opts.multipart = Some(Multipart { disposition: Disposition::Attachment, boundary });
+            }
+            v if let Some(boundary) = v.strip_prefix(b"--inline=") => {
+                opts.multipart = Some(Multipart { disposition: Disposition::Inline, boundary });
+            }
+            b"--no-attach" | b"--no-inline" => opts.multipart = None,
+            b"--numbered-files" => opts.numbered_files = true,
+            v if let Some(suffix) = v.strip_prefix(b"--suffix=") => opts.suffix = suffix,
             b"--range-diff-notes" => {
                 let Some(value) = iter.next() else {
                     eprintln!("error: option `range-diff-notes' requires a value");
@@ -68,6 +92,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-numbered" | b"-N" => opts.number = Some(false),
             b"-k" | b"--keep-subject" => opts.keep = true,
             b"--no-signature" => opts.signature = b"",
+            b"--no-binary" => opts.no_binary = true,
             b"--no-stat" | b"-p" | b"--patch" => opts.stat = false,
             b"--stat" => opts.stat = true,
             b"--graph" | b"--no-graph" => opts.graph = arg == "--graph",
@@ -93,6 +118,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     if opts.stdout && opts.dir.is_some() || opts.keep && opts.number == Some(true) {
         return Ok(ExitStatus::Usage);
+    }
+    if opts.suffix.len() > 64 || !opts.suffix.iter().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c)) {
+        return Err(Error::unsupported("patch suffix"));
+    }
+    if let Some(mime) = &opts.multipart {
+        mime.validate()?;
+        if opts.graph || opts.comparison.previous.is_some() || !opts.stdout {
+            return Err(Error::unsupported("multipart files, graph or range commentary"));
+        }
+    } else if opts.numbered_files || opts.suffix != b".patch" {
+        return Err(Error::unsupported("custom patch filenames"));
     }
     if opts.stat {
         opts.diff.push("--stat".into());
@@ -132,6 +168,7 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
     const SERIES_BYTES: usize = 128 << 20;
     let mut budget = crate::bounded::Budget::new(SERIES_BYTES);
     let mut series = Vec::new();
+    let mut splits = Vec::new();
     let mut ids = Vec::new();
     let mut base = None;
     let mut notes = opts.comparison.notes.resolve(ctx, &store)?;
@@ -148,7 +185,7 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
             if patch.is_empty() {
                 continue;
             }
-            if patch.split(|&c| c == b'\n').any(|line| line.starts_with(b"Binary files ")) {
+            if !opts.no_binary && patch.split(|&c| c == b'\n').any(|line| line.starts_with(b"Binary files ")) {
                 return Err(Error::unsupported("binary patch generation"));
             }
             if series.len() >= 65_536 {
@@ -216,8 +253,21 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
             budget.charge(content.len().saturating_sub(body.len()))?;
             budget.charge(opts.signature.len())?;
             content.try_reserve_exact(patch.len()).map_err(|_| Error::invalid("patch allocation"))?;
+            if opts.multipart.is_some() {
+                // Search only the rendered diff, never the user's message or notes.
+                let offset = if patch.starts_with(b"diff --git ") {
+                    0
+                } else {
+                    patch
+                        .windows(12)
+                        .position(|p| p == b"\ndiff --git ")
+                        .map(|i| i + 1)
+                        .ok_or_else(|| Error::unsupported("multipart patch without a file header"))?
+                };
+                splits.push(content.len().saturating_add(offset));
+            }
             content.extend_from_slice(&patch);
-            if !opts.signature.is_empty() {
+            if opts.multipart.is_none() && !opts.signature.is_empty() {
                 content.extend_from_slice(b"-- \n");
                 content.extend_from_slice(opts.signature);
                 if !content.ends_with(b"\n") {
@@ -244,6 +294,16 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
     if opts.graph && (count > 1 || cover || !opts.stdout || base.is_none()) {
         return Err(Error::unsupported("graph for multi-message or root format-patch"));
     }
+    // A single graph mail is decorated by its boundary commit. At an
+    // actual root there is no continuing lane after the initial mark.
+    let graph_pad = if opts.graph
+        && let Some(parent) = base
+    {
+        store.read(&parent, &mut scratch)?;
+        if Commit::<H>::parse(&scratch)?.parents().next().is_some() { b"| " } else { b"  " }
+    } else {
+        b"  "
+    };
     let numbered = opts.number.unwrap_or(count > 1 || cover) && !opts.keep;
     let directory = if let Some(name) = opts.dir {
         let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(name));
@@ -270,7 +330,11 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
             header.extend_from_slice(b"] ");
         }
         header.extend_from_slice(&title);
-        header.extend_from_slice(b"\n\n");
+        header.push(b'\n');
+        let mime = opts.multipart.as_ref().filter(|_| n != 0);
+        if mime.is_none() {
+            header.push(b'\n');
+        }
         if opts.graph {
             let end = if opts.signature.is_empty() {
                 content.len()
@@ -283,12 +347,12 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
                 header.split_inclusive(|&b| b == b'\n').chain(body.split_inclusive(|&b| b == b'\n')).enumerate()
             {
                 ctx.out
-                    .write_all(if i == 0 { b"o " } else { b"| " })
+                    .write_all(if i == 0 { b"o " } else { graph_pad })
                     .and_then(|()| ctx.out.write_all(line))
                     .map_err(output_error)?;
             }
             ctx.out.write_all(signature).map_err(output_error)?;
-        } else if opts.stdout {
+        } else if opts.stdout && mime.is_none() {
             if index != 0 && !(cover && index == 1) {
                 ctx.out.write_all(b"\n").map_err(output_error)?;
             }
@@ -318,7 +382,19 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
             while name.ends_with(b"-") || name.ends_with(b".") {
                 name.pop();
             }
-            name.extend_from_slice(b".patch");
+            name.extend_from_slice(opts.suffix);
+            if let Some(mime) = mime {
+                if opts.numbered_files {
+                    name = n.to_string().into_bytes();
+                }
+                let (text, patch) = splits
+                    .pop()
+                    .and_then(|offset| content.split_at_checked(offset))
+                    .ok_or_else(|| Error::invalid("missing MIME part"))?;
+                ctx.out.write_all(&header).map_err(output_error)?;
+                mime.write(ctx.out, &name, text, patch)?;
+                continue;
+            }
             let path = directory.join(std::ffi::OsStr::from_bytes(&name));
             let mut file = std::fs::File::create(&path).map_err(|e| Error::io("create patch", &path, e))?;
             file.write_all(&header)

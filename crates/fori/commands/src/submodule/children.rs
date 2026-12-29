@@ -279,7 +279,7 @@ impl Children {
         let modules = mapping::directory(&ctx.repo.layout.common_dir, b"modules")?;
         let dir = mapping::directory(&modules, name)?;
         if dir.ancestors().take_while(|p| *p != modules).skip(1).any(|p| p.join("HEAD").exists()) {
-            return Err(Error::invalid("overlapping submodule storage"));
+            return Err(Error::invalid(format!("'{}' is inside git dir of another submodule", dir.display())));
         }
         let repo = Repository::discover_absorbed(&dir, &ctx.overrides)?;
         if repo.layout.format != ctx.repo.layout.format {
@@ -290,12 +290,6 @@ impl Children {
 
     pub(crate) fn active<H: HashKind>(ctx: &Context<'_>, snapshot: &Snapshot<H>) -> Result<Self> {
         let config = mapping::load(ctx, snapshot)?;
-        if config.entries().any(|(_, key, value)| {
-            key.starts_with(b"submodule.")
-                && (key.contains(&b':') || (key.ends_with(b".path") && value.is_some_and(|v| v.contains(&b':'))))
-        }) {
-            return Err(Error::unsupported("colon in submodule name or path"));
-        }
         let selection = Selection::new(ctx, &[])?;
         let mut active = HashMap::new();
         let mut modules = mapping::by_path(&config)?.into_iter().collect::<Vec<_>>();

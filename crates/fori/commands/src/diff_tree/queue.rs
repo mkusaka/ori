@@ -89,6 +89,48 @@ impl<H: HashKind> Queue<H> {
         self.spans.get(&id).and_then(|s| self.bodies.get(s.clone()))
     }
 
+    /// Append unchanged sources only when copies have somewhere to go.
+    /// They participate in scoring but never appear as output records.
+    pub(super) fn unchanged(
+        &mut self,
+        store: &ObjectStore<H>,
+        tree: Option<Id<H>>,
+        paths: &fori_repo::Pathspec,
+        opts: &super::Options,
+    ) -> Result<()> {
+        if !opts.harder
+            || opts.detection != Detection::Copies
+            || tree.is_none()
+            || !self.pairs.iter().any(|p| p.status == b'A')
+        {
+            return Ok(());
+        }
+        let mut changed = std::collections::HashSet::new();
+        for p in &self.pairs {
+            changed.insert(name(&self.paths, p.path.clone())?.to_vec());
+        }
+        fori_diff::tree_to_tree_with_limit(&stage::Store(store), tree, None, opts.max_depth, |c| {
+            if !changed.contains(c.path)
+                && paths.matches(c.path, None)?
+                && let Some(item) = c.before
+            {
+                let start = self.paths.len();
+                self.paths.extend_from_slice(c.path);
+                self.pairs.push(Pair {
+                    path: start..self.paths.len(),
+                    from: None,
+                    old: item,
+                    new: item,
+                    status: b'=',
+                    score: 0,
+                    unknown: false,
+                    dirty: *b"..",
+                });
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn detect(&mut self, store: &ObjectStore<H>, mode: Detection, minimum: u16, limit: usize) -> Result<()> {
         if mode == Detection::Off {
             return Ok(());
@@ -98,7 +140,7 @@ impl<H: HashKind> Queue<H> {
         let mut sources = Vec::new();
         let mut destinations = Vec::new();
         for (i, p) in self.pairs.iter().enumerate() {
-            if p.status == b'D' || mode == Detection::Copies && matches!(p.status, b'M' | b'T') {
+            if p.status == b'D' || mode == Detection::Copies && matches!(p.status, b'M' | b'T' | b'=') {
                 sources.push(i);
                 src.push(File { path: name(&self.paths, p.path.clone())?, id: p.old.id, mode: p.old.mode });
             }
@@ -176,7 +218,7 @@ impl<H: HashKind> Queue<H> {
             new.status = if status == b'D' { b'R' } else { b'C' };
             new.score = ((u32::from(m.score) * 100) / u32::from(MAX_SCORE)) as u16;
         }
-        self.pairs.retain(|p| p.status != 0);
+        self.pairs.retain(|p| !matches!(p.status, 0 | b'='));
         Ok(())
     }
 }

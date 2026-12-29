@@ -17,6 +17,7 @@ use std::{
 #[derive(Default)]
 pub(crate) struct Listing<'a> {
     pub(crate) walk: Options,
+    pub(crate) no_walk: Option<bool>,
     pub(crate) revs: Vec<&'a [u8]>,
     pub(crate) count: bool,
     pub(crate) sides: bool,
@@ -60,6 +61,9 @@ impl<'a> Listing<'a> {
                 b"--no-object-names" => list.no_names = true,
                 b"--left-right" => list.sides = true,
                 b"--reverse" => opts.reverse = true,
+                b"--no-walk" | b"--no-walk=sorted" => list.no_walk = Some(true),
+                b"--no-walk=unsorted" => list.no_walk = Some(false),
+                b"--do-walk" => list.no_walk = None,
                 b"--topo-order" => opts.order = Order::Topo,
                 b"--date-order" => opts.order = Order::Date,
                 b"--author-date-order" => opts.order = Order::AuthorDate,
@@ -183,6 +187,7 @@ impl<'a> Listing<'a> {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let flags = args.iter().take_while(|a| a.as_bytes() != b"--");
+    let checking = flags.clone().any(|arg| arg == "--connectivity-check=full" || arg == "--quiet");
     if ["--objects", "--quiet", "--connectivity-check=full"].iter().all(|key| flags.clone().any(|s| s == key)) {
         return match ctx.repo.layout.format {
             Format::Sha1 => connectivity::check::<Sha1>(ctx, args),
@@ -291,13 +296,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Ok(ExitStatus::Usage);
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => show::<Sha1>(ctx, list),
-        Format::Sha256 => show::<Sha256>(ctx, list),
+        Format::Sha1 => show::<Sha1>(ctx, list, checking),
+        Format::Sha256 => show::<Sha256>(ctx, list, checking),
     }
 }
 
-fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>) -> Result<ExitStatus> {
-    let store = ctx.objects::<H>()?;
+fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>, checking: bool) -> Result<ExitStatus> {
+    let store = if checking { ctx.objects::<H>()? } else { ctx.display_objects::<H>()? };
     let mut history = ranges::history(ctx, &store)?;
     if list.missing == objects::Missing::Error
         && history.graph().is_some()
@@ -336,6 +341,11 @@ fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>) -> Result<ExitSta
     let mut left_count = 0usize;
     list.filter(&mut history, &store);
     let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
+    if range.negative.is_empty()
+        && let Some(sorted) = list.no_walk
+    {
+        walk.tips_only(sorted)?;
+    }
     if list.missing != objects::Missing::Error {
         walk.collect_missing_parents()?;
     }

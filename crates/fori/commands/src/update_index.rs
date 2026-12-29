@@ -267,11 +267,16 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
         }
     }
     match opts.op {
-        Operation::Info => input::info(&input, opts.nul, &mut updates)?,
+        Operation::Info => input::info(&input, opts.nul, &mut updates, &ctx.repo.config)?,
         Operation::Cache => {
             for &(mode, id, path) in &opts.cache {
-                RepoPath::new(path)?;
+                let checked = RepoPath::new(path)?;
                 let mode = input::mode(mode)?;
+                if mode == 0o120000 && !input::valid_link(checked, &ctx.repo.config)? {
+                    let path = String::from_utf8_lossy(path);
+                    eprintln!("error: Invalid path '{path}'");
+                    return Err(Error::invalid(format!("git update-index: --cacheinfo cannot add {path}")));
+                }
                 if mode == 0 {
                     return Err(Error::invalid("invalid cacheinfo mode"));
                 }
@@ -496,6 +501,10 @@ fn work<H: HashKind>(
         let tracked = entry.is_some();
         match std::fs::symlink_metadata(&file) {
             Ok(m) if m.is_dir() => return Err(Error::unsupported("update-index directory")),
+            Ok(m) if m.is_symlink() && !input::valid_link(RepoPath::new(&path)?, &ctx.repo.config)? => {
+                eprintln!("Ignoring path {}", String::from_utf8_lossy(&path));
+                continue;
+            }
             Ok(_) if !tracked && !opts.add => return Err(Error::invalid("missing --add option")),
             Ok(m) if !m.is_file() && opts.chmod.is_some() => {
                 return Err(Error::invalid(format!(

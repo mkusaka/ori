@@ -71,13 +71,25 @@ get-mark :3
 cat-blob :1
 done
 ''')
+    yield step('fast-import', '--quiet', data=b'''feature date-format=rfc2822
+commit refs/heads/dates
+author First <first@example.com> Tue Feb 6 11:22:18 2007 -0500
+committer Second <second@example.com> Tue, 6 Feb 2007 18:35:02 +0100
+data 4
+date
+from refs/heads/copy
+
+done
+''')
 
 
 def checkpoint(r):
     yield step('fast-import', '--quiet', '--import-marks-if-exists=.git/prior',
                '--export-marks=.git/prior', data=b'''feature alias
 feature get-mark
-option git depth=5
+option git depth=0x5
+option git active-branches=0
+option git big-file-threshold=1k
 option git quiet
 blob
 mark :1

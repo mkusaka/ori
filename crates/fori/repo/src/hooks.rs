@@ -67,21 +67,26 @@ impl<'a> Hooks<'a> {
         let mut commands = HashMap::new();
         let mut disabled = HashSet::new();
         let mut jobs = HashMap::new();
+        let mut job_names = Vec::new();
         let mut parallel = HashSet::new();
         for (source, key, v) in config.entries() {
             let Some(key) = key.strip_prefix(b"hook.") else { continue };
             if key == b"jobs" || key.ends_with(b".jobs") {
                 let event = key.strip_suffix(b".jobs").unwrap_or_default();
-                if let Some(n) = v.and_then(|s| crate::config::integer(s).ok()).and_then(|n| i32::try_from(n).ok()) {
-                    match n {
-                        -1 => {
-                            jobs.insert(event, std::thread::available_parallelism().map_or(1, usize::from));
-                        }
-                        1.. => {
-                            jobs.insert(event, n as usize);
-                        }
-                        _ => (),
+                let parsed = v.and_then(|s| crate::config::integer(s).ok()).and_then(|n| i32::try_from(n).ok());
+                let count = match parsed {
+                    Some(-1) => std::thread::available_parallelism().map_or(1, usize::from),
+                    Some(n @ 1..) => n as usize,
+                    _ => {
+                        let key = String::from_utf8_lossy(key);
+                        let value = String::from_utf8_lossy(v.unwrap_or_default());
+                        let constraint = if parsed.is_some() { "a positive integer or -1" } else { "an integer" };
+                        eprintln!("warning: hook.{key} must be {constraint}, ignoring: '{value}'");
+                        continue;
                     }
+                };
+                if jobs.insert(event, count).is_none() && !event.is_empty() {
+                    job_names.push(event);
                 }
                 continue;
             }
@@ -96,6 +101,12 @@ impl<'a> Hooks<'a> {
                     if !event.is_empty() {
                         if event_name(name) {
                             return Err(Error::invalid("hook name collides with a known event name"));
+                        }
+                        if name == event {
+                            let label = String::from_utf8_lossy(name);
+                            eprintln!(
+                                "warning: hook friendly-name '{label}' is the same as its event; this may cause ambiguity with hook.{label}.enabled"
+                            );
                         }
                         events.push((name, event, source.scope))
                     }
@@ -122,6 +133,15 @@ impl<'a> Hooks<'a> {
                     Err(_) => (),
                 },
                 _ => (),
+            }
+        }
+        // `.enabled` alone can name either a command or an event.
+        for name in job_names {
+            if commands.contains_key(name) || parallel.contains(name) || events.iter().any(|&(n, _, _)| n == name) {
+                let label = String::from_utf8_lossy(name);
+                eprintln!(
+                    "warning: hook.{label}.jobs is set but '{label}' looks like a hook friendly-name, not an event name; hook.<event>.jobs uses the event name (e.g. hook.post-receive.jobs), so this setting will be ignored"
+                );
             }
         }
         let mut hooks = Self { directory, disabled, commands: Vec::new(), jobs, events };

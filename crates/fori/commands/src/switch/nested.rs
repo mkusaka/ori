@@ -168,12 +168,36 @@ impl<'a, H: HashKind> Batch<'a, H> {
         let mut child = if reconnect || repair.is_some() {
             let mut repo = self.active.reconnect(ctx, path)?;
             let cwd = if reconnect {
-                connect::destination(ctx, path, false)?;
-                // The shared checkout planner opens its root to check paths,
-                // attributes and nested gitlinks. Never inspect the displaced
-                // parent file as though it were the new, empty worktree.
-                empty = Claimed::scratch(Some(ctx.root()?))?;
-                empty.path().to_owned()
+                let destination = connect::destination(ctx, path, false)?;
+                let exists = destination.is_dir();
+                if exists
+                    && std::fs::read_dir(&destination)
+                        .map_err(|e| Error::io("inspect", &destination, e))?
+                        .next()
+                        .is_none()
+                {
+                    destination
+                } else {
+                    if exists {
+                        let parent = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
+                        let image = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+                        let mut cursor = image.index.cursor();
+                        // The parent plan checks modifications before removing
+                        // tracked leaves. Never assume it removes untracked files.
+                        if !parent.vacant_after(fori_core::RepoPath::new(path)?, |leaf| {
+                            cursor
+                                .get(leaf, 0)
+                                .is_ok_and(|entry| entry.is_some_and(|e| e.mode != 0o160000 && !e.flags.skip_worktree))
+                        })? {
+                            return Err(Error::unsupported("reconnect occupied submodule destination"));
+                        }
+                    }
+                    // The common planner requires an open root for attribute
+                    // and nested gitlink checks. The displaced file/directory
+                    // cannot stand in for the empty checkout root.
+                    empty = Claimed::scratch(Some(ctx.root()?))?;
+                    empty.path().to_owned()
+                }
             } else {
                 use std::os::unix::ffi::OsStrExt;
                 ctx.root()?.join(std::ffi::OsStr::from_bytes(path))
@@ -231,8 +255,10 @@ impl<'a, H: HashKind> Batch<'a, H> {
         }
         for file in ["HEAD.lock", "index.lock", "config.lock", "reftable/tables.list.lock"] {
             let lock = child.repo.layout.git_dir.join(file);
-            if lock.try_exists().map_err(|e| Error::io("check child lock", &lock, e))? {
-                return Err(Error::invalid(format!("submodule '{label}' is locked")));
+            match lock.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(Error::io("check child lock", &lock, e)),
+                Ok(_) => return Err(Error::invalid(format!("submodule '{label}' is locked"))),
             }
         }
         if !reconnect && (repair.is_some() || next.is_none()) && child.cwd.join(".git.lock").symlink_metadata().is_ok()

@@ -1,5 +1,6 @@
 """Keep the index directory's spelling without changing which file is read."""
 
+import os
 from . import step
 
 
@@ -45,7 +46,49 @@ def directory_to_file(r, obstructed):
         assert (r.root / 'gitweb/subdir/extra').read_bytes() == b'untracked\n'
 
 
+def protected_links(r):
+    r.write('keep', b'original\n')
+    r.setup('add', 'keep')
+    oid = r.setup('hash-object', '-w', '--stdin', data=b'target').strip()
+    for name in ('.gitmodules', '.gitmodules .', 'gitmod~1', 'gi7eba~2', '.\u200cgitmodules'):
+        tree = r.setup('mktree', data=b'120000 blob ' + oid + b'\t' + name.encode() + b'\n').strip().decode()
+        yield step('-c', 'core.protectHFS=true', '-c', 'core.protectNTFS=true', 'read-tree', tree)
+        assert r.setup('ls-files', '-z') == b'keep\0'
+
+
+def protected_add(r):
+    r.setup('config', 'core.protectHFS', 'true')
+    r.setup('config', 'core.protectNTFS', 'true')
+    oid = r.setup('hash-object', '-w', '--stdin', data=b'outside').strip()
+    os.symlink('outside', r.root / '.gitmodules .')
+    yield step('add', '.gitmodules .')
+    yield step('update-index', '--add', '--cacheinfo', '120000', oid.decode(), 'gitmod~2')
+    yield step('update-index', '--add', '.gitmodules .')
+    rows = b''.join(b'120000 ' + oid + b'\t' + path.encode() + b'\n'
+                    for path in ('.Gitmodules', 'dir/.\u200cgitmodules', '.gitmodules/link', 'valid'))
+    yield step('update-index', '--index-info', data=rows)
+    assert r.setup('ls-files', '-z') == b'valid\0'
+
+
+def case_move(r):
+    r.setup('config', 'core.ignoreCase', 'true')
+    file = r.write('camelcase', b'tracked\n')
+    os.utime(file, (1550000000, 1550000000))
+    r.setup('add', 'camelcase')
+    r.setup('commit', '-qm', 'base')
+    yield step('mv', '-n', 'camelcase', 'CamelCase')
+    yield step('mv', 'camelcase', 'CamelCase')
+    assert 'CamelCase' in os.listdir(r.root)
+    yield step('ls-files', '-s', '-z')
+    r.write('CamelCase', b'local edits\n')
+    yield step('mv', 'CamelCase', 'camelcase')
+    assert (r.root / 'camelcase').read_bytes() == b'local edits\n'
+
+
 cases = {'platform.directory-case': directory_case,
+         'platform.case-move': case_move,
+         'platform.protected-add': protected_add,
+         'platform.protected-links': protected_links,
          'platform.directory-file': lambda r: directory_to_file(r, False),
          'platform.directory-obstructed': lambda r: directory_to_file(r, True),
          'platform.link-case': lambda r: link_directory(r, 'A', 'a'),

@@ -76,13 +76,44 @@ pub(super) fn allowed(config: &Config, protocol: &str, from_user: bool) -> Resul
                 .is_none_or(|v| matches!(v.as_bytes(), b"1" | b"yes" | b"true" | b"on")))
 }
 
+fn git_proxy(config: &Config, host: &[u8]) -> Result<std::ffi::OsString> {
+    if let Some(command) = env::var_os("GIT_PROXY_COMMAND") {
+        return Ok(command);
+    }
+    // Git connect.c:git_proxy_command_options uses the first matching suffix.
+    for (_, key, value) in config.entries() {
+        if key != b"core.gitproxy" {
+            continue;
+        }
+        let raw = value.ok_or_else(|| Error::invalid("core.gitProxy requires a value"))?;
+        let command = if let Some(at) = raw.windows(5).position(|w| w == b" for ") {
+            let (program, rest) = raw.split_at(at);
+            let suffix = rest.strip_prefix(b" for ").unwrap_or_default();
+            if !host.strip_suffix(suffix).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(b".")) {
+                continue;
+            }
+            program
+        } else {
+            raw
+        };
+        if command == b"none" {
+            break;
+        }
+        return Ok(OsStr::from_bytes(command).to_owned());
+    }
+    Err(Error::unsupported("direct git transport"))
+}
+
 fn connection(config: &Config, url: &[u8]) -> Result<(Endpoint, Ssh)> {
-    let endpoint = Endpoint::parse(url)?;
+    let mut endpoint = Endpoint::parse(url)?;
     if !allowed(config, endpoint.protocol(), true)? {
         return Err(Error::invalid(format!("transport '{}' not allowed", endpoint.protocol())));
     }
     if endpoint == Endpoint::Http {
         http::settings(config, url)?;
+    }
+    if let Endpoint::Git(git) = &mut endpoint {
+        git.set_proxy(git_proxy(config, git.authority())?)?;
     }
     let setting = |key| config.get(key).map(|bytes| OsStr::from_bytes(bytes).to_owned());
     let ssh = Ssh { command: setting("core.sshCommand"), variant: setting("ssh.variant"), family: None };

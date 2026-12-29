@@ -212,7 +212,7 @@ impl Bitmaps {
         // Reuse the largest already-verified pack's blob classifications.
         // Positive hits have no outgoing edges. Misses still read the store.
         let hint = old.iter().map(|old| &old.pack).max_by_key(|p| p.catalog.count());
-        let current = || hint.is_none_or(super::Pack::verified_unchanged);
+        let current = || hint.is_none_or(super::Pack::source_unchanged);
         if !current() {
             return Err(Error::invalid("bitmap source changed"));
         }
@@ -253,15 +253,17 @@ impl Bitmaps {
         let mut candidates = Vec::new();
         for (pos, id) in sorted.iter().enumerate() {
             let kind = if let Source::Repack(Some(pack)) = source
-                && pack.catalog.verified_blob(id)?
+                && let Some(kind) = pack.catalog.repack_kind(id)?
             {
-                ObjectKind::Blob
+                kind
             } else {
                 reader.header(id)?.0
             };
             kinds.push(kind);
             if kind != ObjectKind::Blob {
-                reader.read(id, &mut scratch)?;
+                if reader.read(id, &mut scratch)? != kind {
+                    return Err(invalid());
+                }
                 if kind == ObjectKind::Commit {
                     let commit = Commit::<H>::parse(&scratch)?;
                     candidates.push((commit.time, pos as u32, commit.parents().nth(1).is_some()));

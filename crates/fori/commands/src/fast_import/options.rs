@@ -7,20 +7,42 @@ use std::io::BufRead;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum DateFormat {
+    #[default]
+    Raw,
+    Permissive,
+    Rfc2822,
+    Now,
+}
+
 #[derive(Default)]
 pub(super) struct Options {
     pub force: bool,
     pub done: bool,
     pub quiet: bool,
-    pub raw_permissive: bool,
-    pub now: bool,
+    pub date: DateFormat,
+    pub no_active_branches: bool,
     pub import: Option<(PathBuf, bool)>,
     pub export: Option<PathBuf>,
-    pub fd: u32,
+    pub fd: i32,
     pub pack: PackOptions,
     pub threshold: u64,
     pub install: ReceiveOptions,
     relative: bool,
+}
+
+// Git parses these options in base zero, unlike decimal marks and data sizes.
+// Only the big-file threshold also accepts config-style unit suffixes.
+fn unsigned(value: &[u8], units: bool) -> Result<u64> {
+    let bad = || Error::invalid("fast-import option requires a non-negative integer");
+    if value.contains(&b'-') || (!units && matches!(value.last(), Some(b'k' | b'K' | b'm' | b'M' | b'g' | b'G'))) {
+        return Err(bad());
+    }
+    if matches!(value.first(), Some(b'1'..=b'9')) && value.iter().all(u8::is_ascii_digit) {
+        return decimal(value);
+    }
+    u64::try_from(fori_repo::config_integer(value).map_err(|_| bad())?).map_err(|_| bad())
 }
 
 impl Options {
@@ -77,7 +99,13 @@ impl Options {
         let key = arg.split(|&b| b == b'=').next().unwrap_or_default();
         let option = matches!(
             key,
-            b"quiet" | b"depth" | b"big-file-threshold" | b"export-pack-edges" | b"signed-commits" | b"signed-tags"
+            b"quiet"
+                | b"depth"
+                | b"active-branches"
+                | b"big-file-threshold"
+                | b"export-pack-edges"
+                | b"signed-commits"
+                | b"signed-tags"
         );
         if feature == option || key == b"no-stats" {
             return Err(if feature {
@@ -124,26 +152,27 @@ impl Options {
             (b"alias" | b"cat-blob" | b"ls" | b"get-mark" | b"notes", None) if !trusted => (),
             (b"signed-commits" | b"signed-tags", Some(b"verbatim")) => (),
             (b"date-format", Some(format)) => {
-                if !matches!(format, b"raw" | b"raw-permissive" | b"now") {
-                    return Err(if trusted {
-                        Error::unsupported("fast-import date format")
-                    } else {
-                        Error::invalid("unsupported fast-import date format")
-                    });
-                }
-                self.now = format == b"now";
-                self.raw_permissive = format == b"raw-permissive";
+                self.date = match format {
+                    b"raw" => DateFormat::Raw,
+                    b"raw-permissive" => DateFormat::Permissive,
+                    b"rfc2822" => DateFormat::Rfc2822,
+                    b"now" => DateFormat::Now,
+                    _ if trusted => return Err(Error::unsupported("fast-import date format")),
+                    _ => return Err(Error::invalid("unsupported fast-import date format")),
+                };
             }
             (b"cat-blob-fd", Some(fd)) if trusted => {
-                self.fd = u32::try_from(decimal(fd)?).map_err(|_| Error::invalid("invalid cat-blob fd"))?
+                self.fd = i32::try_from(unsigned(fd, false)?).map_err(|_| Error::invalid("invalid cat-blob fd"))?;
             }
             (b"depth", Some(depth)) => {
-                self.pack.depth = usize::try_from(decimal(depth)?).map_err(|_| Error::invalid("invalid depth"))?;
+                self.pack.depth =
+                    usize::try_from(unsigned(depth, false)?).map_err(|_| Error::invalid("invalid depth"))?;
                 if self.pack.depth > 8191 {
                     return Err(Error::invalid("--depth cannot exceed 8191"));
                 }
             }
-            (b"big-file-threshold", Some(value)) => self.threshold = decimal(value)?,
+            (b"active-branches", Some(value)) => self.no_active_branches = unsigned(value, false)? == 0,
+            (b"big-file-threshold", Some(value)) => self.threshold = unsigned(value, true)?,
             (b"import-marks" | b"import-marks-if-exists" | b"export-marks", Some(value)) => {
                 let base =
                     if self.relative { ctx.repo.layout.git_dir.join("info/fast-import") } else { ctx.cwd.clone() };

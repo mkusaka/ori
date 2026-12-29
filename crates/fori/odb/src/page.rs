@@ -38,10 +38,35 @@ impl<H: HashKind> Reader<'_, H> {
         self.stream(id, into)
     }
 
+    /// Display installed packed objects without rehashing. Not for verification or writes.
+    pub fn read_display(&mut self, id: &Id<H>, into: &mut Vec<u8>) -> Result<ObjectKind> {
+        into.clear();
+        self.get::<false, _>(id, Some(into), |_, _, _| Ok(())).map(|(kind, _)| kind)
+    }
+
     /// Performs all requests, including those following a failed read. The iterator
     /// has exactly one result per input ID; no errors are raised out of order.
     pub fn read_into<'a>(
         &mut self,
+        ids: &[Id<H>],
+        batch: &'a mut Batch<H>,
+    ) -> impl ExactSizeIterator<Item = Result<Body<'a, H>>> + use<'a, H> {
+        self.read_for_display_if(false, ids, batch)
+    }
+
+    /// Like `read_into`, but only for display, as with `read_display`.
+    pub fn display_into<'a>(
+        &mut self,
+        ids: &[Id<H>],
+        batch: &'a mut Batch<H>,
+    ) -> impl ExactSizeIterator<Item = Result<Body<'a, H>>> + use<'a, H> {
+        self.read_for_display_if(true, ids, batch)
+    }
+
+    /// Keep a single iterator type when the caller selects verification at runtime.
+    pub fn read_for_display_if<'a>(
+        &mut self,
+        display: bool,
         ids: &[Id<H>],
         batch: &'a mut Batch<H>,
     ) -> impl ExactSizeIterator<Item = Result<Body<'a, H>>> + use<'a, H> {
@@ -87,13 +112,16 @@ impl<H: HashKind> Reader<'_, H> {
             let start = batch.bytes.len();
             let available = batch.limit.saturating_sub(start);
             let mut stream = false;
-            let result = self.get::<true, _>(id, Some(&mut batch.bytes), |_, _, size| {
+            let fit = |_: &mut Vec<u8>, _, size| {
                 if size > available as u64 {
                     stream = true;
                     return Err(Error::unsupported("object exceeds batch page"));
                 }
                 Ok(())
-            });
+            };
+            let output = Some(&mut batch.bytes);
+            let result =
+                if display { self.get::<false, _>(id, output, fit) } else { self.get::<true, _>(id, output, fit) };
             let slot = match result {
                 Ok((kind, _)) => Ok(Slot::Span(kind, start..batch.bytes.len())),
                 Err(_) if stream => Ok(Slot::Stream(*id)),

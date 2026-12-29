@@ -203,7 +203,9 @@ def main():
         help="alternate static GNU executable for the floor experiment",
     )
     parser.add_argument(
-        "--variant", type=Path, help="alternate dynamic binary for the floor experiment"
+        "--variant",
+        type=Path,
+        help="alternate binary with matching linkage for the floor experiment",
     )
     args = parser.parse_args()
     if args.variant:

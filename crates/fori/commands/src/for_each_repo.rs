@@ -81,7 +81,7 @@ fn execute(config: &Config, cwd: &Path, overrides: &[OsString], mut args: &[OsSt
         for value in overrides {
             cmd.arg("-c").arg(value);
         }
-        let status = match cmd.args(args).status() {
+        let status = match fori_core::child::status(cmd.args(args), "for-each-repo") {
             Ok(status) => status,
             Err(e) if !cwd.join(&repo).is_dir() => {
                 let reason = e.to_string();

@@ -8,7 +8,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[derive(Debug, Clone, Copy)]
@@ -56,11 +56,31 @@ fn terminate(sig: i32) -> ! {
     low_level::exit(128i32.saturating_add(sig));
 }
 
+static INTERRUPT: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
+
+/// The signal handler sets this before waking the cleanup thread. In
+/// particular a child may have signalled us and exited before that thread
+/// was scheduled. Never hold LIVE when calling this function.
+pub fn check_interrupt() {
+    if let Some(flag) = INTERRUPT.get()
+        && let Ok(sig) = i32::try_from(flag.load(Ordering::SeqCst))
+        && sig != 0
+    {
+        terminate(sig);
+    }
+}
+
 fn listen() -> Result<()> {
     static STARTED: OnceLock<io::Result<()>> = OnceLock::new();
     STARTED
         .get_or_init(|| {
-            let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE])?;
+            let watched = [SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE];
+            let flag = INTERRUPT.get_or_init(|| Arc::new(AtomicUsize::new(0)));
+            for sig in watched {
+                signal_hook::flag::register_usize(sig, Arc::clone(flag), sig as usize)?;
+            }
+            let mut signals = Signals::new(watched)?;
+            check_interrupt();
             std::thread::Builder::new().name("fori-cleanup".into()).spawn(move || {
                 if let Some(sig) = signals.forever().next() {
                     terminate(sig);
@@ -79,6 +99,7 @@ struct Guard(Arc<Path>);
 
 impl Guard {
     fn publish(self, to: &Path, new: bool) -> Result<()> {
+        check_interrupt();
         let mut files = live();
         if new {
             fs::hard_link(&self.0, to).map_err(|e| Error::io("link", to, e))?;

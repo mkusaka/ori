@@ -136,7 +136,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         for item in stages.0 {
             cmd.arg(item.map(|v| format!("{:o}", v.mode)).unwrap_or_default());
         }
-        if !cmd.status().is_ok_and(|s| s.success()) {
+        if !fori_core::child::status(&mut cmd, "merge").is_ok_and(|s| s.success()) {
             failures = failures.saturating_add(1);
             if !opts.once {
                 break;

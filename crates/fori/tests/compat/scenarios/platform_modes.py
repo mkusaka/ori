@@ -41,4 +41,18 @@ def info_modes(r, args, stdout):
 
 
 shared_info.observe = info_modes
-cases = {'platform.shared-init': shared_init, 'platform.shared-info': shared_info}
+
+
+def config_lock(r):
+    # An unwritable parent prevents creating the lock even when the
+    # original config itself can be opened for writing.
+    conf = r.write('settings/config', b'[user]\n\tname = Original\n')
+    conf.parent.chmod(0o555)
+    try:
+        yield step('config', '--file', 'settings/config', 'user.name', 'Replacement')
+    finally:
+        conf.parent.chmod(0o755)
+
+
+cases = {'platform.shared-init': shared_init, 'platform.shared-info': shared_info,
+         'platform.config-lock': config_lock}

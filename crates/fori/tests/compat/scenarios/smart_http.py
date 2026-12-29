@@ -63,6 +63,9 @@ class Handler(BaseHTTPRequestHandler):
                                 input=data, capture_output=True, timeout=15)
         raw, body = result.stdout.split(b'\r\n\r\n', 1)
         headers = dict(line.split(': ', 1) for line in raw.decode().split('\r\n'))
+        if getattr(r, 'break_ready', False) and suffix == 'git-upload-pack' and b'ready\n0001' in body:
+            r.broke_ready = True
+            body = body.replace(b'ready\n0001', b'ready\n0000', 1)
         if getattr(r, 'bad_head', False) and suffix == 'git-upload-pack':
             body = body.replace(b'symref-target:refs/heads/main', b'symref-target:refs/heads/ma*n')
             body = body.replace(b' refs/heads/other\n', b' refs/heads/oth*r\n')
@@ -198,6 +201,20 @@ def reports(r):
         assert b'user:pass' not in log and b'127.0.0.1' in log
 
 
+def ready(r):
+    peer(r)
+    with backend(r) as url:
+        yield step('clone', '-q', url, '../copy')
+        before = r.setup('-C', '../copy', 'rev-parse', 'origin/main')
+        r.setup('commit', '--allow-empty', '-qm', 'second')
+        r.setup('push', '-q', '../peer/.git', 'main')
+        r.write('../copy/.git/FETCH_HEAD', b'')
+        r.break_ready = True
+        yield step('-C', '../copy', '-c', 'protocol.version=2', 'fetch', 'origin')
+        assert getattr(r, 'broke_ready', False), 'skipped final acknowledgment round'
+        assert r.setup('-C', '../copy', 'rev-parse', 'origin/main') == before
+
+
 def bad_refs(r):
     peer(r)
     r.setup('-C', '../peer/.git', 'branch', 'other')
@@ -209,4 +226,4 @@ def bad_refs(r):
 
 
 cases = {'http.smart': smart, 'http.login': login, 'http.cookies': cookies, 'http.shallow': shallow,
-         'http.reports': reports, 'http.bad-refs': bad_refs, 'http.metadata': metadata}
+         'http.reports': reports, 'http.bad-refs': bad_refs, 'http.metadata': metadata, 'http.ready': ready}

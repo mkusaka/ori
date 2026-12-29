@@ -723,6 +723,14 @@ fn packed<H: HashKind>() -> Test {
             assert_eq!(kind, ObjectKind::Blob);
             assert_eq!(data, expected);
         }
+        for (result, (_, expected)) in reader.display_into(&ids, &mut page).zip(objects.iter().rev()) {
+            let fori_odb::Body::Bytes(kind, data) = result? else { panic!("unbounded display page") };
+            assert_eq!(kind, ObjectKind::Blob);
+            assert_eq!(data, expected);
+        }
+        let mut displayed = Vec::new();
+        assert_eq!(reader.read_display(&objects[0].0, &mut displayed)?, ObjectKind::Blob);
+        assert_eq!(displayed, objects[0].1);
         let requests = [ids[0], Id::null(), ids[0]];
         let mut present = Vec::new();
         store.probe(&requests, &mut present)?;

@@ -138,7 +138,7 @@ impl Magic {
 struct Item {
     magic: Magic,
     text: Vec<u8>,
-    pattern: Option<Pattern>,
+    pattern: Option<(usize, Pattern)>,
     exact: usize,
 }
 impl Item {
@@ -185,8 +185,16 @@ impl Item {
             exact = n
         }
         let tail = text.get(exact..).ok_or_else(invalid)?;
-        let pattern = (!magic.literal && tail.iter().any(|c| matches!(c, b'*' | b'?' | b'[' | b'\\')))
-            .then(|| Pattern::new(tail, magic.glob, magic.icase));
+        // Git dir.c:git_fnmatch removes the fixed part before wildmatch.
+        // In particular the ** in foo** then starts a fresh pattern.
+        let pattern = if magic.literal {
+            None
+        } else {
+            tail.iter().position(|c| matches!(c, b'*' | b'?' | b'[' | b'\\')).map(|n| {
+                let (_, wildcard) = tail.split_at(n);
+                (n, Pattern::new(wildcard, magic.glob, magic.icase))
+            })
+        };
         Ok(Self { magic, text, pattern, exact })
     }
     fn matches(&self, path: &[u8]) -> bool {
@@ -203,9 +211,27 @@ impl Item {
         {
             return true;
         }
-        self.pattern.as_ref().is_some_and(|p| p.matches(rest))
+        let Some((n, pattern)) = &self.pattern else { return false };
+        let Some((fixed, candidate)) = rest.split_at_checked(*n) else { return false };
+        let Some(prefix) = self.text.get(self.exact..).and_then(|s| s.get(..*n)) else { return false };
+        (fixed == prefix || self.magic.icase && fixed.eq_ignore_ascii_case(prefix)) && pattern.matches(candidate)
     }
 }
+#[test]
+fn double_star_at_start_of_wildcard_part() -> Result<()> {
+    for (pattern, icase, matched) in [
+        (b"foo**".as_slice(), false, true),
+        (b"FOO**", true, true),
+        (b"foo*", false, false),
+        (b"foo**arr", false, false),
+    ] {
+        let item = Item::new(b"dir/", pattern, Magic { glob: true, icase, ..Magic::default() })?;
+        assert_eq!(item.matches(b"dir/foo/bba/arr"), matched);
+        assert!(!item.matches(b"DIR/foo/bba/arr"));
+    }
+    Ok(())
+}
+
 /// Compiled for one invocation. Paths are repository relative, even below cwd.
 pub struct Pathspec {
     items: Vec<Item>,
@@ -256,6 +282,10 @@ impl Pathspec {
     /// Exclusions need not match anything when validating user arguments.
     pub fn only_negative(&self) -> bool {
         self.only_negative
+    }
+    /// Repository-relative patterns, in argument order, before wildcard expansion.
+    pub fn patterns(&self) -> impl Iterator<Item = &[u8]> {
+        self.items.iter().map(|item| item.text.as_slice())
     }
     pub fn needs_attributes(&self) -> bool {
         self.needs_attrs

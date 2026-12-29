@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use fori_core::{HashKind, Id, Sha1, Sha256};
+use fori_core::{FileDigest, HashKind, Id, Sha1, Sha256};
 use fori_history::{Graph, History, Options, Overrides};
 use fori_odb::ObjectStore;
 use std::fs;
@@ -79,6 +79,38 @@ fn compare<H: HashKind>(backend: &str) -> Test {
         repo.git(&["commit-graph", "verify"], early)?;
         let graph = Graph::<H>::open(&objects).ok_or("cannot open graph")?;
         graph.verify_commits(&store, false)?;
+        let checked = Graph::<H>::open_for_repack(&objects).ok_or("rejected checked graph")?;
+        let mut pending = Vec::new();
+        assert!(checked.repack_links(Id::parse(tip.as_bytes())?, &mut pending));
+        assert!(!checked.repack_links(Id::parse(tree.as_bytes())?, &mut pending));
+        assert_eq!(
+            pending.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [&tree, &left, &right, &third].map(String::as_str)
+        );
+        let mut damaged = fs::read(&single)?;
+        *damaged.last_mut().ok_or("short graph")? ^= 1;
+        fs::write(&single, &damaged)?;
+        assert!(Graph::<H>::open_for_repack(&objects).is_none());
+        // A valid checksum does not excuse an impossible topological level,
+        // even if corrected commit dates are present and still increasing.
+        let chunk = damaged
+            .get(8..)
+            .ok_or("header")?
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .find(|c| c.starts_with(b"CDAT"))
+            .ok_or("CDAT")?;
+        let start = u64::from_be_bytes(*chunk.last_chunk().ok_or("chunk offset")?) as usize;
+        *damaged.get_mut(start + H::LEN + 8).ok_or("level")? ^= 0x10;
+        let end = damaged.len() - H::LEN;
+        let (body, tail) = damaged.split_at_mut(end);
+        let mut hash = H::File::default();
+        hash.update(body);
+        tail.copy_from_slice(hash.finish().as_bytes());
+        fs::write(&single, &damaged)?;
+        assert!(Graph::<H>::open(&objects).is_some_and(|g| g.verify_checksums()));
+        assert!(Graph::<H>::open_for_repack(&objects).is_none());
         fs::remove_file(&single)?;
     }
     fs::create_dir(repo.0.join("nested"))?;

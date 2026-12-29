@@ -6,7 +6,7 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::Commit;
 use fori_odb::ObjectStore;
 use fori_refs::{Change, Expected, RefName, RefStore};
-use std::{fs, path::Path};
+use std::path::Path;
 
 pub(super) struct Session<'a, H: HashKind> {
     pub dir: &'a Path,
@@ -170,7 +170,7 @@ impl<H: HashKind> Session<'_, H> {
         state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
         // finish_rebase deletes the ref, not am's MERGE_LABELS file.
         state::operation_head(ctx, refs, b"AUTO_MERGE", None)?;
-        fs::remove_dir_all(dir).map_err(|e| Error::io("remove", dir, e))?;
+        state::retire_rebase(dir)?;
         Ok(ExitStatus::Success)
     }
 }

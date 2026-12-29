@@ -85,7 +85,18 @@ struct Record<H: HashKind> {
     id: Id<H>,
 }
 
-pub(super) fn info<H: HashKind>(bytes: &[u8], nul: bool, updates: &mut Updates<H>) -> Result<()> {
+pub(super) fn valid_link(path: RepoPath<'_>, config: &fori_repo::Config) -> Result<bool> {
+    let hfs = config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
+    let ntfs = config.boolean("core.protectntfs", true)?;
+    Ok(path.check_symlink(hfs, ntfs).is_ok())
+}
+
+pub(super) fn info<H: HashKind>(
+    bytes: &[u8],
+    nul: bool,
+    updates: &mut Updates<H>,
+    config: &fori_repo::Config,
+) -> Result<()> {
     let mut names = Vec::new();
     let mut rows = Vec::new();
     for line in records(bytes, nul) {
@@ -104,7 +115,11 @@ pub(super) fn info<H: HashKind>(bytes: &[u8], nul: bool, updates: &mut Updates<H
         decode(path, nul, &mut names)?;
         let name = start..names.len();
         let decoded = names.get(name.clone()).ok_or_else(invalid)?;
-        if RepoPath::new(decoded).is_err() {
+        let valid = match RepoPath::new(decoded) {
+            Ok(path) if mode == 0o120000 => valid_link(path, config)?,
+            other => other.is_ok(),
+        };
+        if !valid {
             eprintln!("Ignoring path {}", String::from_utf8_lossy(decoded));
             continue;
         }

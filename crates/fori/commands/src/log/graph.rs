@@ -5,6 +5,7 @@ use fori_core::{Error, HashKind, Id, Result};
 #[derive(Default)]
 pub(super) struct Settings {
     pub enabled: bool,
+    pub no_indent: bool,
     pub limit: usize,
     pub prefix: Vec<u8>,
     pub linear: Option<Vec<u8>>,
@@ -14,11 +15,15 @@ pub(super) struct Settings {
 
 struct Lane<H: HashKind> {
     id: Id<H>,
+    merged: bool,
     color: usize,
 }
 
 pub(super) struct Graph<H: HashKind> {
     lanes: Vec<Lane<H>>,
+    depth: usize,
+    cascade: bool,
+    peek: Option<(Id<H>, bool)>,
     colors: Vec<Vec<u8>>,
     color: usize,
     limit: usize,
@@ -68,6 +73,9 @@ impl<H: HashKind> Graph<H> {
         }
         Self {
             lanes: Vec::new(),
+            depth: 0,
+            cascade: false,
+            peek: None,
             color: colors.len().saturating_sub(1),
             colors,
             limit: if settings.limit == 0 { usize::MAX } else { settings.limit },
@@ -90,6 +98,9 @@ impl<H: HashKind> Graph<H> {
     pub(super) fn indent(&self, id: Id<H>, parents: usize) -> usize {
         let count = self.lanes.len() + usize::from(!self.lanes.iter().any(|lane| lane.id == id));
         count.saturating_add(parents.saturating_sub(1)).min(self.limit).saturating_mul(2)
+    }
+    pub(super) fn peek(&mut self, next: Id<H>, another_root: bool) {
+        self.peek = Some((next, another_root));
     }
     pub(super) fn separator(&mut self) {
         self.separate = true;
@@ -135,7 +146,8 @@ impl<H: HashKind> Graph<H> {
                 }
                 let color = self.lanes.iter().find(|l| l.id == target).map_or(self.color, |l| l.color);
                 let dest = next.iter().position(|l| l.id == target).unwrap_or_else(|| {
-                    next.push(Lane { id: target, color });
+                    let merged = if i == at { j > 0 } else { self.lanes.get(i).is_some_and(|l| l.merged) };
+                    next.push(Lane { id: target, color, merged });
                     next.len() - 1
                 });
                 if i == at {
@@ -200,9 +212,47 @@ impl<H: HashKind> Graph<H> {
                 out.push(b'\n');
             }
         }
+        // A root above an unrelated tip must not imply a vertical edge.
+        // Consecutive roots cascade across four columns before wrapping.
+        let mut indent = 0;
+        if let Some((following, another_root)) = self.peek.take()
+            && parents.is_empty()
+            && at + 1 == size
+            && !self.lanes.get(at).is_some_and(|l| l.merged)
+            && (self.depth > 0 || !next.iter().any(|l| l.id == following))
+        {
+            if self.depth == 0 && another_root {
+                self.cascade = true;
+            }
+            if !another_root && self.depth.is_multiple_of(4) {
+                self.cascade = false;
+            }
+            self.depth += 1;
+            indent = ((self.depth - usize::from(self.cascade)) % 4) * 2;
+            if at < self.lanes.len() && !self.cascade {
+                let mut connector = Row::default();
+                for (i, lane) in self.lanes.iter().enumerate() {
+                    if i == at {
+                        connector.push(b' ');
+                        self.edge(&mut connector, lane.color, b'\\');
+                    } else {
+                        self.edge(&mut connector, lane.color, b'|');
+                    }
+                    connector.push(b' ');
+                }
+                out.extend_from_slice(prefix);
+                out.extend(connector.finish(width));
+                out.push(b'\n');
+            }
+            width += indent;
+        } else {
+            self.depth = 0;
+            self.cascade = false;
+        }
         let mut row = Row::default();
         for i in 0..size {
             if i == at {
+                row.spaces(indent);
                 row.push(mark);
                 if i >= self.limit {
                     row.push(b' ');

@@ -1,4 +1,4 @@
-use super::{Import, Input, Tip, Tree, input::decimal, optional_mark};
+use super::{Import, Input, Tip, Tree, input::decimal, optional_mark, options::DateFormat};
 use crate::{Context, hash_object::unquote, output_error};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::Item;
@@ -75,7 +75,15 @@ impl<H: HashKind> Import<'_, H> {
         }
         identity.extend_from_slice(name);
         identity.extend_from_slice(b"> ");
-        if self.opts.now {
+        if self.opts.date == DateFormat::Rfc2822 {
+            // The shared identity parser treats an empty date as the current
+            // time. A stream must request that explicitly with date-format=now.
+            if date.is_empty() {
+                return Err(bad());
+            }
+            let text = std::str::from_utf8(date).map_err(|_| bad())?;
+            identity.extend_from_slice(fori_repo::parse_date(text).map_err(|_| bad())?.as_bytes());
+        } else if self.opts.date == DateFormat::Now {
             if date != b"now" {
                 return Err(bad());
             }
@@ -90,7 +98,7 @@ impl<H: HashKind> Import<'_, H> {
             let Some((b'+' | b'-', digits)) = zone.split_first() else {
                 return Err(bad());
             };
-            if decimal(digits)? > 1400 && !self.opts.raw_permissive {
+            if decimal(digits)? > 1400 && self.opts.date == DateFormat::Raw {
                 return Err(bad());
             }
             identity.extend_from_slice(date);
@@ -245,7 +253,10 @@ impl<H: HashKind> Import<'_, H> {
             self.marks.define(&mark, id)?;
         }
         let tip = Tip { id, tree: root };
-        self.hot = Some((tip, tree));
+        // The cache retains at most one root, even for larger positive limits.
+        if !self.opts.no_active_branches {
+            self.hot = Some((tip, tree));
+        }
         self.update(name, Some(tip));
         Ok(())
     }

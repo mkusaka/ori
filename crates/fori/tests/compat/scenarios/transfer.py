@@ -93,6 +93,25 @@ def remote_names(r):
     yield step('remote', 'add', 'outer', '.')
 
 
+def set_remote_head(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('remote', 'add', 'peer', '.')
+    r.setup('fetch', 'peer')
+    yield step('remote', 'set-head', '--delete', 'peer')
+    yield step('remote', 'set-head', 'peer', '-a')
+    yield step('remote', 'set-head', '--auto', 'peer')
+    r.setup('config', 'remote.peer.followRemoteHEAD', 'always')
+    yield step('remote', 'set-head', 'peer', 'side')
+    assert r.setup('config', 'remote.peer.followRemoteHEAD').strip() == b'warn'
+    yield step('remote', 'set-head', '--auto', 'peer')
+    r.setup('symbolic-ref', 'refs/remotes/peer/HEAD', 'refs/heads/main')
+    yield step('remote', 'set-head', '--auto', 'peer')
+    r.setup('update-ref', '--no-deref', 'refs/remotes/peer/HEAD', 'HEAD')
+    yield step('remote', 'set-head', '--auto', 'peer')
+    yield step('remote', 'set-head', 'peer', 'missing')
+
+
 def rename_progress(r):
     seed(r)
     r.setup('remote', 'add', 'parent', '.')
@@ -155,6 +174,23 @@ if test "$1" = prepared && test -f veto; then exit 1; fi
         yield step('remote', 'rename', 'origin', 'next')
     if veto != 'rename':
         yield step('remote', 'remove', 'origin' if veto else 'next')
+
+
+def fetch_graph(r):
+    seed(r)
+    r.setup('clone', '-q', '--no-local', '.', '../source')
+    r.setup('remote', 'add', 'peer', '../source')
+    graph = r.root/'.git/objects/info/commit-graphs/commit-graph-chain'
+    for i in range(2):
+        r.setup('-C', '../source', 'commit', '-q', '--allow-empty', '-m', 'source'+str(i))
+        r.setup('commit', '-q', '--allow-empty', '-m', 'unrelated'+str(i))
+        yield step('-c', 'fetch.writeCommitGraph=true', 'fetch', '--no-auto-gc', 'peer')
+        assert graph.exists()
+        r.setup('commit-graph', 'verify')
+    layers = graph.read_bytes()
+    yield step('fetch', '--write-commit-graph', '--no-auto-gc', 'peer')
+    assert graph.read_bytes() == layers
+    r.setup('fsck', '--full', '--strict')
 
 
 def fetch_branch(r, ssh=False):
@@ -690,9 +726,39 @@ def separate_clone(r):
     r.setup('-C', '../checkout', 'fsck', '--full', '--strict')
     # t5601: clone a gitfile itself, then fetch via either spelling.
     yield step('clone', '-q', '--template=', '--ref-format='+refs, '../checkout/.git', '../again')
-    yield step('-C', '../again', 'fetch', '-q', '../checkout/.git')
-    yield step('-C', '../again', 'fetch', '-q', '../checkout')
+    tip = r.setup('-C', '../again', 'rev-parse', 'HEAD').strip()
+    for url in ('../checkout/.git', '../checkout'):
+        yield step('-C', '../again', 'fetch', '-q', url)
+        expected = tip+b'\t\t'+url.removesuffix('.git').encode()+b'\n'
+        assert (r.base/'again/.git/FETCH_HEAD').read_bytes() == expected
     r.setup('-C', '../again', 'fsck', '--full', '--strict')
+
+
+def wildcard_symref(r):
+    seed(r)
+    r.setup('clone', '-q', '--no-local', '.', '../source')
+    r.setup('remote', 'add', 'origin', '.')
+    r.setup('update-ref', 'refs/remotes/origin/main', 'HEAD')
+    r.setup('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
+    r.setup('-C', '../source', 'commit', '-qm', 'ahead', '--allow-empty')
+    r.setup('-C', '../source', 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    yield step('fetch', '--porcelain', '../source', 'refs/remotes/*:refs/remotes/*')
+    assert r.setup('symbolic-ref', 'refs/remotes/origin/HEAD') == b'refs/remotes/origin/main\n'
+    assert r.setup('rev-parse', 'origin/main') == r.setup('-C', '../source', 'rev-parse', 'HEAD')
+
+
+def implicit_head(r):
+    seed(r)
+    r.setup('remote', 'add', 'tracked', '.')
+    r.setup('config', 'branch.main.remote', 'tracked')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    r.setup('config', 'remote.other.url', '.')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    yield step('fetch', '-q', 'other')
+    assert (r.root/'.git/FETCH_HEAD').read_bytes() == tip+b'\t\t.\n'
+    r.setup('config', 'remote.other.fetch', 'HEAD')
+    yield step('fetch', '-q', 'other')
+    assert (r.root/'.git/FETCH_HEAD').read_bytes() == tip+b'\tnot-for-merge\t.\n'
 
 
 def fetch_options(r):
@@ -1414,6 +1480,32 @@ def push_unqualified(r):
         yield step('-c', 'advice.pushUnqualifiedRefName=false', 'push', 'origin', oid+':dst')
 
 
+def push_mirror(r):
+    seed(r)
+    r.setup('clone', '-q', '--bare', '.', '../peer/.git')
+    r.setup('-C', '../peer', 'config', 'receive.autogc', 'false')
+    r.setup('-C', '../peer', 'branch', 'gone')
+    r.setup('branch', 'side')
+    r.setup('tag', 'light')
+    r.setup('update-ref', 'refs/custom/one', 'HEAD')
+    r.setup('commit', '-q', '--allow-empty', '-m', 'second')
+    yield step('push', '--mirror', '--porcelain', '--dry-run', '../peer')
+    yield step('push', '--atomic', '--mirror', '--porcelain', '../peer')
+    assert r.setup('show-ref') == r.setup('-C', '../peer', 'show-ref')
+    r.setup('-C', '../peer', 'fsck', '--full', '--strict')
+
+
+def push_late_exit(r):
+    seed(r)
+    r.setup('clone', '-q', '--bare', '.', '../peer/.git')
+    r.setup('-C', '../peer', 'config', 'receive.autogc', 'false')
+    r.setup('remote', 'add', 'up', '../peer')
+    r.write('../receiver', b'#!/bin/sh\ngit-receive-pack "$@"\nexit 1\n').chmod(0o755)
+    yield step('push', '--atomic', '--receive-pack=../receiver', 'up', 'HEAD:refs/heads/first')
+    yield step('push', '--atomic', '--porcelain', '--receive-pack=../receiver', 'up', 'HEAD:refs/heads/second')
+    r.setup('-C', '../peer', 'fsck', '--full', '--strict')
+
+
 def push_defaults(r):
     seed(r)
     r.setup('init', '-q', '--bare', '--template=', '--object-format='+r.algo, '../new-peer')
@@ -1650,6 +1742,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.refmaps': push_refmaps, 'push.tracking-lease': push_tracking_lease,
          'fetch.legacy-unadvertised': legacy_unadvertised,
          'push.snapshots': push_snapshots, 'push.snapshots-ssh': lambda r: push_snapshots(r, ssh=True),
+         'push.mirror': push_mirror, 'push.late-exit': push_late_exit,
          'push.options': push_options, 'push.options-ssh': lambda r: push_options(r, ssh=True),
          'push.rewrites': push_rewrites, 'push.rewrites-ssh': lambda r: push_rewrites(r, ssh=True),
          'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
@@ -1658,7 +1751,8 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),
          'clone.shallow-source': shallow_source, 'clone.shallow-source-ssh': lambda r: shallow_source(r, ssh=True),
          'fetch.depth': depth, 'fetch.depth-ssh': lambda r: depth(r, ssh=True),
-         'fetch.shallow-rejections': shallow_rejections,
+         'fetch.shallow-rejections': shallow_rejections, 'fetch.graph': fetch_graph,
+         'fetch.implicit-head': implicit_head, 'fetch.wildcard-symref': wildcard_symref,
          'fetch.update-shallow': update_shallow, 'fetch.update-shallow-ssh': lambda r: update_shallow(r, ssh=True),
          'fetch.rounds': rounds, 'fetch.rounds-ssh': lambda r: rounds(r, ssh=True),
          'clone.filtered-branch': filtered_branch, 'clone.filtered-branch-ssh': lambda r: filtered_branch(r, ssh=True),
@@ -1683,7 +1777,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.url-tracking': push_url_tracking,
          'remote.track': remote_track, 'push.defaults': push_defaults, 'push.unqualified': push_unqualified,
          'ls-remote.local': listing, 'ls-remote.ssh': ssh_listing, 'remote.urls': urls, 'remote.edit': edit_remote,
-         'remote.rename-progress': rename_progress,
+         'remote.rename-progress': rename_progress, 'remote.set-head': set_remote_head,
          'remote.order': remote_order, 'remote.rename-veto': lambda r: remote_order(r, 'rename'),
          'remote.remove-veto': lambda r: remote_order(r, 'remove'),
          'fetch.branch': fetch_branch, 'fetch.ssh': lambda r: fetch_branch(r, ssh=True),

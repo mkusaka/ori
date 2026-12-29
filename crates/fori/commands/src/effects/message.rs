@@ -21,19 +21,30 @@ impl Message {
         Self { name, path: ctx.repo.layout.git_dir.join(name) }
     }
 
+    pub(crate) fn budget() -> Budget {
+        Budget::new(64 << 20)
+    }
+
+    pub(crate) fn merge_text(ctx: &Context<'_>) -> Result<Vec<u8>> {
+        Self::new(ctx, "MERGE_MSG").read()
+    }
+
     pub(crate) fn commit(ctx: &Context<'_>, text: &[u8]) -> Result<Self> {
+        Self::budget().charge(text.len())?;
         let draft = Self::new(ctx, "COMMIT_EDITMSG");
         std::fs::write(&draft.path, text).map_err(|e| Error::io("write", &draft.path, e))?;
         Ok(draft)
     }
 
     pub(crate) fn replay(ctx: &Context<'_>, text: &[u8]) -> Result<Self> {
+        Self::budget().charge(text.len())?;
         let draft = Self::new(ctx, "COMMIT_EDITMSG");
         sequence::state(ctx, draft.name, text)?;
         Ok(draft)
     }
 
     pub(crate) fn merge<H: HashKind>(ctx: &Context<'_>, next: &[Id<H>], no_ff: bool, text: &[u8]) -> Result<Self> {
+        Self::budget().charge(text.len())?;
         sequence::pending_merge(ctx, next, no_ff, text)?;
         Ok(Self::new(ctx, "MERGE_MSG"))
     }
@@ -59,7 +70,7 @@ impl Message {
     }
 
     pub(crate) fn read(&self) -> Result<Vec<u8>> {
-        Budget::new(64 << 20).file(&self.path)
+        Self::budget().file(&self.path)
     }
 
     pub(crate) fn edit(&self, ctx: &Context<'_>, prepared: &[u8]) -> Result<Vec<u8>> {

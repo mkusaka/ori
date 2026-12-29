@@ -132,8 +132,10 @@ pub struct History<'a, H: HashKind> {
     pub(crate) tree_filter: Option<Box<TreeFilter<'a, H>>>,
     pub(crate) decorated: Option<std::collections::HashSet<Id<H>>>,
     reader: fori_odb::Reader<'a, H>,
+    display_only: bool,
     overrides: Overrides<H>,
     graph: Option<Graph<H>>,
+    pub(crate) changed_paths: i64,
     missing_parent: Option<MissingParent<H>>,
     names: Names<H>,
     rows: Vec<Option<Row<H>>>,
@@ -141,6 +143,18 @@ pub struct History<'a, H: HashKind> {
     buffer: Vec<u8>,
     buffered_commit: Option<Id<H>>,
     reads: usize,
+}
+
+fn read_body<H: HashKind>(
+    reader: &mut fori_odb::Reader<'_, H>,
+    display: bool,
+    id: &Id<H>,
+    out: &mut Vec<u8>,
+) -> Result<ObjectKind> {
+    if !display {
+        return reader.read(id, out);
+    }
+    reader.read_display(id, out)
 }
 
 impl<H: HashKind> fori_odb::Connectivity<H> for History<'_, H> {
@@ -158,10 +172,12 @@ impl<'a, H: HashKind> History<'a, H> {
     pub fn new(store: &'a ObjectStore<H>, overrides: Overrides<H>) -> Self {
         Self {
             reader: store.reader(),
+            display_only: false,
             tree_filter: None,
             decorated: None,
             overrides,
             graph: None,
+            changed_paths: -1,
             missing_parent: None,
             names: Names::default(),
             rows: Vec::new(),
@@ -180,6 +196,13 @@ impl<'a, H: HashKind> History<'a, H> {
         history
     }
 
+    /// Only for rendering history, never for reachability decisions used
+    /// by repack, deletion or verification. Loose objects remain checked.
+    pub fn for_display(mut self) -> Self {
+        self.display_only = true;
+        self
+    }
+
     /// For pathspecs that cannot use Bloom filters, let the caller compare
     /// whole trees under its own selection rules. Keep the revision engine
     /// independent of worktree and index policy.
@@ -191,6 +214,11 @@ impl<'a, H: HashKind> History<'a, H> {
     /// physical store. The caller supplies the command-specific diagnostic.
     pub fn check_graph_parents(&mut self, missing: fn(Id<H>, Id<H>) -> Error) {
         self.missing_parent = Some(missing);
+    }
+
+    /// -1 accepts the stored version, 0 disables, 1/2 select a specific version.
+    pub fn set_changed_paths(&mut self, version: i64) {
+        self.changed_paths = version;
     }
 
     pub fn graph(&self) -> Option<&Graph<H>> {
@@ -209,7 +237,7 @@ impl<'a, H: HashKind> History<'a, H> {
         }
         self.reads = self.reads.saturating_add(1);
         self.buffered_commit = None;
-        if self.reader.read(&id, &mut self.buffer)? != ObjectKind::Commit {
+        if read_body(&mut self.reader, self.display_only, &id, &mut self.buffer)? != ObjectKind::Commit {
             return Err(Error::invalid("expected commit"));
         }
         self.buffered_commit = Some(id);
@@ -221,7 +249,9 @@ impl<'a, H: HashKind> History<'a, H> {
     pub(crate) fn tree_entries(&mut self, tree: Id<H>) -> Result<fori_diff::TreeIter<'_, H>> {
         self.reads = self.reads.saturating_add(1);
         self.buffered_commit = None;
-        if self.reader.read(&self.overrides.resolve(tree)?, &mut self.buffer)? != ObjectKind::Tree {
+        if read_body(&mut self.reader, self.display_only, &self.overrides.resolve(tree)?, &mut self.buffer)?
+            != ObjectKind::Tree
+        {
             return Err(Error::corrupt("expected tree"));
         }
         Ok(fori_diff::TreeIter::new(&self.buffer))
@@ -241,7 +271,8 @@ impl<'a, H: HashKind> History<'a, H> {
     pub(crate) fn load_body(&mut self, id: Id<H>, into: &mut Vec<u8>) -> Result<()> {
         if !self.take_body(id, into) {
             self.reads = self.reads.saturating_add(1);
-            if self.reader.read(&self.overrides.resolve(id)?, into)? != ObjectKind::Commit {
+            if read_body(&mut self.reader, self.display_only, &self.overrides.resolve(id)?, into)? != ObjectKind::Commit
+            {
                 return Err(Error::invalid("expected commit"));
             }
         }
@@ -333,7 +364,7 @@ impl<'a, H: HashKind> History<'a, H> {
         let original = self.overrides.resolve(id)?;
         self.reads = self.reads.saturating_add(1);
         self.buffered_commit = None;
-        if self.reader.read(&original, &mut self.buffer)? != ObjectKind::Commit {
+        if read_body(&mut self.reader, self.display_only, &original, &mut self.buffer)? != ObjectKind::Commit {
             return Err(Error::invalid(format!("object {original} is not a commit")));
         }
         self.buffered_commit = Some(id);

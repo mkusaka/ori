@@ -31,6 +31,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let Some(mut opts) = Options::parse(ctx, args)? else { return Ok(ExitStatus::Usage) };
     ctx.root()?;
     if opts.dry {
+        if !opts.paths.is_empty() {
+            return status::partial_preview(ctx, &opts.status, &opts.paths, opts.include);
+        }
         return status::preview(ctx, &opts.status, opts.all, opts.amend);
     }
     working::policy(ctx)?;
@@ -44,6 +47,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("commit configuration"));
     }
     let mut pending = false;
+    let mut merge = None;
     for state in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -55,6 +59,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     ] {
         let path = ctx.repo.layout.git_dir.join(state);
         if path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
+            if state == "MERGE_HEAD" && (args.is_empty() || (opts.supplied && !opts.edit)) {
+                merge = Some(crate::bounded::Budget::new(4096).file(&path)?);
+                continue;
+            }
+            if state == "MERGE_AUTOSTASH" && merge.is_some() && args.is_empty() {
+                continue;
+            }
             if matches!(state, "CHERRY_PICK_HEAD" | "REVERT_HEAD" | "sequencer") {
                 pending = true;
                 continue;
@@ -71,8 +82,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => record::<Sha1>(ctx, &mut opts, pending),
-        Format::Sha256 => record::<Sha256>(ctx, &mut opts, pending),
+        Format::Sha1 => record::<Sha1>(ctx, &mut opts, pending, merge.as_deref()),
+        Format::Sha256 => record::<Sha256>(ctx, &mut opts, pending, merge.as_deref()),
     }
 }
 
@@ -141,89 +152,157 @@ fn prepare_with_blobs<H: HashKind>(
 
 type PartialCandidate<H> = (Candidate<H>, Option<fori_core::ClosedLock>);
 
+struct StagedPaths<H: HashKind> {
+    checked: crate::effects::index::CheckedIndex<H>,
+    staged: Id<H>,
+    undo: Option<working::Updates<H>>,
+    has_head: bool,
+}
+
+pub(super) struct Selection<H: HashKind> {
+    base: Snapshot<H>,
+    specs: Vec<Vec<u8>>,
+    removed: Vec<Vec<u8>>,
+    undo: working::Updates<H>,
+    has_head: bool,
+    include: bool,
+}
+
 fn partial<H: HashKind>(
     ctx: &mut Context<'_>,
     objects: &ObjectStore<H>,
     opts: &Options,
     head: Option<Id<H>>,
 ) -> Result<Option<PartialCandidate<H>>> {
-    let specs = opts
-        .paths
-        .iter()
-        .map(|arg| add::normalize(&ctx.repo.layout.prefix, arg.as_bytes()))
-        .collect::<Result<Vec<_>>>()?;
-    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    if base.index.conflicts().next().is_some() {
-        return Err(Error::unsupported("partial commit with unmerged index"));
-    }
-    if base.index.extension(b"sdir").is_some() {
-        if !opts.include {
-            return Err(Error::unsupported("private commit index with sparse directories"));
-        }
-        for path in &specs {
-            if !base.materialized(path)? {
-                return Err(Error::unsupported("commit path needs sparse index expansion"));
-            }
-        }
-    }
-    let mut undo = working::Updates::for_image(&base);
-    let mut removed = Vec::new();
-    if !opts.include {
-        crate::stage::changes(objects, head, &base.index, false, |change| {
-            if specs.iter().any(|spec| add::matches(spec, change.path)) {
-                if change.after.is_none() {
-                    removed.push(change.path.to_vec());
-                }
-            } else {
-                let action = match change.before {
-                    Some(old) => working::Action::Stage(0, old.id, old.mode, Default::default(), Default::default()),
-                    None => working::Action::Remove,
-                };
-                undo.push(change.path, action);
-            }
-            Ok(())
-        })?;
-    }
-    removed.sort_unstable();
-    let mut unmatched = false;
-    for (spec, raw) in specs.iter().zip(&opts.paths) {
-        if !spec.is_empty()
-            && base.index.cursor().get(spec, 0)?.is_none()
-            && base.index.directory(spec).is_empty()
-            && !removed.iter().any(|p| add::matches(spec, p))
-        {
-            unmatched = true;
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "error: pathspec '{}' did not match any file(s) known to git",
-                raw.to_string_lossy()
-            );
-        }
-    }
-    if unmatched {
-        return Ok(None);
-    }
-    let (locked, updates) = if opts.amend_only {
-        // An empty --only selects nothing, unlike an empty add pathspec.
-        let updates = working::Updates::for_image(&base);
-        (working::LockedIndex::after_preflight(ctx, base)?, updates)
-    } else {
-        add::selected(ctx, base, &specs, &removed)?
-    };
-    let mut checked = locked.check(ctx, updates)?;
-    // The published index needs its own TREE, including changes deliberately
-    // omitted from the temporary commit index (builtin/commit.c:537).
-    let staged = checked.tree(ctx, objects)?;
-    let (tree, held, temporary) = if opts.include {
-        (staged, checked.close(ctx)?, None)
-    } else {
-        let (tree, held, temp) = checked.partial(ctx, objects, undo, head.is_some())?;
-        (tree, held, Some(temp))
-    };
-    Ok(Some((Candidate { tree, lock: Some(held) }, temporary)))
+    let base = Snapshot::read(&ctx.repo.layout.index_file)?;
+    Selection::new(ctx, objects, base, head, &opts.paths, opts.include)?
+        .map(|plan| plan.prepare(ctx, objects, opts.amend_only))
+        .transpose()
 }
 
-fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &mut Options, pending: bool) -> Result<ExitStatus> {
+impl<H: HashKind> Selection<H> {
+    pub(super) fn new(
+        ctx: &Context<'_>,
+        objects: &ObjectStore<H>,
+        base: Snapshot<H>,
+        head: Option<Id<H>>,
+        paths: &[OsString],
+        include: bool,
+    ) -> Result<Option<Self>> {
+        let specs = paths
+            .iter()
+            .map(|arg| add::normalize(&ctx.repo.layout.prefix, arg.as_bytes()))
+            .collect::<Result<Vec<_>>>()?;
+        if base.index.conflicts().next().is_some() {
+            return Err(Error::unsupported("partial commit with unmerged index"));
+        }
+        if base.index.extension(b"sdir").is_some() {
+            if !include {
+                return Err(Error::unsupported("private commit index with sparse directories"));
+            }
+            for path in &specs {
+                if !base.materialized(path)? {
+                    return Err(Error::unsupported("commit path needs sparse index expansion"));
+                }
+            }
+        }
+        let mut undo = working::Updates::for_image(&base);
+        let mut removed = Vec::new();
+        if !include {
+            crate::stage::changes(objects, head, &base.index, false, |change| {
+                if specs.iter().any(|spec| add::matches(spec, change.path)) {
+                    if change.after.is_none() {
+                        removed.push(change.path.to_vec());
+                    }
+                } else {
+                    let action = match change.before {
+                        Some(old) => {
+                            working::Action::Stage(0, old.id, old.mode, Default::default(), Default::default())
+                        }
+                        None => working::Action::Remove,
+                    };
+                    undo.push(change.path, action);
+                }
+                Ok(())
+            })?;
+        }
+        removed.sort_unstable();
+        let mut unmatched = false;
+        for (spec, raw) in specs.iter().zip(paths) {
+            if !spec.is_empty()
+                && base.index.cursor().get(spec, 0)?.is_none()
+                && base.index.directory(spec).is_empty()
+                && !removed.iter().any(|p| add::matches(spec, p))
+            {
+                unmatched = true;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "error: pathspec '{}' did not match any file(s) known to git",
+                    raw.to_string_lossy()
+                );
+            }
+        }
+        if unmatched {
+            return Ok(None);
+        }
+        Ok(Some(Self { base, specs, removed, undo, has_head: head.is_some(), include }))
+    }
+
+    pub(super) fn projected(&self, ctx: &Context<'_>) -> Result<Snapshot<H>> {
+        if !self.removed.is_empty() {
+            return Err(Error::unsupported("partial preview of staged deletion"));
+        }
+        Ok(self.base.projected(self.undo.project(ctx, &self.base)?))
+    }
+
+    pub(super) fn matches(&self, path: &[u8]) -> bool {
+        self.specs.iter().any(|spec| add::matches(spec, path))
+    }
+
+    fn stage(self, ctx: &mut Context<'_>, objects: &ObjectStore<H>, amend_only: bool) -> Result<StagedPaths<H>> {
+        let Self { base, specs, removed, undo, has_head, include } = self;
+        let (locked, updates) = if amend_only {
+            // An empty --only selects nothing, unlike an empty add pathspec.
+            let updates = working::Updates::for_image(&base);
+            (working::LockedIndex::after_preflight(ctx, base)?, updates)
+        } else {
+            add::selected(ctx, base, &specs, &removed)?
+        };
+        let mut checked = locked.check(ctx, updates)?;
+        // The published index needs its own TREE, including changes deliberately
+        // omitted from the temporary commit index (builtin/commit.c:537).
+        let staged = checked.tree(ctx, objects)?;
+        Ok(StagedPaths { checked, staged, undo: (!include).then_some(undo), has_head })
+    }
+
+    pub(super) fn preview(self, ctx: &mut Context<'_>, objects: &ObjectStore<H>) -> Result<()> {
+        let StagedPaths { checked, undo, has_head, .. } = self.stage(ctx, objects, false)?;
+        if let Some(undo) = undo {
+            checked.preview_partial(ctx, undo, has_head)
+        } else {
+            drop(checked.close(ctx)?);
+            Ok(())
+        }
+    }
+
+    fn prepare(self, ctx: &mut Context<'_>, objects: &ObjectStore<H>, amend_only: bool) -> Result<PartialCandidate<H>> {
+        let StagedPaths { checked, staged, undo, has_head } = self.stage(ctx, objects, amend_only)?;
+        let (tree, held, temporary) = if let Some(undo) = undo {
+            let (tree, held, temp) = checked.partial(ctx, objects, undo, has_head)?;
+            (tree, held, Some(temp))
+        } else {
+            (staged, checked.close(ctx)?, None)
+        };
+        Ok((Candidate { tree, lock: Some(held) }, temporary))
+    }
+}
+
+fn record<H: HashKind>(
+    ctx: &mut Context<'_>,
+    opts: &mut Options,
+    pending: bool,
+    merge: Option<&[u8]>,
+) -> Result<ExitStatus> {
     if !opts.trailers.is_empty() {
         crate::mail::check_commit_trailers(&ctx.repo.config)?;
     }
@@ -267,7 +346,16 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &mut Options, pending: bool)
     } else {
         None
     };
-    if replay.is_some()
+    if opts.reset_author && !opts.amend && opts.reuse.is_none() && !matches!(replay, Some(state::Replay::Pick(_))) {
+        return Err(Error::invalid("--reset-author can be used only with -C, -c or --amend."));
+    }
+    if merge.is_some() && (replay.is_some() || head.id.is_none()) {
+        return Err(Error::unsupported("overlapping merge state"));
+    }
+    if merge.is_some() && !opts.supplied {
+        return crate::sequence::continue_merge(ctx, &*refs);
+    }
+    if (replay.is_some() || merge.is_some())
         && (opts.amend
             || !opts.paths.is_empty()
             || opts.patch
@@ -310,6 +398,14 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &mut Options, pending: bool)
         }
     } else {
         parents.extend(head.id);
+        if let Some(raw) = merge {
+            let tip =
+                Id::<H>::from_hex(raw.trim_ascii_end()).ok_or_else(|| Error::unsupported("multiple merge heads"))?;
+            if objects.header(&tip)?.0 != ObjectKind::Commit {
+                return Err(Error::unsupported("merge commit with tag metadata"));
+            }
+            parents.push(tip);
+        }
     }
     let mut reused = opts.squash_message(ctx)?;
     let squash = reused.is_some();
@@ -325,8 +421,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &mut Options, pending: bool)
         opts.picked = true;
     }
     if replay.is_some() && !opts.supplied {
-        let path = ctx.repo.layout.git_dir.join("MERGE_MSG");
-        let message = std::fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
+        let message = crate::effects::message::Message::merge_text(ctx)?;
         reused.get_or_insert_with(Vec::new).extend_from_slice(&message);
     }
     if reused.is_some()
@@ -605,6 +700,8 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &mut Options, pending: bool)
             "commit (amend)"
         } else if head.id.is_none() {
             "commit (initial)"
+        } else if merge.is_some() {
+            "commit (merge)"
         } else if matches!(replay, Some(state::Replay::Pick(_))) {
             "commit (cherry-pick)"
         } else {
@@ -620,6 +717,11 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &mut Options, pending: bool)
         follow: Follow::Dereference,
         message: &log,
     };
+    if let Some(raw) = merge
+        && crate::bounded::Budget::new(4096).file(&ctx.repo.layout.git_dir.join("MERGE_HEAD"))? != raw
+    {
+        return Err(Error::invalid("MERGE_HEAD changed during commit"));
+    }
     state::commit(ctx, &*refs, edit, &committer, candidate.lock, replay)?;
     // The temporary partial-commit index is only for pre-publication hooks.
     drop(temporary);

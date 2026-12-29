@@ -1,3 +1,4 @@
+mod boundaries;
 mod encoding;
 mod graph;
 pub(crate) mod notes;
@@ -176,8 +177,10 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     let mut fallback = None;
     use crate::grep::pattern::Syntax;
     let mut grep = search::Query::default();
-    let mut graph = graph::Settings::default();
+    let mut graph =
+        graph::Settings { no_indent: !ctx.repo.config.boolean("log.graphindent", true)?, ..Default::default() };
     let mut pickaxe = false;
+    let mut status_filter = false;
     let mut all = false;
     let mut object = false;
     let mut iter = args.iter();
@@ -193,6 +196,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             }
             b"--show-signature" => verify = true,
             b"--no-show-signature" => verify = false,
+            b"--graph-indent" | b"--no-graph-indent" => graph.no_indent = arg == b"--no-graph-indent",
             b"--graph" => graph.enabled = true,
             b"--no-graph" => graph.enabled = false,
             b"--boundary" => graph.boundary = true,
@@ -247,6 +251,16 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                         return Ok(ExitStatus::Usage);
                     }
                     diff.push(pattern.clone());
+                }
+            }
+            _ if arg == b"--diff-filter" || arg.starts_with(b"--diff-filter=") => {
+                status_filter = true;
+                if arg == b"--diff-filter" {
+                    let mut option = OsString::from("--diff-filter=");
+                    option.push(iter.next().ok_or_else(|| Error::invalid("missing diff-filter value"))?);
+                    diff.push(option);
+                } else {
+                    diff.push(a.clone());
                 }
             }
             b"--pickaxe-regex" => diff.push(a.clone()),
@@ -316,7 +330,15 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                 zero = true;
                 diff.push(a.clone());
             }
-            b"--submodule" | b"--submodule=log" | b"--submodule=short" | b"--submodule=diff" => diff.push(a.clone()),
+            b"--submodule"
+            | b"--submodule=log"
+            | b"--submodule=short"
+            | b"--submodule=diff"
+            | b"--ignore-submodules"
+            | b"--ignore-submodules=none"
+            | b"--ignore-submodules=untracked"
+            | b"--ignore-submodules=dirty"
+            | b"--ignore-submodules=all" => diff.push(a.clone()),
             b"-m" | b"--diff-merges=on" => {
                 per_parent = arg == b"-m";
                 let configured = ctx.repo.config.get("log.diffmerges");
@@ -411,8 +433,16 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             | b"--text"
             | b"-b"
             | b"--no-renames"
+            | b"--find-copies-harder"
+            | b"--no-find-copies-harder"
+            | b"--find-copies"
+            | b"--find-renames"
             | b"--no-prefix"
             | b"--default-prefix"
+            | b"--binary"
+            | b"--no-binary"
+            | b"-B"
+            | b"--break-rewrites"
             | b"--full-index"
             | [b'-', b'M' | b'C', ..] => diff.push(a.clone()),
             _ if arg.starts_with(b"--src-prefix=") || arg.starts_with(b"--dst-prefix=") => diff.push(a.clone()),
@@ -534,12 +564,16 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     {
         fmt.map.load(ctx)?;
     }
-    if list.count || list.sides || list.objects {
+    if list.count || list.sides && !graph.enabled || list.objects {
         return Err(Error::unsupported("log count or sides"));
     }
     if follow && (list.walk.paths.len() != 1 || list.walk.reverse) {
         return Err(Error::unsupported("follow requires one path in forward order"));
     }
+    if status_filter && (merge_diff.is_some_and(|mode| mode != MergeDiff::Off) || list.walk.first_parent) {
+        return Err(Error::unsupported("log diff-filter with merge comparisons"));
+    }
+    let pickaxe = pickaxe || status_filter;
     if (pickaxe || filter.is_some()) && (show || follow || list.walk.reverse) {
         return Err(Error::unsupported("log search with show, follow or reverse"));
     }
@@ -691,14 +725,10 @@ fn decorations<H: HashKind>(
     store: &ObjectStore<H>,
     fmt: &Format,
     filter: &DecorationRefs,
-    simplify: bool,
+    refs: &dyn fori_refs::RefStore<H>,
+    head: &fori_refs::Resolved<H>,
 ) -> Result<HashMap<Id<H>, Vec<u8>>> {
     let mut map = HashMap::<Id<H>, Vec<u8>>::new();
-    if !simplify && !fmt.decorations() {
-        return Ok(map);
-    }
-    let refs = revision::refs::<H>(&ctx.repo.layout)?;
-    let head = revision::head::<H>(&ctx.repo.layout)?;
     let show_head = filter.accepts(b"HEAD");
     let paint = fmt.colour.enabled() && fmt.custom().is_none_or(|s| s.windows(8).any(|w| w == b"%C(auto)"));
     let colours = ctx.colour("decorate")?.force(paint);
@@ -707,7 +737,7 @@ fn decorations<H: HashKind>(
     let separator = [punctuation, b", ", reset].concat();
     let mut current = Vec::new();
     let mut buf = Vec::new();
-    ranges::ref_pages(&*refs, b"refs/", |page| {
+    ranges::ref_pages(refs, b"refs/", |page| {
         for row in page.rows() {
             let tag = row.name.starts_with(b"refs/tags/");
             if !filter.accepts(row.name) {
@@ -783,10 +813,7 @@ fn decorations<H: HashKind>(
 }
 
 fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Options) -> Result<ExitStatus> {
-    let mut store = ctx.objects::<H>()?;
-    store.configure_midx_reader(ctx.repo.config.boolean("core.multipackindex", true)?, |msg| {
-        eprintln!("error: {msg}")
-    })?;
+    let store = ctx.display_objects::<H>()?;
     // show has already read the named object to distinguish tags, blobs,
     // trees and commits. A plain single-object request needs no revision
     // queue, parent prefetch or commit-graph.
@@ -798,7 +825,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         && !list.walk.ancestry_path;
     let mut trees = crate::show::Trees::new(&store);
     trees.single = single;
-    let mut history = if single { None } else { Some(ranges::history(ctx, &store)?) };
+    trees.display_only = true;
+    let mut history = if single { None } else { Some(ranges::history(ctx, &store)?.for_display()) };
     let mut page = Page::default();
     let width = Id::<H>::null().hex().as_bytes().len();
     let minimum = match opts.minimum {
@@ -809,22 +837,17 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             _ => revision::minimum(&ctx.repo.config, &store)?,
         },
     };
-    let names = decorations(ctx, &store, &opts.fmt, &opts.refs, opts.simplify)?;
-    if opts.simplify
-        && let Some(history) = &mut history
-    {
-        history.simplify_by_decoration(names.keys().copied());
-    }
-    let mut notes = opts.notes.resolve(ctx, &store)?;
-    let mut note_buf = Vec::new();
     let implicit = list.revs.is_empty();
     if implicit {
         list.revs.push(b"HEAD");
     }
-    // Discovery already read HEAD. Keep DWIM resolution for other names,
-    // including a branch literally named HEAD when the symref is unborn.
-    let head = if matches!(list.revs.as_slice(), [b"HEAD"]) {
-        let resolved = revision::initial_head::<H>(ctx, &*revision::refs(&ctx.repo.layout)?)?;
+    let only_head = matches!(list.revs.as_slice(), [b"HEAD"]);
+    let decorate = opts.simplify || opts.fmt.decorations();
+    let mut names = HashMap::new();
+    let mut head = None;
+    if only_head || decorate {
+        let refs = revision::refs::<H>(&ctx.repo.layout)?;
+        let resolved = revision::initial_head(ctx, &*refs)?;
         if implicit
             && resolved.id.is_none()
             && let Some(branch) = resolved.name.strip_prefix(b"refs/heads/")
@@ -834,10 +857,21 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 String::from_utf8_lossy(branch)
             )));
         }
-        resolved.id
-    } else {
-        None
-    };
+        if decorate {
+            names = decorations(ctx, &store, &opts.fmt, &opts.refs, &*refs, &resolved)?;
+        }
+        if only_head {
+            head = resolved.id;
+        }
+    }
+    if opts.simplify
+        && let Some(history) = &mut history
+    {
+        history.simplify_by_decoration(names.keys().copied());
+    }
+    let mut notes = opts.notes.resolve(ctx, &store)?;
+    let mut note_buf = Vec::new();
+
     let mut range = ranges::Range::default();
     let mut sources = HashMap::new();
     if opts.show {
@@ -917,14 +951,34 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         graph::Graph::<H>::new(&opts.graph, opts.fmt.colour.enabled(), ctx.repo.config.get("log.graphcolors"))
     });
     let mut visible = None;
+    let mut ahead = Page::default();
+    let mut left = std::collections::HashSet::new();
     let first_parent = list.walk.first_parent;
+    let order_all = graph.is_some()
+        && first_parent
+        && range.tips.len() > 1
+        && list.walk.max_count.is_none()
+        && list.walk.skip == 0
+        && !opts.graph.boundary;
     let rewrite = list.walk.simplify_merges;
     let mut rewritten = Vec::new();
     let mut walk = if let Some(history) = &mut history {
+        if list.sides && !range.left.is_empty() {
+            for id in history.excluding(
+                &range.left,
+                &range.negative,
+                fori_history::Options { first_parent, ..Default::default() },
+            )? {
+                left.insert(id?);
+            }
+        }
         if !opts.show {
             list.filter(history, &store);
         }
-        if opts.graph.oldest.is_some() || graph.is_some() && !range.negative.is_empty() && !opts.graph.boundary {
+        if opts.graph.oldest.is_some()
+            || order_all
+            || graph.is_some() && (!range.negative.is_empty() || list.has_paths()) && !opts.graph.boundary
+        {
             let mut full = list.walk.clone();
             full.max_count = None;
             full.skip = 0;
@@ -936,12 +990,25 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             }
             visible = Some(ids);
         }
-        Some(history.excluding(&range.tips, &range.negative, list.walk)?)
+        // Extra tips can explicitly select non-first parents. They still
+        // participate in ordering but have no drawn edge from the merge.
+        if order_all {
+            list.walk.first_parent = false;
+        }
+        let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
+        if range.negative.is_empty()
+            && let Some(sorted) = list.no_walk
+        {
+            walk.tips_only(sorted)?;
+        }
+        Some(walk)
     } else {
         None
     };
     let mut previous = Vec::new();
     let mut edges = Vec::new();
+    let mut boundary_ids = std::collections::HashSet::new();
+    let mut parent_body = Vec::new();
     let mut emitted = std::collections::HashSet::new();
     let mut boundary = false;
     let mut decorated = Vec::new();
@@ -963,9 +1030,14 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     // earlier page in that case; keep the normal history walk streaming.
     let defer = opts.diff.as_ref().is_some_and(LogDiff::child_patches);
     while remaining != 0 {
-        if let Some(walk) = &mut walk
+        if !ahead.ids().is_empty() {
+            page = std::mem::take(&mut ahead);
+        } else if let Some(walk) = &mut walk
             && (boundary || !walk.read_page(Need::Bodies, limit, &mut page)?)
         {
+            if !boundary && opts.graph.boundary {
+                boundary_ids = boundaries::sort(&store, &mut edges, &emitted, first_parent)?;
+            }
             boundary = true;
             let Some(id) = edges.pop().filter(|_| opts.graph.boundary) else { break };
             if !emitted.insert(id) {
@@ -985,6 +1057,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             store.abbreviations(page.ids(), minimum, &mut widths)?;
         }
         for (ordinal, (id, raw)) in page.bodies().enumerate() {
+            if order_all && visible.as_ref().is_some_and(|ids| !ids.contains(&id)) {
+                continue;
+            }
             let signed_bytes = raw;
             let original = Commit::<H>::parse(raw)?;
             if let Some(diff) = &mut opts.diff
@@ -1028,9 +1103,15 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 && let Some(diff) = &opts.diff
             {
                 patch.clear();
-                if merge
-                    || !diff.render_follow(Some(ctx), &trees, minimum, (parent, commit.tree), &mut patch, Some(path))?
-                {
+                if merge {
+                    continue;
+                }
+                let mut compare = |path: &mut Vec<u8>| {
+                    diff.render_follow(Some(ctx), &trees, minimum, (parent, commit.tree), &mut patch, Some(path))
+                };
+                let changed =
+                    if let Some(walk) = &mut walk { walk.follow_change(id, path, compare)? } else { compare(path)? };
+                if !changed {
                     continue;
                 }
             }
@@ -1055,6 +1136,25 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                             .take(if first_parent { 1 } else { usize::MAX })
                             .filter(|p| opts.graph.boundary || visible.as_ref().is_none_or(|ids| ids.contains(p))),
                     );
+                }
+                if boundary {
+                    previous.extend(
+                        commit
+                            .parents()
+                            .take(if first_parent { 1 } else { usize::MAX })
+                            .filter(|p| boundary_ids.contains(p)),
+                    );
+                } else if graph.is_some()
+                    && let Some(filter) = &opts.filter
+                {
+                    let mut kept = Vec::new();
+                    for p in previous.drain(..) {
+                        store.read(&p, &mut parent_body)?;
+                        if filter.matches(&parent_body, Commit::<H>::parse(&parent_body)?.message())? {
+                            kept.push(p);
+                        }
+                    }
+                    previous = kept;
                 }
                 if opts.graph.boundary && !boundary {
                     emitted.insert(id);
@@ -1218,10 +1318,48 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 decorated.clear();
                 let body = out.get(start..).unwrap_or_default();
                 if let Some(g) = &mut graph {
+                    if previous.is_empty() && !boundary && !opts.graph.no_indent && remaining > 1 {
+                        // Only roots need the two-commit lookahead. The usual
+                        // streaming path still flushes after its first commit.
+                        if (ordinal + 2 >= page.ids().len() || opts.filter.is_some())
+                            && ahead.ids().is_empty()
+                            && let Some(walk) = &mut walk
+                        {
+                            walk.read_page(Need::Bodies, if opts.filter.is_some() { 32 } else { 2 }, &mut ahead)?;
+                        }
+                        let mut next = None;
+                        for (candidate, data) in page.bodies().skip(ordinal + 1).chain(ahead.bodies()) {
+                            if order_all && visible.as_ref().is_some_and(|ids| !ids.contains(&candidate)) {
+                                continue;
+                            }
+                            let future = Commit::<H>::parse(data)?;
+                            if let Some(filter) = &opts.filter
+                                && !filter.matches(data, future.message())?
+                            {
+                                continue;
+                            }
+                            if let Some((id, root)) = next {
+                                g.peek(id, root && remaining > 2);
+                                break;
+                            }
+                            let root = future
+                                .parents()
+                                .take(if first_parent { 1 } else { usize::MAX })
+                                .all(|p| visible.as_ref().is_some_and(|ids| !ids.contains(&p)));
+                            next = Some((candidate, root));
+                            g.peek(candidate, false);
+                        }
+                    }
                     g.draw(
                         id,
                         &previous,
-                        if boundary { b'o' } else { b'*' },
+                        if boundary {
+                            b'o'
+                        } else if list.sides {
+                            if left.contains(&id) { b'<' } else { b'>' }
+                        } else {
+                            b'*'
+                        },
                         &opts.graph.prefix,
                         body,
                         &mut decorated,

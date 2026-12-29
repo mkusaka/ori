@@ -254,6 +254,9 @@ fn multi<H: HashKind>(
             Trees::Two { old, initial: snapshot.metadata.is_none() }
         };
         let state = PathState { path: RepoPath::checked(path, hfs, true)?, trees, index, target, disk: Disk::Missing };
+        if [base, old, target].into_iter().flatten().any(|item| item.mode == 0o120000) {
+            state.path.check_symlink(hfs, true)?;
+        }
         let stage = |n, item: Item<H>| Action::Stage(n, item.id, item.mode, StatData::default(), Default::default());
         match state.decide(Mode::IndexOnly).map_err(|_| {
             Error::invalid(format!("Entry '{}' would be overwritten by merge", String::from_utf8_lossy(path)))

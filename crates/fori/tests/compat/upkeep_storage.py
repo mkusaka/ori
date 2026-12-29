@@ -313,6 +313,91 @@ def check_cruft(repo, tool):
     assert objects(repo) == before - {oid.encode() for oid in ages}
 
 
+def check_graph_links(repo, tool):
+    seed(repo)
+    for name in ('middle', 'tip'):
+        repo.write('a', name.encode())
+        repo.setup('commit', '-qam', name)
+    repo.setup('reflog', 'expire', '--expire=all', '--all')
+    repo.setup('repack', '-adn')
+    repo.setup('commit-graph', 'write', '--reachable')
+    repo.setup('commit-graph', 'verify')
+    path = repo.root / '.git/objects/info/commit-graph'
+    valid = path.read_bytes()
+    width = 20 if repo.algo == 'sha1' else 32
+    def chunk(name):
+        i = next(i for i in range(8, 8 + valid[6] * 12, 12) if valid[i:i + 4] == name)
+        return int.from_bytes(valid[i + 4:i + 12], 'big')
+    def raw(rev):
+        return bytes.fromhex(repo.setup('rev-parse', rev).decode())
+    def row(rev):
+        return next(i for i in range(3) if valid[chunk(b'OIDL') + i*width:chunk(b'OIDL') + (i+1)*width] == raw(rev))
+    # Both alternatives are valid offsets. In particular the grandparent
+    # is present and has a lower generation, but is not the actual parent.
+    start = chunk(b'CDAT') + row('HEAD') * (width + 16)
+    assert valid[start:start + width] == raw('HEAD^{tree}')
+    assert int.from_bytes(valid[start + width:start + width + 4], 'big') == row('HEAD~1')
+    # The index also roots the tip tree, so corrupt the middle tree instead.
+    middle = chunk(b'CDAT') + row('HEAD~1') * (width + 16)
+    assert valid[middle:middle + width] == raw('HEAD~1^{tree}')
+    before = objects(repo)
+    saved = repo.base / 'packed'
+    shutil.copytree(repo.root, saved)
+    for field, offset, replacement in [('parent', start + width, row('HEAD~2').to_bytes(4, 'big')),
+                                        ('tree', middle, raw('HEAD~2^{tree}'))]:
+        body = bytearray(valid[:-width])
+        body[offset:offset + len(replacement)] = replacement
+        body.extend(hashlib.new(repo.algo, body).digest())
+        for binary in (repo.git, tool):
+            shutil.rmtree(repo.root)
+            shutil.copytree(saved, repo.root)
+            path.chmod(0o644)
+            path.write_bytes(body)
+            assert repo.call(repo.git, ['commit-graph', 'verify'])[0] != 0
+            code, _, err = repo.call(binary, ['repack', '-ad'])
+            remaining = objects(repo)
+            fsck = repo.call(repo.git, ['-c', 'core.commitGraph=false', 'fsck', '--full'])[0]
+            print(repo.algo, field, binary.name, 'repack', code, 'lost', sorted(before - remaining), 'physical fsck', fsck, flush=True)
+            if binary == tool:
+                assert not code and not fsck and remaining == before, (field, code, err, fsck, before - remaining)
+                path.write_bytes(valid)
+                repo.setup('fsck', '--full')
+
+
+def check_crc_retirement(repo, tool):
+    seed(repo)
+    repo.setup('repack', '-adn')
+    packs = repo.root / '.git/objects/pack'
+    prefix = '.git/objects/pack/pack'
+    blob = repo.setup('hash-object', '-w', '--stdin', data=b'unreachable in a second pack').strip()
+    digest = repo.setup('pack-objects', '--index-version=2', prefix, data=blob + b'\n').strip().decode()
+    repo.setup('prune-packed')
+    idx = packs / f'pack-{digest}.idx'
+    original = idx.read_bytes()
+    width = len(blob) // 2
+    # One unreachable entry. Its index checksum remains valid, so catching
+    # the bad row requires checking even sources omitted from the output.
+    assert int.from_bytes(original[1028:1032], 'big') == 1
+    damaged = bytearray(original[:-width])
+    damaged[1032 + width] ^= 1
+    damaged.extend(hashlib.new(repo.algo, damaged).digest())
+    idx.chmod(0o644)
+    idx.write_bytes(damaged)
+    def snapshot():
+        return {p.name: (p.stat().st_ino, p.read_bytes()) for p in packs.iterdir() if p.is_file()}
+    before = snapshot()
+    for command in (['repack', '-adn'], ['repack', '--cruft', '-dn'], ['gc', '--no-detach']):
+        code, out, err = repo.call(tool, command)
+        assert code and b'CRC' in err, (command, code, out, err)
+        assert snapshot() == before
+    idx.write_bytes(original)
+    repo.setup('fsck', '--full')
+    before = objects(repo)
+    candidate(repo, tool, 'repack', '-Adn')
+    assert before == objects(repo)
+    repo.setup('fsck', '--full')
+
+
 def check_retention(repo, tool):
     seed(repo)
     # A staging process has prepared its destination but has not linked
@@ -321,8 +406,24 @@ def check_retention(repo, tool):
     dest = next(root / f'{n:02x}' for n in range(256) if not (root / f'{n:02x}').exists())
     dest.mkdir()
     prior = dest.stat()
-    candidate(repo, tool, 'prune-packed')
-    assert dest.stat().st_ino == prior.st_ino
+    # Only fanouts that lost a file may be removed. Dry runs leave both
+    # the staged directory and the object to be pruned untouched.
+    for name, args in [('expired', ['prune', '--expire=now']), ('packed', ['prune-packed'])]:
+        for n in range(256):
+            payload = f'{name}-{n}'.encode()
+            oid = repo.setup('hash-object', '--stdin', data=payload).strip().decode()
+            loose = root / oid[:2] / oid[2:]
+            if not loose.parent.exists():
+                break
+        assert not loose.parent.exists()
+        repo.setup('hash-object', '-w', '--stdin', data=payload)
+        if name == 'packed':
+            repo.setup('pack-objects', '.git/objects/pack/pack', data=oid.encode() + b'\n')
+        candidate(repo, tool, *args, '-n')
+        assert loose.exists() and dest.stat().st_ino == prior.st_ino
+        candidate(repo, tool, *args)
+        assert not loose.parent.exists() and dest.stat().st_ino == prior.st_ino
+    repo.setup('repack', '-adn')  # discard the intentionally unreachable packed probe
     # An unpublished commit can be very recent even when a sibling in
     # the same cruft pack is old. Only explicit -ad discards both.
     tree = repo.setup('rev-parse', 'HEAD^{tree}').strip().decode()
@@ -555,6 +656,8 @@ def check_gc_trace(repo, tool):
     seed(repo)
     path = repo.root / 'trace.out'
     repo.env['GIT_TRACE'] = str(path)
+    # Check command ordering and arguments, not wall time or source paths.
+    repo.env['GIT_TRACE_BARE'] = '1'
     for existing in (False, True):
         if existing:
             path.write_bytes(b'prior\n')
@@ -569,7 +672,7 @@ def check_gc_trace(repo, tool):
         assert lines[:2] == [b'prior', b'trace: built-in: git gc --no-detach'], lines
         assert lines[2] == b'trace: built-in: git pack-refs --all --prune', lines
         assert (b'trace: built-in: git reflog expire --all' in lines) != disable, lines
-    del repo.env['GIT_TRACE']
+    del repo.env['GIT_TRACE'], repo.env['GIT_TRACE_BARE']
     repo.setup('fsck', '--full')
 
 
@@ -817,14 +920,18 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
-    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes', 'offset-tables']
+    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes', 'offset-tables', 'crc-retirement', 'graph-links']
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
     for case in args.case or cases:
         with TemporaryDirectory() as temp:
             repo = Repo(Path(temp), args.upstream.resolve(), args.kind)
-            if case == 'offset-tables':
+            if case == 'graph-links':
+                check_graph_links(repo, args.fori.resolve())
+            elif case == 'crc-retirement':
+                check_crc_retirement(repo, args.fori.resolve())
+            elif case == 'offset-tables':
                 check_offsets(repo, args.fori.resolve())
             elif case == 'named-bases':
                 check_named_bases(repo, args.fori.resolve())

@@ -60,7 +60,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 fn find<H: HashKind>(ctx: &mut Context<'_>, mode: Mode, all: bool, names: &[&[u8]]) -> Result<ExitStatus> {
-    let store = ctx.objects::<H>()?;
+    let store = ctx.display_objects::<H>()?;
     let mut history = ranges::history(ctx, &store)?;
     if mode == Mode::Fork {
         let Some((&name, rest)) = names.split_first() else { return Ok(ExitStatus::Usage) };

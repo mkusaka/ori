@@ -130,7 +130,7 @@ pub(super) fn commit<H: HashKind>(
     summary(ctx, machine.objects, Some(ready.tree), tree, id, show_author, title)?;
     if !edited {
         state::operation_head(ctx, machine.refs, b"CHERRY_PICK_HEAD", None)?;
-        let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join("MERGE_MSG"));
+        state::discard(ctx, "MERGE_MSG")?;
     }
     Ok(Progress::Advanced(Ready { tip: id, tree }))
 }

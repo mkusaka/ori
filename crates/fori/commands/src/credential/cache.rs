@@ -75,7 +75,7 @@ fn spawn(socket: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    let _ = daemon.wait();
+    let _ = fori_core::child::wait(&mut daemon);
     Err(Error::invalid("credential cache daemon did not start"))
 }
 

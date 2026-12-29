@@ -113,12 +113,8 @@ pub(super) fn maintain(ctx: &Context<'_>, task: crate::maintenance::GraphTask) -
     write(ctx, &["--split".into(), "--reachable".into()], Some(task))
 }
 
-fn write(
-    ctx: &Context<'_>,
-    args: &[OsString],
-    maintenance: Option<crate::maintenance::GraphTask>,
-) -> Result<ExitStatus> {
-    let mut opts = Options {
+fn defaults(ctx: &Context<'_>, maintenance: Option<crate::maintenance::GraphTask>) -> Result<Options> {
+    Ok(Options {
         maintenance,
         shape: Shape::Whole,
         append: false,
@@ -131,7 +127,35 @@ fn write(
         max_commits: 0,
         max_filters: ctx.repo.config.integer("commitgraph.maxnewfilters", -1)?,
         expire: None,
-    };
+    })
+}
+
+/// Single-remote fetch supplies only the refs it updated. Without a graph
+/// to extend (or for multi-remote fetch), seed the first layer from all refs.
+pub(super) fn after_fetch<H: HashKind>(
+    ctx: &Context<'_>,
+    updated: Option<&[Id<H>]>,
+    progress: bool,
+) -> Result<ExitStatus> {
+    let dir = &ctx.repo.layout.objects_dir;
+    if !ctx.repo.config.boolean("core.commitgraph", true)? {
+        return Ok(ExitStatus::Success);
+    }
+    let tips = updated.filter(|_| Graph::<H>::open_for_walk(dir).is_some());
+    if tips.is_some_and(<[_]>::is_empty) {
+        return Ok(ExitStatus::Success);
+    }
+    let opts = Options { shape: Shape::Split, reachable: tips.is_none(), progress, ..defaults(ctx, None)? };
+    let _region = fori_core::trace::region("fetch", "write-commit-graph");
+    generate(ctx, opts, dir, tips)
+}
+
+fn write(
+    ctx: &Context<'_>,
+    args: &[OsString],
+    maintenance: Option<crate::maintenance::GraphTask>,
+) -> Result<ExitStatus> {
+    let mut opts = defaults(ctx, maintenance)?;
     let mut dir = ctx.repo.layout.objects_dir.clone();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -197,8 +221,8 @@ fn write(
     }
     let dir = dir.canonicalize().map_err(|e| Error::io("resolve object directory", &dir, e))?;
     match ctx.repo.layout.format {
-        Format::Sha1 => generate::<Sha1>(ctx, opts, &dir),
-        Format::Sha256 => generate::<Sha256>(ctx, opts, &dir),
+        Format::Sha1 => generate::<Sha1>(ctx, opts, &dir, None),
+        Format::Sha256 => generate::<Sha256>(ctx, opts, &dir, None),
     }
 }
 
@@ -288,7 +312,12 @@ impl<H: HashKind> ChainFiles<H> {
     }
 }
 
-fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result<ExitStatus> {
+fn generate<H: HashKind>(
+    ctx: &Context<'_>,
+    opts: Options,
+    dir: &Path,
+    updated: Option<&[Id<H>]>,
+) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     if !store.dirs().any(|d| d == dir) {
         return Err(Error::invalid("unknown object directory"));
@@ -315,7 +344,14 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
     let mut tips = Vec::new();
     let mut scratch = Vec::new();
     let packs = dir.join("pack");
-    if opts.reachable {
+    if let Some(updated) = updated {
+        for &id in updated {
+            let (commit, kind) = peel(&store, id, Peel::Tags, &mut scratch)?;
+            if kind == ObjectKind::Commit {
+                tips.push(commit);
+            }
+        }
+    } else if opts.reachable {
         referenced(&store, refs.as_ref(), &mut tips)?;
     } else if opts.stdin_commits || opts.stdin_packs {
         let mut input = io::stdin().lock();
@@ -356,7 +392,7 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
         }
     }
     if opts.progress {
-        let phase = if opts.stdin_commits {
+        let phase = if opts.stdin_commits || updated.is_some() {
             "Collecting commits from input"
         } else if opts.reachable {
             "Collecting referenced commits"
@@ -412,6 +448,11 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
     } else {
         None
     };
+    if updated.is_some() && base.is_none() {
+        // The previously observed graph disappeared before loading. Do
+        // not publish an incomplete first layer from a single fetch.
+        return Err(changed_graph());
+    }
     let read = cfg.boolean("commitgraph.readchangedpaths", true)?;
     let version = cfg.integer("commitgraph.changedpathsversion", if read { -1 } else { 0 })?;
     if !(-1..=2).contains(&version) {

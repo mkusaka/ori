@@ -52,7 +52,7 @@ pub(super) fn apply<H: HashKind>(
         if entry.mode == 0o160000 {
             protected.push(entry.path);
         }
-        let include = rules.includes(entry.path);
+        let include = rules.includes_entry(entry.path, entry.mode == 0o160000);
         if include && !entry.flags.skip_worktree {
             continue;
         }

@@ -249,6 +249,35 @@ pub(super) fn file_paths<'a>(
     Ok(())
 }
 
+// A gitlink owns its whole subtree even when deinit leaves an ordinary
+// directory behind. Check index prefixes before scanning or running filters.
+fn guard_gitlinks<H: HashKind>(base: &Snapshot<H>, path: &[u8], argument: Option<&[u8]>) -> Result<()> {
+    let path = path.strip_suffix(b"/").unwrap_or(path);
+    let mut cursor = base.index.cursor();
+    let stages = if base.index.conflicts().len() == 0 { 0 } else { 3 };
+    for end in path
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b == b'/').then_some(i))
+        .chain(argument.is_none().then_some(path.len()))
+    {
+        if end == 0 {
+            continue;
+        }
+        let (parent, _) = path.split_at(end);
+        for stage in 0..=stages {
+            if cursor.get(parent, stage)?.is_some_and(|entry| entry.mode == 0o160000) {
+                let name = String::from_utf8_lossy(parent);
+                return Err(Error::invalid(match argument {
+                    Some(arg) => format!("Pathspec '{}' is in submodule '{name}'", String::from_utf8_lossy(arg)),
+                    None => format!("in unpopulated submodule '{name}'"),
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     if !opts.update && !opts.all && opts.paths.is_empty() {
         if ctx.repo.config.boolean("advice.addemptypathspec", true)? {
@@ -264,6 +293,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     opts.update |= opts.refresh || opts.renormalize;
     let root = ctx.root()?;
     let (base, recollapse) = Snapshot::<H>::for_sparse_edit(ctx, opts.sparse)?;
+    guard_gitlinks(&base, &ctx.repo.layout.prefix, None)?;
     if recollapse.is_some() && opts.intent {
         return Err(Error::unsupported("sparse intent-to-add"));
     }
@@ -303,6 +333,9 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             specs.push(normalize(&ctx.repo.layout.prefix, path)?);
         }
     }
+    for (path, original) in specs.iter().zip(&opts.paths) {
+        guard_gitlinks(&base, path, Some(original))?;
+    }
     if ctx.repo.config.raw("core.fsmonitor").is_some() {
         crate::effects::index::check_write_config(ctx)?;
     }
@@ -333,6 +366,9 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
     let args: Vec<_> = opts.paths.iter().map(|p| OsStr::from_bytes(p).to_owned()).collect();
     let prefix = &ctx.repo.layout.prefix;
     let parsed = fori_repo::Pathspec::parse(prefix, &args)?;
+    for (path, original) in parsed.patterns().zip(&opts.paths) {
+        guard_gitlinks(&base, path, Some(original))?;
+    }
     if parsed.needs_attributes() {
         return Err(Error::unsupported("attribute add pathspec"));
     }
@@ -497,6 +533,47 @@ fn ignored_missing<H: HashKind>(ctx: &Context<'_>, base: &Snapshot<H>, path: &[u
     Ok(rules.check(path, false).is_some_and(|m| m.ignored))
 }
 
+// read-cache.c: only the .gitmodules setting governs staging. A broad
+// --force does not override ignore=all without an exact pathspec.
+fn skip_link(
+    ctx: &Context<'_>,
+    modules: &fori_repo::Config,
+    path: &[u8],
+    specs: &[Vec<u8>],
+    force: bool,
+) -> Result<bool> {
+    let Some(name) = modules.entries().rev().find_map(|(_, key, value)| {
+        let name = key.strip_prefix(b"submodule.")?.strip_suffix(b".path")?;
+        (value == Some(path)).then_some(name)
+    }) else {
+        return Ok(false);
+    };
+    let ignore = modules
+        .entries()
+        .rev()
+        .find(|(_, key, _)| key.strip_prefix(b"submodule.").and_then(|k| k.strip_suffix(b".ignore")) == Some(name));
+    if !matches!(ignore, Some((_, _, Some(b"all")))) {
+        return Ok(false);
+    }
+    let explicit = specs.iter().any(|s| s == path);
+    let path = String::from_utf8_lossy(path);
+    crate::trace::legacy(format_args!("ignore=all: {path}"));
+    crate::trace::legacy(format_args!("pathspec {} pathspec", if specs.is_empty() { "no" } else { "has" }));
+    if !explicit {
+        crate::trace::legacy(format_args!("Pathspec to submodule does not match explicitly: {path}"));
+    } else if force {
+        crate::trace::legacy(format_args!("Add submodule due to --force: {path}"));
+        return Ok(false);
+    } else if ctx.repo.config.boolean("advice.addignoredfile", true)? {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "hint: Skipping submodule due to ignore=all: {path}\nhint: Use --force if you really want to add the submodule.\nhint: Disable this message with \"git config set --global advice.addIgnoredFile false\""
+        );
+    }
+    Ok(true)
+}
+
 fn plan<H: HashKind>(
     ctx: &mut Context<'_>,
     base: &Snapshot<H>,
@@ -529,6 +606,15 @@ fn plan<H: HashKind>(
         }
     };
     let policy = working::policy(ctx)?;
+    let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
+    let ntfs = ctx.repo.config.boolean("core.protectntfs", true)?;
+    let check_link = |name: &[u8]| -> Result<()> {
+        if let Err(e) = RepoPath::checked(name, hfs, ntfs)?.check_symlink(hfs, ntfs) {
+            eprintln!("error: {e}\nerror: unable to add '{}' to index", String::from_utf8_lossy(name));
+            return Err(Error::invalid("adding files failed"));
+        }
+        Ok(())
+    };
     let mut directories = (!opts.update_index && ctx.repo.config.boolean("core.ignorecase", false)?)
         .then(|| directories::Directories::new(&base.index));
     use fori_work::{Literal, Scan};
@@ -668,6 +754,7 @@ fn plan<H: HashKind>(
     }
     let mut links = Vec::new();
     let mut tracked_links = Vec::new();
+    let mut modules = None;
     let store = ctx.objects::<H>()?;
     let cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
         // Renormalization deliberately ignores the previous blob's CRLFs.
@@ -725,6 +812,15 @@ fn plan<H: HashKind>(
                         return Err(Error::unsupported("unmerged directory replacement"));
                     }
                     if let Some(id) = gitlink::<H>(ctx, entry.path)? {
+                        if entry.mode == 0o160000 && entry.id != id && !opts.update_index && !opts.refresh {
+                            let manifest = match &modules {
+                                Some(config) => config,
+                                None => modules.insert(crate::status::submodules::manifest(ctx, &base.index)?),
+                            };
+                            if skip_link(ctx, manifest, entry.path, specs, opts.force)? {
+                                continue;
+                            }
+                        }
                         tracked_links.push((entry.path, id));
                     }
                 }
@@ -897,6 +993,9 @@ fn plan<H: HashKind>(
             Some(entry.mode)
         };
         let mode = opts.mode(working::mode(&read.stat, prior, policy)?);
+        if mode == 0o120000 {
+            check_link(entry.path)?;
+        }
         updates.filter_ran |= read.filter_ran;
         let racy = entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds);
         if racy {
@@ -954,6 +1053,9 @@ fn plan<H: HashKind>(
             let meta = fs::symlink_metadata(&full).map_err(|e| Error::io("stat", &full, e))?;
             FileStat { mode: meta.mode(), stat: StatData::from(&meta), nlink: meta.nlink() }
         };
+        if file.mode & 0o170000 == 0o120000 {
+            check_link(staged)?;
+        }
         if file.mode & 0o170000 != 0o100000 {
             opts.check_chmod(path, &mut status);
         }

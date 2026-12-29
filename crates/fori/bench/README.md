@@ -28,6 +28,11 @@ Branches `fori-ci/bench-apfs-*` check just the Linux kernel panels on
 case-sensitive macOS, with one replica and the usual 20 pairs and cold run.
 Use them to verify shard duration, not for the five-replica comparison.
 An empty selection means all. Nonempty panels alone enter the matrix.
+`fori-ci/bench-compact-*` groups the same labels into 14 instead of 25
+panels (2 small, 4 Go, 1 Go-200, 7 kernel). This schedules 140 instead of
+250 sample jobs, at most five concurrently. Each operation still receives
+20 pairs in each of five jobs per OS, plus the same cold runs. Use a
+compact branch to check duration before changing the default.
 
 History panels add 128 linear revisions (24 for tiny) above each fixture,
 including a bulk addition 24 commits before the tip. Near and far switches
@@ -40,7 +45,11 @@ with the original commit IDs. The 128 synthetic changes are not added here.
 Both clone transports check the history length and absence of a shallow
 boundary before timing. Tiny mode substitutes four synthetic snapshots.
 `status-20` launches all children before waiting; its timing
-panel uses small to limit disk space. Network and linked checkout timing
+panel uses small to limit disk space. For counters only, advance the 20
+linked indexes just like the primary index so that the fraction of entries
+requiring racy timestamp checks does not depend on checkout speed. This
+leaves tracked file timestamps and all timing runs unchanged.
+Network and linked checkout timing
 panels omit the kernel for the same reason. Pack output is checked by indexing
 and comparing object IDs, not by requiring identical compression.
 
@@ -146,8 +155,8 @@ Two separate branch experiments use `--floor --variant PATH` instead of
 `--static`: `fori-ci/profile-start-layout-*` tests GNU packed relative
 relocations or Apple chained fixups with unused dylibs stripped;
 `fori-ci/profile-start-size-*` tests `opt-level=s`. The flags apply only to
-the alternate build, not the baseline. The GNU layout variant is dynamic,
-so compare with a dynamic control, not just the static baseline.
+the alternate build, not the baseline. Both GNU variants retain the static
+PIE baseline's linkage. Check for a RELR section in the GNU layout result.
 `fori-ci/profile-start-history-*` runs `log-1 log-20 show` on both the
 small fixture and `--size linux` (artifacts in `startup/linux/`).
 Check `images.json` and the raw

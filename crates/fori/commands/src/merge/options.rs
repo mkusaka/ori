@@ -27,6 +27,7 @@ pub(super) struct Options<'a> {
     pub stat: bool,
     pub compact: bool,
     pub log: usize,
+    pub methods: Vec<&'a [u8]>,
     pub ours: bool,
     pub recursive: bool,
     pub unrelated: bool,
@@ -76,6 +77,7 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
         _ => true,
     };
     let mut quiet = false;
+    let mut methods = Vec::new();
     let mut ours = false;
     let mut recursive = false;
     let mut log = match config.get("merge.log") {
@@ -178,17 +180,10 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
                 }
                 message = Some(text);
             }
-            b"-s" | b"--strategy" => match next()? {
-                // The two strategies share the ort engine, but the spelling
-                // survives in diagnostics and the publication reflog.
-                b"ort" if !ours => recursive = false,
-                b"recursive" if !ours => recursive = true,
-                b"ours" => ours = true,
-                _ => return Err(Error::unsupported("merge strategy")),
-            },
-            b"--strategy=ours" | b"-sours" => ours = true,
-            b"--strategy=ort" | b"-sort" if !ours => recursive = false,
-            b"--strategy=recursive" | b"-srecursive" if !ours => recursive = true,
+            b"--strategy" | b"-s" => methods.push(next()?),
+            _ if arg.starts_with(b"--strategy=") || arg.starts_with(b"-s") => {
+                methods.push(arg.strip_prefix(b"--strategy=").or_else(|| arg.strip_prefix(b"-s")).unwrap_or_default());
+            }
             _ if arg.starts_with(b"--into-name=") => into = arg.strip_prefix(b"--into-name="),
             _ if arg.starts_with(b"-X") => {
                 let value = match arg.strip_prefix(b"-X") {
@@ -203,6 +198,16 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
                 }
             }
             _ => return Err(Error::unsupported("merge option")),
+        }
+    }
+    for &method in &methods {
+        match method {
+            b"ort" => recursive = false,
+            b"recursive" => recursive = true,
+            b"ours" => ours = true,
+            b"subtree" => ff = FastForward::Never,
+            b"resolve" | b"octopus" => (),
+            _ => return Err(Error::unsupported("merge strategy")),
         }
     }
     let name = name.ok_or_else(|| Error::unsupported("implicit merge upstream"))?;
@@ -249,6 +254,7 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
         stat,
         compact,
         log,
+        methods,
         ours,
         recursive,
         unrelated,

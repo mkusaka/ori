@@ -99,8 +99,17 @@ pub struct Message {
     pub paths: Vec<Vec<u8>>,
 }
 
+/// Extra context for the human description, not a third path in the
+/// machine-readable directory move record.
+#[derive(Debug)]
+pub struct Location {
+    pub ours: bool,
+    pub renamed_from: Option<Vec<u8>>,
+}
+
 #[derive(Default)]
 pub struct Plan<H: HashKind> {
+    pub locations: BTreeMap<Vec<u8>, Location>,
     pub trees: BTreeMap<Id<H>, Vec<u8>>,
     pub blobs: BTreeMap<Id<H>, Vec<u8>>,
     pub conflicts: BTreeMap<Vec<u8>, Stages<H>>,

@@ -11,6 +11,8 @@ use fori_odb::ReceivedPack;
 use fori_refs::RefName;
 use std::os::unix::fs::MetadataExt;
 
+pub(super) mod update;
+
 // Keep planned ref changes independent of the session advertisement.
 struct Row<H: HashKind> {
     source: Vec<u8>,
@@ -71,6 +73,18 @@ fn check_writes<H: HashKind>(ctx: &Context<'_>, opts: &Options, rows: &[Decided<
             _ => (),
         }
     }
+    // A dangling lock symlink is still an occupied lock name. Check both
+    // backend transaction locks before installing any repository's packs.
+    let unlocked = |path: &std::path::Path| -> Result<()> {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::io("inspect fetch lock", path, e)),
+            Ok(_) => Err(Error::invalid("locked submodule fetch reference")),
+        }
+    };
+    if rows.iter().any(|row| row.action != Action::Same && row.dest.is_some()) {
+        unlocked(&layout.common_dir.join("reftable/tables.list.lock"))?;
+    }
     for row in rows {
         if row.action == Action::Same {
             continue;
@@ -79,9 +93,7 @@ fn check_writes<H: HashKind>(ctx: &Context<'_>, opts: &Options, rows: &[Decided<
             use std::os::unix::ffi::OsStrExt;
             let lock = [dest.as_bytes(), b".lock"].concat();
             let path = layout.common_dir.join(std::ffi::OsStr::from_bytes(&lock));
-            if path.try_exists().map_err(|e| Error::io("inspect", &path, e))? {
-                return Err(Error::invalid("locked submodule fetch reference"));
-            }
+            unlocked(&path)?;
         }
     }
     Ok(())
@@ -205,8 +217,25 @@ pub(super) fn prepare<H: HashKind>(
             _ => return Err(Error::unsupported("recursive fetch followRemoteHEAD policy")),
         }
     };
-    let children = children(ctx, &store, tips, &opts, depth)?;
-    if opts.integrate && !opts.dry_run {
+    let mut children = children(ctx, &store, tips, &opts, depth)?;
+    // Pull exports its reflog action to fetch and every recursively fetched
+    // descendant. A standalone fetch instead uses each child's own argv.
+    if opts.integrate != crate::fetch::Integration::None {
+        inherit_action(&mut children, action);
+    }
+    if opts.integrate == crate::fetch::Integration::ProtectGitlinks {
+        // Ordinary pull does not update the children. Refuse an incoming
+        // file or directory over a populated gitlink before writing even
+        // FETCH_HEAD. A plain deletion still leaves its worktree intact.
+        if let Some(before) = revision::head::<H>(layout)?.id {
+            let mut scratch = Vec::new();
+            let from = revision::tree(&store, before, &mut scratch)?;
+            for row in rows.iter().filter(|r| r.entry == Entry::Merge) {
+                let to = revision::tree(&store, row.new, &mut scratch)?;
+                crate::merge::preflight::target(ctx, &store, from, to, None)?;
+            }
+        }
+    } else if opts.integrate != crate::fetch::Integration::None && !opts.dry_run {
         let mut candidates = rows.iter().filter(|r| r.entry == Entry::Merge);
         let next = candidates.next().ok_or_else(|| Error::unsupported("recursive pull without a merge candidate"))?.new;
         if candidates.next().is_some() {
@@ -217,7 +246,10 @@ pub(super) fn prepare<H: HashKind>(
         let (next, _) =
             fori_history::peel(&store, next, fori_history::Peel::To(fori_core::ObjectKind::Commit), &mut Vec::new())?;
         let mut history = crate::ranges::history(ctx, &store)?;
-        let target = if history.is_ancestor(before, next)? {
+        let target = if opts.integrate == crate::fetch::Integration::Rebase {
+            check_rebase(ctx, &store, before, next)?;
+            next
+        } else if history.is_ancestor(before, next)? {
             next
         } else if history.is_ancestor(next, before)? {
             before
@@ -246,6 +278,58 @@ pub(super) fn prepare<H: HashKind>(
         widths,
         children,
     })
+}
+
+// Parent-only replay is safe only if no replayed commit records a child
+// change. Inspect intermediate commits too; a later revert is not enough.
+fn check_rebase<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, before: Id<H>, next: Id<H>) -> Result<()> {
+    let mut history = crate::ranges::history(ctx, store)?;
+    let mut buf = Vec::new();
+    let mut scratch = Vec::new();
+    for id in history.excluding(&[before], &[next], Default::default())? {
+        store.read(&id?, &mut buf)?;
+        let commit = fori_history::Commit::<H>::parse(&buf)?;
+        for parent in commit.parents() {
+            let old = revision::tree(store, parent, &mut scratch)?;
+            fori_diff::tree_to_tree(&crate::stage::Store(store), Some(old), Some(commit.tree), |change| {
+                if [change.before, change.after].into_iter().flatten().any(|i| i.mode == 0o160000) {
+                    return Err(Error::invalid("cannot rebase with locally recorded submodule modifications"));
+                }
+                Ok(())
+            })?;
+        }
+    }
+    let from = revision::tree(store, before, &mut scratch)?;
+    let to = revision::tree(store, next, &mut scratch)?;
+    fori_diff::tree_to_tree(&crate::stage::Store(store), Some(from), Some(to), |change| {
+        if [change.before, change.after].into_iter().flatten().any(|i| i.mode == 0o160000) {
+            return Err(Error::unsupported("recursive pull requiring child rebase"));
+        }
+        Ok(())
+    })?;
+    let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let active = crate::submodule::children::Children::active(ctx, &snapshot)?;
+    for slot in snapshot.index.slots() {
+        let entry = snapshot.index.entry(slot)?;
+        if entry.mode != 0o160000 {
+            continue;
+        }
+        let mut sink = std::io::sink();
+        if let Some(child) = active.open(ctx, entry.path, &mut sink)?
+            && revision::head::<H>(&child.repo.layout)?.id != Some(entry.id)
+        {
+            return Err(Error::unsupported("recursive pull with local child commits"));
+        }
+    }
+    Ok(())
+}
+
+fn inherit_action<H: HashKind>(children: &mut [Child<H>], action: &[u8]) {
+    for child in children {
+        child.pending.action.clear();
+        child.pending.action.extend_from_slice(action);
+        inherit_action(&mut child.pending.children, action);
+    }
 }
 
 fn collect<H: HashKind>(children: &[Child<H>], downloads: &mut crate::switch::nested::Downloads) {
@@ -287,6 +371,9 @@ impl<H: HashKind> Pending<H> {
         report(out, &self.opts, &rows, &self.url, false, &self.widths, &Default::default());
         for child in self.children {
             child.publish(out)?;
+        }
+        if self.opts.write_graph {
+            super::super::graph_for_updates(ctx, &store, &rows);
         }
         Ok(())
     }

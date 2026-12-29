@@ -7,7 +7,6 @@ use crate::{
 use fori_core::{Error, Result};
 use std::{
     ffi::{OsStr, OsString},
-    fs,
     os::unix::ffi::OsStrExt,
     path::Path,
     process::Command,
@@ -41,10 +40,10 @@ impl Editor {
             } else {
                 ctx.cwd.join(OsStr::from_bytes(name))
             };
-            match fs::read(&path) {
+            match crate::effects::message::Message::budget().file(&path) {
                 Ok(bytes) => template = Some(bytes),
-                Err(e) if optional.is_some() && e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(Error::io("read template", path, e)),
+                Err(e) if optional.is_some() && e.is_not_found() => (),
+                Err(e) => return Err(e),
             }
         }
         Ok(Some(Self { program: OsStr::from_bytes(&program).to_owned(), prefix: comment(ctx)?.to_vec(), template }))
@@ -206,7 +205,7 @@ impl Editor {
         if let Some([name, email, date]) = &ctx.author_env {
             command.env("GIT_AUTHOR_NAME", name).env("GIT_AUTHOR_EMAIL", email).env("GIT_AUTHOR_DATE", date);
         }
-        Ok(command.status().map_err(|e| Error::io("run editor", path, e))?.success())
+        Ok(fori_core::child::status(&mut command, "editor").map_err(|e| Error::io("run editor", path, e))?.success())
     }
     pub(super) fn cleanup(&self, message: &mut Vec<u8>, opts: &Options) -> bool {
         let mode = opts.cleanup;

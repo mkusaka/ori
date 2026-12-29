@@ -23,8 +23,17 @@ pub(super) enum Source {
     Directory,
 }
 
+#[derive(Default, PartialEq, Clone, Copy)]
+pub(super) enum Binary {
+    #[default]
+    Report,
+    Skip,
+    Text,
+}
+
 #[derive(Default)]
 pub(super) struct Options {
+    pub binary: Binary,
     pub source: Source,
     pub recurse: bool,
     pub colour: super::colour::Mode,
@@ -49,6 +58,7 @@ pub(super) struct Options {
     pub threads: usize,
     pub groups: Groups,
     pub patterns: Vec<Pattern>,
+    pub explicit_paths: bool,
     pub paths: Vec<OsString>,
     pub revisions: Vec<OsString>,
 }
@@ -140,6 +150,9 @@ impl Parser {
             b'G' => self.settings.syntax = Syntax::Basic,
             b'P' => self.settings.syntax = Syntax::Perl,
             b'w' => self.settings.word = true,
+            b'r' => opts.depth = None,
+            b'a' => opts.binary = Binary::Text,
+            b'I' => opts.binary = Binary::Skip,
             b'p' => opts.function = true,
             b'W' => opts.body = true,
             b'i' => self.settings.fold = true,
@@ -167,6 +180,27 @@ impl Parser {
             b"--untracked" => self.source(Source::Untracked)?,
             b"--no-index" => self.source(Source::Directory)?,
             b"--column" => self.opts.column = true,
+            b"--no-column" => self.opts.column = false,
+            b"--no-line-number" => self.opts.line = false,
+            b"--no-recursive" => self.opts.depth = Some(0),
+            b"--recursive" => return self.short(b'r'),
+            b"--text" => return self.short(b'a'),
+            b"--invert-match" => return self.short(b'v'),
+            b"--ignore-case" => return self.short(b'i'),
+            b"--word-regexp" => return self.short(b'w'),
+            b"--extended-regexp" => return self.short(b'E'),
+            b"--basic-regexp" => return self.short(b'G'),
+            b"--fixed-strings" => return self.short(b'F'),
+            b"--perl-regexp" => return self.short(b'P'),
+            b"--line-number" => return self.short(b'n'),
+            b"--files-with-matches" | b"--name-only" => return self.short(b'l'),
+            b"--files-without-match" => return self.short(b'L'),
+            b"--null" => return self.short(b'z'),
+            b"--only-matching" => return self.short(b'o'),
+            b"--count" => return self.short(b'c'),
+            b"--quiet" => return self.short(b'q'),
+            b"--show-function" => return self.short(b'p'),
+            b"--function-context" => return self.short(b'W'),
             b"--heading" => self.opts.heading = true,
             b"--break" => self.opts.separate = true,
             b"--all-match" => self.opts.all = true,
@@ -192,9 +226,9 @@ impl Parser {
         match key {
             b"e" => self.atom(value),
             b"f" => self.file(cwd, value)?,
-            b"A" => self.opts.after = number(value)?,
-            b"B" => self.opts.before = number(value)?,
-            b"C" => {
+            b"A" | b"--after-context" => self.opts.after = number(value)?,
+            b"B" | b"--before-context" => self.opts.before = number(value)?,
+            b"C" | b"--context" => {
                 self.opts.after = number(value)?;
                 self.opts.before = self.opts.after;
             }
@@ -250,6 +284,7 @@ impl Parser {
         }
         self.opts.groups = groups;
         if let Some(i) = rest.iter().position(|a| a == "--") {
+            self.opts.explicit_paths = true;
             let (revs, paths) = rest.split_at(i);
             self.opts.revisions.extend_from_slice(revs);
             self.opts.paths.extend(paths.iter().skip(1).cloned());
@@ -302,7 +337,15 @@ pub(super) fn parse(config: &fori_repo::Config, cwd: &Path, args: &[OsString]) -
             if let Some(i) = memchr::memchr(b'=', bytes) {
                 let (key, value) = bytes.split_at(i);
                 p.value(cwd, key, value.get(1..).unwrap_or_default())?;
-            } else if matches!(bytes, b"--threads" | b"--max-depth" | b"--max-count") {
+            } else if matches!(
+                bytes,
+                b"--threads"
+                    | b"--max-depth"
+                    | b"--max-count"
+                    | b"--context"
+                    | b"--before-context"
+                    | b"--after-context"
+            ) {
                 p.value(cwd, bytes, next()?)?;
             } else {
                 p.long(bytes)?;

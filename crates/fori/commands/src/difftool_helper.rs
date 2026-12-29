@@ -268,7 +268,7 @@ impl Tool {
             cmd.env("GIT_PREFIX", ".");
         }
         ctx.out.flush().map_err(output_error)?;
-        let code = match cmd.status() {
+        let code = match fori_core::child::status(&mut cmd, "difftool") {
             Ok(status) => u8::try_from(child::exit_code(status)).unwrap_or(128),
             Err(e) if e.kind() == io::ErrorKind::NotFound => 127,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => 126,

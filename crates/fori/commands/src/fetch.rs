@@ -17,14 +17,23 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
-mod submodules;
+pub(crate) mod submodules;
 use submodules::Mode;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Integration {
+    #[default]
+    None,
+    ProtectGitlinks,
+    Merge,
+    Rebase,
+}
 
 #[derive(Clone, Default)]
 struct Options {
     upload: Option<OsString>,
     recursion: Option<Mode>,
-    integrate: bool,
+    integrate: Integration,
     default_mode: Option<Mode>,
     jobs: Option<usize>,
     prefix: Vec<u8>,
@@ -33,6 +42,7 @@ struct Options {
     filter: Option<fori_net::protocol::BlobFilter>,
     no_filter: bool,
     existing_promises: bool,
+    write_graph: bool,
     refetch: bool,
     register: bool,
     keep: bool,
@@ -54,7 +64,7 @@ struct Options {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(ctx, args, &action(b"fetch", args), false, false)
+    execute(ctx, args, &action(b"fetch", args), false, Integration::None)
 }
 
 pub(crate) fn action(command: &[u8], args: &[OsString]) -> Vec<u8> {
@@ -100,7 +110,12 @@ pub(crate) fn preflight_recursion(ctx: &Context<'_>, requested: Option<bool>) ->
     }
 }
 
-pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8], integrate: bool) -> Result<ExitStatus> {
+pub(crate) fn run_as(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    action: &[u8],
+    integrate: Integration,
+) -> Result<ExitStatus> {
     fori_core::trace::builtin("fetch", args);
     fori_core::trace::with_packet_identity("fetch", || execute(ctx, args, action, true, integrate))
 }
@@ -110,7 +125,7 @@ fn execute(
     args: &[OsString],
     action: &[u8],
     inherited: bool,
-    integrate: bool,
+    integrate: Integration,
 ) -> Result<ExitStatus> {
     let mut opts = Options { integrate, ..Default::default() };
     let mut all = None;
@@ -230,9 +245,7 @@ fn execute(
     }
     opts.no_recurse = opts.recursion == Some(Mode::No) || opts.porcelain;
     opts.default_mode = Some(submodules::configured(ctx, opts.default_mode)?);
-    if write_graph.unwrap_or(config.boolean("fetch.writecommitgraph", false)?) {
-        return Err(Error::unsupported("fetch.writeCommitGraph"));
-    }
+    opts.write_graph = write_graph.unwrap_or(config.boolean("fetch.writecommitgraph", false)?);
     if let Some(raw) = config.raw("fetch.output")
         && !raw.is_some_and(|v| v.eq_ignore_ascii_case(b"full") || v.eq_ignore_ascii_case(b"compact"))
     {
@@ -439,7 +452,23 @@ fn execute(
 }
 
 fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString], inherited: Option<&[u8]>) -> Result<ExitStatus> {
-    if opts.integrate {
+    let status = fetch_many(ctx, opts, names, inherited)?;
+    if opts.write_graph {
+        match ctx.repo.layout.format {
+            Format::Sha1 => write_graph::<Sha1>(ctx, None),
+            Format::Sha256 => write_graph::<Sha256>(ctx, None),
+        }
+    }
+    Ok(status)
+}
+
+fn fetch_many(
+    ctx: &mut Context<'_>,
+    opts: &Options,
+    names: &[OsString],
+    inherited: Option<&[u8]>,
+) -> Result<ExitStatus> {
+    if opts.integrate != Integration::None {
         return Err(Error::unsupported("recursive pull from multiple remotes"));
     }
     if opts.atomic || opts.depth.is_some() || opts.filter.is_some() || opts.set_upstream {
@@ -495,7 +524,7 @@ fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString], inherited
         }
         child.push(name.clone());
         let status_for_remote = match inherited {
-            Some(action) => run_as(ctx, &child, action, false),
+            Some(action) => run_as(ctx, &child, action, Integration::None),
             None => run(ctx, &child),
         };
         match status_for_remote {
@@ -852,7 +881,38 @@ fn fetch<H: HashKind>(
         }
     }
     report(out, &opts, &rows, &remote.url, displayed, &widths, &conflicts);
+    if opts.write_graph {
+        graph_for_updates(ctx, &store, &rows);
+    }
     Ok(if rejected { ExitStatus::Failure } else { ExitStatus::Success })
+}
+
+fn graph_for_updates<H: HashKind>(ctx: &Context<'_>, store: &fori_odb::ObjectStore<H>, rows: &[Decided<'_, H>]) {
+    let mut scratch = Vec::new();
+    let mut tips = Vec::new();
+    for row in rows {
+        if row.old == Some(row.new) || row.new.is_null() {
+            continue;
+        }
+        if let Ok((id, fori_core::ObjectKind::Commit)) =
+            fori_history::peel(store, row.new, fori_history::Peel::Tags, &mut scratch)
+        {
+            tips.push(id);
+        }
+    }
+    tips.sort_unstable();
+    tips.dedup();
+    write_graph(ctx, Some(&tips));
+}
+
+// This is advisory, even when the graph writer cannot handle the layout.
+// Returning Unsupported here could replay a published fetch.
+fn write_graph<H: HashKind>(ctx: &Context<'_>, tips: Option<&[Id<H>]>) {
+    match crate::commit_graph::after_fetch(ctx, tips, false) {
+        Ok(ExitStatus::Success) => (),
+        Ok(_) => eprintln!("warning: failed to write commit-graph"),
+        Err(err) => eprintln!("warning: failed to write commit-graph: {err}"),
+    }
 }
 
 fn porcelain<H: HashKind>(out: &mut Vec<u8>, flag: u8, old: Id<H>, new: Id<H>, dst: &[u8]) {
@@ -1005,6 +1065,8 @@ fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Decided<'_, H>], url: &[u8
                 (b"branch ".as_slice(), branch)
             } else if let Some(tag) = row.source.strip_prefix(b"refs/tags/") {
                 (b"tag ".as_slice(), tag)
+            } else if let Some(tracking) = row.source.strip_prefix(b"refs/remotes/") {
+                (b"remote-tracking branch ".as_slice(), tracking)
             } else {
                 (b"".as_slice(), row.source)
             };

@@ -268,6 +268,11 @@ impl<H: HashKind> Layer<H> {
         Some(())
     }
 
+    fn level(&self, local: usize) -> Option<u32> {
+        let row = self.bytes.row(&self.chunks.data, local, H::LEN + 16)?;
+        Some(word(row.get(H::LEN..)?, 2)? >> 2)
+    }
+
     fn id(&self, local: usize) -> Option<&[u8]> {
         self.bytes.row(&self.chunks.ids, local, H::LEN)
     }
@@ -288,10 +293,10 @@ impl<H: HashKind> Layer<H> {
         None
     }
 
-    fn entry(&self, local: usize, corrected: bool) -> Option<Entry<'_, H>> {
+    // Parent validation needs only the generation, not the parent's own
+    // extra edges. Never rescan an octopus for each child that names it.
+    fn dates(&self, local: usize, data: &[u8], corrected: bool) -> Option<(u64, u64)> {
         let c = &self.chunks;
-        let data = self.bytes.row(&c.data, local, H::LEN + 16)?;
-        let (tree, data) = data.split_at_checked(H::LEN)?;
         let time = wide(data, 1)? & ((1u64 << 34) - 1);
         let generation = if corrected {
             let offset = word(self.bytes.row(&c.dates, local, 4)?, 0)?;
@@ -304,6 +309,14 @@ impl<H: HashKind> Layer<H> {
         } else {
             u64::from(word(data, 2)? >> 2)
         };
+        Some((time, generation))
+    }
+
+    fn entry(&self, local: usize, corrected: bool) -> Option<Entry<'_, H>> {
+        let c = &self.chunks;
+        let data = self.bytes.row(&c.data, local, H::LEN + 16)?;
+        let (tree, data) = data.split_at_checked(H::LEN)?;
+        let (time, generation) = self.dates(local, data, corrected)?;
         let second = word(data, 1)?;
         let extra = if second >= HIGH {
             let start = c.extra.start.checked_add(((second & !HIGH) as usize).checked_mul(4)?)?;
@@ -356,6 +369,53 @@ impl<H: HashKind> Graph<H> {
     /// A graph is optional. Never expose part of an inconsistent chain.
     pub fn open(objects: &Path) -> Option<Self> {
         Self::read(objects, false, |_| {})
+    }
+
+    /// Repack can use the graph only as a hint for commits known to exist
+    /// in a checked pack. Check all layers and reject zero, inverted and
+    /// inconsistent generations before exposing any links to that walk.
+    pub fn open_for_repack(objects: &Path) -> Option<Self> {
+        let graph = Self::open(objects)?;
+        if !graph.verify_checksums() {
+            return None;
+        }
+        for layer in &graph.layers {
+            for local in 0..layer.end.checked_sub(layer.start)? {
+                let entry = layer.entry(local, graph.corrected)?;
+                let level = layer.level(local)?;
+                let mut highest = 0;
+                for pos in entry.parents() {
+                    let base = graph.layers.get(graph.layers.partition_point(|l| l.end <= pos))?;
+                    let i = pos.checked_sub(base.start)?;
+                    let data = base.bytes.row(&base.chunks.data, i, H::LEN + 16)?.get(H::LEN..)?;
+                    let (_, generation) = base.dates(i, data, graph.corrected)?;
+                    if generation >= entry.generation {
+                        return None;
+                    }
+                    highest = highest.max(base.level(i)?);
+                }
+                if level != highest + 1 {
+                    return None;
+                }
+            }
+        }
+        Some(graph)
+    }
+
+    /// Append in the same order as the stored commit parser. A miss leaves
+    /// the pending stack untouched for object-backed fallback.
+    pub fn repack_links(&self, id: Id<H>, pending: &mut Vec<Id<H>>) -> bool {
+        let Some(entry) = self.find(id) else { return false };
+        let start = pending.len();
+        pending.push(entry.tree);
+        for parent in self.parents(&entry) {
+            let Some(id) = parent else {
+                pending.truncate(start);
+                return false;
+            };
+            pending.push(id);
+        }
+        true
     }
 
     /// Walks touch only selected rows. Maintenance and explicit verification

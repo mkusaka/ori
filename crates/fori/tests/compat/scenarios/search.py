@@ -30,7 +30,16 @@ def sources(r):
                  ('--max-depth=0', 'needle'), ('--max-count=1', 'needle'),
                  ('--max-depth=0', 'needle', '--', 'd'),
                  ('--max-depth=0', 'needle', '--', 'd/*'),
-                 ('--cached', '-lz', 'needle'), ('-q', 'absent')]:
+                 ('--cached', '-lz', 'needle'), ('-q', 'absent'),
+                 ('--count', '--ignore-case', '--fixed-strings', 'needle'),
+                 ('--quiet', '--word-regexp', 'needle'),
+                 ('--column', '--invert-match', 'needle', '--', 'a'),
+                 ('--line-number', '--no-line-number', '--context=1', 'needle', '--', 'a'),
+                 ('--before-context', '1', '--after-context=2', 'needle', '--', 'a'),
+                 ('--no-recursive', '--files-with-matches', 'needle'),
+                 ('--max-depth=0', '--recursive', '--null', '--name-only', 'needle'),
+                 ('--text', 'needle', '--', 'bin'), ('-IL', 'absent', '--', 'bin'),
+                 ('-aI', 'needle'), ('-Ia', 'needle')]:
         yield step('grep', *args)
     r.setup('update-index', '--assume-unchanged', 'a')
     r.setup('update-index', '--skip-worktree', 'd/b')
@@ -55,6 +64,8 @@ def directory(r):
     yield step('-c', 'grep.fallbackToNoIndex=true', 'grep', 'needle')
     yield step('-c', 'grep.fallbackToNoIndex=true', 'grep', '--cached', 'needle')
     yield step('grep', '--no-index', 'needle', '..')
+    yield step('grep', '--no-index', 'needle', '../absent')
+    yield step('grep', '--no-index', 'needle', '--', '../absent')
     r.cwd = r.root
     if prior is None:
         r.env.pop('GIT_CEILING_DIRECTORIES')
@@ -68,7 +79,9 @@ def patterns(r):
     yield step('grep', '-f', '-', data=b'needle\nlast\n')
     for args in [('-Fwi', 'needle'), ('-G', r'ne\+dle'), ('-Eo', 'need|needle'),
                  ('-Eo', '(need|needle)'), ('-Eo', '^n(e|eed)le$'),
-                 ('-Eo', '--column', 'n(e|eed)le'),
+                 ('-Eo', '--column', 'n(e|eed)le'), ('-Eo', 'n+e*d'),
+                 ('--column', '--invert-match', '--not', '-e', 'foo', '--and', '--not', '-e', 'needle'),
+                 ('--column', '--not', '-e', 'foo', '--or', '-e', 'needle'),
                  ('-n', '-e', 'needle', '--and', '--not', '-e', 'foo'),
                  ('-e', 'needle', '--or', '-e', 'first'),
                  ('--all-match', '-e', 'needle', '-e', 'two'),
@@ -376,6 +389,7 @@ def ignored_revisions(r):
     yield step('blame', '--ignore-rev', 'absent', 'd/file')
     r.cwd = r.root / 'd'
     yield step('blame', '--line-porcelain', 'file')
+    yield step('blame', '--line-porcelain', '../d/file')
     r.cwd = r.root
     r.setup('add', name)
     r.setup('commit', '-qm', 'default')
@@ -384,6 +398,7 @@ def ignored_revisions(r):
     r.setup('-C', '../bare', 'remote', 'set-url', 'origin', '../repo')
     r.cwd = r.base / 'bare'
     yield step('blame', '--porcelain', 'HEAD~1', '--', 'd/file')
+    yield step('blame', '--line-porcelain', 'd/file')
     r.cwd = r.root
     r.write(name, b'invalid # broken\n')
     yield step('blame', 'd/file')

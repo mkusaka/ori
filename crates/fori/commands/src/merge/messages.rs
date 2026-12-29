@@ -68,6 +68,8 @@ pub(crate) fn display<H: HashKind>(
             Kind::RenameRename => "CONFLICT (rename/rename)",
             Kind::FileDirectory => "CONFLICT (file/directory)",
             Kind::DistinctModes => "CONFLICT (distinct modes)",
+            Kind::DirectoryApplied => "Path updated due to directory rename",
+            Kind::DirectorySuggested => "CONFLICT (directory rename suggested)",
             Kind::SubmoduleNotInitialized => "CONFLICT (submodule not initialized)",
             Kind::SubmoduleFastForward => "Fast forwarding submodule",
             Kind::SubmoduleMissingHistory => "CONFLICT (submodule history not available)",
@@ -84,6 +86,37 @@ pub(crate) fn display<H: HashKind>(
             }
             out.extend_from_slice(kind.as_bytes());
             out.push(0);
+        }
+        if let (Kind::DirectoryApplied | Kind::DirectorySuggested, [old]) = (msg.kind, rest) {
+            let location = plan.locations.get(old).ok_or_else(|| Error::invalid("missing directory move origin"))?;
+            let (side, other) = if location.ours { (ours, theirs) } else { (theirs, ours) };
+            let applied = msg.kind == Kind::DirectoryApplied;
+            out.extend_from_slice(if applied { b"Path updated: " } else { b"CONFLICT (file location): " });
+            if let Some(original) = &location.renamed_from {
+                out.extend_from_slice(original);
+                out.extend_from_slice(b" renamed to ");
+                out.extend_from_slice(old);
+                out.extend_from_slice(b" in ");
+                out.extend_from_slice(side);
+                out.push(b',');
+            } else {
+                out.extend_from_slice(old);
+                out.extend_from_slice(b" added in ");
+                out.extend_from_slice(side);
+            }
+            out.extend_from_slice(b" inside a directory that was renamed in ");
+            out.extend_from_slice(other);
+            out.extend_from_slice(if applied {
+                b"; moving it to "
+            } else {
+                b", suggesting it should perhaps be moved to "
+            });
+            out.extend_from_slice(path);
+            out.extend_from_slice(b".\n");
+            if nul {
+                out.push(0);
+            }
+            continue;
         }
         let pieces: &[&[u8]] = match (msg.kind, rest) {
             (Kind::AutoMerging, _) => &[b"Auto-merging ", path],

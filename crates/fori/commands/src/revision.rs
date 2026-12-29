@@ -14,6 +14,16 @@ pub(super) fn refs<H: HashKind>(layout: &Layout) -> Result<Box<dyn RefStore<H>>>
     refs_with_sync(layout, false)
 }
 
+/// Use only when the result will not drive an update or verification.
+pub(super) fn display_refs<H: HashKind>(layout: &Layout) -> Result<Box<dyn RefStore<H>>> {
+    match layout.ref_storage {
+        RefStorage::Files => refs(layout),
+        RefStorage::Reftable => {
+            Ok(Box::new(fori_refs::Reftable::with_common_dir(&layout.git_dir, &layout.common_dir).for_display()?))
+        }
+    }
+}
+
 pub(super) fn refs_with_sync<H: HashKind>(layout: &Layout, sync: bool) -> Result<Box<dyn RefStore<H>>> {
     match layout.ref_storage {
         RefStorage::Files => Ok(Box::new(Files::new(&layout.git_dir, &layout.common_dir).with_fsync(sync))),
@@ -32,9 +42,9 @@ pub(super) fn head<H: HashKind>(layout: &Layout) -> Result<Resolved<H>> {
 pub(super) fn initial_head<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>) -> Result<Resolved<H>> {
     let head = RefName::new(b"HEAD")?;
     if let Some(raw) = ctx.repo.discovered_head()
-        && let Ok(first) = fori_refs::parse_loose(raw)
+        && let Ok(first) = fori_refs::Target::from_discovery(head, raw)
     {
-        return Resolved::follow(head, Some(first), |name| store.read(name));
+        return Resolved::follow(head, first, |name| store.read(name));
     }
     store.resolve_for_display(head)
 }
@@ -91,7 +101,7 @@ pub(crate) fn upstream_selector(name: &[u8]) -> bool {
     })
 }
 
-fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8], hint: Hint, report: bool) -> Result<Revision<H>> {
+fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8], hint: Hint, report: bool, display: bool) -> Result<Revision<H>> {
     if let Some(id) = Id::from_hex(name) {
         return Ok(Revision { id, name: None, mode: None });
     }
@@ -106,7 +116,7 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8], hint: Hint, report: bool) -
     } else {
         name
     };
-    let store = refs::<H>(&ctx.repo.layout)?;
+    let store = if display { display_refs::<H>(&ctx.repo.layout)? } else { refs::<H>(&ctx.repo.layout)? };
     let (name, log) = if let Some((branch, suffix)) = name.strip_suffix(b"}").and_then(|s| {
         let mut parts = s.rsplitn(2, |c| *c == b'{');
         let suffix = parts.next()?;
@@ -158,7 +168,7 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8], hint: Hint, report: bool) -
             if branch.iter().filter(|&&c| c == b'{').count() != 1 {
                 return Err(missing());
             }
-            let prior = base::<H>(ctx, branch, Hint::Any, false)?;
+            let prior = base::<H>(ctx, branch, Hint::Any, false, display)?;
             let full = prior.name.ok_or_else(missing)?;
             let id = selector.select(&store.reflog(RefName::new(&full)?)?, prior.id, branch, &full)?;
             return Ok(Revision { id, name: None, mode: None });
@@ -392,6 +402,21 @@ pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revi
     resolve_as(ctx, arg, Hint::Any, false)
 }
 pub(super) fn resolve_as<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint, report: bool) -> Result<Revision<H>> {
+    resolve_using(ctx, arg, hint, report, None)
+}
+
+/// Keep suffix traversal on the display command's existing object store.
+pub(super) fn resolve_in<H: HashKind>(ctx: &Context<'_>, arg: &[u8], objects: &ObjectStore<H>) -> Result<Revision<H>> {
+    resolve_using(ctx, arg, Hint::Any, false, Some(objects))
+}
+
+fn resolve_using<H: HashKind>(
+    ctx: &Context<'_>,
+    arg: &[u8],
+    hint: Hint,
+    report: bool,
+    store: Option<&ObjectStore<H>>,
+) -> Result<Revision<H>> {
     // Colons within a reflog clock or a subject search are not tree paths.
     let mut braced = false;
     let mut parts = arg.splitn(2, |&b| match b {
@@ -413,12 +438,18 @@ pub(super) fn resolve_as<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint,
     }
     let boundary = spec.iter().position(|b| matches!(b, b'^' | b'~')).unwrap_or(spec.len());
     let (name, mut suffix) = spec.split_at(boundary);
-    let mut rev = base(ctx, name, hint.context(suffix, path.is_some()), report)?;
+    let mut rev = base(ctx, name, hint.context(suffix, path.is_some()), report, store.is_some())?;
     if suffix.is_empty() && path.is_none() {
         return Ok(rev);
     }
     rev.name = None;
-    let objects = ctx.objects()?;
+    let owned;
+    let objects = if let Some(objects) = store {
+        objects
+    } else {
+        owned = ctx.objects()?;
+        &owned
+    };
     let mut buf = Vec::new();
     while let Some((&op, tail)) = suffix.split_first() {
         if op == b'^'
@@ -428,10 +459,10 @@ pub(super) fn resolve_as<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint,
             let want = parts.next().ok_or_else(missing)?;
             suffix = parts.next().ok_or_else(missing)?;
             rev.id = if let Some(pattern) = want.strip_prefix(b"/") {
-                let tip = peel(&objects, rev.id, b"commit", &mut buf)?;
-                search(ctx, &objects, Some(tip), pattern)?
+                let tip = peel(objects, rev.id, b"commit", &mut buf)?;
+                search(ctx, objects, Some(tip), pattern)?
             } else {
-                peel(&objects, rev.id, want, &mut buf)?
+                peel(objects, rev.id, want, &mut buf)?
             };
             continue;
         }
@@ -439,11 +470,11 @@ pub(super) fn resolve_as<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint,
         let (count, rest) = tail.split_at(digits);
         let n = if count.is_empty() { 1 } else { number(count)? };
         match op {
-            b'^' => rev.id = parent(&objects, rev.id, n, &mut buf)?,
-            b'~' if n == 0 => rev.id = peel(&objects, rev.id, b"commit", &mut buf)?,
+            b'^' => rev.id = parent(objects, rev.id, n, &mut buf)?,
+            b'~' if n == 0 => rev.id = peel(objects, rev.id, b"commit", &mut buf)?,
             b'~' => {
                 for _ in 0..n {
-                    rev.id = parent(&objects, rev.id, 1, &mut buf)?;
+                    rev.id = parent(objects, rev.id, 1, &mut buf)?;
                 }
             }
             _ => return Err(Error::unsupported("revision suffix")),
@@ -452,7 +483,7 @@ pub(super) fn resolve_as<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint,
     }
     if let Some(path) = path {
         let path = revision_path(ctx, path)?;
-        rev.id = peel(&objects, rev.id, b"tree", &mut buf)?;
+        rev.id = peel(objects, rev.id, b"tree", &mut buf)?;
         let mut parts = path.split(|b| *b == b'/').peekable();
         while let Some(part) = parts.next() {
             if part.is_empty() {

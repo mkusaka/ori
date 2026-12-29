@@ -39,7 +39,12 @@ impl<R: Read, W: Write> Sideband<R, W> {
 
 // Git sideband.c:demultiplex_sideband. Prefix every physical line, not
 // just every packet: a nested server error is not a client refusal.
-fn diagnostic(style: &super::Diagnostics, out: &mut impl Write, continued: &mut bool, data: &[u8]) -> io::Result<()> {
+pub(in crate::session) fn diagnostic(
+    style: &super::Diagnostics,
+    out: &mut impl Write,
+    continued: &mut bool,
+    data: &[u8],
+) -> io::Result<()> {
     for part in data.split_inclusive(|b| matches!(b, b'\n' | b'\r')) {
         if !*continued {
             out.write_all(b"remote: ")?;

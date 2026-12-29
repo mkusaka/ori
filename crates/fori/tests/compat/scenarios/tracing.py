@@ -57,6 +57,42 @@ def pack(r):
     yield step('-C', '../replay.git', 'cat-file', '-t', head)
 
 
+def bloom(r):
+    seed(r)
+    r.setup('mv', 'a', 'b')
+    r.setup('commit', '-qm', 'rename')
+    r.write('unrelated', b'other\n')
+    r.setup('add', 'unrelated')
+    r.setup('commit', '-qm', 'other')
+    r.setup('commit-graph', 'write', '--reachable', '--changed-paths')
+    r.env['GIT_TRACE2_PERF'] = '/dev/null'
+    try:
+        for read in ('true', 'false'):
+            yield step('-c', 'commitGraph.readChangedPaths='+read, 'log', '--follow', '--format=%s', '--', 'b')
+    finally:
+        del r.env['GIT_TRACE2_PERF']
+
+
+def ignored_link(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('clone', '-q', '--ref-format='+refs, '.', 'sub')
+    r.setup('-C', 'sub', 'remote', 'remove', 'origin')
+    r.setup('submodule', 'add', './sub', 'sub')
+    r.setup('config', '-f', '.gitmodules', 'submodule.sub.ignore', 'all')
+    r.setup('add', '.gitmodules')
+    r.setup('commit', '-qm', 'ignore child')
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'next')
+    r.env['GIT_TRACE'] = '/dev/null'
+    try:
+        yield step('add', '--force', '.')
+        yield step('add', 'sub')
+        yield step('add', '--force', './sub/')
+        yield step('ls-files', '-s', 'sub')
+    finally:
+        del r.env['GIT_TRACE']
+
+
 def services(r):
     seed(r)
     r.setup('clone', '-q', '--bare', '--template=', '.', '../peer/.git')
@@ -73,4 +109,12 @@ def services(r):
         del r.env['GIT_TRACE2_EVENT'], r.env['GIT_TRACE_PACKET']
 
 
-cases = {'trace.pack': pack, 'trace.encoding': encoding, 'trace.record': record, 'trace.clone-url': clone_url, 'trace.services': services}
+cases = {
+    'trace.ignored-link': ignored_link,
+    'trace.pack': pack,
+    'trace.encoding': encoding,
+    'trace.record': record,
+    'trace.clone-url': clone_url,
+    'trace.services': services,
+    'trace.bloom': bloom,
+}

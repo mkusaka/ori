@@ -179,6 +179,7 @@ pub(crate) struct Mapping<'a, H: HashKind> {
     pub source: &'a [u8],
     pub id: Id<H>,
     pub force: bool,
+    pub wildcard: bool,
     pub entry: Entry,
     dest: Range<usize>,
 }
@@ -225,6 +226,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
             id,
             entry,
             force: spec.mode == Mode::Force,
+            wildcard: spec.wildcard(),
             dest: start..self.destinations.len(),
         });
         Ok(())
@@ -301,6 +303,9 @@ impl<'a, H: HashKind> Plan<'a, H> {
     ) -> Result<Self> {
         let mut plan = Self::default();
         let default = [Spec::fetch(b"HEAD")?];
+        // Git builtin/fetch.c:get_ref_map always merges the implicit HEAD.
+        // branch.merge for a different remote only suppresses a configured refspec.
+        let implicit_head = explicit.is_empty() && configured.is_empty() && remote.merge.is_empty();
         let specs = if !explicit.is_empty() {
             explicit
         } else if !configured.is_empty() || !remote.merge.is_empty() {
@@ -335,7 +340,8 @@ impl<'a, H: HashKind> Plan<'a, H> {
                 if !selected.map_or_else(|| spec.matches(tip.name), |name| name == tip.name) {
                     continue;
                 }
-                let merge = !explicit.is_empty()
+                let merge = implicit_head
+                    || !explicit.is_empty()
                     || merges.iter().any(|target| target.name == tip.name)
                     || (i == 0 && !spec.wildcard() && !remote.has_merge);
                 if !excluded(specs, tip.name) {
@@ -405,6 +411,7 @@ mod tests {
             source: b"HEAD",
             id: Id::<fori_core::Sha1>::null(),
             force: false,
+            wildcard: false,
             entry: Entry::Merge,
             dest: 1..5,
         };

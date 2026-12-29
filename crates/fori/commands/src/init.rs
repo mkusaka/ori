@@ -27,6 +27,7 @@ pub(crate) struct Origin<'a> {
 #[derive(Default)]
 pub(crate) struct Options<'a> {
     pub origin: Option<Origin<'a>>,
+    pub overrides: &'a [OsString],
     pub bare: bool,
     pub quiet: bool,
     pub branch: Option<&'a [u8]>,
@@ -129,7 +130,7 @@ pub(super) fn explicit(
     tree: Option<&Path>,
 ) -> Result<ExitStatus> {
     let (cwd, config, out) = (&ctx.cwd, &ctx.config, &mut ctx.out);
-    let mut options = Options::default();
+    let mut options = Options { overrides: &ctx.overrides, ..Options::default() };
     let mut args = args.iter().map(|s| s.as_bytes());
     let mut destination = None;
     let mut parse = true;
@@ -445,6 +446,45 @@ pub(crate) fn default_branch(config: &Config) -> Vec<u8> {
         .map_or_else(|| config.get("init.defaultbranch").unwrap_or(b"master").to_vec(), |s| s.as_bytes().to_vec())
 }
 
+fn branch_advice(config: &Config) -> Result<()> {
+    if config.raw("init.defaultbranch").is_some()
+        || env::var_os("GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME").is_some_and(|name| !name.is_empty())
+        || !config.boolean("advice.defaultbranchname", true)?
+    {
+        return Ok(());
+    }
+    if let Some(value) = env::var_os("GIT_ADVICE")
+        && !fori_repo::config_boolean(Some(value.as_bytes()))?
+    {
+        return Ok(());
+    }
+    let palette = crate::colour::Palette::configured(config, "advice", false)?;
+    let start = String::from_utf8_lossy(palette.slot("hint", b"\x1b[33m"));
+    let end = String::from_utf8_lossy(palette.reset());
+    // Git refs.c:default_branch_name_advice and advice.c:vadvise.
+    for line in [
+        " Using 'master' as the name for the initial branch. This default branch name",
+        " will change to \"main\" in Git 3.0. To configure the initial branch name",
+        " to use in all of your new repositories, which will suppress this warning,",
+        " call:",
+        "",
+        " \tgit config --global init.defaultBranch <name>",
+        "",
+        " Names commonly chosen instead of 'master' are 'main', 'trunk' and",
+        " 'development'. The just-created branch can be renamed via this command:",
+        "",
+        " \tgit branch -m <name>",
+    ] {
+        eprintln!("{start}hint:{line}{end}");
+    }
+    if config.raw("advice.defaultbranchname").is_none() {
+        eprintln!(
+            "{start}hint:{end}\n{start}hint: Disable this message with \"git config set --global advice.defaultBranchName false\"{end}"
+        );
+    }
+    Ok(())
+}
+
 impl Options<'_> {
     pub(crate) fn create(
         &self,
@@ -468,7 +508,9 @@ impl Options<'_> {
         if self.origin.is_none() && !self.bare && (dot.is_file() || dot.join("HEAD").is_file()) {
             let repo = fori_repo::Repository::discover_with(
                 root,
-                &fori_repo::DiscoverOptions { git_dir: Some(&dot), worktree: Some(root), overrides: &[] },
+                // Command-line includeIf.onbranch cannot be evaluated by
+                // standalone discovery until the destination HEAD is known.
+                &fori_repo::DiscoverOptions { git_dir: Some(&dot), worktree: Some(root), overrides: self.overrides },
             )?;
             let worktree = root.canonicalize().map_err(|e| Error::io("resolve", root, e))?;
             let layout = repo.layout;
@@ -506,6 +548,13 @@ impl Options<'_> {
         let head = RefName::qualified(&full)
             .map_err(|_| Error::invalid(format!("invalid branch name: {}", String::from_utf8_lossy(branch))))?;
         let old = existing_config(&git)?;
+        // A true default requires both format v1 and the new gitdir mapping;
+        // do not create a legacy repository or partially reinitialize one.
+        if config.boolean("init.defaultsubmodulepathconfig", false)?
+            || old.boolean("init.defaultsubmodulepathconfig", false)?
+        {
+            return Err(Error::unsupported("submodule path configuration extension"));
+        }
         let configured = |cfg: &Config| cfg.raw("core.sharedrepository").map(|v| shared(v.unwrap_or(b"group")));
         let explicit = self.shared.map(shared).transpose()?;
         let inherited = configured(&old).or_else(|| configured(config)).transpose()?.unwrap_or(0);
@@ -556,6 +605,9 @@ impl Options<'_> {
         if requested.is_some_and(|r| r != refs) {
             return Err(Error::invalid("attempt to reinitialize repository with different reference storage format"));
         }
+        if !existing && self.origin.is_none() && !self.quiet && self.branch.is_none() {
+            branch_advice(config)?;
+        }
         if existing && let Some(branch) = self.branch {
             eprintln!("warning: re-init: ignored --initial-branch={}", String::from_utf8_lossy(branch));
         }
@@ -580,8 +632,16 @@ impl Options<'_> {
                 planned = Some((template_entries(&source)?, source.clone()));
             }
             // The template's own config takes effect only after copying, never over a local config.
-            if explicit.is_none() && !git.join("config").exists() && source.join("config").is_file() {
-                shared = configured(&existing_config(&source)?).transpose()?.unwrap_or(inherited);
+            if !git.join("config").exists() && source.join("config").is_file() {
+                let template = existing_config(&source)?;
+                if template.boolean("init.defaultsubmodulepathconfig", false)?
+                    || template.boolean("extensions.submodulepathconfig", false)?
+                {
+                    return Err(Error::unsupported("submodule path configuration extension"));
+                }
+                if explicit.is_none() {
+                    shared = configured(&template).transpose()?.unwrap_or(inherited);
+                }
             }
         }
         let external = if self.origin.is_none() { env::var_os("GIT_OBJECT_DIRECTORY") } else { None };
@@ -660,20 +720,41 @@ impl Options<'_> {
         let file = git.join("config");
         // Config edits preserve the mode of an existing or freshly copied config.
         let new_config = shared != 0 && !file.try_exists().map_err(|e| Error::io("stat", &file, e))?;
-        let set = |key: &[u8], value: &[u8]| {
+        let edit = |key: &[u8], value: Option<&[u8]>| {
             config::edit::apply(
                 &file,
-                config::Request::Pair {
-                    key,
-                    value: Some(value),
-                    matcher: config::Matcher::Any,
-                    all: true,
-                    append: false,
-                },
+                config::Request::Pair { key, value, matcher: config::Matcher::Any, all: true, append: false },
             )
             .map(|_| ())
         };
-        if !existing {
+        let set = |key: &[u8], value: &[u8]| edit(key, Some(value));
+        if existing {
+            // Git setup.c: remove redundant backend keys before lowering
+            // the version. Other v1-only extensions must remain readable.
+            let mut removed = false;
+            for (key, default) in [
+                ("extensions.objectstorage", payload.is_none()),
+                ("extensions.refstorage", refs == RefStorage::Files),
+                ("extensions.objectformat", format == Format::Sha1),
+            ] {
+                if default && old.raw(key).is_some() {
+                    edit(key.as_bytes(), None)?;
+                    removed = true;
+                }
+            }
+            if removed
+                && format == Format::Sha1
+                && refs == RefStorage::Files
+                && payload.is_none()
+                && !existing_config(&git)?.entries().any(|(_, key, _)| {
+                    key.strip_prefix(b"extensions.").is_some_and(|ext| {
+                        !matches!(ext, b"noop" | b"preciousobjects" | b"partialclone" | b"worktreeconfig")
+                    })
+                })
+            {
+                set(b"core.repositoryformatversion", b"0")?;
+            }
+        } else {
             if format == Format::Sha256 && self.origin.is_none() {
                 set(b"extensions.objectformat", b"sha256")?;
             }

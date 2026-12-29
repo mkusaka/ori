@@ -273,11 +273,8 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let advise = ctx.repo.config.boolean("advice.diverging", true)?;
     let colors = ctx.colour("advice")?;
     merge::preflight_pull(ctx, &opts.merge)?;
-    if opts.recurse
-        && !opts.dry
-        && (opts.rebase == Some(true) || opts.ff == Some(Ff::Never) || opts.autostash == Some(true))
-    {
-        return Err(Error::unsupported("recursive pull with rebase, autostash or forced merge"));
+    if opts.recurse && !opts.dry && (opts.ff == Some(Ff::Never) || opts.autostash == Some(true)) {
+        return Err(Error::unsupported("recursive pull with autostash or forced merge"));
     }
     let mut fork = None;
     if opts.rebase == Some(true) {
@@ -306,7 +303,24 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     if opts.recurse && update_current {
         return Err(Error::unsupported("recursive pull updating checked out branch"));
     }
-    match fetch::run_as(ctx, &opts.fetch, &action, opts.recurse && !opts.dry) {
+    let integration = if opts.dry {
+        fetch::Integration::None
+    } else if !opts.recurse {
+        let index = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let mut mode = fetch::Integration::None;
+        for slot in index.index.slots() {
+            if index.index.entry(slot)?.mode == 0o160000 {
+                mode = fetch::Integration::ProtectGitlinks;
+                break;
+            }
+        }
+        mode
+    } else if opts.rebase == Some(true) {
+        fetch::Integration::Rebase
+    } else {
+        fetch::Integration::Merge
+    };
+    match fetch::run_as(ctx, &opts.fetch, &action, integration) {
         Ok(ExitStatus::Success) if opts.dry => return Ok(ExitStatus::Success),
         Ok(ExitStatus::Success) => (),
         Ok(_) => return Ok(ExitStatus::Failure),

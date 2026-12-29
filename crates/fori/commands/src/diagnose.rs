@@ -2,7 +2,7 @@
 //! when collecting optional repository metadata for a report.
 use crate::{
     Context, ExitStatus, archive,
-    bugreport::{Mode, Options, VERSION},
+    bugreport::{Mode, Options},
     output_error,
 };
 use fori_core::{Error, Result};
@@ -142,7 +142,8 @@ pub(super) fn create(ctx: &mut Context<'_>, opts: &Options, mode: Mode) -> Resul
     let stat = fs::statvfs(root).map_err(|e| Error::io("statvfs", root, e.into()))?;
     let available = stat.f_bavail.saturating_mul(stat.f_frsize);
     let log = format!(
-        "Collecting diagnostic info\n\n{VERSION}Repository root: {}\nAvailable space: {available} bytes\n",
+        "Collecting diagnostic info\n\n{}Repository root: {}\nAvailable space: {available} bytes\n",
+        crate::version::build_options(),
         root.display()
     );
     let (packs, loose) = statistics(&layout.objects_dir)?;
@@ -176,7 +177,9 @@ pub(super) fn create(ctx: &mut Context<'_>, opts: &Options, mode: Mode) -> Resul
     )
     .map_err(|e| Error::io("create", &path, e.into()))?;
     ctx.out.write_all(log.as_bytes()).map_err(output_error)?;
-    File::from(fd).write_all(&zip).map_err(|e| Error::io("write", &path, e))?;
+    let mut file = File::from(fd);
+    file.write_all(&zip).map_err(|e| Error::io("write", &path, e))?;
+    fori_core::close(file).map_err(|e| Error::io("close", &path, e))?;
     eprintln!("\nDiagnostics complete.\nAll of the gathered info is captured in '{}'", relative.display());
     Ok(())
 }

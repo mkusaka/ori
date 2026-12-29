@@ -195,7 +195,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 fn display<H: HashKind>(ctx: &mut Context<'_>, verbose: bool) -> Result<ExitStatus> {
-    let store = refs::store::<H>(ctx)?;
+    let store = crate::revision::display_refs::<H>(&ctx.repo.layout)?;
     let objects = ctx.objects::<H>()?;
     let min = crate::revision::minimum(&ctx.repo.config, &objects)?;
     let quote = ctx.repo.config.boolean("core.quotepath", true)?;
@@ -260,7 +260,7 @@ fn display<H: HashKind>(ctx: &mut Context<'_>, verbose: bool) -> Result<ExitStat
 }
 
 fn list<H: HashKind>(ctx: &mut Context<'_>, zero: bool) -> Result<ExitStatus> {
-    let store = refs::store::<H>(ctx)?;
+    let store = crate::revision::display_refs::<H>(&ctx.repo.layout)?;
     let mut out = Vec::new();
     let end = if zero { 0 } else { b'\n' };
     for wt in registrations(ctx)? {

@@ -19,6 +19,7 @@ pub(super) struct Paths<H: HashKind> {
     trie: trie::Trie<H>,
     choices: HashMap<Position, Choice>,
     pub skipped: usize,
+    bloom: Option<fori_core::trace::Bloom>,
     pub(super) rewritten: HashMap<Position, std::ops::Range<usize>>,
     pub(super) edges: Vec<Position>,
 }
@@ -30,7 +31,7 @@ impl<H: HashKind> Paths<H> {
         bottom: &[Id<H>],
         history: &mut History<'_, H>,
     ) -> Result<Self> {
-        let mut paths = Self::default();
+        let mut paths = Self { bloom: fori_core::trace::bloom(), ..Default::default() };
         if history.decorated.is_some() || history.tree_filter.is_some() || !options.paths.is_empty() {
             paths.trie = trie::Trie::compile(&options.paths)?;
             paths.irrelevant.clone_from(excluded);
@@ -40,6 +41,37 @@ impl<H: HashKind> Paths<H> {
             }
         }
         Ok(paths)
+    }
+
+    fn probe(&mut self, history: &History<'_, H>, id: Id<H>, path: &[u8]) -> Option<bool> {
+        if history.changed_paths == 0 || path.is_empty() {
+            return None;
+        }
+        let filter = history
+            .graph()?
+            .filter(id)
+            .filter(|f| history.changed_paths == -1 || i64::from(f.version()) == history.changed_paths);
+        let result = filter.map(|filter| filter.maybe_changed(path));
+        if result == Some(false) {
+            self.skipped = self.skipped.saturating_add(1);
+        }
+        if let Some(stats) = &mut self.bloom {
+            let counter = match result {
+                None => &mut stats.missing,
+                Some(false) => &mut stats.negative,
+                Some(true) => &mut stats.maybe,
+            };
+            *counter = counter.saturating_add(1);
+        }
+        result
+    }
+
+    fn unchanged(&mut self, probe: Option<bool>) {
+        if probe == Some(true)
+            && let Some(stats) = &mut self.bloom
+        {
+            stats.false_positive = stats.false_positive.saturating_add(1);
+        }
     }
 
     fn same(
@@ -71,8 +103,8 @@ impl<H: HashKind> Paths<H> {
             if path.is_empty() {
                 return Ok(old.is_none() && tree == fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?);
             }
-            if first && history.graph().and_then(|g| g.filter(id)).is_some_and(|f| !f.maybe_changed(path)) {
-                self.skipped = self.skipped.saturating_add(1);
+            let probe = if first { self.probe(history, id, path) } else { None };
+            if probe == Some(false) {
                 continue;
             }
             let before = match old {
@@ -82,6 +114,7 @@ impl<H: HashKind> Paths<H> {
             if before != self.trie.item(history, tree, i)? {
                 return Ok(false);
             }
+            self.unchanged(probe);
         }
         Ok(true)
     }
@@ -123,5 +156,26 @@ impl<H: HashKind> Paths<H> {
             self.choices.insert(pos, choice.clone());
         }
         Ok(choice)
+    }
+}
+
+impl<H: HashKind> super::Walk<'_, '_, H> {
+    /// A rename changes the literal path for the next commit, so probe it
+    /// here rather than compiling one fixed path at the start of the walk.
+    pub fn follow_change(
+        &mut self,
+        id: Id<H>,
+        path: &mut Vec<u8>,
+        compare: impl FnOnce(&mut Vec<u8>) -> Result<bool>,
+    ) -> Result<bool> {
+        let probe = self.paths.probe(self.history, id, path);
+        if probe == Some(false) {
+            return Ok(false);
+        }
+        let changed = compare(path)?;
+        if !changed {
+            self.paths.unchanged(probe);
+        }
+        Ok(changed)
     }
 }

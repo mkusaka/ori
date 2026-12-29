@@ -74,7 +74,9 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
             Ok(())
         })?;
     }
-    let sparse = ctx.repo.layout.worktree.is_some() && ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    let sparse = ctx.repo.layout.worktree.is_some()
+        && ctx.repo.config.boolean("core.sparsecheckout", false)?
+        && !ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?;
     if !(opts.deleted || opts.modified || sparse && opts.cached && (opts.tags || opts.valid)) {
         return Ok(dirty);
     }

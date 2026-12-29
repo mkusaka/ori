@@ -34,7 +34,7 @@ pub(super) fn observe<H: HashKind>(
     let mut cmd = std::process::Command::new("/bin/sh");
     cmd.arg("-c").arg(OsStr::from_bytes(command)).current_dir(ctx.root()?);
     ctx.repo.child_env(&mut cmd);
-    let result = cmd.status().map_err(|e| Error::io("exec", "/bin/sh", e))?;
+    let result = fori_core::child::status(&mut cmd, "exec").map_err(|e| Error::io("exec", "/bin/sh", e))?;
     let current = machine
         .refs
         .resolve(fori_refs::RefName::new(b"HEAD")?)?

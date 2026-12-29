@@ -4,10 +4,10 @@ use crate::{
     effects::index::{Action, LockedIndex, Updates},
     stage::Snapshot,
 };
-use fori_core::{Error, Format, HashKind, ObjectKind, RepoPath, Result, Sha1, Sha256};
+use fori_core::{Error, Format, HashKind, Id, ObjectKind, RepoPath, Result, Sha1, Sha256};
 use fori_diff::Item;
 use fori_index::{Comparison, StatData};
-use fori_odb::{Batch, Body};
+use fori_odb::{Batch, Body, ObjectStore};
 use fori_work::{
     SnapshotAttributes,
     checkout::{Decision, Disk, Mode, PathState, Plan, Smudge, Trees, Worktree, plan},
@@ -64,8 +64,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.stage != 0 && opts.update {
         return Err(Error::unsupported("checkout-index refresh of conflict stages"));
     }
-    if ctx.repo.config.boolean("core.sparsecheckout", false)? {
-        return Err(Error::unsupported("sparse checkout"));
+    if opts.update && ctx.repo.config.boolean("core.sparsecheckout", false)? {
+        return Err(Error::unsupported("checkout-index refresh during sparse checkout"));
     }
     match ctx.repo.layout.format {
         Format::Sha1 => checkout::<Sha1>(ctx, opts),
@@ -144,33 +144,70 @@ fn check_link_aliases<H: HashKind>(entries: &[fori_index::Entry<'_, H>]) -> Resu
 
 fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
-    let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let mut snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let names = opts.paths.iter().map(|name| normalize(ctx, name)).collect::<Result<Vec<_>>>()?;
+    let probe = ctx.repo.config.boolean("core.sparsecheckout", false)?
+        && !ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?;
+    let mut expand = false;
+    if snapshot.index.extension(b"sdir").is_some() {
+        if opts.update {
+            return Err(Error::unsupported("checkout-index refresh with sparse directories"));
+        }
+        for slot in snapshot.index.slots() {
+            let entry = snapshot.index.entry(slot)?;
+            if entry.mode != 0o040000 {
+                continue;
+            }
+            // Naming the directory itself is an error, not a request to
+            // recursively check out its contents.
+            let dir = entry.path.strip_suffix(b"/").ok_or_else(|| Error::corrupt("sparse directory"))?;
+            if (opts.all && opts.ignore_skip)
+                || names.iter().any(|name| name.starts_with(entry.path) && name.as_slice() != entry.path)
+                || (probe && tree.stat(RepoPath::new(dir)?)?.is_some())
+            {
+                expand = true;
+                break;
+            }
+        }
+        if expand {
+            snapshot = crate::sparse_checkout::read_expanded(ctx)?.0;
+            if ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+                crate::sparse_checkout::expansion_advice(ctx);
+            }
+        }
+    }
     let base = &snapshot;
+    let selected = |entry: fori_index::Entry<'_, H>| -> Result<bool> {
+        Ok(entry.mode != 0o040000
+            && (opts.ignore_skip
+                || !entry.flags.skip_worktree
+                || (probe && tree.stat(RepoPath::new(entry.path)?)?.is_some())))
+    };
     let mut entries = Vec::new();
     let mut status = ExitStatus::Success;
     let prefix = ctx.repo.layout.prefix.as_slice();
     if opts.all {
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
-            if entry.stage == opts.stage
-                && entry.path.starts_with(prefix)
-                && (opts.ignore_skip || !entry.flags.skip_worktree)
-            {
+            if entry.stage == opts.stage && entry.path.starts_with(prefix) && selected(entry)? {
                 entries.push(entry);
             }
         }
     } else {
         let mut cursor = base.index.cursor();
-        for name in opts.paths {
-            let path = normalize(ctx, name)?;
+        for path in names {
             let entry = cursor.get(&path, opts.stage)?;
-            if let Some(selected) = entry.filter(|e| opts.ignore_skip || !e.flags.skip_worktree) {
-                entries.push(selected);
+            if let Some(e) = entry
+                && selected(e)?
+            {
+                entries.push(e);
                 continue;
             }
             status = ExitStatus::Failure;
             if !opts.quiet {
-                let reason = if entry.is_some() {
+                let reason = if entry.is_some_and(|e| e.mode == 0o040000) {
+                    "is a sparse directory".to_owned()
+                } else if entry.is_some() {
                     "has skip-worktree enabled; use '--ignore-skip-worktree-bits' to checkout".to_owned()
                 } else if cursor.get(&path, 0)?.is_some()
                     || cursor.get(&path, 1)?.is_some()
@@ -195,11 +232,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     }
     let policy = if opts.update { crate::effects::index::policy(ctx)? } else { ctx.repo.policies()?.stat };
     let store = ctx.objects::<H>()?;
-    let mut cleaner =
-        fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, data| match store.read(id, data)? {
-            ObjectKind::Blob => Ok(()),
-            _ => Err(Error::corrupt("expected attribute blob")),
-        })?;
+    let mut cleaner = fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, blobs(&store, "expected attribute blob"))?;
     let empty = fori_core::hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut data = Vec::new();
     let mut paths = Vec::<PathState<'_, H>>::new();
@@ -291,6 +324,25 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     Ok(status)
 }
 
+pub(super) fn blobs<H: HashKind>(
+    store: &ObjectStore<H>,
+    error: &'static str,
+) -> impl FnMut(&Id<H>, &mut Vec<u8>) -> Result<()> {
+    move |id, data| match store.read(id, data)? {
+        ObjectKind::Blob => Ok(()),
+        _ => Err(Error::corrupt(error)),
+    }
+}
+
+pub(super) fn protection(ctx: &Context<'_>) -> Result<(bool, bool)> {
+    let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
+    let ntfs = ctx.repo.config.boolean("core.protectntfs", true)?;
+    if (cfg!(target_os = "macos") && !hfs) || !ntfs {
+        return Err(Error::unsupported("checkout relaxed filesystem protection"));
+    }
+    Ok((hfs, ntfs))
+}
+
 /// Commands that must first create a branch, registration or stash commit
 /// cannot wait until the index reservation to validate conversion policy.
 pub(super) fn preflight_tree<H: HashKind>(
@@ -299,11 +351,7 @@ pub(super) fn preflight_tree<H: HashKind>(
     tree: fori_core::Id<H>,
 ) -> Result<()> {
     crate::effects::index::check_write_config(ctx)?;
-    let hfs = ctx.repo.config.boolean("core.protecthfs", cfg!(target_os = "macos"))?;
-    let ntfs = ctx.repo.config.boolean("core.protectntfs", true)?;
-    if (cfg!(target_os = "macos") && !hfs) || !ntfs {
-        return Err(Error::unsupported("checkout relaxed filesystem protection"));
-    }
+    let (hfs, ntfs) = protection(ctx)?;
     let mut reader = objects.reader();
     let mut attrs = SnapshotAttributes::from_tree(&ctx.repo, tree, |id, buf| reader.read(id, buf))?;
     let config = &ctx.repo.policies()?.conversion;
@@ -360,14 +408,7 @@ pub(super) fn prepare_paths<H: HashKind>(
     // A path checkout reads local attributes, unlike a branch transition
     // which must take attributes from the incoming tree.
     let mut local = worktree_attributes
-        .then(|| {
-            fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| {
-                if store.read(id, buf)? != ObjectKind::Blob {
-                    return Err(Error::corrupt("expected attribute blob"));
-                }
-                Ok(())
-            })
-        })
+        .then(|| fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, blobs(store, "expected attribute blob")))
         .transpose()?;
     let mut reader = store.reader();
     let config = &ctx.repo.policies()?.conversion;

@@ -95,6 +95,18 @@ fn execute(ctx: &mut Command<'_>, args: &[OsString]) -> Result<ExitStatus> {
             eprintln!("error: could not lock config file {}: File exists", display.display());
             return Ok(ExitStatus::Negative);
         }
+        Err(ref e) if let fori_core::Reason::Io { action: "create", source, .. } = e.reason() => {
+            // config.c distinguishes failure to take the lock from a failed
+            // write to an already locked file (CONFIG_NO_LOCK vs 4).
+            if matches!(action, Action::Rename | Action::Remove) {
+                eprintln!("error: could not lock config file {}", display.display());
+            } else {
+                let message = source.to_string();
+                let reason = message.split_once(" (os error ").map_or(message.as_str(), |(text, _)| text);
+                eprintln!("error: could not lock config file {}: {reason}", display.display());
+            }
+            return Ok(ExitStatus::Negative);
+        }
         Err(e) if matches!(e.reason(), fori_core::Reason::Io { .. }) => {
             eprintln!("error: {e}");
             return Ok(ExitStatus::ConfigWrite);
