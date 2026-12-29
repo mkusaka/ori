@@ -416,7 +416,7 @@ fn execute<'a, H: HashKind>(
                     }
                     let committer = ctx.repo.config.committer()?;
                     refs::log_policy(ctx)?;
-                    restore(ctx, &objects, &*refs, original)?;
+                    restore(ctx, &objects, &*refs, head, original)?;
                     if let Some(before) = head {
                         let edit = Edit {
                             name: RefName::new(b"HEAD")?,
@@ -617,13 +617,56 @@ fn restore<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     refs: &dyn RefStore<H>,
+    head: Option<Id<H>>,
     target: Option<Id<H>>,
 ) -> Result<()> {
     let tree = match target {
         Some(id) => revision::tree(objects, id, &mut Vec::new())?,
         None => fori_core::hash_object(ObjectKind::Tree, b"")?,
     };
-    refresh(ctx, objects)?;
+    let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    // Git clean_index writes an intermediate tree: conflicts reset to HEAD,
+    // clean paths still staged. Do not publish an intermediate index.
+    let mut pending = None;
+    if snapshot.index.conflicts().next().is_some() {
+        use fori_index::{Edit, Entry};
+        let ours = head.map(|id| revision::tree(objects, id, &mut Vec::new())).transpose()?;
+        let mut conflicts = Vec::new();
+        let mut staged = false;
+        fori_diff::staged(&Store(objects), ours, &snapshot.index, fori_diff::Intent::Show, |change| {
+            if change.unmerged {
+                conflicts.push((change.path.to_vec(), change.before));
+            } else {
+                staged = true;
+            }
+            Ok(())
+        })?;
+        if staged {
+            let edits = conflicts
+                .iter()
+                .map(|(path, item)| match item {
+                    Some(item) => Edit::Put(Entry {
+                        path,
+                        id: item.id,
+                        mode: item.mode,
+                        stage: 0,
+                        flags: Default::default(),
+                        stat: Default::default(),
+                    }),
+                    None => Edit::Remove(path),
+                })
+                .collect::<Vec<_>>();
+            let plan = snapshot.index.splice(&edits, &Default::default())?;
+            pending = Some(crate::stage::prepare_trees(objects, &plan)?);
+        }
+    }
+    // A staged resolution may still match the worktree after its stat data expired.
+    if let Some(path) = sequence::refresh_snapshot(ctx, objects, snapshot)?.blocked {
+        return Err(Reason::Locked(path).into());
+    }
+    if let Some(tree) = pending {
+        tree.objects.commit()?;
+    }
     if !crate::switch::restore_saved(ctx, objects, tree, crate::switch::Operation::Merge)? {
         return Err(Error::invalid("failed to clean index"));
     }
@@ -716,7 +759,7 @@ impl<H: HashKind> Session<'_, H> {
         invalid: Option<Error>,
     ) -> Result<ExitStatus> {
         if opts.action == Action::Skip {
-            restore(ctx, self.objects, self.refs, self.head)?;
+            restore(ctx, self.objects, self.refs, self.head, self.head)?;
             if self.state.last != 0 {
                 self.state.advance(ctx, self.head)?;
             }
@@ -772,46 +815,8 @@ impl<H: HashKind> Session<'_, H> {
                 }
                 let status = match patch.apply_mail::<H>(ctx, subject)? {
                     MailResult::Direct(status) => status,
-                    MailResult::ThreeWay(status) => {
-                        if status == ExitStatus::Failure {
-                            let image = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-                            if image.index.conflicts().next().is_some() {
-                                eprintln!("error: Failed to merge in the changes.");
-                            }
-                            if !self.state.quiet {
-                                let mut paths = std::collections::BTreeMap::new();
-                                for slot in image.index.conflicts() {
-                                    let entry = image.index.entry(slot)?;
-                                    *paths.entry(entry.path).or_insert(0u8) |= 1u8 << entry.stage;
-                                }
-                                ctx.line(b"Using index info to reconstruct a base tree...")?;
-                                if !paths.is_empty() {
-                                    for (&path, mask) in &paths {
-                                        if mask & 2 != 0 {
-                                            let mut line = b"M\t".to_vec();
-                                            fori_diff::quote_path(
-                                                &mut line,
-                                                path,
-                                                ctx.repo.config.boolean("core.quotepath", true)?,
-                                            );
-                                            ctx.line(&line)?;
-                                        }
-                                    }
-                                    ctx.line(b"Falling back to patching base and 3-way merge...")?;
-                                    for (path, mask) in paths {
-                                        if mask & 12 == 12 {
-                                            ctx.line(&[b"Auto-merging ".as_slice(), path].concat())?;
-                                            let kind: &[u8] = if mask & 2 == 0 { b"add/add" } else { b"content" };
-                                            ctx.line(&[b"CONFLICT (", kind, b"): Merge conflict in ", path].concat())?;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if status == ExitStatus::Success && !quiet {
-                            ctx.line(b"Using index info to reconstruct a base tree...")?;
-                            ctx.line(b"Falling back to patching base and 3-way merge...")?;
-                        }
+                    MailResult::ThreeWay(status, progress) => {
+                        progress.report(ctx, subject, status, quiet)?;
                         // A successful three-way fallback can produce exactly
                         // HEAD. Skip only this case, before commit hooks; an
                         // empty user resolution still needs explicit action.

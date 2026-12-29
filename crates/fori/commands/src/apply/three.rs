@@ -1,4 +1,4 @@
-use super::{Options, image::Image, parse::Patch};
+use super::{Options, image::Image, mail::Review, parse::Patch};
 use fori_core::{Error, HashKind, ObjectKind, Result};
 use fori_diff::text::merge::{Merger, Settings};
 use fori_odb::{ObjectStore, Prefix};
@@ -26,7 +26,11 @@ pub(super) fn attempt<H: HashKind>(
     let notes = &mut plan.notes;
     if !opts.three
         || patch.new.is_none()
-        || patch.old != patch.new && !patch.copy && patch.hunks.is_empty() && patch.binary.is_none()
+        || patch.old != patch.new
+            && !patch.copy
+            && patch.hunks.is_empty()
+            && patch.binary.is_none()
+            && !(patch.old.is_none() && opts.mail_subject.is_some())
     {
         return Ok(None);
     }
@@ -67,6 +71,7 @@ pub(super) fn attempt<H: HashKind>(
         (image.finish(), errors)
     };
     let Some(ours) = ours else {
+        plan.progress.paths.insert(patch.name()?.to_vec(), Review::Deleted);
         // A modify/delete conflict has no stage two. Keep the incoming
         // version in the worktree so the user can resolve it explicitly.
         return Ok(Some(Merged {
@@ -76,7 +81,7 @@ pub(super) fn attempt<H: HashKind>(
         }));
     };
     let settings = Settings {
-        base: b"base",
+        base: if opts.mail_subject.is_some() { b"constructed fake ancestor" } else { b"base" },
         ours: if opts.mail_subject.is_some() { b"HEAD" } else { b"ours" },
         theirs: opts.mail_subject.as_deref().unwrap_or(b"theirs"),
         style: opts.style,
@@ -91,6 +96,20 @@ pub(super) fn attempt<H: HashKind>(
     } else {
         Merger::default().merge(&base, ours, &incoming, settings)
     };
+    if opts.mail_subject.is_some() {
+        let review = match (patch.old.is_none(), result.conflicts != 0) {
+            (true, _) if ours == incoming => None,
+            (true, true) => Some(Review::AddConflict),
+            (true, false) => Some(Review::AddMerged),
+            (false, _) if base == ours => None,
+            (false, true) => Some(Review::ContentConflict),
+            (false, false) if base != incoming && ours != incoming => Some(Review::Merged),
+            _ => Some(Review::Modified),
+        };
+        if let Some(review) = review {
+            plan.progress.paths.insert(patch.name()?.to_vec(), review);
+        }
+    }
     let conflict = (result.conflicts != 0).then(|| (base, Some(ours.to_vec())));
     if !opts.quiet {
         let name = String::from_utf8_lossy(patch.name()?);
