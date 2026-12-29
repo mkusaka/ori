@@ -66,14 +66,36 @@ def io_jobs(linux):
     yield dict(os='ubuntu-24.04', shard='volume', writers='')
 
 
+# Combined GF and FG seconds in mixed-sequence-2, by hash and ref backend.
+SEQUENCE_COST = {
+    'sha1-reftable': {'detach': 46, 'cherry-pick': 81, 'revert': 75, 'rebase': 166, 'apply': 126, 'am': 84},
+    'sha256-reftable': {'detach': 42, 'cherry-pick': 100, 'revert': 74, 'rebase': 179, 'apply': 136, 'am': 69},
+    'sha256-files': {'detach': 27, 'cherry-pick': 41, 'revert': 41, 'rebase': 72, 'apply': 67, 'am': 67},
+    'sha1-files': {'detach': 24, 'cherry-pick': 39, 'revert': 39, 'rebase': 87, 'apply': 66, 'am': 48},
+}
+
+
+def sequence_jobs(kinds):
+    from sequence_interrupt import CASES
+
+    # Four pairs per job. New cases get a slot even without measurements.
+    tasks = [(SEQUENCE_COST[kind].get(case, 75), kind, case) for kind in kinds for case in CASES]
+    loads = [0] * ((len(tasks) + 3) // 4)
+    jobs = [dict(shard=i, pairs=[]) for i in range(len(loads))]
+    for cost, kind, case in sorted(tasks, key=lambda task: -task[0]):
+        available = (i for i, job in enumerate(jobs) if len(job['pairs']) < 4)
+        index = min(available, key=loads.__getitem__)
+        jobs[index]['pairs'].append(dict(kind=kind, case=case))
+        loads[index] += cost
+    return jobs
+
+
 def plan(event, part, kinds, systems, seeds, ref='', *, x64=False):
     linux = 'ubuntu-24.04' if x64 else 'ubuntu-24.04-arm'
     parts = ('races', 'kills', 'series')
     if (event == 'push' and ref.startswith('fori-ci/mixed-sequence-')) or (event != 'push' and part == 'sequence'):
-        from sequence_interrupt import CASES
         selected = KINDS if event == 'push' else select(kinds, KINDS)
-        return {'sequence': {'include': [dict(kind=k, case=c, producer=p)
-                                         for k in selected for c in CASES for p in ('GF', 'FG')]}}
+        return {'sequence': {'include': sequence_jobs(selected)}}
     if event == 'push' and ref.startswith('fori-ci/mixed-io-'):
         return {'io': {'include': list(io_jobs(linux))}}
     if (event == 'push' and ref.startswith('fori-ci/mixed-effects-')) or (event != 'push' and part == 'effects'):

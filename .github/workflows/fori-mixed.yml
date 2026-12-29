@@ -231,8 +231,10 @@ jobs:
           path: clients.tar
   sequence:
     needs: [plan, sequence-tools]
+    name: sequence shard ${{ matrix.shard }}
     runs-on: *linux
-    timeout-minutes: 10
+    # Eight independent ten-minute slots plus checkout and client verification.
+    timeout-minutes: 90
     strategy:
       max-parallel: 6
       fail-fast: false
@@ -242,18 +244,79 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: sequence-tools
-      - shell: bash
+      - id: clients
+        shell: bash
         run: |
           mkdir -p "$HOME/fori-work"
           tar -C "$HOME/fori-work" -xf clients.tar
           bash crates/fori/ci/upstream.sh --verify
-          export FORI="$HOME/fori-work/fori" FORI_GIT="$HOME/fori-work/upstream-install/bin/git"
-          python3 -Bu "$SUITE/sequence_interrupt.py" '${{ matrix.kind }}' --case '${{ matrix.case }}' --producer '${{ matrix.producer }}' | tee sequence.jsonl
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+          test -x "$HOME/fori-work/fori"
+          echo "FORI=$HOME/fori-work/fori" >> "$GITHUB_ENV"
+          echo "FORI_GIT=$HOME/fori-work/upstream-install/bin/git" >> "$GITHUB_ENV"
+      - name: ${{ matrix.pairs[0].kind }} ${{ matrix.pairs[0].case }} GF
+        if: &first ${{ !cancelled() && steps.clients.outcome == 'success' && matrix.pairs[0].case != '' }}
+        timeout-minutes: 10
+        uses: ./crates/fori/ci/sequence
         with:
-          name: sequence-${{ matrix.kind }}-${{ matrix.case }}-${{ matrix.producer }}
-          path: sequence.jsonl
+          kind: ${{ matrix.pairs[0].kind }}
+          case: ${{ matrix.pairs[0].case }}
+          producer: GF
+      - name: ${{ matrix.pairs[0].kind }} ${{ matrix.pairs[0].case }} FG
+        if: *first
+        timeout-minutes: 10
+        uses: ./crates/fori/ci/sequence
+        with:
+          kind: ${{ matrix.pairs[0].kind }}
+          case: ${{ matrix.pairs[0].case }}
+          producer: FG
+      - name: ${{ matrix.pairs[1].kind }} ${{ matrix.pairs[1].case }} GF
+        if: &second ${{ !cancelled() && steps.clients.outcome == 'success' && matrix.pairs[1].case != '' }}
+        timeout-minutes: 10
+        uses: ./crates/fori/ci/sequence
+        with:
+          kind: ${{ matrix.pairs[1].kind }}
+          case: ${{ matrix.pairs[1].case }}
+          producer: GF
+      - name: ${{ matrix.pairs[1].kind }} ${{ matrix.pairs[1].case }} FG
+        if: *second
+        timeout-minutes: 10
+        uses: ./crates/fori/ci/sequence
+        with:
+          kind: ${{ matrix.pairs[1].kind }}
+          case: ${{ matrix.pairs[1].case }}
+          producer: FG
+      - name: ${{ matrix.pairs[2].kind }} ${{ matrix.pairs[2].case }} GF
+        if: &third ${{ !cancelled() && steps.clients.outcome == 'success' && matrix.pairs[2].case != '' }}
+        timeout-minutes: 10
+        uses: ./crates/fori/ci/sequence
+        with:
+          kind: ${{ matrix.pairs[2].kind }}
+          case: ${{ matrix.pairs[2].case }}
+          producer: GF
+      - name: ${{ matrix.pairs[2].kind }} ${{ matrix.pairs[2].case }} FG
+        if: *third
+        timeout-minutes: 10
+        uses: ./crates/fori/ci/sequence
+        with:
+          kind: ${{ matrix.pairs[2].kind }}
+          case: ${{ matrix.pairs[2].case }}
+          producer: FG
+      - name: ${{ matrix.pairs[3].kind }} ${{ matrix.pairs[3].case }} GF
+        if: &fourth ${{ !cancelled() && steps.clients.outcome == 'success' && matrix.pairs[3].case != '' }}
+        timeout-minutes: 10
+        uses: ./crates/fori/ci/sequence
+        with:
+          kind: ${{ matrix.pairs[3].kind }}
+          case: ${{ matrix.pairs[3].case }}
+          producer: GF
+      - name: ${{ matrix.pairs[3].kind }} ${{ matrix.pairs[3].case }} FG
+        if: *fourth
+        timeout-minutes: 10
+        uses: ./crates/fori/ci/sequence
+        with:
+          kind: ${{ matrix.pairs[3].kind }}
+          case: ${{ matrix.pairs[3].case }}
+          producer: FG
   kills:
     needs: [plan, writer-x64-tools]
     if: needs.plan.outputs.kills_x64 != ''
