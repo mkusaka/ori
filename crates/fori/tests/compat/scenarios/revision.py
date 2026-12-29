@@ -109,6 +109,49 @@ def object_modes(r):
     yield step('rev-list', '--objects', 'HEAD', '--not', '--indexed-objects')
 
 
+def filters(r):
+    seed(r)
+    r.write('pattern', b'/z/\n')
+    r.write('d/deep/file', b'shared\n')
+    r.write('z/file', b'shared\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'paths')
+    for spec in ('tree:0', 'tree:2', 'tree:3', 'blob:none', 'blob:limit=6', 'object:type=blob',
+                 'sparse:oid=HEAD:pattern', 'combine:tree%3a2+blob:none'):
+        yield step('rev-list', '--objects', '--filter=' + spec, 'HEAD')
+    yield step('rev-list', '--objects', '--filter=tree:2', '--filter=blob:none', 'HEAD')
+    yield step('rev-list', '--objects', '--filter=combine:tree:1+combine:blob:none%2btree:0', 'HEAD')
+    yield step('rev-list', '--objects', '--filter=tree:0', '--filter-provided-objects', 'HEAD:a')
+    yield step('rev-list', '--objects', '--filter=blob:none', 'HEAD', 'HEAD:a')
+    yield step('rev-list', '--objects', '--filter=object:type=tree', '--count', 'HEAD')
+    yield step('rev-list', '--objects', '--filter=object:type=tree', '--filter-provided-objects', 'HEAD')
+    yield step('rev-list', '--objects', '--filter=blob:none', '--filter-provided-objects', 'HEAD:a')
+    yield step('rev-list', '--objects', '--filter=tree:0', '--stdin', data=b'HEAD\n')
+    yield step('rev-list', '--objects', '--quiet', '--filter-print-omitted', '--filter=blob:none', 'HEAD^')
+
+
+def search(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('commit', '--allow-empty', '-qm', 'another')
+    yield step('rev-list', '--author=.', '--grep', 'second', 'HEAD')
+    yield step('rev-list', '--grep=SECOND', '-i', '--count', 'HEAD')
+    yield step('rev-list', '--header', '--fixed-strings', '--author=', '--skip=1', '--max-count=1', 'HEAD')
+    yield step('rev-list', '--pretty=%H', '--maximal-only', 'HEAD^', 'HEAD')
+    yield step('log', '--sparse', '--graph', '--format=%s', '--', 'a')
+
+
+def pulls(r):
+    seed(r)
+    r.setup('checkout', '-qb', 'side')
+    r.write('a', b'side\n')
+    r.setup('commit', '-qam', 'side')
+    r.setup('checkout', '-q', 'main')
+    r.setup('merge', '-q', '--no-ff', '-m', 'pull', 'side')
+    yield step('log', '--show-pulls', '--parents', '--format=%H %P', '--', 'a')
+    yield step('log', '--show-pulls', '--simplify-merges', '--graph', '--format=%s', '--', 'a')
+
+
 def broken_quote(r):
     r.setup('init', '-q', '--bare', '--object-format=' + r.algo, '"alt')
     oid = r.setup('-C', '"alt', 'hash-object', '-w', '--stdin', data=b'other').strip().decode()
@@ -154,6 +197,9 @@ cases = {
     'revision.selectors': selectors,
     'revision.counts': counts,
     'revision.bitmap': bitmap,
+    'revision.filters': filters,
+    'revision.search': search,
+    'revision.pulls': pulls,
     'revision.rewritten': rewritten,
     'revision.lines': lines,
     'revision.cherry': cherry,

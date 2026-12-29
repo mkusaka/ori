@@ -1,5 +1,6 @@
 mod bisection;
 mod connectivity;
+mod filter;
 mod marks;
 pub(crate) use connectivity::FetchCheck;
 pub(super) use connectivity::alternate_refs;
@@ -7,9 +8,7 @@ mod incremental;
 pub(crate) mod input;
 mod objects;
 use crate::{
-    Context, ExitStatus,
-    cat_file::Filter,
-    output_error, ranges,
+    Context, ExitStatus, output_error, ranges,
     revision::{self, number},
 };
 use fori_core::{Error, Format, HashKind, RepoPath, Result, Sha1, Sha256};
@@ -36,7 +35,9 @@ pub(crate) struct Listing<'a> {
     cherry_mark: bool,
     only_left: Option<bool>,
     boundary: bool,
-    selection: Option<Filter>,
+    selection: Option<filter::Rules>,
+    filter_provided: bool,
+    print_omitted: bool,
     missing: objects::Missing,
     missing_only: bool,
     no_names: bool,
@@ -45,6 +46,8 @@ pub(crate) struct Listing<'a> {
     disk_usage: bool,
     quiet: bool,
     header: Option<crate::log::Encoding>,
+    search: Option<crate::log::MessageFilter>,
+    pretty: Option<crate::pretty::Format>,
     parents: bool,
     abbrev_commit: bool,
     abbrev: Option<usize>,
@@ -127,6 +130,8 @@ impl<'a> Listing<'a> {
                 b"--exclude-first-parent-only" => opts.exclude_first_parent = true,
                 b"--maximal-only" => opts.maximal_only = true,
                 b"--full-history" => opts.full_history = true,
+                b"--show-pulls" => opts.show_pulls = true,
+                b"--sparse" | b"--dense" => opts.sparse = arg == b"--sparse",
                 b"--simplify-merges" => opts.simplify_merges = true,
                 b"--ancestry-path" => opts.ancestry_path = true,
                 b"--merges" => opts.parents.min = 2,
@@ -285,7 +290,9 @@ impl<'a> Listing<'a> {
 // A detached glob can itself look like a walk flag, even `--`. Bind it
 // before scanning for options such as --stdin that have side effects.
 fn bind_options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<std::borrow::Cow<'a, [OsString]>> {
-    if !args.iter().take_while(|a| *a != "--").any(|a| a == "--glob" || a == "--end-of-options") {
+    if !args.iter().take_while(|a| *a != "--").any(|a| {
+        matches!(a.as_bytes(), b"--glob" | b"--grep" | b"--author" | b"--committer" | b"--filter" | b"--end-of-options")
+    }) {
         return Ok(std::borrow::Cow::Borrowed(args));
     }
     let mut bound = Vec::with_capacity(args.len());
@@ -296,9 +303,12 @@ fn bind_options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<std::borr
             bound.push(input::dashed(ctx, arg.as_bytes())?);
         } else if arg == "--end-of-options" {
             literal = true;
-        } else if arg == "--glob" {
-            let value = words.next().ok_or_else(|| Error::invalid("Option '--glob' requires a value"))?;
-            let mut option = OsString::from("--glob=");
+        } else if matches!(arg.as_bytes(), b"--glob" | b"--grep" | b"--author" | b"--committer" | b"--filter") {
+            let value = words
+                .next()
+                .ok_or_else(|| Error::invalid(format!("Option '{}' requires a value", arg.to_string_lossy())))?;
+            let mut option = arg.clone();
+            option.push("=");
             option.push(value);
             bound.push(option);
         } else {
@@ -360,17 +370,33 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut stdin = false;
     let mut input_paths = Vec::new();
     let mut expanded = Vec::new();
-    // Without --filter-provided-objects explicit tips must be exempt; do not
-    // change the ordinary walk (or consume stdin) for that case yet.
-    let filtered = flags.clone().any(|a| a == "--filter-provided-objects");
     let mut selection = None;
+    let mut first_filter = None;
+    for arg in flags.clone() {
+        if let Some(spec) = arg.as_bytes().strip_prefix(b"--filter=") {
+            if selection.is_some() {
+                if let Some(first) = first_filter.take() {
+                    filter::trace_part(first);
+                }
+                filter::trace_part(spec);
+            } else {
+                first_filter = Some(spec);
+            }
+            selection.get_or_insert_with(filter::Rules::default).add(ctx, spec)?;
+        } else if arg == "--no-filter" {
+            selection = None;
+        }
+    }
+    let filtered = selection.is_some();
+    let filter_provided = flags.clone().any(|a| a == "--filter-provided-objects");
+    let print_omitted = flags.clone().any(|a| a == "--filter-print-omitted");
     let mut missing = objects::Missing::Error;
     let missing_only = flags.clone().any(|s| s == "--missing-only");
     if missing_only && flags.clone().any(|s| matches!(s.as_bytes(), b"--count" | b"--disk-usage")) {
         return Err(Error::invalid("--missing-only and count or disk usage cannot be used together"));
     }
-    if filtered && (flags.clone().any(|a| a == "--stdin") || !flags.clone().any(|a| a == "--objects")) {
-        return Err(Error::unsupported("filtered revision input"));
+    if filtered && !flags.clone().any(|a| a == "--objects") {
+        return Err(Error::invalid("object filtering requires --objects"));
     }
     let header = flags.clone().any(|arg| arg == "--header");
     let parents = flags.clone().any(|arg| arg == "--parents");
@@ -380,7 +406,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let mut abbrev_commit = false;
     let mut abbrev = None;
+    let mut query = crate::log::MessageQuery::default();
     let special = flags.clone().any(|arg| {
+        let key = arg.as_bytes().split(|&b| b == b'=').next().unwrap_or_default();
+        if matches!(key, b"--pretty" | b"--format" | b"--grep" | b"--author" | b"--committer") {
+            return true;
+        }
         matches!(
             arg.as_bytes(),
             b"--default"
@@ -404,13 +435,27 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         || parents
         || incremental
         || missing_only
-        || filtered
+        || filter_provided
+        || print_omitted
+        || flags.clone().any(|a| a == "--no-filter" || a.as_bytes().starts_with(b"--filter="))
         || flags.clone().any(|a| a.as_bytes().starts_with(b"--missing="))
         || flags.clone().any(|a| matches!(a.as_bytes(), b"--stdin" | b"--quiet" | b"--connectivity-check=full"));
     let args = if special {
         let mut words = flags.clone();
         while let Some(arg) = words.next() {
             match arg.as_bytes() {
+                _ if query.option(arg.as_bytes()) => (),
+                value
+                    if let Some(style) =
+                        value.strip_prefix(b"--pretty=").or_else(|| value.strip_prefix(b"--format=")) =>
+                {
+                    let mut format = crate::pretty::Format::default();
+                    format.select(&ctx.repo.config, style)?;
+                    if format.custom().is_none() || format.decorations() {
+                        return Err(Error::unsupported("rev-list pretty style"));
+                    }
+                    modes.pretty = Some(format);
+                }
                 b"-z" => modes.nul = true,
                 b"--in-commit-order" => modes.in_order = true,
                 b"--verify-objects" => modes.verify = true,
@@ -453,17 +498,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 b"--missing=allow-any" => missing = objects::Missing::Allow,
                 b"--missing=print" => missing = objects::Missing::Print,
                 b"--missing=print-info" => missing = objects::Missing::Info,
-                arg if filtered && arg.starts_with(b"--filter=") => {
-                    let spec = arg.strip_prefix(b"--filter=").unwrap_or_default();
-                    if selection.is_some()
-                        || !(spec == b"blob:none"
-                            || spec.starts_with(b"blob:limit=")
-                            || spec.starts_with(b"object:type="))
-                    {
-                        return Err(Error::unsupported("rev-list object filter"));
-                    }
-                    selection = Filter::parse(spec)?;
-                }
+                b"--no-filter" | b"--filter-print-omitted" => (),
+                arg if arg.starts_with(b"--filter=") => (),
                 b"--quiet" => quiet = true,
                 b"--connectivity-check=full" | b"--connectivity-check=incremental" => (),
                 _ => expanded.push(arg.clone()),
@@ -487,6 +523,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         && let Some(name) = fallback
     {
         list.revs.push(name);
+    }
+    list.search = query.compile(ctx, false)?;
+    list.pretty = modes.pretty;
+    if (list.search.is_some() || list.pretty.is_some())
+        && (children
+            || list.objects
+            || modes.verify
+            || modes.boundary
+            || modes.cherry_mark
+            || modes.cherry_pick
+            || modes.only_left.is_some()
+            || test_bitmap
+            || bitmap
+            || modes.nul
+            || list.search.is_some() && list.walk.reverse
+            || list.pretty.is_some() && header)
+    {
+        return Err(Error::unsupported("modified message or pretty walk"));
     }
     list.verify = modes.verify;
     list.objects |= list.verify;
@@ -590,13 +644,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     list.missing_only = missing_only;
     list.quiet = quiet || missing_only;
     list.selection = selection;
+    list.filter_provided = filter_provided;
+    list.print_omitted = print_omitted;
     if missing != objects::Missing::Error
-        && (!list.objects
-            || list.count
-            || list.sides
-            || list.has_paths()
-            || filtered
-            || list.walk.order != Order::Default)
+        && (!list.objects || list.count || list.sides || list.has_paths() || list.walk.order != Order::Default)
     {
         return Err(Error::unsupported("missing object walk options"));
     }
@@ -612,7 +663,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 fn show<H: HashKind>(
     ctx: &mut Context<'_>,
-    list: Listing<'_>,
+    mut list: Listing<'_>,
     checking: bool,
     incremental: bool,
     single: Option<&[u8]>,
@@ -646,8 +697,9 @@ fn show<H: HashKind>(
         });
     }
     let mut range = if checking { ranges::Range::default() } else { ranges::Range::display() };
+    let filtered = list.selection.is_some();
     let mut objects = if list.objects {
-        Some(objects::Objects::prepare(ctx, &store, &list, &mut range, &mut history)?)
+        Some(objects::Objects::prepare(ctx, &store, &mut list, &mut range, &mut history)?)
     } else {
         let mut ignore_missing = false;
         for &arg in &list.revs {
@@ -695,10 +747,7 @@ fn show<H: HashKind>(
             None
         };
         let direct = match range.tips.as_slice() {
-            [id] if range.negative.is_empty()
-                && list.selection.is_none()
-                && objects.as_ref().is_none_or(|o| o.commits_only()) =>
-            {
+            [id] if range.negative.is_empty() && !filtered && objects.as_ref().is_none_or(|o| o.commits_only()) => {
                 Some(*id)
             }
             _ => None,
@@ -754,6 +803,11 @@ fn show<H: HashKind>(
     } else {
         usize::MAX
     };
+    let (mut skip, mut remaining) = if list.search.is_some() {
+        (std::mem::take(&mut list.walk.skip), list.walk.max_count.take().unwrap_or(usize::MAX))
+    } else {
+        (0, usize::MAX)
+    };
     let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
     if list.children {
         // A later tip may add another child to an already visited parent.
@@ -807,13 +861,31 @@ fn show<H: HashKind>(
     if let Some(o) = &mut objects {
         o.packs = std::mem::take(&mut packs);
     }
-    let mut limit = if list.count && !list.unpacked { 256 } else { 1 };
+    let mut limit = if list.count && !list.unpacked && list.search.is_none() { 256 } else { 1 };
+    let mut grep_line = Vec::new();
+    let plain = crate::pretty::Format::default();
+    let short = if list.pretty.is_some() { revision::minimum(&ctx.repo.config, &store)? } else { 0 };
     let mut rewritten = Vec::new();
-    let verbose = list.header.is_some() || list.parents;
-    let need = if list.objects || verbose { fori_history::Need::Bodies } else { fori_history::Need::Ids };
+    let verbose = list.header.is_some() || list.parents || list.pretty.is_some();
+    let need = if list.objects || verbose || list.search.is_some() {
+        fori_history::Need::Bodies
+    } else {
+        fori_history::Need::Ids
+    };
     let mut converted = Vec::new();
-    let omit_commits = list.selection.is_some_and(|f| f.excludes(fori_core::ObjectKind::Commit, 0));
-    while walk.read_page(need, limit, &mut page)? {
+    let mut accepted = Vec::new();
+    while remaining != 0 && walk.read_page(need, limit, &mut page)? {
+        if let Some(search) = &list.search {
+            let (_, raw) = page.bodies().next().ok_or_else(|| Error::corrupt("missing commit body"))?;
+            if !search.matches(raw, fori_history::Commit::<H>::parse(raw)?.message(), &plain, &mut grep_line)? {
+                continue;
+            }
+            if skip != 0 {
+                skip -= 1;
+                continue;
+            }
+            remaining -= 1;
+        }
         if list.unpacked
             && let Some(id) = page.ids().first()
         {
@@ -836,30 +908,40 @@ fn show<H: HashKind>(
                 o.roots.push(fori_history::Commit::<H>::parse(raw)?.tree);
             }
         }
-        if !list.in_order && !list.unpacked {
+        if !list.in_order && !list.unpacked && list.search.is_none() {
             limit = 256;
         }
-        if list.quiet || omit_commits {
+        let commits = if filtered && let Some(o) = &mut objects {
+            accepted.clear();
+            accepted.extend(page.ids().iter().copied().filter(|&id| o.commit(id)));
+            accepted.as_slice()
+        } else {
+            page.ids()
+        };
+        if list.quiet {
             continue;
         }
         if collect {
-            ids.extend_from_slice(page.ids());
+            ids.extend_from_slice(commits);
             continue;
         }
         if list.count {
-            total = total.saturating_add(page.ids().len());
+            total = total.saturating_add(commits.len());
             if list.sides {
-                left_count = left_count.saturating_add(page.ids().iter().filter(|&id| left.contains(id)).count());
+                left_count = left_count.saturating_add(commits.iter().filter(|&id| left.contains(id)).count());
             }
             continue;
         }
         bytes.clear();
         let mut bodies = page.bodies();
         if minimum < H::LEN * 2 {
-            widths.resize(page.ids().len(), 0);
-            abbreviations.widths(page.ids(), minimum, &mut widths)?;
+            widths.resize(commits.len(), 0);
+            abbreviations.widths(commits, minimum, &mut widths)?;
         }
-        for (index, id) in page.ids().iter().enumerate() {
+        for (index, id) in commits.iter().enumerate() {
+            if list.pretty.is_some() {
+                bytes.extend_from_slice(b"commit ");
+            }
             if list.sides {
                 bytes.push(if left.contains(id) { b'<' } else { b'>' });
             }
@@ -881,7 +963,21 @@ fn show<H: HashKind>(
                 }
             }
             bytes.push(if list.nul { 0 } else { b'\n' });
-            if let Some(encoding) = &list.header {
+            if let Some(fmt) = &list.pretty {
+                let entry = crate::pretty::Entry {
+                    id: *id,
+                    raw,
+                    encoding: commit.encoding(),
+                    commit,
+                    store: &store,
+                    minimum: short,
+                    width: None,
+                    refs: &[],
+                    notes: &[],
+                };
+                entry.render_with_parents(fmt, &mut bytes, list.parents.then_some(rewritten.as_slice()))?;
+                bytes.push(b'\n');
+            } else if let Some(encoding) = &list.header {
                 let raw = encoding.convert(commit.encoding(), raw, &mut converted)?;
                 let (headers, message) = raw.split_at(memchr::memmem::find(raw, b"\n\n").unwrap_or(raw.len()));
                 bytes.extend_from_slice(headers.trim_ascii_end());
@@ -913,6 +1009,7 @@ fn show<H: HashKind>(
             o.absent(id, fori_core::ObjectKind::Commit);
         }
         let count = o.finish(&store, ctx)?;
+        o.print_omitted(ctx)?;
         if list.verify {
             o.verify(&store)?;
         }

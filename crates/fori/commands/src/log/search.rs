@@ -13,7 +13,7 @@ pub(super) enum Field {
 }
 
 #[derive(Default)]
-pub(super) struct Query<'a> {
+pub(crate) struct Query<'a> {
     pub(super) terms: Vec<(Field, &'a [u8])>,
     pub(super) syntax: Option<Syntax>,
     pub(super) fold: bool,
@@ -30,8 +30,25 @@ pub(crate) struct Filter {
     colours: Option<Palette>,
 }
 
-impl Query<'_> {
-    pub(super) fn compile(self, ctx: &Context<'_>, colour: bool) -> Result<Option<Filter>> {
+impl<'a> Query<'a> {
+    pub(crate) fn option(&mut self, arg: &'a [u8]) -> bool {
+        match arg {
+            b"--regexp-ignore-case" | b"-i" => self.fold = true,
+            b"--invert-grep" => self.invert = true,
+            b"--all-match" | b"--no-all-match" => self.all = arg == b"--all-match",
+            b"--basic-regexp" => self.syntax = Some(Syntax::Basic),
+            b"-F" | b"--fixed-strings" => self.syntax = Some(Syntax::Fixed),
+            b"-E" | b"--extended-regexp" => self.syntax = Some(Syntax::Extended),
+            b"-P" | b"--perl-regexp" => self.syntax = Some(Syntax::Perl),
+            _ if let Some(value) = arg.strip_prefix(b"--author=") => self.terms.push((Field::Author, value)),
+            _ if let Some(value) = arg.strip_prefix(b"--committer=") => self.terms.push((Field::Committer, value)),
+            _ if let Some(value) = arg.strip_prefix(b"--grep=") => self.terms.push((Field::Message, value)),
+            _ => return false,
+        }
+        true
+    }
+
+    pub(crate) fn compile(self, ctx: &Context<'_>, colour: bool) -> Result<Option<Filter>> {
         if self.terms.is_empty() {
             return Ok(None);
         }
@@ -86,7 +103,7 @@ impl Filter {
         !self.author.is_empty() || !self.committer.is_empty()
     }
 
-    pub(super) fn matches(
+    pub(crate) fn matches(
         &self,
         raw: &[u8],
         message: &[u8],

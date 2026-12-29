@@ -123,7 +123,9 @@ impl<H: HashKind> Paths<H> {
                 if relevant.next().is_some() {
                     choice.show = true;
                 } else {
-                    choice.show = !self.same(history, &options.paths, pos, Some(parent), false)?;
+                    choice.show = options.sparse
+                        || choice.pull
+                        || !self.same(history, &options.paths, pos, Some(parent), false)?;
                     if !choice.show {
                         representatives.insert(pos, parent);
                     }

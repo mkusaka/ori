@@ -11,6 +11,7 @@ mod rewrite;
 pub(super) struct Choice {
     pub follow: Range<usize>,
     pub show: bool,
+    pull: bool,
 }
 
 #[derive(Default)]
@@ -155,7 +156,7 @@ impl<H: HashKind> Paths<H> {
         }
         let n = history.get(pos)?.parents.len();
         let count = if options.first_parent { n.min(1) } else { n };
-        let mut choice = Choice { follow: 0..count, show: true };
+        let mut choice = Choice { follow: 0..count, show: true, pull: false };
         if options.paths.is_empty() && history.tree_filter.is_none() && history.decorated.is_none() {
             return Ok(choice);
         }
@@ -168,6 +169,9 @@ impl<H: HashKind> Paths<H> {
             for i in 0..count {
                 let Some(&parent) = history.get(pos)?.parents.get(i) else { continue };
                 let same = self.same(history, &options.paths, pos, Some(parent), i == 0)?;
+                if i == 0 {
+                    choice.pull = options.show_pulls && count > 1 && !same;
+                }
                 if self.irrelevant.contains(&parent) {
                     other_change |= !same;
                     continue;
@@ -175,13 +179,14 @@ impl<H: HashKind> Paths<H> {
                 relevant = true;
                 if same && !options.full_history {
                     choice.follow = i..i.saturating_add(1);
-                    changed = false;
+                    changed = choice.pull;
                     break;
                 }
                 changed |= !same;
             }
             choice.show = if relevant { changed } else { other_change };
         }
+        choice.show |= options.sparse;
         if options.order != super::Order::Default {
             self.choices.insert(pos, choice.clone());
         }

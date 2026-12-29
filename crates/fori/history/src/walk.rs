@@ -37,6 +37,8 @@ pub struct Options {
     /// Literal paths from the repository root, including directories.
     pub paths: Vec<Vec<u8>>,
     pub full_history: bool,
+    pub show_pulls: bool,
+    pub sparse: bool,
     pub rewrite_parents: bool,
     pub maximal_only: bool,
     pub exclude_first_parent: bool,
@@ -62,6 +64,7 @@ pub struct Walk<'h, 'a, H: HashKind> {
     saved_id: Option<Id<H>>,
     missing: Option<Vec<Id<H>>>,
     child_edges: Option<Vec<(Id<H>, Id<H>)>>,
+    maximal: HashSet<Position>,
 }
 
 impl<'a, H: HashKind> History<'a, H> {
@@ -95,30 +98,6 @@ impl<'a, H: HashKind> History<'a, H> {
         } else {
             self.ancestors(negative, None)?
         };
-        if options.maximal_only {
-            // Only positive tips can be maximal. Exclude the ancestry of each
-            // tip's parents, stopping at the existing negative boundary.
-            let mut stack = Vec::new();
-            for &id in tips {
-                let pos = self.position(id)?;
-                if !seen.contains(&pos) {
-                    stack.extend(self.get(pos)?.parents.iter().copied().take(if options.first_parent {
-                        1
-                    } else {
-                        usize::MAX
-                    }));
-                }
-            }
-            while let Some(pos) = stack.pop() {
-                if seen.insert(pos) {
-                    stack.extend(self.get(pos)?.parents.iter().copied().take(if options.first_parent {
-                        1
-                    } else {
-                        usize::MAX
-                    }));
-                }
-            }
-        }
         let mut paths = Paths::new(&options, &seen, negative, self)?;
         paths.rewrite(self, tips, negative, &mut seen, &options)?;
         let mut walk = Walk {
@@ -139,9 +118,13 @@ impl<'a, H: HashKind> History<'a, H> {
             saved_id: None,
             missing: None,
             child_edges: None,
+            maximal: HashSet::new(),
         };
         for &id in tips {
             let pos = walk.history.position(id)?;
+            if walk.options.maximal_only {
+                walk.maximal.insert(pos);
+            }
             walk.enqueue(pos)?;
         }
         // A single tip and its linear prefix have no ordering choices. In
@@ -335,6 +318,11 @@ impl<H: HashKind> Walk<'_, '_, H> {
                     break;
                 }
                 if let Some(&parent) = self.history.get(pos)?.parents.get(i) {
+                    // Git marks a parent when it visits the child, not before
+                    // the walk. Equal-time tips can be emitted in either order.
+                    if self.options.maximal_only {
+                        self.maximal.remove(&parent);
+                    }
                     if let Some(edges) = &mut self.child_edges {
                         edges.push((self.history.id(parent)?, self.history.id(pos)?));
                     }
@@ -352,7 +340,10 @@ impl<H: HashKind> Walk<'_, '_, H> {
                     }
                 }
             }
-            if !choice.show || self.options.until.is_some_and(|max| time > max) {
+            if !choice.show
+                || self.options.maximal_only && !self.maximal.remove(&pos)
+                || self.options.until.is_some_and(|max| time > max)
+            {
                 continue;
             }
             let count = self.paths.rewritten.get(&pos).map_or(count, ExactSizeIterator::len);

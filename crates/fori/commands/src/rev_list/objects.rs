@@ -1,10 +1,11 @@
+use super::filter::Rules;
 use super::{Listing, output_error, ranges, revision};
-use crate::{Context, cat_file::Filter};
+use crate::Context;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::TreeIter;
 use fori_history::{Commit, History, Need, Page, Tag};
 use fori_odb::ObjectStore;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(super) enum Missing {
@@ -57,7 +58,11 @@ pub(super) fn packs<H: HashKind>(store: &ObjectStore<H>) -> Result<Vec<fori_odb:
 
 pub(super) struct Objects<H: HashKind> {
     max_depth: usize,
-    selection: Option<Filter>,
+    selection: Option<Rules>,
+    provided: HashSet<Id<H>>,
+    omitted: Option<BTreeSet<Id<H>>>,
+    depths: HashMap<Id<H>, usize>,
+    sparse_paths: HashSet<(Id<H>, Vec<u8>)>,
     pending: Vec<Pending<H>>,
     names_buf: Vec<u8>,
     seen: HashMap<Id<H>, ObjectKind>,
@@ -82,7 +87,7 @@ impl<H: HashKind> Objects<H> {
     pub(super) fn prepare(
         ctx: &Context<'_>,
         store: &ObjectStore<H>,
-        list: &Listing<'_>,
+        list: &mut Listing<'_>,
         range: &mut ranges::Range<H>,
         history: &mut History<'_, H>,
     ) -> Result<Self> {
@@ -92,7 +97,11 @@ impl<H: HashKind> Objects<H> {
         let mut result = Self {
             max_depth: usize::try_from(ctx.repo.config.integer("core.maxtreedepth", 2048)?)
                 .map_err(|_| Error::invalid("exceeded maximum allowed tree depth"))?,
-            selection: list.selection,
+            selection: None,
+            provided: HashSet::new(),
+            omitted: None,
+            depths: HashMap::new(),
+            sparse_paths: HashSet::new(),
             pending: Vec::new(),
             names_buf: Vec::new(),
             seen: HashMap::new(),
@@ -289,6 +298,15 @@ impl<H: HashKind> Objects<H> {
                 }
             }
         }
+        // Negative closures are unconditional. Activate filters only once
+        // those objects have been marked, before visiting any positive root.
+        result.selection = list.selection.take();
+        if result.selection.is_some() && !list.filter_provided {
+            result.provided.extend(range.tips.iter().copied());
+            result.provided.extend(result.tags.iter().copied());
+            result.provided.extend(result.direct.iter().map(|&(id, _, _)| id));
+        }
+        result.omitted = list.print_omitted.then(BTreeSet::new);
         result.total = 0;
         result.count = list.count || list.quiet;
         Ok(result)
@@ -365,14 +383,41 @@ impl<H: HashKind> Objects<H> {
         self.direct.is_empty() && self.tags.is_empty()
     }
 
+    pub(super) fn print_omitted(&self, ctx: &mut Context<'_>) -> Result<()> {
+        if let Some(ids) = &self.omitted {
+            for id in ids {
+                writeln!(ctx.out, "~{id}").map_err(output_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn omit(&mut self, id: Id<H>) {
+        if let Some(ids) = &mut self.omitted {
+            ids.insert(id);
+        }
+    }
+
+    pub(super) fn commit(&mut self, id: Id<H>) -> bool {
+        if self.provided.contains(&id) || self.selection.as_ref().is_none_or(|f| f.accepts(ObjectKind::Commit, 0)) {
+            return true;
+        }
+        self.omit(id);
+        false
+    }
+
     fn record(&mut self, id: Id<H>, kind: ObjectKind, size: u64) -> Result<()> {
         for index in &self.packs {
             if index.find(&id)?.is_some() {
                 return Ok(());
             }
         }
-        if self.selection.is_some_and(|filter| filter.excludes(kind, size)) {
+        if !self.provided.contains(&id) && self.selection.as_ref().is_some_and(|f| !f.accepts(kind, size)) {
+            self.omit(id);
             return Ok(());
+        }
+        if let Some(ids) = &mut self.omitted {
+            ids.remove(&id);
         }
         self.total = self.total.saturating_add(1);
         if let Some(ids) = &mut self.ids {
@@ -396,9 +441,55 @@ impl<H: HashKind> Objects<H> {
         }
         Ok(())
     }
+    fn skipped(&self) {
+        crate::trace::legacy(format_args!(
+            "Skipping contents of tree {}{}...",
+            String::from_utf8_lossy(&self.path),
+            if self.path.is_empty() { "" } else { "/" }
+        ));
+    }
+
     fn descend(&mut self, store: &ObjectStore<H>, id: Id<H>, depth: usize, buf: &mut Vec<u8>) -> Result<()> {
-        if !self.visit(id, ObjectKind::Tree)? {
-            return Ok(());
+        let mut emit = true;
+        let mut repeat = false;
+        if let Some(filter) = &self.selection
+            && (filter.depth.is_some() || !filter.sparse.is_empty())
+        {
+            let excluded = self.seen.contains_key(&id) && !self.depths.contains_key(&id);
+            if excluded {
+                return Ok(());
+            }
+            if !filter.sparse.is_empty() {
+                if !self.sparse_paths.insert((id, self.path.clone())) {
+                    return Ok(());
+                }
+            } else if self.depths.get(&id).is_some_and(|&best| best <= depth) {
+                if self.omitted.is_some() {
+                    self.skipped();
+                }
+                return Ok(());
+            }
+            if self.depths.insert(id, depth).is_some() {
+                emit = !filter.first_path();
+                repeat = emit && filter.sparse.is_empty();
+            }
+            if filter.depth.is_some_and(|n| depth >= n) && !self.provided.contains(&id) {
+                // A shallower but still excluded occurrence cannot un-omit any child.
+                if self.omitted.as_ref().is_none_or(|ids| ids.contains(&id)) {
+                    self.skipped();
+                    return Ok(());
+                }
+                if !self.seen.contains_key(&id) {
+                    self.omit(id);
+                }
+                emit = false;
+            }
+        }
+        if emit && !self.visit(id, ObjectKind::Tree)? && !repeat {
+            if self.selection.as_ref().is_none_or(|f| f.sparse.is_empty()) {
+                return Ok(());
+            }
+            emit = false;
         }
         if depth > self.max_depth {
             return Err(Error::invalid("exceeded maximum allowed tree depth"));
@@ -407,7 +498,9 @@ impl<H: HashKind> Objects<H> {
             self.absent(id, ObjectKind::Tree);
             return Ok(());
         }
-        self.record(id, ObjectKind::Tree, 0)?;
+        if emit {
+            self.record(id, ObjectKind::Tree, 0)?;
+        }
         if store.read(&id, buf)? != ObjectKind::Tree {
             return Err(Error::corrupt("expected tree"));
         }
@@ -467,26 +560,41 @@ impl<H: HashKind> Objects<H> {
             if e.item.mode == 0o040000 {
                 self.descend(store, e.item.id, e.depth.saturating_add(1), buf)?;
                 continue;
-            } else if self.visit(e.item.id, ObjectKind::Blob)? {
-                let size = match self.selection {
-                    Some(Filter::BlobLimit(0)) => continue,
-                    Some(Filter::BlobLimit(_)) => store.header(&e.item.id)?.1,
-                    Some(Filter::Type(kind)) if kind != ObjectKind::Blob => continue,
-                    _ if !present(store, &e.item.id)? => {
-                        if self.missing == Missing::Error {
-                            return Err(Error::corrupt("missing blob"));
-                        }
-                        self.absent(e.item.id, ObjectKind::Blob);
-                        continue;
-                    }
-                    _ => 0,
-                };
-                self.record(e.item.id, ObjectKind::Blob, size)?;
             }
+            self.blob(store, e.item.id, e.depth.saturating_add(1))?;
             self.path.truncate(base);
         }
         Ok(())
     }
+    fn blob(&mut self, store: &ObjectStore<H>, id: Id<H>, depth: usize) -> Result<()> {
+        if let Some(filter) = &self.selection
+            && !self.provided.contains(&id)
+            && (filter.depth.is_some_and(|n| depth >= n)
+                || !filter.matches(&self.path)
+                || !filter.accepts(ObjectKind::Blob, 0))
+        {
+            if !self.seen.contains_key(&id) {
+                if filter.first_path() {
+                    self.visit(id, ObjectKind::Blob)?;
+                }
+                self.omit(id);
+            }
+            return Ok(());
+        }
+        if !self.visit(id, ObjectKind::Blob)? {
+            return Ok(());
+        }
+        if !present(store, &id)? {
+            if self.missing == Missing::Error {
+                return Err(Error::corrupt("missing blob"));
+            }
+            self.absent(id, ObjectKind::Blob);
+            return Ok(());
+        }
+        let size = if self.selection.as_ref().is_some_and(Rules::needs_size) { store.header(&id)?.1 } else { 0 };
+        self.record(id, ObjectKind::Blob, size)
+    }
+
     pub(super) fn finish(&mut self, store: &ObjectStore<H>, ctx: &mut Context<'_>) -> Result<usize> {
         let mut buf = Vec::new();
         for mut id in std::mem::take(&mut self.tags) {
@@ -516,9 +624,8 @@ impl<H: HashKind> Objects<H> {
             self.path = path;
             if kind == ObjectKind::Tree {
                 self.tree_at_path(store, id, &mut buf)?;
-            } else if self.visit(id, kind)? {
-                let size = if self.selection.is_some() { store.header(&id)?.1 } else { 0 };
-                self.record(id, kind, size)?;
+            } else {
+                self.blob(store, id, 0)?;
             }
         }
         for root in std::mem::take(&mut self.roots) {

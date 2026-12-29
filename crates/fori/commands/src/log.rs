@@ -5,7 +5,7 @@ mod lines;
 pub(crate) mod notes;
 mod reflog;
 mod search;
-pub(crate) use search::Filter as MessageFilter;
+pub(crate) use search::{Filter as MessageFilter, Query as MessageQuery};
 pub(crate) mod signatures;
 use crate::{
     Context, ExitStatus,
@@ -262,7 +262,6 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     let mut destination = None;
     let mut zero = false;
     let mut fallback = None;
-    use crate::grep::pattern::Syntax;
     let mut grep = search::Query::default();
     let mut graph =
         graph::Settings { no_indent: !ctx.repo.config.boolean("log.graphindent", true)?, ..Default::default() };
@@ -340,18 +339,12 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             _ if arg.starts_with(b"--max-count-oldest=") => {
                 graph.oldest = Some(revision::number(arg.strip_prefix(b"--max-count-oldest=").unwrap_or_default())?)
             }
-            b"--regexp-ignore-case" | b"-i" => grep.fold = true,
-            b"--invert-grep" => grep.invert = true,
-            b"--all-match" | b"--no-all-match" => grep.all = arg == b"--all-match",
+            _ if grep.option(arg) => (),
             b"--source" | b"--no-source" => source_header = arg == b"--source",
             b"--bisect" if !show => match ctx.repo.layout.format {
                 fori_core::Format::Sha1 => bisect_refs::<Sha1>(ctx, &mut walk)?,
                 fori_core::Format::Sha256 => bisect_refs::<Sha256>(ctx, &mut walk)?,
             },
-            b"--basic-regexp" => grep.syntax = Some(Syntax::Basic),
-            b"-F" | b"--fixed-strings" => grep.syntax = Some(Syntax::Fixed),
-            b"-E" | b"--extended-regexp" => grep.syntax = Some(Syntax::Extended),
-            b"-P" | b"--perl-regexp" => grep.syntax = Some(Syntax::Perl),
             b"--grep" | b"--author" | b"--committer" => {
                 let field = match arg {
                     b"--author" => search::Field::Author,
@@ -360,16 +353,6 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                 };
                 let Some(needle) = iter.next() else { return Ok(ExitStatus::Usage) };
                 grep.terms.push((field, needle.as_bytes()));
-            }
-            _ if arg.starts_with(b"--grep=") || arg.starts_with(b"--author=") || arg.starts_with(b"--committer=") => {
-                let (field, needle) = if let Some(value) = arg.strip_prefix(b"--author=") {
-                    (search::Field::Author, value)
-                } else if let Some(value) = arg.strip_prefix(b"--committer=") {
-                    (search::Field::Committer, value)
-                } else {
-                    (search::Field::Message, arg.strip_prefix(b"--grep=").unwrap_or_default())
-                };
-                grep.terms.push((field, needle));
             }
             [b'-', flag @ (b'S' | b'G'), rest @ ..] => {
                 pickaxe = true;
