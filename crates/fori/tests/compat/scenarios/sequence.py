@@ -2726,6 +2726,8 @@ def interrupted_setup(r):
     divergence(r, False)
     for command in ('--abort', '--quit'):
         r.write('.git/rebase-apply/0001', b'mail\n')
+        r.write('.git/rebase-apply/0002', b'second\n')
+        r.write('.git/rebase-apply/0003', b'third\n')
         r.write('.git/rebase-apply/applying', b'')
         yield step('am', command)
         assert not (r.root / '.git/rebase-apply').exists()
@@ -2935,6 +2937,13 @@ def revert_cancel(r):
     divergence(r, False)
     r.env['GIT_EDITOR'] = 'false'
     yield step('revert', '--edit', '--reference', 'HEAD')
+
+
+def fixup_reword(r):
+    divergence(r, False)
+    yield step('commit', '--fixup=reword:HEAD')
+    assert b'nothing to commit' not in (r.root/'.git/COMMIT_EDITMSG').read_bytes()
+    yield step('rebase', '-i', '--autosquash', 'HEAD~2')
 
 
 def amend_saved_author(r):
@@ -3482,6 +3491,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-repaired-name': rebase_repaired_name,
          'sequence.rebase-squash-obstruction': rebase_squash_obstruction,
          'sequence.revert-cancel': revert_cancel,
+         'sequence.fixup-reword': fixup_reword,
          'sequence.amend-saved-author': amend_saved_author,
          'sequence.rebase-resolution-hook': rebase_resolution_hook,
          **{'sequence.rebase-chain-' + k: rebase_chain(k, skips) for k, skips in

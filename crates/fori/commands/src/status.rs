@@ -26,6 +26,7 @@ struct Options {
     ignored: bool,
     ignore: Option<Ignore>,
     preview: bool,
+    draft: bool,
     stash_refresh: bool,
     amend: bool,
     paths: Option<fori_repo::Pathspec>,
@@ -125,6 +126,7 @@ fn report(
     let preview = matches!(mode, Report::Preview);
     let mut opts = Options {
         preview,
+        draft: draft.is_some() && !hints,
         stash_refresh: matches!(mode, Report::Stash),
         amend,
         paths: None,

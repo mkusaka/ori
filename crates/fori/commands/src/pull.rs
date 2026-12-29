@@ -178,10 +178,11 @@ impl Options {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     ctx.root()?;
-    match ctx.repo.layout.format {
+    let result = match ctx.repo.layout.format {
         Format::Sha1 => pull::<Sha1>(ctx, args),
         Format::Sha256 => pull::<Sha256>(ctx, args),
-    }
+    };
+    autostash::report_rebase(ctx, result)
 }
 
 fn divergent(colors: &crate::colour::Palette) -> Error {

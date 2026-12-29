@@ -368,6 +368,8 @@ pub(super) fn display<H: HashKind>(
         }
         (true, _, _, _, Untracked::No) => b"Untracked files not listed\n",
         (true, ..) => b"",
+        _ if opts.amend => b"No changes\n",
+        _ if opts.draft => b"",
         (_, true, ..) if opts.hints => b"no changes added to commit (use \"git add\" and/or \"git commit -a\")\n",
         (_, true, ..) => b"no changes added to commit\n",
         (_, _, true, ..) => b"nothing added to commit but untracked files present (use \"git add\" to track)\n",

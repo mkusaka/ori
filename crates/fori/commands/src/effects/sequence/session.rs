@@ -12,6 +12,20 @@ impl RebaseDir {
         let Self(dir) = Self::at(ctx);
         fs::create_dir(&dir).map_err(|e| Error::io("mkdir", dir, e))
     }
+    pub(crate) fn create_saved(ctx: &Context<'_>, receipt: &[u8]) -> Result<()> {
+        // Pin before publishing the journal name. Only rmdir our still-empty inode.
+        let parent = crate::effects::claim::Claimed::create(&ctx.repo.layout.git_dir)?;
+        let mut dir = parent.checkout()?;
+        dir.move_to(&Self::at(ctx).0)?;
+        parent.release_container();
+        let result = super::state(ctx, "rebase-merge/autostash", receipt);
+        if result.is_err() {
+            dir.release_container();
+        } else {
+            dir.retain();
+        }
+        result
+    }
     pub(crate) fn finish_saved(ctx: &Context<'_>) -> Result<()> {
         let Self(dir) = Self::at(ctx);
         super::cleanup::retire(&dir, Some(&["autostash"]))

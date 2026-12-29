@@ -20,7 +20,6 @@ impl Apply {
     // Inspect before locking: even a transient lock changes .git on refusal.
     pub(crate) fn remove_stray(ctx: &Context<'_>, quit: bool) -> Result<bool> {
         const SETUP: &[&str] = &[
-            "0001",
             "applying",
             "apply-opt",
             "quoted-cr",
@@ -36,12 +35,10 @@ impl Apply {
             "last",
         ];
         let state = Self::at(ctx);
-        let matches = || -> Result<bool> {
-            if !state.0.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                return Ok(false);
-            }
-            let files = state.journal()?;
-            if !files.iter().all(|path| SETUP.iter().any(|name| path == &state.0.join(name))) {
+        let matches = |files: &[PathBuf]| -> Result<bool> {
+            // Mail splitting precedes setup. Only accept an unbroken series starting at 0001.
+            let mail = files.iter().filter(|path| !SETUP.iter().any(|name| **path == state.0.join(name))).count();
+            if !(1..=mail).all(|n| files.contains(&state.0.join(format!("{n:04}")))) {
                 return Ok(false);
             }
             let last = state.0.join("last");
@@ -56,14 +53,20 @@ impl Apply {
                         .iter()
                         .all(|name| state.0.join(name).symlink_metadata().is_ok_and(|m| m.len() == 0))))
         };
-        if !matches()? {
+        if !state.0.symlink_metadata().is_ok_and(|m| m.is_dir()) || !matches(&state.journal()?)? {
             return Ok(false);
         }
         let _guard = Self::lock(ctx)?;
-        if !matches()? {
+        if !state.0.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             return Err(bad());
         }
-        super::cleanup::retire(&state.0, Some(SETUP))?;
+        let files = state.journal()?;
+        if !matches(&files)? {
+            return Err(bad());
+        }
+        let allowed =
+            files.iter().map(|p| p.file_name().and_then(|s| s.to_str()).ok_or_else(bad)).collect::<Result<Vec<_>>>()?;
+        super::cleanup::retire(&state.0, Some(&allowed))?;
         Ok(true)
     }
     pub(crate) fn create(ctx: &Context<'_>) -> Result<Self> {

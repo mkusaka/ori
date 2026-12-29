@@ -18,14 +18,18 @@ pub(crate) struct Saved<H: HashKind> {
     recovery: Option<stash::Recovery>,
 }
 
-pub(crate) fn report_rebase(ctx: &Context<'_>) {
+pub(crate) fn report_rebase(ctx: &Context<'_>, result: Result<ExitStatus>) -> Result<ExitStatus> {
+    if matches!(result, Ok(ExitStatus::Success)) {
+        return result;
+    }
     for path in ["rebase-merge/autostash", "rebase-apply/autostash"] {
         if ctx.repo.layout.git_dir.join(path).is_file() {
             eprintln!(
-                "Changes saved in {path}. Read the commit with 'cat \"$(git rev-parse --git-path {path})\"'; recover with 'git stash apply <commit>' in a clean worktree."
+                "Changes saved in {path}. Read the commit from that file in the Git directory; recover with 'git stash apply <commit>' in a clean worktree."
             );
         }
     }
+    result
 }
 
 pub(crate) fn check(ctx: &Context<'_>) -> Result<()> {
@@ -116,10 +120,6 @@ impl<H: HashKind> Saved<H> {
     }
 
     pub(crate) fn apply_detached(&self, ctx: &Context<'_>) -> Result<()> {
-        self.restore(ctx).inspect_err(|_| report_rebase(ctx))
-    }
-
-    fn restore(&self, ctx: &Context<'_>) -> Result<()> {
         let objects = ctx.objects::<H>()?;
         let mut options = merge::settings(&ctx.repo.config)?;
         let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;

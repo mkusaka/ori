@@ -16,10 +16,11 @@ use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    match ctx.repo.layout.format {
+    let result = match ctx.repo.layout.format {
         Format::Sha1 => execute::<Sha1>(ctx, args, b"", None),
         Format::Sha256 => execute::<Sha256>(ctx, args, b"", None),
-    }
+    };
+    crate::pull::autostash::report_rebase(ctx, result)
 }
 
 #[derive(Default)]
@@ -752,8 +753,13 @@ fn clean_saved<H: HashKind>(
     id: Id<H>,
     apply: bool,
 ) -> Result<()> {
-    let path = if apply { "rebase-apply/autostash" } else { "rebase-merge/autostash" };
-    state::state(ctx, path, format!("{id}\n").as_bytes())?;
+    let receipt = format!("{id}\n");
+    if apply {
+        state::Apply::create(ctx)?;
+        state::state(ctx, "rebase-apply/autostash", receipt.as_bytes())?;
+    } else {
+        state::RebaseDir::create_saved(ctx, receipt.as_bytes())?;
+    }
     if !image.unchanged(&ctx.repo.layout.index_file)
         || machine.refs.resolve(RefName::new(b"HEAD")?)?.id != Some(checkout.tip)
     {
@@ -1068,7 +1074,6 @@ pub(crate) fn execute<H: HashKind>(
         }
         let saved = capture(ctx, &machine, request.autostash)?;
         if let Some(id) = saved {
-            state::RebaseDir::create(ctx)?;
             clean_saved(ctx, &machine, Ready { tip: current, tree: old }, &image, id, false)?;
         } else if let Some(updates) = refresh {
             crate::effects::index::LockedIndex::after_preflight(ctx, image)?.check(ctx, updates)?.publish(ctx)?;
@@ -1234,11 +1239,6 @@ pub(crate) fn execute<H: HashKind>(
     let captured = capture(ctx, &machine, request.autostash)?;
     // The pre-rebase hook sees the clean checkout and only the stash receipt.
     if let Some(id) = captured {
-        if mails.is_some() {
-            state::Apply::create(ctx)?;
-        } else {
-            state::RebaseDir::create(ctx)?;
-        }
         clean_saved(ctx, &machine, Ready { tip: current, tree: old }, &image, id, mails.is_some())?;
     } else if let Some(updates) = refresh {
         crate::effects::index::LockedIndex::after_preflight(ctx, image)?.check(ctx, updates)?.publish(ctx)?;

@@ -1150,11 +1150,7 @@ fn install<H: HashKind>(
     force_write: bool,
     extra: Extras<'_, H>,
 ) -> Result<bool> {
-    let result = install_checked(ctx, objects, from, to, (operation, force_write), extra, None);
-    if !matches!(result, Ok(true)) {
-        crate::pull::autostash::report_rebase(ctx);
-    }
-    result
+    install_checked(ctx, objects, from, to, (operation, force_write), extra, None)
 }
 
 struct Forward<'a> {

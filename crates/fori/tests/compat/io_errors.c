@@ -24,6 +24,7 @@ static int event(const char *op, const char *path) {
         unsigned long current = end / sizeof row;
         if (current == nth && mkdir(getenv("OV_IO_HIT"),0700)) _exit(125);
         if (current == nth || (current > nth && getenv("OV_IO_FULL"))) {
+            if (getenv("OV_IO_KILL")) { raise(SIGKILL); _exit(125); }
             errno = atoi(getenv("OV_IO_ERR"));
             return 1;
         }

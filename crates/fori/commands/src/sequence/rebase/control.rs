@@ -118,10 +118,52 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     // example, during bisect). Abort reattaches the original branch;
     // it must not move the temporary branch or discard a moved tip.
     let reattach = command == b"--abort" && target.is_some() && head.name.starts_with(b"refs/heads/");
-    if (head.name != b"HEAD" && !reattach)
+    let attached = head.name != b"HEAD" && !reattach;
+    // Before detach the initial short todo can be visible without any progress.
+    // Only the single pick already at HEAD is safe to replay while attached.
+    let initial = if attached
+        && !apply
+        && command == b"--continue"
+        && head.name == branch
+        && head.id == Some(original)
+        && read(&dir, "done")?.is_none()
+        && read(&dir, "msgnum")?.is_none()
+        && read(&dir, "end")?.is_none()
+        && read(&dir, "message")?.is_none()
+        && read(&dir, "stopped-sha")?.is_none()
+        && read(&dir, "drop_redundant_commits")?.is_some()
+        && let Some(todo) = read(&dir, "git-rebase-todo")?
+    {
+        let minimum = revision::minimum(&ctx.repo.config, &objects)?;
+        let step = super::fold::Step { id: original, mode: super::fold::Mode::Pick };
+        let plan = Journal::plan(&objects, &[step], (Some(onto), original), onto, minimum, &[], &Default::default())?;
+        let full = plan.split(0)?.1;
+        let short = super::edit::render(ctx, &objects, full, Some(minimum))?;
+        let backup = read(&dir, "git-rebase-todo.backup")?;
+        let snapshot = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let (index, _) = crate::sequence::plan::preview_index(ctx, &objects, &snapshot.index)?;
+        if backup.as_deref().is_some_and(|b| b != plan.text) || !state::refresh_snapshot(ctx, &objects, snapshot)?.clean
+        {
+            None
+        } else if todo == full && backup.is_some() && index == revision::tree(&objects, onto, &mut Vec::new())? {
+            // Checkout landed before the ref update. Count the pending pick, not a resolution.
+            plan.begin(ctx)?;
+            None
+        } else {
+            (index == revision::tree(&objects, original, &mut Vec::new())?
+                && todo.strip_prefix(short.as_slice()) == plan.text.strip_prefix(full))
+            .then_some(todo)
+        }
+    } else {
+        None
+    };
+    if (attached && initial.is_none())
         || (if let Some(target) = target { refs.resolve(target)?.id != Some(original) } else { false })
     {
         eprintln!("error: branch changed during rebase");
+        eprintln!(
+            "hint: Save local edits and check 'git status'. If detach failed, run 'git rebase --abort' and retry. Use 'git rebase --quit' to keep the current checkout instead."
+        );
         return Ok(ExitStatus::Failure);
     }
     let tip = head.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
@@ -209,7 +251,10 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     }
     let ignore_date = read(&dir, "ignore_date")?.is_some();
     let done = read(&dir, "done")?;
-    let todo = required("git-rebase-todo")?;
+    let todo = match initial {
+        Some(todo) => todo,
+        None => required("git-rebase-todo")?,
+    };
     // The todo replacement can land before the first done entry is durable.
     if done.is_none() && todo.trim_ascii().is_empty() {
         eprintln!("error: no commits parsed.");

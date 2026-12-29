@@ -43,7 +43,7 @@ pub(super) const HELP: &[u8] = br#"#
 
 pub(super) struct Journal {
     pub(super) completed: usize,
-    text: Vec<u8>,
+    pub(super) text: Vec<u8>,
     ends: Vec<usize>,
 }
 fn write(ctx: &Context<'_>, file: &str, body: &[u8]) -> Result<()> {
