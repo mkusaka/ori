@@ -200,54 +200,25 @@ fn select<H: HashKind>(
     let first_parent = options.first_parent;
     let limited = !options.paths.is_empty();
     options.rewrite_parents = limited;
-    let mut walk = history.excluding(&[bad], good, options)?;
-    let ids = walk.by_ref().collect::<Result<Vec<_>>>()?;
-    let mut rewritten = Vec::new();
-    if limited {
-        if ids.is_empty() {
-            return Ok(Choice::NoPaths);
-        }
-        for &id in &ids {
-            let mut parents = Vec::new();
-            walk.rewritten_parents(id, &mut parents)?;
-            rewritten.push((id, parents));
-        }
-    }
-    drop(walk);
-    // Weight the projected graph, not just edges between adjacent original commits.
-    let mut edges = weights::Edges::new();
-    for (id, parents) in rewritten {
-        edges.insert(history.position(id)?, parents.into_iter().map(|id| history.position(id)).collect::<Result<_>>()?);
+    let (ids, edges) = weights::walk(&mut history, &[bad], good, options)?;
+    if limited && ids.is_empty() {
+        return Ok(Choice::NoPaths);
     }
     let mut weights = None;
     if !first_parent {
         for &id in &ids {
             let pos = history.position(id)?;
-            if edges.get(&pos).map_or(history.get(pos)?.parents.len(), Vec::len) > 1 {
+            if edges.parents.get(&pos).map_or(history.get(pos)?.parents.len(), |(parents, _)| parents.len()) > 1 {
                 weights = Some(weights::measure(&mut history, &ids, false, &edges)?);
                 break;
             }
         }
     }
-    // A hidden TREESAME predecessor has weight zero, so its child participates
-    // in the first near-half check instead of being initialized as a root.
-    let mut hidden_parent = false;
-    if limited
-        && weights.is_none()
-        && let Some(&oldest) = ids.last()
-    {
-        let pos = history.position(oldest)?;
-        if let Some(&parent) = history.get(pos)?.parents.first() {
-            let parent = history.id(parent)?;
-            hidden_parent = true;
-            for &tip in good {
-                if history.is_ancestor(parent, tip)? {
-                    hidden_parent = false;
-                    break;
-                }
-            }
-        }
-    }
+    let hidden_parent = ids
+        .last()
+        .and_then(|&id| history.known_position(id))
+        .and_then(|pos| edges.parents.get(&pos))
+        .is_some_and(|&(_, hidden)| hidden);
     skip::choose(ids, skipped, weights, hidden_parent)
 }
 fn progress(n: usize, reaches: usize, out: &mut Vec<u8>) -> Result<()> {

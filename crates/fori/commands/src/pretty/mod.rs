@@ -23,6 +23,7 @@ pub(crate) struct Format {
     pub(crate) date: Vec<u8>,
     pub(crate) abbrev: bool,
     pub(crate) show_parents: bool,
+    pub(crate) body_only: bool,
     pub(crate) decorate: bool,
     pub(crate) full: bool,
     pub(crate) separator: bool,
@@ -175,17 +176,17 @@ impl<'a> Person<'a> {
         self.display_date(fmt, true, out)
     }
 }
-fn message(raw: &[u8]) -> (&[u8], &[u8]) {
-    fn skip_blank(mut text: &[u8]) -> &[u8] {
-        while let Some(i) = text.iter().position(|&b| b == b'\n') {
-            let (line, tail) = text.split_at(i + 1);
-            if !line.trim_ascii().is_empty() {
-                break;
-            }
-            text = tail;
+fn skip_blank(mut text: &[u8]) -> &[u8] {
+    while let Some(i) = text.iter().position(|&b| b == b'\n') {
+        let (line, tail) = text.split_at(i + 1);
+        if !line.trim_ascii().is_empty() {
+            break;
         }
-        text
+        text = tail;
     }
+    text
+}
+fn message(raw: &[u8]) -> (&[u8], &[u8]) {
     let msg = skip_blank(raw);
     let end =
         msg.split_inclusive(|&b| b == b'\n').take_while(|line| !line.trim_ascii().is_empty()).map(<[u8]>::len).sum();
@@ -547,38 +548,45 @@ impl<H: HashKind> Entry<'_, H> {
             mail::body(body, style == b"mboxrd", tabs, out);
             return Ok(());
         }
-        out.extend_from_slice(commit_colour);
-        if style != b"oneline" {
-            out.extend_from_slice(b"commit ");
-        }
-        if let Some(mark) = fmt.mark {
-            out.extend_from_slice(&[mark, b' ']);
-        }
-        self.oid(self.id, fmt.abbrev, out)?;
-        if fmt.show_parents {
-            for parent in parents() {
-                out.push(b' ');
-                self.oid(parent, fmt.abbrev, out)?;
+        if !fmt.body_only {
+            out.extend_from_slice(commit_colour);
+            if style != b"oneline" {
+                out.extend_from_slice(b"commit ");
             }
-        }
-        if !fmt.source.is_empty() {
-            out.push(b'\t');
-            out.extend_from_slice(&fmt.source);
-        }
-        out.extend_from_slice(fmt.colour.reset());
-        if fmt.decorate {
-            self.decorate(Some(&fmt.colour), out);
+            if let Some(mark) = fmt.mark {
+                out.extend_from_slice(&[mark, b' ']);
+            }
+            self.oid(self.id, fmt.abbrev, out)?;
+            if fmt.show_parents {
+                for parent in parents() {
+                    out.push(b' ');
+                    self.oid(parent, fmt.abbrev, out)?;
+                }
+            }
+            if !fmt.source.is_empty() {
+                out.push(b'\t');
+                out.extend_from_slice(&fmt.source);
+            }
+            out.extend_from_slice(fmt.colour.reset());
+            if fmt.decorate {
+                self.decorate(Some(&fmt.colour), out);
+            }
+            out.push(if style == b"oneline" { b' ' } else { b'\n' });
         }
         if style == b"oneline" {
-            out.push(b' ');
             subject(message(msg).0, out);
             return Ok(());
         }
-        out.push(b'\n');
         if style == b"raw" {
             let len = self.raw.len().saturating_sub(msg.len());
-            out.extend_from_slice(self.raw.get(..len).unwrap_or_default());
-            indent(msg, tabs, out);
+            let headers = self.raw.get(..len).unwrap_or_default();
+            if msg.trim_ascii().is_empty() {
+                out.extend_from_slice(headers.trim_ascii_end());
+                out.push(b'\n');
+            } else {
+                out.extend_from_slice(headers);
+                indent(skip_blank(msg), tabs, out);
+            }
             return Ok(());
         }
         if parents().nth(1).is_some() {
@@ -604,8 +612,10 @@ impl<H: HashKind> Entry<'_, H> {
                 out.push(b'\n');
             }
         }
-        out.push(b'\n');
-        indent(if style == b"short" { message(msg).0 } else { msg }, tabs, out);
+        if !msg.trim_ascii().is_empty() {
+            out.push(b'\n');
+            indent(if style == b"short" { message(msg).0 } else { skip_blank(msg) }, tabs, out);
+        }
         out.extend_from_slice(self.notes);
         Ok(())
     }

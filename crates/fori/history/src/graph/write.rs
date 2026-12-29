@@ -66,14 +66,14 @@ impl<H: HashKind> Graph<H> {
 
     /// Load a split base from the writer's snapshot. The caller can resolve
     /// layers in alternates and record the identity of each file it reads.
-    pub fn open_split_for_write(chain: &[u8], mut read: impl FnMut(Id<H>) -> Result<Vec<u8>>) -> Result<Self> {
+    pub fn open_split_for_write(chain: &[u8], mut read: impl FnMut(Id<H>, &str) -> Result<Vec<u8>>) -> Result<Self> {
         let mut layers = Vec::new();
         for line in chain.strip_suffix(b"\n").unwrap_or(chain).split(|&b| b == b'\n') {
             if layers.len() >= 256 {
                 return Err(invalid());
             }
-            let id = Id::<H>::from_hex(line).ok_or_else(invalid)?;
-            let layer = Layer::parse(read(id)?, &layers).ok_or_else(invalid)?;
+            let (id, name) = super::layer_name::<H>(line).ok_or_else(invalid)?;
+            let layer = Layer::parse(read(id, &name)?, &layers).ok_or_else(invalid)?;
             if id != layer.checksum || !layer.checksum_matches() {
                 return Err(invalid());
             }
@@ -903,14 +903,14 @@ impl<H: HashKind> Graph<H> {
             let missing = "warning: unable to find all commit-graph files";
             let mismatch = "warning: commit-graph chain does not match";
             while let Some(line) = lines.next() {
-                let Some(id) = Id::<H>::from_hex(line) else {
+                let Some((id, name)) = super::layer_name::<H>(line) else {
                     chain_warning = Some(format!(
                         "warning: invalid commit-graph chain: line '{}' not a hash",
                         String::from_utf8_lossy(line)
                     ));
                     break;
                 };
-                let name = format!("info/commit-graphs/graph-{id}.graph");
+                let name = Path::new("info/commit-graphs").join(name);
                 let mut issue = None;
                 let mut damaged = None;
                 let layer = store.dirs().find_map(|dir| {

@@ -284,10 +284,24 @@ impl<H: HashKind> ChainFiles<H> {
             return Err(Error::corrupt("oversized commit-graph chain"));
         }
         let list = fs::read(path).map_err(|e| Error::io("read graph chain", path, e))?;
-        let graph = Graph::open_split_for_write(&list, |id| {
+        let mut aliases = Vec::new();
+        let graph = Graph::open_split_for_write(&list, |id, name| {
             for root in std::iter::once(dir).chain(store.dirs().filter(|root| *root != dir)) {
-                let file = layer_path(&root.join("info/commit-graphs"), id);
-                let Some(prior) = Stamp::get(&file)? else { continue };
+                let split = root.join("info/commit-graphs");
+                let file = split.join(name);
+                let prior = Stamp::get(&file)?;
+                // Retained layers are republished in lowercase. Do not silently
+                // switch to another file or object directory on a case change.
+                if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                    let canonical = layer_path(&split, id);
+                    if prior != Stamp::get(&canonical)? {
+                        return Err(changed_graph());
+                    }
+                    if let Some(stamp) = prior {
+                        aliases.push((canonical, stamp));
+                    }
+                }
+                let Some(prior) = prior else { continue };
                 let data = fs::read(&file).map_err(|e| Error::io("read graph layer", &file, e))?;
                 if root == dir {
                     self.local.push((id, file, prior));
@@ -299,6 +313,9 @@ impl<H: HashKind> ChainFiles<H> {
             }
             Err(changed_graph())
         })?;
+        // Revalidate both names under the existing publication lock, without
+        // counting an alias as another inherited layer.
+        self.borrowed.extend(aliases);
         graph.warn_incompatible_bloom(|message| eprintln!("{message}"));
         if !stamp.matches(path) {
             return Err(changed_graph());
@@ -513,8 +530,8 @@ fn generate<H: HashKind>(
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().is_some_and(|ext| ext == "graph")
-                && !files.local.iter().any(|(_, prior, _)| *prior == path)
                 && let Ok(Some(stamp)) = Stamp::get(&path)
+                && !files.local.iter().any(|(_, prior, live)| *prior == path || *live == stamp)
                 && opts.expire.map_or_else(|| stamp.expired(), |time| stamp.older_than_or_equal(time))
                 && !marked(&path)
             {
