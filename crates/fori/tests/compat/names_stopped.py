@@ -569,6 +569,76 @@ def cleanup_error(base, trace):
     check(b'but expected' in result.stderr and r.oid() == r.b, 'lost original failure or tip')
 
 
+def occupied_aliases(base, trace, table):
+    r = Repo(base, FORI, trace, table)
+    heads = r.dot / 'refs/heads'
+    folding = not table and (heads / 'MAIN').exists()
+    r.git('config core.ignoreCase ' + ('false' if folding else 'true'))
+    if not folding:
+        # Tables and case-sensitive files may store both spellings, even with ignoreCase set.
+        r.git('branch MAIN HEAD~')
+        check(r.oid('MAIN') == r.a and r.oid('main') == r.b, 'distinct names required')
+        for cmd in ('branch -d MAIN', 'branch -D MAIN', 'branch -m MAIN moved', 'update-ref -d refs/heads/MAIN'):
+            r.run(cmd, exe=FORI).check_returncode()
+            check(r.oid() == r.b and not r.git('for-each-ref refs/heads/MAIN'), (cmd, 'deleted the wrong branch'))
+            if 'moved' in cmd:
+                check(r.oid('moved') == r.a, 'wrong rename source')
+            r.git('branch MAIN HEAD~')
+        r.git('branch free')
+        r.run('update-ref --stdin', b'delete refs/heads/free\ndelete refs/heads/MAIN\n', exe=FORI).check_returncode()
+        check(r.oid() == r.b and not r.git('for-each-ref refs/heads/MAIN refs/heads/free'), 'wrong batch result')
+        r.git('fsck --full --strict')
+        return
+
+    log = r.dot / 'logs/refs/heads/main'
+    history = log.read_bytes()
+    for cmd in ('branch -d MAIN', 'branch -D MAIN', 'branch -f MAIN HEAD~', 'branch -m MAIN moved',
+                'update-ref -d refs/heads/MAIN'):
+        p = r.run(cmd, exe=FORI)
+        check(p.returncode and r.oid() == r.b and log.read_bytes() == history, (cmd, p))
+    check(not r.git('for-each-ref refs/heads/moved'), 'published alias rename')
+    r.git('worktree add -qb topic ../linked HEAD~')
+    r.git('branch free')
+    topic_log = r.dot / 'logs/refs/heads/topic'
+    before = topic_log.read_bytes()
+    for cmd in ('branch -m TOPIC moved', 'update-ref -d refs/heads/TOPIC', 'update-ref --stdin'):
+        data = b'delete refs/heads/free\ndelete refs/heads/TOPIC\n' if '--stdin' in cmd else b''
+        p = r.run(cmd, data, exe=FORI)
+        check(p.returncode and r.oid('free') == r.b and topic_log.read_bytes() == before, (cmd, p))
+    r.git('branch Dir/Leaf')
+    p = r.run('update-ref -d refs/heads/dir/Leaf', exe=FORI)
+    check(p.returncode and r.oid('Dir/Leaf') == r.b, p)
+    p = r.run('branch -D free TOPIC', exe=FORI)
+    check(p.returncode == 1 and not r.git('for-each-ref refs/heads/free'), p)
+    check(r.git('-C ../linked rev-parse HEAD') == r.a.encode() and r.oid('topic') == r.a, p)
+    r.git('-C ../linked switch -q --detach')
+    linked = r.dot / 'worktrees/linked'
+    for name, value in [('BISECT_START', b'TOPIC'), ('rebase-merge/head-name', b'refs/heads/TOPIC'),
+                        ('rebase-merge/update-refs', b'refs/heads/TOPIC\n' + r.a.encode())]:
+        path = linked / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(value + b'\n')
+        if name == 'BISECT_START':
+            (linked / 'BISECT_LOG').touch()
+        p = r.run('branch -D topic', exe=FORI)
+        check(p.returncode == 1 and r.oid('topic') == r.a and b'linked' in p.stderr, (name, p))
+        path.unlink()
+        if name == 'BISECT_START':
+            (linked / 'BISECT_LOG').unlink()
+        else:
+            path.parent.rmdir()
+
+    # The linked HEAD may acquire an alias after discovery but before locked validation.
+    r.overlap('branch -D topic', 'create refs/heads/topic.lock',
+              '-C ../linked symbolic-ref HEAD refs/heads/TOPIC', pause_candidate=True, success=(False, True))
+    check(not r.errors and r.git('-C ../linked rev-parse HEAD') == r.a.encode(), r.errors)
+    r.git('-C ../linked symbolic-ref HEAD refs/heads/topic')
+    r.run('branch -M main MAIN', exe=FORI).check_returncode()
+    check(r.git('symbolic-ref HEAD') == b'refs/heads/MAIN' and r.oid() == r.b, 'case-only move')
+    check(not list(r.dot.rglob('*.lock')), 'stale branch locks')
+    r.git('fsck --full --strict')
+
+
 def branch_races(base, trace, table, algorithm):
     gate = 'create ' + ('tables.list.lock' if table else 'refs/heads/topic.lock')
     for name, command, peer in (
@@ -625,6 +695,8 @@ if __name__ == '__main__':
             replaced_table(root / 'replacement' / target, injection, target)
         trace = build_trace(root)
         require_dynamic(FORI, trace, root)
+        for tables in (False, True):
+            occupied_aliases(root / f'occupied-{tables}', trace, tables)
         for cmd in ('pack-refs --all', 'update-ref -d refs/heads/topic'):
             for target in ('packed-refs', 'packed-refs.lock', 'packed-refs.new', 'redirect'):
                 packed_peer(root / cmd / target, trace, cmd, target)

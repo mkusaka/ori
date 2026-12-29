@@ -1,4 +1,6 @@
 mod merged;
+mod protected;
+pub(crate) use protected::in_use_batch;
 mod recursive;
 mod relocate;
 pub(crate) mod tracking;
@@ -338,6 +340,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let mut observed = Vec::new();
     let mut messages = Vec::new();
     let mut sections = Vec::new();
+    let protected = protected::Protected::read(ctx, store, None)?;
     let prefix = if opts.remote { b"refs/remotes/".as_slice() } else { b"refs/heads/" };
     let kind = if opts.remote { "remote-tracking branch" } else { "branch" };
     for &short in &opts.names {
@@ -379,7 +382,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             [prefix, short].concat()
         };
         let name = RefName::for_deletion(&full)?;
-        if let Some((path, bisect)) = in_use(ctx, store, &full)? {
+        if let Some((path, bisect)) = protected.get(&full)? {
             let reason = if bisect { " for bisect" } else { "" };
             eprintln!(
                 "error: cannot delete branch '{}' used by worktree at '{}'{reason}",
@@ -443,9 +446,10 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     }
     // Keep the hook's null old ID, but recheck the tips and checkouts under the branch locks.
     if !refs::delete_names(ctx, store, &names, || {
-        for (refs::UnconditionalDelete(name), target) in names.iter().zip(&observed) {
-            if store.read(RefName::for_deletion(name)?)?.as_ref() != Some(target) || in_use(ctx, store, name)?.is_some()
-            {
+        let keys: Vec<_> = names.iter().map(|n| n.0.as_slice()).collect();
+        let occupied = in_use_batch(ctx, store, &keys)?;
+        for ((refs::UnconditionalDelete(name), target), owner) in names.iter().zip(&observed).zip(occupied) {
+            if store.read(RefName::for_deletion(name)?)?.as_ref() != Some(target) || owner.is_some() {
                 return Err(Error::invalid("branch changed or checked out during deletion"));
             }
         }
@@ -525,27 +529,5 @@ pub(crate) fn in_use<H: HashKind>(
     store: &dyn RefStore<H>,
     branch: &[u8],
 ) -> Result<Option<(PathBuf, bool)>> {
-    use crate::worktree::{read, registrations};
-    let short = branch.strip_prefix(b"refs/heads/").unwrap_or(branch);
-    for wt in registrations(ctx)? {
-        if wt.bare {
-            continue;
-        }
-        let bisect = wt.dir.join("BISECT_LOG");
-        if bisect.try_exists().map_err(|e| Error::io("stat", &bisect, e))?
-            && read(&wt.dir.join("BISECT_START"))?.is_some_and(|s| s == short || s == branch)
-        {
-            return Ok(Some((wt.root, true)));
-        }
-        if store.resolve(RefName::new(&wt.head)?)?.name == branch {
-            return Ok(Some((wt.root, false)));
-        }
-        for file in ["rebase-merge/head-name", "rebase-apply/head-name", "rebase-merge/update-refs"] {
-            let Some(data) = read(&wt.dir.join(file))? else { continue };
-            if data.split(|&b| b == b'\n').any(|line| line == branch || line == short) {
-                return Ok(Some((wt.root, false)));
-            }
-        }
-    }
-    Ok(None)
+    protected::Protected::read(ctx, store, None)?.get(branch)
 }

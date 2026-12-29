@@ -1,8 +1,5 @@
-use super::{Options, branch_name, config, in_use, refs};
-use crate::{
-    Context, ExitStatus,
-    worktree::{read, registrations},
-};
+use super::{Options, branch_name, config, in_use, protected::Protected, refs};
+use crate::{Context, ExitStatus, worktree::registrations};
 use fori_core::{Error, HashKind, Result};
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore, Target};
 
@@ -57,32 +54,28 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
         Some(Target::Direct(id, _)) => Expected::Id(id),
         _ => return Err(Error::unsupported("overwrite symbolic branch")),
     };
-    // Only an existing destination is a forced update. An unborn HEAD
-    // can point at the missing destination after a partial worktree rename.
-    if old != new
-        && matches!(expected, Expected::Id(_))
-        && let Some((path, _)) = in_use(ctx, store, &new)?
-    {
-        return Err(Error::invalid(format!(
-            "cannot force update the branch '{}' used by worktree at '{}'",
-            String::from_utf8_lossy(to),
-            path.display()
-        )));
-    }
+    let check_usage = || {
+        let used = Protected::read(ctx, store, opts.rename.then_some(old.as_slice()))?;
+        if opts.rename && used.get(&old)?.is_some() {
+            return Err(Error::invalid("cannot rename a branch in use by an operation"));
+        }
+        // An unborn HEAD can point at a missing destination after a partial worktree rename.
+        if old != new
+            && matches!(expected, Expected::Id(_))
+            && let Some((path, _)) = used.get(&new)?
+        {
+            return Err(Error::invalid(format!(
+                "cannot force update the branch '{}' used by worktree at '{}'",
+                String::from_utf8_lossy(to),
+                path.display()
+            )));
+        }
+        Ok(())
+    };
+    check_usage()?;
     let mut heads = Vec::new();
     if opts.rename {
         for wt in registrations(ctx)? {
-            for file in ["rebase-merge/head-name", "rebase-apply/head-name", "rebase-merge/update-refs", "BISECT_START"]
-            {
-                if file == "BISECT_START" && read(&wt.dir.join("BISECT_LOG"))?.is_none() {
-                    continue;
-                }
-                if read(&wt.dir.join(file))?
-                    .is_some_and(|s| s.split(|&b| b == b'\n').any(|line| line == old || line == from))
-                {
-                    return Err(Error::invalid("cannot rename a branch in use by an operation"));
-                }
-            }
             if matches!(store.read(RefName::new(&wt.head)?)?,Some(Target::Symbolic(s)) if s==old) {
                 heads.push((refs::worktree_store::<H>(ctx, &wt.dir)?, wt.root.clone()));
             }
@@ -106,6 +99,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
         };
         let target = Edit { name: dest, expected, change: Change::Set(id), follow: Follow::NoDeref, message: &message };
         let check = || {
+            check_usage()?;
             if opts.rename {
                 for wt in registrations(ctx)? {
                     if !heads.iter().any(|(_, root)| *root == wt.root)

@@ -6,12 +6,56 @@ use crate::{
 };
 use fori_core::{ClosedLock, ClosedTemp, Error, FileMode, HashKind, Id, Lock, Result, TempFile};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs,
     io::{self, Write},
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
 };
+
+// A successful lookup on a folding volume does not prove that this branch was named.
+// Check the stored spelling under the loose lock, once per directory in a batch.
+#[derive(Default)]
+struct Spellings(BTreeMap<PathBuf, BTreeSet<OsString>>);
+
+impl Spellings {
+    fn require(&mut self, path: &Path, name: RefName<'_>) -> Result<()> {
+        let heads = b"refs/heads/";
+        if !name.as_bytes().get(..heads.len()).is_some_and(|p| p.eq_ignore_ascii_case(heads)) {
+            return Ok(());
+        }
+        match path.symlink_metadata() {
+            Ok(m) if m.is_dir() => return Ok(()),
+            Ok(_) => (),
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Ok(()),
+            Err(e) => return Err(Error::io("inspect branch", path, e)),
+        }
+        for part in path.ancestors().take(depth(name, false)) {
+            let Some((parent, leaf)) = part.parent().zip(part.file_name()) else {
+                return Err(Error::invalid("invalid branch path"));
+            };
+            self.0.entry(parent.to_owned()).or_default().insert(leaf.to_owned());
+        }
+        Ok(())
+    }
+
+    fn check(self) -> Result<()> {
+        for (parent, mut required) in self.0 {
+            let err = |e| Error::io("read branch directory", &parent, e);
+            for entry in fs::read_dir(&parent).map_err(err)? {
+                required.remove(&entry.map_err(err)?.file_name());
+                if required.is_empty() {
+                    break;
+                }
+            }
+            if let Some(leaf) = required.first() {
+                return Err(Error::invalid(format!("branch spelling does not match {}", parent.join(leaf).display())));
+            }
+        }
+        Ok(())
+    }
+}
 
 struct Update {
     path: PathBuf,
@@ -1035,6 +1079,7 @@ impl<H: HashKind> Files<H> {
         let mut prepared = self.empty_prepared();
         let mut names = BTreeSet::new();
         let mut deletes = Vec::new();
+        let mut spellings = Spellings::default();
         let head = RefName::new(b"HEAD")?;
         let head_target = self.read(head)?;
         let mut redirected = Vec::new();
@@ -1115,6 +1160,10 @@ impl<H: HashKind> Files<H> {
                         return Err(error);
                     }
                 };
+                if edit.change == Change::Delete {
+                    spellings.require(&path, name)?;
+                    spellings.require(&self.path(name, true)?, name)?;
+                }
                 let raw = self.read(name).map_err(|error| {
                     if matches!(error.reason(), fori_core::Reason::Corrupt(msg) if msg == "broken loose reference") {
                         return unresolved(edit.name, name, ": reference broken");
@@ -1277,6 +1326,7 @@ impl<H: HashKind> Files<H> {
                 pending_sets.push((index..prepared.updates.len(), edit.name));
             }
         }
+        spellings.check()?;
         // A later child lock can turn an earlier destination into a directory
         // even when the two byte prefixes differ on a folding filesystem.
         for (range, name) in pending_sets {
