@@ -28,6 +28,7 @@ fn main() -> Test {
         Fixture::new(hash)?.remove_after_refresh()?;
         Fixture::new(hash)?.absorb_nested(hash)?;
         Fixture::new(hash)?.add_shallow()?;
+        Fixture::new(hash)?.recursive_depth(hash)?;
         Fixture::new(hash)?.retry_failed_module_checkout()?;
         Fixture::new(hash)?.missing_module_reference()?;
         Fixture::new(hash)?.locked_nested_sibling(hash)?;
@@ -880,8 +881,45 @@ echo post >>.git/seen"#,
         Ok(())
     }
 
+    fn recursive_depth(&self, hash: &str) -> Test {
+        self.setup(&["clone", "-q", ".", "leaf"])?;
+        self.setup(&["submodule", "add", "./leaf", "leaf"])?;
+        self.setup(&["commit", "-qm", "middle"])?;
+        self.setup(&["init", "-q", &format!("--object-format={hash}"), "outer"])?;
+        let url = format!("file://{}", self.dir.canonicalize()?.display());
+        self.setup(&["-C", "outer", "-c", "protocol.file.allow=always", "submodule", "add", &url, "middle"])?;
+        self.setup(&["-C", "leaf", "commit", "--allow-empty", "-qm", "new tip"])?;
+        let args = [
+            "-C",
+            "outer",
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+            "--depth=1",
+        ];
+        let admin = self.dir.join("outer/.git/modules/middle");
+        let config = fs::read(admin.join("config"))?;
+        let failed = self.command(true)?.args(args).arg("--no-fetch").output()?;
+        assert_eq!(failed.status.code(), Some(128), "{failed:?}");
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("shallow pin requires a separate fetch"));
+        assert_eq!(fs::read(admin.join("config"))?, config);
+        assert!(!admin.join("modules").try_exists()?);
+        assert!(fs::read_dir(self.dir.join("outer/middle/leaf"))?.next().is_none());
+        self.driver(&args)?;
+        assert_eq!(
+            self.setup(&["-C", "outer/middle/leaf", "rev-parse", "HEAD"])?.stdout,
+            self.setup(&["rev-parse", ":leaf"])?.stdout
+        );
+        assert_eq!(self.setup(&["-C", "outer/middle/leaf", "rev-list", "--count", "HEAD"])?.stdout, b"1\n");
+        Ok(())
+    }
+
     fn add_shallow(&self) -> Test {
         self.setup(&["commit", "--allow-empty", "-qm", "tip"])?;
+        self.setup(&["branch", "side"])?;
         let url = format!("file://{}", self.dir.canonicalize()?.display());
         let add = self
             .command(true)?
@@ -889,6 +927,7 @@ echo post >>.git/seen"#,
             .output()?;
         assert!(add.status.success());
         assert!(add.stderr.contains(&b'%'));
+        assert!(self.setup(&["-C", "child", "for-each-ref", "refs/remotes/origin/side"])?.stdout.is_empty());
         assert_eq!(self.setup(&["-C", "child", "rev-list", "--count", "HEAD"])?.stdout, b"1\n");
         assert_eq!(self.setup(&["rev-parse", ":child"])?.stdout, self.setup(&["rev-parse", "HEAD"])?.stdout);
         // Simulate an interrupted first add after both configuration files were published.

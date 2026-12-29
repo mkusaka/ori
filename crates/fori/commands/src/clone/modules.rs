@@ -514,8 +514,8 @@ fn install<'a, H: HashKind>(
     }
     if policy.single {
         args.push("--single-branch".into());
-    } else if public.is_some() && !matches!(target, Target::None) && policy.depth.is_some() {
-        // Recursive clone propagates its own branch policy even when only the child is shallow.
+    } else if policy.depth.is_some() {
+        // Without the explicit negative, clone would infer single-branch from depth.
         args.push("--no-single-branch".into());
     }
     if let Some(refs) = policy.refs {

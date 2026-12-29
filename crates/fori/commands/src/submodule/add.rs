@@ -120,6 +120,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
     let name = name.unwrap_or(path);
     mapping::validate(name)?;
     mapping::validate(path)?;
+    clone.single = clone.depth.is_some();
     let opts = Add { path, name, url, branch, force, quiet, progress, clone, references };
     match ctx.repo.layout.format {
         Format::Sha1 => opts.execute::<Sha1>(ctx),
