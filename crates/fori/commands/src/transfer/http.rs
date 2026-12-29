@@ -72,6 +72,7 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
     let mut best = HashMap::new();
     let mut proxy = None;
     let mut wildcard = None;
+    let mut agent = None;
     for (_, key, value) in config.entries() {
         let Some(rest) = key.strip_prefix(b"http.") else { continue };
         let mut parts = rest.rsplitn(2, |&c| c == b'.');
@@ -100,6 +101,7 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
             b"maxretrytime" => prefs.retry.limit = retry_number(required()?)?,
             b"retrystatuscodes" => prefs.retry.status_codes(required()?),
             b"postbuffer" => prefs.post_buffer = config_integer(required()?)?.max(65520) as u64,
+            b"useragent" => agent = Some(required()?),
             b"extraheader" => {
                 let line = required()?;
                 if line.is_empty() {
@@ -155,6 +157,16 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
             n if n.starts_with(b"ssl") => tls.set(n, value)?,
             _ => return Err(Error::unsupported(format!("http.{}", String::from_utf8_lossy(name)))),
         }
+    }
+    let override_agent = env::var_os("GIT_HTTP_USER_AGENT");
+    if let Some(value) = override_agent.as_deref().map(OsStrExt::as_bytes).or(agent)
+        && !value.is_empty()
+        && !prefs.headers.iter().any(|h| h.get(..11).is_some_and(|k| k.eq_ignore_ascii_case(b"user-agent:")))
+    {
+        if value.iter().any(u8::is_ascii_control) || value.len() > 65536 - 12 || prefs.headers.len() >= 128 {
+            return Err(Error::invalid("invalid HTTP user agent"));
+        }
+        prefs.headers.push([b"User-Agent: ", value].concat());
     }
     prefs.resolve = prefs.resolve.or(wildcard);
     prefs.original_only =

@@ -158,8 +158,7 @@ impl Jar {
                 "secure" => return,
                 "httponly" => http_only = true,
                 "expires" => {
-                    // Older cookie dates separate day, month and year with hyphens.
-                    if let Some(time) = super::retry::date(&val.replacen('-', " ", 2)) {
+                    if let Some(time) = super::retry::date(val) {
                         expires = Some(time);
                     }
                 }

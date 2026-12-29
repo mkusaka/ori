@@ -43,6 +43,8 @@ case "$2" in
       'connect git-receive-pack') exec git-receive-pack "$SRC";;
     esac;;
   bad) printf '*unknown\\nconnect\\n\\n';;
+  marks) printf 'import\\n*export-marks %s/guard\\n\\n' "$HOME";;
+  mapped) printf 'import\\nrefspec refs/heads/*:refs/heads/*\\n\\n';;
   export|reject)
     printf 'export\\nrefspec refs/heads/*:refs/internal/*\\nno-private-update\\n\\n'
     read -r cmd && test "$cmd" = 'list for-push' || exit 1
@@ -62,13 +64,22 @@ case "$2" in
     printf '? refs/heads/main\\n@refs/heads/main HEAD\\n\\n'
     read -r cmd && test "$cmd" = 'import refs/heads/main' || exit 1
     read -r end && test -z "$end" || exit 1
-    if test "$2" = cut; then printf 'feature done\\n'; else cat "$HOME/stream"; fi;;
+    case "$2" in
+      cut) printf 'feature done\\n';;
+      feature) printf 'feature export-marks=%s/guard\\nfeature done\\ndone\\n' "$HOME";;
+      *) cat "$HOME/stream";;
+    esac;;
 esac
 ''')
         program.chmod(0o700)
+        guard = root / 'guard'
+        guard.write_bytes(b'unchanged')
         refusals = {
             'ungranted': 'sample::wire',
             'mandatory': 'sample::bad',
+            'marks-path': 'sample::marks',
+            'marks-feature': 'sample::feature',
+            'mapped-heads': 'sample::mapped',
             'truncated': 'sample::cut',
             'export-only': 'sample::export',
         }
@@ -79,6 +90,8 @@ esac
             else:
                 client('clone', url, 'failed', fail=True)
             assert not (root / 'failed').exists()
+            assert guard.read_bytes() == b'unchanged'
+            print('refused', reason, flush=True)
         cases = {
             'connect': 'sample::wire',
             'import': 'sample::snapshot',

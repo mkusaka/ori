@@ -181,6 +181,15 @@ fn trace_header(outgoing: bool, first: String, headers: &hyper::HeaderMap) {
     fori_core::trace::curl(outgoing, true, &redacted_headers(first, headers));
 }
 
+fn trace_response(response: &Response<Incoming>, authenticated: bool) {
+    if authenticated {
+        // Even the reason phrase and arbitrary response headers can echo a login.
+        trace_header(false, format!("{:?} {}", response.version(), response.status()), &hyper::HeaderMap::new());
+    } else {
+        trace_header(false, status_line(response), response.headers());
+    }
+}
+
 fn redacted_headers(first: String, headers: &hyper::HeaderMap) -> Vec<u8> {
     let mut data = first.into_bytes();
     data.extend_from_slice(b"\r\n");
@@ -313,7 +322,26 @@ fn plain_text(media: &str, bytes: &[u8]) -> Option<String> {
     Some(text.lines().take(32).map(|s| format!("remote: {s}")).collect::<Vec<_>>().join("\n"))
 }
 
-async fn show_error(response: Response<Incoming>, deadline: Instant) {
+// For authenticated denials accept only short, literal ASCII prose. Check the
+// wire token and both fields, including separately encoded or unpadded echoes.
+fn safe_denial(bytes: &[u8], header: &[u8]) -> bool {
+    use super::http_settings::{basic, basic_fields};
+    if bytes.len() > 1024 || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || b" .,!:;-\r\n".contains(b)) {
+        return false;
+    }
+    let Some(fields) = basic_fields(header) else { return false };
+    let mut parts = fields.splitn(2, |&b| b == b':');
+    let (Some(user), Some(password)) = (parts.next(), parts.next()) else { return false };
+    let absent =
+        |needle: &[u8]| !needle.is_empty() && !bytes.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+    [user, password, &fields].iter().all(|field| {
+        let Ok(encoded) = basic(field) else { return false };
+        let Some(token) = encoded.strip_prefix(b"Basic ") else { return false };
+        absent(field) && absent(token.split(|&b| b == b'=').next().unwrap_or_default())
+    })
+}
+
+async fn show_error(response: Response<Incoming>, deadline: Instant, auth: Option<&Authorization>) {
     use smol::io::AsyncReadExt;
     let Some(media) = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_owned) else {
         return;
@@ -327,6 +355,7 @@ async fn show_error(response: Response<Incoming>, deadline: Instant) {
     .await
         && n <= 65536
         && let Some(message) = plain_text(&media, &bytes)
+        && auth.is_none_or(|a| safe_denial(&bytes, a.value.as_bytes()) && message.is_ascii())
     {
         eprintln!("{message}");
     }
@@ -744,6 +773,7 @@ where
             Operation::Pack(file, size) => (*size, pack_body(file.clone(), *size)),
             _ => (bytes.len() as u64, Full::new(bytes).map_err(|never| match never {}).boxed_unsync()),
         };
+        let authenticated = builder.headers_ref().is_some_and(|h| h.contains_key("authorization"));
         if op.rpc() && builder.headers_ref().is_some_and(|h| !h.contains_key("transfer-encoding")) {
             builder = builder.header("content-length", length);
         }
@@ -767,7 +797,7 @@ where
                 }
                 let response = tx.send_request(request).await.map_err(io::Error::other)?;
                 if self.strict {
-                    trace_header(false, status_line(&response), response.headers());
+                    trace_response(&response, authenticated);
                 }
                 Ok(response)
             }
@@ -791,7 +821,7 @@ where
                 }
                 let response = tx.send_request(req).await.map_err(io::Error::other)?;
                 if self.strict {
-                    trace_header(false, status_line(&response), response.headers());
+                    trace_response(&response, authenticated);
                 }
                 Ok(response)
             }
@@ -855,6 +885,7 @@ where
                 let push = op.rpc() && matches!(self.service, Service::Receive);
                 let mut attempts = 0;
                 let mut hops = 0;
+                let mut multiple_logins = false;
                 while hops <= 20 {
                     let response = match self.once(&url, &op, false).await {
                         // A reset during GET can be retried once. A malformed
@@ -946,6 +977,7 @@ where
                         if request.len() > 65536 {
                             return Err(invalid("oversized HTTP challenge"));
                         }
+                        multiple_logins |= value.is_some();
                         *value = Some((auth.fill)(&request)?);
                         drop(value);
                         approving = true;
@@ -986,13 +1018,17 @@ where
                     {
                         if matches!(op, Operation::Discovery)
                             && status >= 400
-                            && !matches!(status, 401 | 403 | 407)
-                            && !approving
+                            && !matches!(status, 401 | 407)
+                            && (!approving || status == 403 && !multiple_logins)
                             && self.headers.is_empty()
                             && self.cookies.is_none()
                             && self.proxy_login.is_none()
                         {
-                            show_error(response, deadline).await;
+                            if let Some(auth) = &self.auth {
+                                show_error(response, deadline, auth.value.lock().await.as_ref()).await;
+                            } else {
+                                show_error(response, deadline, None).await;
+                            }
                         }
                         return Err(io::Error::other(if op.rpc() {
                             format!("RPC failed; HTTP {status}")
@@ -1015,6 +1051,9 @@ where
                     let target = redirect(&url, location)?;
                     if self.strict && self.tls.is_none() && target.scheme_str() != Some("http") {
                         return Err(unsupported("HTTPS redirect requires TLS"));
+                    }
+                    if !same(&url, &target) && self.origin.as_ref().is_some_and(|origin| same(origin, &target)) {
+                        return Err(invalid("cross-origin redirect back to original host"));
                     }
                     if !same(&url, &target) && op.rpc() {
                         return Err(unsupported("cross-origin RPC redirect"));

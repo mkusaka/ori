@@ -186,8 +186,11 @@ impl Policy {
     }
 }
 
+mod netrc;
+
 struct Login {
     fields: Credential,
+    using_netrc: bool,
     challenge: Vec<Vec<u8>>,
     policy: Policy,
     cwd: std::path::PathBuf,
@@ -205,7 +208,7 @@ pub(crate) fn http_login(
     }
     fields.serialize(false, true)?;
     let policy = Policy::new(config, &fields)?;
-    Ok(Box::new(Login { fields, challenge: Vec::new(), policy, cwd: cwd.to_owned() }))
+    Ok(Box::new(Login { fields, using_netrc: false, challenge: Vec::new(), policy, cwd: cwd.to_owned() }))
 }
 
 impl fori_net::http_settings::Credentials for Login {
@@ -218,7 +221,8 @@ impl fori_net::http_settings::Credentials for Login {
             c.password = None;
         }
         // A same-origin discovery redirect can change the repository path.
-        let challenge = if let Some((path, lines)) = super::split(challenge, 0) {
+        let challenged = super::split(challenge, 0);
+        let challenge = if let Some((path, lines)) = challenged {
             let path = path.strip_prefix(b"/").unwrap_or(path);
             if path.is_empty() {
                 c.path = None;
@@ -231,6 +235,25 @@ impl fori_net::http_settings::Credentials for Login {
             challenge
         };
         self.challenge = challenge.split(|&b| b == b'\n').filter(|s| !s.is_empty()).map(<[u8]>::to_vec).collect();
+        let offered = |scheme: &[u8]| {
+            self.challenge
+                .iter()
+                .any(|line| line.split(u8::is_ascii_whitespace).next().is_some_and(|s| s.eq_ignore_ascii_case(scheme)))
+        };
+        // Only an origin challenge, never a proxy or proactive helper fill. A rejected
+        // file entry gets one ordinary fill without passing its secret to a helper.
+        let file_attempt = std::mem::take(&mut self.using_netrc);
+        if challenged.is_some()
+            && !file_attempt
+            && !c.meta.more
+            && c.credential.is_none()
+            && c.password.is_none()
+            && offered(b"Basic")
+            && let Some(value) = netrc::lookup(c)
+        {
+            self.using_netrc = true;
+            return value;
+        }
         if !c.full() {
             c.meta.initial.auth = true;
             c.meta.initial.state = true;
@@ -240,12 +263,7 @@ impl fori_net::http_settings::Credentials for Login {
         c.meta.headers.clear();
         // Only proactive auto has no challenge. Never substitute a password
         // when the server asked solely for a token, or vice versa.
-        let offered = |scheme: &[u8]| {
-            self.challenge.is_empty()
-                || self.challenge.iter().any(|line| {
-                    line.split(u8::is_ascii_whitespace).next().is_some_and(|s| s.eq_ignore_ascii_case(scheme))
-                })
-        };
+        let offered = |scheme: &[u8]| self.challenge.is_empty() || offered(scheme);
         if let Some(token) = &c.credential {
             let scheme = match c.meta.auth.as_deref() {
                 Some(s) if s.eq_ignore_ascii_case(b"Basic") => b"Basic".as_slice(),
@@ -288,9 +306,12 @@ impl fori_net::http_settings::Credentials for Login {
         fori_net::http_settings::basic(&[user.as_slice(), b":", password].concat())
     }
     fn continues(&self) -> bool {
-        self.fields.meta.more && self.fields.meta.helper.state
+        self.using_netrc || self.fields.meta.more && self.fields.meta.helper.state
     }
     fn finish(&mut self, accepted: bool) -> io::Result<()> {
+        if self.using_netrc {
+            return Ok(());
+        }
         self.fields.meta.initial = self.fields.meta.helper;
         if !accepted {
             self.fields.meta.headers.clone_from(&self.challenge);

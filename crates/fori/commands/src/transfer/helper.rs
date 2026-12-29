@@ -38,6 +38,7 @@ pub(super) struct Helper {
     fetch: bool,
     push: bool,
     option: bool,
+    object_format: bool,
     dir: Claimed,
 }
 
@@ -97,6 +98,7 @@ pub(super) fn start(cwd: &Path, name: &str, address: &OsStr, alias: &[u8], objec
     let (mut connect, mut import, mut mapped) = (false, false, false);
     let (mut export, mut no_update, mut heads) = (false, false, false);
     let (mut fetch, mut push, mut option) = (false, false, false);
+    let mut object_format = false;
     for _ in 0..128 {
         let cap = line(&mut input)?;
         match cap.as_slice() {
@@ -109,6 +111,7 @@ pub(super) fn start(cwd: &Path, name: &str, address: &OsStr, alias: &[u8], objec
                     fetch,
                     push: push && (!mapped || no_update),
                     option,
+                    object_format,
                     import: import && !mapped,
                     export: export && no_update && heads,
                 });
@@ -116,6 +119,7 @@ pub(super) fn start(cwd: &Path, name: &str, address: &OsStr, alias: &[u8], objec
             b"fetch" | b"*fetch" => fetch = true,
             b"push" | b"*push" => push = true,
             b"option" | b"*option" => option = true,
+            b"object-format" => object_format = true,
             b"connect" | b"*connect" => connect = true,
             b"import" | b"*import" => import = true,
             b"export" => export = true,
