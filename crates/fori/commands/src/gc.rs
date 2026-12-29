@@ -171,13 +171,17 @@ fn collect<H: HashKind>(
     finish_collection::<H>(ctx, opts, invocation, full, host, log, old_log)
 }
 
-pub(super) fn check_auxiliary(ctx: &Context<'_>) -> Result<()> {
+fn check_auxiliary(ctx: &Context<'_>) -> Result<()> {
     let dir = ctx.repo.layout.common_dir.join("rr-cache");
     if dir.try_exists().map_err(|e| Error::io("stat", &dir, e))?
         && fs::read_dir(&dir).map_err(|e| Error::io("list", &dir, e))?.next().is_some()
     {
         return Err(Error::unsupported("rerere gc"));
     }
+    check_worktrees(ctx)
+}
+
+pub(super) fn check_worktrees(ctx: &Context<'_>) -> Result<()> {
     // Healthy or locked registrations do not need worktree pruning. Keep
     // missing registrations and their indexes until we can expire them.
     let registrations = crate::worktree::registrations(ctx)?;
@@ -189,6 +193,30 @@ pub(super) fn check_auxiliary(ctx: &Context<'_>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Only regular files directly under objects/. Never age out writer staging
+// names, temporary directories, or files in the pack and fanout directories.
+fn stale_temporaries(root: &Path, expiry: u64) -> Result<Vec<(PathBuf, Stamp)>> {
+    let mut files = Vec::new();
+    if expiry == 0 {
+        return Ok(files);
+    }
+    for entry in fs::read_dir(root).map_err(|e| Error::io("list", root, e))? {
+        let entry = entry.map_err(|e| Error::io("list", root, e))?;
+        let name = entry.file_name();
+        let Some(suffix) = name.as_bytes().strip_prefix(b"tmp_") else { continue };
+        if !suffix.starts_with(b"obj_")
+            && !suffix.starts_with(b"objdir-")
+            && !suffix.starts_with(b"fori_")
+            && entry.file_type().is_ok_and(|ty| ty.is_file())
+            && let Some(stamp) = Stamp::get(&entry.path())?
+            && stamp.older_than_or_equal(expiry)
+        {
+            files.push((entry.path(), stamp));
+        }
+    }
+    Ok(files)
 }
 
 fn finish_collection<H: HashKind>(
@@ -217,7 +245,8 @@ fn finish_collection<H: HashKind>(
         .iter()
         .all(|key| matches!(cfg.get(key), Some(b"never" | b"false" | b"0")));
     let graph = cfg.boolean("gc.writecommitgraph", true)?;
-    if graph {
+    let graph_before_gc = invocation.is_some_and(|run| run.graph_before_gc);
+    if graph || graph_before_gc {
         commit_graph::check_layout(ctx, &ctx.repo.layout.objects_dir)?;
     }
     let precious = ctx.repo.layout.precious_objects;
@@ -242,7 +271,8 @@ fn finish_collection<H: HashKind>(
     } else {
         let horizon = prune::Horizon::<H>::capture(ctx, opts.expiry)?;
         let prepared = repack::gc::<H>(ctx, full, opts.cruft, opts.aggressive, opts.expiry, expire_logs, bases)?;
-        Some((prepared, horizon))
+        let temporary = stale_temporaries(&ctx.repo.layout.objects_dir, opts.expiry)?;
+        Some((prepared, horizon, temporary))
     };
     let _maintenance = if let Some(task) = invocation {
         let Some(lock) = task.acquire(ctx)? else { return Ok(ExitStatus::Success) };
@@ -256,7 +286,7 @@ fn finish_collection<H: HashKind>(
     let Some(_pid) = Guard::take(&ctx.repo.layout.common_dir.join("gc.pid"), host.as_bytes(), opts.auto)? else {
         return Ok(ExitStatus::Success);
     };
-    if let Some((prepared, _)) = &objects {
+    if let Some((prepared, ..)) = &objects {
         prepared.check_sources()?;
     }
     if opts.auto && !opts.quiet {
@@ -293,16 +323,31 @@ fn finish_collection<H: HashKind>(
     } else {
         None
     };
-    let _background = invocation.map(|_| fori_core::trace::region("maintenance", "gc"));
     let start = std::time::Instant::now();
     let result = (|| {
-        if let Some((prepared, mut horizon)) = objects {
+        if graph_before_gc {
+            let task = crate::maintenance::GraphTask { threshold: 0, run: None };
+            let status = commit_graph::maintain(ctx, task)?;
+            if status != ExitStatus::Success {
+                return Ok(status);
+            }
+        }
+        let _background = invocation.map(|_| fori_core::trace::region("maintenance", "gc"));
+        if let Some((prepared, mut horizon, temporary)) = objects {
             let status = prepared.run(ctx, Some(&mut horizon))?;
             if status != ExitStatus::Success {
                 return Ok(status);
             }
             if opts.expiry != 0 {
-                horizon.prune(ctx, opts.expiry)?;
+                let status = horizon.prune(ctx, opts.expiry)?;
+                if status != ExitStatus::Success {
+                    return Ok(status);
+                }
+                for (path, stamp) in temporary {
+                    if stamp.matches(&path) {
+                        fs::remove_file(&path).map_err(|e| Error::io("prune temporary file", &path, e))?;
+                    }
+                }
             }
         }
         let progress = !opts.quiet && log_lock.is_none() && crate::maintenance::show_progress(start);

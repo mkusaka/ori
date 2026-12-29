@@ -1,7 +1,8 @@
 //! Plan against an immutable pack inventory. Retirement is separate from
 //! publication: an I/O failure may leave redundant copies, never a gap.
 pub(super) mod bitmap;
-mod cruft;
+pub(super) mod cruft;
+mod filtered;
 #[cfg(test)]
 mod tests;
 use crate::multi_pack_index::{Existing, Writer};
@@ -83,6 +84,8 @@ struct Options {
     midx: bool,
     bitmap: bool,
     pack: PackOptions,
+    blob_limit: Option<u64>,
+    cruft_limit: u64,
     expiry: u64,
     expire_logs: bool,
 }
@@ -93,6 +96,8 @@ impl Options {
         let storage = ctx.storage()?;
         Ok(Options {
             expiry: 0,
+            blob_limit: None,
+            cruft_limit: 0,
             expire_logs: false,
             selection: Selection::Incremental,
             bases: BasePacks::None,
@@ -123,6 +128,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut keep = false;
     let mut keep_names = HashSet::new();
     let mut geometry = None;
+    let mut filter = None;
+    let mut external = false;
+    let mut dropping = false;
+    let mut dry = false;
+    let mut explicit_bitmap = false;
+    let mut islands = false;
+    let mut incremental = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
@@ -130,7 +142,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-quiet" => opts.quiet = false,
             b"--local" | b"--no-local" => opts.local = arg == "--local",
             b"--no-write-bitmap-index" => bitmap = false,
-            b"--write-bitmap-index" => bitmap = true,
+            b"--write-bitmap-index" => {
+                bitmap = true;
+                explicit_bitmap = true;
+            }
+            b"--delta-islands" => islands = true,
+            b"--drop-filtered" => dropping = true,
+            b"--dry-run" => dry = true,
+            raw if raw.starts_with(b"--filter-to=") => external = true,
+            raw if let Some(value) = raw.strip_prefix(b"--filter=") => {
+                if filter.replace(value).is_some() {
+                    return Err(Error::unsupported("combined repack filters"));
+                }
+            }
+            raw if let Some(value) = raw.strip_prefix(b"--window=") => opts.pack.window = revision::number(value)?,
+            raw if let Some(value) = raw.strip_prefix(b"--depth=") => opts.pack.depth = revision::number(value)?,
             b"--keep-pack" => {
                 let Some(name) = args.next() else { return Ok(ExitStatus::Usage) };
                 keep_names.insert(name.clone());
@@ -143,6 +169,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--keep-unreachable" => keep = true,
             b"--no-keep-unreachable" => keep = false,
             b"--cruft" => cruft = true,
+            raw if let Some(value) = raw.strip_prefix(b"--max-cruft-size=") => {
+                opts.cruft_limit = u64::try_from(fori_repo::config_integer(value)?)
+                    .map_err(|_| Error::invalid("invalid maximum cruft size"))?;
+                if opts.cruft_limit != 0 && opts.cruft_limit < 1 << 20 {
+                    eprintln!("warning: minimum pack size limit is 1 MiB");
+                    opts.cruft_limit = 1 << 20;
+                }
+            }
             b"--no-cruft" => cruft = false,
             b"--cruft-expiration" => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
@@ -151,8 +185,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             value if value.starts_with(b"--cruft-expiration=") => {
                 opts.expiry = prune::expiry(value.strip_prefix(b"--cruft-expiration=").unwrap_or_default())?;
             }
-            b"--no-write-midx" => opts.midx = false,
-            b"--write-midx" => opts.midx = true,
+            b"--no-write-midx" | b"--write-midx" | b"--write-midx=" | b"--write-midx=incremental" => {
+                opts.midx = arg != "--no-write-midx";
+                incremental = arg == "--write-midx=incremental";
+            }
             b"-g" | b"--geometric" => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
                 geometry = Some(revision::number(value.as_bytes())?);
@@ -172,19 +208,89 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         b'q' => opts.quiet = true,
                         b'l' => opts.local = true,
                         b'n' => opts.server = false,
-                        b'm' => opts.midx = true,
+                        b'm' => {
+                            incremental = false;
+                            opts.midx = true;
+                        }
+                        b'i' => islands = true,
                         b'f' => opts.pack.reuse_deltas = false,
                         b'F' => {
                             opts.pack.reuse_objects = false;
                             opts.pack.reuse_deltas = false;
                         }
-                        b'b' => bitmap = true,
+                        b'b' => {
+                            bitmap = true;
+                            explicit_bitmap = true;
+                        }
                         _ => return Err(Error::unsupported("repack option")),
                     }
                 }
             }
             _ => return Err(Error::unsupported("repack option")),
         }
+    }
+    if dropping && external {
+        return Err(Error::invalid("options '--drop-filtered' and '--filter-to' cannot be used together"));
+    }
+    if dry && !dropping {
+        return Err(Error::invalid("--dry-run only takes effect with --drop-filtered"));
+    }
+    if external {
+        if filter.is_none() {
+            return Err(Error::invalid("option '--filter-to' can only be used along with '--filter'"));
+        }
+        return Err(Error::unsupported("external filtered pack"));
+    }
+    if islands && cfg.get("pack.island").is_some() {
+        return Err(Error::unsupported("delta islands"));
+    }
+    if dropping {
+        let raw = filter.ok_or_else(|| Error::invalid("--drop-filtered requires --filter"))?;
+        if opts.selection != Selection::All {
+            return Err(Error::invalid("--drop-filtered requires -a"));
+        }
+        if !raw.starts_with(b"blob:limit=") {
+            return Err(Error::invalid("--drop-filtered only supports --filter=blob:limit=<n> for now"));
+        }
+        if explicit_bitmap && bitmap {
+            return Err(Error::invalid("options '--drop-filtered' and '--write-bitmap-index' cannot be used together"));
+        }
+        if !crate::fsck::has_promisor(ctx)? {
+            return Err(Error::invalid("--drop-filtered requires a promisor remote"));
+        }
+        if !dry || geometry.is_some() || cruft || keep || opts.midx || !keep_names.is_empty() {
+            return Err(Error::unsupported("dropping filtered objects"));
+        }
+        let limit = filtered::limit(raw)?;
+        return match ctx.repo.layout.format {
+            Format::Sha1 => filtered::preview::<Sha1>(ctx, limit),
+            Format::Sha256 => filtered::preview::<Sha256>(ctx, limit),
+        };
+    }
+    if incremental {
+        for (key, option, min) in
+            [("midxsplitfactor", "split-factor", 2), ("midxnewlayerthreshold", "new-layer-threshold", 1)]
+        {
+            let value = cfg.integer(&format!("repack.{key}"), min)?;
+            if value < min {
+                return Err(Error::invalid(format!("invalid value for --midx-{option}: {value}")));
+            }
+        }
+        return Err(Error::unsupported("incremental multi-pack-index"));
+    }
+    if let Some(raw) = filter {
+        if opts.selection != Selection::All
+            || !opts.delete
+            || opts.local
+            || opts.midx
+            || bitmap
+            || cruft
+            || keep
+            || !keep_names.is_empty()
+        {
+            return Err(Error::unsupported("filtered repack layout"));
+        }
+        opts.blob_limit = Some(filtered::limit(raw)?);
     }
     if opts.expiry != 0 {
         if !cruft {
@@ -375,7 +481,7 @@ pub(super) fn geometric_due<H: HashKind>(ctx: &Context<'_>, auto: bool) -> Resul
 fn prepare<H: HashKind>(ctx: &Context<'_>, opts: Options) -> Result<Prepared<H>> {
     let cfg = &ctx.repo.config;
     let storage = ctx.storage()?;
-    if cfg.boolean("repack.usedeltaislands", false)? {
+    if cfg.boolean("repack.usedeltaislands", false)? && cfg.get("pack.island").is_some() {
         return Err(Error::unsupported("delta islands"));
     }
     if opts.bitmap
@@ -425,6 +531,7 @@ pub(super) struct Old<H: HashKind> {
 }
 struct Plan<H: HashKind> {
     ids: Vec<Id<H>>,
+    filtered: Option<Vec<Id<H>>>,
     loose: HashMap<Id<H>, Option<u32>>,
     old: Vec<Old<H>>,
     cruft: Option<cruft::Cruft<H>>,
@@ -459,7 +566,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             return Err(Error::unsupported("geometric repack with borrowed packs"));
         }
         let (ids, old) = geometry::<H>(root, factor, retire)?;
-        return Ok(Plan { ids, old, midx, existing, bitmap: None, cruft: None, loose: HashMap::new() });
+        return Ok(Plan { ids, old, midx, existing, bitmap: None, cruft: None, filtered: None, loose: HashMap::new() });
     }
     let mut old = Vec::new();
     let mut skip = HashSet::new();
@@ -484,7 +591,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         None
     };
     let mut ids = if let Some(pack) = candidate {
-        if single && opts.selection == Selection::All && !opts.bitmap {
+        if single && opts.selection == Selection::All && !opts.bitmap && opts.blob_limit.is_none() {
             pack.prepare_source()?;
         } else {
             pack.verify_source()?;
@@ -603,6 +710,16 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     } else {
         None
     };
+    let filtered = if let Some(limit) = opts.blob_limit {
+        if !skip.is_empty() || store.dirs().nth(1).is_some() || old.iter().any(|p| p.ages.is_some()) {
+            return Err(Error::unsupported("filtered repack with excluded packs, alternates or cruft"));
+        }
+        let rest = filtered::partition(ctx, store, limit, &mut ids, &old)?;
+        seen.extend(rest.iter().copied());
+        Some(rest)
+    } else {
+        None
+    };
     let mut loose = HashMap::new();
     for prior in &mut old {
         let mut loosening = false;
@@ -634,7 +751,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     if let Some(writer) = &mut midx {
         writer.bitmap = bitmap.take();
     }
-    Ok(Plan { ids, loose, old, cruft, midx, existing, bitmap })
+    Ok(Plan { ids, loose, old, cruft, filtered, midx, existing, bitmap })
 }
 
 // Keep the longest geometric suffix. A rolled-up prefix can itself be too
@@ -858,11 +975,13 @@ fn apply<H: HashKind>(
         let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
         bitmap.publish(&dir, &pack.catalog, sync, prior.and_then(|old| old.bitmap))?;
     }
+    let filtered_pack =
+        plan.filtered.as_ref().map(|ids| store.install_repack_from(ids, &opts.pack, &options, &sources)).transpose()?;
     let mut copies = Vec::new();
-    let mut published_ages = None;
-    let cruft_pack = if let Some(cruft) = &mut plan.cruft
-        && !cruft.ids.is_empty()
-    {
+    let mut published_ages = HashMap::new();
+    let mut cruft_packs = Vec::new();
+    let mut pending = plan.cruft.into_iter().filter(|c| !c.ids.is_empty()).collect::<Vec<_>>();
+    while let Some(mut cruft) = pending.pop() {
         // A changed age table needs a distinct pack name. Try a different
         // object order without overriding compression; collisions fail closed.
         let mut pack = opts.pack.clone();
@@ -870,18 +989,21 @@ fn apply<H: HashKind>(
             pack.preserve_order = true;
             cruft.ids.reverse();
         }
-        let result = store.install_repack_from(&cruft.ids, &pack, &options, &sources)?;
+        let Some(result) = store.install_repack_bounded(&cruft.ids, &pack, &options, &sources, opts.cruft_limit)?
+        else {
+            cruft.ids.sort_unstable();
+            pending.push(cruft.split()?);
+            pending.push(cruft);
+            continue;
+        };
         let storage = ctx.storage()?;
         let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
         let path = dir.join(format!("pack-{}.mtimes", result.checksum));
         let stamp = cruft.publish(&path, result.checksum, sync)?;
-        published_ages =
-            Some(prune_packed::PublishedAges { pack: result.checksum, stamp, loose: std::mem::take(&mut cruft.loose) });
+        published_ages.insert(result.checksum, prune_packed::PublishedAges { stamp, loose: cruft.loose });
         copies.push((path, stamp));
-        Some(result)
-    } else {
-        None
-    };
+        cruft_packs.push((result, cruft.ids));
+    }
     let mut data = Vec::new();
     let mut reader = store.reader();
     #[allow(clippy::iter_over_hash_type)] // Independent loose copies; no output order.
@@ -907,7 +1029,7 @@ fn apply<H: HashKind>(
             let id = p.catalog.checksum();
             !removed.contains(&id)
                 || installed.as_ref().is_some_and(|new| new.checksum == id)
-                || cruft_pack.as_ref().is_some_and(|new| new.checksum == id)
+                || published_ages.contains_key(&id)
         });
         if packs.is_empty() { None } else { Some(writer.publish(&packs, None)?) }
     } else {
@@ -920,7 +1042,8 @@ fn apply<H: HashKind>(
         let expected = installed
             .iter()
             .map(|p| (p, &plan.ids))
-            .chain(cruft_pack.iter().zip(&plan.cruft).map(|(p, cruft)| (p, &cruft.ids)));
+            .chain(filtered_pack.iter().zip(&plan.filtered))
+            .chain(cruft_packs.iter().map(|(p, ids)| (p, ids)));
         for (receipt, ids) in expected {
             let slot = inventory
                 .iter()
@@ -979,7 +1102,7 @@ fn apply<H: HashKind>(
             _ => err,
         })?;
     }
-    drop(cruft_pack);
+    drop(cruft_packs);
     drop(installed);
     Ok(ExitStatus::Success)
 }

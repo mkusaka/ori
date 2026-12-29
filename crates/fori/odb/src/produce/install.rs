@@ -30,6 +30,19 @@ impl<H: HashKind> ObjectStore<H> {
         options: &ReceiveOptions,
         prior: &[&PackIndex<H>],
     ) -> Result<RepackReceipt<H>> {
+        self.install_repack_bounded(ids, pack, options, prior, 0)?.ok_or_else(invalid)
+    }
+
+    /// Return None before publication when the encoded pack needs splitting.
+    /// Like Git, allow a single indivisible object to exceed the limit.
+    pub fn install_repack_bounded(
+        &self,
+        ids: &[Id<H>],
+        pack: &PackOptions,
+        options: &ReceiveOptions,
+        prior: &[&PackIndex<H>],
+        limit: u64,
+    ) -> Result<Option<RepackReceipt<H>>> {
         if pack.thin
             || options.explicit_keep
             || options.pack_path.is_some()
@@ -53,6 +66,9 @@ impl<H: HashKind> ObjectStore<H> {
         let mode = self.options.shared_repository;
         let stat = |e| Error::io("stat", temp.path(), e);
         let before = temp.file().metadata().map_err(stat)?;
+        if limit != 0 && count > 1 && before.len() > limit {
+            return Ok(None);
+        }
         // Hold the producer inode through link and temporary-name removal. A
         // canonical file adopted instead cannot share this live inode number.
         let pinned = File::open(temp.path()).map_err(stat)?;
@@ -95,7 +111,7 @@ impl<H: HashKind> ObjectStore<H> {
             && before.mtime_nsec() == after.mtime_nsec()
             && after.nlink() == 1)
             .then(|| after.into());
-        Ok(RepackReceipt::new(installed, fingerprint, published))
+        Ok(Some(RepackReceipt::new(installed, fingerprint, published)))
     }
 }
 

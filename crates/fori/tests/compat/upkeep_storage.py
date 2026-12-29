@@ -1,6 +1,7 @@
 """Check Git's actual use of storage layouts with non-unique encodings."""
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -811,6 +812,118 @@ def check_gc_trace(repo, tool):
     repo.setup('fsck', '--full')
 
 
+def check_local_tag(repo, tool):
+    seed(repo)
+    git = repo.setup
+    header = b'object ' + git('rev-parse', 'HEAD') + b'type commit\ntag mytag\ntagger T A Gger <'
+    tag = header + b'\n > 0 +0000\n\n'
+    oid = git('hash-object', '--literally', '-w', '-t', 'tag', '--stdin', data=tag).strip()
+    for args in (['fsck'], ['fsck', '--strict']):
+        result = repo.call(tool, args)
+        assert result == repo.call(repo.git, args) and not result[0] and b'badEmail' in result[2], result
+    pack = git('pack-objects', '--stdout', data=oid + b'\n')
+    (repo.root / '.git/objects' / oid[:2].decode() / oid[2:].decode()).unlink()
+    code, _, err = repo.call(tool, ['index-pack', '--stdin', '--strict'], data=pack)
+    assert code and b'bademail' in err.lower() and oid not in objects(repo), err
+    assert repo.call(tool, ['mktag'], data=tag)[0] != 0
+    git('hash-object', '--literally', '-w', '-t', 'tag', '--stdin', data=header + b'\n\n')
+    code, _, err = repo.call(tool, ['fsck'])
+    assert code == 1 and b'badEmail' in err, err
+
+
+def check_auto_temp(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('config', 'gc.auto', '6700')
+    git('config', 'gc.autoPackLimit', '1')
+    git('config', 'maintenance.strategy', 'gc')
+    git('repack', '-adl')
+    now = int(time())
+    old = now - 1209601
+    stale = repo.write('.git/objects/tmp_test_object', b'')
+    fresh = repo.write('.git/objects/tmp_recent', b'')
+    protected = [repo.write('.git/objects/' + name, b'live') for name in
+                 ('tmp_obj_abcdef', 'tmp_fori_1_2', 'tmp_objdir-other/file', 'pack/tmp_pack_abcdef')]
+    for path in [stale, *protected]:
+        os.utime(path, (old, old))
+    args = ['maintenance', 'run', '--auto', '--quiet', '--no-detach']
+    candidate(repo, tool, *args)
+    assert stale.exists()
+    repo.write('a', b'second')
+    git('commit', '-qam', 'second')
+    git('repack')
+    candidate(repo, tool, *args)
+    assert not stale.exists() and fresh.exists() and all(p.read_bytes() == b'live' for p in protected)
+    assert len(list((repo.root / '.git/objects/pack').glob('*.pack'))) == 1
+
+
+def check_schedules(repo, tool):
+    seed(repo)
+    trace = repo.base / 'tasks'
+    repo.env['GIT_TRACE2_EVENT'] = str(trace)
+
+    def tasks(*args):
+        # Give each run real graph work, then verify the resulting graph.
+        repo.setup('-c', 'maintenance.auto=false', 'commit', '--allow-empty', '-qm', args[-1])
+        trace.unlink(missing_ok=True)
+        candidate(repo, tool, *args)
+        repo.setup('commit-graph', 'verify')
+        return [e['label'] for e in map(json.loads, trace.read_text().splitlines())
+                if e['event'] == 'region_enter' and e.get('category', '').startswith('maintenance')]
+
+    assert tasks('maintenance', 'run', '--task=commit-graph', '--task=gc') == ['gc', 'commit-graph', 'gc']
+    run = ['-c', 'maintenance.strategy=geometric', 'maintenance', 'run']
+    assert tasks(*run, '--schedule=hourly') == ['commit-graph']
+    assert tasks(*run, '--schedule=daily') == ['pack-refs', 'geometric-repack', 'commit-graph']
+    assert tasks(*run, '--schedule=weekly') == ['pack-refs', 'reflog-expire', 'geometric-repack',
+                                               'commit-graph', 'worktree-prune', 'rerere-gc']
+    configured = ['-c', 'maintenance.commit-graph.enabled=true', '-c', 'maintenance.commit-graph.schedule=daily',
+                  '-c', 'maintenance.pack-refs.enabled=true', '-c', 'maintenance.pack-refs.schedule=weekly']
+    assert tasks(*configured, 'maintenance', 'run', '--schedule=daily') == ['commit-graph']
+    assert tasks(*configured, 'maintenance', 'run', '--schedule=weekly') == ['pack-refs', 'commit-graph']
+    hook = repo.write('.git/hooks/pre-auto-gc', b'#!/bin/sh\necho hook >>hook.log\n')
+    hook.chmod(0o755)
+    for name in ('geometric-repack', 'rerere-gc', 'reflog-expire'):
+        repo.setup('config', 'maintenance.' + name + '.auto', '-1')
+    assert tasks(*run, '--auto') == ['reflog-expire', 'geometric-repack', 'rerere-gc']
+    assert (repo.root / 'hook.log').read_bytes() == b'hook\n'
+    repo.setup('fsck', '--full')
+
+
+def check_filter_options(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('repack', '-ad')
+    before = repo.state(raw=True)
+    for key, message in [('midxSplitFactor=1', b'invalid value for --midx-split-factor'),
+                         ('midxNewLayerThreshold=0', b'invalid value for --midx-new-layer-threshold')]:
+        code, _, err = repo.call(tool, ['-c', 'repack.' + key, 'repack', '--write-midx=incremental'])
+        assert code == 128 and message in err, err
+    args = ['repack', '--drop-filtered', '--filter=blob:limit=1k', '--dry-run', '-a']
+    for extra, message in [([], b'requires a promisor remote'), (['-b'], b'--write-bitmap-index'),
+                           (['--filter-to=other'], b'cannot be used together')]:
+        code, _, err = repo.call(tool, args + extra)
+        assert code == 128 and message in err, err
+    assert repo.state(raw=True) == before
+    candidate(repo, tool, 'repack', '-adfi')
+    git('fsck', '--full')
+    git('config', 'remote.origin.promisor', 'true')
+    ids = [git('hash-object', '-w', '--stdin', data=b'x' * n).strip() for n in (1023, 1024, 1025)]
+    checksum = git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(ids[:2]) + b'\n').strip().decode()
+    root = repo.root / '.git/objects'
+    (root / 'pack' / f'pack-{checksum}.promisor').touch()
+    for oid in ids[:2]:
+        (root / oid[:2].decode() / oid[2:].decode()).unlink()
+    before = repo.state(raw=True)
+    for extra in ([], ['-d']):
+        code, out, err = repo.call(tool, args + extra)
+        assert not code and out.splitlines() == [ids[1]], (code, out, err)
+        assert repo.state(raw=True) == before
+    git('update-index', '--add', '--cacheinfo', '100644,' + ids[1].decode() + ',large')
+    code, out, err = repo.call(tool, args)
+    assert code and not out and b'referenced by the current index' in err, err
+
+
 def check_filter_preflight(repo, tool):
     seed(repo)
     repo.setup('repack', '-adn')
@@ -1106,14 +1219,22 @@ def main():
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
     cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes', 'offset-tables', 'crc-retirement', 'graph-links', 'server-order']
-    cases.extend(['cruft-geometry', 'local-cruft', 'precious'])
+    cases.extend(['cruft-geometry', 'local-cruft', 'precious', 'filter-options', 'schedules', 'auto-temp', 'local-tag'])
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
     for case in args.case or cases:
         with TemporaryDirectory() as temp:
             repo = Repo(Path(temp), args.upstream.resolve(), args.kind)
-            if case == 'cruft-geometry':
+            if case == 'schedules':
+                check_schedules(repo, args.fori.resolve())
+            elif case == 'auto-temp':
+                check_auto_temp(repo, args.fori.resolve())
+            elif case == 'local-tag':
+                check_local_tag(repo, args.fori.resolve())
+            elif case == 'filter-options':
+                check_filter_options(repo, args.fori.resolve())
+            elif case == 'cruft-geometry':
                 check_cruft_geometry(repo, args.fori.resolve())
             elif case == 'local-cruft':
                 check_local_cruft(repo, args.fori.resolve())

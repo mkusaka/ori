@@ -8,6 +8,7 @@ A tiny test-only file trace pauses a writer at a named operation. No sleeps
 choose a schedule. A missing checkpoint is a test error, not a passing race.
 """
 import argparse
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -623,6 +624,85 @@ def sidecar(r):
         r.expect(r.git('cat-file blob ' + blob.decode()) == b'cruft', 'LOST cruft')
     else:
         r.git('rev-list --test-bitmap HEAD')
+
+
+@case('cruft-size')
+def cruft_size(r):
+    # Two incompressible objects cross the minimum by just the encoding overhead.
+    ages = {}
+    for i in range(2):
+        oid = r.git('hash-object -w --stdin', hashlib.shake_256(bytes([i])).digest(1 << 19)).decode()
+        path = r.dot / 'objects' / oid[:2] / oid[2:]
+        ages[oid] = 1500000000 + i
+        os.utime(path, (ages[oid], ages[oid]))
+    r.git('repack --cruft -dn')
+    point = 'after-rename .mtimes' if r.exe == GIT else 'after-link .mtimes'
+    r.overlap('repack --cruft -dn --max-cruft-size=1M', point,
+              'branch concurrent', pause_candidate=True)
+    tables = list(r.packs.glob('*.mtimes'))
+    check(len(tables) == 2, 'expected split cruft packs')
+    actual = {}
+    for table in tables:
+        check(table.with_suffix('.pack').stat().st_size <= 1 << 20, 'oversized pack')
+        oid = r.git(['verify-pack', '-v', table.with_suffix('.idx')]).split()[0].decode()
+        actual[oid] = int.from_bytes(table.read_bytes()[12:16], 'big')
+    check(actual == ages, 'lost age during split')
+
+
+@case('gc-temp')
+def gc_temp(r):
+    root = r.dot / 'objects'
+    stale = root / 'tmp_abandoned'
+    replaced = root / 'tmp_replaced'
+    for path in (stale, replaced):
+        path.write_bytes(b'old')
+        os.utime(path, (1000000000, 1000000000))
+
+    def writer():
+        new = r.base / 'new'
+        new.write_bytes(b'live')
+        new.replace(replaced)
+        if r.exe != GIT:
+            os.utime(replaced, (1000000000, 1000000000))
+
+    r.overlap('gc --no-detach', 'after-create gc.pid.lock', 'branch concurrent',
+              pause_candidate=True, receipt=writer)
+    check(not stale.exists() and replaced.read_bytes() == b'live', 'wrong temporary file removed')
+
+
+@case('gc-loose-writer')
+def gc_loose_writer(r):
+    data = b'writer in progress'
+    oid = r.git('hash-object --stdin', data).decode()
+    r.overlap('hash-object -w --stdin', 'link ' + oid[2:], 'gc --no-detach', stdin=data)
+    check(r.git('cat-file blob ' + oid) == data, 'lost concurrent loose publication')
+
+
+@case('scheduled-rerere')
+def scheduled_rerere(r):
+    entry = r.dot / 'rr-cache' / ('1' * len(r.a)) / 'preimage'
+    entry.parent.mkdir(parents=True)
+    entry.write_bytes(b'unresolved')
+    os.utime(entry, (1000000000, 1000000000))
+    cmd = '-c maintenance.strategy=geometric maintenance run --schedule=weekly'
+    r.overlap(cmd, 'after-create MERGE_RR.lock', 'rerere gc --skip-locked', pause_candidate=True,
+              held=['MERGE_RR.lock'], receipt=lambda: check(entry.exists(), 'peer ignored lock'))
+    check(not entry.exists(), 'scheduled rerere did not run')
+
+
+@case('filtered-repack')
+def filtered_repack(r):
+    r.git('repack -ad')
+    old = r.oid('HEAD:one')
+    (r.root / 'one').write_text('new\n')
+    r.git('commit -qam changed')
+    r.git('repack -ad')
+    before = r.git('cat-file --batch-all-objects --batch-check')
+    point = 'after-rename .idx' if r.exe == GIT else 'after-link .idx'
+    r.overlap('repack -ad --filter=blob:none', point, 'update-ref refs/tags/late ' + old, pause_candidate=True)
+    check(r.git('cat-file blob refs/tags/late') == b'one', 'lost late blob reference')
+    check(r.git('cat-file --batch-all-objects --batch-check') == before, 'filtered repack lost objects')
+    check(len(list(r.packs.glob('*.pack'))) == 2, 'expected two pack outputs')
 
 
 @case('cruft-peer')

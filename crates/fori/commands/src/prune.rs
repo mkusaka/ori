@@ -80,7 +80,7 @@ fn operation_ids<H: HashKind>(dir: &Path, roots: &mut Vec<Id<H>>) -> Result<()> 
     Ok(())
 }
 
-fn roots<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Vec<Id<H>>> {
+pub(super) fn roots<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Vec<Id<H>>> {
     let mut operations = Vec::new();
     let mut roots = plan_roots(ctx, store, false, &mut operations)?;
     roots.extend(operations);

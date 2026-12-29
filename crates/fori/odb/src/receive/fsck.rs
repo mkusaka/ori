@@ -315,15 +315,24 @@ fn tag<H: HashKind>(
     {
         policy.issue("badtagname")?;
     }
-    if let Some(tagger) = lines.next_if(|line| line.starts_with(b"tagger ")) {
-        ident(field(Some(tagger), b"tagger ")?, policy)?;
+    let identity = if let Some(tagger) = lines.next_if(|line| line.starts_with(b"tagger ")) {
+        ident(field(Some(tagger), b"tagger ")?, policy)
     } else {
-        policy.issue("missingtaggerentry")?;
-    }
+        policy.issue("missingtaggerentry")
+    };
     if lines.next_if(|line| line.starts_with(b"gpgsig ") || line.starts_with(b"gpgsig-sha256 ")).is_some() {
         while lines.next_if(|line| line.starts_with(b" ")).is_some() {}
     }
-    if lines.next().is_some() {
+    let extra = lines.next().is_some();
+    if let Err(error) = identity {
+        // Only local inspection reports both headers and takes the final
+        // header status. Pack validation and new tag input fail on identity.
+        let Some((inspected, _)) = policy.object.filter(|(oid, _)| extra && !oid.is_null()) else {
+            return Err(error);
+        };
+        eprintln!("error in tag {inspected}: {}", inspect::Inspection::<H>::diagnostic(&error, data));
+    }
+    if extra {
         policy.issue("extraheaderentry")?;
     }
     link(id, kind)

@@ -16,7 +16,24 @@ enum Task {
     PackRefs,
     Expire,
     Rerere,
+    Worktrees,
     Gc,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Schedule {
+    Hourly,
+    Daily,
+    Weekly,
+}
+
+fn schedule(value: &[u8]) -> Option<Schedule> {
+    match value {
+        s if s.eq_ignore_ascii_case(b"hourly") => Some(Schedule::Hourly),
+        s if s.eq_ignore_ascii_case(b"daily") => Some(Schedule::Daily),
+        s if s.eq_ignore_ascii_case(b"weekly") => Some(Schedule::Weekly),
+        _ => None,
+    }
 }
 
 pub(super) fn show_progress(start: std::time::Instant) -> bool {
@@ -49,7 +66,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut detach = false;
     let mut auto = false;
     let mut quiet = true;
-    let mut scheduled = false;
+    let mut scheduled = None;
     let mut tasks = Vec::new();
     let mut args = rest.iter();
     while let Some(arg) = args.next() {
@@ -80,13 +97,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     eprintln!("error: option `schedule' requires a value");
                     return Ok(ExitStatus::Usage);
                 };
-                if ![b"daily".as_slice(), b"hourly", b"weekly"].iter().any(|v| value.eq_ignore_ascii_case(v)) {
-                    return Err(Error::invalid(format!(
-                        "unrecognized --schedule argument '{}'",
-                        String::from_utf8_lossy(value)
-                    )));
-                }
-                scheduled = true;
+                scheduled = Some(schedule(value).ok_or_else(|| {
+                    Error::invalid(format!("unrecognized --schedule argument '{}'", String::from_utf8_lossy(value)))
+                })?);
                 continue;
             }
             b"--task" => args.next().map(|s| s.as_bytes()),
@@ -116,18 +129,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         tasks.push(task);
     }
-    if scheduled {
-        if auto || !tasks.is_empty() {
-            let option = if auto { "--auto" } else { "--task=" };
-            return Err(Error::invalid(format!("options '{option}' and '--schedule=' cannot be used together")));
-        }
-        return Err(Error::unsupported("scheduled maintenance"));
+    if scheduled.is_some() && (auto || !tasks.is_empty()) {
+        let option = if auto { "--auto" } else { "--task=" };
+        return Err(Error::invalid(format!("options '{option}' and '--schedule=' cannot be used together")));
     }
     if query && !auto {
         return Ok(ExitStatus::Success);
     }
     if tasks.is_empty() {
-        tasks = configured(ctx)?;
+        tasks = configured(ctx, scheduled)?;
     }
     if query {
         let due = match ctx.repo.layout.format {
@@ -141,7 +151,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     // A re-exec turns an unsupported error into a child exit status, which
     // would commit the parent's deferred trace even though no task ran.
-    if detach && tasks.contains(&Task::Rerere) {
+    if detach && tasks == [Task::Rerere] {
         return Err(Error::unsupported("detached rerere maintenance"));
     }
     if detach
@@ -151,7 +161,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         check_combination(&tasks)?;
         return background::spawn(ctx, "maintenance", rest);
     }
-    let run = Invocation { auto, quiet, child };
+    let run = Invocation { auto, quiet, child, graph_before_gc: false };
     match ctx.repo.layout.format {
         fori_core::Format::Sha1 => dispatch::<fori_core::Sha1>(ctx, run, &tasks),
         fori_core::Format::Sha256 => dispatch::<fori_core::Sha256>(ctx, run, &tasks),
@@ -169,6 +179,7 @@ fn needed<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task]) -> Result<b
             },
             Task::Expire => expire_due::<H>(ctx)?,
             Task::Rerere => crate::rerere::gc_needed::<H>(ctx)?,
+            Task::Worktrees => cfg.integer("maintenance.worktree-prune.auto", 1)? < 0,
             Task::Gc => gc::automatic::<H>(ctx)?.is_some(),
             Task::Geometric => crate::repack::geometric_due::<H>(ctx, true)?.is_some(),
             Task::Loose => {
@@ -215,12 +226,15 @@ pub(super) fn automatic<H: fori_core::HashKind>(ctx: &mut Context<'_>, detach: b
     if detach {
         return run(ctx, &["run".into(), "--auto".into(), "--quiet".into(), "--detach".into()]);
     }
-    let tasks = configured(ctx)?;
-    dispatch::<H>(ctx, Invocation { auto: true, quiet: true, child: false }, &tasks)
+    let tasks = configured(ctx, None)?;
+    dispatch::<H>(ctx, Invocation { auto: true, quiet: true, child: false, graph_before_gc: false }, &tasks)
 }
 
 fn check_combination(tasks: &[Task]) -> Result<()> {
-    if tasks.len() > 1 && tasks.iter().any(|t| matches!(t, Task::Gc | Task::Loose | Task::Incremental | Task::Rerere)) {
+    if tasks.len() > 1
+        && tasks != [Task::Graph, Task::Gc]
+        && tasks.iter().any(|t| matches!(t, Task::Gc | Task::Loose | Task::Incremental))
+    {
         return Err(Error::unsupported("combined maintenance tasks"));
     }
     Ok(())
@@ -232,19 +246,15 @@ fn dispatch<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, task
         [] => Ok(ExitStatus::Success),
         [Task::Graph] => graph(ctx, run),
         [Task::Gc] => gc::maintenance(ctx, run),
+        [Task::Graph, Task::Gc] if run.auto => Err(Error::unsupported("combined automatic gc")),
+        [Task::Graph, Task::Gc] => gc::maintenance(ctx, Invocation { graph_before_gc: true, ..run }),
         [Task::Loose] => crate::repack::loose_objects::<H>(ctx, run),
         [Task::Rerere] => {
             if run.auto && !crate::rerere::gc_needed::<H>(ctx)? {
                 return Ok(ExitStatus::Success);
             }
             let Some(_lock) = run.acquire(ctx)? else { return Ok(ExitStatus::Success) };
-            let _task = fori_core::trace::region("maintenance", "rerere-gc");
-            let mut args = vec!["gc".into()];
-            if run.auto {
-                args.push("--skip-locked".into());
-            }
-            fori_core::trace::builtin("rerere", &args);
-            crate::rerere::run(ctx, &args)
+            rerere(ctx, run.auto)
         }
         [Task::Incremental] if run.auto && !needed::<H>(ctx, tasks)? => Ok(ExitStatus::Success),
         [Task::Incremental] => crate::multi_pack_index::incremental::<H>(ctx, run),
@@ -252,36 +262,58 @@ fn dispatch<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, task
     }
 }
 
-// Git builtin/gc.c: the incremental strategy uses GC for unscheduled
-// runs. Explicit --task selections bypass all strategy overrides.
-fn configured(ctx: &Context<'_>) -> Result<Vec<Task>> {
+fn rerere(ctx: &mut Context<'_>, auto: bool) -> Result<ExitStatus> {
+    let _task = fori_core::trace::region("maintenance", "rerere-gc");
+    let mut args = vec!["gc".into()];
+    if auto {
+        args.push("--skip-locked".into());
+    }
+    fori_core::trace::builtin("rerere", &args);
+    crate::rerere::run(ctx, &args)
+}
+
+// Unscheduled incremental uses GC. Scheduled runs have no implicit strategy.
+fn configured(ctx: &Context<'_>, scheduled: Option<Schedule>) -> Result<Vec<Task>> {
+    use Schedule::{Daily, Hourly, Weekly};
     let cfg = &ctx.repo.config;
-    let strategy = cfg.get("maintenance.strategy").unwrap_or(b"geometric");
-    let geometric = strategy.eq_ignore_ascii_case(b"geometric");
-    if !geometric && !strategy.eq_ignore_ascii_case(b"incremental") && !strategy.eq_ignore_ascii_case(b"gc") {
-        return Err(Error::invalid(format!("unknown maintenance strategy: '{}'", String::from_utf8_lossy(strategy))));
-    }
-    if cfg.boolean("maintenance.rerere-gc.enabled", geometric)?
-        || cfg.boolean("maintenance.worktree-prune.enabled", geometric)?
-    {
-        gc::check_auxiliary(ctx)?;
-    }
-    if cfg.boolean("maintenance.prefetch.enabled", false)? {
-        return Err(Error::unsupported("configured maintenance task"));
+    let (geometric, incremental, gc) = match cfg.get("maintenance.strategy") {
+        None => (scheduled.is_none(), false, false),
+        Some(s) if s.eq_ignore_ascii_case(b"geometric") => (true, false, false),
+        Some(s) if s.eq_ignore_ascii_case(b"incremental") => (false, scheduled.is_some(), scheduled.is_none()),
+        Some(s) if s.eq_ignore_ascii_case(b"gc") => (false, false, true),
+        Some(s) => {
+            return Err(Error::invalid(format!("unknown maintenance strategy: '{}'", String::from_utf8_lossy(s))));
+        }
+    };
+    let selected = |name: &str, default: Option<Schedule>| -> Result<bool> {
+        if !cfg.boolean(&format!("maintenance.{name}.enabled"), default.is_some())? {
+            return Ok(false);
+        }
+        let Some(request) = scheduled else { return Ok(true) };
+        let frequency = cfg.get(&format!("maintenance.{name}.schedule")).map_or(default, schedule);
+        Ok(frequency.is_some_and(|f| f <= request))
+    };
+    if selected("prefetch", incremental.then_some(Hourly))? && !crate::transfer::config::names(cfg).is_empty() {
+        return Err(Error::unsupported("configured prefetch"));
     }
     let mut tasks = Vec::new();
     for (name, task, default) in [
-        ("loose-objects", Task::Loose, false),
-        ("incremental-repack", Task::Incremental, false),
-        ("geometric-repack", Task::Geometric, geometric),
-        ("gc", Task::Gc, !geometric),
-        ("commit-graph", Task::Graph, geometric),
-        ("pack-refs", Task::PackRefs, geometric),
-        ("reflog-expire", Task::Expire, geometric),
+        ("loose-objects", Task::Loose, incremental.then_some(Daily)),
+        ("incremental-repack", Task::Incremental, incremental.then_some(Daily)),
+        ("geometric-repack", Task::Geometric, geometric.then_some(Daily)),
+        ("gc", Task::Gc, gc.then_some(Daily)),
+        ("commit-graph", Task::Graph, (geometric || incremental).then_some(Hourly)),
+        ("pack-refs", Task::PackRefs, geometric.then_some(Daily).or(incremental.then_some(Weekly))),
+        ("reflog-expire", Task::Expire, geometric.then_some(Weekly)),
+        ("worktree-prune", Task::Worktrees, geometric.then_some(Weekly)),
+        ("rerere-gc", Task::Rerere, geometric.then_some(Weekly)),
     ] {
-        if cfg.boolean(&format!("maintenance.{name}.enabled"), default)? {
+        if selected(name, default)? {
             tasks.push(task);
         }
+    }
+    if tasks.contains(&Task::Worktrees) {
+        gc::check_worktrees(ctx)?;
     }
     Ok(tasks)
 }
@@ -344,6 +376,11 @@ fn expire_due<H: fori_core::HashKind>(ctx: &Context<'_>) -> Result<bool> {
 
 fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: &[Task]) -> Result<ExitStatus> {
     preflight_refs::<H>(ctx)?;
+    let cleanup = tasks.contains(&Task::Rerere) && (!run.auto || crate::rerere::gc_needed::<H>(ctx)?);
+    if cleanup {
+        crate::rerere::enabled(ctx)?;
+    }
+    let worktrees = tasks.contains(&Task::Worktrees) && (!run.auto || needed::<H>(ctx, &[Task::Worktrees])?);
     let expire = tasks.contains(&Task::Expire) && (!run.auto || expire_due::<H>(ctx)?);
     if expire {
         let status = reflog::run(ctx, &["expire".into(), "--all".into(), "--dry-run".into()])?;
@@ -369,7 +406,7 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     // Git evaluates the auto condition before scheduling a foreground
     // task, even when another task already qualified the whole run.
     let pack_refs = tasks.contains(&Task::PackRefs) && (!run.auto || needed::<H>(ctx, &[Task::PackRefs])?);
-    if run.auto && packs.is_none() && !expire {
+    if run.auto && packs.is_none() && !expire && !cleanup && !worktrees {
         if !pack_refs && graph.is_none() {
             return Ok(ExitStatus::Success);
         }
@@ -409,6 +446,16 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     }
     for task in tasks {
         match task {
+            Task::Worktrees if worktrees => {
+                let _task = fori_core::trace::region("maintenance", "worktree-prune");
+                gc::check_worktrees(ctx).map_err(|_| Error::invalid("worktrees changed during maintenance"))?;
+            }
+            Task::Rerere if cleanup => {
+                let status = rerere(ctx, run.auto)?;
+                if status != ExitStatus::Success {
+                    return Ok(status);
+                }
+            }
             Task::Geometric => {
                 if let Some(prepared) = packs.take() {
                     let _task = fori_core::trace::region("maintenance", "geometric-repack");
@@ -431,6 +478,7 @@ pub(super) struct Invocation {
     pub(super) auto: bool,
     pub(super) quiet: bool,
     pub(super) child: bool,
+    pub(super) graph_before_gc: bool,
 }
 impl Invocation {
     pub(super) fn acquire(self, ctx: &Context<'_>) -> Result<Option<Lock>> {

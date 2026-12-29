@@ -30,7 +30,7 @@ fn seconds(value: i64) -> Result<u32> {
 }
 
 #[derive(Default)]
-pub(super) struct Ages<H: HashKind> {
+pub(crate) struct Ages<H: HashKind> {
     times: HashMap<Id<H>, u32>,
     loose: HashMap<Id<H>, Stamp>,
     advanced: bool,
@@ -39,7 +39,7 @@ impl<H: HashKind> Ages<H> {
     fn record(&mut self, id: Id<H>, time: u32) {
         self.times.entry(id).and_modify(|age| *age = (*age).max(time)).or_insert(time);
     }
-    pub(super) fn packed(&mut self, pack: &Pack<H>, stamp: Option<Stamp>, live: &HashSet<Id<H>>) -> Result<()> {
+    pub(crate) fn packed(&mut self, pack: &Pack<H>, stamp: Option<Stamp>, live: &HashSet<Id<H>>) -> Result<()> {
         // Ordinary GC usually has no cruft. Keep the age map proportional
         // to the unreachable population, not the size of the repository.
         Self::visit(pack, stamp, |pos, time| {
@@ -84,10 +84,10 @@ impl<H: HashKind> Ages<H> {
         }
         Ok(())
     }
-    pub(super) fn ids(&self) -> impl Iterator<Item = &Id<H>> {
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &Id<H>> {
         self.times.keys()
     }
-    pub(super) fn loose(&mut self, root: &Path, live: &HashSet<Id<H>>, skipped: &HashSet<Id<H>>) -> Result<()> {
+    pub(crate) fn loose(&mut self, root: &Path, live: &HashSet<Id<H>>, skipped: &HashSet<Id<H>>) -> Result<()> {
         count_objects::loose_files::<H>(root, |path, id| {
             if let Some(id) = id
                 && !live.contains(&id)
@@ -127,7 +127,7 @@ impl<H: HashKind> Ages<H> {
         }
         Ok(Cruft { ids, data, loose: std::mem::take(&mut self.loose), advanced: self.advanced })
     }
-    pub(super) fn age(&self, id: &Id<H>) -> Option<u32> {
+    pub(crate) fn age(&self, id: &Id<H>) -> Option<u32> {
         self.times.get(id).copied()
     }
 }
@@ -139,6 +139,20 @@ pub(super) struct Cruft<H: HashKind> {
     pub(super) advanced: bool,
 }
 impl<H: HashKind> Cruft<H> {
+    // Split in index order, before either half has a checksum or trailer.
+    pub(super) fn split(&mut self) -> Result<Self> {
+        let mid = self.ids.len() / 2;
+        if mid == 0 || self.data.len() != 12 + 4 * self.ids.len() {
+            return Err(invalid());
+        }
+        let ids = self.ids.split_off(mid);
+        let mut data = header::<H>().to_vec();
+        data.extend_from_slice(self.data.get(12 + 4 * mid..).ok_or_else(invalid)?);
+        self.data.truncate(12 + 4 * mid);
+        let loose = ids.iter().filter_map(|id| self.loose.remove(id).map(|stamp| (*id, stamp))).collect();
+        Ok(Self { ids, data, loose, advanced: self.advanced })
+    }
+
     pub(super) fn publish(&mut self, path: &Path, id: Id<H>, sync: Option<fori_core::FsyncMethod>) -> Result<Stamp> {
         let dir = path.parent().ok_or_else(invalid)?;
         self.data.extend_from_slice(id.as_bytes());
