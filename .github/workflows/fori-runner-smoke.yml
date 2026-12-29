@@ -9,19 +9,41 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
+        arch: [x86_64, aarch64, arm64]
     runs-on: >-
-      ${{ matrix.arch == 'x86_64' && (vars.FORI_LINUX_X64 || 'ubuntu-24.04') ||
+      ${{ matrix.arch == 'arm64' && (vars.FORI_MACOS || 'macos-26') ||
+          matrix.arch == 'x86_64' && (vars.FORI_LINUX_X64 || 'ubuntu-24.04') ||
           vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 20
     steps:
       - name: Inspect the machine and verify the requested architecture
         run: |
           uname -smr
-          nproc
-          free -h
-          df -hT . "$RUNNER_TEMP" "$HOME"
           test "$(uname -m)" = '${{ matrix.arch }}'
+          python3 --version
+          if [[ '${{ matrix.arch }}' == arm64 ]]; then
+            sw_vers
+            sysctl hw.ncpu hw.memsize
+            df -h . "$RUNNER_TEMP" "$HOME"
+            xcodebuild -version
+          else
+            nproc
+            free -h
+            df -hT . "$RUNNER_TEMP" "$HOME"
+          fi
+      - name: Check macOS workspace and temporary directory case sensitivity
+        if: matrix.arch == 'arm64'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          for label, parent in [('workspace', '.'), ('temporary', None)]:
+              with TemporaryDirectory(dir=parent) as tmp:
+                  (Path(tmp) / 'probe').touch()
+                  sensitive = not (Path(tmp) / 'PROBE').exists()
+                  print(f'{label} case-sensitive: {sensitive}')
+          PY
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -29,9 +51,11 @@ jobs:
         working-directory: crates/fori
         env:
           RUSTUP_TOOLCHAIN: 1.100.1
-          RUSTFLAGS: -C target-feature=-crt-static --cfg rustix_use_libc
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          if [[ $RUNNER_OS == Linux ]]; then
+            export RUSTFLAGS='-C target-feature=-crt-static --cfg rustix_use_libc'
+          fi
           cargo build --locked -p fori --bin fori
           host=$(rustc -vV | awk '/^host:/ {print $2}')
           export FORI="$PWD/target/$host/debug/fori"
@@ -42,6 +66,10 @@ jobs:
 
           with TemporaryDirectory() as tmp:
               base = Path(tmp)
-              overlap.require_dynamic(overlap.FORI, overlap.build_trace(base), base)
-          print('LD_PRELOAD interposition passed')
+              trace = overlap.build_trace(base)
+              overlap.require_dynamic(overlap.FORI, trace, base)
+              print(f'{next(iter(trace))} interposition passed')
           PY
+      - name: Check the package manager used by the upstream build
+        if: matrix.arch == 'arm64'
+        run: brew --version
