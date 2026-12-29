@@ -253,7 +253,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.filter_limit != 0 && external.is_none() {
         return Err(Error::unsupported("ordinary pack size limit"));
     }
-    if opts.pack_kept && (filters.is_empty() || dropping) {
+    let kept_geometry = geometry.is_some() && opts.midx && bitmap && !incremental && !cruft && !opts.local;
+    if opts.pack_kept && ((filters.is_empty() && !kept_geometry) || dropping) {
         return Err(Error::unsupported("pack-kept-objects without a repack filter"));
     }
     if dropping && external.is_some() {
@@ -450,7 +451,7 @@ fn append_midx<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options, bitmap: bo
     }
     if let Selection::Geometric(factor) = opts.selection {
         // A first layer may cover kept packs without retiring anything.
-        let (ids, old) = geometry::<H>(root, factor, true, &opts.bases, None, false)?;
+        let (ids, old) = geometry::<H>(root, factor, true, &opts.bases, None, false, false)?;
         if !ids.is_empty()
             || !old.is_empty()
             || Stamp::get(&chain)?.is_some()
@@ -802,7 +803,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             && opts.midx
             && !ctx.repo.config.boolean("repack.midxmustcontaincruft", true)?
             && Stamp::get(&dir.join("multi-pack-index"))?.is_none();
-        let (mut ids, old) = geometry::<H>(root, factor, retire, &opts.bases, base, exclude_cruft)?;
+        let (mut ids, old) = geometry::<H>(root, factor, retire, &opts.bases, base, exclude_cruft, opts.pack_kept)?;
         if let Some(tip) = &mut tip {
             tip.plan(ctx, store, &old, &ids, opts.bitmap)?;
         }
@@ -892,8 +893,10 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             if opts.delete && !opts.incremental_gc && !(opts.bitmap && opts.midx) {
                 let mut prior = cruft::Ages::default();
                 prior.packed(&pack, Some(stamp), &HashSet::new())?;
+                // A resurrected object is already marked. Duplicate cleanup
+                // still cannot unlink its loose name on cruft coverage alone.
                 count_objects::loose_files::<H>(root, |path, id| {
-                    if let Some(age) = id.and_then(|id| prior.age(&id))
+                    if let Some(age) = id.filter(|id| !seen.contains(id)).and_then(|id| prior.age(&id))
                         && let Some(copy) = Stamp::get(path)?
                         && copy.seconds() > i64::from(age)
                     {
@@ -1073,6 +1076,7 @@ fn geometry<H: HashKind>(
     bases: &BasePacks,
     base: Option<Id<H>>,
     exclude_cruft: bool,
+    include_kept: bool,
 ) -> Result<Rollup<H>> {
     let mut packs = Vec::new();
     let mut retained = HashSet::new();
@@ -1092,25 +1096,31 @@ fn geometry<H: HashKind>(
             }
             continue;
         }
-        if base == Some(pack.catalog.checksum()) || kept.contains(&pack.path) || !plain(&pack.path) {
+        let marked = Stamp::get(&pack.path.with_extension("keep"))?.is_some();
+        if base == Some(pack.catalog.checksum())
+            || kept.contains(&pack.path)
+            || (marked && !include_kept)
+            || Stamp::get(&pack.path.with_extension("bitmap"))?.is_some()
+        {
             for i in 0..pack.catalog.count() {
                 retained.insert(pack.catalog.id(i)?);
             }
         } else {
-            packs.push(pack);
+            // A kept pack may contribute weight and objects, never retirement authority.
+            packs.push((pack, marked));
         }
     }
-    packs.sort_by_key(|pack| pack.catalog.count());
-    let weights = packs.iter().map(|p| p.catalog.count()).collect::<Vec<_>>();
+    packs.sort_by_key(|(pack, _)| pack.catalog.count());
+    let weights = packs.iter().map(|(p, _)| p.catalog.count()).collect::<Vec<_>>();
     let cut = split(&weights, factor)?;
     let mut selected = HashSet::new();
     let mut old = Vec::new();
-    for (i, mut pack) in packs.into_iter().enumerate() {
+    for (i, (mut pack, marked)) in packs.into_iter().enumerate() {
         let set = if i < cut { &mut selected } else { &mut retained };
         for pos in 0..pack.catalog.count() {
             set.insert(pack.catalog.id(pos)?);
         }
-        if retire && i < cut {
+        if retire && i < cut && !marked {
             pack.verify_source()?;
             old.push(Old::for_expiry(pack)?);
         }

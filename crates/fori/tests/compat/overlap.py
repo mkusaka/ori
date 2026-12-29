@@ -120,11 +120,45 @@ WRAP(linkat)(int x, const char *a, int y, const char *b, int flags) {
     gate("link",b); int r = REAL(linkat)(x,a,y,b,flags); if (!r) gate("after-link",b); return r;
 }
 RECORD(linkat)
+// The linked-worktree matrix also follows deletions in child processes.
+static void deletion(const char *dir, const char *phase, const char *path) {
+    int saved = errno;
+    static _Atomic unsigned seq;
+    char marker[4096];
+    int n = snprintf(marker,sizeof marker,"%s/%s-%ld-%u",dir,phase,(long)getpid(),atomic_fetch_add(&seq,1));
+    if (n < 0 || n >= sizeof marker || symlink(path,marker)) _exit(125);
+    struct stat st;
+    for (int i=0; !lstat(marker,&st); i++) {
+        if (i > 60000) _exit(124);
+        usleep(1000);
+    }
+    errno = saved;
+}
 WRAP(unlink)(const char *p) {
     if (getenv("OV_IO_UNLINK") && event("unlink",p)) return -1;
-    gate("unlink",p); int r = REAL(unlink)(p); if (!r) gate("after-unlink",p); return r;
+    const char *dir = getenv("OV_DELETE_DIR");
+    int saved = errno;
+    struct stat st;
+    if (dir && lstat(p,&st)) dir = NULL;
+    if (dir) deletion(dir,"before",p);
+    errno = saved;
+    gate("unlink",p); int r = REAL(unlink)(p); if (!r) gate("after-unlink",p);
+    if (dir && !r) deletion(dir,"after",p);
+    return r;
 }
 RECORD(unlink)
+WRAP(unlinkat)(int fd, const char *p, int flags) {
+    const char *dir = getenv("OV_DELETE_DIR");
+    int saved = errno;
+    struct stat st;
+    if (dir && fstatat(fd,p,&st,AT_SYMLINK_NOFOLLOW)) dir = NULL;
+    if (dir) deletion(dir,"before",p);
+    errno = saved;
+    int r = REAL(unlinkat)(fd,p,flags);
+    if (dir && !r) deletion(dir,"after",p);
+    return r;
+}
+RECORD(unlinkat)
 #define FOPEN(f) STREAM(f)(const char *p, const char *mode) { \
     FILE *file = REAL(f)(p,mode); if (file && *mode == 'a') gate("append",p); return file; } RECORD(f)
 FOPEN(fopen)
@@ -1035,6 +1069,28 @@ def gc_archive(r):
         check(r.git('cat-file blob ' + oid) == b'only in old cruft', 'lost object after archive changed')
     else:
         check(r.run('cat-file -e ' + oid).returncode, 'expired object still present')
+
+
+@case('kept-geometry')
+def kept_geometry(r):
+    r.git('repack -ad')
+    kept, = r.packs.glob('*.pack')
+    marker = kept.with_suffix('.keep')
+    marker.write_text('original')
+    inode = kept.stat().st_ino
+    r.commit('three')
+    r.git('repack -d')
+    r.commit('four')
+    r.git('repack -d')
+    def peer():
+        check(kept.stat().st_ino == inode, 'kept input retired before publication')
+        replacement = r.base / 'keep'
+        replacement.write_text('peer')
+        replacement.replace(marker)
+    cmd = 'repack -d --geometric=2 --write-midx --write-bitmap-index --pack-kept-objects'
+    r.overlap(cmd, 'after-rename multi-pack-index', 'branch peer', pause_candidate=True, receipt=peer)
+    check(kept.stat().st_ino == inode and marker.read_text() == 'peer', 'lost kept input or peer marker')
+    r.git('rev-list --test-bitmap HEAD')
 
 
 @case('partial-bitmap-peer')

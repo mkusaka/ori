@@ -1158,6 +1158,39 @@ def check_sparse_roots(repo, tool):
     assert not repo.setup('fsck', '--full')
 
 
+def check_pack_tasks(repo, tool):
+    seed(repo)
+    root = repo.root / '.git/objects'
+    midx = root / 'pack/multi-pack-index'
+    trace = repo.base / 'trace'
+    args = ['maintenance', 'run', '--task=loose-objects', '--task=incremental-repack']
+    before = {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    repo.env['GIT_TRACE2_EVENT'] = str(trace)
+    for mode in ('--detach', '--no-detach'):
+        code, out, err = repo.call(tool, ['-c', 'repack.useDeltaIslands=true', *args, mode])
+        assert code and not out and b'delta islands' in err and not trace.exists(), (code, err)
+        assert before == {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    lock = midx.with_suffix('.lock')
+    lock.write_text('peer')
+    assert repo.call(tool, args)[0] and lock.read_text() == 'peer'
+    lock.unlink()
+    assert before == {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    expected = objects(repo)
+    for mode in ('--no-detach', '--detach'):
+        trace.unlink(missing_ok=True)
+        candidate(repo, tool, *args, mode)
+        end = monotonic() + 10
+        while (root / 'maintenance.lock').exists() and monotonic() < end:
+            sleep(.01)
+        assert not (root / 'maintenance.lock').exists()
+        labels = [event['label'] for event in map(json.loads, trace.read_text().splitlines())
+                  if event['event'] == 'region_enter' and event.get('category') == 'maintenance']
+        assert labels == (['detach'] if mode == '--detach' else []) + ['loose-objects', 'incremental-repack'], labels
+        assert midx.is_file() and objects(repo) == expected
+        repo.setup('multi-pack-index', 'verify')
+        repo.setup('fsck', '--full')
+
+
 def check_gc_trace(repo, tool):
     seed(repo)
     path = repo.root / 'trace.out'
@@ -1167,6 +1200,7 @@ def check_gc_trace(repo, tool):
     for existing in (False, True):
         if existing:
             path.write_bytes(b'prior\n')
+        # Unknown options are native usage errors. Exercise a real unsupported option.
         code, _, err = repo.call(tool, ['gc', '--force'])
         assert code != 0 and b'not supported' in err
         assert path.read_bytes() == b'prior\n' if existing else not path.exists()
@@ -1179,10 +1213,10 @@ def check_gc_trace(repo, tool):
         assert lines[2] == b'trace: built-in: git pack-refs --all --prune', lines
         assert (b'trace: built-in: git reflog expire --all' in lines) != disable, lines
     del repo.env['GIT_TRACE'], repo.env['GIT_TRACE_BARE']
-    # t7900.80: reject unsupported task combinations before a detached
-    # re-exec can turn the refusal into a normal traced exit in the parent.
+    # The loose/incremental pair is supported. Combining it with GC must
+    # still refuse before re-exec can commit the parent's trace.
     repo.env['GIT_TRACE2_EVENT'] = str(path)
-    args = ['-c', 'maintenance.gc.enabled=false', '-c', 'maintenance.loose-objects.enabled=true',
+    args = ['-c', 'maintenance.gc.enabled=true', '-c', 'maintenance.loose-objects.enabled=true',
             '-c', 'maintenance.incremental-repack.enabled=true', 'maintenance', 'run', '--detach']
     for existing in (False, True):
         path.unlink(missing_ok=True)
@@ -1463,6 +1497,58 @@ def check_import_sources(repo, tool):
     assert not code and out == expected and marker.read_bytes() == b'peer', (code, err)
     assert len(list(directory.glob('*.idx'))) == 4
     git('fsck', '--full')
+
+
+def check_tiny_gc(repo, tool):
+    seed(repo)
+    repo.setup('repack', '-ad')
+    ids = {repo.setup('hash-object', '-w', '--stdin', data=str(i).encode()).strip() for i in range(130)}
+    candidate(repo, tool, 'gc', '--no-detach')
+    root = repo.root / '.git/objects'
+    table, = (root / 'pack').glob('*.mtimes')
+    rows = repo.setup('show-index', data=table.with_suffix('.idx').read_bytes()).splitlines()
+    assert {row.split()[1] for row in rows} == ids
+    assert {os.fsencode(p.parent.name + p.name) for p in root.glob('??/*')} == ids
+    repo.setup('fsck', '--full')
+
+
+def check_resurrected(repo, tool):
+    seed(repo)
+    oid = repo.setup('hash-object', '-w', '--stdin', data=b'again').strip().decode()
+    candidate(repo, tool, 'repack', '--cruft', '-d')
+    root = repo.root / '.git/objects'
+    loose = root / oid[:2] / oid[2:]
+    receipt = loose.stat().st_ino, loose.stat().st_mtime_ns
+    repo.write('again', b'again')
+    repo.setup('add', 'again')
+    repo.setup('commit', '-qm', 'resurrect')
+    assert loose.stat().st_ino == receipt[0]
+    receipt = loose.stat().st_ino, loose.stat().st_mtime_ns
+    candidate(repo, tool, 'repack', '-d')
+    assert (loose.stat().st_ino, loose.stat().st_mtime_ns) == receipt
+    candidate(repo, tool, 'repack', '--write-midx=incremental', '--write-bitmap-index')
+    repo.setup('rev-list', '--test-bitmap', 'HEAD')
+    repo.setup('fsck', '--full')
+
+
+def check_kept_geometry(repo, tool):
+    seed(repo)
+    repo.setup('repack', '-ad')
+    directory = repo.root / '.git/objects/pack'
+    kept, = directory.glob('*.idx')
+    kept.with_suffix('.keep').write_text('peer')
+    old = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+    repo.write('next', b'next')
+    repo.setup('add', 'next')
+    repo.setup('commit', '-qm', 'next')
+    repo.setup('repack', '-d')
+    candidate(repo, tool, 'repack', '-d', '--geometric=2', '--write-midx', '--write-bitmap-index', '--pack-kept-objects')
+    assert old == {p: (p.stat().st_ino, p.read_bytes()) for p in old}
+    new, = [p for p in directory.glob('*.idx') if p != kept]
+    assert len(repo.setup('show-index', data=new.read_bytes()).splitlines()) == len(objects(repo))
+    repo.setup('multi-pack-index', 'verify')
+    repo.setup('rev-list', '--test-bitmap', 'HEAD')
+    repo.setup('fsck', '--full')
 
 
 def check_small_repack(repo, tool):
@@ -2586,6 +2672,10 @@ def main():
                   'filter-kept',
                   'filter-pack-kept',
                   'small-repack',
+                  'tiny-gc',
+                  'resurrected',
+                  'kept-geometry',
+                  'pack-tasks',
                   'import-rollup',
                   'import-sources',
                   'gc-filter',
@@ -2684,6 +2774,14 @@ def main():
                 check_gc_worktrees(repo, args.fori.resolve())
             elif case == 'partial-bitmap':
                 check_partial_bitmap(repo, args.fori.resolve())
+            elif case == 'tiny-gc':
+                check_tiny_gc(repo, args.fori.resolve())
+            elif case == 'resurrected':
+                check_resurrected(repo, args.fori.resolve())
+            elif case == 'kept-geometry':
+                check_kept_geometry(repo, args.fori.resolve())
+            elif case == 'pack-tasks':
+                check_pack_tasks(repo, args.fori.resolve())
             elif case == 'small-repack':
                 check_small_repack(repo, args.fori.resolve())
             elif case == 'import-sources':

@@ -155,14 +155,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if detach && tasks == [Task::Rerere] {
         return Err(Error::unsupported("detached rerere maintenance"));
     }
+    let run = Invocation { auto, quiet, child, graph_before_gc: false, phase: Phase::Acquire };
     if detach
         && !child
         && tasks.iter().any(|t| matches!(t, Task::Graph | Task::Gc | Task::Loose | Task::Geometric | Task::Incremental))
     {
         check_combination(&tasks)?;
+        if tasks.len() > 1 && tasks.iter().any(|task| matches!(task, Task::Loose | Task::Incremental)) {
+            let check = Invocation { phase: Phase::Check, ..run };
+            let status = match ctx.repo.layout.format {
+                fori_core::Format::Sha1 => group::<fori_core::Sha1>(ctx, check, &tasks),
+                fori_core::Format::Sha256 => group::<fori_core::Sha256>(ctx, check, &tasks),
+            }?;
+            if status != ExitStatus::Success {
+                return Ok(status);
+            }
+        }
         return background::spawn(ctx, "maintenance", rest);
     }
-    let run = Invocation { auto, quiet, child, graph_before_gc: false };
     match ctx.repo.layout.format {
         fori_core::Format::Sha1 => dispatch::<fori_core::Sha1>(ctx, run, &tasks),
         fori_core::Format::Sha256 => dispatch::<fori_core::Sha256>(ctx, run, &tasks),
@@ -228,14 +238,15 @@ pub(super) fn automatic<H: fori_core::HashKind>(ctx: &mut Context<'_>, detach: b
         return run(ctx, &["run".into(), "--auto".into(), "--quiet".into(), "--detach".into()]);
     }
     let tasks = configured(ctx, None)?;
-    dispatch::<H>(ctx, Invocation { auto: true, quiet: true, child: false, graph_before_gc: false }, &tasks)
+    dispatch::<H>(
+        ctx,
+        Invocation { auto: true, quiet: true, child: false, graph_before_gc: false, phase: Phase::Acquire },
+        &tasks,
+    )
 }
 
 fn check_combination(tasks: &[Task]) -> Result<()> {
-    if tasks.len() > 1
-        && tasks != [Task::Graph, Task::Gc]
-        && tasks.iter().any(|t| matches!(t, Task::Gc | Task::Loose | Task::Incremental))
-    {
+    if tasks.len() > 1 && tasks != [Task::Graph, Task::Gc] && tasks.contains(&Task::Gc) {
         return Err(Error::unsupported("combined maintenance tasks"));
     }
     Ok(())
@@ -386,6 +397,20 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
             return Ok(status);
         }
     }
+    let loose = tasks.contains(&Task::Loose) && (!run.auto || needed::<H>(ctx, &[Task::Loose])?);
+    let incremental = tasks.contains(&Task::Incremental) && (!run.auto || needed::<H>(ctx, &[Task::Incremental])?);
+    // Run each standalone planner up to its lock boundary before any foreground writes.
+    let check = Invocation { phase: Phase::Check, child: false, ..run };
+    if loose {
+        crate::repack::loose_objects::<H>(ctx, check)?;
+    }
+    if incremental && ctx.repo.config.boolean("core.multipackindex", true)? {
+        let lock = ctx.repo.layout.objects_dir.join("pack/multi-pack-index.lock");
+        if crate::prune_packed::Stamp::get(&lock)?.is_some() {
+            return Err(Error::invalid("multi-pack-index locked"));
+        }
+        crate::multi_pack_index::incremental::<H>(ctx, check)?;
+    }
     let mut packs = if tasks.contains(&Task::Geometric) {
         crate::repack::geometric_task::<H>(ctx, run.auto, expire)?
     } else {
@@ -404,7 +429,7 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     // Git evaluates the auto condition before scheduling a foreground
     // task, even when another task already qualified the whole run.
     let pack_refs = tasks.contains(&Task::PackRefs) && (!run.auto || needed::<H>(ctx, &[Task::PackRefs])?);
-    if run.auto && packs.is_none() && !expire && !cleanup && worktrees.is_none() {
+    if run.auto && !loose && !incremental && packs.is_none() && !expire && !cleanup && worktrees.is_none() {
         if !pack_refs && graph.is_none() {
             return Ok(ExitStatus::Success);
         }
@@ -442,8 +467,28 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     if run.child {
         background::release(None)?;
     }
+    let grouped = Invocation { phase: Phase::Grouped, child: false, ..run };
+    let changed = |err: Error| match err.reason() {
+        Reason::Unsupported(_) => Error::invalid("pack layout changed during maintenance"),
+        _ => err,
+    };
+    let mut refresh = false;
     for task in tasks {
         match task {
+            Task::Loose if loose => {
+                let status = crate::repack::loose_objects::<H>(ctx, grouped).map_err(changed)?;
+                if status != ExitStatus::Success {
+                    return Ok(status);
+                }
+                refresh = true;
+            }
+            Task::Incremental if incremental => {
+                let status = crate::multi_pack_index::incremental::<H>(ctx, grouped).map_err(changed)?;
+                if status != ExitStatus::Success {
+                    return Ok(status);
+                }
+                refresh = true;
+            }
             Task::Worktrees if !run.auto || worktrees.is_some() => {
                 let _task = fori_core::trace::region("maintenance", "worktree-prune");
                 if let Some(date) = &worktrees {
@@ -460,9 +505,15 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
                 }
             }
             Task::Geometric => {
+                if refresh && packs.is_some() {
+                    packs = crate::repack::geometric_task::<H>(ctx, run.auto, false).map_err(changed)?;
+                }
                 if let Some(prepared) = packs.take() {
                     let _task = fori_core::trace::region("maintenance", "geometric-repack");
-                    prepared.run(ctx, None)?;
+                    let status = prepared.run(ctx, None).map_err(changed)?;
+                    if status != ExitStatus::Success {
+                        return Ok(status);
+                    }
                 }
             }
             Task::Graph => {
@@ -477,14 +528,31 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
 }
 
 #[derive(Clone, Copy)]
+enum Phase {
+    Acquire,
+    Check,
+    Grouped,
+}
+
+pub(super) struct Permit {
+    _lock: Option<Lock>,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Invocation {
+    phase: Phase,
     pub(super) auto: bool,
     pub(super) quiet: bool,
     pub(super) child: bool,
     pub(super) graph_before_gc: bool,
 }
 impl Invocation {
-    pub(super) fn acquire(self, ctx: &Context<'_>) -> Result<Option<Lock>> {
+    pub(super) fn acquire(self, ctx: &Context<'_>) -> Result<Option<Permit>> {
+        match self.phase {
+            Phase::Check => return Ok(None),
+            Phase::Grouped => return Ok(Some(Permit { _lock: None })),
+            Phase::Acquire => (),
+        }
         if self.auto {
             let hooks = fori_repo::Hooks::new(&ctx.repo)?;
             drop(hooks.configured("pre-auto-gc")?);
@@ -492,7 +560,7 @@ impl Invocation {
         let path = ctx.repo.layout.objects_dir.join("maintenance");
         match Lock::take(&path, FileMode::Normal) {
             Ok(_) if self.auto && ctx.hook(Hook::PreAutoGc)? == Outcome::Veto => Ok(None),
-            Ok(lock) => Ok(Some(lock)),
+            Ok(lock) => Ok(Some(Permit { _lock: Some(lock) })),
             Err(err) if matches!(err.reason(), Reason::Locked(_)) => {
                 if !self.auto && !self.quiet {
                     eprintln!("warning: lock file '{}' exists, skipping maintenance", path.display());
