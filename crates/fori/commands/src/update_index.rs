@@ -33,6 +33,7 @@ struct Options<'a> {
     replace: bool,
     quiet: bool,
     ignore_missing: bool,
+    ignore_submodules: bool,
     ignore_skipped: bool,
     unmerged: bool,
     stdin: bool,
@@ -81,9 +82,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--replace" => opts.replace = true,
             // Upstream runs the refresh callback immediately. Flags later
             // on the command line cannot change its diagnostics or status.
-            b"-q" | b"--quiet" | b"--ignore-missing" | b"--unmerged" if matches!(opts.op, Operation::Refresh(_)) => {}
+            b"-q" | b"--quiet" | b"--ignore-missing" | b"--unmerged" | b"--ignore-submodules"
+                if matches!(opts.op, Operation::Refresh(_)) => {}
             b"-q" | b"--quiet" => opts.quiet = true,
             b"--ignore-missing" => opts.ignore_missing = true,
+            b"--ignore-submodules" => opts.ignore_submodules = true,
             b"--ignore-skip-worktree-entries" | b"--no-ignore-skip-worktree-entries" => {
                 opts.ignore_skipped = arg == b"--ignore-skip-worktree-entries"
             }
@@ -345,7 +348,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
     if let Some(enabled) = opts.cache_enabled {
         let existing = base.index.extension(b"UNTR").is_some();
         if enabled != existing {
-            updates.cache = if enabled { empty_cache::<H>(ctx)? } else { fori_work::CacheUpdate::Remove };
+            updates.cache = if enabled {
+                fori_work::CacheUpdate::Replace(crate::effects::index::empty_cache::<H>(ctx)?)
+            } else {
+                fori_work::CacheUpdate::Remove
+            };
         }
     }
     if let Some(enabled) = opts.monitor_enabled
@@ -382,26 +389,6 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
         LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?.publish(ctx)?;
     }
     Ok(ExitStatus::Success)
-}
-
-fn empty_cache<H: HashKind>(ctx: &Context<'_>) -> Result<fori_work::CacheUpdate> {
-    use fori_index::{UntrackedBuilder, UntrackedHeader};
-    let system = if cfg!(target_os = "macos") {
-        b"Darwin".as_slice()
-    } else if cfg!(target_os = "linux") {
-        b"Linux"
-    } else {
-        return Err(Error::unsupported("untracked cache platform"));
-    };
-    let ident = [b"Location ".as_slice(), ctx.root()?.as_os_str().as_bytes(), b", system ", system, b"\0"].concat();
-    let header = UntrackedHeader {
-        ident: &ident,
-        exclude_per_dir: b".gitignore",
-        dir_flags: if ctx.repo.untracked_policy()?.all { 0 } else { 6 },
-        info_exclude: (Default::default(), Id::<H>::null()),
-        excludes_file: (Default::default(), Id::null()),
-    };
-    Ok(fori_work::CacheUpdate::Replace(UntrackedBuilder::new(header)?.finish()?))
 }
 
 // The shared stage writer resolves D/F conflicts by replacing the old
@@ -446,7 +433,7 @@ fn work<H: HashKind>(
             &base,
             &store,
             &scan,
-            really.then_some(crate::status::Refresh::Really),
+            Some(crate::status::Refresh::UpdateIndex { really, ignore_submodules: opts.ignore_submodules }),
             |slot, status, _, _| changed.push((slot, status)),
             // Git tolerates a competing writer until a write proves necessary.
             || Ok(LockedIndex::reserve(ctx, &base)),

@@ -584,6 +584,31 @@ def read_undo(r):
     yield step('read-tree', 'HEAD')
 
 
+def restore_missing_side(r):
+    seed(r)
+    blob = r.setup('rev-parse', ':a').strip()
+    r.setup('update-index', '--index-info', data=b'0 ' + b'0' * len(blob) + b'\ta\n100644 ' + blob + b' 2\ta\n')
+    yield step('checkout', '--theirs', '--no-overlay', '--', 'a')
+    yield step('ls-files', '-u')
+
+
+def add_missing_conflict(r):
+    conflict(r)
+    (r.root / 'a').unlink()
+    yield step('add', '--no-all', 'a')
+    yield step('ls-files', '-u')
+
+
+def restore_replaced_blob(r):
+    seed(r)
+    blob = r.setup('rev-parse', ':a').strip().decode()
+    replacement = r.setup('hash-object', '-w', '--stdin', data=b'replacement\n').strip().decode()
+    r.setup('update-ref', 'refs/replace/' + blob, replacement)
+    (r.root / 'a').unlink()
+    yield step('checkout', '--', 'a')
+    yield step('ls-files', '-s')
+
+
 @pin_replaced
 def restore_sides(r):
     conflict(r)
@@ -615,8 +640,25 @@ def remote(r):
     yield step('switch', '-c', 'second', '--track', 'origin/topic')
 
 
+def checkout_locked_tracking(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', 'nowhere')
+    r.setup('update-ref', 'refs/remotes/origin/topic', 'HEAD')
+    r.write('.git/config.lock', b'held')
+    yield step('-c', 'core.configLockTimeout=0', 'checkout', '-b', 'local', 'origin/topic')
+    yield step('symbolic-ref', 'HEAD')
+    yield step('config', 'branch.local.remote')
+
+
+def checkout_base(r):
+    seed(r)
+    yield step('checkout', '-b', 'topic', 'main...')
+    yield step('symbolic-ref', 'HEAD')
+
+
 def orphan(r):
     seed(r)
+    yield step('checkout', '--orphan', 'invalid', '-t', 'main')
     yield step('switch', '--orphan', 'clean')
     yield step('symbolic-ref', 'HEAD')
     yield step('switch', '-q', 'main')
@@ -976,6 +1018,33 @@ def checkout_cwd(r):
     yield step('symbolic-ref', 'HEAD')
 
 
+def checkout_implicit_paths(r):
+    r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+    r.write('sub/a', b'child\n')
+    r.setup('-C', 'sub', 'add', 'a')
+    r.setup('-C', 'sub', 'commit', '-qm', 'child')
+    r.setup('submodule', 'add', './sub')
+    r.setup('commit', '-qm', 'parent')
+    (r.root / 'sub/a').unlink()
+    yield step('checkout', '--recurse-submodules', '.')
+    assert (r.root / 'sub/a').read_bytes() == b'child\n'
+    yield step('symbolic-ref', 'HEAD')
+
+
+def checkout_cancel_pick(r):
+    conflict(r)
+    r.setup('update-ref', 'CHERRY_PICK_HEAD', 'HEAD')
+    r.write('.git/MERGE_MSG', b'conflict')
+    yield step('checkout', '-f', 'main')
+    yield step('rev-parse', '--verify', 'CHERRY_PICK_HEAD')
+
+
+def resolved_merge_preview(r):
+    seed(r)
+    r.write('.git/MERGE_HEAD', r.setup('rev-parse', 'HEAD'))
+    yield step('commit', '--dry-run', '--porcelain')
+
+
 def abort_merge(r):
     conflict(r)
     r.write('.git/MERGE_HEAD', r.setup('rev-parse', 'HEAD'))
@@ -1061,6 +1130,24 @@ def checkout_paths(r):
     yield step('checkout', 'topic', '--', 'a')
     yield step('checkout', '--no-overlay', 'topic', '--', 'nested')
     yield step('checkout', 'HEAD', '--', 'nested')
+
+
+def reset_missing_literal(r):
+    seed(r)
+    r.write('new', b'staged')
+    r.setup('add', 'new')
+    (r.root / 'new').unlink()
+    yield step('reset', 'new')
+    yield step('ls-files', '-s', 'new')
+    yield step('reset', '--', 'new')
+
+
+def reset_inside_git(r):
+    seed(r)
+    r.cwd = r.root / '.git'
+    yield step('reset')
+    r.setup('config', 'core.bare', 'true')
+    yield step('reset', '--mixed')
 
 
 def reset_option_order(r):
@@ -1380,6 +1467,9 @@ echo "$*:${PWD##*/}:$lock" >> ../repo/.git/trace-refresh
 def worktree_manage(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '../linked')
+    yield step('worktree', 'lock', '../linked', '--reason', 'travel')
+    yield step('worktree', 'list', '--porcelain')
+    yield step('worktree', 'unlock', '../linked')
     yield step('worktree', 'move', '../linked', '../moved')
     (r.base / 'moved').rename(r.base / 'renamed')
     yield step('worktree', 'repair', '../renamed')
@@ -1444,6 +1534,48 @@ def worktree_prune(r):
     yield step('worktree', 'prune', '--dry-run')
     yield step('worktree', 'prune')
     yield step('worktree', 'list', '--porcelain')
+
+
+def rm_materialized_sparse(r):
+    seed(r)
+    r.write('outside/file', b'original\n')
+    r.setup('add', 'outside/file')
+    r.setup('commit', '-qm', 'outside')
+    r.setup('sparse-checkout', 'set', '--no-cone', '/a')
+    r.setup('update-index', '--no-skip-worktree', 'outside/file')
+    r.write('outside/file', b'keep local changes\n')
+    yield step('rm', '-f', 'outside/file')
+    yield step('ls-files', '-s', 'outside/file')
+    assert (r.root / 'outside/file').read_bytes() == b'keep local changes\n'
+    yield step('rm', '--sparse', '-f', 'outside/file')
+
+
+def many_files_index(r):
+    import hashlib
+    r.setup('config', 'feature.manyFiles', 'true')
+    # UNTR embeds the absolute worktree name, different even for two Git controls.
+    r.setup('config', 'core.untrackedCache', 'false')
+    r.write('file', b'first\n')
+    yield step('add', 'file')
+    path = r.root / '.git/index'
+    size = hashlib.new(r.algo).digest_size
+    data = path.read_bytes()
+    assert int.from_bytes(data[4:8], 'big') == 4
+    assert data[-size:] == bytes(size)
+    r.write('file', b'second\n')
+    yield step('-c', 'index.skipHash=false', 'add', 'file')
+    data = path.read_bytes()
+    assert data[-size:] == hashlib.new(r.algo, data[:-size]).digest()
+
+
+def refresh_gitlink(r):
+    seed(r)
+    r.setup('init', '-q', '--object-format=' + r.algo, 'child')
+    r.setup('-C', 'child', 'commit', '--allow-empty', '-qm', 'first')
+    r.setup('add', 'child')
+    r.setup('-C', 'child', 'commit', '--allow-empty', '-qm', 'second')
+    yield step('update-index', '--refresh')
+    yield step('update-index', '--ignore-submodules', '--refresh')
 
 
 def stash_nested_untracked(r):
@@ -1801,6 +1933,13 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'read-tree.multi': read_multi, 'read-tree.three': read_three,
          'checkout.head': checkout_head, 'checkout.unborn': unborn,
          'checkout.orphan': orphan, 'switch.remote': remote,
+         'checkout.locked-tracking': checkout_locked_tracking, 'checkout.base': checkout_base,
+         'restore.missing-side': restore_missing_side, 'restore.replaced-blob': restore_replaced_blob,
+         'add.missing-conflict': add_missing_conflict, 'reset.missing-literal': reset_missing_literal,
+         'reset.inside-git': reset_inside_git, 'checkout.cancel-pick': checkout_cancel_pick,
+         'checkout.implicit-paths': checkout_implicit_paths,
+         'commit.resolved-preview': resolved_merge_preview, 'update-index.refresh-gitlink': refresh_gitlink,
+         'rm.materialized-sparse': rm_materialized_sparse, 'add.many-files-index': many_files_index,
          'checkout.tag': checkout_tag, 'update-ref.no-log': no_create_log, 'restore.monitor': monitor,
          'checkout.special': checkout_special, 'checkout.unmerged': checkout_unmerged,
          'stash.empty-index': stash_empty_index,

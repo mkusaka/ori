@@ -152,7 +152,7 @@ fn locked(ctx: &Context<'_>) {
 }
 
 impl Tracking {
-    pub(super) fn install_branch(self, ctx: &mut Context<'_>, name: &[u8], quiet: bool) -> Result<ExitStatus> {
+    pub(crate) fn install_branch(self, ctx: &mut Context<'_>, name: &[u8], quiet: bool) -> Result<ExitStatus> {
         let branch = self.merge.strip_prefix(b"refs/heads/").unwrap_or(&self.merge);
         let upstream =
             if self.remote == b"." { branch.to_vec() } else { [self.remote.as_slice(), b"/", branch].concat() };

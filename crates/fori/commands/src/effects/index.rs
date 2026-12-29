@@ -204,7 +204,7 @@ impl<H: HashKind> Updates<H> {
         });
         dirty.sort_unstable();
         let options = WriteOptions {
-            skip_hash: ctx.repo.config.boolean("index.skiphash", false)?,
+            skip_hash: skip_hash(&ctx.repo.config)?,
             timestamp: base.timestamp(),
             nanoseconds: ctx.repo.config.boolean("core.usenanosec", false)?,
             racily_dirty: &dirty,
@@ -227,7 +227,16 @@ impl<H: HashKind> Updates<H> {
         };
         let plan = if self.discard_tree { plan.discard_tree() } else { plan };
         use fori_work::CacheUpdate;
+        let initial_cache;
         let plan = match &self.cache {
+            CacheUpdate::Keep
+                if ctx.repo.layout.worktree.is_some()
+                    && base.index.extension(b"UNTR").is_none()
+                    && ctx.repo.untracked_policy()?.setting == fori_repo::UntrackedPolicy::Write =>
+            {
+                initial_cache = empty_cache::<H>(ctx)?;
+                plan.with_untracked(Some(&initial_cache))?
+            }
             CacheUpdate::Keep => plan,
             CacheUpdate::Remove => plan.with_untracked(None)?,
             CacheUpdate::Replace(payload) | CacheUpdate::IfWriting(payload) => plan.with_untracked(Some(payload))?,
@@ -270,13 +279,39 @@ fn acceleration(c: &fori_repo::Config, entries: usize) -> Result<Option<(bool, u
     Ok(Some((eoie, blocks)))
 }
 
+pub(crate) fn empty_cache<H: HashKind>(ctx: &Context<'_>) -> Result<Vec<u8>> {
+    use fori_index::{UntrackedBuilder, UntrackedHeader};
+    use std::os::unix::ffi::OsStrExt;
+    let system = if cfg!(target_os = "macos") {
+        b"Darwin".as_slice()
+    } else if cfg!(target_os = "linux") {
+        b"Linux"
+    } else {
+        return Err(Error::unsupported("untracked cache platform"));
+    };
+    let ident = [b"Location ".as_slice(), ctx.root()?.as_os_str().as_bytes(), b", system ", system, b"\0"].concat();
+    let header = UntrackedHeader {
+        ident: &ident,
+        exclude_per_dir: b".gitignore",
+        dir_flags: if ctx.repo.untracked_policy()?.all { 0 } else { 6 },
+        info_exclude: (Default::default(), Id::<H>::null()),
+        excludes_file: (Default::default(), Id::null()),
+    };
+    UntrackedBuilder::new(header)?.finish()
+}
+
+pub(crate) fn skip_hash(config: &fori_repo::Config) -> Result<bool> {
+    config.boolean("index.skiphash", config.boolean("feature.manyfiles", false)?)
+}
+
 // As in read-cache.c, only a new file takes its format from the
 // environment or configuration. Existing files retain their encoding.
 fn initial_version(config: &fori_repo::Config) -> Result<u32> {
     let (version, source) = if let Some(value) = std::env::var_os("GIT_INDEX_VERSION") {
         (value.to_str().and_then(|s| s.parse::<u32>().ok()), "GIT_INDEX_VERSION")
     } else {
-        (u32::try_from(config.integer("index.version", 3)?).ok(), "index.version")
+        let default = if config.boolean("feature.manyfiles", false)? { 4 } else { 3 };
+        (u32::try_from(config.integer("index.version", default)?).ok(), "index.version")
     };
     if let Some(version @ 2..=4) = version {
         return Ok(version);
@@ -310,7 +345,7 @@ pub(crate) fn preflight_racy<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Resu
 
 pub(crate) fn check_write_config(ctx: &Context<'_>) -> Result<()> {
     let config = &ctx.repo.config;
-    config.boolean("index.skiphash", false)?;
+    skip_hash(config)?;
     acceleration(config, 0)?;
     fori_repo::Hooks::new(&ctx.repo)?;
     config.integer("index.version", 2)?;

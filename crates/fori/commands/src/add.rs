@@ -960,6 +960,9 @@ fn plan<H: HashKind>(
             }
         }
         let Some(file) = actual.as_ref().filter(|f| f.mode & 0o170000 != 0o040000) else {
+            if entry.stage != 0 && actual.is_none() && opts.ignore_removal && !opts.update {
+                return Err(Error::invalid(format!("unable to stat '{}'", String::from_utf8_lossy(entry.path))));
+            }
             if opts.refresh || opts.renormalize || (opts.ignore_removal && !opts.update) {
                 continue;
             }

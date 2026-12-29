@@ -108,7 +108,18 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
             .take_while(|arg| {
                 matches!(
                     arg.as_bytes(),
-                    b"-q" | b"--quiet" | b"--no-progress" | b"--ours" | b"--theirs" | b"-2" | b"-3" | b"--no-overlay"
+                    b"-q"
+                        | b"--quiet"
+                        | b"--no-progress"
+                        | b"--ours"
+                        | b"--theirs"
+                        | b"-2"
+                        | b"-3"
+                        | b"--no-overlay"
+                        | b"--recurse-submodules"
+                        | b"--no-recurse-submodules"
+                        | b"-m"
+                        | b"--merge"
                 )
             })
             .count();
@@ -245,6 +256,9 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     if opts.merge && (opts.discard || opts.orphan) {
         return Err(Error::invalid("incompatible checkout merge options"));
     }
+    if opts.orphan && opts.track != tracking::Mode::Auto {
+        return Err(Error::invalid("'--orphan' cannot be used with '-t'"));
+    }
     if opts.orphan && !checkout && opts.name.is_some() {
         return Err(Error::invalid("a start-point is not allowed with --orphan"));
     }
@@ -264,7 +278,9 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     checked_switch(ctx, opts)
 }
 
-fn check_operation(ctx: &Context<'_>) -> Result<()> {
+fn check_operation(ctx: &Context<'_>, checkout: bool) -> Result<()> {
+    // Checkout clears merge state and leaves rebase journals alone. A
+    // sequencer or merge autostash needs additional recovery handling.
     for file in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -276,6 +292,9 @@ fn check_operation(ctx: &Context<'_>) -> Result<()> {
         "MERGE_MSG",
         "SQUASH_MSG",
     ] {
+        if checkout && !matches!(file, "sequencer" | "MERGE_AUTOSTASH") {
+            continue;
+        }
         if ctx.repo.layout.git_dir.join(file).try_exists().map_err(|e| Error::io("inspect operation", file, e))? {
             return Err(Error::unsupported("checkout during another operation"));
         }
@@ -284,7 +303,7 @@ fn check_operation(ctx: &Context<'_>) -> Result<()> {
 }
 
 fn checked_switch(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
-    check_operation(ctx)?;
+    check_operation(ctx, opts.checkout && opts.bisect.is_none())?;
     // Bisect drives checkout itself. Its state belongs to bisect, not to
     // the branch transition; only switch warns about it.
     if !opts.checkout && ctx.repo.layout.git_dir.join("BISECT_LOG").is_file() {
@@ -498,6 +517,21 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let objects = ctx.objects::<H>()?;
     let mut scratch = Vec::new();
     target.id = fori_history::peel(&objects, target.id, fori_history::Peel::To(ObjectKind::Commit), &mut scratch)?.0;
+    let mut cancel = Vec::new();
+    if opts.checkout && opts.bisect.is_none() {
+        for name in [b"CHERRY_PICK_HEAD".as_slice(), b"REVERT_HEAD"] {
+            let name = RefName::new(name)?;
+            if let Some(id) = store.resolve(name)?.id {
+                cancel.push(fori_refs::Edit {
+                    name,
+                    expected: fori_refs::Expected::Id(id),
+                    follow: Follow::NoDeref,
+                    change: fori_refs::Change::Delete,
+                    message: b"",
+                });
+            }
+        }
+    }
     let from = old.id.map(|id| revision::tree(&objects, id, &mut scratch)).transpose()?;
     let to = if opts.orphan && !opts.checkout {
         target.id = Id::null();
@@ -506,7 +540,12 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         revision::tree(&objects, target.id, &mut scratch)?
     };
     let tracking = if opts.create.is_some() && !opts.orphan {
-        tracking::plan::<H>(ctx, &target.label, &target.start, opts.track)?
+        // A resolved merge base is a commit, never a tracking branch.
+        if target.start.windows(3).any(|w| w == b"...") {
+            tracking::plan::<H>(ctx, &target.label, target.id.hex().as_bytes(), opts.track)?
+        } else {
+            tracking::plan::<H>(ctx, &target.label, &target.start, opts.track)?
+        }
     } else {
         None
     };
@@ -567,7 +606,14 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     } else {
         ctx.out.write_all(&changes).map_err(crate::output_error)?;
     }
+    let cancel_pick = |ctx: &Context<'_>| -> Result<()> {
+        if !cancel.is_empty() {
+            refs::publish_as(ctx, &*store, &cancel, &committer)?;
+        }
+        Ok(())
+    };
     if stay {
+        cancel_pick(ctx)?;
         clear_state(ctx, &*store, &committer)?;
         ctx.out.write_all(&tracking_report).map_err(crate::output_error)?;
         return post_checkout(ctx, old.id, target.id, true);
@@ -595,7 +641,8 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             refs::publish_as(ctx, &*store, &[edit], &committer)?;
         }
         if let Some(plan) = tracking {
-            plan.install(ctx, &target.label, opts.quiet)?;
+            // A diagnosed config lock does not prevent moving HEAD.
+            plan.install_branch(ctx, &target.label, opts.quiet)?;
         }
     }
     let message = [b"checkout: moving from ".as_slice(), old_label, b" to ", &target.label].concat();
@@ -606,6 +653,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let reason = refs::Replace::SwitchHead(change);
     let edit = refs::Update::Unconditional { reason }.edit(RefName::new(b"HEAD")?, Follow::NoDeref, &message);
     refs::publish_as(ctx, &*store, &[edit], &committer)?;
+    cancel_pick(ctx)?;
     clear_after_switch(ctx, &*store, &committer, conflict)?;
     if !opts.quiet {
         let label = String::from_utf8_lossy(&target.label);
@@ -762,7 +810,7 @@ pub(crate) fn probe_submodule_update<H: HashKind>(
     to: Id<H>,
     force: bool,
 ) -> Result<bool> {
-    check_operation(ctx)?;
+    check_operation(ctx, false)?;
     ctx.repo.config.reflog_ident()?;
     refs::log_policy(ctx)?;
     let mut buf = Vec::new();

@@ -346,7 +346,7 @@ fn collect<H: HashKind>(
     } else {
         None
     };
-    ctx.repo.config.boolean("index.skiphash", false)?;
+    crate::effects::index::skip_hash(&ctx.repo.config)?;
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse &= !opts.ignored && opts.paths.is_none();
     let requested =
@@ -686,7 +686,11 @@ fn collect<H: HashKind>(
     if advise_expansion {
         crate::sparse_checkout::expansion_advice(ctx);
     }
-    let result = if opts.preview && !records.iter().any(|r| r.x != b'.' && r.stages.is_none()) {
+    // Resolving every conflict to our side still permits a merge commit.
+    let resolved_merge = opts.preview
+        && ctx.repo.layout.git_dir.join("MERGE_HEAD").is_file()
+        && !records.iter().any(|r| r.stages.is_some());
+    let result = if opts.preview && !resolved_merge && !records.iter().any(|r| r.x != b'.' && r.stages.is_none()) {
         ExitStatus::Failure
     } else {
         ExitStatus::Success
@@ -728,7 +732,7 @@ pub(super) fn refresh<H: HashKind>(
 pub(super) enum Refresh {
     Status(Untracked, Option<Ignore>),
     Commit,
-    Really,
+    UpdateIndex { really: bool, ignore_submodules: bool },
 }
 
 pub(super) fn refresh_after<H: HashKind, T>(
@@ -766,7 +770,8 @@ pub(super) fn refresh_after<H: HashKind, T>(
             continue;
         }
         if entry.flags.skip_worktree && (!sparse || actual.is_none() || entry.mode == fori_diff::DIRECTORY)
-            || (entry.flags.assume_valid && !matches!(refresh, Some(Refresh::Really)))
+            || (entry.flags.assume_valid && !matches!(refresh, Some(Refresh::UpdateIndex { really: true, .. })))
+            || (entry.mode == 0o160000 && matches!(refresh, Some(Refresh::UpdateIndex { ignore_submodules: true, .. })))
         {
             continue;
         }
@@ -775,6 +780,13 @@ pub(super) fn refresh_after<H: HashKind, T>(
             && file.mode & 0o170000 == 0o040000
         {
             materialize(&mut updates, &entry, entry.stat);
+            if matches!(refresh, Some(Refresh::UpdateIndex { .. })) {
+                let sub = submodule(ctx, entry.path, entry.id, Untracked::No, true)?;
+                if sub != *b"S..." {
+                    changed(slot, b'M', entry.mode, sub);
+                }
+                continue;
+            }
             let Some(Refresh::Status(untracked, explicit)) = refresh else { continue };
             let ignore = submodules::policy(ctx, &base.index, entry.path, explicit)?;
             if ignore == Ignore::All {

@@ -175,6 +175,8 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
             crate::sparse_checkout::expansion_advice(ctx);
         }
     }
+    let rules = if !opts.sparse && recollapse.is_none() { crate::sparse_checkout::Rules::open(ctx)? } else { None };
+    let rules = recollapse.as_ref().or(rules.as_ref());
     let sparse = base.index.extension(b"sdir").is_some();
     let policy = working::policy(ctx)?;
     let objects = ctx.objects::<H>()?;
@@ -186,7 +188,10 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {
         let entry = base.index.entry(slot)?;
         let mut selected = false;
-        let excluded = entry.flags.skip_worktree && !opts.sparse;
+        // Materializing an excluded file can clear its skip-worktree bit.
+        let excluded = !opts.sparse
+            && (entry.flags.skip_worktree
+                || rules.is_some_and(|r| !r.includes_entry(entry.path, entry.mode == 0o160000)));
         let matches = if excluded { &mut skipped } else { &mut seen };
         for (spec, matched) in opts.specs.iter().zip(matches) {
             match spec {

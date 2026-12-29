@@ -215,6 +215,7 @@ fn select<'a, H: HashKind>(
     let mut next = source.get(position)?;
     while let Some(path) = current.map(|entry| entry.path).into_iter().chain(next.map(|(path, _)| path)).min() {
         let mut cached = None;
+        let first = current.filter(|entry| entry.path == path);
         let mut conflict = false;
         while let Some(entry) = current.filter(|entry| entry.path == path) {
             conflict |= entry.stage != 0;
@@ -263,7 +264,7 @@ fn select<'a, H: HashKind>(
             return Err(Error::unsupported("restore null object id"));
         }
         if opts.source.is_none() && !opts.staged {
-            if conflict && cached.is_none() {
+            if conflict && cached.is_none() && (opts.overlay || opts.stage == 0) {
                 let reason = match opts.stage {
                     2 => "does not have our version",
                     3 => "does not have their version",
@@ -274,6 +275,8 @@ fn select<'a, H: HashKind>(
                 continue;
             }
             target = cached.map(value);
+            // A missing side in no-overlay mode removes only the worktree file.
+            cached = cached.or(first);
         }
         if conflict && opts.staged {
             return Err(Error::unsupported("restore conflicted index"));
@@ -464,7 +467,16 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         }
     }
     let mode = if opts.work { Mode::Discard } else { Mode::IndexOnly };
-    let Decision::Ready(plan) = plan(paths, mode)? else { return Err(Error::invalid("restore refused")) };
+    let Decision::Ready(mut plan) = plan(paths, mode)? else { return Err(Error::invalid("restore refused")) };
+    if !plan.files.is_empty() {
+        // Resolve checkout bytes without replacing the logical IDs in index edits.
+        let replacements = crate::ranges::replacements(ctx)?;
+        for (_, item) in &mut plan.files {
+            if item.mode != 0o160000 {
+                item.id = replacements.resolve(item.id)?;
+            }
+        }
+    }
     let summary = if opts.count {
         let source = if let Some(id) = root {
             let hex = id.hex();
@@ -517,6 +529,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         let mut cursor = base.index.cursor();
         for (path, change) in plan.edits {
             let action = match change {
+                Change::Replace(None) if !opts.staged => continue,
                 Change::Replace(None) => Action::Remove,
                 Change::Replace(Some(item)) => {
                     let stat = if opts.work {

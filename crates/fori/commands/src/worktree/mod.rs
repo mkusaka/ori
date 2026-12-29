@@ -324,6 +324,10 @@ fn lock(ctx: &Context<'_>, args: &[OsString], acquire: bool) -> Result<ExitStatu
     let (name, reason) = match args {
         [name] if !name.as_bytes().starts_with(b"-") => (name, b"".as_slice()),
         [flag, reason, name] if acquire && flag == "--reason" => (name, reason.as_bytes()),
+        [name, flag, reason] if acquire && flag == "--reason" => (name, reason.as_bytes()),
+        [name, arg] if acquire && arg.as_bytes().starts_with(b"--reason=") => {
+            (name, arg.as_bytes().strip_prefix(b"--reason=").unwrap_or_default())
+        }
         [arg, name] if acquire && arg.as_bytes().starts_with(b"--reason=") => {
             (name, arg.as_bytes().strip_prefix(b"--reason=").unwrap_or_default())
         }

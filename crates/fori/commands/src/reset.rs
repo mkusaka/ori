@@ -119,9 +119,41 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
         {
             rev = arg.as_bytes();
             args = paths;
-        } else if arg == "HEAD" || revision::resolve::<H>(ctx, arg.as_bytes()).is_ok() {
-            rev = arg.as_bytes();
-            args = rest;
+        } else {
+            let name = arg.as_bytes();
+            let revision = arg == "HEAD" || revision::resolve::<H>(ctx, name).is_ok();
+            // Without --, a missing literal must not silently unstage a deleted file.
+            let mut escaped = false;
+            let pattern = name.starts_with(b":(")
+                || name.iter().any(|&byte| {
+                    if std::mem::take(&mut escaped) {
+                        return false;
+                    }
+                    escaped = byte == b'\\';
+                    matches!(byte, b'*' | b'?' | b'[')
+                });
+            if ctx.repo.layout.worktree.is_some() && (revision || !pattern) {
+                let (base, file) = if let Some(file) = name.strip_prefix(b":/") {
+                    (ctx.root()?, file)
+                } else {
+                    (ctx.cwd.as_path(), name.strip_prefix(b":!").or_else(|| name.strip_prefix(b":^")).unwrap_or(name))
+                };
+                let path = base.join(std::ffi::OsStr::from_bytes(file));
+                let exists = match path.symlink_metadata() {
+                    Ok(_) => true,
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                        false
+                    }
+                    Err(e) => return Err(Error::io("inspect reset path", path, e)),
+                };
+                if exists == revision {
+                    return Err(Error::invalid(format!("ambiguous argument '{}'", arg.to_string_lossy())));
+                }
+            }
+            if revision {
+                rev = name;
+                args = rest;
+            }
         }
     }
     Ok(Options { recurse, kind: kind.unwrap_or(Kind::Mixed), quiet, refresh, rev, paths: args })
@@ -187,6 +219,9 @@ fn checked<H: HashKind>(
         args
     };
     let mut opts = parse::<H>(ctx, args)?;
+    if opts.kind == Kind::Mixed && ctx.repo.layout.worktree.is_none() && ctx.repo.config.boolean("core.bare", true)? {
+        return Err(Error::invalid("mixed reset is not allowed in a bare repository"));
+    }
     let list = file.read(ctx, opts.paths, patch.then_some("--patch"))?;
     if patch {
         return Err(Error::refused("reset --patch with --no-pathspec-file-nul"));
@@ -477,7 +512,9 @@ fn mixed<H: HashKind>(
     let mut changes = changes.into_iter().map(|(range, target)| {
         names.get(range).map(|path| (path, target)).ok_or_else(|| Error::corrupt("reset path offset"))
     });
-    let scan = opts.refresh.then(|| fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)).transpose()?;
+    let scan = (opts.refresh && ctx.repo.layout.worktree.is_some())
+        .then(|| fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No))
+        .transpose()?;
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut updates = Updates::for_image(&base);
     updates.force_write = true;
