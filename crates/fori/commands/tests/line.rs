@@ -28,6 +28,8 @@ fn main() -> Test {
         Fixture::new(hash)?.remove_after_refresh()?;
         Fixture::new(hash)?.absorb_nested(hash)?;
         Fixture::new(hash)?.add_shallow()?;
+        Fixture::new(hash)?.module_template()?;
+        Fixture::new(hash)?.remove_busy_checkout()?;
         Fixture::new(hash)?.manual_resolution()?;
         Fixture::new(hash)?.replaced_ancestors()?;
         Fixture::new(hash)?.dispatch_and_status()?;
@@ -678,6 +680,53 @@ echo post >>.git/seen"#,
         assert!(!result.status.success());
         assert_eq!(fs::read(self.dir.join("linked/a"))?, b"peer\n");
         assert!(self.dir.join(".git/worktrees/linked/index").is_file());
+        Ok(())
+    }
+
+    fn module_template(&self) -> Test {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(self.dir.join("templates/hooks"))?;
+        self.write("templates/hooks/post-checkout", b"#!/bin/sh\necho child >hook.run\nexit 1\n")?;
+        fs::set_permissions(self.dir.join("templates/hooks/post-checkout"), fs::Permissions::from_mode(0o755))?;
+        let template = self.dir.join("templates");
+        let result = self
+            .command(true)?
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "-c",
+                &format!("init.templateDir={}", template.display()),
+                "submodule",
+                "add",
+                "./",
+                "child",
+            ])
+            .output()?;
+        assert!(!result.status.success());
+        assert_eq!(fs::read(self.dir.join("child/hook.run"))?, b"child\n");
+        assert!(self.setup(&["ls-files", "--", "child", ".gitmodules"])?.stdout.is_empty());
+        Ok(())
+    }
+
+    fn remove_busy_checkout(&self) -> Test {
+        self.setup(&["worktree", "add", "-q", "--detach", "linked"])?;
+        let outside = self
+            .command(true)?
+            .args(["--git-dir=.git/worktrees/linked", "--work-tree=linked", "submodule", "status"])
+            .output()?;
+        assert_eq!(outside.status.code(), Some(1));
+        assert!(outside.stdout.is_empty());
+        self.write("linked/busy.lock", b"peer")?;
+        let remove = ["worktree", "remove", "--force", "linked"];
+        assert!(!self.command(true)?.args(remove).output()?.status.success());
+        assert_eq!(fs::read(self.dir.join("linked/busy.lock"))?, b"peer");
+        assert_eq!(
+            self.setup(&["-C", "linked", "rev-parse", "HEAD"])?.stdout,
+            self.setup(&["rev-parse", "HEAD"])?.stdout
+        );
+        fs::remove_file(self.dir.join("linked/busy.lock"))?;
+        self.driver(&remove)?;
+        assert!(!self.dir.join("linked").exists());
         Ok(())
     }
 

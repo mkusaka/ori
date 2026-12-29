@@ -58,6 +58,16 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
     let manifest = mapping::load(ctx, &snapshot)?;
     let modules = mapping::by_path(&manifest)?;
     let mut selection = Selection::new(ctx, paths)?;
+    let mut staged = std::collections::HashSet::new();
+    if !force {
+        let head = revision::head::<H>(&ctx.repo.layout)?;
+        stage::changes(&ctx.objects::<H>()?, head.id, &snapshot.index, false, |change| {
+            if modules.contains_key(change.path) {
+                staged.insert(change.path.to_vec());
+            }
+            Ok(())
+        })?;
+    }
     let mut work = Vec::new();
     let mut children = Vec::new();
     let mut edits = Vec::new();
@@ -82,20 +92,41 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
         let request =
             Request::Pair { key: b"core.worktree", value: None, matcher: Matcher::Any, all: true, append: false };
         let action = if foreach::populated(&ctx.repo, root, entry.path, module.name)?.is_some() {
-            if dir.join(".git").is_dir() {
-                return Err(Error::unsupported("deinit requires absorption"));
-            }
             use super::children::{Check, Child};
             let repo = Child::open(&dir, H::FORMAT, &ctx.overrides, Check::Exclusive)?.repo;
-            let file = repo.layout.git_dir.join("config");
-            let (old, _) = sync::read(&file)?;
+            let migration = if repo.layout.git_dir == dir.join(".git") {
+                if paths.len() != 1 || paths[0].as_bytes() != entry.path {
+                    return Err(Error::unsupported("deinit requires one literal embedded path"));
+                }
+                Some(super::children::absorb(ctx, entry.path)?)
+            } else {
+                None
+            };
+            let (file, old) = if let Some(plan) = &migration {
+                let (target, bytes) = plan.deinit_target()?;
+                (target.join("config"), bytes.to_vec())
+            } else {
+                let file = repo.layout.git_dir.join("config");
+                let (bytes, _) = sync::read(&file)?;
+                (file, bytes)
+            };
             new.clear();
             if config::edit::rewrite(&old, request, &mut new)? == Outcome::Changed {
                 edits.push((file, old, std::mem::take(&mut new)));
                 unset = true;
             }
             let (action, repo, image) = Removal::check(&dir, repo, entry.id, force, &display, ctx.optional_locks)?;
-            children.push((repo, dir.clone(), image));
+            if staged.contains(entry.path) {
+                // An embedded repository must survive even when the staged gitlink vetoes removal.
+                if let Some(plan) = migration {
+                    plan.apply()?;
+                }
+                return Err(Error::invalid(format!(
+                    "Submodule work tree '{}' contains local modifications; use '-f' to discard them",
+                    String::from_utf8_lossy(&display)
+                )));
+            }
+            children.push((repo, dir.clone(), image, migration));
             action
         } else if dir.exists() {
             if dir.read_dir().map_err(|e| Error::io("inspect", &dir, e))?.next().is_some() {
@@ -173,9 +204,25 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
     }
     // A peer can stage a change without touching any of the inventoried files.
     let mut guards = Vec::new();
-    for (repo, dir, image) in children {
+    for (repo, dir, image, migration) in children {
         let mut sink = std::io::sink();
-        let child = super::children::context(repo, dir, &[], &mut sink);
+        let mut child = super::children::context(repo, dir.clone(), &[], &mut sink);
+        if let Some(plan) = migration {
+            // The embedded lock cannot move with the repository. Validate before moving,
+            // then reserve the very same index at the verified new location.
+            crate::effects::index::check_write_config(&child)?;
+            let [Removal::Files { admin, files, .. }] = work.as_mut_slice() else {
+                return Err(Error::unsupported("mixed embedded deinit"));
+            };
+            *admin = plan.deinit_target()?.0.to_owned();
+            plan.apply()?;
+            child.repo = Repository::discover_child(&dir, &ctx.overrides)?;
+            if child.repo.layout.git_dir != *admin || child.repo.layout.worktree.as_ref() != Some(&dir) {
+                return Err(Error::invalid("submodule changed during absorption"));
+            }
+            let dot = dir.join(".git");
+            files.push((OsString::from(".git"), dot.symlink_metadata().map_err(|e| Error::io("inspect", &dot, e))?));
+        }
         guards.push(LockedIndex::reserve(&child, &image)?);
     }
     let configs = Deinit::prepare(edits)?;
@@ -194,7 +241,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
 enum Removal {
     Create(PathBuf),
     Empty,
-    Files { dir: File, files: Vec<(OsString, std::fs::Metadata)> },
+    Files { path: PathBuf, admin: PathBuf, dir: File, files: Vec<(OsString, std::fs::Metadata)> },
 }
 impl Removal {
     fn check<H: HashKind>(
@@ -225,11 +272,12 @@ impl Removal {
         let mut cursor = image.index.cursor();
         let mut untracked = false;
         let mut updates = Updates::for_image(&image);
+        let embedded = repo.layout.git_dir == path.join(".git");
         let mut dot = None;
         while let Some(row) = entries.read() {
             let row = row.map_err(|e| Error::io("inspect", path, e.into()))?;
             let name = row.file_name().to_bytes();
-            if matches!(name, b"." | b"..") {
+            if matches!(name, b"." | b"..") || embedded && name == b".git" {
                 continue;
             }
             let mut file = regular(&dir, name)?;
@@ -240,7 +288,10 @@ impl Removal {
             }
             let Some(entry) = cursor.get(name, 0)? else {
                 if force {
-                    return Err(Error::unsupported("deinit untracked files"));
+                    if name.ends_with(b".lock") || meta.nlink() != 1 {
+                        return Err(Error::unsupported("deinit busy or shared file"));
+                    }
+                    files.push((OsStr::from_bytes(name).to_owned(), meta));
                 }
                 untracked = true;
                 continue;
@@ -265,7 +316,7 @@ impl Removal {
             }
             files.push((OsStr::from_bytes(name).to_owned(), meta));
         }
-        if image.index.slots().count() != files.len() {
+        if !force && image.index.slots().count() != files.len() {
             return Err(Error::unsupported("deinit missing files"));
         }
         let mut sink = std::io::sink();
@@ -287,14 +338,17 @@ impl Removal {
                 return Err(modified());
             }
         }
-        files.push((OsString::from(".git"), dot.ok_or_else(|| Error::invalid("missing submodule gitfile"))?));
-        Ok((Self::Files { dir, files }, child.repo, image))
+        if !embedded {
+            files.push((OsString::from(".git"), dot.ok_or_else(|| Error::invalid("missing submodule gitfile"))?));
+        }
+        let admin = child.repo.layout.git_dir.clone();
+        Ok((Self::Files { path: path.to_owned(), admin, dir, files }, child.repo, image))
     }
     fn apply(self, configs: &Deinit) -> Result<()> {
         match self {
             Self::Create(path) => configs.create(path),
             Self::Empty => Ok(()),
-            Self::Files { dir, files } => configs.clear(dir, files),
+            Self::Files { path, admin, dir, files } => configs.clear(&path, &admin, dir, files),
         }
     }
 }

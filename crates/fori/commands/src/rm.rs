@@ -321,6 +321,10 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
     working::preflight_racy(&base, &mut cleaner)?;
     let hints = ctx.repo.config.boolean("advice.rmhints", true)?;
     let (mut both, mut cached) = (Vec::new(), Vec::new());
+    let gitfile = root.join(".git");
+    let linked = opts.cached
+        && gitfile.is_file()
+        && fori_repo::Repository::resolve_child_git_dir(&root)?.as_ref() == Some(&ctx.repo.layout.git_dir);
     let reservation = working::LockedIndex::reserve(ctx, &base)?;
     let mut data = Vec::new();
     let mut names = Vec::new();
@@ -403,6 +407,11 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
             return Ok(ExitStatus::Success);
         }
         checked.publish_after(ctx, || {
+            // A concurrent deinit can disconnect the checkout while we hold its index lock.
+            if linked && fori_repo::Repository::resolve_child_git_dir(&root)?.as_ref() != Some(&ctx.repo.layout.git_dir)
+            {
+                return Err(Error::invalid("worktree disconnected during cached removal"));
+            }
             if !opts.cached {
                 // Git builtin/rm.c:403: a missing file is a successful removal.
                 // After the first success we must publish even if a later unlink fails.

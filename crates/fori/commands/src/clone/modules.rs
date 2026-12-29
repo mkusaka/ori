@@ -121,7 +121,14 @@ pub(super) fn populate<H: HashKind>(
     let mut tasks = Vec::new();
     let mut admins = std::collections::BTreeSet::new();
     let mut destinations = std::collections::BTreeSet::new();
+    // Reuse init's persisted selector at the root. Selected children recurse independently.
+    let active = if depth == 0 { crate::submodule::selection::Selection::new(ctx, &[])?.active_paths } else { None };
     for link in links {
+        if let Some(spec) = &active
+            && !spec.matches(link.path, None)?
+        {
+            continue;
+        }
         let name = cfg
             .entries()
             .find_map(|(_, k, v)| {

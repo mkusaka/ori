@@ -75,9 +75,20 @@ impl Contents {
         if i128::from(fs::stat(work).map_err(|e| Error::io("stat", work, e.into()))?.st_dev) != root.device {
             return Ok(None);
         }
+        let git = fs::stat(&layout.git_dir).map_err(|e| Error::io("stat", &layout.git_dir, e.into()))?;
+        Self::inventory(dir, root, scope, git)
+    }
+
+    pub(super) fn linked(dir: &OwnedFd, registration: &std::fs::File) -> Result<Self> {
+        let root = Identity::of(fs::fstat(dir).map_err(|e| Error::io("stat", ".", e.into()))?);
+        let git = fs::fstat(registration).map_err(|e| Error::io("stat", "worktree registration", e.into()))?;
+        Self::inventory(dir, root, Scope::Submodule(&[]), git)?
+            .ok_or_else(|| Error::invalid("unsafe or busy worktree contents"))
+    }
+
+    fn inventory(dir: &OwnedFd, root: Identity, scope: Scope<'_>, git: fs::Stat) -> Result<Option<Self>> {
         let mut plan = Self { root, names: Vec::new(), entries: Vec::new() };
         let cwd = fs::stat(".").map_err(|e| Error::io("stat", ".", e.into()))?;
-        let git = fs::stat(&layout.git_dir).map_err(|e| Error::io("stat", &layout.git_dir, e.into()))?;
         let protected = [(i128::from(cwd.st_dev), cwd.st_ino), (i128::from(git.st_dev), git.st_ino)];
         if !plan.collect(dir, root, scope, &protected, 0, &mut Vec::new())?
             || plan.entries.len() <= 1 && !matches!(scope, Scope::Submodule(_))

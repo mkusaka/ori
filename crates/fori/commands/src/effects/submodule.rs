@@ -80,7 +80,7 @@ impl Deinit {
         std::fs::create_dir(&path).map_err(|e| Error::io("create", path, e))
     }
 
-    pub(crate) fn clear(&self, dir: File, files: Vec<(OsString, Metadata)>) -> Result<()> {
+    pub(crate) fn clear(&self, path: &Path, admin: &Path, dir: File, files: Vec<(OsString, Metadata)>) -> Result<()> {
         use crate::submodule::deinit::regular;
         use rustix::fs::{self, AtFlags};
         for (name, before) in files {
@@ -88,7 +88,9 @@ impl Deinit {
                 .map_err(|_| Error::invalid("submodule changed during deinit"))?
                 .metadata()
                 .map_err(|e| Error::io("inspect", &name, e))?;
-            if before.dev() != now.dev()
+            if !super::registration::unchanged(path, &dir)
+                || fori_repo::Repository::resolve_child_git_dir(path)?.as_deref() != Some(admin)
+                || before.dev() != now.dev()
                 || before.ino() != now.ino()
                 || before.ctime() != now.ctime()
                 || before.ctime_nsec() != now.ctime_nsec()
@@ -96,7 +98,9 @@ impl Deinit {
             {
                 return Err(Error::invalid("submodule changed during deinit"));
             }
-            fs::unlinkat(&dir, &name, AtFlags::empty()).map_err(|e| Error::io("remove", &name, e.into()))?;
+            fs::unlinkat(&dir, &name, AtFlags::empty()).map_err(|e| Error::invalid(format!(
+                "cannot remove '{}': {e}; check remaining files before running 'git submodule deinit --force -- <path>'", path.join(&name).display()
+            )))?;
         }
         Ok(())
     }

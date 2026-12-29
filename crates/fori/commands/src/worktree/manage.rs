@@ -518,10 +518,12 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
         }
         let source = OwnedRegistration::take(wt, registration, force)?;
         // The first refresh can run a hook or race an edit. Recheck without writing another index.
-        if force == 0 && dirty(ctx, wt, false)? {
-            return Err(Error::invalid("worktree changed during removal"));
-        }
-        source.remove(pins)?;
+        source.remove(pins, || {
+            if force == 0 && dirty(ctx, wt, false)? {
+                return Err(Error::invalid("worktree changed during removal"));
+            }
+            Ok(())
+        })?;
     }
     Ok(ExitStatus::Success)
 }

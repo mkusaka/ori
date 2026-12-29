@@ -17,7 +17,7 @@ pub(crate) struct Origin<'a> {
     pub fetch: Option<&'a [u8]>,
     pub no_tags: bool,
     pub mirror: bool,
-    pub recursive: bool,
+    pub active: &'a [OsString],
 }
 
 #[derive(Default)]
@@ -775,8 +775,17 @@ impl Options<'_> {
             }
             // Clone writes the remote before recording the negotiated hash.
             if let Some(origin) = &self.origin {
-                if origin.recursive {
-                    set(b"submodule.active", b".")?;
+                for path in origin.active {
+                    config::edit::apply(
+                        &file,
+                        config::Request::Pair {
+                            key: b"submodule.active",
+                            value: Some(path.as_bytes()),
+                            matcher: config::Matcher::Any,
+                            all: false,
+                            append: true,
+                        },
+                    )?;
                 }
                 let field = |suffix: &[u8], value: &[u8]| set(&[b"remote.", origin.name, suffix].concat(), value);
                 field(b".url", origin.url)?;

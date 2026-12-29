@@ -101,6 +101,7 @@ fn locations(root: &Path, common: &Path, path: &[u8], name: &[u8]) -> Result<(Pa
 // Workers borrow only immutable discovery inputs, never the parent's output.
 #[derive(Clone, Copy)]
 struct Inputs<'a> {
+    adding: bool,
     shallow: Option<std::num::NonZeroU32>,
     cwd: &'a Path,
     overrides: &'a [OsString],
@@ -137,6 +138,30 @@ impl<H: HashKind> Fresh<H> {
             source
         };
         Self::check_config(ctx, name)?;
+        let (_, admin) = locations(ctx.root()?, &ctx.repo.layout.git_dir, path, name)?;
+        if admin.is_dir() {
+            if !reuse || branch.is_some() {
+                return Err(Error::invalid(
+                    "a local git directory for this submodule already exists; use --force to reuse it",
+                ));
+            }
+            // Reuse never fetches the new URL: the retained checkout supplies the gitlink.
+            let retained = Repository::discover_absorbed(&admin, &ctx.overrides)?;
+            let key = format!("submodule.{}.url", String::from_utf8_lossy(name));
+            let origin = retained.config.get("remote.origin.url");
+            if origin.is_none() || (origin != Some(source) && origin != ctx.repo.config.get(&key)) {
+                return Err(Error::unsupported("unverified retained submodule origin"));
+            }
+            let target =
+                revision::head::<H>(&retained.layout)?.id.ok_or_else(|| Error::invalid("missing child HEAD"))?;
+            let request = Request { path, name, source, target };
+            let plan = Self::batch(ctx, vec![request], false, true, 1, None)?
+                .pop()
+                .filter(Self::retained)
+                .ok_or_else(|| Error::invalid("retained submodule disappeared"))?;
+            plan.clean_index(ctx)?;
+            return Ok((plan, target));
+        }
         let src = local_path(&config, &ctx.cwd, source)?;
         let repo = local_source(&src, &ctx.overrides)?;
         if repo.layout.format != H::FORMAT {
@@ -164,23 +189,7 @@ impl<H: HashKind> Fresh<H> {
             revision::head::<H>(&repo.layout)?.id.ok_or_else(|| Error::unsupported("unborn submodule source"))?
         };
         let request = Request { path, name, source, target };
-        let plan = if reuse && branch.is_none() {
-            let plan = Self::batch(ctx, vec![request], false, true, 1, None)?
-                .pop()
-                .ok_or_else(|| Error::invalid("missing add plan"))?;
-            if plan.retained() {
-                let retained = Repository::discover_absorbed(&plan.admin, &ctx.overrides)?;
-                if retained.config.get("remote.origin.url") != Some(source)
-                    || revision::head::<H>(&retained.layout)?.id != Some(target)
-                {
-                    return Err(Error::unsupported("different retained submodule source or tip"));
-                }
-                plan.clean_index(ctx)?;
-            }
-            plan
-        } else {
-            Self::prepare(ctx, request, false)?
-        };
+        let plan = Self::prepare(ctx, request, true)?;
         if branch.is_some() && plan.config.get("clone.defaultremotename").is_some_and(|n| n != b"origin") {
             return Err(Error::unsupported("submodule branch with nonstandard remote"));
         }
@@ -266,15 +275,15 @@ impl<H: HashKind> Fresh<H> {
         Ok(())
     }
 
-    pub(super) fn prepare(ctx: &Context<'_>, request: Request<'_, H>, recursive: bool) -> Result<Self> {
+    fn prepare(ctx: &Context<'_>, request: Request<'_, H>, adding: bool) -> Result<Self> {
         Self::check_config(ctx, request.name)?;
         let mut budget = 1_000_000usize;
         Self::inspect(
-            Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides, shallow: None },
+            Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides, shallow: None, adding },
             ctx.root()?,
             &ctx.repo.layout.git_dir,
             request,
-            if recursive { Some(0) } else { None },
+            None,
             &mut budget,
         )
     }
@@ -291,7 +300,7 @@ impl<H: HashKind> Fresh<H> {
         for request in &requests {
             Self::check_config(ctx, request.name)?;
         }
-        let input = Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides, shallow };
+        let input = Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides, shallow, adding: false };
         let root = ctx.root()?;
         let common = &ctx.repo.layout.git_dir;
         let inspect = |request: Request<'_, H>| {
@@ -379,7 +388,9 @@ impl<H: HashKind> Fresh<H> {
             || git.join("shallow").exists()
             || git.join("objects/info/alternates").exists()
             || config.raw("core.hookspath").is_some()
-            || config.raw("init.templatedir").is_some()
+            || config.path("init.templatedir")?.is_some_and(|dir| {
+                !ctx.adding || !dir.is_absolute() || dir.join("config").exists() || dir.join("HEAD").exists()
+            })
             || config.raw("init.defaultobjectstorageformat").is_some()
             || config.boolean("init.defaultsubmodulepathconfig", false)?
             || repo.config.entries().any(|(_, k, _)| {

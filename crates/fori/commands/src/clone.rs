@@ -36,7 +36,7 @@ struct Options<'a> {
     filter: Option<fori_net::protocol::BlobFilter>,
     auto_filter: bool,
     reject_shallow: bool,
-    recursive: bool,
+    active: Vec<OsString>,
     jobs: Option<usize>,
     remote_submodules: bool,
     also_filter: Option<bool>,
@@ -241,6 +241,9 @@ fn prepare<'a>(
                 opts.init.object_storage =
                     Some(init::object_storage(value).map_err(|e| storage_error("object", value, e))?);
             }
+            b"--recurse-submodules" | b"--recursive" => {
+                opts.active.push(OsStr::from_bytes(value.unwrap_or(b".")).to_owned());
+            }
             _ if value.is_some() => return Err(Error::unsupported("clone option value")),
             b"--" => break,
             b"--bare" => opts.init.bare = true,
@@ -272,8 +275,7 @@ fn prepare<'a>(
             b"--no-remote-submodules" => opts.remote_submodules = false,
             b"--also-filter-submodules" => opts.also_filter = Some(true),
             b"--no-also-filter-submodules" => opts.also_filter = Some(false),
-            b"--recurse-submodules" | b"--recursive" => opts.recursive = true,
-            b"--no-recurse-submodules" | b"--no-recursive" => opts.recursive = false,
+            b"--no-recurse-submodules" | b"--no-recursive" => opts.active.clear(),
             b"--reject-shallow" => reject_shallow = Some(true),
             b"--no-reject-shallow" => reject_shallow = Some(false),
             b"--no-hardlinks" => opts.copy = true,
@@ -290,6 +292,14 @@ fn prepare<'a>(
         settings.extend_from_slice(overrides);
         *config = Config::standalone(cwd, &settings)?;
     }
+    let recursive = !opts.active.is_empty();
+    if recursive {
+        opts.active.sort_unstable();
+        opts.active.dedup();
+        if config.pathspec(b"", &opts.active)?.needs_attributes() {
+            return Err(Error::unsupported("attribute submodule.active pathspec"));
+        }
+    }
     opts.reject_shallow = reject_shallow.unwrap_or(config.boolean("clone.rejectshallow", false)?);
     let mut args = operands.into_iter().chain(args);
     let Some(raw) = args.next() else { return Ok(None) };
@@ -300,7 +310,7 @@ fn prepare<'a>(
         opts.init.ref_uri = uri;
     }
     if opts.init.ref_uri.is_some()
-        && (opts.recursive
+        && (recursive
             || opts.sparse
             || !opts.settings.is_empty()
             || opts.bundle_uri.is_some()
@@ -333,14 +343,14 @@ fn prepare<'a>(
             transfer::shallow::revision(key, value)?
         });
     }
-    if opts.auto_filter && (opts.bundle_uri.is_some() || opts.recursive) {
+    if opts.auto_filter && (opts.bundle_uri.is_some() || recursive) {
         return Err(Error::unsupported("automatic filter with bundle or recursive clone"));
     }
     if opts.bundle_uri.is_some() && (opts.filter.is_some() || opts.mirror) {
         return Err(Error::unsupported("bundle URI with depth, filter or mirror"));
     }
     opts.single = single.unwrap_or(opts.depth.is_some());
-    if opts.also_filter == Some(true) && (!opts.recursive || opts.filter.is_none()) {
+    if opts.also_filter == Some(true) && (!recursive || opts.filter.is_none()) {
         return Err(Error::invalid("--also-filter-submodules requires --filter and --recurse-submodules"));
     }
     if opts.init.bare && opts.init.separate.is_some() {
@@ -349,7 +359,7 @@ fn prepare<'a>(
     if opts.sparse
         && (opts.init.bare
             || opts.no_checkout
-            || opts.recursive
+            || recursive
             || opts.filter.is_some()
             || std::env::var_os("GIT_INDEX_FILE").is_some()
             || std::env::var_os("GIT_WORK_TREE").is_some())
@@ -371,7 +381,7 @@ fn prepare<'a>(
     // A recursive clone initializes child repositories in-process, before
     // discover_child can isolate their paths. Never reuse a caller's index,
     // object directory or other repository-local overrides at that stage.
-    if opts.recursive
+    if recursive
         && crate::rev_parse::LOCAL_ENV.split(|&b| b == b'\n').any(|name| {
             !matches!(name, b"" | b"GIT_CONFIG_PARAMETERS" | b"GIT_CONFIG_COUNT" | b"GIT_PREFIX")
                 && std::env::var_os(OsStr::from_bytes(name)).is_some()
@@ -389,7 +399,7 @@ fn prepare<'a>(
             return Err(Error::invalid(format!("working tree '{}' already exists.", value.to_string_lossy())));
         }
         if opts.init.separate.is_some()
-            || opts.recursive
+            || recursive
             || dest.exists()
             || dest.starts_with(&worktree)
             || worktree.starts_with(&dest)
@@ -614,7 +624,7 @@ fn prepare<'a>(
         {
             return Err(Error::unsupported("non-local clone reference with partial history or custom enumeration"));
         }
-        if opts.recursive {
+        if recursive {
             let optional = opts.references[0].1;
             if opts.references.iter().any(|(_, mode)| *mode != optional) {
                 return Err(Error::invalid("cannot pass both --reference and --reference-if-able"));
@@ -772,7 +782,7 @@ fn create<H: HashKind>(
     publish: impl FnOnce() -> Result<()>,
 ) -> Result<ExitStatus> {
     let opts = &request.opts;
-    let recursive = opts.recursive;
+    let recursive = !opts.active.is_empty();
     let quiet = opts.init.quiet;
     let also_filter = opts.also_filter.unwrap_or(request.config.boolean("clone.filtersubmodules", false)?);
     let policy = modules::Policy {
@@ -856,10 +866,10 @@ fn download<'a, H: HashKind>(
         url: recorded_url,
         fetch: mapping.as_deref().filter(|_| !bare || opts.mirror),
         mirror: opts.mirror,
-        recursive: opts.recursive,
+        active: &opts.active,
         no_tags: opts.no_tags,
     };
-    let sticky = opts.recursive && config.boolean("submodule.stickyrecursiveclone", false)?;
+    let sticky = !opts.active.is_empty() && config.boolean("submodule.stickyrecursiveclone", false)?;
     let init = init::Options { hash: Some(H::FORMAT), branch: short, origin: Some(origin), ..opts.init };
     let tips: Vec<_> = head.into_iter().chain(plan.rows.iter().map(|row| row.id)).collect();
     // A pre-existing bare directory cannot be removed by the clone cleanup guard.

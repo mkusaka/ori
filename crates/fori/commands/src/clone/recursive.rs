@@ -6,7 +6,7 @@ use fori_core::HashKind;
 use std::io::Write;
 
 pub(super) fn create<H: HashKind>(mut request: Request<'_>, peer: Source, out: &mut dyn Write) -> Result<ExitStatus> {
-    if !request.opts.recursive || request.opts.init.bare || request.opts.no_checkout {
+    if request.opts.active.is_empty() || request.opts.init.bare || request.opts.no_checkout {
         let destination = request.dest.clone();
         return super::create::<H>(request, peer, out, &destination, || Ok(()));
     }

@@ -42,11 +42,11 @@ pub(super) fn run(ctx: &mut Context<'_>, mut args: &[OsString], mut quiet: bool,
         }
         args = rest;
     }
-    if ["GIT_WORK_TREE", "GIT_COMMON_DIR"].iter().any(|name| std::env::var_os(name).is_some())
-        || std::env::var_os("GIT_DIR").is_some()
-            && Repository::resolve_child_git_dir(ctx.root()?)?.as_ref() != Some(&ctx.repo.layout.git_dir)
-    {
-        return Err(Error::unsupported("explicit submodule foreach layout"));
+    if ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"].iter().any(|name| std::env::var_os(name).is_some()) {
+        let actual = Repository::discover_child(ctx.root()?, &ctx.overrides)?.layout;
+        if actual.git_dir != ctx.repo.layout.git_dir || actual.common_dir != ctx.repo.layout.common_dir {
+            return Err(Error::unsupported("redirected submodule foreach layout"));
+        }
     }
     let mut walk = Walk { quiet, recursive, command: args, overrides: &ctx.overrides, cwd: &ctx.cwd, out: ctx.out };
     match ctx.repo.layout.format {

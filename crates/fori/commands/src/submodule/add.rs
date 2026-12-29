@@ -393,7 +393,17 @@ impl Add<'_> {
         let resolved = url::resolve(ctx, self.url)?;
         // A failed final index write can leave a complete first registration on disk.
         // Reconstruct it below rather than staging unrelated untracked manifest edits.
-        let retry = !tracked && original.is_some();
+        let retry = !tracked && modules.contains_key(self.path);
+        if !tracked && !retry && original.is_some() {
+            // Preserve existing mappings and ignore settings, but do not stage arbitrary local config.
+            mapping::parse(&manifest)?;
+            if current.entries().any(|(_, key, _)| {
+                !key.starts_with(b"submodule.")
+                    || !matches!(key.rsplit(|&c| c == b'.').next(), Some(b"path" | b"url" | b"ignore" | b"branch"))
+            }) {
+                return Err(Error::unsupported("untracked .gitmodules settings"));
+            }
+        }
         if retry {
             if ctx.repo.config.get(&format!("submodule.{name}.url")) != Some(resolved.as_ref())
                 || !ctx.repo.config.boolean(&format!("submodule.{name}.active"), false)?

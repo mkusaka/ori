@@ -2313,6 +2313,80 @@ def registered_child(r):
     r.setup('commit', '-qm', 'register')
 
 
+def module_selected_clone(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup(*permit, 'submodule', 'add', '../child', 'other')
+    r.setup('commit', '-qm', 'other')
+    exclude = '--recurse-submodules=:(exclude)sub'
+    yield step(*permit, 'clone', '-q', exclude, '--recurse-submodules=.', exclude, '../repo', '../copy')
+    assert r.setup('-C', '../copy', 'config', '--get-all', 'submodule.active') == b'.\n:(exclude)sub\n'
+    assert (r.base / 'copy/other/a').is_file() and not (r.base / 'copy/sub/.git').exists()
+    yield step('-C', '../copy', 'submodule', 'init', '--', 'other', 'sub')
+    assert r.setup('-C', '../copy', 'config', 'submodule.sub.active') == b'true\n'
+    yield step('-C', '../copy', *permit, 'submodule', 'update', '--init')
+    assert (r.base / 'copy/sub/a').read_bytes() == b'two'
+
+
+def module_destination(r):
+    import shutil
+    registered_child(r)
+    r.setup('submodule', 'deinit', 'sub')
+    shutil.rmtree(r.root / '.git/modules/sub')
+    r.setup('config', 'submodule.sub.url', '../child')
+    loose = r.write('sub/loose', b'local')
+    cmd = ('-c', 'protocol.file.allow=always', 'submodule', 'update', 'sub')
+    yield step(*cmd)
+    assert loose.read_bytes() == b'local'
+    loose.unlink()
+    yield step(*cmd)
+    assert (r.root / 'sub/a').read_bytes() == b'two'
+
+
+def module_named_reuse(r):
+    import shutil
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup(*permit, 'submodule', 'add', '--name', 'custom', '../child', 'another')
+    original = r.setup('-C', 'another', 'rev-parse', 'HEAD')
+    shutil.rmtree(r.root / 'another')
+    r.setup('rm', '-f', 'another')
+    yield step(*permit, 'submodule', 'add', '-f', '--name', 'custom', '../missing', 'another')
+    assert r.setup('-C', 'another', 'rev-parse', 'HEAD') == original
+    assert r.setup('config', '--blob', ':.gitmodules', 'submodule.custom.url') == b'../missing\n'
+
+
+def module_untracked_mapping(r):
+    module_source(r)
+    r.setup('init', '-q', 'one')
+    r.setup('-C', 'one', 'commit', '--allow-empty', '-qm', 'one')
+    r.setup('config', '-f', '.gitmodules', 'submodule.one.ignore', 'all')
+    yield step('submodule', 'add', './one')
+    assert r.setup('config', '--blob', ':.gitmodules', 'submodule.one.ignore') == b'all\n'
+    yield step('submodule', 'no-such-subcommand')
+
+
+def module_deinit_embedded(r):
+    module_source(r)
+    r.setup('init', '-q', 'one')
+    r.setup('-C', 'one', 'commit', '--allow-empty', '-qm', 'one')
+    r.setup('submodule', 'add', './one')
+    tip = r.setup('-C', 'one', 'rev-parse', 'HEAD')
+    yield step('submodule', 'deinit', 'one')
+    assert (r.root / 'one/.git').is_file()
+    assert r.setup('-C', 'one', 'rev-parse', 'HEAD') == tip
+    r.setup('commit', '-qm', 'register')
+    yield step('submodule', 'deinit', 'one')
+    assert not (r.root / 'one/.git').exists()
+    assert r.setup('--git-dir=.git/modules/one', 'rev-parse', 'HEAD') == tip
+
+
+def module_foreach_layout(r):
+    registered_child(r)
+    r.env.update(GIT_DIR=str(r.root / '.git'), GIT_WORK_TREE=str(r.root))
+    yield step('submodule', 'foreach', '-q', 'echo "$name:$GIT_DIR"')
+
+
 def module_deinit_empty(r):
     import shutil
     registered_child(r)
@@ -2331,6 +2405,8 @@ def module_deinit_dirty(r):
     r.write('sub/loose', b'foreign')
     yield step('submodule', 'deinit', 'sub')
     assert (r.root / 'sub/loose').read_bytes() == b'foreign'
+    yield step('submodule', 'deinit', '--force', 'sub')
+    assert not list((r.root / 'sub').iterdir())
 
 
 def module_absorb_linked(r):
@@ -2889,6 +2965,12 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.add-ignored': module_add_ignored,
          'submodule.name-conflict': module_name_conflict,
          'submodule.reconfigure': module_reconfigure,
+         'submodule.selected-clone': module_selected_clone,
+         'submodule.destination': module_destination,
+         'submodule.named-reuse': module_named_reuse,
+         'submodule.untracked-mapping': module_untracked_mapping,
+         'submodule.deinit-embedded': module_deinit_embedded,
+         'submodule.foreach-layout': module_foreach_layout,
          'submodule.deinit-empty': module_deinit_empty,
          'submodule.deinit-dirty': module_deinit_dirty,
          'submodule.absorb-linked': module_absorb_linked,

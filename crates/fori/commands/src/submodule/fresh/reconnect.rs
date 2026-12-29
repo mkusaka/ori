@@ -132,7 +132,15 @@ impl<H: HashKind> Retained<H> {
         }
         let cwd = gitlink::reconnect(ctx, path, &repo)?;
         let repo = Repository::discover_child(&cwd, &ctx.overrides)?;
-        children::check_refresh(&ctx.repo, &repo, path)?;
+        // During add the new name is not in .gitmodules yet. Compare the pinned admin directly.
+        if repo.layout.git_dir != admin
+            || repo.layout.common_dir != admin
+            || repo.layout.worktree.as_ref() != Some(&cwd)
+            || cwd.join(".git").is_symlink()
+            || identity(admin)? != self.identity
+        {
+            return Err(Error::invalid("retained submodule changed during reconnect"));
+        }
         Ok((repo, cwd))
     }
 

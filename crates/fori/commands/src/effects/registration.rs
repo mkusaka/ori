@@ -301,9 +301,8 @@ impl<'a> OwnedRegistration<'a> {
         Ok(())
     }
 
-    pub(crate) fn erase(self) -> Result<()> {
+    fn disconnected(&self) -> Result<()> {
         self.removable()?;
-        let dir = &self.wt.dir;
         if !self
             .wt
             .root
@@ -313,11 +312,17 @@ impl<'a> OwnedRegistration<'a> {
         {
             return Err(Error::invalid("worktree link still present"));
         }
+        self.check()
+    }
+
+    pub(crate) fn erase(self) -> Result<()> {
+        self.disconnected()?;
+        let dir = &self.wt.dir;
         // Never expose a half-deleted reftable stack to readers of worktrees/.
         let common = dir.parent().and_then(Path::parent).ok_or_else(|| Error::invalid("invalid registration"))?;
         let stage = super::claim::Claimed::create(common)?;
         let retired = stage.path().join("retired");
-        self.check()?;
+        self.disconnected()?;
         let guard = self.pointer.close()?;
         fs::rename(dir, &retired).map_err(|e| Error::io("retire worktree registration", dir, e))?;
         guard.parent_removed();
@@ -325,7 +330,16 @@ impl<'a> OwnedRegistration<'a> {
             stage.retain();
             return Err(Error::invalid(format!("worktree registration changed; retained {}", retired.display())));
         }
-        fs::remove_dir_all(&retired).map_err(|e| Error::io("remove worktree registration", &retired, e))?;
+        // Retirement is already visible. Retry cleanup here, never re-register partial metadata.
+        if let Err(error) = fs::remove_dir_all(&retired)
+            && (!unchanged(&retired, &self.directory) || fs::remove_dir_all(&retired).is_err())
+        {
+            stage.retain();
+            return Err(Error::invalid(format!(
+                "worktree removed; inspect and remove retired metadata at '{}': {error}",
+                retired.display()
+            )));
+        }
         fs::remove_dir(stage.path()).map_err(|e| Error::io("remove staging directory", stage.path(), e))?;
         stage.retain();
         if let Some(parent) = dir.parent() {
@@ -428,13 +442,41 @@ impl<'a> OwnedRegistration<'a> {
         fs::rename(&wt.root, target).map_err(|e| Error::io("move worktree", target, e))?;
         Ok(MovedRoot { source: self, target: target.to_owned(), pins })
     }
-    pub(crate) fn remove(self, pins: LinkedRoot) -> Result<()> {
+    pub(crate) fn remove(self, pins: LinkedRoot, check: impl FnOnce() -> Result<()>) -> Result<()> {
         let wt = self.wt;
         self.removable()?;
         pins.check(wt)?;
-        fs::remove_dir_all(&wt.root).map_err(|e| Error::io("remove worktree", &wt.root, e))?;
-        self.erase()?;
-        Ok(())
+        let dir = pins.root.try_clone().map_err(|e| Error::io("pin", &wt.root, e))?.into();
+        let contents = super::clean::Contents::linked(&dir, &self.directory)?;
+        let index = Lock::take(&wt.dir.join("index"), FileMode::Private)?;
+        check()?;
+        self.check()?;
+        pins.check(wt)?;
+        // Keep the gitfile until every inventoried checkout entry is gone.
+        let clear = || -> Result<()> {
+            contents.clear_submodule(&dir, &mut |_, _| Err(Error::invalid("unexpected nested repository")))?;
+            self.check()?;
+            pins.check(wt)?;
+            rustix::fs::unlinkat(&dir, ".git", rustix::fs::AtFlags::empty())
+                .map_err(|e| Error::io("remove gitfile", &wt.root, e.into()))
+        };
+        clear().map_err(|e| {
+            Error::invalid(format!(
+                "{e}; check remaining files before running 'git worktree remove --force' on '{}'",
+                wt.root.display()
+            ))
+        })?;
+        if !unchanged(&wt.root, &pins.root) {
+            return Err(Error::invalid("worktree replaced during removal"));
+        }
+        fs::remove_dir(&wt.root).map_err(|e| {
+            Error::invalid(format!(
+                "could not remove '{}': {e}; inspect the directory, then run 'git worktree prune --expire now'",
+                wt.root.display()
+            ))
+        })?;
+        super::submodule::unlock(index)?;
+        self.erase()
     }
 }
 pub(crate) struct Repair {
@@ -442,6 +484,8 @@ pub(crate) struct Repair {
     registration: Lock,
     file: PathBuf,
     pointer: PathBuf,
+    previous: Option<Vec<u8>>,
+    back: Option<Vec<u8>>,
 }
 impl Repair {
     pub(crate) fn take(root: &Path, dir: &Path, previous: Option<Vec<u8>>, back: Option<Vec<u8>>) -> Result<Self> {
@@ -456,10 +500,10 @@ impl Repair {
         {
             return Err(Error::invalid("worktree link changed during repair"));
         }
-        Ok(Self { lock, registration, file, pointer })
+        Ok(Self { lock, registration, file, pointer, previous, back })
     }
     pub(crate) fn publish(self, backlink: Vec<u8>, target: Vec<u8>) -> Result<()> {
-        let Self { mut lock, mut registration, file, pointer } = self;
+        let Self { mut lock, mut registration, file, pointer, previous, back } = self;
         lock.file_mut()
             .write_all(&[b"gitdir: ".as_slice(), &target, b"\n"].concat())
             .map_err(|e| Error::io("repair worktree link", &file, e))?;
@@ -467,11 +511,38 @@ impl Repair {
             .file_mut()
             .write_all(&[backlink.as_slice(), b"\n"].concat())
             .map_err(|e| Error::io("repair worktree link", &pointer, e))?;
+        if !unchanged(lock.path(), lock.file())
+            || !unchanged(registration.path(), registration.file())
+            || link_data(&file)? != previous
+            || link_data(&pointer)? != back
+        {
+            return Err(Error::invalid("worktree link changed during repair"));
+        }
         lock.commit()?;
+        if !unchanged(registration.path(), registration.file())
+            || link_data(&pointer)? != back
+            || link_data(&file)?.as_deref() != Some(&[b"gitdir: ".as_slice(), &target].concat())
+        {
+            return Err(Error::invalid("worktree changed before backlink repair"));
+        }
         registration.commit()?;
         Ok(())
     }
 }
+#[test]
+fn repair_rechecks_backlink_under_lock() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let stage = super::claim::Claimed::scratch(None)?;
+    let root = stage.path();
+    let admin = root.join("admin");
+    fs::create_dir(&admin)?;
+    let repair = Repair::take(root, &admin, None, None)?;
+    fs::write(admin.join("gitdir"), b"peer\n")?;
+    assert!(repair.publish(b".git".to_vec(), b"admin".to_vec()).is_err());
+    assert!(!root.join(".git").exists());
+    assert_eq!(fs::read(admin.join("gitdir"))?, b"peer\n");
+    Ok(())
+}
+
 impl Registration {
     pub(crate) fn marker(&self, acquire: bool, reason: &[u8], label: &str) -> Result<()> {
         let wt = self;

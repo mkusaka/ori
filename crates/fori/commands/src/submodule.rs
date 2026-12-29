@@ -10,7 +10,7 @@ mod fresh;
 mod mapping;
 pub(crate) use mapping::contents as manifest_contents;
 mod remote;
-mod selection;
+pub(crate) mod selection;
 mod status;
 mod summary;
 pub(crate) mod sync;
@@ -38,7 +38,10 @@ pub(crate) fn manifest_section(bytes: &[u8], path: &[u8]) -> Result<Option<Vec<u
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    ctx.root()?;
+    if !ctx.cwd.starts_with(ctx.root()?) {
+        eprintln!("fatal: git-submodule cannot be used without a working tree.");
+        return Ok(ExitStatus::Failure);
+    }
     match args {
         [action, rest @ ..] if action == "set-branch" || action == "set-url" => {
             return edit::run(ctx, rest, action == "set-url", false);
@@ -94,6 +97,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"-q" | b"--quiet" if options => quiet = true,
             b"--cached" if options => cached = true,
             b"--recursive" if options => recursive = true,
+            v if options
+                && !action
+                && !v.starts_with(b"-")
+                && !matches!(
+                    v,
+                    b"add"
+                        | b"deinit"
+                        | b"update"
+                        | b"summary"
+                        | b"foreach"
+                        | b"absorbgitdirs"
+                        | b"set-url"
+                        | b"set-branch"
+                ) =>
+            {
+                eprintln!("usage: git submodule [--quiet] [--cached]");
+                return Ok(ExitStatus::Failure);
+            }
             v if options && (!action || v.starts_with(b"-")) => {
                 return Err(Error::unsupported("submodule command or option"));
             }

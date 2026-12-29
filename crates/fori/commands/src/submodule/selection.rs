@@ -8,12 +8,12 @@ use std::{
     os::unix::ffi::{OsStrExt, OsStringExt},
 };
 
-pub(super) struct Selection {
+pub(crate) struct Selection {
     requested: Vec<(Pathspec, bool)>,
     pub active_paths: Option<Pathspec>,
 }
 impl Selection {
-    pub(super) fn new(ctx: &Context<'_>, paths: &[OsString]) -> Result<Self> {
+    pub(crate) fn new(ctx: &Context<'_>, paths: &[OsString]) -> Result<Self> {
         let mut requested = Vec::new();
         for arg in paths {
             if arg.as_bytes().starts_with(b":") {

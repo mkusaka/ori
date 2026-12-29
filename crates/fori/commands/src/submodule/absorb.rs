@@ -62,6 +62,16 @@ pub(super) fn check(ctx: &Context<'_>, args: &[OsString]) -> Result<Option<Plan>
 }
 
 impl Plan {
+    pub(super) fn deinit_target(&self) -> Result<(&Path, &[u8])> {
+        let [migration] = self.0.as_slice() else {
+            return Err(Error::unsupported("deinit requires one embedded repository"));
+        };
+        if migration.nested.is_some() {
+            return Err(Error::unsupported("deinit nested embedded repository"));
+        }
+        Ok((&migration.target, &migration.replacement))
+    }
+
     pub(crate) fn apply(self) -> Result<()> {
         let ready = self.0.into_iter().map(Migration::prepare).collect::<Result<Vec<_>>>()?;
         for (migration, nested) in ready {

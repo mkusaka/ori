@@ -418,7 +418,24 @@ impl<H: HashKind> Plan<H> {
                 {
                     return Err(Error::unsupported("nested or remote initial checkout"));
                 }
+                if dir.is_dir() && std::fs::read_dir(&dir).map_err(|e| Error::io("inspect", &dir, e))?.next().is_some()
+                {
+                    eprintln!(
+                        "fatal: destination path '{}' already exists and is not an empty directory.",
+                        dir.display()
+                    );
+                    return Ok(false);
+                }
                 let source = match known {
+                    Some(value) if value.starts_with(b"./") || value.starts_with(b"../") => {
+                        let config = fori_repo::Config::standalone(&ctx.cwd, &ctx.overrides)?;
+                        if crate::transfer::config::fetch_url(&config, None, Some(value))? != value {
+                            return Err(Error::unsupported("rewritten relative submodule source"));
+                        }
+                        std::borrow::Cow::Owned(
+                            root.join(std::ffi::OsStr::from_bytes(value)).as_os_str().as_bytes().to_vec(),
+                        )
+                    }
                     Some(value) => std::borrow::Cow::Borrowed(value),
                     None => {
                         super::url::resolve(ctx, module.url.ok_or_else(|| Error::invalid("missing submodule URL"))?)?
