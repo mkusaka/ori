@@ -613,7 +613,8 @@ impl<H: HashKind> Inventory<H> {
                 {
                     return Ok(());
                 }
-                eprintln!("error in blob {id}: {}", Inspection::<H>::diagnostic(&err, &[]));
+                let kind = self.nodes.get(&id).and_then(|node| node.kind).unwrap_or(ObjectKind::Blob);
+                eprintln!("error in {} {id}: {}", kind.name(), Inspection::<H>::diagnostic(&err, &[]));
                 self.errors |= 1;
                 Ok(())
             })?;

@@ -60,6 +60,10 @@ struct Options {
     redundant: Redundant,
     empty_message: bool,
     scissors: bool,
+    signoff: bool,
+    author_date: bool,
+    signing: Option<Vec<u8>>,
+    mail: bool,
     no_commit: bool,
     origin: bool,
     mainline: Option<usize>,
@@ -120,7 +124,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
         }
     }
     if git.join("sequencer").exists()
-        || git.join("rebase-merge").exists()
+        || resume::parent_busy(git)?
         || git.join("MERGE_HEAD").exists()
         || git.join("CHERRY_PICK_HEAD").exists()
         || git.join("REVERT_HEAD").exists()
@@ -128,15 +132,19 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
         return Err(Error::unsupported("replay in progress"));
     }
     let config = &ctx.repo.config;
-    if config.boolean("commit.gpgsign", false)?
-        || config.get("i18n.commitencoding").is_some()
+    if config.get("i18n.commitencoding").is_some()
         || (action == Action::Revert && config.boolean("revert.reference", false)?)
     {
         return Err(Error::unsupported("replay configuration"));
     }
-    let mut opts = Options { scissors: config.get("commit.cleanup") == Some(b"scissors"), ..Default::default() };
+    let mut opts = Options {
+        scissors: config.get("commit.cleanup") == Some(b"scissors"),
+        signing: config.boolean("commit.gpgsign", false)?.then(Vec::new),
+        ..Default::default()
+    };
     let mut args = args.iter().map(|arg| arg.as_bytes());
     let mut names = Vec::new();
+    let mut forward = false;
     while let Some(arg) = args.next() {
         match arg {
             b"--" => {
@@ -145,6 +153,15 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             }
             b"-n" | b"--no-commit" => opts.no_commit = true,
             b"-x" if action == Action::Pick => opts.origin = true,
+            b"-s" | b"--signoff" => opts.signoff = true,
+            b"--no-signoff" => opts.signoff = false,
+            b"--no-gpg-sign" => opts.signing = None,
+            b"--gpg-sign" => opts.signing = Some(Vec::new()),
+            _ if let Some(key) = arg.strip_prefix(b"-S").or_else(|| arg.strip_prefix(b"--gpg-sign=")) => {
+                opts.signing = Some(key.to_vec());
+            }
+            b"--ff" if action == Action::Pick => forward = true,
+            b"--no-ff" if action == Action::Pick => forward = false,
             b"-e" | b"--edit" => opts.edit = Some(true),
             b"--no-edit" => opts.edit = Some(false),
             b"--cleanup=scissors" => opts.scissors = true,
@@ -159,13 +176,33 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             b"--empty=keep" | b"--keep-redundant-commits" if action == Action::Pick => opts.redundant = Redundant::Keep,
             b"--empty=drop" if action == Action::Pick => opts.redundant = Redundant::Drop,
             b"--empty=stop" if action == Action::Pick => opts.redundant = Redundant::Stop,
-            b"-m" | b"--mainline" => {
-                opts.mainline = Some(revision::number(args.next().ok_or_else(|| Error::invalid("missing mainline"))?)?)
+            _ if arg.starts_with(b"-m") || arg == b"--mainline" || arg.starts_with(b"--mainline=") => {
+                let value = match arg {
+                    b"-m" | b"--mainline" => args.next(),
+                    _ => arg.strip_prefix(b"-m").or_else(|| arg.strip_prefix(b"--mainline=")),
+                };
+                let Some(value) = value else {
+                    let flag = if arg == b"-m" { "switch `m'" } else { "option `mainline'" };
+                    eprintln!("error: {flag} requires a value");
+                    return Ok(ExitStatus::Usage);
+                };
+                let Some(n) = revision::number(value).ok().filter(|&n| n > 0 && i32::try_from(n).is_ok()) else {
+                    eprintln!("error: option `mainline' expects a number greater than zero");
+                    return Ok(ExitStatus::Usage);
+                };
+                opts.mainline = Some(n);
             }
             _ if opts.strategy.parse(arg, &mut args)? => {}
             _ if arg.starts_with(b"-") => return Err(Error::unsupported("replay option")),
             _ => names.push(arg),
         }
+    }
+    if let Some(key) = &opts.signing
+        && (key.trim_ascii() != key
+            || key.iter().any(|c| matches!(c, b'\n' | b'\r' | b'\t' | b'"' | b'#' | b';' | b'\\'))
+            || opts.strategy.specified())
+    {
+        return Err(Error::unsupported("replay signing option encoding or strategy"));
     }
     if opts.scissors && (opts.edit == Some(true) || crate::config::editor::comment(ctx)? != b"#") {
         return Err(Error::unsupported("replay scissors with editor or custom comment"));
@@ -177,8 +214,19 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
         config.boolean("commit.status", true)?;
     }
     opts.allow_empty |= opts.redundant == Redundant::Keep;
-    let tip =
-        refs.resolve(RefName::new(b"HEAD")?)?.id.ok_or_else(|| Error::unsupported("replay onto unborn branch"))?;
+    if forward {
+        for (set, flag) in [
+            (opts.signoff, "--signoff"),
+            (opts.no_commit, "--no-commit"),
+            (opts.origin, "-x"),
+            (opts.edit == Some(true), "--edit"),
+        ] {
+            if set {
+                return Err(Error::invalid(format!("cherry-pick: {flag} cannot be used with --ff")));
+            }
+        }
+    }
+    let tip = refs.resolve(RefName::new(b"HEAD")?)?.id;
     let machine = Replay {
         objects: &objects,
         refs: &*refs,
@@ -189,6 +237,10 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
         rerere: crate::rerere::enabled(ctx)?,
     };
     let todo = todo::plan(ctx, &machine, &names)?;
+    if forward && let Some(status) = todo::forward(ctx, &machine, tip, &todo)? {
+        return Ok(status);
+    }
+    let tip = tip.ok_or_else(|| Error::unsupported("replay onto unborn branch"))?;
     todo::execute(ctx, &machine, tip, todo)
 }
 
@@ -214,7 +266,7 @@ impl<H: HashKind> Ready<H> {
             Action::Pick => !machine.opts.no_commit,
             Action::Revert => machine.opts.no_commit || !clean,
         } {
-            state::operation_head(ctx, machine.refs, machine.action.head(), Some(id))?;
+            state::set_operation(ctx, objects, machine.refs, machine.action.head(), id)?;
         }
         if !clean {
             let hex = id.hex();

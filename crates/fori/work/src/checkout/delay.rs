@@ -12,6 +12,10 @@ pub struct Delayed {
 }
 
 impl Delayed {
+    pub fn with_filters(filters: SmudgeFilters) -> Self {
+        Self { filters, pending: BTreeMap::new() }
+    }
+
     /// Return true if this path must be omitted from the initial write batch.
     pub fn submit(
         &mut self,
@@ -52,7 +56,16 @@ impl Delayed {
 
     /// Return the number of omitted paths after draining all processes. The
     /// checkout summary excludes these paths and must not publish their stats.
-    pub fn finish_counted(mut self, mut retry: impl FnMut(&mut SmudgeFilters, usize) -> Result<()>) -> Result<usize> {
+    pub fn finish_counted(self, retry: impl FnMut(&mut SmudgeFilters, usize) -> Result<()>) -> Result<usize> {
+        Ok(self.finish_reusing(retry)?.0)
+    }
+
+    /// Only after all delayed responses have been consumed is it safe to
+    /// use the same filter processes again for index verification.
+    pub fn finish_reusing(
+        mut self,
+        mut retry: impl FnMut(&mut SmudgeFilters, usize) -> Result<()>,
+    ) -> Result<(usize, SmudgeFilters)> {
         let mut missing = 0usize;
         while !self.pending.is_empty() {
             let mut next = BTreeMap::new();
@@ -88,6 +101,6 @@ impl Delayed {
             }
             self.pending = next;
         }
-        Ok(missing)
+        Ok((missing, self.filters))
     }
 }

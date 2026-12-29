@@ -23,6 +23,11 @@ pub(super) fn sparse_conflicts<H: HashKind>(
     let mut dirty = Vec::new();
     for path in merged.plan.conflicts.keys() {
         let Some(entry) = image.cursor().get(path, 0)? else { continue };
+        // A missing skipped directory is normal. Attribute conversion
+        // requires an existing parent and only matters for present files.
+        if entry.flags.skip_worktree && cleaner.stat_cached(path)?.is_none() {
+            continue;
+        }
         if entry.flags.assume_valid || entry.mode & 0o170000 != 0o100000 || cleaner.would_convert(path)? {
             return Err(Error::unsupported("special sparse merge entry"));
         }
@@ -38,9 +43,22 @@ pub(crate) fn index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>
 }
 
 pub(super) fn checked_index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>, pull: bool) -> Result<()> {
+    check(ctx, image, pull, false)
+}
+
+pub(super) fn sparse_forward<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>) -> Result<()> {
+    if image.extension(b"sdir").is_some() || image.shared_base().is_some() {
+        return Err(Error::unsupported("fast-forward with collapsed or split sparse checkout"));
+    }
+    check(ctx, image, false, true)
+}
+
+fn check<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>, pull: bool, sparse: bool) -> Result<()> {
     effects::index::check_write_config(ctx)?;
     let config = &ctx.repo.config;
-    if config.boolean("core.sparsecheckout", false)? || !pull && config.boolean("submodule.recurse", false)? {
+    if !sparse && config.boolean("core.sparsecheckout", false)?
+        || !pull && config.boolean("submodule.recurse", false)?
+    {
         return Err(Error::unsupported("sparse or recursive checkout"));
     }
     if (cfg!(target_os = "macos") && !config.boolean("core.protecthfs", true)?)
@@ -52,7 +70,7 @@ pub(super) fn checked_index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::
     ctx.root()?;
     for slot in image.slots() {
         let entry = image.entry(slot)?;
-        if entry.flags.skip_worktree || entry.flags.intent_to_add || entry.flags.assume_valid {
+        if entry.flags.skip_worktree && !sparse || entry.flags.intent_to_add || entry.flags.assume_valid {
             return Err(Error::unsupported("checkout special index flags"));
         }
     }
@@ -82,7 +100,21 @@ pub(crate) fn target<H: HashKind>(
     new: Id<H>,
     plan: Option<&Plan<H>>,
 ) -> Result<()> {
-    inspect(ctx, objects, old, new, plan).map(|_| ())
+    inspect_with(ctx, objects, old, new, plan, None).map(|_| ())
+}
+
+/// A proven obstruction is a normal merge failure, not a missing
+/// checkout feature. Pull must still publish the fetch in that case.
+pub(crate) fn incoming<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    old: Id<H>,
+    new: Id<H>,
+    plan: Option<&Plan<H>>,
+) -> Result<Option<Vec<u8>>> {
+    let mut check = ReplayCheck { obstruction: None, collision: None };
+    inspect_with(ctx, objects, old, new, plan, Some(&mut check))?;
+    Ok(check.collision)
 }
 
 /// Only tracked regular-file edits can be deferred without hiding an
@@ -94,7 +126,15 @@ pub(crate) fn inspect<H: HashKind>(
     new: Id<H>,
     plan: Option<&Plan<H>>,
 ) -> Result<bool> {
-    inspect_with(ctx, objects, old, new, plan, None)
+    let mut check = ReplayCheck { obstruction: None, collision: None };
+    let plain = inspect_with(ctx, objects, old, new, plan, Some(&mut check))?;
+    if let Some(path) = check.collision {
+        return Err(Error::invalid(format!(
+            "untracked working tree file '{}' would be overwritten by merge",
+            String::from_utf8_lossy(&path)
+        )));
+    }
+    Ok(plain)
 }
 
 /// New paths on the initial rebase checkout can collide with user files.
@@ -106,10 +146,23 @@ pub(crate) fn detach<H: HashKind>(
     old: Id<H>,
     new: Id<H>,
     plan: &Plan<H>,
-) -> Result<bool> {
-    let mut obstruction = false;
-    inspect_with(ctx, objects, old, new, Some(plan), Some(&mut obstruction))?;
-    Ok(obstruction)
+) -> Result<Option<bool>> {
+    let mut check = ReplayCheck { obstruction: Some(false), collision: None };
+    inspect_with(ctx, objects, old, new, Some(plan), Some(&mut check))?;
+    if let Some(path) = check.collision {
+        eprintln!(
+            "error: untracked working tree file '{}' would be overwritten by checkout",
+            String::from_utf8_lossy(&path)
+        );
+        return Ok(None);
+    }
+    Ok(check.obstruction)
+}
+
+struct ReplayCheck {
+    // Only a detach needs to test unrelated additions too.
+    obstruction: Option<bool>,
+    collision: Option<Vec<u8>>,
 }
 
 fn inspect_with<H: HashKind>(
@@ -118,7 +171,7 @@ fn inspect_with<H: HashKind>(
     old: Id<H>,
     new: Id<H>,
     plan: Option<&Plan<H>>,
-    mut obstruction: Option<&mut bool>,
+    mut replay: Option<&mut ReplayCheck>,
 ) -> Result<bool> {
     let mut plain = true;
     let source = Proposed { objects, plan };
@@ -138,6 +191,9 @@ fn inspect_with<H: HashKind>(
     let mut work = None;
     let mut removed_links = std::collections::BTreeSet::new();
     fori_diff::tree_to_tree(&source, Some(old), Some(new), |change| {
+        if replay.as_ref().is_some_and(|check| check.collision.is_some()) {
+            return Ok(());
+        }
         // The tree walk emits a gitlink deletion before the new directory's
         // leaves. Check the old directory before merge publishes any state.
         if change.after.is_none() && change.before.is_some_and(|old| old.mode == 0o160000) {
@@ -156,7 +212,7 @@ fn inspect_with<H: HashKind>(
             } else {
                 None
             };
-            let added = match obstruction.as_deref_mut() {
+            let added = match replay.as_deref_mut().and_then(|check| check.obstruction.as_mut()) {
                 Some(b) if !*b && change.before.is_none() => Some((b, RepoPath::new(change.path)?)),
                 _ => None,
             };
@@ -173,6 +229,18 @@ fn inspect_with<H: HashKind>(
                     && work.stat(path)?.is_some_and(|s| s.mode & 0o170000 == 0o040000)
                     && !work.vacant_after(path, |_| false)?
                 {
+                    // A real unignored file under a former
+                    // gitlink blocks checkout just like any untracked file.
+                    // Never infer this from the mere presence of a repository.
+                    let leaf = RepoPath::new(change.path)?;
+                    if let Some(check) = replay.as_deref_mut()
+                        && change.before.is_none()
+                        && work.stat(leaf)?.is_some_and(|s| s.mode & 0o170000 == 0o100000)
+                        && !work.ignored(&fori_repo::Ignore::open(&ctx.repo)?, leaf, false)?
+                    {
+                        check.collision = Some(change.path.to_vec());
+                        return Ok(());
+                    }
                     return Err(Error::unsupported("checkout over populated submodule"));
                 }
             }

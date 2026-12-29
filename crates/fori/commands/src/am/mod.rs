@@ -2,7 +2,7 @@ mod letter;
 mod state;
 use crate::{
     Context, ExitStatus,
-    apply::MailPatch,
+    apply::{MailPatch, MailResult},
     effects::{
         hooks::{Hook, Outcome},
         refs, sequence,
@@ -160,7 +160,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
     // sequencer's files or follow a symlink to another state directory.
     if opts.action == Action::Abort {
         let _guard = State::lock(ctx, None)?;
-        if std::fs::remove_dir(ctx.repo.layout.git_dir.join("rebase-apply")).is_ok() {
+        if crate::effects::sequence::Apply::at(ctx).remove_empty() {
             return Ok(ExitStatus::Success);
         }
     }
@@ -322,7 +322,30 @@ impl<H: HashKind> Session<'_, H> {
                 if !self.state.quiet {
                     ctx.line(&[b"Applying: ".as_slice(), subject].concat())?;
                 }
-                if patch.apply_mail::<H>(ctx, subject)? != ExitStatus::Success {
+                let status = match patch.apply_mail::<H>(ctx, subject)? {
+                    MailResult::Direct(status) => status,
+                    MailResult::ThreeWay(status) => {
+                        // A successful three-way fallback can produce exactly
+                        // HEAD. Skip only this case, before commit hooks; an
+                        // empty user resolution still needs explicit action.
+                        if status == ExitStatus::Success
+                            && let Some(id) = self.head
+                        {
+                            let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+                            let tree = revision::tree(self.objects, id, &mut Vec::new())?;
+                            if fori_diff::merge::staged_paths(&Store(self.objects), tree, &snapshot.index)?.is_empty() {
+                                sequence::auto_merge(ctx, self.objects, tree, None)?;
+                                if !self.state.quiet {
+                                    ctx.line(b"No changes -- Patch already applied.")?;
+                                }
+                                self.state.advance(ctx, self.head)?;
+                                continue;
+                            }
+                        }
+                        status
+                    }
+                };
+                if status != ExitStatus::Success {
                     let failed = format!("Patch failed at {:04} ", self.state.next);
                     ctx.line(&[failed.as_bytes(), subject].concat())?;
                     // Advice from Git builtin/am.c:die_user_resolve and am_run.

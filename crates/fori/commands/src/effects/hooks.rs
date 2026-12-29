@@ -108,20 +108,15 @@ impl Context<'_> {
         let layout = &self.repo.layout;
         let hooks = Hooks::new(&self.repo)?;
         let root = layout.worktree.as_deref().unwrap_or(&layout.git_dir);
-        if matches!(event, Hook::Explicit(..)) && hooks.jobs(name) > 1 {
-            return Err(fori_core::Error::unsupported("parallel hook run"));
-        }
-        let mut outcome = Outcome::Absent;
-        let mut status = 0u8;
-        let mut run = |mut cmd: Command| -> Result<()> {
-            self.repo.child_env(&mut cmd);
-            if matches!(event, Hook::WorktreeCheckout(..)) {
+        let worktree = matches!(event, Hook::WorktreeCheckout(..));
+        Dispatch { name, args, input, veto, event }.run(root, hooks, |cmd| {
+            self.repo.child_env(cmd);
+            if worktree {
                 cmd.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
             }
             if let Some([name, email, date]) = &self.author_env {
                 cmd.env("GIT_AUTHOR_NAME", name).env("GIT_AUTHOR_EMAIL", email).env("GIT_AUTHOR_DATE", date);
             }
-            cmd.args(args).current_dir(root);
             if let Some(index) = index {
                 let file = if index == layout.index_file { index.strip_prefix(root).unwrap_or(index) } else { index };
                 cmd.env("GIT_INDEX_FILE", file);
@@ -129,18 +124,78 @@ impl Context<'_> {
                     cmd.env("GIT_EDITOR", ":");
                 }
             }
-            let code = if let Hook::Explicit(_, _, Some(file)) = event {
+        })
+    }
+}
+
+impl crate::Standalone<'_> {
+    pub(crate) fn explicit_hook(
+        &self,
+        name: crate::hook::Event<'_>,
+        args: &[&OsStr],
+        file: Option<&Path>,
+    ) -> Result<(Outcome, u8)> {
+        let event = Hook::Explicit(name, args, file);
+        Dispatch { name: name.name(), args, event, input: None, veto: true }.run(
+            &self.cwd,
+            Hooks::standalone(&self.config)?,
+            |_| {},
+        )
+    }
+}
+
+struct Dispatch<'a> {
+    name: &'a str,
+    args: &'a [&'a OsStr],
+    input: Option<&'a [u8]>,
+    veto: bool,
+    event: Hook<'a>,
+}
+
+impl Dispatch<'_> {
+    fn run(self, root: &Path, hooks: Hooks<'_>, prepare: impl Fn(&mut Command)) -> Result<(Outcome, u8)> {
+        let Self { name, args, input, veto, event } = self;
+        let parallel = hooks.jobs(name) > 1;
+        if matches!(event, Hook::Explicit(..)) && parallel {
+            return Err(fori_core::Error::unsupported("parallel hook run"));
+        }
+        let mut outcome = Outcome::Absent;
+        let mut status = 0u8;
+        let mut region = None;
+        let mut run = |mut cmd: Command, shell: bool| -> Result<()> {
+            region.get_or_insert_with(|| fori_core::trace::region("hook", name));
+            let class = fori_core::trace::ChildClass::Hook { name, shell };
+            prepare(&mut cmd);
+            cmd.args(args).current_dir(root);
+            let result = if let Hook::Explicit(_, _, Some(file)) = event {
                 // Each hook reads the entire file independently, including when
                 // its predecessor closed stdin early. Do not buffer the file.
                 use fori_core::Error;
                 let stdin = std::fs::File::open(file).map_err(|e| Error::io("open", file, e))?;
                 let stderr =
                     rustix::io::dup(std::io::stderr()).map_err(|e| Error::io("duplicate", "stderr", e.into()))?;
-                let status = fori_core::child::status(cmd.stdin(stdin).stdout(stderr), "hook")
-                    .map_err(|e| Error::io("run", cmd.get_program(), e))?;
-                child::exit_code(status)
+                child::status(cmd.stdin(stdin).stdout(stderr), class)
+                    .map(child::exit_code)
+                    .map_err(|e| Error::io("run", cmd.get_program(), e))
+            } else if let Hook::PrePush(_, _, data) = event
+                && !parallel
+            {
+                child::pre_push(cmd, data, class)
             } else {
-                child::hook(cmd, input)?
+                child::run_hook(cmd, input, class)
+            };
+            let code = match result {
+                Ok(code) => code,
+                Err(e) if matches!(event, Hook::Explicit(..)) => {
+                    let fori_core::Reason::Io { action: "run", path, source } = e.reason() else { return Err(e) };
+                    if source.kind() == std::io::ErrorKind::NotFound {
+                        eprintln!("fatal: cannot exec '{}': No such file or directory", path.display());
+                    } else {
+                        eprintln!("error: cannot exec '{}': {source}", path.display());
+                    }
+                    1
+                }
+                Err(e) => return Err(e),
             };
             // Git hook.c combines the exit codes of all hooks for this event.
             status |= u8::try_from(code).unwrap_or(1);
@@ -159,10 +214,10 @@ impl Context<'_> {
                 script.push(" \"$@\"");
             }
             cmd.arg("-c").arg(script).arg(command);
-            run(cmd)?;
+            run(cmd, true)?;
         }
         if let Some(path) = hooks.find(name) {
-            run(Command::new(path.strip_prefix(root).unwrap_or(&path)))?;
+            run(Command::new(path.strip_prefix(root).unwrap_or(&path)), false)?;
         }
         // Explicit invocation distinguishes a disabled hook from no hook.
         if matches!(event, Hook::Explicit(..))
@@ -173,6 +228,9 @@ impl Context<'_> {
         }
         Ok((outcome, status))
     }
+}
+
+impl Context<'_> {
     pub(crate) fn post_index_change(&self, workdir: bool, skip: bool) -> Result<()> {
         if let Err(e) = self.hook(Hook::PostIndex(workdir, skip)) {
             use std::io::Write;

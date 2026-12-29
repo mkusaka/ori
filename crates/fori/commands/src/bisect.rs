@@ -1,8 +1,11 @@
 //! A no-checkout session lives in the same files and refs as checkout
 //! bisection. Plan the next revision before changing any of those files.
+mod replay;
 mod runner;
 mod session;
 mod skip;
+mod view;
+pub(crate) mod weights;
 use crate::{
     Context, ExitStatus, diff_tree,
     effects::{refs, sequence},
@@ -17,12 +20,35 @@ use std::collections::BTreeSet;
 use std::{collections::BTreeMap, ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let Some((cmd, rest)) = args.split_first()
+        && matches!(cmd.as_bytes(), b"visualize" | b"view")
+    {
+        return match ctx.repo.layout.format {
+            Format::Sha1 => view::show::<Sha1>(ctx, rest),
+            Format::Sha256 => view::show::<Sha256>(ctx, rest),
+        };
+    }
     let args: Vec<_> = args.iter().map(|s| s.as_bytes()).collect();
     match args.as_slice() {
-        [b"log"] => {
+        [b"reset", _, _, ..] => {
+            option_error(Error::invalid("'git bisect reset' requires either no argument or a commit"))
+        }
+        [b"terms", _, _, ..] => option_error(Error::invalid("'git bisect terms' requires 0 or 1 argument")),
+        [b"next", _, ..] => option_error(Error::invalid("'git bisect next' requires 0 arguments")),
+        [cmd, ..] if cmd.starts_with(b"--") => {
+            eprintln!("error: unknown option `{}'", String::from_utf8_lossy(cmd.strip_prefix(b"--").unwrap_or(cmd)));
+            eprintln!("{}\n", crate::help::reserved_usage(b"bisect").ok_or_else(unsupported)?);
+            Ok(ExitStatus::Usage)
+        }
+        [b"replay"] => option_error(Error::invalid("no logfile given")),
+        [b"replay", filename] => match ctx.repo.layout.format {
+            Format::Sha1 => replay::replay::<Sha1>(ctx, filename),
+            Format::Sha256 => replay::replay::<Sha256>(ctx, filename),
+        },
+        [b"log", ..] => {
             let log = file(ctx, "BISECT_LOG")?;
             if log.is_empty() {
-                return Err(unsupported());
+                return option_error(Error::invalid("We are not bisecting."));
             }
             ctx.out.write_all(&log).map_err(output_error)?;
             Ok(ExitStatus::Success)
@@ -135,33 +161,54 @@ fn midpoint<H: HashKind>(
     first_parent: bool,
     skipped: &BTreeSet<Id<H>>,
 ) -> Result<Choice<H>> {
+    select(ctx, store, bad, good, first_parent, skipped, false)
+}
+
+fn select<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    bad: Id<H>,
+    good: &[Id<H>],
+    first_parent: bool,
+    skipped: &BTreeSet<Id<H>>,
+    checked: bool,
+) -> Result<Choice<H>> {
     let mut history = ranges::history(ctx, store)?;
-    for &id in good {
+    for &id in if checked { &[] } else { good } {
         if !history.is_ancestor(id, bad)? {
-            return Err(unsupported());
+            for base in history.merge_bases(bad, good)? {
+                if base == bad {
+                    return Ok(Choice::InvalidBounds);
+                }
+                if good.contains(&base) {
+                    continue;
+                }
+                if skipped.contains(&base) {
+                    eprintln!("warning: the merge base {base} must be skipped. We continue anyway.");
+                } else {
+                    return Ok(Choice::MergeBase(base));
+                }
+            }
+            break;
         }
     }
     let options = fori_history::Options { first_parent, ..Default::default() };
     let ids = history.excluding(&[bad], good, options)?.collect::<Result<Vec<_>>>()?;
+    let mut weights = None;
     if !first_parent {
         for &id in &ids {
             let pos = history.position(id)?;
             if history.get(pos)?.parents.len() > 1 {
-                return Err(unsupported());
+                weights = Some(weights::measure(&mut history, &ids)?);
+                break;
             }
         }
     }
-    skip::choose(ids, skipped)
+    skip::choose(ids, skipped, weights)
 }
 fn progress(n: usize, reaches: usize, out: &mut Vec<u8>) -> Result<()> {
     let left = n.saturating_sub(reaches).saturating_sub(1);
-    let steps = if n < 3 {
-        0
-    } else {
-        let power = n.ilog2();
-        let base = 1usize << power;
-        if (n - base).saturating_mul(3) > base { power } else { power - 1 }
-    };
+    let steps = weights::steps(n);
     writeln!(
         out,
         "Bisecting: {left} revision{} left to test after this (roughly {steps} step{})",
@@ -171,14 +218,30 @@ fn progress(n: usize, reaches: usize, out: &mut Vec<u8>) -> Result<()> {
     .map_err(output_error)
 }
 
+fn option_error(err: Error) -> Result<ExitStatus> {
+    if matches!(err.reason(), fori_core::Reason::Invalid(_)) {
+        eprintln!("error: {err}");
+        Ok(ExitStatus::Failure)
+    } else {
+        Err(err)
+    }
+}
+
+fn incompatible_reset() -> Result<ExitStatus> {
+    option_error(Error::invalid("options '--reset-when-found' and '--no-checkout' cannot be used together"))
+}
+
 enum SessionStep<'a> {
     Manual,
+    Automatic,
+    Replay,
     Run(&'a mut bool),
 }
 
 fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_>) -> Result<ExitStatus> {
     let (&command, rest) = args.split_first().ok_or_else(unsupported)?;
     let start = command == b"start";
+    let replaying = matches!(mode, SessionStep::Replay);
     let refs = refs::store::<H>(ctx)?;
     let head = refs.resolve(RefName::new(b"BISECT_HEAD")?)?.id;
     let original = file(ctx, "BISECT_START")?;
@@ -206,7 +269,9 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
             _ => return Err(unsupported()),
         };
         if head.is_none() && !target.is_empty() {
-            let status = switch::bisect(ctx, target, switch::Bisect::Reset)?;
+            let phase =
+                if matches!(mode, SessionStep::Automatic) { switch::Bisect::QuietReset } else { switch::Bisect::Reset };
+            let status = switch::bisect(ctx, target, phase)?;
             if status != ExitStatus::Success {
                 return Ok(status);
             }
@@ -214,15 +279,31 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
         return reset(ctx, &*refs, &old);
     }
     let terms = file(ctx, "BISECT_TERMS")?;
-    let session = session::Session::parse(command, rest, &terms)?;
+    let session = match session::Session::parse(command, rest, &terms) {
+        Ok(session) => session,
+        Err(err) if !start && matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
+            eprintln!("error: {err}");
+            eprintln!("{}\n", crate::help::reserved_usage(b"bisect").ok_or_else(unsupported)?);
+            return Ok(ExitStatus::Usage);
+        }
+        Err(err) => return option_error(err),
+    };
     let (bad_term, good_term) = (session.bad, session.good);
     let bad_ref = format!("refs/bisect/{bad_term}").into_bytes();
     let good_prefix = format!("refs/bisect/{good_term}-");
     let first_parent = ctx.repo.layout.git_dir.join("BISECT_FIRST_PARENT").exists();
     let checkout = if start { ctx.repo.layout.worktree.is_some() && !session.no_checkout } else { head.is_none() };
-    if start && (!old.is_empty() || !terms.is_empty() || first_parent)
+    let saved_reset = file(ctx, "BISECT_RESET_WHEN_FOUND")?;
+    let auto = if start || saved_reset.is_empty() {
+        session.reset
+    } else {
+        Some(session::Reset::parse(saved_reset.trim_ascii())?)
+    };
+    if auto.is_some() && !checkout {
+        return incompatible_reset();
+    }
+    if start && (!old.is_empty() || !terms.is_empty() || first_parent || !saved_reset.is_empty())
         || !file(ctx, "BISECT_NAMES")?.trim_ascii().is_empty()
-        || ctx.repo.layout.git_dir.join("BISECT_RESET_WHEN_FOUND").exists()
     {
         return Err(unsupported());
     }
@@ -255,11 +336,24 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
                 marks.push(id?);
             }
         } else {
-            marks.push(ranges::commit(ctx, &store, name).map_err(|_| unsupported())?);
+            match ranges::commit(ctx, &store, name) {
+                Ok(id) => marks.push(id),
+                Err(err) if matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
+                    let text = String::from_utf8_lossy(name);
+                    if start {
+                        if !rest.contains(&b"--".as_slice()) {
+                            return Err(unsupported());
+                        }
+                        return Err(Error::invalid(format!("'{text}' does not appear to be a valid revision")));
+                    }
+                    return option_error(Error::invalid(format!("Bad rev input: {text}")));
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
     if command == bad_term.as_bytes() && marks.len() > 1 {
-        return Err(unsupported());
+        return option_error(Error::invalid(format!("'git bisect {bad_term}' can take only one argument.")));
     }
     if !start && command != b"next" && marks.is_empty() {
         let current = if checkout { revision::head::<H>(&ctx.repo.layout)?.id } else { head };
@@ -286,6 +380,7 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
             good_term
         };
         if !start
+            && !replaying
             && unexpected.is_none()
             && let Some(prior) = expected.filter(|prior| *prior != id)
         {
@@ -309,10 +404,47 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
     let mut out = Vec::new();
     let mut next = None;
     let mut result = ExitStatus::Success;
-    if let Some(id) = bad
-        && !good.is_empty()
+    let mut ancestors_checked = true;
+    if replaying {
+        // A replay records all marks first and selects a revision only once.
+    } else if let Some(id) = bad
+        && (!good.is_empty() || command == b"next")
     {
-        match midpoint(ctx, &store, id, &good, first_parent || session.first_parent, &skipped)? {
+        if good.is_empty() {
+            use std::io::IsTerminal;
+            if std::io::stdin().is_terminal() {
+                return Err(unsupported());
+            }
+            eprintln!("warning: bisecting only with a {bad_term} commit");
+        }
+        // Only the predicted revision preserves Git's ancestry proof. A
+        // manual mark off the chosen path invalidates it before selection.
+        let checked = !start && unexpected.is_none() && ctx.repo.layout.git_dir.join("BISECT_ANCESTORS_OK").is_file();
+        match select(ctx, &store, id, &good, first_parent || session.first_parent, &skipped, checked)? {
+            Choice::MergeBase(base) => {
+                ancestors_checked = false;
+                out.extend_from_slice(b"Bisecting: a merge base must be tested\n");
+                describe(&store, base, &mut out)?;
+                next = Some(base);
+            }
+            Choice::InvalidBounds => {
+                ancestors_checked = false;
+                if expected == Some(id) && unexpected.is_none() {
+                    let other = good.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
+                    eprintln!(
+                        "The merge base {id} is {bad_term}.\nThis means the bug has been fixed between {id} and [{other}]."
+                    );
+                    result = ExitStatus::Code(3);
+                } else {
+                    eprintln!(
+                        "Some '{good_term}' revs are not ancestors of the '{bad_term}' rev.\ngit bisect cannot work properly in this case.\nMaybe you mistook '{good_term}' and '{bad_term}' revs?"
+                    );
+                    result = ExitStatus::Failure;
+                }
+                if start {
+                    return Ok(result);
+                }
+            }
             Choice::Test { candidate, .. } if candidate == id => {
                 finish(ctx, &store, id, bad_term, &mut out)?;
                 write!(log, "# first '{bad_term}' commit: ").map_err(output_error)?;
@@ -343,7 +475,7 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
         }
     } else {
         if command == b"next" {
-            return Err(unsupported());
+            return option_error(Error::invalid("You need to give me at least one bad|new and good|old revision."));
         }
         if bad.is_some() {
             writeln!(out, "status: waiting for '{good_term}' commit(s), '{bad_term}' commit known")
@@ -402,6 +534,9 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
         if session.first_parent {
             sequence::state(ctx, "BISECT_FIRST_PARENT", b"\n")?;
         }
+        if let Some(auto) = auto {
+            sequence::state(ctx, "BISECT_RESET_WHEN_FOUND", auto.contents())?;
+        }
         sequence::state(ctx, "BISECT_NAMES", b"\n")?;
         if !checkout {
             sequence::operation_head(ctx, &*refs, b"BISECT_HEAD", Some(id))?;
@@ -417,12 +552,11 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
         sequence::state(ctx, "BISECT_TERMS", format!("{bad_term}\n{good_term}\n").as_bytes())?;
     }
     sequence::state(ctx, "BISECT_LOG", &log)?;
-    if bad.is_some() && !good.is_empty() {
-        // Git creates the ancestry sentinel privately, unlike the other state files.
-        let dir = &ctx.repo.layout.git_dir;
-        let sentinel = dir.join("BISECT_ANCESTORS_OK");
-        if !sentinel.exists() || unexpected.is_some() {
-            fori_core::TempFile::new(dir, 0o600)?.persist(&sentinel)?;
+    if !replaying && bad.is_some() && !good.is_empty() {
+        if ancestors_checked {
+            sequence::bisect_checked(ctx, unexpected.is_some())?;
+        } else if unexpected.is_some() {
+            sequence::discard(ctx, "BISECT_ANCESTORS_OK")?;
         }
     }
     if let Some(candidate) = next {
@@ -442,11 +576,24 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
             sequence::operation_head(ctx, &*refs, b"BISECT_HEAD", Some(candidate))?;
         }
     }
+    let found = next.is_none() && bad.is_some() && !good.is_empty() && result == ExitStatus::Success;
     if let SessionStep::Run(finished) = mode {
-        *finished = next.is_none() && bad.is_some() && !good.is_empty() && result == ExitStatus::Success;
+        *finished = found;
         sequence::state(ctx, "BISECT_RUN", &out)?;
     }
     ctx.out.write_all(&out).map_err(output_error)?;
+    if found && let Some(auto) = auto {
+        // Reopen the reference store: the found ref may have changed in this step.
+        drop(refs);
+        let args: &[&[u8]] = match auto {
+            session::Reset::Original => &[b"reset"],
+            session::Reset::Found => &[b"reset", &bad_ref],
+        };
+        return step::<H>(ctx, args, SessionStep::Automatic).map_err(|err| match err.reason() {
+            fori_core::Reason::Unsupported(_) => Error::invalid(format!("automatic bisect reset failed: {err}")),
+            _ => err,
+        });
+    }
     Ok(result)
 }
 fn reset<H: HashKind>(
@@ -477,22 +624,6 @@ fn reset<H: HashKind>(
         }
     }
     refs::publish(ctx, refs, &edits, false)?;
-    for name in [
-        "BISECT_ANCESTORS_OK",
-        "BISECT_LOG",
-        "BISECT_RUN",
-        "BISECT_NAMES",
-        "BISECT_TERMS",
-        "BISECT_FIRST_PARENT",
-        "BISECT_RESET_WHEN_FOUND",
-        "BISECT_START",
-    ] {
-        let path = ctx.repo.layout.git_dir.join(name);
-        if let Err(error) = std::fs::remove_file(&path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(Error::io("remove", path, error));
-        }
-    }
+    sequence::reset_bisect(ctx)?;
     Ok(ExitStatus::Success)
 }

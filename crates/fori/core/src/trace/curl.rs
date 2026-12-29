@@ -36,9 +36,9 @@ fn header(line: &str) -> String {
     line.to_owned()
 }
 
-pub fn curl(outgoing: bool, headers: bool, bytes: &[u8]) {
+fn destination() -> Option<&'static Curl> {
     static DEST: OnceLock<Option<Curl>> = OnceLock::new();
-    let Some(dest) = DEST.get_or_init(|| {
+    DEST.get_or_init(|| {
         let verbose = env::var_os("GIT_CURL_VERBOSE").is_some();
         let path =
             env::var("GIT_TRACE_CURL").ok().or_else(|| verbose.then(|| "1".to_owned())).filter(|v| enabled(v))?;
@@ -48,15 +48,12 @@ pub fn curl(outgoing: bool, headers: bool, bytes: &[u8]) {
             hide: env::var("GIT_TRACE_REDACT").map_or(true, |v| enabled(&v)),
             no_data: verbose || env::var_os("GIT_TRACE_CURL_NO_DATA").is_some(),
         })
-    }) else {
-        return;
-    };
-    if !headers && dest.no_data {
-        return;
-    }
-    let direction = if outgoing { "=> Send" } else { "<= Recv" };
-    let kind = if headers { "header" } else { "data" };
-    let prefix = if dest.bare {
+    })
+    .as_ref()
+}
+
+fn prefix(dest: &Curl) -> String {
+    if dest.bare {
         String::new()
     } else {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -69,8 +66,24 @@ pub fn curl(outgoing: bool, headers: bool, bytes: &[u8]) {
             now.subsec_micros(),
             format!("curl.rs:{}", line!())
         )
-    };
-    let tag = format!("{prefix}{direction} {kind}");
+    }
+}
+
+pub fn curl_info(message: &'static str) {
+    if let Some(dest) = destination() {
+        let line = format!("{}== Info: {message}\n", prefix(dest));
+        let _ = target::publish(&dest.path, "", 0, &[line]);
+    }
+}
+
+pub fn curl(outgoing: bool, headers: bool, bytes: &[u8]) {
+    let Some(dest) = destination() else { return };
+    if !headers && dest.no_data {
+        return;
+    }
+    let direction = if outgoing { "=> Send" } else { "<= Recv" };
+    let kind = if headers { "header" } else { "data" };
+    let tag = format!("{}{direction} {kind}", prefix(dest));
     let n = bytes.len();
     let mut lines = vec![format!("{tag}, {n:010} bytes (0x{n:08x})\n")];
     if headers {

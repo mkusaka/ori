@@ -121,8 +121,26 @@ impl<H: HashKind> Combined<'_, H> {
                 _ => Err(Error::corrupt("expected blob")),
             }
         };
-        let (left, right, result) = (load(a)?, load(b)?, load(c)?);
-        if !opts.unified.force_text && [&*left, &*right, &*result].into_iter().any(is_binary) {
+        let (mut left, mut right, mut result) = (load(a)?, load(b)?, load(c)?);
+        let mut binary = None;
+        if let Some(drivers) = &opts.drivers {
+            let choice = drivers.choose(self.path);
+            binary = choice.binary;
+            for (item, bytes) in [(a, &mut left), (b, &mut right), (c, &mut result)] {
+                if let std::borrow::Cow::Owned(converted) = choice.convert_blob(
+                    self.path,
+                    bytes,
+                    item.mode,
+                    item.id.is_null(),
+                    Some(item.id.hex().as_bytes()),
+                )? {
+                    *bytes = std::borrow::Cow::Owned(converted);
+                    binary = Some(false);
+                }
+            }
+        }
+        if !opts.unified.force_text && binary.unwrap_or_else(|| [&*left, &*right, &*result].into_iter().any(is_binary))
+        {
             out.extend_from_slice(b"Binary files differ\n");
             return Ok(());
         }
@@ -142,6 +160,9 @@ impl<H: HashKind> Combined<'_, H> {
     }
 }
 
+mod coalesce;
+
+#[derive(Clone, Copy)]
 struct Row<'a> {
     text: &'a [u8],
     mask: u8,
@@ -172,27 +193,23 @@ fn hunks(old: [&[u8]; 2], result: &[u8], opts: &Options, out: &mut Vec<u8>) -> R
         }
     }
     deleted.sort_by_key(|(at, _)| *at);
-    let mut deleted = deleted.into_iter().peekable();
+    let mut deleted = deleted.as_slice();
+    let mut alignment = coalesce::Alignment::default();
     let mut rows: Vec<Row<'_>> = Vec::new();
     let mut changes = Vec::new();
     for i in 0..=new.len() {
-        let first = rows.len();
         let mut mask = added.get(i).copied().unwrap_or_default();
-        let mut search = first;
-        while deleted.peek().is_some_and(|(at, _)| *at == i) {
-            let Some((_, row)) = deleted.next() else { break };
-            mask |= row.mask;
-            if row.mask == 2
-                && let Some(tail) = rows.get_mut(search..)
-                && let Some(pos) = tail.iter().position(|r: &Row<'_>| r.mask == 1 && r.text == row.text)
-            {
-                if let Some(same) = tail.get_mut(pos) {
-                    same.mask = 3;
-                }
-                search = search.saturating_add(pos).saturating_add(1);
-            } else {
-                rows.push(row);
+        if deleted.first().is_some_and(|(at, _)| *at == i) {
+            let (lost, rest) = deleted.split_at(deleted.partition_point(|(at, _)| *at == i));
+            deleted = rest;
+            let (a, b) = lost.split_at(lost.partition_point(|(_, row)| row.mask == 1));
+            if !a.is_empty() {
+                mask |= 1;
             }
+            if !b.is_empty() {
+                mask |= 2;
+            }
+            alignment.append(a, b, opts.unified.diff.whitespace, &mut rows);
         }
         if let Some((&text, &mask)) = new.get(i).zip(added.get(i)) {
             rows.push(Row { text, mask, removed: false });

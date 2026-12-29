@@ -162,7 +162,7 @@ pub(super) fn check<H: HashKind>(
     result
 }
 
-fn report<H: HashKind>(out: &mut impl Write, stats: &[PackStat<H>], only: bool) -> std::io::Result<()> {
+pub(super) fn report<H: HashKind>(out: &mut impl Write, stats: &[PackStat<H>], only: bool) -> std::io::Result<()> {
     let mut counts = BTreeMap::new();
     for stat in stats {
         *counts.entry(stat.depth).or_insert(0usize) += 1;

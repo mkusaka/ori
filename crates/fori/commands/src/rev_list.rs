@@ -1,5 +1,8 @@
+mod bisection;
 mod connectivity;
+pub(crate) use connectivity::FetchCheck;
 mod incremental;
+pub(crate) mod input;
 mod objects;
 use crate::{
     Context, ExitStatus,
@@ -30,6 +33,9 @@ pub(crate) struct Listing<'a> {
     quiet: bool,
     header: Option<crate::log::Encoding>,
     parents: bool,
+    abbrev_commit: bool,
+    abbrev: Option<usize>,
+    children: bool,
     patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
 }
 
@@ -43,13 +49,46 @@ fn limit(value: &[u8]) -> Result<Option<usize>> {
     Ok(usize::try_from(n).ok())
 }
 
-fn time(value: &[u8]) -> Result<u64> {
-    let seconds = value.strip_prefix(b"@").ok_or_else(|| Error::unsupported("non-epoch date"))?;
-    Ok(number(seconds)? as u64)
+pub(crate) fn time(value: &[u8]) -> Result<u64> {
+    let invalid = || Error::unsupported("revision date format");
+    let text = std::str::from_utf8(value).map_err(|_| invalid())?;
+    if let Some(seconds) = text.strip_prefix('@') {
+        return seconds.parse().map_err(|_| invalid());
+    }
+    if let Ok(seconds) = text.parse::<u64>() {
+        return (seconds >= 100_000_000).then_some(seconds).ok_or_else(invalid);
+    }
+    if let Ok(stamp) = text.parse::<jiff::Timestamp>() {
+        return stamp.as_second().try_into().map_err(|_| invalid());
+    }
+    let now = jiff::Timestamp::now();
+    if text == "now" {
+        return now.as_second().try_into().map_err(|_| invalid());
+    }
+    let mut words = text.split(['.', ' ']);
+    if let (Some(amount), Some(unit), Some("ago"), None) = (words.next(), words.next(), words.next(), words.next()) {
+        let seconds = fori_repo::unit_seconds(unit.trim_end_matches('s').as_bytes()).ok_or_else(invalid)?;
+        let age = amount.parse::<u64>().ok().and_then(|n| n.checked_mul(seconds)).ok_or_else(invalid)?;
+        return u64::try_from(now.as_second()).ok().and_then(|n| n.checked_sub(age)).ok_or_else(invalid);
+    }
+    let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
+    let local = if let Ok(day) = text.parse::<jiff::civil::Date>()
+        && text.len() == 10
+    {
+        day.to_datetime(now.to_zoned_datetime(zone.clone()).time())
+    } else {
+        text.parse::<jiff::civil::DateTime>().map_err(|_| invalid())?
+    };
+    let stamp = local.to_zoned_datetime(zone).map_err(|_| invalid())?.timestamp();
+    stamp.as_second().try_into().map_err(|_| invalid())
 }
 
 impl<'a> Listing<'a> {
     pub(crate) fn parse(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Self> {
+        Self::parse_log(ctx, args, false)
+    }
+
+    pub(crate) fn parse_log(ctx: &Context<'_>, args: &'a [OsString], attributes: bool) -> Result<Self> {
         let prefix = &ctx.repo.layout.prefix;
         let explicit = args.iter().any(|a| a == "--");
         let mut first_path = None;
@@ -139,7 +178,7 @@ impl<'a> Listing<'a> {
         if paths.clone().any(|path| path.starts_with(b":") || path.iter().any(|b| b"*?[\\".contains(b))) {
             let args: Vec<_> = paths.map(|p| OsStr::from_bytes(p).to_owned()).collect();
             let spec = fori_repo::Pathspec::parse(prefix, &args)?;
-            if spec.needs_attributes() {
+            if spec.needs_attributes() && (!attributes || ctx.repo.layout.worktree.is_none()) {
                 return Err(Error::unsupported("history attribute pathspec"));
             }
             list.patterns = Some(std::sync::Arc::new(spec));
@@ -172,6 +211,42 @@ impl<'a> Listing<'a> {
         self.patterns.is_some() || !self.walk.paths.is_empty()
     }
 
+    pub(crate) fn attribute_index<H: HashKind>(&self, ctx: &Context<'_>) -> Result<Option<crate::stage::Snapshot<H>>> {
+        self.patterns
+            .as_ref()
+            .filter(|spec| spec.needs_attributes())
+            .map(|_| crate::stage::Snapshot::read(&ctx.repo.layout.index_file))
+            .transpose()
+    }
+
+    pub(crate) fn filter_log<'s, H: HashKind>(
+        &self,
+        history: &mut fori_history::History<'s, H>,
+        store: &'s fori_odb::ObjectStore<H>,
+        repo: &'s fori_repo::Repository,
+        index: Option<&'s crate::stage::Snapshot<H>>,
+    ) -> Result<()> {
+        let (Some(index), Some(spec)) = (index, self.patterns.clone()) else {
+            self.filter(history, store);
+            return Ok(());
+        };
+        // Pathspec attributes come from the current checkout, not the
+        // historical tree. Resolve even when its parent is no longer present.
+        let mut source = fori_work::Cleaner::with_blobs(repo, &index.index, |id, buf| store.read(id, buf).map(|_| ()))?;
+        history.filter_trees_with_prefixes(spec.literal_prefixes(), move |old, new| {
+            let mut hit = false;
+            fori_diff::tree_to_tree(&crate::stage::Store(store), old, Some(new), |change| {
+                if !hit {
+                    let attrs = source.checkout_attributes(change.path)?;
+                    hit = spec.matches(change.path, Some(&attrs))?;
+                }
+                Ok(())
+            })?;
+            Ok(hit)
+        });
+        Ok(())
+    }
+
     pub(crate) fn filter<'s, H: HashKind>(
         &self,
         history: &mut fori_history::History<'s, H>,
@@ -190,8 +265,46 @@ impl<'a> Listing<'a> {
     }
 }
 
+// A detached glob can itself look like a walk flag, even `--`. Bind it
+// before scanning for options such as --stdin that have side effects.
+fn bind_options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<std::borrow::Cow<'a, [OsString]>> {
+    if !args.iter().take_while(|a| *a != "--").any(|a| a == "--glob" || a == "--end-of-options") {
+        return Ok(std::borrow::Cow::Borrowed(args));
+    }
+    let mut bound = Vec::with_capacity(args.len());
+    let mut words = args.iter();
+    let mut literal = false;
+    while let Some(arg) = words.next() {
+        if literal && arg != "--" && arg.as_bytes().starts_with(b"-") {
+            bound.push(input::dashed(ctx, arg.as_bytes())?);
+        } else if arg == "--end-of-options" {
+            literal = true;
+        } else if arg == "--glob" {
+            let value = words.next().ok_or_else(|| Error::invalid("Option '--glob' requires a value"))?;
+            let mut option = OsString::from("--glob=");
+            option.push(value);
+            bound.push(option);
+        } else {
+            bound.push(arg.clone());
+            if arg == "--" {
+                bound.extend(words.cloned());
+                break;
+            }
+        }
+    }
+    Ok(std::borrow::Cow::Owned(bound))
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let bound = bind_options(ctx, args)?;
+    let args = bound.as_ref();
     let flags = args.iter().take_while(|a| a.as_bytes() != b"--");
+    if flags.clone().any(|arg| matches!(arg.as_bytes(), b"--bisect" | b"--bisect-all" | b"--bisect-vars")) {
+        return match ctx.repo.layout.format {
+            Format::Sha1 => bisection::run::<Sha1>(ctx, args),
+            Format::Sha256 => bisection::run::<Sha256>(ctx, args),
+        };
+    }
     let incremental = flags.clone().any(|arg| arg == "--connectivity-check=incremental");
     if incremental && flags.clone().any(|arg| arg == "--connectivity-check=full") {
         return Err(Error::unsupported("mixed connectivity modes"));
@@ -216,6 +329,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let mut quiet = false;
     let mut stdin = false;
+    let mut input_paths = Vec::new();
     let mut expanded = Vec::new();
     // Without --filter-provided-objects explicit tips must be exempt; do not
     // change the ordinary walk (or consume stdin) for that case yet.
@@ -231,7 +345,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let header = flags.clone().any(|arg| arg == "--header");
     let parents = flags.clone().any(|arg| arg == "--parents");
+    let children = flags.clone().any(|arg| arg == "--children");
+    if children && parents {
+        return Err(Error::invalid("options '--parents' and '--children' cannot be used together"));
+    }
+    let mut abbrev_commit = false;
+    let mut abbrev = None;
     let special = header
+        || flags.clone().any(|a| a.as_bytes().starts_with(b"--abbrev") || a.as_bytes().starts_with(b"--no-abbrev"))
+        || children
         || parents
         || incremental
         || missing_only
@@ -242,30 +364,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         for arg in flags.clone() {
             match arg.as_bytes() {
                 b"--stdin" => {
-                    use std::{io::BufRead, os::unix::ffi::OsStringExt};
                     if stdin {
                         return Err(Error::invalid("duplicate --stdin"));
                     }
                     stdin = true;
-                    let inverted = expanded.iter().filter(|s: &&OsString| s.as_bytes() == b"--not").count() % 2 != 0;
-                    if inverted {
-                        expanded.push("--not".into());
-                    }
-                    for line in std::io::stdin().lock().split(b'\n') {
-                        let line = line.map_err(|e| Error::io("read", "stdin", e))?;
-                        if line.is_empty() {
-                            break;
-                        }
-                        if line.starts_with(b"-") {
-                            return Err(Error::invalid("unexpected option in --stdin"));
-                        }
-                        expanded.push(OsString::from_vec(line));
-                    }
-                    if inverted {
-                        expanded.push("--not".into());
-                    }
+                    input_paths = input::read(ctx, &mut expanded)?;
                 }
-                b"--header" | b"--parents" | b"--filter-provided-objects" => (),
+                b"--header" | b"--parents" | b"--children" | b"--filter-provided-objects" => (),
+                b"--abbrev-commit" => abbrev_commit = true,
+                b"--no-abbrev-commit" => abbrev_commit = false,
+                b"--no-abbrev" => abbrev = Some(usize::MAX),
+                b"--abbrev" => abbrev = None,
+                value if value.starts_with(b"--abbrev=") => {
+                    let value = value.strip_prefix(b"--abbrev=").unwrap_or_default();
+                    abbrev = Some(revision::number(value)?.max(4));
+                }
                 b"--missing-only" => (),
                 b"--missing=error" => missing = objects::Missing::Error,
                 b"--missing=allow-any" => missing = objects::Missing::Allow,
@@ -288,6 +401,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
         }
         expanded.extend(args.iter().skip(flags.count()).cloned());
+        input::append_paths(&mut expanded, &input_paths);
         expanded.as_slice()
     } else {
         args
@@ -300,6 +414,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Ok(ExitStatus::Usage);
     }
     let mut list = Listing::parse(ctx, args)?;
+    if list.revs.contains(&b"--ignore-missing".as_slice()) {
+        if list.objects || incremental || checking || stdin {
+            return Err(Error::refused("rev-list --ignore-missing with object, connectivity or stdin traversal"));
+        }
+        if list.revs.iter().all(|&arg| arg == b"--ignore-missing") {
+            return Ok(ExitStatus::Usage);
+        }
+    }
     if (header || parents) && (list.objects || incremental) {
         return Err(Error::refused("rev-list --header or --parents with object traversal"));
     }
@@ -311,7 +433,25 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     {
         return Err(Error::refused("rev-list --parents with rewritten ancestry"));
     }
+    if children
+        && (list.has_paths()
+            || list.objects
+            || checking
+            || list.sides
+            || header
+            || list.walk.reverse
+            || list.walk.skip != 0
+            || list.walk.simplify_merges
+            || list.walk.first_parent
+            || list.no_walk.is_some()
+            || missing != objects::Missing::Error)
+    {
+        return Err(Error::unsupported("rev-list --children with modified ancestry or output"));
+    }
+    list.children = children && !list.count;
     list.parents = parents;
+    list.abbrev_commit = abbrev_commit;
+    list.abbrev = abbrev;
     if header {
         let config = &ctx.repo.config;
         let encoding =
@@ -369,7 +509,22 @@ fn show<H: HashKind>(
     let mut objects = if list.objects {
         Some(objects::Objects::prepare(ctx, &store, &list, &mut range, &mut history)?)
     } else {
+        let mut ignore_missing = false;
         for &arg in &list.revs {
+            if arg == b"--ignore-missing" {
+                ignore_missing = true;
+                continue;
+            }
+            if ignore_missing && !arg.starts_with(b"-") {
+                // Limit the exemption to an absent explicit object, never
+                // missing parents, broken tags, or corrupt object contents.
+                let Some(id) = fori_core::Id::<H>::from_hex(arg.strip_prefix(b"^").unwrap_or(arg)) else {
+                    return Err(Error::refused("rev-list --ignore-missing with non-ID revisions"));
+                };
+                if !store.contains(&id)? {
+                    continue;
+                }
+            }
             if range.exclusions.incompatible(arg) {
                 return Ok(ExitStatus::Usage);
             }
@@ -394,7 +549,49 @@ fn show<H: HashKind>(
     let mut total = 0usize;
     let mut left_count = 0usize;
     list.filter(&mut history, &store);
+    let minimum = if list.abbrev_commit {
+        match list.abbrev {
+            Some(width) => width,
+            None => revision::minimum(&ctx.repo.config, &store)?,
+        }
+    } else {
+        usize::MAX
+    };
     let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
+    if list.children {
+        // A later tip may add another child to an already visited parent.
+        // Retain only IDs and link indices, not a vector per commit. Git
+        // prepends children, so traverse each linked list newest link first.
+        let order = walk.collect::<Result<Vec<_>>>()?;
+        let mut heads = std::collections::HashMap::new();
+        let mut edges = Vec::new();
+        for (index, &id) in order.iter().enumerate() {
+            let pos = history.position(id)?;
+            for &parent in history.get(pos)?.parents {
+                edges.push((index, heads.insert(parent, edges.len())));
+            }
+        }
+        let mut line = Vec::new();
+        for &id in &order {
+            line.clear();
+            let hex = id.hex();
+            if minimum < hex.as_bytes().len() {
+                line.extend_from_slice(revision::abbreviated(&store, id, &hex, minimum)?);
+            } else {
+                line.extend_from_slice(hex.as_bytes());
+            }
+            let mut next = heads.get(&history.position(id)?).copied();
+            while let Some(cursor) = next {
+                let &(index, prior) = edges.get(cursor).ok_or_else(|| Error::corrupt("child link"))?;
+                let child = order.get(index).ok_or_else(|| Error::corrupt("child position"))?;
+                line.push(b' ');
+                line.extend_from_slice(child.hex().as_bytes());
+                next = prior;
+            }
+            ctx.line(&line)?;
+        }
+        return Ok(ExitStatus::Success);
+    }
     if range.negative.is_empty()
         && let Some(sorted) = list.no_walk
     {
@@ -404,6 +601,8 @@ fn show<H: HashKind>(
         walk.collect_missing_parents()?;
     }
     let mut page = fori_history::Page::default();
+    let mut abbreviations = store.abbreviation_reader();
+    let mut widths = Vec::new();
     let mut bytes = Vec::new();
     let mut limit = if list.count { 256 } else { 1 };
     let verbose = list.header.is_some() || list.parents;
@@ -429,11 +628,18 @@ fn show<H: HashKind>(
         }
         bytes.clear();
         let mut bodies = page.bodies();
-        for id in page.ids() {
+        if minimum < H::LEN * 2 {
+            widths.resize(page.ids().len(), 0);
+            abbreviations.widths(page.ids(), minimum, &mut widths)?;
+        }
+        for (index, id) in page.ids().iter().enumerate() {
             if list.sides {
                 bytes.push(if left.contains(id) { b'<' } else { b'>' });
             }
-            bytes.extend_from_slice(id.hex().as_bytes());
+            let hex = id.hex();
+            let raw = hex.as_bytes();
+            let width = widths.get(index).copied().unwrap_or(raw.len());
+            bytes.extend_from_slice(raw.get(..width).ok_or_else(|| Error::invalid("invalid abbreviation length"))?);
             if !verbose {
                 bytes.push(b'\n');
                 continue;

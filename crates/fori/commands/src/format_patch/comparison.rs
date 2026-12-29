@@ -8,6 +8,9 @@ use std::{collections::BTreeMap, io::Write};
 pub(super) struct Comparison<'a> {
     pub previous: Option<&'a [u8]>,
     pub cover: Option<bool>,
+    pub auto_cover: bool,
+    pub description: super::cover::Mode,
+    pub description_file: Option<&'a [u8]>,
     pub numbered: Option<bool>,
     pub mboxrd: bool,
     pub sender: super::headers::Sender,
@@ -20,8 +23,9 @@ impl<'a> Comparison<'a> {
     pub(super) fn configure(&mut self, ctx: &Context<'_>, headers: &mut super::headers::Headers) -> Result<()> {
         for (_, key, value) in ctx.repo.config.entries() {
             match key {
-                b"format.subjectprefix" | b"format.signature" if value.is_some() => (),
-                b"format.signoff" => (),
+                b"format.subjectprefix" | b"format.signature" | b"format.filenamemaxlength" | b"format.suffix"
+                    if value.is_some() => {}
+                b"format.signoff" | b"format.encodeemailheaders" | b"format.noprefix" => (),
                 b"format.from" => self.sender = super::headers::Sender::configured(value)?,
                 b"format.forceinbodyfrom" => self.force_from = fori_repo::config_boolean(value)?,
                 b"format.headers" | b"format.to" | b"format.cc" => {
@@ -36,8 +40,12 @@ impl<'a> Comparison<'a> {
                 b"format.numbered" => {
                     self.numbered = if value == Some(b"auto") { None } else { Some(fori_repo::config_boolean(value)?) };
                 }
+                b"format.coverfromdescription" => {
+                    self.description = super::cover::Mode::parse(value.unwrap_or_default())?
+                }
                 b"format.coverletter" => {
-                    self.cover = if value == Some(b"auto") { None } else { Some(fori_repo::config_boolean(value)?) }
+                    self.auto_cover = value == Some(b"auto");
+                    self.cover = if self.auto_cover { None } else { Some(fori_repo::config_boolean(value)?) }
                 }
                 b"format.notes" => match fori_repo::config_boolean(value) {
                     Ok(true) => {
@@ -56,6 +64,10 @@ impl<'a> Comparison<'a> {
     pub(super) fn option(&mut self, arg: &'a [u8]) -> Result<bool> {
         match arg {
             b"--cover-letter" | b"--no-cover-letter" => self.cover = Some(arg == b"--cover-letter"),
+            _ if let Some(value) = arg.strip_prefix(b"--cover-from-description=") => {
+                self.description = super::cover::Mode::parse(value)?
+            }
+            _ if let Some(file) = arg.strip_prefix(b"--description-file=") => self.description_file = Some(file),
             b"--notes" => {
                 self.notes.enabled = Some(true);
                 self.notes.defaults = true;
@@ -68,17 +80,19 @@ impl<'a> Comparison<'a> {
             }
             _ if let Some(name) = arg.strip_prefix(b"--range-diff=") => self.previous = Some(name),
             _ if let Some(version) = arg.strip_prefix(b"-v").or_else(|| arg.strip_prefix(b"--reroll-count=")) => {
-                if version.is_empty()
-                    || version.len() > 32
-                    || !version.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-                {
-                    return Err(Error::unsupported("format-patch reroll count"));
-                }
-                self.version = Some(version);
+                self.reroll(version)?;
             }
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    pub(super) fn reroll(&mut self, version: &'a [u8]) -> Result<()> {
+        if version.is_empty() || version.len() > 32 || !version.iter().all(u8::is_ascii_graphic) {
+            return Err(Error::unsupported("format-patch reroll count"));
+        }
+        self.version = Some(version);
+        Ok(())
     }
 }
 type Message = (Vec<u8>, Vec<u8>, Vec<u8>);
@@ -92,7 +106,7 @@ pub(super) fn prepare<H: HashKind>(
 ) -> Result<bool> {
     let spec = &opts.comparison;
     let Some(&tip) = ids.first() else { return Ok(false) };
-    let cover = spec.cover.unwrap_or(spec.previous.is_some() && series.len() > 1);
+    let cover = spec.cover.unwrap_or((spec.auto_cover || spec.previous.is_some()) && series.len() > 1);
     if !cover && spec.previous.is_none() {
         return Ok(false);
     }
@@ -143,7 +157,7 @@ pub(super) fn prepare<H: HashKind>(
     // An overridden cover sender supplies an identity without a timestamp.
     let date = if matches!(spec.sender, super::headers::Sender::Author) { person.date } else { b"0 +0000" };
     date_value(date, b"rfc", &mut header)?;
-    let mut content = b"*** BLURB HERE ***\n\n".to_vec();
+    let (cover_title, mut content) = super::cover::text(ctx, opts, tip)?;
     let mut authors = BTreeMap::<&[u8], Vec<&[u8]>>::new();
     for (head, title, _) in series.iter().rev() {
         authors.entry(Person::parse(head, b"From: ").name).or_default().push(title);
@@ -153,13 +167,25 @@ pub(super) fn prepare<H: HashKind>(
         writeln!(content, " ({}):", titles.len()).map_err(output_error)?;
         for title in titles {
             content.extend_from_slice(b"  ");
-            content.extend_from_slice(title);
+            let mut width = 2usize;
+            for word in title.split(|c| c.is_ascii_whitespace()).filter(|w| !w.is_empty()) {
+                if width > 2 && width.saturating_add(word.len()) >= 72 {
+                    content.extend_from_slice(b"\n    ");
+                    width = 4;
+                } else if width > 2 {
+                    content.push(b' ');
+                    width = width.saturating_add(1);
+                }
+                content.extend_from_slice(word);
+                width = width.saturating_add(word.len());
+            }
             content.push(b'\n');
         }
         content.push(b'\n');
     }
     if let Some(base) = base {
         let mut flags = vec!["--stat".into(), "--no-color".into()];
+        flags.extend(opts.diff.iter().filter(|a| *a == "--no-renames" || *a == "-M").cloned());
         flags.extend_from_slice(&opts.widths);
         let diff = LogDiff::parse(ctx, &flags)?.with_merge_summary();
         let mut scratch = Vec::new();
@@ -183,6 +209,6 @@ pub(super) fn prepare<H: HashKind>(
         }
         content.push(b'\n');
     }
-    series.push((header, b"*** SUBJECT HERE ***".to_vec(), content));
+    series.push((header, cover_title, content));
     Ok(true)
 }

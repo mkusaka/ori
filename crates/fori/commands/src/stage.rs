@@ -45,17 +45,6 @@ impl<H: HashKind> Snapshot<H> {
     pub(super) fn materialized(&self, path: &[u8]) -> Result<bool> {
         Ok(self.index.cursor().get(path, 0)?.is_some_and(|e| !e.flags.skip_worktree && e.mode != fori_diff::DIRECTORY))
     }
-    /// Expand only an explicit sparse edit. The image retains the original
-    /// bytes for lock-time comparison; no physical change happens here.
-    pub(super) fn for_sparse_edit(
-        ctx: &crate::Context<'_>,
-        expand: bool,
-    ) -> Result<(Self, Option<crate::sparse_checkout::Rules>)> {
-        let base = Self::read(&ctx.repo.layout.index_file)?;
-        let rules = base.sparse_rules(ctx, expand)?;
-        let base = if rules.is_some() { crate::sparse_checkout::expand_snapshot(ctx, base)?.0 } else { base };
-        Ok((base, rules))
-    }
     pub(super) fn sparse_rules(
         &self,
         ctx: &crate::Context<'_>,
@@ -231,10 +220,26 @@ pub(super) fn build_trees<H: HashKind>(
     objects: &ObjectStore<H>,
     plan: &fori_index::Splice<'_, H>,
 ) -> Result<(Id<H>, Vec<u8>)> {
+    let pending = prepare_trees(objects, plan)?;
+    pending.objects.commit()?;
+    Ok((pending.root, pending.payload))
+}
+
+pub(crate) struct PendingTrees<'a, H: HashKind> {
+    pub(crate) root: Id<H>,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) objects: fori_odb::Transaction<'a, H>,
+}
+
+/// Keep new subtrees private while the caller checks index encoding and
+/// worktree eligibility. Dropping the batch leaves no published objects.
+pub(crate) fn prepare_trees<'a, H: HashKind>(
+    objects: &'a ObjectStore<H>,
+    plan: &fori_index::Splice<'_, H>,
+) -> Result<PendingTrees<'a, H>> {
     let batch = TreeBatch::new(objects);
-    let result = fori_diff::trees_for_splice(&batch, plan)?;
-    batch.pending.into_inner().commit()?;
-    Ok(result)
+    let (root, payload) = fori_diff::trees_for_splice(&batch, plan)?;
+    Ok(PendingTrees { root, payload, objects: batch.pending.into_inner() })
 }
 pub(super) fn index_tree<H: HashKind>(objects: &ObjectStore<H>, index: &fori_index::Index<H>) -> Result<Id<H>> {
     let batch = TreeBatch::new(objects);

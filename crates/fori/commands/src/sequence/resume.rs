@@ -22,8 +22,9 @@ pub(super) fn read(dir: &Path, file: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn options(dir: &Path) -> Result<Options> {
-    let mut opts = Options::default();
+fn options(ctx: &Context<'_>, dir: &Path) -> Result<Options> {
+    let mut opts =
+        Options { signing: ctx.repo.config.boolean("commit.gpgsign", false)?.then(Vec::new), ..Default::default() };
     let Some(raw) = read(dir, "opts")? else { return Ok(opts) };
     let mut section = false;
     for line in raw.split(|b| *b == b'\n').map(<[u8]>::trim_ascii) {
@@ -40,6 +41,13 @@ fn options(dir: &Path) -> Result<Options> {
         let mut parts = line.splitn(2, |b| *b == b'=');
         let key = parts.next().unwrap_or_default().trim_ascii();
         let value = parts.next().ok_or_else(|| Error::invalid("missing sequencer option value"))?.trim_ascii();
+        if key == b"gpg-sign" {
+            if value.iter().any(|c| matches!(c, b'"' | b'#' | b';' | b'\\')) {
+                return Err(Error::unsupported("quoted replay signing key"));
+            }
+            opts.signing = Some(value.to_vec());
+            continue;
+        }
         if key == b"strategy" {
             opts.strategy.select(value)?;
             continue;
@@ -63,6 +71,7 @@ fn options(dir: &Path) -> Result<Options> {
         };
         match key {
             b"edit" => opts.edit = Some(value),
+            b"signoff" => opts.signoff = value,
             b"record-origin" => opts.origin = value,
             b"no-commit" => opts.no_commit = value,
             b"allow-empty" => opts.allow_empty = value,
@@ -75,6 +84,19 @@ fn options(dir: &Path) -> Result<Options> {
     Ok(opts)
 }
 
+/// An interactive exec may run a separate replay and its recovery commands.
+/// Do not mistake the parent rebase's own stopped pick for that child.
+pub(super) fn parent_busy(git: &Path) -> Result<bool> {
+    let dir = git.join("rebase-merge");
+    if !dir.try_exists().map_err(|e| Error::io("stat", &dir, e))? {
+        return Ok(false);
+    }
+    let done = read(&dir, "done")?.unwrap_or_default();
+    let last = done.trim_ascii_end().rsplit(|&b| b == b'\n').next().unwrap_or_default();
+    let command = last.trim_ascii_start().split(u8::is_ascii_whitespace).next();
+    Ok(!matches!(command, Some(b"exec" | b"x" | b"break" | b"b")))
+}
+
 struct Stopped<H: HashKind> {
     tip: Id<H>,
     operation: Option<Id<H>>,
@@ -84,8 +106,7 @@ struct Stopped<H: HashKind> {
 impl<H: HashKind> Stopped<H> {
     fn observe(ctx: &Context<'_>, refs: &dyn RefStore<H>, action: Action) -> Result<Self> {
         let git = &ctx.repo.layout.git_dir;
-        if git.join("rebase-merge").exists() || git.join("MERGE_HEAD").exists() || git.join("MERGE_AUTOSTASH").exists()
-        {
+        if parent_busy(git)? || git.join("MERGE_HEAD").exists() || git.join("MERGE_AUTOSTASH").exists() {
             return Err(Error::unsupported("another operation in progress"));
         }
         let tip = refs.resolve(RefName::new(b"HEAD")?)?.id.ok_or_else(|| Error::invalid("cannot resolve HEAD"))?;
@@ -135,7 +156,10 @@ pub(super) fn run<H: HashKind>(
     if multiple {
         state::check_journal(&dir, (control == Control::Skip).then_some("todo.lock"))?;
     }
-    let opts = if multiple && control != Control::Abort { options(&dir)? } else { Options::default() };
+    let opts = if multiple && control != Control::Abort { options(ctx, &dir)? } else { Options::default() };
+    if control == Control::Continue && stopped.operation.is_some() && opts.signing.is_some() {
+        return Err(Error::unsupported("signed replay conflict resolution"));
+    }
     let machine = Replay {
         objects,
         refs,

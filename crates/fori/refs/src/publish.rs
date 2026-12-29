@@ -20,6 +20,7 @@ struct Update {
 }
 enum Action {
     Publish,
+    Symlink(PathBuf, fn(bool)),
     Delete(usize),
     Hold,
 }
@@ -317,6 +318,23 @@ fn append(path: &Path, create: bool, line: &[u8], shared: i32) -> Result<()> {
     fori_core::close(file).map_err(|e| Error::io("close reflog", path, e))
 }
 
+// Keep the original ref and its lock in place until rename succeeds.
+fn publish_link(lock: &ClosedLock, path: &Path, target: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let stage = lock.path().with_extension("link.lock");
+        if std::os::unix::fs::symlink(target, &stage).is_ok() {
+            if fs::rename(&stage, path).is_ok() {
+                return true;
+            }
+            let _ = fs::remove_file(stage);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (lock, path, target);
+    false
+}
+
 impl Prepared<'_> {
     pub fn abort(self) {
         drop(self);
@@ -332,8 +350,17 @@ impl Prepared<'_> {
                 append(&item.log, *create, line, self.shared)?;
                 crate::published();
             }
-            if matches!(item.action, Action::Publish) {
-                item.lock.take().ok_or_else(|| Error::invalid("missing reference lock"))?.commit()?;
+            if matches!(item.action, Action::Publish | Action::Symlink(..)) {
+                let lock = item.lock.take().ok_or_else(|| Error::invalid("missing reference lock"))?;
+                if let Action::Symlink(target, notice) = &item.action {
+                    let linked = publish_link(&lock, &item.path, target);
+                    notice(linked);
+                    if !linked {
+                        lock.commit()?;
+                    }
+                } else {
+                    lock.commit()?;
+                }
                 crate::published();
             }
         }
@@ -621,6 +648,48 @@ impl<H: HashKind> Files<H> {
         Ok(None)
     }
 
+    fn empty_prepared<'a>(&self) -> Prepared<'a> {
+        Prepared {
+            shared: self.shared,
+            updates: Vec::new(),
+            packed: None,
+            destination: None,
+            replay: Vec::new(),
+            created: NewParents::default(),
+            hook: None,
+            lines: Vec::new(),
+        }
+    }
+
+    pub fn prepare_log<'a>(
+        &self,
+        mut tx: Transaction<'a, H>,
+        name: RefName<'_>,
+        old: Id<H>,
+        new: Id<H>,
+        message: &[u8],
+    ) -> Result<Prepared<'a>> {
+        tx.begin_log(name, message)?;
+        let mut prepared = self.empty_prepared();
+        prepared.hook = tx.hook;
+        let path = self.path(name, false)?;
+        let log = self.path(name, true)?;
+        check_path(&path, name, false)?;
+        check_path(&log, name, true)?;
+        prepared.created.remember(&path, name)?;
+        parents(&path, self.shared)?;
+        let lock = self.loose_timeout.take(&path)?.close()?;
+        prepared.updates.push(Update {
+            path,
+            log,
+            lock: Some(lock),
+            action: Action::Hold,
+            record: Some((true, log_record(old, new, tx.committer, message))),
+        });
+        notify(&mut prepared.hook, Phase::Prepared, &[])?;
+        Ok(prepared)
+    }
+
     pub fn prepare<'a>(&self, tx: Transaction<'a, H>) -> Result<Prepared<'a>> {
         let count = tx.edits.len();
         self.prepare_inner(tx, count, None, None)
@@ -645,16 +714,7 @@ impl<H: HashKind> Files<H> {
             let _ = notify(&mut tx.hook, Phase::Aborted, &lines);
             return Err(e);
         }
-        let mut prepared = Prepared {
-            shared: self.shared,
-            updates: Vec::new(),
-            packed: None,
-            destination: None,
-            replay: Vec::new(),
-            created: NewParents::default(),
-            hook: None,
-            lines: Vec::new(),
-        };
+        let mut prepared = self.empty_prepared();
         let mut names = BTreeSet::new();
         let mut deletes = Vec::new();
         let head = RefName::new(b"HEAD")?;
@@ -775,7 +835,11 @@ impl<H: HashKind> Files<H> {
                         .and_then(|()| lock.write_all(target.as_bytes()))
                         .and_then(|()| lock.write_all(b"\n"))
                         .map_err(|e| Error::io("write symbolic reference", &path, e))?;
-                    (Action::Publish, self.symbolic_log_id(target)?)
+                    let action = match self.symlink_notice {
+                        Some(notice) => Action::Symlink(crate::files::os(target.as_bytes())?.into(), notice),
+                        None => Action::Publish,
+                    };
+                    (action, self.symbolic_log_id(target)?)
                 }
             };
             if let Some(id) = write_id {
@@ -784,7 +848,7 @@ impl<H: HashKind> Files<H> {
                     fori_core::fsync_with(lock.file(), method).map_err(|e| Error::io("sync reference", &path, e))?;
                 }
             }
-            if matches!(action, Action::Publish) || recreate.is_some() {
+            if matches!(action, Action::Publish | Action::Symlink(..)) || recreate.is_some() {
                 adjust(lock.file(), &path, self.shared)?;
                 let conflict = self.check_conflicts(edit.name, name, &names).map_err(|error| {
                     if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg == "reference has descendants") {
@@ -832,7 +896,7 @@ impl<H: HashKind> Files<H> {
                 path,
                 log: self.path(name, true)?,
                 lock: Some(lock.close()?),
-                record: if matches!(action, Action::Publish) { record(&current) } else { None },
+                record: if matches!(action, Action::Publish | Action::Symlink(..)) { record(&current) } else { None },
                 action,
             });
             if !via_head && matches!(&head_target, Some(Target::Symbolic(s)) if s == &current) {

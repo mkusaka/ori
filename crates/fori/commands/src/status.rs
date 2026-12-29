@@ -26,6 +26,7 @@ struct Options {
     ignored: bool,
     ignore: Option<Ignore>,
     preview: bool,
+    stash_refresh: bool,
     amend: bool,
     paths: Option<fori_repo::Pathspec>,
     stage_all: bool,
@@ -59,12 +60,24 @@ fn untracked(value: &[u8]) -> Result<Untracked> {
     }
 }
 
+enum Report {
+    Status,
+    Preview,
+    Stash,
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    report(ctx, args, false, false, false, None, None)
+    report(ctx, args, Report::Status, false, false, None, None)
+}
+
+/// `stash apply` writes the current tree even if the merge is refused.
+/// Refresh skip bits and that tree together, retaining normal status output.
+pub(super) fn stash_refresh(ctx: &mut Context<'_>) -> Result<ExitStatus> {
+    report(ctx, &[], Report::Stash, false, false, None, None)
 }
 
 pub(super) fn preview(ctx: &mut Context<'_>, args: &[OsString], all: bool, amend: bool) -> Result<ExitStatus> {
-    report(ctx, args, true, all, amend, None, None)
+    report(ctx, args, Report::Preview, all, amend, None, None)
 }
 
 pub(super) fn partial_preview(
@@ -73,12 +86,12 @@ pub(super) fn partial_preview(
     paths: &[OsString],
     include: bool,
 ) -> Result<ExitStatus> {
-    report(ctx, args, true, false, false, None, Some((paths, include)))
+    report(ctx, args, Report::Preview, false, false, None, Some((paths, include)))
 }
 
 pub(super) fn empty_commit(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Vec<u8>> {
     let mut output = Vec::new();
-    report(ctx, args, true, false, false, Some((&mut output, true)), None)?;
+    report(ctx, args, Report::Preview, false, false, Some((&mut output, true)), None)?;
     Ok(output)
 }
 
@@ -91,14 +104,14 @@ pub(super) fn draft(
 ) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     let mut comments = long::Comments { out: &mut output, prefix: prefix.to_vec(), start: true };
-    report(ctx, args, true, all, amend, Some((&mut comments, false)), None)?;
+    report(ctx, args, Report::Preview, all, amend, Some((&mut comments, false)), None)?;
     Ok(output)
 }
 
 fn report(
     ctx: &mut Context<'_>,
     args: &[OsString],
-    preview: bool,
+    mode: Report,
     stage_all: bool,
     amend: bool,
     capture: Option<(&mut dyn std::io::Write, bool)>,
@@ -106,8 +119,10 @@ fn report(
 ) -> Result<ExitStatus> {
     let hints = capture.as_ref().is_none_or(|(_, hints)| *hints);
     let draft = capture.map(|(output, _)| output);
+    let preview = matches!(mode, Report::Preview);
     let mut opts = Options {
         preview,
+        stash_refresh: matches!(mode, Report::Stash),
         amend,
         paths: None,
         stage_all,
@@ -295,7 +310,7 @@ fn collect<H: HashKind>(
         }
     }
     let advise_expansion = expanded && ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
-    let prepare_commit = opts.preview && draft.is_none();
+    let prepare_commit = (opts.preview || opts.stash_refresh) && draft.is_none();
     if prepare_commit {
         crate::effects::index::check_write_config(ctx)?;
         if base.index.extension(b"sdir").is_some() {

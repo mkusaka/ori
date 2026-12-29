@@ -71,7 +71,7 @@ fn parse(args: &[OsString]) -> Result<Options> {
                 let email = pair.next().and_then(|s| s.strip_suffix(b">")).unwrap_or_default();
                 opts.author = identity(name, email)?;
             }
-            _ => return Err(Error::unsupported("quiltimport option")),
+            _ => return Err(Error::refused_option("quiltimport", word.as_bytes())),
         }
     }
     if opts.patches.as_os_str().is_empty() {
@@ -92,13 +92,13 @@ fn prepare(ctx: &Context<'_>, opts: &Options) -> Result<(Vec<Patch>, Vec<u8>)> {
             line.split(u8::is_ascii_whitespace).filter(|s| !s.is_empty()).take_while(|s| !s.starts_with(b"#"));
         let Some(name) = fields.next() else { continue };
         if fields.next().is_some_and(|v| v != b"-p1") || fields.next().is_some() {
-            return Err(Error::unsupported("quilt series options"));
+            return Err(Error::refused("quiltimport --series: only -p1 is supported"));
         }
         let path = Path::new(OsStr::from_bytes(name));
         if !path.components().all(|c| matches!(c, std::path::Component::Normal(_)))
             || name.iter().any(|b| b"\\*?[".contains(b))
         {
-            return Err(Error::unsupported("quilt patch name"));
+            return Err(Error::refused("quiltimport --series: patch name"));
         }
         let path = ctx.cwd.join(&opts.patches).join(path);
         report.extend_from_slice(name);
@@ -110,14 +110,14 @@ fn prepare(ctx: &Context<'_>, opts: &Options) -> Result<(Vec<Patch>, Vec<u8>)> {
         let raw = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
         let mail = Mail::for_quilt(&raw, opts.keep)?;
         if mail.patch.is_empty() {
-            return Err(Error::unsupported("empty quilt patch"));
+            return Err(Error::refused("quiltimport --series: empty patch"));
         }
         let field = |prefix: &[u8]| {
             mail.metadata.split(|&b| b == b'\n').find_map(|s| s.strip_prefix(prefix)).unwrap_or_default()
         };
         let mut author = match (field(b"Author: "), field(b"Email: ")) {
             (b"", b"") if opts.author.is_empty() && !opts.dry => {
-                return Err(Error::unsupported("interactive quilt author"));
+                return Err(Error::refused("quiltimport: missing --author for patch without author"));
             }
             (b"", b"") => opts.author.clone(),
             (name, email) => identity(name, email)?,
@@ -153,11 +153,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     let config = &ctx.repo.config;
-    if ctx.repo.layout.git_dir.join("rebase-apply").symlink_metadata().is_ok()
-        || config.boolean("mailinfo.scissors", false)?
-        || config.get("i18n.commitencoding").is_some_and(|s| !s.eq_ignore_ascii_case(b"utf-8"))
-    {
-        return Err(Error::unsupported("quiltimport state or configuration"));
+    if ctx.repo.layout.git_dir.join("rebase-apply").symlink_metadata().is_ok() {
+        return Err(Error::refused("quiltimport: rebase-apply already exists"));
+    }
+    if config.boolean("mailinfo.scissors", false)? {
+        return Err(Error::refused("quiltimport with mailinfo.scissors"));
+    }
+    if config.get("i18n.commitencoding").is_some_and(|s| !s.eq_ignore_ascii_case(b"utf-8")) {
+        return Err(Error::refused("quiltimport with non-UTF-8 i18n.commitEncoding"));
     }
     let (steps, tail) = prepare(ctx, &opts)?;
     if opts.dry {
@@ -179,18 +182,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 fn import<H: HashKind>(ctx: &mut Context<'_>, steps: &[Patch]) -> Result<()> {
     ctx.root()?;
-    if !ctx.repo.layout.prefix.is_empty()
-        || ctx.repo.config.boolean("core.sparsecheckout", false)?
-        || ctx.repo.config.boolean("commit.gpgsign", false)?
-    {
-        return Err(Error::unsupported("quiltimport worktree or signing"));
+    if !ctx.repo.layout.prefix.is_empty() {
+        return Err(Error::refused("quiltimport outside the worktree root"));
+    }
+    if ctx.repo.config.boolean("core.sparsecheckout", false)? {
+        return Err(Error::refused("quiltimport with core.sparseCheckout"));
+    }
+    if ctx.repo.config.boolean("commit.gpgsign", false)? {
+        return Err(Error::refused("quiltimport with commit.gpgSign"));
     }
     working::check_write_config(ctx)?;
     refs::log_policy(ctx)?;
     let objects = ctx.objects::<H>()?;
     let refs = refs::store::<H>(ctx)?;
     let name = RefName::new(b"HEAD")?;
-    let mut head = refs.resolve(name)?.id.ok_or_else(|| Error::unsupported("unborn quiltimport"))?;
+    let mut head = refs.resolve(name)?.id.ok_or_else(|| Error::refused("quiltimport with unborn HEAD"))?;
     let plans = steps.iter().map(|step| MailPatch::check::<H>(ctx, &step.patch)).collect::<Result<Vec<_>>>()?;
     ctx.repo.config.committer()?;
     for (step, plan) in steps.iter().zip(plans) {

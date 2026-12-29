@@ -138,6 +138,10 @@ fn unknown<H: HashKind>(store: &dyn fori_refs::RefStore<H>, name: &[u8]) -> Resu
     Ok(ExitStatus::Failure)
 }
 
+fn report_collision(path: &[u8]) {
+    eprintln!("error: untracked working tree file '{}' would be overwritten by merge", String::from_utf8_lossy(path));
+}
+
 fn original<H: HashKind>(ctx: &Context<'_>, store: &dyn fori_refs::RefStore<H>, before: Id<H>) -> Result<()> {
     let edit = Edit {
         name: RefName::new(b"ORIG_HEAD")?,
@@ -298,10 +302,25 @@ fn execute<H: HashKind>(
     if opts.verify_signatures {
         crate::signature::check_verification(ctx)?;
     }
+    let sparse_forward = action.is_none()
+        && group.is_none()
+        && !opts.ours
+        && !opts.squash
+        && !autostash
+        && !recursive
+        && opts.methods.is_empty()
+        && opts.ff != FastForward::Never
+        && source.id == next
+        && ctx.repo.config.boolean("core.sparsecheckout", false)?
+        && match resolved.id {
+            Some(before) => ranges::history(ctx, &objects)?.is_ancestor(before, next)?,
+            None => false,
+        };
     // A skipped entry can be materialized and dirty. We can prove an
     // overwrite refusal from the private conflict plan without attempting
     // a sparse checkout or applying a stash over that file.
-    if action.is_none()
+    if !sparse_forward
+        && action.is_none()
         && group.is_none()
         && !opts.ours
         && !autostash
@@ -323,7 +342,13 @@ fn execute<H: HashKind>(
             return failed_strategy(ctx, &objects, None, &opts, false);
         }
     }
-    let snapshot = check_index::<H>(ctx, action.is_some(), action.is_some())?;
+    let snapshot = if sparse_forward {
+        let snapshot = pending_index::<H>(ctx, false)?;
+        super::preflight::sparse_forward(ctx, &snapshot.index)?;
+        snapshot
+    } else {
+        check_index::<H>(ctx, action.is_some(), action.is_some())?
+    };
     if requires_staged_refusal(&opts) && (autostash || resolved.id.is_none()) {
         return Err(Error::unsupported("merge strategy"));
     }
@@ -387,7 +412,7 @@ fn execute<H: HashKind>(
     let heads = group.as_ref().map_or(std::slice::from_ref(&next), |group| group.heads.as_slice());
     let squash = opts.squash.then(|| super::squash::message(ctx, &objects, before, heads)).transpose()?;
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
-    if octopus || opts.ff == FastForward::Never || !graph.is_ancestor(before, next)? {
+    if octopus || opts.ff == FastForward::Never || (!sparse_forward && !graph.is_ancestor(before, next)?) {
         let bases = graph.merge_bases(before, &[next])?;
         if !opts.unrelated && bases.is_empty() {
             super::verify::tip(ctx, &objects, &opts, next)?;
@@ -480,7 +505,12 @@ fn execute<H: HashKind>(
         }
         let mut output = Vec::new();
         super::messages::display_with_children(&mut output, &merged.plan, [b"HEAD", name], false, Some(ctx))?;
-        super::preflight::target(ctx, &objects, old, merged.root, Some(&merged.plan))?;
+        let collision = if !octopus && !autostash && staged.is_empty() {
+            super::preflight::incoming(ctx, &objects, old, merged.root, Some(&merged.plan))?
+        } else {
+            super::preflight::target(ctx, &objects, old, merged.root, Some(&merged.plan))?;
+            None
+        };
         let diff = (clean && opts.commit && opts.stat && !opts.quiet)
             .then(|| super::stat::prepare(ctx, opts.compact))
             .transpose()?;
@@ -535,6 +565,12 @@ fn execute<H: HashKind>(
             None => sequence::Strategy::check(ctx, &objects, stage::Snapshot::read(&ctx.repo.layout.index_file)?)?,
         };
         refresh.publish(ctx, &objects)?;
+        // Ort has written its tentative trees even when checkout cannot
+        // displace a file belonging to the child repository.
+        if let Some(path) = collision {
+            report_collision(&path);
+            return failed_strategy(ctx, &objects, backup, &opts, false);
+        }
         if !opts.ours && !checkout::installed(ctx, &objects, old, &merged, [&label, b"HEAD", name])? {
             // A failed strategy is distinct from a completed merge with
             // conflicts, and from refusal on the fast-forward path.
@@ -591,14 +627,33 @@ fn execute<H: HashKind>(
         return Ok(ExitStatus::Failure);
     }
     let target = revision::tree(&objects, next, &mut scratch)?;
-    super::preflight::target(ctx, &objects, old, target, None)?;
+    if sparse_forward && !fori_diff::merge::staged_paths(&stage::Store(&objects), old, &snapshot.index)?.is_empty() {
+        return Err(Error::unsupported("sparse fast-forward with staged changes"));
+    }
+    let collision = if !autostash && children.is_none() {
+        super::preflight::incoming(ctx, &objects, old, target, None)?
+    } else {
+        super::preflight::target(ctx, &objects, old, target, None)?;
+        None
+    };
     let stats = if opts.stat && !opts.quiet {
         super::stat::render(super::stat::prepare(ctx, opts.compact)?, &objects, old, target, minimum)?
     } else {
         Vec::new()
     };
     super::verify::tip(ctx, &objects, &opts, next)?;
-    original(ctx, &*store, before)?;
+    let ignored = if opts.preserve_ignored { switch::Ignored::Preserve } else { switch::Ignored::Overwrite };
+    let sparse_result = if sparse_forward && collision.is_none() {
+        let save = || original(ctx, &*store, before);
+        let applied = switch::sparse_forward(ctx, &objects, [old, target], next, ignored, &snapshot.index, &save)?;
+        if !applied {
+            save()?;
+        }
+        Some(applied)
+    } else {
+        original(ctx, &*store, before)?;
+        None
+    };
     if !opts.quiet {
         let (a, b) = (before.hex(), next.hex());
         ctx.line(
@@ -611,13 +666,27 @@ fn execute<H: HashKind>(
             .concat(),
         )?;
     }
+    if let Some(path) = collision {
+        report_collision(&path);
+        return Ok(ExitStatus::Failure);
+    }
     let saved = if autostash { Saved::create(ctx, &objects, before)? } else { None };
     // Git passes this flag to checkout_fast_forward, but ort always
     // allows replacement of ignored files on a divergent merge.
-    let applied = if let Some(report) = &children {
+    let applied = if let Some(applied) = sparse_result {
+        applied
+    } else if let Some(report) = &children {
         report.apply(ctx, &objects, old, target)?
     } else {
-        switch::fast_forward(ctx, &objects, Some(old), target, opts.preserve_ignored)?
+        switch::transition_to_commit(
+            ctx,
+            &objects,
+            Some(old),
+            target,
+            (switch::Operation::Integrate, ignored),
+            next,
+            None,
+        )?
     };
     if !applied {
         if let Some(saved) = saved {

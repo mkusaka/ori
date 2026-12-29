@@ -117,6 +117,14 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], strategy: Stra
     let snapshot = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     merge::preflight::index(ctx, &snapshot.index)?;
     if snapshot.index.conflicts().len() > 0 {
+        // git-merge-resolve checks the index against HEAD before reading either argument.
+        if resolve {
+            let objects = ctx.objects::<H>()?;
+            let head = ranges::commit(ctx, &objects, b"HEAD")?;
+            let tree = revision::tree(&objects, head, &mut Vec::new())?;
+            let paths = fori_diff::merge::staged_paths(&stage::Store(&objects), tree, &snapshot.index)?;
+            return local_changes(ctx, paths);
+        }
         return Err(Error::invalid("Merging is not possible because you have unmerged files."));
     }
     let objects = ctx.objects::<H>()?;

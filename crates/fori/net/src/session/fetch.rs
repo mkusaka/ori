@@ -32,12 +32,13 @@ fn remote_refusal_is_not_a_missing_pack() {
 fn legacy<H: HashKind>(
     wants: &[Id<H>],
     haves: &[Id<H>],
-    thin: bool,
-    caps: &super::Capabilities,
+    session: &Session<H>,
+    round: Round,
     shallow: &[Id<H>],
-    depth: Option<protocol::Depth>,
+    depth: Option<&protocol::Depth>,
     filter: Option<protocol::BlobFilter>,
 ) -> io::Result<Vec<u8>> {
+    let caps = &session.caps;
     if wants.is_empty() {
         return Err(invalid("fetch needs a want"));
     }
@@ -56,7 +57,10 @@ fn legacy<H: HashKind>(
                 buf.extend_from_slice(b" session-id=");
                 buf.extend_from_slice(sid.as_bytes());
             }
-            if thin {
+            if matches!(round, Round::Negotiate) {
+                buf.extend_from_slice(b" multi_ack_detailed no-done");
+            }
+            if session.pack.thin {
                 buf.extend_from_slice(b" thin-pack");
             }
             if matches!(depth, Some(protocol::Depth::Relative(_))) {
@@ -77,11 +81,7 @@ fn legacy<H: HashKind>(
         Packet::Data(&buf).encode(&mut request)?;
     }
     if let Some(depth) = depth {
-        let n = match depth {
-            protocol::Depth::Absolute(n) | protocol::Depth::Relative(n) => n.get(),
-            protocol::Depth::Unshallow => i32::MAX as u32,
-        };
-        Packet::Data(format!("deepen {n}\n").as_bytes()).encode(&mut request)?;
+        depth.encode(&mut request)?;
     }
     if let Some(filter) = filter {
         Packet::Data(format!("filter {filter}\n").as_bytes()).encode(&mut request)?;
@@ -94,7 +94,11 @@ fn legacy<H: HashKind>(
         buf.push(b'\n');
         Packet::Data(&buf).encode(&mut request)?;
     }
-    Packet::Data(b"done\n").encode(&mut request)?;
+    match round {
+        Round::Negotiate => Packet::Flush,
+        Round::Done => Packet::Data(b"done\n"),
+    }
+    .encode(&mut request)?;
     Ok(request)
 }
 
@@ -109,7 +113,13 @@ impl<H: HashKind> Session<H> {
     /// Allow deltas against objects held by the receiver. Request this
     /// before negotiation, since a ready response may include the pack.
     pub fn request_thin(&mut self) {
-        self.thin = !self.legacy || self.caps.thin;
+        self.pack.thin = !self.legacy || self.caps.thin;
+    }
+
+    /// Ask a v2 server for annotated tags pointing at objects in this pack.
+    /// Missing tags are still eligible for a subsequent backfill.
+    pub fn request_tags(&mut self) {
+        self.pack.include_tag = !self.legacy;
     }
 
     pub fn supports_depth(&self) -> bool {
@@ -136,28 +146,38 @@ impl<H: HashKind> Session<H> {
             return Err(unsupported("server lacks v2 shallow support"));
         }
         if self.legacy {
-            if !self.caps.sideband || matches!(depth, Some(protocol::Depth::Relative(_))) && !self.caps.relative {
+            let supported = match &depth {
+                Some(protocol::Depth::Relative(_)) => self.caps.relative,
+                Some(protocol::Depth::Since(_)) => self.caps.since,
+                Some(protocol::Depth::Exclude(_)) => self.caps.exclude,
+                _ => true,
+            };
+            if !self.caps.sideband || !supported {
                 return Err(unsupported("server lacks required legacy fetch capabilities"));
             }
-            let request = legacy(wants, haves, self.thin, &self.caps, shallow, depth, filter)?;
+            // A full initial batch can start the pack in the same HTTP
+            // response. A NAK without ready needs a fresh, final request.
+            if self.http_legacy() && self.caps.no_done && self.caps.detailed && haves.len() >= 16 {
+                let batch = haves.get(..16).ok_or_else(|| invalid("incomplete initial have batch"))?;
+                let request = legacy(wants, batch, &self, Round::Negotiate, shallow, depth.as_ref(), filter)?;
+                let ready = fori_core::trace::with_packet_identity("fetch-pack", || {
+                    self.upload.request(&request)?;
+                    ready_pack(&mut self.upload, batch, depth.is_some(), &mut change)
+                })?;
+                if ready {
+                    return Ok(Pack::new(self.upload));
+                }
+            }
+            let request = legacy(wants, haves, &self, Round::Done, shallow, depth.as_ref(), filter)?;
             self.upload.request(&request)?;
             let mut reader = Reader::new(&mut self.upload);
             if depth.is_some() {
-                while let Some(row) = line(&mut reader)? {
-                    let (raw, add) = if let Some(raw) = row.strip_prefix(b"shallow ") {
-                        (raw, true)
-                    } else if let Some(raw) = row.strip_prefix(b"unshallow ") {
-                        (raw, false)
-                    } else {
-                        return Err(invalid("invalid shallow boundary"));
-                    };
-                    change(Id::from_hex(raw).ok_or_else(|| invalid("invalid shallow id"))?, add)?;
-                }
+                shallow_lines(&mut reader, &mut change)?;
             }
             ack(line(&mut reader)?.ok_or_else(|| invalid("missing fetch response"))?, haves)?;
             return Ok(Pack::new(self.upload));
         }
-        let request = protocol::fetch_with(wants, haves, Round::Done, shallow, depth, filter, self.thin)?;
+        let request = protocol::fetch_with(wants, haves, Round::Done, shallow, depth, filter, self.pack)?;
         self.caps.request(&mut self.upload, request)?;
         let mut reader = Reader::new(&mut self.upload);
         let mut section = Section::Header;
@@ -193,6 +213,31 @@ impl<H: HashKind> Session<H> {
         !self.legacy && self.caps.fetch && self.shallow.is_empty()
     }
 
+    /// A want-less v2 round. The server must never start a pack here.
+    pub fn probe(&mut self, haves: &[Id<H>], common: &mut Vec<Id<H>>) -> io::Result<()> {
+        if !self.supports_rounds() || !self.caps.wait_for_done {
+            // Git transport.c: server capability diagnostic.
+            return Err(invalid("server does not support wait-for-done"));
+        }
+        let mut request = protocol::begin::<H>(b"command=fetch\n")?;
+        Packet::Data(b"wait-for-done\n").encode(&mut request)?;
+        let mut buf = Vec::with_capacity(70);
+        for id in haves {
+            buf.clear();
+            buf.extend_from_slice(b"have ");
+            buf.extend_from_slice(id.hex().as_bytes());
+            buf.push(b'\n');
+            Packet::Data(&buf).encode(&mut request)?;
+        }
+        Packet::Flush.encode(&mut request)?;
+        self.caps.request(&mut self.upload, request)?;
+        let mut reader = Reader::new(&mut self.upload);
+        if Self::acknowledgments(&mut reader, haves, common)? {
+            return Err(invalid("unexpected ready in negotiation-only response"));
+        }
+        Ok(())
+    }
+
     pub fn negotiate(self, wants: &[Id<H>], haves: &[Id<H>], common: &mut Vec<Id<H>>) -> io::Result<Progress<H>> {
         self.negotiate_with(wants, haves, common, |_, _| Err(unsupported("fetch from a shallow server")))
     }
@@ -209,9 +254,17 @@ impl<H: HashKind> Session<H> {
         }
         self.caps.request(
             &mut self.upload,
-            protocol::fetch_with(wants, haves, Round::Negotiate, &[], None, None, self.thin)?,
+            protocol::fetch_with(wants, haves, Round::Negotiate, &[], None, None, self.pack)?,
         )?;
         let mut reader = Reader::new(&mut self.upload);
+        if !Self::acknowledgments(&mut reader, haves, common)? {
+            return Ok(Progress::Continue(self));
+        }
+        Self::pack_section(&mut reader, &mut Section::Header, change)?;
+        Ok(Progress::Ready(Pack::new(self.upload)))
+    }
+
+    fn acknowledgments(reader: &mut Reader<impl Read>, haves: &[Id<H>], common: &mut Vec<Id<H>>) -> io::Result<bool> {
         let mut section = Section::Header;
         if !matches!(response::<H>(&mut section, reader.read()?)?, Event::Section(Section::Acks)) {
             return Err(invalid("expected acknowledgments"));
@@ -227,9 +280,9 @@ impl<H: HashKind> Session<H> {
                 Event::Nak if !ready && !nak && common.is_empty() => nak = true,
                 Event::Ready if !ready && !nak => ready = true,
                 Event::Section(Section::End) if !ready && (nak || !common.is_empty()) => {
-                    return Ok(Progress::Continue(self));
+                    return Ok(false);
                 }
-                Event::Section(Section::Header) if ready => break,
+                Event::Section(Section::Header) if ready => return Ok(true),
                 Event::Section(Section::Header) => {
                     return Err(invalid("expected no other sections to be sent after no 'ready'"));
                 }
@@ -239,37 +292,94 @@ impl<H: HashKind> Session<H> {
                 _ => return Err(invalid("unexpected acknowledgment")),
             }
         }
-        Self::pack_section(&mut reader, &mut section, change)?;
-        Ok(Progress::Ready(Pack::new(self.upload)))
     }
 
     pub fn fetch(mut self, wants: &[Id<H>], haves: &[Id<H>]) -> io::Result<Pack> {
         if !self.shallow.is_empty() {
             return Err(unsupported("fetch from a shallow server"));
         }
-        let request = if self.legacy {
-            if !self.caps.sideband {
-                return Err(unsupported("server lacks side-band-64k"));
-            }
-            legacy(wants, haves, self.thin, &self.caps, &[], None, None)?
-        } else {
-            if !self.caps.fetch {
-                return Err(unsupported("server lacks fetch"));
-            }
-            protocol::fetch_with(wants, haves, Round::Done, &[], None, None, self.thin)?
-        };
+        if self.legacy {
+            return self.fetch_with(wants, haves, &[], None, None, |_, _| Ok(()));
+        }
+        if !self.caps.fetch {
+            return Err(unsupported("server lacks fetch"));
+        }
+        let request = protocol::fetch_with(wants, haves, Round::Done, &[], None, None, self.pack)?;
         self.caps.request(&mut self.upload, request)?;
         let mut reader = Reader::new(&mut self.upload);
         let response = line(&mut reader)?.ok_or_else(|| invalid("missing fetch response"))?;
-        if self.legacy {
-            ack(response, haves)?;
-        } else if response == b"shallow-info" {
+        if response == b"shallow-info" {
             return Err(unsupported("fetch from a shallow server"));
         } else if response != b"packfile" {
             return Err(invalid("missing packfile section"));
         }
         Ok(Pack::new(self.upload))
     }
+}
+
+fn shallow_lines<H: HashKind>(
+    reader: &mut Reader<impl Read>,
+    mut change: impl FnMut(Id<H>, bool) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut remaining = 1_000_000usize;
+    while let Some(row) = line(reader)? {
+        remaining = remaining.checked_sub(1).ok_or_else(|| invalid("too many shallow boundaries"))?;
+        let (raw, add) = if let Some(raw) = row.strip_prefix(b"shallow ") {
+            (raw, true)
+        } else if let Some(raw) = row.strip_prefix(b"unshallow ") {
+            (raw, false)
+        } else {
+            return Err(invalid("invalid shallow boundary"));
+        };
+        change(Id::from_hex(raw).ok_or_else(|| invalid("invalid shallow id"))?, add)?;
+    }
+    Ok(())
+}
+
+fn ready_pack<H: HashKind>(
+    input: impl Read,
+    haves: &[Id<H>],
+    deepen: bool,
+    mut change: impl FnMut(Id<H>, bool) -> io::Result<()>,
+) -> io::Result<bool> {
+    let mut reader = Reader::new(input);
+    let mut boundary = Vec::new();
+    if deepen {
+        // The final RPC repeats these lines if the first did not reach ready.
+        shallow_lines(&mut reader, |id, add| {
+            boundary.push((id, add));
+            Ok(())
+        })?;
+    }
+    let mut ready = false;
+    for _ in 0..haves.len().saturating_add(2) {
+        let row = line(&mut reader)?.ok_or_else(|| invalid("missing negotiation reply"))?;
+        if row == b"NAK" {
+            if !ready {
+                return Ok(false);
+            }
+            let last = line(&mut reader)?.ok_or_else(|| invalid("missing final ACK"))?;
+            if last == b"NAK" {
+                return Err(invalid("expected final ACK"));
+            }
+            ack(last, haves)?;
+            for (id, add) in boundary {
+                change(id, add)?;
+            }
+            return Ok(true);
+        }
+        let Some((id, status)) = row.strip_prefix(b"ACK ").and_then(|s| {
+            let mut parts = s.splitn(2, |&c| c == b' ');
+            Some((Id::<H>::from_hex(parts.next()?)?, parts.next()?))
+        }) else {
+            return Err(invalid("invalid negotiation reply"));
+        };
+        if !haves.contains(&id) || !matches!(status, b"ready" | b"common") {
+            return Err(invalid("unexpected detailed acknowledgment"));
+        }
+        ready |= status == b"ready";
+    }
+    Err(invalid("too many acknowledgments"))
 }
 
 fn ack<H: HashKind>(response: &[u8], haves: &[Id<H>]) -> io::Result<()> {

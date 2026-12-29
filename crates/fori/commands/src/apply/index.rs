@@ -49,7 +49,20 @@ impl Source {
             return Self::local(root, patch, vacated);
         }
         let mut cursor = index.index.cursor();
+        // On am's three-way retry a tracked add/add pair can be identical.
+        // Read the indexed side under the usual clean-worktree checks.
+        let addition = if mail_merge
+            && patch.old.is_none()
+            && patch.binary.is_none()
+            && !vacated
+            && let Some(new) = &patch.new
+        {
+            cursor.get(new, 0)?.is_some()
+        } else {
+            false
+        };
         if !vacated
+            && !addition
             && patch.old != patch.new
             && let Some(new) = &patch.new
             && (target != Target::Cached && files::stat(root, new)?.is_some()
@@ -58,7 +71,7 @@ impl Source {
             return Ok(None);
         }
         let mut source = Self { identity: None, mode: None, bytes: Vec::new() };
-        let Some(name) = &patch.old else { return Ok(Some(source)) };
+        let Some(name) = (if addition { &patch.new } else { &patch.old }) else { return Ok(Some(source)) };
         if target != Target::Cached
             && let Some(id) = preimage(root, name, patch)?
         {

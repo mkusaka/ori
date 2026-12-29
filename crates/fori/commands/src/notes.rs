@@ -189,7 +189,7 @@ fn message<H: HashKind>(
         } else {
             editor::strip(&edited, Some(comment), &mut append);
         }
-        let _ = fs::remove_file(ctx.repo.layout.git_dir.join("NOTES_EDITMSG"));
+        crate::effects::message::Message::discard_note(ctx);
     }
     for part in &opts.parts {
         if !append.is_empty() {

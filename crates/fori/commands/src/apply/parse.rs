@@ -59,9 +59,37 @@ fn path(value: &[u8], options: &Options, extended: bool) -> Result<Vec<u8>> {
     RepoPath::new(&result)?;
     Ok(result)
 }
+// A mailer may have expanded the separator tab. Require the whole
+// timestamp shape before taking anything away from a spaced filename.
+fn traditional(marker: &[u8]) -> (&[u8], &[u8]) {
+    if let Some(tab) = marker.iter().position(|&c| c == b'\t') {
+        let (name, stamp) = marker.split_at(tab);
+        return (name, stamp.trim_ascii_start());
+    }
+    let mut fields = marker.rsplitn(4, |&c| c == b' ');
+    let (Some(zone), Some(clock), Some(date), Some(name)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return (marker, b"");
+    };
+    let matches = |value: &[u8], pattern: &[u8]| {
+        value.len() == pattern.len()
+            && value.iter().zip(pattern).all(|(&v, &p)| if p == b'#' { v.is_ascii_digit() } else { v == p })
+    };
+    let [b'+' | b'-', offset @ ..] = zone else { return (marker, b"") };
+    let mut time = clock.splitn(2, |&c| c == b'.');
+    if !(matches(offset, b"####") || matches(offset, b"##:##"))
+        || !matches(date, b"####-##-##")
+        || !matches(time.next().unwrap_or_default(), b"##:##:##")
+        || time.next().is_some_and(|digits| digits.is_empty() || !digits.iter().all(u8::is_ascii_digit))
+    {
+        return (marker, b"");
+    }
+    (name.trim_ascii_end(), marker.get(name.len()..).unwrap_or_default().trim_ascii_start())
+}
+
 // GNU diff -N marks an absent file with the Unix epoch in the local zone.
-fn epoch(marker: &[u8]) -> bool {
-    let Some(stamp) = marker.rsplit(|&b| b == b'\t').next() else { return false };
+fn epoch(stamp: &[u8]) -> bool {
     let (base, time) = if let Some(t) = stamp.strip_prefix(b"1969-12-31 ") {
         (1440, t)
     } else if let Some(t) = stamp.strip_prefix(b"1970-01-01 ") {
@@ -290,6 +318,11 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
             let (b, rest) = line(rest.strip_prefix(b"+++ ").ok_or_else(|| {
                 Error::invalid(format!("git diff header lacks filename information at {}", at(rest)))
             })?);
+            let ((a, old_stamp), (b, new_stamp)) = if header.is_none() {
+                (traditional(a), traditional(b))
+            } else {
+                ((a, b"".as_slice()), (b, b"".as_slice()))
+            };
             // Early Git rewrites omit the a/ and b/ prefixes on both
             // marker lines. Accept them only if the git header agrees.
             let (old, new) = if header.is_none() && !opts.prefix.is_empty() {
@@ -372,9 +405,9 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
             if p.old.is_some() && p.old != old || p.new.is_some() && p.new != new || old.is_none() && new.is_none() {
                 return Err(bad());
             }
-            if header.is_none() && old.is_some() && new.is_some() && epoch(a) {
+            if header.is_none() && old.is_some() && new.is_some() && epoch(old_stamp) {
                 p.new = new;
-            } else if header.is_none() && old.is_some() && new.is_some() && epoch(b) {
+            } else if header.is_none() && old.is_some() && new.is_some() && epoch(new_stamp) {
                 p.old = old;
             } else {
                 p.old = old;

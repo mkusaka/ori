@@ -68,7 +68,7 @@ impl<H: HashKind> Search<'_, H> {
         ids: &[Id<H>],
         links: &[(usize, Vec<u8>)],
     ) -> Result<Option<Download<H>>> {
-        if !self.opts.recurse || !crate::submodule::children::partial(self.repo) {
+        if !crate::submodule::children::partial(self.repo) {
             return Ok(None);
         }
         let mut present = Vec::new();
@@ -107,7 +107,7 @@ impl<H: HashKind> Search<'_, H> {
         let image = &snapshot.index;
         let entries = image.slots().map(|slot| image.entry(slot));
         if !self.opts.recurse {
-            return self.index(image, entries, out);
+            return self.index(image, entries, out, None);
         }
         let cached = self.opts.source == Source::Cached;
         let replacements = cached.then(|| crate::ranges::replacements::<H>(ctx)).transpose()?;
@@ -131,7 +131,7 @@ impl<H: HashKind> Search<'_, H> {
                 }
                 other => Some(other),
             });
-            self.index(image, run, out)?;
+            self.index(image, run, out, None)?;
             let Some(path) = link else { return Ok(()) };
             if children.is_none() {
                 children = Some(Children::active(ctx, &snapshot)?);

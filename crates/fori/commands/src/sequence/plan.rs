@@ -119,6 +119,18 @@ pub(super) fn prepare<H: HashKind>(
     for_commit(ctx, machine, ours, (id, &commit, short), pending, integrate)
 }
 
+pub(super) fn parent<H: HashKind>(mainline: Option<usize>, commit: &Commit<'_, H>) -> Result<Option<Id<H>>> {
+    match (mainline, commit.parents().count()) {
+        (Some(n), _) => n
+            .checked_sub(1)
+            .and_then(|i| commit.parents().nth(i))
+            .map(Some)
+            .ok_or_else(|| Error::invalid("invalid mainline parent")),
+        (None, 0 | 1) => Ok(commit.parents().next()),
+        _ => Err(Error::invalid("merge commit requires -m")),
+    }
+}
+
 pub(super) fn for_commit<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
@@ -128,16 +140,7 @@ pub(super) fn for_commit<H: HashKind>(
     integrate: &mut impl FnMut([Id<H>; 3], &fori_diff::merge::Options<'_>, &Plan<H>) -> Result<Merged<H>>,
 ) -> Result<Prepared<H>> {
     let store = machine.objects;
-    let parent = match (machine.opts.mainline, commit.parents().count()) {
-        (Some(n), _) => Some(
-            n.checked_sub(1)
-                .and_then(|i| commit.parents().nth(i))
-                .ok_or_else(|| Error::invalid("invalid mainline parent"))?,
-        ),
-        (None, 0) => None,
-        (None, 1) => commit.parents().next(),
-        _ => return Err(Error::invalid("merge commit requires -m")),
-    };
+    let parent = parent(machine.opts.mainline, commit)?;
     let base = if let Some(p) = parent {
         revision::tree(store, p, &mut Vec::new())?
     } else {
@@ -146,8 +149,13 @@ pub(super) fn for_commit<H: HashKind>(
         // The synthetic base is a read-only input, not a merge result.
         empty
     };
-    let label = [short, b" (", message::subject(commit.message()), b")"].concat();
-    let ancestor = [b"parent of ".as_slice(), &label].concat();
+    let (label, ancestor) = if machine.opts.mail {
+        (message::subject(commit.message()).to_vec(), b"constructed fake ancestor".to_vec())
+    } else {
+        let label = [short, b" (", message::subject(commit.message()), b")"].concat();
+        let ancestor = [b"parent of ".as_slice(), &label].concat();
+        (label, ancestor)
+    };
     let (base_tree, target, base_label, next_label) = match machine.action {
         Action::Pick => (base, commit.tree, ancestor, label),
         Action::Revert => (commit.tree, base, label, ancestor),
@@ -155,9 +163,10 @@ pub(super) fn for_commit<H: HashKind>(
     let options = fori_diff::merge::Options { labels: [&base_label, b"HEAD", &next_label], ..machine.strategy };
     let merged = integrate([base_tree, ours, target], &options, pending)?;
     let mut text = message::prepare(machine, id, commit, parent);
+    message::trailers(ctx, machine, id, &mut text)?;
     let mut output = Vec::new();
     merge::display(&mut output, &merged.plan, [b"HEAD", &next_label], false)?;
-    if !merged.plan.clean() {
+    if !merged.plan.clean() && !machine.opts.mail {
         message::conflicts(&mut text, &merged.plan, machine.opts.scissors);
     }
     let mut prepared = Prepared::collect(merged, base, next_label, base_label, output, text, pending);

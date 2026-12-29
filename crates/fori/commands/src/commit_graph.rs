@@ -1,7 +1,7 @@
 use crate::prune_packed::Stamp;
 use crate::{Context, ExitStatus};
 use fori_core::{Error, FileMode, Format, HashKind, Id, Lock, ObjectKind, Result, Sha1, Sha256, TempFile};
-use fori_history::{Graph, Peel, peel};
+use fori_history::{BloomWrite, Graph, Peel, peel};
 use fori_odb::{ObjectStore, PackIndex};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -302,6 +302,7 @@ impl<H: HashKind> ChainFiles<H> {
             }
             Err(changed_graph())
         })?;
+        graph.warn_incompatible_bloom(|message| eprintln!("{message}"));
         if !stamp.matches(path) {
             return Err(changed_graph());
         }
@@ -464,16 +465,35 @@ fn generate<H: HashKind>(
     // Config false leaves existing filters alone. Only --no-changed-paths drops them.
     let changed = cfg.boolean("commitgraph.changedpaths", false)?
         || (version != 0 && base.as_ref().is_some_and(Graph::has_changed_paths));
-    let filters = if opts.changed_paths.unwrap_or(changed) {
-        Some(match version {
+    let mut filters = if opts.changed_paths.unwrap_or(changed) {
+        let existing = base.as_ref().and_then(Graph::bloom_parameters);
+        let mut settings = BloomWrite::new(match version {
             2 => 2,
             0 | 1 => 1,
-            -1 => base
-                .as_ref()
-                .and_then(|graph| graph.commit_ids().find_map(|id| graph.filter(id).map(|f| f.version())))
-                .unwrap_or(1),
+            -1 => existing.map_or(1, |(v, _, _)| v),
             _ => return Err(Error::invalid("unsupported Bloom filter version")),
-        })
+        });
+        if let Some((_, hashes, bits)) = existing {
+            settings.hashes = hashes;
+            settings.bits = bits;
+        } else {
+            let setting = |key, default| -> Result<u32> {
+                let Some(raw) = ctx.repo.local_env(key) else { return Ok(default) };
+                let value = fori_repo::config_integer(raw.as_bytes())?;
+                u32::try_from(value).map_err(|_| Error::invalid("invalid Bloom filter setting"))
+            };
+            settings.hashes = setting("GIT_TEST_BLOOM_SETTINGS_NUM_HASHES", settings.hashes)?;
+            settings.bits = setting("GIT_TEST_BLOOM_SETTINGS_BITS_PER_ENTRY", settings.bits)?;
+            settings.max_paths = setting("GIT_TEST_BLOOM_SETTINGS_MAX_CHANGED_PATHS", 512)? as usize;
+        }
+        if opts.max_filters >= 0 {
+            if !opts.reachable && !opts.stdin_commits {
+                return Err(Error::unsupported("pack-ordered Bloom filter budget"));
+            }
+            settings.limit =
+                Some(usize::try_from(opts.max_filters).map_err(|_| Error::invalid("invalid filter limit"))?);
+        }
+        Some(settings)
     } else {
         None
     };
@@ -499,25 +519,13 @@ fn generate<H: HashKind>(
             }
         }
     }
-    let mut known = std::collections::HashSet::new();
-    let budget = if filters.is_some() && opts.max_filters >= 0 {
-        if !opts.reachable && !opts.stdin_commits {
-            return Err(Error::unsupported("pack-ordered Bloom filter budget"));
-        }
-        if let Some(graph) = &base {
-            known.extend(
-                graph.commit_ids().filter(|&id| graph.filter(id).is_some_and(|f| Some(f.version()) == filters)),
-            );
-        }
-        Some((usize::try_from(opts.max_filters).map_err(|_| Error::invalid("invalid filter limit"))?, &known))
-    } else {
-        None
-    };
-    if matches!(opts.shape, Shape::Replace | Shape::Whole) {
-        base = None;
+    // Whole rewrites derive ancestry from objects. Keep the old graph only
+    // as a source of filter bits indexed by the same immutable commit ID.
+    let prior = if matches!(opts.shape, Shape::Replace | Shape::Whole) { base.take() } else { None };
+    if let Some(settings) = &mut filters {
+        settings.prior = prior.as_ref();
     }
-    let Some(mut layer) = Graph::encode_layer_with_budget(&store, &tips, base.as_ref(), corrected, filters, budget)?
-    else {
+    let Some(mut layer) = Graph::encode_layer_with_budget(&store, &tips, base.as_ref(), corrected, filters)? else {
         return Ok(ExitStatus::Success);
     };
     let new_commits = layer.count;
@@ -542,7 +550,7 @@ fn generate<H: HashKind>(
         }
         if count != layer.count {
             drop(layer);
-            layer = Graph::encode_layer_with_budget(&store, &tips, base.as_ref(), corrected, filters, budget)?
+            layer = Graph::encode_layer_with_budget(&store, &tips, base.as_ref(), corrected, filters)?
                 .ok_or_else(|| Error::corrupt("empty merged graph"))?;
         }
     }

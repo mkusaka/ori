@@ -69,11 +69,20 @@ fn directory_updates<H: HashKind>(
     }
     let mut updates = working::Updates::for_image(base);
     let mut path = dest.to_vec();
+    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, index)?;
+    let materialized = ctx.repo.config.boolean("core.sparsecheckout", false)?
+        && !ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?;
     for pos in entries {
         let slot = index.slot(pos).ok_or_else(|| Error::corrupt("missing move source"))?;
         let entry = index.entry(slot)?;
-        if entry.mode == 0o160000 || entry.flags.skip_worktree {
-            return Err(Error::unsupported("move directory with submodule or sparse entry"));
+        if entry.mode == 0o160000
+            || entry.flags.skip_worktree
+                && (!materialized
+                    || !cleaner
+                        .stat_cached(entry.path)?
+                        .is_some_and(|f| matches!(f.mode & 0o170000, 0o100000 | 0o120000)))
+        {
+            return Err(Error::unsupported("move directory with submodule or absent sparse entry"));
         }
         let suffix = entry
             .path
@@ -84,11 +93,13 @@ fn directory_updates<H: HashKind>(
         path.extend_from_slice(suffix);
         fori_core::RepoPath::new(&path)?;
         let mut flags = entry.flags;
+        // Git clears skip-worktree on populated paths before renaming
+        // their parent. Preserve both the staged blob and local contents.
+        flags.skip_worktree = false;
         flags.fsmonitor_valid = false;
         updates.push(entry.path, working::Action::Remove);
         updates.push(&path, working::Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
     }
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, index)?;
     working::preflight_racy(base, &mut cleaner)?;
     Ok(updates)
 }
@@ -108,8 +119,8 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
     let stat =
         fs::statat(&src.dir, src.leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| Error::io("stat", src.leaf, e.into()))?;
     let directory = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
-    if directory && (opts.dry || opts.verbose || opts.force || ctx.repo.config.boolean("core.sparsecheckout", false)?) {
-        return Err(Error::unsupported("directory move with options or sparse checkout"));
+    if directory && (opts.dry || opts.verbose || opts.force) {
+        return Err(Error::unsupported("directory move with options"));
     }
     if !directory && !matches!(FileType::from_raw_mode(stat.st_mode), FileType::RegularFile | FileType::Symlink) {
         return Err(Error::unsupported("move special file"));

@@ -43,6 +43,54 @@ pub(super) fn plan<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>, name
     Ok(Todo { steps, text: Vec::new(), persist })
 }
 
+/// Only a direct parent edge skips commit creation. Otherwise --ff still
+/// replays the patch, including the ordinary staged-change diagnostic.
+pub(super) fn forward<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    tip: Option<Id<H>>,
+    todo: &Todo<H>,
+) -> Result<Option<ExitStatus>> {
+    use fori_refs::{Change, Edit, Expected, Follow};
+    let [(id, _)] = todo.steps.as_slice() else { return Err(Error::unsupported("fast-forward pick series")) };
+    if todo.persist {
+        return Err(Error::unsupported("fast-forward pick range"));
+    }
+    let mut raw = Vec::new();
+    if machine.objects.read(id, &mut raw)? != fori_core::ObjectKind::Commit {
+        return Err(Error::invalid("expected commit"));
+    }
+    let target = Commit::<H>::parse(&raw)?;
+    if super::plan::parent(machine.opts.mainline, &target)? != tip {
+        return Ok(None);
+    }
+    let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let from = if let Some(head) = tip {
+        let super::plan::Start::Ready(tree, _) = super::plan::start(ctx, machine, head, &image.index)? else {
+            return Ok(None);
+        };
+        Some(tree)
+    } else {
+        crate::merge::preflight::index(ctx, &image.index)?;
+        if image.index.slots().next().is_some() {
+            return Err(Error::invalid("staged changes on unborn branch"));
+        }
+        None
+    };
+    if !crate::switch::fast_forward(ctx, machine.objects, from, target.tree, false)? {
+        return Ok(Some(ExitStatus::Failure));
+    }
+    let edit = Edit {
+        name: RefName::new(b"HEAD")?,
+        expected: tip.map_or(Expected::Missing, Expected::Id),
+        change: Change::Set(*id),
+        follow: Follow::Dereference,
+        message: b"cherry-pick: fast-forward",
+    };
+    crate::effects::refs::publish(ctx, machine.refs, &[edit], false)?;
+    Ok(Some(ExitStatus::Success))
+}
+
 fn options<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>) -> Result<()> {
     let opts = &machine.opts;
     let mut body = Vec::new();
@@ -53,6 +101,7 @@ fn options<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>) -> Result<()
         ("allow-empty-message", opts.empty_message.then_some(true)),
         ("drop-redundant-commits", (opts.redundant == super::Redundant::Drop).then_some(true)),
         ("keep-redundant-commits", (opts.redundant == super::Redundant::Keep).then_some(true)),
+        ("signoff", opts.signoff.then_some(true)),
         ("record-origin", opts.origin.then_some(true)),
     ] {
         if let Some(v) = value {
@@ -63,6 +112,11 @@ fn options<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>) -> Result<()
         writeln!(body, "\tmainline = {n}").map_err(crate::output_error)?;
     }
     opts.strategy.append(&mut body)?;
+    if let Some(key) = &opts.signing {
+        body.extend_from_slice(b"\tgpg-sign = ");
+        body.extend_from_slice(key);
+        body.push(b'\n');
+    }
     if opts.scissors {
         body.extend_from_slice(b"\tdefault-msg-cleanup = scissors\n");
     }
@@ -288,7 +342,7 @@ impl<H: HashKind> Batch<H> {
             if defer && number.saturating_add(1) < count {
                 // With -n and no observers, the intermediate trees are private.
                 // Keep the whole todo restartable until the one final checkout.
-                state::auto_merge(ctx, step.plan.merged.root, None)?;
+                state::auto_merge(ctx, machine.objects, step.plan.merged.root, None)?;
                 continue;
             }
             let progress = ready.step(ctx, machine, id, step)?;

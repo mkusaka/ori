@@ -53,6 +53,7 @@ pub(super) enum Bisect {
     Preview,
     Move,
     Reset,
+    QuietReset,
 }
 
 pub(super) fn bisect(ctx: &mut Context<'_>, name: &[u8], phase: Bisect) -> Result<ExitStatus> {
@@ -366,7 +367,7 @@ fn resolve<H: HashKind>(
         return Err(Error::invalid(format!("invalid reference: {}", String::from_utf8_lossy(&label))));
     };
     // Bisect reset returns to the original branch with --ignore-other-worktrees.
-    if opts.bisect != Some(Bisect::Reset)
+    if !matches!(opts.bisect, Some(Bisect::Reset | Bisect::QuietReset))
         && let Some(name) = branch.as_deref().filter(|name| *name != old.name)
     {
         crate::worktree::check_branch(ctx, store, name, false)?;
@@ -546,7 +547,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         observed: None,
         overlay: None,
         changes: report.then_some(&mut changes),
-        destination: Some(&target),
+        destination: Some((target.id, target.branch.as_deref())),
         retry: opts.merge.then_some(&mut retry),
         preserve_ignored: opts.preserve_ignored && !opts.force,
     };
@@ -675,11 +676,7 @@ fn clear_after_switch<H: HashKind>(
     // sequencer_post_commit_cleanup and remove_merge_branch_state each
     // issue a deletion, even when AUTO_MERGE is missing.
     refs::cleanup_auto_merge(ctx, store, committer)?;
-    for file in ["SQUASH_MSG", "MERGE_HEAD", "MERGE_LABELS", "MERGE_RR", "MERGE_MSG", "MERGE_MODE"] {
-        if !conflict || file != "MERGE_LABELS" {
-            let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join(file));
-        }
-    }
+    crate::effects::sequence::after_switch(ctx, conflict);
     refs::cleanup_auto_merge(ctx, store, committer)
 }
 
@@ -750,33 +747,38 @@ pub(crate) fn check_submodule_update<H: HashKind>(
     to: Id<H>,
     force: bool,
 ) -> Result<()> {
+    if !probe_submodule_update(ctx, objects, from, to, force)? {
+        return Err(Error::unsupported("submodule fetch with obstructed checkout"));
+    }
+    Ok(())
+}
+
+/// A local obstruction fails just this checkout. Unsupported options still
+/// stop planning before the first child moves.
+pub(crate) fn probe_submodule_update<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    from: Id<H>,
+    to: Id<H>,
+    force: bool,
+) -> Result<bool> {
     check_operation(ctx)?;
     ctx.repo.config.reflog_ident()?;
     refs::log_policy(ctx)?;
     let mut buf = Vec::new();
     let base = revision::tree(objects, from, &mut buf)?;
     let tree = revision::tree(objects, to, &mut buf)?;
-    let dest = Destination {
-        id: to,
-        branch: None,
-        label: to.to_string().into_bytes(),
-        start: to.to_string().into_bytes(),
-        existing: None,
-    };
     let extras = Extras {
-        recursion: Some(nested::Phase::Check(0, None)),
+        recursion: Some(nested::Phase::CheckLocal),
         overlay: None,
         changes: None,
-        destination: Some(&dest),
+        destination: Some((to, None)),
         retry: None,
         preserve_ignored: false,
         observed: None,
     };
     let operation = if force { Operation::Discard } else { Operation::Switch };
-    if !install(ctx, objects, Some(base), tree, operation, true, extras)? {
-        return Err(Error::unsupported("submodule fetch with obstructed checkout"));
-    }
-    Ok(())
+    install(ctx, objects, Some(base), tree, operation, true, extras)
 }
 
 pub(super) fn recursive_transition<H: HashKind>(
@@ -803,6 +805,29 @@ pub(super) fn recursive_transition<H: HashKind>(
             observed: None,
         },
     )
+}
+
+/// Filters need the target commit and optional symbolic name, not its
+/// attribute tree. Keep both even when no branch switch is requested.
+pub(super) fn transition_to_commit<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    from: Option<Id<H>>,
+    tree: Id<H>,
+    (operation, ignored): (Operation, Ignored),
+    commit: Id<H>,
+    branch: Option<&[u8]>,
+) -> Result<bool> {
+    let extras = Extras {
+        recursion: None,
+        overlay: None,
+        changes: None,
+        destination: Some((commit, branch)),
+        retry: None,
+        preserve_ignored: ignored == Ignored::Preserve,
+        observed: None,
+    };
+    install(ctx, objects, from, tree, operation, true, extras)
 }
 
 pub(super) fn transition_with<H: HashKind>(
@@ -868,7 +893,7 @@ struct Extras<'a, H: HashKind> {
     observed: Option<Scanned<H>>,
     overlay: Option<crate::merge::Overlay<'a, H>>,
     changes: Option<&'a mut Vec<u8>>,
-    destination: Option<&'a Destination<H>>,
+    destination: Option<(Id<H>, Option<&'a [u8]>)>,
     retry: Option<&'a mut bool>,
     preserve_ignored: bool,
 }
@@ -880,7 +905,49 @@ fn install<H: HashKind>(
     to: Id<H>,
     operation: Operation,
     force_write: bool,
+    extra: Extras<'_, H>,
+) -> Result<bool> {
+    install_checked(ctx, objects, from, to, (operation, force_write), extra, None)
+}
+
+struct Forward<'a> {
+    index: &'a [u8],
+    original: &'a dyn Fn() -> Result<()>,
+}
+
+/// A sparse fast-forward must finish checking the worktree and skip bits
+/// before the merge publishes ORIG_HEAD. Use the same plan for execution.
+pub(super) fn sparse_forward<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    trees: [Id<H>; 2],
+    commit: Id<H>,
+    ignored: Ignored,
+    index: &fori_index::Image<H>,
+    original: &dyn Fn() -> Result<()>,
+) -> Result<bool> {
+    let extra = Extras {
+        recursion: None,
+        overlay: None,
+        changes: None,
+        destination: Some((commit, None)),
+        retry: None,
+        preserve_ignored: ignored == Ignored::Preserve,
+        observed: None,
+    };
+    let [old, target] = trees;
+    let forward = Forward { index: index.original_bytes(), original };
+    install_checked(ctx, objects, Some(old), target, (Operation::Integrate, true), extra, Some(forward))
+}
+
+fn install_checked<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    from: Option<Id<H>>,
+    to: Id<H>,
+    (operation, force_write): (Operation, bool),
     Extras { recursion, overlay, mut changes, destination: branch, retry, preserve_ignored, observed }: Extras<'_, H>,
+    forward: Option<Forward<'_>>,
 ) -> Result<bool> {
     // Applying a clean mail updates only the affected entries. Unlike a
     // fresh merge it keeps undo stages saved by an earlier resolution.
@@ -896,6 +963,7 @@ fn install<H: HashKind>(
     let work = if operation == Operation::Clone { work.for_clone() } else { work };
     let sparse_checkout = ctx.repo.config.boolean("core.sparsecheckout", false)?;
     if sparse_checkout
+        && forward.is_none()
         && (recursion.is_some()
             || overlay.is_some()
             || observed.is_some()
@@ -921,11 +989,21 @@ fn install<H: HashKind>(
             let physical = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
             had_sparse_dirs = physical.index.has_sparse_directories();
             let (snapshot, collapsed) = crate::sparse_checkout::expand_snapshot(ctx, physical)?;
-            (snapshot, None, collapsed)
+            // A new linked worktree inherits the sparse settings, but has
+            // no index yet from which to infer the requested physical form.
+            let initial = force
+                && snapshot.metadata.is_none()
+                && ctx.repo.config.boolean("index.sparse", false)?
+                && ctx.repo.config.boolean("core.sparsecheckoutcone", false)?
+                && !ctx.repo.config.boolean("core.splitindex", false)?;
+            (snapshot, None, collapsed || initial)
         }
         None => (crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?, None, false),
     };
     let base = &snapshot;
+    if forward.as_ref().is_some_and(|f| collapsed || base.index.original_bytes() != f.index) {
+        return Err(Error::invalid("index changed before sparse fast-forward"));
+    }
     let unmerged = base.index.conflicts().len() > 0;
     if unmerged && sparse_checkout {
         return Err(Error::unsupported("unmerged sparse checkout"));
@@ -951,7 +1029,10 @@ fn install<H: HashKind>(
     let destination = (to != empty_tree).then_some(to);
     // With a matching cache-tree the index *is* the old tree. The cached
     // comparison skips equal subtrees and only retains differing names.
-    let mut nested = recursion.map(|phase| nested::Batch::new(ctx, base, phase, force)).transpose()?;
+    let mut nested = match recursion {
+        None | Some(nested::Phase::CheckLocal) => None,
+        Some(phase) => Some(nested::Batch::new(ctx, base, phase, force)?),
+    };
     if let Some(batch) = &mut nested {
         batch.incoming(ctx, objects, destination)?;
     }
@@ -1419,6 +1500,20 @@ fn install<H: HashKind>(
                 Disk::Clean
             } else if let Some(e) = entry {
                 let comparison = e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false);
+                // A racy writer can clear only the cached size of an otherwise
+                // matching filtered file. Verify its cleaned bytes exactly once;
+                // a zero size alone never licenses overwriting local changes.
+                let comparison = if comparison == Comparison::DataChanged
+                    && operation == Operation::Switch
+                    && e.mode & 0o170000 == 0o100000
+                    && e.stat.size == 0
+                    && e.id != empty
+                    && (fori_index::StatData { size: file.stat.size, ..e.stat }).matches(&file.stat, policy)
+                {
+                    Comparison::CheckContent
+                } else {
+                    comparison
+                };
                 match comparison {
                     Comparison::Clean if !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds) => Disk::Clean,
                     Comparison::Clean | Comparison::CheckContent
@@ -1587,9 +1682,9 @@ fn install<H: HashKind>(
         let source = overlay.as_ref().map_or(destination, |o| o.attributes(destination));
         checkout_index::prepare(ctx, objects, base, source, &plan)?
     };
-    if let Some(dest) = branch {
-        prepared.source = Some(dest.id);
-        prepared.reference = dest.branch.clone();
+    if let Some((commit, reference)) = branch {
+        prepared.source = Some(commit);
+        prepared.reference = reference.map(<[u8]>::to_vec);
     } else if operation == Operation::Clone && prepared.has_filters() {
         // Clone publishes HEAD before checkout. Smudge requests identify
         // that commit, not the tree used to resolve attributes above.
@@ -1610,7 +1705,7 @@ fn install<H: HashKind>(
                 return Err(Error::corrupt("invalid checkout blob"));
             }
         }
-        if matches!(recursion, Some(nested::Phase::Check(..))) {
+        if matches!(recursion, Some(nested::Phase::CheckLocal | nested::Phase::Check(..))) {
             return Ok(true);
         }
     }
@@ -1667,6 +1762,9 @@ fn install<H: HashKind>(
             },
         )?;
         return Ok(true);
+    }
+    if let Some(forward) = forward {
+        (forward.original)()?;
     }
     let lock = LockedIndex::reserve(ctx, base)?;
     warn_intent();

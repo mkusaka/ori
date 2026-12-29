@@ -1,11 +1,13 @@
 //! Copy ranges of already-compressed entries. An offset delta survives a
 //! move unchanged iff its base moved by the same distance. After a gap we
 //! rewrite just its header. A missing base breaks the run, not the pack.
+mod complete;
 use super::{Output, PackOptions, families::Fallbacks, invalid};
 use crate::{
     PackIndex,
     pack::{self, Entry},
 };
+use complete::Complete;
 use fori_core::{Error, HashKind, Id, Result};
 use std::{collections::HashSet, fs::File, io::Write, num::NonZeroU64, os::unix::fs::FileExt};
 
@@ -46,6 +48,7 @@ pub(super) struct Source<'a, H: HashKind> {
     index: &'a PackIndex<H>,
     file: File,
     records: Vec<Record>,
+    complete: Option<Complete>,
 }
 struct Written {
     pos: NonZeroU64,
@@ -55,7 +58,11 @@ struct Written {
 impl<'a, H: HashKind> Source<'a, H> {
     // A pinned descriptor and v2 CRCs bind each range to this index, even
     // if a simultaneous repack removes the file before writing starts.
-    pub(super) fn select(index: &'a PackIndex<H>, wanted: &mut HashSet<&Id<H>>) -> Result<Option<Self>> {
+    pub(super) fn select(
+        index: &'a PackIndex<H>,
+        wanted: &mut HashSet<&Id<H>>,
+        depth: Option<usize>,
+    ) -> Result<Option<Self>> {
         if index.count() == 0 || wanted.is_empty() || index.crc(0)?.is_none() {
             return Ok(None);
         }
@@ -80,10 +87,26 @@ impl<'a, H: HashKind> Source<'a, H> {
         let Some((file, end)) = Self::open(index)? else { return Ok(None) };
         let order = index.reverse()?;
         let count = if sparse { selected.len() } else { wanted.len().min(order.len()) };
+        // A complete checked source needs neither selected records nor
+        // destination offsets. On a miss, remember the prefix already
+        // removed in name order when resuming in physical order below.
+        let mut prefix = 0;
+        if count == order.len()
+            && let (Some(limit), Some(checked)) = (depth, index.repack.get())
+            && checked.max_depth != u8::MAX
+            && usize::from(checked.max_depth) <= limit
+        {
+            while prefix < count && wanted.remove(&index.id(prefix)?) {
+                prefix += 1;
+            }
+            if prefix == count {
+                let complete = Some(Complete { end, deltas: checked.deltas });
+                return Ok(Some(Self { index, file, records: Vec::new(), complete }));
+            }
+        }
         let mut records = Vec::with_capacity(count);
         let mut take = |rank: usize, start: u64, row: usize| -> Result<()> {
-            let id = index.id(row)?;
-            if !wanted.remove(&id) {
+            if row >= prefix && !wanted.remove(&index.id(row)?) {
                 return if sparse { Err(invalid()) } else { Ok(()) };
             }
             records.push(Record::new(index, start, row, order.get(rank + 1).map_or(end, |r| r.0), end)?);
@@ -100,7 +123,7 @@ impl<'a, H: HashKind> Source<'a, H> {
                 take(rank, start, row)?;
             }
         }
-        Ok((!records.is_empty()).then_some(Self { index, file, records }))
+        Ok((!records.is_empty()).then_some(Self { index, file, records, complete: None }))
     }
     fn open(index: &PackIndex<H>) -> Result<Option<(File, u64)>> {
         let file = match File::open(&index.path) {
@@ -161,21 +184,27 @@ impl<'a, H: HashKind> Source<'a, H> {
         }
         Ok(Some(bytes))
     }
+    pub(super) fn checks(&self, index: &PackIndex<H>) -> bool {
+        self.complete.is_some() && std::ptr::eq(self.index, index)
+    }
     pub(super) fn full_run(&self) -> Option<Id<H>> {
-        (self.records.len() == self.index.count()).then(|| self.index.checksum())
+        (self.complete.is_some() || self.records.len() == self.index.count()).then(|| self.index.checksum())
     }
     pub(super) fn copy(
         &self,
         opts: &PackOptions,
         out: &mut Output<H, impl Write>,
         fallback: &mut Fallbacks<H>,
-        buf: &mut [u8],
+        buf: &mut Vec<u8>,
     ) -> Result<()> {
         fallback.next_source();
         // Only a guarded repack source can use the v2 check. Other
         // installed rows still require a full scan of the pinned file.
         if out.rows.is_some() {
             self.index.check_pinned(&self.file)?;
+        }
+        if let Some(run) = &self.complete {
+            return self.complete_run(out, buf, run, opts.threads);
         }
         // Rows are already in physical order. Only a delta needs a
         // lookup, and its base must precede it in the destination.
@@ -367,6 +396,9 @@ fn flush<H: HashKind>(out: &mut Output<H, impl Write>, bytes: &[u8], span: &mut 
     Ok(())
 }
 pub(super) fn buffer<H: HashKind>(sources: &[Source<'_, H>]) -> Vec<u8> {
-    let span = sources.iter().filter_map(|s| Some(s.records.last()?.end.saturating_sub(s.records.first()?.start)));
+    let span = sources.iter().filter_map(|s| match &s.complete {
+        Some(run) => run.end.checked_sub(12),
+        None => s.records.last()?.end.checked_sub(s.records.first()?.start),
+    });
     vec![0; span.max().unwrap_or(0).min(BLOCK as u64) as usize]
 }

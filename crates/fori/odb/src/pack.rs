@@ -276,6 +276,26 @@ pub struct Reader<'a, H: HashKind> {
     scratch: Scratch<H>,
     pin: bool,
 }
+fn pack_end<H: HashKind>(file: &File, index: &Index<H>) -> Result<u64> {
+    let len = file.metadata().map_err(|e| Error::io("stat", &index.path, e))?.len();
+    let end = len.checked_sub(H::LEN as u64).filter(|&n| n >= 12).ok_or_else(invalid)?;
+    let mut header = [0; 12];
+    file.read_exact_at(&mut header, 0).map_err(|_| invalid())?;
+    let [b'P', b'A', b'C', b'K', 0, 0, 0, 2 | 3, a, b, c, d] = header else { return Err(invalid()) };
+    if u32::from_be_bytes([a, b, c, d]) as usize != index.count {
+        return Err(Error::corrupt(format!(
+            "packfile {} claims to have a different number of objects than its index",
+            index.path.display()
+        )));
+    }
+    let mut trailer = H::Bytes::default();
+    file.read_exact_at(trailer.as_mut(), end).map_err(|_| invalid())?;
+    if trailer.as_ref() != index.checksum.as_bytes() {
+        return Err(invalid());
+    }
+    Ok(end)
+}
+
 impl<H: HashKind> Reader<'_, H> {
     /// A received link needs a stored copy, not just a readable staging file.
     pub fn stored_header(&mut self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
@@ -348,17 +368,19 @@ impl<H: HashKind> Reader<'_, H> {
                     }
                     Err(e) => return Err(Error::io("open", &idx.path, e)),
                 };
-                let end = file
-                    .metadata()
-                    .map_err(|e| Error::io("stat", &idx.path, e))?
-                    .len()
-                    .checked_sub(H::LEN as u64)
-                    .ok_or_else(invalid)?;
-                let mut trailer = H::Bytes::default();
-                file.read_exact_at(trailer.as_mut(), end).map_err(|_| invalid())?;
-                if trailer.as_ref() != idx.checksum.as_bytes() {
-                    return Err(invalid());
-                }
+                let end = match pack_end(&file, idx) {
+                    Ok(end) => end,
+                    Err(err) => {
+                        if let Some(report) = self.store.packs.report
+                            && let fori_core::Reason::Corrupt(reason) = err.reason()
+                        {
+                            report(reason);
+                            failure = Some(err);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
                 if (self.pin || !VERIFY) && i < 16 {
                     idx.opened.get_or_init(|| (file, end))
                 } else {

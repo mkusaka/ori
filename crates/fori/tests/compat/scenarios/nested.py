@@ -145,7 +145,26 @@ def merge_links(r, no_base=False, resolution=False):
     yield step('-C', 'sub', 'rev-parse', 'HEAD')
 
 
-def directory_collision(r, merge=None, absorb=False):
+def divergent_collision(r):
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    r.setup('branch', 'ours')
+    r.setup('checkout', '-qb', 'theirs')
+    r.write('child/f', b'incoming\n')
+    r.setup('add', 'child/f')
+    r.setup('commit', '-qm', 'directory')
+    r.setup('checkout', '-q', 'ours')
+    r.setup('init', '-q', '--object-format=' + r.algo, 'child')
+    r.write('child/f', b'keep\n')
+    r.setup('-C', 'child', 'add', 'f')
+    r.setup('-C', 'child', 'commit', '-qm', 'child')
+    r.setup('submodule', 'add', './child')
+    r.setup('commit', '-qm', 'gitlink')
+    yield step('merge', '--no-edit', 'theirs')
+    yield step('ls-files', '-s')
+    yield step('-C', 'child', 'status', '-su')
+
+
+def directory_collision(r, merge=None, absorb=False, replay=None):
     r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
     r.write('sub/f', b'child contents\n')
     r.setup('-C', 'sub', 'add', 'f')
@@ -162,7 +181,15 @@ def directory_collision(r, merge=None, absorb=False):
     r.setup('branch', 'after', commit)
     r.setup('read-tree', 'HEAD')
     r.setup('update-index', '--refresh')
-    if absorb:
+    if replay == 'pull':
+        yield step('pull', merge, '.', 'after')
+    elif replay:
+        if replay == 'rebase':
+            r.write('local', b'local\n')
+            r.setup('add', 'local')
+            r.setup('commit', '-qm', 'local')
+        yield step(replay, 'after')
+    elif absorb:
         r.setup('config', 'submodule.child.active', 'true')
         yield step('read-tree', '-u', '--reset', '--recurse-submodules', 'after')
     elif merge:
@@ -170,6 +197,49 @@ def directory_collision(r, merge=None, absorb=False):
     else:
         yield step('switch', 'after')
     yield step('diff-files', '--raw')
+
+
+def relative_add(r):
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    template = r.write('../templates/info/exclude', b'ignored\n').parent.parent
+    r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo, GIT_TEMPLATE_DIR=str(template))
+    for path in ('upstream', 'parent'):
+        r.setup('init', '-q', '--object-format=' + r.algo, path)
+        r.setup('-C', path, 'commit', '--allow-empty', '-qm', 'first')
+    r.setup('-C', 'parent', 'remote', 'add', 'up', '../parent_upstream')
+    yield step('-C', 'parent', '-c', 'protocol.file.allow=always', 'submodule', 'add', '../upstream', 'child')
+    yield step('-C', 'parent', 'config', 'submodule.child.url')
+    yield step('-C', 'parent/child', 'rev-parse', 'HEAD')
+    r.setup('-C', 'parent', 'commit', '-qm', 'parent')
+    r.setup('-C', 'parent', 'submodule', 'deinit', '-f', 'child')
+    r.write('upstream/later', b'new target\n')
+    r.setup('-C', 'upstream', 'add', 'later')
+    r.setup('-C', 'upstream', 'commit', '-qm', 'advance')
+    target = r.setup('-C', 'upstream', 'rev-parse', 'HEAD').strip().decode()
+    r.setup('-C', 'parent', 'update-index', '--cacheinfo', '160000', target, 'child')
+    yield step('-C', 'parent', '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init')
+    yield step('-C', 'parent/child', 'rev-parse', 'HEAD')
+
+
+def file_add(r):
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    template = r.write('../templates/info/exclude', b'ignored\n').parent.parent
+    r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo, GIT_TEMPLATE_DIR=str(template))
+    r.setup('init', '-q', '-b', 'main', '../file source')
+    r.setup('-C', '../file source', 'commit', '--allow-empty', '-qm', 'first')
+    r.setup('-C', '../file source', 'switch', '-qc', 'other')
+    r.setup('-C', '../file source', 'commit', '--allow-empty', '-qm', 'other')
+    r.setup('remote', 'add', 'origin', (r.base / 'parent').as_uri())
+    yield step('-c', 'protocol.file.allow=always', 'submodule', 'add', '--branch', 'main',
+               '../file%20source', 'child')
+    yield step('-C', 'child', 'rev-parse', 'HEAD')
+
+
+def partial_mapping(r):
+    # An interrupted init can leave config but no HEAD for discovery.
+    r.write('unfinished/.git/config', b'[core]\n repositoryformatversion = 1\n'
+            b'[extensions]\n submodulePathConfig = true\n')
+    yield step('init', 'unfinished')
 
 
 def reconnect(r):
@@ -210,6 +280,33 @@ def recursive_checkout(r):
     yield step('read-tree', '-u', '-m', '--recurse-submodules', 'first', 'original')
     yield step('restore', '--worktree', '--recurse-submodules', '--source=first', 'sub')
     yield step('-C', 'sub', 'rev-parse', 'HEAD')
+
+
+def recursive_update(r):
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    template = r.write('../templates/info/exclude', b'ignored\n').parent.parent
+    r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo, GIT_TEMPLATE_DIR=str(template))
+    for directory in ('z', 'z/leaf', 'a'):
+        r.setup('init', '-q', directory)
+    r.write('z/leaf/f', b'old\n')
+    r.setup('-C', 'z/leaf', 'add', 'f')
+    r.setup('-C', 'z/leaf', 'commit', '-qm', 'old')
+    r.setup('-C', 'z', 'submodule', 'add', './leaf', 'leaf')
+    r.setup('-C', 'z', 'commit', '-qm', 'first child')
+    r.setup('submodule', 'add', './z', 'z')
+    r.setup('commit', '-qm', 'first parent')
+    r.setup('-c', 'protocol.file.allow=always', 'clone', '-q', '--recursive', '.', '../copy')
+    r.write('z/leaf/f', b'new\n')
+    r.setup('-C', 'z/leaf', 'commit', '-qam', 'new')
+    r.setup('-C', 'z', 'commit', '-qam', 'second child')
+    r.setup('-C', 'a', 'commit', '--allow-empty', '-qm', 'sibling')
+    r.setup('submodule', 'add', './a', 'a')
+    r.setup('add', 'z')
+    r.setup('commit', '-qm', 'second parent')
+    r.setup('-C', '../copy', '-c', 'protocol.file.allow=always', 'pull', '--ff-only')
+    yield step('-C', '../copy', '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--recursive')
+    yield step('-C', '../copy/z/leaf', 'rev-parse', 'HEAD')
+    yield step('-C', '../copy', 'status', '-su')
 
 
 def recursive_fetch(r, pull=False):
@@ -306,10 +403,17 @@ def transfer_overrides(r):
 
 
 cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.readers': readers, 'nested.path-checkout': path_checkout, 'nested.transfer': transfer_overrides,
+         'nested.divergent-collision': divergent_collision,
          'nested.absorb-replace': lambda r: directory_collision(r, absorb=True),
+         'nested.pull-collision': lambda r: directory_collision(r, '--ff', replay='pull'),
+         'nested.pull-noff-collision': lambda r: directory_collision(r, '--no-ff', replay='pull'),
+         'nested.replay-pick': lambda r: directory_collision(r, replay='cherry-pick'),
+         'nested.replay-rebase': lambda r: directory_collision(r, replay='rebase'),
          'nested.directory-collision': directory_collision, 'nested.external-gitdir': external_gitdir,
+         'nested.recursive-update': recursive_update,
          'nested.gitlink-slash': gitlink_slash, 'nested.recursive-fetch': recursive_fetch, 'nested.recursive-checkout': recursive_checkout,
-         'nested.reconnect': reconnect,
+         'nested.relative-add': relative_add, 'nested.file-add': file_add,
+         'nested.partial-mapping': partial_mapping, 'nested.reconnect': reconnect,
          'nested.recursive-names': recursive_names, 'nested.recursive-push': recursive_push, 'nested.recursive-pull': lambda r: recursive_fetch(r, True),
          'nested.merge-resolution': lambda r: merge_links(r, resolution=True),
          'nested.merge-links': merge_links, 'nested.merge-no-base': lambda r: merge_links(r, True),

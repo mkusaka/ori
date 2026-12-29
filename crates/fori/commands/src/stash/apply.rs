@@ -8,6 +8,60 @@ use crate::{
 };
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
+// If the index still equals the stash base, the merge would install
+// exactly the saved tree. Prove a dirty overwrite without installing any
+// merge objects or touching the stash. Only status refreshes skip bits.
+fn sparse_apply<H: HashKind>(
+    ctx: &mut Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+    local: &Snapshot<H>,
+    base: Id<H>,
+    saved: Id<H>,
+) -> Result<ExitStatus> {
+    let store = Store(objects);
+    if !fori_diff::merge::staged_paths(&store, base, &local.index)?.is_empty()
+        || ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?
+    {
+        return Err(Error::unsupported("sparse stash with staged or ignored outside paths"));
+    }
+    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &local.index)?;
+    let mut data = Vec::new();
+    let mut dirty = Vec::new();
+    fori_diff::tree_to_tree(&store, Some(base), Some(saved), |change| {
+        let Some(file) = cleaner.stat_cached(change.path)? else { return Ok(()) };
+        let Some(entry) = local.index.cursor().get(change.path, 0)? else {
+            return Err(Error::unsupported("sparse stash with untracked obstruction"));
+        };
+        if entry.flags.assume_valid
+            || entry.mode & 0o170000 != 0o100000
+            || file.mode & 0o170000 != 0o100000
+            || cleaner.would_convert(change.path)?
+        {
+            return Err(Error::unsupported("special sparse stash entry"));
+        }
+        cleaner.read(change.path, &file, &mut data)?;
+        if fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? != entry.id {
+            dirty.extend_from_slice(b"\t");
+            dirty.extend_from_slice(change.path);
+            dirty.push(b'\n');
+        }
+        Ok(())
+    })?;
+    if dirty.is_empty() {
+        return Err(Error::unsupported("sparse stash checkout"));
+    }
+    drop(cleaner);
+    drop(LockedIndex::reserve(ctx, local)?);
+    // Let the normal long status preflight refuse unsupported settings
+    // before emitting an overwrite diagnostic or changing the index.
+    crate::status::stash_refresh(ctx)?;
+    eprintln!(
+        "error: Your local changes to the following files would be overwritten by merge:\n{}Please commit your changes or stash them before you merge.\nAborting",
+        String::from_utf8_lossy(&dirty)
+    );
+    Ok(ExitStatus::Fatal)
+}
+
 pub(super) fn run<H: HashKind>(
     ctx: &mut Context<'_>,
     store: &dyn RefStore<H>,
@@ -38,14 +92,6 @@ pub(super) fn run<H: HashKind>(
     };
     let selector = selector.unwrap_or(b"0");
     let remove = verb != b"apply" && position.is_some();
-    if verb != b"drop" && !quiet {
-        ctx.repo.config.boolean("advice.statushints", true)?;
-        for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"] {
-            if ctx.repo.layout.git_dir.join(name).exists() {
-                return Err(Error::unsupported("long status during operation"));
-            }
-        }
-    }
     let objects = ctx.objects::<H>()?;
     let mut buf = Vec::new();
     let commit = validate(&objects, id, &mut buf)?;
@@ -64,9 +110,36 @@ pub(super) fn run<H: HashKind>(
         let staged = revision::tree(&objects, saved, &mut scratch)?;
         let mut local = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         if local.index.conflicts().len() > 0 {
-            return Ok(ExitStatus::Failure);
+            super::needs_merge(ctx, &local.index)?;
+            if branch.is_some() {
+                eprintln!("error: you need to resolve your current index first");
+                return Ok(ExitStatus::Failure);
+            }
+            eprintln!("error: could not write index");
+            if verb == b"pop" {
+                ctx.line(b"The stash entry is kept in case you need it again.")?;
+            }
+            return Ok(ExitStatus::Fatal);
+        }
+        if !quiet {
+            ctx.repo.config.boolean("advice.statushints", true)?;
+            for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"] {
+                if ctx.repo.layout.git_dir.join(name).exists() {
+                    return Err(Error::unsupported("long status during operation"));
+                }
+            }
         }
         crate::effects::index::policy(ctx)?;
+        if verb == b"apply"
+            && !index
+            && !quiet
+            && extra.is_none()
+            && ctx.repo.config.boolean("core.sparsecheckout", false)?
+            && !ctx.repo.config.boolean("submodule.recurse", false)?
+            && local.index.extension(b"sdir").is_none()
+        {
+            return sparse_apply(ctx, &objects, &local, base, commit.tree);
+        }
         merge::preflight::index(ctx, &local.index)?;
         let rerere = crate::rerere::enabled(ctx)?;
         let mut options = merge::settings(&ctx.repo.config)?;

@@ -41,10 +41,37 @@ pub(crate) fn files<H: HashKind>(ctx: &Context<'_>) -> Result<fori_refs::Files<H
 
 fn files_at<H: HashKind>(ctx: &Context<'_>, dir: &std::path::Path) -> Result<fori_refs::Files<H>> {
     let policy = ctx.repo.policies()?;
-    Ok(fori_refs::Files::new(dir, &ctx.repo.layout.common_dir)
+    let (git, common) = ctx.repo.layout.ref_dirs();
+    let dir = if dir == ctx.repo.layout.git_dir { git } else { dir };
+    let files = fori_refs::Files::new(dir, common)
         .with_lock_timeouts(policy.loose_timeout, policy.packed_timeout)
         .with_shared_repository(policy.storage.shared_repository)
-        .with_fsync_method(policy.storage.fsync_reference.then_some(policy.storage.fsync_method)))
+        .with_fsync_method(policy.storage.fsync_reference.then_some(policy.storage.fsync_method));
+    Ok(if ctx.repo.config.boolean("core.prefersymlinkrefs", false)? {
+        files.prefer_symlinks(symlink_notice)
+    } else {
+        files
+    })
+}
+
+fn symlink_notice(linked: bool) {
+    static NOTICE: std::sync::Once = std::sync::Once::new();
+    if !linked {
+        eprintln!("no symlink - falling back to symbolic ref");
+    }
+    NOTICE.call_once(|| {
+        eprintln!(
+            "warning: 'core.preferSymlinkRefs=true' is nominated for removal.\n\
+hint: The use of symbolic links for symbolic refs is deprecated\n\
+hint: and will be removed in Git 3.0. The configuration that\n\
+hint: tells Git to use them is thus going away. You can unset\n\
+hint: it with:\n\
+hint:\n\
+hint:\tgit config unset core.preferSymlinkRefs\n\
+hint:\n\
+hint: Git will then use the textual symref format instead."
+        )
+    });
 }
 
 pub(crate) fn tables<H: HashKind>(ctx: &Context<'_>) -> Result<fori_refs::Reftable<H>> {
@@ -60,7 +87,9 @@ fn tables_at<H: HashKind>(ctx: &Context<'_>, dir: &std::path::Path) -> Result<fo
         return Err(Error::invalid("reftable lock timeout does not support negative values other than -1"));
     }
     let policy = ctx.repo.policies()?;
-    fori_refs::Reftable::with_common_dir(dir, &ctx.repo.layout.common_dir)
+    let (git, common) = ctx.repo.layout.ref_dirs();
+    let dir = if dir == ctx.repo.layout.git_dir { git } else { dir };
+    fori_refs::Reftable::with_common_dir(dir, common)
         .with_lock_timeout(policy.table_timeout)
         .with_geometric_factor(policy.geometric_factor)
         .with_auto_compaction(
@@ -185,21 +214,7 @@ impl<H: HashKind> TransactionHook for RefHook<'_, '_, H> {
     }
 }
 
-/// A mismatched declared tag type invalidates the cached peel, not the
-/// reference to the tag itself. Do not hide object read failures.
-pub(crate) fn cached_peel<H: HashKind>(
-    objects: &fori_odb::ObjectStore<H>,
-    id: fori_core::Id<H>,
-    scratch: &mut Vec<u8>,
-) -> Result<Option<fori_core::Id<H>>> {
-    match fori_history::peel(objects, id, fori_history::Peel::Tags, scratch) {
-        Ok((peeled, _)) => Ok((peeled != id).then_some(peeled)),
-        Err(e) if matches!(e.reason(), fori_core::Reason::Corrupt(msg) if msg == "tag target has the wrong type") => {
-            Ok(None)
-        }
-        Err(e) => Err(e),
-    }
-}
+pub(crate) use fori_history::peel_for_cache as cached_peel;
 
 pub(crate) fn log_policy(ctx: &Context<'_>) -> Result<LogPolicy> {
     let default = ctx.repo.layout.worktree.is_some();
@@ -224,13 +239,23 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
         committer: &'a [u8],
         logs: LogPolicy,
     ) -> Result<Self> {
+        Self::checked_in(ctx, edits, committer, logs, None)
+    }
+
+    fn checked_in(
+        ctx: &'a Context<'b>,
+        edits: &'a [Edit<'a, H>],
+        committer: &'a [u8],
+        logs: LogPolicy,
+        existing: Option<&fori_odb::ObjectStore<H>>,
+    ) -> Result<Self> {
         let mut objects = None;
         let mut hook =
             RefHook { ctx, kinds: Vec::with_capacity(edits.len()), peeled: Vec::new(), veto: false, initial: false };
         let mut scratch = Vec::new();
         for (slot, edit) in edits.iter().enumerate() {
             let kind = if let Change::Set(id) = edit.change {
-                let store = match &objects {
+                let store = match existing.or(objects.as_ref()) {
                     Some(store) => store,
                     None => objects.insert(ctx.objects::<H>()?),
                 };
@@ -282,6 +307,28 @@ impl<S: FnOnce() -> Result<()>> Moved<S> {
     fn finish(self) -> Result<()> {
         (self.0)()
     }
+}
+
+/// A log-only transaction must neither dereference a symbolic name nor move its tip.
+pub(crate) fn write_log<H: HashKind>(
+    ctx: &Context<'_>,
+    name: RefName<'_>,
+    old: fori_core::Id<H>,
+    new: fori_core::Id<H>,
+    message: &[u8],
+) -> Result<()> {
+    let committer = ctx.repo.config.reflog_ident()?;
+    let mut proposal = Move::<H>::checked(ctx, &[], &committer, log_policy(ctx)?)?;
+    let tx = proposal.transaction();
+    let prepared = match ctx.repo.layout.ref_storage {
+        fori_repo::RefStorage::Files => {
+            PreparedUpdate::Files(files::<H>(ctx)?.prepare_log(tx, name, old, new, message)?)
+        }
+        fori_repo::RefStorage::Reftable => {
+            PreparedUpdate::Table(tables::<H>(ctx)?.prepare_log(tx, name, old, new, message)?)
+        }
+    };
+    prepared.commit()
 }
 
 /// Copy or transfer a direct branch together with its historical log records.
@@ -408,6 +455,20 @@ pub(crate) fn publish_as<H: HashKind>(
     committer: &[u8],
 ) -> Result<()> {
     publish_as_then(ctx, refs, edits, committer, || Ok(()))
+}
+
+/// A replay has the repository open already. Reuse its reader, but check
+/// each target again at the same boundary as an individual update.
+pub(crate) fn publish_as_in<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+    refs: &dyn RefStore<H>,
+    edits: &[Edit<'_, H>],
+    committer: &[u8],
+) -> Result<()> {
+    Move::checked_in(ctx, edits, committer, log_policy(ctx)?, Some(objects))?
+        .apply(refs, || Ok(()), || Ok(()))?
+        .finish()
 }
 
 pub(crate) fn publish_as_then<H: HashKind>(

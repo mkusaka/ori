@@ -94,12 +94,26 @@ pub(super) fn commit<H: HashKind>(
     if edited {
         template(ctx, machine, ready.tip, source_id, &author, &mut text)?;
     }
-    let Some(text) = prepare(ctx, text, edited)? else { return Ok(Progress::Stopped) };
+    let Some(mut text) = prepare(ctx, text, edited)? else { return Ok(Progress::Stopped) };
+    if !edited
+        && (machine.opts.signoff || machine.opts.origin)
+        && ctx.repo.config.get("commit.cleanup") != Some(b"verbatim")
+    {
+        let comments =
+            if ctx.repo.config.get("commit.cleanup") == Some(b"strip") { Some(editor::comment(ctx)?) } else { None };
+        let mut cleaned = Vec::new();
+        editor::strip(&text, comments, &mut cleaned);
+        text = cleaned;
+    }
     if text.is_empty() && !machine.opts.empty_message {
         return Ok(Progress::Stopped);
     }
     let committer = ctx.repo.config.committer()?;
-    let body = encode(tree, &[ready.tip], &author, &committer, &text);
+    let mut body = encode(tree, &[ready.tip], &author, &committer, &text);
+    if let Some(key) = machine.opts.signing.as_deref() {
+        let signature = crate::signature::sign(ctx, &body, Some(key))?;
+        crate::commit::insert_signature(&mut body, &signature, H::FORMAT)?;
+    }
     let id = machine.objects.write(ObjectKind::Commit, &body)?;
     let title = message::subject(&text);
     let log = [machine.action.command().as_bytes(), b": ", title].concat();
@@ -111,7 +125,7 @@ pub(super) fn commit<H: HashKind>(
         follow: Follow::Dereference,
         message: &log,
     };
-    refs::publish_as(ctx, machine.refs, &[edit], &committer)?;
+    refs::publish_as_in(ctx, machine.objects, machine.refs, &[edit], &committer)?;
     // Edited picks go through the ordinary commit path in Git. Its
     // post-commit runs after cleanup, unlike the sequencer's fast path.
     if edited {

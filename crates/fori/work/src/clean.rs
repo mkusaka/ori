@@ -42,6 +42,17 @@ impl<'a, H: HashKind> Cleaner<'a, H> {
     }
 }
 impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, H, F> {
+    /// Hand the live process conversations to the checkout phase, including
+    /// negotiated capabilities and any aborts from the clean pass.
+    pub fn into_smudge_filters(self) -> crate::SmudgeFilters {
+        crate::SmudgeFilters(self.filters)
+    }
+
+    /// Continue the same command's filter conversations after checkout.
+    pub fn resume_filters(&mut self, filters: crate::SmudgeFilters) {
+        self.filters = filters.0;
+    }
+
     pub fn with_blobs(repo: &'a Repository, index: &'a Index<H>, blobs: F) -> Result<Self> {
         let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
         let fd = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())

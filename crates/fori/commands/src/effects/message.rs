@@ -5,9 +5,10 @@ use super::{
     sequence,
 };
 use crate::{Context, bounded::Budget, config::editor};
-use fori_core::{Error, HashKind, Id, Result};
+use fori_core::{Error, FileMode, HashKind, Id, Result, TempFile};
 use std::{
     ffi::OsStr,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -19,6 +20,23 @@ pub(crate) struct Message {
 impl Message {
     fn new(ctx: &Context<'_>, name: &'static str) -> Self {
         Self { name, path: ctx.repo.layout.git_dir.join(name) }
+    }
+
+    pub(crate) fn template(dir: &Path, name: &'static str, text: &[u8]) -> Result<Self> {
+        let path = dir.join(name);
+        let mode = if name == "TAG_EDITMSG" { FileMode::Private } else { FileMode::Normal };
+        let mut temp = TempFile::new(dir, mode)?;
+        temp.write_all(text).map_err(|e| Error::io("write", &path, e))?;
+        temp.persist(&path)?;
+        Ok(Self { name, path })
+    }
+
+    pub(crate) fn discard_tag(ctx: &Context<'_>) {
+        let _ = std::fs::remove_file(Self::new(ctx, "TAG_EDITMSG").path);
+    }
+
+    pub(crate) fn discard_note(ctx: &Context<'_>) {
+        let _ = std::fs::remove_file(Self::new(ctx, "NOTES_EDITMSG").path);
     }
 
     pub(crate) fn budget() -> Budget {

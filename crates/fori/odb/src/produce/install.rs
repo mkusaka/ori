@@ -1,7 +1,12 @@
 use super::{ObjectStore, PackOptions, RepackReceipt, invalid};
-use crate::{PackIndex, ReceiveOptions, ReceivedPack, receive::install_rows};
+use crate::{
+    PackIndex, ReceiveOptions, ReceivedPack,
+    receive::{build_sidecars, install_index_files},
+    write::shared,
+};
 use fori_core::{Error, HashKind, Id, Result};
 use std::io::BufWriter;
+use std::{fs::File, os::unix::fs::MetadataExt, thread};
 
 impl<H: HashKind> ObjectStore<H> {
     /// Repack a unique set of local objects. Unlike a network receipt the
@@ -44,15 +49,96 @@ impl<H: HashKind> ObjectStore<H> {
         let result = self.pack_ids(ids, &[], &Default::default(), pack, sink, Some(prior))?;
         let rows = result.rows.filter(|rows| rows.len() == ids.len()).ok_or_else(invalid)?;
         let _phase = fori_core::trace::region("fori-repack", "index-install");
-        let fingerprint = RepackReceipt::fingerprint(&rows);
-        let installed = install_rows(
+        let count = u32::try_from(rows.len()).map_err(|_| invalid())?;
+        let mode = self.options.shared_repository;
+        let stat = |e| Error::io("stat", temp.path(), e);
+        let before = temp.file().metadata().map_err(stat)?;
+        // Hold the producer inode through link and temporary-name removal. A
+        // canonical file adopted instead cannot share this live inode number.
+        let pinned = File::open(temp.path()).map_err(stat)?;
+        let build = || {
+            let _build = fori_core::trace::region("fori-repack", "index-build");
+            let fingerprint = RepackReceipt::fingerprint(&rows);
+            Ok((fingerprint, build_sidecars(rows, result.checksum, temp.path(), options)?))
+        };
+        let mut publication = options.clone();
+        let (fingerprint, files) =
+            if options.fsync_pack && before.len() >= 8 << 20 && pack.threads != 1 && fori_core::threads(2) > 1 {
+                shared(temp.path(), mode)?;
+                let ready = sync_and_build(
+                    || {
+                        fori_core::fsync_with(temp.file(), options.fsync_method)
+                            .map_err(|e| Error::io("sync", temp.path(), e))
+                    },
+                    build,
+                )?;
+                // Only a successful join discharges the pack sync obligation.
+                publication.fsync_pack = false;
+                ready
+            } else {
+                build()?
+            };
+        let installed = install_index_files(
             Some(temp),
-            rows,
+            count,
             result.checksum,
             &self.root.join("pack"),
-            options,
-            self.options.shared_repository,
+            &publication,
+            mode,
+            |_, _| Ok(files),
         )?;
-        Ok(RepackReceipt::new(installed, fingerprint))
+        let after = pinned.metadata().map_err(|e| Error::io("stat", self.root.join("pack"), e))?;
+        let published = (before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.len() == after.len()
+            && before.mtime() == after.mtime()
+            && before.mtime_nsec() == after.mtime_nsec()
+            && after.nlink() == 1)
+            .then(|| after.into());
+        Ok(RepackReceipt::new(installed, fingerprint, published))
     }
+}
+
+fn sync_and_build<T>(sync: impl FnOnce() -> Result<()> + Send, build: impl FnOnce() -> Result<T>) -> Result<T> {
+    thread::scope(|scope| {
+        let worker =
+            thread::Builder::new().spawn_scoped(scope, sync).map_err(|e| Error::io("start sync", "pack", e))?;
+        let files = build();
+        let synced = worker.join().map_err(|_| Error::invalid("pack sync worker failed")).and_then(|result| result);
+        match (synced, files) {
+            (Ok(()), result) => result,
+            (Err(sync), Ok(_)) => Err(sync),
+            (Err(sync), Err(index)) => Err(Error::invalid(format!("{sync}; {index}"))),
+        }
+    })
+}
+
+#[test]
+fn joined_private_failures() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for fail_sync in [false, true] {
+        for fail_index in [false, true] {
+            let finished = AtomicBool::new(false);
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let done = &finished;
+            let result = sync_and_build(
+                move || {
+                    rx.recv_timeout(std::time::Duration::from_secs(5)).map_err(|_| invalid())?;
+                    done.store(true, Ordering::Release);
+                    if fail_sync { Err(Error::invalid("sync failed")) } else { Ok(()) }
+                },
+                || {
+                    tx.send(()).map_err(|_| invalid())?;
+                    if fail_index { Err(Error::invalid("index failed")) } else { Ok(()) }
+                },
+            );
+            assert!(finished.load(Ordering::Acquire));
+            assert_eq!(result.is_err(), fail_sync || fail_index);
+            if let Err(err) = result {
+                assert_eq!(err.to_string().contains("sync failed"), fail_sync);
+                assert_eq!(err.to_string().contains("index failed"), fail_index);
+            }
+        }
+    }
+    Ok(())
 }

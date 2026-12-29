@@ -57,17 +57,41 @@ pub(crate) fn show<H: HashKind>(
     refs: &dyn RefStore<H>,
     args: &[OsString],
 ) -> Result<ExitStatus> {
+    let (args, paths) = args.split_at(args.iter().position(|s| s == "--").unwrap_or(args.len()));
+    let paths = if let [_, paths @ ..] = paths
+        && !paths.is_empty()
+    {
+        let spec = fori_repo::Pathspec::parse(&ctx.repo.layout.prefix, paths)?;
+        if spec.needs_attributes()
+            || ctx.repo.layout.common_dir.join("shallow").exists()
+            || ctx.repo.layout.common_dir.join("info/grafts").exists()
+        {
+            return Err(Error::unsupported("reflog pathspec with attributes or rewritten ancestry"));
+        }
+        Some(spec)
+    } else {
+        None
+    };
     let mut arg = None;
+    let mut grep = Vec::new();
     let mut all = false;
+    let mut branches = Vec::new();
     let mut limit = usize::MAX;
     let mut template: Option<&[u8]> = None;
     let mut medium = false;
     let mut abbreviate = true;
     let mut date = b"".as_slice();
+    let separator = args
+        .iter()
+        .rev()
+        .map(|s| s.as_bytes())
+        .find(|s| s.starts_with(b"--pretty=") || s.starts_with(b"--format=") || *s == b"--oneline")
+        .is_some_and(|s| s.starts_with(b"--pretty=format:"));
     let mut args = args.iter().map(|s| s.as_bytes());
     while let Some(value) = args.next() {
         match value {
             b"--no-color" => (),
+            _ if let Some(pattern) = value.strip_prefix(b"--grep=") => grep.push(pattern),
             b"--oneline" | b"--pretty=oneline" => {
                 medium = false;
                 template = None;
@@ -85,13 +109,27 @@ pub(crate) fn show<H: HashKind>(
             }
             b"--no-abbrev" | b"--no-abbrev-commit" => abbreviate = false,
             b"--all" => all = true,
+            b"--branches" => branches.push(fori_repo::Pattern::new(b"*", false, false)),
+            _ if let Some(spec) = value.strip_prefix(b"--branches=") => {
+                let pattern =
+                    if spec.iter().any(|b| b"*?[".contains(b)) { spec.to_vec() } else { [spec, b"/*"].concat() };
+                branches.push(fori_repo::Pattern::new(&pattern, false, false));
+            }
             b"--abbrev-commit" => abbreviate = true,
             b"-n" | b"--max-count" => {
                 limit = revision::number(args.next().ok_or_else(|| Error::invalid("missing count"))?)?
             }
-            [b'-', digits @ ..] if digits.first().is_some_and(u8::is_ascii_digit) => limit = revision::number(digits)?,
+            [b'-', b'n', digits @ ..] | [b'-', digits @ ..] if digits.first().is_some_and(u8::is_ascii_digit) => {
+                limit = revision::number(digits)?
+            }
+            _ if let Some(spec) = value.strip_prefix(b"--pretty=format:") => {
+                medium = false;
+                template = Some(spec);
+            }
             _ if let Some(spec) =
-                value.strip_prefix(b"--format=").or_else(|| value.strip_prefix(b"--pretty=tformat:")) =>
+                value.strip_prefix(b"--format=").or_else(|| value.strip_prefix(b"--pretty=tformat:")).or_else(
+                    || value.strip_prefix(b"--pretty=").filter(|s| s.contains(&b'%') && !s.starts_with(b"format:")),
+                ) =>
             {
                 medium = false;
                 template = Some(spec);
@@ -108,6 +146,7 @@ pub(crate) fn show<H: HashKind>(
     if !date.is_empty() {
         date_value(b"1700000000 +0000", date, &mut Vec::new())?;
     }
+    let filter = super::MessageFilter::messages(ctx, &grep)?;
     let fields = compile(template, date)?;
     let mut standard = pretty::Format { abbrev: abbreviate, date: date.to_vec(), ..Default::default() };
     if medium && ctx.repo.config.boolean("log.mailmap", true)? {
@@ -115,6 +154,7 @@ pub(crate) fn show<H: HashKind>(
         standard.map.load(ctx)?;
     }
     let mut body = Vec::new();
+    let mut parent_bytes = Vec::new();
     let mut first = true;
     let (label, start) = crate::reflog::selector(arg.unwrap_or(b"HEAD"))?;
     let current;
@@ -132,17 +172,27 @@ pub(crate) fn show<H: HashKind>(
         }
         Ok(())
     };
-    if all {
-        if arg.is_some() || ctx.repo.layout.common_dir.join("worktrees").is_dir() {
+    let multiple = all || !branches.is_empty();
+    if multiple {
+        if arg.is_some() || (all && ctx.repo.layout.common_dir.join("worktrees").is_dir()) {
             return Err(Error::unsupported("combined or linked reflog walk"));
         }
         crate::ranges::ref_pages(refs, b"refs/", |page| {
             for row in page.rows() {
-                add(row.name)?;
+                if all
+                    || row
+                        .name
+                        .strip_prefix(b"refs/heads/")
+                        .is_some_and(|short| branches.iter().any(|pattern| pattern.matches(short)))
+                {
+                    add(row.name)?;
+                }
             }
             Ok(())
         })?;
-        add(b"HEAD")?;
+        if all {
+            add(b"HEAD")?;
+        }
     } else {
         add(&crate::reflog::resolve(refs, label)?)?;
     }
@@ -179,7 +229,13 @@ pub(crate) fn show<H: HashKind>(
             pending.push((next.timestamp, std::cmp::Reverse(pos)));
         }
         let full = logs.get(pos).ok_or_else(|| Error::invalid("missing reflog"))?.0.as_slice();
-        let label = if all { full } else { label };
+        let label = if all {
+            full
+        } else if multiple {
+            full.strip_prefix(b"refs/heads/").unwrap_or(full)
+        } else {
+            label
+        };
         if limit == 0 {
             break;
         }
@@ -200,6 +256,38 @@ pub(crate) fn show<H: HashKind>(
         let encoding = original.encoding();
         let bytes = output_encoding.convert(encoding, &raw, &mut converted)?;
         let commit = if std::ptr::eq(bytes, raw.as_slice()) { original } else { fori_history::Commit::parse(bytes)? };
+        if let Some(filter) = &filter
+            && !filter.matches_message(commit.message())?
+        {
+            continue;
+        }
+        if let Some(spec) = &paths {
+            // Reflog order is not ancestry: compare each target with its
+            // commit parents, not with the previous reflog record.
+            let changed = |old| {
+                let mut hit = false;
+                fori_diff::tree_to_tree(&crate::stage::Store(&store), old, Some(commit.tree), |change| {
+                    hit = hit || spec.matches(change.path, None)?;
+                    Ok(())
+                })?;
+                Ok::<_, Error>(hit)
+            };
+            let mut keep = true;
+            let mut parents = commit.parents().peekable();
+            if parents.peek().is_none() {
+                keep = changed(None)?;
+            } else {
+                for parent in parents {
+                    if !changed(Some(revision::tree(&store, parent, &mut parent_bytes)?))? {
+                        keep = false;
+                        break;
+                    }
+                }
+            }
+            if !keep {
+                continue;
+            }
+        }
         let entry = pretty::Entry {
             encoding,
             width: None,
@@ -255,6 +343,12 @@ pub(crate) fn show<H: HashKind>(
                 .and_then(|()| ctx.out.write_all(&line))
                 .and_then(|()| ctx.out.write_all(rest))
                 .map_err(crate::output_error)?;
+        } else if separator {
+            if !first {
+                ctx.line(b"")?;
+            }
+            first = false;
+            ctx.out.write_all(&line).map_err(crate::output_error)?;
         } else {
             ctx.line(&line)?;
         }

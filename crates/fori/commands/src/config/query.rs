@@ -1,4 +1,5 @@
 mod render;
+mod url;
 use super::{Args, File, Matcher, canonical, convert};
 use crate::{ExitStatus, output_error};
 use fori_core::{Error, Result};
@@ -26,11 +27,19 @@ pub(super) fn run(
             Err(e) => return Err(Error::io("read config", &file.path, e)),
         };
         local.parse(Source { scope: file.scope, file: Some(file.origin) }, &data)?;
+        if args.includes.unwrap_or(false) {
+            let root = ctx.layout.and_then(|layout| layout.worktree.as_deref()).unwrap_or(ctx.cwd);
+            local.expand_input(ctx.layout, root)?;
+        }
         &local
     } else {
         ctx.config
     };
     let key = args.operands.first().copied();
+    if let (Some(url), Some(key)) = (args.url, key) {
+        let mut output = Output { args, out: ctx.out, cwd: ctx.cwd, explicit, list: false };
+        return url::get(&mut output, config, key, url);
+    }
     if args.color_raw {
         let value =
             key.and_then(|name| std::str::from_utf8(name).ok()).and_then(|name| config.get(name)).or(args.default);
@@ -87,7 +96,9 @@ pub(super) fn run(
             continue;
         }
         let Row::Value(rendered) = output.render(source, name, value).map_err(|error| {
-            if (args.color || args.kind == Some(super::args::Kind::Path) && value.is_none())
+            if (args.color
+                || args.kind == Some(super::args::Kind::Expiry)
+                || args.kind == Some(super::args::Kind::Path) && value.is_none())
                 && let Some(path) = output.path(source)
                 && let Some(line) = config.entry_line(index)
             {
@@ -115,7 +126,14 @@ pub(super) fn run(
     if let Some(default) = args.default {
         let source = Source { scope: Scope::Command, file: None };
         let key = key.unwrap_or_default();
-        let Row::Value(value) = output.render(&source, key, Some(default))? else { return Ok(ExitStatus::Failure) };
+        let row = output.render(&source, key, Some(default)).map_err(|e| {
+            if args.kind != Some(super::args::Kind::Expiry) {
+                return e;
+            }
+            eprintln!("error: {e}");
+            Error::invalid(format!("failed to format default config value: {}", String::from_utf8_lossy(default)))
+        })?;
+        let Row::Value(value) = row else { return Ok(ExitStatus::Failure) };
         output.write(&source, key, value.as_deref())?;
         return Ok(ExitStatus::Success);
     }
@@ -158,9 +176,25 @@ impl Output<'_, '_> {
             self.put(separator)?;
         }
         if args.origin {
-            if let Some(path) = self.path(source) {
-                self.put(b"file:")?;
-                let raw = path.as_os_str().as_bytes();
+            if let Some(raw) = match args.location {
+                super::Location::File(b"-") if source.file.is_none() => {
+                    self.put(b"standard input:")?;
+                    None
+                }
+                super::Location::Blob(name) if source.file.is_none() => {
+                    self.put(b"blob:")?;
+                    Some(name)
+                }
+                _ => {
+                    if let Some(path) = self.path(source) {
+                        self.put(b"file:")?;
+                        Some(path.as_os_str().as_bytes())
+                    } else {
+                        self.put(b"command line:")?;
+                        None
+                    }
+                }
+            } {
                 if args.null {
                     self.put(raw)?;
                 } else {
@@ -168,8 +202,6 @@ impl Output<'_, '_> {
                     fori_diff::quote_path(&mut quoted, raw, true);
                     self.put(&quoted)?;
                 }
-            } else {
-                self.put(b"command line:")?;
             }
             self.put(separator)?;
         }

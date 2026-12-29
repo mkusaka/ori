@@ -28,6 +28,7 @@ pub(super) struct Options {
     pub fd: i32,
     pub pack: PackOptions,
     pub threshold: u64,
+    pub unpack_limit: u32,
     pub install: ReceiveOptions,
     relative: bool,
 }
@@ -48,10 +49,10 @@ fn unsigned(value: &[u8], units: bool) -> Result<u64> {
 impl Options {
     pub(super) fn parse(ctx: &Context<'_>, args: &[OsString], input: &mut Input<impl BufRead>) -> Result<Self> {
         let storage = ctx.storage()?;
-        if ctx.repo.config.integer("fastimport.unpacklimit", 0)? != 0 {
-            return Err(Error::unsupported("fast-import loose object conversion"));
-        }
+        let config = &ctx.repo.config;
+        let limit = config.integer("fastimport.unpacklimit", config.integer("transfer.unpacklimit", 100)?)?;
         let mut opts = Self {
+            unpack_limit: u32::try_from(limit).map_err(|_| Error::invalid("invalid fast-import unpack limit"))?,
             fd: 1,
             pack: PackOptions { compression: storage.pack_compression, depth: 50, window: 10, ..Default::default() },
             install: ReceiveOptions {
@@ -59,7 +60,8 @@ impl Options {
                 fsync_method: storage.fsync_method,
                 fsync_pack: storage.fsync_pack,
                 fsync_index: storage.fsync_pack_metadata,
-                no_reverse_index: !storage.write_reverse_index,
+                // fast-import writes its own index without a reverse sidecar.
+                no_reverse_index: true,
                 ..Default::default()
             },
             threshold: u64::try_from(ctx.repo.config.integer("core.bigfilethreshold", 512 << 20)?)

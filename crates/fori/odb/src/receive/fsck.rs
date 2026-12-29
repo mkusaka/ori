@@ -25,6 +25,9 @@ pub struct Fsck {
     skip: HashSet<Vec<u8>>,
     suppress: bool,
     allow_legacy_mode: bool,
+    // Only a local inspection checking a special file sets this. Its
+    // parser calls back through Fsck::issue rather than Report::issue.
+    inspected_blob: Option<String>,
     pub modules: Option<CheckModules>,
 }
 
@@ -94,7 +97,12 @@ impl Fsck {
             })),
             Level::Warn => {
                 use std::io::Write;
-                let _ = writeln!(std::io::stderr().lock(), "warning: {}", inspect::description(name));
+                let mut stderr = std::io::stderr().lock();
+                if let Some(id) = &self.inspected_blob {
+                    let _ = writeln!(stderr, "warning in blob {id}: {}", inspect::special_description(name));
+                } else {
+                    let _ = writeln!(stderr, "warning: {}", inspect::description(name));
+                }
                 Ok(())
             }
             Level::Ignore => Ok(()),
@@ -196,7 +204,7 @@ impl<H: HashKind> Report<'_, H> {
             Level::Warn if id.is_null() && kind == ObjectKind::Tag => {
                 eprintln!("warning: tag input does not pass fsck: {}", inspect::description(name));
             }
-            Level::Warn => eprintln!("warning in {} {id}: {}", kind.name(), inspect::description(name)),
+            Level::Warn => eprintln!("warning in {} {id}: {}", kind.name(), inspect::special_description(name)),
             Level::Error => return Err(Error::corrupt(name)),
         }
         Ok(())

@@ -7,12 +7,18 @@ use fori_odb::{Batch, Body};
 use fori_work::{Cleaner, SnapshotAttributes};
 use std::ops::Range;
 
+pub(super) struct SparseScan {
+    prefixes: Option<Vec<Vec<u8>>>,
+    names: Names,
+}
+
 #[derive(Default)]
 struct Names {
     links: Vec<(usize, Vec<u8>)>,
     scratch: Vec<u8>,
     bytes: Vec<u8>,
     spans: Vec<Range<usize>>,
+    sparse_bytes: Option<usize>,
 }
 
 impl<H: HashKind> Search<'_, H> {
@@ -40,6 +46,48 @@ impl<H: HashKind> Search<'_, H> {
             })?;
             self.blobs(names, chunk, b"", |path, cache| self.kind(attrs.checkout_attributes(path)?, cache), result)
         })
+    }
+
+    pub(super) fn sparse_scan(&self) -> SparseScan {
+        SparseScan {
+            prefixes: self.paths.literal_prefixes(),
+            names: Names { sparse_bytes: Some(0), ..Names::default() },
+        }
+    }
+
+    pub(super) fn cached_directory(
+        &self,
+        image: &Image<H>,
+        entry: fori_index::Entry<'_, H>,
+        scan: &mut SparseScan,
+        out: &mut Matches,
+    ) -> Result<()> {
+        let names = &mut scan.names;
+        let full = self.full(entry.path, &mut names.scratch);
+        if self.opts.paths.is_empty() {
+            if !full.starts_with(self.prefix) && !self.prefix.starts_with(full) {
+                return Ok(());
+            }
+        } else if let Some(prefixes) = &scan.prefixes
+            && !prefixes.iter().any(|p| {
+                p.starts_with(full) || full.strip_prefix(p.as_slice()).is_some_and(|rest| rest.starts_with(b"/"))
+            })
+        {
+            return Ok(());
+        }
+        let mut ids = Vec::new();
+        names.spans.clear();
+        names.bytes.clear();
+        self.walk(entry.id, &mut entry.path.to_vec(), 0, names, &mut ids)?;
+        if !names.links.is_empty() {
+            return Err(Error::unsupported("recursive grep in a sparse directory"));
+        }
+        let paths = names
+            .spans
+            .iter()
+            .map(|range| names.bytes.get(range.clone()).ok_or_else(|| Error::corrupt("invalid sparse grep path")))
+            .collect::<Result<Vec<_>>>()?;
+        self.cached(image, &paths, &ids, out)
     }
 
     pub(super) fn tree(
@@ -151,6 +199,14 @@ impl<H: HashKind> Search<'_, H> {
             let entry = entry?;
             path.truncate(base);
             path.extend_from_slice(entry.name);
+            // Bound logical traversal even if the same subtree is reused
+            // exponentially and no leaf matches the pathspec.
+            if let Some(bytes) = &mut names.sparse_bytes {
+                *bytes = bytes.saturating_add(path.len()).saturating_add(64);
+                if *bytes > 256 * 1024 * 1024 {
+                    return Err(Error::unsupported("large sparse grep tree"));
+                }
+            }
             match entry.item.mode {
                 DIRECTORY => {
                     path.push(b'/');

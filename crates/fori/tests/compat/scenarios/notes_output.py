@@ -1,6 +1,34 @@
 from . import seed, step
 
 
+def already_applied(r):
+    seed(r)
+    r.write('a', b'first\nsecond\n')
+    r.setup('commit', '-qam', 'already here')
+    r.write('b', b'third\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'still needed')
+    series = r.setup('format-patch', '--stdout', '-2')
+    r.setup('reset', '--hard', 'HEAD~')
+    r.write('series', series)
+    yield step('am', '-q', '-3', 'series')
+    yield step('log', '--format=%s')
+
+
+def forced_conflict(r):
+    seed(r)
+    for side in ('left', 'right'):
+        r.write('a', side.encode() + b'\n')
+        r.setup('commit', '-qam', side)
+    r.setup('read-tree', '--reset', '-u', 'HEAD~1')
+    r.setup('read-tree', '-m', 'HEAD~2', 'HEAD~1', 'HEAD')
+    r.write('a', b'unresolved working file\n')
+    yield step('ls-files', '--unmerged')
+    yield step('rm', '-n', '-f', 'a')
+    yield step('rm', '-f', 'a')
+    yield step('ls-files', '--resolve-undo')
+
+
 def highlighting(r):
     seed(r)
     r.write('a', b'first\n \tmixed  \n\n')
@@ -74,6 +102,9 @@ def mail_headers(r):
     r.setup('add', 'other')
     r.setup('commit', '-qm', 'second step')
     yield step('format-patch', '--stdout', '--no-prefix', '-2')
+    yield step('format-patch', '-o', 'short-files', '--filename-max-length=15', '-2')
+    yield step('-c', 'format.filenameMaxLength=19', 'format-patch', '--suffix=.txt', '-o', 'suffix', '-2')
+    yield step('format-patch', '-o', 'reroll', '--reroll-count', '4---..././../--1/.2//', '-2')
     yield step('format-patch', '--stdout', '--from=New Author <from@example.com>', '--signoff', '-2')
     yield step('-c', 'format.from=true', '-c', 'format.signature=custom', 'format-patch',
                '--cover-letter', '--signoff', '-o', 'with-sender', '-2')
@@ -85,6 +116,13 @@ def mail_headers(r):
                '--no-add-header', '--to=only@here', '--cover-letter', '-2')
     r.setup('commit', '--allow-empty', '-qm', 'no changes', '-m', 'body')
     yield step('format-patch', '--always', '--stdout', '-1')
+    yield step('format-patch', '--stdout', '-1')
+    r.setup('commit', '--allow-empty', '--author=A. U. Thor <author@example.com>', '-qm', 'Foö\nsecond', '-m', 'bödy')
+    yield step('format-patch', '-1', '--stdout')
+    yield step('-c', 'format.encodeEmailHeaders=false', 'format-patch', '-1', '--stdout')
+    yield step('format-patch', '-1', '-o', 'unicode')
+    r.setup('commit', '--allow-empty', '--author=Ä U Thor <author@example.com>', '-qm', 'header ' + 'ñ' * 48)
+    yield step('format-patch', '-1', '--stdout')
 
 
 def multipart(r):
@@ -113,6 +151,7 @@ def copies(r):
     yield step('diff', '--dirstat=0', '-C', '-C', 'HEAD^..HEAD')
     yield step('diff', '--find-copies-harder', '--name-status', 'HEAD^', 'HEAD')
     yield step('log', '-p', '-C', '-C', '-1')
+    yield step('log', '--follow', '--name-status', '--pretty=format:%s', 'target/copy')
     yield step('show', '--format=<%s>', '--name-only', 'HEAD^', 'HEAD', '--', 'dir')
     yield step('log', '--source', '--oneline', 'HEAD', 'HEAD^')
     yield step('log', '--format=%s', '--all-match', '--grep=co', '--grep=ies')
@@ -122,6 +161,14 @@ def copies(r):
     yield step('log', '--diff-filter=d', '--diff-filter=A', '--format=%s', '-1')
     yield step('log', '--diff-filter=A*', '--format=%s', '--name-status')
     yield step('diff', '-Gmissing', '--pickaxe-all', '--name-only', 'HEAD^', 'HEAD')
+    yield step('rev-list', '--children', 'HEAD')
+    yield step('rev-list', '--parents', 'HEAD')
+    r.write('target/edited', b'pending change\n')
+    r.setup('add', 'target/edited')
+    (r.cwd / 'target/edited').unlink()
+    (r.cwd / 'target/copy').unlink()
+    yield step('diff-index', '-m', 'HEAD')
+    yield step('diff-index', '-m', '-p', 'HEAD')
 
 
 def searches(r):
@@ -132,10 +179,24 @@ def searches(r):
     r.setup('commit', '-qm', 'new files')
     yield step('log', '--format=%H', '-i', '-Ssecond')
     yield step('log', '--format=%H', '--grep=first', '-1')
+    yield step('log', '-g', '--pretty=reference')
+    yield step('log', '--pretty=format:%s', '--walk-reflogs', '--', 'a')
+    yield step('log', '--pretty=format:%s', '--walk-reflogs', '--', 'b')
+    yield step('log', '-g', '--graph', '--no-graph')
+    yield step('reflog', '--grep=^new')
+    yield step('-c', 'grep.patternType=fixed', 'reflog', '--grep=...')
+    yield step('format-patch', '--stdout', '--grep=^new', 'HEAD~..')
+    yield step('-c', 'grep.patternType=fixed', 'format-patch', '--grep=...', 'HEAD~..')
+    yield step('format-patch', '--grep=^new', 'HEAD~..')
+    r.setup('tag', '-a', 'v1', '-m', 'base', 'HEAD~')
+    yield step('log', '--format=%(describe:match=v*,abbrev=9)')
     yield step('log', '--format=%H', '--grep=first', '--grep=new')
     yield step('log', '--format=%H', '--invert-grep', '--grep=new')
     yield step('log', '--color=always', '--grep=^new')
     yield step('log', '--format=%H', ':!b')
+    r.write('.gitattributes', b'a custom\nb -custom\n')
+    yield step('log', '--format=%s', '--', ':(attr:custom)a')
+    yield step('log', '--format=%s', '--', ':(attr:custom)b')
     yield step('log', '--format=%H', '-G^second', '--', 'a')
     yield step('diff', '--name-only', '-Ssecond', 'HEAD^', 'HEAD')
     yield step('diff-tree', '-r', '--pretty=oneline', '-GSecond', 'HEAD')
@@ -346,7 +407,7 @@ def ranges(r):
     yield step('-c', 'diff.noprefix=true', 'range-diff', '--notes', '--notes=extra', 'first...second')
 
 
-cases = {'notes-output.mail-body': mail_body, 'notes-output.trailer-format': trailer_format,
+cases = {'notes-output.already-applied': already_applied, 'notes-output.forced-conflict': forced_conflict, 'notes-output.mail-body': mail_body, 'notes-output.trailer-format': trailer_format,
          'notes-output.upstream-mail': upstream_mail, 'notes-output.mail-headers': mail_headers, 'notes-output.multipart': multipart, 'notes-output.binary': binary, 'notes-output.visual-roots': visual_roots, 'notes-output.copies': copies, 'notes-output.combined': combined, 'notes-output.commentary': commentary, 'notes-output.highlighting': highlighting, 'notes-output.external': external, 'notes-output.conversion': conversion,
          'notes-output.graph': graph, 'notes-output.local-description': local_description, 'notes-output.ranges': ranges, 'notes-output.words': words, 'notes-output.searches': searches, 'notes-output.distribution': distribution,
          'notes-output.no-index': no_index}

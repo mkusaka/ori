@@ -456,7 +456,7 @@ pub(super) fn materialize<H: HashKind>(
     tree: &Worktree,
     plan: &Plan<'_, H>,
 ) -> Result<Vec<StatData>> {
-    materialize_paths(ctx, store, prepared, tree, plan, None)?
+    materialize_paths(ctx, store, prepared, tree, plan, None, &mut Default::default())?
         .ok_or_else(|| Error::invalid("filter did not return all delayed blobs"))
 }
 
@@ -506,6 +506,7 @@ pub(super) fn materialize_paths<H: HashKind>(
     tree: &Worktree,
     plan: &Plan<'_, H>,
     summary: Option<&str>,
+    session: &mut fori_work::SmudgeFilters,
 ) -> Result<Option<Vec<StatData>>> {
     let mut failed = 0usize;
     let Prepared { source, recipes, reference, delay } = prepared;
@@ -519,7 +520,7 @@ pub(super) fn materialize_paths<H: HashKind>(
     }
     let mut reader = store.reader();
     let mut filters = fori_work::SmudgeFilters::default();
-    let mut pending = fori_work::checkout::Delayed::default();
+    let mut pending = fori_work::checkout::Delayed::with_filters(std::mem::take(session));
     let mut slot = 0;
     let treeish = source.map(|id| id.hex());
     let mut page = Batch::new(8 * 1024 * 1024);
@@ -600,7 +601,7 @@ pub(super) fn materialize_paths<H: HashKind>(
         }
         writer.write_ready(&bodies, &delayed)
     })?;
-    let omitted = pending.finish_counted(|filters, slot| {
+    let (omitted, resumed) = pending.finish_reusing(|filters, slot| {
         let invalid = || Error::invalid("invalid delayed filter slot");
         let &(path, item) = plan.files.get(slot).ok_or_else(invalid)?;
         let driver = recipes.get(slot).and_then(|r| r.1.as_deref()).ok_or_else(invalid)?;
@@ -615,6 +616,7 @@ pub(super) fn materialize_paths<H: HashKind>(
         *stats.get_mut(slot).ok_or_else(invalid)? = tree.write_delayed(plan, slot, &stats, &data)?;
         Ok(())
     })?;
+    *session = resumed;
     let failures = failed.saturating_add(omitted);
     if let Some(source) = summary {
         let n = plan.files.len().saturating_sub(failures);

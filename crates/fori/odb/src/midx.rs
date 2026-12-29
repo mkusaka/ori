@@ -102,6 +102,10 @@ impl ReadPolicy {
     }
 }
 
+fn display_path(path: &Path) -> &Path {
+    std::env::current_dir().ok().and_then(|cwd| path.strip_prefix(cwd).ok()).unwrap_or(path)
+}
+
 impl MultiIndex {
     #[cfg(test)]
     pub(super) fn bytes_read(&self) -> usize {
@@ -112,7 +116,14 @@ impl MultiIndex {
     }
 
     fn read<H: HashKind>(dir: &Path, indexes: &[Index<H>], report: Option<fn(&str)>) -> Result<Option<Self>> {
-        let Some(data) = Table::open(&dir.join("multi-pack-index"))? else { return Ok(None) };
+        let path = dir.join("multi-pack-index");
+        let Some(data) = Table::open(&path)? else { return Ok(None) };
+        if let Some(report) = report
+            && data.len() < 12 + H::LEN
+        {
+            report(&format!("multi-pack-index file {} is too small", display_path(&path).display()));
+            return Ok(None);
+        }
         let header = data.read::<12>(0)?;
         let [a, b, c, d, version, hash, chunks, bases] = bytes(&header, 0)?;
         let signature = u32::from_be_bytes([a, b, c, d]);
@@ -250,9 +261,7 @@ impl MultiIndex {
         let slot = word(&pair, 0)?;
         let Some(pack) = *self.packs.get(slot).ok_or_else(invalid)? else {
             if let Some(Unavailable { report, pack }) = self.unavailable.get(&slot) {
-                let cwd = std::env::current_dir().ok();
-                let file = cwd.as_ref().and_then(|p| pack.strip_prefix(p).ok()).unwrap_or(pack);
-                report(&format!("packfile {} index unavailable", file.display()));
+                report(&format!("packfile {} index unavailable", display_path(pack).display()));
             }
             return Ok(None);
         };

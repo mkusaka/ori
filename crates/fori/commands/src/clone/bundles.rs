@@ -1,7 +1,7 @@
 //! An explicit bundle seeds negotiation, never the clone's branch mapping.
 use super::{Context, Error, HashKind, Id, Result, receive, transfer};
 use crate::bundle::Source;
-use fori_core::{FileMode, TempFile};
+use crate::effects::download::Download;
 use fori_net::endpoint::Endpoint;
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore};
 use fori_repo::Config;
@@ -29,21 +29,32 @@ pub(super) fn prepare(config: &Config, cwd: &Path, uri: &[u8], dest: &Path) -> R
 }
 
 fn load(config: &Config, cwd: &Path, uri: &[u8], dest: &Path, after: u64) -> Result<Option<Seed>> {
-    let Some(first) = resource(config, cwd, uri, dest)? else { return Ok(None) };
+    let Some(first) = resource(config, cwd, uri, dest, false)? else { return Ok(None) };
+    collect(config, cwd, Some(uri), dest, after, first).map(Some)
+}
+
+pub(super) fn advertised(config: &Config, cwd: &Path, url: &[u8], dest: &Path, lines: &[Vec<u8>]) -> Result<Seed> {
+    // A server response is never a URL to persist in local config.
+    let base = [transfer::anonymize(url).as_ref(), b"/"].concat();
+    let list = list::advertised(&base, lines)?;
+    collect(config, cwd, None, dest, 0, Resource::List(list))
+}
+
+fn collect(config: &Config, cwd: &Path, uri: Option<&[u8]>, dest: &Path, after: u64, first: Resource) -> Result<Seed> {
     let mut sources = Vec::new();
     let mut track = None;
     match first {
         Resource::Bundle(source) => sources.push((0, source)),
         Resource::List(list) => {
             if list.tokens {
-                track = Some(uri.to_vec());
+                track = uri.map(<[u8]>::to_vec);
             }
             let mut bytes = 0u64;
             for (token, url) in list.entries {
                 if list.tokens && token <= after {
                     break;
                 }
-                let Some(Resource::Bundle(source)) = resource(config, cwd, &url, dest)? else { continue };
+                let Some(Resource::Bundle(source)) = resource(config, cwd, &url, dest, true)? else { continue };
                 bytes = bytes.saturating_add(
                     source.pack.get_ref().metadata().map_err(|e| Error::io("stat bundle", dest, e))?.len(),
                 );
@@ -60,10 +71,10 @@ fn load(config: &Config, cwd: &Path, uri: &[u8], dest: &Path, after: u64) -> Res
             }
         }
     }
-    Ok(Some(Seed { sources, track }))
+    Ok(Seed { sources, track })
 }
 
-fn resource(config: &Config, cwd: &Path, uri: &[u8], dest: &Path) -> Result<Option<Resource>> {
+fn resource(config: &Config, cwd: &Path, uri: &[u8], dest: &Path, child: bool) -> Result<Option<Resource>> {
     if uri.starts_with(b"http://") {
         // Match bundle-uri.c's remote-helper line restrictions even though our IPC is binary.
         if uri.iter().any(|c| c.is_ascii_whitespace()) {
@@ -80,10 +91,14 @@ fn resource(config: &Config, cwd: &Path, uri: &[u8], dest: &Path) -> Result<Opti
     let path = match Endpoint::parse(uri)? {
         Endpoint::Local(path) | Endpoint::File(path) => cwd.join(path),
         Endpoint::Http => {
-            let settings = transfer::http::authenticated(config, cwd, uri)?;
+            let mut settings = transfer::http::authenticated(config, cwd, uri)?;
+            if child {
+                // A list member cannot redirect outside the checked origin.
+                settings.follow = 0;
+            }
             temp = {
-                let mut file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
-                if settings.download(cwd, &transfer::anonymize(uri), &mut file).is_err() {
+                let mut file = Download::bundle()?;
+                if file.receive(settings, cwd, uri).is_err() {
                     eprintln!("warning: failed to download bundle from URI");
                     return Ok(None);
                 }
@@ -241,7 +256,13 @@ fn unbundle<H: HashKind>(
             // Git refs: missing target diagnostic.
             eprintln!("error: trying to write ref '{}' with nonexistent object {hex}", String::from_utf8_lossy(name));
         } else {
-            eprintln!("warning: cannot unbundle: {err}");
+            let detail = match err.reason() {
+                fori_core::Reason::Corrupt(key) if key != "nulInHeader" => {
+                    fori_odb::Inspection::<H>::diagnostic(&err, &[])
+                }
+                _ => err.to_string(),
+            };
+            eprintln!("warning: cannot unbundle: {detail}");
         }
         return Ok(Vec::new());
     }

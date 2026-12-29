@@ -1,0 +1,216 @@
+//! Preflight every mail before detaching. Only clean patches with no
+//! three-way output can use the ordinary checkout path.
+use super::{Session, publish};
+use crate::{
+    Context, ExitStatus,
+    effects::{
+        hooks::Hook,
+        sequence::{self as state, Apply},
+    },
+    pretty::Person,
+    sequence::{
+        Ready, Replay, message,
+        rebase::{self, Chain, Outcome},
+    },
+    switch,
+};
+use fori_core::{Error, HashKind, Id, Result};
+use fori_history::Commit;
+
+pub(super) struct Mail {
+    raw: Vec<u8>,
+    script: Vec<u8>,
+    author: Vec<u8>,
+    patch: Vec<u8>,
+}
+
+pub(in crate::sequence::rebase) struct Series {
+    mails: Vec<Mail>,
+    tail: Vec<Vec<u8>>,
+    quiet: bool,
+}
+
+impl Series {
+    pub(in crate::sequence::rebase) fn prepare<H: HashKind>(
+        ctx: &mut Context<'_>,
+        machine: &Replay<'_, H>,
+        chain: &Chain<H>,
+        ids: &[Id<H>],
+        quiet: bool,
+    ) -> Result<Self> {
+        for event in ["applypatch-msg", "pre-applypatch", "post-applypatch"] {
+            if rebase::has_hook(ctx, event)? {
+                return Err(Error::unsupported("apply rebase hooks"));
+            }
+        }
+        let mut budget = crate::bounded::Budget::new(128 << 20);
+        let mut mails = Vec::new();
+        let mut buf = Vec::new();
+        let mut tail = Vec::new();
+        let mut picks = ids.iter().enumerate().peekable();
+        while let Some((i, &id)) = picks.next() {
+            let mut raw = crate::format_patch::rebase_mail(ctx, id)?;
+            // The separator between messages belongs to the preceding mail.
+            if picks.peek().is_some() {
+                raw.push(b'\n');
+            }
+            budget.charge(raw.len())?;
+            let Some(pick) = chain.picks.get(i) else {
+                tail.push(raw);
+                continue;
+            };
+            if matches!(pick.commit, Outcome::Drop | Outcome::Empty(_)) {
+                return Err(Error::unsupported("empty apply patch"));
+            }
+            let mail = Mail::prepare(ctx, machine, (id, raw), &pick.plan, quiet, &mut buf)?;
+            budget.charge(mail.patch.len())?;
+            mails.push(mail);
+        }
+        Ok(Self { mails, tail, quiet })
+    }
+}
+
+impl Mail {
+    pub(super) fn prepare<H: HashKind>(
+        ctx: &Context<'_>,
+        machine: &Replay<'_, H>,
+        (id, raw): (Id<H>, Vec<u8>),
+        step: &super::plan::Prepared<H>,
+        quiet: bool,
+        buf: &mut Vec<u8>,
+    ) -> Result<Self> {
+        machine.objects.read(&id, buf)?;
+        let original = Commit::<H>::parse(buf)?;
+        if !step.merged.plan.clean() && !quiet {
+            super::conflict::check(machine, step, original.tree)?;
+        } else if !step.merged.plan.clean() || !step.output.is_empty() {
+            return Err(Error::unsupported("apply rebase requires three-way resolution"));
+        }
+        let author = original
+            .headers()
+            .find_map(|h| h.value(b"author"))
+            .ok_or_else(|| Error::corrupt("missing rebase author"))?
+            .to_vec();
+        let person = Person::parse(buf, b"author ");
+        let mut date = Vec::new();
+        crate::for_each_ref::object::date_value(person.date, b"default", &mut date)?;
+        let mut script = Vec::new();
+        for (key, value) in [("NAME", person.name), ("EMAIL", person.email), ("DATE", date.as_slice())] {
+            script.extend_from_slice(format!("GIT_AUTHOR_{key}='").as_bytes());
+            for &c in value {
+                if c == b'\'' {
+                    script.extend_from_slice(b"'\\''");
+                } else {
+                    script.push(c);
+                }
+            }
+            script.extend_from_slice(b"'\n");
+        }
+        let mut patch = Vec::new();
+        crate::diff_tree::LogDiff::parse(
+            ctx,
+            &["-p".into(), "--full-index".into(), "--no-renames".into(), "--default-prefix".into()],
+        )?
+        .render(machine.objects, machine.minimum, Some(step.base), original.tree, &mut patch)?;
+        Ok(Self { raw, script, author, patch })
+    }
+
+    pub(super) fn stage<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        machine: &Replay<'_, H>,
+        id: Id<H>,
+        text: &[u8],
+    ) -> Result<()> {
+        Apply::save(ctx, "author-script", &self.script)?;
+        Apply::save(ctx, "final-commit", text)?;
+        Apply::save(ctx, "original-commit", format!("{id}\n").as_bytes())?;
+        state::set_operation(ctx, machine.objects, machine.refs, b"REBASE_HEAD", id)?;
+        Apply::save(ctx, "patch", &self.patch)
+    }
+}
+
+impl Series {
+    fn open<H: HashKind>(&self, ctx: &Context<'_>, onto: Id<H>, signoff: bool) -> Result<()> {
+        Apply::create(ctx)?;
+        let messages = self.mails.iter().map(|mail| &mail.raw).chain(&self.tail);
+        for (i, raw) in messages.enumerate() {
+            Apply::save(ctx, &format!("{:04}", i.saturating_add(1)), raw)?;
+        }
+        for name in ["apply-opt", "quoted-cr", "scissors", "rebasing"] {
+            Apply::save(ctx, name, b"")?;
+        }
+        Apply::save(ctx, "sign", if signoff { b"t\n" } else { b"f\n" })?;
+        for name in ["keep", "messageid"] {
+            Apply::save(ctx, name, b"f\n")?;
+        }
+        for name in ["threeway", "utf8"] {
+            Apply::save(ctx, name, b"t\n")?;
+        }
+        Apply::save(ctx, "quiet", if self.quiet { b"t\n" } else { b"f\n" })?;
+        Apply::save(ctx, "abort-safety", format!("{onto}\n").as_bytes())?;
+        Apply::save(ctx, "next", b"1\n")?;
+        Apply::save(ctx, "last", format!("{}\n", self.mails.len().saturating_add(self.tail.len())).as_bytes())
+    }
+}
+
+impl<H: HashKind> Session<'_, H> {
+    pub(in crate::sequence::rebase) fn start(
+        self,
+        ctx: &mut Context<'_>,
+        machine: &Replay<'_, H>,
+        action: &[u8],
+        series: Series,
+        chain: Chain<H>,
+        notes: crate::notes::rewrite::Rewrite,
+    ) -> Result<ExitStatus> {
+        let Self { dir, branch, original, onto, before: Ready { mut tip, mut tree } } = self;
+        let mut rewritten = Vec::new();
+        series.open(ctx, onto, machine.opts.signoff)?;
+        for (i, (pick, mail)) in chain.picks.into_iter().zip(series.mails).enumerate() {
+            let id = pick.source;
+            let step = pick.plan;
+            mail.stage(ctx, machine, id, &step.text)?;
+            if !series.quiet {
+                ctx.line(&[b"Applying: ".as_slice(), message::subject(&step.text)].concat())?;
+            }
+            step.install(machine.objects, &chain.pending)?;
+            if !step.merged.plan.clean() {
+                if machine.opts.signoff {
+                    Apply::save(ctx, "signoff", b"--signoff\n")?;
+                }
+                Apply::save(ctx, "head-name", &[branch, b"\n"].concat())?;
+                Apply::save(ctx, "orig-head", format!("{original}\n").as_bytes())?;
+                Apply::save(ctx, "onto", format!("{onto}\n").as_bytes())?;
+                return super::conflict::stop(ctx, machine, tree, &step, i.saturating_add(1));
+            }
+            if !switch::transition(
+                ctx,
+                machine.objects,
+                Some(tree),
+                step.merged.root,
+                (switch::Operation::ApplyPatch, switch::Ignored::Preserve),
+                true,
+            )? {
+                return Ok(ExitStatus::Failure);
+            }
+            tree = step.merged.root;
+            tip = publish(ctx, machine, action, tip, tree, &mail.author, &step.text)?;
+            rebase::rewrite(&mut rewritten, id, tip);
+            Apply::save(ctx, "rewritten", &rewritten)?;
+            for name in ["author-script", "final-commit", "original-commit"] {
+                state::discard(ctx, &format!("rebase-apply/{name}"))?;
+            }
+            state::operation_head(ctx, machine.refs, b"REBASE_HEAD", None)?;
+            Apply::save(ctx, "abort-safety", format!("{tip}\n").as_bytes())?;
+            Apply::save(ctx, "next", format!("{}\n", i.saturating_add(2)).as_bytes())?;
+        }
+        notes.publish(ctx, machine.refs, machine.objects, &rewritten, "Notes added by 'git notes copy'")?;
+        let _ = ctx.hook(Hook::Rebased(&rewritten));
+        rebase::finish_branch(ctx, machine.refs, action, branch, original, onto, tip)?;
+        state::operation_head(ctx, machine.refs, b"REBASE_HEAD", None)?;
+        state::finish_merge(ctx, machine.refs)?;
+        state::retire_rebase(dir)?;
+        Ok(ExitStatus::Success)
+    }
+}

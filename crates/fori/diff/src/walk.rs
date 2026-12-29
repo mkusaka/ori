@@ -25,6 +25,19 @@ pub fn tree_to_tree_with_limit<H: HashKind>(
     walk(store, old, new, &mut Vec::new(), &mut emit, max_depth, &mut Vec::new())
 }
 
+/// Emit a changed directory as one entry when the caller stops descent.
+/// The repository depth limit still guards every tree actually read.
+pub fn tree_to_tree_bounded<H: HashKind>(
+    store: &impl ReadTrees<H>,
+    old: Option<Id<H>>,
+    new: Option<Id<H>>,
+    max_depth: usize,
+    descend: impl Fn(&[u8]) -> bool,
+    mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
+) -> Result<()> {
+    walk_selected(store, (old, new), &mut Vec::new(), &mut emit, max_depth, &mut Vec::new(), descend)
+}
+
 pub(super) type Buffers = (Vec<u8>, Vec<u8>);
 
 struct Frame {
@@ -61,9 +74,11 @@ impl Frame {
         &mut self,
         path: &mut Vec<u8>,
         emit: &mut impl FnMut(Change<'_, H>) -> Result<()>,
+        display_duplicates: bool,
+        descend: &impl Fn(&[u8]) -> bool,
     ) -> Result<Option<Pair<H>>> {
-        let mut left = Side::resume(&self.buffers.0, &mut self.left)?;
-        let mut right = Side::resume(&self.buffers.1, &mut self.right)?;
+        let mut left = Side::resume(&self.buffers.0, &mut self.left, display_duplicates)?;
+        let mut right = Side::resume(&self.buffers.1, &mut self.right, display_duplicates)?;
         loop {
             let order = match (left.head, right.head) {
                 (None, None) => return Ok(None),
@@ -79,7 +94,7 @@ impl Frame {
             let entry = before.or(after).ok_or_else(bad)?;
             path.truncate(self.base);
             path.extend_from_slice(entry.name);
-            if entry.item.mode == DIRECTORY {
+            if entry.item.mode == DIRECTORY && descend(path) {
                 path.push(b'/');
                 return Ok(Some((before.map(|e| e.item.id), after.map(|e| e.item.id))));
             }
@@ -94,9 +109,10 @@ struct Side<'a, H: HashKind> {
     remaining: &'a mut usize,
 }
 impl<'a, H: HashKind> Side<'a, H> {
-    fn resume(bytes: &'a [u8], remaining: &'a mut usize) -> Result<Self> {
+    fn resume(bytes: &'a [u8], remaining: &'a mut usize, display_duplicates: bool) -> Result<Self> {
         let start = bytes.len().checked_sub(*remaining).ok_or_else(bad)?;
         let mut iter = TreeIter::new(bytes.get(start..).ok_or_else(bad)?);
+        iter.display_duplicates = display_duplicates;
         let head = iter.next().transpose()?;
         Ok(Self { iter, head, remaining })
     }
@@ -108,14 +124,26 @@ impl<'a, H: HashKind> Side<'a, H> {
     }
 }
 
-pub(super) fn walk<H: HashKind>(
-    store: &impl ReadTrees<H>,
+pub(super) fn walk<H: HashKind, R: ReadTrees<H>>(
+    store: &R,
     old: Option<Id<H>>,
     new: Option<Id<H>>,
     path: &mut Vec<u8>,
     emit: &mut impl FnMut(Change<'_, H>) -> Result<()>,
     max_depth: usize,
     pool: &mut Vec<Buffers>,
+) -> Result<()> {
+    walk_selected(store, (old, new), path, emit, max_depth, pool, |_| true)
+}
+
+fn walk_selected<H: HashKind, R: ReadTrees<H>>(
+    store: &R,
+    (old, new): Pair<H>,
+    path: &mut Vec<u8>,
+    emit: &mut impl FnMut(Change<'_, H>) -> Result<()>,
+    max_depth: usize,
+    pool: &mut Vec<Buffers>,
+    descend: impl Fn(&[u8]) -> bool,
 ) -> Result<()> {
     if old == new {
         return Ok(());
@@ -134,7 +162,7 @@ pub(super) fn walk<H: HashKind>(
             stack.push(Frame::load(store, pair, path.len(), pool.pop().unwrap_or_default())?);
         }
         let Some(frame) = stack.last_mut() else { break };
-        next = frame.visit(path, emit)?;
+        next = frame.visit(path, emit, R::DISPLAY_DUPLICATES, &descend)?;
         if next.is_none() {
             pool.push(stack.pop().ok_or_else(bad)?.buffers);
         }
@@ -190,6 +218,29 @@ mod tests {
         assert!(tree_to_tree(&Deep, None, Some(tree(2049)), |_| Ok(())).is_err());
         Ok(())
     }
+    #[test]
+    fn repeated_paths_are_display_only() -> Result<()> {
+        struct Repeated<const DISPLAY: bool>;
+        impl<const DISPLAY: bool> ReadTrees<Sha1> for Repeated<DISPLAY> {
+            const DISPLAY_DUPLICATES: bool = DISPLAY;
+            fn read_tree(&self, id: Id<Sha1>, out: &mut Vec<u8>) -> Result<()> {
+                for _ in 0..2 {
+                    append_entry(out, TreeEntry { item: Item { mode: 0o100644, id }, name: b"same" })?;
+                }
+                Ok(())
+            }
+        }
+        assert!(tree_to_tree(&Repeated::<false>, None, Some(tree(1)), |_| Ok(())).is_err());
+        let mut count = 0;
+        tree_to_tree(&Repeated::<true>, None, Some(tree(1)), |change| {
+            assert_eq!(change.path, b"same");
+            count += 1;
+            Ok(())
+        })?;
+        assert_eq!(count, 2);
+        Ok(())
+    }
+
     #[test]
     fn sortedness_is_checked_across_directory_descent() {
         struct BadOrder;

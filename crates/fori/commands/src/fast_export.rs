@@ -8,12 +8,22 @@ use fori_odb::{ObjectStore, Reader};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+mod cache;
+mod filter;
 mod marks;
 mod signatures;
 use signatures::Mode;
 use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
+
+#[derive(Default, PartialEq)]
+enum Reencode {
+    #[default]
+    Abort,
+    Keep,
+    Utf8,
+}
 
 #[derive(Default)]
 struct Options<'a> {
@@ -27,7 +37,12 @@ struct Options<'a> {
     commits: Mode,
     import: Option<(PathBuf, bool)>,
     export: Option<PathBuf>,
-    keep_encoding: bool,
+    reencode: Reencode,
+    paths: Vec<Vec<u8>>,
+    filtered: filter::Tags,
+    literal_after: Option<usize>,
+    first_parent: bool,
+    refspec: Option<(&'a [u8], &'a [u8])>,
     quote: bool,
     args: Vec<&'a [u8]>,
 }
@@ -35,8 +50,71 @@ struct Options<'a> {
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts =
         Options { commits: Mode::Strip, quote: ctx.repo.config.boolean("core.quotepath", true)?, ..Default::default() };
-    for arg in args {
+    let mut args_iter = args.iter();
+    while let Some(arg) = args_iter.next() {
         match arg.as_bytes() {
+            b"--" => {
+                // parse-options consumes the first separator. The revision
+                // parser can still see traversal flags or its own separator.
+                let mut literal = opts.literal_after.is_some();
+                for path in args_iter {
+                    let path = path.as_bytes();
+                    if !literal && opts.paths.is_empty() {
+                        match path {
+                            b"--" => {
+                                literal = true;
+                                continue;
+                            }
+                            b"--first-parent" => {
+                                opts.first_parent = true;
+                                continue;
+                            }
+                            b"--reverse" if opts.first_parent => continue,
+                            p if p.starts_with(b"-") => return Err(Error::unsupported("fast-export revision option")),
+                            _ => (),
+                        }
+                    }
+                    if path.starts_with(b":")
+                        || path.iter().any(|b| b"*?[\\".contains(b))
+                        || path.split(|&b| b == b'/').any(|p| matches!(p, b"" | b"." | b".."))
+                        || ctx.repo.layout.worktree.as_ref().is_some_and(|root| root != &ctx.cwd)
+                    {
+                        return Err(Error::unsupported("fast-export nonliteral pathspec"));
+                    }
+                    if !literal && ctx.cwd.join(OsStr::from_bytes(path)).symlink_metadata().is_err() {
+                        if !opts.paths.is_empty() {
+                            return Err(Error::unsupported("fast-export path not in worktree"));
+                        }
+                        opts.args.push(path);
+                        continue;
+                    }
+                    opts.paths.push(path.to_vec());
+                }
+                break;
+            }
+            name if opts.literal_after.is_some() => opts.args.push(name),
+            b"--end-of-options" => opts.literal_after = Some(opts.args.len()),
+            b"--tag-of-filtered-object=rewrite" => opts.filtered = filter::Tags::Rewrite,
+            b"--tag-of-filtered-object=drop" => opts.filtered = filter::Tags::Drop,
+            b"--tag-of-filtered-object=abort" => opts.filtered = filter::Tags::Abort,
+            b"--first-parent" => opts.first_parent = true,
+            b"--refspec" => {
+                let spec = args_iter.next().ok_or_else(invalid)?.as_bytes();
+                let mut parts = spec.splitn(2, |&b| b == b':');
+                let from = parts.next().ok_or_else(invalid)?;
+                let to = parts.next().ok_or_else(invalid)?;
+                if opts.refspec.is_some()
+                    || !to.starts_with(b"refs/")
+                    || !from.is_empty() && !from.starts_with(b"refs/")
+                {
+                    return Err(Error::unsupported("fast-export refspec"));
+                }
+                fori_refs::RefName::new(to)?;
+                if !from.is_empty() {
+                    fori_refs::RefName::new(from)?;
+                }
+                opts.refspec = Some((from, to));
+            }
             b"--show-original-ids" => opts.original = true,
             b"--full-tree" => opts.full = true,
             b"--use-done-feature" => opts.done = true,
@@ -57,8 +135,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
                 opts.import = Some((ctx.cwd.join(OsStr::from_bytes(name)), optional));
             }
-            b"--reencode=no" => opts.keep_encoding = true,
-            b"--reencode=abort" => opts.keep_encoding = false,
+            b"--reencode=no" => opts.reencode = Reencode::Keep,
+            b"--reencode=yes" => opts.reencode = Reencode::Utf8,
+            b"--reencode=abort" => opts.reencode = Reencode::Abort,
             flag if flag.starts_with(b"--signed-commits=") => {
                 opts.commits = Mode::parse(flag.strip_prefix(b"--signed-commits=").ok_or_else(invalid)?)?
             }
@@ -70,6 +149,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             flag if flag.starts_with(b"-") => return Err(Error::unsupported("fast-export option or pathspec")),
             arg => opts.args.push(arg),
         }
+    }
+    if !opts.paths.is_empty() && opts.import.is_some() {
+        opts.full = true;
     }
     // Only the bare invocation is usage. An option-only invocation has
     // an empty revision set and can still emit the done protocol.
@@ -135,8 +217,9 @@ impl<H: HashKind> Sources<H> {
     fn gather(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options<'_>) -> Result<Self> {
         let mut sources = Self::default();
         let refs = revision::refs::<H>(&ctx.repo.layout)?;
-        for &arg in &opts.args {
+        for (index, &arg) in opts.args.iter().enumerate() {
             let prefix: &[u8] = match arg {
+                _ if opts.literal_after.is_some_and(|n| index >= n) => b"",
                 b"--all" => b"refs/",
                 b"--branches" => b"refs/heads/",
                 b"--tags" => b"refs/tags/",
@@ -173,8 +256,26 @@ impl<H: HashKind> Sources<H> {
                 sources.excluded.push(ranges::commit(ctx, store, left)?);
                 name = rest.strip_prefix(b"..").filter(|s| !s.is_empty()).unwrap_or(b"HEAD");
             }
-            let rev = revision::resolve::<H>(ctx, name)?;
+            let rev = revision::resolve::<H>(ctx, name).map_err(|err| {
+                if matches!(err.reason(), fori_core::Reason::Invalid(message) if message == "Needed a single revision") {
+                    Error::invalid(format!("ambiguous argument '{}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'", String::from_utf8_lossy(arg)))
+                } else { err }
+            })?;
             sources.add(store, rev.name.as_deref().unwrap_or(name), rev.id)?;
+        }
+        if let Some((from, to)) = opts.refspec {
+            if from.is_empty() {
+                sources.extra.insert(to.to_vec(), Id::null());
+            } else {
+                for name in sources.names.iter_mut().chain(sources.tags.iter_mut().map(|(name, _)| name)) {
+                    if name == from {
+                        *name = to.to_vec();
+                    }
+                }
+                if let Some(id) = sources.extra.remove(from) {
+                    sources.extra.insert(to.to_vec(), id);
+                }
+            }
         }
         Ok(sources)
     }
@@ -192,8 +293,13 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
     } else {
         0
     };
-    let mut history = ranges::history(ctx, &store)?;
-    let order = fori_history::Options { order: Order::Topo, ..Default::default() };
+    let overrides = ranges::replacements(ctx)?;
+    let retain = overrides.allows_graph() && sources.names.len() == 1;
+    let mut history = ranges::history_with(ctx, &store, overrides)?;
+    if opts.first_parent && !opts.paths.is_empty() {
+        return Err(Error::unsupported("first-parent path export"));
+    }
+    let order = fori_history::Options { order: Order::Topo, first_parent: opts.first_parent, ..Default::default() };
     let mut commits = Vec::new();
     // Source labels follow discovery, not output order. A newer side tip
     // can discover a shared ancestor before an older merge that precedes
@@ -214,16 +320,25 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         }
     }
     commits.clear();
-    for id in history.excluding(&sources.tips, &sources.excluded, order)? {
+    let mut bodies = cache::Bodies::default();
+    let retain = retain && opts.paths.is_empty() && history.graph().is_none();
+    let mut walk = history.excluding(&sources.tips, &sources.excluded, order)?;
+    if retain {
+        bodies.collect(&mut walk, &mut commits)?;
+    }
+    for id in walk {
         commits.push(id?);
     }
+    let mut bypass = filter::Bypass::default();
+    bypass.prune(&mut history, &sources, &opts.paths, &mut commits)?;
     // Reuse the pinned pack descriptor and decompression buffers across
     // all tree walks, including both sides of each parent comparison.
-    let trees = Trees::new(&store);
+    let trees = cache::Roots::new(Trees::new(&store));
     let mut stream = Stream {
         reader: store.reader(),
         out: BufWriter::with_capacity(65536, &mut *ctx.out),
         opts,
+        bypass,
         marks,
         table,
         next: initial,
@@ -239,13 +354,19 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
     }
     let mut raw = Vec::new();
     let mut previous = None;
-    for id in commits.into_iter().rev() {
+    for (position, id) in commits.into_iter().enumerate().rev() {
         let index = if sources.names.len() == 1 { 0 } else { *sources.source.get(&id).ok_or_else(invalid)? };
         let name = sources.names.get(index).ok_or_else(invalid)?;
         sources.extra.remove(name);
-        stream.reader.read(&id, &mut raw)?;
-        let commit = Commit::<H>::parse(&raw)?;
-        let base = match commit.parents().next() {
+        let bytes = if let Some(body) = bodies.at(position) {
+            body
+        } else {
+            stream.reader.read(&id, &mut raw)?;
+            &raw
+        };
+        let commit = Commit::<H>::parse(bytes)?;
+        trees.retain(commit.tree);
+        let base = match commit.parents().find_map(|p| stream.bypass.target(p)) {
             Some(parent) if !stream.opts.full => {
                 if let Some((last, tree)) = previous
                     && parent == last
@@ -264,6 +385,7 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         stream.commit(&trees, id, name, &commit, base)?;
     }
     for (name, id) in sources.extra.into_iter().rev() {
+        let id = stream.bypass.target(id).unwrap_or_else(Id::null);
         stream.send(b"reset ")?;
         stream.send(&name)?;
         if let Some(&mark) = stream.marks.get(&id) {
@@ -293,6 +415,7 @@ struct Stream<'a, H: HashKind> {
     reader: Reader<'a, H>,
     out: BufWriter<&'a mut dyn Write>,
     opts: Options<'a>,
+    bypass: filter::Bypass<H>,
     marks: HashMap<Id<H>, u32>,
     table: Option<marks::Table<H>>,
     next: u32,
@@ -335,19 +458,32 @@ impl<H: HashKind> Stream<'_, H> {
     }
     fn commit(
         &mut self,
-        trees: &Trees<'_, H>,
+        trees: &cache::Roots<'_, H>,
         id: Id<H>,
         name: &[u8],
         commit: &Commit<'_, H>,
         base: Option<Id<H>>,
     ) -> Result<()> {
-        if commit.encoding().is_some() && !self.opts.keep_encoding {
-            return Err(Error::invalid("commit has an explicit encoding; use --reencode=no"));
-        }
+        // Only the message is reencoded. Identities and signature headers
+        // are byte strings. On conversion failure preserve both label and data.
+        let converted = match (commit.encoding(), &self.opts.reencode) {
+            (Some(encoding), Reencode::Abort) => {
+                return Err(Error::invalid(format!(
+                    "encountered commit-specific encoding {} in commit {id}; use --reencode=[yes|no] to handle it",
+                    String::from_utf8_lossy(encoding)
+                )));
+            }
+            (Some(encoding), Reencode::Utf8) => encoding_rs::Encoding::for_label(encoding)
+                .and_then(|codec| codec.decode_without_bom_handling_and_without_replacement(commit.message())),
+            _ => None,
+        };
         self.paths.clear();
         self.changes.clear();
         let base = if self.opts.full { None } else { base };
         tree_to_tree(trees, base, Some(commit.tree), |change| {
+            if !filter::includes(&self.opts.paths, change.path) {
+                return Ok(());
+            }
             if let Some(item) = change.after
                 && item.mode != 0o160000
             {
@@ -358,7 +494,7 @@ impl<H: HashKind> Stream<'_, H> {
             self.changes.push((start..self.paths.len(), change.after));
             Ok(())
         })?;
-        if commit.parents().next().is_none() {
+        if commit.parents().find_map(|p| self.bypass.target(p)).is_none() {
             self.send(b"reset ")?;
             self.send(name)?;
             self.send(b"\n")?;
@@ -371,6 +507,9 @@ impl<H: HashKind> Stream<'_, H> {
         for key in [b"author".as_slice(), b"committer", b"encoding"] {
             if key == b"encoding" {
                 self.signatures(id, commit)?;
+                if converted.is_some() {
+                    continue;
+                }
             }
             if let Some(value) = commit.headers().find_map(|h| h.value(key)) {
                 self.send(key)?;
@@ -381,11 +520,12 @@ impl<H: HashKind> Stream<'_, H> {
                 return Err(invalid());
             }
         }
-        let msg = commit.message();
+        let msg = converted.as_deref().map_or_else(|| commit.message(), str::as_bytes);
         writeln!(self.out, "data {}", msg.len()).map_err(output_error)?;
         self.send(msg)?;
         let mut prefix = "from";
         for parent in commit.parents() {
+            let Some(parent) = self.bypass.target(parent) else { continue };
             if let Some(mark) = self.marks.get(&parent) {
                 writeln!(self.out, "{prefix} :{mark}").map_err(output_error)?;
             } else if self.opts.reference {
@@ -437,7 +577,24 @@ impl<H: HashKind> Stream<'_, H> {
     fn tag(&mut self, id: Id<H>, name: &[u8], raw: &[u8]) -> Result<()> {
         let tag = Tag::<H>::parse(raw)?;
         let msg = self.opts.tags.message(&tag, id, raw)?;
-        let target = self.marks.get(&tag.target).copied().ok_or_else(|| Error::invalid("tag target not exported"))?;
+        let mut target = self.marks.get(&tag.target).copied();
+        if target.is_none() {
+            match self.opts.filtered {
+                filter::Tags::Abort => return Err(Error::invalid("tag target not exported")),
+                filter::Tags::Drop => return Ok(()),
+                filter::Tags::Rewrite if tag.kind == ObjectKind::Tag && !self.opts.mark_tags => {
+                    return Err(Error::invalid("cannot export nested tags unless --mark-tags is specified."));
+                }
+                filter::Tags::Rewrite => {
+                    let Some(rewritten) = self.bypass.target(tag.target) else {
+                        self.send(b"reset ")?;
+                        self.send(name)?;
+                        return write!(self.out, "\nfrom {}\n\n", Id::<H>::null()).map_err(output_error);
+                    };
+                    target = self.marks.get(&rewritten).copied();
+                }
+            }
+        }
         if tag.kind == ObjectKind::Tag {
             self.send(b"reset ")?;
             self.send(name)?;
@@ -449,7 +606,11 @@ impl<H: HashKind> Stream<'_, H> {
         if self.opts.mark_tags {
             self.mark(id, ObjectKind::Tag)?;
         }
-        writeln!(self.out, "from :{target}").map_err(output_error)?;
+        if let Some(mark) = target {
+            writeln!(self.out, "from :{mark}").map_err(output_error)?;
+        } else {
+            writeln!(self.out, "from {}", tag.target).map_err(output_error)?;
+        }
         self.original(id)?;
         if let Some(tagger) =
             raw.split(|&b| b == b'\n').take_while(|s| !s.is_empty()).find(|s| s.starts_with(b"tagger "))

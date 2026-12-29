@@ -133,6 +133,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut negate = false;
     let mut short = None;
     let mut pending = None;
+    let (mut sha1_index, mut sha256_index) = (None, None);
     let separator = args.iter().any(|arg| arg == "--");
     let mut paths = false;
     let mut args = args.iter();
@@ -198,7 +199,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--symbolic-full-name" => names = Names::Full,
             b"--abbrev-ref" | b"--abbrev-ref=strict" => names = Names::Abbrev,
             b"--git-common-dir" => {
-                if absolute == Some(true) {
+                // commondir is resolved against the gitfile's target, not cwd.
+                let common = ctx.repo.local_env("GIT_COMMON_DIR");
+                let resolved = common.as_deref().map_or_else(
+                    || {
+                        layout.git_dir != layout.common_dir
+                            || ctx.git_dir.as_deref().is_some_and(|p| Path::new(p).is_absolute())
+                    },
+                    |p| Path::new(p).is_absolute(),
+                );
+                if absolute.unwrap_or(resolved) {
                     line(layout.common_dir.as_os_str().as_bytes());
                 } else {
                     line(&relative(&ctx.cwd, &layout.common_dir));
@@ -433,15 +443,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     }
                     continue;
                 }
-                let mut value = match resolve(
-                    ctx,
-                    spec.strip_prefix(b"^").unwrap_or(spec),
-                    short,
-                    names,
-                    Hint::Any,
-                    !quiet,
-                )
-                .or_else(|err| {
+                let arg_spec = spec.strip_prefix(b"^").unwrap_or(spec);
+                let resolved = match ctx.repo.layout.format {
+                    Format::Sha1 => render::<Sha1>(ctx, arg_spec, short, names, Hint::Any, !quiet, &mut sha1_index),
+                    Format::Sha256 => {
+                        render::<Sha256>(ctx, arg_spec, short, names, Hint::Any, !quiet, &mut sha256_index)
+                    }
+                };
+                let mut value = match resolved.or_else(|err| {
                     if short.is_some() || names != Names::Id || !matches!(err.reason(), fori_core::Reason::Missing(_)) {
                         return Err(err);
                     }
@@ -483,8 +492,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         let mut parts = spec.splitn(2, |&b| b == b':');
                         if let (Some(name), Some(path)) = (parts.next(), parts.next()) {
                             let diagnosis = match ctx.repo.layout.format {
-                                Format::Sha1 => diagnose::<Sha1>(ctx, name, path),
-                                Format::Sha256 => diagnose::<Sha256>(ctx, name, path),
+                                Format::Sha1 => diagnose::<Sha1>(ctx, name, path, sha1_index.as_ref()),
+                                Format::Sha256 => diagnose::<Sha256>(ctx, name, path, sha256_index.as_ref()),
                             };
                             if diagnosis
                                 .as_ref()
@@ -553,7 +562,7 @@ fn group_refs<H: HashKind>(
                     Names::Id => row.id.hex().as_bytes().to_vec(),
                     Names::Full => row.name.to_vec(),
                     Names::Symbolic => name.to_vec(),
-                    Names::Abbrev => render::<H>(ctx, row.name, None, names, Hint::Any, false)?,
+                    Names::Abbrev => render::<H>(ctx, row.name, None, names, Hint::Any, false, &mut None)?,
                 };
                 if exclude != negate {
                     value.insert(0, b'^');
@@ -611,39 +620,25 @@ pub(super) fn superproject(ctx: &Context<'_>) -> Result<Option<std::path::PathBu
     Ok(found.then_some(root))
 }
 
-fn diagnose<H: HashKind>(ctx: &Context<'_>, name: &[u8], raw: &[u8]) -> Result<()> {
+fn diagnose<H: HashKind>(
+    ctx: &Context<'_>,
+    name: &[u8],
+    raw: &[u8],
+    index: Option<&crate::stage::Snapshot<H>>,
+) -> Result<()> {
     if name.is_empty() && raw.starts_with(b"/") {
         return Ok(());
     }
-    let (stage, raw) = match raw {
-        [n @ b'0'..=b'3', b':', tail @ ..] if name.is_empty() => (n - b'0', tail),
-        _ => (0, raw),
-    };
+    if name.is_empty() {
+        return revision::diagnose_index(ctx, raw, index);
+    }
     let path = revision::revision_path(ctx, raw)?;
     let text = String::from_utf8_lossy(&path);
     let object = String::from_utf8_lossy(name);
     let prefix = &ctx.repo.layout.prefix;
     let relative = revision::prefix_path(prefix, &path)?;
     let qualified = String::from_utf8_lossy(&relative);
-    let reason = if name.is_empty() {
-        let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-        for candidate in [&*path, relative.as_slice()] {
-            for n in 0..=3 {
-                if snapshot.index.cursor().get(candidate, n)?.is_none_or(|e| e.mode == fori_diff::DIRECTORY) {
-                    continue;
-                }
-                if candidate == path.as_ref() {
-                    return Err(Error::invalid(format!(
-                        "path '{text}' is in the index, but not at stage {stage}\nhint: Did you mean ':{n}:{text}'?"
-                    )));
-                }
-                return Err(Error::invalid(format!(
-                    "path '{qualified}' is in the index, but not '{text}'\nhint: Did you mean ':{n}:{qualified}' aka ':{n}:./{text}'?"
-                )));
-            }
-        }
-        "in the index".to_string()
-    } else {
+    let reason = {
         if let Err(err) = revision::resolve::<H>(ctx, name) {
             if !matches!(err.reason(), fori_core::Reason::Invalid(_)) {
                 return Err(err);
@@ -665,9 +660,6 @@ fn diagnose<H: HashKind>(ctx: &Context<'_>, name: &[u8], raw: &[u8]) -> Result<(
         .is_some_and(|root| root.join(std::ffi::OsStr::from_bytes(&path)).symlink_metadata().is_ok());
     if on_disk {
         return Err(Error::invalid(format!("path '{text}' exists on disk, but not {reason}")));
-    }
-    if name.is_empty() {
-        return Err(Error::invalid(format!("path '{text}' does not exist (neither on disk nor in the index)")));
     }
     Err(Error::invalid(format!("path '{text}' does not exist {reason}")))
 }
@@ -768,8 +760,8 @@ fn resolve(
     report: bool,
 ) -> Result<Vec<u8>> {
     match ctx.repo.layout.format {
-        Format::Sha1 => render::<Sha1>(ctx, spec, short, names, hint, report),
-        Format::Sha256 => render::<Sha256>(ctx, spec, short, names, hint, report),
+        Format::Sha1 => render::<Sha1>(ctx, spec, short, names, hint, report, &mut None),
+        Format::Sha256 => render::<Sha256>(ctx, spec, short, names, hint, report, &mut None),
     }
 }
 
@@ -780,8 +772,12 @@ fn render<H: HashKind>(
     names: Names,
     hint: Hint,
     report: bool,
+    index: &mut Option<crate::stage::Snapshot<H>>,
 ) -> Result<Vec<u8>> {
-    let rev = revision::resolve_as::<H>(ctx, spec, hint, report)?;
+    let rev = match spec.strip_prefix(b":") {
+        Some(path) => revision::index_path(ctx, path, index)?,
+        None => revision::for_output::<H>(ctx, spec, hint, report)?,
+    };
     if report
         && spec.len() >= 4
         && spec.iter().all(u8::is_ascii_hexdigit)

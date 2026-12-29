@@ -4,8 +4,8 @@
 mod graph;
 mod parse;
 mod peel;
-pub use graph::{Filter, Graph, GraphCheck, GraphImage};
-pub use peel::{Peel, peel, peel_with};
+pub use graph::{BloomWrite, Filter, Graph, GraphCheck, GraphImage};
+pub use peel::{Peel, peel, peel_for_cache, peel_with};
 mod reach;
 pub use reach::Counts;
 mod table;

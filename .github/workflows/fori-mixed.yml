@@ -122,6 +122,8 @@ jobs:
     steps:
       - *checkout
       - uses: ./crates/fori/ci
+        with:
+          http: true
       - *trace
       - shell: bash
         env:
@@ -147,6 +149,8 @@ jobs:
     steps:
       - *checkout
       - uses: ./crates/fori/ci
+        with:
+          http: true
       - shell: bash
         run: |
           args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}')

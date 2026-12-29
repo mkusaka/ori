@@ -17,7 +17,13 @@ pub(super) enum Transition<'a> {
 }
 
 impl Transition<'_> {
-    pub(super) fn execute(self, ctx: &super::Command<'_>, path: &Path, display: &Path) -> Result<Outcome> {
+    pub(super) fn execute(
+        self,
+        ctx: &super::Command<'_>,
+        path: &Path,
+        display: &Path,
+        comment: Option<&[u8]>,
+    ) -> Result<Outcome> {
         match self {
             Self::Editor => {
                 super::editor::edit_config(ctx.config, ctx.cwd, path)?;
@@ -25,7 +31,7 @@ impl Transition<'_> {
             }
             Self::Rewrite(request) => {
                 let timeout = ctx.config.integer("core.configlocktimeout", 1000)?;
-                apply_with(path, request, timeout, display)
+                apply_annotated(path, request, timeout, display, comment)
             }
         }
     }
@@ -76,6 +82,16 @@ pub(crate) fn apply(path: &Path, request: Request<'_>) -> Result<Outcome> {
 }
 
 pub(super) fn apply_with(path: &Path, request: Request<'_>, timeout: i64, display: &Path) -> Result<Outcome> {
+    apply_annotated(path, request, timeout, display, None)
+}
+
+fn apply_annotated(
+    path: &Path,
+    request: Request<'_>,
+    timeout: i64,
+    display: &Path,
+    comment: Option<&[u8]>,
+) -> Result<Outcome> {
     let mut target = path.to_owned();
     for _ in 0..5 {
         if !target.is_symlink() {
@@ -115,7 +131,7 @@ pub(super) fn apply_with(path: &Path, request: Request<'_>, timeout: i64, displa
         )));
     }
     let mut output = Vec::with_capacity(bytes.len());
-    let result = rewrite(&bytes, request, &mut output)?;
+    let result = rewrite_annotated(&bytes, request, &mut output, comment)?;
     if result == Outcome::Changed {
         fori_repo::parse(&output, |_, _| Ok(()))?;
         lock.write_all(&output).map_err(|e| Error::io("write config", path, e))?;
@@ -248,6 +264,10 @@ fn continued(line: &[u8]) -> bool {
 }
 
 pub(crate) fn rewrite(bytes: &[u8], request: Request<'_>, out: &mut Vec<u8>) -> Result<Outcome> {
+    rewrite_annotated(bytes, request, out, None)
+}
+
+fn rewrite_annotated(bytes: &[u8], request: Request<'_>, out: &mut Vec<u8>, comment: Option<&[u8]>) -> Result<Outcome> {
     let (key, value, matcher, all, append) = match request {
         Request::Section { old, new } => return rewrite_section(bytes, old, new, false, out),
         Request::Copy { old, new } => return rewrite_section(bytes, old, Some(new), true, out),
@@ -299,7 +319,7 @@ pub(crate) fn rewrite(bytes: &[u8], request: Request<'_>, out: &mut Vec<u8>) -> 
         }
     }
     if let Some(value) = value {
-        pair(field, value, out);
+        pair_annotated(field, value, out, comment);
     }
     out.extend_from_slice(bytes.get(cursor..).ok_or_else(invalid)?);
     Ok(Outcome::Changed)
@@ -364,7 +384,7 @@ fn header(section: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(b"]\n");
 }
 
-pub(super) fn pair(field: &[u8], value: &[u8], out: &mut Vec<u8>) {
+fn pair_annotated(field: &[u8], value: &[u8], out: &mut Vec<u8>, comment: Option<&[u8]>) {
     out.push(b'\t');
     out.extend_from_slice(field);
     out.extend_from_slice(b" = ");
@@ -376,6 +396,15 @@ pub(super) fn pair(field: &[u8], value: &[u8], out: &mut Vec<u8>) {
     escape(value, out);
     if quote {
         out.push(b'"');
+    }
+    if let Some(comment) = comment {
+        // Git config.c:git_config_prepare_comment_string preserves an indented '#'.
+        match comment.iter().position(|b| !matches!(b, b' ' | b'\t')) {
+            Some(0) if comment.starts_with(b"#") => out.push(b' '),
+            Some(i) if comment.get(i) == Some(&b'#') => (),
+            _ => out.extend_from_slice(b" # "),
+        }
+        out.extend_from_slice(comment);
     }
     out.push(b'\n');
 }

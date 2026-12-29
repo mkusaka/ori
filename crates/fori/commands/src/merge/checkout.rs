@@ -13,6 +13,7 @@ pub(crate) struct Overlay<'a, H: HashKind> {
     ours: Id<H>,
     plan: &'a Plan<H>,
     root: Id<H>,
+    objects: &'a ObjectStore<H>,
     labels: Option<[&'a [u8]; 3]>,
 }
 impl<H: HashKind> Overlay<'_, H> {
@@ -59,7 +60,7 @@ impl<H: HashKind> Overlay<'_, H> {
         // An automatic merge-resolve leaves the merged blobs in the index,
         // not a persisted tree or an AUTO_MERGE reference.
         let Some(labels) = self.labels else { return Ok(false) };
-        crate::effects::sequence::auto_merge(ctx, self.root, (!self.plan.clean()).then_some(labels))?;
+        crate::effects::sequence::auto_merge(ctx, self.objects, self.root, (!self.plan.clean()).then_some(labels))?;
         Ok(self.plan.conflicts.is_empty())
     }
 }
@@ -102,7 +103,7 @@ pub(crate) fn automatic<H: HashKind>(
         }
     }
     merged.plan.conflicts = stages;
-    let overlay = Overlay { ours, plan: &merged.plan, root: merged.root, labels: None };
+    let overlay = Overlay { objects, ours, plan: &merged.plan, root: merged.root, labels: None };
     switch::transition_with(
         ctx,
         objects,
@@ -121,7 +122,7 @@ pub(crate) fn installed<H: HashKind>(
     merged: &Merged<H>,
     labels: [&[u8]; 3],
 ) -> Result<bool> {
-    let overlay = Overlay { ours, plan: &merged.plan, root: merged.root, labels: Some(labels) };
+    let overlay = Overlay { objects, ours, plan: &merged.plan, root: merged.root, labels: Some(labels) };
     switch::transition_with(
         ctx,
         objects,

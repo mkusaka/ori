@@ -1,6 +1,7 @@
 use crate::Context;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::TreeIter;
+use fori_history::Overrides;
 use fori_odb::{ObjectStore, Prefix};
 use fori_refs::{Files, RefName, RefStore, Resolved};
 use fori_repo::{Layout, RefStorage};
@@ -17,19 +18,19 @@ pub(super) fn refs<H: HashKind>(layout: &Layout) -> Result<Box<dyn RefStore<H>>>
 /// Use only when the result will not drive an update or verification.
 pub(super) fn display_refs<H: HashKind>(layout: &Layout) -> Result<Box<dyn RefStore<H>>> {
     match layout.ref_storage {
-        RefStorage::Files => refs(layout),
+        RefStorage::Files => Ok(Box::new(Files::new(layout.ref_dirs().0, layout.ref_dirs().1).for_display())),
         RefStorage::Reftable => {
-            Ok(Box::new(fori_refs::Reftable::with_common_dir(&layout.git_dir, &layout.common_dir).for_display()?))
+            Ok(Box::new(fori_refs::Reftable::with_common_dir(layout.ref_dirs().0, layout.ref_dirs().1).for_display()?))
         }
     }
 }
 
 pub(super) fn refs_with_sync<H: HashKind>(layout: &Layout, sync: bool) -> Result<Box<dyn RefStore<H>>> {
     match layout.ref_storage {
-        RefStorage::Files => Ok(Box::new(Files::new(&layout.git_dir, &layout.common_dir).with_fsync(sync))),
-        RefStorage::Reftable => {
-            Ok(Box::new(fori_refs::Reftable::with_common_dir(&layout.git_dir, &layout.common_dir).with_fsync(sync)))
-        }
+        RefStorage::Files => Ok(Box::new(Files::new(layout.ref_dirs().0, layout.ref_dirs().1).with_fsync(sync))),
+        RefStorage::Reftable => Ok(Box::new(
+            fori_refs::Reftable::with_common_dir(layout.ref_dirs().0, layout.ref_dirs().1).with_fsync(sync),
+        )),
     }
 }
 
@@ -255,9 +256,17 @@ pub(super) fn tree<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, buf: &mut V
     }
 }
 
-fn peel<H: HashKind>(objects: &ObjectStore<H>, mut id: Id<H>, want: &[u8], buf: &mut Vec<u8>) -> Result<Id<H>> {
+fn peel<H: HashKind>(
+    objects: &ObjectStore<H>,
+    replacements: &Overrides<H>,
+    mut id: Id<H>,
+    want: &[u8],
+    buf: &mut Vec<u8>,
+) -> Result<Id<H>> {
     for _ in 0..64 {
-        let kind = objects.read(&id, buf)?;
+        // The replacement supplies bytes, not the name printed for ^0.
+        let physical = replacements.resolve(id)?;
+        let kind = objects.read(&physical, buf)?;
         if want == b"object" || kind.name().as_bytes() == want {
             return Ok(id);
         }
@@ -271,7 +280,7 @@ fn peel<H: HashKind>(objects: &ObjectStore<H>, mut id: Id<H>, want: &[u8], buf: 
         } else if want.is_empty() {
             return Ok(id);
         } else if want == b"tree" && kind == ObjectKind::Commit {
-            return tree(objects, id, buf);
+            return tree(objects, physical, buf);
         } else {
             return Err(missing());
         }
@@ -279,8 +288,14 @@ fn peel<H: HashKind>(objects: &ObjectStore<H>, mut id: Id<H>, want: &[u8], buf: 
     Err(Error::corrupt("too many nested tags"))
 }
 
-fn parent<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, n: usize, buf: &mut Vec<u8>) -> Result<Id<H>> {
-    let id = peel(objects, id, b"commit", buf)?;
+fn parent<H: HashKind>(
+    objects: &ObjectStore<H>,
+    replacements: &Overrides<H>,
+    id: Id<H>,
+    n: usize,
+    buf: &mut Vec<u8>,
+) -> Result<Id<H>> {
+    let id = peel(objects, replacements, id, b"commit", buf)?;
     let Some(index) = n.checked_sub(1) else { return Ok(id) };
     let mut lines = buf.split(|c| *c == b'\n');
     lines.next();
@@ -320,7 +335,58 @@ pub(super) fn revision_path<'a>(ctx: &Context<'_>, path: &'a [u8]) -> Result<std
     Ok(name.into())
 }
 
-fn index_path<H: HashKind>(ctx: &Context<'_>, path: &[u8]) -> Result<Revision<H>> {
+/// Diagnose against the same image used for lookup, not the (possibly
+/// still sparse) on-disk index. Never expand a second time for a hint.
+pub(super) fn diagnose_index<H: HashKind>(
+    ctx: &Context<'_>,
+    raw: &[u8],
+    index: Option<&crate::stage::Snapshot<H>>,
+) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let (stage, raw) = match raw {
+        [n @ b'0'..=b'3', b':', tail @ ..] => (n - b'0', tail),
+        _ => (0, raw),
+    };
+    let path = revision_path(ctx, raw)?;
+    let path = path.as_ref();
+    let text = String::from_utf8_lossy(path);
+    let relative = prefix_path(&ctx.repo.layout.prefix, path)?;
+    let qualified = String::from_utf8_lossy(&relative);
+    let Some(snapshot) = index else { return Err(missing()) };
+    for candidate in [path, relative.as_slice()] {
+        for n in 0..=3 {
+            if snapshot.index.cursor().get(candidate, n)?.is_none_or(|e| e.mode == fori_diff::DIRECTORY) {
+                continue;
+            }
+            if candidate == path {
+                return Err(Error::invalid(format!(
+                    "path '{text}' is in the index, but not at stage {stage}\nhint: Did you mean ':{n}:{text}'?"
+                )));
+            }
+            return Err(Error::invalid(format!(
+                "path '{qualified}' is in the index, but not '{text}'\nhint: Did you mean ':{n}:{qualified}' aka ':{n}:./{text}'?"
+            )));
+        }
+    }
+    if ctx
+        .repo
+        .layout
+        .worktree
+        .as_ref()
+        .is_some_and(|root| root.join(std::ffi::OsStr::from_bytes(path)).symlink_metadata().is_ok())
+    {
+        return Err(Error::invalid(format!("path '{text}' exists on disk, but not in the index")));
+    }
+    Err(Error::invalid(format!("path '{text}' does not exist (neither on disk nor in the index)")))
+}
+
+/// A batch keeps the same in-memory index, including any expansion, for
+/// successive :path requests. Never publish the expanded snapshot.
+pub(super) fn index_path<H: HashKind>(
+    ctx: &Context<'_>,
+    path: &[u8],
+    cache: &mut Option<crate::stage::Snapshot<H>>,
+) -> Result<Revision<H>> {
     let (stage, path) = match path {
         [digit @ b'0'..=b'3', b':', rest @ ..] => (digit - b'0', rest),
         [b'/', pattern @ ..] => {
@@ -331,29 +397,31 @@ fn index_path<H: HashKind>(ctx: &Context<'_>, path: &[u8]) -> Result<Revision<H>
         _ => (0, path),
     };
     let path = revision_path(ctx, path)?;
-    let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    if let Some(entry) = image.index.cursor().get(&path, stage)? {
+    if cache.is_none() {
+        *cache = Some(crate::stage::Snapshot::read(&ctx.repo.layout.index_file)?);
+    }
+    let image = cache.as_ref().ok_or_else(missing)?;
+    let mut cursor = image.index.cursor();
+    if let Some(entry) = cursor.get(&path, stage)? {
         if entry.mode == fori_diff::DIRECTORY {
             return Err(missing());
         }
         return Ok(Revision { id: entry.id, mode: Some(entry.mode), name: None });
     }
-    // A sparse directory is a storage detail, not a :path result. Descend
-    // only the relevant tree, without expanding the whole index on disk.
-    if stage == 0 && image.index.extension(b"sdir").is_some() && !path.ends_with(b"/") {
-        let mut cursor = image.index.cursor();
+    // As in index_name_pos, only a lookup beneath a physical sparse
+    // directory requires expanding the index, even for a missing stage.
+    if image.index.has_sparse_directories() {
         for (i, _) in path.iter().enumerate().filter(|(_, c)| **c == b'/') {
-            let (dir, tail) = path.split_at(i.saturating_add(1));
-            let Some(entry) = cursor.get(dir, 0)? else { continue };
-            if entry.mode != fori_diff::DIRECTORY {
-                continue;
+            let (dir, _) = path.split_at(i.saturating_add(1));
+            if cursor.get(dir, 0)?.is_some_and(|e| e.mode == fori_diff::DIRECTORY) {
+                let physical = cache.take().ok_or_else(missing)?;
+                let (expanded, _) = crate::sparse_checkout::expand_snapshot(ctx, physical)?;
+                if ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+                    crate::sparse_checkout::expansion_advice(ctx);
+                }
+                let entry = cache.insert(expanded).index.cursor().get(&path, stage)?.ok_or_else(missing)?;
+                return Ok(Revision { id: entry.id, mode: Some(entry.mode), name: None });
             }
-            let spec = [entry.id.hex().as_bytes(), b":", tail].concat();
-            let rev = resolve::<H>(ctx, &spec)?;
-            if rev.mode != Some(fori_diff::DIRECTORY) {
-                return Ok(rev);
-            }
-            break;
         }
     }
     Err(missing())
@@ -402,12 +470,22 @@ pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revi
     resolve_as(ctx, arg, Hint::Any, false)
 }
 pub(super) fn resolve_as<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint, report: bool) -> Result<Revision<H>> {
-    resolve_using(ctx, arg, hint, report, None)
+    resolve_using(ctx, arg, hint, report, Source::Original)
+}
+
+pub(super) fn for_output<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint, report: bool) -> Result<Revision<H>> {
+    resolve_using(ctx, arg, hint, report, Source::RevParse)
+}
+
+enum Source<'a, H: HashKind> {
+    Original,
+    RevParse,
+    Display(&'a ObjectStore<H>),
 }
 
 /// Keep suffix traversal on the display command's existing object store.
 pub(super) fn resolve_in<H: HashKind>(ctx: &Context<'_>, arg: &[u8], objects: &ObjectStore<H>) -> Result<Revision<H>> {
-    resolve_using(ctx, arg, Hint::Any, false, Some(objects))
+    resolve_using(ctx, arg, Hint::Any, false, Source::Display(objects))
 }
 
 pub(super) fn display_commit<H: HashKind>(
@@ -415,7 +493,7 @@ pub(super) fn display_commit<H: HashKind>(
     arg: &[u8],
     objects: &ObjectStore<H>,
 ) -> Result<Revision<H>> {
-    resolve_using(ctx, arg, Hint::Committish, false, Some(objects))
+    resolve_using(ctx, arg, Hint::Committish, false, Source::Display(objects))
 }
 
 fn resolve_using<H: HashKind>(
@@ -423,7 +501,7 @@ fn resolve_using<H: HashKind>(
     arg: &[u8],
     hint: Hint,
     report: bool,
-    store: Option<&ObjectStore<H>>,
+    source: Source<'_, H>,
 ) -> Result<Revision<H>> {
     // Colons within a reflog clock or a subject search are not tree paths.
     let mut braced = false;
@@ -442,17 +520,21 @@ fn resolve_using<H: HashKind>(
     let spec = parts.next().ok_or_else(missing)?;
     let path = parts.next();
     if spec.is_empty() {
-        return index_path(ctx, path.ok_or_else(missing)?);
+        return index_path(ctx, path.ok_or_else(missing)?, &mut None);
     }
     let boundary = spec.iter().position(|b| matches!(b, b'^' | b'~')).unwrap_or(spec.len());
     let (name, mut suffix) = spec.split_at(boundary);
-    let mut rev = base(ctx, name, hint.context(suffix, path.is_some()), report, store.is_some())?;
+    let mut rev = base(ctx, name, hint.context(suffix, path.is_some()), report, matches!(source, Source::Display(_)))?;
     if suffix.is_empty() && path.is_none() {
         return Ok(rev);
     }
     rev.name = None;
     let owned;
-    let objects = if let Some(objects) = store {
+    let replacements = match source {
+        Source::RevParse => crate::ranges::replacements(ctx)?,
+        _ => Overrides::default(),
+    };
+    let objects = if let Source::Display(objects) = source {
         objects
     } else {
         owned = ctx.objects()?;
@@ -467,10 +549,10 @@ fn resolve_using<H: HashKind>(
             let want = parts.next().ok_or_else(missing)?;
             suffix = parts.next().ok_or_else(missing)?;
             rev.id = if let Some(pattern) = want.strip_prefix(b"/") {
-                let tip = peel(objects, rev.id, b"commit", &mut buf)?;
+                let tip = peel(objects, &replacements, rev.id, b"commit", &mut buf)?;
                 search(ctx, objects, Some(tip), pattern)?
             } else {
-                peel(objects, rev.id, want, &mut buf)?
+                peel(objects, &replacements, rev.id, want, &mut buf)?
             };
             continue;
         }
@@ -478,11 +560,24 @@ fn resolve_using<H: HashKind>(
         let (count, rest) = tail.split_at(digits);
         let n = if count.is_empty() { 1 } else { number(count)? };
         match op {
-            b'^' => rev.id = parent(objects, rev.id, n, &mut buf)?,
-            b'~' if n == 0 => rev.id = peel(objects, rev.id, b"commit", &mut buf)?,
+            b'^' => rev.id = parent(objects, &replacements, rev.id, n, &mut buf)?,
+            b'~' if n == 0 => rev.id = peel(objects, &replacements, rev.id, b"commit", &mut buf)?,
             b'~' => {
-                for _ in 0..n {
-                    rev.id = parent(objects, rev.id, 1, &mut buf)?;
+                // A replacement may point back into its own ancestry.
+                let mut seen = std::collections::HashMap::new();
+                let mut remaining = n;
+                while remaining != 0 {
+                    if replacements.resolve(rev.id)? != rev.id
+                        && let Some(previous) = seen.insert(rev.id, remaining)
+                    {
+                        let period = previous.checked_sub(remaining).ok_or_else(missing)?;
+                        remaining = remaining.checked_rem(period).ok_or_else(missing)?;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                    rev.id = parent(objects, &replacements, rev.id, 1, &mut buf)?;
+                    remaining -= 1;
                 }
             }
             _ => return Err(Error::unsupported("revision suffix")),
@@ -491,7 +586,7 @@ fn resolve_using<H: HashKind>(
     }
     if let Some(path) = path {
         let path = revision_path(ctx, path)?;
-        rev.id = peel(objects, rev.id, b"tree", &mut buf)?;
+        rev.id = peel(objects, &replacements, rev.id, b"tree", &mut buf)?;
         let mut parts = path.split(|b| *b == b'/').peekable();
         while let Some(part) = parts.next() {
             if part.is_empty() {
@@ -500,7 +595,7 @@ fn resolve_using<H: HashKind>(
                 }
                 return Err(missing());
             }
-            if objects.read(&rev.id, &mut buf)? != ObjectKind::Tree {
+            if objects.read(&replacements.resolve(rev.id)?, &mut buf)? != ObjectKind::Tree {
                 return Err(missing());
             }
             let mut found = None;

@@ -393,9 +393,21 @@ impl<H: HashKind> ObjectStore<H> {
                 }
                 let index =
                     checked.get(&index.path).copied().filter(|p| p.checksum() == index.checksum()).unwrap_or(index);
-                if let Some(source) = runs::Source::select(index, &mut wanted)? {
+                let depth = (indexed && options.delta_base_offset).then_some(options.depth);
+                if let Some(source) = runs::Source::select(index, &mut wanted, depth)? {
                     sources.push(source);
                 }
+            }
+        }
+        // A tentative walk can only defer the source proof to a complete
+        // copy of that exact catalog. Check gaps, missing sources, depth
+        // cuts and header conversions independently before writing.
+        for &index in prior.unwrap_or_default() {
+            if index.repack.get().is_some()
+                && !index.repack_source_checked()
+                && !sources.iter().any(|source| source.checks(index))
+            {
+                index.verify_repack_source()?;
             }
         }
         // A wholly reusable selection needs neither a decompression
@@ -457,6 +469,10 @@ impl<H: HashKind> ObjectStore<H> {
                 let (kind, size) = header(&id)?;
                 plan.push(Request { id, kind, size, external: false, data: None });
             }
+        }
+        if prior.unwrap_or_default().iter().any(|index| index.repack.get().is_some() && !index.repack_source_checked())
+        {
+            return Err(Error::corrupt("unchecked repack source"));
         }
         if plan.is_empty() {
             return out.finish();

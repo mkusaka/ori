@@ -127,11 +127,12 @@ impl Widths {
         if opts.mark_ignored && credit.span.marks.ignored {
             out.push(b'?');
         }
-        let width = self.hash.saturating_sub(out.len().saturating_sub(start));
+        // Marks consume field width before the hash itself is truncated.
+        let hash = credit.id.hex();
+        let width = self.hash.saturating_sub(out.len().saturating_sub(start)).min(hash.as_bytes().len());
         if credit.boundary && opts.blank_boundary {
             padded(out, b"", width);
         } else {
-            let hash = credit.id.hex();
             out.extend_from_slice(hash.as_bytes().get(..width).unwrap_or(hash.as_bytes()));
         }
         if opts.annotate {
@@ -252,7 +253,7 @@ pub(super) fn render<H: HashKind>(
             })
             .max()
             .unwrap_or(0);
-        widths.hash = width.saturating_add(extra).min(full);
+        widths.hash = if width < full { width.saturating_add(extra).min(full) } else { width };
     }
     let quote = ctx.repo.config.boolean("core.quotepath", true)?;
     let mut seen = HashSet::new();

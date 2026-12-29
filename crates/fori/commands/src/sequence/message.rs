@@ -14,18 +14,7 @@ pub(super) fn prepare<H: HashKind>(
     parent: Option<Id<H>>,
 ) -> Vec<u8> {
     match machine.action {
-        Action::Pick => {
-            let mut text = commit.message().to_vec();
-            if machine.opts.origin {
-                if !text.ends_with(b"\n") {
-                    text.push(b'\n');
-                }
-                text.extend_from_slice(b"\n(cherry picked from commit ");
-                text.extend_from_slice(id.hex().as_bytes());
-                text.extend_from_slice(b")\n");
-            }
-            text
-        }
+        Action::Pick => commit.message().to_vec(),
         Action::Revert => {
             let title = subject(commit.message());
             // Only unwrap a single revert, not a pre-existing nested title.
@@ -45,6 +34,32 @@ pub(super) fn prepare<H: HashKind>(
             text
         }
     }
+}
+
+pub(super) fn trailers<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    id: Id<H>,
+    text: &mut Vec<u8>,
+) -> Result<()> {
+    if !machine.opts.signoff && !machine.opts.origin {
+        return Ok(());
+    }
+    if !text.is_empty() && !text.ends_with(b"\n") {
+        text.push(b'\n');
+    }
+    let config = &ctx.repo.config;
+    if machine.opts.origin {
+        let line = [b"(cherry picked from commit ".as_slice(), id.hex().as_bytes(), b")\n"].concat();
+        crate::commit::trailer(text, &line, config);
+    }
+    if machine.opts.signoff {
+        let identity = config.committer()?;
+        let who = crate::pretty::Person::parse(&identity, b"");
+        let line = [b"Signed-off-by: ".as_slice(), who.name, b" <", who.email, b">\n"].concat();
+        crate::commit::trailer(text, &line, config);
+    }
+    Ok(())
 }
 
 pub(super) fn conflicts<H: HashKind>(text: &mut Vec<u8>, plan: &fori_diff::merge::Plan<H>, scissors: bool) {

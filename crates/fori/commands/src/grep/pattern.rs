@@ -86,6 +86,10 @@ impl Pattern {
         Ok(Self { engine, word: settings.word, input })
     }
 
+    pub(super) fn accepts_bytes(&self) -> bool {
+        matches!(self.input, Input::Bytes)
+    }
+
     pub(super) fn possible(&self, data: &[u8]) -> bool {
         match &self.engine {
             Engine::Literal(finder) => finder.find(data).is_some(),
@@ -103,6 +107,11 @@ impl Pattern {
                     return Err(Error::unsupported("locale-dependent pattern on non-ASCII input"));
                 }
                 Input::Utf8 if std::str::from_utf8(line).is_err() || memchr::memchr(0, line).is_some() => {
+                    // A malformed line missing a required literal cannot match,
+                    // even if another line in the file contains that literal.
+                    if !self.possible(line) {
+                        return Ok(None);
+                    }
                     return Err(Error::unsupported("UTF-8 regular expression on binary input"));
                 }
                 _ => (),
@@ -347,6 +356,15 @@ fn branches(text: &str, fold: bool, utf: bool) -> Result<Vec<Branch>> {
         return Err(Error::invalid("unfinished regular expression"));
     }
     Ok(result)
+}
+
+#[test]
+fn malformed_line_without_required_literal() -> Result<()> {
+    let pattern = Pattern::compile(b"A.", Settings { utf: true, ..Default::default() })?;
+    assert_eq!(pattern.find(b"\x80", 0)?, None);
+    assert!(pattern.find(b"A\x80", 0).is_err());
+    assert_eq!(pattern.find(b"ASCII", 0)?, Some(0..2));
+    Ok(())
 }
 
 #[test]

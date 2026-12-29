@@ -123,9 +123,6 @@ fn linked_store<H: HashKind>(ctx: &Context<'_>, edits: &mut [Edit<'_, H>]) -> Re
 }
 
 fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
-    if opts.stdin && ctx.repo.config.boolean("core.prefersymlinkrefs", false)? {
-        return Err(Error::unsupported("symbolic link references"));
-    }
     if opts.stdin {
         return input::run::<H>(ctx, opts);
     }

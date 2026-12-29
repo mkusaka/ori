@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 pub(super) enum Choice<H: HashKind> {
     Test { candidate: Id<H>, count: usize, reaches: usize },
     Exhausted { tried: Vec<Id<H>>, possible: Vec<Id<H>> },
+    MergeBase(Id<H>),
+    InvalidBounds,
 }
 
 // Git bisect.c, get_prn and skip_away: the size of the surviving list is
@@ -14,20 +16,34 @@ fn offset(count: usize) -> usize {
     (scaled * u128::from(random.isqrt()) / 32768u128.isqrt()) as usize
 }
 
-pub(super) fn choose<H: HashKind>(ids: Vec<Id<H>>, skipped: &BTreeSet<Id<H>>) -> Result<Choice<H>> {
+pub(super) fn choose<H: HashKind>(
+    ids: Vec<Id<H>>,
+    skipped: &BTreeSet<Id<H>>,
+    graph: Option<super::weights::Weights>,
+) -> Result<Choice<H>> {
     let count = ids.len();
     let bad = *ids.first().ok_or_else(unsupported)?;
     if skipped.is_empty() {
         // Without skips the first near-half weight wins, starting one
         // commit after the known-good boundary's immediate successor.
-        let reaches = if count == 3 { 2 } else { (count / 2).max(1) };
-        let candidate = *ids.get(count - reaches).ok_or_else(unsupported)?;
+        let tolerance = (count / 1024).saturating_sub(1).max(1);
+        let weight = if count <= 2 { 1 } else { count.saturating_sub(tolerance).div_ceil(2).max(2) };
+        let position = graph.as_ref().map_or(count - weight, |weights| weights.best);
+        let candidate = *ids.get(position).ok_or_else(unsupported)?;
+        let reaches = graph.as_ref().and_then(|g| g.reaches.get(position)).copied().unwrap_or(weight);
         return Ok(Choice::Test { candidate, count, reaches });
     }
-    let mut ranked: Vec<_> = ids.iter().copied().enumerate().collect();
-    ranked.sort_unstable_by_key(|&(i, id)| (std::cmp::Reverse(i.min(count - i)), id));
-    let &(position, first) = ranked.first().ok_or_else(unsupported)?;
-    let reaches = count - position;
+    let mut ranked: Vec<_> = ids
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, id)| {
+            let weight = graph.as_ref().and_then(|g| g.reaches.get(i)).copied().unwrap_or(count - i);
+            (weight, id)
+        })
+        .collect();
+    ranked.sort_unstable_by_key(|&(n, id)| (std::cmp::Reverse(n.min(count.saturating_sub(n))), id));
+    let &(reaches, first) = ranked.first().ok_or_else(unsupported)?;
     if !skipped.contains(&first) {
         return Ok(Choice::Test { candidate: first, count, reaches });
     }

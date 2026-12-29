@@ -138,9 +138,66 @@ pub(crate) fn index(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStat
     dispatch(ctx, args, Command::Index)
 }
 
+pub(crate) fn sourced_diff(ctx: &mut Context<'_>, args: &[OsString], source: &[u8]) -> Result<ExitStatus> {
+    match ctx.repo.layout.format {
+        Format::Sha1 => sourced_blobs::<Sha1>(ctx, args, source),
+        Format::Sha256 => sourced_blobs::<Sha256>(ctx, args, source),
+    }
+}
+
+fn sourced_blobs<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], source: &[u8]) -> Result<ExitStatus> {
+    let unsupported = || Error::refused("--attr-source diff requires two named blobs in one directory");
+    let [.., left, right] = args else { return Err(unsupported()) };
+    let store = ctx.objects::<H>()?;
+    let path = |arg: &[u8]| -> Result<usize> {
+        if arg.starts_with(b"-") {
+            return Err(unsupported());
+        }
+        let colon = memchr::memchr(b':', arg).ok_or_else(unsupported)?;
+        let id = revision::resolve_in(ctx, arg, &store)?.id;
+        if store.header(&id)?.0 != ObjectKind::Blob {
+            return Err(unsupported());
+        }
+        Ok(colon + 1)
+    };
+    let (a, b) = (left.as_bytes(), right.as_bytes());
+    let old = a.get(path(a)?..).ok_or_else(unsupported)?;
+    let new = b.get(path(b)?..).ok_or_else(unsupported)?;
+    let parent = |name: &[u8]| memchr::memrchr(b'/', name).unwrap_or(0);
+    if old.get(..parent(old)) != new.get(..parent(new)) {
+        return Err(unsupported());
+    }
+    let tree = revision::resolve_in(ctx, source, &store)
+        .and_then(|rev| revision::tree(&store, rev.id, &mut Vec::new()))
+        .map_err(|e| match e.reason() {
+            fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_) => {
+                Error::invalid("bad --attr-source or GIT_ATTR_SOURCE")
+            }
+            _ => e,
+        })?;
+    let mut snapshot = fori_work::SnapshotAttributes::from_tree(&ctx.repo, tree, |id, data| store.read(id, data))?;
+    snapshot.query(old, false)?;
+    snapshot.query(new, false)?;
+    let (opts, revs, paths) = Options::configured_from(
+        Some(ctx),
+        &ctx.repo.config,
+        &ctx.cwd,
+        args,
+        Command::Diff,
+        Some(snapshot.into_active()),
+    )?;
+    if revs != [a, b] || opts.cached || paths.patterns().next().is_some() || opts.tree_levels.is_some() {
+        return Err(unsupported());
+    }
+    if opts.check || opts.words.is_some() || !opts.line_prefix.is_empty() {
+        return Err(Error::refused("--attr-source diff with --check, --word-diff or --line-prefix"));
+    }
+    compare::<H>(ctx, Command::Diff, &opts, &revs, &paths, None)
+}
+
 pub(crate) fn diff(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     match diff_inner(ctx, args) {
-        Err(error) if matches!(error.reason(),fori_core::Reason::Invalid(msg) if msg.starts_with("invalid regex given to -I:") || msg == "invalid option: --no-rename") =>
+        Err(error) if matches!(error.reason(),fori_core::Reason::Invalid(msg) if msg.starts_with("invalid regex given to -I:") || msg.starts_with("--unified expects ") || msg == "invalid option: --no-rename") =>
         {
             eprintln!("error: {error}");
             Ok(ExitStatus::Usage)
@@ -168,14 +225,20 @@ fn diff_inner(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
             )
         })
         && args.iter().any(|a| matches!(a.as_bytes(), b"--raw" | b"--name-only" | b"--name-status" | b"--quiet"))
-        && !ctx
-            .repo
-            .config
-            .entries()
-            .any(|(_, k, _)| k == b"diff.ignoresubmodules" || k.starts_with(b"submodule.") && k.ends_with(b".ignore"))
+        && !ctx.repo.config.entries().any(|(_, k, v)| {
+            matches!(k, b"diff.ignoresubmodules" | b"diff.relative" | b"diff.orderfile")
+                || k == b"diff.renames" && v == Some(b"copies")
+                || k.starts_with(b"submodule.") && k.ends_with(b".ignore")
+        })
         && !ctx.repo.layout.worktree.as_ref().is_some_and(|root| root.join(".gitmodules").is_file())
     {
-        return crate::diff::run(ctx, args);
+        // The short staged path buffers all output until the walk finishes.
+        // A deletion plus addition needs the full rename queue instead.
+        match crate::diff::run(ctx, args) {
+            Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(reason) if reason == "staged rename detection") =>
+                {}
+            result => return result,
+        }
     }
     dispatch(ctx, args, Command::Diff)
 }
@@ -210,7 +273,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     } else {
         args
     };
-    let (opts, mut revs, paths) = Options::parse(ctx, args, command)?;
+    let (opts, mut revs, paths) = Options::configured(Some(ctx), &ctx.repo.config, &ctx.cwd, args, command)?;
     if command == Command::Diff && !opts.cached {
         if revs.len() > 1 && revs.iter().any(|arg| !arg.contains(&b':') && arg.windows(2).any(|w| w == b"..")) {
             eprintln!("usage: git diff [<options>] <commit>..<commit> [--] [<path>...]");
@@ -311,10 +374,17 @@ struct Output<'a, H: HashKind> {
 }
 impl<H: HashKind> Output<'_, H> {
     fn push(&mut self, c: Change<'_, H>) -> Result<()> {
-        if !self.paths.matches(c.path, None)? {
+        let gitlink = c.before.is_some_and(|i| i.mode == 0o160000) || c.after.is_some_and(|i| i.mode == 0o160000);
+        let directory = c.before.is_some_and(|i| i.mode == 0o040000) || c.after.is_some_and(|i| i.mode == 0o040000);
+        let matched = if directory || gitlink {
+            self.paths.matches_directory(c.path, directory)?
+        } else {
+            self.paths.matches(c.path, None)?
+        };
+        if !matched {
             return Ok(());
         }
-        if (c.before.is_some_and(|i| i.mode == 0o160000) || c.after.is_some_and(|i| i.mode == 0o160000))
+        if gitlink
             && let Some(links) = &mut self.links
             && links.policy(c.path, self.opts)? == crate::status::submodules::Ignore::All
         {
@@ -332,6 +402,7 @@ impl<H: HashKind> Output<'_, H> {
             p.dirty = dirty;
         }
         if self.opts.detection == Detection::Off
+            && self.opts.order.is_none()
             && !self.opts.summary()
             && self.opts.drivers.is_none()
             && !self.opts.moved.active()
@@ -349,6 +420,14 @@ impl<H: HashKind> Output<'_, H> {
             return Ok(());
         }
         let opts = self.opts;
+        if !opts.relative.is_empty() {
+            let paths = &self.queue.paths;
+            self.queue.pairs.retain(|p| paths.get(p.path.clone()).is_some_and(|path| path.starts_with(&opts.relative)));
+            if self.queue.pairs.is_empty() {
+                self.queue.clear();
+                return Ok(());
+            }
+        }
         self.queue.detect(self.store, opts.detection, opts.threshold, opts.limit)?;
         // A delete/add pair can become a rename, and an unchanged source a copy.
         // Only final pair statuses participate in --diff-filter.
@@ -365,6 +444,10 @@ impl<H: HashKind> Output<'_, H> {
                     return Ok(());
                 }
             }
+        }
+        if opts.order.is_some() {
+            let paths = &self.queue.paths;
+            self.queue.pairs.sort_by_cached_key(|p| opts.rank(paths.get(p.path.clone()).unwrap_or_default()));
         }
         if let Some(drivers) = &opts.drivers {
             drivers.total.set(self.queue.pairs.len());
@@ -433,6 +516,37 @@ pub(crate) fn status_patch<H: HashKind>(
     let rev = hex.as_ref().map(|s| s.as_bytes());
     compare::<H>(ctx, Command::Diff, &opts, rev.as_slice(), &paths, Some(out))?;
     Ok(())
+}
+
+// A tree-to-tree display can represent duplicate records. Never enable
+// this on the shared staging reader used to construct an index.
+struct DisplayTrees<'a, H: HashKind>(&'a fori_odb::ObjectStore<H>);
+impl<H: HashKind> fori_diff::ReadTrees<H> for DisplayTrees<'_, H> {
+    const DISPLAY_DUPLICATES: bool = true;
+
+    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        stage::Store(self.0).read_tree(id, out)
+    }
+}
+
+// Git tree-diff.c checks the last applicable pathspec first. A later
+// parent path can therefore shorten the budget for a nested argument.
+fn descend(paths: &Pathspec, path: &[u8], levels: usize) -> bool {
+    let within = |tail: &[u8]| memchr::memchr_iter(b'/', tail).count() < levels;
+    if paths.patterns().next().is_none() {
+        return within(path);
+    }
+    for root in paths.patterns().rev() {
+        if root.strip_prefix(path).is_some_and(|rest| rest.starts_with(b"/")) {
+            return true;
+        }
+        if let Some(rest) = path.strip_prefix(root)
+            && (rest.is_empty() || rest.starts_with(b"/"))
+        {
+            return within(rest);
+        }
+    }
+    false
 }
 
 fn compare<H: HashKind>(
@@ -625,8 +739,17 @@ fn compare<H: HashKind>(
             }
             output.push(c)
         })?;
+    } else if let Some(levels) = opts.tree_levels {
+        fori_diff::tree_to_tree_bounded(
+            &DisplayTrees(&store),
+            before,
+            after,
+            opts.max_depth,
+            |dir| descend(paths, dir, levels),
+            |change| output.push(change),
+        )?;
     } else if opts.recursive {
-        tree_to_tree_with_limit(&stage::Store(&store), before, after, opts.max_depth, |c| output.push(c))
+        tree_to_tree_with_limit(&DisplayTrees(&store), before, after, opts.max_depth, |c| output.push(c))
             .map_err(after_fetch)?;
     } else {
         top_level(&store, before, after, |c| output.push(c))?;
@@ -860,6 +983,8 @@ impl LogDiff {
                 names: Names::None,
                 pickaxe: None,
                 ignored: self.opts.ignored.clone(),
+                order: self.opts.order.clone(),
+                relative: self.opts.relative.clone(),
                 line_prefix: Vec::new(),
                 drivers: None,
                 words: None,
@@ -889,8 +1014,20 @@ impl LogDiff {
         if !out.is_empty() && !candidates.pairs.is_empty() {
             out.push(b'\n');
         }
-        for (pair, other) in candidates.pairs.iter().zip(second) {
+        let mut pairs = candidates.pairs.iter().zip(second);
+        let mut ordered = Vec::new();
+        if self.opts.order.is_some() {
+            ordered.extend(pairs.by_ref());
+            ordered.sort_by_cached_key(|(pair, _)| {
+                self.opts.rank(candidates.paths.get(pair.path.clone()).unwrap_or_default())
+            });
+        }
+        for (pair, other) in ordered.into_iter().chain(pairs) {
             let path = queue::name(&candidates.paths, pair.path.clone())?;
+            if !path.starts_with(&self.opts.relative) {
+                continue;
+            }
+            let path = self.opts.display_path(path);
             combined::Combined { path, parents: [pair.old, other], result: pair.new, work: None }.render(
                 store,
                 &self.opts,
@@ -934,7 +1071,10 @@ impl LogDiff {
                 Ok(())
             })?;
             let q = &mut output.queue;
-            q.detect(store, Detection::Renames, self.opts.threshold, self.opts.limit)?;
+            // Only a newly added target needs the full parent source set.
+            // Its source may still exist, even outside the current pathspec.
+            q.copy_sources(store, before, None, self.opts.max_depth)?;
+            q.detect(store, Detection::Copies, self.opts.threshold, self.opts.limit)?;
             let Some(i) = q.pairs.iter().position(|p| q.paths.get(p.path.clone()) == Some(path.as_slice())) else {
                 return Ok(false);
             };

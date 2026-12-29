@@ -43,9 +43,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         crate::effects::index::check_write_config(ctx)?;
     }
     ctx.storage()?;
-    if opts.amend && (config.raw("notes.rewriteref").is_some() || std::env::var_os("GIT_NOTES_REWRITE_REF").is_some()) {
-        return Err(Error::unsupported("commit configuration"));
-    }
     let mut pending = false;
     let mut merge = None;
     for state in [
@@ -75,6 +72,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             if state == "rebase-merge" && path.join("interactive").is_file() {
                 let msg = ctx.repo.layout.git_dir.join("MERGE_MSG");
                 if !msg.try_exists().map_err(|e| Error::io("stat", &msg, e))? {
+                    continue;
+                }
+                // A manual resolution with its own message is an ordinary
+                // commit. Only rebase --continue consumes the stopped pick.
+                if opts.all
+                    && opts.supplied
+                    && !opts.edit
+                    && !opts.amend
+                    && opts.reuse.is_none()
+                    && opts.autosquash.is_none()
+                    && merge.is_none()
+                    && !pending
+                    && path.join("stopped-sha").is_file()
+                {
                     continue;
                 }
             }
@@ -366,6 +377,11 @@ fn record<H: HashKind>(
         return Err(Error::unsupported("partial or rewritten replay commit"));
     }
     let objects = ctx.objects::<H>()?;
+    let rewrite = if opts.amend && !opts.skip_rewrite_hook {
+        Some(crate::notes::rewrite::Rewrite::prepare(ctx, &*refs, &objects, "notes.rewrite.amend")?)
+    } else {
+        None
+    };
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
     refs::log_policy(ctx)?;
     let mut old = Vec::new();
@@ -724,11 +740,8 @@ fn record<H: HashKind>(
         auto.notify::<H>(ctx);
     }
     let _ = ctx.commit_hook(Hook::PostCommit, opts.edit);
-    if opts.amend
-        && let Some(old) = head.id
-    {
-        let input = format!("{old} {id}\n");
-        let _ = ctx.hook(Hook::Rewrite(input.as_bytes()));
+    if let (Some(rewrite), Some(old)) = (rewrite, head.id) {
+        rewrite.amended_as(ctx, &*refs, &objects, format!("{old} {id}\n").as_bytes(), Some(&author));
     }
     if !opts.quiet {
         let hex = id.hex();

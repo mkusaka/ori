@@ -21,7 +21,7 @@ pub(super) struct Query<'a> {
     pub(super) all: bool,
 }
 
-pub(super) struct Filter {
+pub(crate) struct Filter {
     message: Vec<Pattern>,
     author: Vec<Pattern>,
     committer: Vec<Pattern>,
@@ -69,6 +69,11 @@ impl Query<'_> {
 }
 
 impl Filter {
+    pub(crate) fn messages(ctx: &Context<'_>, patterns: &[&[u8]]) -> Result<Option<Self>> {
+        let terms = patterns.iter().map(|&p| (Field::Message, p)).collect();
+        Query { terms, ..Default::default() }.compile(ctx, false)
+    }
+
     fn hit(patterns: &[Pattern], line: &[u8]) -> Result<bool> {
         for pattern in patterns {
             if pattern.find(line, 0)?.is_some() {
@@ -119,6 +124,10 @@ impl Filter {
                 return Ok(false);
             }
         }
+        self.matches_message(message)
+    }
+
+    pub(crate) fn matches_message(&self, message: &[u8]) -> Result<bool> {
         if self.message.is_empty() {
             return Ok(true);
         }

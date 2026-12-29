@@ -25,31 +25,83 @@ impl Side {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Goal {
+    First,
+    All,
+    Counts,
+}
+
+struct Mark {
+    side: Side,
+    queued: bool,
+}
+
+#[derive(Default)]
+struct Pending {
+    left: usize,
+    right: usize,
+    common: usize,
+}
+
+impl Pending {
+    fn count(&mut self, side: Side) -> Option<&mut usize> {
+        match side {
+            Side::Left => Some(&mut self.left),
+            Side::Right => Some(&mut self.right),
+            Side::Common => Some(&mut self.common),
+            Side::Older => None,
+        }
+    }
+
+    fn remove(&mut self, side: Side) {
+        if let Some(n) = self.count(side) {
+            *n = n.saturating_sub(1);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Frontier {
-    marks: HashMap<Position, Side>,
+    marks: HashMap<Position, Mark>,
     queue: BinaryHeap<(u64, u64, Reverse<usize>, Position)>,
-    active: HashSet<Position>,
+    pending: Pending,
     serial: usize,
     candidates: Vec<(u64, Position)>,
+    live_candidates: usize,
 }
 
 impl Frontier {
     fn add<H: HashKind>(&mut self, history: &mut History<'_, H>, pos: Position, side: Side) -> Result<()> {
-        let mark = if let Some(&old) = self.marks.get(&pos) {
-            let new = old.joined(side);
-            if old == new {
-                return Ok(());
+        // A second path changes a queued commit's side, not its priority.
+        // With skewed dates a *dequeued* commit can need another visit.
+        let mut queued = false;
+        let mark = match self.marks.entry(pos) {
+            std::collections::hash_map::Entry::Vacant(slot) => slot.insert(Mark { side, queued: true }),
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let old = slot.into_mut();
+                let new = old.side.joined(side);
+                if new == old.side {
+                    return Ok(());
+                }
+                queued = old.queued;
+                if queued {
+                    self.pending.remove(old.side);
+                } else if old.side == Side::Common {
+                    // A previously returned candidate is now known to be
+                    // an ancestor of a later one (clock skew).
+                    self.live_candidates = self.live_candidates.saturating_sub(1);
+                }
+                old.side = new;
+                old.queued = true;
+                old
             }
-            new
-        } else {
-            side
         };
-        self.marks.insert(pos, mark);
-        if mark == Side::Older {
-            self.active.remove(&pos);
-        } else {
-            self.active.insert(pos);
+        if let Some(n) = self.pending.count(mark.side) {
+            *n = n.saturating_add(1);
+        }
+        if queued {
+            return Ok(());
         }
         let row = history.get(pos)?;
         self.queue.push((row.generation, row.time, Reverse(self.serial), pos));
@@ -98,7 +150,7 @@ impl<H: HashKind> History<'_, H> {
         Ok(self.ancestors(&[tip], Some(pos))?.contains(&pos))
     }
 
-    fn paint(&mut self, left: Id<H>, right: &[Id<H>], single: bool) -> Result<Frontier> {
+    fn paint(&mut self, left: Id<H>, right: &[Id<H>], goal: Goal) -> Result<Frontier> {
         let ceiling = if self.graph().is_some_and(|g| g.corrected_dates()) { u64::MAX } else { (1 << 30) - 1 };
         let mut f = Frontier::default();
         let start = self.position(left)?;
@@ -107,24 +159,31 @@ impl<H: HashKind> History<'_, H> {
             let pos = self.position(id)?;
             f.add(self, pos, Side::Right)?;
         }
-        let mut processed = HashMap::new();
-        let mut ordered = true;
         let mut steps = 0usize;
         while let Some((generation, time, _, pos)) = f.queue.pop() {
-            ordered &= generation != u64::MAX;
-            if ordered && f.active.is_empty() {
-                break;
+            // Inspect the buckets before removing the head. Only below the
+            // generation ceiling is every unvisited parent behind its child.
+            if f.pending.common == 0 {
+                if f.pending.left == 0 && f.pending.right == 0 {
+                    // In unordered history stale paint may still have to
+                    // eliminate earlier candidates or correct ahead/behind.
+                    if generation < ceiling || (goal != Goal::Counts && f.live_candidates <= 1) {
+                        break;
+                    }
+                } else if goal != Goal::Counts && generation < ceiling && (f.pending.left == 0 || f.pending.right == 0)
+                {
+                    break;
+                }
             }
+            let Some(mark) = f.marks.get_mut(&pos) else { continue };
+            mark.queued = false;
+            let side = mark.side;
+            f.pending.remove(side);
             steps = steps.saturating_add(1);
-            f.active.remove(&pos);
-            let Some(&side) = f.marks.get(&pos) else { continue };
-            // Bad dates can bring us back to a node after its other side arrives.
-            if processed.insert(pos, side) == Some(side) {
-                continue;
-            }
             let inherit = if side == Side::Common {
                 f.candidates.push((time, pos));
-                if single && generation < ceiling {
+                f.live_candidates = f.live_candidates.saturating_add(1);
+                if goal == Goal::First && generation < ceiling {
                     break;
                 }
                 Side::Older
@@ -167,11 +226,11 @@ impl<H: HashKind> History<'_, H> {
                 return Ok(vec![id]);
             }
         }
-        let mut f = self.paint(first, others, single)?;
+        let mut f = self.paint(first, others, if single { Goal::First } else { Goal::All })?;
         f.candidates.sort_by_key(|&(time, _)| Reverse(time));
         f.candidates
             .into_iter()
-            .filter(|(_, p)| f.marks.get(p) == Some(&Side::Common))
+            .filter(|(_, p)| f.marks.get(p).is_some_and(|mark| mark.side == Side::Common))
             .map(|(_, p)| self.id(p))
             .collect()
     }
@@ -204,9 +263,9 @@ impl<H: HashKind> History<'_, H> {
     }
 
     pub fn ahead_behind(&mut self, tip: Id<H>, upstream: Id<H>) -> Result<Counts> {
-        let f = self.paint(tip, &[upstream], false)?;
-        let ahead = f.marks.values().filter(|&&side| side == Side::Left).count();
-        let behind = f.marks.values().filter(|&&side| side == Side::Right).count();
+        let f = self.paint(tip, &[upstream], Goal::Counts)?;
+        let ahead = f.marks.values().filter(|mark| mark.side == Side::Left).count();
+        let behind = f.marks.values().filter(|mark| mark.side == Side::Right).count();
         Ok(Counts { ahead, behind })
     }
 }

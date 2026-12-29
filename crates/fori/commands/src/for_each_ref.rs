@@ -1,3 +1,4 @@
+mod base;
 pub(crate) mod format;
 pub(crate) mod object;
 pub(crate) mod tracking;
@@ -14,6 +15,7 @@ struct Sort<'a> {
     atom: Atom<'a>,
     reverse: bool,
     numeric: bool,
+    version: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -35,6 +37,7 @@ struct Query<'a> {
     exclude: Vec<(&'a [u8], Pattern)>,
     tags: Option<crate::tag::Listing>,
     omit_empty: bool,
+    roots: bool,
 }
 
 impl<'a> Query<'a> {
@@ -47,6 +50,7 @@ impl<'a> Query<'a> {
         let mut patterns = Vec::new();
         let mut exclude = Vec::new();
         let mut omit_empty = false;
+        let mut roots = false;
         let mut args = args.iter().map(|v| v.as_bytes()).peekable();
         let mut options = true;
         while let Some(arg) = args.next() {
@@ -70,18 +74,26 @@ impl<'a> Query<'a> {
                 }
                 b"--no-exclude" if value.is_none() => exclude.clear(),
                 b"--omit-empty" if value.is_none() => omit_empty = true,
+                b"--include-root-refs" | b"--no-include-root-refs" if value.is_none() => {
+                    roots = key == b"--include-root-refs"
+                }
                 b"--no-sort" if value.is_none() => sorts.clear(),
                 b"--sort" => {
                     let spec = required()?;
                     let reverse = spec.starts_with(b"-");
-                    let mut atom = Atom::parse(spec.strip_prefix(b"-").unwrap_or(spec))?;
+                    let spec = spec.strip_prefix(b"-").unwrap_or(spec);
+                    let version = spec.strip_prefix(b"version:").or_else(|| spec.strip_prefix(b"v:"));
+                    let mut atom = Atom::parse(version.unwrap_or(spec))?;
+                    if atom.key == b"is-base" {
+                        return Err(Error::unsupported("sorting by is-base"));
+                    }
                     let numeric = matches!(atom.key, b"objectsize" | b"numparent")
                         || matches!(atom.key, b"contents" | b"raw") && atom.arg == b"size"
                         || atom.key.ends_with(b"date") && atom.arg.is_empty();
                     if numeric && atom.key.ends_with(b"date") {
                         atom.arg = b"unix";
                     }
-                    sorts.push(Sort { atom, reverse, numeric });
+                    sorts.push(Sort { atom, reverse, numeric, version: version.is_some() });
                 }
                 b"--points-at" => tests.push((Test::Point, required()?)),
                 b"--merged" | b"--no-merged" | b"--contains" | b"--no-contains" => {
@@ -116,6 +128,7 @@ impl<'a> Query<'a> {
             exclude,
             tags: None,
             omit_empty,
+            roots,
         })
     }
 }
@@ -145,6 +158,12 @@ pub(crate) fn branches(ctx: &mut Context<'_>, args: &[OsString], opts: &crate::b
 }
 
 fn dispatch(ctx: &mut Context<'_>, query: Query<'_>, branches: Option<&crate::branch::List>) -> Result<ExitStatus> {
+    if query.sorts.iter().any(|s| s.version)
+        && (ctx.repo.config.raw("versionsort.suffix").is_some()
+            || ctx.repo.config.raw("versionsort.prereleasesuffix").is_some())
+    {
+        return Err(Error::unsupported("configured version sort suffixes"));
+    }
     match ctx.repo.layout.format {
         Format::Sha1 => list::<Sha1>(ctx, query, branches),
         Format::Sha256 => list::<Sha256>(ctx, query, branches),
@@ -167,6 +186,7 @@ struct Reader<'a, H: HashKind> {
     scratch: Vec<u8>,
     tracking: &'a [tracking::Tracking<'a>],
     history: Option<fori_history::History<'a, H>>,
+    bases: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     worktrees: std::collections::BTreeMap<Vec<u8>, std::path::PathBuf>,
     strict: bool,
 }
@@ -244,6 +264,13 @@ impl<H: HashKind> Reader<'_, H> {
                 }
             }
             b"HEAD" => out.push(if row.name == self.head { b'*' } else { b' ' }),
+            b"is-base" => {
+                if self.bases.get(atom.arg).is_some_and(|name| name == row.name) {
+                    out.push(b'(');
+                    out.extend_from_slice(atom.arg);
+                    out.push(b')');
+                }
+            }
             b"objectname" if !atom.peel && !atom.arg.is_empty() => {
                 let hex = row.id.hex();
                 let width = row.width.max(short_width(atom.arg, self.objects.minimum)?);
@@ -260,12 +287,7 @@ impl<H: HashKind> Reader<'_, H> {
                 let id = if atom.peel {
                     let id = match row.peeled {
                         Some(id) => id,
-                        None => self.objects.peel(row.id, &[]).map_err(|e| {
-                            if matches!(e.reason(), fori_core::Reason::Corrupt(reason) if reason == "tag target has the wrong type") {
-                                return Error::invalid(format!("bad tag pointer in {}", row.id));
-                            }
-                            e
-                        })?.0,
+                        None => self.objects.peel(row.id, &[])?.0,
                     };
                     row.peeled = Some(id);
                     if id == row.id {
@@ -323,7 +345,11 @@ fn list<H: HashKind>(
 ) -> Result<ExitStatus> {
     let store = ctx.display_objects::<H>()?;
     let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
-    let prefix = branches.filter(|_| q.sorts.is_empty()).map_or(b"refs/".as_slice(), crate::branch::List::plain_prefix);
+    let prefix = if q.roots {
+        b"".as_slice()
+    } else {
+        branches.filter(|_| q.sorts.is_empty()).map_or(b"refs/".as_slice(), crate::branch::List::plain_prefix)
+    };
     let mut pages = Vec::new();
     ranges::ref_pages(refs.as_ref(), prefix, |page| {
         pages.push(std::mem::take(page));
@@ -403,6 +429,7 @@ fn list<H: HashKind>(
         scratch: Vec::new(),
         tracking: &tracking,
         history: None,
+        bases: Default::default(),
         worktrees,
     };
     let mut points = Vec::new();
@@ -461,6 +488,7 @@ fn list<H: HashKind>(
     // Like ref-filter's gentle commit lookup, omit missing tips before
     // computing column widths. Plain listings need only the ref names.
     let needs_commit = branches.is_some_and(crate::branch::List::needs_commit) || !tests.is_empty();
+    let find_base = q.format.has(b"is-base");
     let mut rows = Vec::new();
     let extra =
         detached.as_ref().map(|(id, label)| RefRow { name: label, id: *id, symbolic: None, peel: Peel::NotTag });
@@ -508,9 +536,12 @@ fn list<H: HashKind>(
             }
         }
         rows.push(row);
-        if q.sorts.is_empty() && rows.len() == q.count && !q.omit_empty {
+        if !find_base && q.sorts.is_empty() && rows.len() == q.count && !q.omit_empty {
             break;
         }
+    }
+    if find_base {
+        reader.bases = base::select(ctx, &store, &q.format, &rows)?;
     }
     abbreviate(&reader.objects, &mut rows, &q)?;
     if !q.sorts.is_empty() {
@@ -536,8 +567,13 @@ fn list<H: HashKind>(
                     keys.get(start.saturating_add(i)).and_then(|r| arena.get(r.clone())).unwrap_or_default()
                 };
                 let (left, right) = (get(a.key_start), get(b.key_start));
-                let order =
-                    if sort.numeric { left.len().cmp(&right.len()).then(left.cmp(right)) } else { left.cmp(right) };
+                let order = if sort.version {
+                    crate::ls_remote::version_order(left, right)
+                } else if sort.numeric {
+                    left.len().cmp(&right.len()).then(left.cmp(right))
+                } else {
+                    left.cmp(right)
+                };
                 if order != Ordering::Equal {
                     return if sort.reverse { order.reverse() } else { order };
                 }

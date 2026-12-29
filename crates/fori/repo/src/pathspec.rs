@@ -234,6 +234,18 @@ impl Item {
     }
 }
 #[test]
+fn directory_vs_gitlink() -> Result<()> {
+    let slash = Pathspec::parse(b"", &[OsString::from("sub/")])?;
+    assert!(slash.matches_directory(b"sub", false)?);
+    assert!(!slash.matches(b"sub", None)?);
+    let nested = Pathspec::parse(b"", &[OsString::from("sub/file*")])?;
+    assert!(nested.matches_directory(b"sub", true)?);
+    assert!(!nested.matches_directory(b"sub", false)?);
+    assert!(!nested.matches_directory(b"su", true)?);
+    Ok(())
+}
+
+#[test]
 fn double_star_at_start_of_wildcard_part() -> Result<()> {
     for (pattern, icase, matched) in [
         (b"foo**".as_slice(), false, true),
@@ -300,7 +312,7 @@ impl Pathspec {
         self.only_negative
     }
     /// Repository-relative patterns, in argument order, before wildcard expansion.
-    pub fn patterns(&self) -> impl Iterator<Item = &[u8]> {
+    pub fn patterns(&self) -> impl DoubleEndedIterator<Item = &[u8]> {
         self.items.iter().map(|item| item.text.as_slice())
     }
     /// A changed path must touch at least one of these whole components.
@@ -327,6 +339,17 @@ impl Pathspec {
             .collect()
     }
 
+    /// Depth is counted from a literal path component, never a wildcard match.
+    pub fn check_depth(&self) -> Result<()> {
+        if self.items.iter().any(|item| item.pattern.is_some()) {
+            return Err(Error::invalid("max-depth cannot be used with wildcard pathspecs"));
+        }
+        if self.items.iter().any(|item| item.magic.icase || item.magic.exclude) {
+            return Err(Error::refused("--max-depth with icase or exclude pathspec"));
+        }
+        Ok(())
+    }
+
     pub fn needs_attributes(&self) -> bool {
         self.needs_attrs
     }
@@ -341,6 +364,28 @@ impl Pathspec {
             }
         }
         Ok(())
+    }
+    /// Non-recursive tree output includes a directory when an argument
+    /// names one of its children. A gitlink accepts a trailing slash but
+    /// never represents a path inside the nested repository.
+    pub fn matches_directory(&self, path: &[u8], descend: bool) -> Result<bool> {
+        if self.needs_attrs {
+            return Err(Error::unsupported("directory pathspec with attributes"));
+        }
+        let mut selected = self.only_negative;
+        for item in &self.items {
+            let deeper = item.text.split_at_checked(path.len()).is_some_and(|(head, tail)| {
+                (head == path || item.magic.icase && head.eq_ignore_ascii_case(path))
+                    && (tail == b"/" || descend && !item.magic.exclude && tail.starts_with(b"/"))
+            });
+            if item.matches(path) || deeper {
+                if item.magic.exclude {
+                    return Ok(false);
+                }
+                selected = true;
+            }
+        }
+        Ok(selected)
     }
     pub fn matches(&self, path: &[u8], attrs: Option<&Resolved<'_>>) -> Result<bool> {
         let mut selected = self.only_negative;

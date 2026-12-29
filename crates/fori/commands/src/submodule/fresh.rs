@@ -29,6 +29,20 @@ pub(super) struct Fresh<H: HashKind> {
     config: Config,
 }
 
+fn local_path(config: &Config, source: &[u8]) -> Result<PathBuf> {
+    use fori_net::endpoint::Endpoint;
+    if !source.iter().any(u8::is_ascii_control)
+        && transfer::allowed(config, "file", false)?
+        && transfer::config::fetch_url(config, None, Some(source))? == source
+        && let Ok(Endpoint::Local(path) | Endpoint::File(path)) = Endpoint::parse(source)
+        && path.is_absolute()
+        && (source.starts_with(b"/") || source.starts_with(b"file:///"))
+    {
+        return Ok(path);
+    }
+    Err(Error::unsupported("submodule requires explicitly allowed local transport"))
+}
+
 fn local_source(src: &Path, overrides: &[OsString]) -> Result<Repository> {
     // Discovery alone could return an enclosing repository. Require an
     // exact match, either the child's pointer or the named bare directory.
@@ -95,14 +109,23 @@ impl<H: HashKind> Fresh<H> {
         source: &[u8],
         branch: Option<&[u8]>,
     ) -> Result<(Self, Id<H>)> {
-        if !source.starts_with(b"/")
-            || !transfer::allowed(&Config::standalone(&ctx.cwd, &ctx.overrides)?, "file", false)?
-        {
-            return Err(Error::unsupported("submodule add requires a permitted local repository"));
-        }
+        let config = Config::standalone(&ctx.cwd, &ctx.overrides)?;
+        // A relative superproject remote can leave a relative clone URL.
+        // Keep its spelling in the registration and prefix the clone's
+        // origin without erasing `..` across a possible symlink.
+        let absolute;
+        let source = if source.starts_with(b"./") || source.starts_with(b"../") {
+            if transfer::config::fetch_url(&config, None, Some(source))? != source {
+                return Err(Error::unsupported("rewritten relative submodule source"));
+            }
+            absolute = ctx.root()?.join(OsStr::from_bytes(source));
+            absolute.as_os_str().as_bytes()
+        } else {
+            source
+        };
         Self::check_config(ctx, name)?;
-        let src = Path::new(OsStr::from_bytes(source));
-        let repo = local_source(src, &ctx.overrides)?;
+        let src = local_path(&config, source)?;
+        let repo = local_source(&src, &ctx.overrides)?;
         if repo.layout.format != H::FORMAT {
             return Err(Error::unsupported("submodule object format"));
         }
@@ -208,6 +231,7 @@ impl<H: HashKind> Fresh<H> {
         ctx: &Context<'_>,
         requests: Vec<Request<'_, H>>,
         recursive: bool,
+        no_fetch: bool,
         jobs: usize,
     ) -> Result<Vec<Self>> {
         for request in &requests {
@@ -219,10 +243,8 @@ impl<H: HashKind> Fresh<H> {
         let inspect = |request: Request<'_, H>| {
             let (dir, admin) = locations(root, common, request.path, request.name)?;
             if admin.try_exists().map_err(|e| Error::io("inspect", &admin, e))? {
-                if recursive {
-                    return Err(Error::unsupported("recursive retained submodule checkout"));
-                }
-                let retained = reconnect::Retained::inspect(&admin, &dir, input.overrides, request.target)?;
+                let retained =
+                    reconnect::Retained::inspect(&admin, &dir, input.overrides, request.target, no_fetch, recursive)?;
                 return Ok(Self {
                     path: request.path.to_vec(),
                     name: request.name.to_vec(),
@@ -282,16 +304,8 @@ impl<H: HashKind> Fresh<H> {
         }
         let (dir, admin) = destination(root, common, path, name)?;
         let config = Config::standalone(ctx.cwd, ctx.overrides)?;
-        if !source.starts_with(b"/")
-            || source.iter().any(u8::is_ascii_control)
-            || !matches!(fori_net::endpoint::Endpoint::parse(source), Ok(fori_net::endpoint::Endpoint::Local(_)))
-            || transfer::config::fetch_url(&config, None, Some(source))? != source
-            || !transfer::allowed(&config, "file", false)?
-        {
-            return Err(Error::unsupported("submodule requires explicitly allowed local transport"));
-        }
-        let src = Path::new(OsStr::from_bytes(source));
-        let repo = local_source(src, ctx.overrides)?;
+        let src = local_path(&config, source)?;
+        let repo = local_source(&src, ctx.overrides)?;
         let git = &repo.layout.git_dir;
         if repo.layout.format != H::FORMAT
             || git != &repo.layout.common_dir
@@ -311,7 +325,7 @@ impl<H: HashKind> Fresh<H> {
         let mut sink = io::sink();
         let child = Context {
             repo,
-            cwd: src.to_owned(),
+            cwd: src,
             out: &mut sink,
             overrides: ctx.overrides.to_vec(),
             optional_locks: false,
@@ -323,6 +337,25 @@ impl<H: HashKind> Fresh<H> {
         let objects = child.objects::<H>()?;
         if !matches!(objects.header(&target), Ok((ObjectKind::Commit, _))) {
             return Err(Error::unsupported("submodule clone target requires fetch"));
+        }
+        // file:// uses upload-pack, not a copy of the whole object store.
+        // A dangling object in the source need not arrive with the clone.
+        if source.starts_with(b"file:///") {
+            let refs = revision::refs::<H>(&child.repo.layout)?;
+            let mut history = crate::ranges::history(&child, &objects)?;
+            let mut reachable = false;
+            crate::ranges::ref_pages(&*refs, b"refs/heads/", |page| {
+                for row in page.rows() {
+                    if reachable || history.is_ancestor(target, row.id)? {
+                        reachable = true;
+                        break;
+                    }
+                }
+                Ok(())
+            })?;
+            if !reachable {
+                return Err(Error::unsupported("submodule target outside advertised branches"));
+            }
         }
         let tree = revision::tree(&objects, target, &mut Vec::new())?;
         let mut links = Vec::new();

@@ -61,6 +61,7 @@ fn run(optional: &mut bool) -> io::Result<()> {
         }
         let request = entity(&mut input, 64 << 20)?;
         drop(input);
+        // Git remote-curl.c: post_rpc verbose POST size and chunked messages.
         if report && matches!(service, Some(Service::Receive)) {
             if (request.len() as u64).saturating_add(65520) > buffer {
                 eprintln!("POST git-receive-pack (chunked)");

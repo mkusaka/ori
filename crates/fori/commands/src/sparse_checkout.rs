@@ -3,7 +3,7 @@ pub(crate) use clean::expansion_advice;
 mod cleanup;
 mod cone;
 mod convert;
-pub(crate) use convert::{SparseTree, cache_for_splice, expand_snapshot, read_expanded};
+pub(crate) use convert::{SparseTree, expand_snapshot, read_expanded};
 mod metadata;
 mod modify;
 mod reapply;
@@ -110,7 +110,7 @@ pub(super) fn rejected(ctx: &Context<'_>, names: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_rules(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_rules(path: &Path) -> Result<Vec<u8>> {
     let file = fs::File::open(path).map_err(|e| Error::io("open sparse-checkout patterns", path, e))?;
     let mut data = Vec::new();
     const LIMIT: u64 = 100 * 1024 * 1024;

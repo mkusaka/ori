@@ -25,25 +25,39 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     let path = dir.strip_prefix(root).map_err(|_| Error::invalid("external submodule lookup"))?.as_os_str().as_bytes();
-    let manifest = mapping::read(root)?.unwrap_or_default();
-    let modules = mapping::by_path(&manifest)?;
-    let missing =
-        || Error::invalid(format!("could not get a repository handle for submodule '{}'", arg.to_string_lossy()));
-    let Some(module) = modules.get(path) else {
-        if modules.keys().any(|p| path.strip_prefix(*p).is_some_and(|s| s.starts_with(b"/"))) {
-            return Err(Error::unsupported("nested submodule remote lookup"));
-        }
-        return Err(missing());
-    };
-    let dir = foreach::populated(&ctx.repo, root, path, module.name)?.ok_or_else(missing)?;
-    let child = Repository::discover_child(&dir, &ctx.overrides)?;
-    if child.layout.worktree.as_deref() != Some(&dir) {
-        return Err(missing());
-    }
-    let name = name(ctx, &child, module.url)?;
-    ctx.out.write_all(name).map_err(output_error)?;
+    let name = lookup(ctx, &ctx.repo, path, 0)?.ok_or_else(|| {
+        Error::invalid(format!("could not get a repository handle for submodule '{}'", arg.to_string_lossy()))
+    })?;
+    ctx.out.write_all(&name).map_err(output_error)?;
     ctx.out.write_all(b"\n").map_err(output_error)?;
     Ok(ExitStatus::Success)
+}
+
+fn lookup(ctx: &Context<'_>, parent: &Repository, path: &[u8], depth: u8) -> Result<Option<Vec<u8>>> {
+    if depth >= 32 {
+        return Err(Error::invalid("submodule recursion too deep"));
+    }
+    let root = parent.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
+    let manifest = mapping::read(root)?.unwrap_or_default();
+    let modules = mapping::by_path(&manifest)?;
+    // Validate each gitfile against its own parent before opening its config.
+    for end in path.iter().enumerate().filter_map(|(i, c)| (*c == b'/').then_some(i)).chain([path.len()]) {
+        let Some((prefix, tail)) = path.split_at_checked(end) else { continue };
+        let Some(module) = modules.get(prefix) else { continue };
+        let Some(dir) = foreach::populated(parent, root, prefix, module.name)? else { return Ok(None) };
+        let child = Repository::discover_child(&dir, &ctx.overrides)?;
+        if child.layout.worktree.as_deref() != Some(&dir) {
+            return Ok(None);
+        }
+        if let Some(rest) = tail.strip_prefix(b"/") {
+            return lookup(ctx, &child, rest, depth + 1);
+        }
+        // Only a direct mapping in the original superproject supplies a
+        // preferred URL. Otherwise Git uses the nested repository's default.
+        let url = if depth == 0 { module.url } else { None };
+        return Ok(Some(name(ctx, &child, url)?.to_vec()));
+    }
+    Ok(None)
 }
 
 pub(super) fn name<'a>(ctx: &Context<'_>, child: &'a Repository, raw_url: Option<&[u8]>) -> Result<&'a [u8]> {

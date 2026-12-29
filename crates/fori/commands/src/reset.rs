@@ -53,6 +53,7 @@ fn report_ref(name: &str, error: &Error) {
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if let Some((option, rest)) = args.split_first()
         && matches!(option.as_bytes(), b"-p" | b"--patch")
+        && !has_path_file(rest)
     {
         fori_core::trace::mode("patch-interactive");
         return crate::restore::patch::run(ctx, crate::restore::patch::Target::Reset, rest);
@@ -61,6 +62,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Format::Sha1 => apply::<Sha1>(ctx, args),
         Format::Sha256 => apply::<Sha256>(ctx, args),
     }
+}
+
+fn has_path_file(args: &[OsString]) -> bool {
+    args.iter().take_while(|arg| *arg != "--").any(|arg| {
+        matches!(arg.as_bytes(), b"--pathspec-from-file" | b"--pathspec-file-nul" | b"--no-pathspec-file-nul")
+            || arg.as_bytes().starts_with(b"--pathspec-from-file=")
+    })
 }
 
 fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result<Options<'a>> {
@@ -92,7 +100,7 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
                 None
             }
             b"--" => break,
-            s if s.starts_with(b"-") => return Err(Error::unsupported("reset option")),
+            s if s.starts_with(b"-") => return Err(Error::refused_option("reset", s)),
             _ => break,
         };
         if let Some(choice) = choice
@@ -115,9 +123,6 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
             rev = arg.as_bytes();
             args = rest;
         }
-    }
-    if !args.is_empty() && kind.is_some_and(|k| k != Kind::Mixed) {
-        return Err(Error::invalid("Cannot do this reset with paths."));
     }
     Ok(Options { recurse, kind: kind.unwrap_or(Kind::Mixed), quiet, refresh, rev, paths: args })
 }
@@ -145,6 +150,27 @@ fn checked<H: HashKind>(
     replay: Option<(Id<H>, Option<&[u8]>)>,
     scanned: Option<switch::Scanned<H>>,
 ) -> Result<ExitStatus> {
+    // Consume detached filenames before reordering, even if they look like flags.
+    let mut file = crate::add::PathFile::default();
+    let mut patch = false;
+    let mut filtered = Vec::new();
+    let args = if has_path_file(args) {
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--" {
+                filtered.push(arg.clone());
+                filtered.extend(iter.cloned());
+                break;
+            } else if matches!(arg.as_bytes(), b"--patch" | b"-p") {
+                patch = true;
+            } else if !file.option(arg.as_bytes(), &mut iter)? {
+                filtered.push(arg.clone());
+            }
+        }
+        filtered.as_slice()
+    } else {
+        args
+    };
     // parse-options permits flags after the revision. Keep the normal
     // borrowed path, and never reinterpret a dash-prefixed path after `--`.
     let mut reordered;
@@ -160,11 +186,29 @@ fn checked<H: HashKind>(
     } else {
         args
     };
-    let opts = parse::<H>(ctx, args)?;
+    let mut opts = parse::<H>(ctx, args)?;
+    let list = file.read(ctx, opts.paths, patch.then_some("--patch"))?;
+    if patch {
+        return Err(Error::refused("reset --patch with --no-pathspec-file-nul"));
+    }
+    if let Some(paths) = &list {
+        opts.paths = paths;
+    }
+    if !opts.paths.is_empty() && opts.kind != Kind::Mixed {
+        let mode = match opts.kind {
+            Kind::Hard => "hard",
+            Kind::Soft => "soft",
+            Kind::Keep => "keep",
+            Kind::Merge => "merge",
+            Kind::Mixed => "mixed",
+        };
+        return Err(Error::invalid(format!("Cannot do {mode} reset with paths.")));
+    }
     let git = &ctx.repo.layout.git_dir;
     let store = refs::store::<H>(ctx)?;
     let head = RefName::new(b"HEAD")?;
-    let old = store.resolve(head)?.id;
+    let resolved = store.resolve(head)?;
+    let old = resolved.id;
     // Implicit HEAD (or HEAD followed by the revision/path separator) can
     // mean the empty tree. A bare HEAD operand must actually resolve.
     let mut operands = args.iter().skip_while(|arg| flag(arg) && *arg != "--");
@@ -183,7 +227,12 @@ fn checked<H: HashKind>(
         return Err(Error::invalid("HEAD changed during replay"));
     }
     let objects = ctx.objects::<H>()?;
-    let mut next = if opts.rev == b"HEAD" { old } else { Some(revision::resolve::<H>(ctx, opts.rev)?.id) };
+    let (mut next, reference) = if opts.rev == b"HEAD" {
+        (old, Some(resolved.name))
+    } else {
+        let rev = revision::resolve::<H>(ctx, opts.rev)?;
+        (Some(rev.id), rev.name)
+    };
     let paths = !opts.paths.is_empty();
     fori_core::trace::mode(match opts.kind {
         _ if paths => "path",
@@ -248,6 +297,15 @@ fn checked<H: HashKind>(
                 Some(_) if opts.recurse => return Err(Error::unsupported("recursive stash reset")),
                 Some(scanned) => switch::discard_scanned(ctx, &objects, tree, scanned)?,
                 None if opts.recurse => switch::recursive_transition(ctx, &objects, from, tree, op)?,
+                None if let Some(commit) = next => switch::transition_to_commit(
+                    ctx,
+                    &objects,
+                    from,
+                    tree,
+                    (op, switch::Ignored::Overwrite),
+                    commit,
+                    reference.as_deref().filter(|name| name.starts_with(b"refs/")),
+                )?,
                 None => switch::transition(ctx, &objects, from, tree, (op, switch::Ignored::Overwrite), true)?,
             };
             if !applied {

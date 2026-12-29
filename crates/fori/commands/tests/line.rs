@@ -22,6 +22,11 @@ fn main() -> Test {
         Fixture::new(hash)?.embedded(hash)?;
         Fixture::new(hash)?.renames_and_vars()?;
         Fixture::new(hash)?.commit_options()?;
+        Fixture::new(hash)?.amend_hooks()?;
+        Fixture::new(hash)?.amend_notes()?;
+        Fixture::new(hash)?.linked_paths(hash)?;
+        Fixture::new(hash)?.manual_resolution()?;
+        Fixture::new(hash)?.replaced_ancestors()?;
         Fixture::new(hash)?.dispatch_and_status()?;
         Fixture::new(hash)?.standalone_queries()?;
         Fixture::new(hash)?.partial_commit(false)?;
@@ -631,6 +636,69 @@ echo post >>.git/seen"#,
         Ok(())
     }
 
+    fn amend_hooks(&self) -> Test {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(self.dir.join(".git/hooks"))?;
+        for hook in ["post-commit", "post-rewrite"] {
+            let path = self.dir.join(".git/hooks").join(hook);
+            fs::write(&path, format!("#!/bin/sh\necho {hook} >>events\n"))?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+        self.write("newmsg", b"changed\n")?;
+        self.driver(&["commit", "--no-post-rewrite", "-Fnewmsg", "--amend"])?;
+        let events = self.dir.join("events");
+        assert_eq!(fs::read(&events)?, b"post-commit\n");
+        self.driver(&["commit", "--amend", "--no-post-rewrite", "--post-rewrite", "-m", "again"])?;
+        assert_eq!(fs::read(events)?, b"post-commit\npost-commit\npost-rewrite\n");
+        Ok(())
+    }
+
+    fn amend_notes(&self) -> Test {
+        self.setup(&["config", "notes.rewriteRef", "refs/notes/*"])?;
+        self.setup(&["notes", "add", "-m", "remember"])?;
+        self.driver(&["commit", "--amend", "--author=Other <other@example.org>", "-m", "second"])?;
+        assert_eq!(self.setup(&["notes", "show"])?.stdout, b"remember\n");
+        assert_eq!(self.setup(&["log", "-1", "--format=%an", "refs/notes/commits"])?.stdout, b"Other\n");
+        self.driver(&["commit", "--amend", "--no-post-rewrite", "-m", "third"])?;
+        assert!(!self.command(false)?.args(["notes", "show"]).output()?.status.success());
+        Ok(())
+    }
+
+    fn linked_paths(&self, hash: &str) -> Test {
+        self.setup(&["worktree", "add", "-b", "linked", "linked"])?;
+        self.compare(&["-C", "linked", "rev-parse", "--git-common-dir"])?;
+        self.compare(&["-C", "linked", "rev-parse", "--path-format=relative", "--git-common-dir"])?;
+        self.setup(&["init", "-q", &format!("--object-format={hash}"), "sub"])?;
+        self.setup(&["-C", "sub", "commit", "--allow-empty", "-qm", "nested"])?;
+        fs::rename(self.dir.join("sub/.git"), self.dir.join("sub/.real"))?;
+        self.write("sub/.git", b"gitdir: .real\n")?;
+        self.driver(&["update-index", "--add", "--", "sub"])?;
+        assert!(self.setup(&["ls-files", "--stage", "sub"])?.stdout.starts_with(b"160000 "));
+        Ok(())
+    }
+
+    fn manual_resolution(&self) -> Test {
+        self.setup(&["switch", "-c", "topic"])?;
+        self.write("a", b"topic\n")?;
+        self.setup(&["commit", "-am", "topic"])?;
+        self.setup(&["switch", "main"])?;
+        self.write("a", b"main\n")?;
+        self.setup(&["commit", "-am", "main"])?;
+        let conflict = self.command(false)?.args(["rebase", "topic"]).output()?;
+        assert_eq!(conflict.status.code(), Some(1));
+        let stopped = self.dir.join(".git/rebase-merge/stopped-sha");
+        let pick = fs::read(&stopped)?;
+        self.write("a", b"resolved\n")?;
+        self.driver(&["commit", "-am", "resolved"])?;
+        assert_eq!(fs::read(&stopped)?, pick);
+        assert!(!self.dir.join(".git/MERGE_MSG").exists());
+        let resolved = self.setup(&["rev-parse", "HEAD"])?.stdout;
+        self.setup(&["rebase", "--continue"])?;
+        assert_eq!(self.setup(&["rev-parse", "main"])?.stdout, resolved);
+        self.setup(&["fsck", "--full"])?;
+        Ok(())
+    }
+
     fn commit_options(&self) -> Test {
         use std::os::unix::fs::PermissionsExt;
         self.write("sign", b"#!/bin/sh\ncat >.git/input\nprintf '[GNUPG:] SIG_CREATED D 1 10 00 123 KEY\\n' >&2\nprintf 'signature\\ncontinued\\n'\n")?;
@@ -757,6 +825,21 @@ echo post >>.git/seen"#,
             .find(|p| !prefixes.insert(*p))
             .ok_or("no ambiguous packed id")?;
         self.compare(&["rev-parse", &format!("--disambiguate={}", std::str::from_utf8(prefix)?)])?;
+        Ok(())
+    }
+
+    fn replaced_ancestors(&self) -> Test {
+        self.write("a", b"two\n")?;
+        self.setup(&["commit", "-am", "second"])?;
+        self.setup(&["tag", "-a", "tip", "-m", "tag"])?;
+        self.setup(&["replace", "HEAD", "HEAD^"])?;
+        for spec in ["HEAD^0", "HEAD^1", "HEAD~1", "tip^{}", "tip^{tree}", "HEAD:a"] {
+            self.compare(&["rev-parse", "--verify", spec])?;
+        }
+        self.compare(&["--no-replace-objects", "rev-parse", "--verify", "HEAD^"])?;
+        self.setup(&["replace", "-d", "HEAD"])?;
+        self.setup(&["replace", "HEAD^", "HEAD"])?;
+        self.compare(&["rev-parse", "HEAD~7"])?;
         Ok(())
     }
 

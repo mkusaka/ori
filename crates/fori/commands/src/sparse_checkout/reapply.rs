@@ -20,9 +20,17 @@ pub(super) fn apply<H: HashKind>(
     if conversion == Some(true) && !matches!(&rules.0, super::Matcher::Cone(_)) {
         return Err(Error::unsupported("non-cone sparse index"));
     }
-    let cache = (conversion == Some(false)).then(|| super::convert::cache(ctx, &base)).transpose()?;
     let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let store = ctx.objects::<H>()?;
+    let rebuild = conversion == Some(false)
+        || (conversion.is_none()
+            && base.index.conflicts().len() == 0
+            && base.index.cache_tree()?.is_some_and(|tree| tree.valid.is_none()));
+    let mut cache = rebuild.then(|| super::convert::cache(&store, &base)).transpose()?;
+    // On an already full index Git writes the staged trees during the
+    // sparsity check, but retains the original invalid TREE extension.
+    let pending =
+        if conversion.is_none() { cache.take().map(|proof| proof.for_image(&base)).transpose()? } else { None };
     let mut cleaner =
         fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, data| match store.read(id, data)? {
             ObjectKind::Blob => Ok(()),
@@ -174,6 +182,9 @@ pub(super) fn apply<H: HashKind>(
             }
         }
         cleanup.verify(&tree)?;
+        if let Some(trees) = pending {
+            trees.objects.commit()?;
+        }
         finish = Some(metadata.start()?);
         let stats = checkout_index::materialize(ctx, &store, prepared, &tree, &plan)?;
         Ok(plan.files.iter().zip(stats).map(|((path, _), stat)| (path.as_bytes().to_vec(), stat)).collect())

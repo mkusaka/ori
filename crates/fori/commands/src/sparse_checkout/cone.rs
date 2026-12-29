@@ -55,16 +55,43 @@ impl Cone {
                 b"/*" => full = true,
                 b"!/*/" => full = false,
                 _ => {
-                    let body = line.strip_suffix(b"/")?;
-                    if let Some(negative) = body.strip_prefix(b"!/") {
-                        let parent = decode(negative.strip_suffix(b"/*")?)?;
-                        if !dirs.remove(&parent) {
+                    // Git reports the pattern after stripping negation and
+                    // the directory marker. Only syntactically valid cone
+                    // patterns get the more specific negative diagnostic.
+                    let raw = line.strip_prefix(b"!").unwrap_or(line);
+                    let body = raw.strip_suffix(b"/").unwrap_or(raw);
+                    let negative = raw.len() != line.len();
+                    let invalid = || {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "warning: unrecognized pattern: '{}'",
+                            String::from_utf8_lossy(body)
+                        );
+                        None
+                    };
+                    if body.len() < 2 || body.len() == raw.len() || body.windows(2).any(|s| s == b"**") {
+                        return invalid();
+                    }
+                    let Some(name) = body.strip_prefix(b"/") else { return invalid() };
+                    let parent = name.strip_suffix(b"/*");
+                    let Some(path) = decode(parent.unwrap_or(name)) else { return invalid() };
+                    if negative {
+                        if parent.is_none() || !dirs.remove(&path) {
+                            let _ = writeln!(
+                                io::stderr(),
+                                "warning: unrecognized negative pattern: '{}'",
+                                String::from_utf8_lossy(body)
+                            );
                             return None;
                         }
-                        parents.insert(parent);
+                        parents.insert(path);
                     } else {
-                        let path = decode(body.strip_prefix(b"/")?)?;
-                        if path.strip_suffix(b"/*").is_some_and(|p| parents.contains(p)) {
+                        if parent.is_some() {
+                            return invalid();
+                        }
+                        // Git compares decoded keys: a literal escaped star
+                        // can alias the parent's negative `/*` pattern.
+                        if parents.contains(&path) || path.strip_suffix(b"/*").is_some_and(|p| parents.contains(p)) {
                             let _ = writeln!(
                                 io::stderr(),
                                 "warning: your sparse-checkout file may have issues: pattern '{}' is repeated",

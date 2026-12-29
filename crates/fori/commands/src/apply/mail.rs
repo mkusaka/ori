@@ -3,6 +3,11 @@ use crate::{Context, ExitStatus, stage::Snapshot};
 use fori_core::{Error, HashKind, Result};
 use std::collections::HashSet;
 
+pub(crate) enum MailResult {
+    Direct(ExitStatus),
+    ThreeWay(ExitStatus),
+}
+
 /// Validate every mail in the series before am owns state. Content matching
 /// happens later: each image depends on the preceding message's result.
 pub(crate) struct MailPatch<'a> {
@@ -52,17 +57,19 @@ impl<'a> MailPatch<'a> {
         Ok(Self { opts, fallback, patches })
     }
     pub(crate) fn apply<H: HashKind>(self, ctx: &Context<'_>) -> Result<ExitStatus> {
-        self.apply_mail::<H>(ctx, b"")
+        match self.apply_mail::<H>(ctx, b"")? {
+            MailResult::Direct(status) | MailResult::ThreeWay(status) => Ok(status),
+        }
     }
-    pub(crate) fn apply_mail<H: HashKind>(self, ctx: &Context<'_>, subject: &[u8]) -> Result<ExitStatus> {
+    pub(crate) fn apply_mail<H: HashKind>(self, ctx: &Context<'_>, subject: &[u8]) -> Result<MailResult> {
         let status = execute::<H>(ctx, self.opts, &self.patches)?;
         if status == ExitStatus::Failure
             && let Some(mut opts) = self.fallback
         {
             opts.mail_subject = Some(subject.to_vec());
             opts.quiet = true;
-            return execute::<H>(ctx, opts, &self.patches);
+            return execute::<H>(ctx, opts, &self.patches).map(MailResult::ThreeWay);
         }
-        Ok(status)
+        Ok(MailResult::Direct(status))
     }
 }

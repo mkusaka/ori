@@ -72,7 +72,12 @@ impl<H: HashKind> Updates<H> {
         self.compared.binary_search(&slot).is_ok()
     }
 
-    fn check_racy(&mut self, ctx: &Context<'_>, base: &Snapshot<H>) -> Result<()> {
+    fn check_racy(
+        &mut self,
+        ctx: &Context<'_>,
+        base: &Snapshot<H>,
+        filters: Option<fori_work::SmudgeFilters>,
+    ) -> Result<()> {
         if base.index.racy().is_empty() || ctx.repo.layout.worktree.is_none() {
             return Ok(());
         }
@@ -114,6 +119,9 @@ impl<H: HashKind> Updates<H> {
         let store = ctx.objects::<H>()?;
         let mut cleaner =
             fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?;
+        if let Some(filters) = filters {
+            cleaner.resume_filters(filters);
+        }
         let mut data = Vec::new();
         let mut reopen = false;
         for slot in pending {
@@ -146,17 +154,21 @@ impl<H: HashKind> Updates<H> {
     ) -> Result<()> {
         self.discard_tree = true;
         self.force_write = true;
+        let store = ctx.objects::<H>()?;
         let tree = self.splice(ctx, &base, |plan| {
-            let tree = crate::sparse_checkout::cache_for_splice(ctx, plan)?;
+            let tree = crate::stage::prepare_trees(&store, plan)?;
             let mut bytes = Vec::new();
-            plan.write(Some(&tree), &mut bytes)?;
+            plan.write(Some(&tree.payload), &mut bytes)?;
             fori_index::Index::<H>::parse(bytes)?.collapse_sparse(&outside)?;
             Ok(tree)
         })?;
         // Locked racy checks only affect stat data. The staged tree and
         // membership of collapsed directories cannot change under us.
         let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, self)?;
-        checked.publish_paths_with_tree(ctx, Some(&tree), Some(outside), edit)
+        checked.publish_paths_with_tree(ctx, Some(&tree.payload), Some(outside), || {
+            tree.objects.commit()?;
+            edit()
+        })
     }
 
     /// A read-only view for checking the partial commit display before staging.
@@ -386,7 +398,16 @@ impl<H: HashKind> LockedIndex<H> {
         &self.base
     }
 
-    pub(crate) fn check(self, ctx: &Context<'_>, mut updates: Updates<H>) -> Result<CheckedIndex<H>> {
+    pub(crate) fn check(self, ctx: &Context<'_>, updates: Updates<H>) -> Result<CheckedIndex<H>> {
+        self.check_with_filters(ctx, updates, None)
+    }
+
+    pub(crate) fn check_with_filters(
+        self,
+        ctx: &Context<'_>,
+        mut updates: Updates<H>,
+        filters: Option<fori_work::SmudgeFilters>,
+    ) -> Result<CheckedIndex<H>> {
         match &updates.image {
             Some(image) if std::rc::Rc::ptr_eq(image, &self.base.identity()) => (),
             None if updates.is_empty() && updates.compared.is_empty() => (),
@@ -395,7 +416,7 @@ impl<H: HashKind> LockedIndex<H> {
         if updates.compared.iter().any(|slot| !self.base.index.owns(*slot)) {
             return Err(Error::invalid("foreign comparison slot"));
         }
-        updates.check_racy(ctx, &self.base)?;
+        updates.check_racy(ctx, &self.base, filters)?;
         Ok(CheckedIndex { lock: self.lock, base: self.base, updates, encoded: None })
     }
 }
@@ -423,6 +444,12 @@ impl<H: HashKind> CheckedIndex<H> {
         })?;
         self.encoded = encoded;
         Ok(tree)
+    }
+
+    /// Expanding an invalid sparse cache tree writes the pre-edit trees as
+    /// well. Delay those writes until the removal has passed preflight.
+    pub(crate) fn store_expanded_tree(&self, objects: &fori_odb::ObjectStore<H>) -> Result<()> {
+        crate::stage::index_tree(objects, &self.base.index).map(|_| ())
     }
 
     /// Sparse edits need the new subtree IDs, not the proof for the original
@@ -547,7 +574,7 @@ impl<H: HashKind> CheckedIndex<H> {
     pub(crate) fn publish_sparse(
         self,
         ctx: &Context<'_>,
-        rebuilt: Option<crate::sparse_checkout::SparseTree>,
+        rebuilt: Option<crate::sparse_checkout::SparseTree<'_, H>>,
         edit: impl FnOnce() -> Result<Vec<(Vec<u8>, StatData)>>,
     ) -> Result<()> {
         let mut cursor = self.base.index.cursor();
@@ -564,11 +591,19 @@ impl<H: HashKind> CheckedIndex<H> {
                 return Err(Error::invalid("sparse checkout changed staged content"));
             }
         }
-        let tree = match rebuilt {
-            Some(proof) => Some(proof.for_image(&self.base)?),
-            None => self.base.index.extension(b"TREE").map(<[u8]>::to_vec),
+        let (tree, pending) = match rebuilt {
+            Some(proof) => {
+                let trees = proof.for_image(&self.base)?;
+                (Some(trees.payload), Some(trees.objects))
+            }
+            None => (self.base.index.extension(b"TREE").map(<[u8]>::to_vec), None),
         };
-        self.publish_paths_with_tree(ctx, tree.as_deref(), None::<fn(&[u8]) -> bool>, edit)
+        self.publish_paths_with_tree(ctx, tree.as_deref(), None::<fn(&[u8]) -> bool>, || {
+            if let Some(objects) = pending {
+                objects.commit()?;
+            }
+            edit()
+        })
     }
 
     fn publish_paths_with_tree(

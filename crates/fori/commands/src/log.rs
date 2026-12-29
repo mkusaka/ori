@@ -4,6 +4,7 @@ mod graph;
 pub(crate) mod notes;
 mod reflog;
 mod search;
+pub(crate) use search::Filter as MessageFilter;
 pub(crate) mod signatures;
 use crate::{
     Context, ExitStatus,
@@ -112,15 +113,85 @@ fn magic_paths(ctx: &Context<'_>, args: &mut Vec<OsString>) -> Result<()> {
     Ok(())
 }
 
+// Keep the full refname as a revision argument so %S can paint descendants
+// with the nearest bad tip rather than a single synthetic --bisect label.
+pub(crate) fn bisect_refs<H: HashKind>(ctx: &Context<'_>, walk: &mut Vec<OsString>) -> Result<()> {
+    let terms = ranges::optional(&ctx.repo.layout.git_dir.join("BISECT_TERMS"))?;
+    let (bad, good) = if terms.is_empty() {
+        (b"bad".as_slice(), b"good".as_slice())
+    } else {
+        let mut lines = terms.split(|&b| b == b'\n');
+        let bad = lines.next().unwrap_or_default();
+        let good = lines.next().unwrap_or_default();
+        if bad.is_empty() || good.is_empty() {
+            return Err(Error::invalid("missing bisection terms"));
+        }
+        (bad, good)
+    };
+    let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
+    for (term, negate) in [(bad, false), (good, true)] {
+        let prefix = [b"refs/bisect/".as_slice(), term].concat();
+        ranges::ref_pages(&*refs, &prefix, |page| {
+            for row in page.rows() {
+                let mut arg = OsString::new();
+                if negate {
+                    arg.push("^");
+                }
+                arg.push(std::ffi::OsStr::from_bytes(row.name));
+                walk.push(arg);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+// --merge selects both sides since their common bases. Only unresolved
+// paths matching the caller's pathspec prune history. Once all conflicts
+// are staged the empty prune list means unrestricted history again.
+fn merge_selection<H: HashKind>(ctx: &Context<'_>, list: &mut Listing<'_>) -> Result<Vec<u8>> {
+    if !list.revs.is_empty() || list.has_paths() && list.walk.paths.is_empty() {
+        return Err(Error::unsupported("--merge with revisions or pathspec magic"));
+    }
+    for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"] {
+        let raw = ranges::optional(&ctx.repo.layout.git_dir.join(name))?;
+        if raw.is_empty() {
+            continue;
+        }
+        let id = Id::<H>::from_hex(raw.trim_ascii_end())
+            .ok_or_else(|| Error::unsupported("multiple or symbolic merge heads"))?;
+        let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let mut conflicts = Vec::new();
+        for slot in snapshot.index.slots() {
+            let entry = snapshot.index.entry(slot)?;
+            if entry.stage == 0 || conflicts.last().is_some_and(|last: &Vec<u8>| last == entry.path) {
+                continue;
+            }
+            if list.walk.paths.is_empty()
+                || list.walk.paths.iter().any(|p| {
+                    p.is_empty()
+                        || entry.path == p
+                        || entry.path.strip_prefix(p.as_slice()).is_some_and(|tail| tail.starts_with(b"/"))
+                })
+            {
+                conflicts.push(entry.path.to_vec());
+            }
+        }
+        list.walk.paths = conflicts;
+        return Ok([b"HEAD...".as_slice(), id.hex().as_bytes()].concat());
+    }
+    Err(Error::invalid("--merge requires an ongoing merge, cherry-pick, revert or rebase"))
+}
+
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<ExitStatus> {
     let mut walk = Vec::new();
+    let mut stdin = None;
+    let mut end_options = false;
+    let mut ignore_missing = false;
+    let mut merge_selection_requested = false;
     let mut diff = Vec::new();
     let colour = ctx.colour("diff")?;
-    // Decoration follows the output destination even on a dumb terminal.
-    let auto = ctx.paging
-        || std::io::IsTerminal::is_terminal(&std::io::stdout())
-        || std::env::var_os("GIT_PAGER_IN_USE")
-            .is_some_and(|value| fori_repo::config_boolean(Some(value.as_bytes())).unwrap_or(false));
+    let auto = colour.interactive();
     let mut fmt =
         Format { colour, decorate: auto, use_map: ctx.repo.config.boolean("log.mailmap", true)?, ..Default::default() };
     fmt.abbrev = ctx.repo.config.boolean("log.abbrevcommit", false)?;
@@ -181,6 +252,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     let mut simplify = false;
     let mut no_patch = false;
     let mut follow = None;
+    let mut follow_merges = false;
     let mut output = false;
     let mut zero = false;
     let mut fallback = None;
@@ -203,6 +275,35 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                 walk.extend_from_slice(iter.as_slice());
                 diff.extend_from_slice(iter.as_slice());
                 break;
+            }
+            _ if end_options => {
+                if arg.starts_with(b"-") {
+                    let name = match ctx.repo.layout.format {
+                        fori_core::Format::Sha1 => revision::resolve::<Sha1>(ctx, arg)?.id.to_string(),
+                        fori_core::Format::Sha256 => revision::resolve::<Sha256>(ctx, arg)?.id.to_string(),
+                    };
+                    walk.push(name.into());
+                } else {
+                    walk.push(a.clone());
+                }
+            }
+            b"--end-of-options" => end_options = true,
+            b"--exclude-promisor-objects" => {
+                return Err(Error::invalid("unrecognized argument: --exclude-promisor-objects"));
+            }
+            b"--ignore-missing" if !show => ignore_missing = true,
+            b"--merge" => merge_selection_requested = true,
+            b"--stdin" if !show => {
+                if stdin.is_some() {
+                    return Err(Error::invalid("duplicate --stdin"));
+                }
+                stdin = Some(crate::rev_list::input::read(ctx, &mut walk)?);
+            }
+            [b'-', b'O', path @ ..] => {
+                diff.push(a.clone());
+                if path.is_empty() {
+                    diff.push(iter.next().ok_or_else(|| Error::invalid("missing orderfile"))?.clone());
+                }
             }
             b"--show-signature" => verify = true,
             b"--no-show-signature" => verify = false,
@@ -227,6 +328,10 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             b"--invert-grep" => grep.invert = true,
             b"--all-match" | b"--no-all-match" => grep.all = arg == b"--all-match",
             b"--source" | b"--no-source" => source_header = arg == b"--source",
+            b"--bisect" if !show => match ctx.repo.layout.format {
+                fori_core::Format::Sha1 => bisect_refs::<Sha1>(ctx, &mut walk)?,
+                fori_core::Format::Sha256 => bisect_refs::<Sha256>(ctx, &mut walk)?,
+            },
             b"--basic-regexp" => grep.syntax = Some(Syntax::Basic),
             b"-F" | b"--fixed-strings" => grep.syntax = Some(Syntax::Fixed),
             b"-E" | b"--extended-regexp" => grep.syntax = Some(Syntax::Extended),
@@ -319,8 +424,17 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                 fmt.full = arg == b"--decorate=full";
             }
             _ if arg.starts_with(b"--encoding=") => encoding = arg.strip_prefix(b"--encoding=").unwrap_or_default(),
-            b"--follow" if !show => follow = Some(true),
-            b"--no-follow" if !show => follow = Some(false),
+            b"--follow" | b"--follow=merges" | b"--no-follow" if !show => {
+                follow = Some(arg != b"--no-follow");
+                follow_merges = arg == b"--follow=merges";
+            }
+            _ if !show && arg.starts_with(b"--follow=") => {
+                let value = arg.strip_prefix(b"--follow=").unwrap_or_default();
+                return Err(Error::invalid(format!(
+                    "invalid argument to --follow: '{}'",
+                    String::from_utf8_lossy(value)
+                )));
+            }
             b"--notes" => {
                 notes.enabled = Some(true);
                 notes.defaults = true;
@@ -389,6 +503,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             b"--root" => root = true,
             b"--no-root" => root = false,
             b"-s" | b"--no-patch" => no_patch = true,
+            b"--quiet" if show => no_patch = true,
             b"-p"
             | b"--patch"
             | b"--patch-with-stat"
@@ -444,6 +559,10 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             | b"-a"
             | b"--text"
             | b"-b"
+            | b"--ignore-space-change"
+            | b"--ignore-space-at-eol"
+            | b"--ignore-cr-at-eol"
+            | b"--ignore-all-space"
             | b"--no-renames"
             | b"--find-copies-harder"
             | b"--no-find-copies-harder"
@@ -482,6 +601,10 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             _ => walk.push(a.clone()),
         }
     }
+    if let Some(paths) = &stdin {
+        crate::rev_list::input::append_paths(&mut walk, paths);
+        crate::rev_list::input::append_paths(&mut diff, paths);
+    }
     if fmt.style == b"raw" && !explicit_decorate {
         fmt.decorate = false;
     }
@@ -513,7 +636,21 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     {
         return Err(Error::invalid("incompatible log options cannot be used together"));
     }
-    let mut list = Listing::parse(ctx, &walk)?;
+    let mut list = Listing::parse_log(ctx, &walk, !show && !output)?;
+    let merge_range;
+    if merge_selection_requested {
+        if show && matches!(list.revs.as_slice(), [b"HEAD"]) {
+            list.revs.clear();
+        }
+        if stdin.is_some() || output || source_header || follow == Some(true) {
+            return Err(Error::unsupported("--merge with stdin, diff, source or follow"));
+        }
+        merge_range = match ctx.repo.layout.format {
+            fori_core::Format::Sha1 => merge_selection::<Sha1>(ctx, &mut list)?,
+            fori_core::Format::Sha256 => merge_selection::<Sha256>(ctx, &mut list)?,
+        };
+        list.revs.push(&merge_range);
+    }
     list.walk.simplify_merges |= simplify;
     if fmt.show_parents && !show && list.has_paths() && !list.walk.simplify_merges {
         return Err(Error::unsupported("rewritten parent display"));
@@ -534,9 +671,17 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         valid.map_err(|_| Error::invalid("your current branch appears to be broken"))?;
         list.revs.push(name);
     }
-    let follow = follow.unwrap_or(
-        !show && list.walk.paths.len() == 1 && !list.walk.reverse && ctx.repo.config.boolean("log.follow", false)?,
-    );
+    let default_follow = match ctx.repo.config.get("log.follow") {
+        Some(b"merges") => {
+            follow_merges |= follow.is_none();
+            true
+        }
+        Some(value) => ctx.repo.config.boolean("log.follow", false).map_err(|_| {
+            Error::invalid(format!("invalid value for 'log.follow': '{}'", String::from_utf8_lossy(value)))
+        })?,
+        None => ctx.repo.config.boolean("log.follow", false)?,
+    };
+    let follow = follow.unwrap_or(!show && list.walk.paths.len() == 1 && !list.walk.reverse && default_follow);
     if source_header
         && (show
             || list.has_paths()
@@ -569,6 +714,27 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     if list.count || list.sides && !graph.enabled || list.objects {
         return Err(Error::unsupported("log count or sides"));
     }
+    if follow && list.has_paths() {
+        for arg in &walk {
+            let Some(magic) = arg.as_bytes().strip_prefix(b":(").and_then(|rest| rest.split(|&b| b == b')').next())
+            else {
+                continue;
+            };
+            let rejected = ["glob", "icase", "exclude", "attr"]
+                .into_iter()
+                .filter(|key| {
+                    magic.split(|&b| b == b',').any(|part| part.split(|&c| c == b':').next() == Some(key.as_bytes()))
+                })
+                .map(|key| format!("'{key}'"))
+                .collect::<Vec<_>>();
+            if !rejected.is_empty() {
+                return Err(Error::invalid(format!(
+                    "pathspec magic not supported by --follow: {}",
+                    rejected.join(", ")
+                )));
+            }
+        }
+    }
     if follow && (list.walk.paths.len() != 1 || list.walk.reverse) {
         return Err(Error::unsupported("follow requires one path in forward order"));
     }
@@ -579,7 +745,18 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     if pickaxe && show || (pickaxe || filter.is_some()) && (follow || list.walk.reverse) {
         return Err(Error::unsupported("log search with show, follow or reverse"));
     }
-    let show_paths = show && list.has_paths();
+    // `show` defaults to no walk, but an explicit count or a range
+    // asks for ordinary history traversal with show's patch defaults.
+    let objects_only = show
+        && list.walk.max_count.is_none()
+        && !list.revs.iter().any(|rev| {
+            rev.starts_with(b"^")
+                || rev.split(|&b| b == b':').next().is_some_and(|name| name.windows(2).any(|p| p == b".."))
+        });
+    if objects_only && graph.enabled {
+        return Err(Error::invalid("options '--no-walk' and '--graph' cannot be used together"));
+    }
+    let show_paths = objects_only && list.has_paths();
     if pickaxe || show_paths && no_patch {
         if fold && pickaxe {
             diff.insert(0, "-i".into());
@@ -629,9 +806,11 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         filter,
         pickaxe,
         show_paths,
+        ignore_missing,
         follow,
+        follow_merges,
         encoding: Encoding::parse(encoding)?,
-        show,
+        show: objects_only,
         minimum,
         diff,
         notes,
@@ -663,7 +842,9 @@ struct Options {
     filter: Option<search::Filter>,
     pickaxe: bool,
     show_paths: bool,
+    ignore_missing: bool,
     follow: bool,
+    follow_merges: bool,
     encoding: Encoding,
     show: bool,
     minimum: Option<usize>,
@@ -723,6 +904,12 @@ impl DecorationRefs {
         }
         !self.config.iter().any(|p| p.matches(name))
     }
+}
+
+pub(crate) fn bisect_labels<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<HashMap<Id<H>, Vec<u8>>> {
+    let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
+    let head = revision::initial_head(ctx, &*refs)?;
+    decorations(ctx, store, &Format::default(), &DecorationRefs::default(), &*refs, &head)
 }
 
 fn decorations<H: HashKind>(
@@ -852,6 +1039,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     trees.single = single;
     trees.display_only = true;
     let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
+    let attribute_index = list.attribute_index::<H>(ctx)?;
     let mut history = if single {
         None
     } else {
@@ -970,7 +1158,18 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         } else {
             for &arg in &list.revs {
                 let start = range.tips.len();
-                range.add(ctx, &store, history, arg)?;
+                if opts.ignore_missing
+                    && let Some(id) = Id::<H>::from_hex(arg)
+                    && !store.contains(&id)?
+                {
+                    continue;
+                }
+                if let Err(err) = range.add(ctx, &store, history, arg) {
+                    if opts.ignore_missing && matches!(err.reason(), fori_core::Reason::Missing(_)) {
+                        continue;
+                    }
+                    return Err(err);
+                }
                 if !opts.fmt.source.is_empty() {
                     let mut labels = arg.windows(3).position(|s| s == b"...").map(|i| {
                         let (left, right) = arg.split_at(i);
@@ -994,6 +1193,14 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     } else {
         (None, 0, usize::MAX)
     };
+    // With --follow=merges each side may know the same file under a
+    // different name. Retain only paths on the pending walk frontier.
+    let mut followed = std::collections::HashMap::new();
+    if opts.follow_merges
+        && let Some(path) = &follow
+    {
+        followed.extend(range.tips.iter().map(|&tip| (tip, path.clone())));
+    }
     if opts.filter.is_some() || opts.pickaxe {
         skip = std::mem::take(&mut list.walk.skip);
         remaining = list.walk.max_count.take().unwrap_or(usize::MAX);
@@ -1024,7 +1231,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             }
         }
         if !opts.show {
-            list.filter(history, &store);
+            list.filter_log(history, &store, &ctx.repo, attribute_index.as_ref())?;
         }
         if opts.graph.oldest.is_some()
             || order_all
@@ -1075,6 +1282,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     // separator before patch/stat output. --pretty=format: still separates.
     let heading = opts.fmt.style != b"tformat:";
     let mut widths = Vec::new();
+    let mut abbreviations = store.abbreviation_reader();
     let abbreviate = opts.fmt.abbrev
         || opts.fmt.style == b"reference"
         || opts.fmt.custom().is_some_and(|s| s.windows(2).any(|p| p == b"%h"));
@@ -1106,7 +1314,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         }
         if abbreviate {
             widths.resize(page.ids().len(), 0);
-            store.abbreviations(page.ids(), minimum, &mut widths)?;
+            abbreviations.widths(page.ids(), minimum, &mut widths)?;
         }
         for (ordinal, (id, raw)) in page.bodies().enumerate() {
             if order_all && visible.as_ref().is_some_and(|ids| !ids.contains(&id)) {
@@ -1159,6 +1367,24 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 && let Some(diff) = &opts.diff
             {
                 patch.clear();
+                if opts.follow_merges {
+                    let Some(current) = followed.remove(&id) else { continue };
+                    *path = current;
+                    if merge {
+                        for base in commit.parents().take(if first_parent { 1 } else { usize::MAX }) {
+                            let mut previous = path.clone();
+                            diff.render_follow(
+                                Some(ctx),
+                                &trees,
+                                minimum,
+                                (Some(base), commit.tree),
+                                &mut patch,
+                                Some(&mut previous),
+                            )?;
+                            followed.entry(base).or_insert(previous);
+                        }
+                    }
+                }
                 if merge {
                     continue;
                 }
@@ -1167,6 +1393,11 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 };
                 let changed =
                     if let Some(walk) = &mut walk { walk.follow_change(id, path, compare)? } else { compare(path)? };
+                if opts.follow_merges
+                    && let Some(base) = parent
+                {
+                    followed.entry(base).or_insert_with(|| std::mem::take(path));
+                }
                 if !changed {
                     continue;
                 }

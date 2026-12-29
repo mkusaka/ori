@@ -1,5 +1,7 @@
 //! Check both names against the sparse definition even if a skipped file
 //! has reappeared or its destination is not yet tracked.
+mod directory;
+mod outgoing;
 use super::{Context, ExitStatus, HashKind, Options, Result, Snapshot, work_path, working};
 use crate::sparse_checkout::Rules;
 use fori_core::{Error, RepoPath};
@@ -78,7 +80,9 @@ fn explicit<H: HashKind>(
         return Err(Error::unsupported("sparse move options"));
     }
     let mut cursor = base.index.cursor();
-    let entry = cursor.get(from, 0)?.ok_or_else(|| Error::unsupported("sparse directory move"))?;
+    let Some(entry) = cursor.get(from, 0)? else {
+        return directory::explicit(ctx, opts, base, rules, from, dest);
+    };
     let other = cursor.get(dest, 0)?;
     if entry.mode == 0o160000
         || entry.flags.assume_valid
@@ -146,19 +150,9 @@ fn explicit<H: HashKind>(
     if dirty {
         let advice = ctx.repo.config.boolean("advice.updatesparsepath", true)?;
         let root = ctx.root()?;
-        let src = work_path::parent(root, from)?;
         let expected = actual.ok_or_else(|| Error::invalid("missing move source"))?;
         let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
-        checked.publish_after(ctx, || {
-            let now = fs::statat(&src.dir, src.leaf, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|e| Error::io("stat", src.leaf, e.into()))?;
-            if fori_work::FileStat::from(now).stat != expected.stat {
-                return Err(Error::invalid("move source changed"));
-            }
-            let dst = work_path::materialize_parent(root, dest)?;
-            fs::renameat_with(&src.dir, src.leaf, &dst.dir, dst.leaf, RenameFlags::NOREPLACE)
-                .map_err(|e| Error::io("rename", src.leaf, e.into()))
-        })?;
+        checked.publish_after(ctx, || rename_dirty(root, from, dest, expected))?;
         dirty_notice(ctx, dest, advice)?;
     } else if flags.skip_worktree {
         let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
@@ -192,6 +186,18 @@ fn explicit<H: HashKind>(
         })?;
     }
     Ok(Some(ExitStatus::Success))
+}
+
+fn rename_dirty(root: &std::path::Path, from: &[u8], dest: &[u8], expected: fori_work::FileStat) -> Result<()> {
+    let src = work_path::parent(root, from)?;
+    let now =
+        fs::statat(&src.dir, src.leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| Error::io("stat", src.leaf, e.into()))?;
+    if fori_work::FileStat::from(now) != expected {
+        return Err(Error::invalid("move source changed"));
+    }
+    let dst = work_path::materialize_parent(root, dest)?;
+    fs::renameat_with(&src.dir, src.leaf, &dst.dir, dst.leaf, RenameFlags::NOREPLACE)
+        .map_err(|e| Error::io("rename", src.leaf, e.into()))
 }
 
 // Git advice.c:advise_on_moving_dirty_path.

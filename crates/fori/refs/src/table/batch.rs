@@ -98,7 +98,7 @@ impl<H: HashKind> Reftable<H> {
                 break;
             }
             let key = first.key.as_slice();
-            if key.starts_with(b"refs/")
+            if (key.starts_with(b"refs/") || prefix.is_empty() && RefName::new(key).is_ok_and(RefName::is_root))
                 && after != Some(key)
                 && let Some((_, row)) =
                     active.iter().rev().find(|(m, r)| r.key == key && m.local.is_none_or(|here| here == local(key)))

@@ -2,7 +2,6 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -64,20 +63,21 @@ class Backend(BaseHTTPRequestHandler):
 
 def trace_start(path):
     # Separate sample: exec to first TCP connect in the actual helper process.
-    starts = {}
+    start = None
     for line in path.read_text().splitlines():
         match = re.match(r'(\d+)\s+(\d+\.\d+)\s+(execve|connect)\((.*)', line)
         if not match:
             continue
-        pid, timestamp, call, args = match.groups()
+        _, timestamp, call, args = match.groups()
         if call == 'execve' and re.search(r'/(?:git-remote-http|fori-http)"', args) and '= 0' in args:
-            starts[pid] = float(timestamp)
-        if call == 'connect' and 'AF_INET,' in args and pid in starts:
-            return round((float(timestamp) - starts[pid]) * 1e6)
+            start = float(timestamp)
+        # The async connector can run on a worker thread of the helper.
+        if call == 'connect' and 'AF_INET,' in args and start is not None:
+            return round((float(timestamp) - start) * 1e6)
     raise ValueError('missing HTTP helper startup in strace')
 
 
-def profile(args, root, server, label, peer, reset, command, verify):
+def profile(args, server, label, peer, reset, command, verify):
     url = f'http://127.0.0.1:{server.server_port}'
     samples = []
     helpers = {}
@@ -146,7 +146,7 @@ def workloads(args, root, server):
                         git('-C', checkout, 'diff-index', '--exit-code', 'HEAD')
                         git('-C', checkout, 'fsck', '--strict')
 
-                profile(args, root, server, 'clone-'+size, peer, clean,
+                profile(args, server, 'clone-'+size, peer, clean,
                         lambda url: ['clone', '-q', url, checkout], verify_clone)
                 clean()
                 if size == 'go':
@@ -158,7 +158,7 @@ def workloads(args, root, server):
                     git('-C', peer, 'fsck', '--strict')
 
             if length != 'uptodate':
-                profile(args, root, server, 'push-'+length, peer, reset,
+                profile(args, server, 'push-'+length, peer, reset,
                         lambda url: ['push', '-q', url, 'HEAD:refs/heads/main'], verify_push)
             git('config', 'http.uploadpack', 'true')
 
@@ -173,7 +173,7 @@ def workloads(args, root, server):
                 git('-C', peer, 'update-ref', 'refs/remotes/origin/main', 'main')
 
             volume = {'uptodate': 'none', 'one': 'little', '200': 'much'}[length]
-            profile(args, root, server, 'fetch-'+volume, client / '.git', reset_fetch,
+            profile(args, server, 'fetch-'+volume, client / '.git', reset_fetch,
                     lambda url: ['-C', peer, 'fetch', '-q', url, 'main:refs/remotes/origin/main'], verify_fetch)
 
 

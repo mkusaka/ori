@@ -1,12 +1,19 @@
 //! Command-visible transitions. Keep constructors and lock ownership inside the effect.
+pub(crate) mod bootstrap;
 pub(crate) mod claim;
 pub(crate) mod clean;
+pub(crate) mod download;
 pub(crate) mod driver;
 pub(crate) mod gitlink;
 pub(crate) mod hooks;
 pub(crate) mod index;
+pub(crate) mod local;
 pub(crate) mod message;
+pub(crate) mod migration;
+pub(crate) mod notes;
 pub(crate) mod refs;
+pub(crate) mod registration;
 pub(crate) mod remove_link;
 pub(crate) mod sequence;
+pub(crate) mod sparse;
 pub(crate) mod state;

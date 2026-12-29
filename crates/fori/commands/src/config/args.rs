@@ -18,6 +18,7 @@ pub(super) enum Kind {
     Int,
     BoolOrInt,
     BoolOrStr,
+    Expiry,
     Path,
 }
 
@@ -30,7 +31,7 @@ impl Kind {
             b"bool-or-int" => Ok(Self::BoolOrInt),
             b"bool-or-str" => Ok(Self::BoolOrStr),
             b"path" => Ok(Self::Path),
-            b"expiry-date" => Err(Error::unsupported("config value type")),
+            b"expiry-date" => Ok(Self::Expiry),
             _ => Err(Error::invalid(format!("unrecognized --type argument, {}", String::from_utf8_lossy(name)))),
         }
     }
@@ -41,6 +42,7 @@ pub(super) enum Location<'a> {
     #[default]
     Default,
     File(&'a [u8]),
+    Blob(&'a [u8]),
     Local,
     Global,
     System,
@@ -50,9 +52,13 @@ pub(super) enum Location<'a> {
 #[derive(Default)]
 pub(super) struct Args<'a> {
     pub location: Location<'a>,
+    pub modern: bool,
     pub operands: Vec<&'a [u8]>,
     pub all: bool,
     pub append: bool,
+    pub comment: Option<&'a [u8]>,
+    pub url: Option<&'a [u8]>,
+    pub includes: Option<bool>,
     pub fixed: bool,
     pub pattern: Option<&'a [u8]>,
     pub regexp: bool,
@@ -85,8 +91,10 @@ impl<'a> Args<'a> {
         if modern {
             args.next();
         }
-        let mut opts = Self::default();
+        let mut opts = Self { modern, ..Self::default() };
         let mut selected = None;
+        let mut urlmatch = false;
+        let mut legacy_mode = None;
         while let Some(arg) = args.next() {
             if arg == b"--" {
                 opts.operands.extend(args);
@@ -100,10 +108,31 @@ impl<'a> Args<'a> {
             let mut parts = arg.splitn(2, |&c| c == b'=');
             let key = parts.next().unwrap_or_default();
             let value = parts.next();
+            if !modern && value.is_none() {
+                if let Some(mode) = key.strip_prefix(b"--no-")
+                    && legacy_action(mode)
+                {
+                    eprintln!("error: unknown option `no-{}'", String::from_utf8_lossy(mode));
+                    return Ok(None);
+                }
+                if let Some(mode) = key.strip_prefix(b"--")
+                    && legacy_action(mode)
+                    && let Some(first) = legacy_mode.replace(key)
+                    && first != key
+                {
+                    eprintln!(
+                        "error: options '{}' and '{}' cannot be used together",
+                        String::from_utf8_lossy(key),
+                        String::from_utf8_lossy(first)
+                    );
+                    return Ok(None);
+                }
+            }
             let mut required =
                 || value.or_else(|| args.next()).ok_or_else(|| Error::invalid("missing config option argument"));
             let location = match key {
                 b"-f" | b"--file" => Some(Location::File(required()?)),
+                b"--blob" => Some(Location::Blob(required()?)),
                 b"--local" if value.is_none() => Some(Location::Local),
                 b"--global" if value.is_none() => Some(Location::Global),
                 b"--system" if value.is_none() => Some(Location::System),
@@ -112,7 +141,8 @@ impl<'a> Args<'a> {
             };
             if let Some(location) = location {
                 if !matches!(opts.location, Location::Default) {
-                    return Err(Error::invalid("multiple config files"));
+                    eprintln!("error: only one config file at a time");
+                    return Ok(None);
                 }
                 opts.location = location;
                 continue;
@@ -137,12 +167,19 @@ impl<'a> Args<'a> {
                     }
                 }
                 b"--default" => opts.default = Some(required()?),
+                b"--comment" => opts.comment = Some(required()?),
+                b"--url" if modern => opts.url = Some(required()?),
                 b"--value" => opts.pattern = Some(required()?),
                 _ if value.is_some() => return Err(Error::unsupported("config option value")),
+                b"--includes" | b"--no-includes" => opts.includes = Some(key == b"--includes"),
                 b"--no-type" => {
                     selected = None;
                     opts.kind = None;
                     opts.color = false;
+                }
+                b"--get-colorbool" if action.is_none() && opts.fixed => {
+                    eprintln!("error: --fixed-value only applies with 'value-pattern'");
+                    return Ok(None);
                 }
                 b"--get-color" if action.is_none() => {
                     action = Some(Get);
@@ -166,6 +203,10 @@ impl<'a> Args<'a> {
                 _ => {
                     action = Some(match key {
                         b"--get" => Get,
+                        b"--get-urlmatch" => {
+                            urlmatch = true;
+                            Get
+                        }
                         b"--edit" | b"-e" => Edit,
                         b"--get-all" => {
                             opts.all = true;
@@ -211,7 +252,34 @@ impl<'a> Args<'a> {
         if modern && opts.color && opts.operands.first().is_some_and(|k| k.is_empty()) && opts.default.is_some() {
             opts.color_raw = true;
         }
-        if opts.default.is_some() && (action != Get || opts.all) {
+        if opts.includes.is_some() && modern && !matches!(action, Get | List) {
+            return Ok(None);
+        }
+        if let Some(comment) = opts.comment {
+            if action != Set {
+                eprintln!("error: --comment is only applicable to add/set/replace operations");
+                return Ok(None);
+            }
+            if comment.contains(&b'\n') {
+                return Err(Error::invalid(format!(
+                    "no multi-line comment allowed: '{}'",
+                    String::from_utf8_lossy(comment)
+                )));
+            }
+        }
+        if urlmatch {
+            if opts.operands.len() != 2 {
+                return Ok(None);
+            }
+            opts.url = opts.operands.pop();
+        }
+        if opts.url.is_some() {
+            if action != Get || opts.regexp || opts.all || opts.pattern.is_some() || opts.fixed {
+                return Ok(None);
+            }
+            opts.names = opts.operands.first().is_some_and(|key| !key.contains(&b'.'));
+        }
+        if opts.default.is_some() && (action != Get || opts.all || opts.url.is_some()) {
             if modern {
                 return Err(Error::invalid("--default= cannot be used with --all or --url="));
             }
@@ -249,6 +317,26 @@ impl<'a> Args<'a> {
     }
 }
 
+fn legacy_action(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"get"
+            | b"get-all"
+            | b"get-regexp"
+            | b"get-urlmatch"
+            | b"get-color"
+            | b"get-colorbool"
+            | b"list"
+            | b"add"
+            | b"replace-all"
+            | b"unset"
+            | b"unset-all"
+            | b"edit"
+            | b"rename-section"
+            | b"remove-section"
+    )
+}
+
 fn missing_value(arg: &[u8]) {
     let mut words = arg.splitn(2, |&b| b == b'=');
     let key = words.next().unwrap_or_default();
@@ -265,10 +353,10 @@ fn missing_value(arg: &[u8]) {
 
 #[cfg(test)]
 #[test]
-fn unsupported_types_are_refused_before_query_dispatch() {
+fn list_accepts_expiry_dates_in_both_modes() {
     for action in ["list", "--list"] {
         let args = [OsString::from(action), OsString::from("--type=expiry-date")];
-        assert!(matches!(Args::parse(&args), Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_))));
+        assert!(matches!(Args::parse(&args), Ok(Some((Action::List, Args { kind: Some(Kind::Expiry), .. })))));
     }
 }
 

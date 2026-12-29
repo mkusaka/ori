@@ -107,6 +107,38 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
+// A pattern matching an entire sparse directory can use its physical
+// row. A prefix inside it, or a wildcard that could select only some
+// descendants, needs the logical rows even without --sparse.
+fn needs_expansion<H: HashKind>(base: &Snapshot<H>, specs: &[Spec]) -> Result<bool> {
+    if !base.index.has_sparse_directories() {
+        return Ok(false);
+    }
+    for slot in base.index.slots() {
+        let entry = base.index.entry(slot)?;
+        if entry.mode != 0o040000 {
+            continue;
+        }
+        for spec in specs {
+            match spec {
+                Spec::Literal { path, .. } if path.starts_with(entry.path) => return Ok(true),
+                Spec::Pattern(pattern) => {
+                    for text in pattern.patterns() {
+                        let fixed = text.split(|b| matches!(b, b'*' | b'?' | b'[' | b'\\')).next().unwrap_or_default();
+                        if fixed.len() > entry.path.len() && fixed.starts_with(entry.path)
+                            || entry.path.starts_with(fixed) && !pattern.matches(entry.path, None)?
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -> Result<ExitStatus> {
     let root = ctx.root()?.to_owned();
     if let Some(dir) = &opts.whole_directory
@@ -134,29 +166,29 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
             }
         }
     }
-    let (base, recollapse) = Snapshot::<H>::for_sparse_edit(ctx, opts.sparse)?;
-    let sparse = base.index.extension(b"sdir").is_some();
-    if !opts.sparse
-        && let [original] = words
-        && let [Spec::Literal { path, directory: false }] = opts.specs.as_slice()
-        && base.index.cursor().get(path, 0)?.is_some_and(|e| e.flags.skip_worktree)
-    {
-        if opts.ignore {
-            return Ok(ExitStatus::Success);
+    let mut base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let recollapse = base.sparse_rules(ctx, needs_expansion(&base, &opts.specs)?)?;
+    let rebuild = recollapse.is_some() && base.index.cache_tree()?.is_none_or(|tree| tree.valid.is_none());
+    if recollapse.is_some() {
+        base = crate::sparse_checkout::expand_snapshot(ctx, base)?.0;
+        if ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+            crate::sparse_checkout::expansion_advice(ctx);
         }
-        crate::sparse_checkout::rejected(ctx, original)?;
-        return Ok(ExitStatus::Failure);
     }
+    let sparse = base.index.extension(b"sdir").is_some();
     let policy = working::policy(ctx)?;
     let objects = ctx.objects::<H>()?;
     let scan = fori_work::scan(&ctx.repo, &base.index, Untracked::No)?;
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
     let mut files: Vec<(fori_index::Entry<'_, H>, Option<fori_work::FileStat>, bool)> = Vec::new();
     let mut seen = vec![false; opts.specs.len()];
+    let mut skipped = vec![false; opts.specs.len()];
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {
         let entry = base.index.entry(slot)?;
         let mut selected = false;
-        for (spec, matched) in opts.specs.iter().zip(&mut seen) {
+        let excluded = entry.flags.skip_worktree && !opts.sparse;
+        let matches = if excluded { &mut skipped } else { &mut seen };
+        for (spec, matched) in opts.specs.iter().zip(matches) {
             match spec {
                 Spec::Literal { path, directory } => {
                     // Normalization drops the trailing slash. Never let that turn
@@ -164,7 +196,7 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
                     if *directory && path == entry.path && entry.mode != 0o160000 || !add::matches(path, entry.path) {
                         continue;
                     }
-                    if !opts.recursive && path != entry.path {
+                    if !excluded && !opts.recursive && path != entry.path {
                         return Err(Error::invalid(format!(
                             "not removing '{}' recursively without -r",
                             String::from_utf8_lossy(path)
@@ -177,13 +209,21 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
             *matched = true;
             selected = true;
         }
-        if !selected {
+        if !selected || excluded {
             continue;
         }
+        if entry.mode == 0o040000 {
+            return Err(Error::unsupported("rm mixed sparse directory pathspec"));
+        }
         let link = entry.mode == 0o160000 && !opts.cached;
-        if (entry.flags.skip_worktree && !opts.sparse)
-            || (link && (sparse || recollapse.is_some() || entry.flags.skip_worktree))
-            || (entry.stage != 0 && (sparse || (actual.is_some() && !(link || opts.cached && opts.force))))
+        let forced_file = opts.force
+            && recollapse.is_none()
+            && !entry.flags.skip_worktree
+            && entry.mode & 0o170000 == 0o100000
+            && actual.is_some_and(|file| file.mode & 0o170000 == 0o100000);
+        if (link && (sparse || recollapse.is_some() || entry.flags.skip_worktree))
+            || (entry.stage != 0
+                && (sparse || (actual.is_some() && !(link || forced_file || opts.cached && opts.force))))
             || actual.is_some_and(|f| !matches!(f.mode & 0o170000, 0o100000 | 0o120000 | 0o040000))
         {
             return Err(Error::unsupported("rm populated conflict, sparse or submodule path"));
@@ -203,13 +243,25 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
         }
         files.push((entry, *actual, false));
     }
-    // A literal below a collapsed directory has no physical row; it is
-    // not an unmatched path. Resolve this before taking a lock or filtering.
-    if sparse && seen.contains(&false) {
-        return Err(Error::unsupported("rm path needs sparse index expansion"));
-    }
     if !opts.ignore && seen.contains(&false) {
-        return Err(Error::invalid("pathspec did not match any files"));
+        let mut refused = Vec::new();
+        for ((matched, excluded), word) in seen.iter().zip(skipped).zip(words) {
+            if *matched {
+                continue;
+            }
+            if !excluded {
+                return Err(Error::invalid(format!(
+                    "pathspec '{}' did not match any files",
+                    String::from_utf8_lossy(word)
+                )));
+            }
+            if !refused.is_empty() {
+                refused.push(b'\n');
+            }
+            refused.extend_from_slice(word);
+        }
+        crate::sparse_checkout::rejected(ctx, &refused)?;
+        return Ok(ExitStatus::Failure);
     }
     if files.is_empty() {
         return Ok(ExitStatus::Success);
@@ -321,6 +373,9 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
     if !opts.dry {
         let mut checked = reservation.bind(base)?.check(ctx, updates)?;
         if let Some(rules) = recollapse {
+            if rebuild {
+                checked.store_expanded_tree(&objects)?;
+            }
             checked.recollapse(ctx, &rules)?;
         }
         if let Some(removal) = link {

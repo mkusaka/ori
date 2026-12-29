@@ -49,11 +49,16 @@ fn command<H: HashKind>(machine: &Replay<'_, H>, line: &[u8], out: &mut Vec<u8>)
 }
 
 pub(super) fn check_editor(ctx: &Context<'_>) -> Result<()> {
+    if editor::comment(ctx)? != b"#" {
+        return Err(Error::unsupported("rebase commit editor comment prefix"));
+    }
+    check_todo(ctx)
+}
+
+pub(super) fn check_todo(ctx: &Context<'_>) -> Result<()> {
     let config = &ctx.repo.config;
-    if config.boolean("commit.gpgsign", false)?
-        || config.get("commit.cleanup").is_some()
-        || editor::comment(ctx)? != b"#"
-    {
+    editor::comment(ctx)?;
+    if config.boolean("commit.gpgsign", false)? || config.get("commit.cleanup").is_some() {
         return Err(Error::unsupported("rebase commit settings"));
     }
     config.boolean("commit.status", true)?;
@@ -315,7 +320,7 @@ impl<H: HashKind> Resolution<H> {
             (Some(first), Some(other)) => &[first, other],
             _ => self.parent.as_slice(),
         };
-        let id = record::write(ctx, machine.objects, self.tree, parents, &self.author, &text)?;
+        let id = super::write_commit(ctx, machine, self.tree, parents, &self.author, &text)?;
         let verb: &[u8] = match self.purpose {
             Purpose::Continue | Purpose::ContinueEdit | Purpose::ContinueFold => b" (continue): ",
             Purpose::Reword if self.second.is_some() => b" (merge): ",

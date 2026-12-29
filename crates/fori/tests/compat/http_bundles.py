@@ -1,5 +1,6 @@
 """Compare token lists separately: Git retains the downloaded files under random names."""
 import argparse
+from contextlib import ExitStack
 from pathlib import Path
 import tempfile
 
@@ -9,7 +10,14 @@ from scenarios.smart_http import bundle_list
 
 def compare(base, git, fori, kind):
     repos = [Repo(base / name, git, kind) for name in ('git', 'fori')]
-    streams = [bundle_list(r) for r in repos]
+    with ExitStack() as stack:
+        streams = [bundle_list(r) for r in repos]
+        for stream in streams:
+            stack.callback(stream.close)
+        steps_for(repos, streams, git, fori, kind)
+
+
+def steps_for(repos, streams, git, fori, kind):
     downloads = []
     for steps in zip(*streams, strict=True):
         states = []

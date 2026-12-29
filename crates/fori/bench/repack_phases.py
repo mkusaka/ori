@@ -25,7 +25,11 @@ def read_trace(path):
         event = json.loads(line)
         if event["event"] == "exit":
             total = event["t_abs"]
-        if event.get("category") != "fori-repack":
+        if event.get("category") != "fori-repack" and not (
+            event.get("category") == "fori-odb"
+            and event.get("label") == "index-publish"
+            and "index-install" in stack
+        ):
             continue
         label = event["label"]
         if event["event"] == "region_enter":
@@ -45,7 +49,10 @@ def read_trace(path):
         "select",
         "copy",
         "index-install",
+        "index-build",
+        "index-publish",
         "replacement-check",
+        "replacement-coverage",
         "retire",
     }
     if stack or not required.issubset(phases) or total is None:

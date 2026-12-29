@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 
 KINDS = ('sha1-reftable', 'sha256-reftable', 'sha256-files', 'sha1-files')
@@ -65,8 +66,14 @@ def series(command, seed, count):
         # Emit the entire range in one write; lanes start concurrently.
         sys.stdout.write(f'series {start} through {stop-1}\n')
         sys.stdout.flush()
-        with Path(f'series-{start}.log').open('wb') as log:
-            return subprocess.run(args, stdout=log, stderr=subprocess.STDOUT).returncode
+        began = time.monotonic()
+        path = Path(f'series-{start}.log')
+        with path.open('wb') as log:
+            code = subprocess.run(args, stdout=log, stderr=subprocess.STDOUT).returncode
+        elapsed = time.monotonic() - began
+        sys.stdout.write(f'{path}: seeds {start} through {stop-1}, exit {code}, {elapsed:.1f}s\n')
+        sys.stdout.flush()
+        return code
 
     with ThreadPoolExecutor(max_workers=LANES) as pool:
         codes = list(pool.map(lane, range(LANES)))

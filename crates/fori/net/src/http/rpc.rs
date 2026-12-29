@@ -69,6 +69,7 @@ fn preamble(body: impl Read, service: Service) -> io::Result<Vec<u8>> {
     if let Some(error) = text.strip_prefix(b"ERR ") {
         let message: String =
             String::from_utf8_lossy(error).chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+        // Git pkt-line.c: ERR diagnostic.
         return Err(io::Error::other(format!("remote error: {message}")));
     }
     if text == b"version 2" && matches!(service, Service::Upload) {
@@ -77,6 +78,7 @@ fn preamble(body: impl Read, service: Service) -> io::Result<Vec<u8>> {
         if let Ok(target) = std::env::var("GIT_TRACE_PACKET")
             && !matches!(target.as_str(), "" | "0" | "false" | "off" | "no")
         {
+            // Git pkt-line.c: packet_trace prefix and identity width.
             let record = format!("packet: {:>12}< {}\n", "git", String::from_utf8_lossy(text));
             let _ = fori_core::trace::target::publish(&target, "", 0, &[record]);
         }
@@ -97,7 +99,7 @@ fn preamble(body: impl Read, service: Service) -> io::Result<Vec<u8>> {
 }
 
 fn authorization(out: &[u8]) -> io::Result<hyper::header::HeaderValue> {
-    if !out.starts_with(b"Basic ") && !out.starts_with(b"Bearer ") {
+    if !out.contains(&b' ') {
         return Err(invalid("invalid HTTP credential type"));
     }
     let mut value = hyper::header::HeaderValue::from_bytes(out).map_err(|_| invalid("invalid credentials"))?;
@@ -105,7 +107,7 @@ fn authorization(out: &[u8]) -> io::Result<hyper::header::HeaderValue> {
     Ok(value)
 }
 
-fn fill(challenge: &[u8]) -> io::Result<hyper::header::HeaderValue> {
+fn fill(challenge: &[u8]) -> io::Result<crate::http::Authorization> {
     let mut output = io::stdout().lock();
     output.write_all(&[1])?;
     let mut request = Frames(output);
@@ -116,7 +118,9 @@ fn fill(challenge: &[u8]) -> io::Result<hyper::header::HeaderValue> {
     if data.len() > 65536 {
         return Err(invalid("oversized HTTP credentials"));
     }
-    authorization(&data)
+    let next = data.strip_prefix(&[0]);
+    let value = authorization(next.unwrap_or(&data))?;
+    Ok(crate::http::Authorization { value, continues: next.is_some() })
 }
 
 fn confirm(accepted: bool) -> io::Result<()> {
@@ -169,6 +173,7 @@ impl Rpc {
                 settings.proactive.map(|basic| fill(if basic { b"Basic" } else { b"" })).transpose()?,
             )
             .post_buffer(usize::try_from(settings.post_buffer).unwrap_or(usize::MAX))
+            .resolve(&base, settings.resolve)?
             .configure(&base, &settings.proxy, &settings.headers)?;
         let client = if settings.proxy_login.is_empty() {
             client

@@ -144,6 +144,17 @@ def trial(git, fori, kind, op, expected=None, site=None, error=None, control=Fal
         elif not any((name, nth) == site and '(INJECTED)' in line and error in line
                      for name, nth, line in calls):
             raise RuntimeError(('missed injection', kind, op, site, error, calls))
+        if op in ('index-pack', 'repack'):
+            # These fixtures start without packs. A failed private flush
+            # must not expose anything, even an unindexed pack that fsck
+            # might skip. A later link failure may leave a pack, not an
+            # index with no corresponding pack.
+            directory = r.root/'.git/objects/pack'
+            if code and site and site[0] in ('fsync', 'fdatasync') and any(directory.glob('pack-*')):
+                raise RuntimeError(('publication after failed private sync', kind, op, site))
+            for idx in directory.glob('*.idx'):
+                if not idx.with_suffix('.pack').is_file():
+                    raise RuntimeError(('index without pack', idx))
         verify(r, op, old, expected, code, ids)
         if site:
             print(kind, op, site, error, 'exit', code, out, err, flush=True)

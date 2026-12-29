@@ -1,3 +1,4 @@
+import os
 import re
 
 from . import seed, step
@@ -209,19 +210,69 @@ def resolved_filter_branch(r):
     yield step('ls-files', '-s', '--resolve-undo')
     yield step(*cmd)
     yield step('ls-files', '--resolve-undo')
+    # Reverting a staged edit can leave the root cache-tree invalid.
+    r.write('a', b'temporary\n')
+    r.setup('add', 'a')
+    r.write('a', b'resolved\n')
+    r.setup('add', 'a')
+    yield step(*cmd)
 
 
 def prune_empty(r):
     seed(r)
     r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
     r.setup('branch', 'side')
-    yield step('filter-branch', 'side')
+    # A valid TREE does not make read-tree -u -m HEAD a no-op. Keep the
+    # old inode alive so an immediately reused inode cannot hide a rewrite.
+    index = r.root / '.git' / 'index'
+    with index.open('rb') as previous:
+        yield step('filter-branch', 'side')
+        assert not os.path.samestat(index.stat(), os.fstat(previous.fileno()))
     r.setup('commit', '-qm', 'empty', '--allow-empty')
     r.write('a', b'second\n')
     r.setup('commit', '-qam', 'after')
     yield step('filter-branch', '--prune-empty', '--', 'HEAD')
     yield step('rev-parse', 'HEAD', 'refs/original/refs/heads/main')
     yield step('filter-branch', '-f', '--prune-empty', 'HEAD')
+
+
+def tree_depth(r):
+    seed(r)
+    for path in ('sub/file', 'sub/nested/file', 'sub/nested/more/file'):
+        r.write(path, b'text\n')
+    r.setup('add', 'sub')
+    r.setup('commit', '-qm', 'subtrees')
+    yield step('diff-tree', '--max-depth=0', 'HEAD^', 'HEAD')
+    yield step('diff-tree', '--max-depth=1', '--name-status', 'HEAD', 'HEAD^')
+    for roots in [('sub/nested', 'sub'), ('sub', 'sub/nested')]:
+        yield step('diff-tree', '--max-depth=2', '-z', '--name-only', 'HEAD^', 'HEAD', '--', *roots)
+    yield step('diff', '--max-depth', '1', '--name-only', 'HEAD^', 'HEAD')
+    yield step('diff-tree', '--max-depth=-1', '--name-only', 'HEAD^', 'HEAD', '--', 'sub/*')
+
+
+def revision_groups(r):
+    seed(r)
+    r.setup('branch', 'topic/one')
+    r.setup('commit', '--allow-empty', '--cleanup=verbatim', '-qm', '\n\ttopic  \n\nbody\n')
+    r.setup('branch', 'topic/two')
+    yield step('rev-parse', '--symbolic', '--exclude=topic/t*', '--branches=topic', '--branches=topic')
+    yield step('rev-parse', '--glob=heads/topic')
+    yield step('rev-list', '--glob', 'refs/heads/topic/*')
+    yield step('rev-list', '--bisect', 'HEAD', '^topic/one')
+    yield step('rev-list', '--bisect-vars', 'HEAD')
+    yield step('rev-list', '--bisect-all', '--first-parent', 'HEAD')
+    yield step('rev-list', '--glob', '-0', 'HEAD')
+    yield step('rev-list', '--stdin', 'main', data=b'--not\n')
+    yield step('rev-list', '--stdin', '--no-walk', '--', ':!other', data=b'topic/one\ntopic/two\n')
+    yield step('rev-list', '--no-walk', 'topic/two', '--', 'a')
+    yield step('rev-list', '--stdin', data=b'--glob=heads/topic/*\n--\na\n')
+    yield step('log', '--stdin', '--format=%s', '--name-only', 'main', '--', 'other', data=b'--\na\n')
+    tip = r.setup('rev-parse', 'HEAD').strip().decode()
+    yield step('rev-list', '--ignore-missing', '0' * len(tip), tip)
+    yield step('rev-list', '--parents', '--header', '--max-count=1', 'HEAD', '--')
+    yield step('rev-list', '--header', '--skip=1', 'HEAD', '--')
+    yield step('-c', 'transfer.hideRefs=refs/heads/topic/two', 'rev-list',
+               '--exclude-hidden=receive', '--glob=refs/heads/topic/*')
 
 
 def elapsed_time(r, args, data):
@@ -241,7 +292,57 @@ prune_empty.observe = elapsed_time
 resolved_filter_branch.observe = elapsed_time
 
 
-cases = {'ordinary.resolved-filter-branch': resolved_filter_branch,
+def suppress_patch(r):
+    seed(r)
+    r.write('a', b'changed\n')
+    for args in [('-s',), ('-s', '--exit-code'), ('--stat', '-s', '-p'),
+                 ('--no-patch', '--stat'), ('--patch-with-raw', '--no-patch'),
+                 ('--no-patch', '--name-only'), ('--name-only', '-s')]:
+        yield step('diff', *args)
+        yield step('diff-files', *args)
+    yield step('diff-tree', '--root', '-s', 'HEAD')
+
+
+def sourced_blobs(r):
+    seed(r)
+    r.write('sub/.gitattributes', b'*.java -diff\n')
+    r.write('sub/A.java', b'old\n')
+    r.write('sub/B.java', b'new\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'binary')
+    r.write('sub/.gitattributes', b'*.java diff=java\n')
+    r.setup('commit', '-qam', 'text')
+    for rev in ['HEAD^', 'HEAD']:
+        yield step('--attr-source=' + rev, 'diff', '--exit-code', 'HEAD:sub/A.java', 'HEAD:sub/B.java')
+
+
+def file_selection(r):
+    seed(r)
+    for path in ('a', 'tab\tname', 'other'):
+        r.write(path, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'paths')
+    for path in ('a', 'tab\tname', 'other'):
+        r.write(path, b'changed\n')
+    r.setup('add', '.')
+    r.write('list', b'"tab\\tname"\r\na')
+    for cmd in [('reset',), ('stash', 'push')]:
+        yield step(*cmd, '--pathspec-from-file=-', '--patch')
+        yield step(*cmd, '--pathspec-from-file=list', '--', 'a')
+        yield step(*cmd, '--pathspec-file-nul')
+    yield step('reset', 'HEAD', '--pathspec-from-file', 'list')
+    yield step('diff', '--cached', '--name-only')
+    yield step('stash', 'push', '--pathspec-from-file=-', '--pathspec-file-nul', data=b'tab\tname\0a\0')
+    yield step('stash', 'show', '--name-status')
+    yield step('status', '--porcelain')
+
+
+cases = {'ordinary.suppress-patch': suppress_patch,
+         'ordinary.sourced-blobs': sourced_blobs,
+         'ordinary.file-selection': file_selection,
+         'ordinary.tree-depth': tree_depth,
+         'ordinary.revision-groups': revision_groups,
+         'ordinary.resolved-filter-branch': resolved_filter_branch,
          'ordinary.dirty-filter-branch': dirty_filter_branch,
          'ordinary.filter-branch': prune_empty,
          'ordinary.quilt': quilt, 'ordinary.pack-redundant': redundant,

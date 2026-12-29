@@ -434,6 +434,20 @@ def stash_unmerged(r):
     yield step('stash', 'create')
 
 
+def stash_pop_unmerged(r):
+    conflict(r)
+    index = (r.root / '.git/index').read_bytes()
+    r.setup('reset', '--hard', 'HEAD')
+    r.write('a', b'stashed\n')
+    r.setup('stash', 'push', '-q')
+    tip = r.setup('rev-parse', 'stash')
+    r.write('.git/index', index)
+    for args in [('apply',), ('pop',), ('pop', '-q'), ('pop', '--index'), ('branch', 'next')]:
+        yield step('stash', *args)
+        assert r.setup('rev-parse', 'stash') == tip
+        assert r.setup('ls-files', '-u').count(b'\ta\n') == 3
+
+
 def stash_recreated(r):
     seed(r)
     r.setup('rm', '-q', 'a')
@@ -1836,6 +1850,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.missing-parent': missing_parent, 'stash.missing': stash_missing, 'stash.obstructed-extras': stash_obstructed_extras, 'stash.dirty-refresh': stash_dirty_refresh,
          'checkout.ambiguous': checkout_ambiguous, 'checkout.tracking': checkout_tracking, 'stash.recreated': stash_recreated,
          'switch.spelling': spelling, 'worktree.bisect': worktree_bisect, 'stash.cache': stash_cache,
+         'stash.pop-unmerged': stash_pop_unmerged,
          'stash.recreated-directory': stash_recreated_directory,
          'switch.cwd-replace': cwd_replace, 'switch.undo': switch_undo, 'stash.unmerged': stash_unmerged, 'stash.missing-add': stash_missing_add,
          'stash.conflict-extras': stash_conflict_extras, 'stash.empty-dirs': stash_empty_dirs,

@@ -29,6 +29,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlsplit(self.path)
+        if url.path == '/resource':
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(RESOURCE)))
+            self.end_headers()
+            self.wfile.write(RESOURCE)
+            return
         prefix, _, suffix = url.path.partition('/peer.git/')
         r = self.server.roots.get(prefix)
         if r and suffix == 'bundle-list' and getattr(r, 'token', None):
@@ -151,6 +157,17 @@ def smart(r):
         assert r.setup('-C', '../copy', 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
 
 
+RESOURCE = b'fixture bytes\x00\n'
+
+
+def get_resource(r):
+    seed(r)
+    with backend(r) as base:
+        url = 'http://'+urlsplit(base).netloc+'/resource'
+        yield step('remote-http', url, data=f'get {url} received\n\n'.encode())
+        assert (r.cwd / 'received').read_bytes() == RESOURCE
+
+
 def direct(r):
     peer(r)
     with backend(r) as url:
@@ -176,6 +193,19 @@ def bundles(r):
         r.setup('-C', '../copy', 'fsck', '--strict')
 
 
+def advertised_bundle(r):
+    peer(r)
+    r.setup('bundle', 'create', '../seed.bundle', 'main')
+    r.bundle = (r.base / 'seed.bundle').read_bytes()
+    with backend(r) as url:
+        for key, value in [('uploadpack.advertiseBundleURIs', 'true'), ('bundle.version', '1'),
+                           ('bundle.mode', 'all'), ('bundle.seed.uri', url+'/seed.bundle')]:
+            r.setup('-C', '../peer/.git', 'config', key, value)
+        yield step('-c', 'transfer.bundleURI=true', 'clone', '-q', url, '../copy')
+        assert r.setup('-C', '../copy', 'rev-parse', 'refs/bundles/heads/main') == r.setup('rev-parse', 'HEAD')
+        r.setup('-C', '../copy', 'fsck', '--strict')
+
+
 def bundle_list(r):
     peer(r)
     r.setup('bundle', 'create', '../seed.bundle', 'main')
@@ -189,7 +219,7 @@ def bundle_list(r):
         r.bundle = (r.base / 'second.bundle').read_bytes()
         r.token = 2
         r.setup('push', '-q', '../peer/.git', 'main')
-        yield step('-C', '../copy', 'fetch', '-q', 'origin')
+        yield step('-C', '../copy', 'fetch', '-q', '--no-auto-maintenance', 'origin')
         assert r.setup('-C', '../copy', 'config', 'fetch.bundleCreationToken') == b'2\n'
         for name in ('refs/bundles/heads/main', 'origin/main'):
             assert r.setup('-C', '../copy', 'rev-parse', name) == r.setup('rev-parse', 'main')
@@ -277,6 +307,35 @@ def shallow(r):
             yield step('-C', dst, '-c', 'protocol.version='+version, 'fetch', '-q', '--unshallow')
             assert r.setup('-C', dst, 'rev-list', '--count', 'HEAD') == b'2\n'
 
+        # A shallow peer's advertised root is not the requested boundary.
+        # Fill a legacy negotiation batch so the server can ACK ready.
+        r.write('../peer/.git/shallow', r.setup('rev-parse', 'HEAD^'))
+        for i in range(16):
+            tip = r.setup('commit-tree', 'HEAD^{tree}', '-m', str(i)).strip().decode()
+            r.setup('update-ref', 'refs/heads/topic'+str(i), tip)
+        r.setup('push', '-q', '../peer/.git', '--all')
+        r.setup('-c', 'protocol.version=0', 'clone', '-q', url, '../batch')
+        yield step('-C', '../batch', '-c', 'protocol.version=0', 'fetch', '-q', '--depth=1')
+        assert r.setup('-C', '../batch', 'rev-list', '--count', 'HEAD') == b'1\n'
+
+
+def revisions(r):
+    peer(r)
+    for i in range(1, 4):
+        r.env['GIT_COMMITTER_DATE'] = f'{1800000000 + i} +0000'
+        r.setup('commit', '--allow-empty', '-qm', str(i))
+        r.setup('tag', 'v'+str(i))
+    r.setup('push', '-q', '--tags', '../peer/.git', 'main')
+    with backend(r) as url:
+        for version, flag, first, second in [('0', '--shallow-exclude', 'v2', 'v1'),
+                                              ('2', '--shallow-since', '1800000003 +0000', '1800000002 +0000')]:
+            dst = '../shallow'+version
+            protocol = 'protocol.version='+version
+            yield step('-c', protocol, 'clone', '-q', flag, first, url, dst)
+            assert r.setup('-C', dst, 'rev-list', '--count', 'HEAD') == b'1\n'
+            yield step('-C', dst, '-c', protocol, 'fetch', '-q', flag+'='+second, 'origin')
+            assert r.setup('-C', dst, 'rev-list', '--count', 'HEAD') == b'2\n'
+
 
 def metadata(r):
     peer(r)
@@ -325,6 +384,6 @@ def bad_refs(r):
         assert b'oth' not in r.setup('-C', '../copy', 'branch', '-r')
 
 
-cases = {'http.smart': smart, 'http.login': login, 'http.cookies': cookies, 'http.shallow': shallow,
+cases = {'http.smart': smart, 'http.login': login, 'http.cookies': cookies, 'http.shallow': shallow, 'http.revisions': revisions,
          'http.reports': reports, 'http.bad-refs': bad_refs, 'http.metadata': metadata, 'http.ready': ready,
-         'http.redirected': redirected, 'http.bundles': bundles, 'http.direct': direct, 'http.bearer': bearer}
+         'http.redirected': redirected, 'http.bundles': bundles, 'http.direct': direct, 'http.bearer': bearer, 'http.advertised': advertised_bundle, 'http.get': get_resource}

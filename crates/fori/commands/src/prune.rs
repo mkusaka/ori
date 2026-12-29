@@ -227,10 +227,10 @@ fn expand<H: HashKind>(
             continue;
         }
         order.push(id);
-        // A checked pack chain proves the type for this walk. Never
-        // infer that an object has no links from a referring tree mode.
+        // Placement may use a provisional chain type. Publication still
+        // requires the producer to check every source entry, even omissions.
         let packed = match verified {
-            Some(index) => index.repack_kind(&id)?,
+            Some(index) => index.repack_hint(&id)?,
             None => None,
         };
         if packed == Some(ObjectKind::Commit)

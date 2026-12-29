@@ -34,7 +34,10 @@ pub(super) enum Binary {
 #[derive(Default)]
 pub(super) struct Options {
     pub binary: Binary,
+    pub textconv: bool,
+    pub open: Option<super::open::Open>,
     pub source: Source,
+    pub exclude: Option<bool>,
     pub recurse: bool,
     pub colour: super::colour::Mode,
     pub colours: Option<Box<super::colour::Colours>>,
@@ -179,6 +182,8 @@ impl Parser {
             b"--recurse-submodules" => self.opts.recurse = true,
             b"--no-recurse-submodules" => self.opts.recurse = false,
             b"--untracked" => self.source(Source::Untracked)?,
+            b"--exclude-standard" => self.opts.exclude = Some(true),
+            b"--no-exclude-standard" => self.opts.exclude = Some(false),
             b"--no-index" => self.source(Source::Directory)?,
             b"--column" => self.opts.column = true,
             b"--no-column" => self.opts.column = false,
@@ -188,6 +193,8 @@ impl Parser {
             b"--no-recursive" => self.opts.depth = Some(0),
             b"--recursive" => return self.short(b'r'),
             b"--text" => return self.short(b'a'),
+            b"--textconv" => self.opts.textconv = true,
+            b"--no-textconv" => self.opts.textconv = false,
             b"--invert-match" => return self.short(b'v'),
             b"--ignore-case" => return self.short(b'i'),
             b"--word-regexp" => return self.short(b'w'),
@@ -261,6 +268,12 @@ impl Parser {
         }
         // Keep the original grouping rather than distributing AND over OR:
         // distribution can grow exponentially and changes --all-match.
+        if let Some(open) = &mut self.opts.open
+            && let [(_, false, Input::Pattern(bytes))] = self.atoms.as_slice()
+        {
+            open.fold = self.settings.fold;
+            open.jump = Some(bytes.clone());
+        }
         let mut stack = Vec::new();
         let mut groups = Groups::new();
         for (and, not, input) in self.atoms {
@@ -337,7 +350,11 @@ pub(super) fn parse(config: &fori_repo::Config, cwd: &Path, args: &[OsString]) -
         args.next();
         let mut next = || args.next().map(|s| s.as_bytes()).ok_or_else(|| Error::invalid("missing grep argument"));
         if flags.starts_with(b"-") {
-            if let Some(i) = memchr::memchr(b'=', bytes) {
+            if bytes == b"--open-files-in-pager" {
+                p.opts.open = crate::pager::program(config, None).map(|s| super::open::Open::new(s.as_bytes()));
+            } else if let Some(program) = bytes.strip_prefix(b"--open-files-in-pager=") {
+                p.opts.open = Some(super::open::Open::new(program));
+            } else if let Some(i) = memchr::memchr(b'=', bytes) {
                 let (key, value) = bytes.split_at(i);
                 p.value(cwd, key, value.get(1..).unwrap_or_default())?;
             } else if matches!(
@@ -356,6 +373,14 @@ pub(super) fn parse(config: &fori_repo::Config, cwd: &Path, args: &[OsString]) -
         } else {
             let mut keys = flags.iter();
             while let Some(&key) = keys.next() {
+                if key == b'O' {
+                    p.opts.open = if keys.as_slice().is_empty() {
+                        crate::pager::program(config, None).map(|s| super::open::Open::new(s.as_bytes()))
+                    } else {
+                        Some(super::open::Open::new(keys.as_slice()))
+                    };
+                    break;
+                }
                 if b"efABCm".contains(&key) {
                     let value = if keys.as_slice().is_empty() { next()? } else { keys.as_slice() };
                     p.value(cwd, &[key], value)?;

@@ -42,6 +42,19 @@ impl<'a> Event<'a> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    execute(Site::Repository(ctx), args)
+}
+
+pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    execute(Site::Outside(ctx), args)
+}
+
+enum Site<'a, 'b> {
+    Repository(&'a mut Context<'b>),
+    Outside(&'a mut crate::Standalone<'b>),
+}
+
+fn execute(site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
     let Some((action, rest)) = args.split_first() else { return Ok(ExitStatus::Usage) };
     let listing = action == "list";
     if !listing && action != "run" {
@@ -49,7 +62,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let usage = if listing { LIST } else { RUN };
     if matches!(rest, [arg] if arg == "-h") {
-        ctx.out.write_all(usage.as_bytes()).map_err(crate::output_error)?;
+        let out = match site {
+            Site::Repository(ctx) => &mut *ctx.out,
+            Site::Outside(ctx) => &mut *ctx.out,
+        };
+        out.write_all(usage.as_bytes()).map_err(crate::output_error)?;
         return Ok(ExitStatus::Success);
     }
     let mut scope = false;
@@ -110,11 +127,23 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if args.next().is_some() {
             return Ok(ExitStatus::Usage);
         }
-        return list(ctx, name, scope, end);
+        let (hooks, out) = match site {
+            Site::Repository(ctx) => (Hooks::new(&ctx.repo)?, &mut *ctx.out),
+            Site::Outside(ctx) => (Hooks::standalone(&ctx.config)?, &mut *ctx.out),
+        };
+        return list(hooks, out, name, scope, end);
     }
-    let input = file.map(|path| ctx.cwd.join(path));
     let arguments: Vec<_> = args.map(OsString::as_os_str).collect();
-    let (outcome, status) = ctx.hook_status(Hook::Explicit(Event(name), &arguments, input.as_deref()))?;
+    let (outcome, status) = match site {
+        Site::Repository(ctx) => {
+            let input = file.map(|path| ctx.cwd.join(path));
+            ctx.hook_status(Hook::Explicit(Event(name), &arguments, input.as_deref()))?
+        }
+        Site::Outside(ctx) => {
+            let input = file.map(|path| ctx.cwd.join(path));
+            ctx.explicit_hook(Event(name), &arguments, input.as_deref())?
+        }
+    };
     if outcome == Outcome::Absent && !ignore {
         let _ = writeln!(io::stderr(), "error: cannot find a hook named {name}");
         return Ok(ExitStatus::Failure);
@@ -131,10 +160,9 @@ fn unknown(option: &[u8], listing: bool) -> bool {
     !known.iter().chain(extra).any(|opt| opt.as_bytes().starts_with(key))
 }
 
-fn list(ctx: &mut Context<'_>, event: &str, show_scope: bool, end: u8) -> Result<ExitStatus> {
+fn list(hooks: Hooks<'_>, out: &mut dyn Write, event: &str, show_scope: bool, end: u8) -> Result<ExitStatus> {
     use crate::output_error;
     use fori_repo::Scope;
-    let hooks = Hooks::new(&ctx.repo)?;
     let mut found = false;
     let disabled = hooks.disabled(event.as_bytes());
     let mut emit = |name: &[u8], scope: Option<Scope>| -> Result<()> {
@@ -147,15 +175,15 @@ fn list(ctx: &mut Context<'_>, event: &str, show_scope: bool, end: u8) -> Result
                 Scope::Worktree => b"worktree\t",
                 Scope::Command => b"command\t",
             };
-            ctx.out.write_all(label).map_err(output_error)?;
+            out.write_all(label).map_err(output_error)?;
         }
         if disabled {
-            ctx.out.write_all(b"event-disabled\t").map_err(output_error)?;
+            out.write_all(b"event-disabled\t").map_err(output_error)?;
         } else if scope.is_some() && hooks.disabled(name) {
-            ctx.out.write_all(b"disabled\t").map_err(output_error)?;
+            out.write_all(b"disabled\t").map_err(output_error)?;
         }
-        ctx.out.write_all(name).map_err(output_error)?;
-        ctx.out.write_all(&[end]).map_err(output_error)
+        out.write_all(name).map_err(output_error)?;
+        out.write_all(&[end]).map_err(output_error)
     };
     for (name, scope) in hooks.names(event) {
         emit(name, Some(scope))?;

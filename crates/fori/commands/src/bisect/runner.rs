@@ -64,15 +64,18 @@ fn visit<H: HashKind>(ctx: &mut Context<'_>, id: Id<H>, checkout: bool) -> Resul
 }
 
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
+    let auto = match session::Reset::option(args.first().copied().unwrap_or_default()) {
+        Ok(value) => value,
+        Err(err) => return super::option_error(err),
+    };
+    let args = if auto.is_some() { args.get(1..).unwrap_or_default() } else { args };
     if args.is_empty() {
         eprintln!("error: 'git bisect run' failed: no command provided.");
         return Ok(ExitStatus::Failure);
     }
-    if args.first().is_some_and(|arg| arg.starts_with(b"--reset-when-found"))
-        || !ctx.overrides.is_empty()
+    if !ctx.overrides.is_empty()
         || file(ctx, "BISECT_START")?.is_empty()
         || !file(ctx, "BISECT_NAMES")?.trim_ascii().is_empty()
-        || !file(ctx, "BISECT_RESET_WHEN_FOUND")?.is_empty()
     {
         return Err(unsupported());
     }
@@ -101,6 +104,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<
         return Err(unsupported());
     }
     drop(refs);
+    if let Some(auto) = auto {
+        if !checkout {
+            return super::incompatible_reset();
+        }
+        sequence::state(ctx, "BISECT_RESET_WHEN_FOUND", auto.contents())?;
+    }
     let command = quoted(args);
     let label = String::from_utf8_lossy(&command);
     // Once a user command has run it must never be retried as a fallback.

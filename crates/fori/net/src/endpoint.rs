@@ -22,7 +22,7 @@ pub enum Endpoint {
     Ssh { host: OsString, port: Option<u16>, path: OsString },
 }
 
-fn decode(bytes: &[u8]) -> Result<OsString> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<OsString> {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut rest = bytes;
     while let Some((&b, tail)) = rest.split_first() {

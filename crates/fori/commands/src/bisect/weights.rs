@@ -1,0 +1,97 @@
+//! Count only commits in the open interval. A single-parent commit can
+//! extend its parent's weight. A merge needs the union, not the sum.
+use super::{HashKind, Id, Result, unsupported};
+use fori_history::History;
+use std::collections::{HashMap, HashSet};
+
+pub(crate) struct Weights {
+    pub reaches: Vec<usize>,
+    pub best: usize,
+}
+
+fn near(total: usize, weight: usize) -> bool {
+    let delta = weight.abs_diff(total.saturating_sub(weight));
+    delta <= 1 || delta < total / 1024
+}
+
+pub(crate) fn steps(n: usize) -> u32 {
+    if n < 3 {
+        return 0;
+    }
+    let power = n.ilog2();
+    let base = 1usize << power;
+    if (n - base).saturating_mul(3) > base { power } else { power - 1 }
+}
+
+pub(super) fn measure<H: HashKind>(history: &mut History<'_, H>, ids: &[Id<H>]) -> Result<Weights> {
+    measure_walk(history, ids, false)
+}
+
+pub(crate) fn measure_walk<H: HashKind>(
+    history: &mut History<'_, H>,
+    ids: &[Id<H>],
+    first_parent: bool,
+) -> Result<Weights> {
+    let total = ids.len();
+    let mut positions = HashMap::with_capacity(total);
+    for (i, &id) in ids.iter().enumerate() {
+        positions.insert(history.position(id)?, i);
+    }
+    let mut reaches = vec![0usize; total];
+    let mut chains = Vec::new();
+    let mut pending = Vec::new();
+    let mut visited = HashSet::new();
+    let mut winner = None;
+    // As in Git bisect.c, consider merge weights before extending chains.
+    for (i, &id) in ids.iter().enumerate().rev() {
+        let pos = history.position(id)?;
+        let parents = &history.get(pos)?.parents;
+        let limit = if first_parent { 1 } else { parents.len() };
+        let mut parents = parents.iter().take(limit).filter_map(|p| positions.get(p));
+        let weight = match (parents.next(), parents.next()) {
+            (None, _) => 1,
+            (Some(&parent), None) => {
+                chains.push((i, parent));
+                continue;
+            }
+            _ => {
+                visited.clear();
+                pending.push(pos);
+                while let Some(ancestor) = pending.pop() {
+                    if visited.insert(ancestor) {
+                        pending.extend(
+                            history.get(ancestor)?.parents.iter().filter(|p| positions.contains_key(p)).copied(),
+                        );
+                    }
+                }
+                let count = visited.len();
+                if near(total, count) {
+                    winner.get_or_insert(i);
+                }
+                count
+            }
+        };
+        *reaches.get_mut(i).ok_or_else(unsupported)? = weight;
+    }
+    // Commit dates need not increase along a chain. Defer children whose
+    // parents have not been counted yet, preserving the walk's tie order.
+    while !chains.is_empty() {
+        let previous = chains.len();
+        chains.retain(|&(i, parent)| {
+            let Some(&n) = reaches.get(parent).filter(|n| **n != 0) else { return true };
+            let Some(slot) = reaches.get_mut(i) else { return true };
+            *slot = n.saturating_add(1);
+            if near(total, *slot) {
+                winner.get_or_insert(i);
+            }
+            false
+        });
+        if chains.len() == previous {
+            return Err(fori_core::Error::corrupt("cycle in bisect history"));
+        }
+    }
+    let best = winner
+        .or_else(|| reaches.iter().enumerate().max_by_key(|&(_, &n)| n.min(total.saturating_sub(n))).map(|(i, _)| i))
+        .ok_or_else(unsupported)?;
+    Ok(Weights { reaches, best })
+}

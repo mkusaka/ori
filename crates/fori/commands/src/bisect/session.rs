@@ -1,10 +1,44 @@
-use super::{RefName, Result, unsupported};
+use super::{Error, RefName, Result, unsupported};
+
+#[derive(Clone, Copy)]
+pub(super) enum Reset {
+    Original,
+    Found,
+}
+
+impl Reset {
+    pub(super) fn option(arg: &[u8]) -> Result<Option<Self>> {
+        if arg == b"--reset-when-found" {
+            return Ok(Some(Self::Original));
+        }
+        arg.strip_prefix(b"--reset-when-found=").map(Self::parse).transpose()
+    }
+
+    pub(super) fn parse(value: &[u8]) -> Result<Self> {
+        match value {
+            b"original" => Ok(Self::Original),
+            b"found" => Ok(Self::Found),
+            _ => Err(Error::invalid(format!(
+                "invalid value for '--reset-when-found': '{}'",
+                String::from_utf8_lossy(value)
+            ))),
+        }
+    }
+
+    pub(super) fn contents(self) -> &'static [u8] {
+        match self {
+            Self::Original => b"original\n",
+            Self::Found => b"found\n",
+        }
+    }
+}
 
 pub(super) struct Session<'a> {
     pub bad: &'a str,
     pub good: &'a str,
     pub first_parent: bool,
     pub no_checkout: bool,
+    pub reset: Option<Reset>,
     pub write_terms: bool,
     pub revisions: Vec<&'a [u8]>,
 }
@@ -16,6 +50,7 @@ impl<'a> Session<'a> {
             good: "good",
             first_parent: false,
             no_checkout: false,
+            reset: None,
             write_terms: false,
             revisions: Vec::new(),
         };
@@ -25,11 +60,17 @@ impl<'a> Session<'a> {
                 match arg {
                     b"--no-checkout" => session.no_checkout = true,
                     b"--first-parent" => session.first_parent = true,
+                    _ if arg == b"--reset-when-found" || arg.starts_with(b"--reset-when-found=") => {
+                        session.reset = Reset::option(arg)?;
+                    }
                     b"--" if iter.len() == 0 => break,
                     _ if arg.starts_with(b"--term-") => {
                         let mut option = arg.splitn(2, |&b| b == b'=');
                         let key = option.next();
-                        let value = option.next().or_else(|| iter.next()).ok_or_else(unsupported)?;
+                        let value = option
+                            .next()
+                            .or_else(|| iter.next())
+                            .ok_or_else(|| Error::invalid("'' is not a valid term"))?;
                         let term = std::str::from_utf8(value).map_err(|_| unsupported())?;
                         match key {
                             Some(b"--term-bad" | b"--term-new") => session.bad = term,
@@ -59,7 +100,10 @@ impl<'a> Session<'a> {
                 && command != session.good.as_bytes()
                 && !matches!(command, b"next" | b"skip")
             {
-                return Err(unsupported());
+                return Err(Error::invalid(format!(
+                    "Invalid command: you're currently in a {}/{} bisect",
+                    session.bad, session.good
+                )));
             }
             session.write_terms = terms.is_empty() && !matches!(command, b"next" | b"skip");
             session.revisions.extend_from_slice(args);
@@ -90,7 +134,8 @@ impl<'a> Session<'a> {
             {
                 return Err(unsupported());
             }
-            RefName::new(format!("refs/bisect/{term}").as_bytes()).map_err(|_| unsupported())?;
+            RefName::new(format!("refs/bisect/{term}").as_bytes())
+                .map_err(|_| Error::invalid(format!("'{term}' is not a valid term")))?;
         }
         Ok(())
     }

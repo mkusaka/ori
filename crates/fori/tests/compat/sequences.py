@@ -105,25 +105,46 @@ def index_times(r):
 def pair_clock(repos, item):
     now = time.time_ns()
     second, fraction = divmod(now, 10**9)
-    if item['args'] == ['stash', 'pop'] or item['args'][0] in ('revert', 'cherry-pick', 'annotate', 'blame'):
+    if (item['args'][:2] in (['stash', 'pop'], ['stash', 'push']) or
+            item['args'][0] in ('revert', 'cherry-pick', 'annotate', 'blame')):
         # A restored file and its new index can straddle a second on just
         # one side. Blame stamps uncommitted lines with the current second.
         # Start early; never alter the recorded stat or command output.
         if fraction > 250_000_000:
             time.sleep(1.01-fraction/10**9)
         return
-    # Renaming within the source ctime second can leave the old stat in
-    # the index. Do not let just one fixture cross that boundary.
-    if item['args'][:2] != ['mv', 'a']:
+    # A rename can retain the old stat within the source ctime second.
+    # After rebase, commit -a can stage conflict markers. If only one side
+    # stages them in their mtime second, a later add can differ in REUC.
+    rename = item['args'][:2] == ['mv', 'a']
+    if not rename and item['args'][:2] != ['commit', '-am']:
         return
     for repo in repos:
         try:
             source = (repo.base/item['tree']/'a').lstat()
         except FileNotFoundError:
             continue
-        if source.st_ctime_ns // 10**9 == second:
+        stamp = source.st_ctime_ns if rename else source.st_mtime_ns
+        if stamp // 10**9 == second:
             time.sleep(((second+1)*10**9-now)/10**9 + .01)
             break
+
+
+def pair_merge_files(root, before, n):
+    # EOF at a delete/modify prompt can leave all four inputs behind. Give
+    # the fresh quartet a common step suffix before later commands see it.
+    created = set(root.iterdir()) - before
+    roles = ('BACKUP', 'BASE', 'LOCAL', 'REMOTE')
+    for path in created:
+        match = re.fullmatch(r'a_BACKUP_([0-9]+)', path.name)
+        if not match:
+            continue
+        files = [root/f'a_{role}_{match[1]}' for role in roles]
+        paired = [root/f'a_{role}_step{n}' for role in roles]
+        if set(files) == created and not (set(paired) & before):
+            for src, dst in zip(files, paired):
+                src.rename(dst)
+            return
 
 
 def perform(r, inputs, item, mixed, refused):
@@ -147,6 +168,7 @@ def perform(r, inputs, item, mixed, refused):
                 os.utime(pack, (r.object_time+n, r.object_time+n))
     data = inputs.get(cmd, INPUT.get(cmd, '').encode())
     r.index_before = index_times(r)
+    merge_files = set(r.cwd.iterdir()) if cmd == 'mergetool' and args[-1] == 'a' else None
     if mixed and item['fori']:
         before = r.state(raw=True)
         code, out, err = r.call(mixed, args, data)
@@ -158,6 +180,8 @@ def perform(r, inputs, item, mixed, refused):
             code, out, err = r.call(r.git, args, data)
     else:
         code, out, err = r.call(r.git, args, data)
+    if merge_files is not None and code == 1:
+        pair_merge_files(r.cwd, merge_files, n)
     if cmd == 'unpack-file' and not code:
         # The command returns a temporary pathname. Compare the extracted bytes.
         path = r.cwd/out.rstrip(b'\n').decode()
@@ -429,8 +453,11 @@ def main():
             steps = series(seed, opts.steps)
         refused = Counter()
         history = []
+        started = time.monotonic()
         failure = replay(opts, steps, refused, history)
+        elapsed = time.monotonic() - started
         print(opts.kind, seed, 'refused', dict(refused), failure or 'equal', flush=True)
+        print(f'series {opts.kind} seed {seed}: {len(history)} steps in {elapsed:.2f}s', flush=True)
         directory = opts.artifacts or Path('mixed-failures')
         path = directory/f'{opts.kind}-{seed}.json'
         if not opts.replay or opts.artifacts:
@@ -453,8 +480,13 @@ def main():
 
         save(steps, failure, history, path.with_suffix('.full.json'))
         save(steps, failure, history)
-        minimize(opts, steps, failure, save)
-        print('replay with --replay', path, flush=True)
+        command = steps[-1]['args'][0]
+        print(f'reducing {command} step {failure[0]} ({failure[1]}); checkpoint: {path}', flush=True)
+        started = time.monotonic()
+        reduced, _ = minimize(opts, steps, failure, save)
+        elapsed = time.monotonic() - started
+        print(f'reduced {len(steps)} to {len(reduced)} steps in {elapsed:.2f}s; replay with --replay {path}',
+              flush=True)
     return bool(failures)
 
 

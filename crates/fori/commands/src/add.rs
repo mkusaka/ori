@@ -2,6 +2,8 @@
 //! As in Git builtin/add.c:536, clean filters observe the held lock.
 //! Only completed loose objects can remain after a failure before index publication.
 mod directories;
+mod path_file;
+pub(crate) use path_file::PathFile;
 pub(super) mod interactive;
 pub(super) mod patch;
 mod sparse;
@@ -220,7 +222,7 @@ pub(super) fn file_paths<'a>(
         const LIMIT: u64 = 64 * 1024 * 1024;
         source.take(LIMIT + 1).read_to_end(input).map_err(|e| Error::io("read", &path, e))?;
         if input.len() as u64 > LIMIT {
-            return Err(Error::unsupported("large pathspec file"));
+            return Err(Error::refused("--pathspec-from-file larger than 64 MiB"));
         }
         if !input.is_empty() {
             let paths = if nul {
@@ -495,7 +497,8 @@ pub(super) fn update_paths<H: HashKind>(
 ) -> Result<ExitStatus> {
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse = false;
-    let opts = Options { update: !add, update_index: true, force: add, chmod, ..Default::default() };
+    let opts =
+        Options { update: !add, update_index: true, no_warn_embedded: true, force: add, chmod, ..Default::default() };
     let (reservation, mut updates, status) = plan(ctx, &base, &opts, specs, None, watch, None)?;
     updates.updated_skipworktree = true;
     for path in skip_removals {
@@ -589,6 +592,12 @@ fn plan<H: HashKind>(
     let selected = |name: &[u8]| {
         if !included(name) {
             return Ok(false);
+        }
+        if opts.update_index {
+            // update-index takes literal entries. A directory can only be
+            // the gitlink itself, never a request to add its contents.
+            let entry = name.strip_suffix(b"/").unwrap_or(name);
+            return Ok(specs.iter().any(|s| s == entry));
         }
         match &opts.patterns {
             Some(patterns) => patterns.matches(name, None),
@@ -799,9 +808,18 @@ fn plan<H: HashKind>(
                 0o100000 => cleaner.preflight(entry.path)?,
                 0o040000 => {
                     if entry.stage != 0 {
-                        return Err(Error::unsupported("unmerged directory replacement"));
-                    }
-                    if let Some(id) = gitlink::<H>(ctx, entry.path)? {
+                        if entry.mode != 0o160000 || !specs.iter().any(|spec| spec == entry.path) {
+                            return Err(Error::unsupported("unmerged directory replacement"));
+                        }
+                        // Conflict stages share one checkout. Record its HEAD
+                        // once even when it agrees with the first stage.
+                        if tracked_links.last().is_some_and(|(path, _)| *path == entry.path) {
+                            continue;
+                        }
+                        let id = gitlink::<H>(ctx, entry.path)?
+                            .ok_or_else(|| Error::unsupported("unpopulated gitlink conflict"))?;
+                        tracked_links.push((entry.path, id));
+                    } else if let Some(id) = gitlink::<H>(ctx, entry.path)? {
                         if entry.mode == 0o160000 && entry.id != id && !opts.update_index && !opts.refresh {
                             let manifest = match &modules {
                                 Some(config) => config,
@@ -926,7 +944,7 @@ fn plan<H: HashKind>(
                     continue;
                 }
                 opts.check_chmod(entry.path, &mut status);
-                if entry.mode != 0o160000 || id != entry.id {
+                if entry.stage != 0 || entry.mode != 0o160000 || id != entry.id {
                     if opts.dry || opts.verbose {
                         show(ctx.out, entry.path, false)?;
                     }

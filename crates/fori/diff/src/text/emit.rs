@@ -8,13 +8,21 @@ pub struct Unified<'a> {
     pub diff: Options<'a>,
     pub context: usize,
     pub inter_hunk: usize,
+    pub suppress_blank_empty: bool,
     pub force_text: bool,
     /// Empty for a plain xdiff header without a function label (rerere).
     pub driver: &'a str,
 }
 impl Default for Unified<'_> {
     fn default() -> Self {
-        Self { diff: Options::default(), context: 3, inter_hunk: 0, force_text: false, driver: "default" }
+        Self {
+            diff: Options::default(),
+            context: 3,
+            inter_hunk: 0,
+            suppress_blank_empty: false,
+            force_text: false,
+            driver: "default",
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,10 +90,12 @@ fn coordinates(out: &mut Vec<u8>, span: Range<usize>) {
         let _ = write!(out, ",{}", span.len());
     }
 }
-fn records(out: &mut Vec<u8>, side: &Side, bytes: &[u8], range: Range<usize>, prefix: u8) {
+fn records(out: &mut Vec<u8>, side: &Side, bytes: &[u8], range: Range<usize>, prefix: u8, suppress_empty: bool) {
     for i in range {
-        out.push(prefix);
         let line = side.line(bytes, i);
+        if !suppress_empty || line != b"\n" {
+            out.push(prefix);
+        }
         out.extend_from_slice(line);
         if !line.ends_with(b"\n") {
             out.extend_from_slice(b"\n\\ No newline at end of file\n");
@@ -223,14 +233,14 @@ impl Workspace {
             out.push(b'\n');
             let mut cursor = y;
             for edit in &self.edits[range] {
-                records(out, &self.new, new, cursor..edit.new.start, b' ');
-                records(out, &self.old, old, edit.old.clone(), b'-');
-                records(out, &self.new, new, edit.new.clone(), b'+');
+                records(out, &self.new, new, cursor..edit.new.start, b' ', options.suppress_blank_empty);
+                records(out, &self.old, old, edit.old.clone(), b'-', false);
+                records(out, &self.new, new, edit.new.clone(), b'+', false);
                 cursor = edit.new.end;
                 deleted += edit.old.len();
                 added += edit.new.len();
             }
-            records(out, &self.new, new, cursor..cursor + tail, b' ');
+            records(out, &self.new, new, cursor..cursor + tail, b' ', options.suppress_blank_empty);
         }
         Ok(Stat::Text { added, deleted })
     }

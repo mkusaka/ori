@@ -116,10 +116,13 @@ pub(super) struct Options {
     pub quiet: bool,
     pub recursive: bool,
     pub max_depth: usize,
+    /// --max-depth controls output. core.maxTreeDepth is a separate safety limit.
+    pub tree_levels: Option<usize>,
     pub root: bool,
     pub no_id: bool,
     pub cached: bool,
     pub deletions_only: bool,
+    pub match_missing: bool,
     pub ignore_submodules: Option<crate::status::submodules::Ignore>,
     pub submodule: Submodule,
     pub submodule_prefix: Vec<u8>,
@@ -137,6 +140,9 @@ pub(super) struct Options {
     pub threshold: u16,
     pub limit: usize,
     pub unified: Unified<'static>,
+    pub explicit_algorithm: bool,
+    pub order: Option<std::sync::Arc<[fori_repo::Pattern]>>,
+    pub relative: Vec<u8>,
 }
 
 pub(crate) fn configured_patch(config: &fori_repo::Config) -> Result<Unified<'static>> {
@@ -144,22 +150,50 @@ pub(crate) fn configured_patch(config: &fori_repo::Config) -> Result<Unified<'st
     if let Some(algorithm) = config.get("diff.algorithm") {
         set_algorithm(&mut options, algorithm)?;
     }
-    options.unified.context = usize::try_from(config.integer("diff.context", 3)?)
-        .map_err(|_| Error::invalid("diff.context cannot be negative"))?;
+    let context = config.integer("diff.context", 3).map_err(|_| {
+        let raw = config.get("diff.context").unwrap_or_default();
+        Error::invalid(format!(
+            "bad numeric config value '{}' for 'diff.context': invalid unit",
+            String::from_utf8_lossy(raw)
+        ))
+    })?;
+    options.unified.context = usize::try_from(context).map_err(|_| {
+        if let Some(line) = config.line(b"diff.context") {
+            Error::invalid(format!("bad config variable 'diff.context' at line {line}"))
+        } else {
+            Error::invalid("unable to parse 'diff.context' from command-line config")
+        }
+    })?;
+    options.unified.suppress_blank_empty = config.boolean("diff.suppressblankempty", false)?;
     options.unified.inter_hunk = usize::try_from(config.integer("diff.interhunkcontext", 0)?)
         .map_err(|_| Error::invalid("diff.interHunkContext cannot be negative"))?;
     Ok(options.unified)
 }
 
-fn set_algorithm(options: &mut Options, name: &[u8]) -> Result<()> {
+fn unified_lines(value: &[u8]) -> Result<usize> {
+    number(value).map_err(|_| {
+        if value.strip_prefix(b"-").is_some_and(|n| number(n).is_ok()) {
+            Error::invalid("--unified expects a non-negative integer")
+        } else {
+            Error::invalid("--unified expects a numerical value")
+        }
+    })
+}
+
+pub(super) fn algorithm(name: &[u8]) -> Result<(fori_diff::text::Algorithm<'static>, bool)> {
     use fori_diff::text::Algorithm;
-    options.unified.diff.minimal = name.eq_ignore_ascii_case(b"minimal");
-    options.unified.diff.algorithm = match name.to_ascii_lowercase().as_slice() {
-        b"patience" => Algorithm::Patience(&[]),
-        b"histogram" => Algorithm::Histogram,
-        b"minimal" | b"default" | b"myers" => Algorithm::Myers,
-        _ => return Err(Error::invalid("unknown diff algorithm")),
-    };
+    match name.to_ascii_lowercase().as_slice() {
+        b"patience" => Ok((Algorithm::Patience(&[]), false)),
+        b"histogram" => Ok((Algorithm::Histogram, false)),
+        b"minimal" => Ok((Algorithm::Myers, true)),
+        b"default" | b"myers" => Ok((Algorithm::Myers, false)),
+        _ => Err(Error::invalid("unknown diff algorithm")),
+    }
+}
+
+fn set_algorithm(options: &mut Options, name: &[u8]) -> Result<()> {
+    (options.unified.diff.algorithm, options.unified.diff.minimal) = algorithm(name)?;
+    options.explicit_algorithm = true;
     Ok(())
 }
 
@@ -218,12 +252,41 @@ impl Options {
         if self.z { 0 } else { b'\n' }
     }
 
+    pub(super) fn display_path<'a>(&self, path: &'a [u8]) -> &'a [u8] {
+        if self.relative.is_empty() {
+            return path;
+        }
+        let tail = path.strip_prefix(self.relative.as_slice()).unwrap_or(path);
+        tail.strip_prefix(b"/").unwrap_or(tail)
+    }
+
+    pub(super) fn rank(&self, path: &[u8]) -> usize {
+        let Some(order) = &self.order else { return 0 };
+        order
+            .iter()
+            .position(|pattern| {
+                let mut prefix = path;
+                loop {
+                    if pattern.matches(prefix) {
+                        return true;
+                    }
+                    let Some(at) = prefix.iter().rposition(|&b| b == b'/') else { return false };
+                    prefix = prefix.split_at(at).0;
+                }
+            })
+            .unwrap_or(order.len())
+    }
+
     pub(super) fn parse<'a>(
         ctx: &Context<'_>,
         args: &'a [OsString],
         command: Command,
     ) -> Result<(Self, Vec<&'a [u8]>, Pathspec)> {
-        Self::configured(Some(ctx), &ctx.repo.config, &ctx.cwd, args, command)
+        let parsed = Self::configured(Some(ctx), &ctx.repo.config, &ctx.cwd, args, command)?;
+        if parsed.0.tree_levels.is_some() {
+            return Err(Error::refused("--max-depth outside a tree comparison"));
+        }
+        Ok(parsed)
     }
     pub(super) fn configured<'a>(
         ctx: Option<&Context<'_>>,
@@ -232,6 +295,17 @@ impl Options {
         args: &'a [OsString],
         command: Command,
     ) -> Result<(Self, Vec<&'a [u8]>, Pathspec)> {
+        Self::configured_from(ctx, config, cwd, args, command, None)
+    }
+    pub(super) fn configured_from<'a>(
+        ctx: Option<&Context<'_>>,
+        config: &fori_repo::Config,
+        cwd: &std::path::Path,
+        args: &'a [OsString],
+        command: Command,
+        attributes: Option<fori_repo::Attributes>,
+    ) -> Result<(Self, Vec<&'a [u8]>, Pathspec)> {
+        let mut suppressed = false;
         let mut external = command == Command::Diff;
         let porcelain = matches!(command, Command::Diff | Command::Log);
         let mut textconv = porcelain;
@@ -286,6 +360,9 @@ impl Options {
         let mut search = super::pickaxe::Request::default();
         let mut words = super::words::Request::default();
         let warning = config.get("diff.dirstat").filter(|_| porcelain).and_then(|value| directories.parse(value));
+        let cwd_prefix = ctx.map_or(&[][..], |ctx| ctx.repo.layout.prefix.as_slice());
+        let mut relative = if porcelain && config.boolean("diff.relative", false)? { cwd_prefix } else { &[] };
+        let mut order_file = None;
         let mut implicit = None;
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
@@ -297,6 +374,17 @@ impl Options {
             }
             match arg {
                 b"--" => break,
+                b"--relative" => relative = cwd_prefix,
+                b"--no-relative" => relative = &[],
+                _ if arg.starts_with(b"--relative=") => relative = arg.strip_prefix(b"--relative=").unwrap_or_default(),
+                [b'-', b'O', path @ ..] => {
+                    let path = if path.is_empty() {
+                        iter.next().ok_or_else(|| Error::invalid("missing orderfile"))?.as_bytes()
+                    } else {
+                        path
+                    };
+                    order_file = Some(cwd.join(std::ffi::OsStr::from_bytes(path)));
+                }
                 [b'-', flag @ (b'S' | b'G'), pattern @ ..] => {
                     let value = if pattern.is_empty() {
                         iter.next().ok_or_else(|| Error::invalid("missing pickaxe value"))?.as_bytes()
@@ -325,6 +413,7 @@ impl Options {
                 _ if let Some(value) = arg.strip_prefix(b"--dst-prefix=") => options.destination = Some(value.to_vec()),
                 // A single raw tree comparison has no history lanes to draw.
                 b"--graph" | b"--no-graph" if command == Command::Tree => (),
+                b"-m" if command == Command::Index => options.match_missing = true,
                 b"-m" if command == Command::Tree => {
                     options.separate = true;
                     options.combined_tree = false;
@@ -364,6 +453,20 @@ impl Options {
                 _ if let Some(value) = arg.strip_prefix(b"--ws-error-highlight=") => {
                     options.highlight = super::colour::highlight(value)?
                 }
+                b"-s" | b"--no-patch" if command != Command::Log => {
+                    // Git replaces the whole output mask here. Subsequent
+                    // formats can re-enable output without enabling --exit-code.
+                    suppressed = true;
+                    options.names = Names::None;
+                    options.patch = false;
+                    options.check = false;
+                    options.stat = false;
+                    options.shortstat = false;
+                    options.numstat = false;
+                    options.dirstat = None;
+                    options.merge_summary = None;
+                    options.binary_level = None;
+                }
                 b"--raw" => options.names = Names::Raw,
                 b"--name-only" => options.names = Names::Only,
                 b"--name-status" => options.names = Names::Status,
@@ -392,6 +495,18 @@ impl Options {
                 b"--exit-code" => options.exit = true,
                 b"-z" => options.z = true,
                 b"-r" => options.recursive = true,
+                _ if arg == b"--max-depth" || arg.starts_with(b"--max-depth=") => {
+                    let raw = arg
+                        .strip_prefix(b"--max-depth=")
+                        .or_else(|| iter.next().map(|value| value.as_bytes()))
+                        .ok_or_else(|| Error::invalid("--max-depth requires a value"))?;
+                    let depth = fori_repo::config_integer(raw)
+                        .ok()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(|| Error::invalid("invalid value for --max-depth"))?;
+                    options.recursive = true;
+                    options.tree_levels = usize::try_from(depth).ok();
+                }
                 b"-R" => options.reverse = true,
                 b"--root" => options.root = true,
                 b"--no-commit-id" => options.no_id = true,
@@ -449,7 +564,7 @@ impl Options {
                 b"--submodule=short" => options.submodule = Submodule::Short,
                 b"--submodule=diff" => options.submodule = Submodule::Diff,
                 b"--no-indent-heuristic" => options.unified.diff.indent_heuristic = false,
-                b"--minimal" => options.unified.diff.minimal = true,
+                b"--minimal" => set_algorithm(&mut options, b"minimal")?,
                 b"--patience" => set_algorithm(&mut options, b"patience")?,
                 b"--histogram" => set_algorithm(&mut options, b"histogram")?,
                 _ if options.moved.option(arg)? => (),
@@ -462,13 +577,13 @@ impl Options {
                 [b'-', b'U', n @ ..] => {
                     options.patch = true;
                     if !n.is_empty() {
-                        options.unified.context = number(n)?;
+                        options.unified.context = unified_lines(n)?;
                     }
                 }
                 _ if arg.starts_with(b"--") => {
                     let mut pair = arg.splitn(2, |&b| b == b'=');
                     let key = pair.next().unwrap_or_default();
-                    let value = pair.next().ok_or_else(|| Error::unsupported("diff option"))?;
+                    let value = pair.next().ok_or_else(|| Error::refused_option("diff", arg))?;
                     match key {
                         b"--abbrev" => options.abbrev = Some(number(value)?.max(4)),
                         b"--diff-algorithm" => set_algorithm(&mut options, value)?,
@@ -509,17 +624,17 @@ impl Options {
                         }
                         b"--unified" => {
                             options.patch = true;
-                            options.unified.context = number(value)?;
+                            options.unified.context = unified_lines(value)?;
                         }
                         b"--find-renames" | b"--find-copies" => {
                             options.detection =
                                 if key == b"--find-renames" { Detection::Renames } else { Detection::Copies };
                             options.threshold = score(value)?;
                         }
-                        _ => return Err(Error::unsupported("diff option")),
+                        _ => return Err(Error::refused_option("diff", arg)),
                     }
                 }
-                _ if arg.starts_with(b"-") => return Err(Error::unsupported("diff option")),
+                _ if arg.starts_with(b"-") => return Err(Error::refused_option("diff", arg)),
                 _ if !explicit
                     && (command == Command::Files
                         || command == Command::Diff
@@ -561,10 +676,24 @@ impl Options {
         if options.pickaxe.is_some() && options.merge_summary.is_some() {
             return Err(Error::unsupported("pickaxe summary"));
         }
-        if options.check {
+        let no_output = suppressed
+            && !options.patch
+            && !options.summary()
+            && options.binary_level.is_none()
+            && options.names != Names::Raw;
+        if no_output && (options.check || options.names != Names::None) {
+            return Err(Error::invalid(
+                "options '--name-only', '--name-status', '--check', and '-s' cannot be used together",
+            ));
+        }
+        if no_output {
+            options.quiet = true;
+        } else if options.check {
             options.patch = false;
             options.recursive = true;
             options.whitespace = Some(Box::new(super::colour::Rules::configured(ctx, config)?));
+        } else if options.binary_level.is_some() && !matches!(options.names, Names::Only | Names::Status) {
+            options.patch = true;
         } else if options.names == Names::None && !options.patch && !options.summary() {
             if porcelain || (options.combined_tree && !options.non_dense) {
                 options.patch = true;
@@ -573,30 +702,58 @@ impl Options {
             }
         }
         if options.bodies() {
-            options.drivers = super::drivers::Drivers::build(
+            options.drivers = super::drivers::Drivers::build_with_attributes(
                 ctx,
                 config,
                 ctx.and_then(|ctx| ctx.repo.layout.worktree.as_deref()).unwrap_or(cwd),
                 external && options.patch,
                 textconv && (options.patch || options.pickaxe.is_some()),
+                attributes,
             )?;
             if options.pickaxe.is_some() && options.drivers.as_ref().is_some_and(|d| d.has_external()) {
                 return Err(Error::unsupported("external diff with pickaxe"));
             }
         }
-        if options.bodies()
-            && config
-                .entries()
-                .any(|(_, key, _)| key.strip_prefix(b"diff.").is_some_and(|tail| tail.ends_with(b".algorithm")))
+        if order_file.is_none()
+            && porcelain
+            && let Some(path) = config.get("diff.orderfile")
         {
-            return Err(Error::unsupported("custom diff driver"));
+            let root = ctx.and_then(|ctx| ctx.repo.layout.worktree.as_deref()).unwrap_or(cwd);
+            order_file = Some(root.join(std::ffi::OsStr::from_bytes(path)));
+        }
+        if let Some(path) = order_file {
+            let bytes = std::fs::read(&path).map_err(|e| Error::io("read orderfile", &path, e))?;
+            let order: std::sync::Arc<[_]> = bytes
+                .split(|&b| b == b'\n')
+                .filter(|line| !line.is_empty() && !line.starts_with(b"#"))
+                .map(|line| fori_repo::Pattern::new(line, false, false))
+                .collect();
+            options.order = (!order.is_empty()).then_some(order);
         }
         options.recursive |= options.patch || options.summary();
         if matches!(options.names, Names::Only | Names::Status) && (options.patch || options.summary()) {
             return Err(Error::invalid("incompatible diff output options"));
         }
-        let prefix: &[u8] = ctx.map_or(b"", |ctx| &ctx.repo.layout.prefix);
-        let paths = Pathspec::parse(prefix, implicit.unwrap_or(iter.as_slice()))?;
+        options.relative.extend_from_slice(relative);
+        let paths = Pathspec::parse(cwd_prefix, implicit.unwrap_or(iter.as_slice()))?;
+        if options.tree_levels.is_some() {
+            paths.check_depth()?;
+            if ctx.is_none()
+                || !matches!(command, Command::Diff | Command::Tree)
+                || options.cached
+                || options.separate
+                || options.combined_tree
+                || options.bodies()
+                || options.harder
+                || revs.is_empty()
+                || revs.len() > 2
+                || (command == Command::Diff
+                    && revs.len() == 1
+                    && !revs.iter().any(|v| v.windows(2).any(|p| p == b"..")))
+            {
+                return Err(Error::refused("--max-depth requires a tree comparison with raw or name output"));
+            }
+        }
         if paths.needs_attributes() {
             return Err(Error::unsupported("diff attribute pathspec"));
         }

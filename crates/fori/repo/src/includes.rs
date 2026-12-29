@@ -59,6 +59,31 @@ impl Config {
     }
 }
 const URL: &[u8] = b"includeif.hasconfig:remote.*.url:";
+impl Config {
+    /// Expand a single explicit input without inheriting the repository's values.
+    pub fn expand_input(&mut self, layout: Option<&crate::Layout>, cwd: &Path) -> Result<()> {
+        if !self.includes {
+            return Ok(());
+        }
+        let mut includes = Includes { cwd: Some(cwd), ..Includes::default() };
+        let head;
+        if let Some(repo) = layout {
+            let table = (repo.ref_storage == crate::RefStorage::Reftable).then_some(repo.format);
+            head = if table.is_none() {
+                crate::discover::head_bytes(&repo.ref_dirs().0.join("HEAD"))?
+            } else {
+                Vec::new()
+            };
+            includes.ref_dir = Some(repo.ref_dirs().0);
+            includes.set_worktree(repo.worktree.as_deref());
+            includes.set_head(&head, table, false);
+        }
+        let git = layout.map(|repo| repo.git_dir.as_path());
+        includes.expand(self, git, false)?;
+        includes.expand(self, git, true)
+    }
+}
+
 fn remote(k: &[u8]) -> bool {
     k.starts_with(b"remote.") && k.ends_with(b".url") && k.len() >= 11
 }
@@ -87,8 +112,10 @@ fn branch(git: &Path, head: &[u8], format: Option<fori_core::Format>) -> Result<
 pub(crate) struct Includes<'a> {
     pub(crate) selection: crate::config::Selection<'a>,
     worktree: Option<&'a Path>,
+    cwd: Option<&'a Path>,
     files: HashMap<PathBuf, Option<Rc<Config>>>,
     branch: Option<Option<Vec<u8>>>,
+    pub(crate) ref_dir: Option<&'a Path>,
     head: &'a [u8],
     table: Option<fori_core::Format>,
     local_dot_git: bool,
@@ -117,7 +144,7 @@ impl<'a> Includes<'a> {
         let mut literal = 0;
         let (mut pattern, target, fold) = if let Some(p) = cond.strip_prefix(b"onbranch:") {
             if self.branch.is_none() {
-                self.branch = Some(branch(git, self.head, self.table)?)
+                self.branch = Some(branch(self.ref_dir.unwrap_or(git), self.head, self.table)?)
             }
             let Some(Some(branch)) = &self.branch else { return Ok(false) };
             (p.to_vec(), branch.as_slice(), false)
@@ -256,7 +283,10 @@ impl<'a> Includes<'a> {
             let child = if let Some(cached) = self.files.get(&file) {
                 cached.clone()
             } else {
-                let child = match fs::read(&file) {
+                // `-C` changes the command directory, not the process cwd. Preserve
+                // the caller's relative spelling for --show-origin.
+                let absolute = self.cwd.filter(|_| file.is_relative()).map(|cwd| cwd.join(&file));
+                let child = match fs::read(absolute.as_ref().unwrap_or(&file)) {
                     Ok(bytes) => {
                         let mut child = Config::default();
                         child.parse_selected(

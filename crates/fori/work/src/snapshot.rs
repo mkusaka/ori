@@ -74,6 +74,11 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<ObjectKind>> Snap
         self.active.extend_from_slice(base);
         Ok(())
     }
+    /// Freeze the rules loaded for the last query. Only valid for subsequent
+    /// lookups in that same directory, e.g. a pair of named blobs.
+    pub fn into_active(self) -> Attributes {
+        self.attrs
+    }
     pub fn query(&mut self, path: &[u8], directory: bool) -> Result<Resolved<'_>> {
         RepoPath::new(path)?;
         while !self.active.is_empty() && !path.strip_prefix(self.active.as_slice()).is_some_and(|r| r.starts_with(b"/"))

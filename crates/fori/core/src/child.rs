@@ -1,5 +1,5 @@
 //! The caller sets argv, environment and working directory on a standard Command.
-use crate::{Error, Result};
+use crate::{Error, Result, trace::ChildClass};
 use rustix::net::{SendFlags, send};
 use smol::{Async, block_on, future};
 use std::os::{fd::OwnedFd, unix::net::UnixStream};
@@ -23,18 +23,29 @@ pub fn exit_code(status: ExitStatus) -> i32 {
 }
 
 pub fn capture(command: Command, input: &[u8]) -> Result<Output> {
-    run(command, input, Stdio::piped(), Stdio::piped(), "?")
+    run(command, input, Stdio::piped(), Stdio::piped(), "?".into())
 }
 
 /// Hook stdout also goes to the parent's stderr. An absent input means /dev/null.
-pub fn hook(mut command: Command, input: Option<&[u8]>) -> Result<i32> {
+pub fn hook(command: Command, input: Option<&[u8]>) -> Result<i32> {
+    run_hook(command, input, "hook".into())
+}
+
+/// The pre-push hook receives ref updates on stdin but keeps stdout
+/// separate from diagnostics, unlike hooks invoked by `hook run`.
+pub fn pre_push(command: Command, input: &[u8], class: ChildClass<'_>) -> Result<i32> {
+    let output = run(command, input, Stdio::inherit(), Stdio::inherit(), class)?;
+    Ok(exit_code(output.status))
+}
+
+pub fn run_hook(mut command: Command, input: Option<&[u8]>, class: ChildClass<'_>) -> Result<i32> {
     let stderr = rustix::io::dup(io::stderr()).map_err(|e| Error::io("duplicate", "stderr", e.into()))?;
     let Some(input) = input else {
         command.stdin(Stdio::null()).stdout(Stdio::from(stderr)).stderr(Stdio::inherit());
-        let status = status(&mut command, "hook").map_err(|e| Error::io("run", command.get_program(), e))?;
+        let status = status(&mut command, class).map_err(|e| Error::io("run", command.get_program(), e))?;
         return Ok(exit_code(status));
     };
-    let output = run(command, input, stderr.into(), Stdio::inherit(), "hook")?;
+    let output = run(command, input, stderr.into(), Stdio::inherit(), class)?;
     Ok(exit_code(output.status))
 }
 
@@ -57,7 +68,7 @@ pub fn try_wait(child: &mut std::process::Child) -> io::Result<Option<ExitStatus
     completed(child.try_wait())
 }
 
-pub fn status(command: &mut Command, class: &str) -> io::Result<ExitStatus> {
+pub fn status<'a>(command: &mut Command, class: impl Into<ChildClass<'a>>) -> io::Result<ExitStatus> {
     let trace = crate::trace::Child::start(command, class);
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -71,7 +82,7 @@ pub fn status(command: &mut Command, class: &str) -> io::Result<ExitStatus> {
     Ok(result)
 }
 
-fn run(mut command: Command, input: &[u8], stdout: Stdio, stderr: Stdio, class: &str) -> Result<Output> {
+fn run(mut command: Command, input: &[u8], stdout: Stdio, stderr: Stdio, class: ChildClass<'_>) -> Result<Output> {
     let program = command.get_program().to_owned();
     let (reader, writer) = socket_input().map_err(|e| Error::io("pipe", &program, e))?;
     let writer = Async::new(writer.0).map_err(|e| Error::io("poll", &program, e))?;

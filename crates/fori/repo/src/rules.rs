@@ -40,8 +40,11 @@ pub(crate) fn relative<'a>(base: &[u8], path: &'a [u8], fold: bool) -> Option<&'
     if prefix == base || fold && prefix.eq_ignore_ascii_case(base) { rest.strip_prefix(b"/") } else { None }
 }
 pub fn global(repo: &Repository, key: &str, default: &str) -> Result<Option<PathBuf>> {
-    if let Some(p) = repo.config.path(key)? {
-        return Ok(Some(repo.layout.worktree.as_ref().unwrap_or(&repo.layout.git_dir).join(p)));
+    global_at(&repo.config, repo.layout.worktree.as_ref().unwrap_or(&repo.layout.git_dir), key, default)
+}
+fn global_at(config: &crate::Config, cwd: &Path, key: &str, default: &str) -> Result<Option<PathBuf>> {
+    if let Some(p) = config.path(key)? {
+        return Ok(Some(cwd.join(p)));
     }
     Ok(env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
@@ -119,6 +122,16 @@ pub struct Ignore {
 impl Ignore {
     pub fn new(fold: bool) -> Self {
         Self { fold, ..Self::default() }
+    }
+    /// A no-index walk outside a repository has global rules but no info/exclude.
+    pub fn standalone(config: &crate::Config, cwd: &Path) -> Result<Self> {
+        let mut rules = Self::new(config.boolean("core.ignorecase", false)?);
+        if let Some(file) = global_at(config, cwd, "core.excludesfile", "ignore")?
+            && let Some(data) = read(&file, false)?
+        {
+            rules.push(b"", file, &data);
+        }
+        Ok(rules)
     }
     /// The directory walk adds .gitignore layers after these two lower priorities.
     pub fn open(repo: &Repository) -> Result<Self> {

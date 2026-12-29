@@ -15,6 +15,7 @@ pub struct Files<H: HashKind> {
     pub(crate) common: PathBuf,
     pub(crate) sync: Option<fori_core::FsyncMethod>,
     pub(crate) shared: i32,
+    pub(crate) symlink_notice: Option<fn(bool)>,
     pub(crate) loose_timeout: LockTimeout,
     pub(crate) packed_timeout: LockTimeout,
     hash: PhantomData<H>,
@@ -131,6 +132,7 @@ impl<H: HashKind> Files<H> {
             common: common_dir.into(),
             sync: None,
             shared: 0,
+            symlink_notice: None,
             loose_timeout: LockTimeout::REFERENCE,
             packed_timeout: LockTimeout::PACKED,
             hash: PhantomData,
@@ -145,6 +147,11 @@ impl<H: HashKind> Files<H> {
     }
 
     #[must_use]
+    pub fn prefer_symlinks(mut self, notice: fn(bool)) -> Self {
+        self.symlink_notice = Some(notice);
+        self
+    }
+
     pub fn with_shared_repository(mut self, shared: i32) -> Self {
         self.shared = shared;
         self
@@ -277,6 +284,7 @@ impl<H: HashKind> Files<H> {
 }
 
 mod batch;
+mod display;
 fn log_files(root: &Path, private: Option<bool>, out: &mut Vec<Vec<u8>>) -> Result<()> {
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
@@ -362,11 +370,21 @@ impl<H: HashKind> RefStore<H> for Files<H> {
         self.reflog(name)
     }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
+        self.read_with(name, || self.packed())
+    }
+}
+
+impl<H: HashKind> Files<H> {
+    fn read_with<B: std::ops::Deref<Target = [u8]>>(
+        &self,
+        name: RefName<'_>,
+        packed_image: impl FnOnce() -> Result<B>,
+    ) -> Result<Option<Target<H>>> {
         if let Some(value) = loose(&self.path(name, false)?)? {
             return Ok(crate::store::observed(name, Some(value), false));
         }
         let packed = if name.split_scope().0 == Scope::Shared {
-            PackedRefs::lookup(&self.packed()?, &self.common, name)?.map(|r| Target::Direct(r.id, r.peel))
+            PackedRefs::lookup(&packed_image()?, &self.common, name)?.map(|r| Target::Direct(r.id, r.peel))
         } else {
             None
         };

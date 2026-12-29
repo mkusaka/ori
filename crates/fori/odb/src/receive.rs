@@ -22,7 +22,7 @@ pub use stats::PackStat;
 mod mutations;
 mod publish;
 pub use publish::KeepGuard;
-pub(crate) use publish::{Row, install_index_files, install_rows};
+pub(crate) use publish::{Row, build_sidecars, install_index_files, install_rows};
 pub(crate) use thin::seal;
 mod thin;
 mod wave;

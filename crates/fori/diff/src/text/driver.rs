@@ -129,7 +129,12 @@ impl super::Workspace {
     /// Resolve a configured pattern only for files using this driver. Each
     /// workspace belongs to a single invocation with one configuration.
     pub fn custom_driver(&mut self, name: &str, patterns: impl FnOnce() -> Result<Vec<String>>) -> Result<()> {
-        if self.drivers.cache.iter().any(|(key, _)| key == name) {
+        self.drivers.custom_driver(name, patterns)
+    }
+}
+impl Drivers {
+    pub fn custom_driver(&mut self, name: &str, patterns: impl FnOnce() -> Result<Vec<String>>) -> Result<()> {
+        if self.cache.iter().any(|(key, _)| key == name) {
             return Ok(());
         }
         let mut rules = Vec::new();
@@ -141,11 +146,9 @@ impl super::Workspace {
                 .map_err(|_| Error::invalid("invalid diff function pattern"))?;
             rules.push(Rule { negative: expression.is_some(), slots: regex.capture_locations(), regex });
         }
-        self.drivers.cache.push((Cow::Owned(name.to_owned()), rules));
+        self.cache.push((Cow::Owned(name.to_owned()), rules));
         Ok(())
     }
-}
-impl Drivers {
     pub fn builtin(name: &[u8]) -> Option<&'static str> {
         BUILTINS.iter().find(|(key, _)| key.as_bytes() == name).map(|(name, _)| *name)
     }
@@ -192,6 +195,14 @@ impl Finder<'_> {
             line
         };
         let mut s = found.get(..80).unwrap_or(found);
+        // The hunk label has a byte budget, not a character budget. Keep
+        // non-UTF-8 labels bytewise but don't split a multibyte character.
+        if found.len() > s.len()
+            && let Err(e) = std::str::from_utf8(s)
+            && e.error_len().is_none()
+        {
+            s = s.get(..e.valid_up_to()).unwrap_or_default();
+        }
         while let Some((&c, rest)) = s.split_last()
             && super::lines::space(c)
         {

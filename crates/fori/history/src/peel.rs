@@ -22,22 +22,51 @@ pub fn peel<H: HashKind>(
 /// `--points-at` tests every intermediate tag too. Only read bodies on the way to the target.
 pub fn peel_with<H: HashKind>(
     store: &ObjectStore<H>,
+    id: Id<H>,
+    want: Peel,
+    scratch: &mut Vec<u8>,
+    visit: impl FnMut(Id<H>),
+) -> Result<(Id<H>, ObjectKind)> {
+    match walk(store, id, want, scratch, visit)? {
+        Target::Found(id, kind) => Ok((id, kind)),
+        Target::Mismatch(id, expected) => {
+            Err(Error::corrupt(format!("bad tag pointer to {id}: object is not a {}", expected.name())))
+        }
+    }
+}
+
+/// A reference can name a tag whose declared target type is wrong, but
+/// its peel must not be cached. Missing objects and read errors still fail.
+pub fn peel_for_cache<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, scratch: &mut Vec<u8>) -> Result<Option<Id<H>>> {
+    match walk(store, id, Peel::Tags, scratch, |_| {})? {
+        Target::Found(peeled, _) => Ok((peeled != id).then_some(peeled)),
+        Target::Mismatch(..) => Ok(None),
+    }
+}
+
+enum Target<H: HashKind> {
+    Found(Id<H>, ObjectKind),
+    Mismatch(Id<H>, ObjectKind),
+}
+
+fn walk<H: HashKind>(
+    store: &ObjectStore<H>,
     mut id: Id<H>,
     want: Peel,
     scratch: &mut Vec<u8>,
     mut visit: impl FnMut(Id<H>),
-) -> Result<(Id<H>, ObjectKind)> {
+) -> Result<Target<H>> {
     let mut declared: Option<ObjectKind> = None;
     for _ in 0..64 {
         let kind = store.header(&id)?.0;
         if let Some(expected) = declared
             && expected != kind
         {
-            return Err(Error::corrupt(format!("object {id} is not a {}", expected.name())));
+            return Ok(Target::Mismatch(id, expected));
         }
         visit(id);
         if want == Peel::Object || want == Peel::To(kind) || (want == Peel::Tags && kind != ObjectKind::Tag) {
-            return Ok((id, kind));
+            return Ok(Target::Found(id, kind));
         }
         match kind {
             ObjectKind::Tag => {

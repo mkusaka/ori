@@ -4,6 +4,9 @@ inputs:
   dynamic:
     description: Also build a separate Linux executable for LD_PRELOAD tests
     default: 'false'
+  http:
+    description: Install the plain HTTP helper alongside the selected CLI
+    default: 'false'
   mode:
     description: lint, tests, controls or release
     default: release
@@ -54,3 +57,18 @@ runs:
         exe="$PWD/target-dynamic/$host/release/fori"
         readelf -lW "$exe" | grep INTERP || { echo 'needs a dynamic build' >&2; exit 1; }
         echo "FORI=$exe" >> "$GITHUB_ENV"
+    - if: inputs.mode == 'release' && inputs.http == 'true'
+      shell: bash
+      working-directory: crates/fori
+      env:
+        DYNAMIC: ${{ inputs.dynamic }}
+      run: |
+        host=$(rustc -vV | awk '/^host:/ {print $2}')
+        target=target
+        if [[ "$RUNNER_OS" == Linux && "$DYNAMIC" == true ]]; then
+          target=target-dynamic
+          export RUSTFLAGS='-C target-feature=-crt-static'
+        fi
+        cargo build --locked --release --target-dir "$target" -p fori-net --features plain-http --bin fori-http
+        test -x "$target/$host/release/fori-http"
+        test "$FORI" -ef "$target/$host/release/fori"

@@ -125,6 +125,16 @@ impl Add<'_> {
             })?;
             (Some(child), None, head)
         } else {
+            // Unlike update --init, add never adopts a pre-existing empty directory.
+            let dir = mapping::directory(root, self.path)?;
+            if dir.try_exists().map_err(|e| Error::io("inspect", &dir, e))?
+                && dir.read_dir().map_err(|e| Error::io("read", &dir, e))?.next().is_none()
+            {
+                return Err(Error::invalid(format!(
+                    "'{}' already exists and is not a valid git repo",
+                    String::from_utf8_lossy(self.path)
+                )));
+            }
             let (plan, head) = super::fresh::Fresh::<H>::for_add(ctx, self.path, self.name, &resolved, self.branch)?;
             (None, Some(plan), head)
         };

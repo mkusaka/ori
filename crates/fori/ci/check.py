@@ -87,11 +87,54 @@ for p in metadata["packages"]:
         path = Path(target["src_path"])
         if not re.search(r"^#!\[forbid\(unsafe_code\)\]$", path.read_text(), re.M):
             errors.append(str(path))
+# Review physical writers by source file, including storage backends and inline
+# tests. A new caller of an existing typed effect does not need an exception.
+WRITERS = set(Path('ci/file-writers.txt').read_text().splitlines())
+NON_CODE = re.compile(r'''//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\])'|\b(?:b|c)?r(#*)".*?"\1|"(?:\\.|[^"\\])*"''', re.S)
+FS_OP = (r'create_dir(?:_all)?|remove_(?:dir(?:_all)?|file)|write|copy|rename|hard_link|symlink|'
+         r'set_permissions|chown|lchown|mkdirat|unlinkat|renameat(?:_with)?|linkat|symlinkat|'
+         r'fchmod(?:at)?|fchown(?:at)?|utimensat|ftruncate|fallocate|mknodat')
+# Also match imports, including grouped imports and aliases. Don't count
+# stdout, sockets or arbitrary Write implementations as filesystem handles.
+WRITER = re.compile(
+    rf'\bfs\s*::\s*(?:{FS_OP})\b|\bfs\s*::\s*\{{[^}};]*\b(?:{FS_OP})\b|'
+    r'\bfs\s*::\s*(?:\*|\{[^};]*\bself\s+as\b)|\bfs\s+as\s+\w+|'
+    r'\b(?:File|TempFile|DirBuilder)\s*::\s*(?:create(?:_new)?|new)\b|'
+    r'\b(?:OpenOptions|TempFile|File|DirBuilder|Lock|OFlags)\s+as\s+\w+|'
+    r'\bLock\s*::\s*take(?:_index)?\b|\bOFlags\s*::\s*(?:CREATE|WRONLY|RDWR|TRUNC|APPEND|TMPFILE)\b|'
+    r'\.\s*(?:create_new|set_len|set_times|set_modified|set_permissions|write_at|write_all_at|persist(?:_new)?)\s*\(|'
+    r'\.\s*(?:create|truncate|append|write)\s*\(\s*true\b|'
+    r'\b(?:file|tmp|temp|lock|gitfile)\s*\.\s*write(?:_all|_vectored)?\s*\(')
+OPTIONS = re.compile(r'\.\s*(?:create|truncate|append|write)\s*\(')
+HANDLE = re.compile(r'\b(\w+)\s*:\s*(?:&\s*(?:mut\s+)?)?(?:(?:std::)?fs::)?(?:File|TempFile|Lock)\b')
+
+
+def file_writer(source):
+    code = NON_CODE.sub(lambda m: ' ' * len(m[0]), source)
+    hit = WRITER.search(code)
+    if not hit and ('OpenOptions' in code or 'File::options' in code):
+        hit = OPTIONS.search(code)
+    if not hit:
+        for name in set(HANDLE.findall(code)):
+            hit = re.search(rf'\b{name}\s*\.\s*write(?:_all|_vectored|_fmt)?\s*\(|\bwrite(?:ln)?!\(\s*{name}\b', code)
+            if hit:
+                break
+    return hit
+
+
 # The compiler forbids unsafe code; this finds an attribute or a macro that would get around it. The word may be in a string.
 STRING = re.compile(r'r(#*)".*?"\1|"(?:\\.|[^"\\])*"', re.S)
 for path in Path(".").rglob("*.rs"):
-    if "target" not in path.parts and re.search(r"\bunsafe\b", STRING.sub('""', path.read_text())):
+    if 'target' in path.parts:
+        continue
+    source = path.read_text()
+    if re.search(r"\bunsafe\b", STRING.sub('""', source)):
         errors.append(str(path))
+    if ('src' in path.parts or path.name == 'build.rs') and path.as_posix() not in WRITERS:
+        if hit := file_writer(source):
+            line = source.count('\n', 0, hit.start()) + 1
+            errors.append(f'{path}:{line}: new direct file writer; use a typed effect in commands/src/effects/ '
+                          'or review the storage boundary before adding this file to ci/file-writers.txt')
 if errors:
     raise SystemExit("\n".join(errors))
 print("Checked Rust sources and", len(licences), "packages")

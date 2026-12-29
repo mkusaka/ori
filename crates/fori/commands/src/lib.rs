@@ -99,6 +99,7 @@ mod reflog;
 mod refs;
 mod remote;
 mod remote_ext;
+mod remote_http;
 mod repack;
 mod replace;
 mod replay;
@@ -383,7 +384,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"update-server-info", update_server_info::run),
     (b"url-parse", url_parse::run, Nothing),
     (b"history", history::run),
-    (b"hook", hook::run),
+    (b"hook", hook::run, RepositoryIfThere(hook::standalone)),
     (b"commit-tree", commit_tree::run),
     (b"count-objects", count_objects::run),
     (b"verify-commit", verify_signature::commit),
@@ -432,6 +433,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"ls-remote", ls_remote::run, RepositoryIfThere(ls_remote::standalone)),
     (b"remote", remote::run),
     (b"remote-ext", remote_ext::run, Nothing),
+    (b"remote-http", remote_http::run, RepositoryIfThere(remote_http::standalone)),
 ];
 
 pub fn run(args: &[OsString]) -> ExitStatus {

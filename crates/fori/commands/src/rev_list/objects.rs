@@ -15,6 +15,19 @@ pub(super) enum Missing {
     Info,
 }
 
+// A display store can also locate objects by multi-pack index even if
+// an individual .idx entry is damaged. Keep ordinary hits header-free.
+fn present<H: HashKind>(store: &ObjectStore<H>, id: &Id<H>) -> Result<bool> {
+    if store.contains(id)? {
+        return Ok(true);
+    }
+    match store.header(id) {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 struct Pending<H: HashKind> {
     item: fori_diff::Item<H>,
     name: std::ops::Range<usize>,
@@ -89,7 +102,7 @@ impl<H: HashKind> Objects<H> {
             {
                 if list.missing != Missing::Error
                     && let Ok(id) = Id::<H>::parse(name)
-                    && !store.contains(&id)?
+                    && !present(store, &id)?
                 {
                     result.absent.entry(id).or_default();
                     continue;
@@ -287,7 +300,7 @@ impl<H: HashKind> Objects<H> {
         if depth > self.max_depth {
             return Err(Error::invalid("exceeded maximum allowed tree depth"));
         }
-        if self.missing != Missing::Error && !store.contains(&id)? {
+        if self.missing != Missing::Error && !present(store, &id)? {
             self.absent(id, ObjectKind::Tree);
             return Ok(());
         }
@@ -356,7 +369,7 @@ impl<H: HashKind> Objects<H> {
                     Some(Filter::BlobLimit(0)) => continue,
                     Some(Filter::BlobLimit(_)) => store.header(&e.item.id)?.1,
                     Some(Filter::Type(kind)) if kind != ObjectKind::Blob => continue,
-                    _ if !store.contains(&e.item.id)? => {
+                    _ if !present(store, &e.item.id)? => {
                         if self.missing == Missing::Error {
                             return Err(Error::corrupt("missing blob"));
                         }
@@ -390,7 +403,7 @@ impl<H: HashKind> Objects<H> {
                 self.record(id, ObjectKind::Tag, 0);
                 self.path.clear();
                 id = tag.target;
-                if self.missing != Missing::Error && !store.contains(&id)? {
+                if self.missing != Missing::Error && !present(store, &id)? {
                     self.absent(id, tag.kind);
                     break;
                 }

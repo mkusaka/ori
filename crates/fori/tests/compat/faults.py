@@ -2,7 +2,7 @@
 """Crash a writer in a disposable fixture and check upstream recovery."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext, suppress
+from contextlib import ExitStack, nullcontext, suppress
 from collections import Counter
 import os
 from pathlib import Path
@@ -264,7 +264,7 @@ EFFECT_CALLS = set(CALLS) | {'pwritev2', 'copy_file_range', 'sendfile', 'falloca
 EFFECT_TRACE = TRACE + ',pwritev2,copy_file_range,sendfile,fallocate,fchown'
 
 
-def write_sites(trace):
+def write_sites(trace, *, transport=False):
     # -y resolves descriptors. Count pipe and terminal calls for strace's
     # occurrence numbering, but do not call a progress message a file write.
     counts = Counter()
@@ -279,16 +279,20 @@ def write_sites(trace):
         if op.startswith('open') and not re.search('O_(CREAT|TRUNC|WRONLY|RDWR)', line):
             continue
         if op.startswith(('write', 'pwrite')) and not re.match(r'\w+\(\d+</', line):
-            continue
+            # send-pack publishes over a pipe to receive-pack, not a local
+            # ref lock. Never include the stdout/stderr progress pipes.
+            pipe = re.match(r'\w+\((\d+)<pipe:\[\d+\]>', line)
+            if not (transport and pipe and int(pipe[1]) > 2):
+                continue
         if not re.match(r'\w+\(\d+</dev/null>', line):
             yield op, counts[op]
 
 
 def effect_trial(opts, writer, site=None, *, probe=False):
     import overlap
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
         r = overlap.Repo(Path(td).resolve(), opts.fori, {}, False)
-        cmd, data = writers.prepare(r, writer)
+        cmd, data = stack.enter_context(writers.fixture(r, writer))
         tip = r.oid()
         r.git('branch keep-tip')
         stage = r.git('ls-files -s -- one')
@@ -310,7 +314,11 @@ def effect_trial(opts, writer, site=None, *, probe=False):
                 r.env['GIT_EDITOR'] = shlex.join(prefix) + ' ' + r.env['GIT_EDITOR']
             else:
                 args = prefix + args
-        p = subprocess.run(args, input=data, env=r.env, cwd=r.root, capture_output=True, timeout=60)
+        env = r.env.copy()
+        if writer == 'backfill':
+            # Only the writer may fetch. Recovery must not heal missing objects.
+            env.pop('GIT_NO_LAZY_FETCH')
+        p = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
         if not os.path.samestat(inode, lock.stat()) or lock.read_bytes() != b'held':
             raise RuntimeError('foreign lock changed')
         lock.unlink()
@@ -318,6 +326,8 @@ def effect_trial(opts, writer, site=None, *, probe=False):
         if site is None:
             if p.returncode:
                 raise RuntimeError(('baseline', p.returncode, p.stderr[:200]))
+            if writer == 'backfill':
+                r.git('cat-file -e ' + r.missing)
         else:
             if ('+++ killed by SIGKILL +++' not in trace or
                     (not editor and p.returncode != -signal.SIGKILL) or (editor and not p.returncode)):
@@ -328,8 +338,16 @@ def effect_trial(opts, writer, site=None, *, probe=False):
                 path.unlink()
         # Operator cleanup ends here. Upstream must still see previously
         # acknowledged refs, staged blobs and work, and be able to publish.
+        if writer == 'remote-http':
+            received = r.root / 'received'
+            if (not site or received.exists()) and received.read_bytes() != r.expected_resource:
+                raise RuntimeError('incomplete download published')
+        published = r.b if writer == 'am-apply' else getattr(r, 'published', tip)
+        observed = r.oid()
+        if observed not in ({tip, published} if site else {published}):
+            raise RuntimeError(('unexpected tip', observed, tip, published))
         for phase in ('before', 'after'):
-            if r.oid('keep-tip') != tip or r.oid() not in ({tip, r.b} if writer == 'am-apply' else {tip}):
+            if r.oid('keep-tip') != tip or r.oid() != observed:
                 raise RuntimeError(('lost history', phase))
             if r.git('ls-files -s -- one') != stage or (r.root / 'one').read_bytes() != work:
                 raise RuntimeError(('lost stage or work', phase))
@@ -339,7 +357,15 @@ def effect_trial(opts, writer, site=None, *, probe=False):
                 r.git('branch continued keep-tip')
         if r.oid('continued') != tip:
             raise RuntimeError('failed continuation')
-        return list(write_sites(trace))
+        if writer in ('push', 'send-pack'):
+            peer = r.base / 'source'
+            if r.git('rev-parse main', cwd=peer).decode() != r.b:
+                raise RuntimeError('lost receiving branch')
+            actual = r.git('for-each-ref --format=%(objectname) refs/heads/published', cwd=peer).decode()
+            if actual not in ({'', tip} if site else {tip}):
+                raise RuntimeError(('unexpected remote tip', actual))
+            r.git('fsck --full --strict', cwd=peer)
+        return list(write_sites(trace, transport=writer == 'send-pack'))
 
 
 def effects(opts):
@@ -347,6 +373,8 @@ def effects(opts):
     os.environ['FORI_GIT'] = str(opts.upstream)
     failures = planned = recovered = 0
     for writer in opts.effects:
+        began = time.monotonic()
+        previous = recovered
         try:
             sites = effect_trial(opts, writer, probe=opts.probe)
             print(writer, 'baseline ok', len(sites), 'sites')
@@ -364,6 +392,8 @@ def effects(opts):
             except Exception as exc:
                 failures += 1
                 print('FAIL', writer, site, repr(exc))
+        what = 'fixture only' if opts.probe else f'{recovered-previous}/{len(sites)} recovered'
+        print(f'{writer}: {what} in {time.monotonic()-began:.1f}s')
     print('writers', len(opts.effects), 'planned', planned, 'recovered', recovered, 'failures', failures)
     return int(bool(failures))
 

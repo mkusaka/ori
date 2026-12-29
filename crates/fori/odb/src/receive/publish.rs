@@ -181,11 +181,18 @@ pub(crate) fn install_rows<H: HashKind>(
     mode: i32,
 ) -> Result<ReceivedPack<H>> {
     let count = u32::try_from(rows.len()).map_err(|_| invalid())?;
+    install_index_files(temp, count, checksum, dir, opts, mode, |idx, _| build_sidecars(rows, checksum, idx, opts))
+}
+
+pub(crate) fn build_sidecars<H: HashKind>(
+    rows: Vec<Row<H>>,
+    checksum: Id<H>,
+    sibling: &Path,
+    opts: &ReceiveOptions,
+) -> Result<(TempFile, Option<TempFile>)> {
     let (index, reverse) = indexes(rows, opts.index_v1, opts.inline_limit())?;
-    install_index_files(temp, count, checksum, dir, opts, mode, |idx, rev| {
-        let reverse = if opts.no_reverse_index { None } else { Some(sidecar(rev, reverse, checksum)?) };
-        Ok((sidecar(idx, index, checksum)?, reverse))
-    })
+    let reverse = if opts.no_reverse_index { None } else { Some(sidecar(sibling, reverse, checksum)?) };
+    Ok((sidecar(sibling, index, checksum)?, reverse))
 }
 
 /// Both in-memory and spilled indexes enter the same publication protocol.
@@ -221,6 +228,8 @@ pub(crate) fn install_index_files<H: HashKind>(
         files.push((reverse, rev));
     }
     files.push((index, idx.clone()));
+    // Separate private index construction from the sync and publication boundary.
+    let _publication = fori_core::trace::region("fori-odb", "index-publish");
     for (i, (file, _)) in files.iter_mut().enumerate() {
         shared(file.path(), mode)?;
         if if installing && i == 0 { opts.fsync_pack } else { opts.fsync_index } {

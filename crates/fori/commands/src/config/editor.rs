@@ -1,6 +1,6 @@
 use crate::Context;
-use fori_core::{Error, FileMode, Result, TempFile};
-use std::{ffi::OsString, fs, io::Write, os::unix::ffi::OsStringExt, path::Path, process::Command};
+use fori_core::{Error, Result};
+use std::{ffi::OsString, fs, os::unix::ffi::OsStringExt, path::Path, process::Command};
 
 pub(crate) fn comment<'a>(ctx: &'a Context<'_>) -> Result<&'a [u8]> {
     let config = &ctx.repo.config;
@@ -42,22 +42,20 @@ fn launch_in(editor: OsString, cwd: &Path, path: &Path, repo: Option<&fori_repo:
     Ok(())
 }
 
-pub(crate) fn edit(ctx: &Context<'_>, file: &str, template: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn edit(ctx: &Context<'_>, file: &'static str, template: &[u8]) -> Result<Vec<u8>> {
     edit_in(&ctx.repo, file, template)
 }
 
-pub(crate) fn edit_in(repo: &fori_repo::Repository, file: &str, template: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn edit_in(repo: &fori_repo::Repository, file: &'static str, template: &[u8]) -> Result<Vec<u8>> {
     let editor = program(&repo.config)?;
     let dir = &repo.layout.git_dir;
-    let path = dir.join(file);
-    let mut temp = TempFile::new(dir, if file == "TAG_EDITMSG" { FileMode::Private } else { FileMode::Normal })?;
-    temp.write_all(template).map_err(|e| Error::io("write", &path, e))?;
-    temp.persist(&path)?;
-    launch_in(editor, repo.layout.worktree.as_deref().unwrap_or(dir), &path, Some(repo))?;
+    let draft = crate::effects::message::Message::template(dir, file, template)?;
+    let path = draft.path();
+    launch_in(editor, repo.layout.worktree.as_deref().unwrap_or(dir), path, Some(repo))?;
     if matches!(file, "COMMIT_EDITMSG" | "MERGE_MSG") {
-        return crate::effects::message::Message::budget().file(&path);
+        return draft.read();
     }
-    fs::read(&path).map_err(|e| Error::io("read", path, e))
+    fs::read(path).map_err(|e| Error::io("read", path, e))
 }
 
 pub(crate) fn strip(raw: &[u8], comment: Option<&[u8]>, out: &mut Vec<u8>) {

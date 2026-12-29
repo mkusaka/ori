@@ -160,7 +160,30 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
                     _ => return Err(Error::unsupported("HTTP proactive authentication scheme")),
                 }
             }
+            b"emptyauth" if value.is_some_and(|v| v.eq_ignore_ascii_case(b"auto")) => {
+                return Err(Error::unsupported("automatic HTTP Negotiate authentication"));
+            }
             b"emptyauth" if !config_boolean(value)? => (),
+            b"curloptresolve" => {
+                let bad = || Error::unsupported("HTTP resolve entry (expected host:port:address)");
+                let line = std::str::from_utf8(required()?).map_err(|_| bad())?;
+                if line.is_empty() {
+                    prefs.resolve = None;
+                    continue;
+                }
+                let mut parts = line.splitn(3, ':');
+                let host = parts.next().ok_or_else(bad)?;
+                let port = parts.next().and_then(|s| s.parse::<u16>().ok()).ok_or_else(bad)?;
+                let address = parts.next().ok_or_else(bad)?;
+                let address = address.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(address);
+                let ip = address.parse().map_err(|_| bad())?;
+                if host.is_empty() || host.starts_with(['*', '+', '-']) {
+                    return Err(bad());
+                }
+                if target.host.eq_ignore_ascii_case(host) && port == target.port {
+                    prefs.resolve = Some(ip);
+                }
+            }
             b"proxy" => proxy = Some(required()?.to_vec()),
             b"proxyauthmethod" if required()?.eq_ignore_ascii_case(b"basic") => (),
             b"version" if value == Some(b"HTTP/1.1") => (),
@@ -190,9 +213,11 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
             if !prefs.proxy.windows(3).any(|w| w == b"://") {
                 prefs.proxy = [b"http://".as_slice(), &prefs.proxy].concat();
             }
-            let Some(p) = Target::parse(&prefs.proxy) else { return Err(Error::unsupported("HTTP proxy scheme")) };
-            if !p.path.is_empty() || prefs.proxy.contains(&b'?') || prefs.proxy.contains(&b'#') {
-                return Err(Error::unsupported("HTTP proxy path"));
+            if fori_net::http_settings::socks_socket(&prefs.proxy).map_err(super::transport_error)?.is_none() {
+                let Some(p) = Target::parse(&prefs.proxy) else { return Err(Error::unsupported("HTTP proxy scheme")) };
+                if !p.path.is_empty() || prefs.proxy.contains(&b'?') || prefs.proxy.contains(&b'#') {
+                    return Err(Error::unsupported("HTTP proxy path"));
+                }
             }
             if env::var_os("GIT_HTTP_PROXY_AUTHMETHOD").is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"basic")) {
                 return Err(Error::unsupported("HTTP proxy authentication method"));

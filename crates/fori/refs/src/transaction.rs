@@ -118,6 +118,31 @@ impl<'a, H: HashKind> Transaction<'a, H> {
         Ok(pairs)
     }
     pub(crate) fn validate(&self) -> Result<()> {
+        self.validate_names(writable)
+    }
+
+    pub(crate) fn begin_log(&mut self, name: RefName<'_>, message: &[u8]) -> Result<()> {
+        self.validate()?;
+        RefName::new(name.as_bytes())?;
+        if !self.edits.is_empty() || message.contains(&0) || !(name.is_root() || name.as_bytes().starts_with(b"refs/"))
+        {
+            return Err(Error::invalid("invalid reflog transaction"));
+        }
+        // A log-only transaction has all the hook phases, but no reference lines.
+        if let Err(e) = notify(&mut self.hook, Phase::Preparing, &[]) {
+            let _ = notify(&mut self.hook, Phase::Aborted, &[]);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_table(&self) -> Result<()> {
+        // A one-level table key never becomes a repository metadata path.
+        // Migration has its own stricter check before materializing files.
+        self.validate_names(|name| writable(name) || !name.as_bytes().contains(&b'/') && !name.is_pseudo())
+    }
+
+    fn validate_names(&self, allowed: impl Fn(RefName<'_>) -> bool) -> Result<()> {
         // Receive hooks can see objects that disappear on rejection. Even an
         // empty marker disables publication; never let a wrapper replay this.
         if std::env::var_os("GIT_QUARANTINE_PATH").is_some() {
@@ -140,7 +165,7 @@ impl<'a, H: HashKind> Transaction<'a, H> {
                     String::from_utf8_lossy(edit.name.as_bytes())
                 )));
             }
-            if !writable(edit.name) {
+            if !allowed(edit.name) {
                 return Err(Error::unsupported("updating special reference"));
             }
             if matches!(edit.change, Change::Set(id) if id.is_null()) {
@@ -155,13 +180,19 @@ impl<'a, H: HashKind> Transaction<'a, H> {
 }
 
 // A one-level symbolic reference need not be enumerated as a root ref.
-// Restrict extra names to the uppercase REF namespace; arbitrary one-level
-// writes could alias repository metadata on a case-insensitive volume.
+// Keep extra names in REF and HEAD namespaces; arbitrary one-level writes
+// could alias repository metadata on a case-insensitive volume.
 pub(crate) fn writable(name: RefName<'_>) -> bool {
     let bytes = name.as_bytes();
     name.is_root()
         || bytes.starts_with(b"refs/")
-        || (bytes != b"REFS" && bytes.iter().all(u8::is_ascii_uppercase) && bytes.windows(3).any(|w| w == b"REF"))
+        || (!name.is_pseudo()
+            && !matches!(bytes, b"REFS" | b"REFTABLE")
+            && bytes.iter().all(|c| c.is_ascii_uppercase() || *c == b'_')
+            && (bytes.ends_with(b"HEAD") || bytes.ends_with(b"_TAG") || bytes.windows(3).any(|w| w == b"REF")))
+        || (bytes.starts_with(b"ref")
+            && !matches!(bytes, b"refs" | b"reftable")
+            && bytes.iter().all(u8::is_ascii_lowercase))
 }
 
 pub(crate) fn locked_mismatch<H: HashKind>(

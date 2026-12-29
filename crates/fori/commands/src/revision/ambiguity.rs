@@ -58,6 +58,7 @@ impl Hint {
                 Some(ObjectKind::Tree) => matches!(self, Self::Treeish),
                 Some(ObjectKind::Tag) => super::peel(
                     store,
+                    &fori_history::Overrides::default(),
                     id,
                     if matches!(self, Self::Treeish) { b"tree" } else { b"commit" },
                     &mut Vec::new(),

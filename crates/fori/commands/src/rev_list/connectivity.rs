@@ -17,6 +17,61 @@ fn collect<H: HashKind>(refs: &dyn RefStore<H>, rules: &[&[u8]], ids: &mut Vec<I
     })
 }
 
+/// The incoming pack is verified independently. For a configured incremental
+/// fetch, also walk the installed tips against the pre-update ref boundary
+/// before the fetch can publish them. Never treat a promised object as local.
+pub(crate) struct FetchCheck<H: HashKind> {
+    boundary: Vec<Id<H>>,
+    cutoff: usize,
+}
+
+impl<H: HashKind> FetchCheck<H> {
+    pub(crate) fn prepare(ctx: &Context<'_>, refs: &dyn RefStore<H>) -> Result<Option<Self>> {
+        let config = &ctx.repo.config;
+        let Some(value) = config.get("transfer.connectivitycheck") else { return Ok(None) };
+        if value.eq_ignore_ascii_case(b"full") {
+            return Ok(None);
+        }
+        let cutoff = if value.eq_ignore_ascii_case(b"incremental") {
+            usize::MAX
+        } else if value.eq_ignore_ascii_case(b"auto") {
+            1000
+        } else if let Some((prefix, number)) = value.split_at_checked(5)
+            && prefix.eq_ignore_ascii_case(b"auto=")
+            && let Ok(limit) = fori_repo::config_integer(number)
+            && let Ok(limit) = usize::try_from(limit)
+        {
+            limit
+        } else {
+            eprintln!(
+                "warning: unknown transfer.connectivityCheck algorithm '{}', using 'full'",
+                String::from_utf8_lossy(value)
+            );
+            return Ok(None);
+        };
+        if crate::fsck::has_promisor(ctx)? {
+            return Ok(None);
+        }
+        let rules: Vec<_> = config
+            .entries()
+            .filter_map(|(_, key, value)| {
+                matches!(key, b"transfer.hiderefs" | b"fetch.hiderefs").then_some(value).flatten()
+            })
+            .collect();
+        let mut boundary = Vec::new();
+        collect(refs, &rules, &mut boundary)?;
+        boundary.extend(revision::head::<H>(&ctx.repo.layout)?.id);
+        Ok((!boundary.is_empty()).then_some(Self { boundary, cutoff }))
+    }
+
+    pub(crate) fn verify(self, ctx: &Context<'_>, store: &fori_odb::ObjectStore<H>, tips: Vec<Id<H>>) -> Result<()> {
+        if tips.is_empty() {
+            return Ok(());
+        }
+        super::incremental::quiet(ctx, store, tips, self.boundary, self.cutoff)
+    }
+}
+
 /// Only accept an empty exclusion. Check before consuming the input stream,
 /// including orphaned promisor packs and any in alternate object directories.
 pub(super) fn no_promisors<H: HashKind>(ctx: &Context<'_>) -> Result<()> {

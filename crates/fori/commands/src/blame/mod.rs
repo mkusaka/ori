@@ -4,6 +4,7 @@ mod ignore;
 mod render;
 mod spans;
 mod trace;
+pub(crate) mod usage;
 
 use crate::{Context, ExitStatus, output_error, ranges, revision::number, stage::Snapshot};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, RepoPath, Result, Sha1, Sha256};
@@ -45,6 +46,7 @@ struct Options {
     mode: Mode,
     encoding: Option<crate::log::Encoding>,
     revision: Option<Vec<u8>>,
+    exclude: Option<Vec<u8>>,
     contents: Option<OsString>,
     since: Option<u64>,
     show_root: bool,
@@ -154,6 +156,7 @@ impl Options {
                     encoding = value.strip_prefix(b"--encoding=").unwrap_or_default();
                 }
                 b"--show-email" => opts.email = true,
+                b"--no-show-email" => opts.email = false,
                 bytes if bytes.starts_with(b"-M") || bytes.starts_with(b"-C") => {
                     let mut rest = bytes.strip_prefix(b"-").unwrap_or_default();
                     while let Some((&key, tail)) = rest.split_first() {
@@ -219,7 +222,12 @@ impl Options {
         let path = match words.as_slice() {
             [] => return Ok(None),
             [revision, path] => {
-                opts.revision = Some(revision.to_vec());
+                if let Some(lower) = revision.strip_prefix(b"^").filter(|_| !opts.reverse) {
+                    // A negative tip alone still blames the working file, not HEAD.
+                    opts.exclude = Some(lower.to_vec());
+                } else {
+                    opts.revision = Some(revision.to_vec());
+                }
                 *path
             }
             [path] => *path,
@@ -255,7 +263,7 @@ impl Options {
 
     fn convert<H: HashKind>(&self, path: &[u8], data: &mut Vec<u8>, mode: u32, id: Id<H>) -> Result<()> {
         if let Some(drivers) = &self.drivers {
-            drivers.convert_for_blame(path, data, mode, Some(id.hex().as_bytes()))?;
+            drivers.convert_for_display(path, data, mode, Some(id.hex().as_bytes()))?;
         }
         Ok(())
     }
@@ -351,39 +359,7 @@ impl Options {
     }
 }
 
-fn since(value: &[u8]) -> Result<u64> {
-    let invalid = || Error::unsupported("blame date format");
-    let text = std::str::from_utf8(value).map_err(|_| invalid())?;
-    if let Some(seconds) = text.strip_prefix('@') {
-        return seconds.parse().map_err(|_| invalid());
-    }
-    if let Ok(seconds) = text.parse::<u64>() {
-        return (seconds >= 100_000_000).then_some(seconds).ok_or_else(invalid);
-    }
-    if let Ok(stamp) = text.parse::<jiff::Timestamp>() {
-        return stamp.as_second().try_into().map_err(|_| invalid());
-    }
-    let now = jiff::Timestamp::now();
-    if text == "now" {
-        return now.as_second().try_into().map_err(|_| invalid());
-    }
-    let mut words = text.split(['.', ' ']);
-    if let (Some(amount), Some(unit), Some("ago"), None) = (words.next(), words.next(), words.next(), words.next()) {
-        let seconds = fori_repo::unit_seconds(unit.trim_end_matches('s').as_bytes()).ok_or_else(invalid)?;
-        let age = amount.parse::<u64>().ok().and_then(|n| n.checked_mul(seconds)).ok_or_else(invalid)?;
-        return u64::try_from(now.as_second()).ok().and_then(|n| n.checked_sub(age)).ok_or_else(invalid);
-    }
-    let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
-    let local = if let Ok(day) = text.parse::<jiff::civil::Date>()
-        && text.len() == 10
-    {
-        day.to_datetime(now.to_zoned_datetime(zone.clone()).time())
-    } else {
-        text.parse::<jiff::civil::DateTime>().map_err(|_| invalid())?
-    };
-    let stamp = local.to_zoned_datetime(zone).map_err(|_| invalid())?.timestamp();
-    stamp.as_second().try_into().map_err(|_| invalid())
-}
+use crate::rev_list::time as since;
 
 fn fields(range: &[u8]) -> Result<(&[u8], &[u8])> {
     // A comma inside the first /pattern/ is not a range separator.
@@ -457,7 +433,7 @@ fn worktree<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Optio
     }
     let mut bytes = Vec::new();
     if let Some(drivers) = &opts.drivers
-        && drivers.convert_for_blame(path, &mut bytes, stat.mode, None)?
+        && drivers.convert_for_display(path, &mut bytes, stat.mode, None)?
     {
         cleaner.convert_input(path, &mut bytes)?;
     } else {
@@ -480,6 +456,10 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
             (a, b.strip_prefix(b"..").filter(|v| !v.is_empty()).unwrap_or(b"HEAD"))
         });
         (start, Some(ranges::commit(ctx, &store, end)?))
+    } else if let Some(lower) = &opts.exclude {
+        let base = ranges::commit(ctx, &store, lower)?;
+        excluded = history.ancestors(&[base], None)?;
+        (revision, None)
     } else if let Some(i) = memchr::memmem::find(revision, b"..") {
         let (left, rest) = revision.split_at(i);
         if rest.starts_with(b"...") {
@@ -606,6 +586,21 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let words = if args.first().is_some_and(|arg| arg == "-c") { args.get(1..).unwrap_or_default() } else { args };
+    if let [arg] = words
+        && matches!(arg.as_bytes(), b"--git-completion-helper" | b"--git-completion-helper-all")
+    {
+        return usage::complete(ctx.out, arg == "--git-completion-helper-all");
+    }
+    if let Some(arg) = words.first()
+        && matches!(arg.as_bytes(), b"--exclude-promisor-objects" | b"--no-exclude-promisor-objects")
+    {
+        use std::io::Write;
+        let mut err = std::io::stderr().lock();
+        writeln!(err, "error: unknown option `{}'", arg.to_string_lossy()).map_err(output_error)?;
+        usage::help(&mut err, b"blame", false)?;
+        return Ok(ExitStatus::Usage);
+    }
     let Some(opts) = Options::parse(ctx, args)? else {
         use std::io::Write;
         let _ = writeln!(std::io::stderr().lock(), "usage: git blame [<options>] [<rev-opts>] [<rev>] [--] <file>");

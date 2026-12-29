@@ -39,6 +39,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
+// A short index cannot be opened. Git diagnoses it at each attempted
+// duplicate lookup and once more when totaling local packs.
+enum Index<H: HashKind> {
+    Ready(Box<PackIndex<H>>),
+    Short { path: PathBuf, local: bool },
+}
+
 #[derive(Default)]
 struct Counts<'a> {
     base: Option<&'a Path>,
@@ -95,7 +102,7 @@ impl Counts<'_> {
         }
     }
 
-    fn packs<H: HashKind>(&mut self, root: &Path, local: bool, indexes: &mut Vec<PackIndex<H>>) -> Result<()> {
+    fn packs<H: HashKind>(&mut self, root: &Path, local: bool, indexes: &mut Vec<Index<H>>) -> Result<()> {
         let dir = root.join("pack");
         let Some(entries) = directory(&dir)? else { return Ok(()) };
         let mut files = Vec::new();
@@ -132,7 +139,13 @@ impl Counts<'_> {
                 }
             };
             let Ok(meta) = fs::metadata(pack) else { continue };
-            if !meta.is_file() || !fs::metadata(idx).is_ok_and(|m| m.is_file()) {
+            let Ok(index_meta) = fs::metadata(idx) else { continue };
+            if !meta.is_file() || !index_meta.is_file() {
+                continue;
+            }
+            if index_meta.len() < (256 * 4 + 2 * H::LEN) as u64 {
+                let path = self.base.and_then(|base| idx.strip_prefix(base).ok()).unwrap_or(idx);
+                indexes.push(Index::Short { path: path.to_owned(), local });
                 continue;
             }
             let Ok(data) = fs::read(idx) else { continue };
@@ -149,7 +162,7 @@ impl Counts<'_> {
                 self.packed += index.count() as u128;
                 self.pack_bytes += u128::from(meta.len()) + len as u128;
             }
-            indexes.push(index);
+            indexes.push(Index::Ready(Box::new(index)));
         }
         Ok(())
     }
@@ -207,7 +220,7 @@ fn count<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     // Git opens the pack inventory on the first duplicate lookup, or
     // after loose enumeration if there were no objects to look up.
     let mut indexes = Vec::new();
-    let load = |counts: &mut Counts<'_>, indexes: &mut Vec<PackIndex<H>>| -> Result<()> {
+    let load = |counts: &mut Counts<'_>, indexes: &mut Vec<Index<H>>| -> Result<()> {
         for (i, dir) in store.dirs().enumerate() {
             counts.packs::<H>(dir, i == 0, indexes)?;
         }
@@ -224,9 +237,13 @@ fn count<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
                 load(&mut counts, &mut indexes)?;
             }
             for index in &indexes {
-                if index.find(&id)?.is_some() {
-                    counts.duplicate += 1;
-                    break;
+                match index {
+                    Index::Ready(index) if index.find(&id)?.is_some() => {
+                        counts.duplicate += 1;
+                        break;
+                    }
+                    Index::Short { path, .. } => eprintln!("error: index file {} is too small", path.display()),
+                    _ => (),
                 }
             }
         } else if opts.verbose {
@@ -236,6 +253,11 @@ fn count<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     })?;
     if opts.verbose && counts.loose == 0 {
         load(&mut counts, &mut indexes)?;
+    }
+    for index in &indexes {
+        if let Index::Short { path, local: true } = index {
+            eprintln!("error: index file {} is too small", path.display());
+        }
     }
     let size = |n| if opts.human { human(n) } else { (n / 1024).to_string() };
     let loose = size(counts.loose_bytes);

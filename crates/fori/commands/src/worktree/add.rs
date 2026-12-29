@@ -1,106 +1,15 @@
 //! Create an independent registration and populate its index through the same
 //! one-tree checkout as reset --hard. Never backdate the new worktree files.
 use super::{Context, Error, ExitStatus, HashKind, RefName, RefStore, Result, fs, refs};
+use crate::effects::registration::Pending;
 use crate::{branch, effects::hooks::Hook, reset, revision};
-use fori_core::{FileMode, TempFile};
 use fori_refs::{Change, Edit, Expected, Follow};
 use fori_repo::{RefStorage, Repository};
 use std::{
     ffi::{OsStr, OsString},
-    io::Write,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    path::{Path, PathBuf},
+    os::unix::ffi::OsStrExt,
+    path::Path,
 };
-
-// Pin the identities of the new registration and gitfile across hooks and
-// filters. Never remove a replacement, or recursively erase a checkout root
-// that may now contain somebody else's files.
-struct Pending<'a> {
-    dir: &'a Path,
-    registration: fs::File,
-    lock: Option<fs::File>,
-    link: Option<(PathBuf, fs::File)>,
-    active: bool,
-}
-
-pub(super) fn pin(path: &Path) -> Result<fs::File> {
-    fs::File::open(path).map_err(|e| Error::io("open worktree metadata", path, e))
-}
-
-pub(super) fn unchanged(path: &Path, file: &fs::File) -> bool {
-    matches!((path.symlink_metadata(), file.metadata()), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
-}
-
-impl Pending<'_> {
-    fn owned(&self) -> bool {
-        unchanged(self.dir, &self.registration)
-            && self.lock.as_ref().is_none_or(|file| unchanged(&self.dir.join("locked"), file))
-            && self.link.as_ref().is_none_or(|(path, file)| unchanged(path, file))
-    }
-
-    fn finish(mut self, locked: bool) -> Result<()> {
-        self.active = false;
-        if !self.owned() {
-            return Err(Error::invalid("worktree registration changed"));
-        }
-        if !locked {
-            let lock = self.dir.join("locked");
-            fs::remove_file(&lock).map_err(|e| Error::io("unlock worktree", lock, e))?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Pending<'_> {
-    fn drop(&mut self) {
-        if !self.active || !self.owned() {
-            return;
-        }
-        if let Some((path, _)) = &self.link {
-            if fs::remove_file(path).is_err() {
-                return;
-            }
-            if let Some(root) = path.parent() {
-                let _ = fs::remove_dir(root);
-            }
-        }
-        let _ = fs::remove_dir_all(self.dir);
-    }
-}
-
-fn put(file: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = file.parent().ok_or_else(|| Error::invalid("invalid worktree metadata path"))?;
-    let mut tmp = TempFile::new(parent, FileMode::Normal)?;
-    tmp.write_all(bytes).map_err(|e| Error::io("write worktree metadata", file, e))?;
-    tmp.persist_new(file)
-}
-fn mkdir(dir: &Path) -> Result<()> {
-    fs::create_dir(dir).map_err(|e| Error::io("create worktree directory", dir, e))
-}
-
-fn allocate(common: &Path, basename: &OsStr) -> Result<PathBuf> {
-    let parent = common.join("worktrees");
-    match fs::create_dir(&parent) {
-        Ok(()) => (),
-        Err(e)
-            if e.kind() == std::io::ErrorKind::AlreadyExists && parent.symlink_metadata().is_ok_and(|m| m.is_dir()) => {
-        }
-        Err(e) => return Err(Error::io("create worktrees", parent, e)),
-    }
-    for serial in 0..10000 {
-        let mut name = basename.to_owned();
-        if serial != 0 {
-            name.push(serial.to_string());
-        }
-        let dir = parent.join(name);
-        match fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(Error::io("create worktree registration", dir, e)),
-        }
-    }
-    Err(Error::invalid("too many worktrees of this name"))
-}
 
 pub(super) enum RelativeLinks {
     Upgrade,
@@ -273,11 +182,26 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     }
     let relative = link_format(ctx, relative)?;
     let inherited = inherited_config(ctx)?;
-    for key in ["core.sparsecheckout", "submodule.recurse"] {
-        if ctx.repo.config.boolean(key, false)? {
-            return Err(Error::unsupported("worktree add configuration"));
-        }
+    let config = &ctx.repo.config;
+    if config.boolean("submodule.recurse", false)? {
+        return Err(Error::unsupported("worktree add configuration"));
     }
+    // Read before creating the branch or registration. The child must use
+    // its own copy even when the caller requested --no-checkout.
+    let patterns = if config.boolean("core.sparsecheckout", false)? {
+        let info = ctx.repo.layout.git_dir.join("info");
+        let path = info.join("sparse-checkout");
+        if orphan
+            || !info.symlink_metadata().is_ok_and(|m| m.is_dir())
+            || !path.symlink_metadata().is_ok_and(|m| m.is_file())
+            || config.boolean("index.sparse", false)? && config.boolean("core.splitindex", false)?
+        {
+            return Err(Error::unsupported("worktree add sparse configuration"));
+        }
+        Some(crate::sparse_checkout::read_rules(&path)?)
+    } else {
+        None
+    };
     if ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"].iter().any(|k| std::env::var_os(k).is_some()) {
         return Err(Error::unsupported("worktree environment overrides"));
     }
@@ -437,42 +361,21 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     }
     let common = &ctx.repo.layout.common_dir;
     let existing = candidate.clear()?;
-    let dir = allocate(common, basename)?;
-    let mut pending = Pending { dir: &dir, registration: pin(&dir)?, lock: None, link: None, active: true };
-    let lock = dir.join("locked");
     let reason = if locked { reason.unwrap_or(b"added with --lock") } else { b"initializing" };
-    put(&lock, &[reason, b"\n"].concat())?;
-    pending.lock = Some(pin(&lock)?);
-    if let Some(saved) = existing {
-        let current = path.symlink_metadata().map_err(|e| Error::io("inspect worktree", &path, e))?;
-        if (saved.dev(), saved.ino()) != (current.dev(), current.ino())
-            || fs::read_dir(&path).map_err(|e| Error::io("inspect worktree", &path, e))?.next().is_some()
-        {
-            return Err(Error::invalid("worktree directory changed"));
-        }
-    } else {
-        fs::create_dir_all(parent).map_err(|e| Error::io("create worktree parent", parent, e))?;
-        mkdir(&path)?;
-    }
-    let root = path.canonicalize().map_err(|e| Error::io("resolve worktree", &path, e))?;
-    mkdir(&dir.join("refs"))?;
-    put(&dir.join("commondir"), b"../..\n")?;
+    let mut pending = Pending::begin(common, basename, reason)?;
+    let root = pending.prepare(parent, &path, existing)?;
     let link = root.join(".git");
-    let (backlink, target) = links(ctx, relative, &root, &dir)?;
-    put(&dir.join("gitdir"), &[backlink.as_slice(), b"\n"].concat())?;
-    put(&link, &[b"gitdir: ".as_slice(), &target, b"\n"].concat())?;
-    pending.link = Some((link.clone(), pin(&link)?));
+    let (backlink, target) = links(ctx, relative, &root, pending.dir())?;
+    pending.connect(link, &backlink, &target)?;
+    let dir = pending.dir();
     let child_store: Box<dyn RefStore<H>> = match ctx.repo.layout.ref_storage {
         RefStorage::Files => {
-            Box::new(fori_refs::Files::new(&dir, common).with_lock_timeouts(loose, packed).with_fsync_method(sync))
+            Box::new(fori_refs::Files::new(dir, common).with_lock_timeouts(loose, packed).with_fsync_method(sync))
         }
         RefStorage::Reftable => {
-            mkdir(&dir.join("reftable"))?;
-            put(&dir.join("reftable/tables.list"), b"")?;
-            put(&dir.join("refs/heads"), b"this repository uses the reftable format\n")?;
-            put(&dir.join("HEAD"), b"ref: refs/heads/.invalid\n")?;
+            pending.reftable()?;
             Box::new(
-                fori_refs::Reftable::with_common_dir(&dir, common)
+                fori_refs::Reftable::with_common_dir(dir, common)
                     .with_lock_timeout(table)
                     .with_geometric_factor(factor)
                     .with_fsync_method(sync),
@@ -494,8 +397,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     if orphan {
         refs::publish_as(ctx, &*child_store, &[Edit { expected: Expected::Any, ..edit }], &committer)?;
     }
+    if let Some(bytes) = patterns {
+        pending.sparse_patterns(&bytes)?;
+    }
     if let Some(bytes) = inherited {
-        put(&dir.join("config.worktree"), &bytes)?;
+        pending.config(&bytes)?;
     }
     if checkout {
         let repo = Repository::discover(&root, &ctx.overrides)?;

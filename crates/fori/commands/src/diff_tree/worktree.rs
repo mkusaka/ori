@@ -125,7 +125,12 @@ pub(super) fn compare<H: HashKind>(
                 }
                 output.push(Change { before: old, after: None, path: key, unmerged: false })?;
             }
-            if !output.paths.matches(path, None)? {
+            let matched = if e.mode == 0o160000 {
+                output.paths.matches_directory(path, false)?
+            } else {
+                output.paths.matches(path, None)?
+            };
+            if !path.starts_with(&output.opts.relative) || !matched {
                 // Once a selected stat-only difference triggers refresh, Git
                 // also refreshes clean entries outside the pathspec.
                 if refresh
@@ -175,6 +180,7 @@ pub(super) fn compare<H: HashKind>(
                         };
                         output.flush()?;
                         let result = Item { mode, id: Id::null() };
+                        let path = output.opts.display_path(path);
                         let combined = super::combined::Combined { path, parents, result, work: Some(&bytes) };
                         let batch = &output.batches;
                         combined.render(
@@ -295,6 +301,9 @@ pub(super) fn compare<H: HashKind>(
             } else {
                 None
             };
+            // diff-index -m compares missing paths as if their indexed
+            // content were checked out. Staged edits still produce pairs.
+            let after = after.or_else(|| output.opts.match_missing.then_some(Item { mode: e.mode, id: e.id }));
             if before != after || dirty != *b".." {
                 output.with_dirty(Change { path, before, after, unmerged: false }, unknown, dirty)?;
             }

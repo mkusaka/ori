@@ -70,6 +70,7 @@ impl<'a> Atom<'a> {
             b"objectname" | b"tree" | b"parent" => matches!(arg, b"" | b"short") || arg.starts_with(b"short="),
             b"objecttype" | b"objectsize" | b"HEAD" | b"tag" | b"type" | b"object" | b"subject" | b"body"
             | b"worktreepath" | b"numparent" => arg.is_empty(),
+            b"is-base" => !peel && !arg.is_empty(),
             b"raw" => matches!(arg, b"" | b"size"),
             b"contents" => matches!(arg, b"" | b"subject" | b"body" | b"size" | b"signature"),
             b"author" | b"authorname" | b"committer" | b"committername" | b"tagger" | b"taggername" | b"creator" => {

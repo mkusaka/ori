@@ -4,7 +4,7 @@ use super::{Graph, HIGH, Layer, NONE};
 use crate::Commit;
 use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
 use fori_odb::ObjectStore;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
@@ -253,6 +253,60 @@ impl<H: HashKind> fori_diff::ReadTrees<H> for Trees<'_, H> {
     }
 }
 
+/// Settings shared by the data header and every filter in a layer.
+#[derive(Clone, Copy)]
+pub struct BloomWrite<'a, H: HashKind> {
+    pub version: u32,
+    pub hashes: u32,
+    pub bits: u32,
+    pub max_paths: usize,
+    pub limit: Option<usize>,
+    pub prior: Option<&'a Graph<H>>,
+}
+
+impl<H: HashKind> BloomWrite<'_, H> {
+    pub fn new(version: u32) -> Self {
+        Self { version, hashes: 7, bits: 10, max_paths: 512, limit: None, prior: None }
+    }
+}
+
+impl<H: HashKind> Graph<H> {
+    // A reader can ignore one backward offset. A writer must reject the
+    // entire cache: repeated overlapping slices could inflate a tiny BDAT
+    // into an arbitrarily large output, even with a valid graph digest.
+    fn reusable_filters(&self) -> bool {
+        self.verify_checksums()
+            && self.layers.iter().all(|layer| {
+                let chunks = &layer.chunks;
+                if chunks.filters.is_empty() {
+                    return true;
+                }
+                let Some(size) = chunks.filters.len().checked_sub(12) else { return false };
+                let Some(count) = layer.end.checked_sub(layer.start) else { return false };
+                if count.checked_mul(4) != Some(chunks.index.len()) {
+                    return false;
+                }
+                let mut prior = 0;
+                for i in 0..count {
+                    let Some(end) = layer.bytes.row(&chunks.index, i, 4).and_then(|raw| super::word(raw, 0)) else {
+                        return false;
+                    };
+                    if end < prior || end as usize > size {
+                        return false;
+                    }
+                    prior = end;
+                }
+                true
+            })
+    }
+
+    pub fn bloom_parameters(&self) -> Option<(u32, u32, u32)> {
+        let layer = self.layers.last()?;
+        let header = layer.bytes.row(&layer.chunks.filters, 0, 12)?;
+        Some((super::word(header, 0)?, super::word(header, 1)?, super::word(header, 2)?))
+    }
+}
+
 #[derive(Default)]
 struct Filters {
     ends: Vec<u8>,
@@ -271,9 +325,10 @@ impl Paths {
         trees: &Trees<'_, H>,
         old: Option<Id<H>>,
         new: Id<H>,
-        version: u32,
+        settings: &BloomWrite<'_, H>,
         data: &mut Vec<u8>,
-    ) -> Result<()> {
+        upgrade: Option<&[u8]>,
+    ) -> Result<bool> {
         self.bytes.clear();
         self.ranges.clear();
         // Each path and each of its directory prefixes contributes once.
@@ -294,9 +349,9 @@ impl Paths {
                 }
             }
             self.ranges.push(start..self.bytes.len());
-            if self.ranges.len() > 512 {
+            if self.ranges.len() > settings.max_paths {
                 self.dedup();
-                if self.ranges.len() > 512 {
+                if self.ranges.len() > settings.max_paths {
                     large = true;
                     return Err(too_large());
                 }
@@ -305,23 +360,31 @@ impl Paths {
         });
         if large {
             data.push(0xff);
-            return Ok(());
+            return Ok(false);
         }
         result?;
+        // Both hash versions agree on ASCII. Check *all* changed names,
+        // including deletions, before carrying bits across versions.
+        if let Some(bits) = upgrade
+            && self.bytes.is_ascii()
+        {
+            data.extend_from_slice(bits);
+            return Ok(true);
+        }
         self.dedup();
         let start = data.len();
-        let length = (self.ranges.len() * 10).div_ceil(8).max(1);
+        let length = self.ranges.len().checked_mul(settings.bits as usize).ok_or_else(too_large)?.div_ceil(8).max(1);
         data.resize(start.checked_add(length).ok_or_else(too_large)?, 0);
         let bits = data.get_mut(start..).ok_or_else(invalid)?;
         for range in &self.ranges {
             let path = self.bytes.get(range.clone()).ok_or_else(invalid)?;
-            let (a, b) = super::bloom::hashes(path, version);
-            for i in 0..7 {
+            let (a, b) = super::bloom::hashes(path, settings.version);
+            for i in 0..settings.hashes {
                 let bit = a.wrapping_add(b.wrapping_mul(i)) as usize % (length * 8);
                 *bits.get_mut(bit / 8).ok_or_else(invalid)? |= 1 << (bit % 8);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn dedup(&mut self) {
@@ -340,44 +403,48 @@ impl<H: HashKind> Plan<'_, H> {
         self.order.iter().filter_map(|&i| self.rows.get(i))
     }
 
-    fn filters(
-        &self,
-        store: &ObjectStore<H>,
-        version: u32,
-        corrected: bool,
-        budget: Option<(usize, &HashSet<Id<H>>)>,
-    ) -> Result<Filters> {
-        if !matches!(version, 1 | 2) {
-            return Err(Error::unsupported("Bloom filter version"));
+    fn filters(&self, store: &ObjectStore<H>, settings: BloomWrite<'_, H>, corrected: bool) -> Result<Filters> {
+        let BloomWrite { version, hashes, bits, max_paths, limit, prior } = settings;
+        if !matches!(version, 1 | 2) || !(1..=64).contains(&hashes) || !(1..=64).contains(&bits) || max_paths > 65536 {
+            return Err(Error::unsupported("Bloom filter settings"));
         }
         let mut filters = Filters::default();
-        for value in [version, 7, 10] {
+        for value in [version, hashes, bits] {
             put(&mut filters.data, value);
         }
-        // The budget applies to new filters only. Recompute previously
-        // filtered rows from trees rather than trusting old filter bits.
+        let prior = prior.filter(|graph| graph.reusable_filters());
+        let cached = |id| prior?.filter(id).filter(|f| f.hashes() == hashes && f.bytes().len() <= 65536);
+        // The budget applies to new filters only.
         // Git commit-graph.c:commit_gen_cmp prioritizes low generations,
         // then old dates; equal rows started in object ID order.
         let key = |row: &Row<H>| {
             let generation = if corrected { row.generation.date } else { u64::from(row.generation.level) };
             (generation, row.time, row.id)
         };
-        let cutoff = budget.and_then(|(limit, known)| {
+        let cutoff = limit.and_then(|limit| {
             if limit >= self.rows.len() {
                 return None;
             }
-            let mut candidates: Vec<_> = self.rows.iter().filter(|r| !known.contains(&r.id)).map(key).collect();
+            let mut candidates: Vec<_> =
+                self.rows.iter().filter(|r| cached(r.id).is_none_or(|f| f.version() != version)).map(key).collect();
             if candidates.len() <= limit {
                 return None;
             }
             let (_, first_skipped, _) = candidates.select_nth_unstable(limit);
-            Some((*first_skipped, known))
+            Some(*first_skipped)
         });
-        let (mut skipped, mut empty, mut large) = (0usize, 0usize, 0usize);
+        let (mut skipped, mut empty, mut large, mut upgraded) = (0usize, 0usize, 0usize, 0usize);
         let mut paths = Paths::default();
         let trees = Trees(std::cell::RefCell::new(store.reader()));
         for row in self.sorted() {
-            if cutoff.is_some_and(|(first, known)| key(row) >= first && !known.contains(&row.id)) {
+            let previous = cached(row.id);
+            if let Some(existing) = previous.filter(|f| f.version() == version) {
+                filters.data.extend_from_slice(existing.bytes());
+                skipped = skipped.saturating_add(1);
+                put(&mut filters.ends, u32::try_from(filters.data.len() - 12).map_err(|_| too_large())?);
+                continue;
+            }
+            if cutoff.is_some_and(|first| key(row) >= first) {
                 skipped = skipped.saturating_add(1);
                 // A repeated BIDX end offset denotes an absent filter, not
                 // a negative answer for every path.
@@ -397,21 +464,21 @@ impl<H: HashKind> Plan<'_, H> {
             } else {
                 None
             };
-            paths.append(&trees, old, row.tree, version, &mut filters.data)?;
-            if paths.ranges.is_empty() {
+            if paths.append(&trees, old, row.tree, &settings, &mut filters.data, previous.map(|f| f.bytes()))? {
+                upgraded = upgraded.saturating_add(1);
+            } else if paths.ranges.is_empty() {
                 empty = empty.saturating_add(1);
-            } else if paths.ranges.len() > 512 {
+            } else if paths.ranges.len() > max_paths {
                 large = large.saturating_add(1);
             }
             put(&mut filters.ends, u32::try_from(filters.data.len() - 12).map_err(|_| too_large())?);
         }
-        // This encoder recomputes even known rows. No filter is upgraded in place.
         for (key, value) in [
-            ("filter-computed", self.rows.len().saturating_sub(skipped)),
+            ("filter-computed", self.rows.len().saturating_sub(skipped).saturating_sub(upgraded)),
             ("filter-not-computed", skipped),
             ("filter-trunc-empty", empty),
             ("filter-trunc-large", large),
-            ("filter-upgraded", 0),
+            ("filter-upgraded", upgraded),
         ] {
             fori_core::trace::number("commit-graph", key, value);
         }
@@ -420,9 +487,9 @@ impl<H: HashKind> Plan<'_, H> {
             "settings",
             &[
                 ("hash_version", u64::from(version)),
-                ("num_hashes", 7),
-                ("bits_per_entry", 10),
-                ("max_changed_paths", 512),
+                ("num_hashes", u64::from(hashes)),
+                ("bits_per_entry", u64::from(bits)),
+                ("max_changed_paths", max_paths as u64),
             ],
         );
         Ok(filters)
@@ -573,7 +640,7 @@ impl<H: HashKind> Graph<H> {
         corrected: bool,
         changed_paths: Option<u32>,
     ) -> Result<Option<GraphImage<H>>> {
-        Self::encode_layer_with_budget(store, tips, base, corrected, changed_paths, None)
+        Self::encode_layer_with_budget(store, tips, base, corrected, changed_paths.map(BloomWrite::new))
     }
 
     /// For commit input, bound new Bloom filters without dropping coverage
@@ -583,8 +650,7 @@ impl<H: HashKind> Graph<H> {
         tips: &[Id<H>],
         base: Option<&Self>,
         corrected: bool,
-        changed_paths: Option<u32>,
-        budget: Option<(usize, &HashSet<Id<H>>)>,
+        changed_paths: Option<BloomWrite<'_, H>>,
     ) -> Result<Option<GraphImage<H>>> {
         if let Some(graph) = base
             && !graph.verify_checksums()
@@ -596,7 +662,7 @@ impl<H: HashKind> Graph<H> {
             return Ok(None);
         }
         let corrected = corrected && base.is_none_or(Graph::corrected_dates);
-        let filters = changed_paths.map(|version| plan.filters(store, version, corrected, budget)).transpose()?;
+        let filters = changed_paths.map(|settings| plan.filters(store, settings, corrected)).transpose()?;
         plan.encode(corrected, filters).map(Some)
     }
 }

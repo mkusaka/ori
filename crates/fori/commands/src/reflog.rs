@@ -1,4 +1,5 @@
 pub(super) mod expire;
+mod stale;
 use crate::{Context, ExitStatus, effects::refs, log::show_reflog as show, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_refs::{RefName, RefStore};
@@ -14,6 +15,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 fn dispatch<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let refs = refs::store::<H>(ctx)?;
     match args {
+        [cmd, flag] if cmd == "show" && flag == "-h" => {
+            ctx.line(b"usage: git reflog [show] [<log-options>] [<ref>]\n")?;
+            Ok(ExitStatus::Success)
+        }
+        [cmd, flag] if cmd == "expire" && flag == "-h" => {
+            ctx.line(b"usage: git reflog expire [--expire=<time>] [--expire-unreachable=<time>]\n                         [--rewrite] [--updateref] [--stale-fix]\n                         [--dry-run | -n] [--verbose] [--all [--single-worktree] | <refs>...]\n")?;
+            Ok(ExitStatus::Success)
+        }
         [cmd, tail @ ..] if cmd == "list" => {
             if let Some(extra) = tail.first() {
                 eprintln!("error: list does not accept arguments: '{}'", extra.to_string_lossy());
@@ -46,15 +55,10 @@ fn dispatch<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exi
             let Ok(name) = RefName::new(name.as_bytes()) else { return Ok(ExitStatus::Failure) };
             Ok(if refs.reflog_exists(name)? { ExitStatus::Success } else { ExitStatus::Failure })
         }
-        [cmd, tail @ ..] if cmd == "delete" || cmd == "expire" => prune(ctx, &*refs, tail, cmd == "delete"),
-        [cmd, tail @ ..] if cmd == "write" => {
-            if tail.len() != 4 && !tail.iter().any(|s| s.as_bytes().starts_with(b"-")) {
-                eprintln!("usage: git reflog write <ref> <old-oid> <new-oid> <message>\n");
-                return Ok(ExitStatus::Usage);
-            }
-            Err(Error::unsupported("manual reflog write"))
-        }
-        [cmd, ..] if cmd == "drop" => Err(Error::unsupported("reflog drop")),
+        [cmd, tail @ ..] if cmd == "delete" => prune(ctx, &*refs, tail, Prune::Delete),
+        [cmd, tail @ ..] if cmd == "expire" => prune(ctx, &*refs, tail, Prune::Expire),
+        [cmd, tail @ ..] if cmd == "write" => write::<H>(ctx, tail),
+        [cmd, tail @ ..] if cmd == "drop" => prune(ctx, &*refs, tail, Prune::Drop),
         _ => {
             let args = match args {
                 [cmd, tail @ ..] if cmd == "show" => tail,
@@ -63,6 +67,38 @@ fn dispatch<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exi
             show(ctx, &*revision::display_refs::<H>(&ctx.repo.layout)?, args)
         }
     }
+}
+
+fn write<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let args = match args.split_first() {
+        Some((first, rest)) if first == "--" => rest,
+        _ if args.iter().any(|arg| arg.as_bytes().starts_with(b"-")) => return Ok(ExitStatus::Usage),
+        _ => args,
+    };
+    let [name, old, new, message] = args else {
+        eprintln!("usage: git reflog write <ref> <old-oid> <new-oid> <message>\n");
+        return Ok(ExitStatus::Usage);
+    };
+    let Ok(key) = RefName::new(name.as_bytes()) else {
+        return Err(Error::invalid(format!("invalid reference name: {}", name.to_string_lossy())));
+    };
+    if !key.is_root() && !name.as_bytes().starts_with(b"refs/") {
+        return Err(Error::invalid(format!("invalid reference name: {}", name.to_string_lossy())));
+    }
+    let objects = ctx.objects::<H>()?;
+    let object = |raw: &OsString, label: &str| -> Result<fori_core::Id<H>> {
+        let id = raw
+            .as_bytes()
+            .get(..H::LEN * 2)
+            .and_then(fori_core::Id::<H>::from_hex)
+            .ok_or_else(|| Error::invalid(format!("invalid {label} object ID: '{}'", raw.to_string_lossy())))?;
+        if !id.is_null() && !objects.contains(&id)? {
+            return Err(Error::invalid(format!("{label} object '{}' does not exist", raw.to_string_lossy())));
+        }
+        Ok(id)
+    };
+    refs::write_log(ctx, key, object(old, "old")?, object(new, "new")?, message.as_bytes())?;
+    Ok(ExitStatus::Success)
 }
 
 pub(crate) fn resolve<H: HashKind>(refs: &dyn RefStore<H>, input: &[u8]) -> Result<Vec<u8>> {
@@ -112,27 +148,43 @@ fn delete_selector(input: &[u8]) -> Result<(&[u8], Option<usize>, Option<u64>)> 
     Ok((name, index, None))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Prune {
+    Expire,
+    Delete,
+    Drop,
+}
+
 fn prune<H: HashKind>(
     ctx: &mut Context<'_>,
     refs: &dyn RefStore<H>,
     args: &[OsString],
-    delete: bool,
+    mode: Prune,
 ) -> Result<ExitStatus> {
+    let delete = mode == Prune::Delete;
+    let drop_log = mode == Prune::Drop;
+    let mut status = ExitStatus::Success;
     let (mut all, mut rewrite, mut dry_run) = (false, false, false);
     let mut update = false;
     let mut expiry = None;
     let mut unreachable = None;
     let mut verbose = false;
+    let mut stale_fix = false;
     let mut single = false;
     let mut names = Vec::new();
     for arg in args {
         match arg.as_bytes() {
             b"--all" if !delete => all = true,
+            b"--single-worktree" if !delete => single = true,
+            b"--no-all" if !delete => all = false,
+            b"--no-single-worktree" if !delete => single = false,
+            opt if drop_log && opt.starts_with(b"-") => return Ok(ExitStatus::Usage),
             b"--rewrite" => rewrite = true,
             b"--updateref" => update = true,
             b"--dry-run" | b"-n" => dry_run = true,
             b"--verbose" => verbose = true,
-            b"--single-worktree" if !delete => single = true,
+            b"--stale-fix" if !delete => stale_fix = true,
+            b"--no-stale-fix" if !delete => stale_fix = false,
             value if value.starts_with(b"--expire=") && !delete => expiry = value.strip_prefix(b"--expire="),
             value if value.starts_with(b"--expire-unreachable=") && !delete => {
                 unreachable = value.strip_prefix(b"--expire-unreachable=")
@@ -141,11 +193,14 @@ fn prune<H: HashKind>(
             value => names.push(value),
         }
     }
-    let policy = (!delete).then(|| expire::Policy::new(ctx, [expiry, unreachable])).transpose()?;
+    if drop_log && all && !names.is_empty() {
+        eprintln!("usage: references specified along with --all");
+        return Ok(ExitStatus::Usage);
+    }
+    let policy = (mode == Prune::Expire).then(|| expire::Policy::new(ctx, [expiry, unreachable])).transpose()?;
     let mut stores = Vec::new();
     let mut work = Vec::new();
     if all {
-        let policy = policy.as_ref().ok_or_else(|| Error::invalid("missing expiry"))?;
         for wt in crate::worktree::registrations(ctx)? {
             let current = wt.dir == ctx.repo.layout.git_dir;
             if !single || current {
@@ -169,7 +224,10 @@ fn prune<H: HashKind>(
                         continue;
                     }
                 }
-                let cut = policy.cut(ctx, &**store, key)?;
+                let cut = match &policy {
+                    Some(policy) => policy.cut(ctx, &**store, key)?,
+                    None => fori_refs::LogCut::Drop,
+                };
                 work.push((&**store, name, cut));
             }
         }
@@ -185,6 +243,10 @@ fn prune<H: HashKind>(
                 if !delete && matches!(e.reason(), fori_core::Reason::Invalid(s) if s.starts_with("no reflog for")) =>
             {
                 eprintln!("error: reflog could not be found: '{}'", String::from_utf8_lossy(input));
+                if drop_log {
+                    status = ExitStatus::Negative;
+                    continue;
+                }
                 return Ok(ExitStatus::Negative);
             }
             Err(e) => return Err(e),
@@ -210,6 +272,14 @@ fn prune<H: HashKind>(
                 log.delete_cut(newer)?
             }
             (None, None, Some(policy)) => policy.cut(ctx, refs, RefName::new(&full)?)?,
+            (None, None, None) if drop_log => {
+                if !refs.reflog_exists(RefName::new(&full)?)? || work.iter().any(|(_, name, _)| *name == full) {
+                    eprintln!("error: reflog could not be found: '{}'", String::from_utf8_lossy(input));
+                    status = ExitStatus::Negative;
+                    continue;
+                }
+                fori_refs::LogCut::Drop
+            }
             _ => return Err(Error::invalid("invalid reflog selector")),
         };
         if matches!(RefName::new(&full)?.split_scope().0, fori_refs::Scope::Linked(_) | fori_refs::Scope::Main) {
@@ -217,11 +287,16 @@ fn prune<H: HashKind>(
         }
         work.push((refs, full, cut));
     }
-    if work.is_empty() && !all && !delete {
-        return Ok(ExitStatus::Usage);
+    let mut stale = stale_fix.then(|| stale::Check::new(ctx, refs)).transpose()?;
+    if stale_fix && verbose {
+        ctx.line(b"Marking reachable objects...")?;
     }
     for (refs, name, cut) in work {
         let name = RefName::new(&name)?;
+        let cut = match &mut stale {
+            Some(check) => check.cut(refs, name, cut)?,
+            None => cut,
+        };
         if verbose && refs.reflog_exists(name)? {
             let log = refs.reflog(name)?;
             let mut previous = fori_core::Id::null();
@@ -251,5 +326,5 @@ fn prune<H: HashKind>(
             }
         }
     }
-    Ok(ExitStatus::Success)
+    Ok(status)
 }

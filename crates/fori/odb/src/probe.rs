@@ -8,7 +8,28 @@ fn bucket<H: HashKind>(id: &Id<H>) -> u8 {
     id.as_bytes().first().copied().unwrap_or_default()
 }
 
+/// A read-only walk can share the loose directory inventory across pages.
+/// Keep only a bitmap: even repositories with millions of loose objects
+/// still release each bucket's names once the page has been rendered.
+pub struct Abbreviations<'a, H: HashKind> {
+    store: &'a ObjectStore<H>,
+    directories: Option<[bool; 256]>,
+}
+
+impl<H: HashKind> Abbreviations<'_, H> {
+    pub fn widths(&mut self, ids: &[Id<H>], minimum: usize, widths: &mut [usize]) -> Result<()> {
+        if self.directories.is_none() && ids.len() > 1 && minimum < H::LEN * 2 {
+            self.directories = Some(self.store.fanout()?);
+        }
+        self.store.measure_widths(ids, minimum, widths, self.directories.as_ref())
+    }
+}
+
 impl<H: HashKind> ObjectStore<H> {
+    pub fn abbreviation_reader(&self) -> Abbreviations<'_, H> {
+        Abbreviations { store: self, directories: None }
+    }
+
     pub(super) fn fanout(&self) -> Result<[bool; 256]> {
         let mut dirs = [false; 256];
         for root in self.dirs() {
@@ -67,6 +88,16 @@ impl<H: HashKind> ObjectStore<H> {
 
     /// Hex widths in request order. The caller supplies the configured or automatic minimum.
     pub fn abbreviations(&self, ids: &[Id<H>], minimum: usize, widths: &mut [usize]) -> Result<()> {
+        self.measure_widths(ids, minimum, widths, None)
+    }
+
+    fn measure_widths(
+        &self,
+        ids: &[Id<H>],
+        minimum: usize,
+        widths: &mut [usize],
+        directories: Option<&[bool; 256]>,
+    ) -> Result<()> {
         if ids.len() != widths.len() {
             return Err(Error::invalid("wrong abbreviation count"));
         }
@@ -88,7 +119,8 @@ impl<H: HashKind> ObjectStore<H> {
             let mut buf = [0; 64];
             let name = buf.get_mut(..full).ok_or_else(|| Error::unsupported("hash length"))?;
             name.split_at_mut(2).0.copy_from_slice(prefix);
-            for root in self.dirs() {
+            let absent = directories.and_then(|dirs| dirs.get(usize::from(bucket(first)))) == Some(&false);
+            for root in self.dirs().take_while(|_| !absent) {
                 let path = root.join(std::ffi::OsStr::from_bytes(prefix));
                 let entries = match fs::read_dir(&path) {
                     Ok(entries) => entries,

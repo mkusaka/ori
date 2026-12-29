@@ -1,27 +1,33 @@
 use crate::{Context, revision};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
-use fori_history::{Commit, Peel, peel};
+use fori_history::{Commit, Peel, Tag, peel};
 
-pub(super) fn prepare<H: HashKind>(ctx: &Context<'_>, source: &[u8], parents: &[&[u8]]) -> Result<(Id<H>, Vec<u8>)> {
+pub(super) struct Graft<H: HashKind> {
+    pub old: Id<H>,
+    pub body: Vec<u8>,
+}
+
+pub(super) fn prepare<H: HashKind>(ctx: &Context<'_>, source: &[u8], parents: &[&[u8]]) -> Result<Option<Graft<H>>> {
     let store = ctx.objects::<H>()?;
     let mut scratch = Vec::new();
-    let mut resolve = |arg: &[u8]| {
-        let id = revision::resolve::<H>(ctx, arg)?.id;
-        peel(&store, id, Peel::To(ObjectKind::Commit), &mut scratch).map(|(id, _)| id)
-    };
-    let old = resolve(source)?;
+    let mut commit_id = |id| peel(&store, id, Peel::To(ObjectKind::Commit), &mut scratch).map(|(id, _)| id);
+    let old = commit_id(revision::resolve::<H>(ctx, source)?.id)?;
     let mut raw = Vec::new();
     store.read(&old, &mut raw)?;
     let commit = Commit::<H>::parse(&raw)?;
-    if commit.headers().any(|h| h.value(b"mergetag").is_some()) {
-        return Err(Error::unsupported("graft with mergetag"));
-    }
+    // A mergetag identifies the object named by a parent argument, not
+    // necessarily the peeled commit that goes in the parent line.
+    let mut named = commit.headers().any(|h| h.value(b"mergetag").is_some()).then(Vec::new);
     let mut headers = commit.headers();
     let tree = headers.next().ok_or_else(|| Error::corrupt("missing commit tree"))?;
     let mut body = tree.bytes.to_vec();
     for parent in parents {
         body.extend_from_slice(b"parent ");
-        body.extend_from_slice(resolve(parent)?.hex().as_str().as_bytes());
+        let id = revision::resolve::<H>(ctx, parent)?.id;
+        if let Some(ids) = &mut named {
+            ids.push(id);
+        }
+        body.extend_from_slice(commit_id(id)?.hex().as_str().as_bytes());
         body.push(b'\n');
     }
     // Preserve unusual headers, encodings, and even a missing final newline.
@@ -40,5 +46,26 @@ pub(super) fn prepare<H: HashKind>(ctx: &Context<'_>, source: &[u8], parents: &[
         eprintln!("warning: the original commit '{}' has a gpg signature", String::from_utf8_lossy(source));
         eprintln!("warning: the signature will be removed in the replacement commit!");
     }
-    Ok((old, body))
+    if let Some(ids) = named {
+        let mut tag = Vec::new();
+        for header in commit.headers().filter_map(|h| h.bytes.strip_prefix(b"mergetag ")) {
+            tag.clear();
+            for (i, line) in header.split_inclusive(|c| *c == b'\n').enumerate() {
+                tag.extend_from_slice(if i == 0 { line } else { line.strip_prefix(b" ").unwrap_or(line) });
+            }
+            let source = String::from_utf8_lossy(source);
+            let Ok(parsed) = Tag::<H>::parse(&tag) else {
+                eprintln!("error: malformed mergetag in commit '{source}'");
+                return Ok(None);
+            };
+            if !ids.contains(&parsed.target) {
+                let oid = fori_core::hash_object::<H>(ObjectKind::Tag, &tag)?;
+                eprintln!(
+                    "error: original commit '{source}' contains mergetag '{oid}' that is discarded; use --edit instead of --graft"
+                );
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(Graft { old, body }))
 }

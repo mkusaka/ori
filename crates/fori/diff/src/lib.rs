@@ -12,10 +12,13 @@ mod walk;
 use fori_core::{Error, HashKind, Id, Result};
 pub use raw::{Raw, quote_path};
 use std::cmp::Ordering;
-pub use walk::{tree_to_tree, tree_to_tree_with_limit};
+pub use walk::{tree_to_tree, tree_to_tree_bounded, tree_to_tree_with_limit};
 
 /// A read-only comparison has no way to write tree objects.
 pub trait ReadTrees<H: HashKind> {
+    /// Only a display-only comparison may emit repeated changes for a name.
+    const DISPLAY_DUPLICATES: bool = false;
+
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()>;
 }
 
@@ -83,16 +86,21 @@ pub fn append_entry<H: HashKind>(out: &mut Vec<u8>, entry: TreeEntry<'_, H>) -> 
 pub struct TreeIter<'a, H: HashKind> {
     data: &'a [u8],
     previous: Option<TreeEntry<'a, H>>,
+    display_duplicates: bool,
 }
 impl<'a, H: HashKind> TreeIter<'a, H> {
     pub fn new(data: &'a [u8]) -> Self {
-        Self { data, previous: None }
+        Self { data, previous: None, display_duplicates: false }
     }
     /// Number of unread bytes, for walkers suspending a parent tree.
     pub fn remaining(&self) -> usize {
         self.data.len()
     }
     fn parse(&mut self) -> Result<TreeEntry<'a, H>> {
+        // Even the shortest mode, space and NUL must precede the raw ID.
+        if self.data.len().saturating_sub(H::LEN) < 3 {
+            return Err(Error::corrupt("too-short tree object"));
+        }
         let (head, tail) = self.data.split_at_checked(memchr::memchr(0, self.data).ok_or_else(bad)?).ok_or_else(bad)?;
         let (digits, rest) = head.split_at_checked(memchr::memchr(b' ', head).ok_or_else(bad)?).ok_or_else(bad)?;
         let name = rest.get(1..).ok_or_else(bad)?;
@@ -114,7 +122,11 @@ impl<'a, H: HashKind> TreeIter<'a, H> {
             0o100000 => 0o100644,
             _ => return Err(bad()),
         };
-        if self.previous.is_some_and(|e| base_name_compare(e.name, e.item.mode, name, mode) != Ordering::Less) {
+        if self.previous.is_some_and(|e| match base_name_compare(e.name, e.item.mode, name, mode) {
+            Ordering::Greater => true,
+            Ordering::Equal => !self.display_duplicates,
+            Ordering::Less => false,
+        }) {
             return Err(bad());
         }
         let (oid, next) = tail.get(1..).and_then(|s| s.split_at_checked(H::LEN)).ok_or_else(bad)?;

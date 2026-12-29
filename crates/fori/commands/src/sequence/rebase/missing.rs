@@ -10,6 +10,7 @@ pub(super) const ADVICE: &str = "You can fix this with 'git rebase --edit-todo' 
 
 fn entry<H: HashKind>(line: &[u8]) -> Option<(Id<H>, &[u8])> {
     let (op, rest) = super::edit::word(line);
+    let op = super::edit::command(op)?;
     let (mut name, mut subject) = super::edit::word(rest);
     if matches!(op, b"fixup" | b"merge") && matches!(name, b"-c" | b"-C") {
         (name, subject) = super::edit::word(subject);

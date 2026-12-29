@@ -2,12 +2,19 @@ use crate::{Context, ExitStatus, output_error};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_odb::{Connectivity, ReceiveOptions};
 
+#[derive(Clone, Copy)]
+enum Verify {
+    Quiet,
+    Details,
+    Summary,
+}
+
 #[derive(Default)]
 struct Mode {
     shallow: Option<std::path::PathBuf>,
     header: Vec<u8>,
     report_end: bool,
-    verify: bool,
+    verify: Option<Verify>,
     reverse: bool,
     verbose: bool,
     connected: bool,
@@ -113,7 +120,9 @@ pub(super) fn run_with_boundary(
             b"--stdin" => stdin = true,
             b"--report-end-of-input" => mode.report_end = true,
             _ if let Some(raw) = bytes.strip_prefix(b"--pack_header=") => mode.header = pack_header(raw)?,
-            b"--verify" => mode.verify = true,
+            b"--verify" => mode.verify = Some(Verify::Quiet),
+            b"--verify-stat" => mode.verify = Some(Verify::Details),
+            b"--verify-stat-only" => mode.verify = Some(Verify::Summary),
             b"-v" => mode.verbose = true,
             b"--check-self-contained-and-connected" => mode.connected = true,
             _ if let Some(limit) = bytes.strip_prefix(b"--max-input-size=") => {
@@ -165,7 +174,7 @@ pub(super) fn run_with_boundary(
             _ => return Ok(ExitStatus::Usage),
         }
     }
-    if mode.verify && (stdin || opts.keep.is_some() || opts.output.is_some()) {
+    if mode.verify.is_some() && (stdin || opts.keep.is_some() || opts.output.is_some()) {
         return Err(Error::invalid("incompatible options for --verify"));
     }
     if !stdin && !mode.header.is_empty() {
@@ -322,6 +331,9 @@ fn receive<H: HashKind>(
         Some(_) => return Err(Error::unsupported("index-pack boundary outside streaming verification")),
         None => None,
     };
+    let progress = mode
+        .verbose
+        .then(|| fori_core::trace::region("progress", if stdin { "Receiving objects" } else { "Indexing objects" }));
     let received = if stdin {
         opts.pipe = std::fs::metadata("/dev/stdin").is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_socket());
         use std::io::Read;
@@ -329,6 +341,7 @@ fn receive<H: HashKind>(
     } else {
         store.receive_file(&opts)?
     };
+    drop(progress);
     let mut links = Links { history: fori_history::History::new(&store, Default::default()), external: false };
     if mode.report_end {
         // Signal the parent after the trailer, before delta resolution.
@@ -353,13 +366,16 @@ fn receive<H: HashKind>(
             let _ = writeln!(io::stderr().lock(), "Resolving deltas: 100% ({deltas}/{deltas}), done.");
         }
     }
-    if mode.verify {
+    if let Some(verify) = mode.verify {
         let path = opts.pack_path.as_deref().ok_or_else(|| Error::invalid("missing pack path"))?;
         let index = crate::verify_pack::index::<H>(path)?;
         if mode.reverse && !path.with_extension("rev").is_file() {
             return Err(Error::invalid("reverse index validation error"));
         }
-        verified.verify_index(&index).map_err(|e| Error::invalid(format!("index validation error: {e}")))?;
+        let rows = verified.verify_index(&index).map_err(|e| Error::invalid(format!("index validation error: {e}")))?;
+        if !matches!(verify, Verify::Quiet) {
+            crate::verify_pack::report(&mut ctx.out, &rows, matches!(verify, Verify::Summary)).map_err(output_error)?;
+        }
         return Ok(status);
     }
     let result = verified.install()?;

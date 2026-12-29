@@ -167,7 +167,29 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
     };
     let time = opts.time.unwrap_or(time);
     let commit = origin.as_ref().map(|entry| entry.id);
-    let entries = collect(&objects, tree, &opts, Attributes::open(&ctx.repo)?, origin.as_ref())?;
+    let mut filtered = Vec::new();
+    let mut entries = collect(&objects, tree, &opts, Attributes::open(&ctx.repo)?, origin.as_ref(), &mut filtered)?;
+    // Filters are observable. Finish attribute/pathspec preflight for the
+    // entire tree before starting the first process or opening the output.
+    if !filtered.is_empty() {
+        if ctx.repo.layout.worktree.is_none() || opts.kind == Kind::Zip {
+            return Err(Error::unsupported("filtered bare or ZIP archive"));
+        }
+        ctx.repo.policies()?;
+        let treeish = id.hex();
+        let mut filters = fori_work::SmudgeFilters::default();
+        for (position, driver) in filtered {
+            let entry = entries.get_mut(position).ok_or_else(|| Error::corrupt("archive filter position"))?;
+            let path = entry.name.strip_prefix(opts.prefix).ok_or_else(|| Error::corrupt("archive prefix"))?;
+            let blob = entry.id.hex();
+            let meta = fori_work::FilterMeta {
+                reference: rev.name.as_deref(),
+                treeish: Some(treeish.as_bytes()),
+                blob: Some(blob.as_bytes()),
+            };
+            filters.apply(&ctx.repo, &driver, path, meta, &mut entry.data)?;
+        }
+    }
     let output = match opts.kind {
         Kind::Zip => zip::encode(&entries, commit, time, opts.level)?,
         Kind::Tar => tar::encode(&entries, commit, time, 2)?,
@@ -216,6 +238,7 @@ fn collect<H: HashKind>(
     opts: &Options<'_>,
     mut attrs: Attributes,
     origin: Option<&pretty::Entry<'_, H>>,
+    filtered: &mut Vec<(usize, Vec<u8>)>,
 ) -> Result<Vec<Entry<H>>> {
     let mut out = Vec::new();
     let mut todo = vec![Some((Vec::new(), Item { mode: 0o040000, id: root }))];
@@ -249,7 +272,15 @@ fn collect<H: HashKind>(
                 continue;
             }
             substitute = matches!(a.get(b"export-subst"), Attribute::Set);
-            if [b"filter".as_slice(), b"eol", b"text", b"ident", b"working-tree-encoding", b"crlf"]
+            if item.mode & 0o170000 == 0o100000
+                && let Attribute::Value(driver) = a.get(b"filter")
+            {
+                if substitute {
+                    return Err(Error::unsupported("archive filter with export-subst"));
+                }
+                filtered.push((out.len(), driver.to_vec()));
+            }
+            if [b"eol".as_slice(), b"text", b"ident", b"working-tree-encoding", b"crlf"]
                 .iter()
                 .any(|key| !matches!(a.get(key), Attribute::Unspecified))
             {

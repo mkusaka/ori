@@ -1,12 +1,16 @@
 //! Recover the final am resolution and an independently applicable tail.
 //! Rebase mail identifies the original commit in its envelope, unlike am.
-use super::{Action, Hook, Options, Ready, Replay, message, plan, record, rewrite, update};
+use super::{Action, Hook, Options, Ready, Replay, message, plan, rewrite, update};
 use crate::{Context, ExitStatus, effects::sequence as state, merge, revision, sequence::resume::read, switch};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::Commit;
 use fori_odb::ObjectStore;
 use fori_refs::{Change, Expected, RefName, RefStore};
 use std::path::Path;
+
+mod conflict;
+mod start;
+pub(super) use start::Series;
 
 pub(super) struct Session<'a, H: HashKind> {
     pub dir: &'a Path,
@@ -69,7 +73,7 @@ impl<H: HashKind> Session<'_, H> {
             objects,
             refs,
             action: Action::Pick,
-            opts: Options::default(),
+            opts: Options { mail: true, signoff: read(dir, "sign")?.as_deref() == Some(b"t\n"), ..Default::default() },
             minimum,
             strategy: merge::settings(&ctx.repo.config)?,
             rerere: false,
@@ -86,11 +90,16 @@ impl<H: HashKind> Session<'_, H> {
                 .ok_or_else(|| Error::corrupt("invalid rebase envelope"))?;
             let id = Id::<H>::parse(name)?;
             let step = plan::prepare(ctx, &machine, tree, id, &mut pending, &mut integrate)?;
-            if !step.merged.plan.clean() || !step.output.is_empty() || step.merged.root == tree {
+            if !step.merged.plan.clean() {
+                let active = start::Mail::prepare(ctx, &machine, (id, mail), &step, quiet, &mut Vec::new())?;
+                tail.push((number, id, step, Some(active)));
+                break;
+            }
+            if !step.output.is_empty() || step.merged.root == tree {
                 return Err(Error::unsupported("apply tail requires three-way resolution"));
             }
             tree = step.merged.root;
-            tail.push((number, id, step));
+            tail.push((number, id, step, None));
         }
         drop(integrate);
         let mut tip = before.tip;
@@ -123,7 +132,7 @@ impl<H: HashKind> Session<'_, H> {
         rewrite(&mut rewritten, source, tip);
         state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
         let mut visible = base;
-        for (number, id, step) in tail {
+        for (number, id, step, active) in tail {
             let mut bytes = Vec::new();
             if objects.read(&id, &mut bytes)? != ObjectKind::Commit {
                 return Err(Error::corrupt("invalid rebase source"));
@@ -133,17 +142,23 @@ impl<H: HashKind> Session<'_, H> {
                 .headers()
                 .find_map(|h| h.value(b"author"))
                 .ok_or_else(|| Error::corrupt("missing mail author"))?;
-            for (file, value) in
-                [("next", number.to_string()), ("abort-safety", tip.to_string()), ("original-commit", id.to_string())]
-            {
+            for (file, value) in [("next", number.to_string()), ("abort-safety", tip.to_string())] {
                 state::state(ctx, &format!("rebase-apply/{file}"), format!("{value}\n").as_bytes())?;
             }
             state::state(ctx, "rebase-apply/rewritten", &rewritten)?;
-            state::operation_head(ctx, refs, b"REBASE_HEAD", Some(id))?;
+            if let Some(active) = &active {
+                active.stage(ctx, &machine, id, &step.text)?;
+            } else {
+                state::Apply::save(ctx, "original-commit", format!("{id}\n").as_bytes())?;
+                state::operation_head(ctx, refs, b"REBASE_HEAD", Some(id))?;
+            }
             if !quiet {
                 ctx.line(&[b"Applying: ".as_slice(), message::subject(original.message())].concat())?;
             }
             step.install(objects, &pending)?;
+            if active.is_some() {
+                return conflict::stop(ctx, &machine, visible, &step, number);
+            }
             if !switch::transition(
                 ctx,
                 objects,
@@ -155,7 +170,7 @@ impl<H: HashKind> Session<'_, H> {
                 return Ok(ExitStatus::Failure);
             }
             visible = step.merged.root;
-            tip = publish(ctx, &machine, &action, tip, visible, author, original.message())?;
+            tip = publish(ctx, &machine, &action, tip, visible, author, &step.text)?;
             rewrite(&mut rewritten, id, tip);
             state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
         }
@@ -178,7 +193,7 @@ fn publish<H: HashKind>(
     author: &[u8],
     text: &[u8],
 ) -> Result<Id<H>> {
-    let id = record::write(ctx, machine.objects, tree, &[parent], author, text)?;
+    let id = super::write_commit(ctx, machine, tree, &[parent], author, text)?;
     let log = [action, b" (pick): ", message::subject(text)].concat();
     update(ctx, machine.refs, b"HEAD", Expected::Id(parent), Change::Set(id), &log)?;
     Ok(id)

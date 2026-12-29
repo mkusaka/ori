@@ -116,6 +116,70 @@ impl Queue {
     }
 }
 
+/// The probe has no wants, FETCH_HEAD, reference transaction or maintenance.
+pub(crate) fn only<H: HashKind>(ctx: &crate::Context<'_>, remote: Option<&[u8]>, tips: &[&[u8]]) -> Result<Vec<u8>> {
+    let config = &ctx.repo.config;
+    let layout = &ctx.repo.layout;
+    let remote = super::config::fetch_remote(config, Some(layout), remote)?;
+    let algorithm = Algorithm::parse(config)?;
+    if algorithm == Algorithm::Noop || !super::shallow::read::<H>(&layout.common_dir.join("shallow"))?.is_empty() {
+        return Err(Error::unsupported("negotiation-only with noop or shallow history"));
+    }
+    let store = ctx.objects::<H>()?;
+    let mut history = History::new(&store, Default::default());
+    let mut queue = Queue::default();
+    for tip in tips {
+        if tip.iter().any(|c| matches!(c, b'*' | b'?' | b'[')) {
+            return Err(Error::unsupported("negotiation tip pattern"));
+        }
+        let id = crate::revision::resolve::<H>(ctx, tip)?.id;
+        let pos = history.position(id)?;
+        queue.enqueue(&mut history, pos, State::default())?;
+    }
+    let options = super::server::Options::select(config, remote.name, &[])?;
+    let peer = options.apply(super::open_remote(config, &ctx.cwd, &remote)?)?;
+    let super::source::Peer::Wire(peer) = peer else { return Err(Error::unsupported("negotiation with bundle")) };
+    if !peer.is_v2() {
+        // Git transport.c: negotiate-only protocol diagnostic.
+        return Err(Error::invalid("--negotiate-only requires protocol v2"));
+    }
+    let mut session = peer.by_id::<H>().map_err(transport_error)?;
+    let mut common = std::collections::BTreeSet::new();
+    let mut haves = Vec::new();
+    let mut reply = Vec::new();
+    let mut batch = 16usize;
+    let mut unanswered = 0usize;
+    loop {
+        haves.clear();
+        for _ in 0..batch {
+            let Some(id) = queue.next(&mut history, algorithm)? else { break };
+            if store.stored(&id)? {
+                haves.push(id);
+            }
+        }
+        if haves.is_empty() {
+            break;
+        }
+        session.probe(&haves, &mut reply).map_err(transport_error)?;
+        unanswered = if reply.is_empty() { unanswered.saturating_add(haves.len()) } else { 0 };
+        for &id in &reply {
+            queue.acknowledge(&mut history, id)?;
+            common.insert(id);
+        }
+        if !common.is_empty() && unanswered >= 256 {
+            break;
+        }
+        batch = (batch * 2).min(1024);
+    }
+    session.finish().map_err(transport_error)?;
+    let mut output = Vec::new();
+    for id in common {
+        output.extend_from_slice(id.hex().as_bytes());
+        output.push(b'\n');
+    }
+    Ok(output)
+}
+
 pub(super) fn start_with<H: HashKind>(
     mut session: Session<H>,
     store: &ObjectStore<H>,

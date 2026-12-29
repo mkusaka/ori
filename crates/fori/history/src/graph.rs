@@ -9,7 +9,7 @@ mod bloom;
 mod pages;
 mod write;
 pub use bloom::Filter;
-pub use write::{GraphCheck, GraphImage};
+pub use write::{BloomWrite, GraphCheck, GraphImage};
 
 const NONE: u32 = 0x7000_0000;
 const HIGH: u32 = 1 << 31;
@@ -111,6 +111,8 @@ struct Layer<H: HashKind> {
     end: usize,
     warn: fn(&str),
     bad_edges: std::sync::Once,
+    path: std::path::PathBuf,
+    incompatible_bloom: bool,
 }
 
 pub(crate) struct Entry<'a, H: HashKind> {
@@ -144,10 +146,10 @@ impl<H: HashKind> Layer<H> {
     }
 
     fn load(bytes: Image, bases: &[Self]) -> Option<Self> {
-        Self::load_reporting(bytes, bases, |_| {})
+        Self::load_reporting(bytes, bases, |_| {}, Default::default())
     }
 
-    fn load_reporting(bytes: Image, bases: &[Self], warn: fn(&str)) -> Option<Self> {
+    fn load_reporting(bytes: Image, bases: &[Self], warn: fn(&str), path: std::path::PathBuf) -> Option<Self> {
         let len = bytes.len().checked_sub(H::LEN)?;
         let [b'C', b'G', b'P', b'H', 1, hash, count, depth] = *bytes.get(0..8)?.first_chunk()? else { return None };
         let expected = match H::FORMAT {
@@ -161,7 +163,7 @@ impl<H: HashKind> Layer<H> {
         if usize::from(depth) != bases.len() {
             return None;
         }
-        let chunks = Chunks::parse(bytes.get(0..8 + 12 * (usize::from(count) + 1))?, count, len)?;
+        let mut chunks = Chunks::parse(bytes.get(0..8 + 12 * (usize::from(count) + 1))?, count, len)?;
         let checksum = Id::from_bytes(bytes.get(len..bytes.len())?)?;
         let required = bases.len().checked_mul(H::LEN)?;
         if chunks.base.len() < required {
@@ -214,7 +216,30 @@ impl<H: HashKind> Layer<H> {
         if end > NONE as usize {
             return None;
         }
-        let layer = Self { bytes, chunks, checksum, start, end, warn, bad_edges: std::sync::Once::new() };
+        // Bad optional Bloom chunks do not invalidate commit ancestry, but
+        // must never suppress the real tree comparison for a changed path.
+        if chunks.index.start != 0 && chunks.index.len() / 4 != n {
+            warn("warning: commit-graph changed-path index chunk is too small");
+            chunks.index = 0..0;
+        }
+        if chunks.filters.start != 0 && chunks.filters.len() < 12 {
+            warn(&format!(
+                "warning: ignoring too-small changed-path chunk ({} < 12) in commit-graph file",
+                chunks.filters.len()
+            ));
+            chunks.filters = 0..0;
+        }
+        let layer = Self {
+            bytes,
+            chunks,
+            checksum,
+            start,
+            end,
+            warn,
+            path,
+            incompatible_bloom: false,
+            bad_edges: std::sync::Once::new(),
+        };
         if matches!(layer.bytes, Image::Full(_)) {
             layer.validate()?;
         }
@@ -360,10 +385,33 @@ impl<H: HashKind> Graph<H> {
         Self::from_layers(vec![Layer::parse(bytes, &[])?])
     }
 
-    fn from_layers(layers: Vec<Layer<H>>) -> Option<Self> {
+    fn from_layers(mut layers: Vec<Layer<H>>) -> Option<Self> {
         layers.last()?;
+        // The newest layer with Bloom data sets the hash version, number of
+        // hashes and bits per entry. An intervening layer may have no filters.
+        if layers.len() > 1 {
+            let mut settings = None;
+            for layer in layers.iter_mut().rev() {
+                let Some(header) = layer.bytes.row(&layer.chunks.filters, 0, 12) else { continue };
+                let header = *header.first_chunk::<12>()?;
+                if *settings.get_or_insert(header) != header {
+                    layer.incompatible_bloom = true;
+                    layer.chunks.filters = 0..0;
+                    layer.chunks.index = 0..0;
+                }
+            }
+        }
         let corrected = layers.iter().all(|l| !l.chunks.dates.is_empty());
         Some(Self { layers, corrected })
+    }
+
+    pub fn warn_incompatible_bloom(&self, warn: fn(&str)) {
+        for layer in self.layers.iter().rev().filter(|layer| layer.incompatible_bloom) {
+            warn(&format!(
+                "warning: disabling Bloom filters for commit-graph layer '{}' due to incompatible settings",
+                layer.checksum
+            ));
+        }
     }
 
     /// A graph is optional. Never expose part of an inconsistent chain.
@@ -405,7 +453,7 @@ impl<H: HashKind> Graph<H> {
     /// Append in the same order as the stored commit parser. A miss leaves
     /// the pending stack untouched for object-backed fallback.
     pub fn repack_links(&self, id: Id<H>, pending: &mut Vec<Id<H>>) -> bool {
-        let Some(entry) = self.find(id) else { return false };
+        let Ok(Some(entry)) = self.find(id) else { return false };
         let start = pending.len();
         pending.push(entry.tree);
         for parent in self.parents(&entry) {
@@ -436,7 +484,7 @@ impl<H: HashKind> Graph<H> {
         let info = objects.join("info");
         let single = info.join("commit-graph");
         if single.exists() {
-            return Self::from_layers(vec![Layer::load_reporting(image(&single)?, &[], warn)?]);
+            return Self::from_layers(vec![Layer::load_reporting(image(&single)?, &[], warn, single)?]);
         }
         let dir = info.join("commit-graphs");
         let chain = dir.join("commit-graph-chain");
@@ -447,13 +495,16 @@ impl<H: HashKind> Graph<H> {
         let mut layers = Vec::new();
         for line in list.strip_suffix(b"\n").unwrap_or(&list).split(|&b| b == b'\n') {
             let id = Id::<H>::from_hex(line)?;
-            let layer = Layer::load_reporting(image(&dir.join(format!("graph-{id}.graph")))?, &layers, warn)?;
+            let path = dir.join(format!("graph-{id}.graph"));
+            let layer = Layer::load_reporting(image(&path)?, &layers, warn, path)?;
             if id != layer.checksum {
                 return None;
             }
             layers.push(layer);
         }
-        Self::from_layers(layers)
+        let graph = Self::from_layers(layers)?;
+        graph.warn_incompatible_bloom(warn);
+        Some(graph)
     }
 
     /// Opening checks the layout and chain identities. Only explicit verification
@@ -484,21 +535,58 @@ impl<H: HashKind> Graph<H> {
         self.corrected = false;
     }
 
-    pub(crate) fn find(&self, id: Id<H>) -> Option<Entry<'_, H>> {
-        self.layers.iter().rev().find_map(|l| l.entry(l.locate(id)?, self.corrected))
+    pub(crate) fn find(&self, id: Id<H>) -> fori_core::Result<Option<Entry<'_, H>>> {
+        for layer in self.layers.iter().rev() {
+            let Some(local) = layer.locate(id) else { continue };
+            if let Some(entry) = layer.entry(local, self.corrected) {
+                return Ok(Some(entry));
+            }
+            // Git reads corrected dates lazily. Diagnose a bad overflow
+            // pointer only when that commit is used, not at graph open.
+            let chunks = &layer.chunks;
+            if self.corrected
+                && let Some(offset) = layer.bytes.row(&chunks.dates, local, 4).and_then(|row| word(row, 0))
+                && offset >= HIGH
+                && (offset & !HIGH) as usize >= chunks.overflow.len() / 8
+            {
+                return Err(fori_core::Error::invalid(if chunks.overflow.start == 0 {
+                    "commit-graph requires overflow generation data but has none"
+                } else {
+                    "commit-graph overflow generation data is too small"
+                }));
+            }
+        }
+        Ok(None)
     }
 
     pub fn filter(&self, id: Id<H>) -> Option<Filter<'_>> {
         let (layer, local) = self.layers.iter().rev().find_map(|l| Some((l, l.locate(id)?)))?;
         let c = &layer.chunks;
-        let offset = |i| Some(word(layer.bytes.row(&c.index, i, 4)?, 0)? as usize);
-        let start = if local == 0 { 0 } else { offset(local - 1)? };
+        let payload = c.filters.len().checked_sub(12)?;
+        let offset = |i| {
+            let value = word(layer.bytes.row(&c.index, i, 4)?, 0)? as usize;
+            if value > payload {
+                (layer.warn)(&format!(
+                    "warning: ignoring out-of-range offset ({value}) for changed-path filter at pos {i} of {} (chunk size: {})",
+                    layer.path.display(),
+                    c.filters.len()
+                ));
+                return None;
+            }
+            Some(value)
+        };
         let end = offset(local)?;
-        let base = c.filters.start.checked_add(12)?;
-        let range = base.checked_add(start)?..base.checked_add(end)?;
-        if range.end > c.filters.end {
+        let start = if local == 0 { 0 } else { offset(local - 1)? };
+        if start > end {
+            (layer.warn)(&format!(
+                "warning: ignoring decreasing changed-path index offsets ({start} > {end}) for positions {} and {local} of {}",
+                local.saturating_sub(1),
+                layer.path.display()
+            ));
             return None;
         }
+        let base = c.filters.start.checked_add(12)?;
+        let range = base.checked_add(start)?..base.checked_add(end)?;
         Filter::from_bits(layer.bytes.row(&c.filters, 0, 12)?, layer.bytes.get(range)?)
     }
 

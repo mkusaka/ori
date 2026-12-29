@@ -366,8 +366,11 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     } else {
         None
     };
+    // Git evaluates the auto condition before scheduling a foreground
+    // task, even when another task already qualified the whole run.
+    let pack_refs = tasks.contains(&Task::PackRefs) && (!run.auto || needed::<H>(ctx, &[Task::PackRefs])?);
     if run.auto && packs.is_none() && !expire {
-        if !tasks.contains(&Task::PackRefs) && graph.is_none() {
+        if !pack_refs && graph.is_none() {
             return Ok(ExitStatus::Success);
         }
         let hooks = fori_repo::Hooks::new(&ctx.repo)?;
@@ -380,7 +383,7 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     let Some(_lock) = run.acquire(ctx)? else { return Ok(ExitStatus::Success) };
     for task in tasks {
         let status = match task {
-            Task::PackRefs => {
+            Task::PackRefs if pack_refs => {
                 let _task = fori_core::trace::region("maintenance foreground", "pack-refs");
                 let mut args = vec!["--all".into(), "--prune".into()];
                 if run.auto {

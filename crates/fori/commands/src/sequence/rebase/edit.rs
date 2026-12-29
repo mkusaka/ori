@@ -126,7 +126,7 @@ pub(super) fn word(line: &[u8]) -> (&[u8], &[u8]) {
     (fields.next().unwrap_or_default(), fields.next().unwrap_or_default().trim_ascii_start())
 }
 
-fn command(op: &[u8]) -> Option<&'static [u8]> {
+pub(super) fn command(op: &[u8]) -> Option<&'static [u8]> {
     Some(match op {
         b"" => b"",
         s if s.starts_with(b"#") => b"",
@@ -192,26 +192,68 @@ pub(super) fn render<H: HashKind>(
     Ok(out)
 }
 
-fn help(ctx: &Context<'_>, text: &[u8]) -> Vec<u8> {
+// Only the editor and its backup get short verbs. The sequencer expands
+// them when writing the executable list, including the done journal.
+fn editor_verbs(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for line in text.split_inclusive(|&b| b == b'\n') {
+        let (op, _) = word(line);
+        let short = match op {
+            b"exec" => b"x".as_slice(),
+            b"reset" => b"t",
+            b"noop" => op,
+            _ => op.get(..1).unwrap_or_default(),
+        };
+        out.extend_from_slice(short);
+        out.extend_from_slice(line.strip_prefix(op).unwrap_or(line));
+    }
+    out
+}
+
+pub(super) fn warn_auto_comment(ctx: &Context<'_>) {
+    let config = &ctx.repo.config;
+    let (key, value) = match config.get("core.commentstring") {
+        Some(value) => ("core.commentString", Some(value)),
+        None => ("core.commentChar", config.get("core.commentchar")),
+    };
+    if !value.is_some_and(|v| v.eq_ignore_ascii_case(b"auto"))
+        || std::env::var_os("GIT_AUTO_COMMENT_CHAR_CONFIG_WARNING_GIVEN").is_some_and(|v| v == "true" || v == "1")
+    {
+        return;
+    }
+    // Git config.c: check_auto_comment_char_config and add_comment_char_advice.
+    eprintln!("warning: Support for '{key}=auto' is deprecated and will be removed in Git 3.0");
+    eprintln!(
+        "hint:\nhint: To use the default comment string (#) please run\nhint:\nhint:     git config unset {key}\nhint:\nhint: To set a custom comment string please run\nhint:\nhint:     git config set {key} <comment string>\nhint:\nhint: where '<comment string>' is the string you wish to use."
+    );
+}
+
+fn help(ctx: &Context<'_>, text: &[u8]) -> Result<Vec<u8>> {
     // Git rebase-interactive.c:append_todo_help switches the warning
     // only in error mode. Do not substitute in commit subjects.
     let mut out = Vec::new();
     let strict = ctx.repo.config.get("rebase.missingcommitscheck").is_some_and(|s| s.eq_ignore_ascii_case(b"error"));
+    let prefix = crate::config::editor::comment(ctx)?;
     for line in text.split_inclusive(|&b| b == b'\n') {
-        if strict && line == b"# If you remove a line here THAT COMMIT WILL BE LOST.\n" {
-            out.extend_from_slice(b"# Do not remove any line. Use 'drop' explicitly to remove a commit.\n");
+        if let Some(rest) = line.strip_prefix(b"#") {
+            out.extend_from_slice(prefix);
+            if strict && rest == b" If you remove a line here THAT COMMIT WILL BE LOST.\n" {
+                out.extend_from_slice(b" Do not remove any line. Use 'drop' explicitly to remove a commit.\n");
+            } else {
+                out.extend_from_slice(rest);
+            }
         } else {
             out.extend_from_slice(line);
         }
     }
-    out
+    Ok(out)
 }
 
 pub(super) fn ongoing<H: HashKind>(ctx: &Context<'_>, todo: &[u8]) -> Result<ExitStatus> {
     let objects = ctx.objects::<H>()?;
     let min = revision::minimum(&ctx.repo.config, &objects)?;
     let dir = ctx.repo.layout.git_dir.join("rebase-merge");
-    let invalid = invalid_commands(todo);
+    let invalid = super::validate::invalid(ctx, &objects, todo)?;
     let repair = invalid || crate::sequence::resume::read(&dir, "dropped")?.is_some();
     let mut template = if invalid {
         let mut lines = Vec::new();
@@ -231,10 +273,10 @@ pub(super) fn ongoing<H: HashKind>(ctx: &Context<'_>, todo: &[u8]) -> Result<Exi
     let common = HELP
         .strip_suffix(b"# However, if you remove everything, the rebase will be aborted.\n#\n")
         .ok_or_else(|| Error::corrupt("invalid todo help"))?;
-    let common = help(ctx, common);
+    let ending = b"# You are editing the todo file of an ongoing interactive rebase.\n# To continue rebase after editing, run:\n#     git rebase --continue\n#\n";
+    let common = help(ctx, &[common, ending].concat())?;
     for buf in [&mut template, &mut backup] {
         buf.extend_from_slice(&common);
-        buf.extend_from_slice(b"# You are editing the todo file of an ongoing interactive rebase.\n# To continue rebase after editing, run:\n#     git rebase --continue\n#\n");
     }
     let baseline = if repair {
         crate::sequence::resume::read(&dir, "git-rebase-todo.backup")?
@@ -247,6 +289,7 @@ pub(super) fn ongoing<H: HashKind>(ctx: &Context<'_>, todo: &[u8]) -> Result<Exi
     if repair {
         state::discard(ctx, "rebase-merge/dropped")?;
     }
+    super::updates::Updates::<H>::edit(ctx, &full)?;
     state::state(ctx, "rebase-merge/git-rebase-todo", &full)?;
     Ok(ExitStatus::Success)
 }
@@ -258,10 +301,17 @@ pub(super) fn initial<H: HashKind>(
     commands: usize,
     minimum: usize,
 ) -> Result<Edited<Vec<u8>>> {
-    let mut template =
-        render(ctx, objects, backup.get(..commands).ok_or_else(|| Error::corrupt("invalid todo"))?, Some(minimum))?;
     let (lines, footer) = backup.split_at_checked(commands).ok_or_else(|| Error::corrupt("invalid todo"))?;
-    let footer = help(ctx, footer);
+    let mut template = render(ctx, objects, lines, Some(minimum))?;
+    let abbreviated;
+    let lines = if ctx.repo.config.boolean("rebase.abbreviatecommands", false)? {
+        template = editor_verbs(&template);
+        abbreviated = editor_verbs(lines);
+        abbreviated.as_slice()
+    } else {
+        lines
+    };
+    let footer = help(ctx, footer)?;
     template.extend_from_slice(&footer);
     state::state(ctx, "rebase-merge/git-rebase-todo.backup", &[lines, &footer].concat())?;
     checked(ctx, objects, backup, &template)
@@ -271,19 +321,6 @@ pub(super) enum Edited<T> {
     Ready(T),
     Cancelled,
     Repair,
-}
-
-pub(super) fn invalid_commands(todo: &[u8]) -> bool {
-    let mut invalid = false;
-    for (i, line) in todo.split(|&b| b == b'\n').enumerate() {
-        let (op, _) = word(line);
-        if command(op).is_none() {
-            eprintln!("error: invalid command '{}'", String::from_utf8_lossy(op));
-            eprintln!("error: invalid line {}: {}", i.saturating_add(1), String::from_utf8_lossy(line));
-            invalid = true;
-        }
-    }
-    invalid
 }
 
 fn checked<H: HashKind>(
@@ -297,11 +334,24 @@ fn checked<H: HashKind>(
         .or_else(|| crate::var::editor(&ctx.repo.config).map(OsString::from_vec))
         .ok_or_else(|| Error::invalid("Terminal is dumb, but EDITOR unset"))?;
     let Some(edited) = state::edit_todo(ctx, editor, template)? else { return Ok(Edited::Cancelled) };
-    if invalid_commands(&edited) {
+    let prefix = crate::config::editor::comment(ctx)?;
+    let filtered;
+    let edited = if prefix == b"#" {
+        edited.as_slice()
+    } else {
+        filtered = edited
+            .split_inclusive(|&b| b == b'\n')
+            .filter(|line| !line.trim_ascii_start().starts_with(prefix))
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        filtered.as_slice()
+    };
+    if super::validate::invalid(ctx, objects, edited)? {
         eprintln!("{}", super::missing::ADVICE);
         return Ok(Edited::Repair);
     }
-    let full = render(ctx, objects, &edited, None)?;
+    let full = render(ctx, objects, edited, None)?;
     if !full.is_empty() && super::missing::rejected(ctx, objects, backup, &full)? {
         state::state(ctx, "rebase-merge/dropped", b"")?;
         return Ok(Edited::Repair);

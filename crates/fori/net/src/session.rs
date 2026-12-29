@@ -24,10 +24,16 @@ struct Capabilities {
     list: bool,
     object_info: bool,
     fetch: bool,
+    wait_for_done: bool,
+    bundle_uri: bool,
     depth: bool,
     relative: bool,
+    since: bool,
+    exclude: bool,
     filter: bool,
     sideband: bool,
+    detailed: bool,
+    no_done: bool,
     no_progress: bool,
     thin: bool,
     report: bool,
@@ -40,16 +46,23 @@ struct Capabilities {
     unborn: bool,
     head: Option<Vec<u8>>,
     client_sid: Option<&'static str>,
+    server_option: bool,
+    options: Vec<u8>,
 }
 
 impl Capabilities {
     fn request(&self, upload: &mut Channel, mut request: Vec<u8>) -> io::Result<()> {
-        if let Some(sid) = self.client_sid {
+        if self.client_sid.is_some() || !self.options.is_empty() {
             let (first, remaining) = crate::packet::parse(&request)?;
             if matches!(first, Packet::Data(line) if line.starts_with(b"command=")) {
                 let offset = request.len().saturating_sub(remaining.len());
                 let mut capability = Vec::new();
-                Packet::Data(format!("session-id={sid}").as_bytes()).encode(&mut capability)?;
+                if let Some(sid) = self.client_sid {
+                    Packet::Data(format!("session-id={sid}").as_bytes()).encode(&mut capability)?;
+                }
+                if matches!(first, Packet::Data(b"command=ls-refs\n" | b"command=fetch\n")) {
+                    capability.extend_from_slice(&self.options);
+                }
                 request.splice(offset..offset, capability);
             }
         }
@@ -72,14 +85,19 @@ impl Capabilities {
                     fori_core::trace::data("transfer", "server-sid", id);
                 }
             }
+            b"server-option" => self.server_option = true,
             b"object-info" => self.object_info = true,
+            b"bundle-uri" => self.bundle_uri = true,
             b"fetch" => {
                 self.fetch = true;
+                self.wait_for_done = value.split(|&b| b == b' ').any(|feature| feature == b"wait-for-done");
                 self.depth = value.split(|&b| b == b' ').any(|feature| feature == b"shallow");
                 self.filter = value.split(|&b| b == b' ').any(|feature| feature == b"filter");
             }
             b"shallow" => self.depth = true,
             b"deepen-relative" => self.relative = true,
+            b"deepen-since" => self.since = true,
+            b"deepen-not" => self.exclude = true,
             b"filter" => self.filter = true,
             b"report-status" => self.report = true,
             b"report-status-v2" => self.report_v2 = true,
@@ -89,6 +107,8 @@ impl Capabilities {
             b"atomic" => self.atomic = true,
             b"delete-refs" => self.delete = true,
             b"side-band-64k" => self.sideband = true,
+            b"multi_ack_detailed" => self.detailed = true,
+            b"no-done" => self.no_done = true,
             b"no-progress" => self.no_progress = true,
             b"thin-pack" => self.thin = true,
             b"ls-refs" => {
@@ -108,7 +128,7 @@ impl Capabilities {
 }
 
 enum Greeting {
-    V2,
+    V2(Vec<u8>),
     Legacy(Option<Vec<u8>>),
 }
 
@@ -150,7 +170,7 @@ fn discover<R: Read>(reader: &mut Reader<R>) -> io::Result<(Capabilities, Greeti
             if !caps.list {
                 return Err(unsupported("server does not offer ls-refs"));
             }
-            return Ok((caps, Greeting::V2));
+            return Ok((caps, Greeting::V2(Vec::new())));
         }
         Some(b"version 1") => line(reader)?,
         first => first,
@@ -192,7 +212,32 @@ impl Negotiated {
     }
 
     pub fn http_v2(&self) -> bool {
-        matches!(self.upload, Channel::Stateless(..)) && matches!(self.greeting, Greeting::V2)
+        matches!(self.upload, Channel::Stateless(..)) && self.is_v2()
+    }
+
+    pub fn is_v2(&self) -> bool {
+        matches!(self.greeting, Greeting::V2(_))
+    }
+
+    /// A v2 ls-refs filter. Legacy peers have already advertised their refs.
+    pub fn ref_prefix(&mut self, prefix: &[u8]) -> io::Result<()> {
+        if let Greeting::V2(prefixes) = &mut self.greeting {
+            Packet::Data(&[b"ref-prefix ", prefix, b"\n"].concat()).encode(prefixes)?;
+        }
+        Ok(())
+    }
+
+    /// Encode the ordered options once for ls-refs and every fetch round.
+    pub fn server_options(&mut self, values: &[&[u8]]) -> io::Result<()> {
+        if !self.is_v2() || !self.caps.server_option {
+            return Err(invalid("server doesn't support 'server-option'"));
+        }
+        let mut options = Vec::new();
+        for value in values {
+            Packet::Data(&[b"server-option=", *value].concat()).encode(&mut options)?;
+        }
+        self.caps.options = options;
+        Ok(())
     }
 
     pub fn format(&self) -> Format {
@@ -202,7 +247,7 @@ impl Negotiated {
     /// V2 has no pending ref advertisement. A client asking only for
     /// explicit object IDs need not issue an empty ls-refs round trip.
     pub fn by_id<H: HashKind>(self) -> io::Result<Session<H>> {
-        if !self.http_v2() || self.format() != H::FORMAT {
+        if !self.is_v2() || self.format() != H::FORMAT {
             return Err(invalid("incompatible direct fetch session"));
         }
         Ok(self.into_session(Vec::new()))
@@ -215,13 +260,13 @@ impl Negotiated {
         if self.format() != H::FORMAT {
             return Err(invalid("remote uses a different object format"));
         }
-        if matches!(self.greeting, Greeting::V2) {
-            self.caps.request(&mut self.upload, protocol::ls_refs::<H>(self.caps.unborn)?)?;
+        if let Greeting::V2(prefixes) = &self.greeting {
+            self.caps.request(&mut self.upload, protocol::ls_refs_with::<H>(self.caps.unborn, prefixes)?)?;
         }
         let mut reader = Reader::new(BufReader::new(&mut self.upload));
         let mut shallow = Vec::new();
         match self.greeting {
-            Greeting::V2 => {
+            Greeting::V2(_) => {
                 while let Some(bytes) = line(&mut reader)? {
                     let item = protocol::reference(bytes)?;
                     check_name(item.name)?;
@@ -257,8 +302,8 @@ impl Negotiated {
         Session {
             upload: self.upload,
             caps: self.caps,
-            legacy: !matches!(self.greeting, Greeting::V2),
-            thin: false,
+            legacy: !matches!(self.greeting, Greeting::V2(_)),
+            pack: protocol::PackOptions::default(),
             shallow,
         }
     }
@@ -275,11 +320,33 @@ pub struct Session<H: HashKind> {
     upload: Channel,
     caps: Capabilities,
     legacy: bool,
-    thin: bool,
+    pack: protocol::PackOptions,
     pub shallow: Vec<Id<H>>,
 }
 
 impl<H: HashKind> Session<H> {
+    /// A bundle list is metadata, never a pack stream. Return individual
+    /// key=value lines, without interpreting URLs or opening resources.
+    pub fn http_bundles(&mut self) -> io::Result<Vec<Vec<u8>>> {
+        if self.legacy || !self.caps.bundle_uri || !matches!(self.upload, Channel::Stateless(..)) {
+            return Ok(Vec::new());
+        }
+        let mut request = protocol::begin::<H>(b"command=bundle-uri\n")?;
+        Packet::Flush.encode(&mut request)?;
+        self.caps.request(&mut self.upload, request)?;
+        let mut reader = Reader::new(&mut self.upload);
+        let mut lines = Vec::new();
+        let mut remaining = 1usize << 20;
+        while let Some(bytes) = line(&mut reader)? {
+            remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| invalid("oversized bundle list"))?;
+            if lines.len() >= 256 || bytes.iter().any(u8::is_ascii_control) {
+                return Err(invalid("invalid bundle advertisement"));
+            }
+            lines.push(bytes.to_vec());
+        }
+        Ok(lines)
+    }
+
     pub fn http_legacy(&self) -> bool {
         self.legacy && matches!(self.upload, Channel::Stateless(..))
     }

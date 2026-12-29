@@ -71,12 +71,17 @@ pub(crate) fn begin<H: HashKind>(command: &[u8]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 pub fn ls_refs<H: HashKind>(unborn: bool) -> io::Result<Vec<u8>> {
+    ls_refs_with::<H>(unborn, &[])
+}
+
+pub(crate) fn ls_refs_with<H: HashKind>(unborn: bool, prefixes: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = begin::<H>(b"command=ls-refs\n")?;
     Packet::Data(b"peel\n").encode(&mut out)?;
     Packet::Data(b"symrefs\n").encode(&mut out)?;
     if unborn {
         Packet::Data(b"unborn\n").encode(&mut out)?;
     }
+    out.extend_from_slice(prefixes);
     Packet::Flush.encode(&mut out)?;
     Ok(out)
 }
@@ -110,14 +115,33 @@ pub enum Round {
     Done,
 }
 pub fn fetch<H: HashKind>(wants: &[Id<H>], haves: &[Id<H>], round: Round) -> io::Result<Vec<u8>> {
-    fetch_with(wants, haves, round, &[], None, None, false)
+    fetch_with(wants, haves, round, &[], None, None, PackOptions::default())
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Depth {
     Absolute(std::num::NonZeroU32),
     Relative(std::num::NonZeroU32),
     Unshallow,
+    Since(u64),
+    Exclude(Vec<u8>),
+}
+
+impl Depth {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> io::Result<()> {
+        let line = match self {
+            Self::Absolute(n) | Self::Relative(n) => format!("deepen {n}\n"),
+            Self::Unshallow => format!("deepen {}\n", i32::MAX),
+            Self::Since(time) => format!("deepen-since {time}\n"),
+            Self::Exclude(name) => {
+                if name.is_empty() || name.iter().any(u8::is_ascii_control) {
+                    return Err(invalid("invalid shallow exclusion"));
+                }
+                return Packet::Data(&[b"deepen-not ".as_slice(), name, b"\n"].concat()).encode(out);
+            }
+        };
+        Packet::Data(line.as_bytes()).encode(out)
+    }
 }
 
 /// Blob-only filters retain complete commit and tree connectivity.
@@ -136,6 +160,12 @@ impl std::fmt::Display for BlobFilter {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PackOptions {
+    pub thin: bool,
+    pub include_tag: bool,
+}
+
 pub(crate) fn fetch_with<H: HashKind>(
     wants: &[Id<H>],
     haves: &[Id<H>],
@@ -143,14 +173,17 @@ pub(crate) fn fetch_with<H: HashKind>(
     shallow: &[Id<H>],
     depth: Option<Depth>,
     filter: Option<BlobFilter>,
-    thin: bool,
+    options: PackOptions,
 ) -> io::Result<Vec<u8>> {
     if wants.is_empty() {
         return Err(invalid("fetch needs a want"));
     }
     let mut out = begin::<H>(b"command=fetch\n")?;
-    if thin {
+    if options.thin {
         Packet::Data(b"thin-pack\n").encode(&mut out)?;
+    }
+    if options.include_tag {
+        Packet::Data(b"include-tag\n").encode(&mut out)?;
     }
     Packet::Data(b"ofs-delta\n").encode(&mut out)?;
     if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
@@ -160,11 +193,7 @@ pub(crate) fn fetch_with<H: HashKind>(
         Packet::Data(format!("filter {filter}\n").as_bytes()).encode(&mut out)?;
     }
     if let Some(depth) = depth {
-        let n = match depth {
-            Depth::Absolute(n) | Depth::Relative(n) => n.get(),
-            Depth::Unshallow => i32::MAX as u32,
-        };
-        Packet::Data(format!("deepen {n}\n").as_bytes()).encode(&mut out)?;
+        depth.encode(&mut out)?;
         if matches!(depth, Depth::Relative(_)) {
             Packet::Data(b"deepen-relative\n").encode(&mut out)?;
         }

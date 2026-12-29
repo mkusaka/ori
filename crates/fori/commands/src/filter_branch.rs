@@ -32,7 +32,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 filter.branch = name;
                 named = true;
             }
-            _ => return Err(Error::unsupported("filter-branch filter or revision options")),
+            option if !literal && option.starts_with(b"-") => {
+                return Err(Error::refused_option("filter-branch", option));
+            }
+            _ => return Err(Error::refused("filter-branch: expected one branch")),
         }
     }
     // Do not silently bypass the destructive rewrite warning and grace
@@ -41,17 +44,26 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         .iter()
         .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
     {
-        return Err(Error::unsupported("filter-branch without warning suppression"));
+        return Err(Error::refused("filter-branch without FILTER_BRANCH_SQUELCH_WARNING"));
     }
     let layout = &ctx.repo.layout;
-    if !layout.prefix.is_empty()
-        || layout.common_dir.join("shallow").exists()
-        || layout.common_dir.join("info/grafts").exists()
-        || layout.partial_clone.is_some()
-        || ctx.repo.config.boolean("core.sparsecheckout", false)?
-        || ctx.repo.config.get("i18n.commitencoding").is_some()
-    {
-        return Err(Error::unsupported("filter-branch repository configuration"));
+    if !layout.prefix.is_empty() {
+        return Err(Error::refused("filter-branch outside the worktree root"));
+    }
+    if layout.common_dir.join("shallow").exists() {
+        return Err(Error::refused("filter-branch in a shallow repository"));
+    }
+    if layout.common_dir.join("info/grafts").exists() {
+        return Err(Error::refused("filter-branch with info/grafts"));
+    }
+    if layout.partial_clone.is_some() {
+        return Err(Error::refused("filter-branch with extensions.partialClone"));
+    }
+    if ctx.repo.config.boolean("core.sparsecheckout", false)? {
+        return Err(Error::refused("filter-branch with core.sparseCheckout"));
+    }
+    if ctx.repo.config.get("i18n.commitencoding").is_some() {
+        return Err(Error::refused("filter-branch with i18n.commitEncoding"));
     }
     if layout.worktree.is_some() {
         // git-sh-setup's require_clean_work_tree checks the two layers
@@ -103,6 +115,44 @@ fn report_conflicts<H: HashKind>(ctx: &mut Context<'_>) -> Result<()> {
     Ok(())
 }
 
+// A clean index can still have an invalid cache tree after a staged change
+// was undone. Bind the payload to this snapshot, not the earlier clean check.
+fn refresh<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+    base: Snapshot<H>,
+    undo: bool,
+) -> Result<()> {
+    crate::effects::index::check_write_config(ctx)?;
+    let head = crate::revision::head::<H>(&ctx.repo.layout)?.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
+    let tree = crate::revision::tree(objects, head, &mut Vec::new())?;
+    let changed = || Error::invalid("index no longer matches HEAD during filter-branch");
+    let mut slots = base.index.slots();
+    let payload = crate::read_tree::unpack(&crate::stage::Store(objects), Some(tree), |path, item| {
+        let entry = base.index.entry(slots.next().ok_or_else(changed)?)?;
+        if entry.stage != 0 || entry.path != path || entry.id != item.id || entry.mode != item.mode {
+            return Err(changed());
+        }
+        Ok(())
+    })?;
+    if slots.next().is_some() {
+        return Err(changed());
+    }
+    if !base.index.racy().is_empty() {
+        let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
+        crate::effects::index::preflight_racy(&base, &mut cleaner)?;
+    }
+    let mut updates = Updates::for_image(&base);
+    // read-tree -u -m HEAD also advances the index timestamp when the
+    // entries and cache tree are identical. The next add observes this.
+    updates.force_write = true;
+    updates.updated_workdir = true;
+    updates.discard_undo = undo;
+    let mut checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
+    checked.prime(ctx, &payload)?;
+    checked.publish(ctx)
+}
+
 fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<ExitStatus> {
     let refs = refs::store::<H>(ctx)?;
     let name = match filter.branch {
@@ -110,20 +160,20 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         full if full.starts_with(b"refs/") => full.to_vec(),
         short => {
             if refs.resolve(RefName::qualified(&[b"refs/tags/".as_slice(), short].concat())?)?.id.is_some() {
-                return Err(Error::unsupported("ambiguous or tagged filter-branch target"));
+                return Err(Error::refused("filter-branch: ambiguous or tagged target"));
             }
             [b"refs/heads/".as_slice(), short].concat()
         }
     };
     if !name.starts_with(b"refs/heads/") {
-        return Err(Error::unsupported("non-branch filter target"));
+        return Err(Error::refused("filter-branch: target outside refs/heads"));
     }
     let branch = RefName::qualified(&name)?;
     let resolved = refs.resolve(branch)?;
     if resolved.name != name {
-        return Err(Error::unsupported("symbolic filter target"));
+        return Err(Error::refused("filter-branch: symbolic target"));
     }
-    let old = resolved.id.ok_or_else(|| Error::unsupported("missing filter target"))?;
+    let old = resolved.id.ok_or_else(|| Error::refused("filter-branch: missing target"))?;
     let backup = [b"refs/original/".as_slice(), &name].concat();
     let mut existing = None;
     ranges::ref_pages(&*refs, b"refs/original/", |page| {
@@ -134,14 +184,14 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
                 ));
             }
             if row.name != backup {
-                return Err(Error::unsupported("unrelated filter-branch backups"));
+                return Err(Error::refused("filter-branch --force with unrelated refs/original backups"));
             }
             existing = Some(row.id);
         }
         Ok(())
     })?;
     ranges::ref_pages(&*refs, b"refs/replace/", |page| {
-        if page.rows().next().is_some() { Err(Error::unsupported("filter-branch replacements")) } else { Ok(()) }
+        if page.rows().next().is_some() { Err(Error::refused("filter-branch with refs/replace")) } else { Ok(()) }
     })?;
     let backup = RefName::qualified(&backup)?;
     let objects = ctx.objects::<H>()?;
@@ -166,13 +216,13 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
             .any(|h| ![b"tree".as_slice(), b"parent", b"author", b"committer"].iter().any(|key| h.value(key).is_some()))
             || commit.message().contains(&0)
         {
-            return Err(Error::unsupported("nonstandard filter-branch commit headers"));
+            return Err(Error::refused("filter-branch: nonstandard commit headers or NUL in message"));
         }
         let parents = commit.parents().collect::<Vec<_>>();
         let mut updated = Vec::new();
         for parent in &parents {
             if let Some(pair) =
-                *mapped.get(parent).ok_or_else(|| Error::unsupported("incomplete filter-branch history"))?
+                *mapped.get(parent).ok_or_else(|| Error::refused("filter-branch: incomplete history"))?
                 && !updated.contains(&pair)
             {
                 updated.push(pair);
@@ -216,7 +266,11 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         progress.extend_from_slice(format!("\rRewrite {id} {timing}    ").as_bytes());
     }
     progress.push(b'\n');
-    let (new, _) = mapped.get(&old).copied().flatten().ok_or_else(|| Error::unsupported("filter-branch deletion"))?;
+    let (new, _) = mapped
+        .get(&old)
+        .copied()
+        .flatten()
+        .ok_or_else(|| Error::refused("filter-branch --prune-empty would delete the branch"))?;
     let mut edits = Vec::new();
     if new != old {
         edits.push(Edit {
@@ -246,14 +300,12 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
     // selected ref is unchanged. Never hold the index across ref hooks.
     if ctx.repo.layout.worktree.is_some() {
         let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-        if base.index.extension(b"REUC").is_some() {
-            if !edits.is_empty() {
-                return Err(Error::unsupported("filter-branch ref rewrite with resolve-undo (REUC)"));
-            }
-            crate::effects::index::check_write_config(ctx)?;
-            let mut updates = Updates::for_image(&base);
-            updates.discard_undo = true;
-            LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?.publish(ctx)?;
+        let undo = base.index.extension(b"REUC").is_some();
+        if undo && !edits.is_empty() {
+            return Err(Error::refused("filter-branch ref rewrite with resolve-undo (REUC)"));
+        }
+        if edits.is_empty() {
+            refresh(ctx, &objects, base, undo)?;
         }
     }
     if !edits.is_empty() {

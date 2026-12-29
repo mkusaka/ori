@@ -11,6 +11,7 @@ pub(super) struct Window<H: HashKind> {
     start: u64,
     used: usize,
     bytes: Vec<u8>,
+    previous: Option<(u64, Vec<u8>)>,
 }
 #[derive(Default)]
 pub(super) struct Scratch<H: HashKind> {
@@ -27,6 +28,7 @@ impl<H: HashKind> Window<H> {
         if self.pack != Some(pack) {
             self.pack = Some(pack);
             self.used = 0;
+            self.previous = None;
         }
         Cursor { window: self, region }
     }
@@ -51,7 +53,18 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         if w.bytes.is_empty() {
             w.bytes.resize(PAGE, 0);
         } else if sequential && w.bytes.len() == PAGE {
+            w.previous = None;
             w.bytes.resize(65536, 0);
+        } else if w.used == PAGE && w.bytes.len() == PAGE && (pos < w.start || w.previous.is_some()) {
+            // Comparing two trees can alternate repeatedly between two pages.
+            // Keep the last complete page only after the first backward jump.
+            let (old_start, old) = w.previous.get_or_insert_with(|| (0, Vec::new()));
+            std::mem::swap(old, &mut w.bytes);
+            std::mem::swap(old_start, &mut w.start);
+            if w.bytes.len() == PAGE && pos.wrapping_sub(w.start) < PAGE as u64 {
+                return Ok(&w.bytes[(pos - w.start) as usize..]);
+            }
+            w.bytes.resize(PAGE, 0);
         }
         w.used = 0;
         let mut source = Region { file: self.region.file, pos: start, end: self.region.end };
@@ -81,7 +94,7 @@ fn random_probes_share_a_page_before_scanning() -> io::Result<()> {
     let end = file.metadata()?.len();
     let mut window = Window::<Sha1>::default();
     let pack = Id::null();
-    for pos in [12, 50342, 38194, 37921] {
+    for pos in [12, 50342, 38194, 37921, 50342, 38194, 50342, 37921] {
         let mut expected = [0; 64];
         let mut actual = [0; 64];
         file.read_exact_at(&mut expected, pos)?;
@@ -90,6 +103,7 @@ fn random_probes_share_a_page_before_scanning() -> io::Result<()> {
         assert_eq!(window.bytes.len(), 4096);
     }
     assert_eq!(window.start, 36864);
+    assert_eq!(window.previous.as_ref().map(|(start, _)| *start), Some(49152));
     let mut actual = [0; 64];
     let mut expected = [0; 64];
     file.read_exact_at(&mut expected, 40950)?;

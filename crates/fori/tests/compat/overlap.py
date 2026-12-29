@@ -291,6 +291,8 @@ CASES = {}
 
 def case(name, table=False):
     def register(fn):
+        if name in CASES:
+            raise ValueError(f'duplicate overlap case: {name}')
         CASES[name] = (fn, table)
         return fn
     return register
@@ -767,10 +769,101 @@ def journal(r):
     r.extra['state'] = sorted(p.name for p in r.dot.iterdir() if p.name.startswith(('MERGE_', 'rebase-')))
 
 
+def check_output(r):
+    out = r.root / 'out'
+    if r.name in ('init', 'init-db'):
+        r.extra['child'] = r.git('symbolic-ref HEAD', cwd=out / 'child')
+        r.git('fsck --full --strict', cwd=out / 'child')
+    elif r.name == 'bundle':
+        r.git('bundle verify out/head.bundle')
+        r.extra['heads'] = r.git('bundle list-heads out/head.bundle')
+    elif r.name == 'unpack-file':
+        path, = r.root.glob('.merge_file_*')
+        r.extra['unpacked'] = path.read_bytes()
+    elif r.name == 'diagnose':
+        import zipfile
+        path, = out.iterdir()
+        with zipfile.ZipFile(path) as archive:
+            r.expect(archive.testzip() is None, 'bad diagnostic archive')
+            r.extra['diagnostics'] = sorted(archive.namelist())
+    elif r.name == 'bugreport':
+        path, = out.iterdir()
+        r.expect(path.stat().st_size > 0, 'empty report')
+        r.extra['report'] = path.name
+    else:
+        r.extra['files'] = {p.name: p.read_bytes() for p in out.iterdir()}
+        r.expect(bool(r.extra['files']), 'missing output')
+
+
 def effect(r):
+    with writers.fixture(r, r.name) as (cmd, data):
+        run_effect(r, cmd, data)
+
+
+def run_effect(r, cmd, data):
     name = r.name
-    cmd, data = writers.prepare(r, name)
-    if name in ('clone-local', 'clone-claimed'):
+    if name == 'remote-http':
+        r.overlap('branch peer HEAD', 'rename refs/heads/peer', cmd,
+                  held=['refs/heads/peer.lock'], other_input=data)
+        r.expect(r.oid('peer') == r.b, 'lost peer tip')
+        r.expect((r.root / 'received').read_bytes() == r.expected_resource, 'wrong download')
+    elif name in writers.TRANSFER_WRITERS:
+        tip = r.oid()
+        if name == 'backfill':
+            r.env.pop('GIT_NO_LAZY_FETCH')
+        r.overlap('branch peer HEAD', 'rename refs/heads/peer', cmd, held=['refs/heads/peer.lock'])
+        r.env['GIT_NO_LAZY_FETCH'] = '1'
+        r.expect(r.oid('peer') == tip, 'lost peer tip')
+        if name in ('push', 'send-pack'):
+            source = r.base / 'source'
+            r.expect(r.git('rev-parse published', cwd=source).decode() == tip, 'missing published tip')
+            r.extra['source'] = r.snapshot(source)
+        elif name == 'backfill':
+            r.expect(r.git('cat-file blob ' + r.missing) == b'three', 'missing promised blob')
+        else:
+            r.expect(r.git('cat-file -t ' + r.incoming) == b'commit', 'missing incoming commit')
+            r.expect(r.oid() == (r.incoming if name == 'pull' else tip), 'unexpected tip')
+    elif name in writers.HISTORY_WRITERS:
+        r.overlap('branch peer HEAD', 'rename refs/heads/peer', cmd, held=['refs/heads/peer.lock'])
+        r.expect(r.oid('peer') == r.b, 'lost peer tip')
+        if name == 'filter-branch':
+            r.expect(r.oid('topic') == r.b, 'empty commit not pruned')
+        elif name == 'replay':
+            r.expect(r.oid('result^') == r.b, 'wrong replay base')
+        else:
+            r.expect(r.oid() == r.published, 'wrong published tip')
+    elif name in writers.UPKEEP_WRITERS:
+        r.overlap('config peer.key kept', 'create config.lock', cmd, other_input=data)
+        r.expect(r.git('config peer.key') == b'kept', 'lost peer config')
+        if name in ('fsck', 'fsck-objects'):
+            r.expect((r.dot / 'lost-found/other' / r.dangling).read_bytes() == b'lost\n', 'missing recovered blob')
+        if name in ('unpack-objects', 'prune-loose'):
+            r.expect(r.loose.exists() == (name == 'unpack-objects'), 'unexpected loose object state')
+        if name in ('gc-full', 'repack-all', 'prune-duplicate'):
+            r.expect(any(r.packs.glob('*.pack')), 'missing pack')
+            r.expect(not list((r.dot / 'objects').glob('[0-9a-f][0-9a-f]/*')), 'loose copies remain')
+    elif name in writers.REF_WRITERS or name in writers.OBJECT_WRITERS or name in writers.OUTPUT_WRITERS:
+        r.overlap('branch peer HEAD', 'rename refs/heads/peer', cmd,
+                  held=['refs/heads/peer.lock'], other_input=data)
+        r.expect(r.oid('peer') == r.b, 'lost peer tip')
+        if name in writers.OUTPUT_WRITERS:
+            check_output(r)
+        elif name == 'remote':
+            r.extra['remote'] = r.git('config --get-regexp ^remote.origin')
+        elif name == 'update-server-info':
+            r.extra['advertised'] = (r.dot / 'info/refs').read_bytes()
+        elif name == 'pack-branches':
+            r.extra['packed'] = (r.dot / 'packed-refs').read_bytes()
+    elif name in writers.PATH_WRITERS or name in writers.MERGE_WRITERS:
+        # Stop the peer before it takes the lock: it must preserve the new
+        # index when it finally stages its own path.
+        (r.root / 'peer').write_bytes(b'peer\n')
+        r.overlap('add peer', 'create index.lock', cmd, other_input=data)
+        r.expect(r.git('show :peer') == b'peer', 'lost concurrent add')
+        for path in ('one', 'two', 'two.orig', 'three', 'four', 'moved', 'junk'):
+            file = r.root / path
+            r.extra[path] = file.read_bytes() if file.exists() else None
+    elif name in ('clone-local', 'clone-claimed'):
         # A recursive clone may still be private when the peer arrives.
         # Exactly one writer wins, with the same complete checkout either way.
         dest = r.base / 'copy'
@@ -796,7 +889,7 @@ def effect(r):
             r.overlap('config peer.key kept', 'create config.lock', cmd)
             r.expect(r.git('config peer.key') == b'kept', 'lost config edit')
         sub = r.root / 'sub'
-        if name == 'module-deinit':
+        if name in ('module-deinit', 'module-helper'):
             r.expect(not list(sub.iterdir()), 'submodule not detached')
             r.extra['sub'] = r.snapshot(r.dot / 'modules/sub')
         else:

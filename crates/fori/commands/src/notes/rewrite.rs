@@ -101,7 +101,7 @@ impl Rewrite {
         subject: &str,
     ) -> Result<()> {
         if self.rebase {
-            self.copy(ctx, store, objects, mappings, subject)?;
+            self.copy(ctx, store, objects, mappings, subject, None)?;
         }
         Ok(())
     }
@@ -113,8 +113,19 @@ impl Rewrite {
         objects: &ObjectStore<H>,
         mapping: &[u8],
     ) {
+        self.amended_as(ctx, store, objects, mapping, None);
+    }
+
+    pub(crate) fn amended_as<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        store: &dyn RefStore<H>,
+        objects: &ObjectStore<H>,
+        mapping: &[u8],
+        author: Option<&[u8]>,
+    ) {
         if self.amend
-            && let Err(error) = self.copy(ctx, store, objects, mapping, "Notes added by 'git commit --amend'")
+            && let Err(error) = self.copy(ctx, store, objects, mapping, "Notes added by 'git commit --amend'", author)
         {
             eprintln!("error: {error}");
         }
@@ -128,6 +139,7 @@ impl Rewrite {
         objects: &ObjectStore<H>,
         mappings: &[u8],
         subject: &str,
+        author: Option<&[u8]>,
     ) -> Result<()> {
         for selected in &self.selected {
             // A fixup can already have copied a note during its amendment.
@@ -160,9 +172,17 @@ impl Rewrite {
                 }
             }
             if dirty {
-                let author = ctx.repo.config.author()?;
+                // A standalone amend exports its effective author to the notes writer.
+                let fallback;
+                let author = match author {
+                    Some(author) => author,
+                    None => {
+                        fallback = ctx.repo.config.author()?;
+                        &fallback
+                    }
+                };
                 let committer = ctx.repo.config.committer()?;
-                super::publish(ctx, store, objects, (name, Some(parent)), notes, subject, (&author, &committer))?;
+                super::publish(ctx, store, objects, (name, Some(parent)), notes, subject, (author, &committer))?;
             }
         }
         Ok(())

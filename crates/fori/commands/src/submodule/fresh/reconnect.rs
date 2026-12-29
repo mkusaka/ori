@@ -1,8 +1,9 @@
 //! Reuse the retained repository without consulting its old worktree or
-//! running a clone. The target must already be available locally.
+//! running a clone. A missing target is fetched into private storage.
 use super::{Context, Error, HashKind, Id, Path, Repository, Result, revision, switch};
 use crate::{
     effects::{claim::Claimed, gitlink},
+    fetch::submodules::{PreparedUpdate, UpdateTarget, prepare_update},
     submodule::children,
 };
 use std::{ffi::OsString, io};
@@ -10,6 +11,7 @@ use std::{ffi::OsString, io};
 pub(super) struct Retained<H: HashKind> {
     head: Id<H>,
     identity: (u64, u64),
+    fetch: Option<Box<PreparedUpdate<H>>>,
 }
 
 fn identity(admin: &Path) -> Result<(u64, u64)> {
@@ -19,7 +21,14 @@ fn identity(admin: &Path) -> Result<(u64, u64)> {
 }
 
 impl<H: HashKind> Retained<H> {
-    pub(super) fn inspect(admin: &Path, dir: &Path, overrides: &[OsString], target: Id<H>) -> Result<Self> {
+    pub(super) fn inspect(
+        admin: &Path,
+        dir: &Path,
+        overrides: &[OsString],
+        target: Id<H>,
+        no_fetch: bool,
+        recursive: bool,
+    ) -> Result<Self> {
         let identity = identity(admin)?;
         for name in ["worktrees", "config.lock", "index.lock", "HEAD.lock", "objects/info/alternates"] {
             let path = admin.join(name);
@@ -48,13 +57,40 @@ impl<H: HashKind> Retained<H> {
         let scratch = Claimed::scratch(dir.parent())?;
         repo.layout.worktree = Some(scratch.path().to_owned());
         let mut sink = io::sink();
-        let child = children::context(repo, scratch.path().to_owned(), overrides, &mut sink);
-        let objects = child.objects::<H>()?;
-        if !objects.contains(&target)? {
-            return Err(Error::unsupported("retained submodule requires fetch"));
+        let mut child = children::context(repo, scratch.path().to_owned(), overrides, &mut sink);
+        let fetch = if child.objects::<H>()?.contains(&target)? {
+            None
+        } else {
+            if no_fetch {
+                return Err(Error::unsupported("retained submodule requires fetch"));
+            }
+            // A relative URL must not be resolved against the scratch root.
+            let remote = crate::transfer::config::fetch_remote(&child.repo.config, Some(&child.repo.layout), None)?;
+            if !remote.url.starts_with(b"/") {
+                return Err(Error::unsupported("non-absolute retained submodule remote"));
+            }
+            let pending = prepare_update(&child, UpdateTarget::Pinned(target))?;
+            child.repo.layout.alternates.push(pending.objects().to_owned());
+            Some(Box::new(pending))
+        };
+        let store = child.objects::<H>()?;
+        if recursive {
+            let tree = revision::tree(&store, target, &mut Vec::new())?;
+            fori_diff::staged(
+                &crate::stage::Store(&store),
+                Some(tree),
+                &fori_index::Image::empty(),
+                fori_diff::Intent::Show,
+                |change| {
+                    if change.before.is_some_and(|entry| entry.mode == 0o160000) {
+                        return Err(Error::unsupported("retained submodule with nested links"));
+                    }
+                    Ok(())
+                },
+            )?;
         }
-        switch::check_submodule_update(&child, &objects, head, target, true)?;
-        Ok(Self { head, identity })
+        switch::check_submodule_update(&child, &store, head, target, true)?;
+        Ok(Self { head, identity, fetch })
     }
 
     pub(super) fn install(self, ctx: &mut Context<'_>, path: &[u8], admin: &Path, target: Id<H>) -> Result<()> {
@@ -66,6 +102,9 @@ impl<H: HashKind> Retained<H> {
         let repo = Repository::discover_child(&cwd, &ctx.overrides)?;
         children::check_refresh(&ctx.repo, &repo, path)?;
         let mut child = children::context(repo, cwd, &ctx.overrides, ctx.out);
+        if let Some(fetch) = self.fetch {
+            fetch.publish(&mut child)?;
+        }
         let args = ["-q".into(), "--detach".into(), "-f".into(), target.to_string().into()];
         if switch::checkout(&mut child, &args)? != crate::ExitStatus::Success {
             return Err(Error::invalid("unable to checkout retained submodule"));

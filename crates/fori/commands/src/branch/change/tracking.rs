@@ -42,7 +42,11 @@ fn field<'a>(config: &'a Config, name: &[u8], suffix: &[u8]) -> Option<&'a [u8]>
     config.branch_values(name, suffix).next_back()?
 }
 
-fn mappings<'a>(config: &'a Config, remote: Option<&[u8]>, name: &[u8]) -> Result<Option<(&'a [u8], Vec<u8>)>> {
+pub(super) fn mappings<'a>(
+    config: &'a Config,
+    remote: Option<&[u8]>,
+    name: &[u8],
+) -> Result<Option<(&'a [u8], Vec<u8>)>> {
     let mut found: Option<(&[u8], Vec<u8>)> = None;
     let mut ambiguous = Vec::new();
     for (owner, value) in config.remote_fields(b".fetch") {

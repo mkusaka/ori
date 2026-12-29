@@ -2,6 +2,7 @@
 mod args;
 pub(crate) mod edit;
 pub(crate) mod editor;
+mod expiry;
 mod query;
 
 use crate::{Context, ExitStatus};
@@ -25,18 +26,113 @@ struct Command<'a> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let Some((action, args)) = Args::parse(args)? else { return Ok(ExitStatus::Usage) };
+    let input = input_config(Some(ctx), &ctx.cwd, &ctx.overrides, action, &args)?;
     execute(
-        &mut Command { config: &ctx.repo.config, layout: Some(&ctx.repo.layout), cwd: &ctx.cwd, out: ctx.out },
+        &mut Command {
+            config: input.as_ref().unwrap_or(&ctx.repo.config),
+            layout: Some(&ctx.repo.layout),
+            cwd: &ctx.cwd,
+            out: ctx.out,
+        },
+        action,
         args,
     )
 }
 
 pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(&mut Command { config: &ctx.config, layout: None, cwd: &ctx.cwd, out: ctx.out }, args)
+    let Some((action, args)) = Args::parse(args)? else { return Ok(ExitStatus::Usage) };
+    let input = input_config(None, &ctx.cwd, &ctx.overrides, action, &args)?;
+    execute(
+        &mut Command { config: input.as_ref().unwrap_or(&ctx.config), layout: None, cwd: &ctx.cwd, out: ctx.out },
+        action,
+        args,
+    )
 }
 
-fn execute(ctx: &mut Command<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let Some((action, args)) = Args::parse(args)? else { return Ok(ExitStatus::Usage) };
+fn input_config(
+    ctx: Option<&Context<'_>>,
+    cwd: &std::path::Path,
+    overrides: &[OsString],
+    action: Action,
+    args: &Args<'_>,
+) -> Result<Option<fori_repo::Config>> {
+    use fori_core::{Format, Sha1, Sha256};
+    use std::io::Read;
+    let reading = matches!(action, Action::Get | Action::List);
+    let mut data = Vec::new();
+    let legacy_edit = action == Action::Edit && !args.modern;
+    let origin = match args.location {
+        Location::Default if reading && args.includes == Some(false) && env::var_os("GIT_CONFIG").is_none() => {
+            return fori_repo::Config::unexpanded(cwd, overrides, ctx.map(|c| &c.repo)).map(Some);
+        }
+        Location::File(b"-") => {
+            if !reading {
+                return Err(Error::invalid(if legacy_edit {
+                    "editing stdin is not supported"
+                } else {
+                    "writing to stdin is not supported"
+                }));
+            }
+            std::io::stdin().lock().read_to_end(&mut data).map_err(|e| Error::io("read", "stdin", e))?;
+            Cow::Borrowed("standard input")
+        }
+        Location::Blob(name) => {
+            if !reading {
+                return Err(Error::invalid(if legacy_edit {
+                    "editing blobs is not supported"
+                } else {
+                    "writing config blobs is not supported"
+                }));
+            }
+            let ctx = ctx.ok_or_else(|| Error::invalid("--blob can only be used inside a git repository"))?;
+            let loaded = match ctx.repo.layout.format {
+                Format::Sha1 => blob::<Sha1>(ctx, name, &mut data),
+                Format::Sha256 => blob::<Sha256>(ctx, name, &mut data),
+            };
+            if let Err(e) = loaded {
+                if !matches!(e.reason(), fori_core::Reason::Invalid(_)) {
+                    return Err(e);
+                }
+                eprintln!("error: {e}");
+                if action == Action::List {
+                    return Err(Error::invalid("error processing config file(s)"));
+                }
+                // A failed lookup still allows --default, never the repository config.
+                return Ok(Some(fori_repo::Config::default()));
+            }
+            Cow::Owned(format!("blob {}", String::from_utf8_lossy(name)))
+        }
+        _ => return Ok(None),
+    };
+    let mut config = fori_repo::Config::default();
+    config
+        .parse(fori_repo::Source { scope: Scope::Command, file: None }, &data)
+        .map_err(|e| Error::invalid(format!("{e} in {origin}")))?;
+    if args.includes.unwrap_or(true) {
+        config.expand_input(ctx.map(|repo| &repo.repo.layout), cwd)?;
+    }
+    Ok(Some(config))
+}
+
+fn blob<H: fori_core::HashKind>(ctx: &Context<'_>, name: &[u8], data: &mut Vec<u8>) -> Result<()> {
+    let objects = ctx.objects::<H>()?;
+    let id = crate::revision::resolve_in(ctx, name, &objects)
+        .map_err(|e| match e.reason() {
+            fori_core::Reason::Invalid(_) => {
+                Error::invalid(format!("unable to resolve config blob '{}'", String::from_utf8_lossy(name)))
+            }
+            _ => e,
+        })?
+        .id;
+    let id = crate::ranges::replacements(ctx)?.resolve(id)?;
+    if objects.read(&id, data)? != fori_core::ObjectKind::Blob {
+        return Err(Error::invalid(format!("reference '{}' does not point to a blob", String::from_utf8_lossy(name))));
+    }
+    Ok(())
+}
+
+fn execute(ctx: &mut Command<'_>, action: Action, args: Args<'_>) -> Result<ExitStatus> {
     let explicit = location(ctx, args.location)?;
     let matcher = match Matcher::new(args.pattern, args.fixed) {
         Ok(matcher) => matcher,
@@ -48,6 +144,7 @@ fn execute(ctx: &mut Command<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if matches!(action, Action::Get | Action::Set | Action::Unset)
         && !args.regexp
         && !args.color_raw
+        && args.url.is_none()
         && let Some(key) = args.operands.first()
         && validate_key(key).is_err()
     {
@@ -88,7 +185,7 @@ fn execute(ctx: &mut Command<'_>, args: &[OsString]) -> Result<ExitStatus> {
         }
     };
     let display = path.strip_prefix(ctx.cwd).unwrap_or(&path);
-    let outcome = match transition.execute(ctx, &path, display) {
+    let outcome = match transition.execute(ctx, &path, display, args.comment) {
         Err(e) if action == Action::Edit => return Err(e),
         Ok(outcome) => outcome,
         Err(e) if matches!(e.reason(), fori_core::Reason::Locked(_)) => {
@@ -168,7 +265,7 @@ fn location(ctx: &Command<'_>, select: Location<'_>) -> Result<Option<File>> {
             None => return Ok(None),
             Some(file) => (PathBuf::from(file), Scope::Command),
         },
-        Location::File(b"-") => return Err(Error::unsupported("config from standard input")),
+        Location::Blob(_) | Location::File(b"-") => return Ok(None),
         Location::File(file) => (PathBuf::from(OsStr::from_bytes(file)), Scope::Command),
         Location::System => (
             env::var_os("GIT_CONFIG_SYSTEM").map_or_else(|| PathBuf::from("/etc/gitconfig"), PathBuf::from),
@@ -202,8 +299,11 @@ fn location(ctx: &Command<'_>, select: Location<'_>) -> Result<Option<File>> {
             }
         }
     };
+    let root = ctx.layout.and_then(|layout| layout.worktree.as_deref()).unwrap_or(ctx.cwd);
     let origin = if matches!(select, Location::Local | Location::Worktree) {
-        path.strip_prefix(ctx.cwd).unwrap_or(&path).to_owned()
+        path.strip_prefix(root).unwrap_or(&path).to_owned()
+    } else if scope == Scope::Command && path.is_relative() {
+        ctx.cwd.strip_prefix(root).unwrap_or(ctx.cwd).join(&path)
     } else {
         path.clone()
     };
@@ -294,6 +394,11 @@ fn convert(kind: Option<args::Kind>, input: Option<&[u8]>, write: bool) -> Resul
     let value = input.unwrap_or_default();
     match kind {
         None => return Ok(Cow::Borrowed(value)),
+        Some(Kind::Expiry) if write => return Ok(Cow::Borrowed(value)),
+        Some(Kind::Expiry) => {
+            let seconds = expiry::parse(value).ok_or_else(|| Error::invalid("invalid expiry date"))?;
+            return Ok(Cow::Owned(seconds.to_string().into_bytes()));
+        }
         Some(Kind::Path) => {
             if !write && value.starts_with(b"~") {
                 return Ok(Cow::Owned(fori_repo::Config::expand_path(value)?.into_os_string().into_vec()));

@@ -10,7 +10,10 @@ use fori_core::{Error, FileMode, HashKind, Id, ObjectHasher, ObjectKind, Result,
 mod catalog;
 use catalog::Catalog;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use zlib_rs::Deflate;
+use zlib_rs::{Deflate, DeflateConfig, DeflateFlush, Status};
+
+// Entries below the producer's delta cutoff cannot be bases either.
+const TINY: usize = 49;
 
 struct Sink {
     file: BufWriter<TempFile>,
@@ -43,6 +46,7 @@ pub struct OpenPack<'a, H: HashKind> {
     entries: Catalog<H>,
     window: Window<H>,
     z: Deflate,
+    tiny: Deflate,
     permissions: std::fs::Permissions,
     failed: bool,
 }
@@ -76,6 +80,12 @@ impl<H: HashKind> ObjectStore<H> {
             entries: Catalog::default(),
             window: Window::new(&options),
             z: Deflate::new(options.compression, true, 15),
+            tiny: Deflate::new_with_config(DeflateConfig {
+                level: options.compression,
+                window_bits: 9,
+                mem_level: 2,
+                ..Default::default()
+            }),
             options,
             permissions,
             failed: false,
@@ -113,12 +123,34 @@ impl<H: HashKind> OpenPack<'_, H> {
         }
         let result = if data.len() as u64 > self.threshold {
             self.stream(kind, data.len() as u64, data)
+        } else if data.len() <= TINY {
+            self.tiny(kind, data)
         } else {
             self.small(kind, data.to_vec())
         };
         self.failed = result.is_err();
         result
     }
+    // No heap copy, large hash table reset or second deflate call for the
+    // many short blobs and single-entry trees of a stream.
+    fn tiny(&mut self, kind: ObjectKind, data: &[u8]) -> Result<Id<H>> {
+        let id = hash_object(kind, data)?;
+        if self.contains(&id)? {
+            return Ok(id);
+        }
+        let mut compressed = [0; 128];
+        self.tiny.reset();
+        let status = self.tiny.compress(data, &mut compressed, DeflateFlush::Finish).map_err(|_| invalid())?;
+        if status != Status::StreamEnd || self.tiny.total_in() != data.len() as u64 {
+            return Err(invalid());
+        }
+        let bytes = compressed.get(..self.tiny.total_out() as usize).ok_or_else(invalid)?;
+        let offset = self.begin()?;
+        self.out.entry(kind, None, data.len(), bytes, &self.options)?;
+        self.record(id, offset)?;
+        Ok(id)
+    }
+
     fn small(&mut self, kind: ObjectKind, data: Vec<u8>) -> Result<Id<H>> {
         let id = hash_object(kind, &data)?;
         if self.contains(&id)? {
@@ -151,6 +183,12 @@ impl<H: HashKind> OpenPack<'_, H> {
         };
         if size > self.threshold {
             return self.stream(kind, size, input);
+        }
+        if size <= TINY as u64 {
+            let mut bytes = [0; TINY];
+            let data = bytes.get_mut(..size as usize).ok_or_else(invalid)?;
+            input.read_exact(data).map_err(failure)?;
+            return self.tiny(kind, data);
         }
         let mut bytes = Vec::new();
         input.take(size).read_to_end(&mut bytes).map_err(failure)?;
@@ -208,7 +246,9 @@ impl<H: HashKind> OpenPack<'_, H> {
         Ok((kind, bytes.len() as u64))
     }
     pub fn read(&mut self, id: &Id<H>, out: &mut Vec<u8>) -> Result<ObjectKind> {
-        let mut region = self.region(id)?;
+        Self::decode(self.region(id)?, id, out)
+    }
+    fn decode(mut region: Region<'_>, id: &Id<H>, out: &mut Vec<u8>) -> Result<ObjectKind> {
         let mut chain = Vec::new();
         let kind = loop {
             let offset = region.pos;
@@ -256,6 +296,36 @@ impl<H: HashKind> OpenPack<'_, H> {
         }
         out.write_all(&data).map_err(failure)?;
         Ok(data.len() as u64)
+    }
+
+    /// Small imports publish loose objects instead of exposing a transient pack.
+    /// Stream whole entries regardless of size; only windowed objects can be deltas.
+    pub fn finish_import(mut self, options: &ReceiveOptions, limit: u32) -> Result<Option<ReceivedPack<H>>> {
+        if self.entries.len() > limit {
+            return self.finish(options).map(Some);
+        }
+        if self.failed {
+            return Err(invalid());
+        }
+        self.out.sink.flush().map_err(failure)?;
+        let file = self.out.sink.file.get_ref().file();
+        let mut data = Vec::new();
+        self.entries.visit(|id, pos| {
+            let mut region = Region { file, pos, end: self.out.pos };
+            let (entry, size) = pack::header::<H>(&mut region, pos)?;
+            let written = if let Entry::Whole(kind) = entry {
+                self.store.write_stream(kind, size, Decoder::new(BufReader::new(region)))?
+            } else {
+                region.pos = pos;
+                let kind = Self::decode(region, &id, &mut data)?;
+                self.store.write(kind, &data)?
+            };
+            if written != id {
+                return Err(invalid());
+            }
+            Ok(())
+        })?;
+        Ok(None)
     }
 
     pub fn finish(self, options: &ReceiveOptions) -> Result<ReceivedPack<H>> {

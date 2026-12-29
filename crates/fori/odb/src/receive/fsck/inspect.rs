@@ -90,6 +90,15 @@ pub(super) fn description(key: &str) -> &str {
     }
 }
 
+pub(super) fn special_description(key: &str) -> &str {
+    match key {
+        "gitmodulesparse" => "gitmodulesParse: could not parse gitmodules blob",
+        "gitmodulesblob" => "gitmodulesBlob: non-blob found at .gitmodules",
+        "gitattributesblob" => "gitattributesBlob: non-blob found at .gitattributes",
+        _ => description(key),
+    }
+}
+
 impl<H: HashKind> Inspection<H> {
     pub fn diagnostic(error: &Error, bytes: &[u8]) -> String {
         match error.reason() {
@@ -97,7 +106,7 @@ impl<H: HashKind> Inspection<H> {
                 let offset = memchr::memchr(0, bytes).unwrap_or(bytes.len());
                 format!("nulInHeader: unterminated header: NUL at offset {offset}")
             }
-            fori_core::Reason::Corrupt(key) => description(key).to_owned(),
+            fori_core::Reason::Corrupt(key) => special_description(key).to_owned(),
             _ => error.to_string(),
         }
     }
@@ -132,7 +141,11 @@ impl<H: HashKind> Inspection<H> {
     }
 
     /// A bad special file must not prevent fsck from checking the others.
-    pub fn finish_with(self, store: &ObjectStore<H>, mut report: impl FnMut(Id<H>, Error) -> Result<()>) -> Result<()> {
+    pub fn finish_with(
+        mut self,
+        store: &ObjectStore<H>,
+        mut report: impl FnMut(Id<H>, Error) -> Result<()>,
+    ) -> Result<()> {
         let mut data = Vec::new();
         let mut reader = store.reader();
         for (id, special) in self.files {
@@ -142,7 +155,11 @@ impl<H: HashKind> Inspection<H> {
             let result = (|| {
                 let (kind, size) = reader.header(&id)?;
                 if kind != ObjectKind::Blob {
-                    return Err(Error::corrupt("expected a blob for a special file"));
+                    let check = Report { policy: &self.policy, object: Some((&id, kind)) };
+                    return check.issue(match special {
+                        Special::Modules => "gitmodulesblob",
+                        Special::Attributes => "gitattributesblob",
+                    });
                 }
                 // Do not allocate an over-limit attribute file just to reject it.
                 if special == Special::Attributes && size > 100 * 1024 * 1024 {
@@ -152,6 +169,7 @@ impl<H: HashKind> Inspection<H> {
                 if reader.read(&id, &mut data)? != kind {
                     return Err(Error::corrupt("special file changed type"));
                 }
+                self.policy.inspected_blob = Some(id.to_string());
                 special.check(&self.policy, &data)
             })();
             if let Err(err) = result {

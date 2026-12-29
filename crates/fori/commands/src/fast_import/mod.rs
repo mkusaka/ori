@@ -3,6 +3,7 @@ mod input;
 mod marks;
 mod options;
 mod tree;
+mod usage;
 
 use crate::{Context, ExitStatus, effects::refs, output_error, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
@@ -18,6 +19,9 @@ use std::io::{self, BufRead, Write};
 use tree::Tree;
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let Some(status) = usage::early(ctx, args)? {
+        return Ok(status);
+    }
     let mut input = Input::new(io::stdin().lock());
     let opts = Options::parse(ctx, args, &mut input)?;
     match ctx.repo.layout.format {
@@ -195,7 +199,9 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
 
 fn branch_name(name: &[u8]) -> Result<Vec<u8>> {
     let reference = RefName::new(name)?;
-    if !name.starts_with(b"refs/") && !reference.is_root() {
+    // A temporary tag is a one-level ref, not an arbitrary metadata path.
+    let temporary_tag = name.ends_with(b"_TAG") && name.iter().all(|c| c.is_ascii_uppercase() || *c == b'_');
+    if !name.starts_with(b"refs/") && !reference.is_root() && !temporary_tag {
         return Err(Error::invalid("expected a full reference name"));
     }
     Ok(name.to_vec())
@@ -271,7 +277,7 @@ impl<H: HashKind> Import<'_, H> {
     fn checkpoint(&mut self, ctx: &Context<'_>) -> Result<()> {
         let next = self.objects.store.open_pack(&self.opts.pack, self.opts.threshold)?;
         let pack = std::mem::replace(&mut self.objects.pack, next);
-        let _installed = if pack.is_empty() { None } else { Some(pack.finish(&self.opts.install)?) };
+        let _installed = pack.finish_import(&self.opts.install, self.opts.unpack_limit)?;
         let refs = refs::store::<H>(ctx)?;
         let mut history = ranges::history(ctx, self.objects.store)?;
         let mut branches: Vec<_> = self.branches.iter().collect();

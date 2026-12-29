@@ -128,6 +128,31 @@ fn event_directory_reports_overflow_once() -> io::Result<()> {
 }
 
 #[test]
+fn archive_checks_later_conversions_before_running_a_filter() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("fori-trace-archive-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let run = |args: &[&str]| client().current_dir(&dir).args(args).output();
+    assert!(run(&["init", "-q", "--template="])?.status.success());
+    fs::write(dir.join(".gitattributes"), b"a filter=first\nz ident\n")?;
+    fs::write(dir.join("a"), b"first\n")?;
+    fs::write(dir.join("z"), b"last\n")?;
+    assert!(run(&["add", "."])?.status.success());
+    let commit = run(&["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "test"])?;
+    assert!(commit.status.success(), "{commit:?}");
+    let out = client()
+        .current_dir(&dir)
+        .env("GIT_TRACE_PACKET", dir.join("packets"))
+        .args(["-c", "filter.first.smudge=echo ran >marker; cat", "archive", "--output=out.tar", "HEAD"])
+        .output()?;
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not supported by fori"));
+    for name in ["marker", "out.tar", "packets"] {
+        assert!(!dir.join(name).try_exists()?, "{name}");
+    }
+    fs::remove_dir_all(dir)
+}
+
+#[test]
 fn refusal_does_not_touch_destinations() -> io::Result<()> {
     let dir = std::env::temp_dir().join(format!("fori-trace-{}", std::process::id()));
     fs::create_dir(&dir)?;

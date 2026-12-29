@@ -347,7 +347,7 @@ impl<'a, H: HashKind> History<'a, H> {
 
     fn read_row(&mut self, id: Id<H>) -> Result<Row<H>> {
         if let Some(graph) = &self.graph
-            && let Some(entry) = graph.find(id)
+            && let Some(entry) = graph.find(id)?
         {
             let start = narrow(self.edges.len())?;
             for parent in graph.parents(&entry) {

@@ -23,12 +23,21 @@ pub(super) fn run(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
             _ => return Ok(ExitStatus::Usage),
         }
     }
-    if ctx.repo.config.entries().any(|(_, k, _)| k.starts_with(b"fsck.")) {
-        return Err(Error::unsupported("configured fsck severity"));
+    let mut severity = Severity::Error;
+    for (_, key, value) in ctx.repo.config.entries().filter(|(_, k, _)| k.starts_with(b"fsck.")) {
+        if key != b"fsck.badrefname" {
+            return Err(Error::unsupported("configured fsck severity"));
+        }
+        severity = match value {
+            Some(v) if v.eq_ignore_ascii_case(b"warn") => Severity::Warn,
+            Some(v) if v.eq_ignore_ascii_case(b"ignore") => Severity::Ignore,
+            Some(v) if v.eq_ignore_ascii_case(b"error") => Severity::Error,
+            _ => return Err(Error::invalid("invalid fsck.badRefName severity")),
+        };
     }
     let result = match ctx.repo.layout.format {
-        Format::Sha1 => verify::<Sha1>(ctx, verbose),
-        Format::Sha256 => verify::<Sha256>(ctx, verbose),
+        Format::Sha1 => verify_with::<Sha1>(ctx, verbose, severity),
+        Format::Sha256 => verify_with::<Sha256>(ctx, verbose, severity),
     };
     match result {
         Ok(()) => Ok(ExitStatus::Success),
@@ -41,11 +50,24 @@ pub(super) fn run(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
 
 // Keep the final error for the caller (fsck, maintenance or refs verify),
 // but report every finding in order without accumulating an unbounded list.
-#[derive(Default)]
+enum Severity {
+    Error,
+    Warn,
+    Ignore,
+}
+
 struct Report {
     pending: Option<String>,
+    bad_name: Severity,
 }
 impl Report {
+    fn bad_name(&mut self, message: String) {
+        match self.bad_name {
+            Severity::Error => self.error(message),
+            Severity::Warn => self.warn(&message),
+            Severity::Ignore => (),
+        }
+    }
     fn flush(&mut self) {
         if let Some(message) = self.pending.take() {
             eprintln!("error: {message}");
@@ -76,6 +98,11 @@ fn table_name(raw: &[u8]) -> bool {
 }
 
 pub(crate) fn verify<H: HashKind>(ctx: &Context<'_>, verbose: bool) -> Result<()> {
+    // Maintenance must not inherit a diagnostic override from `refs verify`.
+    verify_with::<H>(ctx, verbose, Severity::Error)
+}
+
+fn verify_with<H: HashKind>(ctx: &Context<'_>, verbose: bool, bad_name: Severity) -> Result<()> {
     let root = &ctx.repo.layout.common_dir;
     let mut stores = vec![root.clone()];
     let worktrees = root.join("worktrees");
@@ -92,7 +119,7 @@ pub(crate) fn verify<H: HashKind>(ctx: &Context<'_>, verbose: bool) -> Result<()
         Err(e) => return Err(Error::io("list worktrees", worktrees, e)),
     }
     stores.sort();
-    let mut report = Report::default();
+    let mut report = Report { pending: None, bad_name };
     for dir in &stores {
         if verbose {
             eprintln!("Checking references consistency");
@@ -166,7 +193,7 @@ fn loose<H: HashKind>(common: &Path, root: &Path, verbose: bool, report: &mut Re
                 eprintln!("Checking {label}");
             }
             if RefName::new(name).is_err() {
-                report.error(format!("{label}: badRefName: invalid refname format"));
+                report.bad_name(format!("{label}: badRefName: invalid refname format"));
             }
             if kind.is_symlink() {
                 report.warn(&format!("{label}: symlinkRef: use deprecated symbolic link for symref"));

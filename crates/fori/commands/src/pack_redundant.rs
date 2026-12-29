@@ -77,7 +77,7 @@ fn scan<H: HashKind>(ctx: &mut Context<'_>, opts: Options, args: &[OsString]) ->
             }
             let meta = pack.symlink_metadata().map_err(|e| Error::io("stat", &pack, e))?;
             if !meta.is_file() {
-                return Err(Error::unsupported("nonregular local pack"));
+                return Err(Error::refused("pack-redundant: nonregular local pack"));
             }
             inventory.push((pos, pack, meta.modified().ok(), meta.len()));
         }
@@ -115,7 +115,7 @@ fn scan<H: HashKind>(ctx: &mut Context<'_>, opts: Options, args: &[OsString]) ->
         let name = path.strip_prefix(&ctx.cwd).unwrap_or(&path).to_path_buf();
         let bytes = name.as_os_str().as_bytes();
         if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
-            return Err(Error::unsupported("newline in pack path"));
+            return Err(Error::refused("pack-redundant: newline in pack path"));
         }
         let idx_path = path.with_extension("idx");
         let size = size.saturating_add(idx_path.metadata().map_err(|e| Error::io("stat", &idx_path, e))?.len());

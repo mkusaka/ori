@@ -214,6 +214,8 @@ def bisect(r):
         r.setup('tag', f'c{n}')
     yield step('bisect', 'start', '--no-checkout', 'c7', 'c1')
     yield step('bisect', 'terms')
+    yield step('bisect', 'visualize', '--format=%H')
+    yield step('bisect', 'view', 'log', '--oneline')
     yield step('bisect', 'bad')
     yield step('bisect', 'good')
     yield step('bisect', 'log')
@@ -229,6 +231,10 @@ def bisect(r):
     yield step('bisect', 'fixed', 'c7')
     yield step('bisect', 'fixed')
     yield step('bisect', 'broken')
+    yield step('bisect', 'log')
+    r.write('saved-log', r.setup('bisect', 'log').replace(b'\n', b'\r\n'))
+    yield step('bisect', 'reset')
+    yield step('bisect', 'replay', 'saved-log')
     yield step('bisect', 'log')
     yield step('bisect', 'reset')
     yield step('bisect', 'start', '--no-checkout')
@@ -252,6 +258,27 @@ def bisect(r):
     yield step('bisect', 'start', '--no-checkout', 'c7', 'c1')
     yield step('bisect', 'run', 'false')
     yield step('bisect', 'reset')
+    yield step('bisect', 'start', '--reset-when-found', 'c7', 'c5')
+    yield step('bisect', 'bad')
+    yield step('bisect', 'start', 'c7', 'c1')
+    yield step('bisect', 'run', '--reset-when-found=found', 'sh', '-c', 'test "$(cat file)" -lt 5')
+
+
+def bisect_merges(r):
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    r.setup('tag', 'base')
+    for branch in ['left', 'right']:
+        r.setup('switch', '-qc', branch, 'base')
+        for n in range(3):
+            r.setup('commit', '--allow-empty', '-qm', f'{branch}-{n}')
+    yield step('bisect', 'start', '--no-checkout', 'right', 'left')
+    yield step('bisect', 'good')
+    yield step('bisect', 'reset')
+    r.setup('merge', '--no-edit', 'left')
+    for flags in [(), ('--first-parent',)]:
+        yield step('bisect', 'start', '--no-checkout', *flags, 'right', 'base')
+        yield step('bisect', 'skip')
+        yield step('bisect', 'reset')
 
 
 def branches(r):
@@ -306,13 +333,23 @@ def export(r):
                  ('HEAD',), ('--all',), ('--no-data', 'HEAD'),
                  ('--show-original-ids', '--use-done-feature', '--all'),
                  ('--full-tree', 'HEAD'), ('HEAD^..HEAD',),
-                 ('--reference-excluded-parents', 'HEAD^..HEAD')]:
+                 ('--reference-excluded-parents', 'HEAD^..HEAD'),
+                 ('--tag-of-filtered-object=rewrite', '^v1^{commit}', 'v1'),
+                 ('--end-of-options', 'HEAD', '--', 'moved'),
+                 ('HEAD', '--', 'dir'), ('HEAD', '--', 'missing'),
+                 ('HEAD', '--', '--', 'missing'), ('HEAD', '--', '--first-parent'),
+                 ('--refspec', 'refs/heads/main:refs/heads/renamed', 'main'),
+                 ('--refspec', ':refs/heads/deleted')]:
         yield step('fast-export', *args)
     yield step('fast-export', '--import-marks-if-exists=.git/exported',
                '--export-marks=.git/exported', 'HEAD')
     yield step('fast-export', '--import-marks=.git/exported', 'HEAD')
     r.write('file', b'change after checkpoint\n')
     r.setup('commit', '-qam', 'tip')
+    r.setup('tag', '-am', 'filtered', 'later')
+    for mode in ('rewrite', 'drop'):
+        yield step('fast-export', '--tag-of-filtered-object=' + mode, 'later', '--', 'moved')
+    r.setup('tag', '-d', 'later')
     yield step('fast-export', '--import-marks=.git/exported', '--export-marks=.git/exported', 'HEAD')
     r.setup('checkout', '-q', '--detach')
     yield step('fast-export', '--all')
@@ -354,4 +391,5 @@ cases = {'streams.modified': modified, 'streams.ingest': ingest,
          'streams.import-identity': import_identity, 'streams.export-sources': export_sources,
          'streams.annotate': annotate, 'streams.pairs': pairs,
          'streams.checkpoint': checkpoint, 'streams.export': export, 'streams.branches': branches,
-         'streams.replay': replay, 'streams.bisect': bisect, 'streams.notes': notes}
+         'streams.replay': replay, 'streams.bisect': bisect, 'streams.bisect-merges': bisect_merges,
+         'streams.notes': notes}

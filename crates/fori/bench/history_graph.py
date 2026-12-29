@@ -22,7 +22,16 @@ def measure(program, args, repo, env):
         proc.returncode = os.waitstatus_to_exitcode(status)
         if proc.returncode or not first:
             raise RuntimeError(f'{program} failed or returned no commits: {proc.returncode}')
-    rss = usage.ru_maxrss / (1024 if sys.platform == 'darwin' else 1)
+    # Linux wait4 can include the Python parent's pre-exec RSS. A small
+    # launcher gives a separate memory sample without skewing either clock.
+    if sys.platform == 'linux':
+        sample = subprocess.run(['/usr/bin/time', '-f', '%M', program, 'log', '--graph', '--oneline', *args],
+                                cwd=repo, env=env, capture_output=True, check=True)
+        if sample.stdout != data:
+            raise RuntimeError('RSS sample produced different history')
+        rss = int(sample.stderr.strip())
+    else:
+        rss = usage.ru_maxrss / (1024 if sys.platform == 'darwin' else 1)
     return data, dict(first_ms=(line-start)/1e6, total_ms=(end-start)/1e6, rss_kib=rss)
 
 

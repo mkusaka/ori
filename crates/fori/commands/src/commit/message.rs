@@ -56,6 +56,7 @@ pub(super) struct Options {
     pub(super) dry: bool,
     pub(super) status: Vec<OsString>,
     pub(super) amend: bool,
+    pub(super) skip_rewrite_hook: bool,
     pub(super) allow_empty: bool,
     pub(super) allow_empty_message: bool,
     pub(super) signing: Signing,
@@ -198,6 +199,8 @@ impl Options {
                     opts.file = Some(OsStr::from_bytes(arg.strip_prefix(b"--file=").unwrap_or_default()).into());
                 }
                 b"--amend" => opts.amend = true,
+                b"--no-post-rewrite" => opts.skip_rewrite_hook = true,
+                b"--post-rewrite" => opts.skip_rewrite_hook = false,
                 b"--no-verify" => opts.verify = false,
                 b"--quiet" => opts.quiet = true,
                 b"--verbose" => verbose = Some(verbose.unwrap_or(0).saturating_add(1)),

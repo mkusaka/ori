@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use fori_core::{FileDigest, HashKind, Id, Sha1, Sha256};
-use fori_history::{Graph, History, Options, Overrides};
+use fori_history::{BloomWrite, Graph, History, Options, Overrides};
 use fori_odb::ObjectStore;
 use std::fs;
 use std::path::PathBuf;
@@ -143,6 +143,34 @@ fn compare<H: HashKind>(backend: &str) -> Test {
         let expected = fs::read(&single)?;
         assert_eq!(expected.iter().zip(&image.bytes).position(|(a, b)| a != b), None, "Bloom version {version}");
         assert_eq!(expected.len(), image.bytes.len());
+        // A decreasing offset makes later slices overlap earlier filters.
+        // A valid graph checksum cannot authorize copying that table.
+        let mut damaged = expected.clone();
+        let chunk = damaged
+            .get(8..)
+            .ok_or("header")?
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .find(|c| c.starts_with(b"BIDX"))
+            .ok_or("BIDX")?;
+        let offset = usize::try_from(u64::from_be_bytes(*chunk.last_chunk().ok_or("chunk offset")?))?;
+        damaged.get_mut(offset..).and_then(|b| b.get_mut(4..8)).ok_or("second filter")?.fill(0);
+        let (body, tail) = damaged.split_at_mut(expected.len() - H::LEN);
+        let mut hash = H::File::default();
+        hash.update(body);
+        tail.copy_from_slice(hash.finish().as_bytes());
+        let prior = Graph::<H>::parse(damaged).ok_or("missing graph")?;
+        assert!(prior.verify_checksums());
+        let rebuilt = Graph::encode_layer_with_budget(
+            &store,
+            &[Id::parse(paths.as_bytes())?],
+            None,
+            true,
+            Some(BloomWrite { prior: Some(&prior), ..BloomWrite::new(version) }),
+        )?
+        .ok_or("no rebuilt graph")?;
+        assert_eq!(expected, rebuilt.bytes);
         fs::remove_file(&single)?;
         fs::write(&single, image.bytes)?;
         repo.git(&["commit-graph", "verify"], early)?;
@@ -157,6 +185,7 @@ fn compare<H: HashKind>(backend: &str) -> Test {
         }
         fs::remove_file(&single)?;
     }
+    let mut prior_graph = None;
     let mut known = std::collections::HashSet::new();
     for limit in [0, 2, 1] {
         repo.git(
@@ -168,8 +197,7 @@ fn compare<H: HashKind>(backend: &str) -> Test {
             &[Id::parse(paths.as_bytes())?],
             None,
             true,
-            Some(1),
-            Some((limit, &known)),
+            Some(BloomWrite { limit: Some(limit), prior: prior_graph.as_ref(), ..BloomWrite::new(1) }),
         )?
         .ok_or("missing limited graph")?
         .bytes;
@@ -180,6 +208,7 @@ fn compare<H: HashKind>(backend: &str) -> Test {
         let prior = known.len();
         known.extend(graph.commit_ids().filter(|&id| graph.filter(id).is_some()));
         assert_eq!(known.len(), prior + limit);
+        prior_graph = Some(graph);
     }
     fs::remove_file(&single)?;
     repo.git(&["update-ref", "HEAD", &root], early)?;

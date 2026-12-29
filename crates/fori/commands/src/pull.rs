@@ -310,7 +310,11 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         let mut mode = fetch::Integration::None;
         for slot in index.index.slots() {
             if index.index.entry(slot)?.mode == 0o160000 {
-                mode = fetch::Integration::ProtectGitlinks;
+                mode = if !update_current && opts.rebase != Some(true) && opts.autostash != Some(true) {
+                    fetch::Integration::MergeGitlinks
+                } else {
+                    fetch::Integration::ProtectGitlinks
+                };
                 break;
             }
         }

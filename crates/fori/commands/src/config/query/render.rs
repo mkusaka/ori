@@ -48,6 +48,9 @@ impl Output<'_, '_> {
             Err(_) if self.list => Ok(Row::Skip),
             Err(_) => {
                 let value = String::from_utf8_lossy(input.unwrap_or_default());
+                if args.kind == Some(Kind::Expiry) {
+                    return Err(Error::invalid(format!("'{value}' for '{key}' is not a valid timestamp")));
+                }
                 if args.kind == Some(Kind::Bool) {
                     return Err(Error::invalid(format!("bad boolean config value '{value}' for '{key}'")));
                 }

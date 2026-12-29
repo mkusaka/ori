@@ -130,6 +130,20 @@ impl<H: HashKind> Catalog<H> {
     pub(super) fn len(&self) -> u32 {
         self.count
     }
+    pub(super) fn visit(mut self, mut visit: impl FnMut(Id<H>, u64) -> Result<()>) -> Result<()> {
+        // Only independent, content-addressed loose writes; no observable order.
+        #[allow(clippy::iter_over_hash_type)]
+        for (id, slot) in self.hot {
+            visit(id, slot.offset)?;
+        }
+        for run in &mut self.runs {
+            for record in run.iter()? {
+                let row = record?;
+                visit(row.id()?, row.slot()?.offset)?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn install(
         mut self,
         temp: TempFile,

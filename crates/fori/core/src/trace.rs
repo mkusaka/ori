@@ -12,7 +12,19 @@ use std::{
 
 mod curl;
 pub mod target;
-pub use curl::curl;
+pub use curl::{curl, curl_info};
+
+#[derive(Clone, Copy)]
+pub enum ChildClass<'a> {
+    Named(&'a str),
+    Hook { name: &'a str, shell: bool },
+}
+
+impl<'a> From<&'a str> for ChildClass<'a> {
+    fn from(name: &'a str) -> Self {
+        Self::Named(name)
+    }
+}
 
 pub enum Event<'a> {
     Builtin(&'a str, &'a [OsString]),
@@ -20,7 +32,7 @@ pub enum Event<'a> {
     Parallel(usize),
     Region { category: &'a str, label: &'a str, leaving: bool, detail: Option<Detail<'a>> },
     Data { category: &'a str, key: &'a str, value: &'a str },
-    ChildStart { id: usize, class: &'a str, command: &'a mut Command },
+    ChildStart { id: usize, class: ChildClass<'a>, command: &'a mut Command },
     ChildExit { id: usize, pid: i64, code: i32, start: Instant },
 }
 
@@ -239,12 +251,12 @@ pub struct Child(Option<(usize, Instant)>);
 
 impl Child {
     /// Call just before spawn, after preparing the child environment.
-    pub fn start(command: &mut Command, class: &str) -> Self {
+    pub fn start<'a>(command: &mut Command, class: impl Into<ChildClass<'a>>) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         Self(SINK.get().map(|send| {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             let start = Instant::now();
-            send(Event::ChildStart { id, class, command });
+            send(Event::ChildStart { id, class: class.into(), command });
             (id, start)
         }))
     }

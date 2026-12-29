@@ -42,6 +42,11 @@ def sources(r):
                  ('-aI', 'needle'), ('-Ia', 'needle')]:
         yield step('grep', *args)
     yield step('grep', 'needle', '--', 'HEAD')
+    r.write('.gitignore', b'd/*\n!d/b\n')
+    r.write('d/.gitignore', b'b\n')
+    yield step('grep', '--no-index', '--exclude-standard', 'needle')
+    yield step('grep', '--no-index', '--no-exclude-standard', 'needle')
+    yield step('grep', '--exclude-standard', 'needle')
     r.cwd = r.root / 'd'
     yield step('grep', '--full-name', 'needle')
     yield step('grep', '--full-name', 'needle', 'HEAD', '--', '../a', '.')
@@ -72,6 +77,13 @@ def directory(r):
     yield step('grep', '--no-index', 'needle', '..')
     yield step('grep', '--no-index', 'needle', '../absent')
     yield step('grep', '--no-index', 'needle', '--', '../absent')
+    r.write('.gitignore', b'dir-other\ndir/sub/\n')
+    r.write('dir/.gitignore', b'file\n')
+    r.write('global-ignore', b'/file\n')
+    yield step('grep', '--no-index', '--exclude-standard', 'needle')
+    yield step('grep', '--no-index', '--no-exclude-standard', 'needle')
+    yield step('-c', 'core.excludesFile=global-ignore', '-c', 'grep.fallbackToNoIndex',
+               'grep', '--exclude-standard', 'needle')
     r.cwd = r.root
     if prior is None:
         r.env.pop('GIT_CEILING_DIRECTORIES')
@@ -108,6 +120,10 @@ def display(r):
     r.setup('config', 'color.grep', 'always')
     r.setup('config', 'color.grep.filename', 'blue')
     r.setup('config', 'color.grep.match', 'green')
+    yield step('grep', '-Oprintf "%s\\n"', 'needle', '--', 'a', 'd')
+    yield step('grep', '--open-files-in-pager=printf "%s\\n"', 'absent')
+    yield step('grep', '-Oexit 7;', 'needle', '--', 'a')
+    yield step('grep', '-Ocat', '--cached', 'needle')
     yield step('grep', '-n', 'needle', '--', 'a')
     yield step('grep', '--no-color', 'needle', '--', 'a')
 
@@ -121,8 +137,15 @@ def functions(r):
     yield step('grep', '--column', '-A1', '-m1', '-e', 'first', '-e', '{')
     yield step('grep', '-nW', 'needle')
     yield step('blame', '-L', ':first', '--', 'file')
+    for command in ('blame', 'annotate'):
+        for option in ('--git-completion-helper', '--git-completion-helper-all', '-h', '--help-all'):
+            yield step(command, option)
+    yield step('blame', '--exclude-promisor-objects', 'file')
     yield step('blame', '--no-abbrev', '-s', '-L1,1', '-L3,3', 'HEAD', '--', 'file')
     yield step('blame', '--color-lines', '--abbrev=12', 'file')
+    yield step('-c', 'blame.showEmail=true', 'blame', '--no-show-email', '--abbrev=12', '^HEAD', '--', 'file')
+    yield step('blame', '-b', '--abbrev=9000', '^HEAD', '--', 'file')
+    yield step('blame', '--abbrev=9000', '^HEAD', '--', 'file')
     yield step('-c', 'blame.coloring=repeatedLines', '-c', 'color.blame.repeatedLines=yellow', 'blame', 'file')
     yield step('-c', 'blame.coloring=highlightRecent', 'blame', 'file')
     yield step('-c', 'color.blame.highlightRecent=yellow,1 month ago, cyan', 'blame', '--color-by-age', 'file')
@@ -148,14 +171,22 @@ def drivers(r):
     yield step('grep', '--cached', '-nW', 'needle', '--', '*.py')
     yield step('grep', '-np', 'needle', 'HEAD', '--', '*.py')
     yield step('blame', '-L', ':method', '--', 'file.py')
+    r.setup('config', 'diff.python.funcname', '^class')
+    yield step('grep', '-np', 'needle', '--', '*.py')
+    r.setup('config', 'diff.python.xfuncname', '!^class\n^    def .*$')
+    yield step('grep', '--cached', '-nW', 'needle', '--', '*.py')
+    yield step('grep', '-np', 'needle', 'HEAD', '--', '*.py')
 
 
 def multibyte(r):
     r.write('utf', 'aéz café 漢字\na🌴z a.z a長長z\n'.encode())
+    r.write('bad', b'\x80\nASCII\n')
+    r.setup('add', 'bad')
     r.setup('add', 'utf')
     r.setup('commit', '-qm', 'multibyte')
     for locale in ('C', 'en_US.UTF-8' if os.uname().sysname == 'Darwin' else 'C.UTF-8'):
         r.env['LC_ALL'] = locale
+        yield step('grep', 'A.', '--', 'bad')
         yield step('grep', '--column', '-Go', 'a.z')
         yield step('grep', '--cached', '--column', '-Eo', 'a.z|a..z')
         yield step('grep', '-Eo', 'a.{2}z', 'HEAD')
@@ -311,6 +342,10 @@ def promised(r):
         yield step(*at, 'blame', 'HEAD', '--', 'file')
         objects = r.setup(*at, 'rev-list', '--objects', '--missing=print', 'HEAD')
         assert [line for line in objects.splitlines() if line.startswith(b'?')] == [other]
+        yield step(*at, 'grep', '-c', 'base', 'HEAD', '--', 'file')
+        assert other in r.setup(*at, 'rev-list', '--objects', '--missing=print', 'HEAD').splitlines()
+        yield step(*at, 'grep', '-c', 'unrelated', 'HEAD')
+        assert other not in r.setup(*at, 'rev-list', '--objects', '--missing=print', 'HEAD').splitlines()
         assert not (r.base/dest/'.git/FETCH_HEAD').exists()
         r.setup(*at, 'fsck', '--full', '--strict')
 
@@ -380,6 +415,36 @@ def blame_encoding(r):
 
 
 cases['search.blame-encoding'] = blame_encoding
+
+
+def blame_conversion(r):
+    r.write('.gitattributes', b'*.bin diff=sample\n')
+    r.write('file.bin', b'bin: first\n')
+    link = r.root / 'link.bin'
+    link.symlink_to('file.bin')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('file.bin', b'bin: first\nbin: second\n')
+    link.unlink()
+    link.symlink_to('missing.bin')
+    r.setup('commit', '-qam', 'changed')
+    r.setup('config', 'diff.sample.textconv', 'sed s/^bin:/converted:/')
+    yield step('grep', '--no-textconv', 'converted:')
+    yield step('grep', '--textconv', 'converted:')
+    yield step('grep', '--textconv', 'converted:', 'HEAD:file.bin')
+    for path in ['file.bin', 'link.bin']:
+        yield step('blame', '--no-textconv', '-s', path)
+        yield step('blame', '--textconv', '--line-porcelain', path)
+        yield step('blame', '-s', 'HEAD^', '--', path)
+    r.setup('config', 'diff.sample.cachetextconv', 'true')
+    yield step('blame', '--textconv', '-s', 'file.bin')
+    yield step('blame', '--textconv', '-s', 'HEAD', '--', 'file.bin')
+    r.write('file.bin', b'bin: first\nbin: edited\n')
+    yield step('blame', '-s', 'file.bin')
+    yield step('blame', '--no-textconv', '-s', '^HEAD', '--', 'file.bin')
+
+
+cases['search.blame-conversion'] = blame_conversion
 
 
 def ignored_revisions(r):

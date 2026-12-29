@@ -807,6 +807,11 @@ fn packed<H: HashKind>() -> Test {
         let mut widths = [0; 3];
         store.abbreviations(&[id, Id::null(), other], 4, &mut widths)?;
         assert_eq!(widths, [6, 4, 6]);
+        let mut pages = store.abbreviation_reader();
+        pages.widths(&[id, Id::null(), other], 4, &mut widths)?;
+        assert_eq!(widths, [6, 4, 6]);
+        pages.widths(&[other, id, Id::null()], 4, &mut widths)?;
+        assert_eq!(widths, [6, 6, 4]);
         assert_eq!(repo.git(&["rev-parse", "--short=4", &hex], b""), format!("{}\n", &hex[..6]).as_bytes());
         fs::remove_file(collision)?;
         fs::write(loose.join(&hex[2..]), [])?;

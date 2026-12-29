@@ -77,6 +77,20 @@ jobs:
           name: history-cases
           path: results
           if-no-files-found: error
+  names:
+    if: startsWith(github.ref_name, 'fori-ci/profile-names-')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./crates/fori/ci
+      - shell: bash
+        run: |
+          python3 -B crates/fori/bench/names.py --upstream "$FORI_GIT" --fori crates/fori/target/release/fori | tee -a "$GITHUB_STEP_SUMMARY"
   repack-phases:
     if: startsWith(github.ref_name, 'fori-ci/profile-upkeep-deltas-')
     strategy:
@@ -176,6 +190,31 @@ jobs:
           name: checkout-${{ matrix.size }}
           path: profiles/
           if-no-files-found: error
+  daily:
+    if: startsWith(github.ref_name, 'fori-ci/profile-daily-')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./crates/fori/ci
+      - run: command -v strace || sudo apt-get install -y strace
+      - shell: bash
+        run: |
+          python3 crates/fori/bench/daily.py --a "$FORI_GIT" --b crates/fori/target/release/fori | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: daily-linux
+          path: daily.json
+          if-no-files-found: error
+      - if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python3 -B crates/fori/tests/compat/day.py --git "$FORI_GIT" --fori crates/fori/target/release/fori | tee -a "$GITHUB_STEP_SUMMARY"
   sparse:
     if: startsWith(github.ref_name, 'fori-ci/profile-sparse-')
     runs-on: ubuntu-24.04-arm
@@ -196,6 +235,48 @@ jobs:
           name: sparse-linux
           path: profiles/sparse*.json*
           if-no-files-found: error
+  http:
+    if: startsWith(github.ref_name, 'fori-ci/profile-http-')
+    strategy:
+      fail-fast: false
+      matrix:
+        replica: [1, 2, 3, 4, 5]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./crates/fori/ci
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/fori-packs
+          key: fori-packs-v2-go-${{ runner.os }}-${{ hashFiles('compat/upstream/BASE') }}
+      - shell: bash
+        run: |
+          command -v strace || sudo apt-get install -y strace
+          (cd crates/fori && cargo build --locked --release -p fori-net --features plain-http --bin fori-http)
+          test -x "$(dirname "$(realpath crates/fori/target/release/fori)")/fori-http"
+          python3 -B crates/fori/bench/http_profile.py --a "$FORI_GIT" --b crates/fori/target/release/fori | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Validate truncated responses and bundle downloads
+        if: ${{ !cancelled() && matrix.replica != 5 }}
+        shell: bash
+        env:
+          REPLICA: ${{ matrix.replica }}
+        run: |
+          kinds=(sha1-files sha1-reftable sha256-files sha256-reftable)
+          args=(--upstream "$FORI_GIT" --fori crates/fori/target/release/fori --kind "${kinds[REPLICA-1]}")
+          python3 -B crates/fori/tests/compat/http_failures.py "${args[@]}" --every-byte
+          python3 -B crates/fori/tests/compat/http_bundles.py "${args[@]}"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: http-profile-${{ matrix.replica }}
+          path: profiles/
+          if-no-files-found: error
+
   transfer:
     if: startsWith(github.ref_name, 'fori-ci/profile-transfer-')
     strategy:
@@ -282,7 +363,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(startsWith(github.ref_name, 'fori-ci/profile-start-layout-arm-') && '["ubuntu-24.04-arm"]' || startsWith(github.ref_name, 'fori-ci/profile-start-history-') && '["ubuntu-24.04","ubuntu-24.04-arm"]' || '["ubuntu-24.04","ubuntu-24.04-arm","macos-26"]') }}
+        os: ${{ fromJSON((startsWith(github.ref_name, 'fori-ci/profile-start-layout-arm-') || startsWith(github.ref_name, 'fori-ci/profile-start-order-')) && '["ubuntu-24.04-arm"]' || startsWith(github.ref_name, 'fori-ci/profile-start-history-') && '["ubuntu-24.04","ubuntu-24.04-arm"]' || '["ubuntu-24.04","ubuntu-24.04-arm","macos-26"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     env:
@@ -291,12 +372,13 @@ jobs:
       FLOOR: ${{ startsWith(github.ref_name, 'fori-ci/profile-start-floor') }}
       LAYOUT: ${{ startsWith(github.ref_name, 'fori-ci/profile-start-layout-') }}
       SIZE_OPT: ${{ startsWith(github.ref_name, 'fori-ci/profile-start-size-') }}
+      ORDER: ${{ startsWith(github.ref_name, 'fori-ci/profile-start-order-') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Use the same RELR-capable linker for both ARM images
-        if: matrix.os == 'ubuntu-24.04-arm' && env.LAYOUT == 'true'
+        if: matrix.os == 'ubuntu-24.04-arm' && (env.LAYOUT == 'true' || env.ORDER == 'true')
         shell: bash
         run: |
           # Ubuntu 24.04 ARM ld.bfd silently ignores -z pack-relative-relocs.
@@ -308,14 +390,18 @@ jobs:
           "$probe"
           echo 'RUSTFLAGS=-Ctarget-feature=+crt-static -Crelocation-model=pic -Clink-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
       - uses: ./crates/fori/ci
-      - if: (runner.os == 'Linux' && env.FLOOR == 'true') || env.LAYOUT == 'true' || env.SIZE_OPT == 'true'
+      - if: (runner.os == 'Linux' && env.FLOOR == 'true') || env.LAYOUT == 'true' || env.SIZE_OPT == 'true' || env.ORDER == 'true'
         shell: bash
         working-directory: crates/fori
         run: |
           target=$(rustc -vV | awk '/^host:/ {print $2}')
           mkdir -p ../../startup
           # Keep the baseline, host tools and proc macros unmodified.
-          if [[ "$SIZE_OPT" == true ]]; then
+          if [[ "$ORDER" == true ]]; then
+            order="$GITHUB_WORKSPACE/startup/symbols.txt"
+            python3 bench/symbol_order.py --binary target/release/fori --order "$order" | tee ../../startup/order-base.txt
+            export RUSTFLAGS="$RUSTFLAGS -Clink-arg=-Wl,--symbol-ordering-file=$order"
+          elif [[ "$SIZE_OPT" == true ]]; then
             export RUSTFLAGS='-C opt-level=s'
             if [[ "$RUNNER_OS" == Linux ]]; then RUSTFLAGS+=' -Ctarget-feature=+crt-static -Crelocation-model=pic'; fi
           elif [[ "$LAYOUT" == true ]]; then
@@ -329,6 +415,9 @@ jobs:
           fi
           echo "$RUSTFLAGS" > ../../startup/variant-flags.txt
           if cargo build --locked --release --target-dir target-variant --target "$target" -p fori 2>&1 | tee ../../startup/variant-build.log; then
+            if [[ "$ORDER" == true ]]; then
+              python3 bench/symbol_order.py --verify --binary "target-variant/$target/release/fori" --order "$order" | tee ../../startup/order-variant.txt
+            fi
             echo "VARIANT=$PWD/target-variant/$target/release/fori" >> "$GITHUB_ENV"
           else
             echo '::warning::Variant build failed; still measuring dynamic controls'
@@ -336,7 +425,7 @@ jobs:
       - shell: bash
         run: |
           flags=()
-          if [[ "$FLOOR" == true || "$LAYOUT" == true || "$SIZE_OPT" == true ]]; then
+          if [[ "$FLOOR" == true || "$LAYOUT" == true || "$SIZE_OPT" == true || "$ORDER" == true ]]; then
             RUSTC=$(rustup which rustc)
             export RUSTC
             flags+=(--floor)
@@ -363,7 +452,7 @@ jobs:
           name: startup-profile-${{ matrix.os }}
           path: startup/
   plan:
-    if: ${{ !inputs.startup && !startsWith(github.ref_name, 'fori-ci/profile-look-diff-') && !startsWith(github.ref_name, 'fori-ci/profile-notes-') && !startsWith(github.ref_name, 'fori-ci/profile-upkeep-deltas-') && !startsWith(github.ref_name, 'fori-ci/profile-start') && !startsWith(github.ref_name, 'fori-ci/profile-streams') && !startsWith(github.ref_name, 'fori-ci/profile-transfer-') && !startsWith(github.ref_name, 'fori-ci/profile-sparse-') && !startsWith(github.ref_name, 'fori-ci/profile-switch-') && !startsWith(github.ref_name, 'fori-ci/profile-sequence-') }}
+    if: ${{ !inputs.startup && !startsWith(github.ref_name, 'fori-ci/profile-names-') && !startsWith(github.ref_name, 'fori-ci/profile-daily-') && !startsWith(github.ref_name, 'fori-ci/profile-http-') && !startsWith(github.ref_name, 'fori-ci/profile-look-diff-') && !startsWith(github.ref_name, 'fori-ci/profile-notes-') && !startsWith(github.ref_name, 'fori-ci/profile-upkeep-deltas-') && !startsWith(github.ref_name, 'fori-ci/profile-start') && !startsWith(github.ref_name, 'fori-ci/profile-streams') && !startsWith(github.ref_name, 'fori-ci/profile-transfer-') && !startsWith(github.ref_name, 'fori-ci/profile-sparse-') && !startsWith(github.ref_name, 'fori-ci/profile-switch-') && !startsWith(github.ref_name, 'fori-ci/profile-sequence-') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

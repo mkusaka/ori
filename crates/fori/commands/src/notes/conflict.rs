@@ -2,11 +2,11 @@
 //! --commit replace entries in that tree; a removed file means deletion.
 use super::{blob, tree};
 use crate::{Context, ExitStatus, effects::refs, worktree};
-use fori_core::{Error, FileMode, HashKind, Id, Lock, ObjectKind, Result};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::text::merge::{Merger, Settings};
 use fori_odb::ObjectStore;
 use fori_refs::{Change, Edit, Expected, Follow, RefName, Target};
-use rustix::fs::{self, AtFlags, Dir, Mode, OFlags};
+use rustix::fs::{self, Dir, Mode, OFlags};
 use std::{
     fs::File,
     io::{Read, Write},
@@ -15,7 +15,7 @@ use std::{
 
 const TARGET: &[u8] = b"NOTES_MERGE_REF";
 const PARTIAL: &[u8] = b"NOTES_MERGE_PARTIAL";
-const DIRECTORY: &str = "NOTES_MERGE_WORKTREE";
+use crate::effects::notes::{DIRECTORY, NotesMerge, directory};
 
 pub(super) struct Conflicts<'a, H: HashKind> {
     pub local: &'a [u8],
@@ -56,11 +56,11 @@ impl<H: HashKind> Conflicts<'_, H> {
         Ok(())
     }
 
-    pub(super) fn prepare(&self, ctx: &Context<'_>, message: &mut Vec<u8>) -> Result<Lock> {
+    pub(super) fn prepare(&self, ctx: &Context<'_>, message: &mut Vec<u8>) -> Result<NotesMerge> {
         if ctx.repo.config.get("merge.conflictstyle").is_some() || ctx.repo.config.get("merge.default").is_some() {
             return Err(Error::unsupported("configured notes conflict driver"));
         }
-        let lock = Lock::take(&ctx.repo.layout.common_dir.join("NOTES_MERGE"), FileMode::Normal)?;
+        let lock = NotesMerge::take(ctx)?;
         let path = ctx.repo.layout.git_dir.join(DIRECTORY);
         let store = refs::store::<H>(ctx)?;
         if store.read(RefName::new(TARGET)?)?.is_some()
@@ -92,20 +92,9 @@ impl<H: HashKind> Conflicts<'_, H> {
         Ok(lock)
     }
 
-    pub(super) fn publish(self, ctx: &Context<'_>, partial: Id<H>, _lock: Lock) -> Result<ExitStatus> {
+    pub(super) fn publish(self, ctx: &Context<'_>, partial: Id<H>, lock: NotesMerge) -> Result<ExitStatus> {
         let path = ctx.repo.layout.git_dir.join(DIRECTORY);
-        match std::fs::create_dir(&path) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(Error::io("create notes worktree", &path, e)),
-        }
-        let dir = directory(&path)?;
-        for (key, data) in self.files {
-            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-            let file = fs::openat(&dir, key.hex().as_bytes(), flags, Mode::from_raw_mode(0o666))
-                .map_err(|e| Error::io("create note", &path, e.into()))?;
-            File::from(file).write_all(&data).map_err(|e| Error::io("write note", &path, e))?;
-        }
+        let _dir = lock.publish(&path, self.files)?;
         let edits = [
             Edit {
                 name: RefName::new(PARTIAL)?,
@@ -133,12 +122,6 @@ impl<H: HashKind> Conflicts<'_, H> {
         );
         Ok(ExitStatus::Failure)
     }
-}
-
-fn directory(path: &Path) -> Result<File> {
-    fs::open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW, Mode::empty())
-        .map(File::from)
-        .map_err(|e| Error::io("open notes worktree", path, e.into()))
 }
 
 fn entries(dir: &File, path: &Path) -> Result<Vec<Vec<u8>>> {
@@ -208,7 +191,7 @@ pub(super) fn finish<H: HashKind>(ctx: &Context<'_>, commit: bool) -> Result<Exi
             resolved.push((Id::<H>::parse(file)?, bytes));
         }
     }
-    let _guard = Lock::take(&ctx.repo.layout.common_dir.join("NOTES_MERGE"), FileMode::Normal)?;
+    let guard = NotesMerge::take(ctx)?;
     let edits = [
         Edit {
             name: partial_ref,
@@ -254,8 +237,6 @@ pub(super) fn finish<H: HashKind>(ctx: &Context<'_>, commit: bool) -> Result<Exi
     for edit in edits {
         refs::publish(ctx, &*store, &[edit], false)?;
     }
-    for file in files {
-        fs::unlinkat(&dir, file.as_slice(), AtFlags::empty()).map_err(|e| Error::io("remove note", &path, e.into()))?;
-    }
+    guard.clear(&dir, &path, files)?;
     Ok(ExitStatus::Success)
 }

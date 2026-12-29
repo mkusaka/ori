@@ -323,11 +323,17 @@ impl Worktree {
     /// A directory can give way to a file only after accounting for all
     /// leaves. Never descend through a symlink, including after readdir.
     pub fn vacant_after(&self, name: RepoPath<'_>, mut removing: impl FnMut(&[u8]) -> bool) -> Result<bool> {
+        self.inspect_removals(name, |p, dir| dir || removing(p))
+    }
+
+    /// As for vacant_after, but also visit directories after their children.
+    /// A move can plan rmdir without retaining a copy of every file name.
+    pub fn inspect_removals(&self, name: RepoPath<'_>, mut removing: impl FnMut(&[u8], bool) -> bool) -> Result<bool> {
         let bytes = name.as_bytes();
         let fd = self
             .at(bytes, |dir, leaf| fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()))
             .map_err(|e| Error::io("inspect directory", path(bytes), e.into()))?;
-        inspect(fd, &mut bytes.to_vec(), &mut |p, dir| dir || removing(p), None, 0, self.precompose)
+        inspect(fd, &mut bytes.to_vec(), &mut removing, None, 0, self.precompose)
     }
 
     /// Only the planned absorption or gitfile disconnect accounts for the

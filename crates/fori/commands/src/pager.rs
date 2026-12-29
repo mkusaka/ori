@@ -73,6 +73,9 @@ pub(super) fn select(
     if !io::stdout().is_terminal() {
         return Ok(None);
     }
+    if forced.is_none() && name == b"grep" && crate::grep::opens_files(args) {
+        return Ok(None);
+    }
     if forced.is_none() {
         let key = format!("pager.{}", String::from_utf8_lossy(name));
         let enabled = match config.raw(&key) {

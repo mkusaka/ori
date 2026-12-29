@@ -149,8 +149,34 @@ def check(kind, git, fori):
             tracked.write_bytes(b'base\n')
             setup('-C', 'first', 'add', 'tracked')
             count += 1
+        count += sibling_rejection(root, setup, flags, env, kind, fori)
         count += clone_rejections(root, other, setup, flags, env, kind, fori)
         print(kind, count, 'rejections without publication', flush=True)
+
+
+def sibling_rejection(root, setup, flags, env, kind, fori):
+    """The second dirty checkout must not expose the first child's download."""
+    parent = root / 'siblings'
+    source = root / 'shared-source'
+    setup('init', *flags, '-b', 'main', str(source))
+    setup('init', *flags, str(parent))
+    def commit(text):
+        (source / 'value').write_text(text)
+        setup('-C', str(source), 'add', 'value')
+        setup('-C', str(source), '-c', 'maintenance.auto=false', 'commit', '-qm', text.strip())
+    commit('base\n')
+    for name in ('a', 'b'):
+        setup('-C', str(parent), '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(source), name)
+    commit('new\n')
+    (parent / 'b/value').write_text('local\n')
+    def snapshot():
+        return {p.relative_to(parent): p.read_bytes() if p.is_file() else None for p in parent.rglob('*')}
+    before = snapshot()
+    p = subprocess.run([fori, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--remote'],
+                       cwd=parent, env=env, capture_output=True, timeout=30)
+    assert p.returncode and not p.stdout and b'panic' not in p.stderr, (kind, p)
+    assert snapshot() == before, (kind, p)
+    return 1
 
 
 def clone_rejections(root, outside, setup, flags, env, kind, fori):

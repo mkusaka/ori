@@ -180,15 +180,17 @@ pub(super) fn populate_with<H: HashKind>(
             }
         }
     }
-    if tasks.is_empty() {
-        return Ok(());
-    }
     let jobs = match policy.jobs {
         Some(n) => n,
         None => usize::try_from(ctx.repo.config.integer("submodule.fetchjobs", 1)?)
             .map_err(|_| Error::invalid("invalid submodule.fetchJobs"))?,
     };
     let jobs = if jobs == 0 { std::thread::available_parallelism().map_or(1, usize::from) } else { jobs };
+    // Trace the requested width even when the queue turns out to be empty.
+    fori_core::trace::parallel(jobs);
+    if tasks.is_empty() {
+        return Ok(());
+    }
     if jobs > 64 {
         return Err(Error::unsupported("too many clone workers"));
     }

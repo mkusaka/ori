@@ -27,6 +27,7 @@ fn open(fd: &OwnedFd, leaf: &[u8], directory: bool) -> Result<Option<OwnedFd>> {
 
 #[derive(Default)]
 struct Listing {
+    ignore: Option<fori_repo::Ignore>,
     names: Vec<u8>,
     spans: Vec<Range<usize>>,
 }
@@ -45,6 +46,23 @@ impl Listing {
             return Err(Error::unsupported("deep grep directory"));
         }
         let base = path.len();
+        let mut pushed = false;
+        if let Some(rules) = &mut self.ignore
+            && let Some(file) = open(fd, b".gitignore", false)?
+        {
+            let file = File::from(file);
+            let origin = OsStr::from_bytes(path).to_owned();
+            if file.metadata().map_err(|e| Error::io("stat .gitignore", &origin, e))?.is_file() {
+                const LIMIT: u64 = 100 * 1024 * 1024;
+                let mut data = Vec::new();
+                file.take(LIMIT).read_to_end(&mut data).map_err(|e| Error::io("read .gitignore", &origin, e))?;
+                if (data.len() as u64) < LIMIT {
+                    let dir = path.strip_suffix(b"/").unwrap_or(path);
+                    rules.push(dir, std::path::Path::new(&origin).join(".gitignore"), &data);
+                    pushed = true;
+                }
+            }
+        }
         let entries = Dir::read_from(fd).map_err(|e| Error::io("opendir", OsStr::from_bytes(path), e.into()))?;
         for entry in entries {
             let entry = entry.map_err(|e| Error::io("readdir", OsStr::from_bytes(path), e.into()))?;
@@ -62,6 +80,14 @@ impl Listing {
                 },
                 kind => kind,
             };
+            if self
+                .ignore
+                .as_ref()
+                .and_then(|rules| rules.direct(path, kind == FileType::Directory))
+                .is_some_and(|hit| hit.ignored)
+            {
+                continue;
+            }
             match kind {
                 FileType::Directory => {
                     if opts.paths.is_empty() && opts.depth.is_some_and(|max| depth >= max) {
@@ -84,6 +110,9 @@ impl Listing {
                 _ => (),
             }
         }
+        if pushed && let Some(rules) = &mut self.ignore {
+            rules.pop();
+        }
         Ok(())
     }
 }
@@ -95,6 +124,12 @@ impl<H: fori_core::HashKind> super::Search<'_, H> {
         let root =
             fs::open(cwd, flags() | OFlags::DIRECTORY, Mode::empty()).map_err(|e| Error::io("open", cwd, e.into()))?;
         let mut listing = Listing::default();
+        if self.opts.exclude == Some(true) {
+            if !self.prefix.is_empty() {
+                return Err(Error::unsupported("grep parent exclusion layers"));
+            }
+            listing.ignore = Some(fori_repo::Ignore::open(self.repo)?);
+        }
         listing.walk(&root, &mut self.prefix.to_vec(), self.opts, self.paths, 0, self.prefix.len())?;
         let mut paths: Vec<_> = listing.spans.into_iter().filter_map(|r| listing.names.get(r)).collect();
         paths.sort_unstable();
@@ -127,6 +162,9 @@ fn read(root: &OwnedFd, path: &[u8], data: &mut Vec<u8>) -> Result<bool> {
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = options::parse(&ctx.config, &ctx.cwd, args)?;
     opts.colours = opts.colour.resolve(crate::colour::Palette::default());
+    if opts.textconv || opts.open.is_some() {
+        return Err(Error::unsupported("standalone grep textconv or pager"));
+    }
     if opts.source != Source::Directory && ctx.config.boolean("grep.fallbacktonoindex", false)? {
         opts.source = match opts.source {
             Source::Cached => {
@@ -166,6 +204,9 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
     let root = fs::open(&ctx.cwd, flags() | OFlags::DIRECTORY, Mode::empty())
         .map_err(|e| Error::io("open", &ctx.cwd, e.into()))?;
     let mut listing = Listing::default();
+    if opts.exclude == Some(true) {
+        listing.ignore = Some(fori_repo::Ignore::standalone(&ctx.config, &ctx.cwd)?);
+    }
     listing.walk(&root, &mut Vec::new(), &opts, &paths, 0, 0)?;
     let mut paths: Vec<_> = listing.spans.into_iter().filter_map(|r| listing.names.get(r)).collect();
     paths.sort_unstable();

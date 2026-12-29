@@ -314,6 +314,21 @@ def blob_limit(r):
         yield step('-C', dest, 'fetch', '-q', 'origin')
 
 
+def filtered_wants(r):
+    seed(r)
+    commit = r.setup('rev-parse', 'HEAD')
+    blob = r.setup('rev-parse', 'HEAD:a')
+    tree = r.setup('rev-parse', 'HEAD^{tree}')
+    r.setup('tag', '-am', 'explicit', 'direct', 'HEAD:a')
+    tag = r.setup('rev-parse', 'direct')
+    for spec, wants in (('blob:none', commit), ('blob:none', blob), ('blob:none', tag),
+                        ('blob:limit=6', tree), ('blob:limit=7', tree)):
+        # Stored blocks make the tiny pack comparable without depending on
+        # which compression choices the two zlib implementations make.
+        yield step('pack-objects', '--stdout', '--revs', '--thin', '--delta-base-offset',
+                   '--compression=0', '--filter='+spec, data=wants+b'\n')
+
+
 def manual_wants(r):
     # upload-pack pipes raw wants followed by --not and negotiated haves.
     # A partial client may have a commit but none of its referenced blobs.
@@ -1550,6 +1565,25 @@ def push_mirror(r):
     r.setup('-C', '../peer', 'fsck', '--full', '--strict')
 
 
+def transfer_disconnect(r):
+    import random
+    seed(r)
+    r.setup('clone', '-q', '--bare', '.', '../peer/.git')
+    r.write('../dead', b'#!/bin/sh\nexit 17\n').chmod(0o755)
+    head = r.write('.git/FETCH_HEAD', b'old head\n')
+    for flag in ('--append', '--no-write-fetch-head', '--dry-run', '--atomic'):
+        yield step('fetch', flag, '--upload-pack=../dead', '../peer')
+        assert head.read_bytes() == (b'' if flag == '--atomic' else b'old head\n')
+    r.write('../advertise', b'#!/bin/sh\ngit-receive-pack --advertise-refs "$@"\nexit 17\n').chmod(0o755)
+    # Exceed the socket buffer. A peer that exits after the advertisement
+    # must not take the client down with SIGPIPE or trigger a second push.
+    r.write('large', random.Random(42).randbytes(512 * 1024))
+    r.setup('add', 'large')
+    r.setup('commit', '-qm', 'large')
+    yield step('push', '--receive-pack=../advertise', '../peer', 'main:lost')
+    r.setup('-C', '../peer', 'fsck', '--full', '--strict')
+
+
 def push_late_exit(r):
     seed(r)
     r.setup('clone', '-q', '--bare', '.', '../peer/.git')
@@ -1797,7 +1831,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.refmaps': push_refmaps, 'push.tracking-lease': push_tracking_lease,
          'fetch.legacy-unadvertised': legacy_unadvertised,
          'push.snapshots': push_snapshots, 'push.snapshots-ssh': lambda r: push_snapshots(r, ssh=True),
-         'push.mirror': push_mirror, 'push.late-exit': push_late_exit, 'push.shallow': push_shallow,
+         'push.mirror': push_mirror, 'push.late-exit': push_late_exit, 'transfer.disconnect': transfer_disconnect, 'push.shallow': push_shallow,
          'push.options': push_options, 'push.options-ssh': lambda r: push_options(r, ssh=True),
          'push.rewrites': push_rewrites, 'push.rewrites-ssh': lambda r: push_rewrites(r, ssh=True),
          'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
@@ -1839,7 +1873,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.branch': fetch_branch, 'fetch.ssh': lambda r: fetch_branch(r, ssh=True),
          'ls-remote.refspec': refspec_config, 'fetch.oid': raw_oid, 'fetch.oid-ssh': lambda r: raw_oid(r, ssh=True),
          'fetch.auto-tags': auto_tags, 'fetch.auto-tags-ssh': lambda r: auto_tags(r, ssh=True),
-         'fetch.manual-wants': manual_wants, 'fetch.lazy-diff': lazy_diff, 'fetch.lazy-read': lambda r: promisor_ids(r, lazy=True),
+         'fetch.filtered-wants': filtered_wants, 'fetch.manual-wants': manual_wants, 'fetch.lazy-diff': lazy_diff, 'fetch.lazy-read': lambda r: promisor_ids(r, lazy=True),
          'fetch.lazy-read-ssh': lambda r: promisor_ids(r, ssh=True, lazy=True),
          'fetch.partial-upgrade': partial_upgrade, 'fetch.refetch': refetch, 'fetch.no-filter': lambda r: refetch(r, full=True),
          'fetch.directory-conflict': fetch_directory_conflict, 'fetch.conflicts': fetch_conflicts, 'fetch.prune-display': prune_display, 'fetch.prune-order': prune_order, 'fetch.mapping': mapped, 'fetch.mapping-ssh': lambda r: mapped(r, ssh=True)}

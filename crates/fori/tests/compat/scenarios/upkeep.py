@@ -8,6 +8,15 @@ def count(r):
     seed(r)
     yield step('count-objects')
     yield step('count-objects', '--verbose')
+    # Each loose-object lookup tries the index, as does the local pack sum.
+    minimum = 1024 + len(r.setup('rev-parse', 'HEAD').strip())
+    pack = r.write('.git/objects/pack/fake.pack', b'')
+    for size in (0, minimum - 1, minimum):
+        index = r.write('.git/objects/pack/fake.idx', bytes(size))
+        yield step('count-objects', '-v')
+        assert index.stat().st_size == size
+        index.unlink()
+    pack.unlink()
     r.setup('pack-objects', '--all', '.git/objects/pack/pack')
     yield step('count-objects', '-v')
     r.setup('prune-packed')
@@ -137,6 +146,20 @@ def fsck(r):
     yield step('fsck', '--full', '--no-dangling')
     yield step('fsck', '--lost-found')
     assert (r.root / '.git/lost-found/other' / oid).read_bytes() == body
+
+
+def special_file(name, key, payload=None):
+    def scenario(r):
+        seed(r)
+        if payload is None:
+            entry = b'040000 tree ' + r.setup('rev-parse', 'HEAD^{tree}').strip()
+        else:
+            entry = b'100644 blob ' + r.setup('hash-object', '-w', '--stdin', data=payload).strip()
+        r.setup('mktree', data=entry + b'\t' + name + b'\n')
+        yield step('fsck', '--full')
+        for level in ('error', 'warn', 'ignore'):
+            yield step('-c', f'fsck.{key}={level}', 'fsck', '--full')
+    return scenario
 
 
 def promised(r):
@@ -369,6 +392,38 @@ def write_graph(r):
     assert r.setup('--no-replace-objects', '-c', 'core.commitGraph=true', 'rev-list', 'HEAD') == expected
 
 
+def bloom_reuse(r):
+    import json
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    seed(r)
+    for i in range(3):
+        r.write(f'd/file{i}', str(i).encode())
+        r.setup('add', 'd')
+        r.setup('commit', '-qm', f'change {i}')
+    r.env['GIT_TEST_BLOOM_SETTINGS_NUM_HASHES'] = '9'
+    r.env['GIT_TEST_BLOOM_SETTINGS_BITS_PER_ENTRY'] = '15'
+    for version, computed, reused, upgraded in ((1, 2, 2, 0), (1, 2, 2, 0), (1, 0, 4, 0), (2, 0, 0, 4)):
+        with TemporaryDirectory() as directory:
+            trace = Path(directory) / 'filters.trace'
+            r.env['GIT_TRACE2_EVENT'] = str(trace)
+            args = ['-c', f'commitGraph.changedPathsVersion={version}', 'commit-graph', 'write',
+                    '--reachable', '--changed-paths']
+            if version == 1:
+                args.append('--max-new-filters=2')
+            yield step(*args)
+            del r.env['GIT_TRACE2_EVENT']
+            r.env.pop('GIT_TEST_BLOOM_SETTINGS_NUM_HASHES', None)
+            r.env.pop('GIT_TEST_BLOOM_SETTINGS_BITS_PER_ENTRY', None)
+            data = {event['key']: event['value'] for event in map(json.loads, trace.read_bytes().splitlines())
+                    if event.get('category') in ('bloom', 'commit-graph') and 'key' in event}
+            assert data['settings']['num_hashes'] == 9 and data['settings']['bits_per_entry'] == 15, data
+            assert tuple(int(data[key]) for key in ('filter-computed', 'filter-not-computed', 'filter-upgraded')) == (
+                computed, reused, upgraded), data
+        r.setup('commit-graph', 'verify')
+        assert r.setup('log', '--format=%H', '--', 'd') == r.setup('-c', 'core.commitGraph=false', 'log', '--format=%H', '--', 'd')
+
+
 def write_split(r):
     seed(r)
     for i in range(2):
@@ -559,6 +614,7 @@ def offset_tables(r):
 
 
 def midx_reader(r):
+    import hashlib
     seed(r)
     r.setup('repack', '-adn', '--write-midx')
     path = r.root / '.git/objects/pack/multi-pack-index'
@@ -574,6 +630,10 @@ def midx_reader(r):
     bad[5] = 2 if data[5] == 1 else 1
     path.write_bytes(bad)
     yield step('log', '-1', '--format=%H')
+    for size in (0, 11, 12 + hashlib.new(r.algo).digest_size - 1):
+        path.write_bytes(data[:size])
+        yield step('log', '-1', '--format=%H')
+        assert path.read_bytes() == data[:size]
     path.write_bytes(data)
     r.setup('multi-pack-index', 'verify')
 
@@ -678,6 +738,26 @@ def maintain_auto(r):
     yield step(*needed, '--task=commit-graph')
     yield step(*task)
 
+    # Do not dispatch a foreground task below its own auto threshold.
+    import json
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    for count in (0, 20, 0):
+        if count:
+            r.setup('update-ref', '--stdin', data=b''.join(
+                f'create refs/heads/auto-{n} HEAD\n'.encode() for n in range(count)))
+        code, _, _ = r.call(r.git, [*needed, '--task=pack-refs'])
+        assert code in (0, 1)
+        with TemporaryDirectory() as directory:
+            trace = Path(directory) / 'pack-refs.trace'
+            r.env['GIT_TRACE2_EVENT'] = str(trace)
+            yield step(*task, '--task=pack-refs')
+            del r.env['GIT_TRACE2_EVENT']
+            entries = [event for event in map(json.loads, trace.read_bytes().splitlines())
+                       if event.get('event') == 'region_enter' and event.get('category') == 'maintenance foreground'
+                       and event.get('label') == 'pack-refs']
+        assert len(entries) == int(code == 0), (count, code, entries)
+
 
 def maintain_graph(r):
     seed(r)
@@ -727,6 +807,29 @@ def replace_chunk(data, name, replacement, header=8):
         offset = int.from_bytes(data[p:p + 8], 'big') + len(replacement) - (end - start)
         damaged[p:p + 8] = offset.to_bytes(8, 'big')
     return damaged
+
+
+def graph_overflow(r):
+    r.env['GIT_COMMITTER_DATE'] = '@4147483646 +0000'
+    seed(r)
+    parent = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.env['GIT_COMMITTER_DATE'] = '@0 +0000'
+    r.setup('commit', '--allow-empty', '-qm', 'past')
+    yield step('commit-graph', 'write', '--reachable')
+    graph = r.root / '.git/objects/info/commit-graph'
+    graph.chmod(0o644)
+    data = graph.read_bytes()
+    for damaged in (replace_chunk(data, b'GDO2', b''), replace_chunk(data, b'GDO2', bytes(4)),
+                    data.replace(b'GDO2', b'ZZZZ', 1)):
+        graph.write_bytes(damaged)
+        # The older row needs no overflow entry. Do not reject the graph
+        # eagerly just because the tip's corrected date is unusable.
+        yield step('log', '--format=%H', parent)
+        yield step('log')
+        yield step('rev-list', 'HEAD')
+        assert graph.read_bytes() == damaged
+    graph.write_bytes(data)
+    r.setup('commit-graph', 'verify')
 
 
 def graph_check(r):
@@ -827,7 +930,8 @@ cases = {'upkeep.count': count, 'upkeep.verify': verify, 'upkeep.reverse-reader'
          'upkeep.maintenance-rerere': maintenance_rerere,
          'upkeep.maintenance-refs': maintenance_refs, 'upkeep.fetch-graph': fetch_graph, 'upkeep.graph-check': graph_check, 'upkeep.stale-graph': stale_graph, 'upkeep.strict': strict,
          'upkeep.worktrees': worktree_roots, 'upkeep.named': named,
-         'upkeep.write-whole': write_graph, 'upkeep.write-split': write_split,
+         'upkeep.write-whole': write_graph, 'upkeep.write-split': write_split, 'upkeep.bloom-reuse': bloom_reuse,
+         'upkeep.graph-overflow': graph_overflow,
          'upkeep.write-layout': write_layout, 'upkeep.prune-packed': prune_packed,
          'upkeep.offset-tables': offset_tables, 'upkeep.midx': midx, 'upkeep.midx-reader': midx_reader, 'upkeep.bitmap-errors': bitmap_errors,
          'upkeep.repack': repack, 'upkeep.local-repack': local_repack, 'upkeep.prune': prune,
@@ -835,4 +939,8 @@ cases = {'upkeep.count': count, 'upkeep.verify': verify, 'upkeep.reverse-reader'
          'upkeep.gc': garbage_collect, 'upkeep.gc-expiry': gc_expiry,
          'upkeep.maintain-refs': maintain_refs, 'upkeep.maintain-register': register,
          'upkeep.maintain-auto': maintain_auto,
+         'upkeep.modules-tree': special_file(b'.gitmodules', 'gitmodulesBlob'),
+         'upkeep.attributes-tree': special_file(b'.gitattributes', 'gitattributesBlob'),
+         'upkeep.modules-parse': special_file(b'.gitmodules', 'gitmodulesParse', b'[broken\n'),
+         'upkeep.attributes-line': special_file(b'.gitattributes', 'gitattributesLineLength', b'*' * 2048 + b'\n'),
          'upkeep.fsck': fsck, 'upkeep.missing': missing, 'upkeep.promised': promised}

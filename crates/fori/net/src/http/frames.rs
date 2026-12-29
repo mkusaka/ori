@@ -77,9 +77,63 @@ impl<R: Read> Read for Entity<R> {
     }
 }
 
+/// Parse the helper's control prefix before handing the entity to Git's
+/// packet reader. The prefix is repeated for each stateless exchange.
+pub(crate) fn start_response(
+    mut input: impl Read,
+    mut output: impl Write,
+    login: &mut Option<Box<dyn crate::http_settings::Credentials>>,
+) -> io::Result<()> {
+    for _ in 0..=64 {
+        let mut marker = [0];
+        input.read_exact(&mut marker)?;
+        if marker == [0] {
+            return Ok(());
+        }
+        let handler = login.as_mut().ok_or_else(|| invalid("missing credential handler"))?;
+        match marker {
+            [1] => {
+                let mut challenge = Vec::new();
+                Entity::new(&mut input).take(65537).read_to_end(&mut challenge)?;
+                if challenge.len() > 65536 {
+                    return Err(invalid("HTTP challenge too large"));
+                }
+                let credentials = handler.fill(&challenge)?;
+                let more = handler.continues();
+                if credentials.len() > 65536 - usize::from(more) {
+                    return Err(invalid("HTTP credentials too large"));
+                }
+                let mut frame = Frames(&mut output);
+                if more {
+                    // NUL is never legal in an Authorization field value.
+                    frame.write_all(&[0])?;
+                }
+                frame.write_all(&credentials)?;
+                frame.end()?;
+            }
+            [2] | [3] => handler.finish(marker == [2])?,
+            _ => return Err(invalid("invalid HTTP control message")),
+        }
+    }
+    Err(invalid("too many HTTP control messages"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn response_prefix() -> io::Result<()> {
+        let mut wire = b"\0\0\0\0\x01x\0\0\0\0".as_slice();
+        start_response(&mut wire, io::sink(), &mut None)?;
+        let mut body = Vec::new();
+        Entity::new(wire).read_to_end(&mut body)?;
+        assert_eq!(body, b"x");
+        for bad in [b"".as_slice(), b"\x01", b"\x02", b"\x03", b"\xff"] {
+            assert!(start_response(bad, io::sink(), &mut None).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn isolated_entities() -> io::Result<()> {
         let mut bytes = Vec::new();

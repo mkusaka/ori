@@ -7,17 +7,21 @@ use fori_history::{Commit, Need, Options, Page};
 use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
 mod comparison;
+mod cover;
 mod headers;
 mod mime;
+mod text;
 use mime::{Disposition, Multipart};
 struct Mail<'a> {
     comparison: comparison::Comparison<'a>,
+    grep: Vec<&'a [u8]>,
     headers: headers::Headers,
-    always: bool,
+    encode: bool,
     ignore_upstream: bool,
     multipart: Option<Multipart<'a>>,
     numbered_files: bool,
     suffix: &'a [u8],
+    filename_max: usize,
     stdout: bool,
     quiet: bool,
     root: bool,
@@ -39,16 +43,46 @@ struct Mail<'a> {
     revs: Vec<&'a [u8]>,
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    render(ctx, args, None)
+}
+
+/// Stage the complete mbox before rebase detaches HEAD. Keep the same
+/// header, diff and signature generation as an ordinary stdout series.
+pub(crate) fn rebase_mail<H: HashKind>(ctx: &mut Context<'_>, id: fori_core::Id<H>) -> Result<Vec<u8>> {
+    let args = [
+        "-k",
+        "--stdout",
+        "--full-index",
+        "--default-prefix",
+        "--no-renames",
+        "--no-cover-letter",
+        "-1",
+        id.hex().as_str(),
+    ]
+    .map(OsString::from);
+    let mut mail = Vec::new();
+    render(ctx, &args, Some(&mut mail))?;
+    if mail.is_empty() {
+        return Err(Error::unsupported("empty rebase mail"));
+    }
+    Ok(mail)
+}
+
+fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>>) -> Result<ExitStatus> {
     let prefix = ctx.repo.config.get("format.subjectprefix").unwrap_or(b"PATCH").to_vec();
     let signature = ctx.repo.config.get("format.signature").unwrap_or(b"2.98.0").to_vec();
+    let suffix = ctx.repo.config.get("format.suffix").unwrap_or(b".patch").to_vec();
+    let mut explicit_prefix = false;
     let mut opts = Mail {
         comparison: Default::default(),
+        grep: Vec::new(),
         headers: Default::default(),
-        always: false,
+        encode: ctx.repo.config.boolean("format.encodeemailheaders", true)?,
         ignore_upstream: false,
         multipart: None,
         numbered_files: false,
-        suffix: b".patch",
+        suffix: &suffix,
+        filename_max: ctx.repo.config.get("format.filenamemaxlength").map(revision::number).transpose()?.unwrap_or(64),
         stdout: false,
         quiet: false,
         root: false,
@@ -70,10 +104,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         revs: Vec::new(),
     };
     opts.comparison.configure(ctx, &mut opts.headers)?;
+    let prefix_mode =
+        if ctx.repo.config.boolean("format.noprefix", false)? { "--no-prefix" } else { "--default-prefix" };
+    opts.diff.push(prefix_mode.into());
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_bytes() {
             b"--stdout" => opts.stdout = true,
+            v if let Some(pattern) = v.strip_prefix(b"--grep=") => opts.grep.push(pattern),
             b"--from" => opts.comparison.sender = headers::Sender::Committer,
             b"--no-from" => opts.comparison.sender = headers::Sender::Author,
             v if let Some(from) = v.strip_prefix(b"--from=") => {
@@ -82,7 +120,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--force-in-body-from" | b"--no-force-in-body-from" => {
                 opts.comparison.force_from = arg == "--force-in-body-from"
             }
-            b"--always" | b"--no-always" => opts.always = arg == "--always",
+            b"--always" => (),
+            b"--no-always" => return Err(Error::invalid("unrecognized argument: --no-always")),
+            b"--encode-email-headers" | b"--no-encode-email-headers" => opts.encode = arg == "--encode-email-headers",
             b"--ignore-if-in-upstream" | b"--no-ignore-if-in-upstream" => {
                 opts.ignore_upstream = arg == "--ignore-if-in-upstream"
             }
@@ -107,6 +147,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--no-attach" | b"--no-inline" => opts.multipart = None,
             b"--numbered-files" => opts.numbered_files = true,
+            b"-v" | b"--reroll-count" => {
+                opts.comparison.reroll(iter.next().ok_or_else(|| Error::invalid("missing reroll count"))?.as_bytes())?
+            }
+            b"--filename-max-length" => {
+                opts.filename_max =
+                    revision::number(iter.next().ok_or_else(|| Error::invalid("missing filename length"))?.as_bytes())?
+            }
+            v if let Some(n) = v.strip_prefix(b"--filename-max-length=") => opts.filename_max = revision::number(n)?,
+            b"--suffix" => opts.suffix = iter.next().ok_or_else(|| Error::invalid("missing suffix"))?.as_bytes(),
             v if let Some(suffix) = v.strip_prefix(b"--suffix=") => opts.suffix = suffix,
             b"--range-diff-notes" => {
                 let Some(value) = iter.next() else {
@@ -118,6 +167,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--range-diff" => {
                 opts.comparison.previous =
                     Some(iter.next().ok_or_else(|| Error::invalid("missing range-diff value"))?.as_bytes())
+            }
+            b"--cover-from-description" => {
+                opts.comparison.description =
+                    cover::Mode::parse(iter.next().ok_or_else(|| Error::invalid("missing cover mode"))?.as_bytes())?
+            }
+            b"--description-file" => {
+                opts.comparison.description_file =
+                    Some(iter.next().ok_or_else(|| Error::invalid("missing description file"))?.as_bytes())
             }
             v if opts.comparison.option(v)? => (),
             b"-q" | b"--quiet" => opts.quiet = true,
@@ -149,11 +206,26 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-renames" | b"--full-index" | b"-M" | b"--no-color" | b"--no-prefix" | b"--default-prefix" => {
                 opts.diff.push(arg.clone())
             }
+            [b'-', b'O', path @ ..] => {
+                opts.diff.push(arg.clone());
+                if path.is_empty() {
+                    opts.diff.push(iter.next().ok_or_else(|| Error::invalid("missing orderfile"))?.clone());
+                }
+            }
             b"-o" | b"--output-directory" => {
                 opts.dir = Some(iter.next().ok_or_else(|| Error::invalid("missing output directory"))?.as_bytes())
             }
             v if let Some(name) = v.strip_prefix(b"--output-directory=") => opts.dir = Some(name),
-            v if let Some(prefix) = v.strip_prefix(b"--subject-prefix=") => opts.prefix = prefix,
+            v if let Some(prefix) = v.strip_prefix(b"--subject-prefix=") => {
+                explicit_prefix = true;
+                opts.prefix = prefix;
+            }
+            b"--subject-prefix" => {
+                explicit_prefix = true;
+                opts.prefix = iter.next().ok_or_else(|| Error::invalid("missing subject prefix"))?.as_bytes();
+            }
+            b"--relative" | b"--no-relative" => opts.diff.push(arg.clone()),
+            v if v.starts_with(b"--relative=") => opts.diff.push(arg.clone()),
             v if let Some(sig) = v.strip_prefix(b"--signature=") => opts.signature = sig,
             v if let Some(n) = v.strip_prefix(b"--max-count=") => opts.limit = Some(revision::number(n)?),
             [b'-', n @ ..] if !n.is_empty() && n.iter().all(u8::is_ascii_digit) => {
@@ -170,6 +242,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.start == 0 || opts.start > i32::MAX as usize {
         return Err(Error::unsupported("format-patch start number outside positive range"));
     }
+    if opts.keep && explicit_prefix {
+        return Err(Error::invalid("options '--subject-prefix/--rfc' and '-k' cannot be used together"));
+    }
     opts.number = opts.number.or(opts.comparison.numbered);
     if opts.suffix.len() > 64 || !opts.suffix.iter().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c)) {
         return Err(Error::unsupported("patch suffix"));
@@ -179,19 +254,28 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if opts.graph || opts.comparison.previous.is_some() || !opts.stdout {
             return Err(Error::unsupported("multipart files, graph or range commentary"));
         }
-    } else if opts.suffix != b".patch" {
-        return Err(Error::unsupported("custom patch suffix"));
     }
+    // Reserve the terminating NUL and keep at least the four-digit serial.
+    opts.filename_max = opts.filename_max.saturating_sub(opts.suffix.len().saturating_add(1)).max(4);
     if opts.stat {
         opts.diff.push("--stat".into());
         opts.diff.extend_from_slice(&opts.widths);
     }
+    if capture.is_some() {
+        // am's mailsplit --mboxrd undoes format-patch's From escaping
+        // before storing the numbered mail. Avoid the round trip here.
+        opts.comparison.mboxrd = false;
+    }
     match ctx.repo.layout.format {
-        Format::Sha1 => series::<Sha1>(ctx, &opts),
-        Format::Sha256 => series::<Sha256>(ctx, &opts),
+        Format::Sha1 => series::<Sha1>(ctx, &opts, capture),
+        Format::Sha256 => series::<Sha256>(ctx, &opts, capture),
     }
 }
-fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitStatus> {
+fn series<H: HashKind>(
+    ctx: &mut Context<'_>,
+    opts: &Mail<'_>,
+    mut capture: Option<&mut Vec<u8>>,
+) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let mut history = ranges::history(ctx, &store)?;
     let mut range = ranges::Range::default();
@@ -219,7 +303,9 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
     } else {
         None
     };
-    let mut walk_opts = Options { max_count: opts.limit, ..Default::default() };
+    let filter = crate::log::MessageFilter::messages(ctx, &opts.grep)?;
+    let mut remaining = opts.limit.unwrap_or(usize::MAX);
+    let mut walk_opts = Options { max_count: opts.limit.filter(|_| filter.is_none()), ..Default::default() };
     if !opts.per_parent {
         walk_opts.parents.max = Some(1);
     }
@@ -230,6 +316,7 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
     const SERIES_BYTES: usize = 128 << 20;
     let mut budget = crate::bounded::Budget::new(SERIES_BYTES);
     let mut series = Vec::new();
+    let mut message_info = Vec::new();
     let mut splits = Vec::new();
     let mut ids = Vec::new();
     let mut base = None;
@@ -243,7 +330,7 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
     };
     let mut notes = opts.comparison.notes.resolve(ctx, &store)?;
     // Resolve every diff and encoding before exposing a numbered series.
-    while walk.read_page(Need::Bodies, 128, &mut page)? {
+    'pages: while remaining != 0 && walk.read_page(Need::Bodies, 128, &mut page)? {
         for (id, raw) in page.bodies() {
             let commit = Commit::<H>::parse(raw)?;
             if opts.per_parent && commit.parents().nth(1).is_some() {
@@ -252,6 +339,15 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
             if commit.encoding().is_some_and(|v| !v.eq_ignore_ascii_case(b"utf-8")) {
                 return Err(Error::unsupported("patch encoding"));
             }
+            if remaining == 0 {
+                break 'pages;
+            }
+            if let Some(filter) = &filter
+                && !filter.matches_message(commit.message())?
+            {
+                continue;
+            }
+            remaining = remaining.saturating_sub(1);
             let parent = commit.parents().next().map(|p| revision::tree(&store, p, &mut scratch)).transpose()?;
             if let Some(index) = &mut upstream
                 && index.contains(&store, parent, commit.tree)?
@@ -260,9 +356,6 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
             }
             let mut patch = Vec::new();
             diff.render(&store, minimum, parent, commit.tree, &mut patch)?;
-            if patch.is_empty() && !opts.always {
-                continue;
-            }
             if series.len() >= 65_536 {
                 return Err(Error::invalid("too many patches in series"));
             }
@@ -276,10 +369,10 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
                 header.extend_from_slice(id.hex().as_bytes());
             }
             header.extend_from_slice(b" Mon Sep 17 00:00:00 2001\nFrom: ");
-            if !person.name.is_ascii() || person.name.iter().any(|c| b",<>@;:\\\"()[]".contains(c)) {
-                return Err(Error::unsupported("quoted mail author"));
+            if !person.name.is_ascii() && !matches!(opts.comparison.sender, headers::Sender::Author) {
+                return Err(Error::unsupported("encoded author with sender override"));
             }
-            header.extend_from_slice(person.name);
+            text::field(&mut header, person.name, true, opts.encode)?;
             header.extend_from_slice(b" <");
             header.extend_from_slice(person.email);
             header.extend_from_slice(b">\nDate: ");
@@ -291,7 +384,13 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
                 if !signed.ends_with(b"\n") {
                     signed.push(b'\n');
                 }
-                crate::commit::trailer(&mut signed, line, &ctx.repo.config);
+                // format-patch deduplicates throughout the final trailer
+                // paragraph, unlike commit -s which checks the last line.
+                let last =
+                    signed.windows(2).rposition(|s| s == b"\n\n").and_then(|i| signed.get(i.saturating_add(2)..));
+                if !last.is_some_and(|block| block.split_inclusive(|&b| b == b'\n').any(|row| row == line)) {
+                    crate::commit::trailer(&mut signed, line, &ctx.repo.config);
+                }
                 msg = &signed;
             }
             let (title, body) = if let Some(i) = msg.windows(2).position(|s| s == b"\n\n") {
@@ -311,10 +410,12 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
                 }
                 subject.extend_from_slice(line);
             }
+            let first_line = title.split(|&c| c == b'\n').next().map_or(0, |line| line.trim_ascii_end().len());
             let title = subject;
-            if !title.is_ascii() || !body.is_ascii() {
-                return Err(Error::unsupported("encoded or folded mail"));
+            if title.contains(&b'\r') || title.contains(&0) || std::str::from_utf8(msg).is_err() {
+                return Err(Error::unsupported("non-UTF-8 mail or control in subject"));
             }
+            message_info.push((first_line, !msg.is_ascii()));
             budget.charge(header.len())?;
             budget.charge(title.len())?;
             budget.charge(body.len())?;
@@ -328,7 +429,7 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
             }
             if opts.stat && !patch.is_empty() {
                 content.extend_from_slice(b"---\n");
-            } else if !patch.is_empty() && !body.is_empty() {
+            } else if !patch.is_empty() && (!body.is_empty() || opts.multipart.is_none()) {
                 content.push(b'\n');
             }
             let before_notes = content.len();
@@ -377,6 +478,18 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
         .filter(|&n| n <= i32::MAX as usize)
         .ok_or_else(|| Error::invalid("patch number overflow"))?;
     let digits = last.to_string().len();
+    let mut reroll = Vec::new();
+    if let Some(v) = opts.comparison.version {
+        crate::pretty::filename(&[b"v".as_slice(), v].concat(), &mut reroll);
+        reroll.push(b'-');
+    }
+    if !opts.numbered_files
+        && (!opts.stdout || opts.multipart.is_some())
+        && (opts.filename_max < reroll.len().saturating_add(digits.max(4))
+            || opts.filename_max.saturating_add(opts.suffix.len()) > 255)
+    {
+        return Err(Error::unsupported("patch filename length or truncated serial number"));
+    }
     let cover = comparison::prepare(ctx, opts, &mut series, &ids, base, minimum)?;
     // The cover and commentary can add bytes to an already complete series.
     let mut final_size = crate::bounded::Budget::new(SERIES_BYTES);
@@ -411,7 +524,7 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
     let directory = if let Some(name) = opts.dir {
         let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(name));
         if !path.is_dir() {
-            std::fs::create_dir(&path).map_err(|e| Error::io("create output directory", &path, e))?;
+            std::fs::create_dir_all(&path).map_err(|e| Error::io("create output directory", &path, e))?;
         }
         path
     } else {
@@ -421,7 +534,7 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
         let is_cover = cover && index == 0;
         let n = opts.start.saturating_sub(usize::from(cover)).saturating_add(index);
         header.extend_from_slice(b"\nSubject: ");
-        if !opts.keep {
+        if !opts.keep && (numbered || !opts.prefix.is_empty() || opts.comparison.version.is_some()) {
             header.push(b'[');
             header.extend_from_slice(opts.prefix);
             if let Some(v) = opts.comparison.version {
@@ -429,19 +542,38 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
                 header.extend_from_slice(v);
             }
             if numbered {
-                write!(header, " {n:0digits$}/{last}").map_err(output_error)?;
+                if !header.ends_with(b"[") {
+                    header.push(b' ');
+                }
+                write!(header, "{n:0digits$}/{last}").map_err(output_error)?;
             }
             header.extend_from_slice(b"] ");
         }
-        header.extend_from_slice(&title);
+        let (first_line, eight_bit) = if is_cover {
+            (title.len(), !title.is_ascii() || !content.is_ascii())
+        } else {
+            message_info.pop().ok_or_else(|| Error::invalid("missing mail metadata"))?
+        };
+        text::field(&mut header, &title, false, opts.encode)?;
         header.push(b'\n');
         crate::pretty::mail::fold(&mut header, 0);
         opts.headers.append(&mut header);
         let mime = opts.multipart.as_ref().filter(|_| !is_cover);
+        if eight_bit && mime.is_none() {
+            header.extend_from_slice(
+                b"MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n",
+            );
+        }
         if mime.is_none() {
             header.push(b'\n');
         }
-        if opts.graph {
+        if let Some(mail) = capture.as_deref_mut() {
+            if count != 1 || cover || mime.is_some() {
+                return Err(Error::unsupported("non-single rebase mail"));
+            }
+            mail.extend_from_slice(&header);
+            mail.extend_from_slice(&content);
+        } else if opts.graph {
             let end = if opts.signature.is_empty() {
                 content.len()
             } else {
@@ -464,30 +596,11 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
             }
             ctx.out.write_all(&header).and_then(|_| ctx.out.write_all(&content)).map_err(output_error)?;
         } else {
-            let mut name = Vec::new();
-            if let Some(v) = opts.comparison.version {
-                name.push(b'v');
-                name.extend_from_slice(v);
-                name.push(b'-');
-            }
+            let mut name = reroll.clone();
             write!(name, "{n:04}-").map_err(output_error)?;
-            let title = if is_cover { b"cover-letter".to_vec() } else { title };
-            let mut gap = false;
-            for b in title {
-                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
-                    if gap && !name.ends_with(b"-") {
-                        name.push(b'-');
-                    }
-                    gap = false;
-                    name.push(b);
-                } else {
-                    gap = true;
-                }
-            }
-            name.truncate(58);
-            while name.ends_with(b"-") || name.ends_with(b".") {
-                name.pop();
-            }
+            let title = if is_cover { b"cover-letter".as_slice() } else { title.get(..first_line).unwrap_or(&title) };
+            crate::pretty::filename(title, &mut name);
+            name.truncate(opts.filename_max);
             name.extend_from_slice(opts.suffix);
             if opts.numbered_files {
                 name = n.to_string().into_bytes();

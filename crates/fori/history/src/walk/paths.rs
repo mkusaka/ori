@@ -51,7 +51,23 @@ impl<H: HashKind> Paths<H> {
             .graph()?
             .filter(id)
             .filter(|f| history.changed_paths == -1 || i64::from(f.version()) == history.changed_paths);
-        let result = filter.map(|filter| filter.maybe_changed(path));
+        // A changed file also marks each parent directory. A negative
+        // directory probe can rule out a false positive for the leaf. Bound
+        // extra hashing on unusually deep paths; positives still compare trees.
+        let result = filter.map(|filter| {
+            // Keep the v1 signed-char ambiguity conservative for the
+            // entire path, including any leading ASCII directories.
+            if filter.version() == 1 && !path.is_ascii() {
+                return true;
+            }
+            filter.maybe_changed(path)
+                && path
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, byte)| **byte == b'/')
+                    .take(32)
+                    .all(|(end, _)| path.get(..end).is_none_or(|dir| dir.is_empty() || filter.maybe_changed(dir)))
+        });
         if result == Some(false) {
             self.skipped = self.skipped.saturating_add(1);
         }
@@ -95,9 +111,8 @@ impl<H: HashKind> Paths<H> {
             }
         }
         let old = parent.map(|p| history.get(p).map(|r| r.tree)).transpose()?;
-        if old == Some(tree) {
-            return Ok(true);
-        }
+        // A first-parent Bloom lookup precedes the tree comparison, even
+        // for empty commits. Otherwise trace statistics miss those probes.
         if probe_first
             && !history.filter_prefixes.is_empty()
             && history.filter_prefixes.iter().all(|prefix| self.probe(history, id, prefix) == Some(false))
@@ -105,7 +120,7 @@ impl<H: HashKind> Paths<H> {
             return Ok(true);
         }
         if let Some(changed) = &mut history.tree_filter {
-            return changed(old, tree).map(|yes| !yes);
+            return if old == Some(tree) { Ok(true) } else { changed(old, tree).map(|yes| !yes) };
         }
         for (i, path) in paths.iter().enumerate() {
             if path.is_empty() {
@@ -114,6 +129,10 @@ impl<H: HashKind> Paths<H> {
             let probe = if probe_first { self.probe(history, id, path) } else { None };
             if probe == Some(false) {
                 continue;
+            }
+            if old == Some(tree) {
+                self.unchanged(probe);
+                return Ok(true);
             }
             let before = match old {
                 Some(t) => self.trie.item(history, t, i)?,

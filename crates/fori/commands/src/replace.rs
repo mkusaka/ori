@@ -79,27 +79,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
     let refs = refs::store::<H>(ctx)?;
     match (opts.mode, opts.names) {
         (Mode::List, [] | [_]) => list(ctx, &*refs, opts),
-        (Mode::Delete, [name]) => {
-            let Some(old) = resolve::<H>(ctx, name)? else { return Ok(ExitStatus::Failure) };
-            let hex = old.hex();
-            let full = [opts.prefix, hex.as_str().as_bytes()].concat();
-            let name = RefName::new(&full)?;
-            let Some(previous) = current(&*refs, name)? else {
-                eprintln!("error: replace ref '{}' not found", hex.as_str());
-                return Ok(ExitStatus::Failure);
-            };
-            let edit = Edit {
-                name,
-                expected: Expected::Id(previous),
-                change: Change::Delete,
-                follow: Follow::NoDeref,
-                message: b"",
-            };
-            refs::publish(ctx, &*refs, &[edit], false)?;
-            writeln!(ctx.out, "Deleted replace ref '{}'", hex.as_str()).map_err(output_error)?;
-            Ok(ExitStatus::Success)
-        }
-        (Mode::Delete, [_, _, ..]) => Err(Error::unsupported("multiple replacement deletions")),
+        (Mode::Delete, [_, ..]) => delete(ctx, &*refs, opts),
         (Mode::Write, [object, replacement]) => {
             let Some(old) = resolve::<H>(ctx, object)? else { return Ok(ExitStatus::Negative) };
             let Some(new) = resolve::<H>(ctx, replacement)? else { return Ok(ExitStatus::Negative) };
@@ -121,7 +101,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
             install(ctx, &*refs, opts, old, new, None)
         }
         (Mode::Graft, [source, parents @ ..]) => {
-            let (old, body) = graft::prepare::<H>(ctx, source, parents)?;
+            let Some(graft::Graft { old, body }) = graft::prepare::<H>(ctx, source, parents)? else {
+                return Ok(ExitStatus::Negative);
+            };
             let new = fori_core::hash_object::<H>(fori_core::ObjectKind::Commit, &body)?;
             if old == new {
                 eprintln!("error: new commit is the same as the old one: '{}'", old);
@@ -131,6 +113,46 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         }
         _ => Ok(ExitStatus::Usage),
     }
+}
+
+fn delete<H: HashKind>(ctx: &mut Context<'_>, refs: &dyn RefStore<H>, opts: Options<'_>) -> Result<ExitStatus> {
+    // Resolve everything before the first transaction. A later revision
+    // expression could depend on a replacement we just removed.
+    let mut planned = Vec::with_capacity(opts.names.len());
+    let mut seen = std::collections::HashSet::new();
+    for &arg in opts.names {
+        let old = if opts.names.len() == 1 {
+            let Some(id) = resolve::<H>(ctx, arg)? else { return Ok(ExitStatus::Failure) };
+            id
+        } else {
+            Id::<H>::from_hex(arg).ok_or_else(|| Error::unsupported("multiple replacement deletions by revision"))?
+        };
+        if !seen.insert(old) {
+            return Err(Error::unsupported("repeated replacement deletion"));
+        }
+        let full = [opts.prefix, old.hex().as_str().as_bytes()].concat();
+        let previous = current(refs, RefName::new(&full)?)?;
+        planned.push((old, full, previous));
+    }
+    // Git exposes one reference transaction per name, including to hooks.
+    let mut status = ExitStatus::Success;
+    for (old, full, previous) in planned {
+        let Some(previous) = previous else {
+            eprintln!("error: replace ref '{old}' not found");
+            status = ExitStatus::Failure;
+            continue;
+        };
+        let edit = Edit {
+            name: RefName::new(&full)?,
+            expected: Expected::Id(previous),
+            change: Change::Delete,
+            follow: Follow::NoDeref,
+            message: b"",
+        };
+        refs::publish(ctx, refs, &[edit], false)?;
+        writeln!(ctx.out, "Deleted replace ref '{old}'").map_err(output_error)?;
+    }
+    Ok(status)
 }
 
 fn install<H: HashKind>(

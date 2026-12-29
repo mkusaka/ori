@@ -98,20 +98,29 @@ impl<H: HashKind> Queue<H> {
         paths: &fori_repo::Pathspec,
         opts: &super::Options,
     ) -> Result<()> {
-        if !opts.harder
-            || opts.detection != Detection::Copies
-            || tree.is_none()
-            || !self.pairs.iter().any(|p| p.status == b'A')
-        {
+        if !opts.harder || opts.detection != Detection::Copies {
+            return Ok(());
+        }
+        self.copy_sources(store, tree, Some(paths), opts.max_depth)
+    }
+
+    pub(super) fn copy_sources(
+        &mut self,
+        store: &ObjectStore<H>,
+        tree: Option<Id<H>>,
+        paths: Option<&fori_repo::Pathspec>,
+        max_depth: usize,
+    ) -> Result<()> {
+        if tree.is_none() || !self.pairs.iter().any(|p| p.status == b'A') {
             return Ok(());
         }
         let mut changed = std::collections::HashSet::new();
         for p in &self.pairs {
             changed.insert(name(&self.paths, p.path.clone())?.to_vec());
         }
-        fori_diff::tree_to_tree_with_limit(&stage::Store(store), tree, None, opts.max_depth, |c| {
+        fori_diff::tree_to_tree_with_limit(&stage::Store(store), tree, None, max_depth, |c| {
             if !changed.contains(c.path)
-                && paths.matches(c.path, None)?
+                && paths.map_or(Ok(true), |spec| spec.matches(c.path, None))?
                 && let Some(item) = c.before
             {
                 let start = self.paths.len();
@@ -214,6 +223,12 @@ impl<H: HashKind> Queue<H> {
             }
             let new = self.pairs.get_mut(j).ok_or_else(bad)?;
             new.old = item;
+            // Duplicate subtrees can put both halves of one path in the
+            // queue. Matching them cancels the change, not a rename to self.
+            if status == b'D' && name(&self.paths, path.clone())? == name(&self.paths, new.path.clone())? {
+                new.status = if item == new.new { 0 } else { b'M' };
+                continue;
+            }
             new.from = Some(path);
             new.status = if status == b'D' { b'R' } else { b'C' };
             new.score = ((u32::from(m.score) * 100) / u32::from(MAX_SCORE)) as u16;

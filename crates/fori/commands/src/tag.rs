@@ -414,7 +414,7 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
             };
             refs::publish_named(ctx, &*store, edit, opt.log)?;
             if opt.edit || (opt.annotate && opt.messages.is_empty() && opt.file.is_none()) {
-                let _ = fs::remove_file(ctx.repo.layout.git_dir.join("TAG_EDITMSG"));
+                crate::effects::message::Message::discard_tag(ctx);
             }
             (Some(new), b"Updated tag '".as_slice())
         };

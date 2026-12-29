@@ -137,15 +137,23 @@ def collect(args, root):
             and not a.startswith(b"R")
         ):
             raise RuntimeError("fixture failed to select renames")
-        if not bench.TINY:
-            cpu = min(os.sched_getaffinity(0))
-            commands["single"] = ["taskset", "-c", str(cpu), *commands["fori"]]
+        # The timing launcher uses posix_spawn, not PATH lookup. Inherit
+        # affinity so neither the timer nor the samples include a wrapper.
+        cpus = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+        if cpus:
+            commands["single"] = commands["fori"]
         samples = {k: [] for k in commands}
         for i in range(1 if bench.TINY else 12):
             for key in list(commands) if i % 2 == 0 else reversed(commands):
-                samples[key].append(
-                    bench.measure(run, commands[key], Path(os.devnull), 1, False)
-                )
+                if key == "single":
+                    os.sched_setaffinity(0, {min(cpus)})
+                try:
+                    samples[key].append(
+                        bench.measure(run, commands[key], Path(os.devnull), 1, False)
+                    )
+                finally:
+                    if key == "single":
+                        os.sched_setaffinity(0, cpus)
         medians = {
             key: statistics.median(x["wall_ns"] for x in values)
             for key, values in samples.items()

@@ -75,7 +75,7 @@ pub(super) fn check<H: HashKind>(path: &Path, report: &mut Report) -> Result<()>
                 text(name.split_at(pos).0)
             ));
         } else if RefName::qualified(name).is_err() {
-            report.error(format!("packed-refs line {n}: badRefName: has bad refname '{}'", text(name)));
+            report.bad_name(format!("packed-refs line {n}: badRefName: has bad refname '{}'", text(name)));
         }
         if sorted
             && let Some(prev) = previous.replace(name)

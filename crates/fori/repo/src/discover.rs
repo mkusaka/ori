@@ -24,6 +24,7 @@ pub struct Layout {
     pub prefix: Vec<u8>,
     pub format: Format,
     pub ref_storage: RefStorage,
+    ref_dirs: Option<(PathBuf, PathBuf)>,
     pub precious_objects: bool,
     pub partial_clone: Option<Vec<u8>>,
     pub alternates: Vec<PathBuf>,
@@ -350,6 +351,21 @@ impl Config {
         config.append(command);
         config.expand_standalone()
     }
+    /// Re-read only the primary sources for `config --no-includes`. Repository
+    /// discovery and trust have already run with the normal include policy.
+    pub fn unexpanded(cwd: &Path, args: &[OsString], repo: Option<&Repository>) -> Result<Self> {
+        let selection = Selection::default();
+        let (mut config, command) = Self::base(cwd, args, selection)?;
+        if let Some(repo) = repo {
+            load(&mut config, Scope::Local, repo.layout.common_dir.join("config"), selection)?;
+            if repo.config.boolean("extensions.worktreeconfig", false)? {
+                load(&mut config, Scope::Worktree, repo.layout.git_dir.join("config.worktree"), selection)?;
+            }
+        }
+        config.append(command);
+        Ok(config)
+    }
+
     fn expand_standalone(mut self) -> Result<Self> {
         let mut includes = crate::includes::Includes::default();
         includes.expand(&mut self, None, false)?;
@@ -412,18 +428,57 @@ fn explicit_bare_only(config: &Config) -> Result<bool> {
     }
     Ok(explicit)
 }
-fn reference_backend(value: &[u8]) -> Result<RefStorage> {
-    match value {
-        b"files" => Ok(RefStorage::Files),
-        b"reftable" => Ok(RefStorage::Reftable),
-        _ => Err(Error::unsupported("reference storage URI or backend")),
+impl Layout {
+    pub fn ref_dirs(&self) -> (&Path, &Path) {
+        match &self.ref_dirs {
+            Some((git, common)) => (git, common),
+            None => (&self.git_dir, &self.common_dir),
+        }
     }
+}
+
+fn reference_backend(value: &[u8]) -> Result<(RefStorage, Option<&Path>)> {
+    let (scheme, payload) = match value.windows(3).position(|v| v == b"://") {
+        Some(at) => (&value[..at], Some(path(&value[at + 3..]))),
+        None => (value, None),
+    };
+    let storage = match scheme {
+        b"files" => RefStorage::Files,
+        b"reftable" => RefStorage::Reftable,
+        _ => return Err(Error::invalid("invalid value for 'extensions.refstorage'")),
+    };
+    Ok((storage, payload.filter(|p| !p.as_os_str().is_empty())))
+}
+
+fn alternate_dirs(git: &Path, common: &Path, payload: &Path) -> Result<(PathBuf, PathBuf)> {
+    let root = real(&common.join(payload))?;
+    // Do not let untrusted local configuration redirect writes to an unrelated
+    // repository or another administrative namespace (including via symlinks).
+    let base = real(common)?;
+    let child = root.strip_prefix(&base).map_err(|_| Error::unsupported("external reference directory"))?;
+    if child.components().count() != 1
+        || matches!(
+            child.as_os_str().as_bytes(),
+            b"objects" | b"hooks" | b"refs" | b"logs" | b"worktrees" | b"info" | b"modules" | b"reftable"
+        )
+    {
+        return Err(Error::unsupported("alternate reference directory"));
+    }
+    let private = if git == common {
+        root.clone()
+    } else {
+        root.join("worktrees").join(git.file_name().ok_or_else(|| Error::invalid("invalid worktree directory"))?)
+    };
+    Ok((private, root))
 }
 
 #[test]
 fn alternate_reference_stores_never_fall_back_to_local_refs() {
-    for uri in [b"files://elsewhere".as_slice(), b"reftable://.", b"unknown:", b"files:", b""] {
-        assert!(matches!(reference_backend(uri), Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_))));
+    for uri in [b"files://elsewhere".as_slice(), b"reftable://."] {
+        assert!(matches!(reference_backend(uri), Ok((_, Some(_)))));
+    }
+    for uri in [b"unknown:".as_slice(), b"files:", b""] {
+        assert!(reference_backend(uri).is_err());
     }
 }
 
@@ -497,7 +552,7 @@ impl Repository {
     /// A submodule has its own .git or gitfile. Never search its parents or
     /// borrow the superproject's paths, even when supplied via environment.
     pub fn discover_child(cwd: &Path, args: &[OsString]) -> Result<Self> {
-        Self::open(cwd, &DiscoverOptions { overrides: args, ..Default::default() }, true, Selection::default())
+        Self::open(cwd, &DiscoverOptions { overrides: args, ..Default::default() }, true, Selection::default(), false)
     }
     /// Read a retained child gitdir after its checkout has gone away. The
     /// caller supplies a validated absolute directory below `modules`.
@@ -507,6 +562,7 @@ impl Repository {
             &DiscoverOptions { git_dir: Some(dir), overrides: args, ..Default::default() },
             true,
             Selection::default(),
+            false,
         )
     }
     /// Report the discovery before applying policy, including rejected bare repositories.
@@ -514,15 +570,25 @@ impl Repository {
         let _ = IMPLICIT_BARE.set(observer);
     }
     pub fn discover_with(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
-        Self::open(cwd, options, false, Selection::default())
+        Self::open(cwd, options, false, Selection::default(), false)
+    }
+    /// Only for commands which route all reference accesses through Layout::ref_dirs.
+    pub fn discover_with_ref_dirs(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
+        Self::open(cwd, options, false, Selection::default(), true)
     }
     /// For read-only commands with a known configuration dependency set.
     /// `cwd` must be physical, from current_dir or canonicalized after -C.
     /// Never use the resulting partial configuration for mutations.
     pub fn discover_for_query(cwd: &Path, options: &DiscoverOptions<'_>, keep: &dyn Fn(&[u8]) -> bool) -> Result<Self> {
-        Self::open(cwd, options, false, Selection(Some(keep)))
+        Self::open(cwd, options, false, Selection(Some(keep)), false)
     }
-    fn open(cwd: &Path, options: &DiscoverOptions<'_>, nested: bool, selection: Selection<'_>) -> Result<Self> {
+    fn open(
+        cwd: &Path,
+        options: &DiscoverOptions<'_>,
+        nested: bool,
+        selection: Selection<'_>,
+        alternate: bool,
+    ) -> Result<Self> {
         let args = options.overrides;
         let cwd = if selection.0.is_some() && cwd.is_absolute() { cwd.to_owned() } else { real(cwd)? };
         let absorbed = nested && options.git_dir.is_some();
@@ -586,6 +652,7 @@ impl Repository {
         }
         let mut format = Format::Sha1;
         let mut ref_storage = RefStorage::Files;
+        let mut ref_payload = None;
         let mut payload = None;
         if local.extensions {
             for (_, key, v) in local.entries() {
@@ -599,7 +666,9 @@ impl Repository {
                                 .ok_or_else(|| Error::unsupported("object format"))?
                         }
                         b"refstorage" => {
-                            ref_storage = reference_backend(v.unwrap_or_default())?;
+                            let (storage, dir) = reference_backend(v.unwrap_or_default())?;
+                            ref_storage = storage;
+                            ref_payload = dir.map(Path::to_owned);
                             if version == 0 {
                                 return Err(Error::invalid(
                                     "repo version is 0, but v1-only extension found: refstorage",
@@ -644,10 +713,19 @@ impl Repository {
         // Never publish to the default stack when an alternate backend was requested.
         if !nested
             && let Some(value) = env::var_os("GIT_REF_STORAGE_FORMAT").or_else(|| env::var_os("GIT_REFERENCE_BACKEND"))
-            && reference_backend(value.as_bytes())? != ref_storage
         {
-            return Err(Error::unsupported("reference storage override"));
+            let (storage, dir) = reference_backend(value.as_bytes())?;
+            if dir.is_none() && (storage != ref_storage || ref_payload.is_some()) {
+                return Err(Error::unsupported("reference storage override"));
+            }
+            ref_storage = storage;
+            ref_payload = dir.map(Path::to_owned);
         }
+        let ref_dirs = match ref_payload {
+            Some(dir) if alternate => Some(alternate_dirs(&f.git, &f.common, &dir)?),
+            Some(_) => return Err(Error::unsupported("reference storage URI or backend")),
+            None => None,
+        };
         let precious_objects = local.boolean("extensions.preciousobjects", false)?;
         let partial_clone = local.get("extensions.partialclone").map(Vec::from);
         let per_tree = local.boolean("extensions.worktreeconfig", false)?;
@@ -684,7 +762,12 @@ impl Repository {
         c.append(local);
         c.append(command);
         includes.set_worktree(worktree.as_deref());
-        includes.set_head(&f.head, (ref_storage == RefStorage::Reftable).then_some(format), dot_git_here);
+        let head = match &ref_dirs {
+            Some((dir, _)) => head_bytes(&dir.join("HEAD"))?,
+            None => f.head,
+        };
+        includes.ref_dir = ref_dirs.as_ref().map(|(git, _)| git.as_path());
+        includes.set_head(&head, (ref_storage == RefStorage::Reftable).then_some(format), dot_git_here);
         includes.expand(&mut c, Some(&f.git), false)?;
         includes.expand(&mut c, Some(&f.git), true)?;
         #[cfg(target_os = "macos")]
@@ -734,7 +817,7 @@ impl Repository {
             optional_locks: !absorbed,
             no_replace_objects: false,
             dot_git_here,
-            discovered_head: f.head,
+            discovered_head: head,
             policies: Default::default(),
             nested,
             child_git_dir,
@@ -749,6 +832,7 @@ impl Repository {
                 prefix,
                 format,
                 ref_storage,
+                ref_dirs,
                 precious_objects,
                 partial_clone,
                 alternates,

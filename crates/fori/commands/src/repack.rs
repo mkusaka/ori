@@ -243,7 +243,7 @@ pub(super) struct Prepared<H: HashKind> {
 }
 impl<H: HashKind> Prepared<H> {
     pub(super) fn check_sources(&self) -> Result<()> {
-        if self.plan.old.iter().any(|old| !old.pack.source_unchanged() || !unmarked(&old.pack.path)) {
+        if self.plan.old.iter().any(|old| !old.pack.planned_unchanged() || !unmarked(&old.pack.path)) {
             return Err(Error::invalid("source pack changed before repack"));
         }
         Ok(())
@@ -460,16 +460,20 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     // retiring pack avoids chasing chains to identify blobs, without
     // multiplying the walk cost by the number of packs on a miss.
     let single = packs.len() == 1;
-    let verified = if retire {
+    let candidate = if retire {
         packs.iter_mut().filter(|p| !bases.contains(&p.path) && unmarked(&p.path)).max_by_key(|p| p.catalog.count())
     } else {
         None
     };
-    let mut ids = if let Some(pack) = verified {
-        pack.verify_source()?;
+    let mut ids = if let Some(pack) = candidate {
+        if single && opts.selection == Selection::All && !opts.bitmap {
+            pack.prepare_source()?;
+        } else {
+            pack.verify_source()?;
+        }
         let ids = prune::mark_for_pack(store, ctx, opts.expire_logs, &mut seen, Some((&pack.catalog, single)))?;
-        if !pack.source_unchanged() {
-            let stale = io::Error::new(io::ErrorKind::Interrupted, "verified pack changed during walk");
+        if !pack.planned_unchanged() {
+            let stale = io::Error::new(io::ErrorKind::Interrupted, "source pack changed during walk");
             return Err(Error::io("mark for repack", &pack.path, stale));
         }
         ids
@@ -521,7 +525,9 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             }
             if retire {
                 let reverse = Stamp::get(&pack.path.with_extension("rev"))?;
-                pack.verify_source()?;
+                if !pack.prepared() {
+                    pack.verify_source()?;
+                }
                 old.push(Old { pack, reverse, ages: times, bitmap });
             }
         }
@@ -590,6 +596,8 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         // source proof as well as verification of the published loose file.
         if loosening {
             prior.pack.verify()?;
+        } else if prior.pack.prepared() && (ids.is_empty() || prior.ages.is_some()) {
+            prior.pack.verify_source()?;
         }
     }
     if opts.bitmap && (!skip.is_empty() || store.dirs().nth(1).is_some()) {
@@ -801,6 +809,9 @@ fn apply<H: HashKind>(
     } else {
         Some(store.install_repack_from(&plan.ids, &opts.pack, &options, &sources)?)
     };
+    if plan.old.iter().any(|old| old.pack.prepared() && !old.pack.source_unchanged()) {
+        return Err(Error::invalid("incomplete or changed repack source"));
+    }
     #[cfg(test)]
     tests::pause(tests::Phase::Published, ctx.repo.layout.worktree.as_deref());
     if let (Some(bitmap), Some(result)) = (&plan.bitmap, &installed) {
@@ -893,6 +904,7 @@ fn apply<H: HashKind>(
                 new = old.pack;
             }
             new.verify_output(receipt)?;
+            let _coverage = fori_core::trace::region("fori-repack", "replacement-coverage");
             for id in ids {
                 if new.catalog.find(id)?.is_none() {
                     return Err(Error::corrupt("replacement missing object"));

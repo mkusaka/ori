@@ -85,6 +85,148 @@ def move_outside(version):
     return scenario
 
 
+def linked_sparse(version, form, detach):
+    def scenario(r):
+        r.setup('config', 'index.version', str(version))
+        for path in ('top', 'in/file', 'out/file', 'out/second'):
+            os.utime(r.write(path, b'base\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('sparse-checkout', 'set', '--no-cone' if form == 'pattern' else '--cone',
+                '--sparse-index' if form == 'collapsed' else '--no-sparse-index', 'in')
+        patterns = (r.root / '.git/info/sparse-checkout').read_bytes()
+        yield step('worktree', 'add', '--detach' if detach else '--quiet', '../linked')
+        linked = r.root.parent / 'linked'
+        assert (linked / 'in/file').read_bytes() == b'base\n'
+        assert not (linked / 'out').exists()
+        registration = r.root / '.git/worktrees/linked'
+        assert (registration / 'info/sparse-checkout').read_bytes() == patterns
+        index = (registration / 'index').read_bytes()
+        assert int.from_bytes(index[4:8], 'big') == max(version, 3)
+        assert int.from_bytes(index[8:12], 'big') == (3 if form == 'collapsed' else 4)
+        yield step('-C', '../linked', 'ls-files', '-t', '--sparse')
+        yield step('-C', '../linked', 'sparse-checkout', 'set', '--cone', 'out')
+        assert (linked / 'out/file').is_file() and not (linked / 'in').exists()
+        assert (r.root / '.git/info/sparse-checkout').read_bytes() == patterns
+        yield step('worktree', 'remove', '../linked')
+        yield step('worktree', 'add', '--no-checkout', '--detach', '../linked')
+        assert not (registration / 'index').exists()
+        assert (registration / 'info/sparse-checkout').read_bytes() == patterns
+        yield step('worktree', 'remove', '--force', '../linked')
+    return scenario
+
+
+def sparse_forward(version, cone, dirty):
+    def scenario(r):
+        for path in ('in/file', 'out/file', 'other/file'):
+            os.utime(r.write(path, b'base\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('checkout', '-qb', 'feature')
+        for path in ('in/file', 'out/file'):
+            os.utime(r.write(path, b'new\n'), (1577880010,) * 2)
+        r.setup('commit', '-qam', 'change')
+        r.setup('checkout', '-q', 'main')
+        r.setup('update-index', f'--index-version={version}')
+        flag = '--cone' if cone else '--no-cone'
+        r.setup('sparse-checkout', 'set', flag, '--no-sparse-index', 'in')
+        if dirty:
+            os.utime(r.write('in/file', b'local\n'), (1577880020,) * 2)
+        yield step('merge', 'feature')
+        yield step('ls-files', '-t')
+        yield step('status', '--porcelain')
+        assert (r.root / 'in/file').read_bytes() == (b'local\n' if dirty else b'new\n')
+        assert not (r.root / 'out/file').exists()
+        assert r.setup('show', 'HEAD:out/file') == (b'base\n' if dirty else b'new\n')
+    return scenario
+
+
+def stash_blocked(version, cone):
+    def scenario(r):
+        for name in ('subdir/A', 'out/untouched', 'out/removeme', 'out/modified'):
+            os.utime(r.write(name, b'base\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        r.write('subdir/A', b'added\n')
+        r.write('out/addme', b'new\n')
+        r.write('out/modified', b'stash\n')
+        (r.root / 'out/removeme').unlink()
+        r.setup('add', 'out/addme')
+        r.setup('stash', 'push')
+        flag = '--cone' if cone else '--no-cone'
+        r.setup('sparse-checkout', 'set', flag, '--no-sparse-index', 'subdir')
+        os.utime(r.write('out/modified', b'in the way\n'), (1577880020,) * 2)
+        yield step('stash', 'apply')
+        yield step('ls-files', '-t')
+        assert (r.root / 'out/modified').read_bytes() == b'in the way\n'
+        assert (r.root / 'subdir/A').read_bytes() == b'base\n'
+        assert not (r.root / 'out/addme').exists()
+        assert not (r.root / 'out/removeme').exists()
+        assert not (r.root / 'out/untouched').exists()
+    return scenario
+
+
+def move_directory(version, form):
+    def scenario(r):
+        paths = ('sub/d', 'sub/dir/e', 'sub/dir2/e', 'outside/file', 'outside/nested/f')
+        for path in paths:
+            os.utime(r.write(path, b'base\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        if form == 'incoming':
+            r.setup('sparse-checkout', 'set', '--cone', 'sub')
+            yield step('mv', 'outside', 'sub')
+            yield step('mv', '--sparse', 'outside', 'sub')
+            assert (r.root / 'sub/outside/nested/f').read_bytes() == b'base\n'
+        else:
+            flag = '--cone' if form == 'cone' else '--no-cone'
+            r.setup('sparse-checkout', 'set', flag, 'sub/dir', 'sub2/dir')
+            for path in ('sub/d', 'sub/dir2/e'):
+                os.utime(r.write(path, b'local\n'), (1577880010,) * 2)
+            yield step('mv', 'sub', 'sub2')
+            yield step('mv', '--sparse', 'sub', 'sub2')
+            assert (r.root / 'sub2/dir2/e').read_bytes() == b'local\n'
+            assert not (r.root / 'sub').exists()
+        yield step('ls-files', '-t')
+        yield step('commit', '-qm', 'move directory')
+        yield step('status', '--porcelain')
+    return scenario
+
+
+def move_outgoing(version, form):
+    def scenario(r):
+        paths = ['sub/d', 'sub/dir/e', 'sub/dir/e2', 'sub/dir/e3', 'outside/file']
+        if form == 'overwrite':
+            paths.append('outside/dir/e2')
+        for name in paths:
+            os.utime(r.write(name, name.encode() + b'\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        r.setup('sparse-checkout', 'set', '--cone', 'sub')
+        (r.root / 'sub/dir/deep').mkdir()
+        if form == 'dirty':
+            for path in ('sub/dir/e2', 'sub/dir/e3'):
+                os.utime(r.write(path, b'local\n'), (1577880010,) * 2)
+        yield step('mv', 'sub/dir', 'outside')
+        yield step('mv', '--sparse', 'sub/dir', 'outside')
+        if form == 'overwrite':
+            assert (r.root / 'sub/dir/e').exists()
+            yield step('mv', '--sparse', '-f', 'sub/dir', 'outside')
+        assert not (r.root / 'sub/dir').exists()
+        assert not (r.root / 'outside/dir/e').exists()
+        if form == 'dirty':
+            assert (r.root / 'outside/dir/e2').read_bytes() == b'local\n'
+            assert (r.root / 'outside/dir/e3').read_bytes() == b'local\n'
+        yield step('ls-files', '-t')
+        yield step('commit', '-qm', 'move out')
+        assert r.setup('show', 'HEAD:outside/dir/e2') == b'sub/dir/e2\n'
+        yield step('status', '--porcelain')
+    return scenario
+
+
 def move_dirty(version):
     def scenario(r):
         for name in ('inside/a', 'outside/b'):
@@ -123,6 +265,29 @@ def move_sparse(version, cone):
             assert (r.root / 'outside/moved').read_bytes() == b'changed\n'
         yield step('ls-files', '-t')
         yield step('status', '--porcelain')
+    return scenario
+
+
+def index_objects(version):
+    def scenario(r):
+        for name in ('deep/a', 'folder1/a', 'other/b'):
+            r.write(name, name.encode() + b'\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'deep')
+        image = r.root / '.git/index'
+        before = image.read_bytes()
+        yield step('ls-files', 'deep/a')
+        yield step('cat-file', '-p', ':deep/a')
+        yield step('cat-file', '-p', ':folder1/a')
+        yield step('cat-file', '--batch', data=b':deep/a\n:folder1/a\n:other/b\n:folder1/a\n')
+        yield step('-c', 'advice.sparseIndexExpanded=false', 'cat-file', '-p', ':0:folder1/a')
+        yield step('cat-file', '-p', ':folder1/missing')
+        yield step('cat-file', '-p', ':1:folder1/a')
+        yield step('rev-parse', ':1:folder1/a')
+        yield step('rev-parse', ':folder1/a', ':other/b', ':deep/a')
+        assert image.read_bytes() == before
     return scenario
 
 
@@ -298,9 +463,12 @@ def read_patterns(version, collapsed):
         yield step('ls-files', '--sparse', '-t')
         assert (r.root / 'outside/b').read_bytes() == b'tracked\n'
         assert not (r.root / 'inside/a').exists()
-        r.write('.git/info/sparse-checkout', b'/*\n!/*/\n/inside/**\n')
-        yield step('read-tree', '-mu', 'HEAD')
-        yield step('ls-files', '-t')
+        for pattern in (b'!/inside/missing/*/', b'/inside/**', b'/inside/\n!/inside/*/\n/inside/'):
+            r.write('.git/info/sparse-checkout', b'/*\n!/*/\n' + pattern + b'\n')
+            yield step('read-tree', '-mu', 'HEAD')
+            yield step('ls-files', '-t')
+        r.write('.git/info/sparse-checkout', b'/*\n!/*/\n/inside/\n!/inside/*/\n/inside/\\*/\n')
+        yield step('sparse-checkout', 'list')
     return scenario
 
 
@@ -381,6 +549,66 @@ def checkout_skipped(version, collapsed):
         yield step('ls-files', '-t')
         yield step('-c', 'sparse.expectFilesOutsideOfPatterns=true', 'ls-files', '-t')
         assert (r.root / 'outside/b').read_bytes() == b'outside/b\n'
+    return scenario
+
+
+def staged_conversion(version, collapsed):
+    def scenario(r):
+        for path in ('top', 'in/file', 'out/file', 'other/file'):
+            os.utime(r.write(path, b'base\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        os.utime(r.write('out/added', b'staged only\n'), (1577880010,) * 2)
+        r.setup('add', 'out')
+        flag = '--sparse-index' if collapsed else '--no-sparse-index'
+        yield step('sparse-checkout', 'set', '--cone', flag, 'in')
+        yield step('ls-files', '--sparse', '-t')
+        assert not (r.root / 'out').exists()
+        yield step('sparse-checkout', 'disable')
+        assert (r.root / 'out/added').read_bytes() == b'staged only\n'
+        yield step('status', '--porcelain')
+    return scenario
+
+
+def grep_directory(version, collapsed):
+    def scenario(r):
+        for path in ('a', 'deep/a', 'folder1/a', 'folder1/sub/b', 'folder2/a', 'z'):
+            r.write(path, b'match ' + path.encode() + b'\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        flag = '--sparse-index' if collapsed else '--no-sparse-index'
+        r.setup('sparse-checkout', 'set', '--cone', flag, 'deep')
+        before = (r.root / '.git/index').read_bytes()
+        yield step('grep', 'match')
+        yield step('grep', 'match', '--', 'folder1/*')
+        yield step('grep', '--cached', 'match')
+        for spec in ('folder1/a', 'folder1/*', 'deep/a', 'deep/*', '*/a', 'folder1/missing'):
+            yield step('grep', '--cached', '-n', 'match', '--', spec)
+        yield step('-C', 'deep', 'grep', '--cached', 'match', '--', '../folder1/*')
+        assert (r.root / '.git/index').read_bytes() == before
+    return scenario
+
+
+def remove_patterns(version, collapsed):
+    def scenario(r):
+        for path in ('a', 'deep/a', 'deep/deeper/a', 'folder1/a', 'folder1/0/1', 'folder2/a'):
+            os.utime(r.write(path, b'base\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        flag = '--sparse-index' if collapsed else '--no-sparse-index'
+        r.setup('sparse-checkout', 'set', '--cone', flag, 'deep')
+        for args in (('folder1/a',), ('--cached', 'folder1/a'), ('folder1/*',),
+                     ('--sparse', 'folder1'), ('folder1/missing',), ('--sparse', 'folder1/a')):
+            yield step('rm', '-n', *args)
+        yield step('rm', 'deep/deep*')
+        yield step('rm', '--sparse', 'folder1/a*')
+        yield step('-c', 'advice.sparseIndexExpanded=false', 'rm', '*/a')
+        yield step('rm', '**a')
+        yield step('ls-files', '--sparse', '-t')
+        yield step('status', '--porcelain')
     return scenario
 
 
@@ -558,6 +786,18 @@ cases.update({
     for v in (2, 4) for state in ('dirty', 'missing')
 })
 cases.update({
+    f'sparse.staged-conversion.v{v}.{form}': staged_conversion(v, form == 'collapsed')
+    for v in (2, 4) for form in ('full', 'collapsed')
+})
+cases.update({
+    f'sparse.grep-directory.v{v}.{form}': grep_directory(v, form == 'collapsed')
+    for v in (2, 4) for form in ('full', 'collapsed')
+})
+cases.update({
+    f'sparse.rm-patterns.v{v}.{form}': remove_patterns(v, form == 'collapsed')
+    for v in (2, 4) for form in ('full', 'collapsed')
+})
+cases.update({
     f'sparse.rm-directory.v{v}.{form}': remove_directory(v, form == 'collapsed')
     for v in (2, 4) for form in ('full', 'collapsed')
 })
@@ -572,6 +812,7 @@ cases.update({f'split.write.v{v}': split_write(v) for v in (2, 4)})
 cases.update({f'split.cached.v{v}': cached_split(v) for v in (2, 4)})
 cases.update({f'sparse.sibling-refresh.v{v}': sibling_refresh(v) for v in (2, 4)})
 cases.update({f'sparse.explicit-outside.v{v}': explicit_outside(v) for v in (2, 4)})
+cases.update({f'sparse.index-objects.v{v}': index_objects(v) for v in (2, 4)})
 for v in (2, 4):
     for form, collapsed in [('full', False), ('collapsed', True)]:
         cases[f'sparse.intent-outside.v{v}.{form}'] = intent_outside(v, collapsed)
@@ -583,6 +824,26 @@ cases.update({
 })
 cases.update({f'sparse.mv.v{v}': move_outside(v) for v in (2, 4)})
 cases.update({f'sparse.dirty-move.v{v}': move_dirty(v) for v in (2, 4)})
+cases.update({
+    f'sparse.linked.v{v}.{form}.{mode}': linked_sparse(v, form, mode == 'detach')
+    for v in (2, 4) for form in ('pattern', 'full', 'collapsed') for mode in ('detach', 'branch')
+})
+cases.update({
+    f'sparse.fast-forward.v{v}.{form}.{state}': sparse_forward(v, form == 'cone', state == 'dirty')
+    for v in (2, 4) for form in ('cone', 'pattern') for state in ('clean', 'dirty')
+})
+cases.update({
+    f'sparse.stash-blocked.v{v}.{form}': stash_blocked(v, form == 'cone')
+    for v in (2, 4) for form in ('cone', 'pattern')
+})
+cases.update({
+    f'sparse.move-outgoing.v{v}.{form}': move_outgoing(v, form)
+    for v in (2, 4) for form in ('clean', 'dirty', 'overwrite')
+})
+cases.update({
+    f'sparse.move-directory.v{v}.{form}': move_directory(v, form)
+    for v in (2, 4) for form in ('cone', 'pattern', 'incoming')
+})
 cases.update({
     f'sparse.move.v{v}.{form}': move_sparse(v, form == 'cone')
     for v in (2, 4) for form in ('cone', 'pattern')

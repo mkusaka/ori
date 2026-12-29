@@ -79,6 +79,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--remove" => opts.remove = true,
             b"--replace" => opts.replace = true,
+            // Upstream runs the refresh callback immediately. Flags later
+            // on the command line cannot change its diagnostics or status.
+            b"-q" | b"--quiet" | b"--ignore-missing" | b"--unmerged" if matches!(opts.op, Operation::Refresh(_)) => {}
             b"-q" | b"--quiet" => opts.quiet = true,
             b"--ignore-missing" => opts.ignore_missing = true,
             b"--ignore-skip-worktree-entries" | b"--no-ignore-skip-worktree-entries" => {
@@ -524,7 +527,16 @@ fn work<H: HashKind>(
         let file = root.join(std::ffi::OsStr::from_bytes(&path));
         let tracked = entry.is_some();
         match std::fs::symlink_metadata(&file) {
-            Ok(m) if m.is_dir() => return Err(Error::unsupported("update-index directory")),
+            Ok(m) if m.is_dir() => {
+                if !opts.add
+                    || tracked
+                    || opts.chmod.is_some()
+                    || !file.join(".git").try_exists().map_err(|e| Error::io("inspect", &file, e))?
+                {
+                    return Err(Error::unsupported("update-index directory"));
+                }
+                check_collision(&base, &path, Operation::Work)?;
+            }
             Ok(m) if m.is_symlink() && !input::valid_link(RepoPath::new(&path)?, &ctx.repo.config)? => {
                 eprintln!("Ignoring path {}", String::from_utf8_lossy(&path));
                 continue;

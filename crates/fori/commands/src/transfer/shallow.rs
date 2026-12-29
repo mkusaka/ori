@@ -12,6 +12,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) fn revision(key: &[u8], raw: &[u8]) -> Result<Depth> {
+    if raw.is_empty() || raw.iter().any(u8::is_ascii_control) {
+        return Err(Error::invalid("invalid shallow revision"));
+    }
+    if key == b"--shallow-exclude" {
+        return Ok(Depth::Exclude(raw.to_vec()));
+    }
+    // A bare eight-digit number is below Git's timestamp threshold and
+    // too large for a date component. Approxidate leaves the clock at now.
+    let text = std::str::from_utf8(raw).map_err(|_| Error::invalid("invalid shallow date"))?;
+    let compact = raw.len() == 8 && !raw.starts_with(b"0") && raw.iter().all(u8::is_ascii_digit);
+    if compact && let Some(now) = std::env::var("GIT_TEST_DATE_NOW").ok().and_then(|v| v.parse().ok()) {
+        return Ok(Depth::Since(now));
+    }
+    let date =
+        fori_repo::parse_date(if compact { "" } else { text }).map_err(|_| Error::unsupported("shallow date"))?;
+    date.split_once(' ')
+        .and_then(|(seconds, _)| seconds.parse().ok())
+        .map(Depth::Since)
+        .ok_or_else(|| Error::invalid("invalid shallow date"))
+}
+
 pub(crate) fn number(raw: &[u8]) -> Result<NonZeroU32> {
     std::str::from_utf8(raw)
         .ok()
@@ -87,11 +109,14 @@ impl<H: HashKind> Boundary<H> {
         let mut present = Vec::new();
         store.probe(&added, &mut present)?;
         for (id, found) in added.into_iter().zip(present) {
-            if found && connected(store, id, &self.original, &[])? {
+            if found && reachable(store, id, &self.original, &[], None)? {
                 self.current.remove(&id);
             }
         }
         Ok(())
+    }
+    pub(super) fn connected(&self, store: &ObjectStore<H>, tip: Id<H>, haves: &[Id<H>]) -> Result<bool> {
+        reachable(store, tip, &self.original, haves, Some(&self.current))
     }
     pub(super) fn prepare_clone(&mut self, store: &ObjectStore<H>) -> Result<Publication<'_, H>> {
         // A shallow server advertises roots of unrelated branches as
@@ -158,11 +183,12 @@ impl<H: HashKind> Publication<'_, H> {
 
 // A previous shallow refusal can leave the entire pack dangling. Object
 // presence alone must not turn the next fetch into a successful ref update.
-pub(super) fn connected<H: HashKind>(
+fn reachable<H: HashKind>(
     store: &ObjectStore<H>,
     tip: Id<H>,
     original: &[Id<H>],
     haves: &[Id<H>],
+    incoming: Option<&BTreeSet<Id<H>>>,
 ) -> Result<bool> {
     use fori_history::{Peel, peel};
     let (commit, kind) = peel(store, tip, Peel::Tags, &mut Vec::new())?;
@@ -180,7 +206,9 @@ pub(super) fn connected<H: HashKind>(
         if haves.binary_search(&id).is_ok() || original.contains(&id) {
             continue;
         }
-        if !store.stored(&id)? {
+        // Even a parentless commit can be advertised as a new boundary.
+        // A complete pack does not authorize an implicit shallow update.
+        if incoming.is_some_and(|roots| roots.contains(&id)) || !store.stored(&id)? {
             return Ok(false);
         }
         pending.extend_from_slice(history.get(pos)?.parents);

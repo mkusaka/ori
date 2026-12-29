@@ -20,6 +20,7 @@ use std::{
 #[derive(Default)]
 struct Driver {
     function: Option<Function>,
+    algorithm: Option<(fori_diff::text::Algorithm<'static>, bool)>,
     command: Option<OsString>,
     trusted: bool,
     convert: Option<OsString>,
@@ -46,6 +47,7 @@ pub(super) struct Choice<'a> {
     convert: Option<&'a OsStr>,
     table: Option<&'a dyn crate::notes::cache::Cache>,
     pub(super) binary: Option<bool>,
+    pub(super) algorithm: Option<(fori_diff::text::Algorithm<'static>, bool)>,
 }
 
 impl<'a> Choice<'a> {
@@ -55,6 +57,10 @@ impl<'a> Choice<'a> {
             None => Ok(self.builtin),
         }
     }
+}
+
+pub(crate) fn function_patterns(key: &[u8], value: Option<&[u8]>) -> Result<Vec<String>> {
+    Function::new(key, value)?.patterns()
 }
 
 impl Drivers {
@@ -67,6 +73,16 @@ impl Drivers {
         root: &Path,
         external: bool,
         textconv: bool,
+    ) -> Result<Option<Box<Self>>> {
+        Self::build_with_attributes(ctx, cfg, root, external, textconv, None)
+    }
+    pub(super) fn build_with_attributes(
+        ctx: Option<&Context<'_>>,
+        cfg: &fori_repo::Config,
+        root: &Path,
+        external: bool,
+        textconv: bool,
+        source: Option<Attributes>,
     ) -> Result<Option<Box<Self>>> {
         let mut global = Driver::default();
         if external {
@@ -87,6 +103,10 @@ impl Drivers {
             let (name, field) = tail.split_at(dot);
             let program = || value.map(|s| OsStr::from_bytes(s).to_owned());
             match field {
+                b".algorithm" => {
+                    named.entry(name.to_vec()).or_default().algorithm =
+                        Some(super::options::algorithm(value.unwrap_or_default())?);
+                }
                 b".funcname" | b".xfuncname" => {
                     named.entry(name.to_vec()).or_default().function = Some(Function::new(key, value)?);
                 }
@@ -115,7 +135,8 @@ impl Drivers {
                 d.table = Some(crate::notes::cache::open(ctx, name, program.as_bytes())?);
             }
         }
-        if named.is_empty()
+        if source.is_none()
+            && named.is_empty()
             && global.command.is_none()
             && !root.join(".gitattributes").exists()
             && ctx.is_none_or(|ctx| !ctx.repo.layout.common_dir.join("info/attributes").exists())
@@ -123,7 +144,9 @@ impl Drivers {
         {
             return Ok(None);
         }
-        let attrs = if let Some(ctx) = ctx {
+        let attrs = if let Some(attrs) = source {
+            attrs
+        } else if let Some(ctx) = ctx {
             super::words::attributes(ctx)?
         } else {
             let mut attrs = Attributes::new(cfg.boolean("core.ignorecase", false)?);
@@ -150,7 +173,7 @@ impl Drivers {
             counter: Cell::new(0),
         })))
     }
-    pub(crate) fn convert_for_blame(
+    pub(crate) fn convert_for_display(
         &self,
         name: &[u8],
         data: &mut Vec<u8>,
@@ -181,6 +204,7 @@ impl Drivers {
             convert: None,
             table: None,
             binary: None,
+            algorithm: None,
             function: None,
             builtin: None,
         };
@@ -191,6 +215,7 @@ impl Drivers {
                 choice.builtin = fori_diff::text::Drivers::builtin(name);
                 if let Some(driver) = self.named.get(name) {
                     choice.function = driver.function.as_ref();
+                    choice.algorithm = driver.algorithm;
                     if driver.command.is_some() {
                         choice.ext = driver;
                     }
@@ -296,7 +321,7 @@ impl Choice<'_> {
         self.drivers.counter.set(count);
         cmd.env("GIT_DIFF_PATH_COUNTER", count.to_string())
             .env("GIT_DIFF_PATH_TOTAL", self.drivers.total.get().to_string())
-            .arg(OsStr::from_bytes(old));
+            .arg(OsStr::from_bytes(opts.display_path(old)));
         let mut inputs = Vec::new();
         if pair.status != b'U' {
             for (item, name, bytes, work) in [
@@ -314,7 +339,7 @@ impl Choice<'_> {
                 inputs.push(input);
             }
             if old != file.path {
-                cmd.arg(OsStr::from_bytes(file.path));
+                cmd.arg(OsStr::from_bytes(opts.display_path(file.path)));
             }
         }
         let result = child::capture(cmd, b"")?;

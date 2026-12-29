@@ -151,9 +151,10 @@ impl<H: HashKind> Walk<'_, '_, H> {
     /// Limit an initial date queue to its explicit tips. Equal priorities
     /// preserve the insertion ordinal for --no-walk=unsorted.
     pub fn tips_only(&mut self, sorted: bool) -> Result<()> {
-        if self.options.order != Order::Default || !self.options.paths.is_empty() || self.history.tree_filter.is_some()
-        {
-            return Err(Error::unsupported("ordered or path-limited no-walk"));
+        // Paths still decide whether each explicit tip is shown. Only
+        // following its parents is disabled; ordered walks seed a different queue.
+        if self.options.order != Order::Default {
+            return Err(Error::refused("--no-walk with explicit commit ordering"));
         }
         self.tips_only = true;
         if !sorted {

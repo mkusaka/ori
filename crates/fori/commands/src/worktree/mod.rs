@@ -1,12 +1,12 @@
 //! Worktree registrations live in the common directory. Read HEAD through
 //! scoped reference names, never by parsing a per-worktree HEAD file.
 use crate::{Context, ExitStatus, effects::refs, output_error};
-use fori_core::{Error, FileMode, Format, HashKind, Id, Result, Sha1, Sha256, TempFile};
+use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_refs::{RefName, RefStore, Target};
 use std::{
     ffi::{OsStr, OsString},
     fs,
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Read},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -20,6 +20,12 @@ pub(crate) struct Registration {
     pub(crate) head: Vec<u8>,
     main: bool,
     pub(crate) bare: bool,
+}
+
+impl Registration {
+    pub(crate) fn is_main(&self) -> bool {
+        self.main
+    }
 }
 
 pub(crate) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -326,28 +332,6 @@ fn lock(ctx: &Context<'_>, args: &[OsString], acquire: bool) -> Result<ExitStatu
     let trees = registrations(ctx)?;
     let wt = manage::lookup(ctx, &trees, name)?;
     let label = name.to_string_lossy();
-    if wt.main {
-        return Err(Error::invalid("The main working tree cannot be locked or unlocked"));
-    }
-    let path = wt.dir.join("locked");
-    let old = read(&path)?;
-    if acquire {
-        if let Some(old) = old.as_deref().map(<[u8]>::trim_ascii) {
-            let extra =
-                if old.is_empty() { String::new() } else { format!(", reason: {}", String::from_utf8_lossy(old)) };
-            return Err(Error::invalid(format!("'{label}' is already locked{extra}")));
-        }
-        let mut file = TempFile::new(&wt.dir, FileMode::Normal)?;
-        file.write_all(reason).map_err(|e| Error::io("write worktree lock", &path, e))?;
-        if !reason.is_empty() && !reason.ends_with(b"\n") {
-            file.write_all(b"\n").map_err(|e| Error::io("write worktree lock", &path, e))?;
-        }
-        file.persist_new(&path)?;
-    } else {
-        if old.is_none() {
-            return Err(Error::invalid(format!("'{label}' is not locked")));
-        }
-        fs::remove_file(&path).map_err(|e| Error::io("unlock worktree", &path, e))?;
-    }
+    wt.marker(acquire, reason, &label)?;
     Ok(ExitStatus::Success)
 }

@@ -61,11 +61,14 @@ fn verify<H: HashKind>(
     mut format: Option<&mut VerifiedFormat<'_>>,
 ) -> Result<ExitStatus> {
     let objects = ctx.objects::<H>()?;
+    // The logical ID is still used for formatting, but a signature must
+    // cover the bytes Git actually reads, including a replacement.
+    let replacements = crate::ranges::replacements::<H>(ctx)?;
     // Resolve unsupported revision syntax before any verifier runs.
     let mut ids = Vec::with_capacity(names.len());
     for name in names {
         ids.push(match revision::resolve::<H>(ctx, name) {
-            Ok(revision) => Some(revision.id),
+            Ok(revision) => Some((revision.id, replacements.resolve(revision.id)?)),
             Err(e) if matches!(e.reason(), Reason::Unsupported(_)) => return Err(e),
             Err(_) => None,
         });
@@ -74,12 +77,12 @@ fn verify<H: HashKind>(
     let mut status = ExitStatus::Success;
     for (&input, id) in names.iter().zip(ids) {
         let name = String::from_utf8_lossy(input);
-        let Some(id) = id else {
+        let Some((id, physical)) = id else {
             let _ = writeln!(io::stderr(), "error: {} '{name}' not found.", kind.name());
             status = ExitStatus::Failure;
             continue;
         };
-        let Ok(actual) = objects.read(&id, &mut raw) else {
+        let Ok(actual) = objects.read(&physical, &mut raw) else {
             let _ = writeln!(io::stderr(), "error: {name}: unable to read file.");
             status = ExitStatus::Failure;
             continue;

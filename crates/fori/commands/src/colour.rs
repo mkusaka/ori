@@ -9,6 +9,7 @@ type Slot = (Vec<u8>, Vec<u8>);
 pub(crate) struct Palette {
     enabled: bool,
     automatic: bool,
+    interactive: bool,
     slots: Option<Arc<[Slot]>>,
 }
 
@@ -22,8 +23,9 @@ impl Palette {
         let key = format!("color.{group}");
         let pager = env::var_os("GIT_PAGER_IN_USE")
             .is_some_and(|v| fori_repo::config_boolean(Some(v.as_encoded_bytes())).unwrap_or(false));
-        let automatic = ((!paging && std::io::stdout().is_terminal())
-            || (paging || pager) && config.boolean("color.pager", true)?)
+        let terminal = !paging && std::io::stdout().is_terminal();
+        let interactive = terminal || paging || pager;
+        let automatic = (terminal || (paging || pager) && config.boolean("color.pager", true)?)
             && env::var_os("TERM").is_some_and(|term| term != "dumb");
         let group_value = config.raw(&key).or_else(|| if group == "diff" { config.raw("diff.color") } else { None });
         let enabled = match group_value.or_else(|| config.raw("color.ui")) {
@@ -60,11 +62,15 @@ impl Palette {
             slots.push((slot.to_vec(), parse(value)?));
         }
         let slots = (!slots.is_empty()).then(|| Arc::from(slots));
-        Ok(Palette { enabled, automatic, slots })
+        Ok(Palette { enabled, automatic, interactive, slots })
     }
 }
 
 impl Palette {
+    /// Decoration follows the output destination even when TERM or color.pager disables colour.
+    pub(crate) fn interactive(&self) -> bool {
+        self.interactive
+    }
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
     }

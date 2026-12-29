@@ -20,6 +20,14 @@ impl<'a> Filter<'a> {
         Some(Self { bits, hashes, version })
     }
 
+    pub(super) fn bytes(self) -> &'a [u8] {
+        self.bits
+    }
+
+    pub(super) fn hashes(self) -> u32 {
+        self.hashes
+    }
+
     pub fn version(self) -> u32 {
         self.version
     }

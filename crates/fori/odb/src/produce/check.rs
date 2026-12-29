@@ -4,7 +4,7 @@
 use super::invalid;
 use crate::{
     PackIndex, ReceivedPack,
-    index::PackStamp,
+    index::{PackStamp, RepackSource},
     pack::{self, Entry},
     receive::Row,
 };
@@ -13,6 +13,7 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read},
     ops::Deref,
+    os::unix::fs::FileExt,
     path::Path,
 };
 
@@ -23,6 +24,7 @@ const BLOCK: usize = 256 << 10;
 pub struct RepackReceipt<H: HashKind> {
     installed: ReceivedPack<H>,
     rows: Id<H>,
+    published: Option<PackStamp>,
 }
 impl<H: HashKind> Deref for RepackReceipt<H> {
     type Target = ReceivedPack<H>;
@@ -38,8 +40,8 @@ impl<H: HashKind> RepackReceipt<H> {
         }
         hash.finish()
     }
-    pub(super) fn new(installed: ReceivedPack<H>, rows: Id<H>) -> Self {
-        Self { installed, rows }
+    pub(super) fn new(installed: ReceivedPack<H>, rows: Id<H>, published: Option<PackStamp>) -> Self {
+        Self { installed, rows, published }
     }
     pub(super) fn into_pack(self) -> ReceivedPack<H> {
         self.installed
@@ -79,22 +81,7 @@ fn member<H: HashKind>(input: &mut impl BufRead, start: u64, len: u64, path: &Pa
         input.read_exact(bytes).map_err(io)?;
         (&*bytes, 0)
     };
-    let mut raw = bytes;
-    let (entry, size) = pack::header::<H>(&mut raw, start)?;
-    let compressed = len - (bytes.len() - raw.len()) as u64;
-    // A zlib stream has a header, deflate blocks and Adler32.
-    // Even backreferences cannot emit over 1032 bytes per byte.
-    let &[cmf, flags] = raw.first_chunk::<2>().ok_or_else(invalid)?;
-    if compressed < 8
-        || size > compressed.saturating_mul(1032)
-        || cmf & 15 != 8
-        || cmf >> 4 > 7
-        || flags & 32 != 0
-        || !u16::from_be_bytes([cmf, flags]).is_multiple_of(31)
-        || !matches!(entry, Entry::Whole(_)) && size < 2
-    {
-        return Err(invalid());
-    }
+    let entry = classify::<H>(bytes, start, len)?;
     let mut crc = crc32fast::Hasher::new();
     crc.update(bytes);
     let mut remaining = len - bytes.len() as u64;
@@ -112,13 +99,33 @@ fn member<H: HashKind>(input: &mut impl BufRead, start: u64, len: u64, path: &Pa
     Ok((entry, crc.finalize()))
 }
 
+fn classify<H: HashKind>(bytes: &[u8], start: u64, len: u64) -> Result<Entry<H>> {
+    let mut raw = bytes;
+    let (entry, size) = pack::header::<H>(&mut raw, start)?;
+    let compressed = len - (bytes.len() - raw.len()) as u64;
+    // A zlib stream has a header, deflate blocks and Adler32.
+    // Even backreferences cannot emit over 1032 bytes per byte.
+    let &[cmf, flags] = raw.first_chunk::<2>().ok_or_else(invalid)?;
+    if compressed < 8
+        || size > compressed.saturating_mul(1032)
+        || cmf & 15 != 8
+        || cmf >> 4 > 7
+        || flags & 32 != 0
+        || !u16::from_be_bytes([cmf, flags]).is_multiple_of(31)
+        || !matches!(entry, Entry::Whole(_)) && size < 2
+    {
+        return Err(invalid());
+    }
+    Ok(entry)
+}
+
 impl<H: HashKind> PackIndex<H> {
     fn stamp(&self, file: &File) -> Result<PackStamp> {
         file.metadata().map(PackStamp::from).map_err(|e| Error::io("stat", &self.path, e))
     }
     pub(super) fn check_pinned(&self, file: &File) -> Result<()> {
-        if let Some((stamp, _)) = self.repack.get() {
-            if *stamp != self.stamp(file)? {
+        if let Some(source) = self.repack.get() {
+            if source.stamp != self.stamp(file)? {
                 return Err(Error::corrupt("repack source changed"));
             }
             return Ok(());
@@ -126,10 +133,28 @@ impl<H: HashKind> PackIndex<H> {
         self.verify_file(file)
     }
 
+    /// Prepare a tentative repack walk, never a retirement proof.
+    pub fn prepare_repack_source(&self) -> Result<()> {
+        self.inspect_source(false)
+    }
+
+    /// The caller must additionally guard both the pack and index identities.
+    pub fn repack_source_checked(&self) -> bool {
+        self.repack_complete.get().is_some()
+            || self
+                .verified
+                .get()
+                .is_some_and(|(stamp, _)| self.repack.get().is_none_or(|source| source.stamp == *stamp))
+    }
+
     /// Check every source member, even ones that will not be copied. The
     /// caller guards the pack and index identities through the walk and
-    /// retirement. Only a CRC-checked chain can supply a type hint.
+    /// retirement. Only a checked chain can supply a confirmed kind.
     pub fn verify_repack_source(&self) -> Result<()> {
+        self.inspect_source(true)
+    }
+
+    fn inspect_source(&self, verify: bool) -> Result<()> {
         let _phase = fori_core::trace::region("fori-repack", "source-check");
         if self.count() == 0 || self.crc(0)?.is_none() {
             return self.verify_contents();
@@ -143,7 +168,9 @@ impl<H: HashKind> PackIndex<H> {
         let io = |e| Error::io("read", &self.path, e);
         let end = file.metadata().map_err(io)?.len().checked_sub(H::LEN as u64).ok_or_else(invalid)?;
         let mut digest = H::File::default();
-        let mut input = BufReader::with_capacity(BLOCK, Hashing::<H> { file: (&file).take(end), digest: &mut digest });
+        let capacity = if verify { BLOCK } else { 12 };
+        let mut input =
+            BufReader::with_capacity(capacity, Hashing::<H> { file: (&file).take(end), digest: &mut digest });
         let mut header = [0; 12];
         input.read_exact(&mut header).map_err(io)?;
         if !matches!(header.get(..8), Some(b"PACK\0\0\0\x02" | b"PACK\0\0\0\x03"))
@@ -152,16 +179,36 @@ impl<H: HashKind> PackIndex<H> {
         {
             return Err(invalid());
         }
-        // Every row is assigned once. A delta may consult only an earlier
-        // row, and nothing escapes until the entire pack checks out.
+        // For tentative selection coalesce nearby headers and skip large
+        // bodies. No digest or CRC proof escapes this abbreviated scan.
+        let mut page = vec![0; if verify { 0 } else { 16 << 10 }];
+        let mut origin = 0;
+        let mut limit = 0;
+        // Every row is assigned once. A delta can only consult an earlier row.
         let mut kinds = vec![ObjectKind::Blob; self.count()];
+        // Saturation simply disqualifies a complete-run copy.
+        let mut depths = vec![0u8; self.count()];
+        let (mut max_depth, mut deltas) = (0, 0);
         for (rank, &(start, row)) in order.iter().enumerate() {
             let next = order.get(rank + 1).map_or(end, |r| r.0);
             let len = next.checked_sub(start).filter(|&n| n > 0 && next <= end).ok_or_else(invalid)?;
-            let (entry, crc) = member::<H>(&mut input, start, len, &self.path)?;
-            if Some(crc) != self.crc(row)? {
-                return Err(Error::corrupt("bad packed object CRC"));
-            }
+            let entry = if verify {
+                let (entry, crc) = member::<H>(&mut input, start, len, &self.path)?;
+                if Some(crc) != self.crc(row)? {
+                    return Err(Error::corrupt("bad packed object CRC"));
+                }
+                entry
+            } else {
+                let need = len.min(64);
+                if start + need > limit {
+                    origin = start;
+                    let n = (end - start).min(page.len() as u64) as usize;
+                    file.read_exact_at(page.get_mut(..n).ok_or_else(invalid)?, start).map_err(io)?;
+                    limit = start + n as u64;
+                }
+                let at = (start - origin) as usize;
+                classify::<H>(page.get(at..at + need as usize).ok_or_else(invalid)?, start, len)?
+            };
             let kind = match entry {
                 Entry::Whole(kind) => kind,
                 delta => {
@@ -177,22 +224,29 @@ impl<H: HashKind> PackIndex<H> {
                     }
                     let pos = order.binary_search_by_key(&base, |r| r.0).map_err(|_| invalid())?;
                     let parent = order.get(pos).ok_or_else(invalid)?.1;
+                    let depth = depths.get(parent).ok_or_else(invalid)?.saturating_add(1);
+                    *depths.get_mut(row).ok_or_else(invalid)? = depth;
+                    max_depth = max_depth.max(depth);
+                    deltas += 1;
                     *kinds.get(parent).ok_or_else(invalid)?
                 }
             };
             *kinds.get_mut(row).ok_or_else(invalid)? = kind;
         }
         let mut trailer = H::Bytes::default();
-        (&file).read_exact(trailer.as_mut()).map_err(io)?;
-        if digest.finish() != self.checksum()
+        file.read_exact_at(trailer.as_mut(), end).map_err(io)?;
+        if verify && digest.finish() != self.checksum()
             || trailer.as_ref() != self.checksum().as_bytes()
             || before != self.stamp(&file)?
         {
             return Err(invalid());
         }
-        let (stamp, _) = self.repack.get_or_init(|| (before, kinds));
-        if *stamp != self.stamp(&file)? {
+        let source = self.repack.get_or_init(|| RepackSource { stamp: before, kinds, max_depth, deltas });
+        if source.stamp != self.stamp(&file)? {
             return Err(invalid());
+        }
+        if verify {
+            self.repack_complete.get_or_init(|| ());
         }
         Ok(())
     }
@@ -218,6 +272,11 @@ impl<H: HashKind> PackIndex<H> {
         }
         let mut file = File::open(&self.path).map_err(|e| Error::io("open", &self.path, e))?;
         let before = self.stamp(&file)?;
+        // Only the exact file whose bytes the writer hashed may use the
+        // receipt directly. An adopted pack still needs an independent read.
+        if receipt.published.as_ref() == Some(&before) {
+            return Ok(());
+        }
         let io = |e| Error::io("read", &self.path, e);
         let mut remaining = file.metadata().map_err(io)?.len().checked_sub(H::LEN as u64).ok_or_else(invalid)?;
         let mut digest = H::File::default();

@@ -84,6 +84,8 @@ impl Stamp {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Verification {
     Unchecked,
+    // Placement hints only. A joined copy must still prove all source bytes.
+    Prepared,
     // A source CRC/header scan alone never authorizes removing a duplicate.
     RepackSource,
     // The installed pack and index matched a receipt from this producer.
@@ -116,7 +118,19 @@ impl<H: HashKind> Pack<H> {
         matches!(self.verification, Verification::Full | Verification::RepackOutput) && self.unchanged()
     }
     pub(super) fn source_unchanged(&self) -> bool {
-        matches!(self.verification, Verification::Full | Verification::RepackSource) && self.unchanged()
+        (matches!(self.verification, Verification::Full | Verification::RepackSource)
+            || self.prepared() && self.catalog.repack_source_checked())
+            && self.unchanged()
+    }
+    pub(super) fn prepare_source(&mut self) -> Result<()> {
+        let result = self.catalog.prepare_repack_source();
+        self.record(Verification::Prepared, result)
+    }
+    pub(super) fn prepared(&self) -> bool {
+        matches!(self.verification, Verification::Prepared)
+    }
+    pub(super) fn planned_unchanged(&self) -> bool {
+        if self.prepared() { self.unchanged() } else { self.source_unchanged() }
     }
     pub(super) fn verify(&mut self) -> Result<()> {
         if self.verification == Verification::Full {

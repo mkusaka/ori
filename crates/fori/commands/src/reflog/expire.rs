@@ -28,6 +28,15 @@ fn date(raw: &[u8], now: u64, option: Option<&str>) -> Result<u64> {
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(unsupported)?;
     let Some(unit) = it.next() else { return Ok(n) };
+    // Raw Git timestamps already count UTC seconds; the signed offset is display-only.
+    if let [b'+' | b'-', digits @ ..] = unit
+        && digits.len() == 4
+        && digits.iter().all(u8::is_ascii_digit)
+        && it.clone().next().is_none()
+        && (100_000_000..=4_102_444_799).contains(&n)
+    {
+        return Ok(n);
+    }
     let seconds =
         |unit: &[u8]| fori_repo::unit_seconds(unit.strip_suffix(b"s").unwrap_or(unit)).ok_or_else(unsupported);
     let first = n.saturating_mul(seconds(unit)?);

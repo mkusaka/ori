@@ -16,6 +16,8 @@ pub(crate) type Downloads = std::collections::BTreeMap<std::path::PathBuf, std::
 #[derive(Clone, Copy)]
 pub(crate) enum Phase<'a> {
     Root,
+    // Submodule update plans descendants separately against the incoming gitlinks.
+    CheckLocal,
     Check(usize, Option<&'a Downloads>),
     Apply(usize, Option<&'a Pull<'a>>),
     Pull(&'a Pull<'a>),
@@ -300,7 +302,7 @@ impl<'a, H: HashKind> Batch<'a, H> {
             Phase::Root => (0, None),
             Phase::Pull(report) => (0, Some(report)),
             Phase::Apply(n, report) => (n, report),
-            Phase::Check(..) => return Err(Error::invalid("unexpected submodule apply")),
+            Phase::CheckLocal | Phase::Check(..) => return Err(Error::invalid("unexpected submodule apply")),
         };
         for task in &self.moves {
             if let Some(pointer) = &task.pointer {

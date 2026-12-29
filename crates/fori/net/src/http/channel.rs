@@ -21,29 +21,7 @@ fn start_response(
     child: &mut Upload,
     login: &mut Option<Box<dyn crate::http_settings::Credentials>>,
 ) -> io::Result<()> {
-    loop {
-        let mut marker = [0];
-        child.output.read_exact(&mut marker)?;
-        if marker == [0] {
-            return Ok(());
-        }
-        let handler = login.as_mut().ok_or_else(|| crate::invalid("missing credential handler"))?;
-        match marker {
-            [1] => {
-                let mut challenge = Vec::new();
-                Entity::new(&mut child.output).take(65537).read_to_end(&mut challenge)?;
-                if challenge.len() > 65536 {
-                    return Err(crate::invalid("HTTP challenge too large"));
-                }
-                let credentials = handler.fill(&challenge)?;
-                let mut frame = Frames(&mut child.input);
-                frame.write_all(&credentials)?;
-                frame.end()?;
-            }
-            [2] | [3] => handler.finish(marker == [2])?,
-            _ => return Err(crate::invalid("invalid HTTP control message")),
-        }
-    }
+    crate::http_frames::start_response(&mut child.output, &mut child.input, login)
 }
 
 impl crate::http_settings::Settings {

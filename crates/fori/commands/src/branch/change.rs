@@ -1,3 +1,4 @@
+mod merged;
 mod relocate;
 pub(crate) mod tracking;
 use crate::{Context, ExitStatus, config, effects::refs, ranges, revision};
@@ -30,6 +31,9 @@ pub(super) fn handles(args: &[OsString]) -> bool {
         match arg.as_bytes() {
             b"--list" | b"--show-current" | b"--all" | b"--remotes" => list = true,
             b"--delete"
+            | b"--set-upstream"
+            | b"--dry-run"
+            | b"--delete-merged"
             | b"--move"
             | b"--copy"
             | b"--edit-description"
@@ -38,7 +42,12 @@ pub(super) fn handles(args: &[OsString]) -> bool {
             | b"--track"
             | b"--no-track"
             | b"--create-reflog" => return true,
-            opt if opt.starts_with(b"--set-upstream-to") || opt.starts_with(b"--track=") => return true,
+            opt if opt.starts_with(b"--set-upstream-to")
+                || opt.starts_with(b"--track=")
+                || opt.starts_with(b"--delete-merged=") =>
+            {
+                return true;
+            }
             opt if opt.starts_with(b"--") && opt != b"--" => list = true,
             [b'-', flags @ ..] => {
                 if flags.iter().any(|c| b"dDmMcCftu".contains(c)) {
@@ -55,6 +64,8 @@ pub(super) fn handles(args: &[OsString]) -> bool {
 #[derive(Default)]
 struct Options<'a> {
     delete: bool,
+    merged: Vec<&'a [u8]>,
+    dry: bool,
     rename: bool,
     copy: bool,
     force: bool,
@@ -77,6 +88,21 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 break;
             }
             b"--delete" => opts.delete = true,
+            b"--set-upstream" => {
+                return Err(Error::invalid(
+                    "the '--set-upstream' option is no longer supported. Please use '--track' or '--set-upstream-to' instead.",
+                ));
+            }
+            b"--list" => return Err(Error::invalid("options for listing and changing branches are incompatible")),
+            b"--dry-run" => opts.dry = true,
+            b"--delete-merged" => {
+                let Some(pattern) = args.next() else {
+                    eprintln!("error: option `delete-merged' requires a value");
+                    return Ok(ExitStatus::Usage);
+                };
+                opts.merged.push(pattern);
+            }
+            _ if let Some(pattern) = arg.strip_prefix(b"--delete-merged=") => opts.merged.push(pattern),
             b"--copy" => opts.copy = true,
             b"--move" => opts.rename = true,
             b"--force" => opts.force = true,
@@ -152,6 +178,12 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
         return Err(Error::invalid("branch name required"));
     }
     let store = refs::store::<H>(ctx)?;
+    if !opts.merged.is_empty() {
+        return merged::run(ctx, &*store, opts);
+    }
+    if opts.dry {
+        return Err(Error::invalid("--dry-run requires --delete-merged"));
+    }
     if opts.rename || opts.copy {
         if opts.rename == opts.copy
             || opts.describe

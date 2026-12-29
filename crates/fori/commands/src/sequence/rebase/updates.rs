@@ -32,6 +32,38 @@ fn name(raw: &[u8]) -> Result<RefName<'_>> {
     }
     RefName::new(raw)
 }
+/// Autosquash moves only the fold instruction. Branch checkpoints remain
+/// at their original positions, after any folds that moved into the group.
+pub(super) fn reorder<H: HashKind>(
+    ids: &[Id<H>],
+    steps: &[super::fold::Step<H>],
+    mut refs: Decorations<H>,
+) -> Decorations<H> {
+    let mut ends = BTreeMap::new();
+    let mut end = None;
+    for step in steps.iter().rev() {
+        let last = *end.get_or_insert(step.id);
+        if step.mode == super::fold::Mode::Pick {
+            ends.insert(step.id, last);
+            end = None;
+        }
+    }
+    let mut placed = Decorations::new();
+    let mut current = None;
+    for id in ids {
+        if let Some(last) = ends.get(id) {
+            current = Some(*last);
+        }
+        if let (Some(last), Some(names)) = (current, refs.remove(id)) {
+            placed.entry(last).or_default().extend(names.into_iter().rev());
+        }
+    }
+    for names in placed.values_mut() {
+        names.reverse();
+    }
+    placed
+}
+
 impl<H: HashKind> Updates<H> {
     pub(super) fn prepare(
         ctx: &Context<'_>,
@@ -51,9 +83,11 @@ impl<H: HashKind> Updates<H> {
                 }
             }
         }
-        for i in 0..journal.count() {
+        let mut remaining = BTreeSet::new();
+        for i in journal.completed..journal.count() {
             let line = journal.line(i)?;
             let Some(key) = line.strip_prefix(b"update-ref ").or_else(|| line.strip_prefix(b"u ")) else { continue };
+            remaining.insert(key);
             if updates.contains_key(key) {
                 continue;
             }
@@ -63,7 +97,22 @@ impl<H: HashKind> Updates<H> {
             }
             updates.insert(key.to_vec(), (target.id.unwrap_or_else(Id::null), Id::null()));
         }
+        // Once a checkpoint has run its recorded value survives subsequent
+        // edits. A deleted pending instruction no longer reserves the branch.
+        updates.retain(|key, (_, after)| !after.is_null() || remaining.contains(key.as_slice()));
         Ok(Self(updates))
+    }
+    pub(super) fn edit(ctx: &Context<'_>, todo: &[u8]) -> Result<()> {
+        let dir = ctx.repo.layout.git_dir.join("rebase-merge");
+        let saved = crate::sequence::resume::read(&dir, "update-refs")?;
+        if saved.is_none() && !todo.split(|&b| b == b'\n').any(|line| line.starts_with(b"update-ref ")) {
+            return Ok(());
+        }
+        let store = crate::effects::refs::store::<H>(ctx)?;
+        let (journal, _, _) =
+            Journal::resume::<H>(crate::sequence::resume::read(&dir, "done")?.unwrap_or_default(), todo)?;
+        let next = Self::prepare(ctx, &*store, &journal, saved.as_deref())?;
+        if next.0.is_empty() { state::discard(ctx, "rebase-merge/update-refs") } else { next.save(ctx) }
     }
     pub(super) fn save(&self, ctx: &Context<'_>) -> Result<()> {
         if self.0.is_empty() {
@@ -83,22 +132,35 @@ impl<H: HashKind> Updates<H> {
         entry.1 = tip;
         self.save(ctx)
     }
-    pub(super) fn finish(self, ctx: &Context<'_>, store: &dyn RefStore<H>, quiet: bool) -> Result<()> {
-        let mut any = false;
+    pub(super) fn finish(self, ctx: &Context<'_>, store: &dyn RefStore<H>, quiet: bool) -> bool {
+        let mut updated = Vec::new();
+        let mut failed = Vec::new();
         for (key, (old, new)) in self.0 {
             if new.is_null() {
                 continue;
             }
             let expect = if old.is_null() { Expected::Missing } else { Expected::Id(old) };
-            update(ctx, store, &key, expect, Change::Set(new), b"rewritten during rebase")?;
-            if !quiet {
-                if !any {
-                    eprintln!("Updated the following refs with --update-refs:");
+            // Each ref has its own CAS. Failure must not suppress later updates.
+            match update(ctx, store, &key, expect, Change::Set(new), b"rewritten during rebase") {
+                Ok(()) => updated.push(key),
+                Err(error) => {
+                    eprintln!("error: update_ref failed for ref '{}': {error}", String::from_utf8_lossy(&key));
+                    failed.push(key);
                 }
+            }
+        }
+        if !quiet && (!updated.is_empty() || !failed.is_empty()) {
+            eprintln!("Updated the following refs with --update-refs:");
+            for key in updated {
                 eprintln!("\t{}", String::from_utf8_lossy(&key));
             }
-            any = true;
+            if !failed.is_empty() {
+                eprintln!("Failed to update the following refs with --update-refs:");
+                for key in &failed {
+                    eprintln!("\t{}", String::from_utf8_lossy(key));
+                }
+            }
         }
-        Ok(())
+        failed.is_empty()
     }
 }

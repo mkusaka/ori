@@ -110,6 +110,15 @@ class Measurement(unittest.TestCase):
             with self.assertRaises(ValueError):
                 shards.plan(mode, "bad")
 
+    def test_symbol_order(self):
+        import symbol_order
+
+        symbols = symbol_order.addresses(
+            ["   U undefined", "0a t a", "02 T b", "09 d data", "12 t c"]
+        )
+        profiles = [["fn=a", "fn=c", "fn=b", "fn=a", "fn=data"], ["fn=c", "fn=??"]]
+        self.assertEqual(symbol_order.ordering(symbols, profiles), ["c", "b", "a"])
+
     def test_status_replicas(self):
         self.assertEqual(len(shards.runners("main")), 10)
         self.assertEqual(len(shards.runners("fori-ci/bench-apfs-1")), 1)

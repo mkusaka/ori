@@ -61,6 +61,79 @@ def quiet_checkout(r):
         del r.env['GIT_TRACE_PACKET']
 
 
+def archive_filter(r):
+    from .switch import delay_driver
+    r.write('.gitattributes', b'*.delayed filter=test\n*.upper filter=upper\n')
+    r.write('dir/one.delayed', b'first\n')
+    r.write('dir/two.delayed', b'second\n')
+    r.write('dir/three.upper', b'transform me\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'filtered')
+    r.setup('config', 'filter.upper.smudge', 'tr a-z A-Z')
+    delay_driver(r)
+    r.env['GIT_TRACE_PACKET'] = '/dev/null'
+    try:
+        for rev in ('main', r.setup('rev-parse', 'HEAD^{tree}').strip().decode()):
+            oid = r.setup('rev-parse', rev).strip()
+            yield step('archive', '--mtime=@1700000000', '--prefix=src/', rev)
+            log = r.root/'protocol'
+            lines = log.read_bytes().splitlines()
+            assert lines.count(b'treeish='+oid) == 2 and b'can-delay=1' not in lines, lines
+            assert lines.count(b'ref=refs/heads/main') == (2 if rev == 'main' else 0), lines
+            assert b'pathname=dir/one.delayed' in lines, lines
+            log.unlink()
+    finally:
+        del r.env['GIT_TRACE_PACKET']
+
+
+def update_filter(r, mode):
+    from .switch import delay_driver
+    r.write('.gitattributes', b'*.delayed filter=test\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('branch', 'empty')
+    r.write('one.delayed', b'content\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'filtered')
+    head = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('checkout', '-q', 'empty')
+    delay_driver(r)
+    r.env['GIT_TRACE_PACKET'] = '/dev/null'
+    try:
+        if mode == 'merge':
+            yield step('merge', '-q', 'main')
+        else:
+            yield step('reset', '-q', '--hard', 'main' if mode == 'branch' else head.decode())
+        lines = (r.root/'protocol').read_bytes().splitlines()
+        assert lines.count(b'treeish='+head) == 2, lines
+        assert [s for s in lines if s.startswith(b'ref=')] == ([b'ref=refs/heads/main']*2 if mode == 'branch' else [])
+    finally:
+        del r.env['GIT_TRACE_PACKET']
+
+
+def rebase_filter(r):
+    from .switch import delay_driver
+    r.write('.gitattributes', b'*.delayed filter=test\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('branch', 'empty')
+    r.write('one.delayed', b'content\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'filtered')
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    head = r.setup('rev-parse', 'HEAD').strip()
+    name = r.setup('symbolic-ref', 'HEAD').strip()
+    r.setup('checkout', '-q', 'empty')
+    delay_driver(r)
+    r.env['GIT_TRACE_PACKET'] = '/dev/null'
+    try:
+        yield step('rebase', '--onto', 'empty', 'main^^', 'main')
+        lines = (r.root/'protocol').read_bytes().splitlines()
+        assert lines.count(b'ref='+name) == 2 and lines.count(b'treeish='+head) == 2, lines
+    finally:
+        del r.env['GIT_TRACE_PACKET']
+
+
 def clone_filter(r):
     from .switch import delay_driver
     r.write('.gitattributes', b'*.delayed filter=test\n')
@@ -97,6 +170,113 @@ def pack(r):
     yield step('-C', '../replay.git', 'cat-file', '-t', head)
 
 
+def racy_restore(r):
+    from .switch import delay_driver
+    import json
+    import os
+    import tempfile
+    from pathlib import Path
+    r.write('.git/info/attributes', b'*.delayed filter=test\n')
+    for name in ('a.delayed', 'b.delayed'):
+        os.utime(r.write(name, b'plain\n'), (1600000000, 1600000000))
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'filtered')
+    delay_driver(r)
+    (r.root/'b.delayed').unlink()
+    os.utime(r.root/'.git/index', (1599999999, 1599999999))
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp).resolve()/'events'
+        r.env['GIT_TRACE2_EVENT'] = str(dest)
+        try:
+            yield step('checkout', '--quiet', '--no-progress', '.')
+        finally:
+            del r.env['GIT_TRACE2_EVENT']
+        events = [json.loads(line) for line in dest.read_bytes().splitlines()]
+        starts = [e['argv'] for e in events if e['event'] == 'child_start']
+        assert starts == [['python3 .git/delay.py']], starts
+        lines = (r.root/'protocol').read_bytes().splitlines()
+        assert [s for s in lines if s.startswith(b'pathname=')] == [b'pathname=b.delayed']*2
+
+
+def smudged_switch(r):
+    import hashlib
+    import os
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    r.setup('branch', 'empty')
+    r.write('.git/info/attributes', b'*.r filter=lower\n')
+    r.setup('config', 'filter.lower.clean', 'echo clean >>.git/filter-calls; tr A-Z a-z')
+    r.setup('config', 'filter.lower.required', 'true')
+    # Isolate the already-smudged size from a second timestamp race when
+    # Git rechecks the refreshed entry in unpack_trees.
+    os.utime(r.write('a.r', b'ORIGINAL\n'), (1600000000, 1600000000))
+    r.setup('add', 'a.r')
+    r.setup('commit', '-qm', 'filtered')
+    # Simulate a racy writer clearing only the single entry's cached size.
+    index = r.root/'.git/index'
+    digest = hashlib.new(r.algo).digest_size
+    body = bytearray(index.read_bytes()[:-digest])
+    assert body[:4] == b'DIRC' and int.from_bytes(body[8:12], 'big') == 1
+    body[48:52] = bytes(4)
+    index.write_bytes(body + hashlib.new(r.algo, body).digest())
+    # The same stat information must not excuse a changed clean conversion.
+    yield step('-c', 'filter.lower.clean=cat', 'checkout', '-q', 'empty')
+    assert (r.root/'a.r').read_bytes() == b'ORIGINAL\n'
+    calls = r.write('.git/filter-calls', b'')
+    yield step('checkout', '-q', 'empty')
+    assert not (r.root/'a.r').exists()
+    assert calls.read_bytes() == b'clean\n'
+
+
+def hook_children(r):
+    import json
+    import tempfile
+    from pathlib import Path
+    r.write('.git/hooks/pre-commit', b'#!/bin/sh\nexit 0\n').chmod(0o755)
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp).resolve()/'event'
+        perf = dest.with_name('perf')
+        r.env.update(GIT_TRACE2_EVENT=str(dest), GIT_TRACE2_PERF=str(perf))
+        try:
+            yield step('-c', 'hook.sample.event=pre-commit', '-c', 'hook.sample.command=: configured',
+                       'hook', 'run', 'pre-commit', '--', 'test')
+        finally:
+            del r.env['GIT_TRACE2_EVENT'], r.env['GIT_TRACE2_PERF']
+        events = [json.loads(line) for line in dest.read_bytes().splitlines()]
+        selected = [e for e in events if e.get('category') == 'hook' or e['event'].startswith('child_')]
+        assert [e['event'] for e in selected] == ['region_enter', 'child_start', 'child_exit',
+                                                 'child_start', 'child_exit', 'region_leave'], selected
+        assert selected[0]['msg'] == 'max:1'
+        assert selected[0]['label'] == selected[-1]['label'] == 'pre-commit'
+        for i, command in enumerate((': configured', '.git/hooks/pre-commit')):
+            start, end = selected[1+2*i:3+2*i]
+            assert start['child_id'] == end['child_id'] == i and end['code'] == 0
+            assert start['child_class'] == 'hook' and start['hook_name'] == 'pre-commit'
+            assert start['use_shell'] == (i == 0) and start['argv'] == [command, 'test'], start
+            assert f'..[ch{i}] class:hook hook:pre-commit argv:[' in perf.read_text()
+
+
+def invalid_target(r):
+    directory = r.root/'not-a-trace-file'
+    directory.mkdir()
+    for key, value in [('GIT_TRACE', str(directory)), ('GIT_TRACE', 'off'),
+                       ('GIT_TRACE2_EVENT', 'relative'), ('GIT_TRACE2_PERF', 'relative')]:
+        r.env[key] = value
+        try:
+            yield step('version')
+            assert not list(directory.iterdir())
+        finally:
+            del r.env[key]
+    for debug in ('0', '1'):
+        for value in ('af_unix:stream:relative', 'af_unix:dgram:/nonexistent/fori/socket',
+                      str(directory/'missing'/'trace')):
+            r.env.update(GIT_TRACE2_EVENT=value, GIT_TRACE2_DST_DEBUG=debug)
+            try:
+                yield step('version')
+                assert not list(directory.iterdir())
+            finally:
+                del r.env['GIT_TRACE2_EVENT'], r.env['GIT_TRACE2_DST_DEBUG']
+
+
 def overflow(r):
     import json
     import tempfile
@@ -116,6 +296,79 @@ def overflow(r):
         finally:
             for key in ('GIT_TRACE2_EVENT', 'GIT_TRACE2_MAX_FILES', 'GIT_TRACE2_EVENT_BRIEF'):
                 del r.env[key]
+
+
+def paint(r):
+    import json
+    import tempfile
+    from pathlib import Path
+    tree = r.setup('mktree').strip().decode()
+    old = r.env.get('GIT_COMMITTER_DATE')
+
+    def commit(date, *parents):
+        r.env['GIT_COMMITTER_DATE'] = f'@{1000000000 + date} +0000'
+        args = [arg for parent in parents for arg in ('-p', parent)]
+        return r.setup('commit-tree', tree, '-m', str(date), *args).strip().decode()
+
+    try:
+        # The higher-dated side path reaches the old common ancestor
+        # before its descendant becomes common via the slow path.
+        root = commit(1)
+        older = commit(4, root)
+        base = commit(5, older)
+        slow = commit(2, base)
+        fast = commit(7, older)
+        left = commit(9, slow, fast)
+        right = commit(8, commit(6, base))
+    finally:
+        if old is None:
+            del r.env['GIT_COMMITTER_DATE']
+        else:
+            r.env['GIT_COMMITTER_DATE'] = old
+    r.setup('branch', 'left', left)
+    r.setup('branch', 'right', right)
+    with tempfile.TemporaryDirectory() as tmp:
+        for graph, expected in ((False, '8'), (True, '6')):
+            if graph:
+                r.setup('commit-graph', 'write', '--reachable')
+            dest = Path(tmp).resolve()/str(graph)
+            r.env['GIT_TRACE2_EVENT'] = str(dest)
+            try:
+                yield step('merge-base', '--all', 'left', 'right')
+            finally:
+                del r.env['GIT_TRACE2_EVENT']
+            events = [json.loads(line) for line in dest.read_bytes().splitlines()]
+            steps = [e['value'] for e in events if e.get('category') == 'paint_down_to_common'
+                     and e.get('key') == 'steps']
+            assert steps == [expected], (graph, steps)
+
+
+def fetch_check(r):
+    import json
+    import tempfile
+    from pathlib import Path
+    seed(r)
+    r.setup('clone', '-q', '--bare', '--template=', '.', '../peer/.git')
+    r.setup('remote', 'add', 'source', '../peer/.git')
+    with tempfile.TemporaryDirectory() as tmp:
+        for mode in ('incremental', 'auto=1', 'auto=0', 'bogus'):
+            peer = ('-C', '../peer/.git')
+            blob = r.setup(*peer, 'hash-object', '-w', '--stdin', data=mode.encode()).strip()
+            tree = r.setup(*peer, 'mktree', data=b'100644 blob '+blob+b'\ta\n').strip().decode()
+            tip = r.setup(*peer, 'commit-tree', tree, '-p', 'HEAD', '-m', mode).strip().decode()
+            r.setup(*peer, 'update-ref', 'refs/heads/'+mode.replace('=', '-'), tip)
+            dest = Path(tmp).resolve()/mode
+            r.env['GIT_TRACE2_EVENT'] = str(dest)
+            try:
+                yield step('-c', 'transfer.connectivityCheck='+mode, 'fetch', '-q', 'source',
+                           mode.replace('=', '-'))
+            finally:
+                del r.env['GIT_TRACE2_EVENT']
+            events = [json.loads(line) for line in dest.read_bytes().splitlines()]
+            loaded = [e['value'] for e in events if e.get('category') == 'connectivity'
+                      and e.get('key') == 'trees_loaded']
+            # One changed root, compared with the trusted parent's root.
+            assert loaded == (['2'] if mode in ('incremental', 'auto=1') else []), (mode, loaded)
 
 
 def connectivity(r):
@@ -186,6 +439,73 @@ def ignored_link(r):
         del r.env['GIT_TRACE']
 
 
+def prefixes(r):
+    import tempfile
+    from pathlib import Path
+    seed(r)
+    r.setup('branch', 'wanted')
+    r.setup('branch', 'irrelevant')
+    r.setup('tag', 'follow')
+    url = r.root.resolve().as_uri()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp).resolve()/'packets'
+        r.env['GIT_TRACE_PACKET'] = str(path)
+        try:
+            yield step('-c', 'protocol.version=2', 'clone', '-q', '--template=', url, '../copy')
+            packets = path.read_text()
+            for prefix in ('HEAD', 'refs/heads/', 'refs/tags/'):
+                assert 'clone> ref-prefix '+prefix in packets
+            for policy in ('fetch.followRemoteHEAD', 'remote.origin.followRemoteHEAD'):
+                path.unlink()
+                yield step('-C', '../copy', '-c', 'protocol.version=2', '-c', policy+'=never', 'fetch', '-q')
+                packets = path.read_text()
+                assert 'fetch> ref-prefix refs/heads/' in packets
+                assert 'fetch> ref-prefix HEAD' not in packets
+            path.unlink()
+            yield step('-C', '../copy', '-c', 'protocol.version=2', 'fetch', '-q', 'origin', 'wanted')
+            packets = path.read_text()
+            assert 'fetch> ref-prefix refs/heads/wanted' in packets
+            assert 'refs/heads/irrelevant' not in packets
+            r.write('new', b'tagged\n')
+            r.setup('add', 'new')
+            r.setup('commit', '-qm', 'tagged')
+            r.setup('tag', '-a', 'annotated', '-m', 'message')
+            path.unlink()
+            yield step('-C', '../copy', '-c', 'protocol.version=2', 'fetch', '-q', 'origin',
+                       'HEAD:refs/remotes/origin/tagged')
+            assert 'fetch> include-tag' in path.read_text()
+            yield step('-C', '../copy', 'cat-file', '-t', 'annotated')
+        finally:
+            del r.env['GIT_TRACE_PACKET']
+
+
+def server_options(r):
+    import tempfile
+    from pathlib import Path
+    seed(r)
+    url = r.root.resolve().as_uri()
+    r.setup('remote', 'add', 'source', url)
+    for value in ('discard', '', 'first', 'second'):
+        r.setup('config', '--add', 'remote.source.serverOption', value)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp).resolve()/'packets'
+        r.env['GIT_TRACE_PACKET'] = str(path)
+        try:
+            for cmd, args, expected in (
+                    ('ls-remote', ['source', 'HEAD'], ['first', 'second']),
+                    ('ls-remote', ['-o', 'override', 'source', 'HEAD'], ['override']),
+                    ('fetch', ['-q', 'source'], ['first', 'second']),
+                    ('clone', ['-q', '--template=', '--server-option=hello', '--server-option=world', url, '../copy'],
+                     ['hello', 'world']*2)):
+                path.write_bytes(b'')
+                yield step('-c', 'protocol.version=2', cmd, *args)
+                marker = cmd+'> server-option='
+                sent = [line.split(marker, 1)[1] for line in path.read_text().splitlines() if marker in line]
+                assert sent == expected, (cmd, sent, expected)
+        finally:
+            del r.env['GIT_TRACE_PACKET']
+
+
 def services(r):
     seed(r)
     r.setup('clone', '-q', '--bare', '--template=', '.', '../peer/.git')
@@ -206,12 +526,25 @@ cases = {
     'trace.ignored-link': ignored_link,
     'trace.pack': pack,
     'trace.clone-filter': clone_filter,
+    'trace.rebase-filter': rebase_filter,
+    'trace.reset-filter-oid': lambda r: update_filter(r, 'oid'),
+    'trace.reset-filter-ref': lambda r: update_filter(r, 'branch'),
+    'trace.merge-filter': lambda r: update_filter(r, 'merge'),
+    'trace.archive-filter': archive_filter,
     'trace.quiet-checkout': quiet_checkout,
     'trace.encoding': encoding,
     'trace.record': record,
     'trace.clone-url': clone_url,
     'trace.services': services,
+    'trace.server-options': server_options,
+    'trace.prefixes': prefixes,
     'trace.bloom': bloom,
     'trace.connectivity': connectivity,
+    'trace.fetch-check': fetch_check,
+    'trace.paint': paint,
     'trace.overflow': overflow,
+    'trace.invalid-target': invalid_target,
+    'trace.hook-children': hook_children,
+    'trace.smudged-switch': smudged_switch,
+    'trace.racy-restore': racy_restore,
 }

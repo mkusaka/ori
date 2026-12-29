@@ -4,6 +4,22 @@ import random
 from . import seed, step
 
 
+def refs_changes(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    name, dest = 'refs/heads/change', 'refs/heads/moved'
+    yield step('refs', 'exists', name)
+    yield step('refs', 'create', '--message=first', name, 'HEAD~')
+    yield step('refs', 'exists', name)
+    yield step('refs', 'create', name, 'HEAD')
+    yield step('refs', 'update', name, 'HEAD', 'HEAD')
+    yield step('refs', 'update', '--message', 'next', name, 'HEAD', 'HEAD~')
+    yield step('refs', 'rename', '--message=moved', name, dest)
+    yield step('refs', 'delete', dest, 'HEAD~')
+    yield step('refs', 'delete', dest, 'HEAD')
+    yield step('refs', 'exists', dest)
+
+
 def startup_queries(r):
     seed(r)
     r.setup('tag', 'marker')
@@ -67,6 +83,41 @@ def config_file(r):
     yield step('config', '--file', 'cfg', '--replace-all', 'sec.Case.a', 'last')
     yield step('config', '--file', 'cfg', '--unset-all', 'sec.Case.b')
     yield step('config', 'remove-section', '--file', 'cfg', 'unchanged')
+
+
+def config_inputs(r):
+    data = b'\xef\xbb\xbf# caf\xff\n[demo]\nflag = 1\nflag = false\r'
+    r.write('cfg', data)
+    r.setup('add', 'cfg')
+    r.setup('commit', '-qm', 'config input')
+    for source, payload in (('--file=-', data), ('--blob=HEAD:cfg', b'')):
+        yield step('config', 'list', source, '--show-scope', '--show-origin', '-z', data=payload)
+        yield step('config', source, '--bool', '--get-all', 'demo.flag', data=payload)
+        yield step('config', source, '--unset', 'demo.flag')
+        yield step('config', 'edit', source)
+    yield step('config', '--file=-', '--list', data=b'[broken\n')
+    yield step('config', '--blob=missing', '--default=fallback', 'demo.flag')
+    yield step('config', '--blob=missing', '--list')
+    r.write('nested/settings', b'[include]\npath=other\n')
+    r.write('nested/other', b'[demo]\nflag=nested\n')
+    yield step('-C', 'nested', 'config', '--includes', '-f', 'settings', '--show-origin', 'demo.flag')
+    include = b'[include]\npath=~/repo/nested/other\n'
+    yield step('config', '--file=-', '--includes', 'demo.flag', data=include)
+
+
+def config_selection(r):
+    r.write('cfg', b'[http]\nsslVerify=true\n[http "https://*.example.com/"]\nsslVerify=false\n'
+            b'[http "https://user@example.com/"]\nproxy=user\n[http "https://example.com/path"]\nproxy=path\n')
+    for target in ('user@example.com/path/repo', 'user@example.com/pathology', 'sub.example.com',
+                   'two.sub.example.com', 'EXAMPLE.COM:443/path'):
+        url = 'https://' + target
+        yield step('config', 'get', '-f', 'cfg', '--show-scope', '--url=' + url, 'HTTP')
+        yield step('config', '--file=cfg', '--bool', '--get-urlmatch', 'http.sslVerify', url)
+    for comment in ('plain', '#hash', '\t# indented', 'bad\nline'):
+        yield step('config', 'set', '-f', 'cfg', '--comment=' + comment, 'test.message', 'abc # quoted')
+    for value in ('never', 'now', 'Fri Jun 4 15:46:55 2010 UTC', '2017/11/11 11:11:11PM'):
+        yield step('config', '--file=cfg', '--expiry-date', 'test.date', value)
+        yield step('config', '--file=cfg', '--expiry-date', 'test.date')
 
 
 def config_types(r):
@@ -497,6 +548,26 @@ def operations(r):
     yield step('branch', '-D', 'busy')
 
 
+def log_only(r):
+    seed(r)
+    first = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    second = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('branch', 'side', first)
+    r.write('.git/hooks/reference-transaction',
+            b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    yield step('reflog', 'write', 'refs/heads/side', first, second, ' log\n only ')
+    yield step('reflog', 'write', 'HEAD', second, first, 'history')
+    yield step('reflog', 'show', '--format=%H %gs', 'side')
+    yield step('for-each-ref', '--include-root-refs', '--format=%(refname) %(objectname) %(symref)')
+    yield step('reflog', 'drop', 'side', 'refs/heads/absent')
+    yield step('reflog', 'exists', 'refs/heads/side')
+    yield step('reflog', 'expire', '--expire=all', '--all')
+    yield step('reflog', 'drop', '--all')
+    yield step('reflog', 'list')
+    yield step('show-ref', '--head')
+
+
 def reflogs(r):
     seed(r)
     r.setup('branch', 'side')
@@ -790,12 +861,12 @@ def tags(r):
     yield step('tag', '-d', 'v1', 'v2')
 
 
-cases = {'names.startup-queries': startup_queries, 'names.config-types': config_types, 'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.quarantine': quarantine, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
+cases = {'names.log-only': log_only, 'names.refs-changes': refs_changes, 'names.startup-queries': startup_queries, 'names.config-types': config_types, 'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.quarantine': quarantine, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
          'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.migration': migration, 'names.update-log': update_log,
          'names.orphan': orphan, 'names.repairs': repairs, 'names.packed-header': packed_header, 'names.table-options': table_options,
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,
          'names.relocate': relocate, 'names.long-log': long_log, 'names.merge-start': merge_start,
          'names.verified-tags': verified_tags, 'names.signatures': signatures, 'names.linked': linked, 'names.operations': operations, 'names.reflogs': reflogs, 'names.config-failures': config_failures, 'names.descriptions': descriptions, 'names.config-edits': config_edits, 'names.alternating': alternating,
          'names.tracking': tracking, 'names.auto-tracking': auto_tracking,
-         'names.config': configuration, 'names.config-file': config_file, 'names.tags': tags, 'names.validation': validation, 'names.listing': listing, 'names.branches': branches,
+         'names.config-selection': config_selection, 'names.config-inputs': config_inputs, 'names.config': configuration, 'names.config-file': config_file, 'names.tags': tags, 'names.validation': validation, 'names.listing': listing, 'names.branches': branches,
          'names.packing': packing, 'names.batch-delete': batch_delete, 'names.veto': veto}

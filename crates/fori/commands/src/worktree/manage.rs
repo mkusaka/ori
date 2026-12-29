@@ -1,12 +1,11 @@
-use super::add::{pin, unchanged};
 use super::{Context, Error, ExitStatus, HashKind, Registration, Result, fs, read, registrations};
+use crate::effects::registration::{LinkedRoot, OwnedRegistration, Repair, canonical, link_data, linked_dir, pin};
 use crate::stage::Snapshot;
-use fori_core::{FileMode, Lock};
 use std::{
     ffi::{OsStr, OsString},
     io::Write,
     os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 pub(super) fn lookup<'a>(ctx: &Context<'_>, trees: &'a [Registration], name: &OsStr) -> Result<&'a Registration> {
@@ -33,17 +32,6 @@ pub(super) fn lookup<'a>(ctx: &Context<'_>, trees: &'a [Registration], name: &Os
 }
 fn exists(path: &Path) -> Result<bool> {
     path.try_exists().map_err(|e| Error::io("inspect worktree", path, e))
-}
-fn canonical(path: &Path) -> Result<PathBuf> {
-    path.canonicalize().map_err(|e| Error::io("resolve worktree", path, e))
-}
-fn link_data(path: &Path) -> Result<Option<Vec<u8>>> {
-    match path.symlink_metadata() {
-        Ok(meta) if meta.is_file() => read(path),
-        Ok(_) => Err(Error::invalid("expected a regular worktree link")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::io("inspect worktree link", path, e)),
-    }
 }
 // An explicit repair may name a copy of both worktrees. In that case
 // neither original link points at the copy. Require the original pair to
@@ -131,138 +119,6 @@ fn misplaced_link<H: HashKind>(ctx: &Context<'_>, root: &Path, dir: &Path, other
     Ok(!snapshot.index.is_empty() && snapshot.unchanged(&index))
 }
 
-fn linked_dir(root: &Path) -> Result<PathBuf> {
-    let file = root.join(".git");
-    if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
-        return Err(Error::invalid("expected worktree gitfile"));
-    }
-    let data = read(&file)?.ok_or_else(|| Error::invalid("missing worktree gitfile"))?;
-    let dir = data.strip_prefix(b"gitdir: ").ok_or_else(|| Error::invalid("invalid worktree gitfile"))?;
-    canonical(&root.join(OsStr::from_bytes(dir)))
-}
-// The backlink is the stable end of a move, even for relative links.
-struct OwnedRegistration<'a> {
-    wt: &'a Registration,
-    directory: fs::File,
-    pointer: Lock,
-    force: u8,
-}
-
-impl<'a> OwnedRegistration<'a> {
-    fn take(wt: &'a Registration, directory: fs::File, force: u8) -> Result<Self> {
-        if wt.main || canonical(&wt.dir)? != wt.dir || !unchanged(&wt.dir, &directory) {
-            return Err(Error::invalid("unsafe worktree registration"));
-        }
-        let pointer = Lock::take(&wt.dir.join("gitdir"), FileMode::Normal)?;
-        let owned = Self { wt, directory, pointer, force };
-        owned.check()?;
-        Ok(owned)
-    }
-
-    fn check(&self) -> Result<()> {
-        let dir = &self.wt.dir;
-        let link = self.wt.root.join(".git");
-        if !unchanged(dir, &self.directory)
-            || canonical(dir)? != *dir
-            || !unchanged(self.pointer.path(), self.pointer.file())
-            || (self.force < 2 && link_data(&dir.join("locked"))?.is_some())
-            || link_data(&dir.join("commondir"))?.as_deref() != Some(b"../..")
-            || link_data(&dir.join("gitdir"))?.is_none_or(|back| {
-                back != link.as_os_str().as_bytes() && back != crate::rev_parse::relative(dir, &link)
-            })
-        {
-            return Err(Error::invalid("worktree registration changed"));
-        }
-        Ok(())
-    }
-
-    // Removing a registration also removes private refs and index files.
-    // A busy child must stop removal before the working tree disappears.
-    fn removable(&self) -> Result<()> {
-        self.check()?;
-        let dir = &self.wt.dir;
-        if link_data(&dir.join("HEAD"))?.is_none_or(|head| head.is_empty()) {
-            return Err(Error::invalid("missing worktree HEAD"));
-        }
-        let mut pending = vec![dir.clone()];
-        while let Some(path) = pending.pop() {
-            let inspect = |e| Error::io("inspect worktree registration", &path, e);
-            for item in fs::read_dir(&path).map_err(inspect)? {
-                let item = item.map_err(inspect)?;
-                if item.file_name().as_bytes().ends_with(b".lock") && item.path() != self.pointer.path() {
-                    return Err(Error::invalid("worktree registration is busy"));
-                }
-                if item.file_type().map_err(inspect)?.is_dir() {
-                    pending.push(item.path());
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn erase(self) -> Result<()> {
-        self.removable()?;
-        let dir = &self.wt.dir;
-        if !self
-            .wt
-            .root
-            .join(".git")
-            .symlink_metadata()
-            .is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory))
-        {
-            return Err(Error::invalid("worktree link still present"));
-        }
-        fs::remove_dir_all(dir).map_err(|e| Error::io("remove worktree registration", dir, e))?;
-        drop(self.pointer);
-        if let Some(parent) = dir.parent() {
-            let _ = fs::remove_dir(parent);
-        }
-        Ok(())
-    }
-}
-
-struct LinkedRoot {
-    root: fs::File,
-    gitfile: fs::File,
-}
-
-impl LinkedRoot {
-    fn check(&self, wt: &Registration) -> Result<()> {
-        if canonical(&wt.root)? != wt.root
-            || !unchanged(&wt.root, &self.root)
-            || !unchanged(&wt.root.join(".git"), &self.gitfile)
-            || linked_dir(&wt.root)? != wt.dir
-            || !wt.root.join(".git.lock").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
-            return Err(Error::invalid("worktree changed or locked"));
-        }
-        Ok(())
-    }
-}
-
-struct MovedRoot<'a> {
-    source: OwnedRegistration<'a>,
-    target: PathBuf,
-    pins: LinkedRoot,
-}
-
-impl MovedRoot<'_> {
-    fn publish(self, link: &[u8]) -> Result<()> {
-        let file = self.target.join(".git");
-        let mut lock = Lock::take(&file, FileMode::Normal)?;
-        self.source.check()?;
-        if canonical(&self.target)? != self.target
-            || !unchanged(&self.target, &self.pins.root)
-            || !unchanged(&file, &self.pins.gitfile)
-        {
-            return Err(Error::invalid("worktree changed during move"));
-        }
-        lock.write_all(&[b"gitdir: ".as_slice(), link, b"\n"].concat())
-            .map_err(|e| Error::io("move worktree link", &file, e))?;
-        lock.commit()?;
-        self.source.pointer.commit()
-    }
-}
 // Both add and move must check the final destination, not just whether a
 // directory exists on disk. A missing worktree still owns its registration.
 pub(super) struct Candidate<'a> {
@@ -524,17 +380,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
             }
         }
         for (root, dir, previous, back, (reason, label), misplaced) in changes {
-            let file = root.join(".git");
-            let pointer = dir.join("gitdir");
-            let mut lock = Lock::take(&file, FileMode::Normal)?;
-            let mut registration = Lock::take(&pointer, FileMode::Normal)?;
-            if canonical(root)? != *root
-                || canonical(dir)? != *dir
-                || link_data(&file)? != previous
-                || link_data(&pointer)? != back
-            {
-                return Err(Error::invalid("worktree link changed during repair"));
-            }
+            let repair = Repair::take(root, dir, previous, back)?;
             if let Some(other) = misplaced
                 && !misplaced_link::<H>(ctx, root, dir, &other)?
             {
@@ -542,15 +388,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
             }
             let (backlink, target) = super::add::links(ctx, format.take(), root, dir)?;
             format = relative.then_some(super::add::RelativeLinks::Enabled);
-            lock.file_mut()
-                .write_all(&[b"gitdir: ".as_slice(), &target, b"\n"].concat())
-                .map_err(|e| Error::io("repair worktree link", &file, e))?;
-            registration
-                .file_mut()
-                .write_all(&[backlink.as_slice(), b"\n"].concat())
-                .map_err(|e| Error::io("repair worktree link", &pointer, e))?;
-            lock.commit()?;
-            registration.commit()?;
+            repair.publish(backlink, target)?;
             eprintln!("repair: {reason}: {}", label.display());
         }
         return Ok(ExitStatus::Success);
@@ -585,7 +423,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
     if canonical(&wt.root)? != wt.root || linked_dir(&wt.root)? != wt.dir || canonical(&wt.dir)? != wt.dir {
         return Err(Error::invalid("invalid linked worktree"));
     }
-    let pins = LinkedRoot { root: pin(&wt.root)?, gitfile: pin(&wt.root.join(".git"))? };
+    let pins = LinkedRoot::pin(wt)?;
     if exists(&wt.dir.join("modules"))? {
         return Err(Error::unsupported("worktree with submodules"));
     }
@@ -608,18 +446,10 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
         let format = super::add::link_format(ctx, ctx.repo.config.boolean("worktree.userelativepaths", false)?)?;
         let candidate = Candidate::check(ctx, &trees, &target, force, "move")?;
         let target = super::resolve_root(&target)?;
-        let mut source = OwnedRegistration::take(wt, registration, force)?;
+        let source = OwnedRegistration::take(wt, registration, force)?;
         pins.check(wt)?;
         let (backlink, link) = super::add::links(ctx, format, &target, &wt.dir)?;
-        source
-            .pointer
-            .write_all(&[backlink.as_slice(), b"\n"].concat())
-            .map_err(|e| Error::io("write worktree link", &wt.dir, e))?;
-        candidate.clear()?;
-        source.check()?;
-        pins.check(wt)?;
-        fs::rename(&wt.root, &target).map_err(|e| Error::io("move worktree", &target, e))?;
-        let moved = MovedRoot { source, target: target.clone(), pins };
+        let moved = source.relocate(pins, &target, &backlink, || candidate.clear().map(drop))?;
         moved.publish(&link).map_err(|e| {
             Error::invalid(format!(
                 "worktree moved from '{}' to '{}', links not updated: {e}",
@@ -635,10 +465,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
             )));
         }
         let source = OwnedRegistration::take(wt, registration, force)?;
-        source.removable()?;
-        pins.check(wt)?;
-        fs::remove_dir_all(&wt.root).map_err(|e| Error::io("remove worktree", &wt.root, e))?;
-        source.erase()?;
+        source.remove(pins)?;
     }
     Ok(ExitStatus::Success)
 }

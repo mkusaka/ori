@@ -395,30 +395,37 @@ def check_crc_retirement(repo, tool):
     seed(repo)
     repo.setup('repack', '-adn')
     packs = repo.root / '.git/objects/pack'
+    def reject(idx, count):
+        original = idx.read_bytes()
+        width = hashlib.new(repo.algo).digest_size
+        assert int.from_bytes(original[1028:1032], 'big') == count
+        damaged = bytearray(original[:-width])
+        damaged[1032 + count * width] ^= 1
+        damaged.extend(hashlib.new(repo.algo, damaged).digest())
+        idx.chmod(0o644)
+        idx.write_bytes(damaged)
+        def snapshot():
+            return {p.name: (p.stat().st_ino, p.read_bytes()) for p in packs.iterdir() if p.is_file()}
+        before = snapshot()
+        for command in (['repack', '-adn'], ['repack', '--cruft', '-dn'], ['gc', '--no-detach']):
+            code, out, err = repo.call(tool, command)
+            assert code and b'CRC' in err, (command, code, out, err)
+            assert snapshot() == before
+        idx.write_bytes(original)
+        repo.setup('fsck', '--full')
+
+    # A complete source can defer CRC verification until the copy. Force a
+    # distinct output, which must never be published on a failed join.
+    idx, = packs.glob('*.idx')
+    count = len(objects(repo))
+    repo.setup('commit', '--allow-empty', '-qm', 'new tip')
+    reject(idx, count)
     prefix = '.git/objects/pack/pack'
     blob = repo.setup('hash-object', '-w', '--stdin', data=b'unreachable in a second pack').strip()
     digest = repo.setup('pack-objects', '--index-version=2', prefix, data=blob + b'\n').strip().decode()
     repo.setup('prune-packed')
-    idx = packs / f'pack-{digest}.idx'
-    original = idx.read_bytes()
-    width = len(blob) // 2
-    # One unreachable entry. Its index checksum remains valid, so catching
-    # the bad row requires checking even sources omitted from the output.
-    assert int.from_bytes(original[1028:1032], 'big') == 1
-    damaged = bytearray(original[:-width])
-    damaged[1032 + width] ^= 1
-    damaged.extend(hashlib.new(repo.algo, damaged).digest())
-    idx.chmod(0o644)
-    idx.write_bytes(damaged)
-    def snapshot():
-        return {p.name: (p.stat().st_ino, p.read_bytes()) for p in packs.iterdir() if p.is_file()}
-    before = snapshot()
-    for command in (['repack', '-adn'], ['repack', '--cruft', '-dn'], ['gc', '--no-detach']):
-        code, out, err = repo.call(tool, command)
-        assert code and b'CRC' in err, (command, code, out, err)
-        assert snapshot() == before
-    idx.write_bytes(original)
-    repo.setup('fsck', '--full')
+    # Also reject a damaged row omitted from the output entirely.
+    reject(packs / f'pack-{digest}.idx', 1)
     before = objects(repo)
     candidate(repo, tool, 'repack', '-Adn')
     assert before == objects(repo)

@@ -165,7 +165,8 @@ def main():
                 if expected.setdefault("export", digest) != digest:
                     raise ValueError("different export bytes")
         if args.smoke:
-            spill_check(root, git, fori, 12)
+            # Exceed the default 100-object loose installation threshold.
+            spill_check(root, git, fori, 101)
             print("12 commits + 12 blobs: fsck, HEAD, export, marks, queries, pack OK")
             return
     for op in ("import", "export"):

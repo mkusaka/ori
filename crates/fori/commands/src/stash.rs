@@ -12,7 +12,7 @@ use fori_history::Commit;
 use fori_index::{Edit, Entry, StatData};
 use fori_odb::ObjectStore;
 use fori_refs::{Change, Expected, Follow, RefName, RefStore};
-use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
 pub(crate) mod apply;
 mod autosave;
@@ -28,6 +28,17 @@ mod staged;
 mod untracked;
 
 const STASH: &[u8] = b"refs/stash";
+fn needs_merge<H: HashKind>(ctx: &mut Context<'_>, index: &fori_index::Image<H>) -> Result<()> {
+    let mut previous = None;
+    for slot in index.conflicts() {
+        let path = index.path(slot)?;
+        if previous.replace(path) != Some(path) {
+            ctx.line(&[path, b": needs merge"].concat())?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     match ctx.repo.layout.format {
         Format::Sha1 => command::<Sha1>(ctx, args),
@@ -114,41 +125,64 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
                     }
                 }
             }
-            if store.resolve(name)?.id.is_none() {
-                return Ok(ExitStatus::Success);
-            }
+            let Some(tip) = store.resolve(name)?.id else { return Ok(ExitStatus::Success) };
+            let objects = ctx.display_objects::<H>()?;
             let render = if patch {
-                let objects = ctx.objects::<H>()?;
                 let min = revision::minimum(&ctx.repo.config, &objects)?;
-                Some((objects, min, LogDiff::parse(ctx, &[OsString::from("-p")])?))
+                Some((min, LogDiff::parse(ctx, &[OsString::from("-p")])?))
             } else {
                 None
             };
             let mut out = Vec::new();
             let mut buf = Vec::new();
-            for (n, entry) in store.reflog(name)?.entries().rev().take(limit).enumerate() {
-                if n != 0 && patch {
+            let mut reader = objects.reader();
+            // The ref must resolve even with --max-count=0. Older missing
+            // objects are skipped without renumbering the reflog selectors.
+            let mut read = |id: &Id<H>, buf: &mut Vec<u8>| match reader.read_display(id, buf) {
+                Ok(kind) => Ok(kind == ObjectKind::Commit),
+                Err(err) if matches!(err.reason(), fori_core::Reason::Missing(_)) => Ok(false),
+                Err(err) => Err(err),
+            };
+            if !read(&tip, &mut buf)? {
+                return Err(Error::invalid("bad object refs/stash"));
+            }
+            Commit::<H>::parse(&buf)?;
+            let mut shown = 0;
+            for (n, entry) in store.reflog(name)?.entries().rev().enumerate() {
+                if shown == limit {
+                    break;
+                }
+                if (n != 0 || entry.new != tip) && !read(&entry.new, &mut buf)? {
+                    continue;
+                }
+                let commit = Commit::<H>::parse(&buf)?;
+                if shown != 0 && patch {
                     out.push(b'\n');
                 }
-                out.extend_from_slice(format!("stash@{{{n}}}").as_bytes());
+                write!(out, "stash@{{{n}}}").map_err(crate::output_error)?;
                 if !selector_only {
                     out.extend_from_slice(b": ");
                     out.extend_from_slice(entry.message);
                 }
                 out.push(b'\n');
-                if let Some((objects, min, diff)) = &render {
-                    let commit = validate(objects, entry.new, &mut buf)?;
+                if let Some((min, diff)) = &render {
                     let mut patch = Vec::new();
                     if combined {
-                        diff.merge(objects, *min, &commit, &mut patch)?;
+                        diff.merge(&objects, *min, &commit, &mut patch)?;
                     } else {
-                        diff.render(objects, *min, commit.parents().next(), commit.tree, &mut patch)?;
+                        diff.render(&objects, *min, commit.parents().next(), commit.tree, &mut patch)?;
                     }
                     if !patch.is_empty() {
                         out.push(b'\n');
                         out.extend_from_slice(&patch);
                     }
                 }
+                // Patch rendering can still refuse an unsupported option.
+                if !patch {
+                    ctx.out.write_all(&out).map_err(crate::output_error)?;
+                    out.clear();
+                }
+                shown += 1;
             }
             ctx.out.write_all(&out).map_err(crate::output_error)?;
         }
@@ -344,6 +378,7 @@ pub(crate) fn create<H: HashKind>(
     let mut paths = Vec::new();
     let mut message = Vec::new();
     if push {
+        let mut file = crate::add::PathFile::default();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let bytes = arg.as_bytes();
@@ -359,6 +394,7 @@ pub(crate) fn create<H: HashKind>(
                     message = msg.as_bytes().to_vec();
                 }
                 b"-p" | b"--patch" => patch = true,
+                option if file.option(option, &mut args)? => (),
                 option if settings.option(option, &mut args)? => (),
                 b"-k" | b"--keep-index" => {
                     keep = true;
@@ -377,8 +413,12 @@ pub(crate) fn create<H: HashKind>(
                     break;
                 }
                 path if !path.starts_with(b"-") => paths.push(arg.clone()),
-                _ => return Err(Error::unsupported("stash push option")),
+                _ => return Err(Error::refused_option("stash push", bytes)),
             }
+        }
+        let conflict = patch.then_some("--patch").or(staged.then_some("--staged"));
+        if let Some(list) = file.read(ctx, &paths, conflict)? {
+            paths = list;
         }
     } else {
         message = args.iter().map(|arg| arg.as_bytes()).collect::<Vec<_>>().join(&b' ');
@@ -458,13 +498,7 @@ pub(crate) fn create<H: HashKind>(
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let index = &snapshot.index;
     if index.conflicts().len() != 0 {
-        let mut previous = None;
-        for slot in index.conflicts() {
-            let path = index.path(slot)?;
-            if previous.replace(path) != Some(path) {
-                ctx.line(&[path, b": needs merge"].concat())?;
-            }
-        }
+        needs_merge(ctx, index)?;
         if crate::write_tree::verify(index).is_err() && !quiet {
             eprintln!("Cannot save the current index state");
         }

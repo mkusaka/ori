@@ -23,6 +23,20 @@ struct Options<'a> {
     patterns: Vec<&'a [u8]>,
 }
 
+pub(crate) fn exists(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let args = match args.split_first() {
+        Some((arg, rest)) if arg == "--" => rest,
+        Some((arg, _)) if arg.as_bytes().starts_with(b"-") => return Ok(ExitStatus::Usage),
+        _ => args,
+    };
+    let [name] = args else { return Err(Error::invalid("'git refs exists' requires a reference")) };
+    let opts = Options { exists: true, patterns: vec![name.as_bytes()], ..Options::default() };
+    match ctx.repo.layout.format {
+        Format::Sha1 => list::<Sha1>(ctx, &opts),
+        Format::Sha256 => list::<Sha256>(ctx, &opts),
+    }
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::default();
     let mut args = args.iter().map(|s| s.as_bytes());

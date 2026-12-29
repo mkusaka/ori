@@ -8,7 +8,7 @@ use crate::{Context, diff_tree::LogDiff, effects::sequence as state, pretty, rev
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::Commit;
 use fori_odb::ObjectStore;
-use std::{fs, io::Write};
+use std::io::Write;
 
 // Editor help from Git's sequencer.c, append_todo_help.
 pub(super) const HELP: &[u8] = br#"#
@@ -235,8 +235,7 @@ impl Journal {
         onto: Id<H>,
         request: &Request<'_>,
     ) -> Result<()> {
-        let dir = ctx.repo.layout.git_dir.join("rebase-merge");
-        fs::create_dir(&dir).map_err(|e| Error::io("mkdir", dir, e))?;
+        state::RebaseDir::create(ctx)?;
         write(ctx, "head-name", &[branch, b"\n"].concat())?;
         write(ctx, "orig-head", format!("{before}\n").as_bytes())?;
         write(ctx, "onto", format!("{onto}\n").as_bytes())?;

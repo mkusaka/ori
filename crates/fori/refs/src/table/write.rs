@@ -348,7 +348,7 @@ impl<H: HashKind> Reftable<H> {
         for (&index, line) in records {
             let entry = crate::log::parse::<H>(line).ok_or_else(|| Error::corrupt("invalid table log"))?;
             if entry.old.is_null() && entry.new.is_null() {
-                if cleanup {
+                if cleanup || matches!(cut, crate::LogCut::Drop) {
                     delta.logs.insert((name.to_vec(), Reverse(index)), None);
                 }
                 continue;
@@ -368,7 +368,7 @@ impl<H: HashKind> Reftable<H> {
             position = position.saturating_add(1);
             delta.logs.insert((name.to_vec(), Reverse(index)), value);
         }
-        if previous.is_none() {
+        if previous.is_none() && !matches!(cut, crate::LogCut::Drop) {
             // Null endpoints represent an existing but empty reflog in the table backend.
             let marker = log_record::<H>(Id::null(), Id::null(), b" <> 0 +0000", b"");
             delta.logs.insert((name.to_vec(), Reverse(next)), Some(marker));
@@ -525,8 +525,40 @@ impl<H: HashKind> Reftable<H> {
         Ok(prepared)
     }
 
+    pub fn prepare_log<'a>(
+        &self,
+        mut tx: Transaction<'a, H>,
+        name: crate::RefName<'_>,
+        old: Id<H>,
+        new: Id<H>,
+        message: &[u8],
+    ) -> Result<TablePrepared<'a>> {
+        let backend = match name.split_scope().0 {
+            crate::Scope::Current => self,
+            crate::Scope::Shared => self.common.as_deref().unwrap_or(self),
+            _ => return Err(Error::unsupported("cross-worktree reflog write")),
+        };
+        tx.begin_log(name, message)?;
+        let mut prepared = TablePrepared {
+            publications: Vec::new(),
+            settings: self.settings,
+            auto_compact: super::compact::auto::<H>,
+            hook: tx.hook,
+            lines: Vec::new(),
+        };
+        let list = self.settings.timeout.take(&backend.dir.join("tables.list"))?;
+        let snapshot = backend.snapshot()?;
+        let index = snapshot.max.checked_add(1).ok_or_else(|| Error::corrupt("reftable index overflow"))?;
+        let line = crate::transaction::limited_record(old, new, tx.committer, message, self.settings.block_size / 2);
+        let mut delta = Delta::<H>::default();
+        delta.logs.insert((name.as_bytes().to_vec(), Reverse(index)), Some(line));
+        prepared.publications.push(backend.pending(list, &snapshot, index, &delta, self.settings)?);
+        notify(&mut prepared.hook, Phase::Prepared, &[])?;
+        Ok(prepared)
+    }
+
     pub fn prepare<'a>(&self, mut tx: Transaction<'a, H>) -> Result<TablePrepared<'a>> {
-        tx.validate()?;
+        tx.validate_table()?;
         let mut input = Vec::new();
         for edit in tx.edits {
             hook_line(&mut input, edit, edit.name.as_bytes());

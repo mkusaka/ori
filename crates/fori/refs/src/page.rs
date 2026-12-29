@@ -6,7 +6,11 @@ use std::ops::Range;
 #[derive(Clone, Copy)]
 pub enum Query<'a> {
     Candidates(&'a [RefName<'a>]),
-    Prefix { prefix: &'a [u8], after: Option<&'a [u8]> },
+    /// `refs/` lists ordinary refs. An empty prefix also includes worktree root refs.
+    Prefix {
+        prefix: &'a [u8],
+        after: Option<&'a [u8]>,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {

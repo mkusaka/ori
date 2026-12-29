@@ -211,6 +211,12 @@ pub(crate) fn http_login(
 impl fori_net::http_settings::Credentials for Login {
     fn fill(&mut self, challenge: &[u8]) -> io::Result<Vec<u8>> {
         let c = &mut self.fields;
+        if c.meta.more && c.meta.helper.state {
+            // Keep the helper's opaque state and scheme, not the previous
+            // round's token. Policy::process advances the state exactly once.
+            c.credential = None;
+            c.password = None;
+        }
         // A same-origin discovery redirect can change the repository path.
         let challenge = if let Some((path, lines)) = super::split(challenge, 0) {
             let path = path.strip_prefix(b"/").unwrap_or(path);
@@ -244,6 +250,17 @@ impl fori_net::http_settings::Credentials for Login {
             let scheme = match c.meta.auth.as_deref() {
                 Some(s) if s.eq_ignore_ascii_case(b"Basic") => b"Basic".as_slice(),
                 Some(s) if s.eq_ignore_ascii_case(b"Bearer") => b"Bearer",
+                Some(s)
+                    if c.meta.helper.state
+                        && !self.challenge.is_empty()
+                        && !s.is_empty()
+                        && s.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                        && ![b"Digest".as_slice(), b"Negotiate", b"NTLM"]
+                            .iter()
+                            .any(|name| s.eq_ignore_ascii_case(name)) =>
+                {
+                    s
+                }
                 _ => return Err(io::Error::other("unsupported HTTP credential type")),
             };
             let body = token.split(|&b| b == b'=').next().unwrap_or_default();
@@ -251,7 +268,7 @@ impl fori_net::http_settings::Credentials for Login {
                 || !offered(scheme)
                 || body.is_empty()
                 || !body.iter().all(|b| {
-                    b.is_ascii_alphanumeric() || b"+/".contains(b) || scheme == b"Bearer" && b"-._~".contains(b)
+                    b.is_ascii_alphanumeric() || b"+/".contains(b) || scheme != b"Basic" && b"-._~".contains(b)
                 })
                 || !token.iter().skip(body.len()).all(|&b| b == b'=')
             {
@@ -269,6 +286,9 @@ impl fori_net::http_settings::Credentials for Login {
             return Err(io::Error::other("invalid Basic credentials"));
         }
         fori_net::http_settings::basic(&[user.as_slice(), b":", password].concat())
+    }
+    fn continues(&self) -> bool {
+        self.fields.meta.more && self.fields.meta.helper.state
     }
     fn finish(&mut self, accepted: bool) -> io::Result<()> {
         self.fields.meta.initial = self.fields.meta.helper;

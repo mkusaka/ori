@@ -52,6 +52,7 @@ struct Options<'a> {
     alternates: Vec<PathBuf>,
     family: Option<fori_net::process::Family>,
     upload: Option<&'a OsStr>,
+    server: Vec<Vec<u8>>,
 }
 
 pub(crate) mod bundles;
@@ -59,6 +60,14 @@ mod connectivity;
 pub(crate) mod modules;
 mod recursive;
 mod reference;
+
+fn storage_error(kind: &str, value: &[u8], error: Error) -> Error {
+    if matches!(error.reason(), fori_core::Reason::Invalid(_)) {
+        Error::invalid(format!("unknown {kind} storage format '{}'", String::from_utf8_lossy(value)))
+    } else {
+        error
+    }
+}
 
 fn path(bytes: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(bytes))
@@ -154,12 +163,27 @@ fn prepare<'a>(
             }
             b"--separate-git-dir" => opts.init.separate = Some(path(required()?)),
             b"--filter" => opts.filter = Some(receive::blob_filter(required()?)?),
-            b"--depth" => {
-                opts.depth = Some(fori_net::protocol::Depth::Absolute(transfer::shallow::number(required()?)?))
+            b"--depth" | b"--shallow-since" | b"--shallow-exclude" => {
+                if opts.depth.is_some() {
+                    return Err(Error::unsupported("combined shallow options"));
+                }
+                opts.depth = Some(if key == b"--depth" {
+                    fori_net::protocol::Depth::Absolute(transfer::shallow::number(required()?)?)
+                } else {
+                    transfer::shallow::revision(key, required()?)?
+                });
             }
             b"--upload-pack" | b"-u" => opts.upload = Some(OsStr::from_bytes(required()?)),
-            b"--ref-storage-format" | b"--ref-format" => opts.init.refs = Some(init::storage(required()?)?),
-            b"--object-storage-format" => opts.init.object_storage = Some(init::object_storage(required()?)?),
+            b"--server-option" => opts.server.push(required()?.to_vec()),
+            b"--ref-storage-format" | b"--ref-format" => {
+                let value = required()?;
+                opts.init.refs = Some(init::storage(value).map_err(|e| storage_error("ref", value, e))?);
+            }
+            b"--object-storage-format" => {
+                let value = required()?;
+                opts.init.object_storage =
+                    Some(init::object_storage(value).map_err(|e| storage_error("object", value, e))?);
+            }
             _ if value.is_some() => return Err(Error::unsupported("clone option value")),
             b"--" => break,
             b"--bare" => opts.init.bare = true,
@@ -284,8 +308,14 @@ fn prepare<'a>(
         transfer::config::fetch_url(config, None, Some(raw))?
     };
     let mut local = None;
+    let server = transfer::server::Options::select(config, name, &opts.server)?;
     let mut direct = None;
     let endpoint = Endpoint::parse(&url)?;
+    if matches!(endpoint, Endpoint::Git(_)) {
+        // Without a configured proxy this transport is unsupported. Do
+        // not announce a clone that we cannot even start.
+        transfer::check_url(config, &url)?;
+    }
     if endpoint == Endpoint::Http && config.raw("fetch.uriprotocols").is_some() {
         return Err(Error::unsupported("HTTP packfile URI downloads"));
     }
@@ -354,6 +384,7 @@ fn prepare<'a>(
                 // copy. Leave filtered advertisements and custom protocol
                 // or upload-pack behavior to the requested service.
                 if opts.upload.is_none()
+                    && server.empty()
                     && opts.filter.is_none()
                     && std::env::var_os("GIT_NAMESPACE").is_none()
                     && std::env::var_os("GIT_TEST_PROTOCOL_VERSION").is_none()
@@ -390,7 +421,8 @@ fn prepare<'a>(
         (layout.format, Source::Local(Box::new(layout)))
     } else {
         let peer = transfer::open_upload(config, cwd, &remote.url, opts.upload, opts.family)?;
-        (peer.format(), Source::Remote(peer))
+        let peer = server.apply(peer)?;
+        (peer.format(), Source::Remote(Box::new(peer)))
     };
     // An insteadOf rule selects the transport, not the URL recorded in
     // the new repository. A local path still needs its absolute spelling.
@@ -413,7 +445,7 @@ struct Request<'a> {
 
 enum Source {
     Local(Box<fori_repo::Layout>),
-    Remote(Peer),
+    Remote(Box<Peer>),
 }
 
 struct Selection<H: HashKind> {
@@ -431,8 +463,12 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
     let remote = &request.remote;
     let (mut listing, session) = match peer {
         Source::Local(layout) => (Listing::<H>::local(&layout)?, None),
-        Source::Remote(peer) => {
-            let (listing, session) = Listing::<H>::read(peer)?;
+        Source::Remote(mut peer) => {
+            if !opts.mirror {
+                transfer::server::clone_prefixes(&mut peer, opts.branch, !opts.no_tags)
+                    .map_err(transfer::transport_error)?;
+            }
+            let (listing, session) = Listing::<H>::read(*peer)?;
             (listing, Some(session))
         }
     };
@@ -548,8 +584,21 @@ fn download<'a, H: HashKind>(
     peer: Source,
     out: &'a mut dyn Write,
 ) -> Result<Option<Box<Checkout<'a, H>>>> {
-    let Selection { listing, session, branch, head, prefix, mapping } = select::<H>(&request, peer)?;
-    let Request { cwd, config, dest, local, opts, remote, original, overrides, seed } = request;
+    let Selection { listing, mut session, branch, head, prefix, mapping } = select::<H>(&request, peer)?;
+    let Request { cwd, config, dest, local, opts, remote, original, overrides, mut seed } = request;
+    if opts.bundle_uri.is_none()
+        && opts.depth.is_none()
+        && opts.filter.is_none()
+        && !opts.mirror
+        && remote.url.starts_with(b"http://")
+        && config.boolean("transfer.bundleuri", false)?
+        && let Some(transfer::source::Download::Wire(wire)) = session.as_mut()
+    {
+        let lines = wire.http_bundles().map_err(transfer::transport_error)?;
+        if !lines.is_empty() {
+            seed = Some(Box::new(bundles::advertised(config, cwd, &remote.url, &dest, &lines)?));
+        }
+    }
     let recorded_url = original.unwrap_or(&remote.url);
     let bare = opts.init.bare;
     let empty = listing.advertised().next().is_none();
@@ -593,9 +642,8 @@ fn download<'a, H: HashKind>(
     }
     let refs = refs::store::<H>(&ctx)?;
     let store = ctx.objects::<H>()?;
-    if opts.bundle_uri.is_some() {
-        let dir = ctx.repo.layout.objects_dir.join("bundles");
-        fs::create_dir_all(&dir).map_err(|e| Error::io("create bundle directory", &dir, e))?;
+    if opts.bundle_uri.is_some() || seed.is_some() {
+        crate::effects::download::Download::prepare_bundles(&ctx.repo.layout.objects_dir)?;
     }
     let seeds = match seed {
         Some(source) => bundles::install(&ctx, *source, &*refs, &store)?,
@@ -640,9 +688,15 @@ fn download<'a, H: HashKind>(
         connectivity::check(&store, &tips)?;
         None
     } else {
-        let session = session.ok_or_else(|| Error::invalid("missing clone service"))?;
+        let mut session = session.ok_or_else(|| Error::invalid("missing clone service"))?;
+        if opts.single
+            && !opts.no_tags
+            && let transfer::source::Download::Wire(wire) = &mut session
+        {
+            wire.request_tags();
+        }
         let haves = seeds.iter().map(|(_, id)| *id).collect();
-        receive::fetch_seeded(&options, session, opts.depth, &*refs, &store, tips.drain(..), haves)?
+        receive::fetch_seeded(&options, session, opts.depth.clone(), &*refs, &store, tips.drain(..), haves)?
     };
     if opts.filter.is_some() {
         options.promisor(Vec::new());
@@ -650,6 +704,7 @@ fn download<'a, H: HashKind>(
     let extra = if opts.single && !opts.no_tags { plan.backfill(&listing, &[], &store)? } else { Plan::default() };
     let reconnect = || {
         let peer = transfer::open_upload(config, cwd, &remote.url, opts.upload, opts.family)?;
+        let peer = transfer::server::Options::select(config, remote.name, &opts.server)?.apply(peer)?;
         peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)
     };
     let extra_pack = if !extra.rows.is_empty() && local.is_none() {
@@ -707,12 +762,18 @@ fn download<'a, H: HashKind>(
     let publish = || -> Result<()> {
         let (initial, followed) =
             edits.split_at_checked(plan.rows.len()).ok_or_else(|| Error::invalid("incomplete clone mapping"))?;
+        // Reftable records the bundle transaction before the advertised
+        // refs. Files must still be empty for initialize_packed.
+        let seed_first = ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable;
+        if seed_first && !seeds.is_empty() {
+            refs::publish(&ctx, &*refs, &bundles::edits(&seeds)?, false)?;
+        }
         if !initial.is_empty() {
             // Git's initial transaction packs only the advertised direct refs;
             // the tracking symref and the local branch are created afterwards.
             refs::initialize_refs(&ctx, &*refs, initial, &store)?;
         }
-        if !seeds.is_empty() {
+        if !seed_first && !seeds.is_empty() {
             refs::publish(&ctx, &*refs, &bundles::edits(&seeds)?, false)?;
         }
         let message = [b"clone: from ".as_slice(), transfer::anonymize(recorded_url).as_ref()].concat();

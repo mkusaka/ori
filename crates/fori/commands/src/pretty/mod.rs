@@ -101,7 +101,27 @@ impl<'a> Person<'a> {
         let mut parts = value.splitn(2, |&b| b == b'<');
         let name = parts.next().unwrap_or_default().trim_ascii_end();
         let mut rest = parts.next().unwrap_or_default().splitn(2, |&b| b == b'>');
-        Self { name, email: rest.next().unwrap_or_default(), date: rest.next().unwrap_or_default().trim_ascii() }
+        // A malformed address may contain more angle brackets. Git takes
+        // the first email terminator but the last one before the timestamp.
+        let email = rest.next().unwrap_or_default();
+        let tail = rest.next().unwrap_or_default();
+        let date = tail.rsplit(|&b| b == b'>').next().unwrap_or_default().trim_ascii();
+        Self { name, email, date }
+    }
+    fn display_date(&self, fmt: &[u8], custom: bool, out: &mut Vec<u8>) -> Result<()> {
+        let mut fields = self.date.split(|&b| b == b' ');
+        let seconds = fields.next().unwrap_or_default();
+        let zone = fields.next().unwrap_or_default();
+        let valid = !seconds.is_empty()
+            && seconds.iter().all(u8::is_ascii_digit)
+            && matches!(zone, [b'+' | b'-', digits @ ..] if digits.len() == 4 && digits.iter().all(u8::is_ascii_digit));
+        if custom && !valid {
+            return Ok(());
+        }
+        let overflow =
+            seconds.len() >= 19 && std::str::from_utf8(seconds).ok().and_then(|s| s.parse::<i64>().ok()).is_none();
+        let raw = if !valid || overflow && fmt != b"unix" { b"0 +0000" } else { self.date };
+        date_value(raw, fmt, out)
     }
     fn print(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self.name);
@@ -133,7 +153,7 @@ impl<'a> Person<'a> {
             b's' => b"short",
             _ => return Err(Error::unsupported("pretty identity field")),
         };
-        date_value(self.date, fmt, out)
+        self.display_date(fmt, true, out)
     }
 }
 fn message(raw: &[u8]) -> (&[u8], &[u8]) {
@@ -153,20 +173,18 @@ fn message(raw: &[u8]) -> (&[u8], &[u8]) {
         (msg.trim_ascii_end(), b"")
     }
 }
-fn filename(s: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn filename(s: &[u8], out: &mut Vec<u8>) {
     let start = out.len();
     let mut gap = false;
     for &c in s.iter().take_while(|&&b| b != b'\n') {
-        if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_') {
+        if c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_') {
             if gap && out.len() > start {
                 out.push(b'-');
             }
-            out.push(c);
-            gap = false;
-        } else if c == b'.' {
-            if out.len() == start || out.last() != Some(&b'.') {
+            if c != b'.' || out.len() == start || out.last() != Some(&b'.') {
                 out.push(c);
             }
+            gap = false;
         } else {
             gap = true;
         }
@@ -546,7 +564,7 @@ impl<H: HashKind> Entry<'_, H> {
         author.print(out);
         if matches!(style, b"" | b"medium" | b"fuller") {
             out.extend_from_slice(if style == b"fuller" { b"AuthorDate: " } else { b"Date:   " });
-            date_value(author.date, &fmt.date, out)?;
+            author.display_date(&fmt.date, false, out)?;
             out.push(b'\n');
         }
         if matches!(style, b"full" | b"fuller") {
@@ -555,7 +573,7 @@ impl<H: HashKind> Entry<'_, H> {
             committer.print(out);
             if style == b"fuller" {
                 out.extend_from_slice(b"CommitDate: ");
-                date_value(committer.date, &fmt.date, out)?;
+                committer.display_date(&fmt.date, false, out)?;
                 out.push(b'\n');
             }
         }

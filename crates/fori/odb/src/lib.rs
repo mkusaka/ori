@@ -18,6 +18,7 @@ mod produce;
 mod table;
 pub use pack::Reader;
 pub use page::{Batch, Body};
+pub use probe::Abbreviations;
 pub use produce::{OpenPack, PackOptions, PackStats, RepackReceipt};
 mod receive;
 pub use receive::{

@@ -3,7 +3,7 @@ use crate::{
     stage::{Snapshot, Store},
 };
 use fori_core::{Error, HashKind, Id, ObjectKind, RepoPath, Result, hash_object};
-use fori_diff::{DIRECTORY, PublishTrees, ReadTrees, TreeIter};
+use fori_diff::{DIRECTORY, ReadTrees, TreeIter};
 use fori_index::{Entry, SparseWriter, StatData};
 
 /// Read a full logical snapshot and whether the physical index was sparse.
@@ -75,53 +75,25 @@ fn expand<H: HashKind>(
     Ok(())
 }
 
-// Recompute TREE from the staged rows instead of trusting an on-disk tree
-// ID to replace them. No object writes are needed for committed subtrees.
-struct Existing<'a, H: HashKind>(Store<'a, H>);
-impl<H: HashKind> ReadTrees<H> for Existing<'_, H> {
-    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
-        self.0.read_tree(id, out)
-    }
-}
-impl<H: HashKind> PublishTrees<H> for Existing<'_, H> {
-    fn verify(&self, ids: &[Id<H>]) -> Result<()> {
-        self.0.verify(ids)
-    }
-    fn store(&self, data: &[u8]) -> Result<Id<H>> {
-        let id = hash_object::<H>(ObjectKind::Tree, data)?;
-        match self.0.0.header(&id) {
-            Ok((ObjectKind::Tree, _)) => Ok(id),
-            Ok(_) => Err(Error::corrupt("sparse tree type mismatch")),
-            Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
-                Err(Error::unsupported("sparse conversion with unstored index tree"))
-            }
-            Err(e) => Err(e),
-        }
-    }
-}
-
-pub(crate) struct SparseTree {
+pub(crate) struct SparseTree<'a, H: HashKind> {
     image: std::rc::Rc<()>,
-    payload: Vec<u8>,
+    trees: crate::stage::PendingTrees<'a, H>,
 }
 
-impl SparseTree {
-    pub(crate) fn for_image<H: HashKind>(self, base: &Snapshot<H>) -> Result<Vec<u8>> {
+impl<'a, H: HashKind> SparseTree<'a, H> {
+    pub(crate) fn for_image(self, base: &Snapshot<H>) -> Result<crate::stage::PendingTrees<'a, H>> {
         if !std::rc::Rc::ptr_eq(&self.image, &base.identity()) {
             return Err(Error::invalid("foreign sparse cache tree"));
         }
-        Ok(self.payload)
+        Ok(self.trees)
     }
 }
 
-pub(super) fn cache<H: HashKind>(ctx: &Context<'_>, base: &Snapshot<H>) -> Result<SparseTree> {
+pub(super) fn cache<'a, H: HashKind>(
+    store: &'a fori_odb::ObjectStore<H>,
+    base: &Snapshot<H>,
+) -> Result<SparseTree<'a, H>> {
     base.index.sparse_writer(true)?;
     let plan = base.index.splice(&[], &Default::default())?.discard_tree();
-    Ok(SparseTree { image: base.identity(), payload: cache_for_splice(ctx, &plan)? })
-}
-
-pub(crate) fn cache_for_splice<H: HashKind>(ctx: &Context<'_>, plan: &fori_index::Splice<'_, H>) -> Result<Vec<u8>> {
-    let store = ctx.objects::<H>()?;
-    let (_, tree) = fori_diff::trees_for_splice(&Existing(Store(&store)), plan)?;
-    Ok(tree)
+    Ok(SparseTree { image: base.identity(), trees: crate::stage::prepare_trees(store, &plan)? })
 }

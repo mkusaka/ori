@@ -1,16 +1,273 @@
 """Disposable writer fixtures shared by deterministic overlaps and Linux kills."""
+from contextlib import contextmanager
 
-WRITERS = ('clone-local', 'module-add', 'module-absorb', 'module-deinit', 'module-update',
-           'module-fetch', 'linked-move', 'linked-remove', 'linked-repair', 'sparse-set',
-           'config-edit', 'config-rename', 'config-remove', 'bisect-start', 'am-apply',
-           'notes-merge', 'refs-migrate', 'maintenance-pack', 'graph-expire', 'expire-midx',
-           'split-index', 'store', 'rerere-record', 'import-checkpoint', 'clone-claimed')
+# Mutate only 'two': interruption checks protect 'one' and the original tip.
+PATH_WRITERS = {
+    'stage': 'stage -- two', 'add-path': 'add -- two', 'rm': 'rm -- two', 'mv': 'mv two moved',
+    'clean': 'clean -f -- junk', 'checkout-index': 'checkout-index -f -- two',
+    'restore': 'restore -- two', 'checkout': 'checkout -- two', 'read-tree': 'read-tree HEAD',
+    'reset': 'reset -- two', 'apply': 'apply --cached -', 'write-tree': 'write-tree',
+}
+
+REF_WRITERS = {
+    'branch': 'branch topic', 'tag': 'tag release', 'update-ref': 'update-ref refs/heads/topic HEAD',
+    'symbolic-ref': 'symbolic-ref refs/heads/current refs/heads/main', 'pack-branches': 'pack-refs --all',
+    'reflog': 'reflog expire --expire=all refs/heads/main', 'remote': 'remote add origin ../source',
+    'replace': 'replace :two :one', 'switch': 'switch -c topic',
+}
+
+OBJECT_WRITERS = {
+    'hash-object': 'hash-object -w --stdin', 'commit-tree': 'commit-tree HEAD^{tree} -p HEAD -m trial',
+    'mktree': 'mktree', 'mktag': 'mktag', 'pack-objects': 'pack-objects .git/objects/pack/pack',
+    'index-pack': 'index-pack --stdin', 'update-server-info': 'update-server-info',
+}
+
+OUTPUT_WRITERS = {
+    'archive': 'archive --format=tar -o out/head.tar HEAD', 'bundle': 'bundle create out/head.bundle main',
+    'format-patch': 'format-patch -1 --no-signature -o out', 'fast-export': 'fast-export --export-marks=out/marks HEAD',
+    'mailinfo': 'mailinfo out/message out/patch', 'mailsplit': 'mailsplit -oout',
+    'bugreport': 'bugreport --no-diagnose -o out -s fixture', 'diagnose': 'diagnose --mode=stats -o out -s fixture',
+    'merge-file': 'merge-file out/local out/base out/remote', 'unpack-file': 'unpack-file HEAD:one',
+    'init': 'init -q -b child out/child', 'init-db': 'init-db -q -b child out/child',
+    'difftool': 'difftool --no-prompt --tool=mixed HEAD~ HEAD -- two',
+}
+
+MERGE_WRITERS = {
+    'merge-pending': 'merge --no-commit --no-ff side', 'cherry-pick': 'cherry-pick -n side',
+    'revert': 'revert -n HEAD', 'stash-save': 'stash push -m saved',
+    'merge-tree': 'merge-tree --write-tree HEAD side', 'merge-recursive': 'merge-recursive base -- HEAD side',
+    'merge-recursive-ours': 'merge-recursive-ours --ours base -- HEAD side',
+    'merge-recursive-theirs': 'merge-recursive-theirs --theirs base -- HEAD side',
+    'merge-subtree': 'merge-subtree base -- HEAD side', 'merge-resolve': 'merge-resolve base -- HEAD side',
+    'merge-octopus': 'merge-octopus base -- HEAD side another',
+    'merge-index': 'merge-index -o git-merge-one-file -a',
+    'merge-one-file': "merge-one-file '' '' {theirs} three '' '' 100644",
+    'mergetool': 'mergetool --tool=mixed --no-prompt -- two',
+}
+
+UPKEEP_WRITERS = {
+    'gc-full': 'gc --quiet', 'repack-all': 'repack -ad', 'prune-loose': 'prune --expire=now',
+    'prune-duplicate': 'prune-packed', 'refresh-status': 'status --porcelain=v2',
+    'unpack-objects': 'unpack-objects -q', 'refresh-diff': 'diff -- two',
+    'fsck': 'fsck --lost-found', 'fsck-objects': 'fsck-objects --lost-found',
+}
+
+HISTORY_WRITERS = {
+    'commit-staged': 'commit -qm three', 'history': 'history fixup --update-refs=head HEAD',
+    'quiltimport': 'quiltimport', 'rebase-ff': 'rebase topic',
+    'filter-branch': 'filter-branch --prune-empty -- topic',
+    'replay': 'replay --onto main --ref=refs/heads/result base..topic',
+}
+
+TRANSFER_WRITERS = {
+    'push': 'push origin main:published', 'send-pack': 'send-pack ../source main:refs/heads/published',
+    'pull': 'pull --ff-only origin main', 'fetch-pack': 'fetch-pack --no-progress ../source refs/heads/main',
+    'backfill': 'backfill --all',
+}
+
+# These commands need arguments constructed from the fixture. The others
+# name their driver directly in the invocation tables above.
+DRIVER = {
+    'clone-local': 'clone', 'module-add': 'submodule', 'module-absorb': 'submodule',
+    'module-deinit': 'submodule', 'module-update': 'submodule', 'module-fetch': 'fetch',
+    'module-helper': 'submodule--helper', 'linked-move': 'worktree', 'linked-remove': 'worktree',
+    'linked-repair': 'worktree', 'sparse-set': 'sparse-checkout', 'config-edit': 'config',
+    'config-rename': 'config', 'config-remove': 'config', 'bisect-start': 'bisect', 'am-apply': 'am',
+    'notes-merge': 'notes', 'refs-migrate': 'refs', 'maintenance-pack': 'maintenance',
+    'graph-expire': 'commit-graph', 'expire-midx': 'multi-pack-index', 'split-index': 'update-index',
+    'store': 'credential-store', 'rerere-record': 'rerere', 'import-checkpoint': 'fast-import',
+    'clone-claimed': 'clone',
+}
+for table in (PATH_WRITERS, REF_WRITERS, OBJECT_WRITERS, OUTPUT_WRITERS, MERGE_WRITERS,
+              UPKEEP_WRITERS, HISTORY_WRITERS, TRANSFER_WRITERS, {'remote-http': 'remote-http'}):
+    if DRIVER.keys() & table.keys():
+        raise ValueError(('duplicate writer', DRIVER.keys() & table.keys()))
+    DRIVER.update((case, args.split()[0]) for case, args in table.items())
+WRITERS = tuple(DRIVER)
+
+# Only the client's own file effects are in scope, not output to a pipe,
+# cache-daemon IPC or arbitrary commands invoked by hooks and helpers.
+NO_FILE_EFFECT = set('''
+annotate blame cat-file check-attr check-ignore check-mailmap check-ref-format cherry column count-objects
+credential credential-cache credential-cache--daemon describe diff-files diff-index diff-pairs diff-tree
+difftool--helper fmt-merge-msg for-each-ref for-each-repo format-rev get-tar-commit-id grep help hook
+interpret-trailers last-modified log ls-files ls-remote ls-tree merge-base merge-ours name-rev pack-redundant
+patch-id pickaxe range-diff remote-ext repo request-pull rev-list rev-parse sh-i18n--envsubst shortlog show
+show-branch show-index show-ref stripspace url-parse var verify-commit verify-pack verify-tag version
+web--browse whatchanged
+'''.split())
+
+
+def coverage(commands):
+    covered = set(DRIVER.values())
+    unknown = commands - covered - NO_FILE_EFFECT
+    stale = (covered | NO_FILE_EFFECT) - commands
+    if unknown or stale or covered & NO_FILE_EFFECT:
+        raise ValueError(('writer classification', 'unclassified', sorted(unknown), 'stale', sorted(stale),
+                          'both', sorted(covered & NO_FILE_EFFECT)))
+    print(len(covered), 'writer commands in', len(WRITERS), 'overlap and interruption fixtures')
+
+
+@contextmanager
+def fixture(r, name):
+    if name != 'remote-http':
+        yield prepare(r, name)
+        return
+    from scenarios.smart_http import backend, RESOURCE
+    from urllib.parse import urlsplit
+    with backend(r) as base:
+        url = 'http://' + urlsplit(base).netloc + '/resource'
+        r.expected_resource = RESOURCE
+        yield ['remote-http', url], f'get {url} received\n\n'.encode()
+
+
+def pack_input(r, ids):
+    # r.git strips trailing newlines, which can be pack checksum bytes.
+    pack = r.run('pack-objects --stdout', ids)
+    if pack.returncode:
+        raise AssertionError(pack.stderr)
+    return pack.stdout
+
+
+def transfer(r, name):
+    source = r.base / 'source'
+    if name == 'backfill':
+        r.commit('three')
+        r.missing = r.oid(':three')
+        r.git('rm -q three')
+        r.git('commit -qm remove')
+    r.git('clone --no-local -q . ../source')
+    r.git('remote add origin ../source')
+    if name in ('push', 'send-pack'):
+        r.commit('three')
+    elif name in ('pull', 'fetch-pack'):
+        (source / 'three').write_text('three\n')
+        r.git('add three', cwd=source)
+        r.git('commit -qm three', cwd=source)
+        r.incoming = r.git('rev-parse HEAD', cwd=source).decode()
+        if name == 'pull':
+            r.published = r.incoming
+    elif name == 'backfill':
+        r.git('config remote.origin.promisor true')
+        r.git('config remote.origin.partialclonefilter blob:none')
+        r.git('config uploadpack.allowFilter true', cwd=source)
+        r.git('config uploadpack.allowAnySHA1InWant true', cwd=source)
+        ids = r.git('rev-list --objects --no-object-names --all').splitlines()
+        present = [oid for oid in ids if oid != r.missing.encode()]
+        r.git('pack-objects .git/objects/pack/pack', b'\n'.join(present) + b'\n')
+        next(r.packs.glob('*.pack')).with_suffix('.promisor').touch()
+        (r.dot / 'objects' / r.missing[:2] / r.missing[2:]).unlink()
+    return TRANSFER_WRITERS[name], b''
 
 
 def prepare(r, name):
     """Return command and stdin. All setup is done by upstream."""
     data = b''
-    if name in ('clone-local', 'clone-claimed'):
+    if name in TRANSFER_WRITERS:
+        return transfer(r, name)
+    if name in HISTORY_WRITERS:
+        cmd = HISTORY_WRITERS[name]
+        if name == 'filter-branch':
+            r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+            empty = r.git('commit-tree HEAD^{tree} -p HEAD -m empty').decode()
+            r.git('branch topic ' + empty)
+        elif name == 'replay':
+            r.git('branch base HEAD~')
+            r.git('switch -qc topic base')
+            r.commit('three')
+            r.git('switch -q main')
+        elif name == 'history':
+            (r.root / 'three').write_bytes(b'three\n')
+            r.git('add three')
+            tree = r.git('write-tree').decode()
+            r.published = r.git(f'commit-tree {tree} -p HEAD~ -m two').decode()
+        else:
+            r.git('switch -qc topic')
+            r.published = r.commit('three')
+            if name == 'quiltimport':
+                # Quilt puts a blank line after the subject even without a body.
+                r.published = r.git('commit-tree HEAD^{tree} -p HEAD~', b'three\n\n').decode()
+                r.git('format-patch -1 --numbered-files -o patches')
+                (r.root / 'patches/series').write_text('1\n')
+            r.git('switch -q main')
+            if name == 'commit-staged':
+                r.git('checkout topic -- three')
+    elif name in UPKEEP_WRITERS:
+        cmd = UPKEEP_WRITERS[name]
+        if name == 'prune-duplicate':
+            r.git('repack -a')
+        elif name in ('refresh-status', 'refresh-diff'):
+            import os
+            os.utime(r.root / 'two', (1700000000, 1700000000))
+        elif name in ('fsck', 'fsck-objects'):
+            r.dangling = r.git('hash-object -w --stdin', b'lost\n').decode()
+        elif name in ('prune-loose', 'unpack-objects'):
+            oid = r.git('hash-object -w --stdin', b'unreferenced\n')
+            r.loose = r.dot / 'objects' / oid[:2].decode() / oid[2:].decode()
+            if name == 'unpack-objects':
+                data = pack_input(r, oid + b'\n')
+                r.loose.unlink()
+    elif name in MERGE_WRITERS:
+        cmd = MERGE_WRITERS[name]
+        if name == 'stash-save':
+            (r.root / 'two').write_bytes(b'saved\n')
+        elif name in ('merge-index', 'merge-one-file'):
+            theirs = r.oid(':two')
+            r.git('update-index --index-info', f'100644 {theirs} 3\tthree\n'.encode())
+            cmd = cmd.format(theirs=theirs)
+        elif name == 'mergetool':
+            r.git('config mergetool.mixed.trustExitCode true')
+            r.git(['config', 'mergetool.mixed.cmd', 'cp "$REMOTE" "$MERGED"'])
+            ids = [r.git('hash-object -w --stdin', line).decode() for line in (b'base\n', b'local\n', b'remote\n')]
+            r.git('update-index --force-remove two')
+            r.git('update-index --index-info', ''.join(
+                f'100644 {oid} {i}\ttwo\n' for i, oid in enumerate(ids, 1)).encode())
+        elif name != 'revert':
+            r.git('branch base HEAD~')
+            r.git('switch -qc side base')
+            r.commit('three')
+            if name == 'merge-octopus':
+                r.git('switch -qc another base')
+                r.commit('four')
+            r.git('switch -q main')
+    elif name in OUTPUT_WRITERS:
+        cmd = OUTPUT_WRITERS[name]
+        out = r.root / 'out'
+        out.mkdir()
+        if name == 'difftool':
+            r.git(['config', 'difftool.mixed.cmd', 'cat "$REMOTE" >out/observed'])
+            r.env['TMPDIR'] = str(out)
+        elif name == 'merge-file':
+            for side in ('base', 'local', 'remote'):
+                (out / side).write_bytes(b'new\n' if side == 'remote' else b'old\n')
+        elif name in ('mailsplit', 'mailinfo'):
+            data = r.git('format-patch -1 --stdout --no-signature') + b'\n'
+    elif name in REF_WRITERS:
+        cmd = REF_WRITERS[name]
+    elif name in OBJECT_WRITERS:
+        cmd = OBJECT_WRITERS[name]
+        if name == 'hash-object':
+            data = b'new object\n'
+        elif name == 'mktree':
+            data = f'100644 blob {r.oid(":one")}\trenamed\n'.encode()
+        elif name == 'mktag':
+            data = (f'object {r.b}\ntype commit\ntag v1\n'
+                    'tagger Overlap <test@example.org> 1750000000 +0000\n\ntrial\n').encode()
+        elif name in ('pack-objects', 'index-pack'):
+            data = r.git('rev-list --objects --all') + b'\n'
+            if name == 'index-pack':
+                data = pack_input(r, data)
+    elif name in PATH_WRITERS:
+        cmd = PATH_WRITERS[name]
+        if name == 'clean':
+            (r.root / 'junk').write_bytes(b'untracked')
+        elif name == 'apply':
+            data = b'diff --git a/two b/two\n--- a/two\n+++ b/two\n@@ -1 +1 @@\n-two\n+patched\n'
+        elif name not in ('rm', 'mv'):
+            (r.root / 'two').write_bytes(b'changed\n')
+            if name in ('reset', 'read-tree', 'write-tree'):
+                r.git('add two')
+    elif name in ('clone-local', 'clone-claimed'):
         cmd = 'clone --local -q . ../copy'
         if name == 'clone-claimed':
             r.git('clone -q . ../source')
@@ -34,8 +291,8 @@ def prepare(r, name):
         else:
             r.git(add)
             r.git('commit -qm sub')
-            if name == 'module-deinit':
-                cmd = 'submodule deinit sub'
+            if name in ('module-deinit', 'module-helper'):
+                cmd = 'submodule deinit sub' if name == 'module-deinit' else 'submodule--helper deinit sub'
             elif name == 'module-update':
                 r.git('-C sub checkout -q HEAD~')
                 cmd = 'submodule update sub'

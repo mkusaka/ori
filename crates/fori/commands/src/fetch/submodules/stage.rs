@@ -223,16 +223,22 @@ pub(super) fn prepare<H: HashKind>(
     if opts.integrate != crate::fetch::Integration::None {
         inherit_action(&mut children, action);
     }
-    if opts.integrate == crate::fetch::Integration::ProtectGitlinks {
-        // Ordinary pull does not update the children. Refuse an incoming
-        // file or directory over a populated gitlink before writing even
-        // FETCH_HEAD. A plain deletion still leaves its worktree intact.
+    use crate::fetch::Integration;
+    if matches!(opts.integrate, Integration::ProtectGitlinks | Integration::MergeGitlinks) {
+        // Ordinary pull does not update children. Only let a known
+        // obstruction through when merge will diagnose it after fetch.
         if let Some(before) = revision::head::<H>(layout)?.id {
             let mut scratch = Vec::new();
             let from = revision::tree(&store, before, &mut scratch)?;
-            for row in rows.iter().filter(|r| r.entry == Entry::Merge) {
+            let candidates = rows.iter().filter(|r| r.entry == Entry::Merge);
+            let single = opts.integrate == Integration::MergeGitlinks && candidates.clone().count() == 1;
+            for row in candidates {
                 let to = revision::tree(&store, row.new, &mut scratch)?;
-                crate::merge::preflight::target(ctx, &store, from, to, None)?;
+                if single && crate::ranges::history(ctx, &store)?.is_ancestor(before, row.new)? {
+                    crate::merge::preflight::incoming(ctx, &store, from, to, None)?;
+                } else {
+                    crate::merge::preflight::target(ctx, &store, from, to, None)?;
+                }
             }
         }
     } else if opts.integrate != crate::fetch::Integration::None && !opts.dry_run {

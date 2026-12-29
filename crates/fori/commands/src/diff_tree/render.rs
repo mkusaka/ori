@@ -161,6 +161,11 @@ impl Render {
         let (old, new);
         let file = if let Some(drivers) = &opts.drivers {
             let choice = drivers.choose(file.from.unwrap_or(file.path));
+            if !opts.explicit_algorithm
+                && let Some(algorithm) = choice.algorithm
+            {
+                (unified.diff.algorithm, unified.diff.minimal) = algorithm;
+            }
             if let Some(changed) =
                 choice.external(opts, &file, &mut self.patch).inspect_err(|_| self.external_failed = true)?
             {
@@ -200,6 +205,9 @@ impl Render {
                 return Ok(false);
             }
         }
+        // Driver lookup and conversion use repository paths. Only the
+        // labels and statistics use the caller's requested prefix.
+        let file = File { path: opts.display_path(file.path), from: file.from.map(|p| opts.display_path(p)), ..file };
         if p.status == b'U' && !opts.quiet {
             if opts.summary() {
                 self.stats.record(opts, None, &file, false)?;

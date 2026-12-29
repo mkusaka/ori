@@ -6,9 +6,23 @@ use crate::{
 };
 use std::io::{self, Read, Write};
 
+/// A path is meaningful only on an explicitly local SOCKS endpoint.
+/// Decode it once, after separating URI syntax from the socket name.
+pub fn socks_socket(proxy: &[u8]) -> io::Result<Option<std::path::PathBuf>> {
+    let Some(path) = proxy.strip_prefix(b"socks4://localhost") else { return Ok(None) };
+    if !path.starts_with(b"/") || path.iter().any(|b| matches!(b, b'?' | b'#' | b'@') || b.is_ascii_control()) {
+        return Err(invalid("expected a SOCKS4 Unix socket path"));
+    }
+    let name = crate::endpoint::decode(path).map_err(|_| invalid("invalid SOCKS4 socket path"))?;
+    Ok(Some(name.into()))
+}
+
 pub trait Credentials: Send + Sync {
     fn fill(&mut self, challenge: &[u8]) -> io::Result<Vec<u8>>;
     fn finish(&mut self, accepted: bool) -> io::Result<()>;
+    fn continues(&self) -> bool {
+        false
+    }
 }
 
 pub struct Settings {
@@ -18,6 +32,7 @@ pub struct Settings {
     pub report_post: bool,
     pub headers: Vec<Vec<u8>>,
     pub proxy: Vec<u8>,
+    pub resolve: Option<std::net::IpAddr>,
     pub proxy_login: Vec<u8>,
     pub cookie_file: Vec<u8>,
     pub save_cookies: bool,
@@ -34,6 +49,7 @@ impl Default for Settings {
             report_post: false,
             headers: Vec::new(),
             proxy: Vec::new(),
+            resolve: None,
             proxy_login: Vec::new(),
             cookie_file: Vec::new(),
             save_cookies: false,
@@ -59,7 +75,9 @@ fn read(input: &mut impl Read) -> io::Result<Vec<u8>> {
 }
 impl Settings {
     pub(crate) fn send(&self, out: &mut impl Write) -> io::Result<()> {
-        out.write_all(&[self.follow])?;
+        // Old helpers reject an unknown redirect mode instead of mistaking
+        // the optional address for a URL or an extra header.
+        out.write_all(&[self.follow | (u8::from(self.resolve.is_some()) << 7)])?;
         out.write_all(&self.post_buffer.to_be_bytes())?;
         out.write_all(&self.speed.to_be_bytes())?;
         out.write_all(&self.seconds.to_be_bytes())?;
@@ -78,7 +96,11 @@ impl Settings {
         for header in &self.headers {
             field(out, header)?;
         }
-        field(out, b"")
+        field(out, b"")?;
+        if let Some(ip) = self.resolve {
+            field(out, ip.to_string().as_bytes())?;
+        }
+        Ok(())
     }
     pub fn receive(input: &mut impl Read) -> io::Result<Self> {
         let mut follow = [0];
@@ -107,9 +129,21 @@ impl Settings {
             }
             headers.push(line);
         }
+        let resolve = if follow & 128 == 0 {
+            None
+        } else {
+            let data = read(input)?;
+            Some(
+                std::str::from_utf8(&data)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| invalid("invalid HTTP address"))?,
+            )
+        };
         Ok(Self {
             credentials: None,
-            follow,
+            resolve,
+            follow: follow & 127,
             post_buffer: u64::from_be_bytes(size),
             report_post: report_post == 1,
             headers,
@@ -151,6 +185,29 @@ pub fn basic(credentials: &[u8]) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_proxy_decodes_once() -> io::Result<()> {
+        assert_eq!(socks_socket(b"socks4://localhost/tmp/%2530.sock")?, Some("/tmp/%30.sock".into()));
+        assert!(socks_socket(b"socks4://localhost.example/tmp/x").is_err());
+        assert!(socks_socket(b"socks4://localhost/tmp/%00").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn optional_address_is_separate_from_url() -> io::Result<()> {
+        for resolve in [None, Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))] {
+            let mut buf = Vec::new();
+            Settings { resolve, ..Settings::default() }.send(&mut buf)?;
+            buf.extend_from_slice(b"url");
+            let mut input = buf.as_slice();
+            let parsed = Settings::receive(&mut input)?;
+            assert_eq!(parsed.resolve, resolve);
+            assert_eq!(parsed.follow, 1);
+            assert_eq!(input, b"url");
+        }
+        Ok(())
+    }
+
     #[test]
     fn basic_padding() -> io::Result<()> {
         assert_eq!(basic(b"a:b")?, b"Basic YTpi");

@@ -2,11 +2,13 @@ mod colour;
 mod directory;
 mod lines;
 mod nested;
+mod open;
 pub(crate) use directory::standalone;
 mod options;
 pub(crate) mod pattern;
 mod trees;
 
+use crate::diff_tree::drivers::Drivers as Converters;
 use crate::{Context, ExitStatus, output_error, revision, stage::Snapshot};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_diff::text::{Drivers, Finder};
@@ -31,6 +33,48 @@ fn utf_locale() -> bool {
 pub(crate) fn basic(bytes: &[u8]) -> Result<impl Fn(&[u8]) -> Result<bool>> {
     let pattern = pattern::Pattern::compile(bytes, pattern::Settings { utf: utf_locale(), ..Default::default() })?;
     Ok(move |line: &[u8]| Ok(pattern.find(line, 0)?.is_some()))
+}
+
+// The regular stdout pager is selected before command parsing. Do not
+// consume -f input here or treat a pattern or path as a pager request.
+pub(super) fn opens_files(args: &[OsString]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let bytes = arg.as_bytes();
+        if bytes == b"--open-files-in-pager" || bytes.starts_with(b"--open-files-in-pager=") {
+            return true;
+        }
+        if bytes == b"--" || !bytes.starts_with(b"-") {
+            break;
+        }
+        if bytes.starts_with(b"--") {
+            if matches!(
+                bytes,
+                b"--threads"
+                    | b"--max-depth"
+                    | b"--max-count"
+                    | b"--context"
+                    | b"--before-context"
+                    | b"--after-context"
+            ) {
+                args.next();
+            }
+            continue;
+        }
+        let mut keys = bytes.iter().skip(1);
+        while let Some(&key) = keys.next() {
+            if key == b'O' {
+                return true;
+            }
+            if b"efABCm".contains(&key) {
+                if keys.next().is_none() {
+                    args.next();
+                }
+                break;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -74,6 +118,19 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
             "--no-index or --untracked cannot be used with revs"
         }));
     }
+    if let Some(exclude) = opts.exclude {
+        match opts.source {
+            Source::Work | Source::Cached => {
+                return Err(Error::invalid("--[no-]exclude-standard cannot be used for tracked contents"));
+            }
+            Source::Untracked if !exclude => return Err(Error::unsupported("grep untracked without excludes")),
+            _ => (),
+        }
+    }
+    let open = opts.open.take();
+    if let Some(pager) = &open {
+        pager.prepare(&mut opts)?;
+    }
     let repo = &ctx.repo;
     let paths = Pathspec::parse(&repo.layout.prefix, &opts.paths)?;
     if paths.needs_attributes() {
@@ -93,7 +150,9 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
         quote: repo.config.boolean("core.quotepath", true)?,
     };
     let mut matches = Matches::default();
-    if search.opts.revisions.is_empty() {
+    if opts.textconv {
+        search.converted(ctx, &mut matches)?;
+    } else if search.opts.revisions.is_empty() {
         search.work(ctx, &mut matches)?;
     } else {
         let mut pending = Vec::new();
@@ -108,6 +167,9 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
             task.publish(ctx)?;
         }
     }
+    if let Some(pager) = open {
+        return pager.run(&ctx.cwd, matches);
+    }
     ctx.out.write_all(&matches.bytes).map_err(output_error)?;
     Ok(if matches.hit { ExitStatus::Success } else { ExitStatus::Failure })
 }
@@ -119,11 +181,13 @@ struct FileKind<'a> {
 }
 
 pub(crate) fn functions<'a>(config: &fori_repo::Config, driver: &[u8], cache: &'a mut Drivers) -> Result<Finder<'a>> {
-    for (_, key, _) in config.entries() {
+    for (_, key, value) in config.entries().rev() {
         if let Some(field) = key.strip_prefix(b"diff.").and_then(|s| s.strip_prefix(driver))
             && matches!(field, b".funcname" | b".xfuncname")
         {
-            return Err(Error::unsupported("custom function driver"));
+            let name = std::str::from_utf8(key).map_err(|_| Error::unsupported("non-UTF-8 driver"))?;
+            cache.custom_driver(name, || crate::diff_tree::drivers::function_patterns(key, value))?;
+            return cache.get(name);
         }
     }
     cache.get(std::str::from_utf8(driver).map_err(|_| Error::unsupported("non-UTF-8 driver"))?)
@@ -217,16 +281,66 @@ impl<H: HashKind> Search<'_, H> {
         Ok(())
     }
 
+    // Converters can have side effects. Resolve the source and reject patterns
+    // that might refuse the converted bytes before starting any program.
+    fn converted(&self, ctx: &Context<'_>, out: &mut Matches) -> Result<()> {
+        let opts = self.opts;
+        if opts.recurse
+            || opts.source != Source::Work
+            || opts.body
+            || opts.function
+            || !opts.patterns.iter().all(pattern::Pattern::accepts_bytes)
+        {
+            return Err(Error::unsupported("grep textconv combination"));
+        }
+        let drivers = Converters::build(Some(ctx), &ctx.repo.config, ctx.root()?, false, true)?;
+        match opts.revisions.as_slice() {
+            [] => {
+                let snapshot = Snapshot::<H>::read_for_diff(&self.repo.layout.index_file)?;
+                let image = &snapshot.index;
+                self.index(image, image.slots().map(|slot| image.entry(slot)), out, drivers.as_deref())?;
+            }
+            [name] if opts.paths.is_empty() => {
+                let name = name.as_bytes();
+                let rev = revision::resolve_in(ctx, name, &self.store)?;
+                let Some(path) = name.splitn(2, |b| *b == b':').nth(1) else {
+                    return Err(Error::unsupported("grep textconv tree"));
+                };
+                let path = revision::revision_path(ctx, path)?;
+                let mut data = Vec::new();
+                if rev.mode.is_none() || self.store.read(&rev.id, &mut data)? != ObjectKind::Blob {
+                    return Err(Error::unsupported("grep textconv object"));
+                }
+                let mut kind = FileKind::default();
+                if let Some(drivers) = &drivers
+                    && drivers.convert_for_display(&path, &mut data, 0o100644, Some(rev.id.hex().as_bytes()))?
+                {
+                    kind.binary = Some(false);
+                }
+                if let Some(candidate) = opts.candidate(&data) {
+                    opts.search(candidate, name, kind, out)?;
+                }
+            }
+            _ => return Err(Error::unsupported("grep textconv revisions")),
+        }
+        if let Some(drivers) = drivers {
+            drivers.publish(ctx);
+        }
+        Ok(())
+    }
+
     fn index<'a>(
         &self,
         image: &'a Image<H>,
         entries: impl Iterator<Item = Result<fori_index::Entry<'a, H>>>,
         out: &mut Matches,
+        converters: Option<&Converters>,
     ) -> Result<()> {
         let mut scratch = Vec::new();
         let mut paths = Vec::new();
         let mut ids = Vec::new();
         let cached = self.opts.source == Source::Cached;
+        let mut directories = (cached && image.has_sparse_directories()).then(|| self.sparse_scan());
         let mut assumed = Vec::new();
         let sparse = self.opts.source == Source::Work
             && self.repo.config.boolean("core.sparsecheckout", false)?
@@ -252,7 +366,16 @@ impl<H: HashKind> Search<'_, H> {
                 }
             }
             if entry.mode == fori_diff::DIRECTORY && cached {
-                return Err(Error::unsupported("grep sparse directory"));
+                // Keep the physical order, including ordinary files on both
+                // sides of this tree. Never replace the index by its leaves.
+                if !paths.is_empty() {
+                    self.cached(image, &paths, &ids, out)?;
+                    paths.clear();
+                    ids.clear();
+                }
+                let scan = directories.as_mut().ok_or_else(|| Error::corrupt("unexpected sparse grep directory"))?;
+                self.cached_directory(image, entry, scan, out)?;
+                continue;
             }
             if !self.selected(entry.path, &mut scratch)? {
                 continue;
@@ -272,6 +395,12 @@ impl<H: HashKind> Search<'_, H> {
                 continue;
             }
             paths.push(entry.path);
+        }
+        if let Some(converters) = converters {
+            if !assumed.is_empty() {
+                return Err(Error::unsupported("grep textconv assumed paths"));
+            }
+            return self.scan_files(image, &paths, out, Some(converters));
         }
         if cached {
             return self.cached(image, &paths, &ids, out);
@@ -375,6 +504,16 @@ impl Options {
 
 impl<H: HashKind> Search<'_, H> {
     fn files(&self, image: &Image<H>, paths: &[&[u8]], out: &mut Matches) -> Result<()> {
+        self.scan_files(image, paths, out, None)
+    }
+
+    fn scan_files(
+        &self,
+        image: &Image<H>,
+        paths: &[&[u8]],
+        out: &mut Matches,
+        converters: Option<&Converters>,
+    ) -> Result<()> {
         let mut reader = self.store.reader();
         let mut files = Cleaner::with_blobs(self.repo, image, |id: &Id<H>, bytes| {
             if reader.read(id, bytes)? != ObjectKind::Blob {
@@ -390,8 +529,15 @@ impl<H: HashKind> Search<'_, H> {
             if !files.read_raw(path, &mut body)? {
                 continue;
             }
+            let converted = match converters {
+                Some(table) => table.convert_for_display(path, &mut body, 0o100644, None)?,
+                None => false,
+            };
             let Some(candidate) = self.opts.candidate(&body) else { continue };
-            let kind = self.kind(files.attributes(path, false)?, &mut drivers)?;
+            let mut kind = self.kind(files.attributes(path, false)?, &mut drivers)?;
+            if converted {
+                kind.binary = Some(false);
+            }
             self.name(path, b"", &mut name, &mut scratch)?;
             self.opts.search(candidate, &name, kind, out)?;
             if out.hit && self.opts.quiet {

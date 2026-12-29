@@ -14,7 +14,8 @@ pub struct Index<H: HashKind> {
     pub(super) checksum: Id<H>,
     pub(super) opened: OnceLock<(std::fs::File, u64)>,
     pub(super) verified: OnceLock<(PackStamp, Vec<u64>)>,
-    pub(super) repack: OnceLock<(PackStamp, Vec<ObjectKind>)>,
+    pub(super) repack: OnceLock<RepackSource>,
+    pub(super) repack_complete: OnceLock<()>,
     bytes: Table,
     fan: Fanout,
     first: usize,
@@ -24,6 +25,12 @@ pub struct Index<H: HashKind> {
     reverse: OnceLock<Vec<(u64, usize)>>,
     display_order: OnceLock<Vec<(u64, usize)>>,
     rev: OnceLock<Option<Table>>,
+}
+pub(super) struct RepackSource {
+    pub stamp: PackStamp,
+    pub kinds: Vec<ObjectKind>,
+    pub max_depth: u8,
+    pub deltas: usize,
 }
 /// Identity of the pack whose contents were checked against this index.
 #[derive(PartialEq, Eq)]
@@ -132,6 +139,7 @@ impl<H: HashKind> Index<H> {
             opened: Default::default(),
             verified: Default::default(),
             repack: Default::default(),
+            repack_complete: Default::default(),
             reverse: Default::default(),
             display_order: Default::default(),
             rev: Default::default(),
@@ -161,11 +169,19 @@ impl<H: HashKind> Index<H> {
     /// CRC-checked chains prove a kind, not a freshly computed object ID.
     /// The full verifier records only blobs, so other kinds can miss.
     pub fn repack_kind(&self, id: &Id<H>) -> Result<Option<ObjectKind>> {
-        let Some((_, kinds)) = self.repack.get() else {
+        if self.repack_complete.get().is_none() {
+            return Ok(self.verified_blob(id)?.then_some(ObjectKind::Blob));
+        }
+        self.repack_hint(id)
+    }
+    /// Tentative classification for planning only. Every source supplying
+    /// hints must pass its content checks before the plan can take effect.
+    pub fn repack_hint(&self, id: &Id<H>) -> Result<Option<ObjectKind>> {
+        let Some(source) = self.repack.get() else {
             return Ok(self.verified_blob(id)?.then_some(ObjectKind::Blob));
         };
         let (row, found) = self.fan.search(&self.bytes, id.as_bytes(), self.first, self.stride)?;
-        Ok(if found { Some(*kinds.get(row).ok_or_else(invalid)?) } else { None })
+        Ok(if found { Some(*source.kinds.get(row).ok_or_else(invalid)?) } else { None })
     }
     pub fn repack_blob(&self, id: &Id<H>) -> Result<bool> {
         Ok(self.repack_kind(id)? == Some(ObjectKind::Blob))

@@ -52,7 +52,13 @@ struct Stream {
 
 impl Stream {
     fn new(cfg: &Config, var: &str, key: &str, brief_var: &str, brief_key: &str) -> Self {
-        let Some(target) = setting(cfg, var, key).filter(|s| enabled(s)) else { return Self::default() };
+        // A target is not a config boolean. For instance, "off" is an
+        // invalid filename that Git diagnoses rather than silently ignoring.
+        let Some(target) =
+            setting(cfg, var, key).filter(|s| !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false"))
+        else {
+            return Self::default();
+        };
         let brief = setting(cfg, brief_var, brief_key).is_some_and(|s| enabled(&s));
         Self { target, brief, lines: Vec::new() }
     }
@@ -610,10 +616,14 @@ impl Session {
                 if self.normal.on() || self.perf.on() || self.event.on() {
                     command.env("GIT_TRACE2_PARENT_SID", &self.sid).env("GIT_TRACE2_PARENT_NAME", &self.hierarchy);
                 }
-                let shell = matches!(class, "shell_alias" | "subprocess");
+                use fori_core::trace::ChildClass;
+                let (class, shell, hook) = match class {
+                    ChildClass::Named(name) => (name, matches!(name, "shell_alias" | "subprocess"), None),
+                    ChildClass::Hook { name, shell } => ("hook", shell, Some(name)),
+                };
                 let prepared = || std::iter::once(command.get_program()).chain(command.get_args());
                 let (words, argv) = match class {
-                    "shell_alias" => self.argv(command.get_args().skip(2)),
+                    "shell_alias" | "hook" if shell => self.argv(command.get_args().skip(2)),
                     "subprocess" => self.argv(command.get_args().skip(1)),
                     _ => self.argv(prepared()),
                 };
@@ -631,20 +641,24 @@ impl Session {
                             .push(format!("{}trace: start_command: {actual}\n", legacy_prefix(self.legacy.brief)));
                     }
                 }
-                self.record(
-                    "child_start",
-                    &format!("child_start[{id}] {words}"),
-                    &format!("[ch{id}] class:{class} argv:[{words}]"),
-                    &format!("\"child_id\":{id},\"child_class\":{},\"use_shell\":{shell},\"argv\":{argv}", json(class)),
-                    self.timed(),
-                );
+                let indent = REGIONS.with_borrow(|regions| "..".repeat(regions.len()));
+                let mut perf = format!("{indent}[ch{id}] class:{class}");
+                let mut fields = format!("\"child_id\":{id},\"child_class\":{}", json(class));
+                if let Some(name) = hook {
+                    let _ = write!(perf, " hook:{name}");
+                    let _ = write!(fields, ",\"hook_name\":{}", json(name));
+                }
+                let _ = write!(perf, " argv:[{words}]");
+                let _ = write!(fields, ",\"use_shell\":{shell},\"argv\":{argv}");
+                self.record("child_start", &format!("child_start[{id}] {words}"), &perf, &fields, self.timed());
             }
             Event::ChildExit { id, pid, code, start } => {
                 let t = start.elapsed().as_secs_f64();
+                let indent = REGIONS.with_borrow(|regions| "..".repeat(regions.len()));
                 self.record(
                     "child_exit",
                     &format!("child_exit[{id}] pid:{pid} code:{code} elapsed:{t:.6}"),
-                    &format!("[ch{id}] pid:{pid} code:{code}"),
+                    &format!("{indent}[ch{id}] pid:{pid} code:{code}"),
                     &format!("\"child_id\":{id},\"pid\":{pid},\"code\":{code}"),
                     Columns { rel: Some(t), ..self.timed() },
                 );
@@ -667,6 +681,11 @@ impl Session {
                 let mut perf = format!("{indent}label:{label}");
                 let mut fields =
                     format!("\"nesting\":{nesting},\"category\":{},\"label\":{}", json(category), json(label));
+                // The hook dispatcher runs the list serially.
+                if category == "hook" && !leaving {
+                    perf.push_str(" max:1");
+                    fields.push_str(",\"msg\":\"max:1\"");
+                }
                 if let Some(fori_core::trace::Detail::Number(n)) = detail {
                     let _ = write!(perf, " {n}");
                     let _ = write!(fields, ",\"msg\":\"{n}\"");
@@ -766,6 +785,45 @@ fn legacy_prefix(bare: bool) -> String {
     format!("{} {:24}", local.strftime("%H:%M:%S%.6f"), format!("trace.rs:{}", line!()))
 }
 
+fn destination_error(key: &str, path: &str, failure: target::Failure, trace2: bool, debug: bool) {
+    use target::Failure;
+    let (Failure::Open(err) | Failure::Write(err)) = &failure;
+    let message = err.to_string();
+    let reason = message.split_once(" (os error ").map_or(message.as_str(), |(text, _)| text);
+    if matches!(failure, Failure::Write(_)) {
+        let reason = if err.kind() == std::io::ErrorKind::NotFound && matches!(path.as_bytes(), [b'3'..=b'9']) {
+            "Bad file descriptor"
+        } else {
+            reason
+        };
+        if !trace2 {
+            eprintln!("warning: unable to write trace for {key}: {reason}");
+        } else if debug {
+            eprintln!("warning: unable to write trace to '{key}': {reason}");
+        }
+    } else if trace2 && let Some(socket) = target::socket_path(path) {
+        if debug {
+            if !Path::new(socket).is_absolute() {
+                eprintln!("warning: trace2: invalid AF_UNIX path '{socket}' for '{key}' tracing");
+            } else {
+                eprintln!("warning: trace2: could not connect to socket '{socket}' for '{key}' tracing: {reason}");
+            }
+        }
+    } else if !Path::new(path).is_absolute() {
+        if trace2 {
+            eprintln!("warning: trace2: unknown value for '{key}': '{path}'");
+        } else {
+            eprintln!(
+                "warning: unknown trace value for '{key}': {path}\n         If you want to trace into a file, then please set {key}\n         to an absolute pathname (starting with /)"
+            );
+        }
+    } else if !trace2 {
+        eprintln!("warning: could not open '{path}' for tracing: {reason}");
+    } else if debug {
+        eprintln!("warning: trace2: could not open '{path}' for '{key}' tracing: {reason}");
+    }
+}
+
 pub(super) fn finish(code: u8) {
     with(|s| {
         for kind in ["exit", "atexit"] {
@@ -822,20 +880,30 @@ pub(super) fn finish(code: u8) {
                 s.start.elapsed().as_secs_f64()
             ));
         }
-        for stream in
-            [&s.normal, &s.perf, &s.event, &s.setup, &s.legacy, &s.packets, &s.refs, &s.encoding, &s.performance]
-        {
+        for (key, stream) in [("GIT_TRACE2", &s.normal), ("GIT_TRACE2_PERF", &s.perf), ("GIT_TRACE2_EVENT", &s.event)] {
             let discard = || {
-                std::ptr::eq(stream, &s.event).then(|| {
+                (key == "GIT_TRACE2_EVENT").then(|| {
                     let mut line = s.event_header("too_many_files", "main", Timestamp::now(), line!());
                     line.push_str("}\n");
                     line
                 })
             };
-            if let Err(e) = target::publish_with_discard(&stream.target, &s.sid, s.limit, &stream.lines, discard)
-                && s.debug
-            {
-                eprintln!("warning: trace2: {e}");
+            let path = &stream.target;
+            if let Err(e) = target::publish_with_discard(path, &s.sid, s.limit, &stream.lines, discard) {
+                destination_error(key, path, e, true, s.debug);
+            }
+        }
+        for (key, stream) in [
+            ("GIT_TRACE_SETUP", &s.setup),
+            ("GIT_TRACE", &s.legacy),
+            ("GIT_TRACE_PACKET", &s.packets),
+            ("GIT_TRACE_REFS", &s.refs),
+            ("GIT_TRACE_WORKING_TREE_ENCODING", &s.encoding),
+            ("GIT_TRACE_PERFORMANCE", &s.performance),
+        ] {
+            let path = &stream.target;
+            if let Err(err) = target::publish_with_discard(path, "", 0, &stream.lines, || None) {
+                destination_error(key, path, err, false, false);
             }
         }
     });

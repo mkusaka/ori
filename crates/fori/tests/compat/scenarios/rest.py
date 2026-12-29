@@ -484,6 +484,16 @@ def graft(r):
     assert r.setup('cat-file', 'commit', 'HEAD').count(b'\nparent ') == 2
     yield step('replace', '-d', 'HEAD')
     yield step('replace', '--graft', 'HEAD', 'HEAD~1')
+    first = r.setup('rev-parse', 'first^{}').strip()
+    tag = r.setup('cat-file', 'tag', 'first')
+    merge = raw.replace(b'\nauthor ', b'\nparent ' + first + b'\nauthor ', 1)
+    folded = b'mergetag' + b''.join(b' ' + line for line in tag.splitlines(keepends=True))
+    merge = merge.replace(b'\n\n', b'\n' + folded + b'\n', 1)
+    oid = r.setup('hash-object', '-w', '-t', 'commit', '--stdin', data=merge).strip().decode('ascii')
+    yield step('replace', '--graft', oid, 'HEAD')
+    assert not r.setup('replace', '--list')
+    yield step('replace', '--graft', oid, 'HEAD', first.decode('ascii'))
+    assert folded in r.setup('cat-file', 'commit', oid)
 
 
 def replace(r):
@@ -504,6 +514,13 @@ def replace(r):
     yield step('replace', '-f', old, 'HEAD')
     yield step('replace', '--format=long')
     yield step('replace', '-d', old)
+    yield step('replace', old, last)
+    yield step('replace', new, last)
+    yield step('replace', '-d', old, last, new)
+    assert not r.setup('replace', '--list')
+    yield step('replace', old, last)
+    yield step('replace', new, last)
+    yield step('replace', '-d', new, old)
     assert not r.setup('replace', '--list')
 
 
@@ -687,6 +704,8 @@ def submodule_foreach(r):
     yield step('submodule', 'foreach', '--recursive', 'read x; echo "$x"', data=b'one\ninner\ntwo\n')
     yield step('submodule', 'foreach', 'exit 3')
     yield step('submodule--helper', 'get-default-remote', 'lib/one')
+    r.setup('-C', 'lib/one/inner', 'remote', 'add', 'nested', 'https://example.org/second')
+    yield step('submodule--helper', 'get-default-remote', 'lib/one/inner')
     r.setup('-C', 'lib/one', 'remote', 'add', 'upstream', 'https://example.org/first')
     yield step('-C', 'lib', 'submodule--helper', 'get-default-remote', '../lib/one')
     r.setup('config', 'submodule.first.active', 'true')
@@ -718,6 +737,9 @@ def submodule_add_clone(r):
     r.setup('-C', 'source', 'add', 'file')
     r.setup('-C', 'source', '-c', 'maintenance.auto=false', 'commit', '-qm', 'source')
     r.setup('config', 'remote.origin.url', str(r.root))
+    (r.root / 'occupied').mkdir()
+    yield step('-c', 'protocol.file.allow=always', 'submodule', 'add', './source', 'occupied')
+    assert not any((r.root / 'occupied').iterdir())
     yield step('-c', 'protocol.file.allow=always', 'submodule', 'add', '--name', 'first', './source', 'lib/one')
     assert r.setup('config', 'submodule.first.url').strip() == bytes(r.root / 'source')
     assert r.setup('config', 'submodule.first.active') == b'true\n'
@@ -955,7 +977,20 @@ def submodule_fetch(r):
     yield step(*permit, 'submodule', 'update', '--remote', '--force', 'child')
     assert r.setup('-C', 'child', 'rev-parse', 'HEAD').strip().decode('ascii') == last
     assert (r.root / 'child/value').read_bytes() == b'last\n'
-    r.setup('-C', 'child', 'fsck', '--strict')
+    r.setup(*permit, 'submodule', 'add', '--name', 'named', './source', 'other')
+    r.setup('commit', '-qm', 'two children')
+    newest = commit(b'newest\n')
+    yield step(*permit, 'submodule', 'update', '--remote')
+    for child in ('child', 'other'):
+        assert r.setup('-C', child, 'rev-parse', 'HEAD').strip().decode('ascii') == newest
+    yield step('submodule', 'update', '--no-fetch')
+    for child, expected in (('child', missing), ('other', last)):
+        assert r.setup('-C', child, 'rev-parse', 'HEAD').strip().decode('ascii') == expected
+        r.setup('-C', child, 'fsck', '--strict')
+    r.write('child/value', b'keep dirty\n')
+    yield step('submodule', 'update', '--remote', '--no-fetch')
+    assert (r.root / 'child/value').read_bytes() == b'keep dirty\n'
+    assert (r.root / 'other/value').read_bytes() == b'newest\n'
 
 
 def submodule_update(r):
@@ -1146,6 +1181,8 @@ def hook(r):
     yield step('hook', 'run', 'pre-commit')
     yield step('hook', 'run', '--ignore-missing', 'pre-commit')
     yield step('hook', 'run', 'custom-hook')
+    r.write('bad-hooks/pre-commit', b'#!/no/such/interpreter\n').chmod(0o755)
+    yield step('-c', 'core.hooksPath=bad-hooks', 'hook', 'run', 'pre-commit')
     r.write('input', b'abc\x00def\n')
     r.write('.git/hooks/custom-hook', b'''#!/bin/sh
 printf 'traditional:%s:%s\\n' "$1" "$2" >>record
@@ -1200,6 +1237,11 @@ esac
     yield step('verify-commit', '-v', 'HEAD')
     yield step('verify-tag', '-v', 'signed-tag')
     yield step('commit-tree', '-S', '-m', 'plumbing', 'HEAD^{tree}')
+    r.setup('replace', 'HEAD', 'HEAD^')
+    r.setup('replace', 'signed-tag', 'unsigned')
+    yield step('verify-commit', '-v', 'HEAD')
+    yield step('verify-tag', '-v', 'signed-tag')
+    yield step('-c', 'core.useReplaceRefs=false', 'verify-commit', '-v', 'HEAD')
 
 
 cases = {'rest.submodule-unmerged': submodule_unmerged, 'rest.read-tree-directory-conflict': read_tree_directory_conflict, 'rest.read-tree-verify': read_tree_verify, 'rest.submodule-first-checkout': submodule_first_checkout, 'rest.submodule-fetch': submodule_fetch, 'rest.history-fixup': history_fixup, 'rest.submodule-add-clone': submodule_add_clone, 'rest.submodule-helper-clone': submodule_helper_clone, 'rest.submodule-clone': submodule_clone, 'rest.submodule-add': submodule_add, 'rest.submodule-summary': submodule_summary, 'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,

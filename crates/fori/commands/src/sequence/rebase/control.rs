@@ -39,6 +39,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             return Err(Error::invalid("no rebase in progress"));
         }
         // Abort and quit use only the backend-independent basic state.
+        if command == b"--edit-todo" {
+            return Err(Error::invalid("The --edit-todo action can only be used during interactive rebase."));
+        }
         // Never treat an ordinary am session as a rebase.
         if !matches!(command, b"--abort" | b"--quit" | b"--skip" | b"--continue") {
             return Err(Error::unsupported("apply backend rebase recovery"));
@@ -159,7 +162,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     if fixups.is_some() && (folding.is_empty() || read(&dir, "message-squash")?.is_none()) {
         return Err(Error::unsupported("incomplete fixup metadata"));
     }
-    for name in ["gpg_sign_opt", "signoff", "cdate_is_adate", "ignore_date", "allow_rerere_autoupdate"] {
+    for name in ["gpg_sign_opt", "ignore_date", "allow_rerere_autoupdate"] {
         if read(&dir, name)?.is_some() {
             return Err(Error::unsupported("saved rebase option"));
         }
@@ -170,7 +173,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     if dropped || done.is_none() {
         // A rejected first edit stops after detaching, before writing done.
         // The editor's short object names have not yet been expanded.
-        if super::edit::invalid_commands(&todo) {
+        if super::validate::invalid(ctx, &objects, &todo)? {
             eprintln!("{}", super::missing::ADVICE);
             return Ok(ExitStatus::Failure);
         }
@@ -186,8 +189,13 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     }
     let updates = super::updates::Updates::prepare(ctx, &*refs, &journal, read(&dir, "update-refs")?.as_deref())?;
     let sentinel = read(&dir, "squash-onto")?.map(|raw| Id::<H>::parse(raw.trim_ascii_end())).transpose()?;
+    let signoff = read(&dir, "signoff")?.is_some();
+    let author_date = read(&dir, "cdate_is_adate")?.is_some();
     let mut request = Request {
         action: &action,
+        signoff,
+        author_date,
+        force: signoff || author_date,
         root: sentinel == Some(tip),
         strategy: crate::sequence::strategy::Strategy::load(&dir)?,
         commit_hook: super::has_hook(ctx, "post-commit")?,
@@ -210,7 +218,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         objects: &objects,
         refs: &*refs,
         action: Action::Pick,
-        opts: Options::default(),
+        opts: Options { signoff, author_date, ..Default::default() },
         minimum: revision::minimum(&ctx.repo.config, &objects)?,
         strategy: request.strategy.configure(merge::settings(&ctx.repo.config)?),
         rerere: crate::rerere::enabled(ctx)?,

@@ -9,7 +9,7 @@ use std::{
 };
 
 pub struct Hooks<'a> {
-    directory: PathBuf,
+    directory: Option<PathBuf>,
     disabled: HashSet<&'a [u8]>,
     commands: Vec<(&'a [u8], &'a OsStr)>,
     events: Vec<(&'a [u8], &'a [u8], Scope)>,
@@ -60,9 +60,13 @@ impl<'a> Hooks<'a> {
             Some(path) => layout.worktree.as_ref().unwrap_or(&layout.git_dir).join(path),
             None => layout.common_dir.join("hooks"),
         };
-        Self::load(directory, &repo.config)
+        Self::load(Some(directory), &repo.config)
     }
-    fn load(directory: PathBuf, config: &'a Config) -> Result<Self> {
+    /// Without a repository only configuration can supply hook commands.
+    pub fn standalone(config: &'a Config) -> Result<Self> {
+        Self::load(None, config)
+    }
+    fn load(directory: Option<PathBuf>, config: &'a Config) -> Result<Self> {
         let mut events = Vec::new();
         let mut commands = HashMap::new();
         let mut disabled = HashSet::new();
@@ -197,7 +201,7 @@ impl<'a> Hooks<'a> {
         if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
             return None;
         }
-        let p = self.directory.join(name);
+        let p = self.directory.as_ref()?.join(name);
         (p.is_file() && accessat(CWD, &p, Access::EXEC_OK, AtFlags::empty()).is_ok()).then_some(p)
     }
 }

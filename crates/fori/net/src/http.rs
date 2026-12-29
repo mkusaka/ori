@@ -55,17 +55,24 @@ pub struct Client<C> {
     post_buffer: usize,
     origin: Option<Uri>,
     proxy: Option<Uri>,
+    socks: Option<std::path::PathBuf>,
     proxy_login: Option<hyper::header::HeaderValue>,
     headers: hyper::HeaderMap,
     auth: Option<Authentication>,
     cookies: Option<Mutex<cookies::Jar>>,
     header_limit: Option<Duration>,
+    resolved: Option<Uri>,
+}
+
+pub struct Authorization {
+    pub value: hyper::header::HeaderValue,
+    pub continues: bool,
 }
 
 struct Authentication {
-    fill: fn(&[u8]) -> io::Result<hyper::header::HeaderValue>,
+    fill: fn(&[u8]) -> io::Result<Authorization>,
     finish: fn(bool) -> io::Result<()>,
-    value: Mutex<Option<hyper::header::HeaderValue>>,
+    value: Mutex<Option<Authorization>>,
 }
 
 const LARGE_PACKET: usize = 65520;
@@ -251,6 +258,44 @@ fn redirect(base: &Uri, location: &str) -> io::Result<Uri> {
     Ok(target)
 }
 
+async fn http_one(socket: impl AsyncRead + AsyncWrite + Send + Unpin + 'static) -> io::Result<Sender> {
+    let (send, conn) = http1::Builder::new()
+        .max_buf_size(64 * 1024)
+        .allow_obsolete_multiline_headers_in_responses(true)
+        .handshake(Io::new(socket))
+        .await
+        .map_err(io::Error::other)?;
+    smol::spawn(conn).detach();
+    Ok(Sender::One(send))
+}
+
+async fn socks_connect(path: &std::path::Path, url: &Uri) -> io::Result<smol::net::unix::UnixStream> {
+    use smol::io::{AsyncReadExt, AsyncWriteExt};
+    let host = url.host().ok_or_else(|| invalid("missing SOCKS4 destination"))?;
+    let port = url.port_u16().unwrap_or(80);
+    let address = smol::net::resolve((host, port))
+        .await?
+        .into_iter()
+        .find_map(|addr| match addr {
+            std::net::SocketAddr::V4(addr) => Some(addr.ip().octets()),
+            _ => None,
+        })
+        .ok_or_else(|| unsupported("SOCKS4 requires an IPv4 destination"))?;
+    let mut socket = smol::net::unix::UnixStream::connect(path).await?;
+    // SOCKS4 CONNECT, local name resolution and an empty user ID.
+    let [hi, lo] = port.to_be_bytes();
+    let [a, b, c, d] = address;
+    socket.write_all(&[4, 1, hi, lo, a, b, c, d, 0]).await?;
+    let mut reply = [0; 8];
+    socket.read_exact(&mut reply).await?;
+    if !matches!(reply, [0, 90, ..]) {
+        return Err(invalid("SOCKS4 connection refused"));
+    }
+    // Diagnostic expected by Git t5564 (libcurl SOCKS trace).
+    fori_core::trace::curl_info("SOCKS4 request granted");
+    Ok(socket)
+}
+
 impl<C, F, T> Client<C>
 where
     C: Fn(Uri) -> F,
@@ -268,18 +313,20 @@ where
             post_buffer: 16 * LARGE_PACKET,
             origin: None,
             proxy: None,
+            socks: None,
             proxy_login: None,
             headers: hyper::HeaderMap::new(),
             auth: None,
             cookies: None,
             header_limit: None,
+            resolved: None,
         }
     }
     pub fn authentication(
         mut self,
-        fill: fn(&[u8]) -> io::Result<hyper::header::HeaderValue>,
+        fill: fn(&[u8]) -> io::Result<Authorization>,
         finish: fn(bool) -> io::Result<()>,
-        initial: Option<hyper::header::HeaderValue>,
+        initial: Option<Authorization>,
     ) -> Self {
         self.auth = Some(Authentication { fill, finish, value: Mutex::new(initial) });
         self
@@ -312,7 +359,8 @@ where
     }
     pub fn configure(mut self, base: &Uri, proxy: &[u8], headers: &[Vec<u8>]) -> io::Result<Self> {
         self.origin = Some(base.clone());
-        if !proxy.is_empty() {
+        self.socks = super::http_settings::socks_socket(proxy)?;
+        if !proxy.is_empty() && self.socks.is_none() {
             let uri = Uri::try_from(proxy).map_err(|_| invalid("invalid HTTP proxy"))?;
             validate(&uri)?;
             self.proxy = Some(uri);
@@ -329,24 +377,31 @@ where
         }
         Ok(self)
     }
+    pub fn resolve(mut self, base: &Uri, address: Option<std::net::IpAddr>) -> io::Result<Self> {
+        if let Some(address) = address {
+            let target = std::net::SocketAddr::new(address, base.port_u16().unwrap_or(80));
+            self.resolved = Some(format!("http://{target}/").parse().map_err(io::Error::other)?);
+        }
+        Ok(self)
+    }
     async fn open(&self, url: &Uri) -> io::Result<Sender> {
-        let (socket, version) = (self.connect)(self.proxy.as_ref().unwrap_or(url).clone()).await?;
-        let io = Io::new(socket);
+        // Substitute only the TCP destination. Host, credential scope and
+        // redirect checks always see the original authority.
+        let resolved = self.resolved.as_ref().filter(|_| self.origin.as_ref().is_some_and(|base| same(base, url)));
+        if let Some(path) = &self.socks {
+            if url.scheme_str() != Some("http") {
+                return Err(unsupported("SOCKS4 is only available for plain HTTP"));
+            }
+            return http_one(socks_connect(path, resolved.unwrap_or(url)).await?).await;
+        }
+        let (socket, version) = (self.connect)(self.proxy.as_ref().or(resolved).unwrap_or(url).clone()).await?;
         match version {
             Version::HTTP_2 => {
-                let (send, conn) = http2::handshake(Spawn, io).await.map_err(io::Error::other)?;
+                let (send, conn) = http2::handshake(Spawn, Io::new(socket)).await.map_err(io::Error::other)?;
                 smol::spawn(conn).detach();
                 Ok(Sender::Two(send))
             }
-            Version::HTTP_11 => {
-                let (send, conn) = http1::Builder::new()
-                    .allow_obsolete_multiline_headers_in_responses(true)
-                    .handshake(io)
-                    .await
-                    .map_err(io::Error::other)?;
-                smol::spawn(conn).detach();
-                Ok(Sender::One(send))
-            }
+            Version::HTTP_11 => http_one(socket).await,
             _ => Err(unsupported("HTTP version")),
         }
     }
@@ -425,7 +480,7 @@ where
             if let Some(auth) = &self.auth
                 && let Some(value) = auth.value.lock().await.as_ref()
             {
-                builder = builder.header("authorization", value);
+                builder = builder.header("authorization", &value.value);
             }
             if let Some(cookies) = &self.cookies {
                 let value = cookies.lock().await.header(url)?;
@@ -510,7 +565,14 @@ where
                 };
                 for _ in 0..=20 {
                     let response = match self.once(&url, &op, false).await {
-                        Err(e) if retry && e.get_ref().is_some_and(|e| e.is::<hyper::Error>()) => {
+                        // A reset during GET can be retried once. A malformed
+                        // response is final, even if a second GET might work.
+                        Err(e)
+                            if retry
+                                && e.get_ref()
+                                    .and_then(|e| e.downcast_ref::<hyper::Error>())
+                                    .is_some_and(|error| !error.is_parse()) =>
+                        {
                             retry = false;
                             self.once(&url, &op, true).await?
                         }
@@ -532,8 +594,9 @@ where
                         && !self.headers.contains_key("authorization")
                     {
                         let mut value = auth.value.lock().await;
-                        if value.is_some() {
+                        if value.as_ref().is_some_and(|old| !old.continues) {
                             (auth.finish)(false)?;
+                            // Git remote-curl.c: authentication failure prefix, without the URL.
                             return Err(io::Error::other("Authentication failed"));
                         }
                         let mut challenge = Vec::new();
@@ -541,7 +604,10 @@ where
                         for line in response.headers().get_all("www-authenticate") {
                             let line = line.as_bytes().trim_ascii();
                             supported |= line.split(u8::is_ascii_whitespace).next().is_some_and(|scheme| {
-                                scheme.eq_ignore_ascii_case(b"basic") || scheme.eq_ignore_ascii_case(b"bearer")
+                                !scheme.is_empty()
+                                    && ![b"digest".as_slice(), b"negotiate", b"ntlm"]
+                                        .iter()
+                                        .any(|name| scheme.eq_ignore_ascii_case(name))
                             });
                             if !challenge.is_empty() {
                                 challenge.push(b'\n');
@@ -549,7 +615,7 @@ where
                             append_challenge(&mut challenge, line);
                         }
                         if !supported || challenge.len() > 65536 {
-                            return Err(unsupported("expected HTTP Basic or Bearer challenge"));
+                            return Err(unsupported("unsupported or oversized HTTP challenge"));
                         }
                         let path = url.path().rsplit_once('/').map_or("", |(base, _)| base);
                         let base = match op {
@@ -598,6 +664,7 @@ where
                         || (self.follow == Follow::Initial && matches!(op, Operation::Rpc(_)))
                     {
                         return Err(io::Error::other(format!(
+                            // Git http.c: HTTP status diagnostic.
                             "The requested URL returned error: {}",
                             response.status().as_u16()
                         )));

@@ -62,7 +62,7 @@ worktree list --porcelain
 write-tree
 mktree
 mktag
-mailsplit -o../mail -
+mailsplit -o../mail
 mailinfo ../message ../patch
 sparse-checkout list
 format-patch -1 --stdout --no-signature
@@ -176,12 +176,15 @@ merge-resolve initial -- HEAD initial
 merge-octopus initial -- HEAD other
 filter-branch --prune-empty -- other
 quiltimport --dry-run --patches=../quilt
+remote-http http://example.invalid/fixture
 '''.strip().splitlines() if s.split()[0] in DRIVERS]
 
 PATCH = 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-first\n+patched\n'
 MAIL = ('From: Test <test@example.org>\nDate: Tue, 14 Nov 2023 22:13:20 +0000\n'
         'Subject: [PATCH] test\n\nbody\n---\n'+PATCH)
-INPUT = {'remote-ext': 'capabilities\n',
+# End the HTTP helper session before any transfer; the client advertises
+# only a subset of upstream capabilities.
+INPUT = {'remote-ext': 'capabilities\n', 'remote-http': '\n',
          'credential-store': 'protocol=https\nhost=example.invalid\n\n',
          'mailinfo': MAIL, 'mailsplit': 'From test Tue Nov 14 22:13:20 2023\n'+MAIL,
          'apply': PATCH, 'patch-id': PATCH, 'pack-objects': 'HEAD\n', 'hash-object': 'payload\0',
@@ -232,6 +235,8 @@ def fixture(r, kind):
 
 
 def coverage():
+    import writers
+    writers.coverage(DRIVERS)
     missing = DRIVERS - {s.split()[0] for s in COMMANDS+EXTRA}
     if missing:
         raise ValueError(('missing command recipes', sorted(missing)))

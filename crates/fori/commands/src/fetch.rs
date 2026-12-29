@@ -25,6 +25,7 @@ pub(crate) enum Integration {
     #[default]
     None,
     ProtectGitlinks,
+    MergeGitlinks,
     Merge,
     Rebase,
 }
@@ -33,6 +34,7 @@ pub(crate) enum Integration {
 struct Options {
     bundles_checked: bool,
     upload: Option<OsString>,
+    server: Vec<Vec<u8>>,
     recursion: Option<Mode>,
     integrate: Integration,
     default_mode: Option<Mode>,
@@ -130,6 +132,8 @@ fn execute(
     bundles_checked: bool,
 ) -> Result<ExitStatus> {
     let mut opts = Options { integrate, bundles_checked, ..Default::default() };
+    let mut probe = false;
+    let mut tips = Vec::new();
     let mut all = None;
     let mut many = false;
     let mut write_graph = None;
@@ -145,7 +149,9 @@ fn execute(
             continue;
         }
         let mut parts = opt.splitn(2, |&b| b == b'=');
-        if let Some(key @ (b"--depth" | b"--deepen" | b"--unshallow")) = parts.next() {
+        if let Some(key @ (b"--depth" | b"--deepen" | b"--unshallow" | b"--shallow-since" | b"--shallow-exclude")) =
+            parts.next()
+        {
             if opts.depth.is_some() {
                 return Err(Error::invalid("incompatible depth options"));
             }
@@ -154,6 +160,11 @@ fn execute(
                 Depth::Unshallow
             } else if key == b"--unshallow" {
                 return Err(Error::invalid("--unshallow takes no argument"));
+            } else if matches!(key, b"--shallow-since" | b"--shallow-exclude") {
+                transfer::shallow::revision(
+                    key,
+                    value.or_else(|| argv.next()).ok_or_else(|| Error::invalid("missing shallow revision"))?,
+                )?
             } else {
                 let n = transfer::shallow::number(
                     value.or_else(|| argv.next()).ok_or_else(|| Error::invalid("missing depth"))?,
@@ -165,6 +176,13 @@ fn execute(
         match opt {
             b"--" => options = false,
             b"--refetch" => opts.refetch = true,
+            b"-o" | b"--server-option" => {
+                let Some(value) = argv.next() else { return Ok(ExitStatus::Usage) };
+                opts.server.push(value.to_vec());
+            }
+            _ if let Some(value) = opt.strip_prefix(b"--server-option=").or_else(|| opt.strip_prefix(b"-o")) => {
+                opts.server.push(value.to_vec());
+            }
             b"--upload-pack" => {
                 let Some(value) = argv.next() else { return Ok(ExitStatus::Usage) };
                 opts.upload = Some(OsStr::from_bytes(value).to_owned());
@@ -193,6 +211,8 @@ fn execute(
             b"--stdin" => stdin = true,
             b"--dry-run" => opts.dry_run = true,
             b"--no-tags" | b"-n" => opts.tags = Tags::None,
+            b"--negotiate-only" => probe = true,
+            _ if let Some(tip) = opt.strip_prefix(b"--negotiation-tip=") => tips.push(tip),
             b"--tags" | b"-t" => opts.tags = Tags::All,
             b"--force" | b"-f" => opts.force = true,
             b"--prune" | b"-p" => opts.prune = Some(true),
@@ -242,6 +262,41 @@ fn execute(
     }
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
+    if probe {
+        // Git builtin/fetch.c: option compatibility diagnostics.
+        if matches!(opts.recursion, Some(Mode::Yes | Mode::Demand)) {
+            return Err(Error::invalid(
+                "options '--negotiate-only' and '--recurse-submodules' cannot be used together",
+            ));
+        }
+        if tips.is_empty() {
+            return Err(Error::invalid("--negotiate-only needs one or more --negotiation-restrict=*"));
+        }
+        if integrate != Integration::None
+            || positional.len() > 1
+            || args.iter().any(|arg| {
+                let opt = arg.as_bytes();
+                opt.starts_with(b"-")
+                    && !opt.starts_with(b"--negotiation-tip=")
+                    && !matches!(opt, b"--negotiate-only" | b"--no-tags" | b"-n" | b"--no-recurse-submodules")
+            })
+        {
+            return Err(Error::unsupported("combined negotiation-only options"));
+        }
+        let remote = positional
+            .first()
+            .copied()
+            .ok_or_else(|| Error::invalid("must supply remote when using --negotiate-only"))?;
+        let output = match layout.format {
+            Format::Sha1 => transfer::negotiate::only::<Sha1>(ctx, Some(remote), &tips),
+            Format::Sha256 => transfer::negotiate::only::<Sha256>(ctx, Some(remote), &tips),
+        }?;
+        ctx.out.write_all(&output).map_err(crate::output_error)?;
+        return Ok(ExitStatus::Success);
+    }
+    if !tips.is_empty() {
+        return Err(Error::unsupported("negotiation tips with pack transfer"));
+    }
     if opts.porcelain && matches!(opts.recursion, Some(Mode::Yes | Mode::Demand)) {
         return Err(Error::invalid("options '--porcelain' and '--recurse-submodules' cannot be used together"));
     }
@@ -454,19 +509,19 @@ fn execute(
     } else {
         None
     };
-    let peer = match opts.upload.as_deref() {
-        Some(program) => transfer::open_upload(config, &ctx.cwd, &remote.url, Some(program), None),
-        None => transfer::open_remote(config, &ctx.cwd, &remote),
+    let upload = match opts.upload.as_deref() {
+        Some(program) => Some(program),
+        None => remote.field(config, b".uploadpack")?.last().copied().map(std::ffi::OsStr::from_bytes),
     };
-    let peer = match peer {
-        Ok(peer) => peer,
-        Err(error) => {
-            return match layout.format {
-                Format::Sha1 => failed_transfer::<Sha1>(ctx, &opts, error),
-                Format::Sha256 => failed_transfer::<Sha256>(ctx, &opts, error),
-            };
-        }
+    let server = transfer::server::Options::select(config, remote.name, &opts.server)?;
+    let Some(peer) = transfer::contact(config, &ctx.cwd, &remote.url, upload, None, None)? else {
+        let error = Error::invalid(transfer::INITIAL_CONTACT);
+        return match layout.format {
+            Format::Sha1 => failed_transfer::<Sha1>(ctx, &opts, error),
+            Format::Sha256 => failed_transfer::<Sha256>(ctx, &opts, error),
+        };
     };
+    let peer = server.apply(peer)?;
     let request = Request { action, opts, remote: &remote, specs, configured };
     let mut output = Vec::new();
     let status = match layout.format {
@@ -562,6 +617,11 @@ fn fetch_many(
             child.push(flag.into());
         }
     }
+    for value in &opts.server {
+        let mut arg = OsString::from("--server-option=");
+        arg.push(OsStr::from_bytes(value));
+        child.push(arg);
+    }
     let mut status = ExitStatus::Success;
     for name in names {
         if !opts.quiet && !opts.porcelain {
@@ -628,30 +688,6 @@ fn fetch<H: HashKind>(
     let Request { action, opts, remote, specs, configured } = request;
     let refs = effects::refs::store::<H>(ctx)?;
     let store = ctx.objects::<H>()?;
-    let (list, session) = match peer {
-        transfer::source::Peer::Wire(peer)
-            if peer.http_v2()
-                && opts.tags == Tags::None
-                && opts.prune != Some(true)
-                && !specs.is_empty()
-                && specs.iter().all(|spec| spec.destination.is_none() && Id::<H>::from_hex(spec.source).is_some()) =>
-        {
-            let session = peer.by_id::<H>().map_err(transfer::transport_error)?;
-            (Listing::default(), transfer::source::Download::Wire(session))
-        }
-        peer => match Listing::<H>::read(peer) {
-            Ok(listing) => listing,
-            Err(error) => return failed_transfer::<H>(ctx, &opts, error),
-        },
-    };
-    let shallow =
-        ctx.repo.layout.common_dir.join("shallow").try_exists().map_err(|e| Error::io("stat", "shallow", e))?;
-    if (opts.depth.is_some() || shallow) && !session.supports_depth() {
-        return Err(Error::unsupported("server lacks v2 shallow support"));
-    }
-    if matches!(opts.depth, Some(fori_net::protocol::Depth::Unshallow)) && !shallow {
-        return Err(Error::invalid("--unshallow on a complete repository"));
-    }
     let follow = if !specs.is_empty() || configured.is_empty() || opts.dry_run || opts.prefetch {
         FollowHead::Never
     } else {
@@ -667,6 +703,43 @@ fn fetch<H: HashKind>(
             policy => policy,
         }
     };
+    let (list, mut session) = match peer {
+        transfer::source::Peer::Wire(peer)
+            if peer.is_v2()
+                && opts.tags == Tags::None
+                && opts.prune != Some(true)
+                && !specs.is_empty()
+                && specs.iter().all(|spec| Id::<H>::from_hex(spec.source).is_some()) =>
+        {
+            let session = peer.by_id::<H>().map_err(transfer::transport_error)?;
+            (Listing::default(), transfer::source::Download::Wire(session))
+        }
+        mut peer => {
+            transfer::server::fetch_prefixes::<H>(
+                &mut peer,
+                &specs,
+                &configured,
+                &remote.merge,
+                opts.tags != Tags::None,
+                !matches!(follow, FollowHead::Never),
+            )
+            .map_err(transfer::transport_error)?;
+            let _region = fori_core::trace::region("fetch", "remote_refs");
+            match Listing::<H>::read(peer) {
+                Ok(listing) => listing,
+                Err(error) if wire_failure(&error) => return failed_transfer::<H>(ctx, &opts, error),
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    let shallow =
+        ctx.repo.layout.common_dir.join("shallow").try_exists().map_err(|e| Error::io("stat", "shallow", e))?;
+    if (opts.depth.is_some() || shallow) && !session.supports_depth() {
+        return Err(Error::unsupported("server lacks v2 shallow support"));
+    }
+    if matches!(opts.depth, Some(fori_net::protocol::Depth::Unshallow)) && !shallow {
+        return Err(Error::invalid("--unshallow on a complete repository"));
+    }
     let mut options = receive::options::<H>(ctx, opts.keep)?;
     options.refetch = opts.refetch;
     options.existing_promises = opts.existing_promises;
@@ -693,6 +766,11 @@ fn fetch<H: HashKind>(
         }
     };
     let mut rows = updates::prepare(ctx, &*refs, &plan, opts.force, opts.update_head)?;
+    let connectivity = if opts.depth.is_none() && opts.filter.is_none() && !opts.existing_promises && !rows.is_empty() {
+        crate::rev_list::FetchCheck::prepare(ctx, &*refs)?
+    } else {
+        None
+    };
     // Git odb/source-inmemory.c: an empty tree is already available to
     // FETCH_HEAD. Do not materialize it just because it was named by ID.
     let empty_tree = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
@@ -779,8 +857,14 @@ fn fetch<H: HashKind>(
         }
     }
     let wants = rows.iter().filter(|row| !row.virtual_tree(empty_tree)).map(|row| row.new);
+    if opts.tags == Tags::Auto
+        && !plan.destinations.is_empty()
+        && let transfer::source::Download::Wire(wire) = &mut session
+    {
+        wire.request_tags();
+    }
     let bundle = matches!(session, transfer::source::Download::Bundle(_));
-    let installed = match receive::try_fetch(&options, session, opts.depth, &*refs, &store, wants) {
+    let installed = match receive::try_fetch(&options, session, opts.depth.clone(), &*refs, &store, wants) {
         Ok(receive::Receipt::Success(pack)) => pack,
         Ok(receive::Receipt::Shallow(pack, rejected)) => {
             rows.retain(|row| {
@@ -796,8 +880,8 @@ fn fetch<H: HashKind>(
             });
             pack
         }
-        Err(error) if !bundle => return failed_transfer::<H>(ctx, &opts, error),
-        Err(error) if matches!(error.reason(), fori_core::Reason::Unsupported(_)) => return Err(error),
+        Err(error) if !bundle && wire_failure(&error) => return failed_transfer::<H>(ctx, &opts, error),
+        Err(error) if !bundle || matches!(error.reason(), fori_core::Reason::Unsupported(_)) => return Err(error),
         failure => {
             if let Err(error) = failure {
                 eprintln!("error: {error}");
@@ -832,11 +916,16 @@ fn fetch<H: HashKind>(
                     }
                     None => transfer::open_remote(&ctx.repo.config, &ctx.cwd, remote)?,
                 };
-                let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
+                let server = transfer::server::Options::select(&ctx.repo.config, remote.name, &opts.server)?;
+                let session = server.apply(peer)?.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
                 tag_pack = receive::fetch(&options, session, None, &*refs, &store, ids.into_iter())?;
             }
             rows.extend(extra);
         }
+    }
+    if let Some(check) = connectivity {
+        let tips = rows.iter().filter(|row| !row.virtual_tree(empty_tree)).map(|row| row.new).collect();
+        check.verify(ctx, &store, tips)?;
     }
     let mut rows = updates::decide(ctx, &store, rows, empty_tree)?;
     let mut rejected = rows.iter().any(|r| r.action == Action::Reject);
@@ -1104,14 +1193,16 @@ fn report<H: HashKind>(
     }
 }
 
+fn wire_failure(error: &Error) -> bool {
+    matches!(error.reason(), fori_core::Reason::Io { .. } | fori_core::Reason::Corrupt(_))
+}
+
 // Git opens FETCH_HEAD before reading the advertisement. A failed wire
 // transfer still invalidates yesterday's result; a preflight refusal must not.
 fn failed_transfer<H: HashKind>(ctx: &Context<'_>, opts: &Options, error: Error) -> Result<ExitStatus> {
     if !opts.no_head
         && !opts.dry_run
         && !opts.append
-        && (matches!(error.reason(), fori_core::Reason::Io { .. } | fori_core::Reason::Corrupt(_))
-            || matches!(error.reason(), fori_core::Reason::Invalid(message) if message == transfer::INITIAL_CONTACT))
         && let Err(open) = fetch_head::<H>(ctx, &[], b"", false)
     {
         if matches!(open.reason(), fori_core::Reason::Io { .. }) {

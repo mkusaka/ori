@@ -3,11 +3,12 @@ pub(crate) mod diagnostics;
 pub(crate) mod http;
 pub(crate) mod local;
 pub(crate) mod map;
-mod negotiate;
+pub(crate) mod negotiate;
 pub(crate) mod promisor;
 pub(crate) mod receive;
 pub(crate) mod refspec;
 pub(crate) mod send;
+pub(crate) mod server;
 pub(crate) mod shallow;
 pub(crate) mod source;
 use source::Peer;
@@ -182,12 +183,25 @@ fn open_at_depth(
     family: Option<Family>,
     depth: Option<u8>,
 ) -> Result<Peer> {
+    contact(config, cwd, url, upload, family, depth)?.ok_or_else(|| Error::invalid(INITIAL_CONTACT))
+}
+
+// None means a child that closed before advertising anything. Unlike a
+// preflight error, this counts as an attempted fetch for FETCH_HEAD.
+pub(super) fn contact(
+    config: &Config,
+    cwd: &Path,
+    url: &[u8],
+    upload: Option<&OsStr>,
+    family: Option<Family>,
+    depth: Option<u8>,
+) -> Result<Option<Peer>> {
     let (endpoint, mut ssh) = connection(config, url)?;
     ssh.family = family;
     if let Endpoint::Local(path) = &endpoint {
         let source = cwd.join(path);
         if source::is_bundle(&source) {
-            return crate::bundle::Source::open(&source).map(Peer::Bundle);
+            return crate::bundle::Source::open(&source).map(Peer::Bundle).map(Some);
         }
     }
     let version = version(config)?;
@@ -195,20 +209,16 @@ fn open_at_depth(
         if upload.is_some() || family.is_some() {
             return Err(Error::unsupported("custom HTTP upload service or address family"));
         }
-        return http::open(config, cwd, url, version, None).map(Peer::Wire);
+        return http::open(config, cwd, url, version, None).map(Peer::Wire).map(Some);
     }
-    match (upload, depth) {
+    let result = match (upload, depth) {
         (_, Some(depth)) => endpoint.open_lazy(cwd, &ssh, version, upload, depth),
         (Some(program), None) => endpoint.open_upload(cwd, &ssh, version, program),
         (None, None) => endpoint.open(cwd, &ssh, version),
+    };
+    match result {
+        Ok(peer) => Ok(Some(Peer::Wire(peer))),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(transport_error(error)),
     }
-    .map(Peer::Wire)
-    .map_err(|error| {
-        if error.kind() == io::ErrorKind::UnexpectedEof {
-            // Git connect.c:die_initial_contact before the first advertisement.
-            Error::invalid(INITIAL_CONTACT)
-        } else {
-            transport_error(error)
-        }
-    })
 }

@@ -6,7 +6,7 @@ mod image;
 mod index;
 mod mail;
 mod obstructions;
-pub(crate) use mail::MailPatch;
+pub(crate) use mail::{MailPatch, MailResult};
 
 // Compare patch contents independently of blob IDs and line numbers.
 pub(crate) fn range_body(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
@@ -447,7 +447,8 @@ impl Plan {
             self.reject(name, opts);
             return Ok(());
         }
-        let mut image = Image::new(if p.binary.is_some() { &[] } else { &data });
+        let add_add = opts.mail_subject.is_some() && p.old.is_none() && prior.is_some();
+        let mut image = Image::new(if p.binary.is_some() || add_add { &[] } else { &data });
         let mut rejects = Vec::new();
         let mut failed = Vec::new();
         let verbose = opts.reject && !opts.quiet;
@@ -550,6 +551,12 @@ impl Plan {
         } else {
             image.finish()
         };
+        if add_add {
+            if before.is_none() || body != data || p.after.unwrap_or(0o100644) != prior.unwrap_or_default() {
+                self.reject(name, opts);
+            }
+            return Ok(());
+        }
         if p.new.is_none() && !body.is_empty() {
             self.reject(name, opts);
             return Ok(());

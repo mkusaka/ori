@@ -16,7 +16,17 @@ pub enum LogCut<H: HashKind> {
     Entry(SelectedEntry),
     Before(u64),
     All,
-    Expire { total: u64, unreachable: u64, detached: std::collections::HashSet<Id<H>> },
+    /// Remove the log itself, including any empty marker, but never the reference.
+    Drop,
+    Stale {
+        expiry: Box<Self>,
+        broken: std::collections::HashSet<Id<H>>,
+    },
+    Expire {
+        total: u64,
+        unreachable: u64,
+        detached: std::collections::HashSet<Id<H>>,
+    },
 }
 
 impl<H: HashKind> LogCut<H> {
@@ -49,7 +59,10 @@ impl<H: HashKind> LogCut<H> {
         match self {
             Self::Entry(selected) => position == selected.ordinal,
             Self::Before(cutoff) => entry.timestamp < *cutoff,
-            Self::All => true,
+            Self::All | Self::Drop => true,
+            Self::Stale { expiry, broken } => {
+                broken.contains(&entry.old) || broken.contains(&entry.new) || expiry.removes(position, entry)
+            }
             Self::Expire { total, unreachable, detached } => {
                 entry.timestamp < *total
                     || entry.timestamp < *unreachable
@@ -169,6 +182,21 @@ impl<H: HashKind> Files<H> {
         crate::publish::check_path(&path, name, true)?;
         crate::publish::parents(&reference, self.shared)?;
         let mut hold = self.loose_timeout.take(&reference)?;
+        if matches!(cut, LogCut::Drop) {
+            if !path.try_exists().map_err(|e| Error::io("inspect reflog", &path, e))? {
+                return Ok(());
+            }
+            let guard = fori_core::Lock::take(&path, fori_core::FileMode::Normal)?;
+            match fs::remove_file(&path) {
+                Ok(()) => crate::published(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(Error::io("delete reflog", &path, e)),
+            }
+            drop(guard);
+            // Unlike ref deletion, drop removes every empty parent through logs/.
+            crate::publish::prune(&path, name.as_bytes().split(|b| *b == b'/').count());
+            return Ok(());
+        }
         let log = match self.reflog(name) {
             Ok(log) => log,
             Err(e) if e.is_not_found() && !matches!(cut, LogCut::Entry(_)) => return Ok(()),

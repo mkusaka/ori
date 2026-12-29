@@ -1,3 +1,4 @@
+mod change;
 mod migrate;
 mod verify;
 use crate::{Context, ExitStatus, revision};
@@ -12,6 +13,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Some((cmd, tail)) if cmd == "migrate" => migrate::run(ctx, tail),
         Some((cmd, tail)) if cmd == "list" => crate::for_each_ref::run(ctx, tail),
         Some((cmd, tail)) if cmd == "optimize" => pack(ctx, tail),
+        Some((cmd, tail)) if cmd == "exists" => crate::show_ref::exists(ctx, tail),
+        Some((cmd, tail)) if cmd == "create" => change::run(ctx, change::Action::Create, tail),
+        Some((cmd, tail)) if cmd == "update" => change::run(ctx, change::Action::Update, tail),
+        Some((cmd, tail)) if cmd == "delete" => change::run(ctx, change::Action::Delete, tail),
+        Some((cmd, tail)) if cmd == "rename" => change::run(ctx, change::Action::Rename, tail),
         Some(_) => Err(Error::unsupported("refs subcommand")),
         None => Ok(ExitStatus::Usage),
     }

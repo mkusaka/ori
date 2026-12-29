@@ -46,7 +46,7 @@ impl Options {
 
 // Git versioncmp.c: integer runs compare by length before digits. Runs
 // starting in zero are fractional, with additional leading zeros first.
-fn version_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+pub(crate) fn version_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let common = a.iter().zip(b).take_while(|(a, b)| a == b).count();
     let (prefix, left) = a.split_at(common);
@@ -154,9 +154,17 @@ fn execute(
 ) -> Result<ExitStatus> {
     let mut args = args.iter().map(|s| s.as_bytes()).peekable();
     let mut opts = Options::default();
+    let mut server = Vec::new();
     while let Some(arg) = args.next_if(|a| a.starts_with(b"-") && *a != b"-") {
         match arg {
             b"--" => break,
+            b"-o" | b"--server-option" => {
+                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                server.push(value.to_vec());
+            }
+            _ if let Some(value) = arg.strip_prefix(b"--server-option=").or_else(|| arg.strip_prefix(b"-o")) => {
+                server.push(value.to_vec());
+            }
             b"--heads" | b"--branches" => opts.branches = true,
             b"--tags" => opts.tags = true,
             b"--refs" => opts.refs = true,
@@ -202,7 +210,8 @@ fn execute(
         return Ok(ExitStatus::Success);
     }
     opts.patterns = args.map(|arg| Pattern::new(&[b"*/", arg].concat(), false, false)).collect();
-    let peer = transfer::open_remote(config, cwd, &remote)?;
+    let server = transfer::server::Options::select(config, remote.name, &server)?;
+    let peer = server.apply(transfer::open_remote(config, cwd, &remote)?)?;
     if requested.is_none() && !opts.quiet {
         let _ = writeln!(io::stderr().lock(), "From {}", String::from_utf8_lossy(&remote.url));
     }

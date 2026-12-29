@@ -245,7 +245,19 @@ fn single<H: HashKind>(
     name: &[u8],
     mapping: &mailmap::Mapping,
 ) -> Result<ExitStatus> {
-    let logical = revision::resolve::<H>(ctx, name)?.id;
+    let logical = if let Some(path) = name.strip_prefix(b":").filter(|p| !p.starts_with(b"/")) {
+        let mut index = None;
+        revision::index_path::<H>(ctx, path, &mut index)
+            .or_else(|error| {
+                if matches!(error.reason(), Reason::Invalid(message) if message == "Needed a single revision") {
+                    revision::diagnose_index(ctx, path, index.as_ref())?;
+                }
+                Err(error)
+            })?
+            .id
+    } else {
+        revision::resolve::<H>(ctx, name)?.id
+    };
     if op == b"-e" {
         if store.contains(&logical)? {
             return Ok(ExitStatus::Success);
@@ -351,6 +363,7 @@ fn single<H: HashKind>(
     Ok(ExitStatus::Success)
 }
 struct Answers<'a, H: HashKind> {
+    index: Option<crate::stage::Snapshot<H>>,
     reader: fori_odb::Reader<'a, H>,
     replacements: &'a fori_history::Overrides<H>,
     bytes: Vec<u8>,
@@ -379,7 +392,8 @@ impl Write for Answer<'_> {
 impl Batch<'_> {
     fn process<H: HashKind>(&mut self, ctx: &mut Context<'_>, store: &ObjectStore<H>) -> Result<()> {
         let replacements = if self.all { Default::default() } else { crate::ranges::replacements(ctx)? };
-        let mut answers = Answers { reader: store.reader(), replacements: &replacements, bytes: Vec::new() };
+        let mut answers =
+            Answers { index: None, reader: store.reader(), replacements: &replacements, bytes: Vec::new() };
         if self.all {
             for id in store.all_ids()? {
                 let contents = self.mode == Mode::Contents;
@@ -498,7 +512,11 @@ impl Batch<'_> {
         } else if let Some(id) = Id::from_hex(spec) {
             Some(id)
         } else {
-            match revision::resolve_as::<H>(ctx, spec, revision::ambiguity::Hint::Any, true) {
+            let resolved = match spec.strip_prefix(b":") {
+                Some(path) => revision::index_path(ctx, path, &mut answers.index),
+                None => revision::resolve_as::<H>(ctx, spec, revision::ambiguity::Hint::Any, true),
+            };
+            match resolved {
                 Ok(r) => {
                     mode = r.mode;
                     Some(r.id)
@@ -521,6 +539,7 @@ impl Batch<'_> {
                         let fresh = ctx.objects::<H>()?;
                         if fresh.dirs().ne(store.dirs()) {
                             let mut retry = Answers {
+                                index: None,
                                 reader: fresh.reader(),
                                 replacements: answers.replacements,
                                 bytes: Vec::new(),
@@ -553,7 +572,7 @@ impl Batch<'_> {
         contents: bool,
         answers: &mut Answers<'_, H>,
     ) -> Result<()> {
-        let Answers { reader, replacements, bytes } = answers;
+        let Answers { reader, replacements, bytes, .. } = answers;
         let actual = replacements.resolve(id)?;
         let mut header = None;
         if let Some(filter) = &self.filter {

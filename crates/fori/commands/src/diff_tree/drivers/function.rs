@@ -21,7 +21,7 @@ impl Function {
         Ok(&self.key)
     }
 
-    fn patterns(&self) -> Result<Vec<String>> {
+    pub(super) fn patterns(&self) -> Result<Vec<String>> {
         let text = std::str::from_utf8(&self.source).map_err(|_| Error::unsupported("non-UTF-8 function pattern"))?;
         if let Some(last) = text.rsplit('\n').next().filter(|s| s.starts_with('!')) {
             return Err(Error::invalid(format!("Last expression must not be negated: {last}")));

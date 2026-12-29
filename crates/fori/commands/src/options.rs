@@ -287,6 +287,14 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             b"--no-pager" | b"-P" => pagination = Some(false),
             b"--paginate" | b"-p" => pagination = Some(true),
             bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("global option")),
+            name @ (b"blame" | b"annotate") if matches!(args.as_slice(), [arg] if arg == "-h" || arg == "--help-all") =>
+            {
+                return crate::blame::usage::help(
+                    out,
+                    name,
+                    args.as_slice().first().is_some_and(|arg| arg == "--help-all"),
+                );
+            }
             name if matches!(args.as_slice(),[arg] if (arg=="-h" && name != b"diff") || arg=="--help-all")
                 && (matches!(name, b"instaweb" | b"quiltimport" | b"request-pull")
                     || crate::help::reserved_usage(name).is_some()
@@ -336,8 +344,8 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             fori_core::trace::builtin(command, words);
         }
     };
-    if attr_source.is_some() && !matches!(name, b"check-attr" | b"grep") {
-        return Err(Error::unsupported("global attribute source"));
+    if attr_source.is_some() && !matches!(name, b"check-attr" | b"grep" | b"diff") {
+        return Err(Error::refused("--attr-source outside check-attr or diff"));
     }
     if name == b"rev-parse" {
         if let [flag, rest @ ..] = args.as_slice()
@@ -417,6 +425,20 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             _ => Repository::discover_with(&cwd, &options),
         }
     };
+    // Opt in only for operations whose reference reads AND writes use ref_dirs.
+    let discover = || match discover() {
+        Err(e)
+            if matches!(e.reason(), fori_core::Reason::Unsupported(what) if what == "reference storage URI or backend")
+                && (matches!(name, b"config" | b"for-each-ref" | b"show-ref")
+                    || (name == b"refs" && args.as_slice().first().is_some_and(|v| v == "list"))
+                    || (name == b"tag" && args.as_slice().first().is_some_and(|v| v == "-d" || v == "--delete"))
+                    || (name == b"rev-parse"
+                        && matches!(args.as_slice(), [arg] if !arg.as_bytes().starts_with(b"-")))) =>
+        {
+            Repository::discover_with_ref_dirs(&cwd, &options)
+        }
+        result => result,
+    };
     let diff_help = name == b"diff" && matches!(args.as_slice(), [arg] if arg == "-h");
     let (driver, mut repo) = match driver {
         Needs::Nothing(run) => {
@@ -448,7 +470,9 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
                 if diff_help {
                     return crate::help::usage(out, name);
                 }
-                if name == b"grep" && (attr_source.is_some() || env::var_os("GIT_ATTR_SOURCE").is_some()) {
+                if matches!(name, b"grep" | b"diff")
+                    && (attr_source.is_some() || env::var_os("GIT_ATTR_SOURCE").is_some())
+                {
                     return Err(Error::invalid("cannot use --attr-source or GIT_ATTR_SOURCE without repo"));
                 }
                 return standalone(fallback, out);
@@ -459,9 +483,10 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     trace(&repo.config, Some(&repo.layout), args.as_slice());
     // Git git.c:run_builtin normalizes argv after discovery, using the local policy.
     let mut sourced;
+    let diff_source = if name == b"diff" { attr_source.take() } else { None };
     let words = if let Some(source) = attr_source {
         if name != b"check-attr" {
-            return Err(Error::unsupported("grep with global attribute source"));
+            return Err(Error::refused("grep with --attr-source"));
         }
         sourced = vec![source];
         sourced.extend_from_slice(args.as_slice());
@@ -489,6 +514,11 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             author_env: None,
             paging,
         };
+        if let Some(source) = &diff_source {
+            let tree =
+                source.as_bytes().strip_prefix(b"--source=").ok_or_else(|| Error::invalid("bad --attr-source"))?;
+            return crate::diff_tree::sourced_diff(&mut ctx, &args, tree);
+        }
         if name == b"ls-files" && pathspec != Default::default() {
             return crate::ls_files::with_defaults(&mut ctx, &args, pathspec);
         }

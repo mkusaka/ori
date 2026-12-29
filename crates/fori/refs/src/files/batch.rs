@@ -63,11 +63,11 @@ impl<H: HashKind> Files<H> {
     pub(super) fn batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
         self.observe(query, page, || self.packed())
     }
-    fn observe(
+    pub(super) fn observe<B: std::ops::Deref<Target = [u8]>>(
         &self,
         query: Query<'_>,
         page: &mut RefPage<H>,
-        packed_image: impl FnOnce() -> Result<Vec<u8>>,
+        packed_image: impl FnOnce() -> Result<B>,
     ) -> Result<Next> {
         page.clear();
         let (prefix, after) = match query {
@@ -83,6 +83,23 @@ impl<H: HashKind> Files<H> {
                 rows.push((start..names.len(), self.pending(value)));
             }
         };
+        if prefix.is_empty() && after.is_none_or(|last| last < b"refs/".as_slice()) {
+            // Root refs are private to this worktree, even with shared packed refs.
+            let list = || Error::invalid("cannot list root references");
+            for entry in std::fs::read_dir(&self.git).map_err(|e| Error::io("list root references", &self.git, e))? {
+                let entry = entry.map_err(|_| list())?;
+                let file = entry.file_name();
+                let raw = file.as_encoded_bytes();
+                if RefName::new(raw).is_ok_and(RefName::is_root) {
+                    match loose(&entry.path()) {
+                        Ok(Some(value)) => add(raw, Some(value)),
+                        Ok(None) => (),
+                        Err(e) if matches!(e.reason(), Reason::Corrupt(_)) => add(raw, None),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
         self.visit(prefix, false, &mut add)?;
         if self.git != self.common {
             self.visit(prefix, true, &mut add)?;
@@ -122,11 +139,11 @@ impl<H: HashKind> Files<H> {
         }
         Ok(Next::Done)
     }
-    fn candidates(
+    fn candidates<B: std::ops::Deref<Target = [u8]>>(
         &self,
         names: &[RefName<'_>],
         page: &mut RefPage<H>,
-        packed_image: impl FnOnce() -> Result<Vec<u8>>,
+        packed_image: impl FnOnce() -> Result<B>,
     ) -> Result<Next> {
         let mut rows = Vec::with_capacity(names.len());
         let mut need_packed = false;
@@ -140,8 +157,8 @@ impl<H: HashKind> Files<H> {
             need_packed |= matches!(pending, Pending::Packed | Pending::Alias { value: None, .. });
             rows.push(pending);
         }
-        let data = if need_packed { packed_image()? } else { Vec::new() };
-        let packed = PackedRefs::parse_in(&data, Some(&self.common))?;
+        let data = need_packed.then(packed_image).transpose()?;
+        let packed = PackedRefs::parse_in(data.as_deref().unwrap_or_default(), Some(&self.common))?;
         for (name, row) in names.iter().zip(rows) {
             if row.emit(name.as_bytes(), &packed, page)? == Next::More {
                 return Ok(Next::More);

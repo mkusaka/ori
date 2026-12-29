@@ -166,3 +166,11 @@ PIE baseline's linkage. Check for a RELR section in the GNU layout result.
 small fixture and `--size linux` (artifacts in `startup/linux/`).
 Check `images.json` and the raw
 linker reports before attributing any difference to layout.
+
+`fori-ci/profile-start-order-*` isolates link order on Linux ARM64. Both
+images use lld and static PIE. Cachegrind records symbol names for version,
+HEAD, branch and log -1 on a separate tiny repository. The variant places
+functions reached by more commands first, retaining address order within
+bands. The workflow checks symbol coverage and order before timing on the
+small fixture. Counts of 4 KiB pages containing function starts are layout
+diagnostics, not measured page faults. No production build uses this order.

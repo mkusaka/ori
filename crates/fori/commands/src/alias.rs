@@ -153,7 +153,7 @@ pub(super) fn resolve(
 ) -> Result<Resolution> {
     let key = name.as_bytes();
     if RESERVED.split_ascii_whitespace().any(|s| s.as_bytes() == key) {
-        return Err(Error::unsupported("command"));
+        return Err(Error::refused(key.escape_ascii()));
     }
     if !key.contains(&b'/') && !key.is_empty() {
         let mut dashed = OsString::from("git-");

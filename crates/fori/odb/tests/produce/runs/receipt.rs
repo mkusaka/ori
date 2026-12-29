@@ -36,10 +36,18 @@ fn receipt<H: HashKind>(ofs: bool) -> Test {
     *wrong.get_mut(1032 + source.count() * H::LEN + 4 * row).ok_or("short CRC")? ^= 1;
     resign::<H>(&mut wrong)?;
     let broken = PackIndex::<H>::parse(path.with_extension("pack"), wrong)?;
-    assert!(broken.verify_repack_source().is_err());
+    broken.prepare_repack_source()?;
+    assert!(!broken.repack_source_checked());
     assert!(!broken.repack_blob(&omitted)?);
-
     let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+    let reuse = PackOptions { delta_base_offset: true, ..Default::default() };
+    // Even an omitted member must be checked when a plan falls back.
+    assert!(store.install_repack_from(&ids, &reuse, &Default::default(), &[&broken]).is_err());
+    ids.push(omitted);
+    assert!(store.install_repack_from(&ids, &reuse, &Default::default(), &[&broken]).is_err());
+    ids.pop();
+    assert!(broken.verify_repack_source().is_err());
+    assert!(!broken.repack_source_checked());
     ids.push(store.write(ObjectKind::Tree, &[])?);
     let options = PackOptions { delta_base_offset: ofs, ..Default::default() };
     let receipt = store.install_repack_from(&ids, &options, &Default::default(), &[&source])?;
@@ -147,6 +155,100 @@ fn streaming_fallback_checks_the_omitted_base_delta_crc() -> Test {
     fs::write(path, index)?;
     out.clear();
     assert!(write(&mut out).is_err());
+    Ok(())
+}
+
+fn checked_run<H: HashKind>(depth: usize, omit: bool) -> Test {
+    let (repo, original, mut ids) = fixture::<H>("checked-run")?;
+    let dir = repo.objects().canonicalize()?.join("pack");
+    let path = fs::read_dir(&dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "idx"))
+        .ok_or("missing index")?;
+    let prior = PackIndex::<H>::parse(path.with_extension("pack"), fs::read(&path)?)?;
+    prior.prepare_repack_source()?;
+    assert!(!prior.repack_source_checked());
+    for id in &ids {
+        assert_eq!(prior.repack_hint(id)?, Some(ObjectKind::Blob));
+        assert_eq!(prior.repack_kind(id)?, None);
+    }
+    if omit {
+        // The extra tip below keeps the count high enough to try the
+        // complete path. Force the very last lookup by name to miss.
+        let last = prior.id(prior.count() - 1)?;
+        ids.retain(|id| *id != last);
+    }
+    let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+    let first = ids.first().ok_or("empty fixture")?;
+    let tag = format!("object {first}\ntype blob\ntag tip\ntagger A <a@b> 1234567890 +0000\n\ntip\n");
+    ids.push(store.write(ObjectKind::Tag, tag.as_bytes())?);
+    let options = PackOptions { depth, delta_base_offset: true, ..Default::default() };
+    let receipt = store.install_repack_from(&ids, &options, &Default::default(), &[&prior])?;
+    assert!(prior.repack_source_checked());
+    assert!(prior.repack_blob(ids.first().ok_or("empty fixture")?)?);
+    let path = dir.join(format!("pack-{}.pack", receipt.checksum));
+    let pack = fs::read(&path)?;
+    let output = PackIndex::<H>::parse(path.clone(), fs::read(path.with_extension("idx"))?)?;
+    output.verify_repack_output(&receipt)?;
+    if !omit && depth >= 1 {
+        // The new tag precedes the unchanged run, including an entry
+        // spanning multiple read buffers. All OFS references still work.
+        let start = output.reverse()?.get(1).ok_or("no run")?.0 as usize;
+        assert!(start > 12);
+        assert!(pack.get(start..pack.len() - H::LEN) == original.get(12..original.len() - H::LEN));
+    }
+    properties::validate(&pack, receipt.checksum, &ids, depth)
+}
+
+#[test]
+fn matching_member_crc_cannot_replace_source_digest() -> Test {
+    let (repo, mut bytes, ids) = fixture::<Sha1>("source-digest")?;
+    let dir = repo.objects().canonicalize()?.join("pack");
+    let path = fs::read_dir(&dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "idx"))
+        .ok_or("missing index")?;
+    let mut table = fs::read(&path)?;
+    let pack = path.with_extension("pack");
+    let prior = PackIndex::<Sha1>::parse(pack.clone(), table.clone())?;
+    let order = prior.reverse()?;
+    let end = bytes.len() - Sha1::LEN;
+    // Change a byte inside the large member, then update both the row
+    // CRC and the index checksum. The untouched pack digest must fail.
+    let (start, row, next) = order
+        .iter()
+        .enumerate()
+        .find_map(|(rank, &(at, row))| {
+            let next = order.get(rank + 1).map_or(end, |r| r.0 as usize);
+            (next - at as usize > 512 << 10).then_some((at as usize, row, next))
+        })
+        .ok_or("no large entry")?;
+    *bytes.get_mut(start + 4096).ok_or("short body")? ^= 1;
+    let crc = crc32fast::hash(bytes.get(start..next).ok_or("invalid entry")?);
+    let offset = 1032 + ids.len() * Sha1::LEN + 4 * row;
+    table.get_mut(offset..offset + 4).ok_or("short CRC")?.copy_from_slice(&crc.to_be_bytes());
+    resign::<Sha1>(&mut table)?;
+    fs::remove_file(&pack)?;
+    fs::write(&pack, bytes)?;
+    let broken = PackIndex::<Sha1>::parse(pack, table)?;
+    broken.prepare_repack_source()?;
+    let store = ObjectStore::<Sha1>::open(repo.objects(), &Default::default())?;
+    let reuse = PackOptions { delta_base_offset: true, ..Default::default() };
+    let error =
+        store.install_repack_from(&ids, &reuse, &Default::default(), &[&broken]).err().ok_or("bad digest accepted")?;
+    assert!(error.to_string().contains("bad source pack checksum"));
+    assert!(!broken.repack_source_checked());
+    Ok(())
+}
+
+#[test]
+fn checked_complete_and_rejected_runs() -> Test {
+    for (limit, omit) in [(1, false), (0, false), (1, true)] {
+        checked_run::<Sha1>(limit, omit)?;
+        checked_run::<Sha256>(limit, omit)?;
+    }
     Ok(())
 }
 

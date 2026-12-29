@@ -353,6 +353,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     } else {
         None
     };
+    let mut filters = fori_work::SmudgeFilters::default();
     if let Some(tree) = &tree {
         let mut cursor = base.index.cursor();
         let mut cleaner = None;
@@ -458,6 +459,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 };
             }
         }
+        if let Some(cleaner) = cleaner {
+            filters = cleaner.into_smudge_filters();
+        }
     }
     let mode = if opts.work { Mode::Discard } else { Mode::IndexOnly };
     let Decision::Ready(plan) = plan(paths, mode)? else { return Err(Error::invalid("restore refused")) };
@@ -494,7 +498,8 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         if let Some(batch) = &mut nested {
             batch.apply(ctx, false)?;
         }
-        let Some(stats) = checkout_index::materialize_paths(ctx, &objects, prepared, &tree, &plan, summary.as_deref())?
+        let Some(stats) =
+            checkout_index::materialize_paths(ctx, &objects, prepared, &tree, &plan, summary.as_deref(), &mut filters)?
         else {
             return Ok(ExitStatus::Failure);
         };
@@ -542,7 +547,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             };
             updates.push(path.as_bytes(), action);
         }
-        lock.bind(snapshot)?.check(ctx, updates)?.publish(ctx)?;
+        lock.bind(snapshot)?.check_with_filters(ctx, updates, Some(filters))?.publish(ctx)?;
     } else {
         drop(lock);
     }

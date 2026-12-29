@@ -35,6 +35,9 @@ impl<H: HashKind> Strategy<H> {
         let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;
         let mut updates = crate::status::refresh(ctx, base, objects, &scan, fori_work::Untracked::No, |_, _, _, _| {})?;
         updates.force_write |= parent_racy;
+        // The merge parent cleared resolve-undo before saving the backup.
+        // Its refresh must not revive the stash child's stale conflict stages.
+        updates.discard_undo = base.index.extension(b"REUC").is_some();
         lock.check(ctx, updates)?.publish(ctx)
     }
 }
@@ -69,7 +72,7 @@ pub(crate) fn restore_backup<H: HashKind>(
     if staged && checked.tree(ctx, objects)? != index {
         return Err(Error::invalid("stash index changed"));
     }
-    auto_merge(ctx, work, None)?;
+    auto_merge(ctx, objects, work, None)?;
     checked.publish(ctx)
 }
 
@@ -148,6 +151,10 @@ pub(crate) fn edit_todo(ctx: &Context<'_>, editor: std::ffi::OsString, template:
     std::fs::read(&path).map(Some).map_err(|e| Error::io("read", path, e))
 }
 
+mod apply;
+pub(crate) use apply::Apply;
+mod session;
+pub(crate) use session::{RebaseDir, after_switch, bisect_checked, reset_bisect};
 mod cleanup;
 pub(crate) use cleanup::{check_journal, retire_rebase};
 pub(crate) mod resolution;
@@ -212,20 +219,31 @@ pub(crate) fn forget(ctx: &Context<'_>) -> Result<()> {
     std::fs::remove_dir(&dir).map_err(|e| fori_core::Error::io("remove", dir, e))
 }
 
-pub(crate) fn auto_merge<H: HashKind>(
+pub(crate) fn set_operation<H: HashKind>(
     ctx: &Context<'_>,
-    tree: fori_core::Id<H>,
-    labels: Option<[&[u8]; 3]>,
+    objects: &fori_odb::ObjectStore<H>,
+    store: &dyn RefStore<H>,
+    name: &[u8],
+    id: Id<H>,
 ) -> Result<()> {
-    let store = refs::store::<H>(ctx)?;
     let update = Edit {
-        name: RefName::new(b"AUTO_MERGE")?,
-        change: Change::Set(tree),
+        name: RefName::new(name)?,
+        change: Change::Set(id),
         expected: Expected::Any,
         follow: Follow::NoDeref,
         message: b"",
     };
-    refs::publish(ctx, &*store, &[update], false)?;
+    refs::publish_as_in(ctx, objects, store, &[update], &ctx.repo.config.reflog_ident()?)
+}
+
+pub(crate) fn auto_merge<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+    tree: Id<H>,
+    labels: Option<[&[u8]; 3]>,
+) -> Result<()> {
+    let store = refs::store::<H>(ctx)?;
+    set_operation(ctx, objects, &*store, b"AUTO_MERGE", tree)?;
     if let Some([base, left, right]) = labels {
         state(ctx, "MERGE_LABELS", &[base, b"\n", left, b"\n", right, b"\n"].concat())?;
     }

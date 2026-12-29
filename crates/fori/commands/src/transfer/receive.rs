@@ -278,7 +278,7 @@ fn receive<H: HashKind>(
         wants.sort_unstable();
         wants.dedup();
     }
-    let mut boundary = Boundary::<H>::open(options.dir, depth)?;
+    let mut boundary = Boundary::<H>::open(options.dir, depth.clone())?;
     let ordinary = options.source == Source::Fetch && depth.is_none();
     if options.refetch || options.algorithm == Algorithm::Noop {
         haves.clear();
@@ -306,7 +306,7 @@ fn receive<H: HashKind>(
         if ordinary || options.source == Source::UpdateShallow {
             for (&id, found) in wants.iter().zip(&mut present) {
                 if *found && haves.binary_search(&id).is_err() {
-                    *found = super::shallow::connected(store, id, &boundary.original, &haves)?;
+                    *found = boundary.connected(store, id, &haves)?;
                 }
             }
         }
@@ -345,10 +345,26 @@ fn receive<H: HashKind>(
     let filtered = options.receive.promisor.is_some() && session.supports_filter();
     let accept_boundary = options.source != Source::Fetch;
     let updating = options.source == Source::UpdateShallow && depth.is_none();
-    let stream = if !session.shallow.is_empty() {
-        if options.source == Source::RejectShallow {
-            return Err(Error::invalid("source repository is shallow, reject to clone."));
+    if !session.shallow.is_empty() && options.source == Source::RejectShallow {
+        return Err(Error::invalid("source repository is shallow, reject to clone."));
+    }
+    // With an explicit depth the RPC returns the relevant boundary. The
+    // server's own shallow roots may be far outside the requested history.
+    let explicit_http_depth = session.http_legacy() && depth.is_some();
+    let date_order = session.http_legacy() && haves.len() >= 16;
+    if date_order {
+        // The first stateless batch should propose recent commits, not a
+        // random prefix of the IDs sorted for membership tests above.
+        let mut history = fori_history::History::new(store, Default::default());
+        let mut dated = Vec::with_capacity(haves.len());
+        for id in haves.drain(..) {
+            let pos = history.position(id)?;
+            dated.push((std::cmp::Reverse(history.get(pos)?.time), id));
         }
+        dated.sort_unstable();
+        haves.extend(dated.into_iter().map(|(_, id)| id));
+    }
+    let stream = if !session.shallow.is_empty() && !explicit_http_depth {
         for id in std::mem::take(&mut session.shallow) {
             boundary.change(id, true).map_err(transport_error)?;
         }
@@ -360,7 +376,7 @@ fn receive<H: HashKind>(
     {
         let original = std::mem::take(&mut boundary.original);
         let stream = session
-            .fetch_with(&wants, &haves, &original, depth, filtered.then_some(options.filter), |id, add| {
+            .fetch_with(&wants, &haves, &original, depth.clone(), filtered.then_some(options.filter), |id, add| {
                 if depth.is_none() && original.is_empty() && options.source == Source::RejectShallow {
                     return Err(std::io::Error::other("source repository is shallow, reject to clone."));
                 }
@@ -377,7 +393,10 @@ fn receive<H: HashKind>(
             boundary.source_change(id, add)
         })?
     };
-    if updating {
+    if date_order {
+        haves.sort_unstable();
+    }
+    if updating || ordinary && boundary.changed() {
         boundary.exclude_complete(store)?;
     }
     if !ordinary && !updating && (depth.is_some() || !boundary.original.is_empty()) {
@@ -390,7 +409,7 @@ fn receive<H: HashKind>(
     if ordinary && boundary.changed() {
         let mut rejected = Vec::new();
         for id in wants {
-            if !super::shallow::connected(store, id, &boundary.original, &haves)? {
+            if !boundary.connected(store, id, &haves)? {
                 rejected.push(id);
             }
         }

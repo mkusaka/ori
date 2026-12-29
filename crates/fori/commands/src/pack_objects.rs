@@ -1,6 +1,7 @@
 use crate::{Context, ExitStatus, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_history::{History, Tag};
+use fori_net::protocol::BlobFilter;
 use fori_odb::{ObjectStore, PackOptions};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -18,6 +19,7 @@ struct Plan {
     unpacked: bool,
     incremental: bool,
     include_tag: bool,
+    filter: Option<BlobFilter>,
     index_v1: bool,
     index_offset_limit: Option<u32>,
     bitmaps: bool,
@@ -30,6 +32,15 @@ mod named;
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     run_with_boundary(ctx, args, false)
+}
+
+fn nonnegative(value: &[u8]) -> Result<usize> {
+    if let Some(negative) = value.strip_prefix(b"-") {
+        revision::number(negative)?;
+        Ok(0)
+    } else {
+        revision::number(value)
+    }
 }
 
 pub(super) fn run_with_boundary(
@@ -85,21 +96,22 @@ pub(super) fn run_with_boundary(
             b"--progress" => plan.progress = true,
             b"--include-tag" => plan.include_tag = true,
             b"--no-include-tag" => plan.include_tag = false,
+            b"--no-filter" => plan.filter = None,
+            bytes if let Some(raw) = bytes.strip_prefix(b"--filter=") => {
+                if plan.filter.is_some() {
+                    return Err(Error::unsupported("combined pack filters"));
+                }
+                plan.filter = Some(crate::transfer::receive::blob_filter(raw)?);
+            }
             bytes if let Some(raw) = bytes.strip_prefix(b"--max-pack-size=") => {
                 plan.limit = u64::try_from(revision::number(raw)?).map_err(|_| Error::invalid("invalid pack size"))?;
             }
             bytes if let Some(raw) = bytes.strip_prefix(b"--index-version=") => {
                 plan.index_v1 = crate::index_pack::index_version(raw, true, &mut plan.index_offset_limit)?;
             }
-            bytes if let Some(value) = bytes.strip_prefix(b"--window=") => {
-                opts.window = if let Some(negative) = value.strip_prefix(b"-") {
-                    revision::number(negative)?;
-                    0
-                } else {
-                    revision::number(value)?
-                };
-            }
-            bytes if bytes.starts_with(b"--depth=") => opts.depth = revision::number(&bytes[8..])?,
+            b"--no-path-walk" => (), // This traversal already walks revisions, not path groups.
+            bytes if let Some(value) = bytes.strip_prefix(b"--window=") => opts.window = nonnegative(value)?,
+            bytes if let Some(value) = bytes.strip_prefix(b"--depth=") => opts.depth = nonnegative(value)?,
             bytes if bytes.starts_with(b"--threads=") => opts.threads = revision::number(&bytes[10..])?,
             bytes if bytes.starts_with(b"--compression=") => {
                 opts.compression = std::str::from_utf8(&bytes[14..])
@@ -111,6 +123,15 @@ pub(super) fn run_with_boundary(
             _ if plan.prefix.is_none() => plan.prefix = Some(arg.clone()),
             _ => return Ok(ExitStatus::Usage),
         }
+    }
+    if plan.filter.is_some() {
+        if !plan.stdout || !plan.revs || plan.incremental || plan.unpacked || plan.all {
+            return Err(Error::unsupported("pack filter outside protocol revisions"));
+        }
+        // A partial receiver may not have the blobs below its common
+        // commits. Keep this pack independent of external delta bases.
+        opts.thin = false;
+        plan.bitmaps = false;
     }
     if plan.shallow || ignore_shallow_file {
         if !plan.stdout || !plan.revs || !plan.shallow || plan.all {
@@ -398,7 +419,11 @@ fn select<H: HashKind>(
         } else {
             excluded
         };
-        let mode = if plan.unpacked { Walk::Unpacked } else { Walk::Required };
+        let mode = match plan.filter {
+            Some(filter) => Walk::Filtered(filter),
+            None if plan.unpacked => Walk::Unpacked,
+            None => Walk::Required,
+        };
         selection.ids =
             walk(store, &mut history, &selection.ids, &mut seen, Some(&mut selection.names), include, mode)?;
     }
@@ -477,9 +502,9 @@ pub(crate) fn closure<H: HashKind>(
     walk(store, history, roots, seen, None, |_| Ok(true), Walk::Required)
 }
 
-#[derive(PartialEq, Eq)]
 enum Walk {
     Required,
+    Filtered(BlobFilter),
     Unpacked,
     Have,
     Boundary,
@@ -555,10 +580,10 @@ fn walk<H: HashKind>(
         }
         // --unpacked skips a packed commit's tree, but not its parents.
         // --incremental filters the output without pruning the walk.
-        if show || mode != Walk::Unpacked {
+        if show || !matches!(mode, Walk::Unpacked) {
             trees.push((commit.tree, 0));
         }
-        if mode != Walk::Boundary {
+        if !matches!(mode, Walk::Boundary) {
             commits.extend(commit.parents.iter().copied());
         }
     }
@@ -573,6 +598,9 @@ fn walk<H: HashKind>(
             Err(error) if mode.unavailable(&error) => {
                 seen.remove(&tree);
                 continue;
+            }
+            Err(error) if matches!(error.reason(), fori_core::Reason::Missing(_)) => {
+                return Err(Error::invalid(format!("bad tree object {tree}")));
             }
             Err(error) => return Err(error),
             Ok(ObjectKind::Tree) => (),
@@ -596,6 +624,13 @@ fn walk<H: HashKind>(
                 }
                 0o160000 => (),
                 _ if seen.insert(item.id) && include(&item.id)? => {
+                    // Only tree edges are filtered. Explicit wants (including
+                    // targets of annotated tags) were emitted above.
+                    match mode {
+                        Walk::Filtered(BlobFilter::Omit) => continue,
+                        Walk::Filtered(BlobFilter::Limit(limit)) if reader.header(&item.id)?.1 >= limit => continue,
+                        _ => (),
+                    }
                     result.push(item.id);
                     if let Some(hints) = &mut names {
                         hints.insert(item.id, name_hash(prefix, entry.name));

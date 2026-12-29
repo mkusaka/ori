@@ -40,6 +40,10 @@ impl Strategy {
             b"ours" => "ours",
             b"theirs" => "theirs",
             b"no-renames" => "no-renames",
+            b"ignore-space-change" => "ignore-space-change",
+            b"ignore-all-space" => "ignore-all-space",
+            b"ignore-space-at-eol" => "ignore-space-at-eol",
+            b"ignore-cr-at-eol" => "ignore-cr-at-eol",
             _ => return Err(Error::unsupported("replay strategy option")),
         });
         Ok(())
@@ -54,6 +58,10 @@ impl Strategy {
             match option {
                 "ours" => settings.favor = Favor::Ours,
                 "theirs" => settings.favor = Favor::Theirs,
+                "ignore-space-change" => settings.whitespace = fori_diff::text::Whitespace::IgnoreChange,
+                "ignore-all-space" => settings.whitespace = fori_diff::text::Whitespace::IgnoreAll,
+                "ignore-space-at-eol" => settings.whitespace = fori_diff::text::Whitespace::IgnoreSpaceAtEol,
+                "ignore-cr-at-eol" => settings.whitespace = fori_diff::text::Whitespace::IgnoreCrAtEol,
                 _ => settings.renames = None,
             }
         }

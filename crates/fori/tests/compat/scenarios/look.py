@@ -22,6 +22,8 @@ def fork(r):
 
 def revisions(r):
     fork(r)
+    for args in [('-1',), ('--parents',), ('--children',), ('--abbrev=4',), ('--no-abbrev',), ('--objects',)]:
+        yield step('rev-list', '--abbrev-commit', *args, 'HEAD')
     for args in [('HEAD',), ('--all',), ('outer',), ('HEAD^..HEAD',), ('--count', 'HEAD'),
                  ('--no-object-names', 'HEAD'), ('-1', 'HEAD'), ('--left-right', 'topic...main'),
                  ('HEAD', '--', 'binary'), ('HEAD', '--', 'a'), ('HEAD', '--', 'odd\tfile'),
@@ -212,6 +214,9 @@ def copy_diff(r):
         r.setup('add', '-A')
         yield step('diff-index', '-C', '-p', '-U0', 'HEAD')
         yield step('diff', '--cached', '-C', '--name-status', '-z')
+        yield step('diff', '--cached', '--name-status')
+        yield step('diff', '--cached', '--raw', '-z')
+        yield step('diff', '--cached', '--name-only', '--exit-code')
 
 
 def embedded(r):
@@ -818,6 +823,12 @@ def references(r):
         fmt = f'%(if:{test}=abc)%(raw)%(then)%(refname)%(else)no%(end)'
         yield step('for-each-ref', '--format='+fmt, 'refs/myblobs/')
     yield step('for-each-ref', '--sort=raw:size', '--format=%(refname)|%(raw)', 'refs/myblobs/')
+    for n in ('1', '10', '2', '02'):
+        r.setup('branch', 'series'+n, 'HEAD^')
+    for order in ('version:refname', '-v:refname'):
+        yield step('for-each-ref', '--sort='+order, '--format=%(refname:strip=2)', 'refs/heads/series*')
+    for pattern in ('refs/heads/series*', 'refs/heads', 'refs/myblobs'):
+        yield step('for-each-ref', '--format=%(is-base:HEAD) %(is-base:topic) %(refname)', pattern)
 
 
 def colours(r):
