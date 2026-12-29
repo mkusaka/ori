@@ -551,7 +551,7 @@ fn create_with<H: HashKind>(
         || sparse && push && fori_diff::merge::staged_paths(&Store(&objects), base.tree, index)?.is_empty();
     if sparse && push {
         snapshot.sparse_rules(ctx, true)?;
-        crate::merge::preflight::sparse_merge(ctx, index, false)?;
+        crate::merge::preflight::sparse_merge(ctx, index)?;
         let rules = crate::sparse_checkout::Rules::open(ctx)?.ok_or_else(|| Error::invalid("missing sparse rules"))?;
         crate::merge::preflight::sparse_paths(index, &rules, &mut fori_work::Cleaner::new(&ctx.repo, index)?)?;
     }

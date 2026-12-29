@@ -359,7 +359,16 @@ pub(crate) fn replay_trees<'a, H: HashKind>(
                 rules.query(repo, objects, pending, path, |name, buf| cleaner.read_raw(name, buf))
             }),
         };
-        merge::trees_with_cache(&source, trees, options, &mut renames)
+        let merged = merge::trees_with_cache(&source, trees, options, &mut renames)?;
+        // Check before replay collects the private objects: its accumulated
+        // tree plan does not retain the individual step's conflict map.
+        if !merged.plan.clean()
+            && let Some(sparse) = crate::sparse_checkout::Rules::from_repo(repo)?
+            && merged.plan.conflicts.keys().any(|path| !sparse.includes(path))
+        {
+            return Err(Error::unsupported("replay conflict outside sparse patterns"));
+        }
+        Ok(merged)
     })
 }
 

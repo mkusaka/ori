@@ -447,7 +447,7 @@ fn collect<H: HashKind>(
     source: Option<Id<H>>,
 ) -> Result<Vec<File<H>>> {
     working::check_write_config(ctx)?;
-    crate::merge::preflight::index(ctx, &snapshot.index)?;
+    crate::merge::preflight::checked_index(ctx, &snapshot.index, false)?;
     let tree = if source.is_some() || matches!(destination, Destination::Stash | Destination::Apply) {
         source
     } else if destination == Destination::Work {

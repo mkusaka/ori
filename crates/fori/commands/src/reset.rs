@@ -464,34 +464,24 @@ fn mixed<H: HashKind>(
     if spec.needs_attributes() {
         return Err(Error::unsupported("reset attribute pathspec"));
     }
-    // A positive prefix naming an explicit file cannot select a collapsed
-    // subtree. Keep the physical index for these in-cone path resets.
-    let mut expand = sparse.is_some() && physical.index.extension(b"sdir").is_some();
-    if expand
-        && opts.refresh
-        && !paths.is_empty()
-        && let Some(prefixes) = spec.literal_prefixes()
-    {
-        expand = false;
-        for path in prefixes {
-            if !physical.materialized(&path)? {
-                expand = true;
-                break;
-            }
-        }
-    }
-    let (base, collapsed) =
-        if expand { crate::sparse_checkout::expand_snapshot(ctx, physical)? } else { (physical, false) };
-    // The cache-tree proves entire unchanged subtrees. Keep only the
-    // target side of differences, including explicit absent entries.
+    // The staged walk can compare collapsed subtrees by ID. Expand only
+    // when a selected edit needs an excluded leaf, not for the pathspec alone.
     let mut names = Vec::new();
     let mut changes = Vec::new();
-    fori_diff::staged(&Store(objects), tree, &base.index, fori_diff::Intent::Show, |change| {
+    let mut expand = false;
+    fori_diff::staged(&Store(objects), tree, &physical.index, fori_diff::Intent::Show, |change| {
+        if !opts.paths.is_empty() && !spec.matches(change.path, None)? {
+            return Ok(());
+        }
+        expand |= sparse.as_ref().is_some_and(|rules| !rules.includes(change.path));
         let start = names.len();
         names.extend_from_slice(change.path);
         changes.push((start..names.len(), change.before));
         Ok(())
     })?;
+    let (base, collapsed) =
+        if expand { crate::sparse_checkout::expand_snapshot(ctx, physical)? } else { (physical, false) };
+    let mut updates = Updates::for_image(&base);
     // Git applies the diff in order. Looking up the first affected
     // collapsed directory expands the index, writing the cache tree of
     // the prefix already applied, not just the final reset tree.
@@ -531,7 +521,6 @@ fn mixed<H: HashKind>(
         .then(|| fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No))
         .transpose()?;
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
-    let mut updates = Updates::for_image(&base);
     updates.force_write = true;
     updates.updated_skipworktree = true;
     let policy = index::policy(ctx)?;

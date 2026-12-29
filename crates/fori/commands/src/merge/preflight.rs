@@ -4,6 +4,12 @@ use fori_diff::{ReadTrees, merge::Plan};
 use fori_odb::ObjectStore;
 use fori_work::{SnapshotAttributes, checkout::Smudge};
 
+// A replacement cannot introduce or remove a sparse boundary. Both
+// physical directory swaps and full-index skip-bit edits can carry it.
+fn replacement<H: HashKind>(change: &fori_diff::Change<'_, H>) -> bool {
+    matches!((change.before, change.after), (Some(a), Some(b)) if a.mode == b.mode && a.mode & 0o170000 == 0o100000)
+}
+
 pub(super) fn sparse_conflicts<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
@@ -40,7 +46,8 @@ pub(super) fn sparse_conflicts<H: HashKind>(
         }
         let source = Proposed { objects, plan: Some(&merged.plan) };
         fori_diff::tree_to_tree(&source, Some(old), Some(merged.root), |change| {
-            if !rules.includes(change.path) && !merged.plan.conflicts.contains_key(change.path) {
+            if !rules.includes(change.path) && !merged.plan.conflicts.contains_key(change.path) && !replacement(&change)
+            {
                 return Err(Error::unsupported("sparse merge changes an excluded path"));
             }
             Ok(())
@@ -70,16 +77,26 @@ pub(crate) fn sparse_paths<H: HashKind>(
 }
 
 pub(crate) fn index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>) -> Result<()> {
+    if let Some(rules) = crate::sparse_checkout::Rules::open(ctx)? {
+        sparse_merge(ctx, image)?;
+        if image.extension(b"sdir").is_some()
+            && (!ctx.repo.config.boolean("core.sparsecheckoutcone", false)?
+                || ctx.repo.config.raw("core.fsmonitor").is_some())
+        {
+            return Err(Error::unsupported("sparse replay with monitor or non-cone rules"));
+        }
+        return sparse_paths(image, &rules, &mut fori_work::Cleaner::new(&ctx.repo, image)?);
+    }
     checked_index(ctx, image, false)
 }
 
-pub(super) fn checked_index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>, pull: bool) -> Result<()> {
+pub(crate) fn checked_index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>, pull: bool) -> Result<()> {
     check(ctx, image, pull, false)
 }
 
-pub(crate) fn sparse_merge<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>, forward: bool) -> Result<()> {
-    if forward && image.extension(b"sdir").is_some() || image.shared_base().is_some() {
-        return Err(Error::unsupported("merge with collapsed or split sparse checkout"));
+pub(crate) fn sparse_merge<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>) -> Result<()> {
+    if image.shared_base().is_some() {
+        return Err(Error::unsupported("merge with split sparse checkout"));
     }
     check(ctx, image, false, true)
 }
@@ -131,7 +148,7 @@ pub(crate) fn target<H: HashKind>(
     new: Id<H>,
     plan: Option<&Plan<H>>,
 ) -> Result<()> {
-    inspect_with(ctx, objects, old, new, plan, None).map(|_| ())
+    inspect_with(ctx, objects, old, new, plan, None, true).map(|_| ())
 }
 
 /// A proven obstruction is a normal merge failure, not a missing
@@ -144,7 +161,7 @@ pub(crate) fn incoming<H: HashKind>(
     plan: Option<&Plan<H>>,
 ) -> Result<Option<Vec<u8>>> {
     let mut check = ReplayCheck { obstruction: None, collision: None };
-    inspect_with(ctx, objects, old, new, plan, Some(&mut check))?;
+    inspect_with(ctx, objects, old, new, plan, Some(&mut check), false)?;
     Ok(check.collision)
 }
 
@@ -158,7 +175,7 @@ pub(crate) fn inspect<H: HashKind>(
     plan: Option<&Plan<H>>,
 ) -> Result<bool> {
     let mut check = ReplayCheck { obstruction: None, collision: None };
-    let plain = inspect_with(ctx, objects, old, new, plan, Some(&mut check))?;
+    let plain = inspect_with(ctx, objects, old, new, plan, Some(&mut check), true)?;
     if let Some(path) = check.collision {
         return Err(Error::invalid(format!(
             "untracked working tree file '{}' would be overwritten by merge",
@@ -179,7 +196,7 @@ pub(crate) fn detach<H: HashKind>(
     plan: &Plan<H>,
 ) -> Result<Option<bool>> {
     let mut check = ReplayCheck { obstruction: Some(false), collision: None };
-    inspect_with(ctx, objects, old, new, Some(plan), Some(&mut check))?;
+    inspect_with(ctx, objects, old, new, Some(plan), Some(&mut check), true)?;
     if let Some(path) = check.collision {
         eprintln!(
             "error: untracked working tree file '{}' would be overwritten by checkout",
@@ -203,7 +220,11 @@ fn inspect_with<H: HashKind>(
     new: Id<H>,
     plan: Option<&Plan<H>>,
     mut replay: Option<&mut ReplayCheck>,
+    restrict_sparse: bool,
 ) -> Result<bool> {
+    // Replay can publish a journal before checkout. Reject excluded edits
+    // while the proposed objects and all steps are still private.
+    let rules = if restrict_sparse { crate::sparse_checkout::Rules::open(ctx)? } else { None };
     let mut plain = true;
     let source = Proposed { objects, plan };
     let mut attrs = SnapshotAttributes::from_tree(&ctx.repo, new, |id, buf| {
@@ -222,6 +243,13 @@ fn inspect_with<H: HashKind>(
     let mut work = None;
     let mut removed_links = std::collections::BTreeSet::new();
     fori_diff::tree_to_tree(&source, Some(old), Some(new), |change| {
+        if rules.as_ref().is_some_and(|rules| !rules.includes(change.path)) {
+            if !replacement(&change) || plan.is_some_and(|p| p.conflicts.contains_key(change.path)) {
+                return Err(Error::unsupported("replay changes an excluded sparse boundary or conflict"));
+            }
+            // No checkout or smudge conversion for an absent skipped file.
+            return Ok(());
+        }
         if replay.as_ref().is_some_and(|check| check.collision.is_some()) {
             return Ok(());
         }

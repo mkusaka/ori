@@ -266,6 +266,7 @@ fn select<'a, H: HashKind>(
     let mut current = cursor.advance()?;
     let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let work = sparse.then(|| Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
+    let rules = index.extension(b"sdir").map(|_| crate::sparse_checkout::Rules::open(ctx)).transpose()?.flatten();
     let mut missing = b"".as_slice();
     let mut position = 0;
     let mut next = source.get(position)?;
@@ -317,8 +318,13 @@ fn select<'a, H: HashKind>(
             continue;
         }
         spec.mark_matches(path, None, &mut checks)?;
-        if index.extension(b"sdir").is_some() && (cached.is_none() || conflict) {
-            return Err(Error::unsupported("restore sparse index addition or conflict"));
+        if let Some(rules) = &rules
+            && cached.is_none()
+        {
+            if !rules.includes(path) || conflict {
+                return Err(Error::unsupported("restore excluded sparse addition or conflict"));
+            }
+            index.check_sparse_addition(path)?;
         }
         if target.is_some_and(|item| item.id.is_null()) {
             return Err(Error::unsupported("restore null object id"));
@@ -389,18 +395,32 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 Ok(())
             },
             |dir, id| {
+                // Prune disjoint subtrees before reading their objects. A
+                // literal directory prefix must end at a component boundary.
+                let covers = |p: &[u8]| dir.strip_prefix(p).is_some_and(|rest| rest.starts_with(b"/"));
+                if prefixes.as_ref().is_some_and(|paths| !paths.iter().any(|p| covers(p) || p.starts_with(dir))) {
+                    return Ok(true);
+                }
                 let Some(entry) = cursor.get(dir, 0)? else { return Ok(false) };
-                // A changed subtree outside every positive prefix is irrelevant.
-                if entry.id != id
-                    && prefixes
-                        .as_ref()
-                        .is_none_or(|paths| paths.iter().any(|p| dir.starts_with(p) || p.starts_with(dir)))
-                {
-                    if opts.overlay
-                        || !ctx.repo.layout.prefix.is_empty()
-                        || !matches!(opts.paths.as_slice(), [p] if p == "." || p == ":/")
-                    {
-                        return Err(Error::unsupported("partial or overlay restore of changed sparse directory"));
+                if entry.id != id {
+                    if opts.overlay {
+                        return Err(Error::unsupported("overlay restore of changed sparse directory"));
+                    }
+                    let root = ctx.repo.layout.prefix.is_empty()
+                        && matches!(opts.paths.as_slice(), [p] if p == "." || p == ":/");
+                    if !root {
+                        if !opts.paths.iter().all(|p| {
+                            !p.as_bytes().starts_with(b":") && !p.as_bytes().iter().any(|c| b"*?[\\".contains(c))
+                        }) {
+                            return Err(Error::unsupported("partial restore of changed sparse directory"));
+                        }
+                        // Naming only skipped paths does not select them. An
+                        // explicit parent, however, replaces the entire row.
+                        if !prefixes.as_ref().is_some_and(|paths| {
+                            paths.iter().any(|p| covers(p) && p.len().saturating_add(1) < dir.len())
+                        }) {
+                            return Ok(true);
+                        }
                     }
                     if opts.staged {
                         if objects.header(&id)?.0 != ObjectKind::Tree {

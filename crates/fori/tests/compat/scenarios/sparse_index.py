@@ -116,7 +116,7 @@ def linked_sparse(version, form, detach):
     return scenario
 
 
-def sparse_forward(version, cone, dirty):
+def sparse_forward(version, cone, dirty, collapsed=False):
     def scenario(r):
         for path in ('in/file', 'out/file', 'other/file'):
             os.utime(r.write(path, b'base\n'), (1577880000,) * 2)
@@ -129,7 +129,7 @@ def sparse_forward(version, cone, dirty):
         r.setup('checkout', '-q', 'main')
         r.setup('update-index', f'--index-version={version}')
         flag = '--cone' if cone else '--no-cone'
-        r.setup('sparse-checkout', 'set', flag, '--no-sparse-index', 'in')
+        r.setup('sparse-checkout', 'set', flag, '--sparse-index' if collapsed else '--no-sparse-index', 'in')
         if dirty:
             os.utime(r.write('in/file', b'local\n'), (1577880020,) * 2)
         yield step('merge', 'feature')
@@ -138,6 +138,73 @@ def sparse_forward(version, cone, dirty):
         assert (r.root / 'in/file').read_bytes() == (b'local\n' if dirty else b'new\n')
         assert not (r.root / 'out/file').exists()
         assert r.setup('show', 'HEAD:out/file') == (b'base\n' if dirty else b'new\n')
+    return scenario
+
+
+def switch_directories(r):
+    for path in ('in/a', 'out/a', 'other/a'):
+        r.write(path, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('checkout', '-qb', 'topic')
+    r.setup('mv', 'out/a', 'other/b')
+    r.write('out/b', b'new\n')
+    r.write('in/a', b'new\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'changed')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    yield step('switch', 'main')
+    yield step('checkout', 'topic')
+    yield step('ls-files', '-s', '--sparse')
+    assert r.setup('write-tree') == r.setup('rev-parse', 'HEAD^{tree}')
+    assert not (r.root / 'out').exists() and not (r.root / 'other').exists()
+    yield step('reset', '--mixed', 'main')
+    yield step('ls-files', '-s', '--sparse')
+    assert r.setup('write-tree') == r.setup('rev-parse', 'main^{tree}')
+
+
+def overlay_selected(r):
+    for path in ('in/old', 'out/a'):
+        r.write(path, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('rm', 'in/old')
+    r.write('in/new', b'new\n')
+    r.write('out/a', b'new\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'changed')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    yield step('checkout', 'HEAD^', '--', 'in')
+    assert (r.root / 'in/old').is_file() and (r.root / 'in/new').is_file()
+    yield step('restore', '--source=HEAD^', '--staged', 'out/a')
+    assert not (r.root / 'out').exists()
+    yield step('write-tree')
+
+
+def replay_sparse(rebase, collapsed):
+    def scenario(r):
+        for path in ('in/a', 'in/b', 'out/file'):
+            r.write(path, b'base\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('checkout', '-qb', 'topic')
+        r.write('in/a', b'topic\n')
+        r.setup('commit', '-qam', 'topic')
+        r.setup('checkout', '-q', 'main')
+        r.write('in/b', b'main\n')
+        r.setup('commit', '-qam', 'main')
+        r.setup('sparse-checkout', 'set', '--sparse-index' if collapsed else '--no-sparse-index', 'in')
+        if rebase:
+            yield step('rebase', 'topic')
+        else:
+            yield step('cherry-pick', 'topic')
+        assert (r.root / 'in/a').read_bytes() == b'topic\n'
+        if not rebase:
+            yield step('revert', '--no-edit', 'HEAD')
+            assert (r.root / 'in/a').read_bytes() == b'base\n'
+        yield step('ls-files', '-s', '--sparse')
+        assert (r.root / 'in/b').read_bytes() == b'main\n'
+        assert not (r.root / 'out').exists()
     return scenario
 
 
@@ -1021,6 +1088,14 @@ def reapply_staged(r):
 
 
 cases['sparse.checkout-staged'] = checkout_staged
+cases['sparse.switch-directories'] = switch_directories
+cases['sparse.overlay-selected'] = overlay_selected
+cases['sparse.forward-collapsed'] = sparse_forward(2, True, False, True)
+cases['sparse.forward-collapsed-dirty'] = sparse_forward(2, True, True, True)
+cases['sparse.pick-revert'] = replay_sparse(False, False)
+cases['sparse.pick-revert-index'] = replay_sparse(False, True)
+cases['sparse.rebase'] = replay_sparse(True, False)
+cases['sparse.rebase-index'] = replay_sparse(True, True)
 cases['sparse.reset-blocked-child'] = reset_blocked_child
 cases['sparse.merge-inside'] = merge_inside
 cases['sparse.merge-collapsed'] = merge_collapsed

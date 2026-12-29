@@ -28,7 +28,7 @@ pub(crate) fn switch_with_local<H: HashKind>(
     }
     let labels = options.labels;
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    merge::preflight::index(ctx, &snapshot.index)?;
+    merge::preflight::checked_index(ctx, &snapshot.index, false)?;
     checkout_index::preflight_tree(ctx, objects, old)?;
     checkout_index::preflight_tree(ctx, objects, target)?;
     let mut cleaner =

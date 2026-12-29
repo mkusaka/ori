@@ -1116,8 +1116,9 @@ fn install_checked<H: HashKind>(
         && (recursion.is_some()
             || observed.is_some()
             || match operation {
-                Operation::Integrate => !overlay.as_ref().is_some_and(|o| o.installed()),
-                Operation::Switch
+                Operation::Integrate => from.is_none() || overlay.as_ref().is_some_and(|o| !o.installed()),
+                Operation::Clone
+                | Operation::Switch
                 | Operation::Discard
                 | Operation::DiscardTracked
                 | Operation::Merge
@@ -1127,7 +1128,7 @@ fn install_checked<H: HashKind>(
     {
         return Err(Error::unsupported("sparse checkout operation"));
     }
-    let reapply = sparse_checkout && operation == Operation::Merge && from.is_none();
+    let reapply = sparse_checkout && operation == Operation::Merge && from.is_none() && branch.is_none();
     let mut had_sparse_dirs = false;
     let mut physical_target = None;
     let (snapshot, observed, collapsed) = match observed {
@@ -1142,8 +1143,25 @@ fn install_checked<H: HashKind>(
         None if sparse_checkout => {
             let physical = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
             had_sparse_dirs = physical.index.has_sparse_directories();
-            if physical.index.extension(b"sdir").is_some() && (force && from.is_none() || overlay.is_some()) {
-                physical_target = sparse::reset_target(ctx, objects, &work, &physical, to)?;
+            if physical.index.extension(b"sdir").is_some() {
+                // An excluded directory can carry staged work. Replace it as
+                // one row only when the old tree still describes the index.
+                let clean_switch = matches!(operation, Operation::Switch | Operation::Keep)
+                    && physical
+                        .index
+                        .cache_tree()?
+                        .and_then(|t| t.valid)
+                        .is_some_and(|(n, id)| n == physical.index.len() && Some(id) == from);
+                if discard
+                    || clean_switch
+                    || operation == Operation::Integrate
+                    || operation == Operation::Merge && branch.is_some() && physical.index.conflicts().len() == 0
+                {
+                    physical_target = sparse::target(ctx, objects, &work, &physical, to)?;
+                }
+                if forward.is_some() && physical_target.is_none() {
+                    return Err(Error::unsupported("fast-forward changes sparse index boundaries"));
+                }
             }
             let (snapshot, collapsed) = if physical_target.is_some() {
                 (physical, false)
@@ -1221,7 +1239,7 @@ fn install_checked<H: HashKind>(
     let mut updates = Updates::for_image(base);
     let (old, target) = if let Some((target, edits)) = physical_target {
         updates = edits;
-        (Leaves::explicit(&Store(objects), from, &base.index)?, target)
+        (Leaves::explicit(&Store(objects), from.filter(|_| !discard), &base.index)?, target)
     } else if incremental {
         let mut old = Leaves::default();
         let mut target = Leaves::default();

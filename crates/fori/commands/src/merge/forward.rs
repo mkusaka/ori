@@ -381,7 +381,7 @@ fn execute<H: HashKind>(
         && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let snapshot = if sparse_merge || sparse_forward {
         let snapshot = pending_index::<H>(ctx, false)?;
-        super::preflight::sparse_merge(ctx, &snapshot.index, sparse_forward)?;
+        super::preflight::sparse_merge(ctx, &snapshot.index)?;
         snapshot
     } else {
         check_index::<H>(ctx, action.is_some(), action.is_some())?

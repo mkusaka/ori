@@ -30,15 +30,18 @@ enum Matcher {
 
 impl Rules {
     pub(crate) fn open(ctx: &Context<'_>) -> Result<Option<Self>> {
-        if !ctx.repo.config.boolean("core.sparsecheckout", false)? {
+        Self::from_repo(&ctx.repo)
+    }
+    pub(super) fn from_repo(repo: &fori_repo::Repository) -> Result<Option<Self>> {
+        if !repo.config.boolean("core.sparsecheckout", false)? {
             return Ok(None);
         }
-        let file = ctx.repo.layout.git_dir.join("info/sparse-checkout");
+        let file = repo.layout.git_dir.join("info/sparse-checkout");
         let data = read_rules(&file)?;
         Ok(Some(Self::patterns(
             &data,
-            ctx.repo.config.boolean("core.sparsecheckoutcone", false)?,
-            ctx.repo.config.boolean("core.ignorecase", false)?,
+            repo.config.boolean("core.sparsecheckoutcone", false)?,
+            repo.config.boolean("core.ignorecase", false)?,
         )))
     }
 

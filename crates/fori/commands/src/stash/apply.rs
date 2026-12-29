@@ -29,9 +29,17 @@ fn sparse_apply<H: HashKind>(
     let mut data = Vec::new();
     let mut dirty = Vec::new();
     let rules = crate::sparse_checkout::Rules::open(ctx)?.ok_or_else(|| Error::invalid("missing sparse rules"))?;
+    let (hfs, ntfs) = crate::checkout_index::protection(ctx)?;
+    let mut reader = objects.reader();
+    let mut attrs = fori_work::SnapshotAttributes::from_tree(&ctx.repo, saved, |id, buf| reader.read(id, buf))?;
+    let config = &ctx.repo.policies()?.conversion;
     let mut outside = false;
     fori_diff::tree_to_tree(&store, Some(base), Some(saved), |change| {
         outside |= !rules.includes(change.path);
+        fori_core::RepoPath::checked(change.path, hfs, ntfs)?;
+        if change.after.is_some_and(|item| item.mode & 0o170000 == 0o100000) {
+            fori_work::checkout::Smudge::select(&attrs.query(change.path, false)?, config)?;
+        }
         let Some(file) = cleaner.stat_cached(change.path)? else { return Ok(()) };
         let Some(entry) = local.index.cursor().get(change.path, 0)? else {
             return Err(Error::unsupported("sparse stash with untracked obstruction"));
@@ -56,7 +64,7 @@ fn sparse_apply<H: HashKind>(
             return Err(Error::unsupported("sparse stash checkout outside patterns"));
         }
         local.sparse_rules(ctx, true)?;
-        merge::preflight::sparse_merge(ctx, &local.index, false)?;
+        merge::preflight::sparse_merge(ctx, &local.index)?;
         merge::preflight::sparse_paths(&local.index, &rules, &mut cleaner)?;
         return Ok(None);
     }
@@ -164,21 +172,23 @@ pub(super) fn run<H: HashKind>(
         // For a staged-only stash, installing its worktree already installs
         // the requested index. No second merge or read-tree is needed.
         let staged_only = index && staged == commit.tree && ctx.repo.config.boolean("core.sparsecheckout", false)?;
-        if branch.is_none()
+        let sparse = branch.is_none()
             && (!index || staged_only)
             && ctx.repo.config.boolean("core.sparsecheckout", false)?
-            && !ctx.repo.config.boolean("submodule.recurse", false)?
-        {
+            && !ctx.repo.config.boolean("submodule.recurse", false)?;
+        if sparse {
             let report_dirty = verb == b"apply" && !quiet && extra.is_none();
             if let Some(status) = sparse_apply(ctx, &objects, &local, base, commit.tree, report_dirty)? {
                 return Ok(status);
             }
         } else {
-            merge::preflight::index(ctx, &local.index)?;
+            merge::preflight::checked_index(ctx, &local.index, false)?;
         }
         let rerere = crate::rerere::enabled(ctx)?;
         let mut options = merge::settings(&ctx.repo.config)?;
-        for tree in [Some(commit.tree), Some(staged), extra].into_iter().flatten() {
+        // sparse_apply checked every checkout delta against the exact base.
+        // Only untracked files still need a whole-tree conversion check.
+        for tree in [(!sparse).then_some(commit.tree), (!sparse).then_some(staged), extra].into_iter().flatten() {
             crate::checkout_index::preflight_tree(ctx, &objects, tree)?;
         }
         if let Some(branch) = branch {
@@ -189,7 +199,7 @@ pub(super) fn run<H: HashKind>(
             }
             local = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         }
-        let ours = fori_diff::trees_from_index(&Store(&objects), &local.index)?;
+        let ours = if sparse { base } else { fori_diff::trees_from_index(&Store(&objects), &local.index)? };
         let reset = if index && !staged_only && staged != base && staged != ours {
             options.labels = [b"Stash base", b"Current index", b"Stashed index changes"];
             let (result, _) = merge::integrate(ctx, &objects, merge::Input::Trees([base, ours, staged]), &options)?;
