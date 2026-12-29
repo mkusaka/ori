@@ -32,10 +32,9 @@ fn seconds(value: i64) -> Result<u32> {
 #[derive(Default)]
 pub(crate) struct Ages<H: HashKind> {
     times: HashMap<Id<H>, u32>,
-    advanced: bool,
 }
 impl<H: HashKind> Ages<H> {
-    fn record(&mut self, id: Id<H>, time: u32) {
+    pub(super) fn record(&mut self, id: Id<H>, time: u32) {
         self.times.entry(id).and_modify(|age| *age = (*age).max(time)).or_insert(time);
     }
     pub(crate) fn packed(&mut self, pack: &Pack<H>, stamp: Option<Stamp>, live: &HashSet<Id<H>>) -> Result<()> {
@@ -94,7 +93,6 @@ impl<H: HashKind> Ages<H> {
                 && let Some(stamp) = Stamp::get(path)?
             {
                 let time = seconds(stamp.seconds())?;
-                self.advanced |= self.age(&id).is_some_and(|prior| prior < time);
                 self.record(id, time);
             }
             Ok(())
@@ -158,7 +156,7 @@ impl<H: HashKind> Ages<H> {
         for id in &ids {
             data.extend_from_slice(&self.times.get(id).ok_or_else(invalid)?.to_be_bytes());
         }
-        Ok(Cruft { ids, data, advanced: self.advanced })
+        Ok(Cruft { ids, data })
     }
     pub(crate) fn age(&self, id: &Id<H>) -> Option<u32> {
         self.times.get(id).copied()
@@ -182,7 +180,6 @@ fn split_output_ages_follow_index_rows() -> Result<()> {
 pub(crate) struct Cruft<H: HashKind> {
     pub(crate) ids: Vec<Id<H>>,
     data: Vec<u8>,
-    pub(super) advanced: bool,
 }
 impl<H: HashKind> Cruft<H> {
     // Split in index order, before either half has a checksum or trailer.
@@ -195,7 +192,16 @@ impl<H: HashKind> Cruft<H> {
         let mut data = header::<H>().to_vec();
         data.extend_from_slice(self.data.get(12 + 4 * mid..).ok_or_else(invalid)?);
         self.data.truncate(12 + 4 * mid);
-        Ok(Self { ids, data, advanced: self.advanced })
+        Ok(Self { ids, data })
+    }
+
+    pub(super) fn changed(&self, path: &Path, stamp: Stamp) -> Result<bool> {
+        let bytes = fs::read(path).map_err(|e| Error::io("read", path, e))?;
+        if !stamp.matches(path) {
+            return Err(Error::invalid("cruft ages changed during repack"));
+        }
+        // The validated source has the same pack checksum, so rows are in the same index order.
+        Ok(!bytes.starts_with(&self.data))
     }
 
     // Named outputs consume consecutive ranges of the sorted object IDs.

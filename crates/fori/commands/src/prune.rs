@@ -5,9 +5,9 @@ use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_history::Graph;
 use fori_odb::{ObjectStore, PackIndex};
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, BufRead, Read};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -331,7 +331,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             value => opts.tips.push(value),
         }
     }
-    check_layout(ctx)?;
+    check_layout(ctx, true)?;
     let (dry, report) = (opts.dry, opts.dry || opts.verbose);
     // Without an age cutoff a temporary file could still be in use.
     let temporary = if opts.expiry == u64::MAX {
@@ -351,60 +351,101 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     Ok(status)
 }
 
-pub(super) fn check_layout(ctx: &Context<'_>) -> Result<()> {
+pub(super) fn check_layout(ctx: &Context<'_>, use_recent: bool) -> Result<()> {
     let layout = &ctx.repo.layout;
     if layout.precious_objects {
         return Err(Error::invalid("cannot prune in a precious-objects repo"));
     }
-    if fsck::has_promisor(ctx)?
-        || ctx.repo.config.get("gc.recentobjectshook").is_some()
-        || Stamp::get(&layout.common_dir.join("shallow"))?.is_some()
-    {
+    if (!use_recent && ctx.repo.config.raw("gc.recentobjectshook").is_some()) || retain_all(ctx)? {
         return Err(Error::unsupported("prune with special reachability"));
+    }
+    Ok(())
+}
+
+pub(super) fn retain_all(ctx: &Context<'_>) -> Result<bool> {
+    let layout = &ctx.repo.layout;
+    if fsck::has_promisor(ctx)? || Stamp::get(&layout.common_dir.join("shallow"))?.is_some() {
+        return Ok(true);
     }
     // A sequencer todo may contain abbreviated IDs. Do not prune based on
     // an incomplete reconstruction of those operations.
     for dir in fsck::worktrees(layout)? {
         for name in ["rebase-merge", "rebase-apply", "sequencer"] {
             if dir.join(name).try_exists().map_err(|e| Error::io("stat operation", &dir, e))? {
-                return Err(Error::unsupported("prune during sequenced operation"));
+                return Ok(true);
             }
         }
     }
-    Ok(())
+    Ok(false)
+}
+
+// Unlike a hooks-directory event, this is a multivalued configuration
+// command whose stdout is a list of roots. Fail before any expiration.
+fn recent<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Vec<Id<H>>> {
+    let mut ids = Vec::new();
+    for (_, key, value) in ctx.repo.config.entries() {
+        if key != b"gc.recentobjectshook" {
+            continue;
+        }
+        let script = value.filter(|v| !v.is_empty()).ok_or_else(|| Error::invalid("empty gc.recentObjectsHook"))?;
+        let mut cmd = std::process::Command::new("/bin/sh");
+        ctx.repo.child_env(&mut cmd);
+        let layout = &ctx.repo.layout;
+        cmd.current_dir(layout.worktree.as_ref().unwrap_or(&layout.git_dir)).arg("-c").arg(OsStr::from_bytes(script));
+        let output = fori_core::child::capture(cmd, &[])?;
+        io::stderr().write_all(&output.stderr).map_err(|e| Error::io("report hook", "stderr", e))?;
+        if !output.status.success() {
+            return Err(Error::invalid("unable to enumerate additional recent objects"));
+        }
+        for line in output.stdout.split_inclusive(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            let id = Id::parse(line.strip_suffix(b"\r").unwrap_or(line))?;
+            if store.contains(&id)? {
+                ids.push(id);
+            }
+        }
+    }
+    Ok(ids)
 }
 
 // Bound GC's later loose scan to the files present before repacking, plus
 // copies GC itself had to materialize. In particular, --prune=now must not
 // sweep new loose objects written during an expensive pack construction.
-pub(super) struct Horizon<H: HashKind>(HashMap<Id<H>, Stamp>);
+pub(super) struct Horizon<H: HashKind> {
+    files: HashMap<Id<H>, Stamp>,
+    recent: Vec<Id<H>>,
+    archive: Option<PathBuf>,
+}
 impl<H: HashKind> Horizon<H> {
     pub(super) fn empty() -> Self {
-        Self(HashMap::new())
+        Self { files: HashMap::new(), recent: Vec::new(), archive: None }
     }
-    pub(super) fn capture(ctx: &Context<'_>, expiry: u64) -> Result<Self> {
-        let mut files = HashMap::new();
+    pub(super) fn capture(ctx: &Context<'_>, expiry: u64, archive: Option<PathBuf>) -> Result<Self> {
+        let mut result = Self { archive, ..Self::empty() };
         if expiry != 0 {
+            if ctx.repo.config.raw("gc.recentobjectshook").is_some() {
+                result.recent = recent(ctx, &ctx.objects::<H>()?)?;
+            }
             count_objects::loose_files::<H>(&ctx.repo.layout.objects_dir, |path, id| {
                 if let Some(id) = id
                     && let Some(stamp) = Stamp::get(path)?
                     && stamp.older_than_or_equal(expiry)
                     && available(path)
                 {
-                    files.insert(id, stamp);
+                    result.files.insert(id, stamp);
                 }
                 Ok(())
             })?;
         }
-        Ok(Self(files))
+        Ok(result)
     }
     pub(super) fn created(&mut self, id: Id<H>, stamp: Stamp) {
-        self.0.entry(id).or_insert(stamp);
+        self.files.entry(id).or_insert(stamp);
     }
     pub(super) fn prune(self, ctx: &mut Context<'_>, expiry: u64) -> Result<ExitStatus> {
         // The preceding repack already pruned verified duplicates. With
         // no expiration candidates, a second scan can only find new writes.
-        if self.0.is_empty() {
+        if self.files.is_empty() {
             return Ok(ExitStatus::Success);
         }
         execute::<H>(ctx, Options { expiry, dry: false, verbose: false, tips: Vec::new() }, Some(self))
@@ -424,6 +465,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     if opts.expiry == 0 && opts.tips.is_empty() {
         return prune_packed::duplicates::<H>(ctx, opts.dry);
     }
+    if let Some(limit) = &horizon {
+        pending.extend_from_slice(&limit.recent);
+    } else {
+        pending.extend(recent(ctx, &store)?);
+    }
     for tip in opts.tips {
         pending.push(revision::resolve::<H>(ctx, tip)?.id);
     }
@@ -433,7 +479,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         let Some(id) = id else { return Ok(()) };
         let Some(stamp) = Stamp::get(path)? else { return Ok(()) };
         if stamp.older_than_or_equal(opts.expiry)
-            && horizon.as_ref().is_none_or(|h| h.0.get(&id) == Some(&stamp))
+            && horizon.as_ref().is_none_or(|h| h.files.get(&id) == Some(&stamp))
             && available(path)
             && path.file_name().is_some_and(|n| !n.as_bytes().iter().any(u8::is_ascii_uppercase))
         {
@@ -503,7 +549,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     }
     // Catch references, reflogs and staged entries that appeared during the
     // physical scan before making the first change.
-    check_layout(ctx).map_err(|_| Error::invalid("reachability changed during prune"))?;
+    check_layout(ctx, true).map_err(|_| Error::invalid("reachability changed during prune"))?;
     mark(&store, roots(ctx, &store)?, &mut live)?;
     victims.retain(|(id, _, _)| !live.contains(id));
     let order = if opts.dry { Vec::new() } else { removal_order(&store, &victims)? };
@@ -517,12 +563,33 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
             ctx.line(format!("{id} {}", kind.name()).as_bytes())?;
         }
     }
+    // Repack materializes expired packed objects as loose copies. Archive
+    // only the final victims, after marking all newly visible roots.
+    let archive = if let Some(dir) = horizon.as_ref().and_then(|h| h.archive.as_deref())
+        && !order.is_empty()
+    {
+        let published = crate::repack::archive(ctx, &store, dir, &victims)?;
+        // A new root may have appeared during the external pack write.
+        check_layout(ctx, true).map_err(|_| Error::invalid("reachability changed during archive"))?;
+        mark(&store, roots(ctx, &store)?, &mut live)?;
+        if victims.iter().any(|(id, _, _)| live.contains(id)) {
+            return Err(Error::invalid("archive candidate became reachable"));
+        }
+        Some(published)
+    } else {
+        None
+    };
     let mut touched = prune_packed::Touched::default();
     for slot in order {
         let &(id, stamp, _) = victims.get(slot).ok_or_else(bad_plan)?;
         loose_path(root, id, &mut path)?;
         if !available(&path) || !stamp.matches(&path) {
             return Err(Error::invalid("prune candidate changed"));
+        }
+        if let Some((_, pack, ages)) = &archive
+            && (!pack.verified_unchanged() || !ages.matches(&pack.path.with_extension("mtimes")))
+        {
+            return Err(Error::invalid("gc archive changed during expiration"));
         }
         touched.unlink(&path).map_err(|e| Error::io("prune loose object", &path, e))?;
     }

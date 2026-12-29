@@ -70,7 +70,7 @@ impl<H: HashKind> ObjectStore<H> {
         drop(probe);
         let temp = TempFile::new(&self.root.join("pack"), FileMode::Private)?;
         let sink = Sink { file: BufWriter::with_capacity(65536, temp), crc: Default::default() };
-        let mut out = Output::start(sink, 0)?;
+        let mut out = Output::start(sink, 0, options.version_three)?;
         // Rehash once the count is known, as when completing a thin pack.
         out.hash = None;
         Ok(OpenPack {

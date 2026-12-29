@@ -336,6 +336,36 @@ def check_detach(repo, tool):
     repo.setup('fsck', '--full')
 
 
+def check_cruft_refresh(repo, tool):
+    seed(repo)
+    git = repo.setup
+    root = repo.root / '.git/objects'
+    ages = {}
+    for data in (b'packed', b'loose', b'unchanged'):
+        oid = git('hash-object', '-w', '--stdin', data=data).strip().decode()
+        ages[oid] = 1500000000
+        os.utime(root / oid[:2] / oid[2:], (ages[oid], ages[oid]))
+    git('repack', '--cruft', '-dn')
+    packed, loose, _ = ages
+    checksum = git('pack-objects', '.git/objects/pack/pack', data=packed.encode() + b'\n').strip().decode()
+    ages[packed] += 5000
+    os.utime(root / 'pack' / f'pack-{checksum}.pack', (ages[packed], ages[packed]))
+    git('hash-object', '-w', '--stdin', data=b'loose')
+    ages[loose] += 8000
+    os.utime(root / loose[:2] / loose[2:], (ages[loose], ages[loose]))
+    for step in range(3):
+        if step:
+            ages[loose] += 1
+            os.utime(root / loose[:2] / loose[2:], (ages[loose], ages[loose]))
+        previous, = (root / 'pack').glob('*.mtimes')
+        candidate(repo, tool, 'repack', '--cruft', '--max-cruft-size=1M', '-dn')
+        table, = (root / 'pack').glob('*.mtimes')
+        assert previous != table and not previous.with_suffix('.pack').exists()
+        assert table.read_bytes()[12:24] == b''.join(ages[oid].to_bytes(4, 'big') for oid in sorted(ages))
+        git('verify-pack', str(table.with_suffix('.idx')))
+        git('fsck', '--full')
+
+
 def check_cruft(repo, tool):
     seed(repo)
     ages = {}
@@ -574,6 +604,83 @@ def check_retention(repo, tool):
             actual = objects(repo)
             assert actual == expected, (binary, args, expected - actual, actual - expected)
             assert not list((repo.root / '.git/objects/pack').glob('*.keep'))
+
+
+def check_recent_hook(repo, tool):
+    seed(repo)
+    git = repo.setup
+    blob = git('hash-object', '-w', '--stdin', data=b'child').strip()
+    tree = git('mktree', data=b'100644 blob ' + blob + b'\ta\n').strip()
+    other = git('hash-object', '-w', '--stdin', data=b'other').strip()
+    git('repack', '--cruft', '-dn')
+    before = objects(repo)
+    cmd = ['gc', '--no-detach', '--prune=now']
+    for bad in ['echo invalid', 'exit 7']:
+        assert repo.call(tool, ['-c', 'gc.recentObjectsHook=' + bad, *cmd])[0]
+        assert objects(repo) == before
+    for oid in (tree, other):
+        git('config', '--add', 'gc.recentObjectsHook', 'echo ' + oid.decode())
+    for args in [cmd, ['prune', '--expire=now']]:
+        victim = git('hash-object', '-w', '--stdin', data=b'victim').strip()
+        candidate(repo, tool, *args)
+        assert objects(repo) == before and victim not in before
+        assert git('cat-file', 'blob', blob.decode()) == b'child'
+        git('fsck', '--full')
+
+
+def check_gc_archive_refusal(repo, tool):
+    seed(repo)
+    git = repo.setup
+    oid = git('hash-object', '-w', '--stdin', data=b'archive me').strip().decode()
+    git('repack', '--cruft', '-dn')
+    pack = repo.root / '.git/objects/pack'
+    before = {p: p.read_bytes() for p in pack.glob('pack-*')}
+    for cmd in [['gc', '--no-detach', '--cruft', '--prune=now'], ['repack', '-d', '--cruft', '--cruft-expiration=now']]:
+        assert repo.call(tool, [*cmd, '--expire-to=missing/pack'])[0]
+        assert {p: p.read_bytes() for p in pack.glob('pack-*')} == before
+        assert git('cat-file', 'blob', oid) == b'archive me'
+    dest = repo.root.parent / 'archive'
+    dest.mkdir()
+    victim = git('hash-object', '-w', '--stdin', data=b'old').strip().decode()
+    os.utime(repo.root / '.git/objects' / victim[:2] / victim[2:], (1500000000, 1500000000))
+    candidate(repo, tool, 'gc', '--no-detach', '--cruft', '--prune=1.day', '--expire-to=' + str(dest / 'pack'))
+    table, = dest.glob('*.mtimes')
+    assert git('verify-pack', '-v', str(table.with_suffix('.idx'))).split()[0] == victim.encode()
+    assert int.from_bytes(table.read_bytes()[12:16], 'big') == 1500000000
+    assert victim.encode() not in objects(repo) and git('cat-file', 'blob', oid) == b'archive me'
+    git('fsck', '--full')
+
+
+def check_gc_retain(repo, tool, case):
+    seed(repo)
+    git = repo.setup
+    root = repo.root / '.git'
+    git('repack', '-ad')
+    oid = git('hash-object', '-w', '--stdin', data=b'needed later').strip().decode()
+    loose = root / 'objects' / oid[:2] / oid[2:]
+    os.utime(loose, (1000000000, 1000000000))
+    if case == 'gc-shallow':
+        protected = root / 'shallow'
+        protected.write_bytes(git('rev-parse', 'HEAD'))
+    elif case == 'gc-partial':
+        git('config', 'remote.origin.promisor', 'true')
+        protected = next((root / 'objects/pack').glob('*.pack')).with_suffix('.promisor')
+        protected.write_bytes(b'')
+    else:
+        git('worktree', 'add', '-q', '--detach', '../linked')
+        protected = root / 'worktrees/linked/sequencer/todo'
+        protected.parent.mkdir()
+        tree = git('mktree', data=b'100644 blob ' + oid.encode() + b'\tpending\n').strip().decode()
+        commit = git('commit-tree', tree, '-m', 'pending').strip().decode()
+        protected.write_text('pick ' + commit[:12] + ' pending\n')
+    before = objects(repo)
+    files = {p: (p.stat().st_ino, p.read_bytes()) for p in [loose, protected, *(root / 'objects/pack').glob('*.pack')]}
+    candidate(repo, tool, 'gc', '--no-detach', '--prune=now')
+    assert all((p.stat().st_ino, p.read_bytes()) == state for p, state in files.items())
+    assert objects(repo) == before and git('cat-file', 'blob', oid) == b'needed later'
+    new, = [p for p in (root / 'objects/pack').glob('*.pack') if p not in files]
+    assert oid.encode() in git('verify-pack', '-v', str(new.with_suffix('.idx')))
+    git('fsck', '--full')
 
 
 def check_operation_ages(repo, tool):
@@ -1067,7 +1174,7 @@ def check_repack_append(repo, tool):
     assert repo.call(tool, cmd)[0] and files() == before
     flat.unlink()
     before = files()
-    for args in ([*cmd, '-ad'], [*cmd, '--geometric=2'], [*cmd, '--write-bitmap-index'],
+    for args in ([*cmd, '-ad'], [*cmd, '--geometric=2'], [*cmd, '-d', '--geometric=2'], [*cmd, '--write-bitmap-index'],
                  ['-c', 'repack.midxSplitFactor=1', *cmd], ['-c', 'repack.midxNewLayerThreshold=0', *cmd]):
         assert repo.call(tool, args)[0] and files() == before, args
     candidate(repo, tool, '-c', 'repack.midxSplitFactor=3', *cmd)
@@ -1076,6 +1183,8 @@ def check_repack_append(repo, tool):
     assert all(after[p] == row for p, row in before.items() if p != chain)
     assert len(list(pack.glob('*.pack'))) == 2 and not (pack / 'multi-pack-index').exists()
     candidate(repo, tool, *cmd)
+    assert files() == after
+    assert repo.call(tool, ['-c', 'repack.midxNewLayerThreshold=1', *cmd, '-d', '--geometric=8'])[0]
     assert files() == after
     repo.setup('multi-pack-index', 'verify')
     candidate(repo, tool, 'multi-pack-index', 'verify')
@@ -1741,7 +1850,13 @@ def main():
                   'standalone-index',
                   'pack-damage',
                   'cruft-options',
-                  'cruft-split'])
+                  'cruft-split',
+                  'cruft-refresh',
+                  'recent-hook',
+                  'gc-archive-refusal',
+                  'gc-shallow',
+                  'gc-partial',
+                  'gc-sequencer'])
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
@@ -1829,6 +1944,14 @@ def main():
                 check_retention(repo, args.fori.resolve())
             elif case == 'batches':
                 check_batches(repo, args.fori.resolve())
+            elif case == 'cruft-refresh':
+                check_cruft_refresh(repo, args.fori.resolve())
+            elif case == 'recent-hook':
+                check_recent_hook(repo, args.fori.resolve())
+            elif case == 'gc-archive-refusal':
+                check_gc_archive_refusal(repo, args.fori.resolve())
+            elif case in ('gc-shallow', 'gc-partial', 'gc-sequencer'):
+                check_gc_retain(repo, args.fori.resolve(), case)
             elif case == 'operation-ages':
                 check_operation_ages(repo, args.fori.resolve())
             elif case == 'cruft-expiry':

@@ -20,6 +20,7 @@ struct Options {
     aggressive: bool,
     cruft: bool,
     cruft_limit: u64,
+    archive: Option<PathBuf>,
     detach: Option<bool>,
     expiry: u64,
 }
@@ -47,6 +48,7 @@ fn start(
         aggressive: false,
         cruft: cfg.boolean("gc.cruftpacks", true)?,
         cruft_limit: cfg.get("gc.maxcruftsize").map(repack::cruft_limit).transpose()?.unwrap_or(0),
+        archive: None,
         detach: None,
         expiry: 0,
     };
@@ -69,6 +71,18 @@ fn start(
                 opts.cruft_limit = repack::cruft_limit(value)?;
             }
             b"--no-cruft" => opts.cruft = false,
+            raw if let Some(prefix) = raw.strip_prefix(b"--expire-to=") => {
+                let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(prefix));
+                let dir = path
+                    .parent()
+                    .filter(|_| path.file_name().is_some_and(|n| n == "pack"))
+                    .ok_or_else(|| Error::unsupported("gc archive prefix other than pack"))?;
+                let dir = dir.canonicalize().map_err(|e| Error::io("open gc archive", dir, e))?;
+                if !dir.is_dir() {
+                    return Err(Error::invalid("gc archive is not a directory"));
+                }
+                opts.archive = Some(dir);
+            }
             b"--prune" => date = cfg.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago"),
             b"--no-prune" => date = b"never",
             raw => {
@@ -324,17 +338,33 @@ fn finish_collection<H: HashKind>(
         Some(value) if value.eq_ignore_ascii_case(b"notbare") => ctx.repo.layout.worktree.is_some(),
         _ => cfg.boolean("gc.packrefs", true)?,
     };
-    let expire_logs = !["gc.reflogexpire", "gc.reflogexpireunreachable"]
-        .iter()
-        .all(|key| matches!(cfg.get(key), Some(b"never" | b"false" | b"0")));
-    let graph = cfg.boolean("gc.writecommitgraph", true)?;
+    let precious = ctx.repo.layout.precious_objects;
+    let retain = !precious && prune::retain_all(ctx)?;
+    if let Some(dir) = &opts.archive
+        && (precious
+            || retain
+            || !opts.cruft
+            || opts.auto
+            || opts.cruft_limit != 0
+            || opts.expiry == 0
+            || ctx.objects::<H>()?.dirs().any(|root| dir.starts_with(root)))
+    {
+        return Err(Error::unsupported("gc archive layout"));
+    }
+    let expire_logs = !retain
+        && !["gc.reflogexpire", "gc.reflogexpireunreachable"]
+            .iter()
+            .all(|key| matches!(cfg.get(key), Some(b"never" | b"false" | b"0")));
+    let graph = cfg.boolean("gc.writecommitgraph", true)? && !retain;
     let graph_before_gc = invocation.is_some_and(|run| run.graph_before_gc);
+    if retain && (graph_before_gc || cfg.raw("gc.recentobjectshook").is_some()) {
+        return Err(Error::unsupported("additional tasks with incomplete gc roots"));
+    }
     if graph || graph_before_gc {
         commit_graph::check_layout(ctx, &ctx.repo.layout.objects_dir)?;
     }
-    let precious = ctx.repo.layout.precious_objects;
-    if !precious {
-        prune::check_layout(ctx)?;
+    if !precious && !retain {
+        prune::check_layout(ctx, true)?;
     }
     crate::maintenance::preflight_refs::<H>(ctx)?;
     let bytes =
@@ -351,8 +381,10 @@ fn finish_collection<H: HashKind>(
     // Precious repositories still maintain refs, reflogs and the commit graph.
     let objects = if precious {
         None
+    } else if retain {
+        Some((repack::retain_loose::<H>(ctx)?, prune::Horizon::empty(), Vec::new()))
     } else {
-        let horizon = prune::Horizon::<H>::capture(ctx, opts.expiry)?;
+        let horizon = prune::Horizon::<H>::capture(ctx, opts.expiry, opts.archive)?;
         let limit = opts.cruft.then_some(opts.cruft_limit);
         let prepared = repack::gc::<H>(ctx, full, limit, opts.aggressive, opts.expiry, expire_logs, bases)?;
         let temporary = stale_temporaries(&ctx.repo.layout.objects_dir, opts.expiry)?;
@@ -422,7 +454,7 @@ fn finish_collection<H: HashKind>(
             if status != ExitStatus::Success {
                 return Ok(status);
             }
-            if opts.expiry != 0 {
+            if !retain && opts.expiry != 0 {
                 let status = horizon.prune(ctx, opts.expiry)?;
                 if status != ExitStatus::Success {
                     return Ok(status);

@@ -47,6 +47,8 @@ pub struct PackOptions {
     pub reuse_objects: bool,
     /// Keep the caller's enumeration order, even for already packed objects.
     pub preserve_order: bool,
+    /// Use the equivalent v3 header to give unchanged objects a distinct pack name.
+    pub version_three: bool,
     pub thin: bool,
 }
 impl Default for PackOptions {
@@ -60,6 +62,7 @@ impl Default for PackOptions {
             reuse_deltas: true,
             reuse_objects: true,
             preserve_order: false,
+            version_three: false,
             thin: false,
         }
     }
@@ -370,7 +373,7 @@ impl<H: HashKind> ObjectStore<H> {
             && let Some(index) = catalog.iter().next()
             && let Some(bytes) = runs::Source::ordered(index, ids)?
         {
-            let mut out = Output::start(out, ids.len())?;
+            let mut out = Output::start(out, ids.len(), options.version_three)?;
             out.stats.reused = ids.len();
             if ids.len() == index.count() {
                 out.stats.full_run = Some(index.checksum());
@@ -438,7 +441,7 @@ impl<H: HashKind> ObjectStore<H> {
         }
         drop(select);
         let _copy = indexed.then(|| fori_core::trace::region("fori-repack", "copy"));
-        let mut out = Output::start(out, count)?;
+        let mut out = Output::start(out, count, options.version_three)?;
         if indexed {
             out.rows = Some(Vec::with_capacity(count));
         }
@@ -515,7 +518,7 @@ impl<H: HashKind> ObjectStore<H> {
             return Err(Error::invalid("invalid compression level"));
         }
         drop(seen);
-        let mut out = Output::start(out, plan.len())?;
+        let mut out = Output::start(out, plan.len(), options.version_three)?;
         self.produce(plan, &HashMap::new(), &HashMap::new(), options, &mut out)?;
         Ok(out.finish()?.checksum)
     }

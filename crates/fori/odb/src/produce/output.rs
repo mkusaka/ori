@@ -44,7 +44,7 @@ impl<H: HashKind, W: Write> Output<H, W> {
         self.stats.reused_deltas += segment.stats.reused_deltas;
         self.send(&segment.sink)
     }
-    pub(super) fn start(sink: W, count: usize) -> Result<Self> {
+    pub(super) fn start(sink: W, count: usize, version_three: bool) -> Result<Self> {
         let count = u32::try_from(count).map_err(|_| Error::unsupported("too many objects for one pack"))?;
         let mut output = Self {
             rows: None,
@@ -54,7 +54,7 @@ impl<H: HashKind, W: Write> Output<H, W> {
             pos: 0,
             stats: super::PackStats { objects: count as usize, ..Default::default() },
         };
-        output.send(b"PACK\0\0\0\x02")?;
+        output.send(if version_three { b"PACK\0\0\0\x03" } else { b"PACK\0\0\0\x02" })?;
         output.send(&count.to_be_bytes())?;
         Ok(output)
     }

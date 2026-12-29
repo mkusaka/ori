@@ -601,6 +601,66 @@ def geometric_named(r):
     check(r.oid('peer') == r.oid(), 'lost concurrent reference')
 
 
+@case('tip-rollup')
+@case('tip-chain')
+@case('tip-layer')
+@case('tip-keep')
+@case('tip-ages')
+def tip_rollup(r):
+    for rev in (b'HEAD^\n', b'HEAD\n^HEAD^\n'):
+        r.git('pack-objects --revs .git/objects/pack/pack', rev)
+    r.git('prune-packed')
+    r.git('multi-pack-index write --incremental')
+    sources = sorted(r.packs.glob('*.pack'))
+    check(len(sources) == 2, 'expected two indexed packs')
+    chain = r.packs / 'multi-pack-index.d/multi-pack-index-chain'
+    prior = chain.read_bytes()
+    cmd = '-c repack.midxNewLayerThreshold=2 repack -dn --geometric=2 --write-midx=incremental'
+    receipts = {}
+
+    def peer():
+        check(chain.read_bytes() != prior, 'chain not replaced')
+        check(all(p.exists() for p in sources), 'retirement before chain publication')
+        r.git('multi-pack-index verify')
+        if r.name == 'tip-rollup':
+            return
+        if r.name == 'tip-keep':
+            path = sources[0].with_suffix('.keep')
+            r.git(['index-pack', '--keep=peer', sources[0]])
+        else:
+            # Independently generate Git's file and install it atomically
+            # while the candidate is stopped at chain publication.
+            other = r.base / 'peer.git'
+            r.git(['init', '--bare', '-q', '--object-format=' + r.git('rev-parse --show-object-format').decode(), other])
+            replacement, = set(r.packs.glob('*.pack')) - set(sources)
+            source = sources[0] if r.name == 'tip-ages' else replacement
+            dest = other / 'objects/pack'
+            for suffix in ('.pack', '.idx'):
+                shutil.copyfile(source.with_suffix(suffix), dest / source.with_suffix(suffix).name)
+            if r.name == 'tip-ages':
+                path = source.with_suffix('.mtimes')
+                r.git('repack --cruft -dn --no-write-bitmap-index', cwd=other)
+                (dest / path.name).replace(path)
+            else:
+                path = chain if r.name == 'tip-chain' else chain.with_name('multi-pack-index-' + chain.read_text().strip() + '.midx')
+                r.git('multi-pack-index write --incremental', cwd=other)
+                tmp = dest / 'multi-pack-index.d' / path.name
+                check(tmp.read_bytes() == path.read_bytes(), 'Git generated a different layer')
+                tmp.replace(path)
+        receipts[path] = (path.stat().st_ino, path.read_bytes())
+
+    r.overlap(cmd, 'after-rename multi-pack-index-chain', 'branch peer HEAD', pause_candidate=True,
+              receipt=peer, success=(True if r.name == 'tip-rollup' else None, True))
+    if r.name == 'tip-rollup':
+        check(not any(p.exists() for p in sources), 'did not retire replaced inputs')
+    elif r.exe != GIT:
+        for path, receipt in receipts.items():
+            check((path.stat().st_ino, path.read_bytes()) == receipt, 'overwrote peer')
+        for path in sources if r.name in ('tip-chain', 'tip-layer') else sources[:1]:
+            check(path.exists() and path.with_suffix('.idx').exists(), 'retired despite changed receipt')
+    r.git('multi-pack-index verify')
+
+
 @case('midx-expire')
 def midx_expire(r):
     blob = r.oid(':one')
@@ -827,6 +887,53 @@ def cruft_size(r):
         oid = r.git(['verify-pack', '-v', table.with_suffix('.idx')]).split()[0].decode()
         actual[oid] = int.from_bytes(table.read_bytes()[12:16], 'big')
     check(actual == ages, 'lost age during split')
+    if r.name == 'cruft-size' and r.exe != GIT:
+        for i, oid in enumerate(ages):
+            check(r.git('hash-object -w --stdin', hashlib.shake_256(bytes([i])).digest(1 << 19)).decode() == oid,
+                  'failed to freshen object')
+            ages[oid] += 1000
+            os.utime(r.dot / 'objects' / oid[:2] / oid[2:], (ages[oid], ages[oid]))
+        r.run(cmd, exe=r.exe).check_returncode()
+        current = list(r.packs.glob('*.mtimes'))
+        check(len(current) == 2 and not set(current).intersection(tables), 'reused superseded cruft packs')
+        for table in current:
+            oid = r.git(['verify-pack', '-v', table.with_suffix('.idx')]).split()[0].decode()
+            check(int.from_bytes(table.read_bytes()[12:16], 'big') == ages.pop(oid), 'lost newer age')
+        check(not ages, 'missing split age')
+
+
+@case('gc-archive')
+@case('gc-archive-peer')
+@case('gc-archive-root')
+def gc_archive(r):
+    archive = r.base / 'pack'
+    archive.mkdir()
+    oid = r.git('hash-object -w --stdin', b'only in old cruft').decode()
+    path = r.dot / 'objects' / oid[:2] / oid[2:]
+    age = 1500000000
+    os.utime(path, (age, age))
+    r.git('repack --cruft -dn')
+    check(not path.exists(), 'expected packed-only object')
+    point = 'unlink .mtimes' if r.exe == GIT else 'after-link .mtimes'
+    cmd = ['gc', '--no-detach', '--cruft', '--prune=now', '--expire-to=' + str(archive / 'pack')]
+    conflict = r.name != 'gc-archive' and r.exe != GIT
+
+    def inspect():
+        table, = archive.glob('*.mtimes')
+        check(r.git(['verify-pack', '-v', table.with_suffix('.idx')]).split()[0].decode() == oid, 'wrong archive')
+        check(int.from_bytes(table.read_bytes()[12:16], 'big') == age, 'lost archived age')
+        if conflict:
+            if r.name == 'gc-archive-peer':
+                table.rename(archive / 'peer')
+            else:
+                r.git('update-ref refs/tags/rescue ' + oid)
+            r.refusal = r.snapshot()
+
+    r.overlap(cmd, point, 'branch peer HEAD', pause_candidate=True, receipt=inspect, success=(not conflict, True))
+    if conflict:
+        check(r.git('cat-file blob ' + oid) == b'only in old cruft', 'lost object after archive changed')
+    else:
+        check(r.run('cat-file -e ' + oid).returncode, 'expired object still present')
 
 
 @case('prune-temp')
@@ -978,13 +1085,17 @@ def cruft_age(r):
         loose.write_bytes(raw)
     os.utime(loose, (old, old))
     if r.name == 'cruft-peer' and r.exe != GIT:
-        # A single object cannot be reordered. Even without a peer, fail
-        # before entering a replace-by-rename window or pruning the copy.
+        # A singleton cannot be reordered. Require a different physical pack,
+        # not an in-place change of the old age table.
         path, = r.packs.glob('*.mtimes')
-        before = path.read_bytes()
-        result = r.run('repack --cruft -dn', exe=r.exe)
-        check(result.returncode == 128 and b'existing cruft ages differ' in result.stderr, result.stderr)
-        check(path.read_bytes() == before and loose.exists(), 'changed age or lost loose copy on refusal')
+        with path.open('rb') as pinned:
+            before = pinned.read()
+            r.run('repack --cruft -dn', exe=r.exe).check_returncode()
+            pinned.seek(0)
+            check(pinned.read() == before and loose.exists(), 'overwrote old ages or lost loose copy')
+        new, = r.packs.glob('*.mtimes')
+        check(new != path and not path.with_suffix('.pack').exists(), 'old cruft pack not retired')
+        check(int.from_bytes(new.read_bytes()[12:16], 'big') == old, 'wrong merged age')
     receipt = []
 
     def freshened():
