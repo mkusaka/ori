@@ -58,7 +58,6 @@ pub(crate) fn show<H: HashKind>(
     args: &[OsString],
 ) -> Result<ExitStatus> {
     let (args, paths) = args.split_at(args.iter().position(|s| s == "--").unwrap_or(args.len()));
-    let mut patch = false;
     let path_args = paths;
     let paths = if let [_, paths @ ..] = paths
         && !paths.is_empty()
