@@ -39,7 +39,7 @@ commands/src/effects/registration.rs .persist_new*2 Lock::take*6 TempFile::new*2
 commands/src/effects/remove_link.rs .set_permissions Lock::take*3 file.write_all fs::unlinkat*2 lock.commit
 commands/src/effects/rerere.rs .persist*2 .persist_new .set_modified TempFile::new*2 fs::create_dir*2 fs::remove_dir fs::remove_file lock.commit lock.file_mut().write_all tmp.file_mut().write_all
 commands/src/effects/sequence.rs .persist_new Lock::take*2 file.write_all fs::create_dir*2 fs::remove_dir_all fs::remove_file*2 fs::write
-commands/src/effects/sequence/apply.rs Lock::take*2 file.write_all fs::create_dir fs::remove_file
+commands/src/effects/sequence/apply.rs Lock::take*3 file.write_all fs::create_dir*3 fs::remove_file*2 fs::rename fs::write*7
 commands/src/effects/sequence/cleanup.rs Lock::take*2 OFlags::CREATE OFlags::WRONLY fs::create_dir*6 fs::remove_dir*6 fs::remove_dir_all fs::remove_file*2 fs::rename fs::write*7 import:unlinkat unlinkat*2
 commands/src/effects/sequence/resolution.rs .set_permissions OFlags::CREATE OFlags::RDWR OFlags::WRONLY file.write_all fs::create_dir fs::hard_link fs::remove_dir fs::remove_file*3 fs::rename fs::set_permissions fs::symlink fs::write import:unlinkat renameat symlink unlinkat
 commands/src/effects/sequence/session.rs .persist TempFile::new fs::create_dir fs::remove_file*2
