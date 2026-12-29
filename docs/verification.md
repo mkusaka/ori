@@ -294,7 +294,7 @@ directories. So nothing here says that a change that was reported is still there
 
 ## Second part
 
-Decided on Dec 28 2026. The fast version ([PLAN.md](PLAN.md), stage 5; its draft is `docs/FAST.md` on the branch `docs/fast-version`) replaces a large part of the code. What it needs as well is proved
+Decided on Dec 28 2026. The fast version ([PLAN.md](PLAN.md), stage 5; its draft is [FAST.md](FAST.md)) replaces a large part of the code. What it needs as well is proved
 first: specifications, reading and writing of formats, and parts without I/O that both can use. The 39 properties below, or the parts of
 them named here, are about code that it replaces. **They are proved on the present code too, after the others**: the faithful version is
 the reference, so its own guarantees count. Until its proof is there, each keeps its status, `unproved` or `partial`.

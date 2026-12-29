@@ -27,9 +27,9 @@ never counted as done.
 | 2. Less `unsafe` | Every block is examined by the rules below. Each function keeps its counterpart in C ([porting-map.tsv](porting-map.tsv)) | Every entry of [unsafe.tsv](unsafe.tsv) is removed or has a recorded reason to stay, and new blocks outside of the files that need them are refused by the compiler |
 | 3. Check again | All proofs with their negative controls, and the whole final check of phase 1 from the start, with one build of one commit, on macOS and Linux | Both hold for this commit. The faithful version is then finished |
 | 4. Tests from outside, following upstream | Tests of the behaviour seen from outside that do not depend on the internals, so that they can judge the fast version. A way to follow new versions of upstream: the changes between two versions, assigned to our functions by the porting map, with a new fixed list of tests for each version | The tests find deliberately built-in faults, run against upstream, the faithful version and any other program in the same way, and the way to follow upstream has been carried out once with a real change of version |
-| 5. Fast version | Split off; then performance and large changes of the design, only there. The faithful version is the reference for comparisons | Limits for time, memory and system calls are fixed before the first measurement and are met; the tests of stage 4 and of phase 1 pass with one build |
+| 5. Fast version ([FAST.md](FAST.md)) | Split off; then performance and large changes of the design, only there. The faithful version is the reference for comparisons | Limits for time, memory and system calls are fixed before the first measurement and are met; the tests of stage 4 and of phase 1 pass with one build |
 
-Changed twice on Dec 28 2026. First, 39 properties about code that the fast version (draft: `docs/FAST.md` on the branch `docs/fast-version`) replaces were
+Changed twice on Dec 28 2026. First, 39 properties about code that the fast version (draft: [FAST.md](FAST.md)) replaces were
 postponed. Later that day this was taken back: they are proved on the faithful version as well, after the others. Only the order remains of the first change.
 
 No check and no guarantee of integrity is given up for speed or for a smaller number.

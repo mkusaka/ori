@@ -2,7 +2,9 @@
 
 ## December 29 checkpoint
 
-[Resume work](HANDOFF.md) at [02372bc6](https://github.com/mkusaka/ori/commit/02372bc6). The macOS arm64 workspace gate passed formatting, source and workflow checks, Clippy and 350 tests with Git 2.98.0. Two diff tests requiring FORI_GIT_SOURCE were ignored. [Main CI](https://github.com/mkusaka/ori/actions/runs/52487884595) was cancelled. The inventory has 154 partial commands, five refusals and 19 exclusions. Plain HTTP requires the optional helper. HTTPS remains open.
+[Resume work](HANDOFF.md) with forward-delta reuse integrated at `a0dd5ab9`. The macOS arm64 gate passed 351 tests including the regression for both hashes. Two tests were ignored. Performance against the pre-change baseline remains unmeasured.
+
+Earlier checkpoint at [02372bc6](https://github.com/mkusaka/ori/commit/02372bc6). The macOS arm64 workspace gate passed formatting, source and workflow checks, Clippy and 350 tests with Git 2.98.0. Two diff tests requiring FORI_GIT_SOURCE were ignored. [Main CI](https://github.com/mkusaka/ori/actions/runs/52487884595) was cancelled. The inventory has 154 partial commands, five refusals and 19 exclusions. Plain HTTP requires the optional helper. HTTPS remains open.
 
 - **Overlap test blocked.** On 47a5d2bf the [Linux arm64 job](https://github.com/mkusaka/ori/actions/runs/52488203763/job/162385508930) reported three failures in 166 pairs. The Git controls for read-pack-moved, read-loose-moved and read-moved-twice exited successfully without triggering the expected open stop. The harness returned before running fori in those three pairs. Check the interception mechanism and rerun both sides.
 - **Partial official results.** On 170b208b, SHA-1/files shards 5, 9, 10, 11 and 14 of [official-daily-1](https://github.com/mkusaka/ori/actions/runs/52476726442) reported 7,087 native passes among 10,829 total passes and 333 failures. These five shards cannot establish overall coverage.
