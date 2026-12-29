@@ -2014,6 +2014,8 @@ def push_defaults(r):
     r.setup('branch', 'other')
     yield step('push', 'origin', '--all', '--porcelain')
     yield step('push', 'origin', '--delete', '--porcelain', 'other')
+    r.setup('config', 'branch.main.pushRemote', 'origin')
+    yield step('-c', 'remote.pushDefault=missing', '-c', 'push.default=current', 'push', '--porcelain')
     r.setup('-C', '../new-peer', 'fsck', '--full', '--strict')
 
 

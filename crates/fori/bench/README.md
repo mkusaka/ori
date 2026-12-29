@@ -12,6 +12,17 @@ python3 ab.py --a "$FORI_GIT" --b "$FORI_GIT"
 python3 count.py --sizes small --a "$FORI_GIT" --b "$FORI" --json counts.json
 ```
 
+Run `python3 join.py --design <full-commit-sha>` from this checkout to
+read uploaded raw bench and upkeep samples via `gh` (including finished
+shards of unfinished runs). The required rows follow this checkout's
+panel plan, not the subset requested in a run. Keep OS, storage, reference
+and cold controls separate. Only the applicable status/add controls have
+cache and watcher rows. A panel needs five jobs of at least 20 pairs per
+row, successful preflights and applicable upkeep checks. A lower bound
+below 1.2 or a row median below 0.95 fails a complete panel. Incomplete
+intervals use available valid rows only; a passing panel cannot compensate
+for missing panels. Limited network and server controls are not collected yet.
+
 Unset `FORI_BENCH` for real runs. `fori-ci/bench**` runs five independent
 replicates per OS. Each size and operation panel is scheduled separately,
 with a 25-minute timeout. Immutable packs are cached by size, OS and Git base;

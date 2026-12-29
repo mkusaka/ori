@@ -217,9 +217,11 @@ impl<H: HashKind> Transaction<'_, H> {
         Ok(id)
     }
     fn stage(&mut self, id: Id<H>, temp: TempFile) -> Result<&Path> {
-        let path = self.private_dir()?.join(id.hex().as_str());
-        temp.persist(&path)?;
-        Ok(self.pending.entry(id).or_insert(path))
+        // The private name is already unique. Only the final fanout link needs the ID.
+        Ok(match self.pending.entry(id) {
+            std::collections::btree_map::Entry::Vacant(slot) => slot.insert(temp.into_closed_path()?),
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+        })
     }
     pub fn commit(self) -> Result<()> {
         // Revalidate the packs relied on by this transaction before publishing any names.
@@ -408,7 +410,9 @@ impl<H: HashKind> ObjectStore<H> {
         self.encode(kind, size, input, None, None, None)
     }
     fn finish(&self, temp: &TempFile, method: FsyncMethod) -> Result<()> {
-        shared(temp.path(), self.options.shared_repository)?;
+        if self.options.shared_repository != 0 {
+            share_file(temp.file(), temp.path(), self.options.shared_repository)?;
+        }
         if self.options.fsync_loose {
             fsync_with(temp.file(), method).map_err(|e| Error::io("sync", temp.path(), e))?;
         }
@@ -427,21 +431,24 @@ impl<H: HashKind> ObjectStore<H> {
         let mut staging = self.transaction();
         let mut temp = TempFile::new(staging.private_dir()?, FileMode::ReadOnly)?;
         let mut z = Deflate::new(self.options.compression.unwrap_or(1), true, 15);
-        header(&mut z, kind, size, &mut temp)?;
+        let mut out = io::BufWriter::new(&mut temp);
+        header(&mut z, kind, size, &mut out)?;
         let mut hash = known.is_none().then(|| ObjectHasher::<H>::new(kind, size));
         let mut buf = [0; 32768];
         let mut left = size;
         while left != 0 {
             let n = left.min(buf.len() as u64) as usize;
             let chunk = &mut buf[..n];
-            input.read_exact(chunk).map_err(|e| Error::io("read object input", temp.path(), e))?;
+            input.read_exact(chunk).map_err(|e| Error::io("read object input", out.get_ref().path(), e))?;
             if let Some(hash) = hash.as_mut() {
                 hash.update(chunk);
             }
-            compress(&mut z, chunk, &mut temp)?;
+            compress(&mut z, chunk, &mut out)?;
             left -= n as u64;
         }
-        compress(&mut z, &[], &mut temp)?;
+        compress(&mut z, &[], &mut out)?;
+        out.flush().map_err(|e| Error::io("write object", out.get_ref().path(), e))?;
+        drop(out);
         let (id, path) = match known {
             Some(pair) => pair,
             None => {

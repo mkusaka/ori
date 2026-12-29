@@ -57,6 +57,21 @@ def train(binary, root):
         yield profile.read_text(errors="replace").splitlines()
 
 
+def check_order(symbols, names, verify):
+    if len(names) != len(set(names)):
+        raise RuntimeError("duplicate symbols in order file")
+    positions = [symbols[name] for name in names if name in symbols]
+    pages = {addr // 4096 for addr in positions}
+    matched = len(positions)
+    print(f"Hot symbol starts: {matched}/{len(names)} on {len(pages)} 4 KiB pages")
+    if matched < 100 or matched < 0.9 * len(names):
+        raise RuntimeError("not enough matching symbols for a layout comparison")
+    if verify:
+        inversions = sum(a > b for a, b in zip(positions, positions[1:]))
+        if inversions > matched // 10:
+            raise RuntimeError("variant did not follow symbol order")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -77,16 +92,7 @@ def main():
             finally:
                 os.chdir(here)
         order.write_text("".join(name + "\n" for name in names))
-    pages = {symbols[name] // 4096 for name in names if name in symbols}
-    matched = sum(name in symbols for name in names)
-    print(f"Hot symbol starts: {matched}/{len(names)} on {len(pages)} 4 KiB pages")
-    if matched < 100 or matched < 0.9 * len(names):
-        raise RuntimeError("not enough matching symbols for a layout comparison")
-    if args.verify:
-        positions = [symbols[name] for name in names if name in symbols]
-        inversions = sum(a > b for a, b in zip(positions, positions[1:]))
-        if inversions > len(positions) // 10:
-            raise RuntimeError("variant did not follow symbol order")
+    check_order(symbols, names, args.verify)
 
 
 if __name__ == "__main__":

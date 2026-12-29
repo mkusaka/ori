@@ -184,6 +184,32 @@ class Measurement(unittest.TestCase):
         profiles = [["fn=a", "fn=c", "fn=b", "fn=a", "fn=data"], ["fn=c", "fn=??"]]
         self.assertEqual(symbol_order.ordering(symbols, profiles), ["c", "b", "a"])
 
+    def test_stale_order(self):
+        import symbol_order
+
+        symbols = {str(i): i for i in range(100)}
+        with contextlib.redirect_stdout(io.StringIO()):
+            symbol_order.check_order(symbols, list(symbols), True)
+            for names in (list(reversed(symbols)), list(symbols) + ["0"], [str(i) for i in range(120)]):
+                with self.assertRaises(RuntimeError):
+                    symbol_order.check_order(symbols, names, True)
+
+    def test_design_gate(self):
+        import join
+
+        def row(speed):
+            return dict(state="ok", pairs=[dict(a=dict(wall_ns=speed), b=dict(wall_ns=100))] * 20)
+
+        jobs = [{"fast": row(200), "slow": row(94)} for _ in range(5)]
+        self.assertEqual(join.gate(["fast"], jobs)[2], "PASS")
+        self.assertEqual(join.gate(["fast", "slow"], jobs)[2], "FAIL")
+        self.assertEqual(join.gate(["fast"], jobs[:4])[2], "INCOMPLETE")
+        self.assertEqual(join.gate(["fast", "absent"], jobs)[3], ["absent"])
+        self.assertEqual(join.gate(["fast"], jobs, upkeep=True)[2], "INCOMPLETE")
+        jobs[0]["fast"]["pairs"].pop()
+        self.assertEqual(join.gate(["fast"], jobs)[2], "INCOMPLETE")
+        self.assertIn("linux/commit-graph", join.required()["Upkeep"])
+
     def test_status_replicas(self):
         self.assertEqual(len(shards.runners("main")), 10)
         self.assertEqual(len(shards.runners("fori-ci/bench-apfs-1")), 1)

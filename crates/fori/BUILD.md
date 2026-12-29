@@ -18,6 +18,23 @@ A static executable can still need local configuration files, locale data
 and matching glibc modules for non-default NSS providers. Test the target
 system's account and hostname lookups. SSH runs as a separate program.
 
+## Optional ordered static CLI
+
+On native GNU/Linux, with lld, binutils, Valgrind and `FORI_GIT` set to the
+pinned Git, run `bash ci/ordered.sh` from here. Use the result under
+`target/ordered/<host>/release/fori` only if the command succeeds. Normal
+release builds do not train or use an order file.
+
+Generate the order from the current static baseline: mangled names depend
+on the compiler, target and build inputs. Checking in a list would pin one
+build's names, not its layout on another target. The order digest is part
+of Cargo's linker flags. The script checks the baseline and order hashes,
+static PIE and hardening, symbol coverage and order in the linked image.
+Archive `target/ordered/{inputs.sha256,symbols.txt,variant-flags.txt}` with
+the toolchain, linker and Valgrind versions. Training may vary by host;
+compare these inputs before claiming a reproducible layout. `show` remains
+outside the training set.
+
 ## HTTP and TLS siblings
 
 Build and install both executables next to the real `fori` binary:

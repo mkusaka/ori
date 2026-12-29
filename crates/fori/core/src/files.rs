@@ -191,6 +191,15 @@ impl TempFile {
         Ok(self.guard)
     }
 
+    /// Transfer cleanup to the owner of a private directory without renaming the file.
+    pub fn into_closed_path(self) -> Result<PathBuf> {
+        let guard = self.close()?;
+        let path = guard.0.to_path_buf();
+        check_interrupt();
+        live().retain(|f| !Arc::ptr_eq(f, &guard.0));
+        Ok(path)
+    }
+
     pub fn persist(self, to: &Path) -> Result<()> {
         self.close()?.publish(to, false)
     }

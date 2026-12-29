@@ -21,14 +21,19 @@ struct Display<'a, H: HashKind> {
 }
 
 impl<H: HashKind> Display<'_, H> {
-    fn describe(&mut self, out: &mut Vec<u8>, id: Id<H>, prefix: &[u8]) -> Result<()> {
+    fn describe(&mut self, out: &mut Vec<u8>, id: Id<H>, prefix: &[u8], verified: Option<&[u8]>) -> Result<()> {
         out.extend_from_slice(prefix);
         out.extend_from_slice(revision::abbreviated(self.objects, id, &id.hex(), self.width)?);
         if self.ellipsis && prefix != b"  " {
             out.extend_from_slice(b"...");
         }
-        self.objects.read(&id, &mut self.buf)?;
-        let commit = Commit::<H>::parse(&self.buf)?;
+        let bytes = if let Some(bytes) = verified {
+            bytes
+        } else {
+            self.objects.read(&id, &mut self.buf)?;
+            &self.buf
+        };
+        let commit = Commit::<H>::parse(bytes)?;
         for line in commit.message().trim_ascii_start().split(|&b| b == b'\n') {
             if line.trim_ascii().is_empty() {
                 break;
@@ -84,7 +89,7 @@ impl<H: HashKind> Display<'_, H> {
                 let plural = if count == 1 { "" } else { "s" };
                 out.extend_from_slice(format!("Warning: you are leaving {count} commit{plural} behind, not connected to\nany of your branches:\n\n").as_bytes());
                 for id in shown.into_iter().take(if count > 5 { 4 } else { 5 }) {
-                    self.describe(out, id, b"  ")?;
+                    self.describe(out, id, b"  ", None)?;
                 }
                 if count > 5 {
                     out.extend_from_slice(format!(" ... and {} more.\n", count - 4).as_bytes());
@@ -99,7 +104,7 @@ impl<H: HashKind> Display<'_, H> {
                 return Ok(());
             }
         }
-        self.describe(out, old, b"Previous HEAD position was ")
+        self.describe(out, old, b"Previous HEAD position was ", None)
     }
 }
 
@@ -110,11 +115,11 @@ pub(super) fn prepare<H: HashKind>(
     old: &Resolved<H>,
     target: &Destination<H>,
     opts: &Options<'_>,
-    stay: bool,
+    target_body: &[u8],
 ) -> Result<Messages> {
     let mut messages = Messages::default();
     let leaving = old.id.filter(|&id| old.name == b"HEAD" && id != target.id);
-    if opts.quiet || stay || (leaving.is_none() && target.branch.is_some()) {
+    if opts.quiet || (leaving.is_none() && target.branch.is_some()) {
         return Ok(messages);
     }
     let mut display = Display {
@@ -137,7 +142,7 @@ pub(super) fn prepare<H: HashKind>(
             // Git advice.c: detach_advice.
             messages.current.extend_from_slice(b"'.\n\nYou are in 'detached HEAD' state. You can look around, make experimental\nchanges and commit them, and you can discard any commits you make in this\nstate without impacting any branches by switching back to a branch.\n\nIf you want to create a new branch to retain commits you create, you may\ndo so (now or later) by using -c with the switch command. Example:\n\n  git switch -c <new-branch-name>\n\nOr undo this operation with:\n\n  git switch -\n\nTurn off this advice by setting config variable advice.detachedHead to false\n\n");
         }
-        display.describe(&mut messages.current, target.id, b"HEAD is now at ")?;
+        display.describe(&mut messages.current, target.id, b"HEAD is now at ", Some(target_body))?;
     }
     Ok(messages)
 }

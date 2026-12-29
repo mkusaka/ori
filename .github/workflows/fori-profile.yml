@@ -398,9 +398,10 @@ jobs:
           mkdir -p ../../startup
           # Keep the baseline, host tools and proc macros unmodified.
           if [[ "$ORDER" == true ]]; then
-            order="$GITHUB_WORKSPACE/startup/symbols.txt"
-            python3 bench/symbol_order.py --binary target/release/fori --order "$order" | tee ../../startup/order-base.txt
-            export RUSTFLAGS="$RUSTFLAGS -Clink-arg=-Wl,--symbol-ordering-file=$order"
+            bash ci/ordered.sh 2>&1 | tee ../../startup/variant-build.log
+            cp target/ordered/{inputs.sha256,symbols.txt,order-base.txt,order-variant.txt,variant-flags.txt} ../../startup/
+            echo "VARIANT=$PWD/target/ordered/$target/release/fori" >> "$GITHUB_ENV"
+            exit 0
           elif [[ "$SIZE_OPT" == true ]]; then
             export RUSTFLAGS='-C opt-level=s'
             if [[ "$RUNNER_OS" == Linux ]]; then RUSTFLAGS+=' -Ctarget-feature=+crt-static -Crelocation-model=pic'; fi
@@ -415,9 +416,6 @@ jobs:
           fi
           echo "$RUSTFLAGS" > ../../startup/variant-flags.txt
           if cargo build --locked --release --target-dir target-variant --target "$target" -p fori 2>&1 | tee ../../startup/variant-build.log; then
-            if [[ "$ORDER" == true ]]; then
-              python3 bench/symbol_order.py --verify --binary "target-variant/$target/release/fori" --order "$order" | tee ../../startup/order-variant.txt
-            fi
             echo "VARIANT=$PWD/target-variant/$target/release/fori" >> "$GITHUB_ENV"
           else
             echo '::warning::Variant build failed; still measuring dynamic controls'

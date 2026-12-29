@@ -157,27 +157,36 @@ pub(crate) fn optional_remote<'a>(
     layout: Option<&Layout>,
     requested: Option<&'a [u8]>,
 ) -> Result<Option<Remote<'a>>> {
+    let Some(layout) = layout else { return remote_for_head(config, None, requested) };
+    let head = match layout.format {
+        Format::Sha1 => revision::head::<Sha1>(layout)?.name,
+        Format::Sha256 => revision::head::<Sha256>(layout)?.name,
+    };
+    remote_for_head(config, Some((layout, &head)), requested)
+}
+
+pub(crate) fn remote_for_head<'a>(
+    config: &'a Config,
+    local: Option<(&Layout, &[u8])>,
+    requested: Option<&'a [u8]>,
+) -> Result<Option<Remote<'a>>> {
     let mut branch_remote = None;
     let mut merge = Vec::new();
     let mut has_merge = false;
-    if let Some(layout) = layout {
-        let head = match layout.format {
-            Format::Sha1 => revision::head::<Sha1>(layout)?.name,
-            Format::Sha256 => revision::head::<Sha256>(layout)?.name,
-        };
-        if let Some(branch) = head.strip_prefix(b"refs/heads/") {
-            let key = [b"branch.", branch, b".remote"].concat();
-            if let Some((_, _, value)) = config.entries().rev().find(|(_, k, _)| *k == key) {
-                branch_remote = Some(value.ok_or_else(|| Error::invalid("branch remote without a value"))?);
-                // A tracking branch suppresses the implicit first-refspec
-                // merge candidate even when fetching a different remote.
-                let key = [b"branch.", branch, b".merge"].concat();
-                for (_, k, v) in config.entries() {
-                    if k == key {
-                        has_merge = true;
-                        if requested.is_none() || requested == branch_remote {
-                            merge.push(v.ok_or_else(|| Error::invalid("branch merge without a value"))?);
-                        }
+    if let Some((_, head)) = local
+        && let Some(branch) = head.strip_prefix(b"refs/heads/")
+    {
+        let key = [b"branch.", branch, b".remote"].concat();
+        if let Some((_, _, value)) = config.entries().rev().find(|(_, k, _)| *k == key) {
+            branch_remote = Some(value.ok_or_else(|| Error::invalid("branch remote without a value"))?);
+            // A tracking branch suppresses the implicit first-refspec
+            // merge candidate even when fetching a different remote.
+            let key = [b"branch.", branch, b".merge"].concat();
+            for (_, k, v) in config.entries() {
+                if k == key {
+                    has_merge = true;
+                    if requested.is_none() || requested == branch_remote {
+                        merge.push(v.ok_or_else(|| Error::invalid("branch merge without a value"))?);
                     }
                 }
             }
@@ -201,7 +210,7 @@ pub(crate) fn optional_remote<'a>(
         };
         result.map_err(|_| Error::invalid(format!("invalid refspec '{}'", String::from_utf8_lossy(raw))))?;
     }
-    if let Some(layout) = layout
+    if let Some((layout, _)) = local
         && values(config, remote, b".url")?.is_empty()
         && let Some(legacy) = legacy::read(layout, config, remote)?
         && let Some(raw) = legacy.urls.first()

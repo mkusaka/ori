@@ -331,6 +331,8 @@ def branches(r):
 def checkout_detached_messages(r):
     branches(r)
     r.setup('config', 'core.abbrev', '12')
+    yield step('switch', '--detach', 'HEAD')
+    yield step('checkout', 'main')
     yield step('checkout', 'HEAD^')
     yield step('checkout', 'main')
     yield step('checkout', '--detach', 'topic')

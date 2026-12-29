@@ -48,6 +48,17 @@ fn publication() -> Test {
 }
 
 #[test]
+fn closed_private_name_is_retained_without_rename() -> Test {
+    let mut temp = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    temp.write_all(b"staged")?;
+    let path = temp.path().to_owned();
+    assert_eq!(temp.into_closed_path()?, path);
+    assert_eq!(fs::read(&path)?, b"staged");
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
 fn signal_cleanup() -> Test {
     if let Some(dir) = std::env::var_os("FORI_TEST_SIGNAL_DIR") {
         let dir = std::path::Path::new(&dir);

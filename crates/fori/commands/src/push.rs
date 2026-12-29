@@ -399,25 +399,28 @@ fn push<'a, H: HashKind>(
         .find(|(_, k, _)| *k == push_key)
         .and_then(|(_, _, v)| v)
         .or_else(|| config.get("remote.pushdefault"));
-    let remote = config::fetch_remote(config, Some(layout), requested.or(override_name))?;
+    let remote = config::remote_for_head(config, Some((layout, &head.name)), requested.or(override_name))?
+        .ok_or_else(|| Error::invalid("no remote configured"))?;
     let urls = remote.push_urls(config)?;
     if let [url] = urls.as_slice() {
-        return push_url(ctx, opts, &remote, url, specs, out, required);
+        return push_url(ctx, opts, (&remote, url), &head.name, specs, out, required);
     }
     if urls.is_empty() || opts.plumbing || opts.receive.is_some() {
         return Err(Error::unsupported("multiple push URLs with plumbing or custom receiver"));
     }
     // Keep the named remote's refspecs and tracking rules for every URL.
     push_many(opts, urls.iter().map(Vec::as_slice), out, false, |url, opts, out| {
-        push_url(ctx, opts, &remote, url, specs.clone(), out, required)
+        // An earlier URL's hook may have changed HEAD.
+        let head = revision::head::<H>(layout)?;
+        push_url(ctx, opts, (&remote, url), &head.name, specs.clone(), out, required)
     })
 }
 
 fn push_url<H: HashKind>(
     ctx: &Context<'_>,
     opts: Options<'_>,
-    remote: &config::Remote<'_>,
-    url: &[u8],
+    (remote, url): (&config::Remote<'_>, &[u8]),
+    head: &[u8],
     mut specs: Vec<&[u8]>,
     out: &mut Vec<u8>,
     required: &[Id<H>],
@@ -434,8 +437,7 @@ fn push_url<H: HashKind>(
     let shallow = transfer::shallow::read::<H>(&layout.common_dir.join("shallow"))?;
     let store = ctx.objects::<H>()?;
     let refs = refs::store::<H>(ctx)?;
-    let head = revision::head::<H>(layout)?;
-    let branch = head.name.strip_prefix(b"refs/heads/");
+    let branch = head.strip_prefix(b"refs/heads/");
     let mirror = remote.field(config, b".mirror")?;
     if !opts.plumbing
         && !specs.is_empty()
@@ -509,17 +511,18 @@ fn push_url<H: HashKind>(
         let upstream;
         let spec = match default {
             b"matching" => b":".as_slice(),
-            b"current" if branch.is_some() => &head.name,
+            b"current" if branch.is_some() => head,
             b"simple"
                 if branch.is_some()
-                    && (remote.merge.as_slice() == [head.name.as_slice()]
-                        || config::fetch_remote(config, Some(layout), None).is_ok_and(|r| r.name != remote.name)) =>
+                    && (remote.merge.as_slice() == [head]
+                        || config::remote_for_head(config, Some((layout, head)), None)
+                            .is_ok_and(|r| r.is_some_and(|r| r.name != remote.name))) =>
             {
-                &head.name
+                head
             }
             b"upstream" | b"tracking" if branch.is_some() && remote.merge.len() == 1 => {
                 let target = remote.merge.first().ok_or_else(|| Error::invalid("missing upstream"))?;
-                upstream = [head.name.as_slice(), b":", *target].concat();
+                upstream = [head, b":", *target].concat();
                 &upstream
             }
             b"nothing" => return Err(Error::invalid("push.default is nothing")),
@@ -884,7 +887,7 @@ fn push_url<H: HashKind>(
         return Ok(result);
     }
     if let Some(row) = rows.iter().find(|r| r.decision == Decision::Reject(b"non-fast-forward")) {
-        let current = row.change.name == head.name;
+        let current = row.change.name == head;
         let key = if current { "advice.pushnonffcurrent" } else { "advice.pushnonffmatching" };
         if config.boolean(key, true)?
             && config.boolean("advice.pushupdaterejected", true)?

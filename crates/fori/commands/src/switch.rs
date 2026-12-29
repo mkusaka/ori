@@ -562,9 +562,12 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         }
     }
     let from = old.id.map(|id| revision::tree(&objects, id, &mut scratch)).transpose()?;
+    // Keep the verified destination commit in scratch for detached diagnostics.
     let to = if opts.orphan && !opts.checkout {
         target.id = Id::null();
         hash_object::<H>(ObjectKind::Tree, b"")?
+    } else if let Some(tree) = from.filter(|_| old.id == Some(target.id)) {
+        tree
     } else {
         revision::tree(&objects, target.id, &mut scratch)?
     };
@@ -580,7 +583,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     };
     let committer = ctx.repo.config.reflog_ident()?;
     refs::log_policy(ctx)?;
-    let messages = detached::prepare(ctx, &objects, &*store, &old, &target, &opts, stay)?;
+    let messages = if stay {
+        detached::Messages::default()
+    } else {
+        detached::prepare(ctx, &objects, &*store, &old, &target, &opts, &scratch)?
+    };
     let mut tracking_report = Vec::new();
     let destination = if stay { Some(old.name.as_slice()) } else { target.branch.as_deref() };
     if !opts.quiet
