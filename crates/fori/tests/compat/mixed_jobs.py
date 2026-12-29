@@ -162,36 +162,36 @@ def native_shards(matrices):
     return result
 
 
+def series_order(seed, count):
+    # Long reductions in mixed-series-4. Prioritize them, but let idle workers
+    # take the next seed even when a different reduction is slow this time.
+    slow = (54, 70, 169, 11, 71, 115, 105, 43, 93)
+    return sorted(range(seed, seed + count), key=lambda n: slow.index(n) if n in slow else len(slow))
+
+
 def series(command, seed, count):
-    # Each lane owns its logs. The replay filenames already include kind and
-    # seed, so no two lanes publish the same witness or history.
-    def lane(i):
-        start = seed + i*count//LANES
-        stop = seed + (i+1)*count//LANES
-        if start == stop:
-            return 0
-        args = [*command, '--seed', str(start), '--count', str(stop-start), '--steps', '100']
-        # Emit the entire range in one write; lanes start concurrently.
-        sys.stdout.write(f'series {start} through {stop-1}\n')
+    def trial(n):
+        args = [*command, '--seed', str(n), '--count', '1', '--steps', '100']
+        path = Path(f'series-{n}.log')
+        sys.stdout.write(f'starting seed {n}\n')
         sys.stdout.flush()
         began = time.monotonic()
-        path = Path(f'series-{start}.log')
         with path.open('wb') as log:
             code = subprocess.run(args, stdout=log, stderr=subprocess.STDOUT).returncode
         elapsed = time.monotonic() - began
-        sys.stdout.write(f'{path}: seeds {start} through {stop-1}, exit {code}, {elapsed:.1f}s\n')
+        sys.stdout.write(f'{path}: exit {code}, {elapsed:.2f}s\n')
         sys.stdout.flush()
-        return code
+        return n, code
 
+    began = time.monotonic()
     with ThreadPoolExecutor(max_workers=LANES) as pool:
-        codes = list(pool.map(lane, range(LANES)))
-    # Do not short-circuit the other lanes or discard their diagnostics.
-    for i in range(LANES):
-        start = seed + i*count//LANES
-        if start < seed + (i+1)*count//LANES:
-            print(Path(f'series-{start}.log').read_text(errors='replace'), end='', flush=True)
-    print('lane exits', codes)
-    return int(any(codes))
+        codes = dict(pool.map(trial, series_order(seed, count)))
+    print(f'series wall {time.monotonic() - began:.2f}s', flush=True)
+    # Keep the combined log in seed order, independently of completion order.
+    for n in range(seed, seed + count):
+        print(Path(f'series-{n}.log').read_text(errors='replace'), end='', flush=True)
+    print('seed exits', codes)
+    return int(any(codes.values()))
 
 
 def main():
