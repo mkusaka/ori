@@ -70,7 +70,7 @@ impl<H: HashKind> Queue<H> {
         }
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.pairs.clear();
         self.paths.clear();
         self.spans.clear();
@@ -104,7 +104,7 @@ impl<H: HashKind> Queue<H> {
         self.copy_sources(store, tree, Some(paths), opts.max_depth)
     }
 
-    pub(super) fn copy_sources(
+    pub(crate) fn copy_sources(
         &mut self,
         store: &ObjectStore<H>,
         tree: Option<Id<H>>,

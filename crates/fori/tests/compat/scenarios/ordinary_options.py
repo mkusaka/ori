@@ -4,6 +4,16 @@ import re
 from . import seed, step
 
 
+def init_branch(r):
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    template = r.write('../templates/description', b'branch test\n').parent
+    r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo, GIT_TEMPLATE_DIR=str(template))
+    yield step('init', '-qb', 'topic', 'testrepo')
+    yield step('-C', 'testrepo', 'symbolic-ref', 'HEAD')
+    yield step('init', '-qbother', 'attached')
+    yield step('init', '-qb')
+
+
 def attached_tag(r):
     seed(r)
     yield step('tag', '-mrelease', 'v1')
@@ -233,6 +243,8 @@ def resolved_filter_branch(r):
 def shell_filter(r):
     seed(r)
     r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+    yield step('filter-branch', '-d', '../scratch', '--index-filter',
+               'cp "$HOME/scratch/backup-refs" "$HOME/listing"', 'HEAD')
     yield step('filter-branch', '--env-filter', 'GIT_AUTHOR_NAME=Changed',
                '--parent-filter', 'cat', '--msg-filter', 'cat; echo rewritten',
                '--commit-filter', 'git commit-tree "$@"', 'HEAD')
@@ -512,6 +524,7 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.filter-branch': prune_empty,
          'ordinary.shell-filter': shell_filter,
          'ordinary.filter-refs': filter_refs,
+         'ordinary.init-branch': init_branch,
          'ordinary.filter-all': filter_all,
          'ordinary.mixed-notes': mixed_notes,
          'ordinary.convert-grafts': convert_grafts,

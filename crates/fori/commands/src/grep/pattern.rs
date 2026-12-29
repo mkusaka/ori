@@ -192,11 +192,17 @@ pub(crate) fn translate(text: &str, settings: Settings) -> Result<String> {
     let basic = settings.syntax == Syntax::Basic;
     let mut out = String::new();
     let mut chars = text.chars().peekable();
+    let mut repeated = false;
     while let Some(c) = chars.next() {
+        let quantifier = !basic && matches!(c, '*' | '+' | '?');
+        if cfg!(target_os = "macos") && repeated && quantifier {
+            return Err(Error::invalid("repetition-operator operand invalid"));
+        }
+        repeated = quantifier;
         match c {
             '\\' => {
                 let next = chars.next().ok_or_else(|| Error::invalid("trailing backslash"))?;
-                if basic && "+?|(){}".contains(next) {
+                if basic && "+?|(){}".contains(next) || !basic && matches!(next, 'p' | 'P') {
                     out.push(next);
                 } else if ".*+?()[]{}\\^$|".contains(next) {
                     out.push('\\');
@@ -246,6 +252,13 @@ pub(crate) fn translate(text: &str, settings: Settings) -> Result<String> {
                         }
                     }
                 }
+            }
+            // BSD treats a nonnumeric opening brace as literal; GNU rejects the interval.
+            '{' if !basic && chars.peek().is_some_and(char::is_ascii_alphabetic) => {
+                if !cfg!(target_os = "macos") {
+                    return Err(Error::invalid("Invalid content of \\{\\}"));
+                }
+                out.push_str(r"\{");
             }
             '^' if !out.is_empty() => return Err(Error::unsupported("embedded anchor")),
             '$' if chars.peek().is_some() => return Err(Error::unsupported("embedded anchor")),
@@ -418,6 +431,14 @@ fn longest_at_first_position() -> Result<()> {
     assert!(!suffix.possible(b"haystack"));
     assert_eq!(suffix.find(b"the needle", 0)?, Some(0..10));
     Ok(())
+}
+
+#[test]
+fn extended_is_not_perl() {
+    let settings = Settings { syntax: Syntax::Extended, ..Default::default() };
+    assert!(
+        matches!(Pattern::compile(br"\p{Ps}.*?\p{Pe}", settings), Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)))
+    );
 }
 
 #[test]

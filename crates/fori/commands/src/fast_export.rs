@@ -1,20 +1,22 @@
 //! Assign a source ref while walking children first, then emit parents first.
 //! Only commit IDs, source ordinals and marks live longer than one commit.
+use crate::diff_tree::{options::Detection, queue::Queue};
 use crate::{Context, ExitStatus, output_error, ranges, revision, show::Trees};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
-use fori_diff::{Item, quote_path, tree_to_tree};
+use fori_diff::{quote_path, tree_to_tree};
 use fori_history::{Commit, Order, Tag};
 use fori_odb::{ObjectStore, Reader};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+mod anonymize;
 mod cache;
 mod filter;
 mod marks;
 mod signatures;
+use anonymize::Anonymous;
 use signatures::Mode;
 use std::io::{BufWriter, Write};
-use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 
 #[derive(Default, PartialEq)]
@@ -28,6 +30,11 @@ enum Reencode {
 #[derive(Default)]
 struct Options<'a> {
     original: bool,
+    anonymous: Option<Box<Anonymous>>,
+    detection: Detection,
+    harder: bool,
+    limit: usize,
+    depth: usize,
     full: bool,
     done: bool,
     no_data: bool,
@@ -53,6 +60,8 @@ struct Options<'a> {
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts =
         Options { commits: Mode::Strip, quote: ctx.repo.config.boolean("core.quotepath", true)?, ..Default::default() };
+    let mut anonymize = false;
+    let mut seeds = HashMap::new();
     let mut args_iter = args.iter();
     while let Some(arg) = args_iter.next() {
         match arg.as_bytes() {
@@ -153,11 +162,53 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             flag if flag.starts_with(b"--signed-tags=") => {
                 opts.tags = Mode::parse(flag.strip_prefix(b"--signed-tags=").ok_or_else(invalid)?)?
             }
-            b"--no-renames" => (),
+            b"--anonymize" => anonymize = true,
+            flag if flag == b"--anonymize-map" || flag.starts_with(b"--anonymize-map=") => {
+                let Some(map) =
+                    flag.strip_prefix(b"--anonymize-map=").or_else(|| args_iter.next().map(|s| s.as_bytes()))
+                else {
+                    eprintln!("error: option `anonymize-map' requires a value");
+                    return Ok(ExitStatus::Usage);
+                };
+                let mut parts = map.splitn(2, |&b| b == b':');
+                let key = parts.next().unwrap_or_default();
+                let value = parts.next().unwrap_or(key);
+                if key.is_empty() || value.is_empty() {
+                    eprintln!("error: --anonymize-map token cannot be empty");
+                    return Ok(ExitStatus::Usage);
+                }
+                if value.contains(&b'\n') || value.contains(&b'\r') {
+                    return Err(Error::invalid("invalid anonymization token"));
+                }
+                seeds.insert(key.to_vec(), value.to_vec());
+            }
+            b"-M" | b"--find-renames" => opts.detection = Detection::Renames,
+            b"-C" | b"--find-copies" => {
+                opts.harder |= opts.detection == Detection::Copies;
+                opts.detection = Detection::Copies;
+            }
+            b"--no-renames" => opts.detection = Detection::Off,
             name @ (b"--all" | b"--branches" | b"--tags" | b"--remotes") => opts.args.push(name),
             flag if flag.starts_with(b"-") => return Err(Error::unsupported("fast-export option or pathspec")),
             arg => opts.args.push(arg),
         }
+    }
+    if anonymize {
+        if opts.original || opts.reference || matches!(opts.commits, Mode::Keep | Mode::WarnKeep) {
+            return Err(Error::unsupported("anonymized export with original IDs or signatures"));
+        }
+        let mut state = Box::<Anonymous>::default();
+        state.seeds = seeds;
+        opts.anonymous = Some(state);
+    } else if !seeds.is_empty() {
+        return Err(Error::invalid("the option '--anonymize-map' requires '--anonymize'"));
+    }
+    if opts.detection != Detection::Off {
+        if opts.harder && !opts.paths.is_empty() {
+            return Err(Error::unsupported("path-limited unchanged copy sources"));
+        }
+        opts.limit = usize::try_from(ctx.repo.config.integer("diff.renamelimit", 1000)?).map_err(|_| invalid())?;
+        opts.depth = usize::try_from(ctx.repo.config.integer("core.maxtreedepth", 2048)?).map_err(|_| invalid())?;
     }
     if !opts.paths.is_empty() && opts.import.is_some() {
         opts.full = true;
@@ -309,7 +360,7 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
     } else {
         0
     };
-    let overrides = ranges::replacements(ctx)?;
+    let [overrides, replacements] = ranges::walk_and_body_replacements(ctx)?;
     let retain = overrides.allows_graph() && sources.names.len() == 1;
     let mut history = ranges::history_with(ctx, &store, overrides)?;
     if opts.first_parent && !opts.paths.is_empty() {
@@ -359,8 +410,7 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         table,
         next: initial,
         emitted: 0,
-        paths: Vec::new(),
-        changes: Vec::new(),
+        changes: Queue::default(),
         quoted: Vec::new(),
     };
     if stream.opts.done {
@@ -378,7 +428,7 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         let bytes = if let Some(body) = bodies.at(position) {
             body
         } else {
-            stream.reader.read(&id, &mut raw)?;
+            stream.reader.read(&replacements.resolve(id)?, &mut raw)?;
             &raw
         };
         let commit = Commit::<H>::parse(bytes)?;
@@ -399,12 +449,14 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
             _ => None,
         };
         previous = Some((id, commit.tree));
-        stream.commit(&trees, id, name, &commit, base)?;
+        let mapped = stream.opts.anonymous.as_mut().map(|a| a.path(name, true));
+        stream.commit(&store, &trees, id, mapped.as_deref().unwrap_or(name), &commit, base)?;
     }
     for (name, id) in sources.extra.into_iter().rev() {
         let id = stream.bypass.target(id).unwrap_or_else(Id::null);
         stream.send(b"reset ")?;
-        stream.send(&name)?;
+        let mapped = stream.opts.anonymous.as_mut().map(|a| a.path(&name, true));
+        stream.send(mapped.as_deref().unwrap_or(&name))?;
         if let Some(&mark) = stream.marks.get(&id) {
             write!(stream.out, "\nfrom :{mark}\n\n").map_err(output_error)?;
             stream.progress()?;
@@ -415,7 +467,8 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
     }
     for (name, id) in sources.tags.into_iter().rev() {
         stream.reader.read(&id, &mut raw)?;
-        stream.tag(id, &name, &raw)?;
+        let mapped = stream.opts.anonymous.as_mut().map(|a| a.path(&name, true));
+        stream.tag(id, mapped.as_deref().unwrap_or(&name), &raw)?;
     }
     if stream.opts.done {
         stream.send(b"done\n")?;
@@ -438,8 +491,7 @@ struct Stream<'a, H: HashKind> {
     table: Option<marks::Table<H>>,
     next: u32,
     emitted: usize,
-    paths: Vec<u8>,
-    changes: Vec<(Range<usize>, Option<Item<H>>)>,
+    changes: Queue<H>,
     quoted: Vec<u8>,
 }
 impl<H: HashKind> Stream<'_, H> {
@@ -476,6 +528,11 @@ impl<H: HashKind> Stream<'_, H> {
         self.send(b"blob\n")?;
         self.mark(id, ObjectKind::Blob)?;
         self.original(id)?;
+        if let Some(a) = &mut self.opts.anonymous {
+            let body = a.blob();
+            writeln!(self.out, "data {}\n{body}", body.len()).map_err(output_error)?;
+            return self.progress();
+        }
         self.reader.display(&id, &mut self.out, |out, kind, size| {
             if kind != ObjectKind::Blob {
                 return Err(invalid());
@@ -487,6 +544,7 @@ impl<H: HashKind> Stream<'_, H> {
     }
     fn commit(
         &mut self,
+        store: &ObjectStore<H>,
         trees: &cache::Roots<'_, H>,
         id: Id<H>,
         name: &[u8],
@@ -506,7 +564,6 @@ impl<H: HashKind> Stream<'_, H> {
                 .and_then(|codec| codec.decode_without_bom_handling_and_without_replacement(commit.message())),
             _ => None,
         };
-        self.paths.clear();
         self.changes.clear();
         let base = if self.opts.full { None } else { base };
         tree_to_tree(trees, base, Some(commit.tree), |change| {
@@ -518,11 +575,13 @@ impl<H: HashKind> Stream<'_, H> {
             {
                 self.blob(item.id)?;
             }
-            let start = self.paths.len();
-            self.paths.extend_from_slice(change.path);
-            self.changes.push((start..self.paths.len(), change.after));
+            self.changes.add(change, false);
             Ok(())
         })?;
+        if self.opts.harder && self.opts.detection == Detection::Copies {
+            self.changes.copy_sources(store, base, None, self.opts.depth)?;
+        }
+        self.changes.detect(store, self.opts.detection, 0, self.opts.limit)?;
         if commit.parents().find_map(|p| self.bypass.target(p)).is_none() {
             self.send(b"reset ")?;
             self.send(name)?;
@@ -533,23 +592,38 @@ impl<H: HashKind> Stream<'_, H> {
         self.send(b"\n")?;
         self.mark(id, ObjectKind::Commit)?;
         self.original(id)?;
+        // Git assigns the committer's pseudonym before the author's.
+        let committer = self
+            .opts
+            .anonymous
+            .as_mut()
+            .and_then(|a| commit.headers().find_map(|h| h.value(b"committer")).map(|v| a.identity(v)));
         for key in [b"author".as_slice(), b"committer", b"encoding"] {
             if key == b"encoding" {
                 self.signatures(id, commit)?;
-                if converted.is_some() {
+                if converted.is_some() || self.opts.anonymous.is_some() {
                     continue;
                 }
             }
             if let Some(value) = commit.headers().find_map(|h| h.value(key)) {
                 self.send(key)?;
                 self.send(b" ")?;
-                self.send(value)?;
+                if key == b"committer"
+                    && let Some(v) = &committer
+                {
+                    self.send(v)?;
+                } else if let Some(a) = &mut self.opts.anonymous {
+                    self.out.write_all(&a.identity(value)).map_err(output_error)?;
+                } else {
+                    self.send(value)?;
+                }
                 self.send(b"\n")?;
             } else if key != b"encoding" {
                 return Err(invalid());
             }
         }
-        let msg = converted.as_deref().map_or_else(|| commit.message(), str::as_bytes);
+        let message = self.opts.anonymous.as_mut().map(|a| a.message());
+        let msg = message.as_deref().or(converted.as_deref()).map_or_else(|| commit.message(), str::as_bytes);
         writeln!(self.out, "data {}", msg.len()).map_err(output_error)?;
         self.send(msg)?;
         let mut prefix = "from";
@@ -572,41 +646,74 @@ impl<H: HashKind> Stream<'_, H> {
         self.progress()
     }
     fn files(&mut self) -> Result<()> {
-        let paths = &self.paths;
-        // A directory's old contents must disappear before a file replaces it.
-        self.changes.sort_by(|(a, _), (b, _)| {
-            let a = paths.get(a.clone()).unwrap_or_default();
-            let b = paths.get(b.clone()).unwrap_or_default();
-            if a.starts_with(b) || b.starts_with(a) { b.len().cmp(&a.len()) } else { a.cmp(b) }
+        let paths = &self.changes.paths;
+        let source = |p: &crate::diff_tree::queue::Pair<H>| {
+            paths.get(p.from.as_ref().unwrap_or(&p.path).clone()).unwrap_or_default()
+        };
+        // Children before parents; copies before a rename consumes their source.
+        self.changes.pairs.sort_by(|x, y| {
+            let (a, b) = (source(x), source(y));
+            let order = if a.starts_with(b) || b.starts_with(a) { b.len().cmp(&a.len()) } else { a.cmp(b) };
+            order.then_with(|| (x.status == b'R').cmp(&(y.status == b'R')))
         });
-        for (range, item) in &self.changes {
-            if let Some(item) = item {
-                write!(self.out, "M {:06o} ", item.mode).map_err(output_error)?;
-                if self.opts.no_data || item.mode == 0o160000 {
-                    write!(self.out, "{} ", item.id).map_err(output_error)?;
-                } else {
-                    write!(self.out, ":{} ", self.marks.get(&item.id).ok_or_else(invalid)?).map_err(output_error)?;
-                }
-            } else {
-                self.out.write_all(b"D ").map_err(output_error)?;
-            }
-            let path = paths.get(range.clone()).ok_or_else(invalid)?;
+        let mut changed = std::collections::HashSet::new();
+        let mut write_path = |out: &mut BufWriter<&mut dyn Write>, path: &[u8], anon: &mut Option<Box<Anonymous>>| {
+            let mapped = anon.as_mut().map(|a| a.path(path, false));
+            let path = mapped.as_deref().unwrap_or(path);
             self.quoted.clear();
             quote_path(&mut self.quoted, path, self.opts.quote);
             if path.contains(&b' ') && self.quoted == path {
-                self.out.write_all(b"\"").map_err(output_error)?;
-                self.out.write_all(path).map_err(output_error)?;
-                self.out.write_all(b"\"\n").map_err(output_error)?;
+                out.write_all(b"\"").map_err(output_error)?;
+                out.write_all(path).map_err(output_error)?;
+                out.write_all(b"\"").map_err(output_error)
             } else {
-                self.quoted.push(b'\n');
-                self.out.write_all(&self.quoted).map_err(output_error)?;
+                out.write_all(&self.quoted).map_err(output_error)
             }
+        };
+        for pair in &self.changes.pairs {
+            let path = paths.get(pair.path.clone()).ok_or_else(invalid)?;
+            if self.opts.detection != Detection::Off {
+                changed.insert(path);
+            }
+            let item = pair.new;
+            if pair.status == b'D' {
+                self.out.write_all(b"D ").map_err(output_error)?;
+            } else {
+                // A modification already emitted invalidates the old copy source.
+                if pair.from.is_some() && !changed.contains(source(pair)) {
+                    self.out.write_all(&[pair.status, b' ']).map_err(output_error)?;
+                    write_path(&mut self.out, source(pair), &mut self.opts.anonymous)?;
+                    self.out.write_all(b" ").map_err(output_error)?;
+                    write_path(&mut self.out, path, &mut self.opts.anonymous)?;
+                    self.out.write_all(b"\n").map_err(output_error)?;
+                    if item == pair.old {
+                        continue;
+                    }
+                }
+                write!(self.out, "M {:06o} ", item.mode).map_err(output_error)?;
+                if self.opts.no_data || item.mode == 0o160000 {
+                    if let Some(a) = &mut self.opts.anonymous {
+                        self.out.write_all(a.oid(item.id)).map_err(output_error)?;
+                        self.out.write_all(b" ").map_err(output_error)?;
+                    } else {
+                        write!(self.out, "{} ", item.id).map_err(output_error)?;
+                    }
+                } else {
+                    write!(self.out, ":{} ", self.marks.get(&item.id).ok_or_else(invalid)?).map_err(output_error)?;
+                }
+            }
+            write_path(&mut self.out, path, &mut self.opts.anonymous)?;
+            self.out.write_all(b"\n").map_err(output_error)?;
         }
         Ok(())
     }
     fn tag(&mut self, id: Id<H>, name: &[u8], raw: &[u8]) -> Result<()> {
         let tag = Tag::<H>::parse(raw)?;
-        let msg = self.opts.tags.message(&tag, id, raw)?;
+        let masked = self.opts.anonymous.as_mut().map(|a| a.tag(tag.message()));
+        let msg = match &masked {
+            Some(m) => m.as_slice(),
+            None => self.opts.tags.message(&tag, id, raw)?,
+        };
         let mut target = self.marks.get(&tag.target).copied();
         if target.is_none() {
             match self.opts.filtered {
@@ -645,7 +752,13 @@ impl<H: HashKind> Stream<'_, H> {
         if let Some(tagger) =
             raw.split(|&b| b == b'\n').take_while(|s| !s.is_empty()).find(|s| s.starts_with(b"tagger "))
         {
-            self.send(tagger)?;
+            if let Some(a) = &mut self.opts.anonymous {
+                let ident = a.identity(tagger.strip_prefix(b"tagger ").ok_or_else(invalid)?);
+                self.send(b"tagger ")?;
+                self.send(&ident)?;
+            } else {
+                self.send(tagger)?;
+            }
             self.send(b"\n")?;
         } else if self.opts.fake_tagger {
             self.send(b"tagger Unspecified Tagger <unspecified-tagger> 0 +0000\n")?;

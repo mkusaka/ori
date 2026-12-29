@@ -137,16 +137,38 @@ pub(super) fn explicit(
             }
             continue;
         }
+        if let [b'-', short @ ..] = arg
+            && !short.starts_with(b"-")
+        {
+            let mut rest = short;
+            while let Some(tail) = rest.strip_prefix(b"q") {
+                options.quiet = true;
+                rest = tail;
+            }
+            match rest {
+                b"" => (),
+                b"b" => {
+                    options.branch = args.next();
+                    if options.branch.is_none() {
+                        eprintln!("error: switch `b' requires a value");
+                        return Ok(ExitStatus::Usage);
+                    }
+                }
+                [b'b', name @ ..] => options.branch = Some(name),
+                _ => return Err(Error::unsupported("init option")),
+            }
+            continue;
+        }
         let mut parts = arg.splitn(2, |b| *b == b'=');
         let key = parts.next().unwrap_or_default();
         let value = parts.next();
         let mut required = || value.or_else(|| args.next()).ok_or_else(|| Error::invalid("option needs a value"));
         match key {
             b"--" if value.is_none() => parse = false,
-            b"-q" | b"--quiet" if value.is_none() => options.quiet = true,
+            b"--quiet" if value.is_none() => options.quiet = true,
             b"--bare" if value.is_none() => options.bare = true,
             b"--shared" => options.shared = Some(value.unwrap_or(b"group")),
-            b"--initial-branch" | b"-b" => options.branch = Some(required()?),
+            b"--initial-branch" => options.branch = Some(required()?),
             b"--object-format" => options.hash = Some(hash(required()?)?),
             b"--ref-storage-format" | b"--ref-format" => options.refs = Some(storage(required()?)?),
             b"--object-storage-format" => options.object_storage = Some(object_storage(required()?)?),

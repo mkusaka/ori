@@ -98,11 +98,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if status != ExitStatus::Success || raw.is_empty() {
         return Ok(status);
     }
-    let tool = Tool::prepare(&ctx.repo.config, name, extcmd, gui, prompt, trust)?;
+    let tool = Tool::prepare(&ctx.repo.config, name, extcmd, gui, prompt, trust);
     let directory = directory.then_some(links);
     match ctx.repo.layout.format {
-        Format::Sha1 => launch::<Sha1>(ctx, &raw, &tool, start, directory),
-        Format::Sha256 => launch::<Sha256>(ctx, &raw, &tool, start, directory),
+        Format::Sha1 => launch::<Sha1>(ctx, &raw, tool, start, directory),
+        Format::Sha256 => launch::<Sha256>(ctx, &raw, tool, start, directory),
     }
 }
 
@@ -185,7 +185,7 @@ fn side<'a, H: HashKind>(root: &Path, name: &'a [u8], mode: &[u8], id: Id<H>) ->
 fn launch<H: HashKind>(
     ctx: &mut Context<'_>,
     raw: &[u8],
-    tool: &Tool,
+    tool: Result<Option<Tool>>,
     start: Option<Start<'_>>,
     directory: Option<bool>,
 ) -> Result<ExitStatus> {
@@ -207,10 +207,10 @@ fn launch<H: HashKind>(
         let &status = f.next().and_then(|v| v.first()).ok_or_else(invalid)?;
         let first = fields.next().ok_or_else(invalid)?;
         let second = match status {
-            b'U' | b'T' if directory.is_some() => first,
-            b'A' | b'M' | b'D' => first,
+            b'T' if directory.is_some() => first,
+            b'U' | b'A' | b'M' | b'D' => first,
             b'R' | b'C' => fields.next().ok_or_else(invalid)?,
-            _ => return Err(Error::refused("difftool: unmerged input or file type change")),
+            _ => return Err(Error::refused("difftool: file type change")),
         };
         pairs.push((OsStr::from_bytes(first), (old, a, status), (second, new, b)));
     }
@@ -230,19 +230,27 @@ fn launch<H: HashKind>(
             }
         }
     }
+    // A one-path unmerged record never invokes the external diff helper.
+    pairs.retain(|(_, (_, _, status), _)| *status != b'U');
+    if pairs.is_empty() && directory.is_none() {
+        if matches!(tool, Ok(None)) {
+            eprintln!(
+                "'diff.tool' is not configured. See 'git difftool --tool-help' or 'git help config' for more details."
+            );
+        }
+        return Ok(ExitStatus::Success);
+    }
+    let tool = tool?.ok_or_else(Tool::unconfigured)?;
     if let Some(links) = directory {
         let mut image = directory::Images::new()?;
         for (first, (old, a, status), (second, new, b)) in pairs {
-            if status == b'U' {
-                continue;
-            }
             let gitlink = old == b"160000" || new == b"160000";
             if status != b'C' {
                 image.add(&objects, root, first.as_bytes(), (old, a), None, gitlink.then_some(false))?;
             }
             image.add(&objects, root, second, (new, b), Some(links), gitlink.then_some(a == b))?;
         }
-        return image.run(ctx, tool);
+        return image.run(ctx, &tool);
     }
     let pairs = pairs
         .into_iter()

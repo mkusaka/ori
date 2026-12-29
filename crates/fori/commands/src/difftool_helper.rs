@@ -69,7 +69,7 @@ impl Tool {
         gui: Option<bool>,
         prompt: Option<bool>,
         trust: bool,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         let explicit_prompt = prompt;
         let explicit_tool = name.is_some();
         let prompt = match prompt {
@@ -89,7 +89,7 @@ impl Tool {
         };
         let ext = variable("GIT_DIFFTOOL_EXTCMD");
         if let Some(cmd) = extcmd.or(ext.as_deref()).filter(|s| !s.is_empty()) {
-            return Ok(Self {
+            return Ok(Some(Self {
                 name: cmd.to_owned(),
                 launch: Launcher::External,
                 prompt,
@@ -97,7 +97,7 @@ impl Tool {
                 explicit_tool,
                 gui,
                 trust,
-            });
+            }));
         }
         let env_name = variable("GIT_DIFF_TOOL");
         let name = if let Some(name) = name.or(env_name.as_deref()) {
@@ -107,13 +107,16 @@ impl Tool {
                 Some(v) => v,
                 None => gui_default(config)?,
             };
-            ["diff.guitool", "merge.guitool", "diff.tool", "merge.tool"]
+            let Some(name) = ["diff.guitool", "merge.guitool", "diff.tool", "merge.tool"]
                 .into_iter()
                 .skip(if graphical { 0 } else { 2 })
                 .filter_map(|k| config.get(k))
                 .find(|s| !s.is_empty())
                 .map(OsStr::from_bytes)
-                .ok_or_else(|| Error::refused("difftool: set diff.tool or --tool"))?
+            else {
+                return Ok(None);
+            };
+            name
         };
         let launch = if let Some(script) = setting(config, name, b".cmd").filter(|s| !s.is_empty()) {
             Launcher::Custom(script.to_owned())
@@ -125,13 +128,18 @@ impl Tool {
                 _ => name,
             };
             Launcher::Binary(setting(config, name, b".path").filter(|s| !s.is_empty()).unwrap_or(default).to_owned())
+        } else if explicit_tool && !name.to_str().is_some_and(crate::mergetool::known_tool) {
+            return Err(Error::invalid(format!("Unknown merge tool {}", name.as_bytes().escape_ascii())));
         } else {
             return Err(Error::refused(format_args!(
                 "difftool.{}.cmd is not configured",
                 name.as_bytes().escape_ascii()
             )));
         };
-        Ok(Self { name: name.to_owned(), launch, prompt, explicit_prompt, explicit_tool, gui, trust })
+        Ok(Some(Self { name: name.to_owned(), launch, prompt, explicit_prompt, explicit_tool, gui, trust }))
+    }
+    pub(crate) fn unconfigured() -> Error {
+        Error::refused("difftool: set diff.tool or --tool")
     }
     pub(crate) fn launch(
         &self,
@@ -335,7 +343,7 @@ pub(super) fn no_index(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Re
         }
     }
     let trust = ctx.config.boolean("difftool.trustexitcode", false)?;
-    let tool = Tool::prepare(&ctx.config, None, None, None, prompt, trust)?;
+    let tool = Tool::prepare(&ctx.config, None, None, None, prompt, trust)?.ok_or_else(Tool::unconfigured)?;
     let mut session = Session { config: &ctx.config, repo: None, cwd: &ctx.cwd, direct: true, out: ctx.out };
     let one = OsStr::new("1");
     match tool.invoke(&mut session, Some(left), left, right, one, one)? {
@@ -356,7 +364,7 @@ fn dispatch(ctx: &mut Session<'_>, args: &[OsString]) -> Result<ExitStatus> {
         return Ok(ExitStatus::Success);
     }
     let trust = variable("GIT_DIFFTOOL_TRUST_EXIT_CODE").is_some_and(|s| s == "true");
-    let tool = Tool::prepare(ctx.config, None, None, None, None, trust)?;
+    let tool = Tool::prepare(ctx.config, None, None, None, None, trust)?.ok_or_else(Tool::unconfigured)?;
     let i = variable("GIT_DIFF_PATH_COUNTER").unwrap_or_default();
     let total = variable("GIT_DIFF_PATH_TOTAL").unwrap_or_default();
     if dir {

@@ -17,6 +17,7 @@ use std::{ffi::OsStr, io::Write, process::Command};
 
 struct Filter<'a> {
     force: bool,
+    scratch: Option<std::path::PathBuf>,
     prune: bool,
     branches: Vec<&'a [u8]>,
     all: bool,
@@ -30,6 +31,7 @@ struct Filter<'a> {
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut filter = Filter {
         force: false,
+        scratch: None,
         prune: false,
         branches: Vec::new(),
         all: false,
@@ -58,6 +60,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 filter.scripts.push((key, args.next().ok_or_else(|| Error::invalid("missing filter script"))?));
             }
             b"-f" | b"--force" if !literal => filter.force = true,
+            b"-d" if !literal => {
+                let path = ctx.cwd.join(args.next().ok_or_else(|| Error::invalid("missing scratch directory"))?);
+                let parent = path.parent().ok_or_else(|| Error::refused("filter scratch directory"))?;
+                let parent = parent.canonicalize().map_err(|e| Error::io("resolve scratch parent", parent, e))?;
+                if ctx.root()?.parent() != Some(parent.as_path()) {
+                    return Err(Error::refused("filter scratch directory must be a sibling of the worktree"));
+                }
+                filter.scratch =
+                    Some(parent.join(path.file_name().ok_or_else(|| Error::refused("filter scratch name"))?));
+            }
             b"--prune-empty" if !literal => filter.prune = true,
             b"--remap-to-ancestor" if !literal => (),
             b"--all" if literal => filter.all = true,
@@ -96,6 +108,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             _ => return Err(Error::refused("filter-branch: expected one branch")),
         }
+    }
+    if filter.scratch.is_some() && filter.scripts.is_empty() {
+        return Err(Error::refused("explicit scratch directory without shell filters"));
     }
     if filter.paths.as_ref().is_some_and(|spec| {
         spec.needs_attributes() || filter.subdir.is_some() || filter.state.is_some() || !filter.scripts.is_empty()
@@ -469,7 +484,25 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
             objects.read(id, &mut raw)?;
             check_commit(&Commit::<H>::parse(&raw)?)?;
         }
-        let dir = Claimed::scratch(ctx.repo.layout.worktree.as_deref())?;
+        let dir = if let Some(path) = &filter.scratch {
+            let mut listing = Vec::new();
+            ranges::ref_pages(&*refs, b"refs/", |page| {
+                for row in page.rows() {
+                    write!(listing, "{} {}\t", row.id, objects.header(&row.id)?.0.name())
+                        .map_err(crate::output_error)?;
+                    listing.extend_from_slice(row.name);
+                    listing.push(b'\n');
+                }
+                Ok(())
+            })?;
+            let mut dir = Claimed::create(path.parent().ok_or_else(|| Error::invalid("missing scratch parent"))?)?;
+            crate::effects::bootstrap::write_new(&dir.path().join("backup-refs"), &listing)?;
+            // Never remove a caller-owned directory, even under --force.
+            dir.move_to(path)?;
+            dir
+        } else {
+            Claimed::scratch(ctx.repo.layout.worktree.as_deref())?
+        };
         crate::effects::bootstrap::directory(&dir.path().join("map"))?;
         for (from, pair) in &mapped {
             let bytes = pair.map_or_else(String::new, |(to, _)| format!("{to}\n"));

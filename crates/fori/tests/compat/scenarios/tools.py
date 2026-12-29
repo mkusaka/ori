@@ -86,6 +86,19 @@ def directory_diff(r):
     yield step('difftool', '-d', '--symlinks', '-t', 'probe')
 
 
+def diff_unmerged(r):
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    lines = []
+    for stage, text in enumerate((b'ours', b'theirs'), 2):
+        oid = r.setup('hash-object', '-w', '--stdin', data=text).strip().decode()
+        lines.append(f'100644 {oid} {stage}\tconflict\n')
+    r.setup('update-index', '--index-info', data=''.join(lines).encode())
+    yield step('difftool', '--cached', '--no-prompt')
+    r.write('added', b'added\n')
+    r.setup('add', 'added')
+    yield step('difftool', '--cached', '--no-prompt', '--extcmd=cat')
+
+
 def diff_paths(r):
     r.write('dir/with spaces.txt', b'first\n')
     r.setup('add', 'dir')
@@ -95,6 +108,7 @@ def diff_paths(r):
             'printf "%s\\n" "${LOCAL##*/}" "$REMOTE" "$MERGED" "$GIT_PREFIX" "$GIT_DIFF_TOOL" '
             '"$GIT_EXTERNAL_DIFF" "$GIT_WORK_TREE" "$GIT_DIFFTOOL_NO_PROMPT" "$GIT_DIFFTOOL_TRUST_EXIT_CODE" >seen; '
             'env | grep -E "^(LOCAL|BASE|MERGED|REMOTE)=" >>seen; cat "$LOCAL" "$REMOTE" >>seen')
+    yield step('difftool', '-y', '--tool=bad-tool')
     yield step('difftool', '-y', '-t', 'probe')
     r.setup('config', 'diff.tool', 'probe')
     r.setup('config', 'difftool.prompt', 'false')
@@ -259,6 +273,7 @@ cases = {'tools.browser': browser, 'tools.substitution': substitution, 'tools.co
          'tools.reports': reports, 'tools.diff-paths': diff_paths, 'tools.merge-command': merge_command,
          'tools.build-details': build_details,
          'tools.directory-diff': directory_diff,
+         'tools.diff-unmerged': diff_unmerged,
          'tools.merge-choices': merge_choices,
          'tools.merge-policy': merge_policy,
          'tools.request': request, 'tools.remote-metadata': remote_metadata,

@@ -178,12 +178,18 @@ impl Claimed {
         self.published = true;
     }
 
-    pub(crate) fn publish(mut self, destination: &Path) -> Result<()> {
+    pub(crate) fn move_to(&mut self, destination: &Path) -> Result<()> {
         if !self.ours() {
             return Err(Error::invalid("staging directory changed"));
         }
         move_new(&self.path, destination).map_err(|e| Error::io("publish staging directory", destination, e.into()))?;
-        self.published = true;
+        self.path = destination.to_owned();
+        Ok(())
+    }
+
+    pub(crate) fn publish(mut self, destination: &Path) -> Result<()> {
+        self.move_to(destination)?;
+        self.retain();
         Ok(())
     }
 }

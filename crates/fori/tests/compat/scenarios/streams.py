@@ -403,6 +403,55 @@ def export_sources(r):
     yield step('fast-export', '--all')
 
 
+def export_replacement(r):
+    r.write('original', b'content\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'original')
+    r.setup('mv', 'original', 'renamed')
+    tree = r.setup('write-tree').strip().decode()
+    replacement = r.setup('commit-tree', tree, '-m', 'replacement').strip().decode()
+    r.setup('replace', 'HEAD', replacement)
+    r.write('renamed', b'changed\n')
+    r.setup('commit', '-qam', 'child')
+    yield step('fast-export', '--all')
+    yield step('-c', 'core.useReplaceRefs=false', 'fast-export', 'HEAD')
+
+
+def export_moves(r):
+    r.write('from here', b'old\n')
+    r.write('unchanged', b'other\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('mv', 'from here', 'z')
+    r.write('a copy', b'old\n')
+    r.write('extra', b'other\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'copy before rename')
+    r.write('a copy', b'new\n')
+    r.write('late', b'old\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'copy from modified source')
+    yield step('fast-export', '-M', 'HEAD')
+    yield step('fast-export', '-C', '--all')
+    yield step('fast-export', '-C', '-C', '--all')
+
+
+def export_anonymous(r):
+    r.write('private/retain', b'secret content\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'private subject', '--author=Other <other@example.org>')
+    tip = r.setup('rev-parse', 'HEAD').strip().decode()
+    for path in ('first', 'second'):
+        r.setup('update-index', '--add', '--cacheinfo', '160000,' + tip + ',' + path)
+    r.setup('commit', '-qm', 'same gitlink twice')
+    r.setup('tag', '-am', 'private message', 'release')
+    yield step('fast-export', '--anonymize', '--all', '--anonymize-map=retain',
+               '--anonymize-map=private:unused', '--anonymize-map=private:custom')
+    yield step('fast-export', '--anonymize', '--no-data', 'HEAD')
+    yield step('fast-export', '--anonymize-map=private', '--all')
+    yield step('fast-export', '--anonymize', '--anonymize-map=private:', '--all')
+
+
 def export(r):
     r.write('file', b'one\ntwo\n')
     r.write('dir/a b', b'binary\0blob')
@@ -475,6 +524,9 @@ def pairs(r):
 
 
 cases = {'streams.export-tagger': export_tagger, 'streams.modified': modified, 'streams.ingest': ingest,
+         'streams.export-replacement': export_replacement,
+         'streams.export-moves': export_moves,
+         'streams.export-anonymous': export_anonymous,
          'streams.import-policy': import_policy,
          'streams.import-edges': import_edges,
          'streams.gitlink': import_gitlink,

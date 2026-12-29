@@ -63,7 +63,8 @@ fn replacements_with<H: HashKind>(ctx: &Context<'_>, access: Access) -> Result<O
     if !use_replacements(ctx)? {
         return Ok(Overrides::default());
     }
-    read_replacements(ctx, access.refs::<H>(ctx)?.as_ref())
+    let [overrides] = read_replacements(ctx, access.refs::<H>(ctx)?.as_ref())?;
+    Ok(overrides)
 }
 
 fn use_replacements(ctx: &Context<'_>) -> Result<bool> {
@@ -74,17 +75,31 @@ pub(crate) fn display_replacements<H: HashKind>(ctx: &Context<'_>, refs: &dyn Re
     if !use_replacements(ctx)? {
         return Ok(Overrides::default());
     }
-    read_replacements(ctx, refs)
+    let [overrides] = read_replacements(ctx, refs)?;
+    Ok(overrides)
 }
 
-fn read_replacements<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>) -> Result<Overrides<H>> {
-    let mut overrides = Overrides::default();
+// The walk owns its overrides. A separate body reader must see the same ref snapshot.
+pub(crate) fn walk_and_body_replacements<H: HashKind>(ctx: &Context<'_>) -> Result<[Overrides<H>; 2]> {
+    if !use_replacements(ctx)? {
+        return Ok(Default::default());
+    }
+    read_replacements(ctx, Access::Strict.refs::<H>(ctx)?.as_ref())
+}
+
+fn read_replacements<H: HashKind, const N: usize>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+) -> Result<[Overrides<H>; N]> {
+    let mut overrides = std::array::from_fn(|_| Overrides::default());
     let base = ctx.repo.local_env("GIT_REPLACE_REF_BASE");
     let prefix = base.as_deref().map(std::os::unix::ffi::OsStrExt::as_bytes).unwrap_or(b"refs/replace/");
     ref_pages(refs, prefix, |page| {
         for row in page.rows() {
             if let Some(id) = row.name.strip_prefix(prefix).and_then(Id::from_hex) {
-                overrides.replace(id, row.id);
+                for table in &mut overrides {
+                    table.replace(id, row.id);
+                }
             }
         }
         Ok(())

@@ -19,6 +19,10 @@ use std::{
 // Tool names and variants from Git mergetools/. Recognition is not permission to launch a program.
 const TOOLS: &str = "araxis bc bc3 bc4 codecompare deltawalker diffmerge diffuse ecmerge emerge examdiff guiffy gvimdiff gvimdiff1 gvimdiff2 gvimdiff3 kdiff3 kompare meld nvimdiff nvimdiff1 nvimdiff2 nvimdiff3 opendiff p4merge smerge tkdiff tortoisemerge vimdiff vimdiff1 vimdiff2 vimdiff3 vscode winmerge xxdiff";
 
+pub(super) fn known_tool(tool: &str) -> bool {
+    TOOLS.split_ascii_whitespace().any(|known| known == tool)
+}
+
 pub(super) fn help(ctx: &mut Context<'_>, cmd: &str) -> Result<ExitStatus> {
     writeln!(ctx.out, "git {cmd} --tool=<tool>\nRecognized tool names (configure commands explicitly):")
         .map_err(output_error)?;
@@ -77,7 +81,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let tool =
         std::str::from_utf8(tool).map_err(|_| Error::refused("mergetool --tool or merge.tool: non-UTF-8 name"))?;
     let cmd = config.get(&format!("mergetool.{tool}.cmd")).unwrap_or_default();
-    if cmd.is_empty() && TOOLS.split_ascii_whitespace().any(|known| known == tool) {
+    if cmd.is_empty() && known_tool(tool) {
         return Err(Error::refused("mergetool built-in launcher"));
     }
     let hidden =
