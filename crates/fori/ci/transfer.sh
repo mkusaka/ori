@@ -20,7 +20,7 @@ case $1 in
       exit 1
     fi
     producer=${origin#*$'\n'}
-    [[ $producer =~ ^[0-9a-f]{40}$ || $producer =~ ^[0-9a-f]{64}$ ]]
+    [[ $producer =~ ^[0-9a-f]{40}$ || $producer =~ ^[0-9a-f]{64}$ ]] || exit 1
     # A fresh directory also avoids silently retaining stale files with BSD tar -k.
     mkdir "$work"
     if [[ $producer == "$prefix" ]]; then
@@ -29,7 +29,7 @@ case $1 in
     else
       echo 'Git install prefix changed; building the pinned Git locally.'
       tar --exclude=upstream-install -xf "$archive" -C "$work"
-      [[ ! -e $work/upstream-install && ! -L $work/upstream-install ]]
+      [[ ! -e $work/upstream-install && ! -L $work/upstream-install ]] || exit 1
     fi
     # Sequence shards already have their runtime dependencies on a matching image.
     if [[ $1 != restore-sequence || $producer != "$prefix" ]]; then

@@ -4,7 +4,8 @@ set -euo pipefail
 case ${1:-} in
   pack-static|restore-static)
     # Counts and faults run only on Linux x64 and do not install Rust.
-    [[ $RUNNER_OS == Linux && $RUNNER_ARCH == X64 ]]
+    # Bash 3.2 can continue after a false [[ ... ]] even with errexit.
+    [[ $RUNNER_OS == Linux && $RUNNER_ARCH == X64 ]] || exit 1
     host=x86_64-unknown-linux-gnu
     target=target
     archive=fori.tar
@@ -16,7 +17,7 @@ case ${1:-} in
     files=(target/release/fori)
     ;;
   pack-dynamic|restore-dynamic)
-    [[ $RUNNER_OS == Linux ]]
+    [[ $RUNNER_OS == Linux ]] || exit 1
     target='target-dynamic'
     archive=overlap-clients.tar
     files=()
@@ -25,7 +26,7 @@ case ${1:-} in
 esac
 if [[ $1 != *-static ]]; then
   host=$(rustc -vV | awk '/^host:/ {print $2}')
-  [[ -n $host ]]
+  [[ -n $host ]] || exit 1
 fi
 bin="$target/$host/release"
 clients=("$bin/fori")
