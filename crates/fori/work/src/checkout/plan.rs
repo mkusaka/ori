@@ -6,6 +6,8 @@ use std::cmp::Reverse;
 #[derive(Debug)]
 pub struct Plan<'a, H: HashKind> {
     pub removals: Vec<RepoPath<'a>>,
+    /// Preflight identities in final removal order, when the planner observed them.
+    pub expected: Vec<Option<crate::FileStat>>,
     /// Deleted tracked leaves already absent on disk. Prune empty parents
     /// without unlinking anything which has since appeared at the leaf.
     pub prune_only: Vec<RepoPath<'a>>,
@@ -40,6 +42,7 @@ pub enum Decision<'a, H: HashKind> {
 pub fn plan<'a, H: HashKind>(paths: impl IntoIterator<Item = PathState<'a, H>>, mode: Mode) -> Result<Decision<'a, H>> {
     let mut plan = Plan {
         removals: Vec::new(),
+        expected: Vec::new(),
         prune_only: Vec::new(),
         directories: Vec::new(),
         files: Vec::new(),

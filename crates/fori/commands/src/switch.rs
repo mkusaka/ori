@@ -341,6 +341,11 @@ fn check_operation<H: HashKind>(
         Some(_) => return Err(Error::unsupported("checkout during another operation")),
     };
     if !checkout {
+        if ctx.repo.layout.git_dir.join("MERGE_HEAD").is_file() {
+            return Err(Error::invalid(
+                "cannot switch branch while merging\nConsider \"git merge --quit\" or \"git worktree add\".",
+            ));
+        }
         for name in [b"CHERRY_PICK_HEAD".as_slice(), b"REVERT_HEAD"] {
             if store.read(RefName::new(name)?)?.is_some() {
                 return Err(Error::invalid("cannot switch branch during a cherry-pick or revert"));
@@ -732,7 +737,9 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         }
         Ok(())
     };
+    let mut unresolved = None;
     let extra = Extras {
+        unresolved: Some(&mut unresolved),
         recursion: if opts.bisect == Some(Bisect::Preview) {
             Some(nested::Phase::CheckLocal)
         } else {
@@ -747,6 +754,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         preserve_ignored: opts.preserve_ignored && !opts.force,
     };
     if do_merge && !install(ctx, &objects, from, to, operation, true, extra)? {
+        if let Some(index) = unresolved {
+            crate::stash::needs_merge(ctx, &index)?;
+            eprintln!("error: you need to resolve your current index first");
+            return Ok(ExitStatus::Failure);
+        }
         let Some(base) = from.filter(|_| retry) else {
             return Ok(if opts.discard { ExitStatus::Fatal } else { ExitStatus::Failure });
         };
@@ -902,6 +914,7 @@ pub(super) enum Operation {
     ApplyPatch,
     ReadTree,
     Discard,
+    HardReset,
     DiscardTracked,
     Keep,
     Merge,
@@ -1105,6 +1118,7 @@ struct Extras<'a, H: HashKind> {
     observed: Option<Scanned<H>>,
     overlay: Option<crate::merge::Overlay<'a, H>>,
     changes: Option<&'a mut Vec<u8>>,
+    unresolved: Option<&'a mut Option<fori_index::Image<H>>>,
     destination: Option<(Id<H>, Option<&'a [u8]>)>,
     verify: Option<&'a dyn Fn() -> Result<()>>,
     retry: Option<&'a mut bool>,
@@ -1117,6 +1131,7 @@ impl<H: HashKind> Extras<'_, H> {
         observed: None,
         overlay: None,
         changes: None,
+        unresolved: None,
         destination: None,
         verify: None,
         retry: None,
@@ -1182,16 +1197,28 @@ fn install_checked<H: HashKind>(
     from: Option<Id<H>>,
     to: Id<H>,
     (operation, force_write): (Operation, bool),
-    Extras { recursion, overlay, mut changes, destination: branch, verify, retry, preserve_ignored, observed }: Extras<
-        '_,
-        H,
-    >,
+    Extras {
+        recursion,
+        overlay,
+        mut changes,
+        unresolved,
+        destination: branch,
+        verify,
+        retry,
+        preserve_ignored,
+        observed,
+    }: Extras<'_, H>,
     forward: Option<Forward<'_>>,
 ) -> Result<bool> {
     // Applying a clean mail updates only the affected entries. Unlike a
     // fresh merge it keeps undo stages saved by an earlier resolution.
     let preserve_undo = operation == Operation::ApplyPatch;
-    let operation = if preserve_undo { Operation::Integrate } else { operation };
+    let hard_reset = operation == Operation::HardReset;
+    let operation = match operation {
+        Operation::ApplyPatch => Operation::Integrate,
+        Operation::HardReset => Operation::Discard,
+        other => other,
+    };
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
     let force = operation == Operation::Discard;
     let discard = force || operation == Operation::DiscardTracked;
@@ -1279,6 +1306,13 @@ fn install_checked<H: HashKind>(
     }
     let merge_reset =
         operation == Operation::Merge && branch.is_some() && !collapsed && base.index.extension(b"sdir").is_none();
+    if unmerged
+        && !discard
+        && let Some(unresolved) = unresolved
+    {
+        *unresolved = Some(snapshot.index);
+        return Ok(false);
+    }
     if unmerged && sparse_checkout && !merge_reset && !(force && physical_target.is_some()) {
         return Err(Error::unsupported("unmerged sparse checkout"));
     }
@@ -1391,6 +1425,7 @@ fn install_checked<H: HashKind>(
     let mut cached = current.map(|slot| base.index.entry(slot)).transpose()?;
     let (mut left, mut right) = (0usize, 0usize);
     let mut paths = Vec::new();
+    let mut observed_files = Vec::new();
     let mut probe =
         work.candidates(nested.is_none() && !ctx.repo.config.entries().any(|(_, k, _)| k.starts_with(b"filter.")));
     let mut expanded_on_disk = false;
@@ -1635,7 +1670,7 @@ fn install_checked<H: HashKind>(
                     {
                         return Err(Error::unsupported("sparse checkout with materialized or stale skip bits"));
                     }
-                    if (!force || e.flags.skip_worktree)
+                    if (!force || e.flags.skip_worktree && !hard_reset)
                         && (crate::effects::index::mode(&file, Some(e.mode), policy)? != e.mode
                             || content_id(path, &file, true)? != Some(e.id))
                     {
@@ -1651,6 +1686,7 @@ fn install_checked<H: HashKind>(
                     if force && next.is_none() && !e.flags.skip_worktree {
                         warn_removed.push(path.to_vec());
                     }
+                    observed_files.push((state.path, file));
                     displaced.push(path.to_vec());
                     expanded_on_disk |= collapsed && e.flags.skip_worktree;
                 }
@@ -1774,6 +1810,9 @@ fn install_checked<H: HashKind>(
             }
         };
         if let Some(file) = actual {
+            if matches!(file.mode & 0o170000, 0o100000 | 0o120000) {
+                observed_files.push((state.path, file));
+            }
             // Reject a directory-to-file replacement before scheduling any
             // child removals. A deletion alone may leave the empty cwd.
             if file.mode & 0o170000 == 0o040000
@@ -2002,7 +2041,7 @@ fn install_checked<H: HashKind>(
     let mut plan = match plan(paths, mode)? {
         Decision::Ready(plan) => plan,
         Decision::Refused(reasons) => {
-            if operation == Operation::ReadTree
+            if matches!(operation, Operation::ReadTree | Operation::Keep)
                 && let Some((path, Refusal::Staged)) = reasons.first()
             {
                 eprintln!(
@@ -2025,6 +2064,15 @@ fn install_checked<H: HashKind>(
     updates.check_paths(ctx)?;
     crate::effects::index::check_checkout(ctx, &plan)?;
     plan.displace(&displaced)?;
+    // Removal order is by depth, not the index order used during inspection.
+    if !observed_files.is_empty() {
+        plan.expected = plan
+            .removals
+            .iter()
+            .map(|name| observed_files.binary_search_by_key(name, |(path, _)| *path).ok().map(|i| observed_files[i].1))
+            .collect();
+    }
+    drop(observed_files);
     // A filtered clone may have trees but no checkout blobs. Do not
     // discover this after removing paths or creating the first file.
     let mut refreshed = None;

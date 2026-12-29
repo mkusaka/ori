@@ -9,7 +9,7 @@ use rustix::{
     fs::{self, AtFlags, Mode, OFlags},
     io::Errno,
 };
-use std::{fs::File, io::Write, path::Path};
+use std::{fs::File, io::Write, os::unix::fs::MetadataExt, path::Path};
 
 /// The only pathname opened relative to the process is the worktree itself.
 /// A component replaced by a link can never redirect a later unlink or create.
@@ -132,6 +132,7 @@ fn pages_and_workers_prefer_sibling_runs() -> Result<()> {
         files: Vec::new(),
         directories: Vec::new(),
         removals: Vec::new(),
+        expected: Vec::new(),
         prune_only: Vec::new(),
         edits: Vec::new(),
     };
@@ -662,6 +663,9 @@ impl Worktree {
         }
         let metadata = file.metadata().map_err(|e| Error::io("stat file", path(name), e))?;
         fori_core::close(file).map_err(|e| Error::io("close file", path(name), e))?;
+        if metadata.nlink() == 0 || metadata.len() != data.len() as u64 {
+            return Err(Error::invalid(format!("path '{}' changed during checkout", String::from_utf8_lossy(name))));
+        }
         Ok(StatData::from(&metadata))
     }
 
@@ -857,6 +861,21 @@ impl Worktree {
         }
         let mut stats = vec![StatData::default(); plan.files.len()];
         fori_core::check_interrupt();
+        // Editors do not take the index lock. Recheck the whole set before the first unlink.
+        if !plan.expected.is_empty() && plan.expected.len() != plan.removals.len() {
+            return Err(Error::invalid("checkout removal count changed"));
+        }
+        let changed = |name: RepoPath<'_>| {
+            Error::invalid(format!("path '{}' changed during checkout", String::from_utf8_lossy(name.as_bytes())))
+        };
+        let mut probe = self.candidates(true);
+        for (&name, &expected) in plan.removals.iter().zip(&plan.expected) {
+            if expected.is_some() && probe(name)? != expected {
+                return Err(changed(name));
+            }
+        }
+        drop(probe);
+        let mut expected = plan.expected.iter().copied();
         // An empty parent may itself obstruct a directory-to-file change.
         for name in plan.prune_only.iter().rev() {
             self.prune_parents(name.as_bytes());
@@ -867,9 +886,12 @@ impl Worktree {
             let mut parent = None;
             let mut prune = None;
             for name in siblings {
+                let observed = expected.next().flatten();
                 if self.remove_cached(name.as_bytes(), &mut parent)? {
                     let deleted = plan.files.binary_search_by_key(name, |(path, _)| *path).is_err();
                     prune = deleted.then_some(name.as_bytes());
+                } else if observed.is_some() {
+                    return Err(changed(*name));
                 }
             }
             drop(parent);

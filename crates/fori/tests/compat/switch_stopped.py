@@ -36,6 +36,24 @@ def before_head(base, trace, algorithm, table):
     r.git('branch dest HEAD~')
     r.overlap('switch dest', 'after-rename /index', 'branch -D dest', pause_candidate=True, success=(False, True))
     check(r.git('symbolic-ref HEAD') == b'refs/heads/main' and r.oid() == r.b, 'published a stale HEAD')
+    check(not r.git('diff --cached --name-only HEAD~'), 'unexpected intermediate index')
+    check(not (r.root / 'two').exists(), 'worktree not installed')
+    r.git('branch dest HEAD~')
+    r.run('switch dest', exe=FORI).check_returncode()
+    check(r.oid() == r.a and not r.git('status --porcelain'), 'identical retry did not finish checkout')
+    r.verify()
+    check(not r.errors, r.errors)
+
+
+def editor(base, trace, algorithm, table):
+    r = Repo(base, FORI, trace, table, algorithm=algorithm)
+    r.git('branch dest HEAD~')
+    original = (r.dot / 'index').read_bytes()
+    path = r.root / 'two'
+    r.overlap('checkout dest', 'after-create index.lock', 'rev-parse HEAD', pause_candidate=True,
+              held=['index.lock'], receipt=lambda: path.write_bytes(b'editor change'), success=(False, True))
+    check(path.read_bytes() == b'editor change', 'lost edit after checkout preflight')
+    check(r.oid() == r.b and (r.dot / 'index').read_bytes() == original, 'published stale checkout')
     r.verify()
     check(not r.errors, r.errors)
 
@@ -50,6 +68,7 @@ def main():
             for table in (False, True):
                 base = root / f'{algorithm}-{table}'
                 before_head(base / 'late', trace, algorithm, table)
+                editor(base / 'editor', trace, algorithm, table)
                 for first in (True, False):
                     peers = ('branch -D dest', 'branch -m dest renamed', 'update-ref refs/heads/dest HEAD')
                     for i, peer in enumerate(peers):

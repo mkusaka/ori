@@ -71,6 +71,7 @@ pub(super) fn retain<'a, H: HashKind>(plan: &Plan<'_, H>, bytes: &'a mut Vec<u8>
     };
     Ok(Plan {
         removals: plan.removals.iter().map(&mut copy).collect::<Result<_>>()?,
+        expected: plan.expected.clone(),
         prune_only: plan.prune_only.iter().map(&mut copy).collect::<Result<_>>()?,
         directories: plan.directories.iter().map(&mut copy).collect::<Result<_>>()?,
         files: plan.files.iter().map(|(path, item)| Ok((copy(path)?, *item))).collect::<Result<_>>()?,

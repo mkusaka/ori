@@ -68,7 +68,7 @@ impl Drop for Recovery {
 }
 
 const STASH: &[u8] = b"refs/stash";
-fn needs_merge<H: HashKind>(ctx: &mut Context<'_>, index: &fori_index::Image<H>) -> Result<()> {
+pub(super) fn needs_merge<H: HashKind>(ctx: &mut Context<'_>, index: &fori_index::Image<H>) -> Result<()> {
     let mut previous = None;
     for slot in index.conflicts() {
         let path = index.path(slot)?;

@@ -127,6 +127,7 @@ impl Extras {
         removals.sort_by_cached_key(|path| std::cmp::Reverse(path.as_bytes().iter().filter(|b| **b == b'/').count()));
         let plan = Plan::<H> {
             removals,
+            expected: Vec::new(),
             prune_only: Vec::new(),
             directories: Vec::new(),
             files: Vec::new(),

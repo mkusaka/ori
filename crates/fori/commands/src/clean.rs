@@ -99,13 +99,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         opts.patterns = Some(ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &patterns)?);
     }
     if opts.all && opts.ignored {
-        return Err(Error::invalid("-x and -X cannot be used together"));
+        return Err(Error::invalid("options '-x' and '-X' cannot be used together"));
     }
     if opts.force > 1 && (protected || opts.ignored || opts.interactive) {
         return Err(Error::unsupported("recursive clean of nested repositories"));
     }
     if !opts.dry && !opts.interactive && opts.force == 0 && ctx.repo.config.boolean("clean.requireforce", true)? {
-        return Err(Error::invalid("clean requires -f, -n or -i"));
+        return Err(Error::invalid("clean.requireForce is true and -f not given: refusing to clean"));
     }
     if protected && opts.implicit() {
         return Ok(ExitStatus::Success);

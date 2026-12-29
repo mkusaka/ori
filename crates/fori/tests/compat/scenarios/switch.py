@@ -893,6 +893,41 @@ def checkout_special(r):
     yield step('checkout', '-f', 'HEAD')
 
 
+def checkout_unresolved(r):
+    conflict(r)
+    r.setup('branch', 'topic')
+    r.write('a', b'local')
+    yield step('checkout', '-q', 'topic')
+    yield step('switch', 'topic')
+    yield step('ls-files', '-u')
+    assert (r.root / 'a').read_bytes() == b'local'
+
+
+def switch_merging(r):
+    staged_resolution(r)
+    r.write('.git/MERGE_HEAD', r.setup('rev-parse', 'HEAD'))
+    yield step('switch', 'topic')
+    yield step('reset', '--soft', 'HEAD')
+    yield step('reset', '--keep', 'HEAD')
+    assert (r.root / '.git/MERGE_HEAD').exists()
+
+
+def reset_keep_staged(r):
+    branches(r)
+    r.write('a', b'staged')
+    r.setup('add', 'a')
+    yield step('reset', '--keep', 'topic')
+    assert (r.root / 'a').read_bytes() == b'staged'
+
+
+def clean_refusals(r):
+    seed(r)
+    r.write('local', b'keep')
+    yield step('clean')
+    yield step('clean', '-f', '-x', '-X')
+    assert (r.root / 'local').read_bytes() == b'keep'
+
+
 def checkout_unmerged(r):
     conflict(r)
     yield step('checkout', '-f', 'HEAD')
@@ -2776,6 +2811,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'rm.materialized-sparse': rm_materialized_sparse, 'add.many-files-index': many_files_index,
          'checkout.tag': checkout_tag, 'update-ref.no-log': no_create_log, 'restore.monitor': monitor,
          'checkout.special': checkout_special, 'checkout.unmerged': checkout_unmerged,
+         'checkout.unresolved': checkout_unresolved,
+         'switch.merging': switch_merging,
+         'reset.keep-staged': reset_keep_staged,
+         'clean.refusals': clean_refusals,
          'stash.empty-index': stash_empty_index,
          'checkout.paths': checkout_paths, 'checkout.post': post_checkout,
          'switch.mixed-clients': mixed_clients,

@@ -297,7 +297,8 @@ fn checked<H: HashKind>(
         && (git.join("MERGE_HEAD").exists()
             || Snapshot::<H>::read(&ctx.repo.layout.index_file)?.index.conflicts().len() > 0)
     {
-        return Err(Error::invalid("Cannot reset in the middle of a merge."));
+        let mode = if opts.kind == Kind::Soft { "soft" } else { "keep" };
+        return Err(Error::invalid(format!("Cannot do a {mode} reset in the middle of a merge.")));
     }
     let mut cancel = Vec::new();
     let mut finished = false;
@@ -332,6 +333,7 @@ fn checked<H: HashKind>(
             let op = match kind {
                 Kind::Keep => switch::Operation::Keep,
                 Kind::Merge => switch::Operation::Merge,
+                Kind::Hard if replay.is_none() => switch::Operation::HardReset,
                 _ => switch::Operation::Discard,
             };
             let applied = match scanned {

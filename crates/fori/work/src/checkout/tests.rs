@@ -32,6 +32,7 @@ fn replacement_link_cannot_redirect_unlink_or_create() -> TestResult {
     let path = RepoPath::new(b"parent/leaf")?;
     let plan = Plan::<Sha256> {
         removals: vec![path],
+        expected: Vec::new(),
         prune_only: Vec::new(),
         directories: vec![RepoPath::new(b"parent")?],
         files: vec![(path, Item { mode: 0o100644, id: Id::null() })],
@@ -93,6 +94,7 @@ fn clone_preserves_a_directory_in_place_of_a_symlink() -> TestResult {
     fs::write(dir.join("child"), b"keep")?;
     let plan = Plan::<Sha256> {
         removals: Vec::new(),
+        expected: Vec::new(),
         prune_only: Vec::new(),
         directories: Vec::new(),
         files: vec![(RepoPath::new(b"alias")?, Item { mode: 0o120000, id: Id::null() })],
@@ -105,11 +107,34 @@ fn clone_preserves_a_directory_in_place_of_a_symlink() -> TestResult {
 }
 
 #[test]
+fn checkout_rechecks_planned_removals_before_deleting_any() -> TestResult {
+    let scratch = Scratch::new("editor")?;
+    let tree = Worktree::open(&scratch.0, &Config::default())?;
+    let (a, b) = (RepoPath::new(b"a")?, RepoPath::new(b"b")?);
+    fs::write(scratch.0.join("a"), b"original")?;
+    fs::write(scratch.0.join("b"), b"original")?;
+    let plan = Plan::<Sha256> {
+        removals: vec![a, b],
+        expected: vec![tree.stat(a)?, tree.stat(b)?],
+        prune_only: Vec::new(),
+        directories: Vec::new(),
+        files: Vec::new(),
+        edits: Vec::new(),
+    };
+    fs::write(scratch.0.join("b"), b"editor change")?;
+    assert!(tree.execute(&plan, |_| Ok(Vec::new())).is_err());
+    assert_eq!(fs::read(scratch.0.join("a"))?, b"original");
+    assert_eq!(fs::read(scratch.0.join("b"))?, b"editor change");
+    Ok(())
+}
+
+#[test]
 fn modes_and_stats_follow_the_written_file() -> TestResult {
     let scratch = Scratch::new("stats")?;
     let tree = Worktree::open(&scratch.0, &Config::default())?;
     let plan = Plan::<Sha256> {
         removals: Vec::new(),
+        expected: Vec::new(),
         prune_only: Vec::new(),
         directories: vec![RepoPath::new(b"dir")?],
         files: vec![
