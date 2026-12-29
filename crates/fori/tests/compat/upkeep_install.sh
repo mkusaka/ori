@@ -2,17 +2,38 @@
 # Git embeds its helper and template paths. Never restore a foreign prefix over the local cache.
 set -euo pipefail
 case ${1:-} in
-  '') archive=linked-tools.tgz; client=linked-fori ;;
+  ''|--pack-linked) archive=linked-tools.tgz; client=linked-fori ;;
   --release) archive=release-tools.tgz; client=fori ;;
   *) exit 2 ;;
 esac
 work=$HOME/fori-work
 stage=$(mktemp -d "$RUNNER_TEMP/upkeep.XXXXXXXX")
-tar -xzf "$archive" -C "$stage" git-prefix "$client"
+# Darwin's Git also depends on the local package manager's libraries.
+local_git=false
+if [[ $client == linked-fori && ${UPKEEP_SYSTEM:-Linux} == Darwin ]]; then
+  local_git=true
+fi
+if [[ ${1:-} == --pack-linked ]]; then
+  test -x "$FORI"
+  cp -L "$FORI" "$stage/$client"
+  if $local_git; then
+    tar -czf "$archive" -C "$stage" "$client"
+  else
+    printf '%s' "$HOME" | git hash-object --stdin > "$stage/git-prefix"
+    tar -czf "$archive" -C "$stage" git-prefix "$client" -C "$work" upstream-install
+  fi
+  exit 0
+fi
+if $local_git; then
+  tar -xzf "$archive" -C "$stage" "$client"
+else
+  tar -xzf "$archive" -C "$stage" git-prefix "$client"
+  prefix=$(printf '%s' "$HOME" | git hash-object --stdin)
+  [[ $(<"$stage/git-prefix") == "$prefix" ]] || local_git=true
+fi
 [[ -f $stage/$client && ! -L $stage/$client && -x $stage/$client ]]
-prefix=$(printf '%s' "$HOME" | git hash-object --stdin)
 test ! -L "$work/upstream-install"
-if [[ $(<"$stage/git-prefix") != "$prefix" || -e $work/upstream-install ]]; then
+if $local_git || [[ -e $work/upstream-install ]]; then
   echo 'local_git=true' >> "$GITHUB_OUTPUT"
 else
   mkdir -p "$work"
