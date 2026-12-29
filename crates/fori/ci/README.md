@@ -59,6 +59,17 @@ remains there, coordinate a controlled probe with the administrator. Check
 architecture, native build and interposition in `fori-ci/runner-smoke*`.
 Restore only verified pools and confirm the next jobs use the intended labels.
 
+## Check the hosted x64 comparison
+
+When ARM is primary, the additional hosted x64 overlap job needs two x64
+producers. `static-tools` supplies the same release executable and pinned
+Git used for faults and work counts. `overlap-hosted-tools` builds the
+interposable executable with its HTTP and TLS helpers at the same time.
+Neither producer waits for the ARM or Mac build. Check both downloads
+before interpreting a failed checkpoint. `FORI` must select the dynamic
+client for checkpoints; damage tests and size measurements still use the
+release link. A failed producer leaves the comparison incomplete.
+
 ## Recover only missing evidence
 
 Wait for the run to finish. Save the original job IDs, attempt, commit and

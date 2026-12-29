@@ -138,12 +138,85 @@ class CompatibilityClients(unittest.TestCase):
         rustc.write_text('#!/bin/sh\necho "host: $HOST_TRIPLE"\n')
         rustc.chmod(0o755)
 
-    def transfer(self, mode, host='native', success=True, *, system='macOS', cli=None):
+    def transfer(self, mode, host='native', success=True, *, system='macOS', cli=None, arch='X64'):
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'],
-                   HOST_TRIPLE=host, RUNNER_OS=system, FORI=str(cli or self.cli),
+                   HOST_TRIPLE=host, RUNNER_OS=system, RUNNER_ARCH=arch, FORI=str(cli or self.cli),
                    GITHUB_ENV=str(self.root / 'exports'))
         result = subprocess.run(['bash', SCRIPT, mode], env=env, cwd=self.root, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stderr)
+
+    def static_fixture(self):
+        host = 'x86_64-unknown-linux-gnu'
+        self.folder.parent.rename(self.target / host)
+        self.cli.unlink()
+        self.cli.symlink_to(f'../{host}/release/fori')
+        ci = self.target.parent / 'ci'
+        ci.mkdir()
+        shutil.copy(SCRIPT.with_name('static.sh'), ci)
+        readelf = self.root / 'readelf'
+        readelf.write_text('''#!/bin/sh
+set -eu
+test "$1" = -Whld
+if grep -q interposable "$2"; then echo INTERP; fi
+echo 'Type: DYN'
+echo GNU_RELRO
+echo BIND_NOW
+''')
+        readelf.chmod(0o755)
+        size = self.root / 'size'
+        size.write_text('#!/bin/sh\ntest -x "$1"\n')
+        size.chmod(0o755)
+        # Work-count consumers have no toolchain setup step.
+        (self.root / 'rustc').write_text('#!/bin/sh\nexit 1\n')
+        return host
+
+    def test_static_round_trip_needs_no_rust_and_only_packs_the_release_cli(self):
+        host = self.static_fixture()
+        self.transfer('pack-static', system='Linux')
+        members = subprocess.check_output(['tar', '-tf', 'fori.tar'], cwd=self.root, text=True)
+        self.assertEqual(members.splitlines(), ['target/release/fori', f'target/{host}/release/fori'])
+        shutil.rmtree(self.target)
+        self.transfer('restore-static', system='Linux')
+        self.assertEqual(self.cli.resolve(), self.target / host / 'release/fori')
+        self.assertEqual(self.cli.read_text(), 'fori')
+        self.assertFalse((self.root / 'exports').exists())
+        self.cli.write_text('existing')
+        self.transfer('restore-static', system='Linux', success=False)
+        self.assertEqual(self.cli.read_text(), 'existing')
+
+    def test_static_client_cannot_be_dynamic_or_come_from_another_platform(self):
+        self.static_fixture()
+        self.transfer('pack-static', success=False)
+        self.transfer('pack-static', system='Linux', arch='ARM64', success=False)
+        self.assertFalse((self.root / 'fori.tar').exists())
+        self.cli.write_text('interposable')
+        self.transfer('pack-static', system='Linux')
+        shutil.rmtree(self.target)
+        self.transfer('restore-static', system='Linux', arch='ARM64', success=False)
+        self.assertFalse(self.target.exists())
+        self.transfer('restore-static', system='Linux', success=False)
+        self.assertFalse((self.root / 'exports').exists())
+
+    def test_hosted_overlap_restores_dynamic_siblings_beside_an_untouched_static_cli(self):
+        host = self.static_fixture()
+        self.transfer('pack-static', system='Linux')
+        dynamic = self.target.with_name('target-dynamic')
+        folder = dynamic / host / 'release'
+        shutil.copytree(self.target / host / 'release', folder)
+        (folder / 'fori').write_text('interposable')
+        (self.root / 'rustc').write_text('#!/bin/sh\necho "host: $HOST_TRIPLE"\n')
+        self.transfer('pack-dynamic', host, system='Linux', cli=folder / 'fori')
+        shutil.rmtree(self.target)
+        shutil.rmtree(dynamic)
+        self.transfer('restore-static', system='Linux')
+        self.transfer('restore-dynamic', host, system='Linux')
+        self.assertEqual(self.cli.read_text(), 'fori')
+        self.assertTrue(self.cli.is_symlink())
+        self.assertEqual((folder / 'fori').read_text(), 'interposable')
+        self.assertEqual((self.root / 'exports').read_text(), f'FORI={folder}/fori\n')
+        for helper in ('fori-http', 'fori-tls'):
+            self.assertTrue(os.access(folder / helper, os.X_OK))
+            self.assertFalse(self.cli.resolve().with_name(helper).exists())
 
     def test_restores_resolved_cli_and_both_executable_helpers(self):
         self.transfer('pack')
