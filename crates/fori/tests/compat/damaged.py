@@ -87,10 +87,11 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument('--fori', required=True); p.add_argument('--upstream', required=True)
     for n, d in (('seconds', 50), ('seed', 0), ('jobs', 4), ('limit', 10), ('memory', 2048), ('commands', 6)): p.add_argument('--'+n, type=int, default=d)
     p.add_argument('--compare', action='store_true'); p.add_argument('--only', type=int); p.add_argument('--out', type=Path)
-    opts = p.parse_args(); found, done, end = [], 0, time.time()+opts.seconds
+    opts = p.parse_args(); found, done = [], 0
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()
         with cf.ThreadPoolExecutor(4) as pool: list(pool.map(lambda k: build(opts.upstream, base/'-'.join(k), *k), KINDS))
+        end = time.time()+opts.seconds
         if opts.only is not None: found = case(opts, base, opts.only); done = 1
         else:
             with cf.ThreadPoolExecutor(opts.jobs) as pool:
