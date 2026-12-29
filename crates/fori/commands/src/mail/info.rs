@@ -529,7 +529,7 @@ mod tests {
     fn flowed_text_unstuffs_without_joining_the_signature() -> Result<()> {
         let mail = Mail::for_am(b"Content-Type: text/plain; format=flowed; delsp=yes\n\n soft \nbreak\n-- \nend\n")?;
         assert_eq!(mail.message, b"softbreak\n-- \nend\n");
-        assert!(Mail::for_am(b"Subject: =?utf-8?q?a=00b?=\n\nmsg").is_err());
+        assert!(Mail::for_am(b"Subject: =?utf-8?q?a=00b?=\n\nmsg")?.invalid_subject);
         Ok(())
     }
     #[test]
