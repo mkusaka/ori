@@ -46,6 +46,8 @@ A row describes the named jobs only. A successful job does not certify the rest 
 
 | Commit and run | Observation |
 |---|---|
+| `cb29f51a`, [52548926282](https://github.com/mkusaka/ori/actions/runs/52548926282) | All 24 executed upkeep jobs passed. This does not cover the separate macOS upkeep run or injected writer errors. |
+| `21692056`, [52529389179](https://github.com/mkusaka/ori/actions/runs/52529389179) | All 17 executed jobs passed. No loss in 56,733 acknowledged operations across eight concurrent jobs on Linux arm64 and macOS, both hashes and reference backends. Strict `fsck` passed. Eight interruption jobs separately recovered 2,000 kills. |
 | `bafc5c0a`, [52519403205](https://github.com/mkusaka/ori/actions/runs/52519403205/job/162485159947) | Concurrent Linux arm64 SHA-256/reftable passed seeds 2002 and 2001 (230 and 203 epochs). This is not the original macOS environment. |
 | `a0bbd82d`, [52507757289](https://github.com/mkusaka/ori/actions/runs/52507757289/job/162447772427) | `send-pack` recovered both recorded sites. The job failed on migration close errors. [Another job](https://github.com/mkusaka/ori/actions/runs/52507757289/job/162447772358) missed a `pull` interruption. Recheck after the directory-close and interposition changes in `baacacf7`. |
 | `3e255b9f`, [52505310082](https://github.com/mkusaka/ori/actions/runs/52505310082/job/162437304859) | Linux arm64 random upkeep passed seeds 150–199, including SHA-256/files seed 159 with both `gc` modes, both repacks and both prune cutoffs. |

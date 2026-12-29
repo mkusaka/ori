@@ -412,6 +412,122 @@ def case(name, table=False):
     return register
 
 
+def contest(name, table=False):
+    """Stop each writer in turn, with each client in the stopped role."""
+    def register(fn):
+        for reverse in (False, True):
+            for candidate in (False, True):
+                label = name + ('-reverse' if reverse else '') + ('-fori' if candidate else '-git')
+
+                @case(label, table)
+                def run(r, reverse=reverse, candidate=candidate):
+                    def race(a, b, point, *held, both=False):
+                        first, peer = (b, a) if reverse else (a, b)
+                        r.overlap(first, point, peer, pause_candidate=candidate, held=held, success=(True, both))
+                    fn(r, race, reverse)
+        return fn
+    return register
+
+
+@contest('index-flags')
+def index_flags(r, race, reverse):
+    (r.root / 'one').write_text('changed')
+    race('add one', 'update-index --assume-unchanged two', 'rename /index', 'index.lock')
+    r.extra['flags'] = r.git('ls-files -v')
+    r.expect(r.git('show :one') == (b'one' if reverse else b'changed'), 'wrong staged content')
+    r.expect((b'h two' in r.extra['flags']) == reverse, 'wrong assume-unchanged bit')
+
+
+@contest('packed-delete')
+def packed_delete(r, race, reverse):
+    r.git('branch old')
+    r.git('tag stale')
+    r.git('pack-refs --all')
+    race('branch -D old', 'tag -d stale', 'rename packed-refs', 'packed-refs.lock')
+    r.expect(r.oid('old' if reverse else 'stale') == r.b, 'peer ref lost')
+    r.extra['packed'] = (r.dot / 'packed-refs').read_bytes()
+
+
+@contest('table-create', True)
+def table_create(r, race, reverse):
+    race('branch side', 'tag saved', 'rename tables.list', 'reftable/tables.list.lock')
+    r.expect(r.oid('saved' if reverse else 'side') == r.b, 'missing winner')
+
+
+@contest('config-unset')
+def config_unset(r, race, reverse):
+    r.git('config overlap.key old')
+    race('config overlap.key new', 'config --unset overlap.key', 'rename /config', 'config.lock')
+    r.extra['config'] = r.run('config --get-all overlap.key').stdout
+    r.expect(r.extra['config'] == (b'' if reverse else b'new\n'), 'wrong key')
+
+
+@contest('fetch-append-tag')
+def fetch_append_tag(r, race, reverse):
+    r.git('tag saved ' + r.a)
+    race('fetch --append . main', 'fetch --append . tag saved', 'append FETCH_HEAD', both=True)
+    r.extra['fetch'] = (r.dot / 'FETCH_HEAD').read_bytes().splitlines()
+    ids = [line.split(b'\t')[0].decode() for line in r.extra['fetch']]
+    r.expect(ids == ([r.b, r.a] if reverse else [r.a, r.b]), ids)
+
+
+@contest('depth-boundary')
+def depth_boundary(r, race, reverse):
+    r.git('clone -q . ../source')
+    r.git('remote add origin ../source')
+    race('fetch --depth=1 origin main', 'fetch --depth=2 origin main', 'rename /shallow', 'shallow.lock')
+    r.extra['shallow'] = (r.dot / 'shallow').read_bytes()
+    r.expect(r.extra['shallow'].strip().decode() == (r.a if reverse else r.b), 'wrong shallow boundary')
+    r.extra['fetch'] = (r.dot / 'FETCH_HEAD').read_bytes()
+
+
+@contest('sparse-rules')
+def sparse_rules(r, race, reverse):
+    r.git('sparse-checkout set --cone initial')
+    race('sparse-checkout set first', 'sparse-checkout add second', 'rename info/sparse-checkout',
+         'info/sparse-checkout.lock')
+    r.extra['rules'] = (r.dot / 'info/sparse-checkout').read_bytes()
+    r.expect(r.git('sparse-checkout list') == (b'initial\nsecond' if reverse else b'first'), 'wrong rules')
+
+
+@contest('registration-lock')
+def registration_lock(r, race, reverse):
+    r.git('worktree add --detach ../linked HEAD')
+    path = 'worktrees/linked/locked'
+    # Git creates the marker directly; fori links the completed reason into place.
+    gate = 'after-link ' if r.exe != GIT and r.name.endswith('-fori') else 'after-create '
+    race('worktree lock --reason a ../linked', 'worktree lock --reason b ../linked', gate + path, path)
+    r.extra['locked'] = (r.dot / path).read_bytes()
+    r.expect(r.extra['locked'].strip() == (b'b' if reverse else b'a'), 'wrong lock owner')
+    r.extra['linked'] = r.snapshot(r.base / 'linked')
+
+
+@contest('merge-finish')
+def merge_finish(r, race, reverse):
+    r.git('switch -qc side HEAD~')
+    side = r.commit('other')
+    r.git('switch -q main')
+    r.git('merge --no-commit side')
+    (r.dot / 'MERGE_MSG').write_text('right\n')
+    race('commit -qm left', 'merge --continue', 'rename refs/heads/main',
+         'refs/heads/main.lock', 'MERGE_HEAD', 'MERGE_MSG')
+    r.expect(r.git('log -1 --format=%s') == (b'right' if reverse else b'left'), 'wrong winner')
+    r.expect(r.oid('HEAD^2') == side and not list(r.dot.glob('MERGE_*')), 'bad merge state')
+
+
+@contest('sequence-start')
+def sequence_start(r, race, reverse):
+    r.commit('base')
+    r.git('switch -qc side')
+    r.commit('third')
+    r.commit('fourth')
+    r.git('switch -q main')
+    race('cherry-pick side~ side', 'revert --no-edit HEAD HEAD~', 'rename sequencer/todo',
+         'sequencer/todo.lock', 'sequencer/head')
+    r.expect(not (r.dot / 'sequencer').exists(), 'unfinished sequence')
+    r.expect(r.oid('HEAD^{tree}') == r.oid(('HEAD~4' if reverse else 'side') + '^{tree}'), 'wrong sequence tree')
+
+
 @case('stash-pop-pack')
 @case('stash-pop-expire-table', True)
 def stash_pop(r):

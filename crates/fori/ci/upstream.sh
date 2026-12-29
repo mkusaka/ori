@@ -26,4 +26,9 @@ if [[ ! -x $FORI_GIT ]]; then
   make -C "$ORI_WORK/upstream" -j2 install
 fi
 "$FORI_GIT" version --build-options
+helpers=$("$FORI_GIT" --exec-path)
+if [[ ! $helpers -ef $ORI_WORK/upstream-install/libexec/git-core || ! -x $helpers/git-submodule || ! -x $helpers/git-http-backend ]]; then
+  echo 'The cached Git helper directory does not match this installation.' >&2
+  exit 1
+fi
 echo "FORI_GIT=$FORI_GIT" >>"$GITHUB_ENV"
