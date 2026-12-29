@@ -165,7 +165,7 @@ fn refusal_does_not_touch_destinations() -> io::Result<()> {
         .env("GIT_TRACE2_EVENT", format!("af_unix:stream:{}", socket.display()))
         .env("GIT_TRACE", &path)
         .current_dir(&dir)
-        .args(["init", "--ref-format=files:///external-refs", "refused"])
+        .args(["init", "--object-storage-format=files:///external", "refused"])
         .output()?;
     let created = path.try_exists()?;
     let connected = listener.accept();
