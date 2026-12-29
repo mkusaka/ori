@@ -68,6 +68,16 @@ architecture and tool script hash. A failed-only rerun skips a successful
 planning job, so it cannot warm a missing cache. Check for a compatible
 entry from another plan before retrying those shares.
 
+For mixed and static-tool jobs, `transfer.sh` records the producer's OS,
+architecture and a hash of its home directory in `client-origin`. If the
+platform matches but the home directory changes, the consumer keeps the
+native clients and builds the pinned Git locally. Its helpers and templates
+must resolve inside the new installation. A different platform requires a
+fresh producer, not just a consumer retry. A missing marker, missing Git on
+a matching prefix, or an existing destination stops the restore. Older
+workflow revisions do not have this protection: check both runner labels
+and the Git helper path before relying on a cross-pool retry.
+
 If every failed job was an infrastructure loss or a dependent
 missing-result check, an authorized operator can rerun failed jobs once.
 For mixed failures, select only the interrupted job IDs in Actions; rerunning

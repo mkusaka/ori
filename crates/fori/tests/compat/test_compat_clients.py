@@ -10,6 +10,115 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[2] / 'ci/compat_clients.sh'
 
 
+class RunnerTransfer(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory(prefix='transfer ')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home = self.root / 'producer home'
+        self.work = self.home / 'fori-work'
+        self.git = self.work / 'upstream-install/bin/git'
+        self.git.parent.mkdir(parents=True)
+        self.executable(self.git)
+        self.client = self.root / 'release'
+        self.client.mkdir()
+        for binary in ('fori', 'fori-http', 'fori-tls'):
+            self.executable(self.client / binary)
+        self.executable(self.work / 'fori')
+        (self.work / 'stopped').mkdir()
+        self.executable(self.work / 'stopped/fori')
+        self.calls = self.root / 'calls'
+        setup = self.root / 'crates/fori/ci/upstream.sh'
+        setup.parent.mkdir(parents=True)
+        setup.write_text('''set -eu
+install=$HOME/fori-work/upstream-install
+if [[ ${1:-} == --verify ]]; then
+  test -x "$install/bin/git"
+  echo verify >> calls
+elif [[ -e $install ]]; then
+  test -x "$install/bin/git"
+  echo reuse >> calls
+else
+  echo build >> calls
+  mkdir -p "$install/bin"
+  echo local > "$install/bin/git"
+  chmod +x "$install/bin/git"
+fi
+''')
+
+    @staticmethod
+    def executable(path):
+        path.write_text(path.name)
+        path.chmod(0o755)
+
+    def transfer(self, *args, home=None, success=True):
+        result = subprocess.run(['bash', SCRIPT.with_name('transfer.sh'), *args], cwd=self.root,
+                                env=dict(os.environ, HOME=str(home or self.home), RUNNER_TEMP=str(self.root)),
+                                capture_output=True)
+        self.assertEqual(result.returncode == 0, success, result.stderr)
+
+    def test_all_consumers_restore_only_local_prefix_git(self):
+        layouts = {'upstream.tar': (), 'clients.tar': ('fori',), 'writers.tar': ('fori', 'stopped/fori'),
+                   'io.tar': ('fori', 'fori-http'), 'release.tar': ('fori', 'fori-http', 'fori-tls')}
+        for name, files in layouts.items():
+            source = ('-C', self.client) if 'fori-http' in files else ()
+            self.transfer('pack', name, *source, *files)
+        self.work.rename(self.root / 'old')
+        for name, files in layouts.items():
+            sequence = name == 'clients.tar'
+            mode = 'restore-sequence' if sequence else 'restore'
+            for home in (self.home, self.root / ('consumer ' + name)):
+                with self.subTest(archive=name, home=home):
+                    home.mkdir(exist_ok=True)
+                    work = home / 'fori-work'
+                    self.calls.write_text('')
+                    self.transfer(mode, name, home=home)
+                    self.assertEqual((work / 'upstream-install/bin/git').read_text().strip(),
+                                     'git' if home == self.home else 'local')
+                    calls = [] if home == self.home else ['build']
+                    if sequence:
+                        calls.append('verify')
+                    self.assertEqual(self.calls.read_text().splitlines(), calls or ['reuse'])
+                    for binary in files:
+                        self.assertTrue(os.access(work / binary, os.X_OK))
+                        self.assertEqual((work / binary).read_text(), Path(binary).name)
+                    if home == self.home:
+                        work.rename(self.root / ('restored ' + name))
+
+    def test_restore_does_not_overlay_an_existing_installation(self):
+        self.transfer('pack', 'clients.tar', 'fori')
+        self.git.write_text('existing')
+        self.transfer('restore-sequence', 'clients.tar', success=False)
+        self.assertEqual(self.git.read_text(), 'existing')
+        self.assertFalse(self.calls.exists())
+
+    def test_incomplete_producer_is_not_a_cache_miss(self):
+        self.git.unlink()
+        self.transfer('pack', 'clients.tar', 'fori', success=False)
+        self.assertFalse((self.root / 'clients.tar').exists())
+        old = self.root / 'old'
+        self.work.rename(old)
+        platform = subprocess.check_output(['uname', '-sm'], text=True)
+        for marker in (None, platform + 'invalid', 'other platform\n' + '0' * 40):
+            files = ['fori']
+            if marker is not None:
+                (old / 'client-origin').write_text(marker)
+                files.append('client-origin')
+            subprocess.run(['tar', '-cf', 'clients.tar', '-C', 'old', *files], cwd=self.root, check=True)
+            self.transfer('restore-sequence', 'clients.tar', success=False)
+            self.assertFalse(self.work.exists())
+        self.assertFalse(self.calls.exists())
+
+    def test_matching_origin_with_missing_git_fails_instead_of_rebuilding(self):
+        self.transfer('pack', 'writers.tar', 'fori')
+        self.work.rename(self.root / 'old')
+        subprocess.run(['tar', '-xf', 'writers.tar', '-C', 'old', 'client-origin'], cwd=self.root, check=True)
+        subprocess.run(['tar', '-cf', 'writers.tar', '-C', 'old', 'client-origin', 'fori'],
+                       cwd=self.root, check=True)
+        self.transfer('restore', 'writers.tar', success=False)
+        self.assertFalse(self.calls.exists())
+
+
 class CompatibilityClients(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()

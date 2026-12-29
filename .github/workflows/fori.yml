@@ -403,7 +403,7 @@ jobs:
         run: |
           host=$(rustc -vV | awk '/^host:/ {print $2}')
           tar -cf fori.tar -C crates/fori target/release/fori "target/$host/release/fori"
-          tar -cf upstream.tar -C "$HOME/fori-work" upstream-install
+          bash crates/fori/ci/transfer.sh pack upstream.tar
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: static-tools
@@ -428,10 +428,7 @@ jobs:
           tar -xf fori.tar -C crates/fori
           test -x "$FORI"
           bash crates/fori/ci/static.sh "$FORI"
-          mkdir -p "$HOME/fori-work"
-          tar -xf upstream.tar -C "$HOME/fori-work"
-          test -x "$HOME/fori-work/upstream-install/bin/git"
-          bash crates/fori/ci/upstream.sh
+          bash crates/fori/ci/transfer.sh restore upstream.tar
       - name: Upstream recovery control
         shell: bash
         run: python3 crates/fori/tests/compat/faults.py --upstream "$FORI_GIT" --fori "$FORI_GIT" 2>&1 | tee faults.txt
