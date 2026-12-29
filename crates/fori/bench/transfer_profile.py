@@ -48,6 +48,15 @@ def events(cmd, root, data):
     return rows
 
 
+def repeated_bytes(ranges):
+    # Subtract the union once, regardless of process or order.
+    end = repeated = 0
+    for start, stop in sorted(ranges):
+        repeated += max(0, min(end, stop) - start)
+        end = max(end, stop)
+    return repeated
+
+
 def fetch_reads(lines, receiver):
     # A server pack can have the same basename. Count only the receiver's descriptors.
     reads = (line.lstrip() for line in lines if ' pread64(' in line or '<... pread64 resumed>' in line)
@@ -64,12 +73,16 @@ def fetch_reads(lines, receiver):
         totals[file.suffix]['calls'] += 1
         totals[file.suffix]['bytes'] += size
         spans[file].append((start, start + size))
-    # Subtract each file's union of returned ranges, regardless of process or order.
+    # Isolate overlapping large copies without assuming pread size == window size.
+    large = dict(calls=0, bytes=0, repeated_bytes=0)
     for file, ranges in spans.items():
-        end = 0
-        for start, stop in sorted(ranges):
-            totals[file.suffix]['repeated_bytes'] += max(0, min(end, stop) - start)
-            end = max(end, stop)
+        totals[file.suffix]['repeated_bytes'] += repeated_bytes(ranges)
+        if file.suffix == '.pack':
+            scans = [(a, b) for a, b in ranges if b - a > 4096]
+            large['calls'] += len(scans)
+            large['bytes'] += sum(b - a for a, b in scans)
+            large['repeated_bytes'] += repeated_bytes(scans)
+    totals['.pack']['over_4k'] = large
     return totals
 
 

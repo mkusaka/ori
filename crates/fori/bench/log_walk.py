@@ -157,6 +157,10 @@ def main():
         folder.mkdir()
         with contextlib.chdir(folder):
             delta_headers.check_batches(root, out, binary, args.check)
+        folder = root / 'streams'
+        folder.mkdir()
+        with contextlib.chdir(folder):
+            delta_headers.check_streams(root, out, binary, args.check)
         for padding in (512, 2000):
             folder = root / str(padding)
             folder.mkdir()
