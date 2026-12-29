@@ -33,6 +33,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
     let mut iter = args.iter().map(|s| s.as_bytes()).peekable();
     let (mut name, mut branch, mut force) = (None, None, false);
     let mut clone = crate::clone::modules::Policy::default();
+    let mut storage = b"files".as_slice();
     let mut progress = false;
     let mut references = crate::clone::modules::References::default();
     while let Some(&arg) = iter.peek() {
@@ -48,10 +49,19 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
             a if let Some(value) = a.strip_prefix(b"--reference=") => {
                 references.paths = vec![OsStr::from_bytes(value).into()];
             }
-            b"-b" | b"--branch" | b"--name" | b"--ref-storage-format" | b"--depth" | b"--reference" => {
+            a if let Some(value) = a.strip_prefix(b"--object-storage-format=") => storage = value,
+            b"-b"
+            | b"--branch"
+            | b"--name"
+            | b"--ref-storage-format"
+            | b"--object-storage-format"
+            | b"--depth"
+            | b"--reference" => {
                 iter.next();
                 let Some(value) = iter.next() else { return Ok(ExitStatus::Usage) };
-                if arg == b"--reference" {
+                if arg == b"--object-storage-format" {
+                    storage = value;
+                } else if arg == b"--reference" {
                     references.paths = vec![OsStr::from_bytes(value).into()];
                 } else if arg == b"--depth" {
                     clone.depth = Some(crate::transfer::shallow::number(value)?);
@@ -77,6 +87,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
         }
         iter.next();
     }
+    super::check_object_storage(storage)?;
     let Some(url) = iter.next() else { return Err(Error::unsupported("submodule add usage")) };
     let explicit = iter.next();
     let path = explicit.unwrap_or_else(|| {

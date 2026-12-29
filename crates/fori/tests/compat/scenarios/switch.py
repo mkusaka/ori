@@ -2735,6 +2735,88 @@ def module_retained_command(r):
     assert (r.root / 'sub/called').is_file()
 
 
+def module_storage(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    url = '../child'
+    yield step(*permit, 'submodule', 'add', '--object-storage-format=files://outside', url, 'other')
+    assert not (r.root / 'other').exists() and not (r.root / '.git/modules/other').exists()
+    yield step(*permit, 'submodule', 'add', '--object-storage-format', 'files', url, 'other')
+    r.setup('commit', '-qm', 'other')
+    r.setup('clone', '-q', r.root.as_uri(), '../copy')
+    update = ('-C', '../copy', *permit, 'submodule', 'update', '--init')
+    yield step(*update, '--object-storage-format=garbage')
+    assert not (r.base / 'copy/.git/modules').exists()
+    yield step(*update, '--object-storage-format=files')
+    assert (r.base / 'copy/.git/modules/other/objects/pack').is_dir()
+    assert (r.base / 'copy/other/a').read_bytes() == b'two'
+
+
+def module_filter_only(r):
+    registered_child(r)
+    src = ('-C', '../child')
+    r.setup(*src, 'config', 'uploadpack.allowFilter', 'true')
+    r.setup(*src, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+    r.setup('clone', '-q', '--filter=blob:none', '--no-checkout', (r.base / 'child').as_uri(), '../filtered')
+    client = ('-C', '../filtered')
+    r.setup(*client, 'config', '--unset-all', 'remote.origin.promisor')
+    assert r.setup(*client, 'config', 'remote.origin.partialclonefilter') == b'blob:none\n'
+    assert r.call(r.git, [*client, 'config', 'extensions.partialclone'])[0] == 1
+    oid = r.setup(*src, 'rev-parse', 'HEAD:a').strip()
+    missing = (*client, 'rev-list', '--objects', '--missing=print', 'HEAD')
+    assert b'?' + oid in r.setup(*missing).splitlines()
+    config = r.base / 'filtered/.git/config'
+    before = config.read_bytes()
+    yield step(*client, 'cat-file', '-p', oid.decode())
+    assert b'?' + oid not in r.setup(*missing).splitlines()
+    assert config.read_bytes() == before
+
+
+def recommended_children(r):
+    registered_child(r)
+    r.setup('-c', 'protocol.file.allow=always', 'submodule', 'add', '--name', 'full', '../child', 'other')
+    r.setup('config', '-f', '.gitmodules', 'submodule.sub.shallow', 'true')
+    r.setup('config', '-f', '.gitmodules', 'submodule.full.shallow', 'false')
+    r.setup('commit', '-qam', 'recommend depth for one child')
+
+
+def module_recommended_clone(r):
+    recommended_children(r)
+    r.setup('-C', '../child', 'branch', 'side', 'HEAD^')
+    yield step('-c', 'protocol.file.allow=always', 'clone', '-q', '--recurse-submodules', r.root.as_uri(), '../copy')
+    assert r.setup('-C', '../copy/sub', 'rev-parse', 'origin/side') == r.setup('-C', '../child', 'rev-parse', 'side')
+    for path, count in [('sub', b'1\n'), ('other', b'2\n')]:
+        assert r.setup('-C', '../copy/' + path, 'rev-list', '--count', 'HEAD') == count
+        assert (r.base / 'copy' / path / 'a').read_bytes() == b'two'
+
+
+def module_recommended_update(r):
+    recommended_children(r)
+    for dest, options, count in [('honor', ('--depth=2',), b'1\n'),
+                                 ('ignore', ('--recommend-shallow', '--no-recommend-shallow'), b'2\n')]:
+        r.setup('clone', '-q', r.root.as_uri(), '../' + dest)
+        yield step('-C', '../' + dest, '-c', 'protocol.file.allow=always', 'submodule', 'update', '-q', '--init', *options)
+        assert r.setup('-C', '../' + dest + '/sub', 'rev-list', '--count', 'HEAD') == count
+        assert r.setup('-C', '../' + dest + '/other', 'rev-list', '--count', 'HEAD') == b'2\n'
+
+
+def module_recommended_pin(r):
+    registered_child(r)
+    r.setup('config', '-f', '.gitmodules', 'submodule.sub.shallow', 'true')
+    r.setup('commit', '-qam', 'recommend shallow')
+    r.setup('-C', '../child', 'commit', '--allow-empty', '-qm', 'advance')
+    r.setup('init', '-q', '../outer')
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('-C', '../outer', *permit, 'submodule', 'add', '-q', '../repo', 'middle')
+    r.setup('-C', '../outer', 'commit', '-qm', 'middle')
+    r.setup('clone', '-q', (r.base / 'outer').as_uri(), '../copy')
+    yield step('-C', '../copy', *permit, 'submodule', 'update', '--init', '--recursive', '-q')
+    leaf = ('-C', '../copy/middle/sub')
+    assert r.setup(*leaf, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+    assert r.setup(*leaf, 'rev-list', '--count', 'HEAD') == b'2\n'
+    assert r.setup(*leaf, 'rev-parse', '--is-shallow-repository') == b'true\n'
+
+
 def module_shallow(r):
     registered_child(r)
     r.setup('clone', '../repo', '../copy')
@@ -3253,6 +3335,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.relocated-child': module_relocated,
          'submodule.forced-readd': module_readd,
          'submodule.retained-command': module_retained_command,
+         'submodule.storage': module_storage,
+         'submodule.filter-only': module_filter_only,
+         'submodule.recommended-clone': module_recommended_clone,
+         'submodule.recommended-update': module_recommended_update,
+         'submodule.recommended-pin': module_recommended_pin,
          'submodule.shallow-child': module_shallow,
          'submodule.shallow-pin': module_shallow_pin,
          'submodule.update-merge': lambda r: module_update_strategy(r, 'merge'),

@@ -112,6 +112,17 @@ pub(crate) struct Policy {
     pub(crate) filter: Option<fori_net::protocol::BlobFilter>,
 }
 
+pub(crate) fn recommends_shallow(cfg: &Config, name: &[u8]) -> Result<bool> {
+    if let Ok(name) = std::str::from_utf8(name) {
+        return cfg.boolean(&format!("submodule.{name}.shallow"), false);
+    }
+    let key = [b"submodule.".as_slice(), name, b".shallow"].concat();
+    match cfg.entries().rev().find(|(_, k, _)| *k == key) {
+        Some((_, _, value)) => fori_repo::config_boolean(value),
+        None => Ok(false),
+    }
+}
+
 pub(super) fn populate<H: HashKind>(
     ctx: &mut Context<'_>,
     base: &[u8],
@@ -251,7 +262,7 @@ pub(super) fn populate<H: HashKind>(
         if let Some(branch) = &branch {
             fori_refs::RefName::qualified(&[b"refs/heads/".as_slice(), branch].concat())?;
         }
-        let target = if policy.remote { Target::Remote(branch) } else { Target::Pinned(link.id) };
+        let target = if policy.remote { Target::Remote(branch) } else { Target::Pinned(link.id, policy.depth) };
         let mut args = Vec::new();
         if let Some(mode) = strategy {
             for objects in &alternates {
@@ -276,6 +287,7 @@ pub(super) fn populate<H: HashKind>(
             }
         }
         tasks.push(Job {
+            shallow: recommends_shallow(&cfg, name)?,
             config,
             key,
             url,
@@ -387,6 +399,7 @@ pub(super) fn jobs(raw: &[u8]) -> Result<usize> {
 }
 
 struct Job<'a, H: HashKind> {
+    shallow: bool,
     config: Config,
     key: Vec<u8>,
     url: Vec<u8>,
@@ -410,7 +423,7 @@ impl<H: HashKind> Job<'_, H> {
             (self.dest, self.admin, Some(&self.public)),
             quiet,
             self.target,
-            policy,
+            if self.shallow { Policy { depth: std::num::NonZeroU32::new(1), ..policy } } else { policy },
             self.args,
         )?;
         let checked =
@@ -444,12 +457,42 @@ pub(crate) fn checkout<'a, H: HashKind>(
     if references.dissociate {
         args.push("--dissociate".into());
     }
-    install(standalone, url, (dest, admin, None), quiet, target.map_or(Target::None, Target::Pinned), policy, args)
+    let target = target.map_or(Target::None, |id| Target::Pinned(id, None));
+    install(standalone, url, (dest, admin, None), quiet, target, policy, args)
+}
+
+// A recommendation limits the initial clone, not the fetch for a missing pin.
+pub(crate) fn fetch_pin<H: HashKind>(
+    child: &mut Context<'_>,
+    target: fori_core::Id<H>,
+    depth: Option<std::num::NonZeroU32>,
+    quiet: bool,
+    no_fetch: bool,
+) -> Result<()> {
+    if child.objects::<H>()?.contains(&target)? {
+        return Ok(());
+    }
+    if no_fetch {
+        return Err(Error::unsupported("shallow pin requires a separate fetch"));
+    }
+    let mut args = vec![OsString::from("--no-recurse-submodules")];
+    if let Some(depth) = depth {
+        args.push(format!("--depth={depth}").into());
+    }
+    if quiet {
+        args.push("--quiet".into());
+    }
+    let remote = child.repo.config.get("clone.defaultremotename").unwrap_or(b"origin");
+    args.extend([OsStr::from_bytes(remote).to_owned(), target.to_string().into()]);
+    if crate::fetch::run(child, &args)? != ExitStatus::Success {
+        return Err(Error::invalid("Direct fetching of that commit failed."));
+    }
+    Ok(())
 }
 
 enum Target<H: HashKind> {
     None,
-    Pinned(fori_core::Id<H>),
+    Pinned(fori_core::Id<H>, Option<std::num::NonZeroU32>),
     Remote(Option<Vec<u8>>),
 }
 
@@ -471,6 +514,9 @@ fn install<'a, H: HashKind>(
     }
     if policy.single {
         args.push("--single-branch".into());
+    } else if public.is_some() && policy.depth.is_some() {
+        // Recursive clone propagates its own branch policy even when only the child is shallow.
+        args.push("--no-single-branch".into());
     }
     if let Some(refs) = policy.refs {
         args.push("--ref-storage-format".into());
@@ -521,7 +567,12 @@ fn install<'a, H: HashKind>(
     crate::effects::gitlink::relativize(&child.repo)?;
     let target = match target {
         Target::None => return Ok(child),
-        Target::Pinned(id) => id,
+        Target::Pinned(id, fetch_depth) => {
+            if public.is_some() && policy.depth.is_some() {
+                fetch_pin(&mut child, id, fetch_depth, quiet, false)?;
+            }
+            id
+        }
         Target::Remote(None) => crate::revision::head::<H>(&child.repo.layout)?
             .id
             .ok_or_else(|| Error::invalid("unborn submodule remote HEAD"))?,
