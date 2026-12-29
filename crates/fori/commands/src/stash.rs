@@ -622,6 +622,7 @@ fn create_inner<H: HashKind>(
             base.tree,
             |ctx, work_tree, index_tree| {
                 let saved = save_index(index_tree)?;
+                let Some(work_tree) = work_tree else { return Ok(None) };
                 let stash = commit(&objects, work_tree, &[id, saved], &ident, &summary)?;
                 save(ctx, store, stash, &summary)?;
                 *recovery = Some(Recovery::new("stash@{0}", stash));
@@ -632,7 +633,11 @@ fn create_inner<H: HashKind>(
                     args
                 }))
             },
-        );
+        )
+        .map(|status| match status {
+            ExitStatus::Failure if op == b"push" => ExitStatus::Fatal,
+            other => other,
+        });
     }
     if push && !exact {
         crate::checkout_index::preflight_tree(ctx, &objects, base.tree)?;

@@ -88,12 +88,74 @@ fn removed_registration_does_not_unlink_a_new_lock() -> Test {
 }
 
 #[test]
+fn moved_locks_follow_the_open_directory_and_inode() -> Test {
+    let root = std::env::temp_dir().join(format!("fori-moved-locks-{}", std::process::id()));
+    let old = root.join("old");
+    let new = root.join("new");
+    fs::create_dir_all(&old)?;
+    let index = Lock::take(&old.join("index"), FileMode::Normal)?.close()?;
+    let head = Lock::take(&old.join("HEAD"), FileMode::Normal)?;
+    let hook = Lock::take(&old.join("next-index"), FileMode::Normal)?.close()?;
+    fs::write(old.join("edited"), b"hook")?;
+    fs::rename(old.join("edited"), hook.editable_path())?;
+    drop(hook);
+    assert!(!old.join("next-index.lock").exists());
+    fs::rename(&old, &new)?;
+    fs::create_dir(&old)?;
+    fs::write(old.join("index.lock"), b"new owner")?;
+    fs::rename(new.join("HEAD.lock"), new.join("saved"))?;
+    fs::write(new.join("HEAD.lock"), b"foreign")?;
+    assert!(index.commit().is_err());
+    drop(head);
+    assert!(!new.join("index.lock").exists());
+    assert_eq!(fs::read(old.join("index.lock"))?, b"new owner");
+    assert_eq!(fs::read(new.join("HEAD.lock"))?, b"foreign");
+    fs::remove_dir_all(root)?;
+    // Exhaust the shared pin budget only after testing the pinned case.
+    search_only_and_reopened_lock_directories()
+}
+
+fn search_only_and_reopened_lock_directories() -> Test {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("fori-search-locks-{}", std::process::id()));
+    let dir = root.join("dir");
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o300))?;
+    let mut held = Vec::new();
+    for n in 0..16 {
+        held.push(Lock::take(&dir.join(n.to_string()), FileMode::Normal)?.close()?);
+    }
+    let last = held.pop().ok_or("missing lock")?;
+    fs::rename(last.path(), dir.join("saved"))?;
+    fs::write(last.path(), b"foreign")?;
+    assert!(last.unlock().is_err());
+    assert_eq!(fs::read(dir.join("15.lock"))?, b"foreign");
+    held.pop().ok_or("missing lock")?.unlock()?;
+    assert!(!dir.join("14.lock").exists());
+    let moved = held.pop().ok_or("missing lock")?;
+    drop(held);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    let new = root.join("moved");
+    fs::rename(&dir, &new)?;
+    fs::create_dir(&dir)?;
+    fs::hard_link(new.join("13.lock"), moved.path())?;
+    drop(moved);
+    assert!(dir.join("13.lock").exists() && new.join("13.lock").exists());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn signal_cleanup() -> Test {
     if let Some(dir) = std::env::var_os("FORI_TEST_SIGNAL_DIR") {
         let dir = std::path::Path::new(&dir);
         let _closed = Lock::take(&dir.join("index"), FileMode::Normal)?.close()?;
         let _temp = TempFile::new(dir, FileMode::Private)?;
         let _open = Lock::take(&dir.join("ref"), FileMode::Normal)?;
+        let mut batch = Vec::new();
+        for n in 0..16 {
+            batch.push(Lock::take(&dir.join(n.to_string()), FileMode::Normal)?.close()?);
+        }
         signal_hook::low_level::raise(std::env::var("FORI_TEST_SIGNAL")?.parse()?)?;
         std::thread::sleep(std::time::Duration::from_secs(5));
         return Err("signal ignored".into());

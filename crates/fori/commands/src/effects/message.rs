@@ -31,6 +31,12 @@ impl Message {
         Ok(Self { name, path })
     }
 
+    pub(crate) fn patch(dir: &Path, text: &[u8]) -> Result<fori_core::ClosedTemp> {
+        let mut file = TempFile::create(dir.join("addp-hunk-edit.diff"), FileMode::Private)?;
+        file.write_all(text).map_err(|e| Error::io("write", file.path(), e))?;
+        file.close()
+    }
+
     pub(crate) fn discard_tag(ctx: &Context<'_>) {
         let _ = std::fs::remove_file(Self::new(ctx, "TAG_EDITMSG").path);
     }

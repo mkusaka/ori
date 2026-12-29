@@ -118,14 +118,14 @@ fn pair(bytes: &mut Vec<u8>, name: &str, field: &str, value: &[u8]) -> Result<()
     Ok(())
 }
 
-// A sibling rename preserves relative gitfiles at every depth, but each
-// populated repository still needs a new core.worktree backlink.
+// Snapshot every populated gitfile before moving the enclosing directory.
 fn backlinks<H: HashKind>(
-    repo: &Repository,
+    repo: Repository,
     root: &std::path::Path,
     destination: &std::path::Path,
     depth: u8,
     edits: &mut std::collections::BTreeMap<std::path::PathBuf, sync::Edits>,
+    pointers: &mut Vec<(crate::effects::gitlink::Backlink, Repository, std::path::PathBuf)>,
 ) -> Result<()> {
     use super::children::{Check, Child};
     let admin = &repo.layout.git_dir;
@@ -141,21 +141,22 @@ fn backlinks<H: HashKind>(
     if edits.insert(admin.join("config"), changes).is_some() {
         return Err(Error::invalid("overlapping submodule repositories"));
     }
-    if !admin.join("modules").try_exists().map_err(|e| Error::io("inspect", admin, e))? {
-        return Ok(());
-    }
-    let manifest = mapping::read(root)?.ok_or_else(|| Error::unsupported("missing nested manifest"))?;
-    let snapshot = Snapshot::<H>::read(&repo.layout.index_file)?;
-    let modules: std::collections::BTreeMap<_, _> = mapping::by_path(&manifest)?.into_iter().collect();
-    for (path, module) in modules {
-        if !snapshot.index.cursor().get(path, 0)?.is_some_and(|entry| entry.mode == 0o160000) {
-            return Err(Error::unsupported("untracked nested mapping"));
+    let pin = crate::effects::gitlink::Backlink::capture(&repo)?;
+    if admin.join("modules").try_exists().map_err(|e| Error::io("inspect", admin, e))? {
+        let manifest = mapping::read(root)?.ok_or_else(|| Error::unsupported("missing nested manifest"))?;
+        let snapshot = Snapshot::<H>::read(&repo.layout.index_file)?;
+        let modules: std::collections::BTreeMap<_, _> = mapping::by_path(&manifest)?.into_iter().collect();
+        for (path, module) in modules {
+            if !snapshot.index.cursor().get(path, 0)?.is_some_and(|entry| entry.mode == 0o160000) {
+                return Err(Error::unsupported("untracked nested mapping"));
+            }
+            if let Some(dir) = foreach::populated(&repo, root, path, module.name)? {
+                let child = Child::open(&dir, H::FORMAT, &[], Check::Exclusive)?.repo;
+                backlinks::<H>(child, &dir, &destination.join(OsStr::from_bytes(path)), depth + 1, edits, pointers)?;
+            }
         }
-        if let Some(dir) = foreach::populated(repo, root, path, module.name)? {
-            let child = Child::open(&dir, H::FORMAT, &[], Check::Exclusive)?.repo;
-            backlinks::<H>(&child, &dir, &destination.join(OsStr::from_bytes(path)), depth + 1, edits)?;
-        }
     }
+    pointers.push((pin, repo, destination.to_owned()));
     Ok(())
 }
 
@@ -164,13 +165,10 @@ pub(crate) fn move_link<H: HashKind>(
     base: Snapshot<H>,
     mut edits: Updates<H>,
     links: &[(Vec<u8>, Vec<u8>)],
-    rename: impl FnOnce() -> Result<()>,
+    rename: impl FnOnce() -> Result<Vec<(Vec<u8>, fori_index::StatData)>>,
 ) -> Result<ExitStatus> {
     use super::children::{Check, Child};
-    use crate::effects::{
-        gitlink::Pointer,
-        submodule::{Configs, Manifest},
-    };
+    use crate::effects::submodule::{Configs, Manifest};
     let root = ctx.root()?;
     if ctx.repo.config.boolean("core.sparsecheckout", false)? {
         return Err(Error::unsupported("sparse submodule move"));
@@ -194,6 +192,7 @@ pub(crate) fn move_link<H: HashKind>(
     let mut after = before.to_vec();
     let mut pointers = Vec::new();
     let mut relocations = Vec::new();
+    let mut refresh = Vec::new();
     let mut missing = Vec::new();
     let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
     if manifest.is_some_and(|m| m.mode != 0o100644)
@@ -230,12 +229,12 @@ pub(crate) fn move_link<H: HashKind>(
                 if !tree.inspect_removals(source, |_, _| false)? {
                     return Err(Error::invalid("gitlink directory changed"));
                 }
-                rename()?;
+                let stats = rename()?;
                 eprintln!(
                     "warning: Could not find section in .gitmodules where path={}",
                     String::from_utf8_lossy(from)
                 );
-                Ok(Vec::new())
+                Ok(stats)
             })?;
             return Ok(ExitStatus::Success);
         };
@@ -256,18 +255,12 @@ pub(crate) fn move_link<H: HashKind>(
                 return Err(Error::unsupported("embedded repository with nested or external storage"));
             }
         } else {
-            let prior = changes.len();
-            backlinks::<H>(&child, &dir, &destination, 0, &mut changes)?;
-            if changes.len() > prior + 1 && dir.parent() != destination.parent() {
-                return Err(Error::unsupported("moving nested submodules to a different parent"));
+            // Atomic gitfile replacement changes the containing directory mtime.
+            // Carry forward a matching cache field, never bless a stale one.
+            if tree.stat(RepoPath::new(from)?)?.is_some_and(|s| s.stat.mtime == link.stat.mtime) {
+                refresh.push((dest, link.stat));
             }
-        }
-        if !embedded {
-            let pin = Pointer::pin(&child)?;
-            if dir.parent() != destination.parent() {
-                relocations.push(pin.relocated(&child, &destination)?);
-            }
-            pointers.push((pin, child));
+            backlinks::<H>(child, &dir, &destination, 0, &mut changes, &mut pointers)?;
         }
         if let Some(module) = module {
             let name = std::str::from_utf8(module.name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
@@ -289,21 +282,34 @@ pub(crate) fn move_link<H: HashKind>(
         .map(|(_, mode)| Manifest::prepare(root, before, mode.clone(), &after))
         .transpose()?;
     let config = Configs::sync(&changes)?;
+    for (pin, child, destination) in &pointers {
+        let source = child.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
+        let admin = &child.layout.git_dir;
+        if crate::rev_parse::relative(source, admin) != crate::rev_parse::relative(destination, admin) {
+            relocations.push(pin.relocated(child, destination)?);
+        }
+    }
     let mut moved = false;
     checked
         .publish_paths(ctx, || {
-            for (pin, child) in pointers {
-                pin.verify(&child)?;
+            for (pin, child, _) in &pointers {
+                pin.verify(child)?;
             }
             if manifest.is_some() {
                 objects.write(ObjectKind::Blob, &after)?;
             }
-            rename()?;
+            let mut stats = rename()?;
             moved = true;
             for write in relocations {
                 write()?;
             }
             config.publish()?;
+            for (dest, mut cached) in refresh {
+                if let Some(actual) = tree.stat(RepoPath::new(dest)?)? {
+                    cached.mtime = actual.stat.mtime;
+                    stats.push((dest.to_vec(), cached));
+                }
+            }
             for from in missing {
                 eprintln!(
                     "warning: Could not find section in .gitmodules where path={}",
@@ -311,12 +317,13 @@ pub(crate) fn move_link<H: HashKind>(
                 );
             }
             let Some(manifest) = manifest else {
-                return Ok(Vec::new());
+                return Ok(stats);
             };
             manifest.publish()?;
             let actual =
                 tree.stat(RepoPath::new(b".gitmodules")?)?.ok_or_else(|| Error::invalid("missing .gitmodules"))?;
-            Ok(vec![(b".gitmodules".to_vec(), actual.stat)])
+            stats.push((b".gitmodules".to_vec(), actual.stat));
+            Ok(stats)
         })
         .inspect_err(|_| {
             if moved {

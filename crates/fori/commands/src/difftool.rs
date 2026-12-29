@@ -21,6 +21,7 @@ enum Start<'a> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let original = args;
     let mut start = None;
     let mut directory = false;
     let mut links = true;
@@ -44,6 +45,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 break;
             }
             b"--tool-help" => return crate::mergetool::help(ctx, "difftool"),
+            b"--no-index" => return crate::difftool_helper::repository_files(ctx, original),
             b"-d" | b"--dir-diff" => directory = true,
             b"--no-dir-diff" => directory = false,
             b"--symlinks" => links = true,

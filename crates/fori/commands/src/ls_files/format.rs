@@ -11,6 +11,7 @@ pub(crate) enum Field {
     Type,
     Size(bool),
     Stage,
+    Eol(usize),
     Path,
 }
 
@@ -54,7 +55,10 @@ pub(crate) fn parse(mut raw: &[u8]) -> Result<Vec<Field>> {
             b"path" => Field::Path,
             b"objectsize" => Field::Size(false),
             b"objectsize:padded" => Field::Size(true),
-            _ => return Err(Error::unsupported("ls-files format field")),
+            b"eolinfo:index" => Field::Eol(0),
+            b"eolinfo:worktree" => Field::Eol(1),
+            b"eolattr" => Field::Eol(2),
+            _ => return Err(Error::invalid(format!("bad ls-files format: %({})", String::from_utf8_lossy(key)))),
         });
     }
     if !text.is_empty() {
@@ -69,6 +73,7 @@ pub(super) fn render<H: HashKind>(
     store: &ObjectStore<H>,
     path: &[u8],
     id: &[u8],
+    endings: [&str; 3],
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let kind = match entry.mode {
@@ -91,6 +96,7 @@ pub(super) fn render<H: HashKind>(
                 }
             }
             Field::Stage => out.push(b'0'.saturating_add(entry.stage)),
+            Field::Eol(i) => out.extend_from_slice(endings[*i].as_bytes()),
             Field::Path => out.extend_from_slice(path),
         }
     }

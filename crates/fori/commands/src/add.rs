@@ -41,7 +41,12 @@ struct Options<'a> {
     ignore_missing: bool,
     paths: Vec<&'a [u8]>,
     removed: &'a [Vec<u8>],
-    patterns: Option<fori_repo::Pathspec>,
+    patterns: Option<Patterns>,
+}
+
+enum Patterns {
+    Paths(fori_repo::Pathspec),
+    Tracked(Vec<bool>),
 }
 
 impl Options<'_> {
@@ -380,9 +385,30 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
     for (path, original) in parsed.patterns().zip(&opts.paths) {
         guard_gitlinks(&base, path, Some(original))?;
     }
-    if parsed.needs_attributes() {
-        return Err(Error::unsupported("attribute add pathspec"));
-    }
+    // Untracked directory traversal also depends on attributes. A flat
+    // list of matching leaves is only sufficient for tracked updates.
+    let mut source = if parsed.needs_attributes() {
+        if !opts.update
+            || opts.refresh
+            || opts.renormalize
+            || ctx.repo.config.boolean("core.sparsecheckout", false)?
+            || std::env::var_os("GIT_ATTR_SOURCE").is_some()
+            || ctx.repo.config.raw("attr.tree").is_some()
+        {
+            return Err(Error::unsupported("attribute add pathspec outside ordinary --update"));
+        }
+        let store = ctx.objects::<H>()?;
+        Some(Cleaner::with_blobs(&ctx.repo, &base.index, move |id, buf| {
+            if store.read(id, buf)? != ObjectKind::Blob {
+                return Err(Error::corrupt("expected attribute blob"));
+            }
+            Ok(())
+        })?)
+    } else {
+        None
+    };
+    // Keep one decision per index slot so preflight and racy checks agree.
+    let mut selection = Vec::new();
     let listing = scan(&ctx.repo, &base.index, opts.listing())?;
     let mut found = parsed.exclusions();
     let mut skipped = vec![false; args.len()];
@@ -392,13 +418,18 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
     });
     let others = listing.untracked.iter().map(|name| Ok((name, false)));
     for candidate in tracked.chain(others) {
-        if found.iter().all(|hit| *hit) {
+        if source.is_none() && found.iter().all(|hit| *hit) {
             break;
         }
         let (name, skip) = candidate?;
         let outside = skip || opts.rules.as_ref().is_some_and(|r| !r.includes(name));
-        parsed.mark_matches(name, None, if outside { &mut skipped } else { &mut found })?;
+        let attrs = source.as_mut().map(|s| s.attributes(name, false)).transpose()?;
+        parsed.mark_matches(name, attrs.as_ref(), if outside { &mut skipped } else { &mut found })?;
+        if attrs.is_some() {
+            selection.push(parsed.matches(name, attrs.as_ref())?);
+        }
     }
+    drop(source);
     for ((arg, found), skipped) in args.iter().zip(found).zip(skipped) {
         if !found && skipped {
             return Err(Error::unsupported("sparse-only pattern selection"));
@@ -407,7 +438,8 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
             return Err(Error::invalid(format!("pathspec '{}' did not match any files", arg.to_string_lossy())));
         }
     }
-    opts.patterns = Some(parsed);
+    opts.patterns =
+        Some(if parsed.needs_attributes() { Patterns::Tracked(selection) } else { Patterns::Paths(parsed) });
     crate::effects::index::check_write_config(ctx)?;
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse = false;
@@ -594,7 +626,7 @@ fn plan<H: HashKind>(
     let skipped = |file: &Option<FileStat>| {
         !materialized || !file.is_some_and(|f| matches!(f.mode & 0o170000, 0o100000 | 0o120000))
     };
-    let selected = |name: &[u8]| {
+    let selected = |name: &[u8], slot: Option<usize>| {
         if !included(name) {
             return Ok(false);
         }
@@ -605,7 +637,10 @@ fn plan<H: HashKind>(
             return Ok(specs.iter().any(|s| s == entry));
         }
         match &opts.patterns {
-            Some(patterns) => patterns.matches(name, None),
+            Some(Patterns::Paths(patterns)) => patterns.matches(name, None),
+            Some(Patterns::Tracked(hits)) => {
+                slot.and_then(|i| hits.get(i)).copied().ok_or_else(|| Error::corrupt("add selection"))
+            }
             None => Ok(specs.is_empty() || specs.iter().any(|s| matches(s, name))),
         }
     };
@@ -796,7 +831,7 @@ fn plan<H: HashKind>(
     let mut pending = Vec::new();
     for (offset, file) in scan.tracked.iter().enumerate() {
         let entry = preflight.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
-        if !selected(entry.path)? || entry.flags.assume_valid {
+        if !selected(entry.path, Some(start + offset))? || entry.flags.assume_valid {
             continue;
         }
         if entry.flags.skip_worktree && skipped(file) {
@@ -863,7 +898,7 @@ fn plan<H: HashKind>(
         pending.push(offset);
     }
     for path in untracked() {
-        if !selected(path)? {
+        if !selected(path, None)? {
             continue;
         }
         if base.index.extension(b"sdir").is_some() {
@@ -909,7 +944,7 @@ fn plan<H: HashKind>(
             && entry.mode & 0o170000 == 0o100000
             && !entry.flags.skip_worktree
             && !entry.flags.assume_valid
-            && (!selected(entry.path)? || opts.intent)
+            && (!selected(entry.path, Some(slot.index()))? || opts.intent)
             && entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds)
             && let Err(error) = cleaner.preflight_input(entry.path)
             && cleaner.stat_cached(entry.path)?.is_some_and(|s| {
@@ -1103,7 +1138,7 @@ fn plan<H: HashKind>(
         Ok(())
     };
     for path in untracked() {
-        if path.ends_with(b"/") || !selected(path)? {
+        if path.ends_with(b"/") || !selected(path, None)? {
             continue;
         }
         let staged = match &mut directories {

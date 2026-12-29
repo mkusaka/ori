@@ -13,19 +13,30 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) struct Configs(Vec<Lock>);
+use super::gitlink::{Image, read};
+
+const CONFIG_LIMIT: u64 = 16 * 1024 * 1024;
+
+struct PreparedConfig {
+    path: PathBuf,
+    original: Image,
+    lock: fori_core::ClosedLock,
+    prepared: Image,
+}
+
+impl PreparedConfig {
+    fn close(path: &Path, original: Image, lock: Lock, bytes: &[u8]) -> Result<Self> {
+        let meta = lock.file().metadata().map_err(|e| Error::io("inspect", lock.path(), e))?;
+        let prepared = Image::new(&meta, bytes)?;
+        Ok(Self { path: path.to_owned(), original, lock: lock.close()?, prepared })
+    }
+}
+
+pub(crate) struct Configs(Vec<PreparedConfig>);
 
 // These locks guard a migration, not a replacement file. Check cleanup before reporting success.
 pub(super) fn unlock(lock: Lock) -> Result<()> {
-    let held = lock.file().metadata().map_err(|e| Error::io("stat", lock.path(), e))?;
-    let guard = lock.close()?;
-    if !guard.path().symlink_metadata().is_ok_and(|m| (m.dev(), m.ino()) == (held.dev(), held.ino())) {
-        guard.parent_removed();
-        return Err(Error::invalid("submodule lock changed"));
-    }
-    std::fs::remove_file(guard.path()).map_err(|e| Error::io("unlock", guard.path(), e))?;
-    guard.parent_removed();
-    Ok(())
+    lock.close()?.unlock()
 }
 
 impl Configs {
@@ -33,7 +44,8 @@ impl Configs {
         let mut locks = Vec::new();
         for (file, edits) in changes {
             let mut lock = Lock::take(file, FileMode::Private)?;
-            let (mut old, mode) = sync::read(file)?;
+            let (mut old, meta) = read(file, CONFIG_LIMIT)?;
+            let original = Image::new(&meta, &old)?;
             let mut new = Vec::new();
             for (key, value) in edits {
                 new.clear();
@@ -44,14 +56,16 @@ impl Configs {
                 std::mem::swap(&mut old, &mut new);
             }
             lock.write_all(&old).map_err(|e| Error::io("write", file, e))?;
-            lock.file().set_permissions(mode).map_err(|e| Error::io("chmod", file, e))?;
-            locks.push(lock);
+            lock.file().set_permissions(meta.permissions()).map_err(|e| Error::io("chmod", file, e))?;
+            locks.push(PreparedConfig::close(file, original, lock, &old)?);
         }
         Ok(Self(locks))
     }
 
     pub(crate) fn publish(self) -> Result<()> {
-        for lock in self.0 {
+        for PreparedConfig { path, original, lock, prepared } in self.0 {
+            prepared.check(lock.path())?;
+            original.check(&path)?;
             lock.commit()?;
         }
         Ok(())
@@ -65,13 +79,13 @@ impl Deinit {
         let mut locks = Vec::new();
         for (path, before, after) in edits {
             let mut lock = Lock::take(&path, FileMode::Private)?;
-            let (current, mode) = sync::read(&path)?;
+            let (current, meta) = read(&path, CONFIG_LIMIT)?;
             if current != before {
                 return Err(Error::invalid("configuration changed during deinit"));
             }
             lock.write_all(&after).map_err(|e| Error::io("write", &path, e))?;
-            lock.file().set_permissions(mode).map_err(|e| Error::io("chmod", &path, e))?;
-            locks.push(lock);
+            lock.file().set_permissions(meta.permissions()).map_err(|e| Error::io("chmod", &path, e))?;
+            locks.push(PreparedConfig::close(&path, Image::new(&meta, &current)?, lock, &after)?);
         }
         Ok(Self(Configs(locks)))
     }

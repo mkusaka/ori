@@ -295,6 +295,14 @@ impl Tool {
 }
 
 pub(super) fn no_index(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    files(Session { config: &ctx.config, repo: None, cwd: &ctx.cwd, direct: true, out: ctx.out }, args)
+}
+
+pub(super) fn repository_files(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    files(Session { direct: true, ..Session::from(ctx) }, args)
+}
+
+fn files(mut ctx: Session<'_>, args: &[OsString]) -> Result<ExitStatus> {
     use std::os::unix::fs::PermissionsExt;
     let mut prompt = None;
     let mut no_index = false;
@@ -343,10 +351,9 @@ pub(super) fn no_index(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Re
         }
     }
     let trust = ctx.config.boolean("difftool.trustexitcode", false)?;
-    let tool = Tool::prepare(&ctx.config, None, None, None, prompt, trust)?.ok_or_else(Tool::unconfigured)?;
-    let mut session = Session { config: &ctx.config, repo: None, cwd: &ctx.cwd, direct: true, out: ctx.out };
+    let tool = Tool::prepare(ctx.config, None, None, None, prompt, trust)?.ok_or_else(Tool::unconfigured)?;
     let one = OsStr::new("1");
-    match tool.invoke(&mut session, Some(left), left, right, one, one)? {
+    match tool.invoke(&mut ctx, Some(left), left, right, one, one)? {
         ExitStatus::Success => Ok(ExitStatus::Failure),
         status => Ok(status),
     }

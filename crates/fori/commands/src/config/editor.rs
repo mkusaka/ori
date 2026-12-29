@@ -49,6 +49,11 @@ pub(crate) fn edit(ctx: &Context<'_>, file: &'static str, template: &[u8]) -> Re
 pub(crate) fn edit_in(repo: &fori_repo::Repository, file: &'static str, template: &[u8]) -> Result<Vec<u8>> {
     let editor = program(&repo.config)?;
     let dir = &repo.layout.git_dir;
+    if file == "addp-hunk-edit.diff" {
+        let draft = crate::effects::message::Message::patch(dir, template)?;
+        launch_in(editor, repo.layout.worktree.as_deref().unwrap_or(dir), draft.path(), Some(repo))?;
+        return crate::effects::message::Message::budget().file(draft.path());
+    }
     let draft = crate::effects::message::Message::template(dir, file, template)?;
     let path = draft.path();
     launch_in(editor, repo.layout.worktree.as_deref().unwrap_or(dir), path, Some(repo))?;
