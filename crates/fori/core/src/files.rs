@@ -122,9 +122,13 @@ fn listen() -> Result<()> {
 
 // We own the name, not the inode: a hook can atomically replace the candidate index.
 #[derive(Debug)]
-struct Guard(Arc<Path>);
+pub struct Guard(Arc<Path>);
 
 impl Guard {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
     fn publish(self, to: &Path, new: bool) -> Result<()> {
         check_interrupt();
         let mut files = live();
@@ -212,7 +216,8 @@ impl TempFile {
         &self.file
     }
 
-    fn close(mut self) -> Result<Guard> {
+    /// Check delayed errors before a child reads the file, retaining cleanup on drop.
+    pub fn close(mut self) -> Result<Guard> {
         self.file.flush().map_err(|e| Error::io("flush", self.path(), e))?;
         crate::close(self.file).map_err(|e| Error::io("close", &self.guard.0, e))?;
         Ok(self.guard)

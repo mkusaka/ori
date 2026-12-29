@@ -177,6 +177,8 @@ merge-octopus initial -- HEAD other
 filter-branch --prune-empty -- other
 quiltimport --dry-run --patches=../quilt
 remote-http http://example.invalid/fixture
+remote-https @resource
+http-fetch @pack
 '''.strip().splitlines() if s.split()[0] in DRIVERS]
 
 PATCH = 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-first\n+patched\n'
@@ -232,6 +234,17 @@ def fixture(r, kind):
     return {'ours': r.setup('rev-parse', 'main:a').strip().decode(),
             'show-index': (r.base/'in.idx').read_bytes(), 'index-pack': pack,
             'unpack-objects': pack, 'mktag': tag}
+
+
+def request(r, args, inputs, stack):
+    # Keep ports and temporary paths out of saved recipes and their replays.
+    if args not in (['http-fetch', '@pack'], ['remote-https', '@resource']):
+        return args, inputs.get(args[0], INPUT.get(args[0], '').encode())
+    from writers import http_request
+    if args[0] == 'http-fetch':
+        r.bundle = inputs['index-pack']
+        r.pack_id = r.bundle[-(len(inputs['ours']) // 2):].hex()
+    return stack.enter_context(http_request(r, args[0]))
 
 
 def coverage():

@@ -35,10 +35,10 @@ fn signal_failure_is_typed() {
     assert!(!failed(&Error::invalid("merge driver failed")));
 }
 
-fn input(root: &Path, bytes: &[u8]) -> Result<TempFile> {
+fn input(root: &Path, bytes: &[u8]) -> Result<fori_core::ClosedTemp> {
     let mut temp = TempFile::new(root, FileMode::Private)?;
     temp.write_all(bytes).map_err(|e| Error::io("write merge input", temp.path(), e))?;
-    Ok(temp)
+    temp.close()
 }
 
 fn quote(out: &mut Vec<u8>, value: &[u8]) {

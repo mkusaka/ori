@@ -11,7 +11,9 @@ mod sync;
 pub mod trace;
 pub mod watch;
 
-pub use files::{ClosedLock, FileMode, Lock, TempFile, broken_pipe, check_interrupt, directory_names};
+pub use files::{
+    ClosedLock, FileMode, Guard as ClosedTemp, Lock, TempFile, broken_pipe, check_interrupt, directory_names,
+};
 pub use path::{RepoPath, hfs_alias, ntfs_alias, unquote_into};
 pub use sync::{FsyncMethod, fsync_with};
 

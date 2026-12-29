@@ -16,15 +16,13 @@ pub(super) struct Removals<'a> {
 }
 impl<'a> Removals<'a> {
     pub(super) fn planned(patches: &'a [Patch<'_>]) -> Self {
+        Self::paths(patches.iter().filter(|p| !p.copy && p.old != p.new).filter_map(|p| p.old.as_deref()))
+    }
+    pub(super) fn paths(names: impl Iterator<Item = &'a [u8]>) -> Self {
         let mut result = Self::default();
-        for p in patches {
-            if !p.copy
-                && p.old != p.new
-                && let Some(name) = &p.old
-            {
-                result.files.insert(name);
-                result.dirs.extend(parents(name));
-            }
+        for name in names {
+            result.files.insert(name);
+            result.dirs.extend(parents(name));
         }
         result
     }

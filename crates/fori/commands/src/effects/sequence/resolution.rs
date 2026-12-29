@@ -105,7 +105,8 @@ pub(crate) fn replace(root: &Path, name: RepoPath<'_>, expected: &[u8], data: &[
         if !meta.is_file() || meta.nlink() != 1 {
             return Err(ErrorKind::InvalidInput.into());
         }
-        Prepared::write(&dir, meta.mode(), data)?.publish(leaf, &meta, expected)
+        Prepared::write(&dir, meta.mode(), data)?.publish(leaf, &meta, expected)?;
+        fori_core::close(file)
     };
     change().map_err(|e| Error::io("publish recorded resolution", path, e))
 }

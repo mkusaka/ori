@@ -1586,8 +1586,7 @@ def run_effect(r, cmd, data):
             file = r.root / path
             r.extra[path] = file.read_bytes() if file.exists() else None
         writers.check_local(r, name)
-        if name in ('apply-ancestor', 'apply-work', 'clean-dir'):
-            writers.check_publication(r, name)
+        writers.check_publication(r, name)
     elif name in ('clone-local', 'clone-claimed'):
         # A recursive clone may still be private when the peer arrives.
         # Exactly one writer wins, with the same complete checkout either way.

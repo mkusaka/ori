@@ -1,8 +1,18 @@
 """Disposable writer fixtures shared by deterministic overlaps and Linux kills."""
 from contextlib import contextmanager
 
-# Mutate only 'two': interruption checks protect 'one' and the original tip.
+# Interruption checks protect 'one' and the original tip.
 PATH_WRITERS = {
+    'difftool-writeback': 'difftool -d --no-symlinks -t mixed',
+    'rerere-replay': 'rerere',
+    'multi-pick': 'cherry-pick -n side~ side',
+    'merge-driver': 'merge --no-commit --no-ff side',
+    'external-diff': 'diff --ext-diff HEAD~ HEAD -- two',
+    'sparse-mv': 'mv --sparse sub/dir outside',
+    'apply-create': 'apply -',
+    'apply-delete': 'apply -',
+    'apply-link': 'apply -',
+    'apply-rename': 'apply -',
     'apply-work': 'apply -',
     'apply-ancestor': 'apply --build-fake-ancestor out/ancestor -',
     'clean-dir': 'clean -fd -- junk',
@@ -110,8 +120,8 @@ IO_COMMANDS = {
 }
 IO_WRITERS = WRITERS + tuple(IO_COMMANDS)
 
-# Deletion-only fixtures have no data or rename site to interrupt.
-UNLINK_ONLY = {'clean', 'clean-dir', 'prune-loose', 'prune-duplicate', 'linked-remove', 'expire-midx'}
+# Include unlink sites for destructive operations, including sparse eviction.
+UNLINK_ONLY = {'apply-delete', 'sparse-mv', 'clean', 'clean-dir', 'prune-loose', 'prune-duplicate', 'linked-remove', 'expire-midx'}
 
 # Only the client's own file effects are in scope, not output to a pipe,
 # cache-daemon IPC or arbitrary commands invoked by hooks and helpers.
@@ -141,13 +151,20 @@ def fixture(r, name):
     if name not in ('remote-http', 'remote-https', 'http-fetch'):
         yield prepare(r, name)
         return
+    if name == 'http-fetch':
+        r.env['TMPDIR'] = str(r.base)
+        r.bundle = pack_input(r, r.git('rev-list --objects --all') + b'\n')
+        r.pack_id = r.bundle[-(len(r.b) // 2):].hex()
+    with http_request(r, name) as request:
+        yield request
+
+
+@contextmanager
+def http_request(r, name):
     from scenarios.smart_http import backend, RESOURCE
     from urllib.parse import urlsplit
     with backend(r) as base:
         if name == 'http-fetch':
-            r.env['TMPDIR'] = str(r.base)
-            r.bundle = pack_input(r, r.git('rev-list --objects --all') + b'\n')
-            r.pack_id = r.bundle[-(len(r.b) // 2):].hex()
             yield [name, '--packfile=' + r.pack_id, '--index-pack-arg=index-pack',
                    '--index-pack-arg=--stdin', base + '/seed.bundle'], b''
         else:
@@ -234,7 +251,32 @@ def disk_state(r, writer):
 
 
 def check_local(r, writer):
-    if writer == 'module-rm':
+    if writer == 'difftool-writeback':
+        images = [r.root/'two', *r.root.glob('.fori-old-*')]
+        if not any(p.is_file() and p.read_bytes() in (b'local edit\n', b'tool edit\n') for p in images):
+            raise RuntimeError('lost difftool worktree input')
+        if (r.base/'edited').exists() and not any(p.read_bytes() == b'tool edit\n' for p in r.base.rglob('two') if p.is_file()):
+            raise RuntimeError('lost completed tool edit')
+    elif writer == 'sparse-mv':
+        if not any(p.is_file() and p.read_bytes() == b'local edit\n' for p in (r.root/'sub/dir/e', r.root/'outside/dir/e')):
+            raise RuntimeError('lost sparse edit')
+    elif writer == 'rerere-replay':
+        if (r.root/'two').read_bytes() not in (r.conflict, b'resolved\n') or r.recorded.read_bytes() != b'resolved\n':
+            raise RuntimeError('lost conflict or recorded resolution')
+    elif writer == 'multi-pick':
+        todo = r.dot/'sequencer/todo'
+        if todo.exists() and todo.read_bytes() not in r.todos:
+            raise RuntimeError(('torn sequencer todo', todo.read_bytes()))
+    elif writer == 'apply-create':
+        if (r.root/'three').exists() and (r.root/'three').read_bytes() != b'created\n':
+            raise RuntimeError('partial patch creation')
+    elif writer == 'apply-link':
+        if str((r.root/'pointer').readlink()) not in ('one', 'two'):
+            raise RuntimeError('lost patch symlink')
+    elif writer == 'apply-rename':
+        if not any(p.is_file() and p.read_bytes() == b'local edit\n' for p in (r.root/'two', r.root/'moved')):
+            raise RuntimeError('lost patch rename source')
+    elif writer == 'module-rm':
         check_child(r)
     elif writer == 'apply-work' and (r.root/'two').read_bytes() not in (b'two\nlocal edit\n', b'patched\nlocal edit\n'):
         raise RuntimeError('lost unstaged patch context')
@@ -275,6 +317,26 @@ def check_publication(r, writer):
     elif writer == 'module-rm':
         if (r.root/'sub').exists() or r.git('ls-files -- sub') or (r.root/'.gitmodules').read_bytes().strip():
             raise RuntimeError('incomplete submodule removal')
+    elif writer == 'difftool-writeback' and (r.root/'two').read_bytes() != b'tool edit\n':
+        raise RuntimeError('tool edit not published')
+    elif writer in ('rerere-replay', 'merge-driver') and (r.root/'two').read_bytes() != b'resolved\n':
+        raise RuntimeError('missing resolution')
+    elif writer == 'multi-pick':
+        if (r.dot/'sequencer').exists() or any(r.oid(':' + f) != r.oid('side:' + f) for f in ('three', 'four')):
+            raise RuntimeError('incomplete multi-pick')
+    elif writer == 'sparse-mv':
+        if ((r.root/'sub/dir').exists() or (r.root/'outside/dir/f').exists()
+                or r.git('ls-files -t -- outside/dir') != b'H outside/dir/e\nS outside/dir/f'
+                or any(r.oid(':outside/dir/' + f) != r.oid('HEAD:sub/dir/' + f) for f in ('e', 'f'))):
+            raise RuntimeError('incomplete sparse move')
+    elif writer == 'apply-create' and (r.root/'three').read_bytes() != b'created\n':
+        raise RuntimeError('missing patch creation')
+    elif writer == 'apply-delete' and (r.root/'two').exists():
+        raise RuntimeError('missing patch deletion')
+    elif writer == 'apply-link' and str((r.root/'pointer').readlink()) != 'two':
+        raise RuntimeError('wrong patch symlink')
+    elif writer == 'apply-rename' and (r.root/'two').exists():
+        raise RuntimeError('old patch name still present')
     elif writer == 'apply-ancestor':
         from unittest.mock import patch
         with patch.dict(r.env, GIT_INDEX_FILE=str(r.root/'out/ancestor')):
@@ -498,7 +560,64 @@ def prepare(r, name):
                 data = pack_input(r, data)
     elif name in PATH_WRITERS:
         cmd = PATH_WRITERS[name]
-        if name == 'clean':
+        if name == 'difftool-writeback':
+            r.env['TMPDIR'] = str(r.base)
+            (r.root/'two').write_bytes(b'local edit\n')
+            r.git(['config', 'difftool.mixed.cmd', 'echo "tool edit" >"$REMOTE/two" && mkdir -p ../edited'])
+        elif name == 'external-diff':
+            r.env['TMPDIR'] = str(r.base)
+            (r.root/'two').write_bytes(b'new\n')
+            r.git('commit -qam update')
+            r.git(['config', 'diff.external', 'test "$(cat "$2")" = two && test "$(cat "$5")" = new; exit $?;'])
+        elif name == 'multi-pick':
+            r.git('switch -qc side')
+            first = r.commit('three')
+            second = r.commit('four')
+            r.git('switch -q main')
+            lines = [b'pick ' + r.git('rev-parse --short ' + oid) + b' ' + subject + b'\n'
+                     for oid, subject in ((first, b'three'), (second, b'four'))]
+            r.todos = (b''.join(lines), lines[1])
+        elif name in ('merge-driver', 'rerere-replay'):
+            r.git('switch -qc side')
+            (r.root/'two').write_bytes(b'side\n')
+            r.git('commit -qam side')
+            r.git('switch -q main')
+            (r.root/'two').write_bytes(b'main\n')
+            r.git('commit -qam main')
+            if name == 'merge-driver':
+                (r.dot/'info/attributes').write_text('two merge=mixed\n')
+                r.git(['config', 'merge.mixed.driver', 'test "$(cat %O)" = two && test "$(cat %A)" = main && '
+                       'test "$(cat %B)" = side && echo resolved >%A'])
+            else:
+                r.git('config rerere.enabled true')
+                if r.run('merge side').returncode != 1:
+                    raise AssertionError('expected conflict')
+                r.conflict = (r.root/'two').read_bytes()
+                (r.root/'two').write_bytes(b'resolved\n')
+                r.git('rerere')
+                r.recorded, = (r.dot/'rr-cache').glob('*/postimage')
+                (r.root/'two').write_bytes(r.conflict)
+        elif name == 'sparse-mv':
+            for path in ('sub/dir/e', 'sub/dir/f', 'outside/file'):
+                file = r.root/path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(path + '\n')
+            r.git('add sub outside')
+            r.git('commit -qm sparse')
+            r.git('sparse-checkout set --cone sub')
+            (r.root/'sub/dir/e').write_bytes(b'local edit\n')
+        elif name == 'apply-create':
+            data = b'diff --git a/three b/three\nnew file mode 100644\n--- /dev/null\n+++ b/three\n@@ -0,0 +1 @@\n+created\n'
+        elif name == 'apply-delete':
+            data = b'diff --git a/two b/two\ndeleted file mode 100644\n--- a/two\n+++ /dev/null\n@@ -1 +0,0 @@\n-two\n'
+        elif name == 'apply-link':
+            (r.root/'pointer').symlink_to('one')
+            data = (b'diff --git a/pointer b/pointer\nindex 0000000..1111111 120000\n--- a/pointer\n+++ b/pointer\n'
+                    b'@@ -1 +1 @@\n-one\n\\ No newline at end of file\n+two\n\\ No newline at end of file\n')
+        elif name == 'apply-rename':
+            (r.root/'two').write_bytes(b'local edit\n')
+            data = b'diff --git a/two b/moved\nsimilarity index 100%\nrename from two\nrename to moved\n'
+        elif name == 'clean':
             (r.root / 'junk').write_bytes(b'untracked')
         elif name == 'clean-dir':
             (r.root/'outside').write_bytes(b'keep\n')

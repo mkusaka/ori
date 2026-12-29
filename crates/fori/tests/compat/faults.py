@@ -20,7 +20,7 @@ import writers
 from mixed_checks import check, controls
 from run import Repo, KINDS, binary
 from scenarios import incoming, seed
-from mixed_steps import COMMANDS, EXTRA as RECIPES, fixture, INPUT, invocation
+from mixed_steps import COMMANDS, EXTRA as RECIPES, fixture, invocation, request
 
 
 CALLS = ('open,openat,openat2,creat,write,writev,pwrite64,pwritev,truncate,ftruncate,'
@@ -107,7 +107,7 @@ def kill_parked(pid):
 
 
 def attempt(opts,site=None,delay=None):
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         base = Path(tmp).resolve()
         r = Repo(base,opts.upstream,opts.kind)
         # For general recipes, let the interrupted writer own a separate
@@ -138,7 +138,7 @@ def attempt(opts,site=None,delay=None):
             args = [opts.fori, *invocation(opts.recipe, opts.seed)]
             if args[1] == 'merge-one-file':
                 args[3] = inputs['ours']
-            stdin = inputs.get(args[1], INPUT.get(args[1], '').encode())
+            args[1:], stdin = request(r, args[1:], inputs, stack)
         elif opts.command=='index-pack':
             stdin,ids = incoming(r)
             args = [opts.fori,'index-pack','--stdin']
@@ -507,8 +507,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             raise RuntimeError('changed refs or reflogs during migration')
         if io_site:
             writers.check_locks(r)
-            if writer == 'apply-work' and list(r.root.glob('.fori-apply-*')):
+            if writer.startswith('apply-') and list(r.root.glob('.fori-apply-*')):
                 raise RuntimeError('left failed patch draft')
+            if writer in ('external-diff', 'merge-driver') and (
+                    list(r.base.glob('git-blob-*')) or list(r.root.glob('tmp_fori_*'))):
+                raise RuntimeError('left driver temporary')
             if writer == 'refs-migrate' and migration_state(r) != before:
                 raise RuntimeError('changed refs or reflogs during migration')
         elif fault:

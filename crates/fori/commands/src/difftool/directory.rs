@@ -194,6 +194,7 @@ impl Images {
         let result = (|| -> io::Result<()> {
             file.write_all(&after)?;
             file.sync_all()?;
+            fori_core::close(file)?;
             mv(leaf, old.as_ref())?;
             if let Err(e) = check(old.as_ref()).and_then(|()| mv(new.as_ref(), leaf).map_err(Into::into)) {
                 if mv(old.as_ref(), leaf).is_err() {

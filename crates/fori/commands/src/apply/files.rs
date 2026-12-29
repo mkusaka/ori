@@ -150,61 +150,66 @@ pub(super) fn write(
     if inspect(&p, link)? != expected {
         return Err(changed());
     }
+    let Some((bytes, mode)) = result else {
+        if expected.is_some() {
+            fs::unlinkat(&p.dir, p.leaf, AtFlags::empty())
+                .map_err(|e| Error::io("unlink patch target", p.leaf, e.into()))?;
+        }
+        return Ok(None);
+    };
     // A patch can carry unstaged context that exists nowhere else. Finish
     // the replacement in the pinned directory before retiring the preimage.
-    let replace = expected.is_some() && result.is_some_and(|(_, mode)| mode != 0o120000);
-    if expected.is_some() && !replace {
-        fs::unlinkat(&p.dir, p.leaf, AtFlags::empty())
-            .map_err(|e| Error::io("unlink patch target", p.leaf, e.into()))?;
+    let draft = format!(".fori-apply-{}", std::process::id());
+    let leaf = OsStr::new(&draft);
+    if leaf == p.leaf {
+        return Err(changed());
     }
-    if let Some((bytes, mode)) = result {
-        if mode == 0o120000 {
-            fs::symlinkat(bytes, &p.dir, p.leaf).map_err(|e| Error::io("create patch symlink", p.leaf, e.into()))?;
-            let current = inspect(&p, true)?.filter(|id| id.mode() == mode).ok_or_else(changed)?;
-            return Ok(Some(current.stat));
+    let (stat, ready) = if mode == 0o120000 {
+        fs::symlinkat(bytes, &p.dir, leaf).map_err(|e| Error::io("create patch symlink", p.leaf, e.into()))?;
+        let stat = fs::statat(&p.dir, leaf, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| Error::io("stat patch symlink", p.leaf, e.into()))?;
+        let target =
+            fs::readlinkat(&p.dir, leaf, Vec::new()).map_err(|e| Error::io("read patch symlink", p.leaf, e.into()))?;
+        if target.as_bytes() != bytes {
+            return Err(changed());
         }
+        (stat, Ok(()))
+    } else {
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mode = Mode::from_raw_mode(if mode & 0o100 != 0 { 0o777 } else { 0o666 });
-        let draft = replace.then(|| format!(".fori-apply-{}", std::process::id()));
-        let leaf = draft.as_deref().map(OsStr::new).unwrap_or(p.leaf);
         let mut file = File::from(
             fs::openat(&p.dir, leaf, flags, mode).map_err(|e| Error::io("create patch target", p.leaf, e.into()))?,
         );
         let write = file.write_all(bytes).map_err(|e| Error::io("write patch target", p.leaf, e));
         let stat = fs::fstat(&file).map_err(|e| Error::io("stat patch target", p.leaf, e.into()))?;
-        let written = Identity::from(stat);
-        let ready = write.and(fori_core::close(file).map_err(|e| Error::io("close patch target", p.leaf, e)));
-        if replace {
-            let ours = || {
-                fs::statat(&p.dir, leaf, AtFlags::SYMLINK_NOFOLLOW)
-                    .is_ok_and(|s| s.st_nlink == 1 && Identity::from(s) == written)
-            };
-            let published = ready.and_then(|()| {
-                if inspect(&p, link)? != expected || !ours() {
-                    return Err(changed());
-                }
-                fs::renameat(&p.dir, leaf, &p.dir, p.leaf)
-                    .map_err(|e| Error::io("publish patch target", p.leaf, e.into()))
-            });
-            if published.is_err() && ours() {
-                let _ = fs::unlinkat(&p.dir, leaf, AtFlags::empty());
-            }
-            published?;
-            // The rename changed the ctime; an index entry must carry the final one.
-            let now = Identity::from(
-                fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(|e| Error::io("stat patch target", p.leaf, e.into()))?,
-            );
-            if (now.dev, now.ino) != (written.dev, written.ino) {
-                return Err(changed());
-            }
-            return Ok(Some(now.stat));
-        } else {
-            ready?;
+        (stat, write.and(fori_core::close(file).map_err(|e| Error::io("close patch target", p.leaf, e))))
+    };
+    let written = Identity::from(stat);
+    let ours = || {
+        fs::statat(&p.dir, leaf, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|s| s.st_nlink == 1 && Identity::from(s) == written)
+    };
+    let published = ready.and_then(|()| {
+        if inspect(&p, link)? != expected || !ours() {
+            return Err(changed());
         }
-        return Ok(Some(written.stat));
+        if expected.is_none() {
+            crate::effects::claim::move_new_at(&p.dir, leaf.as_ref(), &p.dir, p.leaf.as_ref())
+        } else {
+            fs::renameat(&p.dir, leaf, &p.dir, p.leaf)
+        }
+        .map_err(|e| Error::io("publish patch target", p.leaf, e.into()))
+    });
+    if published.is_err() && ours() {
+        let _ = fs::unlinkat(&p.dir, leaf, AtFlags::empty());
     }
-    Ok(None)
+    published?;
+    // The rename changed the ctime; an index entry must carry the final one.
+    let now = inspect(&p, mode == 0o120000)?.ok_or_else(changed)?;
+    if (now.dev, now.ino) != (written.dev, written.ino) {
+        return Err(changed());
+    }
+    Ok(Some(now.stat))
 }
 
 // A gitlink owns only the directory entry. Never open, replace or descend into its contents.

@@ -262,7 +262,7 @@ impl Drivers {
 struct Input {
     path: OsString,
     // File must be removed before its containing directory.
-    _temp: Option<(TempFile, BlobDir)>,
+    _temp: Option<(fori_core::ClosedTemp, BlobDir)>,
 }
 impl Input {
     fn new(name: &[u8], data: &[u8], mode: u32, work: bool, crlf: bool) -> Result<Self> {
@@ -287,7 +287,7 @@ impl Input {
         } else {
             tmp.write_all(data).map_err(output_error)?;
         }
-        Ok(Self { path: tmp.path().into(), _temp: Some((tmp, dir)) })
+        Ok(Self { path: tmp.path().into(), _temp: Some((tmp.close()?, dir)) })
     }
 }
 

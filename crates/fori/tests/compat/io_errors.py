@@ -46,7 +46,8 @@ def sites(log, root):
         # Keep the reftable update range; only the random suffix varies.
         path = re.sub(r'(0x[0-9a-f]+-0x[0-9a-f]+-)[0-9a-f]{8}(?=\.ref(?:\.lock)?$)', r'\1#', path)
         path = re.sub(r'(ref_migration\.|\.fori-stage-|\.fori-retired-)\d+-\d+', r'\1#', path)
-        path = re.sub(r'(^|/)\.fori-apply-\d+$', r'\1.fori-apply-#', path)
+        path = re.sub(r'(^|/)(\.fori-(?:apply|resolution|old|new)-)[0-9a-f]+(?:-\d+)?$', r'\1\2#', path)
+        path = re.sub(r'(^|/)git-blob-[a-zA-Z0-9]{6}/', r'\1git-blob-#/', path)
         counts[op] += 1
         if table_unlink(op, path):
             counts[op, path] += 1
@@ -267,6 +268,9 @@ def effects(opts, trial):
                 if not candidate:
                     raise RuntimeError('no interposed I/O sites')
                 trials = list(replays(writer, candidate))
+                if writer == 'multi-pick' and sum(
+                        op == 'rename' and path == '.git/sequencer/todo' for op, _, path in candidate) != 2:
+                    raise RuntimeError('missing initial or advanced sequencer todo')
                 if writer == 'reset-hard' and any(op == 'write' and path == 'one' for op, _, path in candidate):
                     raise RuntimeError('unnecessary reset write risks truncating an unchanged file')
                 if writer == 'repack-bitmap' and not any(op == 'link' and path.endswith('.bitmap')

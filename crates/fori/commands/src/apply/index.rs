@@ -180,14 +180,28 @@ pub(super) fn worktree(
     refresh: bool,
 ) -> Result<Vec<(Vec<u8>, fori_index::StatData)>> {
     let mut written = Vec::new();
-    // A file and its former children cannot coexist, regardless of patch order.
-    for change in changes.iter().filter(|change| change.result.is_none()) {
+    // Keep rename sources until the destinations are complete, except when
+    // a file must first make way for its children or vice versa.
+    let mut deleted = changes.iter().filter(|c| c.result.is_none()).peekable();
+    let destinations = deleted.peek().map(|_| {
+        super::obstructions::Removals::paths(changes.iter().filter(|c| c.result.is_some()).map(|c| c.name.as_slice()))
+    });
+    let remove = |change: &Change| -> Result<()> {
         if change.gitlink {
             files::gitlink(root, &change.name, false, true)?;
             files::prune_parents(root, &change.name, prefix)?;
         } else if change.expected.is_some() {
             files::write(root, &change.name, change.expected, None)?;
             files::prune_parents(root, &change.name, prefix)?;
+        }
+        Ok(())
+    };
+    let mut later = Vec::new();
+    for change in deleted {
+        if change.gitlink || destinations.as_ref().is_some_and(|paths| paths.clears(&change.name)) {
+            remove(change)?;
+        } else {
+            later.push(change);
         }
     }
     for change in changes.iter().filter(|change| change.result.is_some()) {
@@ -210,6 +224,9 @@ pub(super) fn worktree(
         {
             written.push((change.name.clone(), stat));
         }
+    }
+    for change in later {
+        remove(change)?;
     }
     Ok(written)
 }

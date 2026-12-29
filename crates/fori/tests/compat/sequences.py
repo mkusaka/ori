@@ -2,6 +2,7 @@
 """Compare a seeded mixed schedule with an all-upstream replay after each step."""
 import argparse
 from collections import Counter
+from contextlib import ExitStack
 import gzip
 import json
 import os
@@ -13,7 +14,7 @@ import tempfile
 
 from mixed_checks import check, controls, Loss
 from mixed_cuts import verify_graph
-from mixed_steps import coverage, date_edit, fixture, INPUT, series
+from mixed_steps import coverage, date_edit, fixture, request, series
 import mixed_packs
 from scenarios import _patch_payload, ordinary_options
 from state import index as decode_index
@@ -147,7 +148,7 @@ def pair_merge_files(root, before, n):
             return
 
 
-def perform(r, inputs, item, mixed, refused):
+def perform(r, inputs, item, mixed, refused, stack):
     r.cwd = r.base/item['tree']
     n, args = item['n'], item['args']
     for role in ('AUTHOR', 'COMMITTER'):
@@ -166,7 +167,7 @@ def perform(r, inputs, item, mixed, refused):
         for pack in (objects/'pack').glob('pack-*.pack'):
             if not pack.with_suffix('.mtimes').exists():
                 os.utime(pack, (r.object_time+n, r.object_time+n))
-    data = inputs.get(cmd, INPUT.get(cmd, '').encode())
+    args, data = request(r, args, inputs, stack)
     r.index_before = index_times(r)
     merge_files = set(r.cwd.iterdir()) if cmd == 'mergetool' and args[-1] == 'a' else None
     if mixed and item['fori']:
@@ -328,8 +329,9 @@ def replay(opts, steps, refused, history):
                     failure = item['n'], 'prune roots', 'different AUTO_MERGE tips'
                     break
             command = dict(item, args=item['args']+tips) if tips else item
-            left, right = [perform(r, data, command, i and opts.fori, refused)
-                           for i, (r, data) in enumerate(zip(repos, inputs))]
+            with ExitStack() as stack:
+                left, right = [perform(r, data, command, i and opts.fori, refused, stack)
+                               for i, (r, data) in enumerate(zip(repos, inputs))]
             compare_bundles(repos, item, (left, right), verified)
             record_step(history, item, [result['state'] if 'state' in result else state(repo)
                                         for repo, result in zip(repos, (left, right))], repos, tips)
