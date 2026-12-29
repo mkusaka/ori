@@ -789,7 +789,8 @@ fn list<H: HashKind>(
         });
     }
     let mut line = Vec::new();
-    let mut columns = branches.and_then(|b| b.columns).map(|mode| (mode, Vec::new()));
+    let mut columns =
+        branches.and_then(|b| b.columns).or_else(|| q.tags.as_ref()?.columns).map(|mode| (mode, Vec::new()));
     if q.count != 0 {
         rows.truncate(q.count);
     }
@@ -833,7 +834,7 @@ fn list<H: HashKind>(
     }
     drop(reader);
     if let Some((mode, lines)) = columns {
-        mode.print(&lines, ctx.out, 1)?;
+        mode.print(&lines, ctx.out, if q.tags.is_some() { 2 } else { 1 })?;
     }
     Ok(ExitStatus::Success)
 }

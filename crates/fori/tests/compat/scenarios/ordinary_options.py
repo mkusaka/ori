@@ -241,6 +241,64 @@ def shell_filter(r):
     yield step('log', '-1', '--format=%an %B')
 
 
+def mixed_notes(r):
+    seed(r)
+    head = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('fast-import', '--quiet', data=(
+        b'commit refs/notes/commits\ncommitter Test <t@example.org> 1234567800 +0000\ndata 4\nbase\n'
+        b'M 100644 inline ' + head + b'\ndata 4\nold\n\n'
+        b'M 100755 inline de/adbeef\ndata 3\nrun\nM 120000 inline other/link\ndata 4\nfile\n'
+        b'M 100644 inline deadbeef\ndata 3\nraw\n\ndone\n'))
+    yield step('notes', 'add', '-f', '-m', 'new')
+    yield step('ls-tree', '-r', 'refs/notes/commits')
+
+
+def convert_grafts(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    tip = r.setup('rev-parse', 'HEAD')
+    r.write('.git/info/grafts', b'# root\n\n' + tip)
+    yield step('status')
+    yield step('replace', '--convert-graft-file')
+    yield step('rev-list', 'HEAD')
+    r.write('.git/info/grafts', r.setup('rev-parse', 'HEAD:a'))
+    yield step('replace', '--convert-graft-file')
+
+
+def ref_columns(r):
+    seed(r)
+    for name in ['one', 'second', 'three']:
+        r.setup('tag', name)
+        r.setup('branch', name)
+    yield step('tag', '--list', '--sort=notvalid')
+    yield step('-c', 'tag.sort=v:notvalid', 'tag', '--list')
+    for command in ('tag', 'branch'):
+        for colour in ('--color', '--no-color'):
+            yield step(command, '--list', colour, '--column=row', '--sort=-refname',
+                       '--format=%(color:red)%(refname:strip=2)')
+
+
+def replacement_submodule(r):
+    seed(r)
+    r.setup('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', './', 'sub')
+    r.setup('commit', '-qm', 'module')
+    def child(*args):
+        return r.setup('-C', 'sub', *args).strip().decode()
+    r.write('sub/d/file', b'original\n')
+    child('add', '.')
+    child('commit', '-qm', 'topic')
+    child('branch', 'topic')
+    before = child('rev-parse', 'HEAD:d')
+    r.write('sub/d/file', b'new\n')
+    child('add', '.')
+    after = child('write-tree', '--prefix=d/')
+    child('reset', '--hard', 'HEAD~')
+    child('replace', before, after)
+    yield step('-C', 'sub', 'checkout', 'topic')
+    yield step('-C', 'sub', 'write-tree')
+    yield step('-C', 'sub', 'ls-files', '--stage')
+
+
 def replacement_tree(r):
     r.write('dir/file', b'original\n')
     r.setup('add', '.')
@@ -455,6 +513,10 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.shell-filter': shell_filter,
          'ordinary.filter-refs': filter_refs,
          'ordinary.filter-all': filter_all,
+         'ordinary.mixed-notes': mixed_notes,
+         'ordinary.convert-grafts': convert_grafts,
+         'ordinary.ref-columns': ref_columns,
+         'ordinary.replacement-submodule': replacement_submodule,
          'ordinary.replacement-tree': replacement_tree,
          'ordinary.replacement-child': replacement_child,
          'ordinary.edit-replacement': edit_replacement,

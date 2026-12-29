@@ -6,6 +6,7 @@ pub(super) enum Choice<H: HashKind> {
     Exhausted { tried: Vec<Id<H>>, possible: Vec<Id<H>> },
     MergeBase(Id<H>),
     InvalidBounds,
+    NoPaths,
 }
 
 // Git bisect.c, get_prn and skip_away: the size of the surviving list is
@@ -20,6 +21,7 @@ pub(super) fn choose<H: HashKind>(
     ids: Vec<Id<H>>,
     skipped: &BTreeSet<Id<H>>,
     graph: Option<super::weights::Weights>,
+    hidden_parent: bool,
 ) -> Result<Choice<H>> {
     let count = ids.len();
     let bad = *ids.first().ok_or_else(unsupported)?;
@@ -27,7 +29,8 @@ pub(super) fn choose<H: HashKind>(
         // Without skips the first near-half weight wins, starting one
         // commit after the known-good boundary's immediate successor.
         let tolerance = (count / 1024).saturating_sub(1).max(1);
-        let weight = if count <= 2 { 1 } else { count.saturating_sub(tolerance).div_ceil(2).max(2) };
+        let first = if count <= 2 || hidden_parent { 1 } else { 2 };
+        let weight = count.saturating_sub(tolerance).div_ceil(2).max(first);
         let position = graph.as_ref().map_or(count - weight, |weights| weights.best);
         let candidate = *ids.get(position).ok_or_else(unsupported)?;
         let reaches = graph.as_ref().and_then(|g| g.reaches.get(position)).copied().unwrap_or(weight);

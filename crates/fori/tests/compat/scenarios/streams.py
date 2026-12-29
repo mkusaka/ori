@@ -265,6 +265,21 @@ def notes(r):
     yield step('fast-import', '--quiet', data=bytes(data))
 
 
+def bisect_paths(r):
+    for n in range(7):
+        r.write('dir/file' if n % 2 == 0 else 'other', f'{n}\n'.encode())
+        r.setup('add', '.')
+        r.setup('commit', '-qm', f'change {n}')
+    r.setup('tag', 'tip')
+    yield step('bisect', 'start', 'tip', 'tip~6', '--', 'dir')
+    yield step('bisect', 'bad')
+    yield step('bisect', 'start', 'tip', 'invalid', '--')
+    yield step('bisect', 'start', 'tip', 'tip~6', '--', 'other')
+    yield step('bisect', 'start', 'tip', 'tip~6', '--', 'missing')
+    yield step('bisect', 'start', 'foo', 'bar')
+    yield step('bisect', 'reset')
+
+
 def bisect(r):
     for n in range(1, 8):
         r.write('file', f'{n}\n'.encode())
@@ -465,5 +480,7 @@ cases = {'streams.export-tagger': export_tagger, 'streams.modified': modified, '
          'streams.import-identity': import_identity, 'streams.export-sources': export_sources,
          'streams.annotate': annotate, 'streams.pairs': pairs,
          'streams.checkpoint': checkpoint, 'streams.export': export, 'streams.branches': branches,
-         'streams.replay': replay, 'streams.bisect': bisect, 'streams.bisect-merges': bisect_merges,
+         'streams.replay': replay,
+         'streams.bisect-paths': bisect_paths,
+         'streams.bisect': bisect, 'streams.bisect-merges': bisect_merges,
          'streams.notes': notes}

@@ -92,6 +92,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--column" => opt.column = Some(value.unwrap_or(b"always")),
             b"--no-column" => opt.column = Some(b"never"),
+            b"--color" | b"--no-color" => opt.filters.push(OsStr::from_bytes(arg).to_owned()),
             b"--format" | b"--sort" => {
                 opt.filters.push(OsStr::from_bytes(key).to_owned());
                 opt.filters.push(OsStr::from_bytes(required()?).to_owned());
@@ -265,10 +266,8 @@ fn list(ctx: &mut Context<'_>, opt: Options<'_>) -> Result<ExitStatus> {
             Format::Sha256 => plain::<Sha256>(ctx, &opt),
         };
     }
-    if opt.lines == 0 && crate::column::Mode::listing(&ctx.repo.config, b"tag", opt.column)?.is_some() {
-        return Err(Error::unsupported("columns with formatted or sorted tag listing"));
-    }
-    let listing = Listing::new(&opt);
+    let mut listing = Listing::new(&opt);
+    listing.columns = opt.columns(ctx)?;
     let mut args = vec![OsString::from("--format=%(refname:strip=2)")];
     for sort in ctx.repo.config.all("tag.sort").flatten() {
         args.push(OsString::from_vec([b"--sort=".as_slice(), sort].concat()));
@@ -280,6 +279,7 @@ fn list(ctx: &mut Context<'_>, opt: Options<'_>) -> Result<ExitStatus> {
 // A tag glob matches the whole short name, including slashes. Unlike
 // for-each-ref a literal does not also select the subtree below it.
 pub(crate) struct Listing {
+    pub(crate) columns: Option<crate::column::Mode>,
     patterns: Vec<fori_repo::Pattern>,
     lines: usize,
     raw: Vec<u8>,
@@ -287,6 +287,7 @@ pub(crate) struct Listing {
 impl Listing {
     fn new(opt: &Options<'_>) -> Self {
         Self {
+            columns: None,
             patterns: opt.names.iter().map(|p| fori_repo::Pattern::new(p, false, opt.ignore_case)).collect(),
             lines: if opt.filters.iter().any(|a| a == "--format") { 0 } else { opt.lines },
             raw: Vec::new(),
@@ -323,13 +324,20 @@ impl Listing {
     }
 }
 
+impl Options<'_> {
+    fn columns(&self, ctx: &Context<'_>) -> Result<Option<crate::column::Mode>> {
+        let mode = crate::column::Mode::listing(&ctx.repo.config, b"tag", self.column)?;
+        if self.lines != 0 && self.column.is_some() && mode.is_some() {
+            return Err(Error::invalid("--column and -n are incompatible"));
+        }
+        Ok(mode.filter(|_| self.lines == 0))
+    }
+}
+
 fn plain<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitStatus> {
     let store = revision::refs::<H>(&ctx.repo.layout)?;
     let objects = (opt.lines != 0).then(|| ctx.objects::<H>()).transpose()?;
-    let mode = crate::column::Mode::listing(&ctx.repo.config, b"tag", opt.column)?;
-    if opt.lines != 0 && opt.column.is_some() && mode.is_some() {
-        return Err(Error::invalid("--column and -n are incompatible"));
-    }
+    let mode = opt.columns(ctx)?;
     let mode = mode.filter(|_| opt.lines == 0);
     let mut columns = Vec::new();
     let mut listing = Listing::new(opt);

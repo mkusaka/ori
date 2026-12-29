@@ -1,7 +1,7 @@
 //! Count only commits in the open interval. A single-parent commit can
 //! extend its parent's weight. A merge needs the union, not the sum.
 use super::{HashKind, Id, Result, unsupported};
-use fori_history::History;
+use fori_history::{History, Position};
 use std::collections::{HashMap, HashSet};
 
 pub(crate) struct Weights {
@@ -23,14 +23,32 @@ pub(crate) fn steps(n: usize) -> u32 {
     if (n - base).saturating_mul(3) > base { power } else { power - 1 }
 }
 
-pub(super) fn measure<H: HashKind>(history: &mut History<'_, H>, ids: &[Id<H>]) -> Result<Weights> {
-    measure_walk(history, ids, false)
+pub(super) type Edges = HashMap<Position, Vec<Position>>;
+
+fn parents<'a, H: HashKind>(
+    history: &'a mut History<'_, H>,
+    pos: Position,
+    edges: &'a Edges,
+) -> Result<&'a [Position]> {
+    match edges.get(&pos) {
+        Some(rewritten) => Ok(rewritten),
+        None => Ok(history.get(pos)?.parents),
+    }
 }
 
 pub(crate) fn measure_walk<H: HashKind>(
     history: &mut History<'_, H>,
     ids: &[Id<H>],
     first_parent: bool,
+) -> Result<Weights> {
+    measure(history, ids, first_parent, &Edges::new())
+}
+
+pub(super) fn measure<H: HashKind>(
+    history: &mut History<'_, H>,
+    ids: &[Id<H>],
+    first_parent: bool,
+    edges: &Edges,
 ) -> Result<Weights> {
     let total = ids.len();
     let mut positions = HashMap::with_capacity(total);
@@ -45,10 +63,10 @@ pub(crate) fn measure_walk<H: HashKind>(
     // As in Git bisect.c, consider merge weights before extending chains.
     for (i, &id) in ids.iter().enumerate().rev() {
         let pos = history.position(id)?;
-        let parents = &history.get(pos)?.parents;
-        let limit = if first_parent { 1 } else { parents.len() };
-        let mut parents = parents.iter().take(limit).filter_map(|p| positions.get(p));
-        let weight = match (parents.next(), parents.next()) {
+        let links = parents(history, pos, edges)?;
+        let limit = if first_parent { 1 } else { links.len() };
+        let mut links = links.iter().take(limit).filter_map(|p| positions.get(p));
+        let weight = match (links.next(), links.next()) {
             (None, _) => 1,
             (Some(&parent), None) => {
                 chains.push((i, parent));
@@ -60,7 +78,7 @@ pub(crate) fn measure_walk<H: HashKind>(
                 while let Some(ancestor) = pending.pop() {
                     if visited.insert(ancestor) {
                         pending.extend(
-                            history.get(ancestor)?.parents.iter().filter(|p| positions.contains_key(p)).copied(),
+                            parents(history, ancestor, edges)?.iter().filter(|p| positions.contains_key(p)).copied(),
                         );
                     }
                 }

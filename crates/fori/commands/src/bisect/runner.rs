@@ -11,7 +11,7 @@ use std::{
 
 // Git quote.c:sq_quote_buf escapes ! even inside single quotes for shells
 // that implement history expansion. The same string goes to stdout and sh.
-fn quoted(args: &[&[u8]]) -> Vec<u8> {
+pub(super) fn quoted(args: &[&[u8]]) -> Vec<u8> {
     let mut command = Vec::new();
     for arg in args {
         if !command.is_empty() {

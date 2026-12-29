@@ -2,6 +2,79 @@ use crate::{Context, revision};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::{Commit, Peel, Tag, peel};
 
+pub(super) fn convert<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn fori_refs::RefStore<H>,
+    opts: super::Options<'_>,
+) -> Result<crate::ExitStatus> {
+    use crate::{ExitStatus, effects::refs};
+    use fori_refs::{Change, Edit, Expected, Follow, RefName};
+    let info = ctx.repo.layout.common_dir.join("info");
+    if ctx.repo.local_env("GIT_GRAFT_FILE").is_some() || info.is_symlink() {
+        return Err(Error::unsupported("redirected graft file"));
+    }
+    let path = info.join("grafts");
+    let fail = |line: &[u8]| {
+        eprintln!("warning: could not convert the following graft(s):\n\t{}", String::from_utf8_lossy(line));
+        Ok(ExitStatus::Failure)
+    };
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => (),
+        Ok(_) => return Err(Error::unsupported("non-regular graft file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ExitStatus::Failure),
+        Err(e) => return Err(Error::io("stat", path, e)),
+    }
+    let data = std::fs::read(&path).map_err(|e| Error::io("read", path, e))?;
+    let mut pending = std::collections::BTreeMap::new();
+    for line in data.split(|b| *b == b'\n') {
+        if line.starts_with(b"#") {
+            continue;
+        }
+        let fields: Vec<_> = line.split(u8::is_ascii_whitespace).filter(|s| !s.is_empty()).collect();
+        let Some((&source, parents)) = fields.split_first() else { continue };
+        if fields.iter().any(|s| Id::<H>::from_hex(s).is_none()) {
+            return fail(line);
+        }
+        let Ok(Some(Graft { old, body })) = prepare::<H>(ctx, source, parents) else { return fail(line) };
+        let new = fori_core::hash_object::<H>(ObjectKind::Commit, &body)?;
+        if new == old {
+            continue;
+        }
+        let name = [opts.prefix, old.hex().as_bytes()].concat();
+        let expected = match super::current(refs, RefName::new(&name)?)? {
+            None => Expected::Missing,
+            Some(id) if opts.force => Expected::Id(id),
+            Some(_) => return fail(line),
+        };
+        if pending.insert(name, (body, new, expected)).is_some() {
+            return fail(line);
+        }
+    }
+    let objects = ctx.objects::<H>()?;
+    let committer = ctx.repo.config.reflog_ident()?;
+    refs::log_policy(ctx)?;
+    let mut edits = Vec::new();
+    for (name, (_, new, expected)) in &pending {
+        edits.push(Edit {
+            name: RefName::new(name)?,
+            expected: *expected,
+            change: Change::Set(*new),
+            follow: Follow::NoDeref,
+            message: b"",
+        });
+    }
+    crate::effects::sequence::convert_grafts(ctx, &data, || {
+        for (body, _, _) in pending.values() {
+            objects.write(ObjectKind::Commit, body)?;
+        }
+        if !edits.is_empty() {
+            refs::publish_as(ctx, refs, &edits, &committer)?;
+        }
+        Ok(())
+    })?;
+    Ok(ExitStatus::Success)
+}
+
 pub(super) struct Graft<H: HashKind> {
     pub old: Id<H>,
     pub body: Vec<u8>,

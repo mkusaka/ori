@@ -12,6 +12,7 @@ enum Mode {
     Write,
     Edit,
     Graft,
+    Convert,
     List,
     Delete,
 }
@@ -28,8 +29,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 names.extend(iter);
                 break;
             }
-            b"-l" | b"--list" | b"-d" | b"--delete" | b"-g" | b"--graft" | b"-e" | b"--edit" => {
+            b"-l"
+            | b"--list"
+            | b"-d"
+            | b"--delete"
+            | b"-g"
+            | b"--graft"
+            | b"-e"
+            | b"--edit"
+            | b"--convert-graft-file" => {
                 let next = match arg {
+                    b"--convert-graft-file" => Mode::Convert,
                     b"-e" | b"--edit" => Mode::Edit,
                     b"-l" | b"--list" => Mode::List,
                     b"-g" | b"--graft" => Mode::Graft,
@@ -54,7 +64,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if names.is_empty() && mode == Mode::Write {
         mode = Mode::List;
     }
-    if (force && !matches!(mode, Mode::Write | Mode::Graft | Mode::Edit)) || (format.is_some() && mode != Mode::List) {
+    if (force && !matches!(mode, Mode::Write | Mode::Graft | Mode::Edit | Mode::Convert))
+        || (format.is_some() && mode != Mode::List)
+    {
         return Ok(ExitStatus::Usage);
     }
     let base = ctx.repo.local_env("GIT_REPLACE_REF_BASE");
@@ -80,6 +92,7 @@ struct Options<'a> {
 fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let refs = refs::store::<H>(ctx)?;
     match (opts.mode, opts.names) {
+        (Mode::Convert, []) => graft::convert(ctx, &*refs, opts),
         (Mode::List, [] | [_]) => list(ctx, &*refs, opts),
         (Mode::Delete, [_, ..]) => delete(ctx, &*refs, opts),
         (Mode::Write, [object, replacement]) => {

@@ -67,6 +67,9 @@ enum Report {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if ctx.repo.layout.common_dir.join("info/grafts").is_file() {
+        crate::ranges::graft_advice(ctx)?;
+    }
     report(ctx, args, Report::Status, false, false, None, None)
 }
 

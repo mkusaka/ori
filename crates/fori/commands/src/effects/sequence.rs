@@ -168,6 +168,23 @@ pub(crate) fn state(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {
     file.commit()
 }
 
+pub(crate) fn convert_grafts(ctx: &Context<'_>, data: &[u8], publish: impl FnOnce() -> Result<()>) -> Result<()> {
+    let path = ctx.repo.layout.common_dir.join("info/grafts");
+    let _lock = fori_core::Lock::take(&path, 0o666)?.close()?;
+    let check = || {
+        if !path.symlink_metadata().map_err(|e| Error::io("stat", &path, e))?.is_file()
+            || std::fs::read(&path).map_err(|e| Error::io("read", &path, e))? != data
+        {
+            return Err(Error::invalid("graft file changed during conversion"));
+        }
+        Ok(())
+    };
+    check()?;
+    publish()?;
+    check()?;
+    std::fs::remove_file(&path).map_err(|e| Error::io("remove", &path, e))
+}
+
 pub(crate) fn discard(ctx: &Context<'_>, name: &str) -> Result<()> {
     let path = ctx.repo.layout.git_dir.join(name);
     match path.symlink_metadata() {

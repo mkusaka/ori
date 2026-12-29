@@ -277,7 +277,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, spec: &[u8], opts: Options<'_>) -
         Err(_) if matches!(opts.action, b"show" | b"list") => Some(revision::resolve::<H>(ctx, spec)?.id),
         Err(_) => return Err(Error::invalid("invalid notes reference")),
     };
-    let mut notes = load(&objects, parent)?;
+    let (mut notes, other) = tree::contents(&objects, parent)?;
     if opts.action == b"list" && opts.operands.is_empty() {
         for (object, note) in notes {
             writeln!(ctx.out, "{note} {object}").map_err(crate::output_error)?;
@@ -416,11 +416,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, spec: &[u8], opts: Options<'_>) -
     let (author, committer) = match identity {
         Ok(pair) => pair,
         Err(e) => {
-            tree::write(&objects, notes)?;
+            tree::write_all(&objects, notes, other)?;
             return Err(e);
         }
     };
-    publish(ctx, &*store, &objects, (name, parent), notes, &subject, (&author, &committer))?;
+    let tree = tree::write_all(&objects, notes, other)?;
+    publish(ctx, &*store, &objects, (name, parent), tree, &subject, (&author, &committer))?;
     Ok(status)
 }
 
@@ -429,11 +430,10 @@ fn publish<H: HashKind>(
     store: &dyn fori_refs::RefStore<H>,
     objects: &ObjectStore<H>,
     (name, parent): (RefName<'_>, Option<Id<H>>),
-    notes: Notes<H>,
+    tree: Id<H>,
     subject: &str,
     (author, committer): (&[u8], &[u8]),
 ) -> Result<()> {
-    let tree = tree::write(objects, notes)?;
     let mut raw = fori_history::encode_commit(tree, parent.as_slice(), author, committer, subject.as_bytes());
     raw.push(b'\n');
     let id = objects.write(ObjectKind::Commit, &raw)?;

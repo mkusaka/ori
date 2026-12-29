@@ -186,7 +186,8 @@ impl Rewrite {
                     }
                 };
                 let committer = ctx.repo.config.committer()?;
-                super::publish(ctx, store, objects, (name, Some(parent)), notes, subject, (author, &committer))?;
+                let tree = tree::write(objects, notes)?;
+                super::publish(ctx, store, objects, (name, Some(parent)), tree, subject, (author, &committer))?;
             }
         }
         Ok(())

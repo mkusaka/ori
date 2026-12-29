@@ -161,7 +161,7 @@ fn midpoint<H: HashKind>(
     first_parent: bool,
     skipped: &BTreeSet<Id<H>>,
 ) -> Result<Choice<H>> {
-    select(ctx, store, bad, good, first_parent, skipped, false)
+    select(ctx, store, bad, good, fori_history::Options { first_parent, ..Default::default() }, skipped, false)
 }
 
 fn select<H: HashKind>(
@@ -169,7 +169,7 @@ fn select<H: HashKind>(
     store: &ObjectStore<H>,
     bad: Id<H>,
     good: &[Id<H>],
-    first_parent: bool,
+    mut options: fori_history::Options,
     skipped: &BTreeSet<Id<H>>,
     checked: bool,
 ) -> Result<Choice<H>> {
@@ -192,19 +192,58 @@ fn select<H: HashKind>(
             break;
         }
     }
-    let options = fori_history::Options { first_parent, ..Default::default() };
-    let ids = history.excluding(&[bad], good, options)?.collect::<Result<Vec<_>>>()?;
+    let first_parent = options.first_parent;
+    let limited = !options.paths.is_empty();
+    options.rewrite_parents = limited;
+    let mut walk = history.excluding(&[bad], good, options)?;
+    let ids = walk.by_ref().collect::<Result<Vec<_>>>()?;
+    let mut rewritten = Vec::new();
+    if limited {
+        if ids.is_empty() {
+            return Ok(Choice::NoPaths);
+        }
+        for &id in &ids {
+            let mut parents = Vec::new();
+            walk.rewritten_parents(id, &mut parents)?;
+            rewritten.push((id, parents));
+        }
+    }
+    drop(walk);
+    // Weight the projected graph, not just edges between adjacent original commits.
+    let mut edges = weights::Edges::new();
+    for (id, parents) in rewritten {
+        edges.insert(history.position(id)?, parents.into_iter().map(|id| history.position(id)).collect::<Result<_>>()?);
+    }
     let mut weights = None;
     if !first_parent {
         for &id in &ids {
             let pos = history.position(id)?;
-            if history.get(pos)?.parents.len() > 1 {
-                weights = Some(weights::measure(&mut history, &ids)?);
+            if edges.get(&pos).map_or(history.get(pos)?.parents.len(), Vec::len) > 1 {
+                weights = Some(weights::measure(&mut history, &ids, false, &edges)?);
                 break;
             }
         }
     }
-    skip::choose(ids, skipped, weights)
+    // A hidden TREESAME predecessor has weight zero, so its child participates
+    // in the first near-half check instead of being initialized as a root.
+    let mut hidden_parent = false;
+    if limited
+        && weights.is_none()
+        && let Some(&oldest) = ids.last()
+    {
+        let pos = history.position(oldest)?;
+        if let Some(&parent) = history.get(pos)?.parents.first() {
+            let parent = history.id(parent)?;
+            hidden_parent = true;
+            for &tip in good {
+                if history.is_ancestor(parent, tip)? {
+                    hidden_parent = false;
+                    break;
+                }
+            }
+        }
+    }
+    skip::choose(ids, skipped, weights, hidden_parent)
 }
 fn progress(n: usize, reaches: usize, out: &mut Vec<u8>) -> Result<()> {
     let left = n.saturating_sub(reaches).saturating_sub(1);
@@ -245,11 +284,8 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
     let refs = refs::store::<H>(ctx)?;
     let head = refs.resolve(RefName::new(b"BISECT_HEAD")?)?.id;
     let original = file(ctx, "BISECT_START")?;
-    if start {
-        if !original.is_empty() || head.is_some() {
-            return Err(unsupported());
-        }
-    } else if command != b"reset" && original.is_empty() {
+    let restart = start && !original.is_empty();
+    if start && head.is_some() || !start && command != b"reset" && original.is_empty() {
         return Err(unsupported());
     }
     let mut old = BTreeMap::new();
@@ -279,7 +315,9 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
         return reset(ctx, &*refs, &old);
     }
     let terms = file(ctx, "BISECT_TERMS")?;
-    let session = match session::Session::parse(command, rest, &terms) {
+    let separator = start.then(|| rest.iter().position(|arg| *arg == b"--")).flatten();
+    let (revisions, mut paths) = rest.split_at(separator.unwrap_or(rest.len()));
+    let mut session = match session::Session::parse(command, revisions, &terms) {
         Ok(session) => session,
         Err(err) if !start && matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
             eprintln!("error: {err}");
@@ -291,7 +329,7 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
     let (bad_term, good_term) = (session.bad, session.good);
     let bad_ref = format!("refs/bisect/{bad_term}").into_bytes();
     let good_prefix = format!("refs/bisect/{good_term}-");
-    let first_parent = ctx.repo.layout.git_dir.join("BISECT_FIRST_PARENT").exists();
+    let first_parent = !restart && ctx.repo.layout.git_dir.join("BISECT_FIRST_PARENT").exists();
     let checkout = if start { ctx.repo.layout.worktree.is_some() && !session.no_checkout } else { head.is_none() };
     let saved_reset = file(ctx, "BISECT_RESET_WHEN_FOUND")?;
     let auto = if start || saved_reset.is_empty() {
@@ -302,15 +340,22 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
     if auto.is_some() && !checkout {
         return incompatible_reset();
     }
-    if start && (!old.is_empty() || !terms.is_empty() || first_parent || !saved_reset.is_empty())
-        || !file(ctx, "BISECT_NAMES")?.trim_ascii().is_empty()
+    let previous_names = file(ctx, "BISECT_NAMES")?;
+    if start
+        && !restart
+        && (!old.is_empty()
+            || !terms.is_empty()
+            || first_parent
+            || !saved_reset.is_empty()
+            || !previous_names.trim_ascii().is_empty())
+        || restart && (!checkout || replaying)
     {
         return Err(unsupported());
     }
     let mut bad = None;
     let mut good = Vec::new();
     let mut skipped = BTreeSet::new();
-    for (name, &id) in &old {
+    for (name, &id) in old.iter().filter(|_| !restart) {
         if name == &bad_ref {
             bad = Some(id);
         } else if name.starts_with(b"refs/bisect/skip-") {
@@ -324,7 +369,7 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
     let store = ctx.objects::<H>()?;
     let mut log = if start { Vec::new() } else { file(ctx, "BISECT_LOG")? };
     let mut marks = Vec::new();
-    for name in session.revisions {
+    for (i, &name) in session.revisions.iter().enumerate() {
         if name.starts_with(b"-") || command == b"next" || name.iter().any(|&b| matches!(b, b'\'' | b'!' | b'\n')) {
             return Err(unsupported());
         }
@@ -341,8 +386,12 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
                 Err(err) if matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
                     let text = String::from_utf8_lossy(name);
                     if start {
-                        if !rest.contains(&b"--".as_slice()) {
-                            return Err(unsupported());
+                        if separator.is_none() {
+                            paths = &session.revisions[i..];
+                            if marks.is_empty() && !rest.iter().any(|s| s.starts_with(b"--term-")) {
+                                session.write_terms = false;
+                            }
+                            break;
                         }
                         return Err(Error::invalid(format!("'{text}' does not appear to be a valid revision")));
                     }
@@ -359,7 +408,32 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
         let current = if checkout { revision::head::<H>(&ctx.repo.layout)?.id } else { head };
         marks.push(current.ok_or_else(unsupported)?);
     }
-    let expected = refs.resolve(RefName::new(b"BISECT_EXPECTED_REV")?)?.id;
+    let mut names = Vec::new();
+    if start {
+        if paths.len() > 1 {
+            names.push(b' ');
+            names.extend(runner::quoted(paths));
+        }
+        names.push(b'\n');
+    } else {
+        names = previous_names;
+    }
+    let saved = replay::unquote(names.trim_ascii())?;
+    let saved = match saved.as_slice() {
+        [first, tail @ ..] if first == b"--" => tail,
+        all => all,
+    };
+    if !saved.is_empty() && !ctx.repo.layout.prefix.is_empty() {
+        return Err(unsupported());
+    }
+    let mut path_args = vec![OsString::from("--")];
+    path_args.extend(saved.iter().map(|p| std::ffi::OsStr::from_bytes(p).to_owned()));
+    let mut listing = crate::rev_list::Listing::parse(ctx, &path_args)?;
+    listing.walk.first_parent = first_parent || session.first_parent;
+    if listing.has_paths() && listing.walk.paths.is_empty() {
+        return Err(unsupported());
+    }
+    let expected = if restart { None } else { refs.resolve(RefName::new(b"BISECT_EXPECTED_REV")?)?.id };
     let mut unexpected = None;
     let mut changes = Vec::new();
     for (i, &id) in marks.iter().enumerate() {
@@ -394,10 +468,9 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
     }
     if start {
         log.extend_from_slice(b"git bisect start");
-        for arg in rest {
-            log.extend_from_slice(b" '");
-            log.extend_from_slice(arg);
-            log.push(b'\'');
+        if !rest.is_empty() {
+            log.push(b' ');
+            log.extend(runner::quoted(rest));
         }
         log.push(b'\n');
     }
@@ -420,7 +493,11 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
         // Only the predicted revision preserves Git's ancestry proof. A
         // manual mark off the chosen path invalidates it before selection.
         let checked = !start && unexpected.is_none() && ctx.repo.layout.git_dir.join("BISECT_ANCESTORS_OK").is_file();
-        match select(ctx, &store, id, &good, first_parent || session.first_parent, &skipped, checked)? {
+        match select(ctx, &store, id, &good, listing.walk, &skipped, checked)? {
+            Choice::NoPaths => {
+                eprintln!("No testable commit found.\nMaybe you started with bad path arguments?");
+                result = ExitStatus::Code(4);
+            }
             Choice::MergeBase(base) => {
                 ancestors_checked = false;
                 out.extend_from_slice(b"Bisecting: a merge base must be tested\n");
@@ -440,9 +517,6 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
                         "Some '{good_term}' revs are not ancestors of the '{bad_term}' rev.\ngit bisect cannot work properly in this case.\nMaybe you mistook '{good_term}' and '{bad_term}' revs?"
                     );
                     result = ExitStatus::Failure;
-                }
-                if start {
-                    return Ok(result);
                 }
             }
             Choice::Test { candidate, .. } if candidate == id => {
@@ -500,6 +574,15 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
             return Ok(status);
         }
     }
+    // A malformed revision leaves the existing session intact.
+    if restart {
+        let status = switch::bisect(ctx, original.trim_ascii_end(), switch::Bisect::Reset)?;
+        if status != ExitStatus::Success {
+            return Ok(status);
+        }
+        reset(ctx, &*refs, &old)?;
+        old.clear();
+    }
     let mut edits = Vec::new();
     for (name, id) in &changes {
         edits.push(Edit {
@@ -537,7 +620,7 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
         if let Some(auto) = auto {
             sequence::state(ctx, "BISECT_RESET_WHEN_FOUND", auto.contents())?;
         }
-        sequence::state(ctx, "BISECT_NAMES", b"\n")?;
+        sequence::state(ctx, "BISECT_NAMES", &names)?;
         if !checkout {
             sequence::operation_head(ctx, &*refs, b"BISECT_HEAD", Some(id))?;
         }
@@ -552,6 +635,12 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
         sequence::state(ctx, "BISECT_TERMS", format!("{bad_term}\n{good_term}\n").as_bytes())?;
     }
     sequence::state(ctx, "BISECT_LOG", &log)?;
+    // Git writes the initial marks before auto-next detects bad bounds or an
+    // empty walk. The cleanup transaction is visible to hooks and reftable.
+    if start && matches!(result, ExitStatus::Failure | ExitStatus::Code(3 | 4)) {
+        reset(ctx, &*refs, &changes.into_iter().collect())?;
+        return Ok(result);
+    }
     if !replaying && bad.is_some() && !good.is_empty() {
         if ancestors_checked {
             sequence::bisect_checked(ctx, unexpected.is_some())?;

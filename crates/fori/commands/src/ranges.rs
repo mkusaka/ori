@@ -94,12 +94,19 @@ fn read_replacements<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>) -> 
 
 pub(crate) fn read_grafts<H: HashKind>(ctx: &Context<'_>, overrides: &mut Overrides<H>) -> Result<()> {
     let bytes = optional(&ctx.repo.layout.common_dir.join("info/grafts"))?;
-    if !bytes.is_empty() && ctx.repo.config.boolean("advice.graftfiledeprecated", true)? {
+    if !bytes.is_empty() {
+        graft_advice(ctx)?;
+    }
+    overrides.read_grafts(&bytes, |_| eprintln!("error: bad graft data"));
+    Ok(())
+}
+
+pub(super) fn graft_advice(ctx: &Context<'_>) -> Result<()> {
+    if ctx.repo.config.boolean("advice.graftfiledeprecated", true)? {
         eprintln!(
             "hint: Support for <GIT_DIR>/info/grafts is deprecated\nhint: and will be removed in a future Git version.\nhint:\nhint: Please use \"git replace --convert-graft-file\"\nhint: to convert the grafts into replace refs.\nhint:\nhint: Turn this message off by running\nhint: \"git config set advice.graftFileDeprecated false\""
         );
     }
-    overrides.read_grafts(&bytes, |_| eprintln!("error: bad graft data"));
     Ok(())
 }
 
