@@ -282,6 +282,66 @@ def range_continue(r):
     yield step('cherry-pick', '--continue')
 
 
+def random_history(action):
+    def run(r):
+        import random
+        rng = random.Random(20301)
+        r.write('readme', b'base\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'root')
+        r.setup('branch', 'topic')
+        for side in ('topic', 'main'):
+            r.setup('switch', '-q', side)
+            for n in range(4):
+                path = '%s/%d' % (side, rng.randrange(3))
+                r.write(path, ('%d\n' % rng.getrandbits(32)).encode())
+                r.setup('add', path)
+                r.setup('commit', '-qm', '%s-%d' % (side, n))
+        yield step(action, 'topic')
+    return run
+
+
+def linked_replay(r):
+    divergence(r, True)
+    r.setup('worktree', 'add', '-q', '-b', 'linked', '../linked', 'main')
+    r.cwd = r.base / 'linked'
+    yield step('cherry-pick', 'topic')
+    yield step('cherry-pick', '--abort')
+
+
+def dirty_replay(r):
+    divergence(r, False)
+    r.write('file', b'preserve local edit\n')
+    yield step('cherry-pick', 'topic')
+    assert (r.root / 'file').read_bytes() == b'preserve local edit\n'
+
+
+def locked_replay(r):
+    divergence(r, False)
+    lock = r.write('.git/index.lock', b'held')
+    yield step('cherry-pick', 'topic')
+    assert lock.read_bytes() == b'held'
+    yield step('cherry-pick', 'main..topic')
+    assert lock.read_bytes() == b'held'
+
+
+def rebase_bases(r):
+    divergence(r, False)
+    yield step('rebase', '--keep-base', 'topic')
+    yield step('rebase', '--fork-point', 'topic')
+    yield step('rebase', '--root')
+
+
+def rebase_root_onto(r):
+    divergence(r, False)
+    r.setup('switch', '--orphan', 'new-base')
+    r.write('extra', b'new base\n')
+    r.setup('add', 'extra')
+    r.setup('commit', '-qm', 'new base')
+    r.setup('switch', '-q', 'main')
+    yield step('rebase', '--root', '--onto', 'new-base')
+
+
 def rebase_series(r):
     divergence(r, False)
     r.write('more', b'addition\n')
@@ -456,7 +516,10 @@ def range_skip(r):
     yield step('cherry-pick', '--skip')
 
 
-cases = {'merge.described': described_merge, 'merge.ours': ours_merge,
+cases = {'sequence.rebase-bases': rebase_bases, 'sequence.rebase-root-onto': rebase_root_onto,
+         'sequence.random-rebase': random_history('rebase'), 'sequence.random-merge': random_history('merge'),
+         'sequence.linked': linked_replay, 'sequence.dirty': dirty_replay, 'sequence.lock': locked_replay,
+         'merge.described': described_merge, 'merge.ours': ours_merge,
          'sequence.middle-skip': replay_middle('--skip'),
          'sequence.middle-abort': replay_middle('--abort'),
          'sequence.middle-touched': replay_middle('--abort', True),

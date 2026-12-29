@@ -45,6 +45,30 @@ def revisions(r):
     yield step('rev-list', '--all')
 
 
+def globs(r):
+    seed(r)
+    for path in ['top.rs', 'lib/src/mod.rs', 'lib/notes', 'doc/example.txt']:
+        r.write(path, b'source\n')
+        r.setup('add', path)
+        r.setup('commit', '-qm', path)
+    for paths in [('*.rs',), (':(glob)lib/**/*.rs',), ('lib', ':(exclude)lib/notes'),
+                  (':(icase)TOP.RS',), ('lib/*',), ('*.txt', 'lib/notes')]:
+        yield step('rev-list', 'HEAD', '--', *paths)
+        yield step('log', '--oneline', '--', *paths)
+        yield step('log', '-p', '--', *paths)
+    yield step('rev-list', '--objects', 'HEAD', '--', '*.rs')
+
+
+def encodings(r):
+    seed(r)
+    for name, text in [('CP1252', '€ café'), ('Shift_JIS', '日本語'), ('KOI8-R', 'привет'), ('ISO-8859-2', 'łódź')]:
+        r.setup('-c', 'i18n.commitEncoding='+name, 'commit', '--allow-empty', '-q', '-F', '-',
+                data=(text+'\n').encode(name))
+        for dest in ['UTF-8', 'none', 'ISO-8859-1', 'windows-1252', 'bad-name']:
+            yield step('log', '--pretty=raw', '-1', '--encoding='+dest)
+        yield step('show', '--format=%e %s', '-s')
+
+
 def implicit_paths(r):
     seed(r)
     r.write('subdir/file', b'one\n')
@@ -481,7 +505,7 @@ def random_walk(r):
                        rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+cases = {'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,

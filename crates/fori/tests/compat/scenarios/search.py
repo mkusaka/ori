@@ -61,6 +61,7 @@ def patterns(r):
                  ('-e', 'needle', '--or', '-e', 'first'),
                  ('--all-match', '-e', 'needle', '-e', 'two'),
                  ('-f', 'patterns'), ('-E', 'n[ae]+dle'), ('-G', '^foo'),
+                 ('-Eo', '[[:alpha:]_]+', '--', 'a'), ('-G', '[[:space:]]needle'),
                  ('-nv', 'needle'), ('-Lo', 'needle'), ('-c', 'needle'),
                  ('-Lq', 'needle', '--', 'a'), ('-qL', 'absent'), ('-m0', '-L', 'needle')]:
         yield step('grep', *args)
@@ -164,6 +165,7 @@ def history(r):
     r.setup('commit-graph', 'write', '--reachable', '--changed-paths')
     for args in [(), ('-e',), ('-l', '-t', '-f'), ('-s',), ('-L2,5',), ('-L5,2',), ('-L', '1,+2'),
                  ('--first-parent',), ('--porcelain',), ('--line-porcelain',),
+                 ('-b',), ('--root',), ('--root', '--porcelain'),
                  ('--incremental',), ('-w', 'HEAD^')]:
         yield step('blame', *args, '--', 'file')
 

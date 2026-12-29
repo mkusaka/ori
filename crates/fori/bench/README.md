@@ -58,6 +58,9 @@ and a separate DYLD probe for malloc/calloc/realloc, read/pread bytes, Unix and
 Mach totals and selected libc file calls; named calls are not additive with
 kernel totals. Use non-protected binaries. Neither backend counts mmap as reads.
 Darwin counters include system work and can vary across individual invocations.
+Hosted macOS runners can omit `instructions retired` entirely. Use Linux
+Cachegrind in that case, as the search workflow does; an absent hardware
+counter is not a zero or a measurement of just the main thread.
 `--verify-threads` creates four threads in every control process and assigns a
 fixed amount of work to zero, one or four of them. After subtracting the idle
 cost, the four-worker count must be within 12.5% of four times the one-worker

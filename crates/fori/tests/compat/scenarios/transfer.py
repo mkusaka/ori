@@ -331,6 +331,26 @@ def init_repo(r):
         r.setup('-C', directory, 'fsck', '--full', '--strict')
 
 
+def init_environment(r):
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    other = 'files' if refs == 'reftable' else 'reftable'
+    r.env.update(GIT_DEFAULT_HASH=r.algo, GIT_DEFAULT_REF_FORMAT=refs,
+                 GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME='from-env', GIT_DEFAULT_OBJECT_STORAGE_FORMAT='files')
+    yield step('-c', 'init.defaultBranch=ignored', 'init', '-q', '--template=', '../defaults')
+    assert r.setup('-C', '../defaults', 'symbolic-ref', 'HEAD').strip() == b'refs/heads/from-env'
+    r.env.update(GIT_DEFAULT_REF_STORAGE_FORMAT=refs, GIT_DEFAULT_REF_FORMAT=other)
+    yield step('init', '-q', '--template=', '-b', 'explicit', '../override')
+    r.env.update(GIT_DEFAULT_HASH='sha1' if r.algo == 'sha256' else 'sha256', GIT_DEFAULT_REF_STORAGE_FORMAT=other)
+    yield step('-C', '../defaults', 'init', '-q', '--template=')
+    r.env['GIT_REFERENCE_BACKEND'] = refs
+    yield step('init', '-q', '--template=', '--object-format='+r.algo, '../legacy')
+    r.env.pop('GIT_REFERENCE_BACKEND')
+    yield step('init', '-q', '--template=', '--object-format='+r.algo,
+               '--ref-storage-format='+refs, '--object-storage-format=files', '../explicit')
+    for name in ('defaults', 'override', 'legacy', 'explicit'):
+        r.setup('-C', '../'+name, 'fsck', '--full', '--strict')
+
+
 def init_templates(r):
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
     flags = ['--object-format='+r.algo, '--ref-format='+refs]
@@ -524,7 +544,7 @@ if test -f veto; then exit 1; fi
     r.setup('fsck', '--full', '--strict')
 
 
-cases = {'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
+cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
          'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),
          'fetch.depth': depth, 'fetch.depth-ssh': lambda r: depth(r, ssh=True),

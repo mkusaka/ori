@@ -147,8 +147,13 @@ def checkout_index(r):
     yield step('checkout-index', 'a')
 
 
+@pin_replaced
 def index_refresh(r):
     seed(r)
+    # On coarse clocks a replacement may otherwise have the same mtime
+    # as the original even though the failed -u leaves its stat stale.
+    os.utime(r.root / 'a', (1577880000, 1577880000))
+    r.setup('update-index', '--refresh')
     r.write('.git/hooks/post-index-change', b'#!/bin/sh\necho "$@" >>trace\n').chmod(0o755)
     yield step('checkout-index', '-u', 'a')
     (r.root / 'a').unlink()
@@ -326,6 +331,8 @@ def no_create_log(r):
 
 def monitor(r):
     seed(r)
+    # Without a protocol-v2 response Git falls back to a wall-clock token.
+    r.write('.git/test-hook', b"#!/bin/sh\nprintf 'fixture-token\\000/\\000'\n").chmod(0o755)
     r.setup('config', 'core.fsmonitor', '.git/test-hook')
     yield step('restore', '-S', 'a')
 
@@ -414,6 +421,19 @@ def stash_multiple(r):
     yield step('stash', 'list')
 
 
+def stash_staged_paths(r):
+    seed(r)
+    r.write('b', b'b\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'both')
+    r.write('a', b'changed\n')
+    yield step('stash', 'push', '--staged', '--', 'a')
+    r.write('b', b'also staged\n')
+    r.setup('add', 'a', 'b')
+    yield step('stash', 'push', '--staged', '--', 'a')
+    yield step('stash', 'show')
+
+
 def stash_staged(r):
     seed(r)
     r.write('b', b'unchanged')
@@ -426,6 +446,18 @@ def stash_staged(r):
     with (r.root / 'a').open('rb'):
         yield step('stash', 'push', '--staged', '-m', 'staged only')
     yield step('stash', 'list')
+
+
+def stash_extra_paths(r):
+    seed(r)
+    r.write('a', b'local\n')
+    r.write('dir/one', b'one')
+    r.write('dir/two', b'two')
+    r.write('outside', b'leave alone')
+    yield step('stash', 'push', '-u', '--', 'dir/one')
+    yield step('stash', 'push', '-u', '-m', 'some', '--', 'a', 'dir')
+    yield step('stash', 'pop', '-q')
+    yield step('stash', 'pop', '-q')
 
 
 def stash_extras(r):
@@ -504,17 +536,20 @@ def checkout_dirty(r):
 
 
 def checkout_blocker(r):
-    for name in ('x/a', 'x/b', 'symlink/c'):
-        r.write(name, b'content')
-    r.setup('add', '.')
-    for name in ('x/a', 'x/b', 'symlink/c'):
-        (r.root / name).unlink()
-    for name in ('x', 'symlink'):
-        (r.root / name).rmdir()
-    r.write('x', b'obstruction')
-    r.write('target/c', b'must not change')
-    os.symlink('target', r.root / 'symlink')
-    yield step('checkout-index', '-f', '-a')
+    with ExitStack() as held:
+        for name in ('x/a', 'x/b', 'symlink/c'):
+            path = r.write(name, b'content')
+            os.utime(path, (1577880000, 1577880000))
+            held.enter_context(path.open('rb'))
+        r.setup('add', '.')
+        for name in ('x/a', 'x/b', 'symlink/c'):
+            (r.root / name).unlink()
+        for name in ('x', 'symlink'):
+            (r.root / name).rmdir()
+        r.write('x', b'obstruction')
+        r.write('target/c', b'must not change')
+        os.symlink('target', r.root / 'symlink')
+        yield step('checkout-index', '-f', '-a')
 
 
 def checkout_cwd(r):
@@ -851,7 +886,7 @@ def worktree_failure(r):
     hook = r.write('.git/hooks/post-checkout', b'''#!/bin/sh
 echo "$GIT_DIR:$GIT_WORK_TREE:$@" >seen
 test -e ../repo/.git/worktrees/new/locked && echo locked >>seen
-exit 1
+exit 7
 ''')
     hook.chmod(0o755)
     yield step('worktree', 'add', '-q', '--detach', '../new')
@@ -944,11 +979,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.empty-index': stash_empty_index,
          'checkout.paths': checkout_paths, 'checkout.post': post_checkout,
          'switch.mixed-clients': mixed_clients,
-         'stash.staged': stash_staged, 'stash.paths': stash_paths, 'stash.multiple': stash_multiple,
+         'stash.staged': stash_staged, 'stash.staged-paths': stash_staged_paths, 'stash.paths': stash_paths, 'stash.multiple': stash_multiple,
          'stash.branch': stash_branch, 'stash.status': stash_status,
          'checkout.dirty': checkout_dirty, 'checkout-index.blocker': checkout_blocker,
          'checkout.implicit': checkout_implicit,
-         'checkout.cwd': checkout_cwd, 'reset.abort': abort_merge, 'stash.extras': stash_extras,
+         'checkout.cwd': checkout_cwd, 'reset.abort': abort_merge, 'stash.extras': stash_extras, 'stash.extra-paths': stash_extra_paths,
          'stash.apply': stash_apply, 'stash.drop': stash_drop,
          'stash.push': stash_push, 'stash.create': stash_create,
          'switch.delay': delayed, 'switch.delay-alias': delayed_alias, 'switch.gitlinks': gitlinks, 'switch.case': collisions,

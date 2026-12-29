@@ -35,7 +35,9 @@ jobs:
           path: run.json
   middle:
     timeout-minutes: 25
-    runs-on: macos-26
+    # Hosted macOS does not expose the retired-instruction counter.
+    # Cachegrind accounts for all workers even without access to a PMU.
+    runs-on: ubuntu-24.04
     steps:
       - *checkout
       - uses: ./crates/fori/ci
@@ -70,7 +72,7 @@ jobs:
       - run: |
           cp "$FORI" "$RUNNER_TEMP/plain"
           echo '### Default' >> "$GITHUB_STEP_SUMMARY"
-          bash crates/fori/ci/metrics.sh "$FORI" >> "$GITHUB_STEP_SUMMARY"
+          bash crates/fori/ci/metrics.sh "$FORI" | tee plain.txt >> "$GITHUB_STEP_SUMMARY"
       - working-directory: crates/fori
         run: cargo build --locked --release -p fori --features fori-commands/pcre2
       - run: python3 crates/fori/ci/search.py all | tee -a "$GITHUB_STEP_SUMMARY"
@@ -83,7 +85,7 @@ jobs:
       - shell: bash
         run: |
           echo '### Static PCRE2' >> "$GITHUB_STEP_SUMMARY"
-          bash crates/fori/ci/metrics.sh "$FORI" >> "$GITHUB_STEP_SUMMARY"
+          bash crates/fori/ci/metrics.sh "$FORI" | tee pcre.txt >> "$GITHUB_STEP_SUMMARY"
           python3 crates/fori/bench/bench.py --a "$FORI_GIT" --b "$RUNNER_TEMP/plain" --sizes small --ops head --json plain.json
           python3 crates/fori/bench/bench.py --a "$FORI_GIT" --b "$FORI" --sizes small --ops head --json pcre.json
           for panel in plain pcre; do
@@ -96,3 +98,5 @@ jobs:
           path: |
             plain.json
             pcre.json
+            plain.txt
+            pcre.txt
