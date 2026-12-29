@@ -373,6 +373,66 @@ fn recover<H: HashKind>() -> Test {
     Ok(())
 }
 
+// Reuse Git's compressed payload for small literal entries with a one-byte header.
+fn payload(source: &Repo, width: usize, bytes: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let id = source.git(&["hash-object", "-w", "--stdin"], bytes);
+    let pack = source.git(&["pack-objects", "--stdout"], &id);
+    Ok(pack.get(13..pack.len() - width).ok_or("short pack")?.to_vec())
+}
+
+#[test]
+fn intermediate_delta_links_never_supply_target_headers() -> Test {
+    fn check<H: HashKind>() -> Test {
+        use fori_core::{FileDigest, hash_object};
+        let source = Repo::new::<H>("link-source")?;
+        let repo = Repo::new::<H>("link-target")?;
+        let middle = hash_object::<H>(ObjectKind::Blob, b"ab")?;
+        let tip = hash_object::<H>(ObjectKind::Blob, b"abc")?;
+        let mut pack = b"PACK\0\0\0\x02\0\0\0\x03\x31".to_vec();
+        pack.extend(payload(&source, H::LEN, b"a")?);
+        let distance = u8::try_from(pack.len() - 12)?;
+        pack.extend([0x66, distance]);
+        let compressed = pack.len();
+        pack.extend(payload(&source, H::LEN, &[1, 2, 0x90, 1, 1, b'b'])?);
+        pack.push(0x76);
+        pack.extend_from_slice(middle.as_bytes());
+        pack.extend(payload(&source, H::LEN, &[2, 3, 0x90, 2, 1, b'c'])?);
+        let mut digest = H::File::default();
+        digest.update(&pack);
+        let checksum = digest.finish();
+        pack.extend_from_slice(checksum.as_bytes());
+        repo.git(&["index-pack", "--strict", "--stdin"], &pack);
+        let path = repo.objects().join(format!("pack/pack-{checksum}.pack"));
+        for damaged in [false, true] {
+            if damaged {
+                *pack.get_mut(compressed).ok_or("short entry")? = 0;
+                fs::remove_file(&path)?;
+                fs::write(&path, &pack)?;
+            }
+            let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+            let mut reader = store.reader();
+            for _ in 0..32 {
+                assert_eq!(reader.stored_header(&tip)?, (ObjectKind::Blob, 3));
+            }
+            // An intermediate's payload is not needed to type its child. A
+            // direct probe must still inflate it, even after warming that link.
+            let mut bytes = Vec::new();
+            if damaged {
+                assert!(reader.header(&middle).is_err());
+                assert!(reader.read(&tip, &mut bytes).is_err());
+                assert!(bytes.is_empty());
+            } else {
+                assert_eq!(reader.header(&middle)?, (ObjectKind::Blob, 2));
+                assert_eq!(reader.read(&tip, &mut bytes)?, ObjectKind::Blob);
+                assert_eq!(bytes, b"abc");
+            }
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
 #[test]
 fn repeated_base_breaks_ref_delta_cycle() -> Test {
     cycle::<Sha1>()?;
@@ -384,12 +444,7 @@ fn cycle<H: HashKind>() -> Test {
     let source = Repo::new::<H>("cycle-source")?;
     let a = hash_object::<H>(ObjectKind::Blob, b"A")?;
     let b = hash_object::<H>(ObjectKind::Blob, b"B")?;
-    // Reuse Git's compressed payload for each small literal delta.
-    let payload = |bytes: &[u8]| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let id = source.git(&["hash-object", "-w", "--stdin"], bytes);
-        let pack = source.git(&["pack-objects", "--stdout"], &id);
-        Ok(pack.get(13..pack.len() - H::LEN).ok_or("short pack")?.to_vec())
-    };
+    let payload = |bytes: &[u8]| payload(&source, H::LEN, bytes);
     for external in [true, false] {
         let target = Repo::new::<H>("cycle-target")?;
         let reference = Repo::new::<H>("cycle-reference")?;

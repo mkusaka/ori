@@ -430,6 +430,17 @@ Before graph creation, `display-*` records five separate warm starts, inflation
 and a CPU profile for `log -1001 -p`, `show`, `cat-file --batch` and its header-only
 control over objects from the same range. These are diagnostics, not a hash-only
 A/B: the header control also omits decoding and output of the body.
+
+`delta-batch-check-*` and `delta-batch-*` isolate packed header traversal
+from full-body reconstruction. Git strictly indexes a fixed pack with 32
+independent chains of 16 intermediate deltas each, alternating offset and
+ID links. Stored padding separates their headers. Each group requests 128
+siblings sharing the chain, then requests ancestors directly to check that
+a cached link never supplies a target size. Both clients must reproduce the
+expected headers and bytes for all 4,608 requests. Compare `.pack` and
+`.idx` pread calls, bytes and repeated bytes across revisions; these are
+work counts, not timings or page faults. Git can use mappings instead.
+The `--check` variant uses two short chains and makes no syscall trace.
 `shallow-{512,2000}-{count,log,path}-*` records work counts without CPU
 sampling on a 2,500-blob snapshot plus 128 commits in another pack. With
 512 extra blobs the history index fits in 64 KiB; with 2,000 it crosses the
