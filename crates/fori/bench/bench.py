@@ -1,6 +1,6 @@
 """Paired process measurements. Run in a disposable directory, never the checkout."""
 
-import argparse, json, os, random, shutil, subprocess as sp, sys, tempfile
+import argparse, json, os, random, shutil, subprocess as sp, sys, tempfile, time
 import cases
 from itertools import islice
 from statistics import median
@@ -227,6 +227,27 @@ def snapshot(root, ref):
     return restore
 
 
+def prime_cache(root, binary, args, expected, save=None):
+    # Git can invalidate every cached directory if its mtime shares the index second.
+    time.sleep(1.05)
+    rows = {}
+    restore = None
+    for step in ('prime', 'reuse'):
+        events = root / step
+        events.unlink(missing_ok=True)
+        env = dict(os.environ, GIT_TRACE2_EVENT=str(events), GIT_TRACE2_EVENT_NESTING='20')
+        if sp.check_output([binary, *args], env=env) != expected or b'UNTR' not in Path('.git/index').read_bytes():
+            raise RuntimeError('untracked output or cache differs')
+        rows[step] = {e['key']: e['value'] for e in map(json.loads, events.read_text().splitlines())
+                      if e.get('category') == 'read_directory' and 'key' in e}
+        if step == 'prime' and save:
+            restore = save('untrackedCache')
+            restore()
+    if int(rows['reuse']['opendir']) >= int(rows['prime']['opendir']):
+        raise RuntimeError(f'no reuse: {rows}')
+    return rows, restore
+
+
 def watcher(root):
     # Never replace the daemon's live socket or its watched directory.
     monitor = ('-c', 'core.fsmonitor=true')
@@ -294,7 +315,7 @@ class Failed(Exception):
     pass
 
 
-def measure(exe, cmd, data, count, cold, *, faults=False):
+def measure(exe, cmd, data, count, cold, *, faults=False, server=None):
     wall = cpu = peak = minor = major = 0
     system = blocks = voluntary = involuntary = 0
     with data.open("rb") as f:
@@ -309,9 +330,10 @@ def measure(exe, cmd, data, count, cold, *, faults=False):
         for _ in range(count):
             f.seek(0)
             p = sp.run([exe, *cmd], stdin=f, capture_output=True, check=True)
-            status, elapsed, used, rss, soft, hard, kernel, inputs, voluntary_cs, involuntary_cs = p.stdout.split()
+            (status, elapsed, used, rss, soft, hard, kernel, inputs,
+             voluntary_cs, involuntary_cs, start) = p.stdout.split()
             if int(status):
-                raise Failed(int(status), p.stderr.decode(errors="replace"))
+                raise Failed(f'exit {int(status)}: {p.stderr.decode(errors="replace")}')
             wall += int(elapsed)
             cpu += float(used)
             peak = max(peak, int(rss))
@@ -323,6 +345,20 @@ def measure(exe, cmd, data, count, cold, *, faults=False):
                 voluntary += int(voluntary_cs)
                 involuntary += int(involuntary_cs)
     row = dict(wall_ns=wall / count, cpu_s=cpu / count, rss_bytes=peak)
+    if server and server.exists():
+        calls = [tuple(map(int, line.split())) for line in server.read_text().splitlines()]
+        if count != 1 or not calls:
+            raise Failed('expected one command with service observations')
+        row.update(server_ns=sum(t for t, _, _ in calls), server_rss_bytes=max(m for _, m, _ in calls),
+                   server_calls=len(calls))
+        # Only one nested service partitions the command into three disjoint intervals.
+        if len(calls) == 1:
+            duration, _, service_start = calls[0]
+            before = service_start - int(start)
+            after = wall - before - duration
+            if duration <= 0 or min(before, after) < 0:
+                raise Failed('service outside command interval')
+            row.update(before_server_ns=before, after_server_ns=after)
     if faults:
         row.update(minor_faults=minor / count, major_faults=major / count,
                    system_cpu_s=system / count, input_blocks=blocks / count,
@@ -455,24 +491,18 @@ def run(row, commands, data, restore, args, *, faults=False):
             try:
                 server = os.getenv('FORI_SERVER_LOG') if row.get('group') == 'Network' else None
                 if server:
-                    Path(server).unlink(missing_ok=True)
-                sample = measure(args.exe, commands[j], data, row['starts'], row['cold'], faults=faults)
-                if server:
-                    if Path(server).exists():
-                        calls = [list(map(int, line.split())) for line in Path(server).read_text().splitlines()]
-                        sample.update(server_ns=sum(t for t, _ in calls), server_rss_bytes=max(m for _, m in calls),
-                                      server_calls=len(calls))
-                    elif j == 1 and row['name'].startswith(('small/clone-local/', 'go-200/clone-local/')):
+                    server = Path(server)
+                    server.unlink(missing_ok=True)
+                sample = measure(args.exe, commands[j], data, row['starts'], row['cold'], faults=faults, server=server)
+                if server and 'server_ns' not in sample:
+                    if j == 1 and row['name'].startswith(('small/clone-local/', 'go-200/clone-local/')):
                         sample.update(server_ns=0, server_rss_bytes=0, server_calls=0)
                     else:
                         row.update(state='invalid', error='missing server observation')
                         return
                 pair['ab'[j]] = sample
             except Failed as e:
-                row.update(
-                    state="invalid",
-                    error=f'pair {i+1}, {"ab"[j]} exit {e.args[0]}: {e.args[1]}',
-                )
+                row.update(state='invalid', error=f'pair {i+1}, {"ab"[j]} {e}')
                 return
         pairs.append(pair)
     row["ratio"] = median(p["a"]["wall_ns"] / p["b"]["wall_ns"] for p in pairs)
@@ -519,6 +549,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         args.exe = launcher(root)
+        os.environ.pop('GIT_OPTIONAL_LOCKS', None)
         environment(root)
         if args.design:
             os.environ.update(FORI_LAUNCHER=str(args.exe), FORI_SERVER_LOG=str(root / 'server'))
@@ -568,19 +599,19 @@ def main():
                     if cacheable and not CONTROL and not args.plain
                     else ["plain"]
                 ):
-                    # Populate the optional extension before taking the snapshot.
-                    if ref == 'untrackedCache':
-                        git("config", "core.untrackedCache", "true")
-                        git("status", "--porcelain=v2", "-z")
                     commands = [command(p) for p in (A, B)]
-                    if ref == 'watcher':
+                    if ref == 'untrackedCache':
+                        status = ['status', '--porcelain=v2', '-z']
+                        expected = git('--no-optional-locks', *status)
+                        git('config', 'core.untrackedCache', 'true')
+                        cache, restore = prime_cache(root, A, status, expected, save)
+                        restores = (restore, plain)
+                    elif ref == 'watcher':
                         restores = watcher(root)
                         commands[0][1:1] = ['-c', 'core.fsmonitor=true']
                     else:
-                        restore = save(ref)
-                        if ref == 'plain':
-                            plain = restore
-                        restores = (restore, plain)
+                        plain = save(ref)
+                        restores = (plain, plain)
                     compare_cold = LINUX and args.cold and ref != 'watcher' and label in ("head", "status-clean")
                     for cold in ([False, True] if compare_cold else [False]):
                         key = reference('paced' if args.paced else ref)
@@ -595,6 +626,8 @@ def main():
                             starts=1 if TINY or cold else count,
                             state="ok",
                         )
+                        if ref == 'untrackedCache':
+                            row['cache_probe'] = cache
                         try:
                             run(row, commands, data, restores, args, faults=compare_cold)
                         finally:

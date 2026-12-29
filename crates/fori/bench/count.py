@@ -239,6 +239,14 @@ def stabilize_indexes(label):
             os.utime(index, (future, future))
 
 
+def check_template(repo):
+    # Git v2.98.0 templates/info/exclude is read once per linked status or add in fori.
+    exclude = repo / '.git/info/exclude'
+    expected = '6671fe83b7a07c8932ee89164d1f2793b2318058eb8b98dc5c06ee0a5a3b0ec1'
+    if not exclude.is_file() or hashlib.sha256(exclude.read_bytes()).hexdigest() != expected:
+        raise RuntimeError('missing or modified .git/info/exclude; check the Git 2.98.0 template installation')
+
+
 def generate(args, root, current):
     bench.environment(root)
     if not bench.LINUX:
@@ -260,6 +268,7 @@ def generate(args, root, current):
         current["worker_instructions"] = thread_control(root)
     for size in args.sizes:
         repo = bench.fixture(size, root)
+        check_template(repo)
         for _, label, _, data, command, save in bench.workloads(repo, root, args.ops):
             stabilize_indexes(label)
             restore = save("base")

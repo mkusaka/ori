@@ -1,6 +1,6 @@
 """Linux order diagnostic: separate guest page references, path activity and cold runs."""
 
-import contextlib, json, os, subprocess as sp, sys, tempfile, time
+import contextlib, json, os, subprocess as sp, sys, tempfile
 from pathlib import Path
 
 import bench, count, file_trace
@@ -44,17 +44,7 @@ def untracked(root, binary, args):
     index = Path(".git/index")
     if b"UNTR" in index.read_bytes():
         raise RuntimeError("cache already primed")
-    time.sleep(1.05)  # Move the index write past the directory mtime second.
-    rows = {}
-    for step in ("prime", "reuse"):
-        events = root / step
-        env = dict(os.environ, GIT_TRACE2_EVENT=str(events), GIT_TRACE2_EVENT_NESTING="20")
-        if sp.check_output([binary, *args], env=env) != expected or b"UNTR" not in index.read_bytes():
-            raise RuntimeError("untracked output or cache differs")
-        rows[step] = {e["key"]: e["value"] for e in map(json.loads, events.read_text().splitlines())
-                      if e.get("category") == "read_directory" and "key" in e}
-    if int(rows["reuse"]["opendir"]) >= int(rows["prime"]["opendir"]):
-        raise RuntimeError(f"no reuse: {rows}")
+    rows, _ = bench.prime_cache(root, binary, args, expected)
     for side, exe in [("git", bench.A), ("fori", binary)]:
         for mode in ("false", "true"):
             cmd = [exe, "--no-optional-locks", "-c", "core.untrackedCache=" + mode, *args]

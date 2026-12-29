@@ -17,6 +17,43 @@ import shards
 
 
 class Measurement(unittest.TestCase):
+    def test_count_template(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            sp.run([os.getenv('FORI_GIT', 'git'), 'init', '-q', repo], check=True)
+            count.check_template(repo)
+            exclude = repo / '.git/info/exclude'
+            exclude.write_bytes(b'#' * exclude.stat().st_size)
+            with self.assertRaisesRegex(RuntimeError, 'info/exclude'):
+                count.check_template(repo)
+            exclude.unlink()
+            with self.assertRaisesRegex(RuntimeError, 'info/exclude'):
+                count.check_template(repo)
+
+    def test_untracked_snapshot_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            root = Path.cwd()
+            Path('.git').mkdir()
+            Path('.git/index').write_bytes(b'UNTR')
+            opened = iter([4, 4, 4, 1])
+
+            def status(cmd, env):
+                event = dict(category='read_directory', key='opendir', value=next(opened))
+                with open(env['GIT_TRACE2_EVENT'], 'a') as trace:
+                    print(json.dumps(event), file=trace)
+                return b''
+
+            def save(ref):
+                return lambda: restored.append(ref)
+
+            restored = []
+            with patch('time.sleep'), patch.object(bench.sp, 'check_output', side_effect=status):
+                with self.assertRaisesRegex(RuntimeError, 'no reuse'):
+                    bench.prime_cache(root, 'git', ['status'], b'', save)
+                rows, _ = bench.prime_cache(root, 'git', ['status'], b'', save)
+            self.assertEqual(restored, ['untrackedCache', 'untrackedCache'])
+            self.assertEqual(rows['reuse']['opendir'], 1)
+
     def test_linked_indexes(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
             tracked = Path("tracked")
@@ -250,6 +287,160 @@ class Measurement(unittest.TestCase):
                 self.assertFalse(paced - found[True])
                 self.assertIn('many/many', found[False])
 
+    def test_cache_evidence_required(self):
+        import join
+
+        name = 'go/status-clean'
+        pair = dict(a=dict(wall_ns=200), b=dict(wall_ns=100))
+        row = dict(state='ok', pairs=[pair] * 20)
+        for ref in ('untrackedCache', 'sha256-reftable-untrackedCache'):
+            row.update(reference=ref, cache_probe=dict(prime={'opendir': '10'}, reuse={'opendir': '2'}))
+            jobs = [{name: copy.deepcopy(row)} for _ in range(5)]
+            self.assertEqual(join.gate([name], jobs)[2], 'PASS')
+            bad = jobs[-1][name]
+            del bad['cache_probe']
+            self.assertEqual(join.gate([name], jobs)[2], 'INCOMPLETE')
+            for value in ('10', '11', '-1', None, 'unknown', 0.5):
+                bad['cache_probe'] = dict(prime={'opendir': '10'}, reuse={'opendir': value})
+                self.assertEqual(join.gate([name], jobs)[2], 'INCOMPLETE')
+
+    def test_duplicate_sample_rows(self):
+        import join
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'samples.json'
+            row = dict(name='go/head/plain')
+            path.write_text(json.dumps([row, row]))
+            with self.assertRaisesRegex(ValueError, 'duplicate.*go/head/plain'):
+                join.load_jobs([path])
+            path.write_text(json.dumps([row]))
+            with self.assertRaisesRegex(ValueError, 'duplicate.*job'):
+                join.load_jobs([path, path])
+
+    def test_cached_job_archive(self):
+        import join, zipfile
+
+        name = 'go/head/plain'
+        row = dict(name=name, group='Asked by tools', reference='plain', cold=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'job.zip'
+            plain = path.with_suffix('.json')
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('samples.json', json.dumps([row]))
+                archive.writestr('summary.md', 'ignored')
+            self.assertEqual(join.load_jobs([path]), [{name: row}])
+            plain.write_text(json.dumps([dict(row, reference='watcher')]))
+            with self.assertRaisesRegex(ValueError, 'inconsistent'):
+                join.load_jobs([path, plain])
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('other/samples.json', '[]')
+            with self.assertRaisesRegex(ValueError, 'samples.json'):
+                join.load_jobs([path])
+
+    def test_service_gaps(self):
+        import join
+
+        def arm(ms, service):
+            return dict(wall_ns=ms * 1_000_000, server_ns=service * 1_000_000, server_calls=1)
+
+        # Subtract within pairs before taking medians: wall and service gaps are not additive.
+        pairs = [dict(a=arm(20, 4), b=arm(wall, service))
+                 for wall, service in [(40, 5), (60, 44), (30, 6)]]
+        name = 'go/fetch-ssh-little/plain'
+        row = dict(group='Network', state='ok', pairs=pairs)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            join.service_report([{name: row}])
+        self.assertIn('|3|20.000|2.000|8.000|', out.getvalue())
+        for update in [dict(server_calls=2), dict(server_calls=0), dict(server_ns=41_000_000)]:
+            broken = copy.deepcopy(row)
+            broken['pairs'][0]['b'].update(update)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                join.service_report([{name: broken}])
+            self.assertIn('requires one nested service', out.getvalue())
+
+        for pair in pairs:
+            for side in 'ab':
+                item = pair[side]
+                item['before_server_ns'] = 1_000_000 if side == 'a' else 3_000_000
+                item['after_server_ns'] = item['wall_ns'] - item['server_ns'] - item['before_server_ns']
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            join.service_report([{name: row}])
+        self.assertIn('|2.000|6.000|', out.getvalue())
+        pairs[0]['a']['after_server_ns'] += 1
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, 'intervals'):
+            join.service_report([{name: row}])
+
+    def test_nested_service_clock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = bench.launcher(root)
+            log = root / 'service'
+            with patch.dict(os.environ, FORI_SERVER_LOG=str(log)):
+                sample = bench.measure(exe, [exe, '--server', '/usr/bin/true'],
+                                       Path(os.devnull), 1, False, server=log)
+            self.assertEqual(sample['server_calls'], 1)
+            self.assertGreater(sample['server_ns'], 0)
+            self.assertGreaterEqual(min(sample['before_server_ns'], sample['after_server_ns']), 0)
+            self.assertEqual(sample['wall_ns'], sample['before_server_ns'] + sample['server_ns']
+                             + sample['after_server_ns'])
+            self.assertNotIn('start', sample)
+
+            launch = sp.CompletedProcess([], 0, b'0 500 0.003 4096 12 3 0.002 24 5 2 1000', b'')
+            with patch.object(bench.sp, 'run', return_value=launch):
+                for start in (999, 1401):
+                    log.write_text(f'100 3 {start}\n')
+                    with self.assertRaisesRegex(bench.Failed, 'outside'):
+                        bench.measure(exe, [], Path(os.devnull), 1, False, server=log)
+                log.write_text('100 3 1100\n200 4 1150\n')
+                multi = bench.measure(exe, [], Path(os.devnull), 1, False, server=log)
+                self.assertEqual((multi['server_calls'], multi['server_ns'], multi['server_rss_bytes']), (2, 300, 4))
+                self.assertNotIn('before_server_ns', multi)
+                self.assertNotIn('after_server_ns', multi)
+
+    def test_cold_deltas(self):
+        import join
+
+        def sample(ms, blocks):
+            return dict(wall_ns=ms * 1_000_000, cpu_s=ms / 1000, system_cpu_s=ms / 2000,
+                        input_blocks=blocks, minor_faults=3, major_faults=0,
+                        voluntary_switches=2, involuntary_switches=0)
+
+        def row(cold, pairs):
+            return dict(reference='plain', group='Looking', state='ok', cold=cold,
+                        pairs=[dict(a=sample(a, a), b=sample(b, b)) for a, b in pairs])
+
+        # The paired difference is not the difference of the two clients' medians.
+        warm = row(False, [(1, 2), (8, 3), (10, 11)])
+        cold = row(True, [(5, 9), (10, 14), (40, 44)])
+        name = 'go/status-clean/plain'
+        jobs = [{name: warm, name + '/cold': cold}, {name: warm}, {name + '/cold': cold}]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            join.cold_report(jobs)
+        table = out.getvalue()
+        self.assertIn('|1|go/status-clean/plain|3|3.000|', table)
+        self.assertIn('|2.000 / 11.000|1.000 / 5.500|2.000 / 11.000|', table)
+        self.assertIn('job 2: missing cold', table)
+        self.assertIn('job 3: missing warm', table)
+        self.assertNotIn('|2|go/status-clean/plain|', table)
+
+        for key, value in [('input_blocks', -1), ('system_cpu_s', 99), ('minor_faults', None),
+                           ('voluntary_switches', float('nan'))]:
+            broken = copy.deepcopy(cold)
+            broken['pairs'][0]['b'][key] = value
+            with self.assertRaisesRegex(ValueError, key):
+                join.cold_deltas(warm, broken)
+        for row in (warm, cold):
+            for pair in row['pairs']:
+                for arm in pair.values():
+                    for key in list(arm):
+                        if key not in ('wall_ns', 'cpu_s'):
+                            del arm[key]
+        # Legacy samples can show wall and CPU deltas, never invented zero faults.
+        self.assertEqual(join.cold_deltas(warm, cold)[2], [2, 11, 2, 11])
+        cold['pairs'].pop()
+        with self.assertRaisesRegex(ValueError, 'pair count'):
+            join.cold_deltas(warm, cold)
+
     def test_server_required(self):
         import join
 
@@ -263,6 +454,13 @@ class Measurement(unittest.TestCase):
         self.assertEqual(result('small/clone-ssh'), 'INCOMPLETE')
         pair['b'].update(server_ns=10, server_calls=1)
         self.assertEqual(result('small/clone-ssh'), 'PASS')
+        pair['b'].update(before_server_ns=30, after_server_ns=60)
+        self.assertEqual(result('small/clone-ssh'), 'PASS')
+        for changes in [dict(after_server_ns=59), dict(after_server_ns=None), dict(server_calls=2),
+                        dict(before_server_ns=-1, after_server_ns=91)]:
+            pair['b'] = dict(pair['b'], before_server_ns=30, after_server_ns=60, server_calls=1)
+            pair['b'].update(changes)
+            self.assertEqual(result('small/clone-ssh'), 'INCOMPLETE')
 
     def test_design_gate(self):
         import join
@@ -504,7 +702,7 @@ class Measurement(unittest.TestCase):
         from types import SimpleNamespace
         args = SimpleNamespace(exe='launcher', pairs=1)
         ok = sp.CompletedProcess([], 0, b'', b'')
-        sample = sp.CompletedProcess([], 0, b'0 500 0.003 4096 12 3 0.002 24 5 2', b'')
+        sample = sp.CompletedProcess([], 0, b'0 500 0.003 4096 12 3 0.002 24 5 2 1000', b'')
         for cold, starts in [(False, 2), (True, 1)]:
             row = dict(name='go/head/plain', cold=cold, starts=starts)
             replies = [ok, ok] + ([ok, sample] if cold else [sample, sample]) * 2

@@ -1,6 +1,6 @@
 """Resample whole jobs, then their pairs. Share machine draws across operations."""
 
-import argparse, io, json, random, re, statistics as stats, subprocess as sp, zipfile
+import argparse, io, json, math, random, re, statistics as stats, subprocess as sp, zipfile
 from collections import defaultdict
 from html import escape
 from pathlib import Path
@@ -110,6 +110,37 @@ def required():
     return expected
 
 
+def cache_verified(row):
+    if row.get('reference', '').split('-')[-1] != 'untrackedCache':
+        return True
+    try:
+        prime, reuse = (row['cache_probe'][step]['opendir'] for step in ('prime', 'reuse'))
+    except (KeyError, TypeError):
+        return False
+    # Trace2 encodes counts as decimal strings, not necessarily JSON numbers.
+    return (str(prime).isdecimal() and str(reuse).isdecimal() and int(reuse) < int(prime))
+
+
+def valid_service_split(arm):
+    # Earlier jobs recorded only aggregate service time. Never infer the split.
+    if 'before_server_ns' not in arm and 'after_server_ns' not in arm:
+        return True
+    before, after = arm.get('before_server_ns'), arm.get('after_server_ns')
+    return (arm.get('server_calls') == 1 and arm.get('server_ns', 0) > 0
+            and type(before) is int and type(after) is int and min(before, after) >= 0
+            and before + arm['server_ns'] + after == arm['wall_ns'])
+
+
+def service_observed(name, side, arm):
+    if not valid_service_split(arm):
+        return False
+    if arm.get('server_ns', -1) > 0:
+        calls = arm.get('server_calls', 1)
+        return calls > 1 or (calls == 1 and arm['server_ns'] <= arm['wall_ns'])
+    return (name in ('small/clone-local', 'go-200/clone-local') and side == 'b'
+            and arm.get('server_calls') == 0 and arm.get('server_ns') == 0)
+
+
 def gate(names, jobs, upkeep=False):
     panels, rng = {}, random.Random(42)
     points, boots, missing, slow = [], [], [], []
@@ -118,13 +149,10 @@ def gate(names, jobs, upkeep=False):
         panel = tuple(i for i, job in enumerate(jobs) if name in job)
         rows = [jobs[i][name] for i in panel]
         if not rows or any(
-            r["state"] != "ok" or len(r.get("pairs", [])) < 20
+            r["state"] != "ok" or not cache_verified(r) or len(r.get("pairs", [])) < 20
             or any(p[s]["wall_ns"] <= 0 for p in r["pairs"] for s in "ab")
             or (r.get('group') == 'Network' and any(
-                p[s].get('server_ns', -1) <= 0 and not (
-                    name in ('small/clone-local', 'go-200/clone-local') and s == 'b'
-                    and p[s].get('server_calls') == 0 and p[s].get('server_ns') == 0
-                ) for p in r['pairs'] for s in 'ab'))
+                not service_observed(name, s, p[s]) for p in r['pairs'] for s in 'ab'))
             or (upkeep and not (r.get("size_ok") and r.get("memory_ok")))
             for r in rows
         ):
@@ -210,10 +238,155 @@ def design(commit):
         print(f"- {group}: {result}")
 
 
+def load_jobs(files):
+    jobs, seen, metadata = [], set(), {}
+    for path in files:
+        st = path.stat()
+        identity = st.st_dev, st.st_ino
+        if identity in seen:
+            raise ValueError('duplicate sample job')
+        seen.add(identity)
+        if path.suffix == '.zip':
+            with zipfile.ZipFile(path) as archive:
+                if archive.namelist().count('samples.json') != 1:
+                    raise ValueError('expected one samples.json per job archive')
+                with archive.open('samples.json') as stream:
+                    raw = stream.read(16 << 20)
+                    if stream.read(1):
+                        raise ValueError('sample archive exceeds 16 MiB')
+        else:
+            raw = path.read_bytes()
+        job = {}
+        for row in json.loads(raw):
+            name = row['name']
+            if name in job:
+                raise ValueError(f'duplicate operation {name} in job {len(jobs) + 1}')
+            # Some older panels omit the reference from the operation name.
+            panel = row.get('group'), row.get('reference'), row.get('cold')
+            if metadata.setdefault(name, panel) != panel:
+                raise ValueError(f'inconsistent group, reference or cold flag for {name}')
+            job[name] = row
+        jobs.append(job)
+    return jobs
+
+
+COLD_METRICS = {
+    'wall_ns': ('Wall ms', 1e-6), 'cpu_s': ('CPU ms', 1000),
+    'system_cpu_s': ('System ms', 1000), 'input_blocks': ('Input blocks', 1),
+    'minor_faults': ('Minor faults', 1), 'major_faults': ('Major faults', 1),
+    'voluntary_switches': ('Voluntary', 1), 'involuntary_switches': ('Involuntary', 1),
+}
+
+
+def cold_deltas(warm, cold):
+    if warm['cold'] or not cold['cold'] or any(warm[k] != cold[k] for k in ('group', 'reference')):
+        raise ValueError('mismatched controls')
+    if warm.get('cache_probe') != cold.get('cache_probe'):
+        raise ValueError('different cache probes')
+    if not warm.get('pairs') or len(warm['pairs']) != len(cold.get('pairs', [])):
+        raise ValueError('missing or unequal pair count')
+    # Older jobs have total CPU and wall time only. Never impute missing counters.
+    keys = list(COLD_METRICS)
+    if not any(k in p[s] for r in (warm, cold) for p in r['pairs'] for s in 'ab' for k in keys[2:]):
+        keys = keys[:2]
+    gaps, levels = [], []
+    for row in (warm, cold):
+        if row['state'] != 'ok' or not cache_verified(row):
+            raise ValueError('invalid sample or unverified cache')
+        for pair in row['pairs']:
+            for side in 'ab':
+                sample = pair[side]
+                for key in keys:
+                    v = sample.get(key)
+                    if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
+                        raise ValueError(f'missing or invalid {key}')
+                if sample.get('system_cpu_s', 0) > sample['cpu_s']:
+                    raise ValueError('system_cpu_s exceeds total CPU')
+        gaps.append([(p['b']['wall_ns'] - p['a']['wall_ns']) / 1e6 for p in row['pairs']])
+        levels.append([stats.median(p[s][key] for p in row['pairs']) * COLD_METRICS[key][1]
+                       for key in keys for s in 'ab'])
+
+    # Arms are paired within a mode. Cold and warm orders are randomized separately.
+    rng = random.Random(42)
+    a, b = gaps
+    boot = [stats.median(rng.choices(b, k=len(b))) - stats.median(rng.choices(a, k=len(a)))
+            for _ in range(2000)]
+    delta = [y - x for x, y in zip(*levels)]
+    return stats.median(b) - stats.median(a), verdict(boot)[0], delta
+
+
+def cold_report(jobs):
+    names = sorted({name.removesuffix('/cold') for job in jobs for name, row in job.items() if row['cold']})
+    if not names:
+        return
+    print('\n### Cold minus warm, within each job')
+    print('Extra ms: change in the median paired fori − Git wall gap. Positive means a larger cold penalty for fori. '
+          'Other columns: changes in medians, Git / fori. Intervals do not cover host variation.\n')
+    print('|Job|Operation|Pairs per mode|Extra ms|95%|' + '|'.join(v[0] for v in COLD_METRICS.values()) + '|')
+    print('|---|---|' + '---:|' * (3 + len(COLD_METRICS)))
+    skipped = []
+    for name in names:
+        for i, job in enumerate(jobs, 1):
+            warm, cold = job.get(name), job.get(name + '/cold')
+            if not warm and not cold:
+                continue
+            try:
+                if not warm or not cold:
+                    raise ValueError('missing cold' if warm else 'missing warm')
+                gap, interval, delta = cold_deltas(warm, cold)
+            except ValueError as error:
+                skipped.append(f'- {cell(name)}, job {i}: {cell(str(error))}')
+                continue
+            fields = '|'.join(f'{a:.3f} / {b:.3f}' for a, b in zip(delta[::2], delta[1::2]))
+            fields += '|—' * (len(COLD_METRICS) - len(delta) // 2)
+            print(f"|{i}|{cell(name)}|{len(cold['pairs'])}|{gap:.3f}|{interval}|{fields}|")
+    if skipped:
+        print('\nUnavailable cold comparisons:\n' + '\n'.join(skipped))
+
+
+def service_report(jobs):
+    printed = False
+    for i, job in enumerate(jobs, 1):
+        for name, row in sorted(job.items()):
+            if row['group'] != 'Network' or row['state'] != 'ok':
+                continue
+            pairs = row['pairs']
+            if not any('server_ns' in p[s] for p in pairs for s in 'ab'):
+                continue
+            if not printed:
+                print('\n### Single-service wall gaps by job')
+                print('Median paired fori − Git ms. Outside = command wall minus one nested service lifetime, '
+                      'not client CPU. Medians need not add up.\n')
+                print('|Job|Operation|Pairs|Wall|Service|Outside|95% outside|Before|After|')
+                print('|---|---|---:|---:|---:|---:|---|---:|---:|')
+                printed = True
+            prefix = f'|{i}|{cell(name)}|{len(pairs)}|'
+            if any(p[s].get('server_calls') != 1 or not 0 < p[s].get('server_ns', 0) <= p[s]['wall_ns']
+                   for p in pairs for s in 'ab'):
+                print(prefix + '—|—|—|requires one nested service per arm|—|—|')
+                continue
+
+            def gaps(key):
+                return [(p['b'][key] - p['a'][key]) / 1e6 for p in pairs]
+
+            wall, service = gaps('wall_ns'), gaps('server_ns')
+            outside = [w - t for w, t in zip(wall, service)]
+            rng = random.Random(42)
+            boot = [stats.median(rng.choices(outside, k=len(pairs))) for _ in range(2000)]
+            fields = '|'.join(f'{stats.median(v):.3f}' for v in (wall, service, outside))
+            phases = ('before_server_ns', 'after_server_ns')
+            split = '—|—'
+            if any(k in p[s] for p in pairs for s in 'ab' for k in phases):
+                if not all('before_server_ns' in p[s] and valid_service_split(p[s]) for p in pairs for s in 'ab'):
+                    raise ValueError(f'inconsistent service intervals for {name}')
+                split = '|'.join(f'{stats.median(gaps(k)):.3f}' for k in phases)
+            print(f'{prefix}{fields}|{verdict(boot)[0]}|{split}|')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--design", metavar="COMMIT", help="read this commit's sample artifacts via gh")
-    parser.add_argument("files", type=Path, nargs="*")
+    parser.add_argument("files", type=Path, nargs="*", help="one samples.json or raw job ZIP per input")
     args = parser.parse_args()
     if args.design is not None:
         if args.files or not re.fullmatch("[0-9a-f]{40}", args.design):
@@ -221,7 +394,7 @@ def main():
         return design(args.design)
     if not args.files:
         parser.error("supply sample files or --design COMMIT")
-    jobs = [{r["name"]: r for r in json.loads(f.read_text())} for f in args.files]
+    jobs = load_jobs(args.files)
     n = len(jobs)
     rng = random.Random(42)
     # Separate shards can finish independently. Reuse a draw only for rows
@@ -248,6 +421,8 @@ def main():
             for r in rows
             if r["state"] != "ok"
         }
+        if not all(cache_verified(r) for r in rows):
+            errors.add('unverified untracked-cache reuse')
         if len(rows) != n:
             name += f" ({len(rows)} {'job' if len(rows)==1 else 'jobs'})"
         if errors:
@@ -286,6 +461,8 @@ def main():
         for op in operations[10:]:
             show(*op)
         print("\n</details>")
+    cold_report(jobs)
+    service_report(jobs)
 
 
 if __name__ == "__main__":
