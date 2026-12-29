@@ -2,7 +2,7 @@
 use super::transport_error;
 use crate::{bundle, effects::claim::Claimed};
 mod batch;
-pub(crate) use batch::{Batch, Controls};
+pub(crate) use batch::{Batch, Controls, Operation};
 use fori_core::{Error, Result};
 use fori_net::{process::Upload, session::Negotiated};
 use fori_repo::{Config, Scope};
@@ -34,6 +34,7 @@ pub(super) struct Helper {
     upload: Upload,
     connect: bool,
     import: bool,
+    mapped: bool,
     export: bool,
     fetch: bool,
     push: bool,
@@ -93,13 +94,20 @@ pub(super) fn start(cwd: &Path, name: &str, address: &OsStr, alias: &[u8], objec
         cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects);
     }
     let mut upload = Upload::spawn_inherited(cmd, None).map_err(transport_error)?;
-    upload.input.write_all(b"capabilities\n").map_err(transport_error)?;
+    let aborted = || Error::invalid(format!("remote helper '{name}' aborted session"));
+    upload
+        .input
+        .write_all(b"capabilities\n")
+        .map_err(|e| if e.kind() == io::ErrorKind::BrokenPipe { aborted() } else { transport_error(e) })?;
     let mut input = BufReader::new(upload.output);
     let (mut connect, mut import, mut mapped) = (false, false, false);
     let (mut export, mut no_update, mut heads) = (false, false, false);
     let (mut fetch, mut push, mut option) = (false, false, false);
     let mut object_format = false;
     for _ in 0..128 {
+        if input.fill_buf().map_err(transport_error)?.is_empty() {
+            return Err(aborted());
+        }
         let cap = line(&mut input)?;
         match cap.as_slice() {
             b"" => {
@@ -112,7 +120,8 @@ pub(super) fn start(cwd: &Path, name: &str, address: &OsStr, alias: &[u8], objec
                     push: push && (!mapped || no_update),
                     option,
                     object_format,
-                    import: import && !mapped,
+                    import,
+                    mapped,
                     export: export && no_update && heads,
                 });
             }
@@ -124,12 +133,13 @@ pub(super) fn start(cwd: &Path, name: &str, address: &OsStr, alias: &[u8], objec
             b"import" | b"*import" => import = true,
             b"export" => export = true,
             b"no-private-update" => no_update = true,
-            c if c.starts_with(b"refspec refs/heads/*:refs/") && c.ends_with(b"/*") => {
-                heads = true;
+            c if let Some(raw) = c.strip_prefix(b"refspec ") => {
+                super::refspec::Spec::fetch(raw).map_err(|_| Error::invalid("invalid remote helper refspec"))?;
+                heads |= raw.starts_with(b"refs/heads/*:refs/") && raw.ends_with(b"/*");
                 mapped = true;
             }
             [b'*', ..] => return Err(Error::unsupported("mandatory remote helper capability")),
-            c if c.starts_with(b"refspec ") || c == b"bidi-import" => mapped = true,
+            b"bidi-import" => mapped = true,
             _ => (),
         }
     }
@@ -138,7 +148,7 @@ pub(super) fn start(cwd: &Path, name: &str, address: &OsStr, alias: &[u8], objec
 
 impl Helper {
     pub(super) fn import_only(&self) -> bool {
-        !self.connect && self.import
+        !self.connect && self.import && !self.mapped
     }
 
     pub(super) fn connect(mut self, push: bool) -> Result<Negotiated> {

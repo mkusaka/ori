@@ -169,8 +169,8 @@ pub(crate) fn open_push(
             return Err(Error::unsupported("custom service with remote helper"));
         }
         let helper = helper::start(cwd, &name, &address, alias, Some(objects))?;
-        if helper.batch(true) {
-            return helper.list(true, controls).map(Peer::Helper);
+        if helper.batch(helper::Operation::Push) {
+            return helper.list(helper::Operation::Push, controls).map(Peer::Helper);
         }
         return helper.connect(true).map(Peer::Wire);
     }
@@ -223,17 +223,32 @@ pub(crate) fn open_at_depth(
         .ok_or_else(|| Error::invalid(INITIAL_CONTACT))
 }
 
+pub(super) enum Request<'a> {
+    List,
+    Fetch(Controls<'a>),
+}
+
+impl<'a> From<Controls<'a>> for Request<'a> {
+    fn from(controls: Controls<'a>) -> Self {
+        Self::Fetch(controls)
+    }
+}
+
 // None means a child that closed before advertising anything. Unlike a
 // preflight error, this counts as an attempted fetch for FETCH_HEAD.
-pub(super) fn contact(
+pub(super) fn contact<'a>(
     config: &Config,
     cwd: &Path,
     (alias, url): (&[u8], &[u8]),
     upload: Option<&OsStr>,
     family: Option<Family>,
     depth: Option<u8>,
-    controls: Controls<'_>,
+    request: impl Into<Request<'a>>,
 ) -> Result<Option<Peer>> {
+    let (operation, controls) = match request.into() {
+        Request::List => (helper::Operation::List, Controls::default()),
+        Request::Fetch(controls) => (helper::Operation::Fetch, controls),
+    };
     let vcs = config::vcs_url(config, alias, url)?;
     let (mut endpoint, mut ssh) = connection(config, vcs.as_deref().unwrap_or(url))?;
     if let Endpoint::Git(git) = &mut endpoint {
@@ -264,8 +279,8 @@ pub(super) fn contact(
             return Err(Error::unsupported("custom service, lazy fetch or address family with remote helper"));
         }
         let helper = helper::start(cwd, &name, &address, alias, None)?;
-        if helper.batch(false) {
-            return helper.list(false, controls).map(Peer::Helper).map(Some);
+        if helper.batch(operation) {
+            return helper.list(operation, controls).map(Peer::Helper).map(Some);
         }
         if controls.progress.is_some() || controls.verbose != 0 {
             return Err(Error::unsupported("helper progress or verbosity without fetch capability"));

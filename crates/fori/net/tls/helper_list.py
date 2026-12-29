@@ -10,8 +10,19 @@ import tempfile
 def serve(mode):
     home = Path(os.environ['HOME'])
     assert input() == 'capabilities'
-    print('fetch\npush\noption')
-    if mode in ('format', 'unknown-format'):
+    (home / 'called').touch()
+    if mode == 'aborted':
+        print('import\nrefspec *:*', flush=True)
+        return
+    if mode in ('mapped', 'import', 'invalid-spec'):
+        print('import')
+        if mode == 'mapped':
+            print('refspec *:*')
+        elif mode == 'invalid-spec':
+            print('refspec not:::valid')
+    else:
+        print('fetch\npush\noption')
+    if mode in ('format', 'unknown-format', 'sha256', 'wide-unknown'):
         print('object-format')
     print(flush=True)
     with (home / 'seen').open('a') as log:
@@ -20,6 +31,31 @@ def serve(mode):
             if command.startswith('option '):
                 print('ok', flush=True)
             elif command in ('list', 'list for-push'):
+                if mode == 'malformed':
+                    print(os.environ['TEST_ROWS'], flush=True)
+                    continue
+                if mode in ('mapped', 'import'):
+                    print('? refs/heads/main\n@refs/heads/main HEAD\n', flush=True)
+                    continue
+                if mode in ('sha256', 'wide-unknown'):
+                    print(':object-format sha256')
+                    print('@refs/heads/main HEAD')
+                    print('?' if mode == 'wide-unknown' else '1'*64, 'refs/heads/main')
+                    print('2'*64, 'refs/tags/v2')
+                    print('1'*64, 'refs/tags/v2^{}')
+                    print(flush=True)
+                    continue
+                if mode in ('alias', 'forward', 'dangling'):
+                    tip = (home / 'ids').read_text().splitlines()[0]
+                    if mode == 'forward':
+                        print('@refs/heads/alias HEAD')
+                    if mode != 'dangling':
+                        print(tip, 'refs/heads/main')
+                    print('@refs/heads/main refs/heads/alias')
+                    if mode != 'forward':
+                        print('@refs/heads/alias HEAD')
+                    print(flush=True)
+                    continue
                 if mode == 'format':
                     print(':object-format sha1')
                 if mode == 'unknown-format':
@@ -64,6 +100,17 @@ def check(root, client):
     ids = run('-C', 'src', 'rev-parse', 'main', 'refs/tags/v1')
     (root / 'ids').write_bytes(ids)
     cases = {
+        'aborted': ['ls-remote', 'sample::aborted'],
+        'invalid-spec': ['ls-remote', 'sample::invalid-spec'],
+        'import': ['ls-remote', '--symref', 'sample::import'],
+        'mapped': ['ls-remote', '--symref', 'sample::mapped'],
+        'mapped-branches': ['ls-remote', '--branches', 'sample::mapped'],
+        'alias': ['ls-remote', '--symref', 'sample::alias'],
+        'forward': ['ls-remote', '--symref', 'sample::forward'],
+        'dangling': ['ls-remote', '--symref', 'sample::dangling'],
+        'sha256': ['ls-remote', '--show-object-format', '--symref', 'sample::sha256'],
+        'wide-unknown': ['ls-remote', '--show-object-format', 'sample::wide-unknown'],
+        'wide-tags': ['ls-remote', '--tags', 'sample::sha256'],
         'attributes': ['ls-remote', '--symref', 'sample::attribute'],
         'keyword': ['ls-remote', 'sample::keyword'],
         'format': ['ls-remote', 'sample::format'],
@@ -86,12 +133,19 @@ def check(root, client):
                                capture_output=True, timeout=10)
             log = seen.read_text().splitlines()
             outputs.append(r.stdout)
+            if label in ('aborted', 'invalid-spec'):
+                assert r.returncode == 128 and not r.stdout and not log, (label, r.returncode, log)
+                if label == 'aborted':
+                    assert r.stderr == b"fatal: remote helper 'sample' aborted session\n", r.stderr
+                continue
+            if args[0] == 'ls-remote':
+                assert log.count('list') == 1 and all(row == 'list' or row.startswith('option ') for row in log), log
             if label in ('unknown-format', 'unchanged'):
                 assert r.returncode == 128 and not (root / 'bad').exists(), (label, r.returncode)
                 assert 'list' in log and not any(row.startswith('fetch ') for row in log)
                 continue
             assert r.returncode == 0, (label, r.returncode, r.stderr[:180])
-            if label == 'format':
+            if label in ('format', 'sha256', 'wide-unknown', 'wide-tags'):
                 assert log.index('option object-format true') < log.index('list')
             if label == 'push-list':
                 assert 'list for-push' in log and not any(row.startswith('push ') for row in log)
@@ -102,9 +156,40 @@ def check(root, client):
                 run('-C', 'copy', 'fsck', '--strict')
                 shutil.rmtree(root / 'copy')
         assert outputs[0] == outputs[1], label
+        if label in ('import', 'mapped'):
+            assert outputs[0] == b'0'*40 + b'\trefs/heads/main\nref: refs/heads/main\tHEAD\n' + b'0'*40 + b'\tHEAD\n'
+        if label in ('sha256', 'wide-unknown'):
+            assert outputs[0].startswith(b'object-format: sha256\n')
+            assert (b'1' if label == 'sha256' else b'0')*64 + b'\trefs/heads/main\n' in outputs[0]
         if label == 'tags':
             assert b'refs/tags/v1^{}' in outputs[0]
         print(label, 'paired', flush=True)
+
+    if Path(git).resolve() == client:
+        return
+    for extra, args in [({}, ['-C', 'src']), ({'GIT_PROTOCOL_FROM_USER': '0'}, ['-c', 'protocol.sample.allow=always'])]:
+        run('-C', 'src', 'config', 'protocol.sample.allow', 'always')
+        (root / 'called').unlink(missing_ok=True)
+        r = subprocess.run([client, *args, 'ls-remote', 'sample::mapped'], env=dict(env, **extra), cwd=root,
+                           capture_output=True, timeout=10)
+        assert r.returncode == 128 and not r.stdout and not (root / 'called').exists()
+    tip = ids.splitlines()[0].decode()
+    wide = ':object-format sha256\n'
+    for rows in [wide + tip + ' refs/heads/main', wide + wide + '? refs/heads/main',
+                 '? refs/heads/main\n:object-format sha256', '@refs/../bad HEAD', '? refs/../bad',
+                 '? refs/heads/main\n? refs/heads/main', '? refs/tags/v1\n'+tip+' refs/tags/v1^{}',
+                 '0'*64+' refs/heads/main', wide+'0'*64+' refs/heads/main']:
+        seen.write_text('')
+        r = subprocess.run([client, '-c', 'protocol.sample.allow=always', 'ls-remote', 'sample::malformed'],
+                           env=dict(env, TEST_ROWS=rows+'\n'), cwd=root, capture_output=True, timeout=10)
+        assert r.returncode == 128 and not r.stdout and 'list' in seen.read_text().splitlines(), rows
+    for mode in ('sha256', 'wide-unknown', 'mapped', 'alias', 'dangling'):
+        seen.write_text('')
+        r = subprocess.run([client, '-c', 'protocol.sample.allow=always', 'clone', 'sample::'+mode, 'bad'],
+                           cwd=root, env=env, capture_output=True, timeout=10)
+        assert r.returncode == 128 and not r.stdout and not (root / 'bad').exists(), mode
+        assert not any(cmd.startswith(('fetch ', 'import ')) for cmd in seen.read_text().splitlines())
+    print('helper permission, malformed advertisement and transfer isolation controls passed')
 
 
 if __name__ == '__main__':
