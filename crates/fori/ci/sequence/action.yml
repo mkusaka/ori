@@ -1,0 +1,31 @@
+name: Sequence interruption trial
+description: Run one producer and retain its trace even when the comparison fails
+inputs:
+  kind:
+    description: Repository format
+    required: true
+  case:
+    description: Sequence operation
+    required: true
+  producer:
+    description: GF or FG
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      if: ${{ !cancelled() }}
+      env:
+        KIND: ${{ inputs.kind }}
+        CASE: ${{ inputs.case }}
+        PRODUCER: ${{ inputs.producer }}
+      run: |
+        out="$RUNNER_TEMP/sequence-$KIND-$CASE-$PRODUCER"
+        mkdir "$out"
+        python3 -Bu "$SUITE/sequence_interrupt.py" "$KIND" --case "$CASE" --producer "$PRODUCER" | tee "$out/sequence.jsonl"
+    - if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: sequence-${{ inputs.kind }}-${{ inputs.case }}-${{ inputs.producer }}
+        path: ${{ runner.temp }}/sequence-${{ inputs.kind }}-${{ inputs.case }}-${{ inputs.producer }}/sequence.jsonl
+        if-no-files-found: error

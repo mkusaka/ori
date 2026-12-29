@@ -41,6 +41,10 @@ For Linux write-site coverage, select `effects` in the mixed workflow or use a `
 
 ## Mixed schedules
 
+Sequence interruptions share one verified client download per shard. The default six Linux shards each run four format/case pairs, longest estimated pairs first. `SEQUENCE_COST` in `mixed_jobs.py` sums the two producer trial durations per pair; refresh it from completed trial steps, excluding checkout and artifact transfers. New cases use a default weight until measured.
+
+Each GF and FG trial has a separate ten-minute step, process, temporary repository and `sequence-<kind>-<case>-<producer>` artifact containing `sequence.jsonl`. A failed trial does not skip later steps, but a failed client verification stops the shard. Check all 48 trial steps and traces, not just the first failing step of each job. Manual kind selections may leave slots unused.
+
 For quick diagnosis, replay the reduced JSON first, then the `.full.json` prefix if the result depends on timing. A refusal followed by an upstream retry is not a native pass. In a delete/modify conflict `mergetool` can leave four files when the prompt reads EOF. If exactly the four new `a_{BACKUP,BASE,LOCAL,REMOTE}_PID` names share a PID, the fixture replaces that suffix with the step number on exit 1. Contents, modes, missing files and pre-existing paths still participate in the comparison.
 
 Pushes to `fori-ci/mixed-series-*` run only series on Linux (170 seeds per kind). The `mixed-effects-*`, `mixed-io-*` and `mixed-sequence-*` branches select writer sites, I/O errors and sequence interruptions respectively. Other `fori-ci/mixed**` pushes run races and kills on Linux and macOS for all four kinds, reftable first. Linux defaults to ARM64. When `FORI_LINUX_X64` is set, races, kills and series run all four kinds on x64 and repeat SHA-256/reftable on ARM64.

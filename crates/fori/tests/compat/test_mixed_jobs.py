@@ -1,3 +1,4 @@
+from itertools import combinations
 import json
 import os
 from pathlib import Path
@@ -6,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from mixed_jobs import KINDS, native_shards, plan
+from mixed_jobs import KINDS, SEQUENCE_COST, native_shards, plan
 
 
 def workflow_outputs(event, part, ref, x64, *, kinds='', systems=''):
@@ -76,8 +77,60 @@ class MixedJobs(unittest.TestCase):
 
     def test_sequence_verifies_download_before_running_trials(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()
-        trial = workflow.split('-xf clients.tar', 1)[1].split('sequence_interrupt.py', 1)[0]
+        job = workflow.split('\n  sequence:', 1)[1].split('\n  kills:', 1)[0]
+        setup, *steps = job.split('      - name: ')
+        self.assertIn('id: clients', setup)
+        trial = setup.split('-xf clients.tar', 1)[1]
         self.assertEqual(trial.strip().splitlines()[0], 'bash crates/fori/ci/upstream.sh --verify')
+        self.assertEqual(len(steps), 8)
+        for index in range(4):
+            pair = f'matrix.pairs[{index}]'
+            gf, fg = steps[2*index:2*index+2]
+            anchor = gf.split('if: &', 1)[1].split()[0]
+            self.assertIn(f"!cancelled() && steps.clients.outcome == 'success' && {pair}.case != ''", gf)
+            self.assertIn(f'if: *{anchor}', fg)
+            for step, producer in ((gf, 'GF'), (fg, 'FG')):
+                self.assertIn('uses: ./crates/fori/ci/sequence', step)
+                self.assertIn('timeout-minutes: 10', step)
+                self.assertIn('kind: ${{ ' + pair + '.kind }}', step)
+                self.assertIn('case: ${{ ' + pair + '.case }}', step)
+                self.assertIn('producer: ' + producer, step)
+
+    def test_sequence_balances_all_pairs_and_preserves_manual_selections(self):
+        from sequence_interrupt import CASES
+
+        for count in range(1, len(KINDS) + 1):
+            for kinds in combinations(KINDS, count):
+                matrices = plan('workflow_dispatch', 'sequence', ' '.join(kinds), '', 170)
+                jobs = matrices['sequence']['include']
+                self.assertTrue(all(1 <= len(job['pairs']) <= 4 for job in jobs))
+                actual = [(p['kind'], p['case']) for job in jobs for p in job['pairs']]
+                self.assertCountEqual(actual, [(kind, case) for kind in kinds for case in CASES])
+        pushed = workflow_outputs('push', '', 'fori-ci/mixed-sequence-3', True)
+        self.assertEqual(pushed, plan('workflow_dispatch', 'sequence', '', '', 170))
+        jobs = pushed['sequence']['include']
+        self.assertEqual(len(jobs), 6)
+        costs = [sum(SEQUENCE_COST[p['kind']].get(p['case'], 75) for p in j['pairs']) for j in jobs]
+        self.assertLessEqual(max(costs), min(costs) * 1.2)
+
+    def test_sequence_failed_trial_retains_distinct_evidence(self):
+        action = (Path(__file__).resolve().parents[2] / 'ci/sequence/action.yml').read_text()
+        script, upload = action.split('      run: |\n', 1)[1].split('    - if: always()', 1)
+        self.assertIn('name: sequence-${{ inputs.kind }}-${{ inputs.case }}-${{ inputs.producer }}', upload)
+        self.assertIn('if-no-files-found: error', upload)
+        with tempfile.TemporaryDirectory(prefix='sequence trials ') as tmp:
+            root = Path(tmp)
+            (root / 'sequence_interrupt.py').write_text(
+                'import sys\nprint(" ".join(sys.argv[1:]))\nsys.exit(1 if sys.argv[-1] == "GF" else 0)\n')
+            for producer, status in [('GF', 1), ('FG', 0)]:
+                env = dict(os.environ, KIND='sha1-files', CASE='detach', PRODUCER=producer,
+                           SUITE=tmp, RUNNER_TEMP=tmp)
+                trial = subprocess.run(['bash', '-eo', 'pipefail', '-c', script], env=env,
+                                       stdout=subprocess.PIPE, text=True)
+                self.assertEqual(trial.returncode, status)
+            for producer in ('GF', 'FG'):
+                log = root / f'sequence-sha1-files-detach-{producer}' / 'sequence.jsonl'
+                self.assertEqual(log.read_text(), f'sha1-files --case detach --producer {producer}\n')
 
     def test_faults_and_counts_use_the_same_static_build(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
