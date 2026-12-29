@@ -24,6 +24,44 @@ def fixture(length):
         raise RuntimeError("incomplete history")
 
 
+def shallow(padding):
+    # One snapshot and a separate incremental pack, as in cases.history.
+    git = bench.git
+    git('init', '-q', '-b', 'main', '--object-format=sha1')
+    git('config', 'gc.auto', '0')
+    git('config', 'pack.threads', '1')
+
+    def commit(i):
+        return f'commit refs/heads/main\ncommitter A <a@b> {1700000000+i} +0000\ndata 6\nx{i:05}\n'
+
+    def entry(path, text):
+        return f'M 100644 inline {path}\ndata {len(text)}\n{text}\n'
+
+    def load(data):
+        sp.run([bench.A, 'fast-import', '--quiet'], input=data.encode(), check=True)
+        git('repack', '-dq')
+
+    load(commit(0) + ''.join(entry(f'd{i%16}/{i}', str(i)) for i in range(2500)) + '\n')
+    parent = git('rev-parse', 'HEAD').decode().strip()
+    Path('.git/shallow').write_text(parent + '\n')
+    parts = []
+    for i in range(1, 129):
+        parts.append(commit(i))
+        if i == 1:
+            parts.append(f'from {parent}\n')
+        if i == 105:
+            parts.extend(entry(f'bulk/{j}', f'f{j}') for j in range(padding))
+        parts.append(entry('bench-history', f'needle-{i}') + '\n')
+    load(''.join(parts))
+    git('reset', '-q', '--mixed')
+    Path('.mailmap').write_text('Actual <a@b>\n' + 'Unrelated <z@b>\n' * 64)
+    sizes = sorted(p.stat().st_size for p in Path('.git/objects/pack').glob('*.idx'))
+    if len(sizes) != 2 or sizes[1] <= 65536 or (sizes[0] <= 65536) != (padding == 512):
+        raise RuntimeError(f'unexpected shallow indexes: {sizes}')
+    if git('rev-list', '--count', 'HEAD') != b'129\n':
+        raise RuntimeError('incomplete shallow history')
+
+
 def probe(prefix, cmd, inflate, root, length, path, side):
     trace = root / "trace"
     events = root / "events"
@@ -54,8 +92,9 @@ def probe(prefix, cmd, inflate, root, length, path, side):
         row.update(bytes_inflated=0, control_bytes_inflated=control["bytes_inflated"])
     prefix.with_suffix(".json").write_text(json.dumps(row, indent=2))
     print(prefix.name, row, flush=True)
-    file_trace.profile(prefix, cmd, 1)
-    prefix.with_suffix(".data").unlink()
+    if not prefix.name.startswith('shallow-'):
+        file_trace.profile(prefix, cmd, 1)
+        prefix.with_suffix(".data").unlink()
 
 
 def display(root, out, binary, counter, check):
@@ -103,6 +142,23 @@ def main():
     with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
         root = Path.cwd()
         bench.environment(root)
+        for padding in (512, 2000):
+            folder = root / str(padding)
+            folder.mkdir()
+            with contextlib.chdir(folder):
+                shallow(padding)
+                for label, words in [('count', 'rev-list --count HEAD'), ('log', 'log'),
+                                     ('path', 'log -- bench-history')]:
+                    name = f'shallow-{padding}-{label}'
+                    flags = words.split()
+                    expected = bench.git(*flags)
+                    if expected != sp.check_output([binary, *flags]):
+                        raise RuntimeError(f'{name} output differs')
+                    print(name, len(expected), 'bytes equal')
+                    if not args.check:
+                        for side, exe in [('git', bench.A), ('fori', binary)]:
+                            probe(out / f'{name}-{side}', [exe, *flags], exe if side == 'git' else counter,
+                                  root, 129, label == 'path', side)
         fixture(length)
         display(root, out, binary, counter, args.check)
         for graph in ("none", "graph", "bloom"):

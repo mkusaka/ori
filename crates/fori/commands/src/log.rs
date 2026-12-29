@@ -750,11 +750,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         && matches!(fmt.style.as_slice(), b"" | b"medium" | b"short" | b"email" | b"mboxrd")
     {
         fmt.map.load_once(ctx)?;
-    } else if fmt.custom().is_some()
-        || fmt.use_map
-            && (filter.as_ref().is_some_and(search::Filter::identities)
-                || !matches!(fmt.style.as_slice(), b"oneline" | b"raw" | b"reference"))
-    {
+    } else if fmt.mapped_identities() || fmt.use_map && filter.as_ref().is_some_and(search::Filter::identities) {
         fmt.map.load(ctx)?;
     }
     if children && (fmt.custom().is_none() || fmt.show_parents || list.walk.simplify_merges) {

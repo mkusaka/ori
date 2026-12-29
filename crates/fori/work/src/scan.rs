@@ -338,10 +338,11 @@ impl<H: HashKind> Walk<'_, '_, H> {
         }
         let base = self.prefix.len();
         self.children(fd, Group { dirs: &mut tracked.children, slots, start: tracked.start }, depth + 1, budget)?;
-        // A clean subtree never consults the ignore matcher. On a miss, test
-        // the parents once for the whole directory, then each candidate.
+        // A collapsed directory was already checked before descent. Its own
+        // rules cannot exclude it, only paths below it.
         if mark < self.candidates.len()
             && (self.listing.ignored
+                || collapse
                 || len == 0
                 || !self.ignore.check(&self.prefix[..len], true).is_some_and(|m| m.ignored))
         {
@@ -351,12 +352,15 @@ impl<H: HashKind> Walk<'_, '_, H> {
             for i in mark..self.candidates.len() {
                 let (range, directory, indexed) = self.candidates[i].clone();
                 self.prefix.extend_from_slice(&self.pending[range]);
-                let ignored = if self.listing.ignored {
-                    self.ignore.check(&self.prefix, directory)
-                } else {
-                    self.ignore.direct(&self.prefix, directory)
-                }
-                .is_some_and(|m| m.ignored);
+                // list stops at the first visible leaf; replayed names still need checking.
+                let checked = collapse && !self.listing.ignored && !directory && !visit.as_ref().is_some_and(|v| v.hit);
+                let ignored = !checked
+                    && if self.listing.ignored {
+                        self.ignore.check(&self.prefix, directory)
+                    } else {
+                        self.ignore.direct(&self.prefix, directory)
+                    }
+                    .is_some_and(|m| m.ignored);
                 if self.listing.ignored && !directory && !ignored {
                     self.visible = true;
                 }

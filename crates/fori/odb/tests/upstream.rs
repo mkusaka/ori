@@ -243,6 +243,17 @@ fn recover<H: HashKind>() -> Test {
         let listing = repo.git(&["verify-pack", "-v", path.to_str().ok_or("invalid pack path")?], &[]);
         let row = std::str::from_utf8(&listing)?.lines().find(|line| line.starts_with(hex)).ok_or("missing child")?;
         assert_eq!(row.split_whitespace().last(), Some(std::str::from_utf8(&first)?.trim()));
+        // A display walk can ask for a just-expanded delta base next.
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        let mut reader = store.reader();
+        let mut bytes = Vec::new();
+        reader.read_display(&Id::parse(second.trim_ascii())?, &mut bytes)?;
+        assert_eq!(bytes, child);
+        let id = Id::parse(first.trim_ascii())?;
+        reader.read_display(&id, &mut bytes)?;
+        assert_eq!(bytes, base);
+        reader.read(&id, &mut bytes)?;
+        assert_eq!(bytes, base);
         for offset in [12, 16] {
             let mut bytes = original.clone();
             *bytes.get_mut(offset).ok_or("short pack")? ^= if offset == 12 { 0x30 } else { 0xff };

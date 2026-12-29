@@ -138,11 +138,13 @@ impl<H: HashKind> Paths<H> {
                 self.unchanged(probe);
                 return Ok(true);
             }
+            // Expanding the child first can leave the parent in the delta-base cache.
+            let after = self.trie.item(history, tree, i)?;
             let before = match old {
                 Some(t) => self.trie.item(history, t, i)?,
                 None => None,
             };
-            if before != self.trie.item(history, tree, i)? {
+            if before != after {
                 return Ok(false);
             }
             self.unchanged(probe);

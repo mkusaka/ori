@@ -166,6 +166,15 @@ fn porcelain() {
     assert!(fori_work::ignored_directory(&repo, b"dummy").unwrap());
     assert!(!fori_work::ignored_directory(&repo, b"dummy/file").unwrap());
     assert!(!fori_work::ignored_directory(&repo, b"moved/sub").unwrap());
+    fs::create_dir_all("witness/child").unwrap();
+    fs::write("witness/.gitignore", b"*\n!child/\n!child/visible\n").unwrap();
+    fs::write("witness/child/hidden", []).unwrap();
+    let hidden = scan(&repo, &index, Untracked::Normal).unwrap();
+    assert!(!hidden.untracked.iter().any(|p| p == b"witness/"));
+    fs::write("witness/child/visible", []).unwrap();
+    let visible = scan(&repo, &index, Untracked::Normal).unwrap();
+    assert!(visible.untracked.iter().any(|p| p == b"witness/"));
+    fs::remove_dir_all("witness").unwrap();
     for (mode, flag) in [(Untracked::All, "-uall"), (Untracked::Normal, "-unormal")] {
         let out = scan(&repo, &index, mode).unwrap();
         let nested = out.untracked.iter().filter(|p| p.starts_with(b"nested/")).collect::<Vec<_>>();

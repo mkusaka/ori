@@ -124,15 +124,30 @@ impl Table {
             return Ok(all);
         }
         *cache = Cache::default();
-        let mut bytes = Vec::new();
-        while bytes.len() < self.len {
-            let at = bytes.len();
-            let n = (self.len - at).min(MAX_BUCKET);
-            bytes.try_reserve(n).map_err(|_| bad())?;
-            bytes.resize(at + n, 0);
-            self.pread(at, bytes.get_mut(at..).ok_or_else(bad)?)?;
-        }
+        let bytes = self.read_range(0..self.len)?;
         Ok(self.full.get_or_init(|| bytes))
+    }
+    // Fill spare capacity directly on the pinned descriptor. Never publish a
+    // short page or reserve an entire untrusted index before reading it.
+    fn read_range(&self, range: Range<usize>) -> Result<Vec<u8>> {
+        let backing = self.backing.as_ref().ok_or_else(bad)?;
+        let mut bytes = Vec::new();
+        while bytes.len() < range.len() {
+            let at = range.start + bytes.len();
+            if bytes.len() == bytes.capacity() {
+                bytes.try_reserve((range.end - at).min(MAX_BUCKET)).map_err(|_| bad())?;
+            }
+            match rustix::io::pread(&backing.file, rustix::buffer::spare_capacity(&mut bytes), at as u64) {
+                Ok(0) => return Err(Error::io("read index", &backing.path, io::ErrorKind::UnexpectedEof.into())),
+                Ok(_) => (),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(Error::io("read index", &backing.path, e.into())),
+            }
+        }
+        bytes.truncate(range.len());
+        #[cfg(test)]
+        self.reads.fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
+        Ok(bytes)
     }
     // The range is a fanout bucket, a reverse-index page, or a small
     // metadata chunk. Never size a buffer from an unchecked fanout count.
@@ -162,8 +177,7 @@ impl Table {
             let (_, old) = cache.pages.remove(0);
             cache.bytes = cache.bytes.saturating_sub(old.len());
         }
-        let mut data = vec![0; range.len()];
-        self.pread(range.start, &mut data)?;
+        let data = self.read_range(range.clone())?;
         let value = read(&data)?;
         cache.bytes += data.len();
         cache.pages.push((range.start, data));

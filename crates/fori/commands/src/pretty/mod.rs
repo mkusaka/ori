@@ -74,6 +74,23 @@ impl Format {
     pub(crate) fn custom(&self) -> Option<&[u8]> {
         self.style.strip_prefix(b"format:").or_else(|| self.style.strip_prefix(b"tformat:"))
     }
+    pub(crate) fn mapped_identities(&self) -> bool {
+        let Some(mut pattern) = self.custom() else {
+            return self.use_map && !matches!(self.style.as_slice(), b"oneline" | b"raw" | b"reference");
+        };
+        while let Some(at) = memchr::memchr(b'%', pattern) {
+            pattern = &pattern[at + 1..];
+            if let [b'+' | b'-' | b' ', rest @ ..] = pattern {
+                pattern = rest;
+            }
+            match pattern {
+                [b'%', rest @ ..] => pattern = rest,
+                [b'a' | b'c', b'N' | b'E' | b'L', ..] => return true,
+                _ => (),
+            }
+        }
+        false
+    }
     pub(crate) fn decorations(&self) -> bool {
         self.decorate
             || self.custom().is_some_and(|s| {

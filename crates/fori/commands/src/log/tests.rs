@@ -30,6 +30,24 @@ impl Drop for Temp {
     }
 }
 #[test]
+fn mailmap_only_for_mapped_fields() {
+    let mut fmt = super::Format { use_map: true, ..Default::default() };
+    for (style, mapped) in [
+        ("medium", true),
+        ("raw", false),
+        ("format:%H %an %ce %%aN", false),
+        ("tformat:%+aN", true),
+        ("format:% cL", true),
+        ("format:%%%cE", true),
+    ] {
+        fmt.style = style.into();
+        assert_eq!(fmt.mapped_identities(), mapped, "{style}");
+    }
+    fmt.use_map = false;
+    assert!(fmt.mapped_identities());
+}
+
+#[test]
 fn ten_of_twenty_thousand() -> Result<(), Box<dyn std::error::Error>> {
     let git = std::env::var_os("FORI_GIT")
         .map(PathBuf::from)

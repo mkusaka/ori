@@ -9,7 +9,6 @@ use zlib_rs::Inflate;
 pub(super) struct Window<H: HashKind> {
     pack: Option<Id<H>>,
     start: u64,
-    used: usize,
     bytes: Vec<u8>,
     previous: Option<(u64, Vec<u8>)>,
 }
@@ -27,7 +26,7 @@ impl<H: HashKind> Window<H> {
     pub(super) fn cursor<'a>(&'a mut self, pack: Id<H>, region: Region<'a>) -> Cursor<'a, H> {
         if self.pack != Some(pack) {
             self.pack = Some(pack);
-            self.used = 0;
+            self.bytes.clear();
             self.previous = None;
         }
         Cursor { window: self, region }
@@ -41,29 +40,35 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         let pos = self.region.pos;
         let w = &mut self.window;
+        if pos >= self.region.end {
+            return Ok(&[]);
+        }
+        let used = w.bytes.len();
         let skip = pos.wrapping_sub(w.start);
-        if skip < w.used as u64 {
-            return Ok(&w.bytes[skip as usize..w.used]);
+        if skip < used as u64 {
+            return Ok(&w.bytes[skip as usize..]);
         }
         // Consecutive reads are a scan or a large object. A jump is often
         // a tree followed by its parent just before it in the same page.
         const PAGE: usize = 4096;
-        let sequential = w.used != 0 && skip.saturating_sub(w.used as u64) < PAGE as u64;
-        let start = if w.used != 0 && !sequential && w.bytes.len() == PAGE {
+        const SCAN: usize = 65536;
+        let sequential = used != 0 && skip.saturating_sub(used as u64) < PAGE as u64;
+        let backward = used != 0 && pos < w.start && w.start - pos < w.bytes.capacity() as u64;
+        let tail = w.start.saturating_add(used as u64) == self.region.end;
+        let scan = w.bytes.capacity() >= SCAN || sequential || backward && tail && used == PAGE;
+        let mut start = if scan && backward {
+            // Leave a page ahead for this object and cover earlier siblings.
+            pos.saturating_sub((SCAN - PAGE) as u64)
+        } else if !scan && backward && tail {
+            pos.min(self.region.end.saturating_sub(PAGE as u64))
+        } else if !scan && used != 0 {
             pos & !(PAGE as u64 - 1)
-        } else if w.used != 0 && pos < w.start && w.start - pos < PAGE as u64 {
-            // A newest-first walk can scan a pack backwards. Leave a page
-            // ahead for this object and cover earlier siblings with the rest.
-            pos.saturating_sub((w.bytes.len() - PAGE) as u64)
         } else {
             pos
         };
-        if w.bytes.is_empty() {
-            w.bytes.resize(PAGE, 0);
-        } else if sequential && w.bytes.len() == PAGE {
+        if scan {
             w.previous = None;
-            w.bytes.resize(65536, 0);
-        } else if w.used == PAGE && w.bytes.len() == PAGE && (pos < w.start || w.previous.is_some()) {
+        } else if used == PAGE && (pos < w.start || w.previous.is_some()) {
             // Comparing two trees can alternate repeatedly between two pages.
             // Keep the last complete page only after the first backward jump.
             let (old_start, old) = w.previous.get_or_insert_with(|| (0, Vec::new()));
@@ -72,22 +77,21 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
             if w.bytes.len() == PAGE && pos.wrapping_sub(w.start) < PAGE as u64 {
                 return Ok(&w.bytes[(pos - w.start) as usize..]);
             }
-            w.bytes.resize(PAGE, 0);
         }
-        w.used = 0;
-        let mut source = Region { file: self.region.file, pos: start, end: self.region.end };
-        w.used = source.read(&mut w.bytes)?;
-        w.start = start;
-        let offset = (pos - start) as usize;
-        if offset != 0 && w.used <= offset {
+        loop {
+            w.bytes.clear();
+            w.bytes.reserve_exact(if scan { SCAN } else { PAGE });
+            rustix::io::pread(self.region.file, rustix::buffer::spare_capacity(&mut w.bytes), start)?;
+            // Never expose trailer bytes or growth past the pinned end.
+            w.bytes.truncate(usize::try_from(self.region.end - start).unwrap_or(usize::MAX));
+            w.start = start;
+            let offset = (pos - start) as usize;
+            if offset == 0 || offset < w.bytes.len() {
+                return Ok(&w.bytes[offset..]);
+            }
             // A short pread of the page prefix says nothing about the target.
-            w.used = 0;
-            source.pos = pos;
-            w.used = source.read(&mut w.bytes)?;
-            w.start = pos;
-            return Ok(&w.bytes[..w.used]);
+            start = pos;
         }
-        Ok(&w.bytes[offset..w.used])
     }
     fn consume(&mut self, n: usize) {
         self.region.pos = self.region.pos.saturating_add(n as u64);
@@ -117,13 +121,24 @@ fn random_probes_share_a_page_before_scanning() -> io::Result<()> {
     file.read_exact_at(&mut expected, 40950)?;
     window.cursor(pack, Region { file: &file, pos: 40950, end }).read_exact(&mut actual)?;
     assert_eq!(actual, expected);
-    assert_eq!(window.bytes.len(), 65536);
+    assert_eq!(window.bytes.capacity(), 65536);
     for pos in [40900, 40500, 38000, 12000] {
         file.read_exact_at(&mut expected, pos)?;
         window.cursor(pack, Region { file: &file, pos, end }).read_exact(&mut actual)?;
         assert_eq!(actual, expected);
         assert_eq!(window.start, 0);
     }
+    // A backwards scan starts at a clipped final page. Never return the trailer.
+    let mut tail = Window::<Sha1>::default();
+    let end = 100_000;
+    for pos in [end - 100, end - 300, end - 4200, end - 24000] {
+        file.read_exact_at(&mut expected, pos)?;
+        let mut cursor = tail.cursor(pack, Region { file: &file, pos, end });
+        assert!(cursor.fill_buf()?.len() as u64 <= end - pos);
+        cursor.read_exact(&mut actual)?;
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(tail.start, end - 4200 - (65536 - 4096));
     Ok(())
 }
 

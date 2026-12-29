@@ -514,9 +514,10 @@ impl<H: HashKind> ObjectStore<H> {
                     break 'chain (kind, Arc::new(bytes));
                 }
             }
-            // Only ancestors are retained. Don't serialize unrelated whole-object reads.
+            // A backwards walk often requests the previous delta's base next.
+            // Only probe direct display reads once this reader has seen a delta.
             if !RECOVER
-                && !stack.is_empty()
+                && (!stack.is_empty() || !VERIFY && output.is_some() && !scratch.delta.is_empty())
                 && let Some(base) = self.packs.cache.lock().map_err(|_| invalid())?.entries.get(&(idx.checksum, pos))
             {
                 break (base.kind, base.data.clone());
@@ -623,6 +624,13 @@ impl<H: HashKind> ObjectStore<H> {
             }
             pos = next;
         };
+        if stack.is_empty() {
+            let out = output.ok_or_else(invalid)?;
+            let size = data.len() as u64;
+            prefix(out, kind, size)?;
+            out.write_all(&data).map_err(|e| Error::io("write object", &idx.path, e))?;
+            return Ok((kind, size));
+        }
         while let Some((offset, start, size)) = stack.pop() {
             expand(
                 window.cursor(idx.checksum, Region { file, pos: start, end }),

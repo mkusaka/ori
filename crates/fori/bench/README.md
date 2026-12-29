@@ -266,8 +266,12 @@ Before graph creation, `display-*` records five separate warm starts, inflation
 and a CPU profile for `log -1001 -p`, `show`, `cat-file --batch` and its header-only
 control over objects from the same range. These are diagnostics, not a hash-only
 A/B: the header control also omits decoding and output of the body.
-`python3 bench/log_walk.py --check --fori "$FORI"` only compares output
-with pinned Git on 101 commits; it does not profile.
+`shallow-{512,2000}-{count,log,path}-*` records work counts without CPU
+sampling on a 2,500-blob snapshot plus 128 commits in another pack. With
+512 extra blobs the history index fits in 64 KiB; with 2,000 it crosses the
+threshold so that a full walk exercises promotion. Neither is a timing row.
+`python3 bench/log_walk.py --check --fori "$FORI"` compares output with
+pinned Git on both shapes and the 101-commit chain; it does not profile.
 
 `fori-ci/profile-start-history-*` runs `log-1 log-20 show` on both the
 small fixture and `--size linux` (artifacts in `startup/linux/`).

@@ -151,6 +151,22 @@ fn verify_pinned_pack_ignores_path_replacement_and_cursor() -> Test {
 }
 
 #[test]
+fn promotion_retries_after_truncation() -> Test {
+    let file = fori_core::TempFile::new(&std::env::temp_dir(), fori_core::FileMode::Private)?;
+    let bytes = vec![7; 65537];
+    fs::write(file.path(), &bytes)?;
+    let table = Table::open(file.path())?.ok_or("missing table")?;
+    fs::write(file.path(), [1; 16])?;
+    assert!(table.all().is_err());
+    fs::write(file.path(), &bytes)?;
+    assert_eq!(table.all()?, bytes);
+    drop(file);
+    assert_eq!(table.all()?, bytes);
+    assert_eq!(table.bytes_read(), bytes.len());
+    Ok(())
+}
+
+#[test]
 fn sparse_and_bulk_index_reads() -> Test {
     lookup::<Sha1>(false)?;
     lookup::<Sha1>(true)?;
