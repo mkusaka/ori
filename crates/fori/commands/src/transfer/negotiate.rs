@@ -151,12 +151,14 @@ impl Queue {
 }
 
 /// The probe has no wants, FETCH_HEAD, reference transaction or maintenance.
-pub(crate) fn only<H: HashKind>(ctx: &crate::Context<'_>, remote: Option<&[u8]>, tips: &[&[u8]]) -> Result<Vec<u8>> {
-    let config = &ctx.repo.config;
-    let layout = &ctx.repo.layout;
-    let remote = super::config::fetch_remote(config, Some(layout), remote)?;
+pub(crate) fn only<H: HashKind>(
+    ctx: &crate::Context<'_>,
+    remote: &super::config::Remote<'_>,
+    tips: &[&[u8]],
+    include: &[&[u8]],
+) -> Result<Vec<u8>> {
     let mut output = Vec::new();
-    for id in probe::<H>(ctx, super::setup_dir(layout, &ctx.cwd), &remote, tips, &[], &[])? {
+    for id in probe::<H>(ctx, super::setup_dir(&ctx.repo.layout, &ctx.cwd), remote, tips, include, &[])? {
         output.extend_from_slice(id.hex().as_bytes());
         output.push(b'\n');
     }
@@ -229,11 +231,15 @@ pub(crate) fn probe<H: HashKind>(
     let config = &ctx.repo.config;
     let layout = &ctx.repo.layout;
     let algorithm = Algorithm::parse(ctx)?;
-    if algorithm == Algorithm::Noop || !super::shallow::read::<H>(&layout.common_dir.join("shallow"))?.is_empty() {
-        return Err(Error::unsupported("negotiation-only with noop or shallow history"));
+    if algorithm == Algorithm::Noop {
+        return Err(Error::unsupported("negotiation-only with noop"));
+    }
+    let mut overrides = fori_history::Overrides::default();
+    for id in super::shallow::read::<H>(&layout.common_dir.join("shallow"))? {
+        overrides.shallow(id);
     }
     let store = ctx.objects::<H>()?;
-    let mut history = History::new(&store, Default::default());
+    let mut history = History::new(&store, overrides);
     let mut queue = Queue::default();
     for &id in outgoing {
         let pos = history.position(id)?;
@@ -269,7 +275,10 @@ pub(crate) fn probe<H: HashKind>(
                 haves.push(id);
             }
         }
-        if haves.is_empty() || (rounds != 0 && haves.len() == extra.len()) {
+        // negotiate_using_fetch sends a final request even with no walkable tips.
+        // Without it an empty restriction can falsely succeed without any reply.
+        let exhausted = haves.len() == extra.len();
+        if exhausted && !common.is_empty() {
             break;
         }
         session.probe(&haves, &mut reply).map_err(transport_error)?;
@@ -279,7 +288,7 @@ pub(crate) fn probe<H: HashKind>(
             queue.acknowledge(&mut history, id)?;
             common.insert(id);
         }
-        if !common.is_empty() && unanswered >= 256 {
+        if exhausted || !common.is_empty() && unanswered >= 256 {
             break;
         }
         batch = (batch * 2).min(1024);
@@ -295,13 +304,13 @@ pub(super) fn offers<H: HashKind>(
     ctx: &crate::Context<'_>,
     store: &ObjectStore<H>,
     refs: &dyn fori_refs::RefStore<H>,
-    restricted: Option<Vec<Id<H>>>,
-    seeds: Vec<Id<H>>,
+    restricted: Option<&[Id<H>]>,
+    seeds: &[Id<H>],
 ) -> Result<Vec<Id<H>>> {
     let mut tips = if let Some(tips) = restricted {
-        tips
+        tips.to_vec()
     } else {
-        let mut tips = seeds;
+        let mut tips = seeds.to_vec();
         crate::ranges::ref_pages(refs, b"refs/", |page| {
             tips.extend(page.rows().map(|row| row.id));
             Ok(())
