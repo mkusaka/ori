@@ -295,6 +295,62 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: python3 -u crates/fori/tests/compat/overlap.py -j 3 2>&1 | tee overlap.txt
+      - name: Pause commit and collection during editor refresh
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: python3 -Bu crates/fori/tests/compat/names_three.py
+      - name: Stop checkouts during destination and editor changes
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: python3 -Bu crates/fori/tests/compat/switch_stopped.py
+      - name: Verify checkout publication and recovery from failed writes
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: python3 -Bu crates/fori/tests/compat/checkout_publication.py
+      - name: Check delayed closes before loose object publication
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        working-directory: crates/fori
+        run: python3 -Bu tests/compat/storage_closes.py
+      - name: Check path and collector stops with and without error injection
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: python3 -Bu crates/fori/tests/compat/trace_gates.py
+      - name: Recover autostash during pull and rebase
+        if: ${{ !cancelled() }}
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          result=0
+          for kind in sha1-files sha1-reftable sha256-files sha256-reftable; do
+            echo "Autostash: $kind"
+            python3 -Bu crates/fori/tests/compat/sequence_stash.py "$kind" || result=1
+          done
+          exit "$result"
+      - name: Interrupt clone, fetch and push before publication
+        if: ${{ !cancelled() }}
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            openssl_prefix=$(brew --prefix openssl@3)
+            export PATH="$openssl_prefix/bin:$PATH"
+          fi
+          result=0
+          for scheme in http https ssh git; do
+            echo "Transport: $scheme"
+            python3 -Bu crates/fori/net/tls/interrupt.py "$FORI" "$scheme" || result=1
+          done
+          exit "$result"
+      - name: Read foreign reftables and interrupt compaction
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: python3 -Bu crates/fori/tests/compat/names_tables.py
+      - name: Exercise all cross-client reference pairs in both orders
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        # --shard only covers pairs 181 through 340.
+        run: python3 -Bu crates/fori/tests/compat/names_pairs.py
       - name: Damaged repositories end in errors, not in crashes
         if: ${{ !cancelled() }}
         shell: bash

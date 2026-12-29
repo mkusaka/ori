@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 import plan
-from run import recount, table
+from run import recount, table, tap_issues
 
 PRIORITY = ('wrong state', 'crash', 'review', 'wrong result', 'missing feature not refused',
             'time limit', 'wording')
@@ -63,10 +63,8 @@ def main():
             row.update({k: stats[k] for k in ('passed_by_fori_alone', 'passed_with_fallback', 'reasons')})
         commands.append({k: row[k] for k in ('commands', 'passed', 'failed', 'passed_by_fori_alone',
                                              'passed_with_fallback', 'reasons')})
-        for side in ('baseline', 'candidate'):
-            run = row[side]
-            if run['timeout'] or run['plan'] != len(run['cases']):
-                issues.append([kind, script, side, 'timeout' if run['timeout'] else 'incomplete'])
+        for side, why in tap_issues(row):
+            issues.append([kind, script, side, why])
         for f in row['findings']:
             n = f['case']
             review = reviews.pop((kind, script, n), None)

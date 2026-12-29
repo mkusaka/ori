@@ -26,6 +26,8 @@ EQUIVALENT = {
 }
 
 
+PUSH_CLOSE = ('../source/.git/objects/maintenance.lock', '.git/refs/remotes/origin/published.lock',
+              '.git/logs/refs/remotes/origin/published.lock', '.git/logs/refs/remotes/origin/published')
 ROLLUP_LOCKS = ('.git/objects/pack/multi-pack-index.lock',
                 '.git/objects/pack/multi-pack-index.d/multi-pack-index-chain.lock')
 RETIRED = '.git/.fori-stage-#/retired'
@@ -67,8 +69,19 @@ def unordered_leaf(op, path):
         return path.endswith('.lock')
     if retired_unlink(op, path):
         return True
+    # Receiver maintenance can finish on either side of the sender's tracking update.
+    if op == 'close' and (path in PUSH_CLOSE or path == '.git/reftable/tmp'):
+        return True
     # Directory enumeration changes with each table's random filename.
     return op == 'unlink' and (path == 'tables.list' or re.fullmatch(r'0x[0-9a-f]+-0x[0-9a-f]+-#\.ref', path))
+
+
+def check_module_add(events):
+    # A helper-only trace can contain config writes but miss both indexes.
+    missing = {'sub/two', '.git/modules/sub/index.lock', '.git/index.lock', '.gitmodules.lock'}
+    missing.difference_update(path for op, _, path in events if op == 'write')
+    if missing:
+        raise RuntimeError(('missing Git submodule writer sites', sorted(missing)))
 
 
 def records(log, root):
@@ -135,7 +148,11 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
             env['OV_IO_FULL'] = '1'
         if unordered_leaf(op, path):
             leaf = path.replace(RETIRED, '.git/.fori-stage-*-*/retired').replace('#', '????????')
-            env['OV_IO_LEAF'] = str(root / leaf) if op in ('close', 'rename') or retired_unlink(op, path) else leaf
+            if path == '.git/reftable/tmp':
+                leaf = '.git/reftable/tmp_fori_*'
+            if op in ('close', 'rename') or retired_unlink(op, path):
+                leaf = os.path.normpath(root / leaf)
+            env['OV_IO_LEAF'] = leaf
         env.update(OV_IO_OP=op, OV_IO_NTH=str(nth), OV_IO_ERR=str(error), OV_IO_HIT=str(hit))
     if site and sys.platform == 'linux' and module_guard.selected(writer, op, path) and path.endswith(' (deleted)'):
         p = module_guard.run(args, data, root, env, hit)
@@ -171,6 +188,15 @@ CONTROL = r'''
 #include <unistd.h>
 #include <stdio.h>
 int main(int argc, char **argv) {
+    if (argc == 7 || argc == 6) {
+        for (int i = 3; i < argc; i++) {
+            int fd = open(argv[i],O_CREAT|O_WRONLY,0600);
+            if (fd < 0) return 7;
+            int rc = close(fd);
+            if (i == atoi(argv[1]) ? (rc != -1 || errno != atoi(argv[2])) : rc != 0) return 8;
+        }
+        return 0;
+    }
     if (argc == 2) {
         /* Same edit as the shell fixture, but with an observable write and close. */
         const char text[] = "[edited]\n value = saved\n";
@@ -397,6 +423,31 @@ def check_pop_compaction():
 def controls(trace, base):
     exe = base/'control'
     subprocess.run(['cc', '-x', 'c', '-', '-o', exe], input=CONTROL.encode(), check=True)
+    with tempfile.TemporaryDirectory(dir=base) as td:
+        root = Path(td)/'repo'
+        for path in PUSH_CLOSE:
+            (root/path).parent.mkdir(parents=True, exist_ok=True)
+        p, baseline = run(trace, root, root, [exe, '0', '0', *PUSH_CLOSE], os.environ, b'', None, None)
+        assert not p.returncode and baseline == [('close', 1, path) for path in PUSH_CLOSE]
+        for op, nth, path in baseline:
+            for error in ERRORS:
+                # Reverse the order, not the target, and require the exact injected errno.
+                order = PUSH_CLOSE[::-1]
+                args = [exe, str(3 + order.index(path)), str(error), *order]
+                with tempfile.TemporaryDirectory(dir=root) as log:
+                    p, events = run(trace, Path(log), root, args, os.environ, b'', (op, nth, path, error), 'push')
+                    assert not p.returncode and events == [(op, nth, path)]
+        (root/'.git/reftable').mkdir()
+        temps = ['.git/reftable/tmp_fori_1_1', '.git/reftable/tmp_fori_1_2']
+        p, baseline = run(trace, root, root, [exe, '0', '0', PUSH_CLOSE[0], *temps], os.environ, b'', None, None)
+        assert not p.returncode and baseline[1:] == [('close', n, '.git/reftable/tmp') for n in (1, 2)]
+        for op, nth, path in baseline[1:]:
+            for error in ERRORS:
+                args = [exe, str(2 + nth), str(error), *temps, PUSH_CLOSE[0]]
+                with tempfile.TemporaryDirectory(dir=root) as log:
+                    p, events = run(trace, Path(log), root, args, os.environ, b'', (op, nth, path, error), 'push')
+                    assert not p.returncode and events[nth-1] == (op, nth, path)
+    print('PASS push: four exact close targets and two table ordinals x ENOSPC EIO')
     for op in ('write', 'fsync', 'rename', 'link', 'close'):
         for error in ERRORS:
             with tempfile.TemporaryDirectory(dir=base) as td:

@@ -2,7 +2,7 @@
 
 ## Open safety problems
 
-**Use disposable repositories. Do not run fori alongside another writer on important data.** No known way to lose data is left without a repair on this revision, but the latest repairs still wait for complete runs on Linux: the delayed `pack-refs` (`32d7fe7b`), shallow fetches (`925afb65`) and failed writes (`c66248ec`). Treat them as unconfirmed until the runs for concurrent writers, random upkeep and injected errors pass at one commit.
+**Use disposable repositories. Do not run fori alongside another writer on important data.** On a case-insensitive filesystem, deleting `MAIN` while `main` is checked out removed the loose branch and left `HEAD` pointing to a missing ref in a disposable repository at `ae79a8b9`. Check aliases in every worktree, including linked worktrees. Interrupted writes also need more testing: a retry can succeed yet leave an extra reflog entry. Treat the repairs as unconfirmed until the runs for concurrent writers, random upkeep and injected errors pass at one commit.
 
 The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet the compatibility, safety and speed targets on both systems, with both hashes and reference backends.
 
@@ -46,6 +46,13 @@ A row describes the named jobs only. A successful job does not certify the rest 
 
 | Commit and run | Observation |
 |---|---|
+| `0183d1c4`, [52623239119](https://github.com/mkusaka/ori/actions/runs/52623239119) | In ten warm Linux arm64 jobs, `fetch-ssh-little` measured 0.616 (95% interval 0.604–0.621) and `rev-list-count` 0.954 (0.944–0.974). The latter interval still crosses 0.95. The Network group measured 1.116, below 1.2. This is a subset, not a full performance result. |
+| `894fe338`, [52617233736](https://github.com/mkusaka/ori/actions/runs/52617233736) | 800 of 850 random series matched. Seed 70 matched in all five combinations. Seeds 64 and 169 differed during `gc --quiet` at steps 46 and 85. The other eight differing seeds were 11, 43, 54, 71, 80, 93, 105 and 115. |
+| `894fe338`, [52617205630](https://github.com/mkusaka/ori/actions/runs/52617205630) | All 14 parts covered the same 2,320 script and format pairs as `579a13c9`. Of 91,281 passes, 75,812 used fori alone and 4,985 included explicit fallback. Of 872 non-passes, 794 failed, 72 were missing and six skipped. Across all baseline outcomes, 84 candidate cases were absent. Compared by case, 306 failures became passes and 14 passes became failures. |
+| `894fe338`, [52617296370](https://github.com/mkusaka/ori/actions/runs/52617296370) | Linux recovered 4,178 of 4,180 planned writer trials. The `am-apply` and `merge-pending` processes exited normally before the requested interruptions. |
+| `894fe338`, [52617308040](https://github.com/mkusaka/ori/actions/runs/52617308040) | All four prune recovery checks passed, but the other 16 command and format combinations still failed. The recovery jobs in [52617322947](https://github.com/mkusaka/ori/actions/runs/52617322947) also ran on Linux, not macOS. |
+| `21470392`, [52614607859](https://github.com/mkusaka/ori/actions/runs/52614607859) | On the same ten warm Linux arm64 operations as `108aeb4e`, `fetch-ssh-little` improved to 0.604 and `rev-list-count` fell to 0.921. Neither meets 0.95. |
+| `7e1b5b28`, [52610074416](https://github.com/mkusaka/ori/actions/runs/52610074416) | Concurrent jobs completed 9,117 epochs across 18 seed runs. Separate interruption jobs recovered 2,250 kills. These counts do not measure coverage of edits made while a writer is stopped. |
 | `5baed9ee`, [52612164781](https://github.com/mkusaka/ori/actions/runs/52612164781) | All four prune recovery steps passed. The other 16 command and format combinations failed. Maintenance reported eight retained pins after interruption per format, down from 47 failure rows per format in `52602586459`. |
 | `7e1b5b28`, [52610271882](https://github.com/mkusaka/ori/actions/runs/52610271882) | Linux recovered 4,184 of 4,186 planned writer interruptions and errors. All 1,806 migration checks passed. `quiltimport` and `rebase-ff` each exited normally instead of hitting one planned kill. |
 | `108aeb4e`, [52607538715](https://github.com/mkusaka/ori/actions/runs/52607538715) | In the ten warm Linux arm64 operations, five jobs of 20 pairs each measured Git/fori wall ratios of 0.467 for `fetch-ssh-little` and 0.932 for `rev-list-count`. Both fall below 0.95. This is not the full performance matrix. |

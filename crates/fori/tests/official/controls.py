@@ -239,6 +239,19 @@ def run_table_control():
     assert 'candidate: incomplete TAP' in text and '2: changed' in text and 'private detail' not in text
     assert '1 now pass on both clients, 1 no longer compared' in text
     assert '4: previous failure not compared' in text
+    # An empty candidate plan loses both cases, but only the reference pass counts as a failure.
+    empty = dict(row, baseline=dict(cases=parse('ok 1 - ran\nok 2 - skipped # SKIP'), timeout=False, plan=2),
+                 candidate=dict(cases={}, timeout=False, plan=0), findings=[dict(case='1')],
+                 passed=0, failed=1, passed_by_fori_alone=0, alerts={}, commands={})
+    gap = BytesIO()
+    with zipfile.ZipFile(gap, 'w') as z:
+        z.writestr(script+'.json', json.dumps(empty))
+        z.writestr(script+'.calls', '')
+    with redirect_stdout(StringIO()):
+        result = run_table.evaluate(3, [job], [part], {}, lambda _: gap.getvalue())
+    assert 'candidate: missing cases 1,2' in result and 'new script/format (missing)' in result
+    assert '2 missing candidate cases across all baseline statuses; 1 included in the failed total' in result
+    assert run_table.previous(result) == {(script, 'sha1-files'): {'1'}}
     with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
         cache = Path(tmp)
         (cache/'jobs.json').write_text(json.dumps(dict(total_count=2, jobs=[job])))
@@ -302,6 +315,13 @@ def metrics():
         print('one fallback per passing case; three recursive helpers excluded from coverage; raw counts retained')
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             assert exit_status([row]) == 0
+            skipped = dict(tap, cases=parse('ok 1 # SKIP'), plan=1)
+            empty = dict(tap, cases={}, plan=0)
+            # No reference failure or coverage change can explain these nonzero exits.
+            for left, right in ((skipped, empty), (empty, skipped)):
+                assert exit_status([dict(row, baseline=left, candidate=right)]) == 1
+            hole = dict(tap, cases=parse('ok 2 # SKIP'), plan=1)
+            assert exit_status([dict(row, baseline=hole, candidate=hole)]) == 1
             row['commands']['add']['unsupported'] = 4
             assert exit_status([row]) == 2
         print('mixed clients, server, blocked and empty cases; 25% accepted, 20% rejected')

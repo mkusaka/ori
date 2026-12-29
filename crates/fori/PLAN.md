@@ -2,7 +2,9 @@
 
 [DESIGN.md](DESIGN.md#goal-fixed) sets the goal. [STATUS.md](STATUS.md) separates measurements from later changes.
 
-Repeat the `MERGE_MSG.lock` interruption from [run 52602593411](https://github.com/mkusaka/ori/actions/runs/52602593411). At `579a13c9`, `rebase --skip` advanced the branch where Git stopped. Check the peer lock and remaining picks with both clients as producers. Verify Git helpers and templates on runners that download the tools.
+Recheck `MERGE_MSG.lock` after repairing `rebase --skip`. In [run 52617250460](https://github.com/mkusaka/ori/actions/runs/52617250460) at `894fe338`, eight skip trials still returned 0 for fori and 1 for Git. Check the peer lock and remaining picks with both clients as producers. Verify Git helpers and templates on runners that download the tools.
+
+Stop checkout after it creates the index lock and edit a destination. Replace the packed reference file or its lock during publication. Check the exact peer bytes, not just the exit status. After injected push failures compare both the remote tip and local reflogs with an uninterrupted run.
 
 ## Now
 

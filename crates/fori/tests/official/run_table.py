@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Refresh one run above a frozen script/format table with failing TAP numbers."""
 import argparse
+from collections import Counter
 import hashlib
 from io import BytesIO
 import json
@@ -11,7 +12,7 @@ import tempfile
 import zipfile
 
 from plan import KINDS
-from run import recount
+from run import recount, tap_issues
 
 
 BASELINE = '<!-- frozen comparison baseline -->'
@@ -50,6 +51,8 @@ def evaluate(run, jobs, artifacts, old, download=api, *, cache=None):
     rows, new, issues = {}, [], []
     fallback = paired_again = not_compared = 0
     parts = set()
+    outcomes = Counter()
+    missing = 0
     sha, = {job['head_sha'] for job in jobs}
     for job in jobs:
         match = re.fullmatch(r'compare \(([^,]+), (\d+), \d+\)', job['name'])
@@ -85,11 +88,10 @@ def evaluate(run, jobs, artifacts, old, download=api, *, cache=None):
                 stats = recount(row, trace)
                 fields = ('passed', 'failed', 'passed_by_fori_alone')
                 fallback += stats['passed_with_fallback']
-                for side in ('baseline', 'candidate'):
-                    result = row[side]
-                    if result['timeout'] or result['plan'] != len(result['cases']):
-                        why = 'timeout' if result['timeout'] else 'incomplete TAP'
-                        issues.append(f"{script} / {kind} / {side}: {why} (job {job['id']})")
+                outcomes.update(f['status'] for f in stats['findings'])
+                missing += len(row['baseline']['cases'].keys() - row['candidate']['cases'].keys())
+                for side, why in tap_issues(row):
+                    issues.append(f"{script} / {kind} / {side}: {why} (job {job['id']})")
                 for number, alerts in stats['alerts'].items():
                     flags = ', '.join(sorted({reason for _, reason, _ in alerts}))
                     issues.append(f"{script} / {kind} / {number or 'startup'}: {flags} (job {job['id']})")
@@ -104,13 +106,17 @@ def evaluate(run, jobs, artifacts, old, download=api, *, cache=None):
                 rows[key] = [*(stats[k] for k in fields), f"{run} / {job['id']} / {part}", ','.join(cases)]
                 for f in stats['findings']:
                     if f['case'] not in old.get(key, set()):
-                        new.append((len(row['baseline']['cases']), script, kind, int(f['case']), f['title'], job['id']))
+                        new.append((len(row['baseline']['cases']), script, kind, int(f['case']), f['title'], job['id'],
+                                    f['status']))
     if not parts:
         raise ValueError('no completed comparisons; table unchanged')
     passed, failed, alone = (sum(row[i] for row in rows.values()) for i in range(3))
     lines = [f'# Official run {run} at {sha}', '', f'{len(parts)} finished parts, {len(rows)} script-format rows.',
              f'{passed} passed, {failed} failed, {alone} passed by fori alone.',
              f'{fallback} passed with explicit unsupported fallback.',
+             f'Non-passes by candidate status: {dict(sorted(outcomes.items()))}.',
+             f'{missing} missing candidate cases across all baseline statuses; '
+             f'{outcomes["missing"]} included in the failed total.',
              f'Previous failures in these rows: {paired_again} now pass on both clients, '
              f'{not_compared} no longer compared.', '']
     if issues:
@@ -118,9 +124,9 @@ def evaluate(run, jobs, artifacts, old, download=api, *, cache=None):
         lines.extend('- '+issue for issue in sorted(issues))
         lines.append('')
     lines.extend(['## Possible regressions (shortest scripts first)', ''])
-    for _, script, kind, number, title, job in sorted(new):
-        label = 'new coverage' if (script, kind) not in old else 'possible regression'
-        lines.append(f'- {label}: {script} / {kind} / {number}: {title} (job {job})')
+    for _, script, kind, number, title, job, status in sorted(new):
+        label = 'new script/format' if (script, kind) not in old else 'possible regression'
+        lines.append(f'- {label} ({status}): {script} / {kind} / {number}: {title} (job {job})')
     if not new:
         lines.append('No new failures in finished parts.')
     print('\n'.join(lines))
