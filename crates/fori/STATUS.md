@@ -91,9 +91,9 @@ Differences that are intended are listed with their reason in [COMMANDS.md](COMM
 
 | Question | Run |
 |---|---|
-| Are the losses gone, for all kinds, on Linux and macOS? | `mixed-10` in [fori mixed](https://github.com/mkusaka/ori/actions/workflows/fori-mixed.yml) |
+| Are the losses gone, for all kinds, on Linux and macOS? | [mixed-10](https://github.com/mkusaka/ori/actions/runs/52476891664) |
 | 170 random series of 100 steps for each kind, by upstream and fori in turn | [mixed-series-1](https://github.com/mkusaka/ori/actions/runs/52470695665) |
 | All scenarios, tests and counts of system calls | [check-nested-1](https://github.com/mkusaka/ori/actions/runs/52471781984) |
-| Upstream's test suite | branch `fori-ci/official-rest-1` in [fori official](https://github.com/mkusaka/ori/actions/workflows/fori-official.yml) |
+| Upstream's test suite | branch `fori-ci/official-daily-1` in [fori official](https://github.com/mkusaka/ori/actions/workflows/fori-official.yml) |
 | Speed of `gc` and `repack` after the rewrite, by phase | [profile-upkeep-deltas-1](https://github.com/mkusaka/ori/actions/runs/52474350594) |
 | The watcher against full scans, last run | [watch-5](https://github.com/mkusaka/ori/actions/runs/52463081920) |
